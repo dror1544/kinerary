@@ -330,8 +330,9 @@ async function runJob(
     if (job.op === "upload") {
       try {
         const link = await adapter.shareLink({ albumRef, publicUrl: library.publicUrl });
-        // Only a link made in this job is reported: the site already holds the one it was told about.
-        if (link?.created && link.url.length <= 500 && /^https:\/\//.test(link.url)) shareUrl = link.url;
+        // The phase's link is reported on every upload, made now or found: the site keeps the first it is told (COALESCE), so a
+        // repeat is harmless, and a result lost with the link in it cannot leave the site without one (seam test, finding 2).
+        if (link && link.url.length <= 500 && /^https:\/\//.test(link.url)) shareUrl = link.url;
         if (!link) {
           // A library with no public address has no public album link; the server's own address is never used. Said in the log
           // and on the connection, as a missing permission is, so the dashboard can ask for the address.
@@ -397,7 +398,9 @@ async function pollTrip(
     const job = claimed.body.job;
     const photo = "photo" in claimed.body ? claimed.body.photo : undefined;
     // AC-9: a photo saved before sync was turned on (or before a library existed) is not copied then, only a later one is.
-    const held = job.created_at && library.syncSince && Date.parse(job.created_at) < library.syncSince.getTime();
+    // The site stamps a job to the whole second, so the comparison is to the whole second too: a photo saved in the very second sync
+    // was turned on is copied, not lost (seam test, finding 3). One queued earlier in that same second is copied as well.
+    const held = job.created_at && library.syncSince && Date.parse(job.created_at) < Math.floor(library.syncSince.getTime() / 1000) * 1000;
     let outcome: Outcome;
     if (!deviceAssetOf(tripId, job.device_asset_id)) {
       // A site that names another trip's photo (or none) is not served: nothing of this library is read or written for it.
