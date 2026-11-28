@@ -160,10 +160,11 @@ describe('the switch on: photos go to the control plane, never to the site\'s ow
   test('the claim: the contract\'s fields, the stored ORIGINAL bytes (AC-22), and the story written by the site (AC-21)', async () => {
     const claimed = await claim();
     const { job, photo } = claimed;
-    assert.deepEqual(Object.keys(job).sort(), ['album_name', 'attempt', 'best', 'best_album_name', 'claim_token', 'description', 'device_asset_id', 'filename', 'id', 'op', 'photo_id', 'taken_at']);
+    assert.deepEqual(Object.keys(job).sort(), ['album_name', 'attempt', 'best', 'best_album_name', 'claim_token', 'created_at', 'description', 'device_asset_id', 'filename', 'id', 'op', 'photo_id', 'taken_at']);
     assert.equal(job.op, 'upload');
     assert.equal(job.attempt, 1);
     assert.match(job.claim_token, /^[0-9a-f]{24}$/);
+    assert.match(job.created_at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/); // AC-9: the control plane compares it with when sync was turned on
     assert.ok(Number.isInteger(job.photo_id) && job.photo_id >= 1, 'photo_id is an integer the site owns');
     assert.equal(job.device_asset_id, `kinerary:${TRIP_ID}:${first.id}`);
     assert.match(job.album_name, /ניו יורק/, 'the album is named as the site names it today (sectionName)');

@@ -249,6 +249,11 @@ function create({ db, featureOn, uploadsDir, getConfig, albumName, tripName, day
     "UPDATE photo_library_jobs SET status = ?, detail = ?, claim_token = NULL, finished_at = datetime('now') WHERE id = ? AND status = 'pending'",
   ).run(status, detail, id);
 
+  const queuedAt = (value) => {
+    const at = new Date(`${String(value || '').replace(' ', 'T')}Z`);
+    return Number.isNaN(at.getTime()) ? null : at.toISOString();
+  };
+
   /** What a library must know about one job, or { end: [status, code] } when the job cannot be sent at all. */
   function build(row, tripId) {
     const photo = db.prepare('SELECT * FROM photos WHERE id = ?').get(row.photo_id);
@@ -271,6 +276,8 @@ function create({ db, featureOn, uploadsDir, getConfig, albumName, tripName, day
       filename: fileNameOf(photo),
       taken_at: Number.isNaN(taken.getTime()) ? null : taken.toISOString(),
       best: photo.best === 1,
+      // When the job was queued (SQLite stores UTC without a zone): the control plane skips what was queued before sync was last turned on (AC-9).
+      created_at: queuedAt(row.created_at),
     };
     if (row.op !== 'upload') return { job };
     // AC-22: the stored file as it was uploaded, never a resized or re-encoded copy. The name in the row is never trusted as a path.
