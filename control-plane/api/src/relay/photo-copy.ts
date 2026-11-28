@@ -77,6 +77,31 @@ export function photoText(key: PhotoTextKey, language: PhotoLanguage): string {
   return TEXT[key][language];
 }
 
+/**
+ * #699 L5 (docs/specs/sprint-9/699-user-photo-library.md): the once-only notice, said with where the photos also go. When the trip's
+ * owner has a photo library and the trip syncs to it, the line tells the group that photos are ALSO copied to the owner's library, by
+ * the owner's display name; an organizer can turn the sync off. With no name (no library, sync off, nothing known) it is exactly
+ * `autosaveNotice`, so the caller can pass whatever it knows and never says a thing it does not.
+ *
+ * The name is the owner's own display name as the site shows it. It is cut to one short line with no control or direction
+ * characters, because it lands in a chat message.
+ */
+export function autosaveNoticeWithLibrary(ownerName: string | null | undefined, language: PhotoLanguage): string {
+  const name =
+    typeof ownerName === "string"
+      ? ownerName
+          .replace(/[\u0000-\u001f\u007f‎‏‪-‮⁦-⁩]/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 60)
+          .trim()
+      : "";
+  if (!name) return TEXT.autosaveNotice[language];
+  return language === "he"
+    ? `תמונות שמפורסמות כאן נשמרות באלבום של הטיול, ומועתקות גם לספריית התמונות של ${name}. מארגן יכול לכבות את זה בהגדרות הטיול.`
+    : `I save photos posted here to the trip album, and they are also copied to ${name}'s photo library. An organizer can turn this off in the trip settings.`;
+}
+
 export function savingText(count: number, language: PhotoLanguage): string {
   if (count === 1) return TEXT.savingOne[language];
   const noun = language === "he" ? `${count} תמונות` : `${count} photos`;

@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, type TripConfig } from "./api";
-import { getHealth } from "./account";
 import {
   tr,
   bi,
@@ -18,7 +17,12 @@ export function ImmichAlbum({
   config?: TripConfig;
   lang: Lang;
 }) {
-  const health = useQuery({ queryKey: ["health"], queryFn: getHealth });
+  // What the album section can do is a member-only fact: the unauthenticated health route says the same whatever any switch is.
+  const can = useQuery({
+    queryKey: ["photo-album-capabilities"],
+    queryFn: () => api<{ album: boolean; upload: boolean }>("/api/photo-album/capabilities"),
+    retry: false,
+  });
   const [phase, setPhase] = useState(
     config?.phases?.[0]?.short_id || config?.phases?.[0]?.id || "",
   );
@@ -46,7 +50,10 @@ export function ImmichAlbum({
     setFiles(files.filter((f) => failed.some((r) => r.name === f.name)));
     if (failed.length) throw new Error("Some files failed");
   });
-  if (!health.data?.immich) return null;
+  // The site's own Immich draws the link and the upload; the owner's photo library (#699) draws the link once the site holds one and
+  // never an upload (the site sends every photo itself). Nothing is drawn until the answer is in, or when it cannot be read.
+  if (!can.data?.album) return null;
+  const library = !can.data.upload;
   return (
     <Section title={tr(lang, "Connected photo album", "אלבום תמונות מחובר")}>
       <label>
@@ -76,26 +83,30 @@ export function ImmichAlbum({
       <External url={link}>
         {tr(lang, "View shared album", "צפייה באלבום המשותף")}
       </External>
-      <label>
-        {tr(lang, "Upload to connected album", "העלאה לאלבום המחובר")}
-        <input
-          type="file"
-          accept="image/*"
-          multiple
-          onChange={(e) => setFiles(Array.from(e.target.files || []))}
-          disabled={upload.isPending}
-        />
-      </label>
-      <p>
-        {files.length} {tr(lang, "files pending", "קבצים ממתינים")}
-      </p>
-      <button
-        disabled={!files.length || upload.isPending}
-        onClick={() => upload.mutate()}
-      >
-        {tr(lang, "Upload pending files", "העלאת הקבצים הממתינים")}
-      </button>
-      <ActionState action={upload} lang={lang} />
+      {!library && (
+        <>
+          <label>
+            {tr(lang, "Upload to connected album", "העלאה לאלבום המחובר")}
+            <input
+              type="file"
+              accept="image/*"
+              multiple
+              onChange={(e) => setFiles(Array.from(e.target.files || []))}
+              disabled={upload.isPending}
+            />
+          </label>
+          <p>
+            {files.length} {tr(lang, "files pending", "קבצים ממתינים")}
+          </p>
+          <button
+            disabled={!files.length || upload.isPending}
+            onClick={() => upload.mutate()}
+          >
+            {tr(lang, "Upload pending files", "העלאת הקבצים הממתינים")}
+          </button>
+          <ActionState action={upload} lang={lang} />
+        </>
+      )}
     </Section>
   );
 }

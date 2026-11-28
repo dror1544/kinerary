@@ -1391,7 +1391,7 @@ function moveDayRows(rows, { from, to, date, lodging, headline }) {
   return { items: moved, headline: headlineMoved };
 }
 
-function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImpl, mediaDir, effectiveLogo, authRequired, organizerOrAgentRequired, internal, requestItemEnrichment, phaseKnown, stopKnown, onPhasesReshuffled, reviewConfigured, isOrganizer, featureOn }) {
+function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImpl, mediaDir, effectiveLogo, authRequired, organizerOrAgentRequired, internal, requestItemEnrichment, phaseKnown, stopKnown, onPhasesReshuffled, reviewConfigured, isOrganizer, featureOn, onMomentChanged }) {
   // The trip as it is now. server.js passes the effective config (the file
   // with the stop layer merged over it, server/trip-structure.js); a caller
   // that passes only `config` gets exactly that object, as before.
@@ -2047,6 +2047,15 @@ function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImp
     const organizers = Array.isArray(agent?.organizers) ? agent.organizers : [agent?.organizer].filter(Boolean);
     return organizers.includes(req.user.username) || Boolean(req.user.secondaryOrganizer) || Boolean(req.user.isAgent);
   };
+  // #699 P2: a moment that is written, changed or deleted changes the story of the photos it names, so the photo library's copy of
+  // each gets its description rewritten (server/photo-library.js). The callback never fails a moment write.
+  const momentChanged = (...rows) => {
+    if (typeof onMomentChanged !== 'function') return;
+    // Only a PUBLISHED moment is ever part of a description, so a change that neither starts nor ends in `published` changes none.
+    try { onMomentChanged([...new Set(rows.flatMap((row) => (row && row.visibility === 'published' ? momentOut(row).photo_ids : [])))]); } catch (error) {
+      console.error(`moment -> photo library: ${error && error.code ? error.code : 'failed'}`);
+    }
+  };
   const mayChangeMoment = (req, row) => row.author === req.user.username || isStaff(req);
   // A moment the companion wrote (source `chat`) reaches the family only through an organizer (or the agent): its author, who
   // may be the member it was attributed to, cannot publish it, and cannot change it once it is published (it may quote others).
@@ -2107,7 +2116,9 @@ function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImp
     db.prepare(
       'INSERT INTO trip_moments (id,date,phase_id,item_uid,author,caption,body,photo_id,photo_ids,source,visibility) VALUES (?,?,?,?,?,?,?,?,?,?,?)'
     ).run(id, body.date || null, body.phase_id || null, body.item_uid || null, author, body.caption.trim(), body.body || null, ids[0] || null, JSON.stringify(ids), sourceOut, visibility);
-    res.status(201).json(momentOut(db.prepare('SELECT * FROM trip_moments WHERE id = ?').get(id)));
+    const created = db.prepare('SELECT * FROM trip_moments WHERE id = ?').get(id);
+    momentChanged(created);
+    res.status(201).json(momentOut(created));
   });
 
   app.patch('/api/moments/:id', authRequired, (req, res) => {
@@ -2126,7 +2137,9 @@ function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImp
     db.prepare("UPDATE trip_moments SET caption = COALESCE(?, caption), body = COALESCE(?, body), visibility = COALESCE(?, visibility), photo_ids = COALESCE(?, photo_ids), photo_id = CASE WHEN ? THEN ? ELSE photo_id END, updated_at = datetime('now') WHERE id = ?")
       .run(req.body?.caption ?? null, req.body?.body ?? null, ['draft', 'published'].includes(req.body?.visibility) ? req.body.visibility : null,
         photos ? JSON.stringify(photos.ids) : null, photos ? 1 : 0, photos ? (photos.ids[0] || null) : null, req.params.id);
-    res.json(momentOut(db.prepare('SELECT * FROM trip_moments WHERE id = ?').get(req.params.id)));
+    const changed = db.prepare('SELECT * FROM trip_moments WHERE id = ?').get(req.params.id);
+    momentChanged(row, changed);
+    res.json(momentOut(changed));
   });
 
   app.delete('/api/moments/:id', authRequired, (req, res) => {
@@ -2134,6 +2147,7 @@ function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImp
     if (!row) return res.status(404).json({ error: 'not found' });
     if (!mayChangeMoment(req, row)) return res.status(403).json({ error: 'forbidden' });
     db.prepare('DELETE FROM trip_moments WHERE id = ?').run(req.params.id);
+    momentChanged(row);
     res.json({ ok: true });
   });
 }
