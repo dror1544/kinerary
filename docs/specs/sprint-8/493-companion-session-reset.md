@@ -342,3 +342,15 @@ the ambient home when its name is the profile. `tests/scripts/test_session_reset
   DEFAULT_CONFIG). It is not drift-checked: a known gap.
 - The release payload (`mcp`, `profile-templates`) does not carry `.agents/`, so the plugin installed is the one in the
   host's own checkout: it reaches a host with that checkout's upgrade, then each companion with a refresh.
+
+**Correction after the first rollout (2026-11-28, VM): the plugin is enabled by writing `config.yaml`, never
+with `hermes plugins enable`.** At the pinned revision `plugins enable` (and `disable`) goes through plugin
+admission, which runs Hermes's dependency resolver (`pm.client.sync_venv`). The resolver commits a rebuilt
+dependency environment under `$HERMES_HOME/installs/<id>/` (recorded in its `facts.json`), and every Hermes
+process booted afterwards, in every profile, switches onto it (`pm/environments.py` `activate_dependencies`). That
+environment was built from the lockfile without the image's optional extras, so it had no `mcp`. Every companion
+restarted after the rollout answered in chat but had none of its 67 trip tools for about 20 minutes ("is not a known
+tool name"), until `facts.json` was moved aside and the gateways were restarted. The installer now records the
+plugin under `plugins.enabled` itself (atomic write, other keys kept, a config that does not parse is left alone
+and reported as `enable_failed`). It still confirms enablement with `plugins list`, which does not run the
+resolver. `tests/scripts/test_companion_install_plugins.py` fails if either CLI call comes back.
