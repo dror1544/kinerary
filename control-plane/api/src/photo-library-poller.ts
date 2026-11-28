@@ -4,7 +4,7 @@ import { findSwitch } from "../../../shared/feature-switches.js";
 import { PhotoCredentialError, decryptCredential, loadCredentialKey, type CredentialKey } from "./photo-credentials.js";
 import { PhotoLibraryGuardError, type GuardOptions } from "./photo-library-guard.js";
 import {
-  PhotoLibraryOpError, createImmichAdapter, type OpErrorCode, type PhotoLibraryAdapter, type PhotoLibrarySettings,
+  PHOTO_LIBRARY_SWITCH, PhotoLibraryOpError, createImmichAdapter, type OpErrorCode, type PhotoLibraryAdapter, type PhotoLibrarySettings,
 } from "./photo-library.js";
 import { readCapped } from "./plan-change-poller.js";
 import { structuredLog } from "./redaction.js";
@@ -33,7 +33,7 @@ import { NOT_RETIRED_SQL } from "./trip-retirement.js";
  * It does not use the relay and keeps no cursor table: the site's job row is the state.
  */
 
-export const PHOTO_LIBRARY_SWITCH = "photo_library";
+export { PHOTO_LIBRARY_SWITCH };
 export const PHOTO_LIBRARY_POLL_INTERVAL_MS = 60_000;
 /** Jobs one trip may run in one tick. A big upload batch takes a few ticks; the library is never hammered. */
 const MAX_JOBS_PER_TRIP_PER_TICK = 10;
@@ -232,6 +232,7 @@ const REASON: Record<OpErrorCode, string> = {
   address_not_allowed: "library_address_refused",
   invalid_address: "library_address_refused",
   redirect_refused: "library_redirect",
+  method_not_allowed: "library_method_refused",
   response_too_large: "library_response_too_large",
   not_found: "library_not_found",
   rejected: "library_rejected",
@@ -245,6 +246,20 @@ interface Outcome {
   album_ref: string | null;
   share_url: string | null;
   reason: string | null;
+}
+
+const DEVICE_ASSET_MISMATCH = "device_asset_mismatch";
+
+/**
+ * Does this device asset id belong to this trip? The site builds it as `kinerary:<the trip's id>:<the photo's id>` (the trip id
+ * is the one the gateway puts in the claim, which is the id polled here), so the poller asks for exactly that prefix and a
+ * photo part. The form the site falls back to for an id over 128 characters, `kinerary:<64 hex>`, names no trip and cannot
+ * be recomputed here (this side never sees the site's own photo id): it is refused, like any id that is not this trip's. With
+ * a trip id of at most 69 characters and the site's 22-character photo ids that form is not reachable.
+ */
+function deviceAssetOf(tripId: string, deviceAssetId: string): boolean {
+  const prefix = `kinerary:${tripId}:`;
+  return deviceAssetId.length > prefix.length && deviceAssetId.startsWith(prefix);
 }
 
 const failed = (reason: string): Outcome => ({ status: "failed", library_ref: null, album_ref: null, share_url: null, reason });
@@ -283,7 +298,7 @@ async function runJob(
     // delete call, which Kinerary never makes (P1): the library keeps it, and the person removes it themselves.
     if (job.op === "best" && !job.best) return { status: "skipped", library_ref: null, album_ref: null, share_url: null, reason: "not_best" };
     if (job.op === "upload" && !photo) return failed("no_photo");
-    const albumRef = (await adapter.ensureAlbum({ name: job.album_name })).albumRef;
+    const albumRef = (await adapter.ensureAlbum({ tripId: library.tripId, name: job.album_name })).albumRef;
     let assetRef: string;
     let ours = true;
     if (job.op === "upload") {
@@ -305,7 +320,7 @@ async function runJob(
       await adapter.describe({ assetRef, description: job.description });
     }
     if (ours && job.best && (job.op === "upload" || job.op === "best")) {
-      const bestAlbum = await adapter.ensureAlbum({ name: job.best_album_name });
+      const bestAlbum = await adapter.ensureAlbum({ tripId: library.tripId, name: job.best_album_name });
       const marked = await adapter.addToBest({ assetRef, albumRef: bestAlbum.albumRef });
       if (!marked.favourite) {
         log(structuredLog("warn", "photo_library.favourite_denied", { ...context, effect: "the photo is in the Best of album but is not marked a favourite: the key lacks that permission" }));
@@ -317,7 +332,12 @@ async function runJob(
         const link = await adapter.shareLink({ albumRef, publicUrl: library.publicUrl });
         // Only a link made in this job is reported: the site already holds the one it was told about.
         if (link?.created && link.url.length <= 500 && /^https:\/\//.test(link.url)) shareUrl = link.url;
-        if (!link) log(structuredLog("info", "photo_library.share_link_unavailable", { ...context, effect: "no public https address for the library: no album link" }));
+        if (!link) {
+          // A library with no public address has no public album link; the server's own address is never used. Said in the log
+          // and on the connection, as a missing permission is, so the dashboard can ask for the address.
+          log(structuredLog("warn", "photo_library.share_link_unavailable", { ...context, effect: "the connection has no public https address: no album link is made" }));
+          await noteConnection(deps.db, library, "no_public_address").catch(() => {});
+        }
       } catch (error) {
         // The photo is in the album; a link that could not be made must not fail it, and must not go unsaid.
         const code = error instanceof PhotoLibraryOpError || error instanceof PhotoLibraryGuardError ? error.code : "UNKNOWN";
@@ -378,9 +398,20 @@ async function pollTrip(
     const photo = "photo" in claimed.body ? claimed.body.photo : undefined;
     // AC-9: a photo saved before sync was turned on (or before a library existed) is not copied then, only a later one is.
     const held = job.created_at && library.syncSince && Date.parse(job.created_at) < library.syncSince.getTime();
-    const outcome: Outcome = held
-      ? { status: "skipped", library_ref: null, album_ref: null, share_url: null, reason: "before_sync_on" }
-      : await runJob(deps, library, adapter, job, photo, log);
+    let outcome: Outcome;
+    if (!deviceAssetOf(tripId, job.device_asset_id)) {
+      // A site that names another trip's photo (or none) is not served: nothing of this library is read or written for it.
+      // The id is not logged: it is the site's own text.
+      outcome = failed(DEVICE_ASSET_MISMATCH);
+      log(structuredLog("warn", "photo_library.device_asset_mismatch", {
+        trip_id: tripId, job_id: job.id, op: job.op,
+        effect: "the job was refused before the library was touched: its device_asset_id does not belong to this trip",
+      }));
+    } else if (held) {
+      outcome = { status: "skipped", library_ref: null, album_ref: null, share_url: null, reason: "before_sync_on" };
+    } else {
+      outcome = await runJob(deps, library, adapter, job, photo, log);
+    }
     try {
       await deps.report(tripId, { job_id: job.id, claim_token: job.claim_token, ...outcome });
       log(structuredLog("info", "photo_library.reported", { trip_id: tripId, job_id: job.id, op: job.op, status: outcome.status, ...(outcome.reason ? { reason: outcome.reason } : {}) }));

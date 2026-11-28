@@ -13,6 +13,7 @@ import { after, before, beforeEach, test } from "node:test";
 import pg from "pg";
 import { buildApp } from "../src/app.js";
 import { validateArchitectureProfile } from "../src/config.js";
+import { setFeatureSwitch } from "../src/feature-switches.js";
 import { applyMigrations } from "../src/migrations.js";
 import { encryptCredential, credentialKeyFromSecret } from "../src/photo-credentials.js";
 import { sha256, type PortalDependencies } from "../src/portal.js";
@@ -108,11 +109,13 @@ beforeEach(async () => {
   if (skip) return;
   await pool.query("DELETE FROM control_plane.photo_connections WHERE user_id = ANY($1)", [Object.values(users)]);
   await pool.query("DELETE FROM control_plane.trip_photo_library");
+  await pool.query("DELETE FROM control_plane.feature_switch_settings");
 });
 after(async () => {
   if (skip) return;
   await pool.query("DELETE FROM control_plane.photo_connections WHERE user_id = ANY($1)", [Object.values(users)]);
   await pool.query("DELETE FROM control_plane.trip_photo_library");
+  await pool.query("DELETE FROM control_plane.feature_switch_settings");
   await pool.query("DELETE FROM control_plane.web_sessions WHERE user_id = ANY($1)", [Object.values(users)]);
   await pool.query("DELETE FROM control_plane.trip_memberships WHERE trip_id = ANY($1)", [[TRIP, OTHER_TRIP, RETIRED_TRIP]]);
   await pool.query("DELETE FROM control_plane.trips WHERE id = ANY($1)", [[TRIP, OTHER_TRIP, RETIRED_TRIP]]);
@@ -124,18 +127,52 @@ test("the owner reads the setting: on by default, and no library until the owner
   const app = buildApp(profile, { portal: portalDeps(settings) });
   try {
     const none = await call(app, "owner", "GET", path());
-    assert.deepEqual([none.statusCode, none.json()], [200, { syncEnabled: true, library: null }]);
+    assert.deepEqual([none.statusCode, none.json()], [200, { syncEnabled: true, switchEnabled: false, library: null }]);
     const id = await connection(users.owner);
     const shown = await call(app, "owner", "GET", path());
     assert.equal(shown.statusCode, 200);
     // The host only: no scheme, no path, no key, no stored address, no ciphertext.
-    assert.deepEqual(shown.json(), { syncEnabled: true, library: { id, service: "immich", serverHost: "immich.lan.test:2283" } });
+    assert.deepEqual(shown.json(), { syncEnabled: true, switchEnabled: false, library: { id, service: "immich", serverHost: "immich.lan.test:2283" } });
     assert.equal(shown.headers["cache-control"], "private, no-store");
     // A connection that needs reconnecting, or is not the default, is no library (AC-7).
     await pool.query("UPDATE control_plane.photo_connections SET status = 'needs_reconnect' WHERE id = $1", [id]);
     assert.equal((await call(app, "owner", "GET", path())).json().library, null);
     await pool.query("UPDATE control_plane.photo_connections SET status = 'active', is_default = false WHERE id = $1", [id]);
     assert.equal((await call(app, "owner", "GET", path())).json().library, null);
+  } finally { await app.close(); }
+});
+
+const flip = async (trip: string, enabled: boolean) => assert.equal((await setFeatureSwitch(pool, { switch: "photo_library", enabled, scope: "trip", trip, live: true, by: "test" })).ok, true);
+
+test("L4: GET and PUT answer switchEnabled: true only when the photo_library switch is on for THIS trip, and the other fields are unchanged", { skip }, async () => {
+  const app = buildApp(profile, { portal: portalDeps(settings) });
+  try {
+    const id = await connection(users.owner);
+    const library = { id, service: "immich", serverHost: "immich.lan.test:2283" };
+    assert.deepEqual((await call(app, "owner", "GET", path())).json(), { syncEnabled: true, switchEnabled: false, library }, "never set is off");
+    await flip(OTHER_TRIP, true);
+    assert.equal((await call(app, "owner", "GET", path())).json().switchEnabled, false, "another trip's switch is not this trip's");
+    await flip(TRIP, true);
+    assert.deepEqual((await call(app, "owner", "GET", path())).json(), { syncEnabled: true, switchEnabled: true, library });
+    assert.deepEqual((await call(app, "organizer", "GET", path())).json().switchEnabled, true, "whoever asks");
+    const put = await call(app, "organizer", "PUT", path(), { syncEnabled: false });
+    assert.deepEqual(put.json(), { syncEnabled: false, switchEnabled: true, library }, "the PUT answer carries it too");
+    await flip(TRIP, false);
+    assert.deepEqual((await call(app, "owner", "PUT", path(), { syncEnabled: true })).json(), { syncEnabled: true, switchEnabled: false, library });
+    // With every setting row gone the switch is off again.
+    await pool.query("DELETE FROM control_plane.feature_switch_settings");
+    assert.equal((await call(app, "owner", "GET", path())).json().switchEnabled, false);
+  } finally { await app.close(); }
+});
+
+test("L4: a refusal carries no switchEnabled: a member's 403 and a stranger's 404 say nothing about the trip's switch", { skip }, async () => {
+  const app = buildApp(profile, { portal: portalDeps(settings) });
+  try {
+    await flip(TRIP, true);
+    const forbidden = await call(app, "member", "GET", path());
+    const missing = await call(app, "stranger", "GET", path());
+    assert.deepEqual([forbidden.statusCode, forbidden.json()], [403, { error: "NOT_ORGANIZER" }]);
+    assert.deepEqual([missing.statusCode, Object.keys(missing.json())], [404, ["error"]]);
   } finally { await app.close(); }
 });
 
@@ -146,7 +183,7 @@ test("AC-9: an organizer turns the trip's copying off and on; the answer shows t
     await connection(users.organizer, { serverUrl: "http://organizers-own.example.test" });
     const off = await call(app, "organizer", "PUT", path(), { syncEnabled: false });
     assert.equal(off.statusCode, 200);
-    assert.deepEqual(off.json(), { syncEnabled: false, library: { id: ownerLibrary, service: "immich", serverHost: "immich.lan.test:2283" } });
+    assert.deepEqual(off.json(), { syncEnabled: false, switchEnabled: false, library: { id: ownerLibrary, service: "immich", serverHost: "immich.lan.test:2283" } });
     const row = await setting();
     assert.deepEqual([row.sync_enabled, row.updated_by], [false, users.organizer]);
     assert.deepEqual((await call(app, "owner", "GET", path())).json().syncEnabled, false);

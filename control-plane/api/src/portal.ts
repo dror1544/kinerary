@@ -1471,7 +1471,8 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
   // A trip's photo-library setting (#699 S2a, AC-9/AC-10): is this trip's photo copying on, and which library it uses (its OWNER's
   // default connection, never the caller's). Organizer-only through the dashboard session: the owner or an organizer with dashboard
   // access; a member who is not one is refused 403; another account's trip and an unknown one are the same 404.
-  //   GET /v1/trips/:id/photo-library   200 { syncEnabled, library: { id, service, serverHost? } | null }
+  //   GET /v1/trips/:id/photo-library   200 { syncEnabled, switchEnabled, library: { id, service, serverHost? } | null }
+  //     (switchEnabled: the trip's `photo_library` feature switch, true only when it is on for this trip)
   //   PUT /v1/trips/:id/photo-library   { syncEnabled: boolean }, nothing else; answers as GET does
   app.get("/v1/trips/:id/photo-library", async (request, reply) => {
     reply.header("cache-control", "private, no-store");
