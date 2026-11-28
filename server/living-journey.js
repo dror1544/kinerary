@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const { publicPart, makeFeatureOn } = require('../shared/config-visibility');
 const { projectAgent } = require('../shared/agent-schema');
 const seedReconcile = require('./seed-reconcile');
+const documentGuard = require('./document-guard');
 const planConflicts = require('./plan-conflicts');
 const { recentChanges, diffPlanVersions, revisionCreatedAt, withRecentChange } = require('./recent-changes');
 // Every plan date a route below is SENT must be a day on the calendar, not
@@ -1585,10 +1586,28 @@ function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImp
   });
 
   app.get('/api/ui/hero/:filename', authRequired, (req, res) => {
+    // The media directory is written by whoever fills the trip store, and existsSync + sendFile follow a link: `h.jpg -> <the
+    // site's secrets file>` was served to any member. The same refusal as every stored document (document-guard.js): a regular
+    // file, not a link, opened O_NOFOLLOW, really in mediaDir, and mediaDir not itself a link.
     const filename = path.basename(req.params.filename);
     const file = path.join(mediaDir, filename);
-    if (!fs.existsSync(file)) return res.status(404).json({ error: 'not found' });
-    res.sendFile(file);
+    const opened = documentGuard.openDocument(file, mediaDir);
+    if (opened.error) return res.status(opened.status).json({ error: opened.error });
+    // What sendFile gave: a type from the extension, and no caching beyond a revalidation. nosniff is new, and cannot cost an
+    // image anything.
+    const headers = ['Content-Type', 'Cache-Control', 'X-Content-Type-Options', 'Last-Modified'];
+    // Not carried over from sendFile: Range, ETag and 304. The hero is an image of at most 8 MB (the upload filter), shown in an
+    // <img> or a CSS background, which need none of them; the cost is a full body on every revalidation.
+    try {
+      try { res.setHeader('Last-Modified', fs.fstatSync(opened.fd).mtime.toUTCString()); } catch { /* the type and caching still stand */ }
+      res.type(path.extname(filename) || 'application/octet-stream');
+      res.setHeader('Cache-Control', 'public, max-age=0');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+    } catch (error) {
+      try { fs.closeSync(opened.fd); } catch { /* already closed */ }
+      throw error;
+    }
+    return documentGuard.streamDocument(res, opened.fd, file, headers);
   });
 
   app.get('/api/itinerary/active', authRequired, (req, res) => {
