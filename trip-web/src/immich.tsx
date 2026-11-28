@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, type TripConfig } from "./api";
-import { getHealth } from "./account";
 import {
   tr,
   bi,
@@ -18,7 +17,12 @@ export function ImmichAlbum({
   config?: TripConfig;
   lang: Lang;
 }) {
-  const health = useQuery({ queryKey: ["health"], queryFn: getHealth });
+  // What the album section can do is a member-only fact: the unauthenticated health route says the same whatever any switch is.
+  const can = useQuery({
+    queryKey: ["photo-album-capabilities"],
+    queryFn: () => api<{ album: boolean; upload: boolean }>("/api/photo-album/capabilities"),
+    retry: false,
+  });
   const [phase, setPhase] = useState(
     config?.phases?.[0]?.short_id || config?.phases?.[0]?.id || "",
   );
@@ -46,11 +50,10 @@ export function ImmichAlbum({
     setFiles(files.filter((f) => failed.some((r) => r.name === f.name)));
     if (failed.length) throw new Error("Some files failed");
   });
-  // The trip's own Immich (`immich`), or the owner's photo library once a share link exists (#699): then there is nothing to upload
-  // from here (the site sends every photo itself), only the link to open.
-  const library = !!health.data?.photo_library;
-  if (!health.data?.immich && !health.data?.photo_library?.album_link)
-    return null;
+  // The site's own Immich draws the link and the upload; the owner's photo library (#699) draws the link once the site holds one and
+  // never an upload (the site sends every photo itself). Nothing is drawn until the answer is in, or when it cannot be read.
+  if (!can.data?.album) return null;
+  const library = !can.data.upload;
   return (
     <Section title={tr(lang, "Connected photo album", "אלבום תמונות מחובר")}>
       <label>

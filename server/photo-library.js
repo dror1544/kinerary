@@ -69,14 +69,17 @@ function schema(db) {
   `);
 }
 
-// A line of text for a library's description or file name: no control characters, no secret this process holds.
+// A line of text for a library's description or file name: one line, no control character, no secret this process holds. A newline in
+// a caption or a moment would otherwise let its writer start a line of their own, such as a forged "Photo by", so every field is
+// collapsed to a single line. Bidirectional controls and C1 controls go too, the same set control-plane/api/src/relay/photo-copy.ts
+// strips from chat text (that module is TypeScript in another package, so the set is copied here, not imported). Raw markup stays as
+// text: the library renders it and escaping is its job.
+const CONTROLS = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 function cleaner(secrets) {
   const known = (secrets || []).filter((value) => typeof value === 'string' && value.length >= 8);
-  return (value, { keepNewlines = false } = {}) => {
+  return (value) => {
     if (typeof value !== 'string') return '';
-    let text = keepNewlines
-      ? value.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, ' ')
-      : value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ');
+    let text = value.replace(CONTROLS, ' ').replace(/\s+/g, ' ');
     for (const secret of known) text = text.split(secret).join('[removed]');
     return text.trim();
   };
@@ -212,12 +215,12 @@ function create({ db, featureOn, uploadsDir, getConfig, albumName, tripName, day
    */
   function describe(photo) {
     const lines = [];
-    const caption = clean(photo.caption || '', { keepNewlines: true });
+    const caption = clean(photo.caption || '');
     if (caption) lines.push(caption);
     const moment = momentsFor(photo.id)[0];
     if (moment) {
       const heading = clean(moment.caption || '');
-      const body = clean(moment.body || '', { keepNewlines: true });
+      const body = clean(moment.body || '');
       if (heading) lines.push(`Moment: ${heading}`);
       if (body) lines.push(body);
     }

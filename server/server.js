@@ -897,10 +897,10 @@ function authRequired(req, res, next) {
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
-    // With the photo library switch on the site's own key is not in use (and may not exist): `immich` is false and the library road
-    // says so. No address, phase or queue detail: this route is unauthenticated.
-    immich: photoLibraryOn() ? false : !!(IMMICH_URL && IMMICH_KEY),
-    ...(photoLibraryOn() ? { photo_library: { sync: 'control_plane', album_link: photoLibrary.hasAlbumLink() } } : {}),
+    // The legacy value, whatever any switch says: this route is unauthenticated, so it must be byte-identical with `photo_library` on
+    // and off (the blanket sanitizeConfig rule, boundary review F3). What the album button needs from the photo-library road comes
+    // from `GET /api/photo-library/status`, which a member's session gates.
+    immich: !!(IMMICH_URL && IMMICH_KEY),
     googleClientId: GOOGLE_CLIENT_ID || null,
     telegramBotUsername: telegramEnabled() ? (TELEGRAM_BOT_USERNAME || null) : null,
     telegramGroupBound: Boolean(TELEGRAM_CHAT_ID),
@@ -2541,6 +2541,16 @@ async function getOrCreateShareLink(phase) {
   SHARE_KEYS[phase] = created2.key;
   return created2.key;
 }
+
+// What the album section can do, for a signed-in member (boundary review F3). /api/health is unauthenticated and so says the same
+// whatever `photo_library` is; this route answers in capabilities (a share link to open, an upload to make), never in the switch.
+app.get('/api/photo-album/capabilities', authRequired, (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const own = !!(IMMICH_URL && IMMICH_KEY);
+  res.json(photoLibraryOn()
+    ? { album: photoLibrary.hasAlbumLink(), upload: false }
+    : { album: own, upload: own });
+});
 
 app.get('/api/album-share/:phase', authRequired, async (req, res) => {
   // With the photo library switch on the answer is the share link the control plane reported for this phase, or none (AC-15). No

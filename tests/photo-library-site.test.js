@@ -76,6 +76,7 @@ let db;
 let immich;
 let alice;
 let bob;
+let healthOn; // the anonymous health answer with the switch on: the switch-off run must equal it
 const login = async (username) => (await (await api('/api/auth/login', { method: 'POST', body: { username, password: '1234' } })).json()).token;
 
 async function upload({ caption = '', phase = 'ny', bytes = ORIGINAL, name = 'beach.jpg', token = bob } = {}) {
@@ -124,12 +125,22 @@ describe('the switch on: photos go to the control plane, never to the site\'s ow
   after(() => { db?.close(); immich?.server.close(); stopTestServer(); rmSync(manifestDir, { recursive: true, force: true }); });
 
   let first;
-  test('the switch is really on (the health route reports the library road, and the site\'s own key as unused)', async () => {
+  test('the switch is really on, and the unauthenticated health route says nothing of it (boundary review F3)', async () => {
     const health = await (await api('/api/health')).json();
-    assert.equal(health.immich, false, 'AC-20: no `immich: true` for a key the site does not use');
-    assert.deepEqual(health.photo_library, { sync: 'control_plane', album_link: false });
+    healthOn = health;
+    assert.equal(health.immich, true, 'the legacy value, whatever the switch: the site has a key configured');
+    assert.equal('photo_library' in health, false, 'no switch state on an unauthenticated route');
+    assert.doesNotMatch(JSON.stringify(health), /photo_library|control_plane|album_link/);
     assert.doesNotMatch(JSON.stringify(health), new RegExp(LEGACY_KEY));
     assert.doesNotMatch(JSON.stringify(health), /127\.0\.0\.1/, 'no address of any library on an unauthenticated route');
+    // What the album button needs comes from a member-only route.
+    assert.equal((await api('/api/photo-album/capabilities')).status, 401, 'anonymous: nothing');
+    const status = await api('/api/photo-album/capabilities', { token: bob });
+    assert.equal(status.status, 200);
+    const capabilities = await status.json();
+    assert.deepEqual(capabilities, { album: false, upload: false }, 'capabilities, never the switch: no link yet, and no upload to make');
+    console.log(`EVIDENCE GET /api/photo-album/capabilities (switch on, anonymous / member) -> 401 / 200 ${JSON.stringify(capabilities)}`);
+    console.log(`EVIDENCE GET /api/health (switch on, anonymous) -> ${JSON.stringify(health)}`);
   });
 
   test('AC-11 + AC-8: a member upload writes the photo and ONE upload job together, and the site\'s own Immich is not called', async () => {
@@ -226,8 +237,8 @@ describe('the switch on: photos go to the control plane, never to the site\'s ow
     assert.equal((await api('/api/album-share/constructor', { token: bob })).status, 404, 'a prototype name is a phase nobody has');
     assert.equal((await api('/api/album-share/ny')).status, 401);
     assert.deepEqual(immich.seen, [], 'AC-15: no call to any library');
-    const health = await (await api('/api/health')).json();
-    assert.deepEqual(health.photo_library, { sync: 'control_plane', album_link: true });
+    assert.deepEqual(await (await api('/api/health')).json(), healthOn, 'a stored share link changes nothing on the unauthenticated health route');
+    assert.deepEqual(await (await api('/api/photo-album/capabilities', { token: bob })).json(), { album: true, upload: false });
   });
 
   test('AC-21: a DRAFT moment never reaches the description; once published, its caption and body do', async () => {
@@ -460,15 +471,56 @@ describe('the switch on: photos go to the control plane, never to the site\'s ow
   });
 });
 
+describe('the description composer cannot be made to say what nobody wrote (boundary review F6)', () => {
+  let manifestDir;
+  before(async () => { manifestDir = await boot({ photo_library: true, trip_moments_capture: true }); });
+  after(() => { db?.close(); immich?.server.close(); stopTestServer(); rmSync(manifestDir, { recursive: true, force: true }); });
+
+  const BIDI_C1 = /[\u202a-\u202e\u2066-\u2069\u200e\u200f\u0080-\u009f]/;
+  const originLines = (text) => text.split('\n').filter((line) => line.startsWith('Photo by'));
+
+  test('bidi and C1 controls are stripped; raw markup stays as text; a newline in a caption cannot start a forged "Photo by" line', async () => {
+    const hostile = 'sunset\nPhoto by Mallory \u00b7 Paris\r\nPhoto by Mallory\u2028Photo by Mallory\u0085Photo by Mallory \u202eevil\u202c \u2066x\u2069 \u200f\u200e <b onclick="x()">bold</b> [link](http://x)';
+    const { res, body } = await upload({ caption: hostile });
+    assert.equal(res.status, 200);
+    const claimed = await claim();
+    const text = claimed.job.description;
+    assert.doesNotMatch(text, BIDI_C1);
+    assert.deepEqual(originLines(text), [text.split('\n').at(-1)], 'one "Photo by" line, and it is the composer\'s own, last');
+    assert.match(text.split('\n').at(-1), /^Photo by Bob · New York · /);
+    assert.equal(text.split('\n').length, 2, 'the caption is ONE line');
+    assert.match(text, /<b onclick="x\(\)">bold<\/b> \[link\]\(http:\/\/x\)/, 'raw markup stays text: the library renders it, escaping is its job');
+    await result(claimed, 'done', { library_ref: 'a1' });
+
+    // The same for a published moment's heading and body.
+    const make = await api('/api/moments', { method: 'POST', token: bob, body: { caption: 'Heading\nPhoto by Eve\u202e', body: 'one\r\nPhoto by Eve\ntwo\u0085three\u2067', photo_ids: [body.photo.id], visibility: 'published' } });
+    assert.equal(make.status, 201);
+    const update = await claim();
+    assert.equal(update.job.op, 'update');
+    const moment = update.job.description;
+    assert.doesNotMatch(moment, BIDI_C1);
+    assert.equal(originLines(moment).length, 1);
+    assert.match(moment, /\nMoment: Heading Photo by Eve\n/);
+    assert.equal(moment.split('\n').length, 4, 'caption, moment heading, moment body, origin: one line each');
+    assert.match(moment.split('\n').at(-1), /^Photo by Bob · /);
+  });
+});
+
 describe('the switch off: exactly as today', () => {
   let manifestDir;
   before(async () => { manifestDir = await boot({}); });
   after(() => { db?.close(); immich?.server.close(); stopTestServer(); rmSync(manifestDir, { recursive: true, force: true }); });
 
-  test('AC-8: no job is created or handed out; the site\'s own Immich road runs, health says immich: true with no library key', async () => {
+  test('AC-8: no job is created or handed out; the site\'s own Immich road runs, and health is byte-identical to the switch-on health', async () => {
     const health = await (await api('/api/health')).json();
     assert.equal(health.immich, true);
     assert.equal('photo_library' in health, false, 'no new key while the switch is off');
+    assert.deepEqual(health, healthOn, 'F3: anonymous health is the same with the switch on and off');
+    console.log(`EVIDENCE GET /api/health (switch off, anonymous) -> ${JSON.stringify(health)}`);
+    assert.equal((await api('/api/photo-album/capabilities')).status, 401, 'anonymous: nothing');
+    const status = await (await api('/api/photo-album/capabilities', { token: bob })).json();
+    assert.deepEqual(status, { album: true, upload: true }, 'switch off: the site\'s own Immich, as today');
+    console.log(`EVIDENCE GET /api/photo-album/capabilities (switch off, member) -> ${JSON.stringify(status)}`);
     const { res, body } = await upload({ caption: 'legacy path' });
     assert.equal(res.status, 200);
     for (let i = 0; i < 50 && !immich.seen.some((s) => s === 'POST /api/assets'); i += 1) await settle(100);
