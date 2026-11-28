@@ -857,7 +857,27 @@ print(ref[len("file://"):] if ref.startswith("file://") else "")
 PY
   )" || secret_file=""
 
-  if [ -z "$relay_url" ] || [ -z "$secret_file" ] || [ ! -r "$secret_file" ]; then
+  # A deployment whose installer user must not read the derivation master names
+  # a hook instead (KINERARY_RELAY_GATEWAY_KEY_HOOK, an absolute path, set by the
+  # deployment's forced command and never by the handoff): `<hook> <gateway id>`
+  # prints the one derived key, see scripts/relay-gateway-key-store.py. SET is the
+  # test, not non-empty: a hook that is named and wrong is a refusal, never a
+  # reason to fall back to the file master or to the shared secret.
+  local key_hook=""
+  if [ -n "${KINERARY_RELAY_GATEWAY_KEY_HOOK+x}" ]; then
+    key_hook="$KINERARY_RELAY_GATEWAY_KEY_HOOK"
+    case "$key_hook" in
+      /*) if [ ! -f "$key_hook" ] || [ ! -x "$key_hook" ]; then key_hook=""; fi ;;
+      *) key_hook="" ;;
+    esac
+    if [ -z "$key_hook" ]; then
+      printf 'companion-install-host: KINERARY_RELAY_GATEWAY_KEY_HOOK is not an absolute path to an executable file; %s left UNENROLLED\n' "$name" >&2
+      return 0
+    fi
+  fi
+
+  # With a hook the shared secret is not what is written, so it need not be readable here.
+  if [ -z "$relay_url" ] || { [ -z "$key_hook" ] && { [ -z "$secret_file" ] || [ ! -r "$secret_file" ]; }; }; then
     printf 'companion-install-host: relay url/secret not resolvable from %s; %s left UNENROLLED\n' \
       "$ARCH_PROFILE" "$name" >&2
     return 0
@@ -872,17 +892,38 @@ PY
   # else is refused rather than guessed at: writing the shared secret under a mode
   # this script does not know is the downgrade to avoid, and the relay refuses to
   # load such a profile anyway.
+  #
+  # KINERARY_RELAY_GATEWAY_KEY_MODE, when SET, overrides the profile: a host whose
+  # default profile carries no mode (the relay's own was edited elsewhere) states
+  # what the relay runs, and that statement is held to the same three words. Set
+  # to anything else, including empty, it is refused, never read as `shared`.
   local key_mode
-  key_mode="$(/usr/bin/python3 - "$ARCH_PROFILE" <<'PY'
+  if [ -n "${KINERARY_RELAY_GATEWAY_KEY_MODE+x}" ]; then
+    case "$KINERARY_RELAY_GATEWAY_KEY_MODE" in
+      shared|both|derived) key_mode="$KINERARY_RELAY_GATEWAY_KEY_MODE" ;;
+      *)
+        printf 'companion-install-host: KINERARY_RELAY_GATEWAY_KEY_MODE is not shared, both or derived; %s left UNENROLLED\n' "$name" >&2
+        return 0 ;;
+    esac
+  else
+    key_mode="$(/usr/bin/python3 - "$ARCH_PROFILE" <<'PY'
 import json, sys
 r = json.load(open(sys.argv[1])).get("relay") or {}
 mode = r["gateway_key_mode"] if "gateway_key_mode" in r else "shared"
 print(mode if mode in ("shared", "both", "derived") else "INVALID")
 PY
-  )" || key_mode="INVALID"
-  if [ "$key_mode" = INVALID ]; then
-    printf 'companion-install-host: relay.gateway_key_mode in %s is not shared, both or derived; %s left UNENROLLED\n' \
-      "$ARCH_PROFILE" "$name" >&2
+    )" || key_mode="INVALID"
+    if [ "$key_mode" = INVALID ]; then
+      printf 'companion-install-host: relay.gateway_key_mode in %s is not shared, both or derived; %s left UNENROLLED\n' \
+        "$ARCH_PROFILE" "$name" >&2
+      return 0
+    fi
+  fi
+  # A hook is how a derived key is fetched. Named while the relay is `shared` is a
+  # deployment that thinks it is deriving and is not: the shared secret would go
+  # out under a hook's name, which is the downgrade this script exists to refuse.
+  if [ -n "$key_hook" ] && [ "$key_mode" = shared ]; then
+    printf 'companion-install-host: KINERARY_RELAY_GATEWAY_KEY_HOOK is set but the relay key mode is shared (set KINERARY_RELAY_GATEWAY_KEY_MODE to both or derived); %s left UNENROLLED\n' "$name" >&2
     return 0
   fi
 
@@ -892,8 +933,9 @@ PY
   # secret (the relay refuses to start on that too). Only paths go on argv here;
   # the values are compared inside the Python and never printed. A gateway id the
   # derivation does not accept (a ':' in it, or one beginning with the label) is
-  # refused the same way.
-  if [ "$key_mode" != shared ]; then
+  # refused the same way. With a hook the master is the hook's business and none
+  # of this reads it; the key it prints is held to its own checks further down.
+  if [ "$key_mode" != shared ] && [ -z "$key_hook" ]; then
     local master_check master_verdict
     master_check="$(/usr/bin/python3 - "$ARCH_PROFILE" <<'PY'
 import json, sys
@@ -961,6 +1003,8 @@ PY
           "$ARCH_PROFILE" "$master_verdict" "$name" >&2
         return 0 ;;
     esac
+  fi
+  if [ "$key_mode" != shared ]; then
     case "$name" in
       *:*|kinerary-relay-gateway:*)
         printf 'companion-install-host: gateway id %s cannot take a derived key; %s left UNENROLLED\n' "$name" "$name" >&2
@@ -968,12 +1012,57 @@ PY
     esac
   fi
 
-  # The key itself is read from its file by the Python below and never passes
-  # through a shell variable or a command line: argv is visible to `ps`.
-  [ -n "$(tr -d '[:space:]' < "$secret_file")" ] || {
-    printf 'companion-install-host: relay secret file is empty; %s left UNENROLLED\n' "$name" >&2
-    return 0
-  }
+  # THE HOOK'S KEY. Fetched into a file of its own in a 0700 directory, so it is
+  # never a command-line argument, a shell variable or a log line, and judged
+  # BEFORE anything of the profile is touched: one line, 64 lowercase hex, and
+  # not the shared secret. Anything else (a non-zero exit, nothing, garbage, more
+  # than a key) leaves the companion UNENROLLED with its .env as it was. The hook
+  # runs with no stdin and its stderr discarded; a runaway one is cut at 4 KiB
+  # and, under pipefail, counted as failed.
+  local key_dir="" prederived=0
+  if [ -n "$key_hook" ] && [ "$key_mode" != shared ]; then
+    local hook_verdict
+    key_dir="$(mktemp -d "${WORK:-${TMPDIR:-/tmp}}/relay-key.XXXXXX")" || {
+      printf 'companion-install-host: no temporary directory for the relay key; %s left UNENROLLED\n' "$name" >&2
+      return 0
+    }
+    if ! ( umask 077; set -o pipefail; "$key_hook" "$name" < /dev/null 2>/dev/null | head -c 4097 > "$key_dir/key" ); then
+      rm -rf "$key_dir"
+      printf 'companion-install-host: KINERARY_RELAY_GATEWAY_KEY_HOOK failed for %s; %s left UNENROLLED\n' "$name" "$name" >&2
+      return 0
+    fi
+    hook_verdict="$(/usr/bin/python3 - "$key_dir/key" "$secret_file" <<'PY'
+import re, sys
+try:
+    data = open(sys.argv[1], "rb").read()
+except OSError:
+    print("BAD"); sys.exit(0)
+if not re.fullmatch(rb"[0-9a-f]{64}\n?", data):
+    print("BAD"); sys.exit(0)
+key = data.strip().decode()
+try:
+    shared = open(sys.argv[2]).read().strip() if sys.argv[2] else ""
+except OSError:
+    shared = ""   # not readable here: the hook is how this host avoids needing it
+print("EQUAL" if shared and shared == key else "OK")
+PY
+    )" || hook_verdict="BAD"
+    if [ "$hook_verdict" != OK ]; then
+      rm -rf "$key_dir"
+      printf 'companion-install-host: KINERARY_RELAY_GATEWAY_KEY_HOOK did not print one 64-hex key for %s that differs from the shared secret (%s); %s left UNENROLLED\n' \
+        "$name" "$hook_verdict" "$name" >&2
+      return 0
+    fi
+    secret_file="$key_dir/key"
+    prederived=1
+  else
+    # The key itself is read from its file by the Python below and never passes
+    # through a shell variable or a command line: argv is visible to `ps`.
+    [ -n "$(tr -d '[:space:]' < "$secret_file")" ] || {
+      printf 'companion-install-host: relay secret file is empty; %s left UNENROLLED\n' "$name" >&2
+      return 0
+    }
+  fi
 
   # Companions write nothing on purpose (see the `skills:` block
   # config.overlay.yaml.tpl adds), but write_file/patch stay technically
@@ -993,7 +1082,9 @@ PY
   # copies of GATEWAY_RELAY_ID with different values is a worse state than none.
   umask 077
   touch "$env_file"
-  /usr/bin/python3 - "$env_file" "$relay_url" "$name" "$secret_file" "$sandbox_dir" "$key_mode" <<'PY'
+  local write_mode="$key_mode"
+  [ "$prederived" != 1 ] || write_mode=prederived
+  /usr/bin/python3 - "$env_file" "$relay_url" "$name" "$secret_file" "$sandbox_dir" "$write_mode" <<'PY'
 import base64, hashlib, hmac, sys
 env_path, url, gid, secret_file, sandbox_dir, key_mode = sys.argv[1:7]
 with open(secret_file) as fh:
@@ -1020,7 +1111,10 @@ def derive_gateway_key(master_key, gateway_id):
 # `shared` hands the shared secret out; `both` and `derived` hand out only the
 # key derived for this id, so neither the shared secret nor the derivation master
 # is added to a profile's .env by this script in those modes.
-secret = master if key_mode == "shared" else derive_gateway_key(master, gid)
+#
+# `prederived`: the key a deployment hook printed (already validated by the caller
+# as 64 lowercase hex), used as it is. It is NOT derived again.
+secret = master if key_mode in ("shared", "prederived") else derive_gateway_key(master, gid)
 
 
 def control_token(gateway_id, key):
@@ -1060,6 +1154,7 @@ with open(env_path, "w") as fh:
     fh.write("\n".join(kept) + "\n")
 PY
   chmod 600 "$env_file"
+  [ -z "$key_dir" ] || rm -rf "$key_dir"
   printf 'companion-install-host: enrolled %s with the relay at %s\n' "$name" "$relay_url" >&2
 }
 

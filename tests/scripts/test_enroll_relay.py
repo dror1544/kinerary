@@ -322,6 +322,210 @@ class EnrollRelay(unittest.TestCase):
                     self.assertIn("UNENROLLED", result.stderr)
                     self.assertFalse(self.env_file(name).exists())
 
+    # -- the key from a deployment hook (a root-only helper), and the mode from the environment -----------------
+    #
+    # KINERARY_RELAY_GATEWAY_KEY_HOOK=<absolute path>: in `both`/`derived` the installer runs `<hook> <gateway id>`
+    # and takes the derived key from its stdout instead of reading a file:// master it may not be able to read.
+    # KINERARY_RELAY_GATEWAY_KEY_MODE=shared|both|derived overrides the architecture profile's mode.
+
+    def reference_key(self, master: str, gateway_id: str) -> str:
+        import hashlib, hmac
+        return hmac.new(master.encode(), ("kinerary-relay-gateway:v1:" + gateway_id).encode(), hashlib.sha256).hexdigest()
+
+    def make_hook(self, output: bytes | None = None, exit_code: int = 0, name: str = "hook.sh") -> Path:
+        """A stand-in for the deployment's hook. It records its own argv (never the key) and prints `output`."""
+        hook = Path(self.tmp.name) / name
+        self.hook_argv = Path(self.tmp.name) / "hook-argv.log"
+        self.hook_argv.write_text("")
+        payload = Path(self.tmp.name) / (name + ".out")
+        payload.write_bytes(output if output is not None else b"")
+        hook.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$#:$*\" >> '{self.hook_argv}'\n"
+            f"cat '{payload}'\n"
+            f"exit {exit_code}\n"
+        )
+        hook.chmod(0o755)
+        return hook
+
+    def hook_env(self, hook: Path | str, mode: str | None = "derived") -> dict:
+        env = {"KINERARY_RELAY_GATEWAY_KEY_HOOK": str(hook)}
+        if mode is not None:
+            env["KINERARY_RELAY_GATEWAY_KEY_MODE"] = mode
+        return env
+
+    def test_the_hook_key_is_written_as_is_and_the_shared_secret_never(self) -> None:
+        for mode in ("both", "derived"):
+            with self.subTest(mode=mode):
+                self.make_profile()
+                self.argv_log.write_text("")
+                key = self.reference_key("a-master-only-the-hook-can-read", PROFILE)
+                hook = self.make_hook((key + "\n").encode())
+                # No derivation master anywhere the installer can read: the profile has no mode and no master refs.
+                arch = self.arch(gateway_key_master_refs=None)
+                result = self.enroll(arch, extra_env=self.hook_env(hook, mode))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                values = self.env_values()
+                self.assertEqual(values["GATEWAY_RELAY_SECRET"], key)
+                self.assertNotEqual(values["GATEWAY_RELAY_SECRET"], SHARED)
+                self.assertEqual(values["GATEWAY_RELAY_ID"], PROFILE)
+                import base64, hashlib, hmac
+                signed = f"{PROFILE}:0"
+                sig = hmac.new(key.encode(), signed.encode(), hashlib.sha256).hexdigest()
+                self.assertEqual(values["COMPANION_CONTROL_TOKEN"], base64.urlsafe_b64encode(f"{signed}:{sig}".encode()).decode().rstrip("="))
+                text = self.env_file().read_text()
+                self.assertNotIn(SHARED, text)
+                self.assertEqual(stat.S_IMODE(self.env_file().stat().st_mode), 0o600)
+                # The hook got exactly the gateway id and nothing else.
+                self.assertEqual(self.hook_argv.read_text().splitlines()[-1], f"1:{PROFILE}")
+                # The key is not on a command line, in stdout or in stderr.
+                for seen in (self.argv_log.read_text(), result.stdout, result.stderr, self.hook_argv.read_text()):
+                    self.assertNotIn(key, seen)
+                    self.assertNotIn(values["COMPANION_CONTROL_TOKEN"], seen)
+
+    def test_the_hook_key_matches_the_vectors_for_the_vector_master(self) -> None:
+        vector = self.vector(PROFILE)
+        self.make_profile()
+        hook = self.make_hook((vector["derived"] + "\n").encode())
+        result = self.enroll(self.arch(gateway_key_master_refs=None), extra_env=self.hook_env(hook))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.env_values()["GATEWAY_RELAY_SECRET"], vector["derived"])
+        self.assertEqual(self.env_values()["COMPANION_CONTROL_TOKEN"], vector["token"])
+
+    def test_the_hook_does_not_need_the_shared_secret_to_be_readable_here(self) -> None:
+        self.make_profile()
+        key = self.reference_key("m", PROFILE)
+        hook = self.make_hook((key + "\n").encode())
+        arch = self.arch(gateway_key_master_refs=None, gateway_secret_refs=["file:///nonexistent/shared.secret"])
+        result = self.enroll(arch, extra_env=self.hook_env(hook))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.env_values()["GATEWAY_RELAY_SECRET"], key)
+
+    def test_a_bad_hook_answer_leaves_the_companion_unenrolled_and_the_env_file_untouched(self) -> None:
+        good = "ab" * 32
+        cases = {
+            "non-zero exit with a valid-looking key": (good.encode() + b"\n", 1),
+            "empty": (b"", 0),
+            "garbage": (b"not a key\n", 0),
+            "uppercase hex": (good.upper().encode() + b"\n", 0),
+            "63 characters": (good[:63].encode() + b"\n", 0),
+            "65 characters": ((good + "a").encode() + b"\n", 0),
+            "two lines": (good.encode() + b"\n" + good.encode() + b"\n", 0),
+            "a key and a trailing word": (good.encode() + b" extra\n", 0),
+            "over 4 KiB": (b"a" * 6000 + b"\n", 0),
+            "leading space": (b" " + good.encode() + b"\n", 0),
+            "not hex": (b"z" * 64 + b"\n", 0),
+        }
+        for label, (output, code) in cases.items():
+            with self.subTest(case=label):
+                self.make_profile()
+                before = b"OTHER_SETTING=kept\nGATEWAY_RELAY_SECRET=old-value\n"
+                self.env_file().write_bytes(before)
+                hook = self.make_hook(output, code)
+                result = self.enroll(self.arch(gateway_key_master_refs=None), extra_env=self.hook_env(hook))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("UNENROLLED", result.stderr)
+                self.assertIn("RELAY_GATEWAY_KEY_HOOK", result.stderr)
+                self.assertNotIn(good, result.stdout + result.stderr)
+                self.assertEqual(self.env_file().read_bytes(), before, "nothing may be written for a key the installer cannot trust")
+                self.assertFalse((self.home / ".hermes" / "profiles" / PROFILE / "write-sandbox").exists())
+
+    def test_a_bad_hook_answer_writes_no_env_file_at_all(self) -> None:
+        self.make_profile()
+        hook = self.make_hook(b"", 3)
+        result = self.enroll(self.arch(gateway_key_master_refs=None), extra_env=self.hook_env(hook))
+        self.assertIn("UNENROLLED", result.stderr)
+        self.assertFalse(self.env_file().exists())
+
+    def test_a_hook_that_is_not_an_absolute_executable_file_is_refused_not_ignored(self) -> None:
+        self.make_profile()
+        plain = Path(self.tmp.name) / "plain-file"
+        plain.write_text("#!/bin/sh\n")
+        plain.chmod(0o644)
+        for label, value in (("relative", "hook.sh"), ("missing", "/nonexistent/hook"), ("not executable", str(plain)),
+                             ("empty", ""), ("directory", self.tmp.name)):
+            with self.subTest(case=label):
+                result = self.enroll(self.arch(), extra_env={"KINERARY_RELAY_GATEWAY_KEY_HOOK": value,
+                                                             "KINERARY_RELAY_GATEWAY_KEY_MODE": "derived"})
+                self.assertIn("UNENROLLED", result.stderr)
+                self.assertIn("RELAY_GATEWAY_KEY_HOOK", result.stderr)
+                self.assertFalse(self.env_file().exists(), "a broken hook must not fall back to the file master or the shared secret")
+
+    def test_a_hook_with_the_mode_shared_is_refused_not_silently_ignored(self) -> None:
+        self.make_profile()
+        hook = self.make_hook(("ab" * 32 + "\n").encode())
+        for env in (self.hook_env(hook, "shared"), self.hook_env(hook, None)):
+            with self.subTest(env=sorted(env)):
+                result = self.enroll(self.arch(), extra_env=env)  # profile mode absent == shared
+                self.assertIn("UNENROLLED", result.stderr)
+                self.assertFalse(self.env_file().exists(), "a hook was named, so a shared secret is the downgrade to avoid")
+                self.assertEqual(self.hook_argv.read_text(), "", "the hook is not run when it would not be used")
+
+    def test_a_hook_with_an_id_the_derivation_does_not_accept_is_refused_without_running_it(self) -> None:
+        refused = json.loads((REPO / "control-plane/api/test/fixtures/relay-key-vectors.json").read_text(encoding="utf-8"))["refused_ids"]
+        for name in refused:
+            with self.subTest(id=name):
+                self.make_profile(name)
+                hook = self.make_hook(("ab" * 32 + "\n").encode())
+                result = self.enroll(self.arch(gateway_key_master_refs=None), name, extra_env=self.hook_env(hook))
+                self.assertIn("UNENROLLED", result.stderr)
+                self.assertFalse(self.env_file(name).exists())
+                self.assertEqual(self.hook_argv.read_text(), "")
+
+    def test_a_hook_key_equal_to_the_shared_secret_is_refused(self) -> None:
+        shared_like = "cd" * 32
+        self.secret_file.write_text(shared_like + "\n")
+        self.make_profile()
+        hook = self.make_hook((shared_like + "\n").encode())
+        result = self.enroll(self.arch(gateway_key_master_refs=None), extra_env=self.hook_env(hook))
+        self.assertIn("UNENROLLED", result.stderr)
+        self.assertFalse(self.env_file().exists())
+        self.assertNotIn(shared_like, result.stdout + result.stderr)
+
+    def test_the_hook_replaces_the_file_master_even_when_one_is_configured(self) -> None:
+        # A readable file master AND a hook: the hook wins, so a deployment that moves to the hook is not
+        # half-moved by a stale file:// ref in its profile.
+        self.make_profile()
+        key = self.reference_key("hook-master", PROFILE)
+        hook = self.make_hook((key + "\n").encode())
+        result = self.enroll(self.arch(), extra_env=self.hook_env(hook))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.env_values()["GATEWAY_RELAY_SECRET"], key)
+        self.assertNotEqual(key, self.reference_key(MASTER, PROFILE))
+
+    def test_the_mode_from_the_environment_overrides_the_profile(self) -> None:
+        self.make_profile()
+        # Profile says shared, the environment says derived: the file master is used.
+        result = self.enroll(self.arch(gateway_key_mode="shared"), extra_env={"KINERARY_RELAY_GATEWAY_KEY_MODE": "derived"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.env_values()["GATEWAY_RELAY_SECRET"], self.reference_key(MASTER, PROFILE))
+        # Profile says derived, the environment says shared: the shared secret.
+        result = self.enroll(self.arch(gateway_key_mode="derived"), extra_env={"KINERARY_RELAY_GATEWAY_KEY_MODE": "shared"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.env_values()["GATEWAY_RELAY_SECRET"], SHARED)
+
+    def test_the_environment_mode_wins_even_over_an_invalid_profile_mode(self) -> None:
+        self.make_profile()
+        result = self.enroll(self.arch(gateway_key_mode="Derived"), extra_env={"KINERARY_RELAY_GATEWAY_KEY_MODE": "shared"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.env_values()["GATEWAY_RELAY_SECRET"], SHARED)
+
+    def test_an_environment_mode_that_is_set_but_not_one_of_the_three_is_refused(self) -> None:
+        for value in ("", "Derived", "sharedd", " derived", "none"):
+            with self.subTest(value=value):
+                self.make_profile()
+                result = self.enroll(self.arch(), extra_env={"KINERARY_RELAY_GATEWAY_KEY_MODE": value})
+                self.assertIn("UNENROLLED", result.stderr)
+                self.assertIn("KINERARY_RELAY_GATEWAY_KEY_MODE", result.stderr)
+                self.assertFalse(self.env_file().exists(), "never fall back to shared when the environment names a mode")
+
+    def test_with_neither_variable_set_nothing_changes(self) -> None:
+        # The Mac and every existing test: the profile decides, the file master is read, no hook runs.
+        self.make_profile()
+        result = self.enroll(self.arch(gateway_key_mode="derived"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.env_values()["GATEWAY_RELAY_SECRET"], self.reference_key(MASTER, PROFILE))
+
 
 if __name__ == "__main__":
     unittest.main()
