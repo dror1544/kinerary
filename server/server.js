@@ -194,6 +194,10 @@ try {
 // reaches a running site at the next rollout.
 const FEATURES_IN_FILE = TRIP_CONFIG.features;
 const featureOn = makeFeatureOn(FEATURES_IN_FILE, console);
+// #699 S2: with the switch `photo_library` on, this trip's photos reach the owner's photo library through the control plane (the
+// poller holds the credential; server/photo-library.js is the site's half) and the site's own IMMICH_* path does NOT run for it:
+// one upload, never two. With it off nothing below changes. Every call to Immich in this file is behind `!photoLibraryOn()`.
+const photoLibraryOn = () => featureOn('photo_library');
 
 // Diagnostic only — malformed needs entries are logged, never fatal, so a
 // typo in one participant's config can't take the whole trip site down.
@@ -489,6 +493,17 @@ try { db.exec('ALTER TABLE photos ADD COLUMN source_ref TEXT'); } catch (err) {
   if (!/duplicate column name/i.test(String(err && err.message))) throw err;
 }
 try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_photos_source_ref ON photos(source_ref) WHERE source_ref IS NOT NULL'); } catch {}
+// The reserved "best photo" mark (#699 P3): 0 or 1, who set it and when. A person sets it today (PUT /api/photos/:id/best); the
+// AI selector, when there is one, writes the same columns.
+for (const statement of [
+  'ALTER TABLE photos ADD COLUMN best INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE photos ADD COLUMN best_by TEXT',
+  'ALTER TABLE photos ADD COLUMN best_at TEXT',
+]) {
+  try { db.exec(statement); } catch (err) {
+    if (!/duplicate column name/i.test(String(err && err.message))) throw err;
+  }
+}
 try { db.exec('ALTER TABLE users ADD COLUMN name_en TEXT'); } catch {}
 try { db.exec('ALTER TABLE users ADD COLUMN avatar_file TEXT'); } catch {}
 try { db.exec('ALTER TABLE bookings ADD COLUMN apple_wallet_url TEXT'); } catch {}
@@ -883,6 +898,9 @@ function authRequired(req, res, next) {
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
+    // The legacy value, whatever any switch says: this route is unauthenticated, so it must be byte-identical with `photo_library` on
+    // and off (the blanket sanitizeConfig rule, boundary review F3). What the album button needs from the photo-library road comes
+    // from `GET /api/photo-library/status`, which a member's session gates.
     immich: !!(IMMICH_URL && IMMICH_KEY),
     googleClientId: GOOGLE_CLIENT_ID || null,
     telegramBotUsername: telegramEnabled() ? (TELEGRAM_BOT_USERNAME || null) : null,
@@ -1354,7 +1372,22 @@ app.delete('/api/ui-settings/logo', organizerOrAgentRequired, tripLogoSwitchOn, 
 require('./group-photo').create({ db, effectiveLogo, featureOn })
   .registerRoutes(app, { organizerOrAgentRequired, internal: controlPlaneAuth.internal });
 
-journey.registerRoutes(app, { authRequired, organizerOrAgentRequired, internal: controlPlaneAuth.internal });
+// ── The photo library per user (docs/specs/sprint-9/699-user-photo-library.md, S2) ─────────────────────────────────────
+// The site only keeps the queue and hands it to the control plane on request; it never holds a library credential. server/photo-library.js.
+const photoLibrary = require('./photo-library').create({
+  db,
+  featureOn,
+  uploadsDir: UPLOADS_DIR,
+  getConfig: () => effectiveConfig(),
+  albumName: (phase) => sectionName(phase) || (TRIP_BRAND ? `${TRIP_BRAND} — General` : null),
+  tripName: () => TRIP_CONFIG.meta?.title || TRIP_BRAND,
+  dayAt: (date) => journey.dayAt(date),
+  authorName: (username) => (username === GUEST_USERNAME ? 'a guest' : (() => { const u = getUser(username); return u ? (u.name_en || u.name || null) : null; })()),
+  secrets: [process.env.HERMES_API_KEY, JWT_SECRET, process.env.CONTROL_PLANE_EXCHANGE_KEY, IMMICH_KEY],
+});
+
+journey.registerRoutes(app, { authRequired, organizerOrAgentRequired, internal: controlPlaneAuth.internal, onMomentChanged: (photoIds) => photoLibrary.momentChanged(photoIds) });
+photoLibrary.registerRoutes(app, { internal: controlPlaneAuth.internal, authRequired, organizerOrAgentRequired, photoUrl: (filename) => photoFileUrl(filename) });
 // GET /api/stops and the stop writes: organizer or agent only — provenance,
 // conflicts and history are never served to a member.
 tripStructure.registerRoutes(app, { organizerOrAgentRequired });
@@ -2018,9 +2051,19 @@ app.post('/api/photos/upload', authRequired, photoUpload.single('photo'), async 
   // The clock plus random hex, so two uploads in the same millisecond (the relay saves a burst of group photos at once) cannot
   // collide on the primary key. Still a plain string; nothing parses a photo id as a number. Rows from before keep their numeric ids.
   const id = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-  db.prepare(
-    'INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source) VALUES (?,?,?,?,?,?,?,?)'
-  ).run(id, req.file.filename, req.file.originalname, phase || 'general', caption || '', owner, now, source);
+  // #699 AC-11: with the photo library switch on the photo and its one `upload` job are written in ONE transaction.
+  try {
+    db.transaction(() => {
+      db.prepare(
+        'INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source) VALUES (?,?,?,?,?,?,?,?)'
+      ).run(id, req.file.filename, req.file.originalname, phase || 'general', caption || '', owner, now, source);
+      photoLibrary.enqueueUpload(id, phase || 'general');
+    })();
+  } catch (error) {
+    // Neither the photo nor its job was written (one transaction): say so rather than keep a file nothing points at.
+    console.error(`photo.save_failed: ${error && error.code ? error.code : 'unknown'}`);
+    return refuse(500, 'save_failed');
+  }
 
   const safeUser = publicUser(getUser(owner)) || { username: owner };
   res.json({ ok: true, photo: { id, filename: req.file.filename, originalName: req.file.originalname, phase: phase || 'general', caption: caption || '', username: owner, uploadedAt: now, source, url: photoFileUrl(req.file.filename), shareUrl: photoShareUrl(id), user: safeUser } });
@@ -2033,6 +2076,7 @@ app.post('/api/photos/upload', authRequired, photoUpload.single('photo'), async 
 // relay's photos from the trip's group, so a photo reaches Immich the same way whichever door it came through.
 function pushPhotoToImmich({ filePath, originalName, mime, size, id, phase, now }) {
   if (!(IMMICH_URL && IMMICH_KEY)) return;
+  if (photoLibraryOn()) return; // the control plane sends it to the owner's library instead (#699): one upload, never two
   (async () => {
     try {
       const form = new FormData();
@@ -2169,8 +2213,11 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
   const id = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
   try {
     fs.writeFileSync(filePath, bytes, { flag: 'wx' });
-    db.prepare('INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source, source_ref) VALUES (?,?,?,?,?,?,?,?,?)')
-      .run(id, filename, originalName, phase, '', owner, sentAt, 'chat', messageKey);
+    db.transaction(() => {
+      db.prepare('INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source, source_ref) VALUES (?,?,?,?,?,?,?,?,?)')
+        .run(id, filename, originalName, phase, '', owner, sentAt, 'chat', messageKey);
+      photoLibrary.enqueueUpload(id, phase);
+    })();
   } catch (error) {
     try { fs.unlinkSync(filePath); } catch {}
     // A concurrent save of the same message won the unique index: that photo is the answer.
@@ -2215,6 +2262,7 @@ app.get('/api/photos', authRequired, (req, res) => {
     source: PHOTO_SOURCES.has(p.source) ? p.source : 'site',
     url: photoFileUrl(p.filename),
     shareUrl: photoShareUrl(p.id),
+    best: p.best === 1,
     // A photo saved from the group for someone who is not a participant (see GUEST_USERNAME): no name, only the label.
     user: p.username === GUEST_USERNAME ? { username: GUEST_USERNAME, name: 'אורח', name_en: 'A guest', guest: true } : publicUser(getUser(p.username)) || { username: p.username },
   }));
@@ -2277,8 +2325,9 @@ app.delete('/api/photos/:id', authRequired, async (req, res) => {
   const mayDelete = photo.username === req.user.username || req.user.isAgent || (photo.username === GUEST_USERNAME && canReviewDrafts(req));
   if (!mayDelete) return res.status(403).json({ error: 'forbidden' });
 
-  // Delete from Immich
-  if (photo.immich_id && IMMICH_URL && IMMICH_KEY) {
+  // Delete from Immich: only the site's own legacy path. With the photo library switch on nothing is ever deleted in a person's
+  // library (#699 P1); the job rows below say the photo left the trip.
+  if (photo.immich_id && IMMICH_URL && IMMICH_KEY && !photoLibraryOn()) {
     try {
       await fetch(`${IMMICH_URL}/api/assets`, {
         method: 'DELETE',
@@ -2295,6 +2344,7 @@ app.delete('/api/photos/:id', authRequired, async (req, res) => {
   db.transaction(() => {
     db.prepare('DELETE FROM photo_reactions WHERE photo_id = ?').run(photo.id);
     db.prepare('DELETE FROM photo_comments WHERE photo_id = ?').run(photo.id);
+    photoLibrary.photoRemoved(photo.id);
     db.prepare('DELETE FROM photos WHERE id = ?').run(photo.id);
   })();
 
@@ -2454,6 +2504,7 @@ function sectionName(phaseId) {
 const ALBUM_IDS = Object.create(null);
 
 async function getOrCreateAlbum(phase) {
+  if (photoLibraryOn()) return null; // never reached with the switch on; a second guard so no call to Immich can start from here
   if (ALBUM_IDS[phase]) return ALBUM_IDS[phase];
   const name = sectionName(phase);
   if (!name) return null;
@@ -2477,6 +2528,7 @@ const SHARE_KEYS = Object.create(null);
 const IMMICH_EXTERNAL = process.env.IMMICH_EXTERNAL_URL || IMMICH_URL;
 
 async function getOrCreateShareLink(phase) {
+  if (photoLibraryOn()) return null;
   if (SHARE_KEYS[phase]) return SHARE_KEYS[phase];
   const albumId = await getOrCreateAlbum(phase);
   if (!albumId) return null;
@@ -2496,7 +2548,23 @@ async function getOrCreateShareLink(phase) {
   return created2.key;
 }
 
+// What the album section can do, for a signed-in member (boundary review F3). /api/health is unauthenticated and so says the same
+// whatever `photo_library` is; this route answers in capabilities (a share link to open, an upload to make), never in the switch.
+app.get('/api/photo-album/capabilities', authRequired, (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const own = !!(IMMICH_URL && IMMICH_KEY);
+  res.json(photoLibraryOn()
+    ? { album: photoLibrary.hasAlbumLink(), upload: false }
+    : { album: own, upload: own });
+});
+
 app.get('/api/album-share/:phase', authRequired, async (req, res) => {
+  // With the photo library switch on the answer is the share link the control plane reported for this phase, or none (AC-15). No
+  // call to any library, and none to the site's own Immich.
+  if (photoLibraryOn()) {
+    const url = photoLibrary.shareUrl(req.params.phase);
+    return url ? res.json({ url }) : res.status(404).json({ error: 'no_album_link' });
+  }
   if (!IMMICH_URL || !IMMICH_KEY) return res.status(503).json({ error: 'Immich not configured' });
   try {
     const key = await getOrCreateShareLink(req.params.phase);
@@ -2517,6 +2585,8 @@ app.get('/api/album-share/:phase', authRequired, async (req, res) => {
 // only after an anonymous body had been read — tests/server.test.js pins the
 // order with a truncated upload that multer would choke on.
 app.post('/api/upload', authRequired, upload.array('files'), async (req, res) => {
+  // The site's own road into Immich does not run for a trip whose photos go to the owner's library (#699). Refused, nothing sent.
+  if (photoLibraryOn()) return res.status(409).json({ error: 'photo_library_managed' });
   if (!IMMICH_URL || !IMMICH_KEY) {
     return res.status(503).json({ error: 'Immich not configured on server — set IMMICH_URL and IMMICH_API_KEY in .env' });
   }

@@ -166,8 +166,7 @@ export function Account({
   const [variants, setVariants] = useState<string[]>([]);
   const [cropError, setCropError] = useState(false);
   const user = currentUser as
-    | (CurrentUser & { google_email?: string })
-    | undefined;
+    (CurrentUser & { google_email?: string }) | undefined;
   const updatePassword = useAction(
     lang,
     [],
