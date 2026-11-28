@@ -13,6 +13,8 @@
  *     unless the deployment's `photo_library.allowed_private_hosts` names the host. The metadata address, unspecified
  *     and multicast are refused even then: no home library lives there;
  *   - a redirect (any 3xx) is an error, never followed;
+ *   - only GET, POST and PUT are ever sent, checked at run time before anything else, whatever the type says: Kinerary never
+ *     deletes anything in a user's library (P1), and a cast, a lower-case spelling or a later edit cannot make a DELETE;
  *   - one deadline for the whole exchange, the name lookup included (a resolver that never answers or a trickling server
  *     cannot keep it open), and a cap on the bytes read,
  *     counted as they arrive rather than trusted from `content-length`.
@@ -30,7 +32,7 @@ import type { LookupFunction } from "node:net";
 
 export type AddressClass = "public" | "loopback" | "private" | "link_local" | "metadata" | "unspecified" | "multicast" | "reserved";
 
-export type GuardErrorCode = "invalid_address" | "address_not_allowed" | "unreachable" | "timeout" | "response_too_large" | "redirect_refused";
+export type GuardErrorCode = "invalid_address" | "address_not_allowed" | "unreachable" | "timeout" | "response_too_large" | "redirect_refused" | "method_not_allowed";
 
 const GUARD_MESSAGES: Record<GuardErrorCode, string> = {
   invalid_address: "The address must be an http or https address with no user name or password in it.",
@@ -39,6 +41,7 @@ const GUARD_MESSAGES: Record<GuardErrorCode, string> = {
   timeout: "The server took too long to answer.",
   response_too_large: "The server's answer was larger than allowed.",
   redirect_refused: "The server answered with a redirect, which is not followed.",
+  method_not_allowed: "Only GET, POST and PUT are ever sent to a photo library.",
 };
 
 export class PhotoLibraryGuardError extends Error {
@@ -258,6 +261,9 @@ export interface GuardedResponse {
   body: Buffer;
 }
 
+/** The methods a library is ever sent. An exact match: `delete` and `Delete` are not on it, and HEAD is not used. */
+const ALLOWED_METHODS: ReadonlySet<string> = new Set(["GET", "POST", "PUT"]);
+
 /**
  * One request to a library address, guarded as the file header says. `url` must come from `parseLibraryAddress` (or be
  * built on one); the path and query here are the caller's, the host is the person's.
@@ -267,6 +273,8 @@ export async function guardedFetch(
   init: { method?: "GET" | "POST" | "PUT"; headers?: Record<string, string>; body?: Buffer | string },
   options: GuardOptions,
 ): Promise<GuardedResponse> {
+  // Before the address is looked at, a name resolved or a socket opened: a method that is not on the list never leaves.
+  if (!ALLOWED_METHODS.has(init.method ?? "GET")) throw new PhotoLibraryGuardError("method_not_allowed");
   if (url.protocol !== "http:" && url.protocol !== "https:") throw new PhotoLibraryGuardError("invalid_address");
   if (url.username || url.password) throw new PhotoLibraryGuardError("invalid_address");
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;

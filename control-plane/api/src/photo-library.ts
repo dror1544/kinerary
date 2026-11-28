@@ -6,7 +6,7 @@
  *
  *   - The ADAPTER, one per service behind one interface (`check`, `ensureAlbum`, `upload`, `findAsset`, `describe`,
  *     `addToBest`, `shareLink`). There is no delete, on purpose: Kinerary never deletes anything in a user's library (P1),
- *     and `guardedFetch` has no DELETE method to call one with. The poller (photo-library-poller.ts) drives it in S2a.
+ *     and `guardedFetch` refuses any method but GET, POST and PUT at run time. The poller (photo-library-poller.ts) drives it in S2a.
  *   - The CONNECTION STORE the portal routes call. Every query is scoped by the session's user id, so another account's
  *     connection id and an unknown one get the same 404 (AC-19). A response is built field by field from an allow-list
  *     (`connectionView`), never by spreading a row, and never carries the credential (AC-3).
@@ -22,8 +22,12 @@ import {
 import {
   PhotoLibraryGuardError, guardedFetch, libraryAddressString, parseLibraryAddress, type GuardErrorCode, type GuardOptions, type Resolver,
 } from "./photo-library-guard.js";
+import { featureEnabled } from "./feature-switches.js";
 import { structuredLog } from "./redaction.js";
 import { NOT_RETIRED_SQL } from "./trip-retirement.js";
+
+/** The per-trip feature switch (shared/feature-switches): off, nothing here is read, claimed or sent for the trip. */
+export const PHOTO_LIBRARY_SWITCH = "photo_library";
 
 // ── the adapter ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -36,8 +40,12 @@ export type CheckResult = { ok: true } | { ok: false; code: CheckFailureCode; pe
 export interface PhotoLibraryAdapter {
   /** Is the library there, and does the credential work for what Kinerary does with it? One call per step, no retries. */
   check(): Promise<CheckResult>;
-  /** The album Kinerary made with this name, else a new one. Only albums carrying Kinerary's own mark are ever matched. */
-  ensureAlbum(input: { name: string }): Promise<{ albumRef: string }>;
+  /**
+   * The album Kinerary made FOR THIS TRIP with this name, else a new one. The name is the site's, kept readable; what
+   * identifies the album is its description, `albumMark(tripId)`. Only an album carrying exactly that mark is ever matched, so
+   * two trips never share an album (nor its public link) and a person's own album of the same name is never used.
+   */
+  ensureAlbum(input: { tripId: string; name: string }): Promise<{ albumRef: string }>;
   /**
    * The photo's ORIGINAL bytes, untouched, into the library and into the album. Idempotent on `deviceAssetId`: an answer
    * that says the library already has it is success. `ours` is false when that existing asset is one Kinerary did not
@@ -56,7 +64,8 @@ export interface PhotoLibraryAdapter {
   addToBest(input: { assetRef: string; albumRef: string }): Promise<{ favourite: boolean }>;
   /**
    * The album's share link, created once with the #508 rules (no per-photo metadata, no download). `created` says this call
-   * made it. Null when no link can be given: there is no public https address to build it on.
+   * made it. Null when no link can be given: the connection has no public https address (`publicUrl`) to build it on. The
+   * server's own address is never used for a link: a library with no public address has no public album link.
    */
   shareLink(input: { albumRef: string; publicUrl: string | null }): Promise<{ url: string; created: boolean } | null>;
 }
@@ -76,8 +85,15 @@ export class PhotoLibraryOpError extends Error {
   toJSON(): { code: OpErrorCode } { return { code: this.code }; }
 }
 
-/** Written on every album Kinerary makes: the only way it recognises its own, so a person's own album of the same name is never used. */
+/** The start of what is written on every album Kinerary makes (see `albumMark`). */
 export const KINERARY_ALBUM_MARK = "Created by Kinerary";
+
+/**
+ * Written on every album Kinerary makes, with the trip it was made for: the only way it recognises its own. An album is matched
+ * by name AND this exact text, so a person's own album of the same name, an album of another trip and one carrying only the
+ * bare "Created by Kinerary" are never used.
+ */
+export const albumMark = (tripId: string): string => `${KINERARY_ALBUM_MARK} for ${tripId}`;
 export const KINERARY_DEVICE_ID = "kinerary";
 const UPLOAD_TIMEOUT_MS = 120_000;
 const LISTING_MAX_BYTES = 16 * 1024 * 1024;
@@ -166,18 +182,17 @@ export function createImmichAdapter(input: { serverUrl: string; apiKey: string; 
     return null;
   }
 
-  /** A public https address to build a share link on: the connection's own public address, else the server's when it is public. */
+  /**
+   * A public https address to build a share link on: the connection's own public address and nothing else. The server's
+   * address is never a fallback (it may be a LAN or VPN name that only looks public), so a library with no public address
+   * has no public album link.
+   */
   function shareBase(publicUrl: string | null): string | null {
-    const candidates: string[] = [];
-    const bare = (host: string) => (host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host).toLowerCase();
-    if (publicUrl) candidates.push(publicUrl);
-    else if (!(input.guard.allowedPrivateHosts ?? []).map(bare).includes(bare(base.hostname))) candidates.push(libraryAddressString(base));
-    for (const candidate of candidates) {
-      try {
-        const parsed = parseLibraryAddress(candidate);
-        if (parsed.protocol === "https:") return libraryAddressString(parsed);
-      } catch { /* not an address */ }
-    }
+    if (!publicUrl) return null;
+    try {
+      const parsed = parseLibraryAddress(publicUrl);
+      if (parsed.protocol === "https:") return libraryAddressString(parsed);
+    } catch { /* not an address */ }
     return null;
   }
 
@@ -205,16 +220,18 @@ export function createImmichAdapter(input: { serverUrl: string; apiKey: string; 
         return { ok: false, code: "unreachable" };
       }
     },
-    async ensureAlbum({ name }) {
+    async ensureAlbum({ tripId, name }) {
+      const mark = albumMark(tripId);
       const listed = parse(await call("GET", "/api/albums", { ok: [200], maxBytes: listingBytes }));
       if (!Array.isArray(listed)) throw new PhotoLibraryOpError("bad_answer");
-      // Only an album carrying Kinerary's own mark counts: a person's album with the same name is theirs, never read or filled.
+      // Only an album carrying Kinerary's mark FOR THIS TRIP counts: a person's album with the same name, another trip's, and
+      // one with only the bare mark are not ours to read or fill.
       const mine = listed
         .filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object")
-        .filter((entry) => entry.albumName === name && entry.description === KINERARY_ALBUM_MARK && typeof entry.id === "string")
+        .filter((entry) => entry.albumName === name && entry.description === mark && typeof entry.id === "string")
         .sort((a, b) => String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? "")) || String(a.id).localeCompare(String(b.id)));
       if (mine[0]) return { albumRef: idOf(mine[0]) };
-      const created = parse(await call("POST", "/api/albums", { ok: [200, 201], json: { albumName: name, description: KINERARY_ALBUM_MARK } }));
+      const created = parse(await call("POST", "/api/albums", { ok: [200, 201], json: { albumName: name, description: mark } }));
       return { albumRef: idOf(created) };
     },
 
@@ -359,7 +376,7 @@ export const NOT_CONFIGURED: RouteAnswer = {
 const FAILURE_STATUS: Record<CheckFailureCode, number> = {
   invalid_address: 400, address_not_allowed: 400,
   not_immich: 422, invalid_key: 422, key_lacks_permission: 422, redirect_refused: 422, response_too_large: 422,
-  unreachable: 502, timeout: 502,
+  unreachable: 502, timeout: 502, method_not_allowed: 500,
 };
 
 const FAILURE_MESSAGE: Record<CheckFailureCode, string> = {
@@ -372,6 +389,7 @@ const FAILURE_MESSAGE: Record<CheckFailureCode, string> = {
   response_too_large: "The server's answer was larger than an Immich server sends.",
   unreachable: "The server could not be reached.",
   timeout: "The server took too long to answer.",
+  method_not_allowed: "Kinerary refused to send that request to the library.",
 };
 
 /** A 401 or 403 from the library: the person has to give Kinerary a working key again (AC-6). */
@@ -565,6 +583,8 @@ export async function disconnectConnection(db: pg.Pool, userId: string, id: stri
 
 export interface TripLibraryView {
   syncEnabled: boolean;
+  /** The trip's `photo_library` feature switch: true only when it is on for this trip (a switch nobody recognises is off). */
+  switchEnabled: boolean;
   library: { id: string; service: PhotoService; serverHost?: string } | null;
 }
 
@@ -602,6 +622,8 @@ async function tripLibraryView(db: pg.Pool, tripId: string): Promise<TripLibrary
   return {
     // No row means the setting has never been touched: it is on (the migration's default).
     syncEnabled: setting.rows[0]?.sync_enabled ?? true,
+    // The same resolver the poller asks (control_plane.feature_enabled): anything but a literal true, and any error, is off.
+    switchEnabled: await featureEnabled(db, tripId, PHOTO_LIBRARY_SWITCH),
     library: row ? { id: row.id, service: row.provider, ...(serverHost ? { serverHost } : {}) } : null,
   };
 }

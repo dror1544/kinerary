@@ -54,6 +54,8 @@ interface StandInGateway {
   origin: string;
   /** What `/photo-library/claim` answers next, in order; with none queued: `{ job: null }`. */
   claims: unknown[];
+  /** Claims for one trip only (by its id in the URL), taken before the shared queue. */
+  claimsByTrip: Map<string, unknown[]>;
   requests: Array<{ url: string; apiKey: string | undefined; body: string }>;
   results: Array<Record<string, unknown>>;
   /** Statuses `/result` answers with next, in order; with none queued: 200. */
@@ -64,7 +66,7 @@ interface StandInGateway {
 
 async function startGateway(): Promise<StandInGateway> {
   const gw: StandInGateway = {
-    origin: "", claims: [], requests: [], results: [], resultStatuses: [], claimStatus: 200,
+    origin: "", claims: [], claimsByTrip: new Map(), requests: [], results: [], resultStatuses: [], claimStatus: 200,
     close: async () => { await new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }); },
   };
   const server: Server = createServer(async (req, res) => {
@@ -77,6 +79,8 @@ async function startGateway(): Promise<StandInGateway> {
     if (apiKey !== EXCHANGE) return send(401, { error: "AUTHENTICATION_REQUIRED" });
     if (req.method === "POST" && /^\/internal\/t\/[^/]+\/photo-library\/claim$/.test(req.url ?? "")) {
       if (gw.claimStatus !== 200) return send(gw.claimStatus, { error: "UPSTREAM_ERROR" });
+      const own = gw.claimsByTrip.get((req.url ?? "").split("/")[3] ?? "");
+      if (own?.length) return send(200, own.shift());
       return send(200, gw.claims.length ? gw.claims.shift() : { job: null });
     }
     if (req.method === "POST" && /^\/internal\/t\/[^/]+\/photo-library\/result$/.test(req.url ?? "")) {
@@ -95,8 +99,10 @@ async function startGateway(): Promise<StandInGateway> {
 
 let tokenCounter = 0;
 const token = () => (++tokenCounter).toString(16).padStart(24, "0");
+/** The id the site gives a photo: `kinerary:<the trip's id>:<the photo's id>` (server/photo-library.js deviceAssetId). */
+const asset = (photo: string, trip: string = tripId) => `kinerary:${trip}:${photo}`;
 const jobOf = (over: Record<string, unknown> = {}) => ({
-  id: 1, attempt: 1, claim_token: token(), op: "upload", photo_id: 11, device_asset_id: "photo-11-abc",
+  id: 1, attempt: 1, claim_token: token(), op: "upload", photo_id: 11, device_asset_id: asset("photo-11-abc"),
   album_name: "Colmar", best_album_name: "Best of Alsace trip", description: "Sunset over the old town\nBy Noa · Colmar · 3 December 2026",
   filename: "sunset.jpg", taken_at: "2026-12-03T10:00:00Z", best: false, ...over,
 });
@@ -157,7 +163,7 @@ describe("the photo-library poller", { skip }, () => {
     await pool.query("INSERT INTO control_plane.users(id, status, display_name) VALUES ($1, 'active', 'Owner'), ($2, 'active', 'Organizer')", [ids.owner, ids.organizer]);
     immich.reset();
     immich.validKeys.add(LIB_KEY); immich.validKeys.add(OTHER_KEY);
-    gateway.claims.length = 0; gateway.requests.length = 0; gateway.results.length = 0; gateway.resultStatuses.length = 0; gateway.claimStatus = 200;
+    gateway.claims.length = 0; gateway.claimsByTrip.clear(); gateway.requests.length = 0; gateway.results.length = 0; gateway.resultStatuses.length = 0; gateway.claimStatus = 200;
     tripId = await seedTrip(pool, `colmar-library-${++slugCounter}`, "http://localhost:1");
     await member(tripId, ids.owner, "owner");
     await connect(ids.owner);
@@ -192,7 +198,7 @@ describe("the photo-library poller", { skip }, () => {
   });
 
   test("AC-12: a second photo of the same phase reports no share link (the first made it), and jobs run one at a time in the order handed out", async () => {
-    gateway.claims.push(uploadClaim({ id: 1, device_asset_id: "p-1" }), uploadClaim({ id: 2, device_asset_id: "p-2" }, randomBytes(64)));
+    gateway.claims.push(uploadClaim({ id: 1, device_asset_id: asset("p-1") }), uploadClaim({ id: 2, device_asset_id: asset("p-2") }, randomBytes(64)));
     assert.deepEqual(await poll(), { polled: 1, done: 2, skipped: 0, failed: 0 });
     assert.deepEqual(gateway.results.map((r) => [r.job_id, r.status, r.share_url === null]), [[1, "done", false], [2, "done", true]]);
     assert.equal(immich.assets.size, 2);
@@ -248,7 +254,7 @@ describe("the photo-library poller", { skip }, () => {
   });
 
   test("an update for a photo the library does not hold yet is failed (the site retries), with a fixed reason", async () => {
-    gateway.claims.push(plainClaim("update", { id: 9, device_asset_id: "never-uploaded" }));
+    gateway.claims.push(plainClaim("update", { id: 9, device_asset_id: asset("never-uploaded") }));
     assert.deepEqual(await poll(), { polled: 1, done: 0, skipped: 0, failed: 1 });
     assert.deepEqual([gateway.results[0]!.status, gateway.results[0]!.reason, gateway.results[0]!.library_ref], ["failed", "asset_not_found", null]);
   });
@@ -261,18 +267,18 @@ describe("the photo-library poller", { skip }, () => {
     assert.deepEqual(best.assetIds, [assetId]);
     assert.equal(immich.assets.get(assetId)!.isFavorite, true);
 
-    gateway.claims.push(uploadClaim({ id: 2, device_asset_id: "p-2" }, randomBytes(32)));
+    gateway.claims.push(uploadClaim({ id: 2, device_asset_id: asset("p-2") }, randomBytes(32)));
     await poll();
-    const second = [...immich.assets.values()].find((a) => a.deviceAssetId === "p-2")!;
+    const second = [...immich.assets.values()].find((a) => a.deviceAssetId === asset("p-2"))!;
     assert.equal(second.isFavorite, false);
-    gateway.claims.push(plainClaim("best", { id: 3, device_asset_id: "p-2", best: true }));
+    gateway.claims.push(plainClaim("best", { id: 3, device_asset_id: asset("p-2"), best: true }));
     await poll();
     assert.equal(second.isFavorite, true);
     assert.deepEqual(best.assetIds, [assetId, second.id]);
 
     gateway.results.length = 0;
     immich.hits.length = 0;
-    gateway.claims.push(plainClaim("best", { id: 4, device_asset_id: "p-2", best: false }));
+    gateway.claims.push(plainClaim("best", { id: 4, device_asset_id: asset("p-2"), best: false }));
     assert.deepEqual(await poll(), { polled: 1, done: 0, skipped: 1, failed: 0 });
     assert.deepEqual([gateway.results[0]!.status, gateway.results[0]!.reason], ["skipped", "not_best"]);
     assert.deepEqual(immich.hits, [], "nothing was asked of the library, and nothing was taken out of the album (that would be a delete)");
@@ -308,12 +314,70 @@ describe("the photo-library poller", { skip }, () => {
     assert.deepEqual([gateway.results[0]!.status, gateway.results[0]!.share_url], ["done", null]);
     assert.equal(immich.links.length, 0);
     assert.ok(logs.some((l) => l.includes("photo_library.share_link_unavailable")));
+    const row = await connection();
+    assert.deepEqual([row.status, row.last_error_code], ["active", "no_public_address"], "the dashboard is told, as it is for a missing permission");
+  });
+
+  // ── F1: one album per trip ──────────────────────────────────────────────────────────────────────────────────────────
+  test("F1: two trips of one owner with the same album names sync into two albums with two share links and no cross-contents", async () => {
+    const second = await seedTrip(pool, `colmar-library-${++slugCounter}`, "http://localhost:1");
+    await member(second, ids.owner, "owner");
+    assert.equal((await setFeatureSwitch(pool, { switch: "photo_library", enabled: true, scope: "trip", trip: second, live: true, by: "test" })).ok, true);
+    gateway.claimsByTrip.set(tripId, [uploadClaim({ id: 1, best: true }, randomBytes(64))]);
+    gateway.claimsByTrip.set(second, [{ job: jobOf({ id: 1, device_asset_id: asset("photo-11-abc", second), best: true }), photo: { content_type: "image/jpeg", base64: randomBytes(64).toString("base64") } }]);
+    assert.deepEqual(await poll(), { polled: 2, done: 2, skipped: 0, failed: 0 });
+    const albums = [...immich.albums.values()];
+    assert.equal(albums.filter((a) => a.albumName === "Colmar").length, 2, "two albums of the same visible name");
+    assert.equal(albums.filter((a) => a.albumName === "Best of Alsace trip").length, 2, "and two Best-of albums");
+    assert.deepEqual(new Set(albums.map((a) => a.description)), new Set([`Created by Kinerary for ${tripId}`, `Created by Kinerary for ${second}`]));
+    for (const album of albums) {
+      assert.equal(album.assetIds.length, 1);
+      assert.equal(immich.assets.get(album.assetIds[0]!)!.deviceAssetId.split(":")[1], album.description.split(" for ")[1], "an album holds only its own trip's photo");
+    }
+    assert.equal(immich.links.length, 2, "two share links");
+    assert.equal(new Set(gateway.results.map((r) => r.share_url)).size, 2);
+  });
+
+  // ── F2: a claimed job must be this trip's ────────────────────────────────────────────────────────────────────────────
+  test("F2: a job whose device_asset_id is not this trip's is failed device_asset_mismatch, never touches the library, and is logged once without the key", async () => {
+    const other = `trip_${randomBytes(8).toString("hex")}`;
+    const hashed = `kinerary:${randomBytes(32).toString("hex")}`; // what the site makes of an id over 128 characters: it names no trip
+    for (const [n, bad] of [`kinerary:${other}:photo-11-abc`, "photo-11-abc", `kinerary:${tripId}`, `kinerary:${tripId}:`, `${tripId}:photo-11-abc`, `Kinerary:${tripId}:x`, ` kinerary:${tripId}:x`, `kinerary:${tripId.slice(0, -1)}:x`, hashed].entries()) {
+      gateway.results.length = 0; logs.length = 0; immich.hits.length = 0;
+      gateway.claims.push(uploadClaim({ id: 20 + n, device_asset_id: bad, best: true }));
+      assert.deepEqual(await poll(), { polled: 1, done: 0, skipped: 0, failed: 1 }, bad);
+      assert.deepEqual(gateway.results.map((r) => [r.job_id, r.status, r.reason, r.library_ref, r.album_ref, r.share_url]), [[20 + n, "failed", "device_asset_mismatch", null, null, null]], bad);
+      assert.deepEqual(immich.hits, [], `the library heard nothing for ${bad}`);
+      assert.equal(immich.assets.size, 0);
+      assert.equal(logs.filter((l) => l.includes("photo_library.device_asset_mismatch")).length, 1, "logged once");
+      assert.ok(!logs.join("\n").includes(LIB_KEY));
+      assert.ok(!logs.join("\n").includes(other), "the foreign trip's id is not repeated into the log");
+      gateway.claims.length = 0;
+    }
+  });
+
+  test("F2: a mismatch comes before the AC-9 hold, and for an update or a best job too; a job of this trip is untouched by the check", async () => {
+    await pool.query("INSERT INTO control_plane.trip_photo_library(trip_id, sync_enabled, updated_at) VALUES ($1, true, now())", [tripId]);
+    gateway.claims.push(
+      uploadClaim({ id: 1, device_asset_id: asset("p-1", "trip_foreign00000000"), created_at: new Date(Date.now() - 3_600_000).toISOString() }),
+      plainClaim("update", { id: 2, device_asset_id: "no-prefix-at-all" }),
+    );
+    assert.deepEqual(await poll(), { polled: 1, done: 0, skipped: 0, failed: 1 }, "a failure ends the trip's turn");
+    assert.deepEqual(gateway.results.map((r) => [r.job_id, r.status, r.reason]), [[1, "failed", "device_asset_mismatch"]]);
+    gateway.results.length = 0; gateway.claims.length = 0;
+    gateway.claims.push(plainClaim("best", { id: 3, device_asset_id: "no-prefix-at-all", best: true }));
+    assert.deepEqual(await poll(), { polled: 1, done: 0, skipped: 0, failed: 1 });
+    assert.deepEqual(gateway.results.map((r) => [r.job_id, r.reason]), [[3, "device_asset_mismatch"]]);
+    assert.deepEqual(immich.hits, []);
+    gateway.results.length = 0;
+    gateway.claims.push(uploadClaim({ id: 4, device_asset_id: asset("x".repeat(60)), created_at: new Date(Date.now() + 60_000).toISOString() }));
+    assert.deepEqual(await poll(), { polled: 1, done: 1, skipped: 0, failed: 0 });
   });
 
   // ── AC-14, AC-6: a library that fails ────────────────────────────────────────────────────────────────────────────────
   test("AC-14: an unreachable or failing library is reported failed with a fixed reason, ends the trip's turn, and the photo job is left for the site to retry", async () => {
     immich.override = () => 503;
-    gateway.claims.push(uploadClaim({ id: 1 }), uploadClaim({ id: 2, device_asset_id: "p-2" }));
+    gateway.claims.push(uploadClaim({ id: 1 }), uploadClaim({ id: 2, device_asset_id: asset("p-2") }));
     assert.deepEqual(await poll(), { polled: 1, done: 0, skipped: 0, failed: 1 });
     assert.deepEqual([gateway.results[0]!.status, gateway.results[0]!.reason], ["failed", "library_error"]);
     assert.equal(claimsMade(), 1, "the second job was not claimed: nothing is asked ten times in a minute of a library that is down");
@@ -404,13 +468,13 @@ describe("the photo-library poller", { skip }, () => {
     // Organizer turned copying off, then on again just now: photos saved while it was off must not appear later.
     await pool.query("INSERT INTO control_plane.trip_photo_library(trip_id, sync_enabled, updated_at) VALUES ($1, true, now())", [tripId]);
     gateway.claims.push(
-      uploadClaim({ id: 1, device_asset_id: "old", created_at: day(-3_600_000) }),
-      uploadClaim({ id: 2, device_asset_id: "new", created_at: day(+60_000) }, randomBytes(64)),
-      uploadClaim({ id: 3, device_asset_id: "undated" }, randomBytes(64)),
+      uploadClaim({ id: 1, device_asset_id: asset("old"), created_at: day(-3_600_000) }),
+      uploadClaim({ id: 2, device_asset_id: asset("new"), created_at: day(+60_000) }, randomBytes(64)),
+      uploadClaim({ id: 3, device_asset_id: asset("undated") }, randomBytes(64)),
     );
     assert.deepEqual(await poll(), { polled: 1, done: 2, skipped: 1, failed: 0 });
     assert.deepEqual(gateway.results.map((r) => [r.job_id, r.status, r.reason]), [[1, "skipped", "before_sync_on"], [2, "done", null], [3, "done", null]]);
-    assert.deepEqual([...immich.assets.values()].map((a) => a.deviceAssetId).sort(), ["new", "undated"], "the old photo never reached the library");
+    assert.deepEqual([...immich.assets.values()].map((a) => a.deviceAssetId).sort(), [asset("new"), asset("undated")], "the old photo never reached the library");
   });
 
   test("a site that predates the road answers 404 on claim: that is no jobs, said once in the log, not a failure", async () => {
@@ -488,10 +552,10 @@ describe("the photo-library poller", { skip }, () => {
     gateway.claims.push(uploadClaim({ id: 1 }));
     await poll();                                              // a success
     immich.override = () => 500;
-    gateway.claims.push(uploadClaim({ id: 2, device_asset_id: "p-2" }, randomBytes(16)));
+    gateway.claims.push(uploadClaim({ id: 2, device_asset_id: asset("p-2") }, randomBytes(16)));
     await poll();                                              // a failure carrying the key in the library's text
     immich.override = () => 401;
-    gateway.claims.push(uploadClaim({ id: 3, device_asset_id: "p-3" }, randomBytes(16)));
+    gateway.claims.push(uploadClaim({ id: 3, device_asset_id: asset("p-3") }, randomBytes(16)));
     await poll();                                              // a revoked key
     const row = await connection();
     const scanned = [logs.join("\n"), JSON.stringify(gateway.results), gateway.requests.map((r) => `${r.url} ${r.body}`).join("\n"), JSON.stringify({ ...row, credential_ct: undefined })].join("\n");
