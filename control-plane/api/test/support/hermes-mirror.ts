@@ -30,7 +30,9 @@ export interface HermesMirror {
     outbound_frame_fields: string[];
     outbound_metadata_fields: string[];
   };
-  log_formats: { mcp_registered: string; tool_completed: string };
+  log_formats: { mcp_registered: string; tool_completed: string; gateway_startup: string };
+  /** The stable wording of Hermes' "this config key is retired and no longer applied" notice (#493); the install looks for it in a gateway's log. */
+  retired_config_notice_stems: string[];
   config_keys: string[];
   config_key_spreads: string[];
 }

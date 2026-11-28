@@ -109,12 +109,22 @@ agent:
   # install a connector, which, if connectors ever become available on a host,
   # would add an MCP server with no approval card in a chat anyone in the family
   # can type into. A companion has no use for it.
+  #
+  # `delegation` (`delegate_task`, the only tool in that toolset) goes because its
+  # answer never reaches the chat (2026-11-28). Hermes runs a delegation in the
+  # background and posts the result later; behind the Kinerary relay that post is
+  # dropped. On the VM, of 7 `async_delegations` rows across 3 companions, 5 Telegram
+  # ones were `dropped` and 2 WhatsApp ones were still `pending` with 0 attempts: the
+  # family saw "checking..." and then nothing. The tool stays off until the return
+  # path is patched. The `delegation:` block above (which model a delegate would use)
+  # is a separate key and stays.
   disabled_toolsets:
     - terminal
     - code_execution
     - computer_use
     - browser
     - connections
+    - delegation
 
 # `write_file`, `patch` and `skill_manage` are deliberately NOT in
 # disabled_toolsets above — the companion still needs read_file,
@@ -160,11 +170,21 @@ agent:
 skills:
   write_approval: true
 
-# Sessions must NOT accumulate forever, and Hermes will not stop them on its
-# own: SessionResetPolicy defaults to mode "none" — "sessions never auto-reset
-# unless the user opts in" (changed from "both" in July 2026 because permanent
-# history is what most users expect). For a general assistant that is a fine
-# default. For a trip companion it is the wrong one, and expensively so:
+# Sessions must NOT accumulate forever, and Hermes core will not stop them: at
+# the pinned revision (4097709b0c) it reads NOTHING under `session_reset` — the
+# timers that used to act on it were removed, and a conversation now ends only
+# on /new or /reset (hermes_cli/session_reset_retirement.py says so, and warns
+# once at gateway start when the key is set and nothing honours it). The block
+# below is honoured by the `hermes-session-reset-policy` plugin, which this
+# repo vendors (.agents/hermes-plugins/session-reset-policy/) and
+# companion-install-host.sh enables in every companion's own profile before its
+# gateway starts. Without the plugin the block is inert and nothing in the chat
+# says so: a companion's history grew without bound (#493, 2026-11-28: a WhatsApp
+# test group carried 45+ turns and 60K tokens of the day before).
+# The plugin resets lazily, on the first message past the boundary, silently:
+# `notify` below is read by neither core nor the plugin, and nothing is posted.
+# For a general assistant a never-ending conversation is a fine default. For a
+# trip companion it is the wrong one, and expensively so:
 #
 #   - The trip's facts live on the SITE, reachable through the trip connection.
 #     Conversation history is not the source of truth and is not supposed to be,

@@ -16,11 +16,21 @@ contract profile-templates/familytrip-companion/handoff.schema.json defines.
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
 from typing import Any, Mapping, Optional, Protocol
+
+logger = logging.getLogger(__name__)
+
+# What the install host prints BEFORE its verdict line when the companion works but something it is meant to
+# have did not take (#493): `WARN <CODE> <profile> <detail>`. The output is another program's, so a line is
+# logged only when it has exactly this closed shape and names THIS profile; anything else is ignored. The detail
+# is a short token (a reason code, or a config path such as `session_reset.mode`), never free text.
+_INSTALL_WARNING = re.compile(r"^WARN ([A-Z][A-Z_]{2,39}) ([a-z0-9][a-z0-9-]{1,62}) ([A-Za-z0-9_.-]{1,60})$")
 
 
 def _slugify_profile_name(slug: str) -> str:
@@ -272,11 +282,18 @@ class SshCompanionProfileAdapter:
                 f"companion install over ssh exited {result.returncode}: "
                 f"{(result.stderr or result.stdout)[:500]}"
             )
-        # The wrapper's contract: one line, a verb and the profile name.
-        line = (result.stdout or "").strip().splitlines()[-1] if result.stdout.strip() else ""
+        # The wrapper's contract: the LAST line is a verb and the profile name.
+        lines = (result.stdout or "").strip().splitlines() if result.stdout.strip() else []
+        line = lines[-1] if lines else ""
         verb, _, name = line.partition(" ")
         if verb not in {"INSTALLED", "ALREADY_PRESENT"} or not name:
             raise RuntimeError(f"unrecognized companion install result: {line[:200]!r}")
+        # Lines before it may carry warnings: the companion is installed and answers, but something it should have
+        # (a conversation reset, #493) did not take. Logged, never raised: the step's outcome does not change.
+        for warning in lines[:-1]:
+            found = _INSTALL_WARNING.match(warning.strip())
+            if found and found.group(2) == name:
+                logger.warning("companion_install.warning code=%s profile=%s detail=%s", *found.groups())
         return name
 
 
