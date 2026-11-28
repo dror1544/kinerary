@@ -1,0 +1,8 @@
+# Hermes plugins every companion profile has installed and enabled (#493), one plugin name per line.
+# companion-install-host.sh reads this file; so does control-plane/api/test/hermes-mirror.test.ts (AC-6),
+# which fails when a config key the overlay sets is honoured by a plugin that is not listed here.
+#
+# A name here is the plugin's `name:` in its plugin.yaml, and the plugin's code is vendored in this repo
+# under .agents/hermes-plugins/<dir>/ with a PIN file (the upstream commit and a digest of what is copied).
+# Nothing is fetched at install time.
+hermes-session-reset-policy

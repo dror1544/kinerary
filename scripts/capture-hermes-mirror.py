@@ -95,7 +95,16 @@ STATUS_CODE_ANCHORS: List[Tuple[str, str, str]] = [
 LOG_FORMAT_ANCHORS: Dict[str, Tuple[str, List[str]]] = {
     "mcp_registered": ("tools/mcp_tool_discovery.py", ["MCP server '%s'", "registered %d tool(s):"]),
     "tool_completed": ("agent/tool_executor.py", ["tool %s completed ("]),
+    # The line the gateway logs just before it checks for retired config keys (#493): the install seeing it
+    # is how it knows it looked in the log after that check ran. Matched as a substring, so the format's
+    # `%s` is not part of what the install needs.
+    "gateway_startup": ("gateway/run_startup.py", ["Session storage:"]),
 }
+
+#: (file, function) whose returned text is Hermes' "this config key is retired and no longer applied" notice (#493).
+RETIRED_NOTICE_ANCHORS: List[Tuple[str, str]] = [
+    ("hermes_cli/session_reset_retirement.py", "format_notice"),
+]
 
 LOGGER_METHODS = {"debug", "info", "warning", "error", "critical", "exception", "log"}
 
@@ -398,6 +407,26 @@ def relay_contract(src: Source) -> Dict[str, Any]:
     }
 
 
+def retired_config_notice_stems(src: Source) -> List[str]:
+    """The stable wording of each retired-config notice, from the function that builds it (#493).
+
+    A stem is the longest literal stretch of the notice's template, up to its first colon: for
+    `{}.mode: {} is no longer applied: gateway ...` it is `is no longer applied`. The install looks for it in
+    a gateway's log; it cannot look for the whole line, which carries a path and a mode.
+    """
+    stems: List[str] = []
+    for rel, function in RETIRED_NOTICE_ANCHORS:
+        found = code_strings(src, rel, function, "return")
+        for label, template in found.items():
+            pieces = [p.strip() for p in template.split("{}")]
+            longest = max(pieces, key=len)
+            stem = longest.split(":", 1)[0].strip()
+            if len(stem) < 8:
+                raise AnchorError(f"{label}: the notice has no stem to look for (longest literal stretch {longest!r})")
+            stems.append(stem)
+    return sorted(set(stems))
+
+
 def log_formats(src: Source) -> Dict[str, str]:
     out = {}
     for name, (rel, needles) in LOG_FORMAT_ANCHORS.items():
@@ -450,6 +479,7 @@ def extract(root: Path, revision: str, captured: str) -> Dict[str, Any]:
     for rel, function, what in STATUS_CODE_ANCHORS:
         status.update(code_strings(src, rel, function, what))
     logs = log_formats(src)
+    stems = retired_config_notice_stems(src)
     config = config_keys(src)
     result["source_files"] = dict(sorted(src.read.items()))
     result["error_classifier"] = classifier
@@ -458,6 +488,7 @@ def extract(root: Path, revision: str, captured: str) -> Dict[str, Any]:
     result["status_strings"] = status
     result["relay_contract"] = contract
     result["log_formats"] = logs
+    result["retired_config_notice_stems"] = stems
     result["config_keys"] = config["config_keys"]
     result["config_key_spreads"] = config["config_key_spreads"]
     return result

@@ -175,7 +175,30 @@ def run_concurrent(ref, took, n):
     )
 '''
 
+RETIREMENT_PY = '''
+PLUGIN_NAME = "hermes-session-reset-policy"
+
+def format_notice(path, mode):
+    move = "" if path == "session_reset" else " (move the block to top-level session_reset first)"
+    return (
+        f"{path}.mode: {mode} is no longer applied: gateway conversations reset only on /new or "
+        f"/reset. To keep idle/daily resets, run `hermes plugins install {PLUGIN_NAME}`{move}."
+    )
+'''
+
+RUN_STARTUP_PY = '''
+import logging
+logger = logging.getLogger(__name__)
+
+class Startup:
+    async def start(self):
+        logger.info("Session storage: %s", self.config.sessions_dir)
+        self._start_log_retired_session_reset()
+'''
+
 FILES = {
+    "hermes_cli/session_reset_retirement.py": RETIREMENT_PY,
+    "gateway/run_startup.py": RUN_STARTUP_PY,
     "gateway/platforms/base.py": BASE_PY,
     "gateway/relay/ws_transport.py": WS_PY,
     "gateway/relay/descriptor.py": DESCRIPTOR_PY,
@@ -262,7 +285,10 @@ class CaptureHermesMirror(unittest.TestCase):
         self.assertEqual(f["log_formats"], {
             "mcp_registered": "MCP server '%s' (%s): registered %d tool(s): %s",
             "tool_completed": "tool %s completed (%.2fs, %d chars)",  # two call sites, one format
+            "gateway_startup": "Session storage: %s",
         })
+        # #493: the stem of Hermes' "this config key is retired" notice, from format_notice's own text.
+        self.assertEqual(f["retired_config_notice_stems"], ["is no longer applied"])
         self.assertEqual(f["config_keys"], [
             "auxiliary", "auxiliary.background_review", "auxiliary.background_review.x",
             "compression", "compression.codex_gpt55_autoraise_notice", "context_file_max_chars",
@@ -324,6 +350,24 @@ class CaptureHermesMirror(unittest.TestCase):
         moved = PROMPT_PY.replace("msg =", "message =")
         self.assert_drift(self.capture(make_tree(self.tmp / "moved", **{"agent/prompt_builder.py": moved})),
                           "_truncate_content", "msg")
+
+    def test_493_a_renamed_notice_function_is_drift_not_an_empty_list_of_stems(self):
+        renamed = RETIREMENT_PY.replace("format_notice", "describe_notice")
+        self.assert_drift(self.capture(make_tree(self.tmp / "notice", **{"hermes_cli/session_reset_retirement.py": renamed})),
+                          "format_notice", "hermes_cli/session_reset_retirement.py")
+
+    def test_493_a_notice_with_no_stable_wording_is_drift(self):
+        """A notice that is all placeholders has no stem a log scan could look for."""
+        bare = RETIREMENT_PY.replace('f"{path}.mode: {mode} is no longer applied: gateway conversations reset only on /new or "',
+                                     'f"{path}{mode}"').replace('f"/reset. To keep idle/daily resets, run `hermes plugins install {PLUGIN_NAME}`{move}."',
+                                                                'f"{move}"')
+        self.assert_drift(self.capture(make_tree(self.tmp / "bare", **{"hermes_cli/session_reset_retirement.py": bare})),
+                          "format_notice", "stem")
+
+    def test_493_a_startup_log_line_that_vanished_is_drift(self):
+        quiet = RUN_STARTUP_PY.replace("Session storage", "Sessions stored")
+        self.assert_drift(self.capture(make_tree(self.tmp / "startup", **{"gateway/run_startup.py": quiet})),
+                          "gateway_startup")
 
     def test_ac6_an_existing_fixture_survives_a_failed_capture(self):
         self.assertEqual(self.capture().returncode, 0)

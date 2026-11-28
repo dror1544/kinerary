@@ -1,6 +1,6 @@
 # Companion conversations reset again: install the session-reset plugin, and warn when Hermes ignores a config key
 
-Status: approved 2026-10-30 by Dror (decisions below) · Issue: #493 · Track: T3 · Size: S–M · Tier: Normal
+Status: approved 2026-10-30 by Dror (decisions below) · built 2026-11-28 on `feat/493-companion-session-reset`, not yet merged or rolled out (see "Build record" at the end: it records where the build departs from the text above, and why) · Issue: #493 · Track: T3 · Size: S–M · Tier: Normal
 Security path: no (no `sanitizeConfig`, visibility or auth change). It does add third-party code to every companion gateway; see the security notes · Migration: no · Live-trip behaviour: yes (companion conversation length, after a refresh)
 
 ## Problem
@@ -62,8 +62,9 @@ So the fixture already holds the evidence, and only the test's scope missed it.
   - The plugin comes from a pinned, reviewed source (see Contracts). An install
     that cannot enable it prints one loud line and carries on.
   - The companion still answers, but `INSTALLED` / `ALREADY_PRESENT` is
-    followed by `WARN SESSION_RESET_INACTIVE <profile>`, which the worker
-    surfaces.
+    accompanied by `WARN SESSION_RESET_INACTIVE <profile> <reason>`, which the
+    worker surfaces. (Built: the WARN line comes BEFORE the verdict, which stays
+    the last line; see the Build record.)
 - **After the gateway starts, the install reads the gateway's own log from this
   start.** It looks for Hermes' "no longer applied" warning. If the warning is
   there, it prints
@@ -96,8 +97,8 @@ So the fixture already holds the evidence, and only the test's scope missed it.
   shows it is idempotent.
 - **AC-3** Given a plugin install that fails (no network, a sha mismatch,
   `hermes` exits non-zero), then the install still completes, prints
-  `WARN SESSION_RESET_INACTIVE <profile> <reason-code>` on stdout after the
-  result line, and exits 0. The worker's companion step logs it as a
+  `WARN SESSION_RESET_INACTIVE <profile> <reason-code>` on stdout (before the
+  result line, which stays last; see the Build record), and exits 0. The worker's companion step logs it as a
   structured warning with the profile name and reason code.
 - **AC-4** Given a gateway error log, written after this start, that contains
   Hermes' retirement stem ("is no longer applied"), then the install prints
@@ -297,3 +298,47 @@ Tests are written first.
 ## Open questions
 
 None blocking approval; factual checks noted above happen during build.
+
+## Build record (2026-11-28)
+
+Answers to the open questions, and every place the build departs from the text above.
+
+**Q1, vendor or install from the catalog: vendored.** The upstream licence is MIT and keeps the three
+copyright notices in `LICENSE`, so a copy is permitted. The exact catalog sha
+(`bb618e082318fef69d388ae2ceae29e914ea36b8`, v0.2.0) was fetched and is in
+`.agents/hermes-plugins/session-reset-policy/` with a `PIN` (upstream repo, sha, digest of the three files the
+installer copies). No network is touched at install time.
+
+**Q3, does `notify: false` hold: yes, by absence.** Neither core nor the plugin reads `notify` (core reads nothing
+under `session_reset`; the plugin reads `mode`, `idle_minutes`, `at_hour`). The plugin sends nothing and returns
+`None`, so dispatch is untouched. After `SessionStore.reset_session()` the gateway's first turn takes the
+"fresh reset" path: `was_auto_reset` is not set (so no auto-reset notice, which in core is sent only for reason
+`suspended` anyway), and the first-contact note needs a direct chat on an install with no sessions at all
+(`has_any_sessions()`), which is not true after a reset. Nothing is posted to a group. A consequence: `notify: true`
+would not make the plugin announce either. The key is kept in the overlay (the spec says the block stays) and its
+comment says nobody reads it.
+
+**Q4, multiplexed gateway:** companions set `gateway.standalone: true`, so each is its own gateway process whose
+home is the profile's directory; enabling the plugin per profile is the right unit. Not read off the VM (no access
+this session): the rollout probe must confirm with `hermes -p <profile> plugins list` and the gateway log.
+
+**Found in the source review: the unpatched plugin never resets here.** It looks the profile's config up at
+`<home>/profiles/<source.profile>`. The relay stamps `source.profile` on every event, and a standalone gateway's home
+already is the profile, so the lookup found nothing, returned `None`, and the plugin was enabled, silenced Hermes'
+warning, and did nothing. Shown against Hermes' real session store in both shapes. LOCAL PATCH 1 (in `PIN`) reads
+the ambient home when its name is the profile. `tests/scripts/test_session_reset_plugin.py` holds both shapes.
+
+**Departures from the text above:**
+- WARN lines go on stdout BEFORE the verdict, not after: the worker and the rollout read the last stdout line.
+- AC-3 has no "no network" case (nothing is fetched). Reason codes: `source_missing`, `digest_mismatch`,
+  `copy_failed`, `target_is_symlink`, `enable_failed`, `not_enabled`, `list_missing`, `plugin_name_invalid`.
+- Enablement is confirmed from `hermes -p <p> plugins list --plain --no-bundled`, Hermes' own answer.
+- AC-4 only counts as a look when a startup marker (`Session storage:`, captured into the fixture's
+  `log_formats.gateway_startup`) is seen after the start; otherwise it says "unverified" on stderr, never "clean".
+  Stems and marker live in `profile-templates/familytrip-companion/hermes-notice-stems.txt`.
+- The plugin is also enabled on `companion_profile_rerender apply` (never on `check`, never on a refusal): the
+  rollout's companion step is a re-render plus a prompt refresh, neither of which is an install.
+- AC-5 adds a fourth accounted-for set, `READ_OUTSIDE_DEFAULTS` (`gateway.standalone`, read by core outside
+  DEFAULT_CONFIG). It is not drift-checked: a known gap.
+- The release payload (`mcp`, `profile-templates`) does not carry `.agents/`, so the plugin installed is the one in the
+  host's own checkout: it reaches a host with that checkout's upgrade, then each companion with a refresh.

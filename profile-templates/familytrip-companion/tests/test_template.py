@@ -80,6 +80,36 @@ class Tests(unittest.TestCase):
   overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
   disabled=overlay['agent']['disabled_toolsets']
   for ts in ('terminal','code_execution','computer_use','browser','connections'): self.assertIn(ts,disabled)
+ def test_session_reset_block_is_kept_and_its_comment_no_longer_claims_a_core_default(self):
+  # #493 (AC-8). The block stays: the vendored plugin reads it unchanged. What changed is the comment above it:
+  # it said Hermes defaults `SessionResetPolicy` to "none", but core has no such policy at the pinned revision at
+  # all and reads nothing under `session_reset`; the plugin the installer enables is what honours it.
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
+  self.assertEqual(overlay['session_reset'],{'mode':'both','at_hour':4,'idle_minutes':1440,'notify':False})
+  raw=(ROOT/'templates'/'config.overlay.yaml.tpl').read_text()
+  self.assertNotIn('SessionResetPolicy defaults',raw)
+  self.assertIn('hermes-session-reset-policy',raw)
+  self.assertIn('reads NOTHING under `session_reset`',raw)
+ def test_the_plugin_list_the_installer_reads_names_the_plugin_the_overlay_depends_on(self):
+  listed=[l.strip() for l in (ROOT/'hermes-plugins.txt').read_text().splitlines() if l.strip() and not l.lstrip().startswith('#')]
+  self.assertEqual(listed,['hermes-session-reset-policy'])
+ def test_rendered_overlay_has_no_delegation_toolset(self):
+  # 2026-11-28: Hermes's async delegation result never reaches a chat behind the
+  # Kinerary relay. On the VM, of 7 `async_delegations` rows across 3 companions, 5
+  # Telegram ones were `dropped` and 2 WhatsApp ones are still `pending` with 0
+  # attempts: the family saw "checking..." and then nothing. The `delegation` toolset
+  # holds exactly one tool (`delegate_task`), so disabling the toolset is the whole fix
+  # until the return path is patched. The overlay's own `delegation:` model block is a
+  # different key and stays.
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
+  disabled=overlay['agent']['disabled_toolsets']
+  self.assertIn('delegation',disabled)
+  # Added to the deny list, not swapped for something already on it.
+  for ts in ('terminal','code_execution','computer_use','browser','connections'): self.assertIn(ts,disabled)
+  self.assertEqual(len(disabled),len(set(disabled)),'a toolset listed twice')
+  self.assertEqual(overlay['delegation'],{'model':'gpt-6.1-terra','provider':'openai-codex'},'the delegation model block is not part of this change')
  HERMES_PY=Path.home()/'.hermes'/'hermes-agent'/'venv'/'bin'/'python'
  @unittest.skipUnless(HERMES_PY.exists(),'no Hermes install on this machine (CI): config-level assertions above still run')
  def test_rendered_overlay_resolves_to_no_desktop_browser_or_connector_tool_in_hermes(self):
@@ -107,6 +137,8 @@ class Tests(unittest.TestCase):
    for need in ('skill_view','read_file','web_search','memory'): self.assertIn(need,names,plat)
    bad=[n for n in names if n in ('computer_use','manage_connections') or n.startswith('browser_') or n in ('terminal','execute_code')]
    self.assertEqual(bad,[],plat)
+   # `delegation` holds only `delegate_task`; it is subtracted after the platform bundle re-lists it.
+   self.assertNotIn('delegate_task',names,plat)
  def test_rendered_overlay_silences_the_codex_autoraise_notice(self):
   # #65: Hermes replays "auto-compaction was raised ..." (naming the model and
   # a `hermes config set` command) into the FIRST group reply of every fresh
