@@ -100,6 +100,12 @@ describe("Photo library section (#699 S1b)", () => {
     fireEvent.click(within(box).getByRole("button", { name: "Connect Immich" }));
     expect(await within(box).findByLabelText("Server address")).toHaveAttribute("placeholder", SERVER);
     expect(within(box).getByText(/Account Settings, then API Keys/)).toBeInTheDocument();
+    // The key's permissions are named, each one (the Immich calls the control plane makes), and nothing vaguer than that.
+    const needed = within(box).getByRole("list", { name: "Permissions the key needs" });
+    expect(within(needed).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "asset.upload", "asset.update", "album.read", "album.create", "albumAsset.create", "sharedLink.read", "sharedLink.create",
+    ]);
+    expect(box.textContent).not.toMatch(/allow the album permissions/);
     fireEvent.click(within(box).getByRole("button", { name: "Back" }));
     expect(within(box).queryByLabelText("Server address")).toBeNull();
     const text = box.textContent ?? "";

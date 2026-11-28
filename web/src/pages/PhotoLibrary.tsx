@@ -11,6 +11,12 @@ const QUERY_KEY = ["photo-connections"];
 const NOT_CONFIGURED = "photo_library_not_configured";
 /** The permission the server checks a key for first (control-plane/api/src/photo-library.ts), named when the answer names none. */
 const CHECKED_PERMISSION = "album.read";
+/**
+ * Every Immich permission the control plane's calls need (control-plane/api/src/photo-library.ts): upload and update an asset
+ * (POST and PUT /api/assets), read and create albums (GET and POST /api/albums), add to an album (PUT /api/albums/:id/assets),
+ * and read and create shared links (GET and POST /api/shared-links). Nothing here deletes or changes anything Kinerary did not make.
+ */
+const IMMICH_PERMISSIONS = ["asset.upload", "asset.update", "album.read", "album.create", "albumAsset.create", "sharedLink.read", "sharedLink.create"] as const;
 
 /**
  * One plain sentence per answer, for a traveller rather than an operator. The server's own `message` is never shown: a
@@ -55,7 +61,7 @@ type PhotoService = PhotoConnection["service"];
  * The service's own mark in its own colours, as Telegram and WhatsApp get theirs (chat-service.tsx, #690). Simplified
  * pinwheels in each service's palette, not the trademark artwork: Immich's five petals, Google Photos' four.
  */
-function PhotoServiceMark({ service, size = 22 }: { service: PhotoService; size?: number }) {
+export function PhotoServiceMark({ service, size = 22 }: { service: PhotoService; size?: number }) {
   const petals = service === "immich"
     ? ["#fa2921", "#ed79b5", "#ffb400", "#1e83f7", "#18c249"]
     : ["#ea4335", "#4285f4", "#34a853", "#fbbc04"];
@@ -190,7 +196,11 @@ function ImmichForm({ reconnect, onDone, onUnavailable }: { reconnect: PhotoConn
         <p>Kinerary needs two things from your Immich:</p>
         <ol>
           <li><strong>The address</strong> you open Immich at in your browser, starting with https://. It has to be reachable from the internet, not only from your home network.</li>
-          <li><strong>An API key.</strong> In Immich open Account Settings, then API Keys, choose New API Key, name it Kinerary, allow the album permissions, and copy the key.</li>
+          <li><strong>An API key.</strong> In Immich open Account Settings, then API Keys, choose New API Key, name it Kinerary, allow these permissions, and copy the key.
+            <ul className="photo-permissions" aria-label="Permissions the key needs">
+              {IMMICH_PERMISSIONS.map((permission) => <li key={permission}><code>{permission}</code></li>)}
+            </ul>
+          </li>
         </ol>
         <p>Kinerary keeps the key encrypted, never shows it again, and only adds photos and albums: it never deletes anything.</p>
       </div>
