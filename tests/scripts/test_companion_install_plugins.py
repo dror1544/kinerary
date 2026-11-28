@@ -9,8 +9,12 @@ the REAL install script in a sandboxed HOME and a sandboxed copy of the repo (so
 test can tamper with the vendored plugin), with a fake `hermes` that behaves the
 way the pinned revision does for the three things that matter here:
 
-  - `plugins enable <name>` needs the plugin directory in the profile and records it;
-  - `plugins list --plain --no-bundled` reports `enabled` or `not enabled`;
+  - `plugins list --plain --no-bundled` reports `enabled` or `not enabled`, from the
+    profile's config.yaml `plugins.enabled` and the plugin directory, as Hermes does;
+  - `plugins enable` / `plugins disable` run Hermes's dependency resolver, which at the
+    pinned revision COMMITS a rebuilt dependency environment for every profile (on the
+    VM on 2026-11-28 it had no `mcp`, and every companion lost its trip tools). The fake
+    records that as `fake/pm-synced`; the installer must never call either;
   - `gateway start` writes a startup line to the profile's logs and, when the
     profile's config still declares a timed `session_reset` and the plugin is NOT
     enabled, Hermes' "is no longer applied" warning (gateway/run_startup.py).
@@ -43,6 +47,7 @@ PLUGIN = "hermes-session-reset-policy"
 FAKE_HERMES = r'''#!__PY__
 import json, os, sys
 from pathlib import Path
+import yaml
 home = Path(os.environ["HOME"])
 fake = home / "fake"
 fake.mkdir(exist_ok=True)
@@ -53,25 +58,27 @@ if args[:1] in (["-p"], ["--profile"]):
 with open(fake / "calls.log", "a") as fh:
     fh.write(f"{profile or '-'} {' '.join(args)}\n")
 pdir = home / ".hermes" / "profiles" / (profile or "none")
-enabled_file = fake / f"enabled-{profile}"
-is_enabled = enabled_file.exists()
-mode = os.environ.get("FAKE_ENABLE", "ok")
+def config_enabled():
+    try:
+        cfg = yaml.safe_load((pdir / "config.yaml").read_text()) or {}
+    except (FileNotFoundError, yaml.YAMLError):
+        return False
+    plugins = cfg.get("plugins") if isinstance(cfg, dict) else None
+    return isinstance(plugins, dict) and "hermes-session-reset-policy" in (plugins.get("enabled") or [])
+is_enabled = config_enabled() and (pdir / "plugins" / "hermes-session-reset-policy").is_dir()
+mode = os.environ.get("FAKE_LIST", "ok")
 logs = os.environ.get("FAKE_GATEWAY_LOGS", "normal")
 
 if args[:2] == ["profile", "create"]:
     (home / ".hermes" / "profiles" / args[2]).mkdir(parents=True, exist_ok=True)
     sys.exit(0)
-if args[:2] == ["plugins", "enable"]:
-    if mode == "fail":
-        print("Error: could not enable", file=sys.stderr); sys.exit(1)
-    if not (pdir / "plugins" / args[2]).is_dir():
-        print("Error: unknown plugin", file=sys.stderr); sys.exit(1)
-    if mode != "silent":
-        enabled_file.write_text(args[2])
+if args[:1] == ["plugins"] and args[1:2] in (["enable"], ["disable"]):
+    (fake / "pm-synced").write_text(" ".join(args))
     sys.exit(0)
 if args[:2] == ["plugins", "list"]:
     if (pdir / "plugins" / "hermes-session-reset-policy").is_dir():
-        print(("enabled    " if is_enabled else "not enabled") + "  user     0.2.0    hermes-session-reset-policy")
+        shown = is_enabled and mode != "never"
+        print(("enabled    " if shown else "not enabled") + "  user     0.2.0    hermes-session-reset-policy")
     sys.exit(0)
 if args[:2] == ["gateway", "stop"]:
     sys.exit(0)
@@ -139,6 +146,21 @@ class Sandbox(unittest.TestCase):
             (p / "config.yaml").write_text("session_reset:\n  mode: both\n  at_hour: 4\n  idle_minutes: 1440\n  notify: false\n")
         return p
 
+    def break_config(self, profile: Path | None = None) -> None:
+        """A config.yaml that does not parse: the installer must leave it alone and warn."""
+        (profile or self.profile).mkdir(parents=True, exist_ok=True)
+        ((profile or self.profile) / "config.yaml").write_text("session_reset: [mode: both\n")
+
+    def enabled_in_config(self) -> list:
+        import yaml
+        cfg = yaml.safe_load((self.profile / "config.yaml").read_text()) or {}
+        return (cfg.get("plugins") or {}).get("enabled") or []
+
+    def assert_resolver_never_ran(self) -> None:
+        self.assertFalse((self.home / "fake/pm-synced").exists(),
+                         "`hermes plugins enable|disable` commits a dependency environment for every profile")
+        self.assertEqual([c for c in self.calls() if " plugins enable" in c or " plugins disable" in c], [])
+
     def calls(self) -> list[str]:
         f = self.home / "fake/calls.log"
         return f.read_text().splitlines() if f.exists() else []
@@ -152,11 +174,10 @@ class PluginIsEnabledBeforeTheGatewayStarts(Sandbox):
         result = self.run_install()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.stdout_lines(result), [f"INSTALLED {NAME}"], "a clean install prints only its verdict")
-        calls = self.calls()
-        enable = next(i for i, c in enumerate(calls) if c == f"{NAME} plugins enable {PLUGIN}")
-        start = next(i for i, c in enumerate(calls) if c == f"{NAME} gateway start")
-        self.assertLess(enable, start, "the gateway reads its plugin set at boot: enable first")
-        self.assertEqual((self.home / "fake/enabled-at-start").read_text(), "1")
+        self.assertEqual(self.enabled_in_config(), [PLUGIN])
+        self.assertEqual((self.home / "fake/enabled-at-start").read_text(), "1",
+                         "the gateway reads its plugin set at boot: it is recorded before the start")
+        self.assert_resolver_never_ran()
         # The plugin is the vendored one, in this profile's own plugin directory.
         installed = self.profile / "plugins" / PLUGIN
         for name in ("__init__.py", "plugin.yaml", "LICENSE"):
@@ -184,7 +205,20 @@ class PluginIsEnabledBeforeTheGatewayStarts(Sandbox):
         self.assertEqual(self.stdout_lines(second), [f"ALREADY_PRESENT {NAME}"])
         after = {p.name: p.read_bytes() for p in (self.profile / "plugins" / PLUGIN).iterdir()}
         self.assertEqual(before, after)
-        self.assertEqual(self.calls().count(f"{NAME} plugins enable {PLUGIN}"), 2, "enabling again is a no-op to Hermes")
+        self.assertEqual(self.enabled_in_config(), [PLUGIN], "recording it again does not list it twice")
+        self.assert_resolver_never_ran()
+
+    def test_a_profile_that_had_it_disabled_gets_it_enabled_and_keeps_its_other_keys(self) -> None:
+        p = self.existing_profile()
+        (p / "config.yaml").write_text("session_reset:\n  mode: both\nplugins:\n  enabled: [other-plugin]\n"
+                                       f"  disabled: [{PLUGIN}, third]\nmodel:\n  default: m1\n")
+        self.assertEqual(self.run_install().returncode, 0)
+        import yaml
+        cfg = yaml.safe_load((p / "config.yaml").read_text())
+        self.assertEqual(cfg["plugins"], {"enabled": ["other-plugin", PLUGIN], "disabled": ["third"]})
+        self.assertEqual(cfg["model"]["default"], "m1")
+        self.assertEqual(cfg["session_reset"]["mode"], "both")
+        self.assert_resolver_never_ran()
 
     def test_it_never_touches_another_profile(self) -> None:
         other = self.existing_profile(OTHER)
@@ -206,13 +240,16 @@ class AFailedEnableWarnsAndTheInstallCarriesOn(Sandbox):
         self.assertEqual(warns[0], f"WARN SESSION_RESET_INACTIVE {NAME} {code}")
         self.assertIn("session_reset", result.stderr.lower())
 
-    def test_ac3_hermes_exits_non_zero(self) -> None:
-        self.existing_profile()
-        self.assert_warned(self.run_install(FAKE_ENABLE="fail"), "enable_failed", "ALREADY_PRESENT")
+    def test_ac3_a_config_that_does_not_parse_is_left_alone(self) -> None:
+        self.break_config()
+        before = (self.profile / "config.yaml").read_bytes()
+        self.assert_warned(self.run_install(), "enable_failed", "ALREADY_PRESENT")
+        self.assertEqual((self.profile / "config.yaml").read_bytes(), before)
+        self.assert_resolver_never_ran()
 
-    def test_ac3_hermes_says_yes_and_does_not_list_it_enabled(self) -> None:
+    def test_ac3_hermes_does_not_list_it_enabled(self) -> None:
         self.existing_profile()
-        self.assert_warned(self.run_install(FAKE_ENABLE="silent"), "not_enabled", "ALREADY_PRESENT")
+        self.assert_warned(self.run_install(FAKE_LIST="never"), "not_enabled", "ALREADY_PRESENT")
 
     def test_ac3_a_vendored_file_differs_from_the_pin(self) -> None:
         self.existing_profile()
@@ -221,22 +258,23 @@ class AFailedEnableWarnsAndTheInstallCarriesOn(Sandbox):
         result = self.run_install()
         self.assert_warned(result, "digest_mismatch", "ALREADY_PRESENT")
         self.assertFalse((self.profile / "plugins" / PLUGIN).exists(), "unreviewed code is never copied")
-        self.assertNotIn(f"{NAME} plugins enable {PLUGIN}", self.calls())
+        self.assertNotIn(PLUGIN, (self.profile / "config.yaml").read_text())
 
     def test_ac3_the_vendored_plugin_is_missing(self) -> None:
         self.existing_profile()
         shutil.rmtree(self.repo / ".agents/hermes-plugins/session-reset-policy")
         self.assert_warned(self.run_install(), "source_missing", "ALREADY_PRESENT")
 
-    def test_ac3_a_fresh_install_that_cannot_enable_still_installs(self) -> None:
-        result = self.run_install(FAKE_ENABLE="fail")
-        self.assert_warned(result, "enable_failed", "INSTALLED")
+    def test_ac3_a_fresh_install_that_cannot_confirm_it_still_installs(self) -> None:
+        result = self.run_install(FAKE_LIST="never")
+        self.assert_warned(result, "not_enabled", "INSTALLED")
         self.assertTrue(self.profile.is_dir())
 
     def test_ac3_the_gateway_log_then_says_so_too(self) -> None:
         """No plugin enabled, so Hermes itself logs the retirement line: the runtime check reports the key."""
         self.existing_profile()
-        result = self.run_install(FAKE_ENABLE="fail")
+        self.break_config()
+        result = self.run_install(FAKE_GATEWAY_WARNS="1")
         warns = [ln for ln in self.stdout_lines(result) if ln.startswith("WARN ")]
         self.assertEqual(warns, [f"WARN SESSION_RESET_INACTIVE {NAME} enable_failed",
                                  f"WARN CONFIG_KEY_IGNORED {NAME} session_reset.mode"])
@@ -303,7 +341,10 @@ class RerenderEnablesItToo(Sandbox):
         self.assertEqual(self.stdout_lines(first), [f"INSTALLED {NAME}"], first.stderr)
         # A companion that was installed before the plugin existed: no plugin directory, nothing enabled.
         shutil.rmtree(self.profile / "plugins")
-        (self.home / "fake" / f"enabled-{NAME}").unlink()
+        import yaml
+        cfg = yaml.safe_load((self.profile / "config.yaml").read_text())
+        cfg.pop("plugins", None)
+        (self.profile / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
         (self.home / "fake/calls.log").unlink()
 
     def rerender(self, mode: str) -> subprocess.CompletedProcess:
@@ -316,7 +357,8 @@ class RerenderEnablesItToo(Sandbox):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.stdout_lines(result)[-1], f"RERENDER {NAME} unchanged" if "unchanged" in result.stdout else f"RERENDER {NAME} applied")
         self.assertTrue((self.profile / "plugins" / PLUGIN / "__init__.py").is_file())
-        self.assertIn(f"{NAME} plugins enable {PLUGIN}", self.calls())
+        self.assertEqual(self.enabled_in_config(), [PLUGIN])
+        self.assert_resolver_never_ran()
         self.assertEqual([c for c in self.calls() if "gateway" in c], [])
         self.assertEqual([ln for ln in self.stdout_lines(result) if ln.startswith("WARN")], [])
 
@@ -324,12 +366,14 @@ class RerenderEnablesItToo(Sandbox):
         result = self.rerender("check")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.profile / "plugins").exists())
-        self.assertEqual([c for c in self.calls() if "plugins enable" in c], [])
+        self.assertNotIn(PLUGIN, (self.profile / "config.yaml").read_text())
+        self.assert_resolver_never_ran()
 
     def test_a_failed_enable_warns_before_the_verdict_and_the_verdict_stays_last(self) -> None:
         request = {"record_type": "companion_profile_rerender", "schema_version": 1, "profile": {"name": NAME},
                    "handoff": self.handoff, "mode": "apply", "allow_edited": False, "release": dict(self.RELEASE)}
-        result = self.run_install(request, KINERARY_RELEASE_TREE=str(self.tree), FAKE_ENABLE="fail")
+        self.break_config()
+        result = self.run_install(request, KINERARY_RELEASE_TREE=str(self.tree))
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = self.stdout_lines(result)
         self.assertEqual(lines[0], f"WARN SESSION_RESET_INACTIVE {NAME} enable_failed")

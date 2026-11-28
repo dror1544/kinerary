@@ -632,10 +632,66 @@ print(h.hexdigest())
 PYDIGEST
 }
 
+# Record <plugin> under `plugins.enabled` in the profile's config.yaml (and drop it from `plugins.disabled`),
+# atomically, leaving every other key as it is.
+#
+# NOT `hermes plugins enable`. At the pinned revision that command runs Hermes's dependency resolver
+# (hermes_cli/plugins_admission.py -> pm.client.sync_venv) and COMMITS a fresh dependency environment
+# under $HERMES_HOME/installs/<id>/ for the whole install, built from the lockfile without the image's
+# optional extras. Every Hermes process started afterwards, in every profile, boots on it
+# (pm/environments.py activate_dependencies). On 2026-11-28 that environment had no `mcp` package, so
+# every companion restarted after one `plugins enable` lost all its trip tools ("is not a known tool
+# name") while still answering in chat. This plugin declares no Python dependencies, so there is nothing
+# for the resolver to do; writing the config is what `enable` would have saved, and the gateway reads it
+# at boot. tests/scripts/test_companion_install_plugins.py fails if the CLI call comes back.
+record_plugin_enabled() {
+  local name="$1" plugin="$2" config="$HOME/.hermes/profiles/$1/config.yaml" py
+  py="$(find_yaml_python)" || { printf 'no python with PyYAML to write %s\n' "$config" > "$WORK/plugin-enable.err"; return 1; }
+  "$py" - "$config" "$plugin" 2>"$WORK/plugin-enable.err" <<'PYENABLE'
+import os, sys, tempfile, yaml
+config_path, plugin = sys.argv[1], sys.argv[2]
+try:
+    with open(config_path) as fh:
+        config = yaml.safe_load(fh) or {}
+except FileNotFoundError:
+    config = {}
+except yaml.YAMLError as exc:
+    sys.exit(f"config.yaml does not parse, left as it is: {exc}".replace("\n", " "))
+if not isinstance(config, dict):
+    sys.exit("config.yaml is not a mapping, left as it is")
+plugins = config.get("plugins")
+if plugins is None:
+    plugins = config["plugins"] = {}
+if not isinstance(plugins, dict):
+    sys.exit("`plugins` in config.yaml is not a mapping, left as it is")
+enabled = plugins.get("enabled") or []
+disabled = plugins.get("disabled") or []
+if not isinstance(enabled, list) or not isinstance(disabled, list):
+    sys.exit("`plugins.enabled`/`plugins.disabled` in config.yaml is not a list, left as it is")
+if plugin not in enabled:
+    enabled.append(plugin)
+plugins["enabled"] = enabled
+plugins["disabled"] = [p for p in disabled if p != plugin]
+directory = os.path.dirname(config_path) or "."
+fd, tmp = tempfile.mkstemp(prefix=".config.yaml.", dir=directory)
+try:
+    with os.fdopen(fd, "w") as fh:
+        yaml.safe_dump(config, fh, sort_keys=False, allow_unicode=True)
+    if os.path.exists(config_path):
+        os.chmod(tmp, os.stat(config_path).st_mode & 0o777)
+    os.replace(tmp, config_path)
+except BaseException:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    raise
+PYENABLE
+}
+
 # Install and enable every plugin the companion template lists, in THIS profile, then read it back from
-# Hermes. `hermes plugins list` is the answer Hermes itself gives to "is it enabled", so it is asked, not
-# inferred from a file this script wrote. Called after merge_overlay and BEFORE the gateway starts: a gateway
-# reads its plugin set at boot, so a plugin enabled afterwards does nothing until the next restart.
+# Hermes. `hermes plugins list` (read-only: it never runs the resolver) is the answer Hermes itself gives
+# to "is it enabled", so it is asked, not inferred from the file this script wrote. Called after
+# merge_overlay and BEFORE the gateway starts: a gateway reads its plugin set at boot, so a plugin enabled
+# afterwards does nothing until the next restart.
 enable_hermes_plugins() {
   local name="$1" home="$HOME/.hermes/profiles/$1" plugin src pinned actual target listing
   if [ ! -f "$PLUGIN_LIST" ]; then
@@ -668,8 +724,8 @@ enable_hermes_plugins() {
       install_warn SESSION_RESET_INACTIVE "$name" copy_failed "could not write $target"
       continue
     fi
-    if ! hermes -p "$name" plugins enable "$plugin" </dev/null >/dev/null 2>"$WORK/plugin-enable.err"; then
-      install_warn SESSION_RESET_INACTIVE "$name" enable_failed "hermes would not enable $plugin: $(head -c 200 "$WORK/plugin-enable.err" 2>/dev/null | tr -c '[:print:]' ' ')"
+    if ! record_plugin_enabled "$name" "$plugin"; then
+      install_warn SESSION_RESET_INACTIVE "$name" enable_failed "could not record $plugin as enabled: $(head -c 200 "$WORK/plugin-enable.err" 2>/dev/null | tr -c '[:print:]' ' ')"
       continue
     fi
     listing="$(hermes -p "$name" plugins list --plain --no-bundled </dev/null 2>/dev/null || true)"
