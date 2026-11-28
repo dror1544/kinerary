@@ -99,6 +99,16 @@ const FEATURE_SWITCHES = Object.freeze([
     surfaces: Object.freeze(['site', 'companion', 'control_plane']),
     memberVisible: true,
   }),
+  // A photo library per user (docs/specs/sprint-9/699-user-photo-library.md). On: the trip's photos are copied to the owner's own
+  // library by the control plane, and the site's own IMMICH_* path is off for the trip. The site reads it to know which road
+  // runs; the control plane's poller reads it to know which trips to ask. Not memberVisible: no member is told, and the NAME of
+  // an unreleased feature is itself withheld (the dashboard's trip setting is the control plane's own route, not the site's).
+  Object.freeze({
+    name: 'photo_library',
+    summary: 'The trip\'s photos are copied by the control plane into the trip owner\'s own photo library (Immich), with each photo\'s story as its description; the trip site\'s own library key is not used',
+    surfaces: Object.freeze(['site', 'control_plane']),
+    memberVisible: false,
+  }),
 ]);
 
 // Fail loud at load: a malformed registry is a code bug, not a runtime state.

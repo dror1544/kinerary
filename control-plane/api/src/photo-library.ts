@@ -4,9 +4,9 @@
  *
  * Two halves:
  *
- *   - The ADAPTER, one per service behind one interface (`ensureAlbum`, `upload`, `describe`, `addToBest`, `shareLink`,
- *     `check`). There is no delete, on purpose: Kinerary never deletes anything in a user's library (P1). Immich
- *     implements `check` only; the rest throw `not_implemented` until S2.
+ *   - The ADAPTER, one per service behind one interface (`check`, `ensureAlbum`, `upload`, `findAsset`, `describe`,
+ *     `addToBest`, `shareLink`). There is no delete, on purpose: Kinerary never deletes anything in a user's library (P1),
+ *     and `guardedFetch` has no DELETE method to call one with. The poller (photo-library-poller.ts) drives it in S2a.
  *   - The CONNECTION STORE the portal routes call. Every query is scoped by the session's user id, so another account's
  *     connection id and an unknown one get the same 404 (AC-19). A response is built field by field from an allow-list
  *     (`connectionView`), never by spreading a row, and never carries the credential (AC-3).
@@ -23,6 +23,7 @@ import {
   PhotoLibraryGuardError, guardedFetch, libraryAddressString, parseLibraryAddress, type GuardErrorCode, type GuardOptions, type Resolver,
 } from "./photo-library-guard.js";
 import { structuredLog } from "./redaction.js";
+import { NOT_RETIRED_SQL } from "./trip-retirement.js";
 
 // ── the adapter ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -35,20 +36,52 @@ export type CheckResult = { ok: true } | { ok: false; code: CheckFailureCode; pe
 export interface PhotoLibraryAdapter {
   /** Is the library there, and does the credential work for what Kinerary does with it? One call per step, no retries. */
   check(): Promise<CheckResult>;
+  /** The album Kinerary made with this name, else a new one. Only albums carrying Kinerary's own mark are ever matched. */
   ensureAlbum(input: { name: string }): Promise<{ albumRef: string }>;
-  upload(input: { albumRef: string; deviceAssetId: string; filename: string; bytes: Buffer; takenAt: string }): Promise<{ assetRef: string }>;
+  /**
+   * The photo's ORIGINAL bytes, untouched, into the library and into the album. Idempotent on `deviceAssetId`: an answer
+   * that says the library already has it is success. `ours` is false when that existing asset is one Kinerary did not
+   * upload (the same bytes were already in the person's library): it is added to the album and nothing else changes on it.
+   */
+  upload(input: { albumRef: string; deviceAssetId: string; filename: string; contentType: string; bytes: Buffer; takenAt: string | null }):
+    Promise<{ assetRef: string; duplicate: boolean; ours: boolean }>;
+  /** The asset Kinerary uploaded for this photo, found in the album Kinerary made. Never looks anywhere else. */
+  findAsset(input: { albumRef: string; deviceAssetId: string }): Promise<{ assetRef: string } | null>;
+  /** Sets the description of an asset Kinerary uploaded. The text is the site's, passed through unchanged. */
   describe(input: { assetRef: string; description: string }): Promise<void>;
-  addToBest(input: { assetRef: string; albumRef: string; best: boolean }): Promise<void>;
-  shareLink(input: { albumRef: string }): Promise<{ url: string } | null>;
+  /**
+   * Adds the asset to the "Best of" album and marks it a favourite. The album is the mirror; the favourite is best-effort
+   * (a key without that permission still fills the album), and `favourite` says whether it was set so the caller can say so.
+   */
+  addToBest(input: { assetRef: string; albumRef: string }): Promise<{ favourite: boolean }>;
+  /**
+   * The album's share link, created once with the #508 rules (no per-photo metadata, no download). `created` says this call
+   * made it. Null when no link can be given: there is no public https address to build it on.
+   */
+  shareLink(input: { albumRef: string; publicUrl: string | null }): Promise<{ url: string; created: boolean } | null>;
 }
 
-export class PhotoLibraryNotImplementedError extends Error {
-  readonly code = "not_implemented";
-  constructor(method: string) {
-    super(`${method} is not implemented yet (#699 S2)`);
-    this.name = "PhotoLibraryNotImplementedError";
+export type OpErrorCode = GuardErrorCode | "unauthorized" | "not_found" | "rejected" | "library_error" | "bad_answer";
+
+/** A library call that did not work. The code is fixed vocabulary: the library's own text is never kept or passed on. */
+export class PhotoLibraryOpError extends Error {
+  readonly code: OpErrorCode;
+  readonly status: number | undefined;
+  constructor(code: OpErrorCode, status?: number) {
+    super(`the photo library call failed: ${code}`);
+    this.name = "PhotoLibraryOpError";
+    this.code = code;
+    this.status = status;
   }
+  toJSON(): { code: OpErrorCode } { return { code: this.code }; }
 }
+
+/** Written on every album Kinerary makes: the only way it recognises its own, so a person's own album of the same name is never used. */
+export const KINERARY_ALBUM_MARK = "Created by Kinerary";
+export const KINERARY_DEVICE_ID = "kinerary";
+const UPLOAD_TIMEOUT_MS = 120_000;
+const LISTING_MAX_BYTES = 16 * 1024 * 1024;
+const ALBUM_MAX_BYTES = 32 * 1024 * 1024;
 
 /** The permission Kinerary needs and checks for first: it reads back the albums it made. */
 const REQUIRED_PERMISSION = "album.read";
@@ -71,7 +104,83 @@ export function createImmichAdapter(input: { serverUrl: string; apiKey: string; 
     url.pathname = `${base.pathname === "/" ? "" : base.pathname}${path}`;
     return url;
   };
-  const notYet = (method: string) => async (): Promise<never> => { throw new PhotoLibraryNotImplementedError(method); };
+  /** One guarded call. Answers outside `ok` become a PhotoLibraryOpError whose code never carries the library's own words. */
+  async function call(
+    method: "GET" | "POST" | "PUT", path: string,
+    options: { ok: readonly number[]; json?: unknown; raw?: { body: Buffer; contentType: string }; search?: string; timeoutMs?: number; maxBytes?: number },
+  ): Promise<Buffer> {
+    const url = at(path);
+    if (options.search) url.search = options.search;
+    const headers: Record<string, string> = { accept: "application/json", "x-api-key": input.apiKey };
+    let body: Buffer | string | undefined;
+    if (options.json !== undefined) { headers["content-type"] = "application/json"; body = JSON.stringify(options.json); }
+    if (options.raw) { headers["content-type"] = options.raw.contentType; headers["content-length"] = String(options.raw.body.length); body = options.raw.body; }
+    const timeoutMs = options.timeoutMs ?? input.guard.timeoutMs;
+    const maxBytes = options.maxBytes ?? input.guard.maxBytes;
+    const answer = await guardedFetch(url, { method, headers, ...(body !== undefined ? { body } : {}) }, {
+      ...input.guard, ...(timeoutMs !== undefined ? { timeoutMs } : {}), ...(maxBytes !== undefined ? { maxBytes } : {}),
+    });
+    if (options.ok.includes(answer.status)) return answer.body;
+    if (answer.status === 401 || answer.status === 403) throw new PhotoLibraryOpError("unauthorized", answer.status);
+    if (answer.status === 404) throw new PhotoLibraryOpError("not_found", answer.status);
+    if (answer.status >= 500) throw new PhotoLibraryOpError("library_error", answer.status);
+    throw new PhotoLibraryOpError("rejected", answer.status);
+  }
+  const parse = (body: Buffer): unknown => {
+    try { return JSON.parse(body.toString("utf8")); } catch { throw new PhotoLibraryOpError("bad_answer"); }
+  };
+  const asRecord = (value: unknown): Record<string, unknown> => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new PhotoLibraryOpError("bad_answer");
+    return value as Record<string, unknown>;
+  };
+  const idOf = (value: unknown): string => {
+    const id = asRecord(value).id;
+    if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw new PhotoLibraryOpError("bad_answer");
+    return id;
+  };
+  const refOf = (ref: string): string => {
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(ref)) throw new PhotoLibraryOpError("rejected");
+    return ref;
+  };
+  const listingBytes = input.guard.maxBytes ?? LISTING_MAX_BYTES;
+  const albumBytes = input.guard.maxBytes ?? ALBUM_MAX_BYTES;
+
+  async function addToAlbum(albumRef: string, assetRef: string): Promise<void> {
+    const answer = parse(await call("PUT", `/api/albums/${refOf(albumRef)}/assets`, { ok: [200], json: { ids: [refOf(assetRef)] } }));
+    if (!Array.isArray(answer)) throw new PhotoLibraryOpError("bad_answer");
+    for (const entry of answer) {
+      const row = asRecord(entry);
+      // "duplicate" means it is in the album already: that is what was asked for.
+      if (row.success !== true && row.error !== "duplicate") throw new PhotoLibraryOpError("rejected");
+    }
+  }
+
+  async function findAsset(albumRef: string, deviceAssetId: string): Promise<{ assetRef: string } | null> {
+    // The album Kinerary made, and nothing else: the assets listed are the ones in it.
+    const album = asRecord(parse(await call("GET", `/api/albums/${refOf(albumRef)}`, { ok: [200], maxBytes: albumBytes })));
+    const assets = Array.isArray(album.assets) ? album.assets : [];
+    for (const entry of assets) {
+      const asset = entry && typeof entry === "object" ? entry as Record<string, unknown> : {};
+      if (asset.deviceAssetId === deviceAssetId && asset.deviceId === KINERARY_DEVICE_ID && typeof asset.id === "string") return { assetRef: idOf(asset) };
+    }
+    return null;
+  }
+
+  /** A public https address to build a share link on: the connection's own public address, else the server's when it is public. */
+  function shareBase(publicUrl: string | null): string | null {
+    const candidates: string[] = [];
+    const bare = (host: string) => (host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host).toLowerCase();
+    if (publicUrl) candidates.push(publicUrl);
+    else if (!(input.guard.allowedPrivateHosts ?? []).map(bare).includes(bare(base.hostname))) candidates.push(libraryAddressString(base));
+    for (const candidate of candidates) {
+      try {
+        const parsed = parseLibraryAddress(candidate);
+        if (parsed.protocol === "https:") return libraryAddressString(parsed);
+      } catch { /* not an address */ }
+    }
+    return null;
+  }
+
   return {
     async check(): Promise<CheckResult> {
       try {
@@ -96,11 +205,86 @@ export function createImmichAdapter(input: { serverUrl: string; apiKey: string; 
         return { ok: false, code: "unreachable" };
       }
     },
-    ensureAlbum: notYet("ensureAlbum"),
-    upload: notYet("upload"),
-    describe: notYet("describe"),
-    addToBest: notYet("addToBest"),
-    shareLink: notYet("shareLink"),
+    async ensureAlbum({ name }) {
+      const listed = parse(await call("GET", "/api/albums", { ok: [200], maxBytes: listingBytes }));
+      if (!Array.isArray(listed)) throw new PhotoLibraryOpError("bad_answer");
+      // Only an album carrying Kinerary's own mark counts: a person's album with the same name is theirs, never read or filled.
+      const mine = listed
+        .filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object")
+        .filter((entry) => entry.albumName === name && entry.description === KINERARY_ALBUM_MARK && typeof entry.id === "string")
+        .sort((a, b) => String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? "")) || String(a.id).localeCompare(String(b.id)));
+      if (mine[0]) return { albumRef: idOf(mine[0]) };
+      const created = parse(await call("POST", "/api/albums", { ok: [200, 201], json: { albumName: name, description: KINERARY_ALBUM_MARK } }));
+      return { albumRef: idOf(created) };
+    },
+
+    async upload({ albumRef, deviceAssetId, filename, contentType, bytes, takenAt }) {
+      if (!/^[\x20-\x7e]{1,128}$/.test(deviceAssetId)) throw new PhotoLibraryOpError("rejected");
+      const type = /^[A-Za-z0-9][A-Za-z0-9.+-]{0,60}\/[A-Za-z0-9][A-Za-z0-9.+-]{0,60}$/.test(contentType) ? contentType : "application/octet-stream";
+      const safeName = filename.replace(/[^\x20-\x7e]|["\\]/g, "_").slice(0, 200).trim() || "photo";
+      const created = takenAt && !Number.isNaN(Date.parse(takenAt)) ? new Date(takenAt).toISOString() : new Date().toISOString();
+      const boundary = `----kinerary${randomBytes(12).toString("hex")}`;
+      const field = (name: string, value: string) => Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`, "utf8");
+      const raw = Buffer.concat([
+        field("deviceAssetId", deviceAssetId), field("deviceId", KINERARY_DEVICE_ID), field("fileCreatedAt", created), field("fileModifiedAt", created),
+        Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="assetData"; filename="${safeName}"\r\nContent-Type: ${type}\r\n\r\n`, "utf8"),
+        bytes, // the site's stored original, byte for byte (AC-22)
+        Buffer.from(`\r\n--${boundary}--\r\n`, "utf8"),
+      ]);
+      const answer = asRecord(parse(await call("POST", "/api/assets", {
+        ok: [200, 201], raw: { body: raw, contentType: `multipart/form-data; boundary=${boundary}` }, timeoutMs: input.guard.timeoutMs ?? UPLOAD_TIMEOUT_MS,
+      })));
+      const assetRef = idOf(answer);
+      // "duplicate": the library already holds these bytes. That is success, and the album and description still follow.
+      const duplicate = answer.status === "duplicate";
+      await addToAlbum(albumRef, assetRef);
+      let ours = true;
+      if (duplicate) {
+        // The same bytes may be a photo the person already had. Kinerary changes only what it uploaded itself.
+        const found = await findAsset(albumRef, deviceAssetId);
+        ours = found?.assetRef === assetRef;
+      }
+      return { assetRef, duplicate, ours };
+    },
+
+    findAsset: ({ albumRef, deviceAssetId }) => findAsset(albumRef, deviceAssetId),
+
+    async describe({ assetRef, description }) {
+      await call("PUT", `/api/assets/${refOf(assetRef)}`, { ok: [200], json: { description } });
+    },
+
+    async addToBest({ assetRef, albumRef }) {
+      await addToAlbum(albumRef, assetRef);
+      try {
+        await call("PUT", `/api/assets/${refOf(assetRef)}`, { ok: [200], json: { isFavorite: true } });
+        return { favourite: true };
+      } catch (error) {
+        if (error instanceof PhotoLibraryOpError && error.code === "unauthorized") return { favourite: false };
+        throw error;
+      }
+    },
+
+    async shareLink({ albumRef, publicUrl }) {
+      const origin = shareBase(publicUrl);
+      if (!origin) return null; // never a link built on a private address
+      const linkFor = (key: unknown): string => {
+        if (typeof key !== "string" || !/^[A-Za-z0-9_-]{1,200}$/.test(key)) throw new PhotoLibraryOpError("bad_answer");
+        return `${origin}/share/${key}`;
+      };
+      const listed = parse(await call("GET", "/api/shared-links", { ok: [200], search: `?albumId=${encodeURIComponent(refOf(albumRef))}`, maxBytes: listingBytes }));
+      if (Array.isArray(listed)) {
+        const existing = listed
+          .filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object")
+          .find((link) => link.type === "ALBUM" && (link.album as { id?: unknown } | undefined)?.id === albumRef
+            && link.allowDownload === false && link.showMetadata === false);
+        if (existing) return { url: linkFor(existing.key), created: false };
+      }
+      // The #508 rules: no per-photo metadata, no download, nobody uploads through it.
+      const made = asRecord(parse(await call("POST", "/api/shared-links", {
+        ok: [200, 201], json: { type: "ALBUM", albumId: albumRef, allowDownload: false, showMetadata: false, allowUpload: false },
+      })));
+      return { url: linkFor(made.key), created: true };
+    },
   };
 }
 
@@ -375,4 +559,76 @@ export async function disconnectConnection(db: pg.Pool, userId: string, id: stri
     }
     return { status: 200, body: { disconnected: true, connections: await listConnections(client, userId) } };
   });
+}
+
+// ── the trip's setting ──────────────────────────────────────────────────────────────────────────────────────────────
+
+export interface TripLibraryView {
+  syncEnabled: boolean;
+  library: { id: string; service: PhotoService; serverHost?: string } | null;
+}
+
+/**
+ * Who may read or change a trip's photo-library setting (AC-10, server side): an ACTIVE membership that is the owner or an
+ * organizer with dashboard access, on a trip that is not retired. Not a member of the trip at all, or no such trip: 404, the
+ * same answer, so the route does not say which trips exist. A member who is not an organizer: 403.
+ */
+async function tripOrganizerGate(db: pg.Pool, tripId: string, userId: string): Promise<RouteAnswer | null> {
+  if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return NOT_FOUND;
+  const row = await db.query<{ role: string; dashboard_access: boolean }>(
+    `SELECT m.role, m.dashboard_access
+       FROM control_plane.trips t JOIN control_plane.trip_memberships m ON m.trip_id = t.id
+      WHERE t.id = $1 AND m.user_id = $2 AND m.status = 'active' AND ${NOT_RETIRED_SQL}`, [tripId, userId]);
+  const membership = row.rows[0];
+  if (!membership) return NOT_FOUND;
+  if ((membership.role !== "owner" && membership.role !== "organizer") || membership.dashboard_access !== true) {
+    return { status: 403, body: { error: "NOT_ORGANIZER" } };
+  }
+  return null;
+}
+
+/** The trip's library is its OWNER's default connection, in state active (AC-7), whoever is asking. Never the asker's own. */
+async function tripLibraryView(db: pg.Pool, tripId: string): Promise<TripLibraryView> {
+  const setting = await db.query<{ sync_enabled: boolean }>("SELECT sync_enabled FROM control_plane.trip_photo_library WHERE trip_id = $1", [tripId]);
+  const connection = await db.query<{ id: string; provider: PhotoService; server_url: string | null }>(
+    `SELECT c.id, c.provider, c.server_url
+       FROM control_plane.trip_memberships m
+       JOIN control_plane.photo_connections c ON c.user_id = m.user_id AND c.is_default AND c.status = 'active'
+      WHERE m.trip_id = $1 AND m.role = 'owner' AND m.status = 'active'
+      ORDER BY m.created_at, m.id LIMIT 1`, [tripId]);
+  const row = connection.rows[0];
+  let serverHost: string | undefined;
+  if (row?.server_url) { try { serverHost = new URL(row.server_url).host; } catch { serverHost = undefined; } }
+  return {
+    // No row means the setting has never been touched: it is on (the migration's default).
+    syncEnabled: setting.rows[0]?.sync_enabled ?? true,
+    library: row ? { id: row.id, service: row.provider, ...(serverHost ? { serverHost } : {}) } : null,
+  };
+}
+
+export async function getTripPhotoLibrary(db: pg.Pool, userId: string, tripId: string): Promise<RouteAnswer> {
+  const refused = await tripOrganizerGate(db, tripId, userId);
+  if (refused) return refused;
+  return { status: 200, body: { ...(await tripLibraryView(db, tripId)) } };
+}
+
+/** `{ syncEnabled: boolean }` and nothing else: any other field is refused rather than ignored. */
+export async function setTripPhotoLibrary(db: pg.Pool, userId: string, tripId: string, body: unknown): Promise<RouteAnswer> {
+  const refused = await tripOrganizerGate(db, tripId, userId);
+  if (refused) return refused;
+  const input = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : {};
+  const keys = Object.keys(input);
+  if (keys.length !== 1 || keys[0] !== "syncEnabled" || typeof input.syncEnabled !== "boolean") {
+    return { status: 400, body: { error: "INVALID_REQUEST", field: "syncEnabled" } };
+  }
+  await db.query(
+    // `updated_at` is the moment the setting last CHANGED: the poller syncs only photos saved after it (AC-9). A first row that
+    // says "on" changes nothing (no row already meant on), so it is dated at the epoch; pressing "on" when it is on moves nothing.
+    `INSERT INTO control_plane.trip_photo_library (trip_id, sync_enabled, updated_by, updated_at)
+     VALUES ($1, $2, $3, CASE WHEN $2::boolean THEN to_timestamp(0) ELSE now() END)
+     ON CONFLICT (trip_id) DO UPDATE SET
+       updated_at = CASE WHEN control_plane.trip_photo_library.sync_enabled IS DISTINCT FROM EXCLUDED.sync_enabled THEN now() ELSE control_plane.trip_photo_library.updated_at END,
+       sync_enabled = EXCLUDED.sync_enabled, updated_by = EXCLUDED.updated_by`,
+    [tripId, input.syncEnabled, userId]);
+  return { status: 200, body: { ...(await tripLibraryView(db, tripId)) } };
 }

@@ -5,6 +5,7 @@ import { createDatabasePool, databaseReadiness } from "./database.js";
 import { dispatchPendingTripNotifications } from "./outbox-dispatcher.js";
 import { startPlanChangePoller } from "./plan-change-poller.js";
 import { startGroupPhotoPoller } from "./group-photo-poller.js";
+import { createPhotoLibraryReporter, startPhotoLibraryPoller } from "./photo-library-poller.js";
 import { GROUP_PHOTO_SWITCH, createGroupPhotoReporter } from "./group-photo.js";
 import { featureEnabled } from "./feature-switches.js";
 import { TelegramNotificationAdapter } from "./adapters/telegram.js";
@@ -423,6 +424,29 @@ if (outboxNotification && outboxBotToken) {
       log: (line) => process.stderr.write(`${line}\n`),
     });
   }
+}
+
+// A trip's photos copied into its owner's photo library (#699 S2a). Needs only the profile's `photo_library` block (the key that
+// opens a stored credential) and the gateway road to the trip's site; it sends nothing through the outbox, so it does not wait on
+// the Telegram adapter. Without them it is off, and says so once: a trip with the switch on would otherwise just never sync.
+if (portal?.photoLibrary && portal.runtimeExchangeKey) {
+  startPhotoLibraryPoller({
+    db: pool,
+    settings: portal.photoLibrary,
+    exchangeKey: portal.runtimeExchangeKey,
+    runtimeOrigin: portal.runtimeOrigin,
+    upstreamHostSuffixes: portal.runtimeUpstreamHostSuffixes,
+    upstreamAllowedHosts: portal.runtimeUpstreamAllowedHosts,
+    report: createPhotoLibraryReporter({
+      exchangeKey: portal.runtimeExchangeKey, runtimeOrigin: portal.runtimeOrigin, log: (line) => process.stderr.write(`${line}\n`),
+    }),
+    log: (line) => process.stderr.write(`${line}\n`),
+  });
+} else {
+  process.stderr.write(`${structuredLog("warn", "photo_library_poll.disabled", {
+    reason: !portal ? "no web profile" : !portal.photoLibrary ? "no usable photo_library block with credential_key_secret_ref in the profile" : "no web profile with runtime_exchange_key_secret_ref",
+    effect: "no trip's photos are copied to a photo library, whatever its photo_library switch says",
+  })}\n`);
 }
 
 // Reclaims jobs whose worker died mid-run. `claimJob` sets a 900s lease

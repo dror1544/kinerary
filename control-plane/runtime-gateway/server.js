@@ -425,6 +425,75 @@ async function groupPhoto(req, res, tripId, action) {
   res.end(payload);
 }
 
+// A trip's photos into its owner's photo library (docs/specs/sprint-9/699-user-photo-library.md, S2a). Two POSTs shaped like the
+// group photo's, on the exchange key: the control plane CLAIMS the trip's oldest pending job (with the stored original, base64, for an
+// upload) and REPORTS how it ended. This gateway reads the trip's own site with that trip's key (tripKeyFor) and nothing else is
+// carried over: the body sent is built HERE from the path's trip id and a closed set of fields, so a caller cannot name another trip
+// or add a field the site did not ask for. A claim's answer is capped at 28 MiB (a 20 MiB photo is ~26.7 MiB of base64) and waits as
+// long as a photo upload does; a result is capped at 4 KiB. The answer is JSON passed through at the site's status; a redirect is
+// never followed (502), and a body over the cap or a 2xx that is not JSON is a 502. No library credential passes through here.
+const PHOTO_LIBRARY_CLAIM_MAX_BYTES = 28 * 1024 * 1024;
+const PHOTO_LIBRARY_RESULT_BODY_MAX_BYTES = 4096;
+const PHOTO_LIBRARY_STATUSES = new Set(["done", "failed", "skipped"]);
+const REF_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const REASON_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const httpsWithoutCredentials = (v) => {
+  if (typeof v !== "string" || v.length > 500 || /\s/.test(v)) return false;
+  try { const u = new URL(v); return u.protocol === "https:" && !u.username && !u.password && u.hostname !== ""; } catch { return false; }
+};
+const nullOr = (value, ok) => value === null || value === undefined || ok(value);
+
+async function photoLibrary(req, res, tripId, action) {
+  if (!sameKey(req.headers["x-api-key"])) return json(res, 401, { error: "AUTHENTICATION_REQUIRED" });
+  if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return json(res, 404, { error: "NOT_FOUND" });
+  let body = { tripId };
+  if (action === "result") {
+    let given;
+    try { given = await readJson(req, PHOTO_LIBRARY_RESULT_BODY_MAX_BYTES); }
+    catch (error) { return json(res, error?.message === "BODY_TOO_LARGE" ? 413 : 400, { error: error?.message === "BODY_TOO_LARGE" ? "BODY_TOO_LARGE" : "INVALID_REQUEST" }); }
+    if (!given || typeof given !== "object" || Array.isArray(given)) return json(res, 400, { error: "INVALID_REQUEST" });
+    if (!Number.isInteger(given.job_id) || given.job_id < 1 || !PHOTO_LIBRARY_STATUSES.has(given.status)
+      || typeof given.claim_token !== "string" || !/^[0-9a-f]{24}$/.test(given.claim_token)
+      || !nullOr(given.library_ref, (v) => typeof v === "string" && REF_RE.test(v))
+      || !nullOr(given.album_ref, (v) => typeof v === "string" && REF_RE.test(v))
+      || !nullOr(given.share_url, (v) => httpsWithoutCredentials(v))
+      || !nullOr(given.reason, (v) => typeof v === "string" && REASON_RE.test(v))) {
+      return json(res, 400, { error: "INVALID_REQUEST" });
+    }
+    body = {
+      tripId, job_id: given.job_id, claim_token: given.claim_token, status: given.status,
+      library_ref: given.library_ref ?? null, album_ref: given.album_ref ?? null, share_url: given.share_url ?? null, reason: given.reason ?? null,
+    };
+  } else {
+    req.resume(); // nothing is read from a claim
+  }
+  const route = await routeFor(tripId);
+  const key = tripKeyFor(tripId, route); // throws 503 before any request to the trip
+  const response = await fetch(`${route.upstreamOrigin}${route.upstreamBasePath}/api/internal/control-plane/photo-library/${action}`, {
+    method: "POST", redirect: "manual", signal: AbortSignal.timeout(action === "claim" ? PHOTO_UPSTREAM_TIMEOUT_MS : UPSTREAM_TIMEOUT_MS),
+    headers: { "x-api-key": key, "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.photo_library_redirect: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+  }
+  const payload = await readCapped(response, action === "claim" ? PHOTO_LIBRARY_CLAIM_MAX_BYTES : PHOTO_ANSWER_MAX_BYTES);
+  if (payload === null) {
+    console.error(`runtime_gateway.photo_library_body_too_large: trip=${tripId}`);
+    return json(res, 502, { error: "UPSTREAM_BODY_TOO_LARGE" });
+  }
+  let parsedOk = true;
+  try { JSON.parse(payload); } catch { parsedOk = false; }
+  if (!parsedOk) {
+    if (response.ok) return json(res, 502, { error: "UPSTREAM_NOT_JSON" });
+    return json(res, response.status, { error: "UPSTREAM_ERROR" });
+  }
+  res.writeHead(response.status, { "content-type": "application/json", "cache-control": "no-store" });
+  res.end(payload);
+}
+
 // The relay's photos from a trip's group (docs/specs/sprint-9/x-trip-photos-and-moments.md, Part B). Three server-to-server routes,
 // shaped like the participant routes above: the caller proves itself with RUNTIME_EXCHANGE_KEY (the relay holds it as the portal does),
 // and this gateway reaches the trip's own site with the key the ROUTE says that trip holds (tripKeyFor) - the control-plane key is
@@ -749,6 +818,8 @@ export function createRuntimeGateway() {
       if (internalPlanChanges && req.method === "GET") return await planChanges(req, res, decodeURIComponent(internalPlanChanges[1]), url.searchParams);
       const internalGroupPhoto = url.pathname.match(/^\/internal\/t\/([^/]+)\/group-photo\/(claim|result)$/);
       if (internalGroupPhoto && req.method === "POST") return await groupPhoto(req, res, decodeURIComponent(internalGroupPhoto[1]), internalGroupPhoto[2]);
+      const internalPhotoLibrary = url.pathname.match(/^\/internal\/t\/([^/]+)\/photo-library\/(claim|result)$/);
+      if (internalPhotoLibrary && req.method === "POST") return await photoLibrary(req, res, decodeURIComponent(internalPhotoLibrary[1]), internalPhotoLibrary[2]);
       const internalPhotos = url.pathname.match(/^\/internal\/t\/([^/]+)\/(photos|photo-notice|photo-settings)$/);
       if (internalPhotos) {
         const tripArg = decodeURIComponent(internalPhotos[1]);

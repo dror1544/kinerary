@@ -24,7 +24,7 @@ import { buildApp } from "../src/app.js";
 import { photoLibraryPortalSettings, validateArchitectureProfile } from "../src/config.js";
 import { applyMigrations } from "../src/migrations.js";
 import { credentialKeyFromSecret, credentialKeyId, decryptCredential, encryptCredential } from "../src/photo-credentials.js";
-import { createImmichAdapter, PhotoLibraryNotImplementedError, type PhotoLibrarySettings } from "../src/photo-library.js";
+import { createImmichAdapter, PhotoLibraryOpError, type PhotoLibrarySettings } from "../src/photo-library.js";
 import { sha256, type PortalDependencies } from "../src/portal.js";
 import { structuredLog } from "../src/redaction.js";
 import { testDatabaseUrl, testPool } from "./support/test-database.js";
@@ -550,10 +550,10 @@ test("AC-3: no test key appears in any response, log line, error text, stderr or
       for (const row of await rowsOf(ids.carol)) assertNoSecret(JSON.stringify(row), "a stored row");
       await call(target, "carol", "DELETE", `/v1/photo-connections/${id}`);
     }
-    // Errors the adapter's unimplemented methods throw, and what a refused check returns.
+    // Errors the adapter throws for a call the library refuses, and what a refused check returns.
     const adapter = createImmichAdapter({ serverUrl: immichUrl, apiKey: GOOD, guard: { allowedPrivateHosts: ["127.0.0.1"] } });
-    const thrown = await adapter.upload({ albumRef: "a", deviceAssetId: "d", filename: "f", bytes: Buffer.alloc(1), takenAt: "t" }).catch((error: unknown) => error);
-    assert.ok(thrown instanceof PhotoLibraryNotImplementedError);
+    const thrown = await adapter.upload({ albumRef: "a", deviceAssetId: "d", filename: "f", contentType: "image/jpeg", bytes: Buffer.alloc(1), takenAt: null }).catch((error: unknown) => error);
+    assert.ok(thrown instanceof PhotoLibraryOpError, "a library call the stand-in refuses is an op error with a code, none of the library's words");
     const refusedCheck = await createImmichAdapter({ serverUrl: closedUrl, apiKey: GOOD, guard: { allowedPrivateHosts: ["127.0.0.1"] } }).check();
     assert.ok(immichHits.some((hit) => hit.key === GOOD), "the stand-in did receive the key, in the header, so the scan below is not vacuous");
     assert.ok(seen.length > 20 && logLines.length > 0 && stderr.join("").includes("photo_library."), "there was something to scan");
