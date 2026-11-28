@@ -42,6 +42,25 @@ test("ensureAlbum creates an album with Kinerary's mark, then finds that same al
   assert.equal(immich.hits.filter((h) => h.method === "POST" && h.path === "/api/albums").length, 1, "created once");
 });
 
+test("check: a key that lists what it may do is refused, by name, when it lacks what copying needs; 'all', a full list and an Immich that does not answer are accepted", async () => {
+  const adapter = adapterFor();
+  const full = ["asset.upload", "album.read", "album.create", "albumAsset.create", "asset.update", "sharedLink.create", "sharedLink.read"];
+  immich.keyPermissions.set(KEY, full);
+  assert.deepEqual(await adapter.check(), { ok: true });
+  // The shape of the real gap found on the first run against a real Immich: no asset.update (the story could never be written).
+  immich.keyPermissions.set(KEY, full.filter((name) => name !== "asset.update"));
+  assert.deepEqual(await adapter.check(), { ok: false, code: "key_lacks_permission", permission: "asset.update" });
+  immich.keyPermissions.set(KEY, ["album.read"]);
+  assert.deepEqual(await adapter.check(), { ok: false, code: "key_lacks_permission", permission: "asset.upload" });
+  // Share links only add the album link: a key without them is accepted.
+  immich.keyPermissions.set(KEY, full.filter((name) => !name.startsWith("sharedLink")));
+  assert.deepEqual(await adapter.check(), { ok: true });
+  immich.keyPermissions.set(KEY, ["all"]);
+  assert.deepEqual(await adapter.check(), { ok: true });
+  immich.keyPermissions.delete(KEY); // 404: an Immich that does not answer it is trusted as before
+  assert.deepEqual(await adapter.check(), { ok: true });
+});
+
 test("ensureAlbum never uses, nor reads the contents of, an album the person made themselves with the same name", async () => {
   const theirs = immich.seedForeignAlbum("Colmar");
   const mine = await adapterFor().ensureAlbum({ tripId: TRIP, name: "Colmar" });

@@ -197,10 +197,11 @@ describe("the photo-library poller", { skip }, () => {
     });
   });
 
-  test("AC-12: a second photo of the same phase reports no share link (the first made it), and jobs run one at a time in the order handed out", async () => {
+  test("AC-12: every upload of a phase reports the phase's one share link (the site keeps the first), and jobs run one at a time in the order handed out", async () => {
     gateway.claims.push(uploadClaim({ id: 1, device_asset_id: asset("p-1") }), uploadClaim({ id: 2, device_asset_id: asset("p-2") }, randomBytes(64)));
     assert.deepEqual(await poll(), { polled: 1, done: 2, skipped: 0, failed: 0 });
-    assert.deepEqual(gateway.results.map((r) => [r.job_id, r.status, r.share_url === null]), [[1, "done", false], [2, "done", true]]);
+    assert.deepEqual(gateway.results.map((r) => [r.job_id, r.status, r.share_url === null]), [[1, "done", false], [2, "done", false]]);
+    assert.equal(gateway.results[1]!.share_url, gateway.results[0]!.share_url, "the same link, found not made");
     assert.equal(immich.assets.size, 2);
     assert.equal(immich.links.length, 1);
     // claim, result, claim, result, claim (nothing left): never a claim while a job is out.
@@ -217,7 +218,7 @@ describe("the photo-library poller", { skip }, () => {
     assert.deepEqual(await poll(), { polled: 1, done: 1, skipped: 0, failed: 0 });
     assert.equal(immich.assets.size, 1, "one asset, however many claims");
     assert.deepEqual([gateway.results[0]!.status, gateway.results[0]!.library_ref], ["done", first.library_ref]);
-    assert.equal(gateway.results[0]!.share_url, null, "the link already exists");
+    assert.equal(gateway.results[0]!.share_url, first.share_url, "the link already exists and is reported again, so a result lost with it cannot leave the site without one");
     assert.equal(immich.links.length, 1);
     assert.equal([...immich.assets.values()][0]!.description, "Sunset over the old town\nBy Noa · Colmar · 3 December 2026");
   });
@@ -450,6 +451,18 @@ describe("the photo-library poller", { skip }, () => {
     gateway.claims.push({ job: { ...jobOf(), op: "delete" } });
     assert.deepEqual(await poll(), { polled: 1, done: 0, skipped: 0, failed: 1 });
     assert.deepEqual(immich.hits, []);
+  });
+
+  test("AC-9: a photo stamped in the very second sync was turned on is copied (the site stamps whole seconds); one from the second before is not", async () => {
+    await pool.query("INSERT INTO control_plane.trip_photo_library(trip_id, sync_enabled, updated_at) VALUES ($1, true, '2099-01-01T10:00:35.700Z')", [tripId]);
+    // The connection is older than that; the later of the two dates is the setting's.
+    await pool.query("UPDATE control_plane.photo_connections SET created_at = '2098-01-01T00:00:00Z' WHERE user_id = (SELECT user_id FROM control_plane.trip_memberships WHERE trip_id = $1 AND role = 'owner' LIMIT 1)", [tripId]);
+    gateway.claims.push(
+      uploadClaim({ id: 1, device_asset_id: asset("second-before"), created_at: "2099-01-01T10:00:34.000Z" }),
+      uploadClaim({ id: 2, device_asset_id: asset("same-second"), created_at: "2099-01-01T10:00:35.000Z" }, randomBytes(64)),
+    );
+    await poll();
+    assert.deepEqual(gateway.results.map((r) => [r.job_id, r.status, r.reason]), [[1, "skipped", "before_sync_on"], [2, "done", null]]);
   });
 
   // ── who is asked, and when ───────────────────────────────────────────────────────────────────────────────────────────
