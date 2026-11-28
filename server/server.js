@@ -10,6 +10,7 @@ const crypto   = require('crypto');
 const Database = require('better-sqlite3');
 const { OAuth2Client } = require('google-auth-library');
 const livingJourney = require('./living-journey');
+const documentGuard = require('./document-guard');
 const { createTripEvents } = require('./trip-events');
 const { createTripStructure } = require('./trip-structure');
 const seedReconcile = require('./seed-reconcile');
@@ -2247,6 +2248,11 @@ app.get('/api/photos/file/:filename', photoFileAccess, (req, res) => {
   if (!name || name !== path.basename(name)) return res.status(404).json({ error: 'not_found' });
   let filePath;
   try {
+    // The uploads directory is written by whoever fills the trip store: if it is itself a link, whatever it points at is served.
+    if (!documentGuard.rootIsPlainDirectory(UPLOADS_DIR)) {
+      console.error(`photo refused (the uploads directory is a link): ${JSON.stringify(UPLOADS_DIR)}`);
+      return res.status(404).json({ error: 'not_found' });
+    }
     const root = fs.realpathSync(UPLOADS_DIR);
     filePath = fs.realpathSync(path.join(root, name));
     if (!filePath.startsWith(root + path.sep)) return res.status(404).json({ error: 'not_found' });
@@ -3184,10 +3190,14 @@ app.post('/api/bookings/:id/confirmation', organizerOrAgentRequired, (req, res, 
   res.json({ ok: true, conf_file: req.file.filename });
 });
 
-function protectedDocumentResponse(res, filePath, disposition = 'attachment') {
-  let stat;
-  try { stat = fs.statSync(filePath); } catch { return res.status(404).json({ error: 'not found' }); }
-  if (!stat.isFile()) return res.status(404).json({ error: 'not found' });
+// The one place a document leaves the server. `root` is the directory the caller meant to serve from, and every caller names
+// one: a document never reaches the client from anywhere it did not choose. With `nested` the file may be anywhere under root.
+// What is checked, and what is left open on purpose, is in document-guard.js.
+function protectedDocumentResponse(res, filePath, disposition = 'attachment', { root, nested = false } = {}) {
+  if (typeof root !== 'string' || root === '') throw new Error('protectedDocumentResponse needs the directory it serves from');
+  const opened = documentGuard.openDocument(filePath, root, { nested });
+  if (opened.error) return res.status(opened.status).json({ error: opened.error });
+  const { fd } = opened;
   const filename = path.basename(filePath).replace(/["\\\x00-\x1f\x7f]/g, '_');
   // HTTP header values must be ASCII. Keep a conservative fallback for older
   // clients and preserve the original Unicode name through RFC 5987 encoding.
@@ -3217,20 +3227,7 @@ function protectedDocumentResponse(res, filePath, disposition = 'attachment') {
   res.setHeader('Content-Disposition', `${disposition}; filename="${asciiFilename}"; filename*=UTF-8''${encodedFilename}`);
   res.setHeader('Cache-Control', 'private, no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  // A file that stat()s as a file can still fail to open (a mode the site's uid cannot read, a store that went away) or fail
-  // part-way. An unhandled 'error' event on a stream exits the whole process, so every request on the trip answered 502 until
-  // the container restarted (first vm-container run, 2026-11-28). Answer the one request; never put the path or errno in it.
-  const stream = fs.createReadStream(filePath);
-  stream.on('error', (error) => {
-    console.error(`document read failed (${error.code || 'error'}): ${filePath}`);
-    if (res.headersSent) return res.destroy();
-    for (const header of ['Content-Type', 'Content-Disposition', 'Cache-Control', 'X-Content-Type-Options']) res.removeHeader(header);
-    return error.code === 'ENOENT'
-      ? res.status(404).json({ error: 'not found' })
-      : res.status(500).json({ error: 'could not read the document' });
-  });
-  res.on('close', () => stream.destroy());
-  return stream.pipe(res);
+  return documentGuard.streamDocument(res, fd, filePath, ['Content-Type', 'Content-Disposition', 'Cache-Control', 'X-Content-Type-Options']);
 }
 
 // Where a trip's source documents are, in the order they are looked for.
@@ -3249,28 +3246,30 @@ const TRIP_DOCUMENT_DIRS = [
 function tripDocumentPath(file) {
   for (const dir of TRIP_DOCUMENT_DIRS) {
     const candidate = path.join(dir, file);
-    try { if (fs.statSync(candidate).isFile()) return candidate; } catch { /* not in this one */ }
+    if (documentGuard.isPlainDocument(candidate, dir)) return candidate;
   }
   return null;
 }
 
+// Where a stored confirmation is, with the directory it was found in (protectedDocumentResponse refuses a file that is not
+// really in it). A link is never chosen; when nothing matches, the first candidate is returned and answers 404.
 function confirmationPath(filename, { staticOnly = false } = {}) {
   const safeName = path.basename(filename);
-  const candidates = staticOnly
-    ? [path.join(STATIC_CONFIRMATIONS_DIR, safeName)]
+  const candidates = (staticOnly
+    ? [STATIC_CONFIRMATIONS_DIR]
     // TRIP_DIR/documents holds the source documents a provisioned trip was
     // built from, under content-addressed names — see documents.json.
-    : [path.join(CONF_DIR, safeName), ...TRIP_DOCUMENT_DIRS.map((dir) => path.join(dir, safeName)), path.join(STATIC_CONFIRMATIONS_DIR, safeName)];
-  return candidates.find(candidate => {
-    try { return fs.statSync(candidate).isFile(); } catch { return false; }
-  }) || candidates[0];
+    : [CONF_DIR, ...TRIP_DOCUMENT_DIRS, STATIC_CONFIRMATIONS_DIR]
+  ).map((root) => ({ file: path.join(root, safeName), root }));
+  return candidates.find(({ file, root }) => documentGuard.isPlainDocument(file, root)) || candidates[0];
 }
 
 // One authenticated endpoint serves both files uploaded through the booking
 // form and older/seed files stored under site/confirmations. This lets every
 // UI call site use the same Authorization-header blob flow.
 app.get('/api/bookings/confirmation/:fn', authRequired, (req, res) => {
-  return protectedDocumentResponse(res, confirmationPath(req.params.fn), 'inline');
+  const { file, root } = confirmationPath(req.params.fn);
+  return protectedDocumentResponse(res, file, 'inline', { root });
 });
 
 // The source documents a provisioned trip was built from, and what each one
@@ -3309,10 +3308,14 @@ app.get('/api/trip-documents', authRequired, (_req, res) => {
 
 // Preserve old bookmarks/links, but route them through the same authentication
 // boundary instead of allowing Nginx to read the files from disk directly.
-app.get('/confirmations/view/:fn', authRequired, (req, res) =>
-  protectedDocumentResponse(res, confirmationPath(req.params.fn, { staticOnly: true }), 'inline'));
-app.get('/confirmations/:fn', authRequired, (req, res) =>
-  protectedDocumentResponse(res, confirmationPath(req.params.fn, { staticOnly: true }), 'attachment'));
+app.get('/confirmations/view/:fn', authRequired, (req, res) => {
+  const { file, root } = confirmationPath(req.params.fn, { staticOnly: true });
+  return protectedDocumentResponse(res, file, 'inline', { root });
+});
+app.get('/confirmations/:fn', authRequired, (req, res) => {
+  const { file, root } = confirmationPath(req.params.fn, { staticOnly: true });
+  return protectedDocumentResponse(res, file, 'attachment', { root });
+});
 
 const pkpassUpload = multer({
   storage: multer.diskStorage({
@@ -3331,7 +3334,7 @@ app.post('/api/bookings/:id/wallet-apple', organizerOrAgentRequired, pkpassUploa
 
 app.get('/api/bookings/wallet-apple/:fn', authRequired, (req, res) => {
   const fn = path.basename(req.params.fn);
-  return protectedDocumentResponse(res, path.join(CONF_DIR, fn), 'attachment');
+  return protectedDocumentResponse(res, path.join(CONF_DIR, fn), 'attachment', { root: CONF_DIR });
 });
 
 // ── PHASE PLAN ITEMS ──────────────────────────────────────────────────────────
@@ -5241,7 +5244,7 @@ app.get(/^\/(?!api\/|confirmations\/).+\.(?:md|txt|rtf|pdf|doc|docx|xls|xlsx|ppt
   const siteRoot = path.resolve(SITE_DIR);
   const filePath = path.resolve(siteRoot, decodedPath.replace(/^\/+/, ''));
   if (!filePath.startsWith(siteRoot + path.sep)) return res.status(400).json({ error: 'invalid path' });
-  return protectedDocumentResponse(res, filePath, 'attachment');
+  return protectedDocumentResponse(res, filePath, 'attachment', { root: siteRoot, nested: true });
 });
 
 // Catches what body-parser throws on a still-too-large or malformed body
