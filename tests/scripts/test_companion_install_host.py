@@ -60,7 +60,7 @@ class BridgeRequest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
         (self.home / ".local/bin").mkdir(parents=True)
-        self._exe(self.home / ".local/bin/hermes", "#!/bin/sh\nexit 0\n")
+        self._exe(self.home / ".local/bin/hermes", '#!/bin/sh\n[ "$3 $4" = "plugins list" ] && echo "enabled      user     0.2.0    hermes-session-reset-policy"\nexit 0\n')
         # find_yaml_python looks for the Hermes venv first: point it at a python
         # that has PyYAML (this test's own interpreter).
         venv = self.home / ".hermes/hermes-agent/venv/bin"
@@ -403,7 +403,7 @@ class EnrollRelay(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
         (self.home / ".local/bin").mkdir(parents=True)
-        self._exe(self.home / ".local/bin/hermes", "#!/bin/sh\nexit 0\n")
+        self._exe(self.home / ".local/bin/hermes", '#!/bin/sh\n[ "$3 $4" = "plugins list" ] && echo "enabled      user     0.2.0    hermes-session-reset-policy"\nexit 0\n')
         self.profile_dir = self.home / ".hermes/profiles/testprofile"
         self.profile_dir.mkdir(parents=True)
 
@@ -514,6 +514,7 @@ class RerenderRequest(unittest.TestCase):
         BridgeRequest._exe(self.bin / "hermes",
                            '#!/bin/sh\n'
                            f'case "$*" in *gateway*) echo "hermes $*" >> "{self.calls}";; esac\n'
+                           '[ "$3 $4" = "plugins list" ] && echo "enabled      user     0.2.0    hermes-session-reset-policy"\n'
                            '[ "$1 $2" = "profile create" ] && mkdir -p "$HOME/.hermes/profiles/$3"\nexit 0\n')
         BridgeRequest._exe(self.bin / "launchctl", f'#!/bin/sh\necho "launchctl $*" >> "{self.calls}"\nexit 0\n')
         # PyYAML for the overlay merge: this interpreter has it.
@@ -847,7 +848,7 @@ class SeededConfigDoesNotBeatTheOverlay(unittest.TestCase):
                            'if [ "$1 $2" = "profile create" ]; then\n'
                            '  mkdir -p "$HOME/.hermes/profiles/$3"\n'
                            f'  printf "{seed}" > "$HOME/.hermes/profiles/$3/config.yaml"\n'
-                           'fi\nexit 0\n')
+                           'fi\n[ "$3 $4" = "plugins list" ] && echo "enabled      user     0.2.0    hermes-session-reset-policy"\nexit 0\n')
         BridgeRequest._exe(self.bin / "launchctl", "#!/bin/sh\nexit 0\n")
         (self.bin / "python3").symlink_to(sys.executable)   # PyYAML for the overlay merge
         self.profile = self.home / ".hermes" / "profiles" / self.NAME

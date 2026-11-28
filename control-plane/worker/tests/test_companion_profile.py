@@ -244,6 +244,30 @@ class SshCompanionProfileAdapterTests(unittest.TestCase):
     """The transport, and the properties that keep it a bridge rather than a
     foundation."""
 
+    def _no_warnings(self):
+        """assertNoLogs is 3.10+; the worker's CI and this Mac do not share an interpreter."""
+        import contextlib
+        import logging
+
+        @contextlib.contextmanager
+        def watch():
+            seen = []
+
+            class Collect(logging.Handler):
+                def emit(self, record):
+                    seen.append(record.getMessage())
+
+            handler = Collect(level=logging.WARNING)
+            logger = logging.getLogger("control_plane_worker.companion_profile")
+            logger.addHandler(handler)
+            try:
+                yield
+            finally:
+                logger.removeHandler(handler)
+            self.assertEqual(seen, [], "the adapter logged a warning it should not have")
+
+        return watch()
+
     def _adapter(self, **kw):
         from control_plane_worker.companion_profile import SshCompanionProfileAdapter
         return SshCompanionProfileAdapter(
@@ -295,6 +319,52 @@ class SshCompanionProfileAdapterTests(unittest.TestCase):
 
         with mock.patch("control_plane_worker.companion_profile.subprocess.run", fake_run):
             self.assertEqual(self._adapter().install({"profile": {"name": "trip-y"}}), "trip-y")
+
+    def test_warn_lines_before_the_verdict_are_logged_and_the_outcome_is_unchanged(self) -> None:
+        # #493 (AC-3): the install reports a companion that works but will not reset its conversations as
+        # `WARN <CODE> <profile> <detail>` lines BEFORE the verdict. The worker logs each as a structured warning
+        # and the step finishes as it did: this is the same stance as a bridge failure, the trip finishes with the
+        # fact visible.
+        stdout = ("WARN SESSION_RESET_INACTIVE trip-w enable_failed\n"
+                  "WARN CONFIG_KEY_IGNORED trip-w session_reset.mode\n"
+                  "INSTALLED trip-w\n")
+
+        def fake_run(argv, **kwargs):
+            return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+        with mock.patch("control_plane_worker.companion_profile.subprocess.run", fake_run):
+            with self.assertLogs("control_plane_worker.companion_profile", level="WARNING") as logged:
+                result = self._adapter().install({"profile": {"name": "trip-w"}})
+        self.assertEqual(result, "trip-w")
+        self.assertEqual(logged.output, [
+            "WARNING:control_plane_worker.companion_profile:companion_install.warning code=SESSION_RESET_INACTIVE profile=trip-w detail=enable_failed",
+            "WARNING:control_plane_worker.companion_profile:companion_install.warning code=CONFIG_KEY_IGNORED profile=trip-w detail=session_reset.mode",
+        ])
+
+    def test_a_warn_line_that_is_not_the_closed_shape_is_not_logged_and_does_not_fail_the_step(self) -> None:
+        # The output is another program's: a forged or malformed line must neither reach the log as free text nor
+        # change the verdict. Only a closed code, THIS profile's name and a short token pass.
+        hostile = ("WARN lower_case trip-w x\n"
+                   "WARN SESSION_RESET_INACTIVE someone-else enable_failed\n"
+                   "WARN SESSION_RESET_INACTIVE trip-w two words\n"
+                   "WARN SESSION_RESET_INACTIVE trip-w " + "a" * 200 + "\n"
+                   "warn SESSION_RESET_INACTIVE trip-w enable_failed\n"
+                   "INSTALLED trip-w\n")
+
+        def fake_run(argv, **kwargs):
+            return SimpleNamespace(returncode=0, stdout=hostile, stderr="")
+
+        with mock.patch("control_plane_worker.companion_profile.subprocess.run", fake_run):
+            with self._no_warnings():
+                self.assertEqual(self._adapter().install({"profile": {"name": "trip-w"}}), "trip-w")
+
+    def test_a_clean_install_logs_nothing(self) -> None:
+        def fake_run(argv, **kwargs):
+            return SimpleNamespace(returncode=0, stdout="ALREADY_PRESENT trip-w\n", stderr="")
+
+        with mock.patch("control_plane_worker.companion_profile.subprocess.run", fake_run):
+            with self._no_warnings():
+                self._adapter().install({"profile": {"name": "trip-w"}})
 
     def test_a_failing_remote_raises_a_plain_error(self) -> None:
         # Nothing above the adapter should learn that SSH was involved — the
@@ -404,9 +474,10 @@ class CompanionOverlayTemplateTests(unittest.TestCase):
                 "the gate stages skill writes; it must not disable the toolsets "
                 "the companion reads through",
             )
-        # #547 adds desktop/browser control and connector install to the deny list, and nothing else.
+        # #547 adds desktop/browser control and connector install to the deny list; 2026-11-28 adds
+        # `delegation` (its async result never reaches a chat behind the relay). Nothing else.
         self.assertEqual(
             disabled,
-            ["terminal", "code_execution", "computer_use", "browser", "connections"],
+            ["terminal", "code_execution", "computer_use", "browser", "connections", "delegation"],
         )
 

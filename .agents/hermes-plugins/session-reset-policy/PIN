@@ -1,0 +1,13 @@
+# Where this plugin came from, and the digest of what the installer copies. KEY=VALUE, one per line.
+# companion-install-host.sh refuses to install it when files_sha256 does not match what is on disk.
+# tests/scripts/test_session_reset_plugin.py fails on the same mismatch, so a changed byte is a
+# reviewed byte: repeat the source review (docs/specs/sprint-8/493-companion-session-reset.md,
+# "Security and boundary notes"), then recompute the digest (README.md says how).
+repo=https://github.com/fastfinge/hermes-session-reset-policy
+sha=bb618e082318fef69d388ae2ceae29e914ea36b8
+version=0.2.0
+# The Hermes catalog entry (plugin-catalog/hermes-session-reset-policy.yaml) pins this same sha.
+# LOCAL PATCH 1 is the only difference from upstream __init__.py: _read_session_reset_policy reads the
+# ambient home as it is when that home already is the profile (see the comment at the patch).
+local_patches=1
+files_sha256=0edbfbc2a3b4fbb0fb9c71fe1f401fce114bdb6a630f1a0e8a282a077bef1baf

@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "revision": "4097709b0c",
-  "captured": "2026-10-30",
+  "captured": "2026-11-28",
   "source_files": {
     "agent/agent_init.py": "c9c96e5e1b5d55e6c8186bbcca108b547a47985df211704b5b36d09433b3128f",
     "agent/chat_completion_helpers.py": "153b269d8e0a75590b901d6f93876f8719fa301f16eb130f397b9f53fdfe0946",
@@ -11,7 +11,9 @@
     "gateway/relay/adapter.py": "cb44c4dc894fd746e246cdf99dcfd49aa870e255ad8ea35baf9d0c799d82aed5",
     "gateway/relay/descriptor.py": "e35deee571d7655ea8370afb328818c7e6795fccb98a81984de4e9665082a623",
     "gateway/relay/ws_transport.py": "672dabb08ae3256cc50f9d3083c046cdb31f3d215ecde99b29cfc5579d1419f6",
+    "gateway/run_startup.py": "c6f959d546fa2b3b8d6b8b395d076905772e8d23f4248f856d4bdbb3ddc639d3",
     "hermes_cli/config_defaults.py": "0de89106d0b53f40452f5c3ba0d12280225d21ed083d797cf5618808588c3331",
+    "hermes_cli/session_reset_retirement.py": "153e159218752831fc40aebbad012ef29ea29863c24cd336979eee9eae5bb75c",
     "locales/en.yaml": "2e343fbb7f6f5b8cf6053a4ba060e7669c61750158cb4436c57e2c9bab2e784e",
     "tools/mcp_tool_discovery.py": "d26ae438e3abdb08aa7704a912d20f69859934ac05bdf3831490e4b60be1677c"
   },
@@ -118,8 +120,12 @@
   },
   "log_formats": {
     "mcp_registered": "MCP server '%s' (%s): registered %d tool(s): %s",
-    "tool_completed": "tool %s completed (%.2fs, %d chars)"
+    "tool_completed": "tool %s completed (%.2fs, %d chars)",
+    "gateway_startup": "Session storage: %s"
   },
+  "retired_config_notice_stems": [
+    "is no longer applied"
+  ],
   "config_keys": [
     "_config_version",
     "agent",

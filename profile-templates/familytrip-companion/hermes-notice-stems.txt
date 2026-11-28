@@ -1,0 +1,13 @@
+# What companion-install-host.sh looks for in a gateway's own log after it starts (#493). kind<TAB>text
+#
+#   ignored  Hermes' own "this config key is retired and no longer applied" notice
+#            (hermes_cli/session_reset_retirement.py format_notice). One line, no user text.
+#   started  a line the gateway logs just before it checks for that notice (gateway/run_startup.py).
+#            Seeing it is how the install knows it looked after the check ran, not before: a scan that
+#            finds neither is reported as unverified, never as clean.
+#
+# Both are captured from Hermes' source into control-plane/api/test/fixtures/hermes-mirror.json by
+# scripts/capture-hermes-mirror.py, and hermes-mirror.test.ts fails when this file and the fixture disagree.
+# Matching is a case-sensitive substring of a log line.
+ignored	is no longer applied
+started	Session storage:

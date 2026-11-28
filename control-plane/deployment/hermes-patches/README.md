@@ -231,3 +231,75 @@ fuzz 0 to a verbatim copy of the pristine Dockerfile
 runtime stage and not the `sqlite_build` stage, and drives the image check with
 a stand-in `docker` that has and lacks `psql`. The image itself was not built by
 this change; the VM builds it.
+
+## 0004-relay-only-async-delivery
+
+On a gateway whose only messaging adapter is the relay, a background result
+never reached the chat, and a cron job aimed at Telegram never ran. Nothing
+said so: the delegation row sat at `delivery_state='pending'`,
+`delivery_attempts=0` (never claimed, so nothing to log), and the cron job
+recorded `[blocked_config] delivery platform 'telegram' has no gateway
+credentials configured (not connected)`.
+
+**Root cause, one fact and two consequences.** A Kinerary companion dials the
+relay with no `GATEWAY_RELAY_PLATFORMS`, so its transport's identity set is the
+generic `("relay", "")`. The connector nevertheless stamps inbound events with
+the real platform (`telegram`; WhatsApp chats arrive as `telegram` with
+`wa_<hash>@g` / `@p` ids), and its handshake descriptor says `telegram`. So
+`RelayAdapter.fronts_platform("telegram")` was False, and every consumer of
+`resolve_delivery_transport` found no transport for the platform the chats
+actually carry:
+
+1. **Async-delegation completions.** `_completion_delivery_ready` returned False
+   before claiming the row; the watcher requeued it every tick, forever. Only a
+   source that came from a live inbound event escaped, because it carries
+   `delivered_via_upstream_relay=True` and `_resolve_injection_adapter` honours
+   that marker. The marker is wire-invisible (not in `to_dict`/`from_dict`), so a
+   source read back from `sessions.json` after any gateway restart, or rebuilt
+   from the session key, has lost it.
+2. **Cron.** `_resolve_target_transport` (live lane, `deliver: origin` and
+   `telegram:<id>`) fell through to "platform 'telegram' not configured/enabled",
+   and the preflight (`_preflight_check_delivery`, explicit `telegram:<id>` only;
+   `origin` is never preflighted) asked `relay_fronted_platforms()`, which reads
+   the same empty env.
+
+**The patch, three edits and no new configuration:**
+
+- `RelayAdapter.descriptor_fronted_platform()` / `fronts_platform`: when the
+  gateway dialled only the generic identity, the platform named by the
+  connector's negotiated descriptor counts as fronted. An explicit
+  `GATEWAY_RELAY_PLATFORMS` set is never widened; before the handshake the
+  placeholder says `relay` and nothing is fronted yet.
+- `gateway.relay.relay_fronted_platforms()` also asks the live relay adapter
+  (only when the process has already imported `gateway.run` and has a runner: the
+  function is cold and read-only by contract, `test_cold_opt_out.py`), so the in-process scheduler's
+  preflight and its fire-time routing agree. A standalone process (CLI, worker)
+  has no live adapter; its answer is unchanged.
+- `_inject_watch_notification` stamps `delivered_via_upstream_relay=True` on the
+  synthetic event's source (a copy; the stored origin is untouched) when the
+  adapter it hands the event to is the relay. Without it the wake is admitted
+  but `_delivery_adapter_for(source)` returns no adapter for the turn's sends.
+
+**Consequences to know about.** `fronts_platform` is also read by `/sethome`
+(a relay-delivered source for a fronted platform may now set a home, where it
+was refused as "unauthenticated") and by the egress guard behind `send_message`
+(telegram is now a relay-routed platform there, so the attestation check
+applies to a `send_message` target where before it did not). Both are the
+documented behaviour for a fronted platform; neither was reachable on a
+relay-only companion.
+
+**Not fixed here.** A job run by `hermes cron run` from a shell has no live
+adapter, so its preflight still cannot learn that the relay carries telegram;
+the gateway's own scheduler (the one that fires scheduled jobs) can.
+
+Tests: `tests/gateway/test_relay_only_async_delegation_delivery.py`. A real
+`RelayAdapter` with the generic identity, a runner whose only adapter it is,
+and real durable ledger rows: a Telegram DM and a WhatsApp group, with the
+origin live and restored, reach `delivered` with the wake handed to the relay
+and `_delivery_adapter_for` resolving it; an unfronted platform is not taken;
+an explicit identity set is not widened; the cron preflight passes
+`telegram:<id>`/`origin` and still blocks `discord`; `_deliver_result` with a
+running loop sends over the relay for `origin` and `telegram:<id>`. On stock
+`4097709b0c` 12 of the 21 tests fail (the live-origin cases pass there, which
+is what separates "never claimed" from a delivery that works); all pass
+patched.
