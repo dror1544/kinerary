@@ -10,6 +10,7 @@ const crypto   = require('crypto');
 const Database = require('better-sqlite3');
 const { OAuth2Client } = require('google-auth-library');
 const livingJourney = require('./living-journey');
+const documentGuard = require('./document-guard');
 const { createTripEvents } = require('./trip-events');
 const { createTripStructure } = require('./trip-structure');
 const seedReconcile = require('./seed-reconcile');
@@ -2247,6 +2248,11 @@ app.get('/api/photos/file/:filename', photoFileAccess, (req, res) => {
   if (!name || name !== path.basename(name)) return res.status(404).json({ error: 'not_found' });
   let filePath;
   try {
+    // The uploads directory is written by whoever fills the trip store: if it is itself a link, whatever it points at is served.
+    if (!documentGuard.rootIsPlainDirectory(UPLOADS_DIR)) {
+      console.error(`photo refused (the uploads directory is a link): ${JSON.stringify(UPLOADS_DIR)}`);
+      return res.status(404).json({ error: 'not_found' });
+    }
     const root = fs.realpathSync(UPLOADS_DIR);
     filePath = fs.realpathSync(path.join(root, name));
     if (!filePath.startsWith(root + path.sep)) return res.status(404).json({ error: 'not_found' });
@@ -3184,63 +3190,14 @@ app.post('/api/bookings/:id/confirmation', organizerOrAgentRequired, (req, res, 
   res.json({ ok: true, conf_file: req.file.filename });
 });
 
-// Does `file` sit in the directory the route meant to serve from? A document directory is written by whoever fills the trip
-// store, so neither the file nor the directory above it is trusted to stay inside the trip: `documents -> <another directory>`
-// would pass a check on the file alone, because the open of the last component never sees the link. So:
-//   - the intended directory (`root`) must itself be a real directory, not a link. Its parents are the deployment's own mounts
-//     and may be links (a temp dir on macOS, a bind mount), which realpath resolves;
-//   - the directory the file is really in must be that directory, or under it when the route serves a tree (`nested`, the site
-//     directory). A link between two directories inside the site that stays inside it is fine; one that leaves it is not.
-// This is checked before the open and not atomically with it: the only writer to these directories is the worker that fills
-// them, and the file itself is opened O_NOFOLLOW, so a swap in the gap cannot turn the last component into a link.
-function documentDirIsIntended(file, root, { nested = false } = {}) {
-  try {
-    // path.resolve first: lstat on `documents/` (a trailing slash, as an env var may carry) resolves the link and reports a
-    // directory, so the link check would pass for exactly the case it exists for.
-    if (!nested && fs.lstatSync(path.resolve(root)).isSymbolicLink()) return false;
-    const intended = fs.realpathSync(root);
-    const actual = fs.realpathSync(path.dirname(file));
-    return actual === intended || (nested && actual.startsWith(intended.endsWith(path.sep) ? intended : intended + path.sep));
-  } catch { return false; }
-}
-
-// A regular file that is not a link, in the directory it was meant to be in. lstat, not stat: a link is never chosen.
-// A hard link (st_nlink > 1) is deliberately accepted: trips provisioned before #706 have each document hard-linked from the
-// control plane's store, and refusing them would break those live trips' documents. A hard link cannot leave the filesystem
-// and only someone who can already write the store can make one.
-function isPlainDocument(file, root, options) {
-  try { return fs.lstatSync(file).isFile() && documentDirIsIntended(file, root, options); } catch { return false; }
-}
-
 // The one place a document leaves the server. `root` is the directory the caller meant to serve from, and every caller names
 // one: a document never reaches the client from anywhere it did not choose. With `nested` the file may be anywhere under root.
+// What is checked, and what is left open on purpose, is in document-guard.js.
 function protectedDocumentResponse(res, filePath, disposition = 'attachment', { root, nested = false } = {}) {
   if (typeof root !== 'string' || root === '') throw new Error('protectedDocumentResponse needs the directory it serves from');
-  const notFound = () => res.status(404).json({ error: 'not found' });
-  if (!documentDirIsIntended(filePath, root, { nested })) {
-    // Silence here would hide a deployment whose document directory is a link (every document would 404 with nothing to read).
-    // The path goes to the server log only, never into the response.
-    console.error(`document refused (not in its directory): ${filePath}`);
-    return notFound();
-  }
-  // O_NOFOLLOW: a link as the last component fails with ELOOP instead of being followed. O_NONBLOCK so that a FIFO planted
-  // in the store cannot hold the request open waiting for a writer; it does nothing to a regular file.
-  let fd;
-  try {
-    fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK || 0));
-  } catch (error) {
-    if (error.code === 'ELOOP') console.error(`document refused (a link): ${filePath}`);
-    if (['ENOENT', 'ELOOP', 'ENOTDIR'].includes(error.code)) return notFound();
-    // A mode the site's uid cannot read, a store that went away: one request fails, never the path or errno in the body.
-    console.error(`document read failed (${error.code || 'error'}): ${filePath}`);
-    return res.status(500).json({ error: 'could not read the document' });
-  }
-  try {
-    if (!fs.fstatSync(fd).isFile()) { fs.closeSync(fd); return notFound(); }
-  } catch {
-    try { fs.closeSync(fd); } catch { /* already closed */ }
-    return res.status(500).json({ error: 'could not read the document' });
-  }
+  const opened = documentGuard.openDocument(filePath, root, { nested });
+  if (opened.error) return res.status(opened.status).json({ error: opened.error });
+  const { fd } = opened;
   const filename = path.basename(filePath).replace(/["\\\x00-\x1f\x7f]/g, '_');
   // HTTP header values must be ASCII. Keep a conservative fallback for older
   // clients and preserve the original Unicode name through RFC 5987 encoding.
@@ -3270,21 +3227,7 @@ function protectedDocumentResponse(res, filePath, disposition = 'attachment', { 
   res.setHeader('Content-Disposition', `${disposition}; filename="${asciiFilename}"; filename*=UTF-8''${encodedFilename}`);
   res.setHeader('Cache-Control', 'private, no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  // A file that stat()s as a file can still fail to open (a mode the site's uid cannot read, a store that went away) or fail
-  // part-way. An unhandled 'error' event on a stream exits the whole process, so every request on the trip answered 502 until
-  // the container restarted (first vm-container run, 2026-11-28). Answer the one request; never put the path or errno in it.
-  // Streamed from the descriptor that was checked, never re-opened by name; autoClose releases it on end, error and destroy.
-  const stream = fs.createReadStream(null, { fd });
-  stream.on('error', (error) => {
-    console.error(`document read failed (${error.code || 'error'}): ${filePath}`);
-    if (res.headersSent) return res.destroy();
-    for (const header of ['Content-Type', 'Content-Disposition', 'Cache-Control', 'X-Content-Type-Options']) res.removeHeader(header);
-    return error.code === 'ENOENT'
-      ? res.status(404).json({ error: 'not found' })
-      : res.status(500).json({ error: 'could not read the document' });
-  });
-  res.on('close', () => stream.destroy());
-  return stream.pipe(res);
+  return documentGuard.streamDocument(res, fd, filePath, ['Content-Type', 'Content-Disposition', 'Cache-Control', 'X-Content-Type-Options']);
 }
 
 // Where a trip's source documents are, in the order they are looked for.
@@ -3303,7 +3246,7 @@ const TRIP_DOCUMENT_DIRS = [
 function tripDocumentPath(file) {
   for (const dir of TRIP_DOCUMENT_DIRS) {
     const candidate = path.join(dir, file);
-    if (isPlainDocument(candidate, dir)) return candidate;
+    if (documentGuard.isPlainDocument(candidate, dir)) return candidate;
   }
   return null;
 }
@@ -3318,7 +3261,7 @@ function confirmationPath(filename, { staticOnly = false } = {}) {
     // built from, under content-addressed names — see documents.json.
     : [CONF_DIR, ...TRIP_DOCUMENT_DIRS, STATIC_CONFIRMATIONS_DIR]
   ).map((root) => ({ file: path.join(root, safeName), root }));
-  return candidates.find(({ file, root }) => isPlainDocument(file, root)) || candidates[0];
+  return candidates.find(({ file, root }) => documentGuard.isPlainDocument(file, root)) || candidates[0];
 }
 
 // One authenticated endpoint serves both files uploaded through the booking
