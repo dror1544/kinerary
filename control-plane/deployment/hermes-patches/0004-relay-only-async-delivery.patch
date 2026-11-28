@@ -1,0 +1,396 @@
+diff --git a/gateway/relay/__init__.py b/gateway/relay/__init__.py
+index 70434ea4d1ac..df89620f45ce 100644
+--- a/gateway/relay/__init__.py
++++ b/gateway/relay/__init__.py
+@@ -17,6 +17,7 @@ import logging
+ import os
+ import re
+ import socket
++import sys
+ import urllib.error
+ import urllib.parse
+ import urllib.request
+@@ -131,7 +132,29 @@ def relay_fronted_platforms() -> set[str]:
+     and it needs no live adapter, so a standalone scheduler can use it."""
+     if relay_explicitly_disabled():
+         return set()
+-    return {p for p, _ in relay_platform_identities() if p != "relay"}
++    return {p for p, _ in relay_platform_identities() if p != "relay"} | _live_descriptor_fronted()
++
++
++def _live_descriptor_fronted() -> set[str]:
++    """The platform the connected relay adapter's handshake descriptor names, for a gateway that
++    dialled only the generic identity (see ``RelayAdapter.descriptor_fronted_platform``). The env
++    cannot say it; the live adapter can, so the in-process cron scheduler's preflight and its
++    fire-time routing agree. Empty in a process with no gateway runner (CLI, standalone worker)."""
++    # Never import ``gateway.run`` from here: this function is read-only and cold by contract
++    # (a standalone scheduler calls it), and a process that has no gateway has no live adapter.
++    run_module = sys.modules.get("gateway.run")
++    if run_module is None:
++        return set()
++    try:
++        from gateway.config import Platform
++
++        runner = run_module._gateway_runner_ref()
++        relay = (getattr(runner, "adapters", None) or {}).get(Platform.RELAY) if runner is not None else None
++        platform = relay.descriptor_fronted_platform() if relay is not None else None
++    except Exception:  # noqa: BLE001 - absence of a live adapter is the answer, not a fault
++        logger.debug("live relay descriptor platform unavailable", exc_info=True)
++        return set()
++    return {platform} if platform else set()
+ 
+ 
+ def _relay_bot_ids_map() -> dict:
+diff --git a/gateway/relay/adapter.py b/gateway/relay/adapter.py
+index ade3c0b4c7ac..eb21cd75202b 100644
+--- a/gateway/relay/adapter.py
++++ b/gateway/relay/adapter.py
+@@ -1102,7 +1102,24 @@ class RelayAdapter(BasePlatformAdapter):
+         from an inbound chat cache."""
+         platform_value = getattr(platform, "value", platform)
+         ids = getattr(self._transport, "_identities", None) or ()
+-        return bool(platform_value) and any(p == str(platform_value) for p, _ in ids)
++        if not platform_value:
++            return False
++        if any(p == str(platform_value) for p, _ in ids):
++            return True
++        return str(platform_value) == self.descriptor_fronted_platform()
++
++    def descriptor_fronted_platform(self) -> Optional[str]:
++        """The platform the connector's handshake descriptor names, when this gateway dialled ONLY
++        the generic ``relay`` identity (no ``GATEWAY_RELAY_PLATFORMS``), else None.
++
++        Such a gateway still receives events stamped with the connector's real platform, and the
++        identity set cannot say so. The placeholder descriptor before the handshake says ``relay``
++        (nothing to report yet). An explicit identity set is never widened."""
++        ids = getattr(self._transport, "_identities", None) or ()
++        platform = str(getattr(self.descriptor, "platform", "") or "")
++        if ids and all(p == "relay" for p, _ in ids) and platform and platform != "relay":
++            return platform
++        return None
+ 
+     def supports_inchannel_continuable_for_platform(self, platform: Any) -> bool:
+         """Whether ONE fronted platform can host the flat continuable cron surface (D6
+diff --git a/gateway/run_notifications.py b/gateway/run_notifications.py
+index e2b5612d7d40..eb319619ecbe 100644
+--- a/gateway/run_notifications.py
++++ b/gateway/run_notifications.py
+@@ -1331,6 +1331,14 @@ class GatewayNotificationsMixin:
+             if getattr(source, "message_id", None):
+                 from gateway.session_identity import replace_source
+                 source = replace_source(source, message_id=None)
++            if (adapter is self._adapters_for_profile(getattr(source, "profile", None)).get(Platform.RELAY)
++                    and getattr(source, "delivered_via_upstream_relay", False) is not True):
++                # The marker is wire-invisible, so a source rebuilt from sessions.json (any restart)
++                # or from the session key has lost it, and on a relay-only gateway
++                # ``_delivery_adapter_for`` then finds no adapter for the turn's sends. This event
++                # is handed to the relay adapter itself: say so, on a copy (the stored origin stays).
++                from gateway.session_identity import replace_source
++                source = replace_source(source, delivered_via_upstream_relay=True)
+             synth_event = MessageEvent(
+                 text=synth_text, message_type=MessageType.TEXT, source=source, internal=True,
+                 metadata=metadata,
+diff --git a/tests/gateway/test_relay_only_async_delegation_delivery.py b/tests/gateway/test_relay_only_async_delegation_delivery.py
+new file mode 100644
+index 000000000000..7f8e454fc733
+--- /dev/null
++++ b/tests/gateway/test_relay_only_async_delegation_delivery.py
+@@ -0,0 +1,298 @@
++"""A gateway whose ONLY adapter is the relay still delivers an async-delegation result.
++
++Kinerary companions dial the relay with no ``GATEWAY_RELAY_PLATFORMS``, so the transport's
++identity set is the generic ``("relay", "")`` while the connector's handshake descriptor names the
++platform it carries (``telegram``; WhatsApp chats arrive as ``telegram`` with ``wa_<hash>@g`` /
++``@p`` chat ids). Inbound events are stamped ``delivered_via_upstream_relay=True`` — a marker that
++is deliberately wire-invisible — so a source REBUILT from ``sessions.json`` (after any restart) or
++from the session key has lost it. Two things then failed, silently:
++
++* ``RelayAdapter.fronts_platform("telegram")`` was False (identities are only ``relay``), so
++  ``resolve_delivery_transport`` found no transport, ``_completion_delivery_ready`` returned False
++  without claiming the row, and the watcher requeued it forever: ``delivery_state='pending'``,
++  ``delivery_attempts=0``, nothing in any log.
++* Had the injection been accepted, the synthetic event's source carried no relay provenance, so
++  ``_delivery_adapter_for(source)`` (every send, stream consumer and run-generation bind in the
++  turn) resolved to no adapter on a relay-only gateway.
++
++``test_unfronted_platform_is_not_hijacked`` pins the other side: the relay may not take a platform
++its connector does not carry.
++"""
++
++import asyncio
++import threading
++import time
++from collections import OrderedDict
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++
++from gateway.config import GatewayConfig, Platform, PlatformConfig
++from gateway.platforms.event import MessageEvent
++from gateway.relay.adapter import RelayAdapter
++from gateway.relay.descriptor import CONTRACT_VERSION, CapabilityDescriptor
++from gateway.run import GatewayRunner
++from gateway.session import SessionSource, build_session_key
++from tools import async_delegation as delegation
++
++
++def _descriptor(platform="telegram"):
++    return CapabilityDescriptor(
++        contract_version=CONTRACT_VERSION, platform=platform, label=platform.capitalize(),
++        max_message_length=4096, supports_draft_streaming=False, supports_edit=True,
++        supports_threads=True, markdown_dialect="markdown_v2", len_unit="utf16",
++    )
++
++
++class _Transport:
++    """The identity set a Kinerary companion dials with: the generic relay identity only."""
++
++    def __init__(self, identities=(("relay", ""),)):
++        self._identities = list(identities)
++        self.sent = []
++
++    def set_inbound_handler(self, handler):
++        pass
++
++    async def send_outbound(self, action, *, platform=None):
++        self.sent.append((action, platform))
++        return {"success": True, "message_id": "m1"}
++
++
++def _relay(*, platform="telegram", identities=(("relay", ""),)):
++    relay = RelayAdapter(PlatformConfig(enabled=True), _descriptor(platform), transport=_Transport(identities))
++    received = []
++
++    async def handler(event):
++        received.append(event)
++        return None
++
++    relay.set_message_handler(handler)
++    relay.received = received
++    return relay
++
++
++@pytest.fixture(autouse=True)
++def _isolated_ledger(tmp_path, monkeypatch):
++    """The durable ledger is ``<HERMES_HOME>/state.db``: keep it in tmp state."""
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    monkeypatch.setattr(delegation, "_offered", set(), raising=False)
++
++
++def _runner(relay):
++    runner = object.__new__(GatewayRunner)
++    runner._running = True
++    runner.adapters = {Platform.RELAY: relay}
++    runner.config = GatewayConfig(platforms={Platform.RELAY: PlatformConfig(enabled=True)})
++    runner.session_store = SimpleNamespace(_ensure_loaded=lambda: None, _entries={})
++    # The spawning session is live (not ended), as in the failing rows.
++    runner._session_db = SimpleNamespace(get_session=AsyncMock(return_value={"id": "parent", "ended_at": None}))
++    runner._session_source_cache = {}
++    runner._completion_delivery_lock = threading.Lock()
++    runner._completion_deliveries_inflight = set()
++    runner._completion_deliveries_delivered = OrderedDict()
++    runner._completion_delivery_retention = 2048
++    runner._background_tasks = set()
++    return runner
++
++
++# The two live shapes: a Telegram DM (numeric chat id) and a WhatsApp group the connector
++# presents as a telegram "group" with a wa_ alias.
++_CHATS = {
++    "telegram-dm": dict(chat_id="123456789", chat_type="dm", user_id="123456789"),
++    "whatsapp-group": dict(chat_id="wa_5f2c9d1e7a@g", chat_type="group", user_id="wa_9b1d3c@p"),
++}
++
++
++def _live_source(shape):
++    return SessionSource(platform=Platform.TELEGRAM, delivered_via_upstream_relay=True, **_CHATS[shape])
++
++
++def _persisted_entry(runner, shape, *, restored):
++    """The session-store entry a live turn created; ``restored`` re-reads its origin the way a
++    gateway restart does (``to_dict``/``from_dict`` drops the wire-invisible relay marker)."""
++    origin = _live_source(shape)
++    if restored:
++        origin = SessionSource.from_dict(origin.to_dict())
++        assert origin.delivered_via_upstream_relay is False
++    key = build_session_key(origin)   # group keys carry the author: ...:group:<chat>:<user>
++    entry = SimpleNamespace(origin=origin, session_key=key, session_id="parent", transport_profile=None)
++    runner.session_store._entries[key] = entry
++    return entry
++
++
++def _pending(entry, name):
++    evt = {"type": "async_delegation", "session_key": entry.session_key, "delegation_id": name,
++           "parent_session_id": entry.session_id, "summary": name, "status": "completed",
++           "dispatched_at": time.time()}
++    delegation._persist_dispatch(evt)
++    delegation._persist_completion(evt, {"status": "completed", "summary": name})
++    return evt
++
++
++def _row(name):
++    row = delegation.get_durable_delegation(name)
++    return row["delivery_state"], row["delivery_attempts"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("restored", [True, False], ids=["origin-restored", "origin-live"])
++@pytest.mark.parametrize("shape", list(_CHATS))
++async def test_relay_only_gateway_delivers_async_completion(shape, restored):
++    """The durable row is claimed, the relay adapter admits the wake, and the row is acknowledged."""
++    relay = _relay()
++    runner = _runner(relay)
++    entry = _persisted_entry(runner, shape, restored=restored)
++    name = f"relay-only-{shape}-{'restored' if restored else 'live'}"
++    evt = _pending(entry, name)
++
++    assert await runner._deliver_async_delegation_group([evt]) is True, (
++        "async completion was not delivered on a relay-only gateway; the durable row is "
++        f"{_row(name)} (pending/0 is the quiet never-claimed shape)")
++    assert _row(name) == ("delivered", 1)
++
++    while relay._background_tasks:
++        await asyncio.gather(*list(relay._background_tasks))
++        await asyncio.sleep(0)
++    assert len(relay.received) == 1
++    woke = relay.received[0]
++    assert woke.internal is True and name in woke.text
++    assert woke.source.chat_id == _CHATS[shape]["chat_id"]
++    # Routed on the LOGICAL platform, exactly as the inbound was: the session key must still match.
++    assert woke.source.platform == Platform.TELEGRAM
++    # Every send, stream consumer and run-generation bind in the turn asks this question.
++    assert runner._delivery_adapter_for(woke.source) is relay
++
++
++@pytest.mark.asyncio
++async def test_restored_origin_in_the_session_store_is_not_mutated():
++    """The relay provenance goes on the synthetic event's COPY, never on the stored origin."""
++    relay = _relay()
++    runner = _runner(relay)
++    entry = _persisted_entry(runner, "telegram-dm", restored=True)
++    stored = entry.origin
++    assert await runner._deliver_async_delegation_group([_pending(entry, "relay-only-no-mutation")]) is True
++    assert stored.delivered_via_upstream_relay is False
++    assert runner.session_store._entries[entry.session_key].origin is stored
++
++
++@pytest.mark.asyncio
++async def test_unfronted_platform_is_not_hijacked():
++    """A relay that carries telegram does not become the transport for discord."""
++    relay = _relay()
++    runner = _runner(relay)
++    evt = {"type": "async_delegation", "delegation_id": "relay-only-discord", "status": "completed",
++           "session_key": "agent:main:discord:dm:777:888", "platform": "discord", "chat_type": "dm",
++           "chat_id": "777", "summary": "x"}
++    assert await runner._inject_watch_notification("[x]", evt) is False
++    assert not relay.received
++
++
++@pytest.mark.parametrize("identities", [
++    [("slack", "bot-1")],                    # an explicit set is the connector's own statement
++    [("slack", "bot-1"), ("relay", "")],
++    [],                                      # no identities at all
++])
++def test_explicit_identities_are_not_widened(identities):
++    """The handshake descriptor only counts when the gateway dialled the generic identity alone."""
++    relay = _relay(identities=identities)
++    assert relay.fronts_platform("telegram") is False
++
++
++def test_generic_identity_fronts_the_descriptor_platform_only():
++    relay = _relay()
++    assert relay.fronts_platform("telegram") is True
++    assert relay.fronts_platform(Platform.TELEGRAM) is True
++    for other in ("discord", "slack", "whatsapp", "", None):
++        assert relay.fronts_platform(other) is False
++
++
++def test_generic_descriptor_fronts_nothing():
++    """Before the handshake the placeholder descriptor says ``relay``: nothing is fronted yet."""
++    assert _relay(platform="relay").fronts_platform("telegram") is False
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("chat_id", ["123456789", "wa_5f2c9d1e7a@g"])
++async def test_cron_origin_target_resolves_to_the_relay(chat_id):
++    """``deliver: origin`` on a relay-only gateway: the cron lane resolves through the same
++    ``resolve_delivery_transport`` and sends over the relay with the logical platform."""
++    from cron.scheduler_delivery import _resolve_target_transport
++
++    relay = _relay()
++    config = GatewayConfig(platforms={Platform.RELAY: PlatformConfig(enabled=True)})
++    job = {"id": "brief"}
++    target = {"platform": "telegram", "chat_id": chat_id, "thread_id": None}
++    resolved, error = _resolve_target_transport(
++        job, Platform.TELEGRAM, "telegram", target, {Platform.RELAY: relay}, config)
++    assert error is None, error
++    transport, _pconfig, runtime_adapter, _adapters = resolved
++    assert transport.is_relay and runtime_adapter is relay
++
++    result = await transport.send(Platform.TELEGRAM, chat_id, "good morning", {"job_id": "brief"})
++    assert getattr(result, "success", None) is True
++    action, platform = relay._transport.sent[-1]
++    assert (action["op"], action["chat_id"], platform) == ("send", chat_id, "telegram")
++
++# --- cron: the scheduler runs inside the gateway process, next to the live relay adapter ---------
++
++@pytest.fixture
++def live_gateway(monkeypatch):
++    """A relay-only gateway process: ``gateway.run._gateway_runner_ref`` names a runner whose only
++    adapter is the relay, and the gateway config carries no telegram block."""
++    relay = _relay()
++    runner = _runner(relay)
++    monkeypatch.setattr("gateway.run._gateway_runner_ref", lambda: runner)
++    # A relay with a dial URL counts as a connected platform; telegram has no block at all.
++    config = GatewayConfig(platforms={Platform.RELAY: PlatformConfig(enabled=True, extra={"relay_url": "ws://relay.invalid"})})
++    monkeypatch.setattr("gateway.config.load_gateway_config", lambda *a, **k: config)
++    return relay
++
++
++@pytest.mark.parametrize("deliver", ["telegram:123456789", "telegram:wa_5f2c9d1e7a@g", "origin,telegram:123456789"])
++def test_cron_preflight_does_not_block_the_relay_carried_platform(live_gateway, deliver):
++    """``[blocked_config] delivery platform 'telegram' has no gateway credentials configured``:
++    the preflight asked the env for the relay's fronted platforms and the env is empty."""
++    from cron.scheduler_preflight import _preflight_check_delivery
++
++    assert _preflight_check_delivery({"id": "brief", "deliver": deliver}) is None
++
++
++def test_cron_preflight_still_blocks_a_platform_the_relay_does_not_carry(live_gateway):
++    from cron.scheduler_preflight import _preflight_check_delivery
++
++    assert "discord" in (_preflight_check_delivery({"id": "brief", "deliver": "discord:42"}) or "")
++
++
++def test_fronted_set_is_empty_without_a_gateway_runner(monkeypatch):
++    """A standalone process (CLI, worker) has no live adapter to ask; the env answer stands."""
++    from gateway.relay import relay_fronted_platforms
++
++    monkeypatch.delenv("GATEWAY_RELAY_PLATFORMS", raising=False)
++    monkeypatch.setattr("gateway.run._gateway_runner_ref", lambda: None)
++    assert relay_fronted_platforms() == set()
++
++
++@pytest.mark.parametrize("deliver, chat", [
++    ("origin", "123456789"), ("telegram:123456789", "123456789"), ("origin", "wa_5f2c9d1e7a@p"),
++])
++def test_cron_deliver_result_sends_through_the_relay(live_gateway, deliver, chat):
++    """``_deliver_result`` as the gateway's own scheduler calls it (live adapters + running loop):
++    ``deliver: origin`` and an explicit ``telegram:<id>`` both go out over the relay adapter."""
++    import threading
++    from cron.scheduler_delivery import _deliver_result
++
++    relay = live_gateway
++    loop = asyncio.new_event_loop()
++    thread = threading.Thread(target=loop.run_forever, daemon=True)
++    thread.start()
++    job = {"id": "brief", "name": "morning brief", "deliver": deliver,
++           "origin": {"platform": "telegram", "chat_id": chat, "chat_type": "dm", "user_id": chat}}
++    try:
++        error = _deliver_result(job, "good morning", adapters={Platform.RELAY: relay}, loop=loop)
++    finally:
++        loop.call_soon_threadsafe(loop.stop)
++        thread.join(5)
++    assert error is None, error
++    assert [(a["op"], a["chat_id"], p) for a, p in relay._transport.sent] == [("send", chat, "telegram")]
