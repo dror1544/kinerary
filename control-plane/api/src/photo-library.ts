@@ -101,6 +101,8 @@ const ALBUM_MAX_BYTES = 32 * 1024 * 1024;
 
 /** The permission Kinerary needs and checks for first: it reads back the albums it made. */
 const REQUIRED_PERMISSION = "album.read";
+/** What copying a photo and writing its story uses, in the order a person is told about a gap (sharedLink.* only add the album link). */
+const COPY_PERMISSIONS = ["asset.upload", "album.read", "album.create", "albumAsset.create", "asset.update"] as const;
 
 function permissionNamed(body: Buffer, apiKey: string): string {
   try {
@@ -209,7 +211,23 @@ export function createImmichAdapter(input: { serverUrl: string; apiKey: string; 
         if (albums.status === 200) {
           let list = false;
           try { list = Array.isArray(JSON.parse(albums.body.toString("utf8"))); } catch { list = false; }
-          return list ? { ok: true } : { ok: false, code: "not_immich" };
+          if (!list) return { ok: false, code: "not_immich" };
+          // The key's own list of what it may do (Immich: GET /api/api-keys/me, which a key may always read about itself): a key
+          // missing something the copy needs is refused now, by name, not on the first photo. An Immich that does not answer it
+          // is trusted as before. Share links are optional (no link is made without them), so they are not required here.
+          const own = await guardedFetch(at("/api/api-keys/me"), { headers: { accept: "application/json", "x-api-key": input.apiKey } }, input.guard);
+          if (own.status === 200) {
+            let granted: string[] | null = null;
+            try {
+              const parsed = (JSON.parse(own.body.toString("utf8")) as { permissions?: unknown }).permissions;
+              if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) granted = parsed as string[];
+            } catch { granted = null; }
+            if (granted && !granted.includes("all")) {
+              const missing = COPY_PERMISSIONS.find((name) => !granted!.includes(name));
+              if (missing) return { ok: false, code: "key_lacks_permission", permission: missing };
+            }
+          }
+          return { ok: true };
         }
         if (albums.status === 401) return { ok: false, code: "invalid_key" };
         if (albums.status === 403) return { ok: false, code: "key_lacks_permission", permission: permissionNamed(albums.body, input.apiKey) };

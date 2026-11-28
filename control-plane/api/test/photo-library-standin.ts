@@ -25,6 +25,8 @@ export interface ImmichStandIn {
   assets: Map<string, StandInAsset>;
   links: StandInLink[];
   validKeys: Set<string>;
+  /** What `GET /api/api-keys/me` says a key may do; a key not listed gets 404 (an Immich that does not answer it). */
+  keyPermissions: Map<string, string[]>;
   /** Answers instead of the normal one: `(method, path) => status` (0 or undefined = normal). */
   override: (method: string, path: string, key: string | undefined) => number | undefined | Promise<number | undefined>;
   /** Another account's album, which Kinerary must never read the contents of. */
@@ -66,7 +68,7 @@ function parseMultipart(body: Buffer, contentType: string): { fields: Record<str
 
 export async function startImmichStandIn(): Promise<ImmichStandIn> {
   const stand: ImmichStandIn = {
-    url: "", hits: [], albums: new Map(), assets: new Map(), links: [], validKeys: new Set(),
+    url: "", hits: [], albums: new Map(), assets: new Map(), links: [], validKeys: new Set(), keyPermissions: new Map(),
     override: () => undefined,
     seedForeignAlbum(name, description = "my own album") {
       const album: StandInAlbum = { id: `alb-${randomBytes(6).toString("hex")}`, albumName: name, description, createdAt: "2020-01-01T00:00:00Z", assetIds: [] };
@@ -114,6 +116,10 @@ export async function startImmichStandIn(): Promise<ImmichStandIn> {
     const type = String(req.headers["content-type"] ?? "");
     if (type.startsWith("application/json") && raw.length) hit.json = JSON.parse(raw.toString("utf8"));
 
+    if (path === "/api/api-keys/me" && method === "GET") {
+      const permissions = stand.keyPermissions.get(key);
+      return permissions ? answer(res, 200, { name: "stand-in", permissions }, key) : answer(res, 404, { message: "Not found", statusCode: 404 }, key);
+    }
     if (path === "/api/albums" && method === "GET") return answer(res, 200, [...stand.albums.values()].map((a) => albumView(a, false)), key);
     if (path === "/api/albums" && method === "POST") {
       const body = hit.json as { albumName: string; description?: string };

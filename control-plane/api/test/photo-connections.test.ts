@@ -230,7 +230,7 @@ test("AC-1: a valid address and key make an active connection, the key sealed, a
       lastCheckedAt: "string", lastErrorCode: null,
     });
     // Ping without a key, then the albums with it, in the header and nowhere else.
-    assert.deepEqual(immichHits, [{ method: "GET", path: "/api/server/ping", key: undefined }, { method: "GET", path: "/api/albums", key: GOOD }]);
+    assert.deepEqual(immichHits, [{ method: "GET", path: "/api/server/ping", key: undefined }, { method: "GET", path: "/api/albums", key: GOOD }, { method: "GET", path: "/api/api-keys/me", key: GOOD }]);
     const [row] = await rowsOf(ids.alice);
     assert.equal(row.status, "active");
     assert.equal(row.credential_key_id, credentialKeyId(sealingKey));
