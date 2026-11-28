@@ -3184,10 +3184,63 @@ app.post('/api/bookings/:id/confirmation', organizerOrAgentRequired, (req, res, 
   res.json({ ok: true, conf_file: req.file.filename });
 });
 
-function protectedDocumentResponse(res, filePath, disposition = 'attachment') {
-  let stat;
-  try { stat = fs.statSync(filePath); } catch { return res.status(404).json({ error: 'not found' }); }
-  if (!stat.isFile()) return res.status(404).json({ error: 'not found' });
+// Does `file` sit in the directory the route meant to serve from? A document directory is written by whoever fills the trip
+// store, so neither the file nor the directory above it is trusted to stay inside the trip: `documents -> <another directory>`
+// would pass a check on the file alone, because the open of the last component never sees the link. So:
+//   - the intended directory (`root`) must itself be a real directory, not a link. Its parents are the deployment's own mounts
+//     and may be links (a temp dir on macOS, a bind mount), which realpath resolves;
+//   - the directory the file is really in must be that directory, or under it when the route serves a tree (`nested`, the site
+//     directory). A link between two directories inside the site that stays inside it is fine; one that leaves it is not.
+// This is checked before the open and not atomically with it: the only writer to these directories is the worker that fills
+// them, and the file itself is opened O_NOFOLLOW, so a swap in the gap cannot turn the last component into a link.
+function documentDirIsIntended(file, root, { nested = false } = {}) {
+  try {
+    // path.resolve first: lstat on `documents/` (a trailing slash, as an env var may carry) resolves the link and reports a
+    // directory, so the link check would pass for exactly the case it exists for.
+    if (!nested && fs.lstatSync(path.resolve(root)).isSymbolicLink()) return false;
+    const intended = fs.realpathSync(root);
+    const actual = fs.realpathSync(path.dirname(file));
+    return actual === intended || (nested && actual.startsWith(intended.endsWith(path.sep) ? intended : intended + path.sep));
+  } catch { return false; }
+}
+
+// A regular file that is not a link, in the directory it was meant to be in. lstat, not stat: a link is never chosen.
+// A hard link (st_nlink > 1) is deliberately accepted: trips provisioned before #706 have each document hard-linked from the
+// control plane's store, and refusing them would break those live trips' documents. A hard link cannot leave the filesystem
+// and only someone who can already write the store can make one.
+function isPlainDocument(file, root, options) {
+  try { return fs.lstatSync(file).isFile() && documentDirIsIntended(file, root, options); } catch { return false; }
+}
+
+// The one place a document leaves the server. `root` is the directory the caller meant to serve from, and every caller names
+// one: a document never reaches the client from anywhere it did not choose. With `nested` the file may be anywhere under root.
+function protectedDocumentResponse(res, filePath, disposition = 'attachment', { root, nested = false } = {}) {
+  if (typeof root !== 'string' || root === '') throw new Error('protectedDocumentResponse needs the directory it serves from');
+  const notFound = () => res.status(404).json({ error: 'not found' });
+  if (!documentDirIsIntended(filePath, root, { nested })) {
+    // Silence here would hide a deployment whose document directory is a link (every document would 404 with nothing to read).
+    // The path goes to the server log only, never into the response.
+    console.error(`document refused (not in its directory): ${filePath}`);
+    return notFound();
+  }
+  // O_NOFOLLOW: a link as the last component fails with ELOOP instead of being followed. O_NONBLOCK so that a FIFO planted
+  // in the store cannot hold the request open waiting for a writer; it does nothing to a regular file.
+  let fd;
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK || 0));
+  } catch (error) {
+    if (error.code === 'ELOOP') console.error(`document refused (a link): ${filePath}`);
+    if (['ENOENT', 'ELOOP', 'ENOTDIR'].includes(error.code)) return notFound();
+    // A mode the site's uid cannot read, a store that went away: one request fails, never the path or errno in the body.
+    console.error(`document read failed (${error.code || 'error'}): ${filePath}`);
+    return res.status(500).json({ error: 'could not read the document' });
+  }
+  try {
+    if (!fs.fstatSync(fd).isFile()) { fs.closeSync(fd); return notFound(); }
+  } catch {
+    try { fs.closeSync(fd); } catch { /* already closed */ }
+    return res.status(500).json({ error: 'could not read the document' });
+  }
   const filename = path.basename(filePath).replace(/["\\\x00-\x1f\x7f]/g, '_');
   // HTTP header values must be ASCII. Keep a conservative fallback for older
   // clients and preserve the original Unicode name through RFC 5987 encoding.
@@ -3220,7 +3273,8 @@ function protectedDocumentResponse(res, filePath, disposition = 'attachment') {
   // A file that stat()s as a file can still fail to open (a mode the site's uid cannot read, a store that went away) or fail
   // part-way. An unhandled 'error' event on a stream exits the whole process, so every request on the trip answered 502 until
   // the container restarted (first vm-container run, 2026-11-28). Answer the one request; never put the path or errno in it.
-  const stream = fs.createReadStream(filePath);
+  // Streamed from the descriptor that was checked, never re-opened by name; autoClose releases it on end, error and destroy.
+  const stream = fs.createReadStream(null, { fd });
   stream.on('error', (error) => {
     console.error(`document read failed (${error.code || 'error'}): ${filePath}`);
     if (res.headersSent) return res.destroy();
@@ -3249,28 +3303,30 @@ const TRIP_DOCUMENT_DIRS = [
 function tripDocumentPath(file) {
   for (const dir of TRIP_DOCUMENT_DIRS) {
     const candidate = path.join(dir, file);
-    try { if (fs.statSync(candidate).isFile()) return candidate; } catch { /* not in this one */ }
+    if (isPlainDocument(candidate, dir)) return candidate;
   }
   return null;
 }
 
+// Where a stored confirmation is, with the directory it was found in (protectedDocumentResponse refuses a file that is not
+// really in it). A link is never chosen; when nothing matches, the first candidate is returned and answers 404.
 function confirmationPath(filename, { staticOnly = false } = {}) {
   const safeName = path.basename(filename);
-  const candidates = staticOnly
-    ? [path.join(STATIC_CONFIRMATIONS_DIR, safeName)]
+  const candidates = (staticOnly
+    ? [STATIC_CONFIRMATIONS_DIR]
     // TRIP_DIR/documents holds the source documents a provisioned trip was
     // built from, under content-addressed names — see documents.json.
-    : [path.join(CONF_DIR, safeName), ...TRIP_DOCUMENT_DIRS.map((dir) => path.join(dir, safeName)), path.join(STATIC_CONFIRMATIONS_DIR, safeName)];
-  return candidates.find(candidate => {
-    try { return fs.statSync(candidate).isFile(); } catch { return false; }
-  }) || candidates[0];
+    : [CONF_DIR, ...TRIP_DOCUMENT_DIRS, STATIC_CONFIRMATIONS_DIR]
+  ).map((root) => ({ file: path.join(root, safeName), root }));
+  return candidates.find(({ file, root }) => isPlainDocument(file, root)) || candidates[0];
 }
 
 // One authenticated endpoint serves both files uploaded through the booking
 // form and older/seed files stored under site/confirmations. This lets every
 // UI call site use the same Authorization-header blob flow.
 app.get('/api/bookings/confirmation/:fn', authRequired, (req, res) => {
-  return protectedDocumentResponse(res, confirmationPath(req.params.fn), 'inline');
+  const { file, root } = confirmationPath(req.params.fn);
+  return protectedDocumentResponse(res, file, 'inline', { root });
 });
 
 // The source documents a provisioned trip was built from, and what each one
@@ -3309,10 +3365,14 @@ app.get('/api/trip-documents', authRequired, (_req, res) => {
 
 // Preserve old bookmarks/links, but route them through the same authentication
 // boundary instead of allowing Nginx to read the files from disk directly.
-app.get('/confirmations/view/:fn', authRequired, (req, res) =>
-  protectedDocumentResponse(res, confirmationPath(req.params.fn, { staticOnly: true }), 'inline'));
-app.get('/confirmations/:fn', authRequired, (req, res) =>
-  protectedDocumentResponse(res, confirmationPath(req.params.fn, { staticOnly: true }), 'attachment'));
+app.get('/confirmations/view/:fn', authRequired, (req, res) => {
+  const { file, root } = confirmationPath(req.params.fn, { staticOnly: true });
+  return protectedDocumentResponse(res, file, 'inline', { root });
+});
+app.get('/confirmations/:fn', authRequired, (req, res) => {
+  const { file, root } = confirmationPath(req.params.fn, { staticOnly: true });
+  return protectedDocumentResponse(res, file, 'attachment', { root });
+});
 
 const pkpassUpload = multer({
   storage: multer.diskStorage({
@@ -3331,7 +3391,7 @@ app.post('/api/bookings/:id/wallet-apple', organizerOrAgentRequired, pkpassUploa
 
 app.get('/api/bookings/wallet-apple/:fn', authRequired, (req, res) => {
   const fn = path.basename(req.params.fn);
-  return protectedDocumentResponse(res, path.join(CONF_DIR, fn), 'attachment');
+  return protectedDocumentResponse(res, path.join(CONF_DIR, fn), 'attachment', { root: CONF_DIR });
 });
 
 // ── PHASE PLAN ITEMS ──────────────────────────────────────────────────────────
@@ -5241,7 +5301,7 @@ app.get(/^\/(?!api\/|confirmations\/).+\.(?:md|txt|rtf|pdf|doc|docx|xls|xlsx|ppt
   const siteRoot = path.resolve(SITE_DIR);
   const filePath = path.resolve(siteRoot, decodedPath.replace(/^\/+/, ''));
   if (!filePath.startsWith(siteRoot + path.sep)) return res.status(400).json({ error: 'invalid path' });
-  return protectedDocumentResponse(res, filePath, 'attachment');
+  return protectedDocumentResponse(res, filePath, 'attachment', { root: siteRoot, nested: true });
 });
 
 // Catches what body-parser throws on a still-too-large or malformed body
