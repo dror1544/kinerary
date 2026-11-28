@@ -14,8 +14,8 @@ const base = {
   nextAction: "view_status", interview: null, provisioning: null, runtimeReady: false, invites: [], members: [],
   permissions: { role: "owner", dashboard: true, runtime: true, invite: true, requestProvisioning: true },
 };
-type View = { syncEnabled: boolean; library: { id: string; service: "immich" | "google_photos"; serverHost?: string } | null };
-const withImmich = (over: Partial<View> = {}): View => ({ syncEnabled: true, library: { id: "phc_aaaaaaaaaaaaaaaa", service: "immich", serverHost: "photos.example.com" }, ...over });
+type View = { syncEnabled: boolean; switchEnabled: boolean; library: { id: string; service: "immich" | "google_photos"; serverHost?: string } | null };
+const withImmich = (over: Partial<View> = {}): View => ({ syncEnabled: true, switchEnabled: true, library: { id: "phc_aaaaaaaaaaaaaaaa", service: "immich", serverHost: "photos.example.com" }, ...over });
 const LABEL = "Copy this trip's photos to my photo library";
 
 type Call = { call: string; body?: string; headers: Headers };
@@ -77,7 +77,7 @@ describe("Trip photo library section (#699 S2c)", () => {
   });
 
   it("3. with no library, says photos stay on the trip site and the owner connects one on My trips (a link for the owner)", async () => {
-    mount({ view: { syncEnabled: true, library: null } });
+    mount({ view: { syncEnabled: true, switchEnabled: true, library: null } });
     const box = await section();
     await within(box).findByRole("switch", { name: LABEL });
     expect(box.textContent).toMatch(/no working photo library/i);
@@ -99,7 +99,7 @@ describe("Trip photo library section (#699 S2c)", () => {
   });
 
   it("4b. a non-owner organizer with no library is told the owner connects one on My trips, and is given no link to do it", async () => {
-    mount({ view: { syncEnabled: true, library: null }, trip: { permissions: { ...base.permissions, role: "organizer", requestProvisioning: false } } });
+    mount({ view: { syncEnabled: true, switchEnabled: true, library: null }, trip: { permissions: { ...base.permissions, role: "organizer", requestProvisioning: false } } });
     const box = await section();
     await within(box).findByRole("switch", { name: /Copy this trip's photos to/ });
     expect(box.textContent).toMatch(/photos stay on the trip site only/i);
@@ -126,6 +126,17 @@ describe("Trip photo library section (#699 S2c)", () => {
     expect(JSON.parse(put.body!)).toEqual({ syncEnabled: false });
     expect(put.headers.get("X-CSRF-Token")).toBe("csrf-test-token");
     expect(box.textContent).toMatch(/off/i);
+  });
+
+  it("5b. a trip whose photo_library switch is off says so, disables the setting and sends nothing", async () => {
+    const { calls } = mount({ view: withImmich({ switchEnabled: false }) });
+    const box = await section();
+    expect(within(box).getByText(/not turned on for this trip yet/i)).toBeInTheDocument();
+    expect(within(box).getByText("Not available yet")).toBeInTheDocument();
+    const toggle = within(box).getByRole("switch");
+    expect(toggle).toBeDisabled();
+    fireEvent.click(toggle);
+    expect(puts(calls)).toEqual([]);
   });
 
   it("6. turning it back on sends { syncEnabled: true }", async () => {

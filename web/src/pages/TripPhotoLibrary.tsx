@@ -69,14 +69,19 @@ export function TripPhotoLibrary({ trip }: { trip: TripSummary }) {
           <div className="trip-photo-switch">
             <label>
               <input
-                type="checkbox" role="switch" checked={data.syncEnabled} disabled={save.isPending}
+                type="checkbox" role="switch" checked={data.syncEnabled} disabled={save.isPending || !data.switchEnabled}
                 aria-describedby={`photo-library-note-${trip.id}`}
                 onChange={() => { save.reset(); save.mutate(!data.syncEnabled); }}
               />
               <span>{label}</span>
             </label>
-            <strong className={`status-chip trip-photo-state${data.syncEnabled ? " trip-photo-state-on" : ""}`} role="status">{save.isPending ? "Saving…" : data.syncEnabled ? "On" : "Off"}</strong>
+            <strong className={`status-chip trip-photo-state${data.syncEnabled ? " trip-photo-state-on" : ""}`} role="status">{save.isPending ? "Saving…" : !data.switchEnabled ? "Not available yet" : data.syncEnabled ? "On" : "Off"}</strong>
           </div>
+          {!data.switchEnabled && (
+            <p className="notice" role="status">
+              Copying photos to a photo library is not turned on for this trip yet. Its photos stay on the trip site, and nothing is copied until it is.
+            </p>
+          )}
           {data.library
             ? (
               <p className={`trip-photo-library photo-service-${data.library.service}`}>

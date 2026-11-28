@@ -44,6 +44,8 @@ function sentenceFor(code: string, detail: { permission?: string; field?: string
     case "NOT_FOUND": return "This connection is no longer there. The list has been refreshed.";
     case "credential_unreadable": case "credential_key_invalid": case "credential_key_unresolved": case "credential_key_rotated":
       return "Kinerary can no longer read the key it kept for this library. Reconnect it with a new key.";
+    case "no_public_address": return "Kinerary cannot make a share link for an album because no public address is set. Reconnect and add the public address.";
+    case "key_lacks_share_permission": return "The key cannot make share links. Make a new key in Immich that allows creating shared links, then reconnect.";
     case "not_supported": return "This library cannot be tested yet.";
     case "ACCOUNT_SIGN_IN_REQUIRED": return "Sign in with your password to do this.";
     case "RATE_LIMITED": return "Too many requests. Please wait a minute and try again.";

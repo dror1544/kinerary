@@ -335,10 +335,11 @@ export const setDefaultPhotoConnection = (id: string) =>
 export const disconnectPhotoConnection = (id: string) =>
   api<unknown>(photoConnectionPath(id), { method: "DELETE" }).then((value) => photoConnectionsSchema.parse(value).connections);
 
-/** A trip's photo-copying setting (#699 S2a): whether the trip copies its photos, and which library (its OWNER's, never the asker's). No credential is in it. */
-export type TripPhotoLibrary = { syncEnabled: boolean; library: { id: string; service: "immich" | "google_photos"; serverHost?: string } | null };
+/** A trip's photo-copying setting (#699 S2a): whether the trip copies its photos, whether the `photo_library` feature is switched on for the trip at all, and which library (its OWNER's, never the asker's). No credential is in it. */
+export type TripPhotoLibrary = { syncEnabled: boolean; switchEnabled: boolean; library: { id: string; service: "immich" | "google_photos"; serverHost?: string } | null };
 const tripPhotoLibrarySchema: z.ZodType<TripPhotoLibrary> = z.object({
   syncEnabled: z.boolean(),
+  switchEnabled: z.boolean(),
   library: z.object({ id: z.string(), service: z.enum(["immich", "google_photos"]), serverHost: z.string().optional() }).nullable(),
 });
 const tripPhotoLibraryPath = (tripId: string) => `/v1/trips/${encodeURIComponent(tripId)}/photo-library`;

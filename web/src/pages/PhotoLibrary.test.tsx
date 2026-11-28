@@ -296,6 +296,13 @@ describe("Photo library section (#699 S1b)", () => {
     expectKeyGone();
   });
 
+  it("4a. a connection that cannot make share links says why in words, never the raw code", async () => {
+    mount({ list: [immich({ lastErrorCode: "no_public_address" })] });
+    const box = await section();
+    expect(await within(box).findByText(/no public address is set/i)).toBeInTheDocument();
+    expect(box.textContent).not.toContain("no_public_address");
+  });
+
   it("4b. an active connection whose last check could not reach Immich is a last-check line, not a reconnect", async () => {
     mount({ list: [immich({ lastErrorCode: "unreachable" })] });
     const box = await section();
