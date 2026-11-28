@@ -21,7 +21,8 @@ import { groupAddUrl } from "./companion-intro.js";
 import { leaveClosedTelegramGroup, listTelegramGroups, ownerHasLiveTelegramLink, removeTelegramGroup } from "./telegram-group-codes.js";
 import { structuredLog } from "./redaction.js";
 import {
-  NOT_CONFIGURED as PHOTO_NOT_CONFIGURED, connectImmich, disconnectConnection, listConnections, setDefaultConnection, testConnection,
+  NOT_CONFIGURED as PHOTO_NOT_CONFIGURED, connectImmich, disconnectConnection, getTripPhotoLibrary, listConnections, setDefaultConnection,
+  setTripPhotoLibrary, testConnection,
   type PhotoLibrarySettings,
 } from "./photo-library.js";
 import {
@@ -1464,6 +1465,30 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     if (!user) return;
     if (!deps.photoLibrary) return reply.code(PHOTO_NOT_CONFIGURED.status).send(PHOTO_NOT_CONFIGURED.body);
     const out = await disconnectConnection(deps.db, user.id, (request.params as { id: string }).id);
+    return reply.code(out.status).send(out.body);
+  });
+
+  // A trip's photo-library setting (#699 S2a, AC-9/AC-10): is this trip's photo copying on, and which library it uses (its OWNER's
+  // default connection, never the caller's). Organizer-only through the dashboard session: the owner or an organizer with dashboard
+  // access; a member who is not one is refused 403; another account's trip and an unknown one are the same 404.
+  //   GET /v1/trips/:id/photo-library   200 { syncEnabled, switchEnabled, library: { id, service, serverHost? } | null }
+  //     (switchEnabled: the trip's `photo_library` feature switch, true only when it is on for this trip)
+  //   PUT /v1/trips/:id/photo-library   { syncEnabled: boolean }, nothing else; answers as GET does
+  app.get("/v1/trips/:id/photo-library", async (request, reply) => {
+    reply.header("cache-control", "private, no-store");
+    const user = await requireUser(request, reply, deps);
+    if (!user) return;
+    if (!deps.photoLibrary) return reply.code(PHOTO_NOT_CONFIGURED.status).send(PHOTO_NOT_CONFIGURED.body);
+    const out = await getTripPhotoLibrary(deps.db, user.id, (request.params as { id: string }).id);
+    return reply.code(out.status).send(out.body);
+  });
+
+  app.put("/v1/trips/:id/photo-library", async (request, reply) => {
+    reply.header("cache-control", "private, no-store");
+    const user = await requireMutation(request, reply, deps);
+    if (!user) return;
+    if (!deps.photoLibrary) return reply.code(PHOTO_NOT_CONFIGURED.status).send(PHOTO_NOT_CONFIGURED.body);
+    const out = await setTripPhotoLibrary(deps.db, user.id, (request.params as { id: string }).id, request.body);
     return reply.code(out.status).send(out.body);
   });
 

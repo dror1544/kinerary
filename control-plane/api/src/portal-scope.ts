@@ -115,6 +115,10 @@ export const PORTAL_SCOPE_POLICY: Readonly<Record<string, RouteScope>> = Object.
   "POST /v1/photo-connections/:id/test": "account",
   "PUT /v1/photo-connections/:id/default": "account",
   "DELETE /v1/photo-connections/:id": "account",
+  // Where a trip's photos go (#699 S2a): the setting decides whether the family's photos leave the site for the owner's library, so
+  // reading and changing it are a password or Google sign-in only, and the handler's own organizer gate decides the rest.
+  "GET /v1/trips/:id/photo-library": "account",
+  "PUT /v1/trips/:id/photo-library": "account",
 
   "DELETE /v1/account/telegram-links/:linkId": "link",
   // Restoring an Unlinked Telegram account without Telegram MINTS a way into the account, exactly like the
