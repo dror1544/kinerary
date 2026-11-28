@@ -831,12 +831,14 @@ ARCH_PROFILE="${KINERARY_ARCHITECTURE_PROFILE:-$REPO_ROOT/control-plane/deployme
 # rule docs/per-trip-gateway-architecture.md already states.
 enroll_relay() {
   local name="$1"
+  # Every refusal below says so on ONE fixed, greppable line. The verdict contract is unchanged: a refusal still
+  # returns 0 and the script still ends INSTALLED / ALREADY_PRESENT, so this line is the only trace.
+  relay_unenrolled() { printf 'companion-install-host: RELAY UNENROLLED %s: %s\n' "$1" "$2" >&2; }
   local profile_dir="$HOME/.hermes/profiles/$name"
   local env_file="$profile_dir/.env"
 
   if [ ! -f "$ARCH_PROFILE" ]; then
-    printf 'companion-install-host: no architecture profile at %s; %s left UNENROLLED (it would answer as the interviewer)\n' \
-      "$ARCH_PROFILE" "$name" >&2
+    relay_unenrolled "$name" "no architecture profile at $ARCH_PROFILE (it would answer as the interviewer)"
     return 0
   fi
 
@@ -871,15 +873,14 @@ PY
       *) key_hook="" ;;
     esac
     if [ -z "$key_hook" ]; then
-      printf 'companion-install-host: KINERARY_RELAY_GATEWAY_KEY_HOOK is not an absolute path to an executable file; %s left UNENROLLED\n' "$name" >&2
+      relay_unenrolled "$name" "KINERARY_RELAY_GATEWAY_KEY_HOOK is not an absolute path to an executable file"
       return 0
     fi
   fi
 
   # With a hook the shared secret is not what is written, so it need not be readable here.
   if [ -z "$relay_url" ] || { [ -z "$key_hook" ] && { [ -z "$secret_file" ] || [ ! -r "$secret_file" ]; }; }; then
-    printf 'companion-install-host: relay url/secret not resolvable from %s; %s left UNENROLLED\n' \
-      "$ARCH_PROFILE" "$name" >&2
+    relay_unenrolled "$name" "relay url/secret not resolvable from $ARCH_PROFILE"
     return 0
   fi
 
@@ -893,29 +894,44 @@ PY
   # this script does not know is the downgrade to avoid, and the relay refuses to
   # load such a profile anyway.
   #
-  # KINERARY_RELAY_GATEWAY_KEY_MODE, when SET, overrides the profile: a host whose
-  # default profile carries no mode (the relay's own was edited elsewhere) states
-  # what the relay runs, and that statement is held to the same three words. Set
-  # to anything else, including empty, it is refused, never read as `shared`.
-  local key_mode
+  # KINERARY_RELAY_GATEWAY_KEY_MODE, when SET, RAISES the profile's mode: a host
+  # whose default profile carries no mode (the relay's own was edited elsewhere)
+  # states what the relay runs, in the same three words (shared < both < derived).
+  # Set to anything else, including empty, it is refused, never read as `shared`;
+  # set LOWER than the profile names it is refused too, since the relay would 401
+  # the key that mode writes. An invalid profile mode is refused either way.
+  local key_mode=""
   if [ -n "${KINERARY_RELAY_GATEWAY_KEY_MODE+x}" ]; then
     case "$KINERARY_RELAY_GATEWAY_KEY_MODE" in
       shared|both|derived) key_mode="$KINERARY_RELAY_GATEWAY_KEY_MODE" ;;
       *)
-        printf 'companion-install-host: KINERARY_RELAY_GATEWAY_KEY_MODE is not shared, both or derived; %s left UNENROLLED\n' "$name" >&2
+        relay_unenrolled "$name" "KINERARY_RELAY_GATEWAY_KEY_MODE is not shared, both or derived"
         return 0 ;;
     esac
-  else
-    key_mode="$(/usr/bin/python3 - "$ARCH_PROFILE" <<'PY'
+  fi
+  local profile_mode
+  profile_mode="$(/usr/bin/python3 - "$ARCH_PROFILE" <<'PY'
 import json, sys
 r = json.load(open(sys.argv[1])).get("relay") or {}
 mode = r["gateway_key_mode"] if "gateway_key_mode" in r else "shared"
 print(mode if mode in ("shared", "both", "derived") else "INVALID")
 PY
-    )" || key_mode="INVALID"
-    if [ "$key_mode" = INVALID ]; then
-      printf 'companion-install-host: relay.gateway_key_mode in %s is not shared, both or derived; %s left UNENROLLED\n' \
-        "$ARCH_PROFILE" "$name" >&2
+  )" || profile_mode="INVALID"
+  if [ "$profile_mode" = INVALID ]; then
+    relay_unenrolled "$name" "relay.gateway_key_mode in $ARCH_PROFILE is not shared, both or derived"
+    return 0
+  fi
+  if [ -z "$key_mode" ]; then
+    key_mode="$profile_mode"
+  else
+    # The environment may only RAISE the mode (shared < both < derived). Lowering what the profile names
+    # writes a key the relay refuses: `shared` over a `derived` profile hands out the shared secret and the
+    # companion is answered 401, with nothing in the install to say so.
+    local rank_profile=0 rank_env=0
+    case "$profile_mode" in both) rank_profile=1 ;; derived) rank_profile=2 ;; esac
+    case "$key_mode" in both) rank_env=1 ;; derived) rank_env=2 ;; esac
+    if [ "$rank_env" -lt "$rank_profile" ]; then
+      relay_unenrolled "$name" "KINERARY_RELAY_GATEWAY_KEY_MODE ($key_mode) is lower than relay.gateway_key_mode ($profile_mode) in $ARCH_PROFILE; the environment may only raise the mode"
       return 0
     fi
   fi
@@ -923,7 +939,7 @@ PY
   # deployment that thinks it is deriving and is not: the shared secret would go
   # out under a hook's name, which is the downgrade this script exists to refuse.
   if [ -n "$key_hook" ] && [ "$key_mode" = shared ]; then
-    printf 'companion-install-host: KINERARY_RELAY_GATEWAY_KEY_HOOK is set but the relay key mode is shared (set KINERARY_RELAY_GATEWAY_KEY_MODE to both or derived); %s left UNENROLLED\n' "$name" >&2
+    relay_unenrolled "$name" "KINERARY_RELAY_GATEWAY_KEY_HOOK is set but the relay key mode is shared (set KINERARY_RELAY_GATEWAY_KEY_MODE to both or derived)"
     return 0
   fi
 
@@ -987,27 +1003,23 @@ PY
     case "$master_verdict" in
       OK) secret_file="${master_check#*$'\n'}" ;;
       MISSING)
-        printf 'companion-install-host: relay.gateway_key_mode is %s but relay.gateway_key_master_refs is missing in %s; %s left UNENROLLED\n' \
-          "$key_mode" "$ARCH_PROFILE" "$name" >&2
+        relay_unenrolled "$name" "relay.gateway_key_mode is $key_mode but relay.gateway_key_master_refs is missing in $ARCH_PROFILE"
         return 0 ;;
       SHAREDUNREADABLE)
-        printf 'companion-install-host: a relay.gateway_secret_refs entry in %s cannot be read here (only file:// and env:// can), so the derivation master cannot be proved different from it; %s left UNENROLLED\n' \
-          "$ARCH_PROFILE" "$name" >&2
+        relay_unenrolled "$name" "a relay.gateway_secret_refs entry in $ARCH_PROFILE cannot be read here (only file:// and env:// can), so the derivation master cannot be proved different from it"
         return 0 ;;
       EQUAL)
-        printf 'companion-install-host: a relay.gateway_key_master_refs secret equals a relay.gateway_secret_refs secret in %s (the derivation master must be one no gateway profile has held); %s left UNENROLLED\n' \
-          "$ARCH_PROFILE" "$name" >&2
+        relay_unenrolled "$name" "a relay.gateway_key_master_refs secret equals a relay.gateway_secret_refs secret in $ARCH_PROFILE (the derivation master must be one no gateway profile has held)"
         return 0 ;;
       *)
-        printf 'companion-install-host: relay.gateway_key_master_refs in %s is not readable file:// references (%s); %s left UNENROLLED\n' \
-          "$ARCH_PROFILE" "$master_verdict" "$name" >&2
+        relay_unenrolled "$name" "relay.gateway_key_master_refs in $ARCH_PROFILE is not readable file:// references ($master_verdict)"
         return 0 ;;
     esac
   fi
   if [ "$key_mode" != shared ]; then
     case "$name" in
       *:*|kinerary-relay-gateway:*)
-        printf 'companion-install-host: gateway id %s cannot take a derived key; %s left UNENROLLED\n' "$name" "$name" >&2
+        relay_unenrolled "$name" "gateway id $name cannot take a derived key"
         return 0 ;;
     esac
   fi
@@ -1023,12 +1035,20 @@ PY
   if [ -n "$key_hook" ] && [ "$key_mode" != shared ]; then
     local hook_verdict
     key_dir="$(mktemp -d "${WORK:-${TMPDIR:-/tmp}}/relay-key.XXXXXX")" || {
-      printf 'companion-install-host: no temporary directory for the relay key; %s left UNENROLLED\n' "$name" >&2
+      relay_unenrolled "$name" "no temporary directory for the relay key"
       return 0
     }
-    if ! ( umask 077; set -o pipefail; "$key_hook" "$name" < /dev/null 2>/dev/null | head -c 4097 > "$key_dir/key" ); then
+    # Bounded: a hook that waits on sudo or a lock must not hang the install. coreutils `timeout` (or Homebrew's
+    # `gtimeout` on a Mac) kills it after 30 s, and that counts as a failed hook. Neither present: no bound, said so.
+    local hook_timeout="" bound
+    bound=()
+    if command -v timeout >/dev/null 2>&1; then bound=(timeout 30); hook_timeout=30
+    elif command -v gtimeout >/dev/null 2>&1; then bound=(gtimeout 30); hook_timeout=30
+    else printf 'companion-install-host: no timeout command on this host: the relay key hook for %s runs without a time bound\n' "$name" >&2
+    fi
+    if ! ( umask 077; set -o pipefail; ${bound[@]+"${bound[@]}"} "$key_hook" "$name" < /dev/null 2>/dev/null | head -c 4097 > "$key_dir/key" ); then
       rm -rf "$key_dir"
-      printf 'companion-install-host: KINERARY_RELAY_GATEWAY_KEY_HOOK failed for %s; %s left UNENROLLED\n' "$name" "$name" >&2
+      relay_unenrolled "$name" "KINERARY_RELAY_GATEWAY_KEY_HOOK failed (non-zero exit, a time bound of ${hook_timeout:-none}s exceeded, or output over 4 KiB)"
       return 0
     fi
     hook_verdict="$(/usr/bin/python3 - "$key_dir/key" "$secret_file" <<'PY'
@@ -1049,8 +1069,7 @@ PY
     )" || hook_verdict="BAD"
     if [ "$hook_verdict" != OK ]; then
       rm -rf "$key_dir"
-      printf 'companion-install-host: KINERARY_RELAY_GATEWAY_KEY_HOOK did not print one 64-hex key for %s that differs from the shared secret (%s); %s left UNENROLLED\n' \
-        "$name" "$hook_verdict" "$name" >&2
+      relay_unenrolled "$name" "KINERARY_RELAY_GATEWAY_KEY_HOOK did not print one 64-hex key that differs from the shared secret ($hook_verdict)"
       return 0
     fi
     secret_file="$key_dir/key"
@@ -1059,7 +1078,7 @@ PY
     # The key itself is read from its file by the Python below and never passes
     # through a shell variable or a command line: argv is visible to `ps`.
     [ -n "$(tr -d '[:space:]' < "$secret_file")" ] || {
-      printf 'companion-install-host: relay secret file is empty; %s left UNENROLLED\n' "$name" >&2
+      relay_unenrolled "$name" "relay secret file is empty"
       return 0
     }
   fi

@@ -493,22 +493,123 @@ class EnrollRelay(unittest.TestCase):
         self.assertEqual(self.env_values()["GATEWAY_RELAY_SECRET"], key)
         self.assertNotEqual(key, self.reference_key(MASTER, PROFILE))
 
-    def test_the_mode_from_the_environment_overrides_the_profile(self) -> None:
-        self.make_profile()
-        # Profile says shared, the environment says derived: the file master is used.
-        result = self.enroll(self.arch(gateway_key_mode="shared"), extra_env={"KINERARY_RELAY_GATEWAY_KEY_MODE": "derived"})
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.env_values()["GATEWAY_RELAY_SECRET"], self.reference_key(MASTER, PROFILE))
-        # Profile says derived, the environment says shared: the shared secret.
-        result = self.enroll(self.arch(gateway_key_mode="derived"), extra_env={"KINERARY_RELAY_GATEWAY_KEY_MODE": "shared"})
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.env_values()["GATEWAY_RELAY_SECRET"], SHARED)
+    def test_the_environment_mode_may_only_raise_the_profiles_mode(self) -> None:
+        # shared < both < derived. A profile with no mode counts as shared.
+        ranks = ("shared", "both", "derived")
+        for profile_mode in (None, *ranks):
+            for env_mode in ranks:
+                rank_profile = ranks.index(profile_mode) if profile_mode else 0
+                allowed = ranks.index(env_mode) >= rank_profile
+                with self.subTest(profile=profile_mode, env=env_mode):
+                    self.make_profile()
+                    self.env_file().unlink(missing_ok=True)
+                    arch = self.arch(gateway_key_mode=profile_mode) if profile_mode else self.arch()
+                    result = self.enroll(arch, extra_env={"KINERARY_RELAY_GATEWAY_KEY_MODE": env_mode})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    if allowed:
+                        self.assertNotIn("UNENROLLED", result.stderr)
+                        want = SHARED if env_mode == "shared" else self.reference_key(MASTER, PROFILE)
+                        self.assertEqual(self.env_values()["GATEWAY_RELAY_SECRET"], want)
+                    else:
+                        self.assertIn("RELAY UNENROLLED " + PROFILE, result.stderr)
+                        self.assertIn("may only raise", result.stderr)
+                        self.assertFalse(self.env_file().exists(), "a lowering override must write nothing")
+                        self.assertNotIn(SHARED, result.stdout + result.stderr)
 
-    def test_the_environment_mode_wins_even_over_an_invalid_profile_mode(self) -> None:
+    def test_a_raising_override_with_a_hook_over_a_profile_that_says_both(self) -> None:
         self.make_profile()
-        result = self.enroll(self.arch(gateway_key_mode="Derived"), extra_env={"KINERARY_RELAY_GATEWAY_KEY_MODE": "shared"})
+        key = self.reference_key("m", PROFILE)
+        hook = self.make_hook((key + "\n").encode())
+        result = self.enroll(self.arch(gateway_key_mode="both", gateway_key_master_refs=None),
+                             extra_env=self.hook_env(hook, "derived"))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.env_values()["GATEWAY_RELAY_SECRET"], SHARED)
+        self.assertEqual(self.env_values()["GATEWAY_RELAY_SECRET"], key)
+        # ...and lowering it to shared with the hook named is refused (the profile says both).
+        self.env_file().unlink()
+        result = self.enroll(self.arch(gateway_key_mode="both", gateway_key_master_refs=None),
+                             extra_env=self.hook_env(hook, "shared"))
+        self.assertIn("RELAY UNENROLLED", result.stderr)
+        self.assertFalse(self.env_file().exists())
+
+    def test_an_invalid_profile_mode_is_refused_whatever_the_environment_says(self) -> None:
+        for env_mode in (None, "shared", "derived"):
+            with self.subTest(env=env_mode):
+                self.make_profile()
+                extra = {"KINERARY_RELAY_GATEWAY_KEY_MODE": env_mode} if env_mode else {}
+                result = self.enroll(self.arch(gateway_key_mode="Derived"), extra_env=extra)
+                self.assertIn("RELAY UNENROLLED " + PROFILE, result.stderr)
+                self.assertIn("gateway_key_mode", result.stderr)
+                self.assertFalse(self.env_file().exists())
+
+    # -- one greppable line for every refusal --------------------------------------------------------------------
+
+    def test_every_refusal_is_one_fixed_greppable_line(self) -> None:
+        # The installer still ends INSTALLED/ALREADY_PRESENT (exit 0), so this line is the only trace of a companion
+        # that is installed but not enrolled.
+        refusals = {
+            "no architecture profile": (lambda: Path(self.tmp.name) / "nope.json", {}),
+            "bad mode variable": (lambda: self.arch(), {"KINERARY_RELAY_GATEWAY_KEY_MODE": "x"}),
+            "no master": (lambda: self.arch(gateway_key_mode="derived", gateway_key_master_refs=None), {}),
+            "bad hook path": (lambda: self.arch(), {"KINERARY_RELAY_GATEWAY_KEY_HOOK": "rel", "KINERARY_RELAY_GATEWAY_KEY_MODE": "derived"}),
+            "unresolvable secret": (lambda: self.arch(gateway_secret_refs=["file:///nonexistent/x"]), {}),
+            "equal master": (lambda: self.arch(gateway_key_mode="both", gateway_key_master_refs=[f"file://{self.secret_file}"]), {}),
+            "hook with shared": (lambda: self.arch(), {"KINERARY_RELAY_GATEWAY_KEY_HOOK": str(self.make_hook(b"x"))}),
+            "bad hook key": (lambda: self.arch(), {"KINERARY_RELAY_GATEWAY_KEY_HOOK": str(self.make_hook(b"junk\n")),
+                                                   "KINERARY_RELAY_GATEWAY_KEY_MODE": "derived"}),
+            "empty secret": (lambda: (self.secret_file.write_text("\n"), self.arch())[1], {}),
+        }
+        for label, (make_arch, env) in refusals.items():
+            with self.subTest(case=label):
+                self.secret_file.write_text(SHARED + "\n")
+                self.make_profile()
+                result = self.enroll(make_arch(), extra_env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                lines = [ln for ln in result.stderr.splitlines() if "UNENROLLED" in ln]
+                self.assertEqual(len(lines), 1, result.stderr)
+                self.assertRegex(lines[0], r"^companion-install-host: RELAY UNENROLLED " + PROFILE + r": \S")
+                self.assertFalse(self.env_file().exists())
+
+    # -- the hook is bounded -------------------------------------------------------------------------------------
+
+    def stub_bin(self, name: str, body: str) -> Path:
+        directory = Path(self.tmp.name) / "stubbin"
+        directory.mkdir(exist_ok=True)
+        stub = directory / name
+        stub.write_text("#!/bin/sh\n" + body)
+        stub.chmod(0o755)
+        return directory
+
+    def test_the_hook_is_run_under_a_timeout_when_one_exists_and_a_timeout_is_a_failure(self) -> None:
+        self.make_profile()
+        key = "ab" * 32
+        hook = self.make_hook((key + "\n").encode())
+        log = Path(self.tmp.name) / "timeout-argv.log"
+        # A `timeout` that records what it was asked to bound and reports "timed out" (exit 124) without running it.
+        directory = self.stub_bin("timeout", f"echo \"$1 $2 $3\" > '{log}'\nexit 124\n")
+        env = {**self.hook_env(hook), "PATH": f"{directory}:/usr/bin:/bin"}
+        result = self.enroll(self.arch(gateway_key_master_refs=None), extra_env=env)
+        self.assertEqual(log.read_text().strip(), f"30 {hook} {PROFILE}")
+        self.assertIn("RELAY UNENROLLED " + PROFILE, result.stderr)
+        self.assertFalse(self.env_file().exists())
+        self.assertNotIn(key, result.stdout + result.stderr)
+
+    def test_without_a_timeout_command_the_hook_still_runs_and_the_missing_bound_is_said(self) -> None:
+        import shutil
+        self.make_profile()
+        key = self.reference_key("m", PROFILE)
+        hook = self.make_hook((key + "\n").encode())
+        directory = Path(self.tmp.name) / "minbin"
+        directory.mkdir()
+        for tool in ("mktemp", "head", "tr", "touch", "mkdir", "chmod", "rm", "cat", "sh", "bash", "id", "dirname"):
+            found = shutil.which(tool, path="/usr/bin:/bin")
+            if found:
+                (directory / tool).symlink_to(found)
+        self.assertFalse((directory / "timeout").exists() or (directory / "gtimeout").exists())
+        env = {**self.hook_env(hook), "PATH": str(directory)}
+        result = self.enroll(self.arch(gateway_key_master_refs=None), extra_env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("without a time bound", result.stderr)
+        self.assertEqual(self.env_values()["GATEWAY_RELAY_SECRET"], key)
 
     def test_an_environment_mode_that_is_set_but_not_one_of_the_three_is_refused(self) -> None:
         for value in ("", "Derived", "sharedd", " derived", "none"):
