@@ -578,6 +578,177 @@ print(f"merged overlay -> {config_path} (model={merged.get('model', {}).get('def
 PYMERGE
 }
 
+# ── Hermes plugins, and the check that a retired config key is really applied (#493) ──
+#
+# Hermes at the pinned revision stopped resetting a conversation on a timer: it reads nothing
+# under `session_reset`, which the overlay above still sets, so every companion's conversation
+# grew without bound and nothing said so. A catalog plugin brings the behaviour back. It is
+# vendored in this repo (.agents/hermes-plugins/session-reset-policy/, with a PIN naming the
+# upstream commit and the digest of what is copied) and copied into the profile's OWN plugin
+# directory, so nothing is fetched here and another profile is never touched.
+#
+# A failure here never fails the install: the companion still answers, it just does not reset.
+# It is REPORTED, on stdout as `WARN <CODE> <profile> <detail>` lines BEFORE the verdict, because
+# the worker and the rollout read the LAST stdout line as the verdict (`INSTALLED`,
+# `ALREADY_PRESENT`, `RERENDER ...`) and must keep doing so.
+PLUGIN_LIST="$REPO_ROOT/profile-templates/familytrip-companion/hermes-plugins.txt"
+NOTICE_STEMS="$REPO_ROOT/profile-templates/familytrip-companion/hermes-notice-stems.txt"
+PLUGIN_SOURCES="$REPO_ROOT/.agents/hermes-plugins"
+INSTALL_WARNINGS=()
+GATEWAY_STARTED=0
+
+install_warn() {  # CODE profile detail [human sentence]
+  INSTALL_WARNINGS+=("WARN $1 $2 $3")
+  printf 'companion-install-host: WARN %s %s %s%s\n' "$1" "$2" "$3" "${4:+ ($4)}" >&2
+}
+
+# Printed just before the verdict line. Empty array under `set -u`: bash 3.2 (macOS) needs the +-guard.
+flush_install_warnings() {
+  local line
+  for line in ${INSTALL_WARNINGS[@]+"${INSTALL_WARNINGS[@]}"}; do printf '%s\n' "$line"; done
+  INSTALL_WARNINGS=()
+}
+
+# The vendored directory whose plugin.yaml says `name: <plugin>`.
+plugin_source_dir() {
+  local want="$1" d
+  for d in "$PLUGIN_SOURCES"/*/; do
+    [ -f "${d}plugin.yaml" ] || continue
+    if grep -qx "name: $want" "${d}plugin.yaml" 2>/dev/null; then printf '%s' "${d%/}"; return 0; fi
+  done
+  return 1
+}
+
+# Same algorithm as tests/scripts/test_session_reset_plugin.py and PIN's `files_sha256`: the names and
+# bytes of exactly the files this copies, nothing else in the directory.
+plugin_digest() {
+  /usr/bin/python3 - "$1" <<'PYDIGEST'
+import hashlib, sys
+from pathlib import Path
+d = Path(sys.argv[1]); h = hashlib.sha256()
+for n in ("__init__.py", "plugin.yaml", "LICENSE"):
+    h.update(n.encode() + b"\0"); h.update((d / n).read_bytes() + b"\0")
+print(h.hexdigest())
+PYDIGEST
+}
+
+# Install and enable every plugin the companion template lists, in THIS profile, then read it back from
+# Hermes. `hermes plugins list` is the answer Hermes itself gives to "is it enabled", so it is asked, not
+# inferred from a file this script wrote. Called after merge_overlay and BEFORE the gateway starts: a gateway
+# reads its plugin set at boot, so a plugin enabled afterwards does nothing until the next restart.
+enable_hermes_plugins() {
+  local name="$1" home="$HOME/.hermes/profiles/$1" plugin src pinned actual target listing
+  if [ ! -f "$PLUGIN_LIST" ]; then
+    install_warn SESSION_RESET_INACTIVE "$name" list_missing "$PLUGIN_LIST is not there: conversations will not reset on a timer"
+    return 0
+  fi
+  while IFS= read -r plugin || [ -n "$plugin" ]; do
+    case "$plugin" in ''|'#'*) continue ;; esac
+    if ! printf '%s' "$plugin" | grep -Eq '^[a-z0-9][a-z0-9-]{1,62}$'; then
+      install_warn SESSION_RESET_INACTIVE "$name" plugin_name_invalid "a line in the plugin list is not a plugin name"
+      continue
+    fi
+    if ! src="$(plugin_source_dir "$plugin")"; then
+      install_warn SESSION_RESET_INACTIVE "$name" source_missing "no vendored copy of $plugin under .agents/hermes-plugins: conversations will not reset on a timer"
+      continue
+    fi
+    pinned="$(sed -n 's/^files_sha256=//p' "$src/PIN" 2>/dev/null | head -1)"
+    actual="$(plugin_digest "$src" 2>/dev/null || true)"
+    if [ -z "$pinned" ] || [ "$pinned" != "$actual" ]; then
+      install_warn SESSION_RESET_INACTIVE "$name" digest_mismatch "the vendored $plugin differs from its PIN; it was not installed, conversations will not reset on a timer"
+      continue
+    fi
+    target="$home/plugins/$plugin"
+    if [ -L "$home/plugins" ] || [ -L "$target" ]; then
+      install_warn SESSION_RESET_INACTIVE "$name" target_is_symlink "refusing to write through a symlink"
+      continue
+    fi
+    # A refresh replaces the directory whole: the plugin keeps no state of its own in it.
+    if ! { rm -rf "$target" && mkdir -p "$target" && cp "$src/__init__.py" "$src/plugin.yaml" "$src/LICENSE" "$target/"; }; then
+      install_warn SESSION_RESET_INACTIVE "$name" copy_failed "could not write $target"
+      continue
+    fi
+    if ! hermes -p "$name" plugins enable "$plugin" </dev/null >/dev/null 2>"$WORK/plugin-enable.err"; then
+      install_warn SESSION_RESET_INACTIVE "$name" enable_failed "hermes would not enable $plugin: $(head -c 200 "$WORK/plugin-enable.err" 2>/dev/null | tr -c '[:print:]' ' ')"
+      continue
+    fi
+    listing="$(hermes -p "$name" plugins list --plain --no-bundled </dev/null 2>/dev/null || true)"
+    if ! printf '%s\n' "$listing" | awk -v p="$plugin" '$1 == "enabled" && $NF == p { found = 1 } END { exit !found }'; then
+      install_warn SESSION_RESET_INACTIVE "$name" not_enabled "hermes does not list $plugin as enabled: conversations will not reset on a timer"
+      continue
+    fi
+    printf 'companion-install-host: plugin %s enabled for %s\n' "$plugin" "$name" >&2
+  done < "$PLUGIN_LIST"
+  return 0
+}
+
+# Remember how long each of the gateway's logs is NOW, so what is read after the start is only what the
+# start wrote. A line from yesterday's run must not read as today's.
+GATEWAY_LOG_FILES="errors.log gateway.error.log gateway.log agent.log"
+snapshot_gateway_logs() {
+  local home="$HOME/.hermes/profiles/$1" f size
+  : > "$WORK/log-offsets"
+  for f in $GATEWAY_LOG_FILES; do
+    size=0
+    [ -f "$home/logs/$f" ] && size="$(wc -c < "$home/logs/$f" | tr -d ' ')"
+    printf '%s %s\n' "$f" "$size" >> "$WORK/log-offsets"
+  done
+}
+
+new_gateway_log_text() {
+  local home="$HOME/.hermes/profiles/$1" f off size
+  while read -r f off; do
+    [ -f "$home/logs/$f" ] || continue
+    size="$(wc -c < "$home/logs/$f" | tr -d ' ')"
+    [ "$size" -ge "$off" ] || off=0    # rotated or truncated since the snapshot: all of it is new
+    tail -c "+$((off + 1))" "$home/logs/$f" 2>/dev/null || true
+  done < "$WORK/log-offsets"
+}
+
+# After the gateway is up: did Hermes say a config key is ignored, in a log line written since the start?
+# A scan that ran before the gateway had logged anything would report "clean" for a gateway that never
+# looked, so it only counts as a look when a startup marker (`started` in the stems file) is seen. Not
+# seeing one is said out loud ("unverified") and is NOT a warning on stdout: it is the absence of an answer.
+check_ignored_config() {
+  local name="$1" home="$HOME/.hermes/profiles/$1" ignored started text line key
+  local waited=0 max="${KINERARY_GATEWAY_LOG_WAIT:-20}" give_up
+  if [ "$GATEWAY_STARTED" != 1 ]; then
+    printf 'companion-install-host: %s: the gateway was not started, so session_reset is unverified\n' "$name" >&2
+    return 0
+  fi
+  ignored="$(awk -F'\t' '$1 == "ignored" { print $2; exit }' "$NOTICE_STEMS" 2>/dev/null || true)"
+  started="$(awk -F'\t' '$1 == "started" { print $2; exit }' "$NOTICE_STEMS" 2>/dev/null || true)"
+  if [ -z "$ignored" ] || [ -z "$started" ]; then
+    printf 'companion-install-host: %s: no notice stems at %s, so session_reset is unverified\n' "$name" "$NOTICE_STEMS" >&2
+    return 0
+  fi
+  case "$max" in ''|*[!0-9]*) max=20 ;; esac
+  give_up=$max; [ "$give_up" -le 5 ] || give_up=5   # nothing writing logs at all: do not wait the full time for it
+  while :; do
+    text="$(new_gateway_log_text "$name")"
+    case "$text" in *"$ignored"*) key=ignored; break ;; esac
+    case "$text" in *"$started"*) key=started; break ;; esac
+    [ "$waited" -lt "$max" ] || break
+    if [ ! -d "$home/logs" ] && [ "$waited" -ge "$give_up" ]; then break; fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  case "${key:-}" in
+    ignored)
+      line="$(printf '%s\n' "$text" | grep -m1 -F -- "$ignored" | tr -c '[:print:]' '?' | cut -c1-300)"
+      # "...<path>: <value> is no longer applied...": the word before the value, without its colon.
+      key="$(printf '%s\n' "$line" | awk -v stem="$ignored" '{ i = index($0, stem); if (i) { pre = substr($0, 1, i - 1); sub(/ +$/, "", pre); n = split(pre, w, " "); p = w[n - 1]; sub(/:$/, "", p); print p; exit } }')"
+      printf '%s' "$key" | grep -Eq '^[A-Za-z0-9_.-]{1,60}$' || key=unknown
+      install_warn CONFIG_KEY_IGNORED "$name" "$key" "Hermes: $line"
+      ;;
+    started) : ;;
+    *)
+      printf 'companion-install-host: %s: the gateway wrote no startup log within %ss, so session_reset is unverified\n' "$name" "$waited" >&2
+      ;;
+  esac
+  return 0
+}
+
 # Everything the relay half needs is derived HERE, host-side, from the same
 # architecture profile the relay itself reads. Nothing about it comes from the
 # handoff — that is the untrusted side of this boundary, and a caller that
@@ -851,6 +1022,7 @@ PY
 # retry a restart rather than a second copy fighting for the same socket.
 start_gateway() {
   local name="$1"
+  GATEWAY_STARTED=0   # set only by a start that is READ BACK as running; check_ignored_config asks
   if [ "$(uname -s)" != Darwin ]; then
     start_gateway_supervised "$name"
     return 0
@@ -958,6 +1130,7 @@ PLIST
   # printed "started" by then. So: read it back.
   if gateway_alive "$name"; then
     printf 'companion-install-host: gateway %s started (launchd)\n' "$name" >&2
+    GATEWAY_STARTED=1
     return 0
   fi
 
@@ -1013,6 +1186,7 @@ start_gateway_supervised() {
   hermes -p "$name" gateway stop </dev/null >/dev/null 2>&1 || true
   if hermes -p "$name" gateway start </dev/null >/dev/null 2>&1; then
     printf 'companion-install-host: gateway %s started\n' "$name" >&2
+    GATEWAY_STARTED=1
   else
     printf 'companion-install-host: hermes gateway start failed for %s; profile installed but NOT RUNNING\n' "$name" >&2
   fi
@@ -1929,8 +2103,13 @@ PYVERDICT
     unknown_provenance) printf 'companion-install-host: %s predates the record of what was rendered, so an edit cannot be told from the original; nothing was overwritten\n' "$name" >&2 ;;
   esac
   case "$status" in applied|unchanged)
-    if [ "$GATEWAY_ACTION" = apply ] && [ "$status" = applied ]; then merge_overlay "$name"; fi ;;
+    if [ "$GATEWAY_ACTION" = apply ] && [ "$status" = applied ]; then merge_overlay "$name"; fi
+    # The rollout's companion step is this request and then the prompt refresh, which restarts the gateway. The
+    # plugin has to be in place before that restart or a rollout never reaches a companion that predates it (#493).
+    # Never on a refusal (nothing is written then) and never on `check` (it is read-only).
+    if [ "$GATEWAY_ACTION" = apply ]; then enable_hermes_plugins "$name"; fi ;;
   esac
+  flush_install_warnings
   printf 'RERENDER %s %s\n' "$name" "$status"
 }
 
@@ -1946,10 +2125,16 @@ if [ -d "$HOME/.hermes/profiles/$PROFILE_NAME" ]; then
   # report success and change nothing.
   merge_overlay "$PROFILE_NAME"
   enroll_relay "$PROFILE_NAME"
+  # The plugin that makes `session_reset` mean something goes in BEFORE the restart below: this is the
+  # refresh that brings an existing companion to it (#493, AC-2).
+  enable_hermes_plugins "$PROFILE_NAME"
   # NOT marked here: a profile that was already present was not installed by
   # this run, and "this system installed it" is what the marker asserts. Only the
   # backfill, with provenance evidence, marks a profile from before the marker.
+  snapshot_gateway_logs "$PROFILE_NAME"
   start_gateway "$PROFILE_NAME"
+  check_ignored_config "$PROFILE_NAME"
+  flush_install_warnings
   printf 'ALREADY_PRESENT %s\n' "$PROFILE_NAME"
   exit 0
 fi
@@ -1962,6 +2147,10 @@ fi
 merge_overlay "$PROFILE_NAME"
 enroll_relay "$PROFILE_NAME"
 mark_managed "$PROFILE_NAME"
+enable_hermes_plugins "$PROFILE_NAME"
+snapshot_gateway_logs "$PROFILE_NAME"
 start_gateway "$PROFILE_NAME"
+check_ignored_config "$PROFILE_NAME"
 
+flush_install_warnings
 printf 'INSTALLED %s\n' "$PROFILE_NAME"

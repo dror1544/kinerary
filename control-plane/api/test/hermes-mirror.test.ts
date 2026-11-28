@@ -16,8 +16,11 @@
  * One test per acceptance criterion of docs/specs/sprint-8/380-hermes-mirror-fixture.md.
  */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { WebSocket } from "ws";
 import type { ChatRoute } from "../src/chat-router.js";
 import { CHAT_NOT_IN_SCOPE, SCOPE_CHECK_FAILED } from "../src/relay/outbound-scope.js";
@@ -43,6 +46,71 @@ import {
 } from "./support/hermes-mirror.js";
 
 const SECRET = "mirror-test-secret";
+
+// ---------------------------------------------------------------------------------------------------
+// AC-5 (#493): which config keys a template may set. A key is accounted for when it is one of:
+//   1. in the fixture's `config_keys` (Hermes' DEFAULT_CONFIG);
+//   2. under an OPEN MAP, where the keys are the template's own (a model name, a server name);
+//   3. provided by a PLUGIN the install enables (core ignores the key, the plugin reads it);
+//   4. read by Hermes core from somewhere other than DEFAULT_CONFIG (each entry says where).
+// Anything else is a key Hermes would ignore without a word.
+// ---------------------------------------------------------------------------------------------------
+const OVERLAY_FILE = new URL("../../../profile-templates/familytrip-companion/templates/config.overlay.yaml.tpl", import.meta.url);
+const INTERVIEWER_TEMPLATE_FILE = new URL("../../../.agents/skills/trip-intake-interviewer/config.yaml.template", import.meta.url);
+const PLUGIN_LIST_FILE = new URL("../../../profile-templates/familytrip-companion/hermes-plugins.txt", import.meta.url);
+const NOTICE_STEMS_FILE = new URL("../../../profile-templates/familytrip-companion/hermes-notice-stems.txt", import.meta.url);
+const PLUGIN_SOURCES_DIR = new URL("../../../.agents/hermes-plugins/", import.meta.url);
+
+/** `model.*` is Hermes' own model block, but its children are not listed in DEFAULT_CONFIG (the value is a string there). */
+const COMPANION_OPEN_MAPS = ["model.", "fallback_providers.", "mcp_servers.", "onboarding.seen."];
+const INTERVIEWER_OPEN_MAPS = ["mcp_servers."];
+/** Core reads no `session_reset` at this revision; the plugin below reads the block unchanged (`notify` is read by nobody). */
+const PLUGIN_PROVIDED_KEYS: Record<string, string> = { "session_reset.": "hermes-session-reset-policy" };
+/**
+ * Keys core DOES read, but not through DEFAULT_CONFIG, so the fixture cannot show them.
+ * `gateway.standalone`: hermes_cli/gateway_multiplex_mode.py `standalone_launcher_decision` reads it off the gateway
+ * config (the overlay sets it so each companion is its own gateway; test_companion_profile.py pins the value).
+ * It is not drift-checked here, which is a known gap: capture it (#380) before relying on this entry.
+ */
+const READ_OUTSIDE_DEFAULTS: Record<string, string> = { "gateway.standalone": "hermes_cli/gateway_multiplex_mode.py standalone_launcher_decision" };
+
+/** Every leaf key path a YAML template sets, with its 1-based line. Line-based: the templates are plain block YAML. */
+function overlayLeafKeys(file: URL): Map<string, number> {
+  const rows: Array<{ line: number; indent: number; path: string }> = [];
+  const stack: Array<{ indent: number; key: string }> = [];
+  readFileSync(file, "utf8").split("\n").forEach((text, i) => {
+    const m = /^( *)([A-Za-z0-9_$.-]+):(.*)$/.exec(text);
+    if (!m || text.trimStart().startsWith("#")) return;
+    const indent = m[1]!.length;
+    while (stack.length && stack[stack.length - 1]!.indent >= indent) stack.pop();
+    stack.push({ indent, key: m[2]! });
+    rows.push({ line: i + 1, indent, path: stack.map((s) => s.key).join(".") });
+  });
+  const leaves = new Map<string, number>();
+  rows.forEach((row, i) => {
+    const next = rows[i + 1];
+    if (!(next && next.indent > row.indent)) leaves.set(row.path, row.line);
+  });
+  return leaves;
+}
+
+function unrecognisedKeys(
+  file: URL,
+  openMaps: string[],
+  plugins: Record<string, string> = PLUGIN_PROVIDED_KEYS,
+  outside: Record<string, string> = READ_OUTSIDE_DEFAULTS,
+): string[] {
+  const known = new Set(mirror.config_keys);
+  const problems: string[] = [];
+  for (const [key, line] of overlayLeafKeys(file)) {
+    if (known.has(key)) continue;
+    if (openMaps.some((p) => key.startsWith(p))) continue;
+    if (Object.keys(plugins).some((p) => key.startsWith(p))) continue;
+    if (key in outside) continue;
+    problems.push(`${key}: ${fileURLToPath(file)} line ${line} sets a key the fixture's Hermes config defaults do not have, and no open map or plugin accounts for it (Hermes would ignore it)`);
+  }
+  return problems;
+}
 
 /** Records what the connector asked Telegram to do. Same shape as relay-connector.test.ts' double. */
 class FakeTelegram {
@@ -157,39 +225,81 @@ describe("the Hermes mirror fixture (#380)", () => {
     assert.match(keys, /_truncate_content:msg/, "the context-file truncation warning (#481) is no longer captured");
   });
 
-  test("AC-2b: every Hermes config key the companion overlay sets to silence those messages exists in Hermes' config defaults", () => {
-    // Hermes ignores an unknown key, so a renamed key silently undoes the fix at the source. The keys
-    // are the `display.*`, `context_file_max_chars` and `compression.*` lines of
-    // profile-templates/familytrip-companion/templates/config.overlay.yaml.tpl (#481, #65).
-    const OVERLAY_KEYS = [
-      "display.interim_assistant_messages",
-      "display.suppress_warning_notifications",
-      "context_file_max_chars",
-      "compression.codex_gpt55_autoraise_notice",
-    ];
-    const overlayFile = new URL("../../../profile-templates/familytrip-companion/templates/config.overlay.yaml.tpl", import.meta.url);
-    const lines = readFileSync(overlayFile, "utf8").split("\n");
-    const at = new Map<string, number>();
-    const stack: Array<{ indent: number; key: string }> = [];
-    lines.forEach((line, i) => {
-      const m = /^( *)([A-Za-z0-9_$.-]+):(.*)$/.exec(line);
-      if (!m || line.trimStart().startsWith("#")) return;
-      const indent = m[1]!.length;
-      while (stack.length && stack[stack.length - 1]!.indent >= indent) stack.pop();
-      stack.push({ indent, key: m[2]! });
-      at.set(stack.map((s) => s.key).join("."), i + 1);
-    });
-    const known = new Set(mirror.config_keys);
-    const problems: string[] = [];
-    for (const key of OVERLAY_KEYS) {
-      const line = at.get(key);
-      if (line === undefined) {
-        problems.push(`${key}: the overlay no longer sets it - drop it from OVERLAY_KEYS if that is deliberate`);
-      } else if (!known.has(key)) {
-        problems.push(`${key}: config.overlay.yaml.tpl line ${line} sets a key the fixture's Hermes config defaults do not have (Hermes would ignore it)`);
-      }
+  test("AC-5 (#493): every leaf key the companion overlay sets is one Hermes' config defaults have, an open map, or one an enabled plugin honours", () => {
+    // Hermes ignores an unknown key, so a key it stopped reading silently undoes the setting at the source:
+    // `session_reset` was retired in this very revision (core "reads nothing under session_reset") and the overlay
+    // kept setting it, so every companion's conversation grew without bound and nothing said so (#493).
+    assert.deepEqual(unrecognisedKeys(OVERLAY_FILE, COMPANION_OPEN_MAPS), []);
+  });
+
+  test("AC-5 (#493): the interviewer's own config template is held to the same rule, with its own open maps", () => {
+    assert.deepEqual(unrecognisedKeys(INTERVIEWER_TEMPLATE_FILE, INTERVIEWER_OPEN_MAPS), []);
+  });
+
+  test("AC-5 (#493): the check can fail: a key Hermes does not know is named with its line, and a plugin entry is not a free pass", () => {
+    const dir = mkdtempSync(join(tmpdir(), "overlay-"));
+    const file = join(dir, "overlay.yaml");
+    writeFileSync(file, "display:\n  show_cost: true\nsession_reset:\n  mode: both\nmade_up:\n  key: 1\n");
+    const problem = (key: string, line: number) =>
+      `${key}: ${file} line ${line} sets a key the fixture's Hermes config defaults do not have, and no open map or plugin accounts for it (Hermes would ignore it)`;
+    // Before the plugin entry existed this is what the real overlay did: session_reset.mode, named with its line.
+    assert.deepEqual(unrecognisedKeys(pathToFileURL(file), [], {}, {}), [problem("session_reset.mode", 4), problem("made_up.key", 6)]);
+    // With the plugin named, session_reset.* is accounted for, and the other key still is not.
+    assert.deepEqual(unrecognisedKeys(pathToFileURL(file), [], PLUGIN_PROVIDED_KEYS, {}), [problem("made_up.key", 6)]);
+  });
+
+  test("AC-5 (#493): every list that excuses a key is still needed, so a list cannot rot into a free pass", () => {
+    const companion = [...overlayLeafKeys(OVERLAY_FILE).keys()];
+    const interviewer = [...overlayLeafKeys(INTERVIEWER_TEMPLATE_FILE).keys()];
+    const uses = (keys: string[], prefix: string) => keys.some((k) => k === prefix || k.startsWith(prefix));
+    for (const prefix of COMPANION_OPEN_MAPS) assert.ok(uses(companion, prefix), `open map ${prefix} is no longer set by the companion overlay: drop it`);
+    for (const prefix of INTERVIEWER_OPEN_MAPS) assert.ok(uses(interviewer, prefix), `open map ${prefix} is no longer set by the interviewer template: drop it`);
+    for (const prefix of Object.keys(PLUGIN_PROVIDED_KEYS)) assert.ok(uses(companion, prefix), `plugin-provided ${prefix} is no longer set by the companion overlay: drop it`);
+    for (const key of Object.keys(READ_OUTSIDE_DEFAULTS)) assert.ok(uses(companion, key), `${key} is no longer set by the companion overlay: drop it`);
+    // What a plugin is said to provide must not ALSO be a key Hermes core has: then the entry is stale.
+    for (const prefix of Object.keys(PLUGIN_PROVIDED_KEYS)) {
+      assert.deepEqual(mirror.config_keys.filter((k) => k.startsWith(prefix)), [], `Hermes core now has ${prefix}*: the plugin entry is stale`);
     }
-    assert.deepEqual(problems, []);
+  });
+
+  test("AC-6 (#493): every plugin that honours a key the overlay sets is in the install's plugin list, and vendored with a pin", () => {
+    const listed = readFileSync(PLUGIN_LIST_FILE, "utf8")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith("#"));
+    assert.ok(listed.length > 0, "the install's plugin list is empty");
+    for (const [prefix, plugin] of Object.entries(PLUGIN_PROVIDED_KEYS)) {
+      assert.ok(listed.includes(plugin), `${prefix}* is honoured only by ${plugin}, which companion-install-host.sh does not install (profile-templates/familytrip-companion/hermes-plugins.txt)`);
+    }
+    for (const plugin of listed) {
+      const dirs = readdirSync(PLUGIN_SOURCES_DIR).filter((d) => {
+        try {
+          return readFileSync(new URL(`${d}/plugin.yaml`, PLUGIN_SOURCES_DIR), "utf8").split("\n").includes(`name: ${plugin}`);
+        } catch {
+          return false;
+        }
+      });
+      assert.equal(dirs.length, 1, `${plugin} is listed for install but is not vendored exactly once under .agents/hermes-plugins/`);
+      const pin = readFileSync(new URL(`${dirs[0]}/PIN`, PLUGIN_SOURCES_DIR), "utf8");
+      assert.match(pin, /^sha=[0-9a-f]{40}$/m, `${plugin}: PIN names no upstream commit`);
+      assert.match(pin, /^files_sha256=[0-9a-f]{64}$/m, `${plugin}: PIN carries no digest`);
+    }
+  });
+
+  test("AC-7 (#493): the retirement notice's stem is captured from Hermes and is the one the install looks for", () => {
+    assert.ok(mirror.retired_config_notice_stems.length > 0, "the fixture lost retired_config_notice_stems");
+    const rows = readFileSync(NOTICE_STEMS_FILE, "utf8")
+      .split("\n")
+      .filter((l) => l && !l.startsWith("#"))
+      .map((l) => l.split("\t") as [string, string]);
+    const ignored = rows.filter(([kind]) => kind === "ignored").map(([, text]) => text);
+    const started = rows.filter(([kind]) => kind === "started").map(([, text]) => text);
+    assert.deepEqual(ignored.sort(), [...mirror.retired_config_notice_stems].sort(), "hermes-notice-stems.txt `ignored` differs from the fixture's retired_config_notice_stems");
+    assert.equal(started.length, 1);
+    assert.ok(
+      mirror.log_formats.gateway_startup.includes(started[0]!),
+      `the install waits for "${started[0]}", which is no longer in Hermes' startup log line "${mirror.log_formats.gateway_startup}"`,
+    );
   });
 
   test("AC-3: the worst-case sendMessage is shorter than the gateway's outbound wait", () => {
