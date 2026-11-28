@@ -29,6 +29,9 @@ export const getHealth = () =>
     googleClientId: string | null;
     telegramBotUsername: string | null;
     immich: boolean;
+    // Present only when the trip's photos go to the owner's library through the control plane (#699): the site's own Immich key is
+    // not in use then, and the album button follows the share link the library gave, not `immich`.
+    photo_library?: { sync: string; album_link: boolean };
   }>("/api/health");
 let googleScript: Promise<void> | undefined;
 function loadGoogle() {
@@ -166,8 +169,7 @@ export function Account({
   const [variants, setVariants] = useState<string[]>([]);
   const [cropError, setCropError] = useState(false);
   const user = currentUser as
-    | (CurrentUser & { google_email?: string })
-    | undefined;
+    (CurrentUser & { google_email?: string }) | undefined;
   const updatePassword = useAction(
     lang,
     [],

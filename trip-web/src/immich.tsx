@@ -46,7 +46,11 @@ export function ImmichAlbum({
     setFiles(files.filter((f) => failed.some((r) => r.name === f.name)));
     if (failed.length) throw new Error("Some files failed");
   });
-  if (!health.data?.immich) return null;
+  // The trip's own Immich (`immich`), or the owner's photo library once a share link exists (#699): then there is nothing to upload
+  // from here (the site sends every photo itself), only the link to open.
+  const library = !!health.data?.photo_library;
+  if (!health.data?.immich && !health.data?.photo_library?.album_link)
+    return null;
   return (
     <Section title={tr(lang, "Connected photo album", "אלבום תמונות מחובר")}>
       <label>
@@ -76,26 +80,30 @@ export function ImmichAlbum({
       <External url={link}>
         {tr(lang, "View shared album", "צפייה באלבום המשותף")}
       </External>
-      <label>
-        {tr(lang, "Upload to connected album", "העלאה לאלבום המחובר")}
-        <input
-          type="file"
-          accept="image/*"
-          multiple
-          onChange={(e) => setFiles(Array.from(e.target.files || []))}
-          disabled={upload.isPending}
-        />
-      </label>
-      <p>
-        {files.length} {tr(lang, "files pending", "קבצים ממתינים")}
-      </p>
-      <button
-        disabled={!files.length || upload.isPending}
-        onClick={() => upload.mutate()}
-      >
-        {tr(lang, "Upload pending files", "העלאת הקבצים הממתינים")}
-      </button>
-      <ActionState action={upload} lang={lang} />
+      {!library && (
+        <>
+          <label>
+            {tr(lang, "Upload to connected album", "העלאה לאלבום המחובר")}
+            <input
+              type="file"
+              accept="image/*"
+              multiple
+              onChange={(e) => setFiles(Array.from(e.target.files || []))}
+              disabled={upload.isPending}
+            />
+          </label>
+          <p>
+            {files.length} {tr(lang, "files pending", "קבצים ממתינים")}
+          </p>
+          <button
+            disabled={!files.length || upload.isPending}
+            onClick={() => upload.mutate()}
+          >
+            {tr(lang, "Upload pending files", "העלאת הקבצים הממתינים")}
+          </button>
+          <ActionState action={upload} lang={lang} />
+        </>
+      )}
     </Section>
   );
 }
