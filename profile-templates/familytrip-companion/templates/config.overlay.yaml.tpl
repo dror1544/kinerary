@@ -204,6 +204,15 @@ session_reset:
   idle_minutes: 1440
   notify: false
 
+# The destination's clock. Hermes evaluates every cron schedule, and its own idea
+# of "now", in this IANA zone (hermes_time.py: HERMES_TIMEZONE, then this key,
+# else the server's clock, which is UTC on the VM). Without it a brief scheduled
+# for "09:00" goes out at 09:00 UTC. Scheduled messages go out at 09:00 local time
+# (owner's decision, 2026-11-28), and SOUL.md tells the companion to write cron
+# times in this zone. The session-reset plugin above reads the process clock, not
+# this key, so its 04:00 boundary is unaffected.
+timezone: $TIMEZONE
+
 # Hermes's own first-contact onboarding, switched OFF.
 #
 # On 2026-09-12 a family group's first message to their companion was answered
