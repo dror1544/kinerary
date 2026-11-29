@@ -21,6 +21,7 @@ import { Trivia } from "./trivia";
 import { heroCandidates, useHeroPhoto } from "./hero-photo";
 import { useTripUpdates, useLiveEditGuard } from "./live-updates";
 import { featureOn } from "./features";
+import ChatDock from "./ChatDock";
 import { hrefFor, isValidDeepLink, parseDeepLink, type DeepLink } from "./deep-link";
 import { GroupPhotoControl } from "./group-photo";
 import { GroupLineToggle } from "./group-line";
@@ -30,7 +31,7 @@ import { useNavApp } from "./trip-settings";
 import { WeatherFlightsCard } from "./today-cards";
 import { heroIntroSeen, markHeroIntroSeen, prefersReducedMotion, useHeroScroll } from "./hero-scroll";
 import { ChangeBadge, ChangeTime, UpdatedForEveryone, changeClass, changeOf, movedFromLabel, useFreshChanges, weekdayName } from "./recent-change";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -3140,11 +3141,14 @@ export default function App() {
   // A day or item address, until the itinerary has arrived and can say which phase and date it means.
   const [planLink, setPlanLink] = useState<PlanLink | null>(() => initialLink?.kind === "day" || initialLink?.kind === "item" ? initialLink : null);
   const [bookingFocus, setBookingFocus] = useState<{ bookingId: number | null } | null>(() => initialLink?.kind === "booking" ? { bookingId: initialLink.id } : null);
-  // `#/chat[/m/<id>]`. The chat itself is a later slice; this is where it will read the address from. Until it exists the
-  // page opens on the default tab, and with the `web_chat` switch off the address is carried but never acted on.
+  // `#/chat[/m/<id>]`. With the `web_chat` switch on it opens the chat dock (at the message, when it names one); the page
+  // behind keeps the default tab. With the switch off the address is carried but never acted on.
   const [chatLink, setChatLink] = useState<{ messageId?: number } | null>(() => initialLink?.kind === "chat" ? { messageId: initialLink.messageId } : null);
   // The hash this page just wrote itself, so the hashchange it causes does not apply the same place a second time.
   const writtenHash = useRef<string | null>(null);
+  const [chatOpen, setChatOpen] = useState(false);
+  // Whether the chat button is on the page: only then does the page reserve room for it (D6).
+  const [chatPresent, setChatPresent] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [enrollment, setEnrollment] = useState(() => initialHash.startsWith("enroll=") ? initialHash.slice(7) : "");
   // State, not a read: the session can end while the app is open — a token the
@@ -3189,6 +3193,18 @@ export default function App() {
     setPlanLink(null);
     if (focus) setJourneyFocus(focus);
   }, [planLink, itinerary.data, config.data, config.isError, lang]);
+
+  // The dock opens from an address (a new object per address, so the same place can be followed again). It never writes
+  // the hash: that would scroll the page to its top, and the button needs no address to open.
+  const chatOn = authed && featureOn(config.data, "web_chat");
+  useEffect(() => { if (chatLink && chatOn) setChatOpen(true); }, [chatLink, chatOn]);
+  const closeChat = useCallback(() => {
+    setChatOpen(false);
+    setChatLink(null);
+    // The address that opened it is spent: leave it in the bar and following the same link again would do nothing.
+    if (parseDeepLink(window.location.hash)?.kind === "chat") window.history.replaceState(null, "", window.location.pathname + window.location.search);
+  }, []);
+  const onChatOpenChange = useCallback((next: boolean) => { if (next) setChatOpen(true); else closeChat(); }, [closeChat]);
 
   useEffect(() => {
     const syncHash = () => {
@@ -3295,7 +3311,7 @@ export default function App() {
   const content = moduleContent || tabContent;
 
   return (
-    <div className="modern-trip-app video-layout" data-chat-link={chatLink && featureOn(config.data, "web_chat") ? (chatLink.messageId ?? "") : undefined}>
+    <div className={`modern-trip-app video-layout${chatPresent ? " has-chat" : ""}${chatPresent && chatOpen ? " chat-docked" : ""}`} data-chat-link={chatLink && featureOn(config.data, "web_chat") ? (chatLink.messageId ?? "") : undefined}>
       <VideoHero config={config.data} settings={ui.data} lang={lang} placePhaseId={videoPlacePhaseId(config.data, itinerary.data, today.data)} pageName={videoPageName} pageKey={shownModule ?? activeTab} active={videoActive} openVideoTab={openVideoTab} openMenu={() => setMenuOpen(true)} openAccount={() => openModule("account")} currentUser={me.data} />
       <main className="app-content">{content}</main>
       <AppMenu open={menuOpen} lang={lang} currentUser={me.data} isOrganizer={me.data?.is_organizer} setOpen={setMenuOpen} setLang={setLang} openModule={openModule} openVideoTab={openVideoTab} />
@@ -3310,6 +3326,10 @@ export default function App() {
           );
         })}
       </nav>
+      {chatOn ? (
+        <ChatDock lang={lang} me={me.data?.username} participants={config.data?.participants} companionName={companionName}
+          open={chatOpen} onOpenChange={onChatOpenChange} focusSeq={chatLink?.messageId} onPresent={setChatPresent} />
+      ) : null}
       {(config.isError || itinerary.isError) ? (
         <div className="toast"><RefreshCw size={16} /> Offline or stale data may be shown from the app cache.</div>
       ) : null}

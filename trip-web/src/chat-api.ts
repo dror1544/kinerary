@@ -1,0 +1,98 @@
+// The trip's group chat, as the browser talks to it (docs/specs/sprint-9/x-web-group-chat.md, slice S3).
+// The routes are server/trip-chat.js; this file is the contract's client half and nothing else: no React.
+//
+// A row is data from other people. `readRow` takes what the server sent and returns a row the page can draw
+// without checking again: text is a string (and is only ever drawn as text), an author kind or delivery state
+// it does not know is read as the most restrained one, and `blocks` is dropped (cards and actions are slice S8).
+import { api } from "./api";
+
+export type ChatAuthorKind = "member" | "companion" | "system";
+export type ChatRelayState = "pending" | "delivered" | "answered" | "unanswered" | "expired" | "local";
+
+export type ChatRow = {
+  seq: number;
+  change_seq: number;
+  author_kind: ChatAuthorKind;
+  author: string | null;
+  text: string;
+  addressed: boolean;
+  relay_state: ChatRelayState;
+  created_at: string;
+  /** Present only in an organizer's responses; anything but "all" is for organizers alone. */
+  audience?: string;
+};
+
+export type ChatPage = { rows: ChatRow[]; hasMore: boolean; cursor: number; unread: number };
+
+const KINDS: readonly string[] = ["member", "companion", "system"];
+const STATES: readonly string[] = ["pending", "delivered", "answered", "unanswered", "expired", "local"];
+
+const wholeNumber = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+/** A row the page can draw, or null for something that is not a row at all. */
+export function readRow(raw: unknown): ChatRow | null {
+  if (!raw || typeof raw !== "object") return null;
+  const row = raw as Record<string, unknown>;
+  if (!wholeNumber(row.seq) || (row.seq as number) < 1 || typeof row.text !== "string") return null;
+  return {
+    seq: row.seq as number,
+    change_seq: wholeNumber(row.change_seq) ? (row.change_seq as number) : 0,
+    // An author kind nobody knows is drawn as a system line: no name, no avatar, nothing that looks like a person.
+    author_kind: KINDS.includes(row.author_kind as string) ? row.author_kind as ChatAuthorKind : "system",
+    author: typeof row.author === "string" ? row.author : null,
+    text: row.text,
+    // Anything but a plain "not addressed" counts as addressed (the server's own reading).
+    addressed: !(row.addressed === 0 || row.addressed === false),
+    // A state nobody knows promises nothing: "local" has no status line.
+    relay_state: STATES.includes(row.relay_state as string) ? row.relay_state as ChatRelayState : "local",
+    created_at: typeof row.created_at === "string" ? row.created_at : "",
+    ...(typeof row.audience === "string" ? { audience: row.audience } : {}),
+  };
+}
+
+function readPage(payload: unknown, key: "changes" | "messages"): ChatPage {
+  const body = (payload && typeof payload === "object" ? payload : {}) as Record<string, unknown>;
+  const list = Array.isArray(body[key]) ? body[key] as unknown[] : [];
+  return {
+    rows: list.flatMap((raw) => { const row = readRow(raw); return row ? [row] : []; }),
+    hasMore: body.has_more === true,
+    cursor: wholeNumber(body.cursor) ? body.cursor as number : 0,
+    unread: wholeNumber(body.unread) ? body.unread as number : 0,
+  };
+}
+
+export const CHAT_PAGE = 50;
+
+/** The newest page of the room, oldest first. Its cursor is where `getChatChanges` starts. */
+export async function getNewestMessages(): Promise<ChatPage> {
+  return readPage(await api<unknown>(`/api/chat/messages?limit=${CHAT_PAGE}`), "messages");
+}
+
+/** The page before `before` (a seq). The cursor it carries is NOT adopted by the caller: it is the room's newest. */
+export async function getEarlierMessages(before: number): Promise<ChatPage> {
+  return readPage(await api<unknown>(`/api/chat/messages?before=${before}&limit=${CHAT_PAGE}`), "messages");
+}
+
+/** Rows added or edited after `after` (a change_seq). */
+export async function getChatChanges(after: number): Promise<ChatPage> {
+  return readPage(await api<unknown>(`/api/chat/changes?after=${after}`), "changes");
+}
+
+export async function postChatMessage(input: { text: string; addressed: boolean; client_nonce: string }): Promise<ChatRow> {
+  const row = readRow(await api<unknown>("/api/chat/messages", { method: "POST", body: JSON.stringify(input) }));
+  if (!row) throw new Error("Unreadable chat message");
+  return row;
+}
+
+export async function postChatRead(seq: number): Promise<number | null> {
+  const body = await api<{ unread?: unknown }>("/api/chat/read", { method: "POST", body: JSON.stringify({ seq }) });
+  return wholeNumber(body?.unread) ? body.unread as number : null;
+}
+
+/** One nonce per message the person writes: the server stores a message once per author and nonce (AC-9). */
+export function newNonce(): string {
+  const id = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}${Math.random().toString(36).slice(2, 12)}`;
+  return `w-${id}`.slice(0, 64); // the server's pattern: [A-Za-z0-9_.:-]{1,64}
+}
