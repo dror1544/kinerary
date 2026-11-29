@@ -1,6 +1,6 @@
 # Live group chat in the trip site
 
-Status: draft (2026-11-29). Design decisions D1–D6 below were made by Dror on 2026-11-29; the spec as a whole is not yet approved · Issue: none yet · Track: companion · Size: L (eleven slices) · Tier: High
+Status: draft (2026-11-29). Design decisions D1–D8 below were made by Dror on 2026-11-29; the spec as a whole is not yet approved · Issue: none yet · Track: companion · Size: L (eleven slices) · Tier: High
 Security path: yes (`server/server.js` auth, the internal routes behind `server/control-plane-auth.js`, organizer-only rows, the relay's outbound scope) · Migration: yes · Live-trip behaviour: no, until the `web_chat` switch is turned on for a trip
 
 ## Problem
@@ -31,6 +31,11 @@ A trip's travellers reach the companion through Telegram or WhatsApp. The site's
   companion: "he can see it on the Telegram if needed".
 - **D5 The old board.** The chat replaces "Trip conversation".
 - **D6 The button.** "Make sure it will not hide data behind it."
+- **D7 Attachments.** "Same as in regular chat services, the same policy." Read here as: a
+  file stays for as long as its message does, with no expiry of its own, and goes when the
+  message or the trip is deleted. (The reading is the lead's; the words are Dror's.)
+- **D8 Reminders in the room.** Yes, in a later version: "when this will become an iOS app
+  and notification will be supported it makes a lot of sense". Not in this version.
 
 ## Behaviour
 
@@ -152,6 +157,8 @@ S7
 - AC-25 A member can attach files up to 25 MB each; larger is refused with a reason.
 - AC-26 The relay fetches a file's bytes only for a message that is forwarded.
 - AC-27 After delivery the attachment shows "read by the companion".
+- AC-27a An attachment is still served for as long as its message exists; no job removes it
+  by age (D7).
 
 S8
 
@@ -278,6 +285,6 @@ companion registered it in its own profile.
 
 ## Open questions
 
-- How long attachments stay on the site's disk.
-- Whether the companion's own reminders may be sent to the room in a later version
-  (spec 625 left companion-initiated sends to relayed chats unsettled).
+None. Attachment retention is D7. Reminders in the room are D8: a later version, with
+notifications; spec 625 left companion-initiated sends to relayed chats unsettled, and that
+is settled then, not here.
