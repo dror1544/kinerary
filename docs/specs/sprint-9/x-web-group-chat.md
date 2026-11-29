@@ -39,7 +39,8 @@ A trip's travellers reach the companion through Telegram or WhatsApp. The site's
 
 - **D9 The phone's location** (Dror, 2026-11-29: "Add ability to get location from the mobile
   phone so when asked a location based question try to the current location to answer
-  accurately"). The defaults below are the lead's, for Dror to confirm or change:
+  accurately"). The defaults below were proposed by the lead and approved by Dror on
+  2026-11-29 ("location defaults approved"):
   - **Opt-in, per member, per device.** A switch in the chat, "Let the companion use my
     location", off until the member turns it on; the browser asks for permission then.
   - **Sent with the member's own addressed messages only**, taken when the message is sent
