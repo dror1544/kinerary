@@ -251,7 +251,7 @@ describe("E. weather and flights, one card, two tabs", () => {
     const row = screen.getByRole("button", { name: "TLV → FRA — Delayed — open the booking" });
     expect(row).toHaveTextContent("Wed 2 Dec");
     fireEvent.click(row);
-    expect(window.location.hash).toBe("#bookings");
+    expect(window.location.hash).toBe("#/bookings/7"); // the booking's own address (x-web-group-chat S2), no longer the bare #bookings
     await waitFor(() => expect(container.querySelector("#booking-7")).not.toBeNull());
     expect(container.querySelector("#booking-7")).toHaveClass("is-focused");
     expect(container.querySelector("#booking-6")).not.toHaveClass("is-focused");
