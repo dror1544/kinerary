@@ -14,9 +14,10 @@ trip. Nothing lets a person choose a library themselves, and the key sits on eve
   onto every trip site, one compromised site exposes the library.
 - **The site's use of Immich is write-only.** It uploads an asset and adds it to a phase album (`pushPhotoToImmich`,
   `POST /api/upload`), deletes the asset it uploaded (`DELETE /api/photos/:id`; the new road drops this, P1), and creates a shared link for an album
-  (`getOrCreateShareLink`, `GET /api/album-share/:phase`). The photo itself is served from the site's own storage, and the
-  web app draws the album button only when `/api/health` says `immich: true` (`trip-web/src/immich.tsx:49`). So the key
-  can leave the site without a photo going missing from it.
+  (`getOrCreateShareLink`, `GET /api/album-share/:phase`). The photo itself is served from the site's own storage, and until
+  S2 the web app drew the album button only when `/api/health` said `immich: true`. So the key can leave the site
+  without a photo going missing from it. Since S2 the button reads the member-only `GET /api/photo-album/capabilities`
+  instead, and `/api/health` says nothing of the library (AC-20).
 - **The site never calls the control plane.** Every road between them is one the control plane starts through the runtime
   gateway with the trip's own key (`597-per-gateway-and-per-trip-keys.md`, K2). The group photo and the plan-change line
   use it (`group-photo-poller.ts`, `plan-change-poller.ts`).
@@ -39,7 +40,7 @@ trip. Nothing lets a person choose a library themselves, and the key sits on eve
   libraries per trip is a later question, not v1.
 - L2. **Google Photos gets one album per trip, named like the trip, not one "Kinerary trips" album.** Reason: the person
   shares an album from the Google Photos app, and a single album holding every trip would share all of them at once.
-  Immich keeps one album per phase, as it does today (the site's naming, `sectionName`).
+  Immich keeps one album per phase, as it does today (the site's naming, `sectionName`), now per trip (Behaviour, Immich).
 - L3. **One connection per service per user.** A second Immich server is a later question.
 - L4. **A new feature switch, `photo_library`, off by default.** Switching it on for a trip turns that trip's photo
   sync over to this road and turns the trip site's own `IMMICH_*` path off for it. The per-trip organizer setting is
@@ -69,7 +70,8 @@ Read as three rules, none of which was in the first draft:
 - **P3. The selection of best photos is kept.** Every photo goes to the library at full quality, as uploaded (the site
   stores the original untouched), so whatever picks the best ones sees all of them. A photo's "best" mark, set by the
   AI or by a person, is stored on the photo and mirrored in the library as an album "Best of <trip>" (Immich also
-  marks it a favourite). **No AI photo selection exists in the code today**: this spec reserves the mark and the
+  marks it a favourite). Un-marking a photo does not take it out of that album: removal is a delete P1 forbids (AC-23).
+  **No AI photo selection exists in the code today**: this spec reserves the mark and the
   mirroring and does not build the selector (open question 1).
 
 ## Behaviour
@@ -78,17 +80,28 @@ Read as three rules, none of which was in the first draft:
 (server address, API key) or **Google Photos** (a Google sign-in), see each connection's state (`active`,
 `needs_reconnect`), test it, disconnect it, and choose the **default** when two are connected. The page says in
 plain words what Kinerary does with a connection: it adds trip photos to an album and writes each photo's story on it, never deletes anything in
-the library, and can create a share link for an album.
+the library, and can create a share link for an album. The Immich connect step names the permissions the key needs
+(see "Security and boundary notes").
 
 **On a trip (dashboard, organizer).** One switch, "Copy this trip's photos to my photo library", on by default when the
 owner has a connection, and off if an organizer turns it off. It shows which library the trip uses.
 
 **On the trip site.** A member uploads or the bot saves a photo, as today. If the trip syncs, the photo also lands in
 the owner's library, in the trip's album, within about two minutes. The album button shows when a share link
-exists for the phase. A photo deleted from the trip stays in the library (P1). A caption or moment change reaches the library copy's description (P2).
+exists for the phase; whether to draw it is read from `GET /api/photo-album/capabilities` (AC-20). A photo deleted from
+the trip stays in the library (P1). A caption or moment change reaches the library copy's description (P2).
 
-**Immich.** An album per phase (as today). A phase's share link is created once, with the rules of #508 (no per-photo
-metadata, no download), and kept.
+**Immich.** An album per phase, per trip. The album Kinerary makes carries the description `Created by Kinerary for
+<tripId>` and is matched by its exact name **and** that marker, so two trips never share an album or its share link; the
+visible name is still the site's name (`sectionName`), as today. A person's own album of the same name, another trip's,
+and an album the site's own legacy path made (it carries no marker) are never matched. This came from boundary review
+finding F1 on #713: two trips could share an album and its public link.
+A phase's share link is created once, with the rules of #508 (no per-photo metadata, no download), and kept. It is built
+on the connection's `public_url` and on nothing else: the server address is never used for a link, because it may be a
+private one. A connection with no public address therefore has no public album link: the photo still reaches the album,
+the job still ends `done`, the connection's last error reads `no_public_address`, and the dashboard says it needs an
+address. A key that lacks the share-link permission notes `key_lacks_share_permission` the same way, and does not fail
+the photo.
 
 **Google Photos.** An album per trip, created by Kinerary. Google Photos gives an album Kinerary made back only to
 Kinerary, and (as reported for the library API since 2025, to be checked in S3) cannot create a share link for it. So
@@ -125,7 +138,12 @@ album from there.
   today and the control plane touches nothing. Given it on, the site's own path does not run for that trip (one
   upload, never two).
 - AC-9 Given an organizer turns the trip's library off, then no new photo is queued for it and the album button stays
-  as it is. Turning it on again syncs only photos saved from then on (open question 3 says whether to backfill).
+  as it is. Turning it on again syncs only photos saved from then on (open question 3 says whether to backfill). Met by
+  the claim job's `created_at`, the moment the site queued it: the control plane skips a job queued before sync was last
+  turned on, reporting it `skipped` with reason `before_sync_on`. "Last turned on" is the later of the connection's
+  creation and the moment the trip's setting last changed value (`trip_photo_library.updated_at`, which a write that
+  changes nothing does not move; a trip with no row has only the connection's creation as the bound). A job that arrives without a
+  `created_at` is never held back as too old.
 - AC-10 Given a member's JWT, then the trip setting and the trip's library choice are refused (403). Only an organizer
   of the trip, through the dashboard, changes them.
 
@@ -135,16 +153,23 @@ album from there.
   records one `photo_library_jobs` row for it in the same transaction, `op = upload`, and stores nothing about any
   library key.
 - AC-12 Given the poller sees a trip with the switch on and a library, then it claims the oldest pending job through
-  the gateway, reads the photo bytes and phase, pushes it into the library's album for that phase (created if
-  missing), and reports `done` with the library's asset id and, for Immich, the album's share link, or `failed` with a
-  reason. A claim lost mid-way is claimed again and never uploads twice (the job's own identity is the library's
-  device asset id).
+  the gateway, reads the photo bytes and phase, pushes it into this trip's library album for that phase (created if
+  missing, and matched by name and the trip's marker), and reports `done` with the library's asset id and, for Immich,
+  the album's share link, or `failed` with a reason. A claim lost mid-way is claimed again and never uploads twice (the job's own identity is the library's
+  device asset id). That identity is `device_asset_id = kinerary:<tripId>:<photoId>`, written by the site; the poller
+  accepts a job only if it starts with `kinerary:` and the id of the trip it is polling, and otherwise reports it `failed`
+  (`device_asset_mismatch`) before the library is touched, so a site cannot name another trip's photo. The form the site
+  falls back to for an id over 128 characters (`kinerary:<64 hex>`) names no trip and is refused the same way; with the
+  trip and photo ids in use it is not reachable. The claim's `photo_id` is a site-owned sequence number (`photo_seq`),
+  not the site's photo id: the control plane's claim schema wants an integer and the site's photo ids are strings. It is
+  fixed when a photo's first job is written and kept on every later job, so it survives the photo's deletion.
 - AC-13 Given a photo is deleted on the site, then its library copy is left in place and the site's job row records
   `removed_from_trip`. Kinerary never deletes an asset in a user's library, whoever put it there (P1).
 - AC-14 Given the library is unreachable, then the job is retried a bounded number of times with backoff and then
   reads `failed`; the photo stays on the site either way.
 - AC-15 Given a share link is stored for a phase, then `GET /api/album-share/:phase` returns it without a call to any
-  library. Given none, it answers that no album link exists.
+  library. Given none, it answers 404 `no_album_link` (for
+  instance a phase with no photo uploaded yet, or a connection with no public address: Behaviour, Immich).
 
 **Experience and selection (P2, P3)**
 
@@ -156,6 +181,10 @@ album from there.
   a resized or re-encoded copy.
 - AC-23 Given a photo is marked best (by a person today; by the selector when there is one), then it is added to the album
   "Best of <trip>" in the library (and, on Immich, marked a favourite). Given the mark is removed, it leaves that album.
+  **Not met, by design** (a consequence of P1). Taking an asset out of an album is a library DELETE call, which P1 forbids and which the
+  library client refuses at run time (AC-13's last sentence; Contracts). Removing the mark on the site queues a `best`
+  job, the control plane skips it (`not_best`) before any library call, and the photo stays in "Best of <trip>" (and
+  stays a favourite) until the person removes it themselves. Whether that ever changes is the owner's call.
   Given the library or the mark is missing, nothing else about the photo changes.
 - AC-24 Given a trip's photos and moments on the site, then an ordered album (by date, then phase, with each photo's
   caption and moment) can be produced from the site's own data alone, with no library connected.
@@ -175,8 +204,14 @@ album from there.
 - AC-19 Given any request that reads or changes a connection, then it is the signed-in account's own connection. A
   request naming another account's connection id answers 404, never 403.
 - AC-20 Given a trip site, then no environment variable, file, response or log on it holds a library credential once the
-  trip syncs through this road; `/api/health` no longer reports `immich: true` for the key and reports the library
-  state the control plane told it.
+  trip syncs through this road. `/api/health` is byte-identical with the switch on and off and says nothing of the
+  library; it still reports the legacy `immich` value, which is true only while the site's own `IMMICH_*` values are set.
+  The first version of this criterion had it report the library state; the route is unauthenticated, and the blanket
+  invariant behind `sanitizeConfig()` (CLAUDE.md, "Security-sensitive paths") is that no raw trip value is served on
+  the strength of a field-by-field judgement that it is harmless. Boundary review finding F3 on #715 found the health
+  route disclosing the switch. What the album button needs is read from `GET /api/photo-album/capabilities`, which requires a member's session and answers
+  `{ album, upload }`: with the switch on, `album` is whether the site holds a share link and `upload` is false (the site
+  sends every photo itself); with it off, both are true when the site's own Immich is configured.
 
 ## Contracts
 
@@ -185,9 +220,10 @@ album from there.
 - `control_plane.photo_connections` (id, user_id, provider `immich|google_photos`, server_url, public_url,
   credential_ct, credential_key_id, status `active|needs_reconnect`, is_default, last_checked_at, last_error_code,
   created_at; unique (user_id, provider); at most one default per user, by a partial unique index).
-- `control_plane.trip_photo_library` (trip_id, sync_enabled default true, updated_by, updated_at).
+- `control_plane.trip_photo_library` (trip_id, sync_enabled default true, updated_by, updated_at). `updated_at` is the
+  moment `sync_enabled` last changed value (AC-9).
 
-**Trip SQLite (site):** `photo_library_jobs` (id, photo_id, op `upload|update|best`, phase_id, status, attempt, claim_token, library_ref,
+**Trip SQLite (site):** `photo_library_jobs` (id, photo_id, photo_seq, op `upload|update|best`, phase_id, status, attempt, claim_token, library_ref,
 detail, created_at, finished_at) and `photo_library_albums` (phase_id, album_ref, share_url, updated_at). `photos` gains `best` (0 or 1, who,
 when), the reserved mark of P3. All are created in the site's own migration list (`ALTER`/`CREATE IF NOT EXISTS` at boot,
 as the site does today).
@@ -197,22 +233,27 @@ as the site does today).
 - Control plane portal (account session): `GET /v1/photo-connections`, `POST /v1/photo-connections/immich`,
   `POST /v1/photo-connections/:id/test`, `PUT /v1/photo-connections/:id/default`, `DELETE /v1/photo-connections/:id`,
   `GET /v1/photo-connections/google/start`, `GET /v1/photo-connections/google/callback`,
-  `GET|PUT /v1/trips/:id/photo-library` (organizer).
+  `GET|PUT /v1/trips/:id/photo-library` (organizer). The answer is `{ syncEnabled, switchEnabled, library }`:
+  `switchEnabled` is whether the trip's `photo_library` switch is on, so the dashboard can say plainly that copying is off
+  at the switch rather than show "On"; `library` is the owner's default connection (id, service, host), never the caller's.
+  The PUT body is `{ syncEnabled: boolean }` and nothing else.
 - Site, behind `internal()` and reached through the gateway: `POST /api/internal/control-plane/photo-library/claim` and
   `.../result`, shaped like `group-photo/claim` and `group-photo/result`; the gateway's `tripPhotoRoute` grows the
-  matching two paths.
+  matching two paths. The site also gains the member-only `GET /api/photo-album/capabilities` (AC-20).
 - Control plane, `control-plane/api/src/photo-library-poller.ts` and `photo-library.ts` (one adapter per service behind
-  one interface: `ensureAlbum`, `upload`, `describe`, `addToBest`, `shareLink`, `check`; no delete, P1).
+  one interface: `ensureAlbum` (takes the trip's id, for the marker), `upload`, `describe`, `addToBest`, `shareLink`, `check`; no delete, P1). Besides having no delete call, the guarded fetch under every library call sends only GET,
+  POST or PUT, checked at run time before the address is looked at, so a cast, a lower-case spelling or a later edit
+  cannot make a DELETE (`method_not_allowed`).
 
 **Config:** `photo_library.credential_key_secret_ref` (the encryption key), `photo_library.allowed_private_hosts`,
 and for Google `web.google_photos_client_id` plus `google_photos_client_secret_ref`. All are references or ids; none
 names a host (hard rule 6).
 
-**Switch:** `photo_library`, surfaces `control_plane`, `site`, `web`, `memberVisible: false`, default off; in
+**Switch:** `photo_library`, surfaces `site` and `control_plane` (the registry's surfaces are `relay`, `site`, `companion` and `control_plane`; there is no `web`), `memberVisible: false`, default off; in
 `shared/feature-switches.js`, `control-plane/worker/control_plane_worker/feature_block.py` and the recent-changes test,
 in registry order.
 
-**Files expected to change:** `server/server.js` (the three Immich call sites, `/api/health`), a new
+**Files expected to change:** `server/server.js` (the three Immich call sites), a new
 `server/photo-library.js`, `control-plane/runtime-gateway/server.js`, the two new control-plane files above, the portal
 routes in `portal.ts`, `config.ts`, `web/` (the dashboard section and the trip toggle), `trip-web/src/immich.tsx`,
 `shared/feature-switches.js`, and the bot's notice copy (`relay/photo-copy.ts`).
@@ -237,6 +278,15 @@ routes in `portal.ts`, `config.ts`, `web/` (the dashboard section and the trip t
   resolved address, not the string, and runs on every call, since a name can start resolving somewhere else. The
   deployment that keeps its Immich on the home network names that host in the allow-list; everyone else gets the
   public-address rule only.
+- **The Immich key's permissions.** What Kinerary does with a connection needs these on the key: `asset.upload`,
+  `asset.update`, `album.read`, `album.create`, `albumAsset.create`, `sharedLink.read` and `sharedLink.create`. The
+  connect step on the dashboard lists them. The connection test needs `album.read` (never `users/me`: a narrow key lacks
+  `user.read`), and a 403 names the missing one. The list has been exercised **only against a stand-in
+  Immich**, until the manual staging test (Test plan) runs it against the owner's real one. What a missing permission
+  does depends on the call. No share-link permission leaves a note on the connection (`key_lacks_share_permission`) and
+  the photo still lands; no permission to mark a favourite is only logged, and the photo is still in "Best of". Any other
+  call a key is refused (401 or 403) fails that job and makes the connection `needs_reconnect` (`invalid_key` or
+  `key_lacks_permission`), as AC-6 says.
 - **OAuth (AC-16).** Authorization code with PKCE, `state` bound to the session, the redirect address fixed in the
   profile and never taken from the request, the narrowest scopes that let Kinerary create and fill its own album.
 - **Boundary review applies** (CLAUDE.md "Security-sensitive paths"): `boundary-reviewer` with live request/response
@@ -267,6 +317,7 @@ Tests are written from the criteria first.
 
 - **S1** the connection (tables, encryption, address guard, Immich adapter, dashboard section). Nothing syncs yet.
 - **S2** the sync road and the trip setting; the switch `photo_library` on for a staging trip, then one real trip.
+  *Superseded by the decisions agreed 2026-11-28, below: no real trip in S2.*
 - **S3** Google Photos.
 - **S4** move the one trip that has a per-site key: the owner connects Immich on the dashboard, the switch goes on for the trip, one photo is
   checked, and the trip's own `IMMICH_*` values come out of the site's environment and the deployment repo's copy. The
@@ -274,6 +325,20 @@ Tests are written from the criteria first.
 - A migration and an auth/boundary path are both in scope, so a **regression plan** (`regression-planner`) is owed
   before the merge to `main` that carries S1. The PRs that add code behind the switch carry the assessment.
 - Every trip is untouched until its switch is on.
+
+**Decided 2026-11-28, for S2:**
+
+- **S2 reaches no live trip.** The one live trip with a per-site key takes it at S4, not before. The poller starts only
+  when the profile has a `photo_library` block with `credential_key_secret_ref`; without it the control plane says so once at
+  start and no trip's photos are copied, whatever its switch says.
+- **Staging only first.** The poller has never run against a real site: the manual staging test (Test plan) is owed
+  before the merge to `main`, and #715 is released only from a commit that also holds #713 (which registers the switch).
+- **Two VM restarts** in taking it. *(Which two restarts: not recorded.)*
+- **The credential key comes from a secret file**, named by the profile's
+  `photo_library.credential_key_secret_ref`.
+- **A second album per phase, on that trip at S4, is accepted.** The albums the trip's own `IMMICH_*` path made carry no
+  Kinerary marker, so albums are matched by name and marker (Behaviour, Immich) and Kinerary makes its own beside them
+  rather than adopt them, so two albums exist for a phase on that trip. *(Why it was accepted: not recorded.)*
 
 ## Open questions
 

@@ -52,6 +52,7 @@ REGISTERED_SWITCHES: tuple[str, ...] = (
     "trip_moments_capture",
     "trip_group_photo",
     "photo_library",
+    "web_chat",
     "dashboard_v2",
 )
 
@@ -67,6 +68,7 @@ MEMBER_VISIBLE_SWITCHES: tuple[str, ...] = (
     "chat_photos_to_album",
     "trip_moments_capture",
     "trip_group_photo",
+    "web_chat",
 )
 
 FEATURES_KEY = "features"

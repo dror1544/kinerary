@@ -253,13 +253,13 @@ function InvitePanel({ trip }: { trip: TripSummary }) {
   const queryClient = useQueryClient();
   const [joinUrl, setJoinUrl] = useState("");
   const form = useForm<{ displayName: string; runtimeUsername: string }>({ defaultValues: { displayName: "", runtimeUsername: "" } });
-  const create = useMutation({ mutationFn: (values: { displayName: string; runtimeUsername: string }) => api<{ joinUrl: string }>(`/v1/trips/${trip.id}/site-invites`, { method: "POST", body: JSON.stringify(values) }), onSuccess: ({ joinUrl: value }) => { setJoinUrl(value); form.reset(); queryClient.invalidateQueries({ queryKey: ["trip", trip.id] }); } });
+  const create = useMutation({ mutationFn: (values: { displayName: string; runtimeUsername: string }) => api<{ joinUrl: string }>(`/v1/trips/${trip.id}/site-invites`, { method: "POST", body: JSON.stringify(values) }), onMutate: () => setJoinUrl(""), onSuccess: ({ joinUrl: value }) => { setJoinUrl(value); form.reset(); queryClient.invalidateQueries({ queryKey: ["trip", trip.id] }); } });
   const revoke = useMutation({ mutationFn: (id: string) => api(`/v1/trips/${trip.id}/site-invites/${id}`, { method: "DELETE" }), onSuccess: () => queryClient.invalidateQueries({ queryKey: ["trip", trip.id] }) });
   const scoped = useQuery({ queryKey: ["me"], queryFn: getMe, retry: false }).data?.scope === "telegram";
   if (!trip.permissions.invite) return null;
   // An invitation is a join link anyone can redeem: a session a Telegram link minted cannot make or revoke one.
   if (scoped) return <aside className="workflow-card"><h2>Site invitations</h2><p>Signed in with Telegram: to invite or remove people, sign in with your password.</p></aside>;
-  return <aside className="workflow-card"><h2>Site invitations</h2><p>Each private link is for one person and can be used once.</p><form className="compact-form" onSubmit={form.handleSubmit((value) => create.mutate(value))}><label>Name<input required {...form.register("displayName")} /></label><label>Trip username<input {...tripUsernameInputProps} autoComplete="off" {...form.register("runtimeUsername", tripUsernameRegisterOptions)} /></label><button className="button button-small">Create invite</button></form>{joinUrl && <div className="share-box"><strong>Copy this link now</strong><input readOnly value={joinUrl} /><div className="share-actions"><button onClick={() => navigator.clipboard.writeText(joinUrl)}>Copy</button>{navigator.share && <button onClick={() => navigator.share({ title: trip.title, url: joinUrl })}>Share</button>}<a href={`mailto:?subject=${encodeURIComponent(`Join ${trip.title}`)}&body=${encodeURIComponent(joinUrl)}`}>Email</a><a href={`https://t.me/share/url?url=${encodeURIComponent(joinUrl)}`} target="_blank" rel="noreferrer">Telegram</a></div></div>}<ul className="invite-list">{trip.invites?.map((invite) => <li key={invite.id}><div><strong>{invite.displayName}</strong><small>{invite.runtimeUsername} · {humanize(invite.status)}</small></div>{invite.status === "unused" && <button className="text-button" onClick={() => revoke.mutate(invite.id)}>Revoke</button>}</li>)}</ul></aside>;
+  return <aside className="workflow-card"><h2>Site invitations</h2><p>Each private link is for one person and can be used once.</p><form className="compact-form" onSubmit={form.handleSubmit((value) => create.mutate(value))}><label>Name<input required {...form.register("displayName")} /></label><label>Trip username<input {...tripUsernameInputProps} autoComplete="off" {...form.register("runtimeUsername", tripUsernameRegisterOptions)} /></label><button className="button button-small">Create invite</button></form>{create.isError && <Notice>{inviteCreateMessage(create.error)}</Notice>}{joinUrl && <div className="share-box"><strong>Copy this link now</strong><input readOnly value={joinUrl} /><div className="share-actions"><button onClick={() => navigator.clipboard.writeText(joinUrl)}>Copy</button>{navigator.share && <button onClick={() => navigator.share({ title: trip.title, url: joinUrl })}>Share</button>}<a href={`mailto:?subject=${encodeURIComponent(`Join ${trip.title}`)}&body=${encodeURIComponent(joinUrl)}`}>Email</a><a href={`https://t.me/share/url?url=${encodeURIComponent(joinUrl)}`} target="_blank" rel="noreferrer">Telegram</a></div></div>}<ul className="invite-list">{trip.invites?.map((invite) => <li key={invite.id}><div><strong>{invite.displayName}</strong><small>{invite.runtimeUsername} · {humanize(invite.status)}</small></div>{invite.status === "unused" && <button className="text-button" onClick={() => revoke.mutate(invite.id)}>Revoke</button>}</li>)}</ul></aside>;
 }
 
 /** What the Mini App tells the launcher about the Telegram client it runs in. */
@@ -380,6 +380,43 @@ function Runtime({ host }: { host?: LauncherHost }) {
   </main>;
 }
 
+/** What an anonymous browser (or one whose CSRF proof is missing) gets from the redeem route: Google needs a session first. */
+const SIGN_IN_FIRST = new Set(["AUTHENTICATION_REQUIRED", "CSRF_INVALID", "GOOGLE_SIGN_IN_REQUIRED"]);
+const ASK_FOR_NEW = "Ask the organizer for a new one.";
+
+/** One sentence for a link that cannot be used. Never a code. */
+function inviteStatusMessage(status: string) {
+  if (status === "expired") return `This link has expired. ${ASK_FOR_NEW}`;
+  if (status === "redeemed" || status === "revoked") return `This link has already been used. ${ASK_FOR_NEW}`;
+  return `This link isn't valid. ${ASK_FOR_NEW}`;
+}
+
+function joinMessage(error: Error | null) {
+  switch (error instanceof ApiError ? error.code : "") {
+    case "INVITE_EXPIRED": return inviteStatusMessage("expired");
+    case "INVITE_ALREADY_USED": return inviteStatusMessage("redeemed");
+    case "NOT_FOUND": return inviteStatusMessage("unknown");
+    case "IDENTITY_CONFLICT": return `This traveller is already linked to another account. ${ASK_FOR_NEW}`;
+    case "AUTHENTICATION_REQUIRED": case "CSRF_INVALID": case "GOOGLE_SIGN_IN_REQUIRED": return "Sign in first, or choose a password.";
+    case "ACCOUNT_SIGN_IN_REQUIRED": return "Sign in with your password to join this trip.";
+    case "PASSWORD_INVALID": return "Use a password of 8 to 128 characters.";
+    case "RATE_LIMITED": return "Too many requests. Please wait a minute and try again.";
+    default: return "We couldn't add you to this trip. Please try again, or ask the organizer for a new link.";
+  }
+}
+
+/** One plain sentence for why an invitation link was not made. Never a code. */
+function inviteCreateMessage(error: Error | null) {
+  switch (error instanceof ApiError ? error.code : "") {
+    case "RUNTIME_PARTICIPANT_NOT_FOUND": return "That username isn't on the trip site yet. Use the exact username of a traveller who is already on the trip.";
+    case "RUNTIME_NOT_READY": return "The trip site can't be reached right now. Try again in a minute.";
+    case "INVALID_REQUEST": return "Enter a name and a trip username (2–64 letters, digits, dots, dashes or underscores).";
+    case "INVITE_ALREADY_EXISTS": return "This person already has an invitation — see the list below.";
+    case "ACCOUNT_SIGN_IN_REQUIRED": return "Sign in with your password to invite people.";
+    default: return "The invitation couldn't be created. Please try again.";
+  }
+}
+
 function Join() {
   const navigate = useNavigate();
   const token = new URLSearchParams(useLocation().hash.slice(1)).get("token") || "";
@@ -388,8 +425,10 @@ function Join() {
   const [method, setMethod] = useState<"google" | "password">("google");
   const [password, setPassword] = useState("");
   useEffect(() => { if (capabilities.data && !capabilities.data.google) setMethod("password"); }, [capabilities.data]);
-  const redeem = useMutation({ mutationFn: () => api<{ appPath: string }>("/v1/site-invites/redeem", { method: "POST", body: JSON.stringify({ token, method, ...(method === "password" ? { password } : {}) }) }), onSuccess: ({ appPath }) => navigate(safeReturnTo(appPath)), onError: (error) => { if (method === "google" && error.message.includes("GOOGLE_SIGN_IN_REQUIRED")) navigate(`/sign-in?return_to=${encodeURIComponent(`/join#token=${token}`)}`); } });
-  return <div className="product-shell"><header className="product-header"><Brand /></header><main className="placeholder-card"><p className="eyebrow">Private invitation</p>{!token || inspect.isError ? <><h1>This invitation is unavailable</h1><p>Ask the organizer for a fresh link.</p></> : inspect.isPending ? <p>Checking invitation…</p> : <><h1>Join {inspect.data.tripTitle}</h1><p>This invitation is intended for {inspect.data.displayName}.</p>{capabilities.isPending && <p>Loading sign-in options…</p>}{capabilities.isError && <Notice>Sign-in is unavailable. Please retry once the service is connected.</Notice>}<div className="method-tabs">{capabilities.data?.google && <button className={method === "google" ? "active" : ""} onClick={() => setMethod("google")}>Use Google</button>}<button className={method === "password" ? "active" : ""} onClick={() => setMethod("password")}>Use a password</button></div>{method === "password" && <label className="standalone-field">Choose a password<input type="password" minLength={8} value={password} onChange={(event) => setPassword(event.target.value)} /></label>}<button className="button wide" onClick={() => redeem.mutate()} disabled={redeem.isPending || !capabilities.data || inspect.data.status !== "unused"}>Join this trip</button>{redeem.isError && <Notice>{redeem.error.message}</Notice>}</>}</main></div>;
+  const redeem = useMutation({ mutationFn: () => api<{ appPath: string }>("/v1/site-invites/redeem", { method: "POST", body: JSON.stringify({ token, method, ...(method === "password" ? { password } : {}) }) }), onSuccess: ({ appPath }) => navigate(safeReturnTo(appPath)), onError: (error) => { if (method === "google" && error instanceof ApiError && SIGN_IN_FIRST.has(error.code)) navigate(`/sign-in?return_to=${encodeURIComponent(`/join#token=${token}`)}`); } });
+  const unusable = inspect.data && inspect.data.status !== "unused" ? inviteStatusMessage(inspect.data.status) : null;
+  const alreadyOn = redeem.error instanceof ApiError && redeem.error.code === "ALREADY_ON_TRIP" ? redeem.error.detail.tripId : undefined;
+  return <div className="product-shell"><header className="product-header"><Brand /></header><main className="placeholder-card"><p className="eyebrow">Private invitation</p>{!token || inspect.isError ? <><h1>This invitation is unavailable</h1><p>{inviteStatusMessage("unknown")}</p></> : unusable ? <><h1>This invitation is unavailable</h1><p>{unusable}</p></> : inspect.isPending ? <p>Checking invitation…</p> : <><h1>Join {inspect.data.tripTitle}</h1><p>This invitation is intended for {inspect.data.displayName}.</p>{capabilities.isPending && <p>Loading sign-in options…</p>}{capabilities.isError && <Notice>Sign-in is unavailable. Please retry once the service is connected.</Notice>}<div className="method-tabs">{capabilities.data?.google && <button className={method === "google" ? "active" : ""} onClick={() => setMethod("google")}>Use Google</button>}<button className={method === "password" ? "active" : ""} onClick={() => setMethod("password")}>Use a password</button></div>{method === "password" && <label className="standalone-field">Choose a password<input type="password" minLength={8} value={password} onChange={(event) => setPassword(event.target.value)} /></label>}<button className="button wide" onClick={() => redeem.mutate()} disabled={redeem.isPending || !capabilities.data || inspect.data.status !== "unused"}>Join this trip</button>{alreadyOn ? <div className="notice" role="status"><p>You're already on this trip</p><Link className="button wide" to={`/trips/${alreadyOn}/app`}>Open trip</Link></div> : redeem.isError && !(method === "google" && redeem.error instanceof ApiError && SIGN_IN_FIRST.has(redeem.error.code)) && <Notice>{joinMessage(redeem.error)}</Notice>}</>}</main></div>;
 }
 
 function Notice({ children }: { children: React.ReactNode }) { return <div className="notice" role="alert">{children}</div>; }

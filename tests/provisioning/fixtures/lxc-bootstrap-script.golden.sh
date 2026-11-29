@@ -94,6 +94,20 @@ server {
     proxy_read_timeout 86400s;
   }
 
+  # The live-update stream (GET /api/events, which also carries the group chat's changes). An exact match: the
+  # `^~ /api/` prefix below stops nginx from looking at regex locations for anything under /api/. Without this the
+  # stream is unbuffered only because the site sends X-Accel-Buffering: no and a heartbeat.
+  location = /api/events {
+    proxy_pass http://127.0.0.1:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Connection '';
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 86400s;
+  }
+
   location ^~ /api/ {
     proxy_pass http://127.0.0.1:3000;
     proxy_set_header Host $host;

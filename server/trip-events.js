@@ -13,6 +13,9 @@ const TABLES = {
   // The stop layer (server/trip-structure.js): a change here changes what
   // GET /api/config serves, so a client refetches the config on 'stops'.
   trip_stop_overrides: 'stops', trip_stop_history: 'stops',
+  // The live group chat (server/trip-chat.js, created before createTripEvents runs). chat_read_state is NOT here: one
+  // member reading must not wake every browser.
+  chat_messages: 'chat', chat_room_state: 'chat',
 };
 
 function createTripEvents(db, { tables = TABLES, pollMs = 250 } = {}) {

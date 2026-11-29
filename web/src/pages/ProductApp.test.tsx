@@ -5,7 +5,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { App } from "../App";
 
 const trip = { id: "trip_abcdefgh", title: "Rome", destination: "Rome", startDate: "2027-03-01", endDate: "2027-03-09", tripType: "family", lifecycleState: "draft", nextAction: "continue_interview", permissions: { role: "owner", dashboard: true, runtime: true, invite: true, requestProvisioning: true }, interview: null, provisioning: null, runtimeReady: false, invites: [] };
-function CurrentPath({ destination }: { destination?: string }) { return <><output data-testid="current-path">{useLocation().pathname}</output>{destination && <Link to={destination}>Review another trip</Link>}</>; }
+function CurrentPath({ destination }: { destination?: string }) { return <><output data-testid="current-path">{useLocation().pathname}</output><output data-testid="current-search">{useLocation().search}</output>{destination && <Link to={destination}>Review another trip</Link>}</>; }
 function mount(route: string, handler: (url: string, init?: RequestInit) => Response, client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } }), destination?: string) {
   vi.stubGlobal("fetch", vi.fn(async (url, init) => handler(String(url), init)));
   render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[route]}><App /><CurrentPath destination={destination} /></MemoryRouter></QueryClientProvider>);
@@ -85,7 +85,7 @@ it("a password invitation stays usable without an unavailable Google choice", as
   fireEvent.change(await screen.findByLabelText("Choose a password"), { target: { value: "guest-password" } });
   expect(screen.queryByRole("button", { name: "Use Google" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Join this trip" }));
-  expect(await screen.findByText("INVITE_UNAVAILABLE")).toBeInTheDocument();
+  expect(await screen.findByText("We couldn't add you to this trip. Please try again, or ask the organizer for a new link.")).toBeInTheDocument();
   expect(payloads).toEqual([{ token: "invite-fixture", method: "password", password: "guest-password" }]);
 });
 it("a configured Google provider remains available for an invitation", async () => {
@@ -251,3 +251,95 @@ it("offers no Try again button to someone who is not the trip's owner", async ()
   expect(await screen.findByText(/We couldn't finish building your trip site/)).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
 });
+
+const joinMount = (redeemReply: Response, status = "unused", method?: { payloads?: unknown[] }) => mount("/join#token=invite-fixture", (url, init) => {
+  if (url === "/v1/auth/capabilities") return json({ google: true, emailPassword: true });
+  if (url === "/v1/me") return json({}, 401);
+  if (url === "/v1/site-invites/inspect") return json({ tripTitle: "Rome", displayName: "Guest", status });
+  if (url === "/v1/site-invites/redeem") { method?.payloads?.push(JSON.parse(String(init?.body))); return redeemReply.clone(); }
+  return json({}, 404);
+});
+
+for (const [code, status] of [["AUTHENTICATION_REQUIRED", 401], ["CSRF_INVALID", 403], ["GOOGLE_SIGN_IN_REQUIRED", 401]] as const) {
+  it(`starting with Google while not signed in (${code}) goes to sign-in and back to the same link`, async () => {
+    joinMount(json({ error: code }, status));
+    fireEvent.click(await screen.findByRole("button", { name: "Join this trip" }));
+    await screen.findByTestId("current-path");
+    await vi.waitFor(() => expect(screen.getByTestId("current-path")).toHaveTextContent("/sign-in"));
+    expect(new URLSearchParams(screen.getByTestId("current-search").textContent ?? "").get("return_to")).toBe("/join#token=invite-fixture");
+  });
+}
+
+it("a password is one tap away on the invitation, and a code is never shown", async () => {
+  const payloads: unknown[] = [];
+  joinMount(json({ error: "SOMETHING_NEW" }, 500), "unused", { payloads });
+  fireEvent.click(await screen.findByRole("button", { name: "Use a password" }));
+  fireEvent.change(screen.getByLabelText("Choose a password"), { target: { value: "guest-password" } });
+  fireEvent.click(screen.getByRole("button", { name: "Join this trip" }));
+  expect(await screen.findByText("We couldn't add you to this trip. Please try again, or ask the organizer for a new link.")).toBeInTheDocument();
+  expect(screen.queryByText(/SOMETHING_NEW/)).toBeNull();
+  expect(payloads).toEqual([{ token: "invite-fixture", method: "password", password: "guest-password" }]);
+});
+
+it("someone already on the trip is told so and offered Open trip", async () => {
+  joinMount(json({ error: "ALREADY_ON_TRIP", tripId: "trip_abcdefgh" }, 409));
+  fireEvent.click(await screen.findByRole("button", { name: "Use a password" }));
+  fireEvent.change(screen.getByLabelText("Choose a password"), { target: { value: "guest-password" } });
+  fireEvent.click(screen.getByRole("button", { name: "Join this trip" }));
+  expect(await screen.findByText("You're already on this trip")).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Open trip" })).toHaveAttribute("href", "/trips/trip_abcdefgh/app");
+});
+
+for (const [code, status, sentence] of [
+  ["IDENTITY_CONFLICT", 409, "This traveller is already linked to another account. Ask the organizer for a new one."],
+  ["INVITE_ALREADY_USED", 409, "This link has already been used. Ask the organizer for a new one."],
+  ["INVITE_EXPIRED", 410, "This link has expired. Ask the organizer for a new one."],
+  ["NOT_FOUND", 404, "This link isn't valid. Ask the organizer for a new one."],
+] as const) {
+  it(`redeem answering ${code} shows one sentence`, async () => {
+    joinMount(json({ error: code }, status));
+    fireEvent.click(await screen.findByRole("button", { name: "Use a password" }));
+    fireEvent.change(screen.getByLabelText("Choose a password"), { target: { value: "guest-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Join this trip" }));
+    expect(await screen.findByText(sentence)).toBeInTheDocument();
+    expect(screen.queryByText(code)).toBeNull();
+  });
+}
+
+for (const [status, sentence] of [
+  ["redeemed", "This link has already been used. Ask the organizer for a new one."],
+  ["revoked", "This link has already been used. Ask the organizer for a new one."],
+  ["expired", "This link has expired. Ask the organizer for a new one."],
+] as const) {
+  it(`an invitation that is ${status} says so before anything is tried`, async () => {
+    joinMount(json({}, 404), status);
+    expect(await screen.findByText(sentence)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Join this trip" })).toBeNull();
+  });
+}
+
+it("an unknown link says so in one sentence", async () => {
+  mount("/join#token=nope", (url) => url === "/v1/auth/capabilities" ? json({ google: true, emailPassword: true }) : json({ error: "NOT_FOUND" }, 404));
+  expect(await screen.findByText("This link isn't valid. Ask the organizer for a new one.")).toBeInTheDocument();
+});
+
+for (const [code, status, sentence] of [
+  ["RUNTIME_PARTICIPANT_NOT_FOUND", 409, "That username isn't on the trip site yet. Use the exact username of a traveller who is already on the trip."],
+  ["RUNTIME_NOT_READY", 409, "The trip site can't be reached right now. Try again in a minute."],
+  ["INVALID_REQUEST", 400, "Enter a name and a trip username (2–64 letters, digits, dots, dashes or underscores)."],
+  ["INVITE_ALREADY_EXISTS", 409, "This person already has an invitation — see the list below."],
+  ["SOMETHING_NEW", 500, "The invitation couldn't be created. Please try again."],
+] as const) {
+  it(`creating a link that the server refuses with ${code} tells the organizer why`, async () => {
+    mount(`/trips/${trip.id}`, (url) => {
+      if (url === "/v1/me") return json({ id: "user_existing", displayName: "Organizer" });
+      if (url.endsWith("/site-invites")) return json({ error: code }, status);
+      return json(trip);
+    });
+    fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Dana" } });
+    fireEvent.change(screen.getByLabelText("Trip username"), { target: { value: "dana" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
+    expect(await screen.findByText(sentence)).toBeInTheDocument();
+    expect(screen.queryByText(code)).toBeNull();
+  });
+}
