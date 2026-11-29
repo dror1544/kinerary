@@ -97,6 +97,31 @@ describe('web_chat OFF (AC-6, AC-10)', () => {
     } finally { db.close(); }
   });
 
+  // Regression plan finding: IF NOT EXISTS freezes a schema at first boot, so later changes go through CHAT_MIGRATIONS.
+  test('the chat schema is versioned: boot records version 1; a later migration runs once, in order, and is recorded', () => {
+    const { createSchema } = require('../server/trip-chat.js');
+    const db = new Database(':memory:');
+    try {
+      createSchema(db);
+      createSchema(db);
+      assert.deepEqual(db.prepare('SELECT version FROM chat_schema_version').all(), [{ version: 1 }]);
+      let runs = 0;
+      const migrations = [
+        { version: 3, up: (d) => { runs++; d.exec("CREATE TABLE chat_m3 (x)"); } },
+        { version: 2, up: (d) => { runs++; d.exec("CREATE TABLE chat_m2 (x)"); } },
+      ];
+      createSchema(db, { migrations });
+      createSchema(db, { migrations });
+      assert.equal(runs, 2, 'each migration runs once');
+      assert.deepEqual(db.prepare('SELECT version FROM chat_schema_version').all(), [{ version: 3 }]);
+      assert.throws(() => createSchema(db, { migrations: [{ version: 1, up() {} }] }), /bad migration version/);
+      const failing = [{ version: 4, up: (d) => { d.exec('CREATE TABLE chat_m4 (x)'); throw new Error('boom'); } }];
+      assert.throws(() => createSchema(db, { migrations: failing }), /boom/);
+      assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name = 'chat_m4'").get().n, 0, 'a failed step is rolled back');
+      assert.deepEqual(db.prepare('SELECT version FROM chat_schema_version').all(), [{ version: 3 }]);
+    } finally { db.close(); }
+  });
+
   test('the tables already carry every column the later slices need (no ALTER later)', () => {
     const db = sqlite();
     try {

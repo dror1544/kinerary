@@ -29,7 +29,29 @@ const CHANGES_MAX = 200;
 const POST_LIMIT = 30;
 const POST_WINDOW_MS = 60_000;
 
-function createSchema(db) {
+// The chat's own schema version. Every object below is `IF NOT EXISTS`, so editing a default, a CHECK or a trigger
+// in place would silently never reach a trip that already booted an older version (measured in the S3 regression plan:
+// the audience default stayed 'all' on a database first created before the fail-safe fix). So the statements below are
+// version 1 and FROZEN. A later change is a new entry in CHAT_MIGRATIONS: { version, up(db) }, applied once, in order,
+// in one transaction, and recorded in chat_schema_version.
+const CHAT_MIGRATIONS = Object.freeze([]);
+
+function createSchema(db, { migrations = CHAT_MIGRATIONS } = {}) {
+  createVersionOne(db);
+  db.exec('CREATE TABLE IF NOT EXISTS chat_schema_version (version INTEGER NOT NULL)');
+  if (!db.prepare('SELECT 1 FROM chat_schema_version').get()) db.prepare('INSERT INTO chat_schema_version (version) VALUES (1)').run();
+  const current = () => db.prepare('SELECT MAX(version) AS v FROM chat_schema_version').get().v;
+  for (const step of [...migrations].sort((a, b) => a.version - b.version)) {
+    if (!Number.isInteger(step.version) || step.version < 2) throw new Error(`trip-chat: bad migration version ${step.version}`);
+    if (step.version <= current()) continue;
+    db.transaction(() => {
+      step.up(db);
+      db.prepare('UPDATE chat_schema_version SET version = ?').run(step.version);
+    })();
+  }
+}
+
+function createVersionOne(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS chat_room_state (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -225,4 +247,5 @@ function registerRoutes(app, { db, authRequired, featureOn, isOrganizer }) {
   app.use('/api/chat', authRequired, router);
 }
 
-module.exports = { createSchema, registerRoutes, TEXT_MAX, PAGE_MAX, CHANGES_MAX, POST_LIMIT };
+module.exports = {
+  CHAT_MIGRATIONS, createSchema, registerRoutes, TEXT_MAX, PAGE_MAX, CHANGES_MAX, POST_LIMIT };
