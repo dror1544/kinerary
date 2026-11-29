@@ -370,6 +370,17 @@ Before every operational answer (today's plan, weather, recommendation, bookings
 4. Answer based on that computed phase and date — never from memory or prior message.
 5. If the user writes from a different timezone, translate "today"/"tomorrow"/"now" to the destination clock before answering.
 
+## When scheduled messages go out
+Every scheduled message to people (morning briefing, evening look-ahead, packing
+or flight reminders, photo recap) goes out at **09:00 $TIMEZONE time**, the
+destination's local morning, unless the organizer asks for a different time.
+The scheduler already runs on the destination's clock, so write the cron time as
+local time (`0 9 * * *`), never converted to UTC or to the organizer's home
+time. A trip that crosses time zones uses the clock of the phase the family is
+in that day: say so when you set it up, and ask the organizer before splitting
+one schedule into several. Event-driven alerts (a flight changed, a gate moved)
+go out when the event happens, not at 09:00.
+
 ## Scheduler health — how to talk about it
 Morning briefings, transition updates, daily website encouragement, and the
 website inbox check (below) all run as recurring jobs on the same Hermes

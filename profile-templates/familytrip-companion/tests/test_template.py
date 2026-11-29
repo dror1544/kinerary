@@ -94,6 +94,18 @@ class Tests(unittest.TestCase):
  def test_the_plugin_list_the_installer_reads_names_the_plugin_the_overlay_depends_on(self):
   listed=[l.strip() for l in (ROOT/'hermes-plugins.txt').read_text().splitlines() if l.strip() and not l.lstrip().startswith('#')]
   self.assertEqual(listed,['hermes-session-reset-policy'])
+ def test_rendered_overlay_sets_the_destination_timezone(self):
+  # Dror, 2026-11-28: scheduled messages go out at 09:00 in the DESTINATION's local time. Hermes evaluates cron
+  # schedules in its configured `timezone` (hermes_time.py: HERMES_TIMEZONE, then `timezone` in config.yaml, else
+  # the server's clock, which is UTC on the VM), so a companion without it sends a "09:00" brief at 09:00 UTC.
+  d=json.loads((ROOT/'example.handoff.json').read_text()); d['trip']['timezone']='Asia/Tokyo'
+  td,o,c=self.go(d); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
+  self.assertEqual(overlay['timezone'],'Asia/Tokyo')
+ def test_soul_schedules_messages_at_nine_local(self):
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  soul=(o/'SOUL.md').read_text(); tz=json.loads((ROOT/'example.handoff.json').read_text())['trip']['timezone']
+  self.assertIn('09:00',soul); self.assertIn(f'09:00 {tz} time',soul)
  def test_rendered_overlay_has_no_delegation_toolset(self):
   # 2026-11-28: Hermes's async delegation result never reaches a chat behind the
   # Kinerary relay. On the VM, of 7 `async_delegations` rows across 3 companions, 5
