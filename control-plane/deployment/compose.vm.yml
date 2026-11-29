@@ -116,7 +116,9 @@ services:
     # telegram_creds and trip_bot_creds are one file on purpose (see the secrets
     # block): identical refs are how the api stands its approval poller down in
     # favour of the relay's single getUpdates loop.
-    secrets: [control_plane_database_url, telegram_creds, approval_signing_key, telegram_webhook_secret, telegram_super_admin_chat_id, trip_bot_creds]
+    # photo_library_key: the photo-library connection key (#699). The file must exist on the VM before this service is
+    # recreated: a missing secret file stops `up`. Read only when the profile's photo_library block names it.
+    secrets: [control_plane_database_url, telegram_creds, approval_signing_key, telegram_webhook_secret, telegram_super_admin_chat_id, trip_bot_creds, photo_library_key]
     configs:
       - source: architecture_profile
         target: /run/config/architecture.json
@@ -665,6 +667,10 @@ secrets:
     file: ./.local-secrets/telegram_creds
   relay_gateway_secret:
     file: ./.local-secrets/relay_gateway_secret
+  # The photo-library credential key (#699, docs/specs/sprint-9/699-user-photo-library.md). Placed on the VM before the api is
+  # recreated; the profile's photo_library.credential_key_secret_ref reads it as file:///run/secrets/photo_library_key.
+  photo_library_key:
+    file: ./.local-secrets/photo_library_key
   # The relay's view of the same database, through 127.0.0.1:5433.
   control_plane_database_url_host:
     file: ./.local-secrets/control_plane_database_url_host
