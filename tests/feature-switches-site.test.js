@@ -103,6 +103,16 @@ describe('the features node (shared/config-visibility.js)', () => {
     assert.deepEqual(publicConfig(withFeatures({ delivery_probe: true })).features, { delivery_probe: true });
   });
 
+  // docs/specs/sprint-9/x-web-group-chat.md AC-1: registered, member-visible (the site's button reads it), off when unset.
+  test('web_chat is registered, member-visible, and off for a trip with no setting', () => {
+    const entry = FEATURE_SWITCHES.find((s) => s.name === 'web_chat');
+    assert.ok(entry, 'web_chat must be in shared/feature-switches.js');
+    assert.equal(entry.memberVisible, true);
+    assert.deepEqual([...entry.surfaces].sort(), ['companion', 'control_plane', 'relay', 'site']);
+    assert.ok(!('features' in publicConfig(withFeatures({}))));
+    assert.deepEqual(publicConfig(withFeatures({ web_chat: true })).features, { web_chat: true });
+  });
+
   test('absent, empty and all-off blocks serve no features key at all', () => {
     for (const features of [undefined, {}]) {
       const served = publicConfig(withFeatures(features));
