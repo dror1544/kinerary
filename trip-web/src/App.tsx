@@ -21,6 +21,7 @@ import { Trivia } from "./trivia";
 import { heroCandidates, useHeroPhoto } from "./hero-photo";
 import { useTripUpdates, useLiveEditGuard } from "./live-updates";
 import { featureOn } from "./features";
+import { hrefFor, isValidDeepLink, parseDeepLink, type DeepLink } from "./deep-link";
 import { GroupPhotoControl } from "./group-photo";
 import { GroupLineToggle } from "./group-line";
 import { ChatPhotosSettings } from "./chat-photos";
@@ -1077,6 +1078,8 @@ export function JourneyView({
   useEffect(() => {
     if (initializedForTripDate.current || !itinerary || !today?.today || today.phase === "pre_trip" || !phaseGroups.length) return;
     initializedForTripDate.current = true;
+    // A place somebody asked for (a deep link, a tap on a Today row) beats "today", however late the clock arrives.
+    if (focus?.phaseId) return;
     const phase = phaseGroups.find((entry) => mergePhaseDates(
       entry.calendar,
       entry.days.map((day) => day.date),
@@ -1091,20 +1094,20 @@ export function JourneyView({
     const phase = phaseGroups.find((entry) => entry.id === focus.phaseId);
     if (!phase) return;
     setSelectedPhase(phase.id);
-    const targetDay = focus.date && phase.days.find((entry) => entry.date === focus.date);
-    if (targetDay) setSelected(targetDay.date);
+    // Every date the phase covers, planned or not: a link to a day nobody has planned yet still opens that day.
+    if (focus.date && mergePhaseDates(phase.calendar, phase.days.map((entry) => entry.date)).includes(focus.date)) setSelected(focus.date);
   }, [focus, phaseGroups]);
 
   useEffect(() => {
     if (!focus?.phaseId || handledFocus.current === focus || activePhase?.id !== focus.phaseId) return;
-    if (focus.date && activePhase.days.some(day => day.date === focus.date) && activeDate !== focus.date) return;
+    if (focus.date && phaseDates.includes(focus.date) && activeDate !== focus.date) return;
     const frame = window.requestAnimationFrame(() => {
       handledFocus.current = focus;
       const target = focus.itemUid ? document.getElementById(`itinerary-item-${encodeURIComponent(focus.itemUid)}`) : null;
       (target || daySpineRef.current)?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [focus, activePhase?.id, activeDate, dayItems.length]);
+  }, [focus, activePhase?.id, activeDate, dayItems.length, phaseDates]);
 
   const queryClient = useQueryClient();
   const [editing, setEditing] = useState<ItineraryItem | null | "new">(null);
@@ -1292,7 +1295,7 @@ export function JourneyView({
         {removeMutation.isError ? <p className="form-error">{copy(lang,"Could not remove the item. Refresh the plan before retrying.","לא ניתן להסיר את הפריט. רעננו את המסלול לפני ניסיון נוסף.")}</p> : null}
         <div className="timeline">
           {dayItems.length ? dayItems.map((item) => (
-            <div className="timeline-item-wrap" id={`itinerary-item-${encodeURIComponent(item.item_uid)}`} key={item.item_uid}>
+            <div className={item.item_uid === focus?.itemUid ? "timeline-item-wrap is-focused" : "timeline-item-wrap"} id={`itinerary-item-${encodeURIComponent(item.item_uid)}`} key={item.item_uid}>
               <TimelineItem item={item} {...activityLinks.get(item.item_uid)} username={username} lang={lang} botName={botName} telegramUsername={telegramUsername}
                 marks={marks} fresh={fresh.has(item.item_uid)} destination={activePhase?.title || ""} />
               {isOrganizer ? <SeedFlagNotice kind="item" id={item.item_uid} changed={item.seed_changed} removed={item.seed_removed} lang={lang} /> : null}
@@ -1320,6 +1323,7 @@ export function JourneyView({
           telegramUsername={telegramUsername}
           marks={marks}
           fresh={fresh}
+          focusUid={focus?.itemUid}
           destination={activePhase?.title || ""}
           onEdit={beginEdit}
         />
@@ -1337,7 +1341,7 @@ export function JourneyView({
  * item on one of the phase's days. A member sees the list and nothing to press. With no such item it renders
  * nothing at all.
  */
-function UndatedPlanItems({ items, phaseId, dates, revision, isOrganizer, lang, activityLinks, username, botName, telegramUsername, marks, fresh, destination, onEdit }: {
+function UndatedPlanItems({ items, phaseId, dates, revision, isOrganizer, lang, activityLinks, username, botName, telegramUsername, marks, fresh, focusUid, destination, onEdit }: {
   items: ItineraryItem[];
   phaseId: string;
   dates: string[];
@@ -1350,6 +1354,8 @@ function UndatedPlanItems({ items, phaseId, dates, revision, isOrganizer, lang, 
   telegramUsername?: string | null;
   marks: boolean;
   fresh: Set<string>;
+  /** The item a link opened, marked as on the day list. */
+  focusUid?: string;
   destination: string;
   onEdit: (item: ItineraryItem) => void;
 }) {
@@ -1369,7 +1375,7 @@ function UndatedPlanItems({ items, phaseId, dates, revision, isOrganizer, lang, 
       <p className="plan-undated-note">{copy(lang, "These are on the plan, but no day has been chosen for them.", "הפריטים האלה בתוכנית, אבל עוד לא נבחר להם יום.")}</p>
       <div className="timeline">
         {items.map((item) => (
-          <div className="timeline-item-wrap" id={`itinerary-item-${encodeURIComponent(item.item_uid)}`} key={item.item_uid}>
+          <div className={item.item_uid === focusUid ? "timeline-item-wrap is-focused" : "timeline-item-wrap"} id={`itinerary-item-${encodeURIComponent(item.item_uid)}`} key={item.item_uid}>
             <TimelineItem item={item} {...activityLinks.get(item.item_uid)} username={username} lang={lang} botName={botName} telegramUsername={telegramUsername}
               marks={marks} fresh={fresh.has(item.item_uid)} destination={destination} />
             {isOrganizer ? <div className="timeline-editor-actions plan-undated-actions">
@@ -3097,13 +3103,48 @@ export function AppMenu({
   );
 }
 
+type PlanLink = Extract<DeepLink, { kind: "day" | "item" }>;
+
+/**
+ * Where a day or item address points, in the Plan's own terms (phase, date, item). Null when the trip has no such day or
+ * item: the caller then leaves the Plan open at its default place, which is all an address nobody can resolve earns.
+ */
+function resolvePlanLink(link: PlanLink, itinerary: ActiveItinerary, phases: TripConfig["phases"], lang: Lang): JourneyFocus | null {
+  if (link.kind === "item") {
+    const found = itinerary.items.find((entry) => entry.item_uid === link.uid);
+    return found?.phase_id ? { phaseId: found.phase_id, date: found.date || undefined, itemUid: found.item_uid } : null;
+  }
+  const group = buildPhaseGroups(phases, itinerary.days, lang)
+    .find((entry) => mergePhaseDates(entry.calendar, entry.days.map((day) => day.date)).includes(link.date));
+  return group ? { phaseId: group.id, date: link.date } : null;
+}
+
+/** The address an open from inside the page writes: the item's, else the day's, else the old `#journey`. */
+function planHash(pin: JourneyFocus): string {
+  const candidates: DeepLink[] = [];
+  if (pin.itemUid) candidates.push({ kind: "item", uid: pin.itemUid });
+  if (pin.date) candidates.push({ kind: "day", date: pin.date });
+  const link = candidates.find(isValidDeepLink);
+  return link ? hrefFor(link) : "#journey";
+}
+
 export default function App() {
   const initialHash = window.location.hash.replace("#", "");
-  const [activeTab, setActiveTab] = useState<Tab>(isTab(initialHash) ? initialHash : "today");
-  const [activeModule, setActiveModule] = useState<Module | null>(isModule(initialHash) ? initialHash : null);
+  // An address the page was opened on (a link from the chat, Telegram or WhatsApp). Read before anything else, and kept
+  // in state while signed out, so the place is still there when the sign-in reloads the page (AC-4).
+  const initialLink = parseDeepLink(window.location.hash);
+  const [activeTab, setActiveTab] = useState<Tab>(isTab(initialHash) ? initialHash : initialLink?.kind === "day" || initialLink?.kind === "item" ? "journey" : "today");
+  const [activeModule, setActiveModule] = useState<Module | null>(isModule(initialHash) ? initialHash : initialLink?.kind === "booking" ? "bookings" : null);
   const [lang, setLang] = useState<Lang>(() => preferredLang());
   const [journeyFocus, setJourneyFocus] = useState<JourneyFocus | null>(null);
-  const [bookingFocus, setBookingFocus] = useState<{ bookingId: number | null } | null>(null);
+  // A day or item address, until the itinerary has arrived and can say which phase and date it means.
+  const [planLink, setPlanLink] = useState<PlanLink | null>(() => initialLink?.kind === "day" || initialLink?.kind === "item" ? initialLink : null);
+  const [bookingFocus, setBookingFocus] = useState<{ bookingId: number | null } | null>(() => initialLink?.kind === "booking" ? { bookingId: initialLink.id } : null);
+  // `#/chat[/m/<id>]`. The chat itself is a later slice; this is where it will read the address from. Until it exists the
+  // page opens on the default tab, and with the `web_chat` switch off the address is carried but never acted on.
+  const [chatLink, setChatLink] = useState<{ messageId?: number } | null>(() => initialLink?.kind === "chat" ? { messageId: initialLink.messageId } : null);
+  // The hash this page just wrote itself, so the hashchange it causes does not apply the same place a second time.
+  const writtenHash = useRef<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [enrollment, setEnrollment] = useState(() => initialHash.startsWith("enroll=") ? initialHash.slice(7) : "");
   // State, not a read: the session can end while the app is open — a token the
@@ -3140,12 +3181,37 @@ export default function App() {
     if (me.data) { const { dashboard_url: _dashboard, ...stored } = me.data; localStorage.setItem("trip-user", JSON.stringify(stored)); } // dashboard_url is per trip and per session: memory only
   }, [me.data]);
 
+  // A day or item address waits here for the itinerary (and the phases, for a day nobody has planned). Once per address:
+  // a later refetch must not pull the page back to it.
+  useEffect(() => {
+    if (!planLink || !itinerary.data || !(config.data || config.isError)) return;
+    const focus = resolvePlanLink(planLink, itinerary.data, config.data?.phases, lang);
+    setPlanLink(null);
+    if (focus) setJourneyFocus(focus);
+  }, [planLink, itinerary.data, config.data, config.isError, lang]);
+
   useEffect(() => {
     const syncHash = () => {
       window.scrollTo({top:0});
       const next = window.location.hash.replace("#", "");
       setEnrollment(next.startsWith("enroll=") ? next.slice(7) : "");
-      if (isTab(next)) {
+      const own = writtenHash.current !== null && writtenHash.current === window.location.hash;
+      writtenHash.current = null;
+      if (own) return; // an open from inside the page already put the place on screen
+      const link = parseDeepLink(window.location.hash);
+      setChatLink(link?.kind === "chat" ? { messageId: link.messageId } : null);
+      if (link?.kind === "day" || link?.kind === "item") {
+        setPlanLink(link);
+        setActiveTab("journey");
+        setActiveModule(null);
+      } else if (link?.kind === "booking") {
+        setBookingFocus({ bookingId: link.id });
+        setActiveModule("bookings");
+      } else if (link?.kind === "chat" || (!link && next.startsWith("/"))) {
+        // The chat has no page yet, and an address that does not parse names nothing: the default tab either way.
+        setActiveTab("today");
+        setActiveModule(null);
+      } else if (isTab(next)) {
         setActiveTab(next);
         setActiveModule(null);
       }
@@ -3172,17 +3238,25 @@ export default function App() {
     window.location.hash = module;
     setMenuOpen(false);
   };
+  // Writes the hash an open from inside the page leaves in the address bar, and tells `syncHash` it is ours.
+  const writeHash = (hash: string) => {
+    writtenHash.current = window.location.hash === hash ? null : hash; // no change, no event to swallow
+    window.location.hash = hash;
+  };
   const openMapItinerary = (pin: JourneyFocus) => {
     setJourneyFocus({ phaseId: pin.phaseId, date: pin.date, itemUid: pin.itemUid });
+    setPlanLink(null);
+    setChatLink(null);
     setActiveTab("journey");
     setActiveModule(null);
-    window.location.hash = "journey";
+    writeHash(planHash(pin));
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
   const openBooking = (bookingId: number | null) => {
     setBookingFocus({ bookingId });
+    setChatLink(null);
     setActiveModule("bookings");
-    window.location.hash = "bookings";
+    writeHash(bookingId !== null && isValidDeepLink({ kind: "booking", id: bookingId }) ? hrefFor({ kind: "booking", id: bookingId }) : "#bookings");
     setMenuOpen(false);
     window.scrollTo({ top: 0 });
   };
@@ -3221,7 +3295,7 @@ export default function App() {
   const content = moduleContent || tabContent;
 
   return (
-    <div className="modern-trip-app video-layout">
+    <div className="modern-trip-app video-layout" data-chat-link={chatLink && featureOn(config.data, "web_chat") ? (chatLink.messageId ?? "") : undefined}>
       <VideoHero config={config.data} settings={ui.data} lang={lang} placePhaseId={videoPlacePhaseId(config.data, itinerary.data, today.data)} pageName={videoPageName} pageKey={shownModule ?? activeTab} active={videoActive} openVideoTab={openVideoTab} openMenu={() => setMenuOpen(true)} openAccount={() => openModule("account")} currentUser={me.data} />
       <main className="app-content">{content}</main>
       <AppMenu open={menuOpen} lang={lang} currentUser={me.data} isOrganizer={me.data?.is_organizer} setOpen={setMenuOpen} setLang={setLang} openModule={openModule} openVideoTab={openVideoTab} />

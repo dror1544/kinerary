@@ -1249,6 +1249,10 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .flight-ok { color: var(--go-chip-bg); font-weight: 700; }
 /* A booking opened from a flight on Today. */
 .video-layout .booking-card.is-focused { outline: 2px solid var(--go-chip-bg); outline-offset: 2px; }
+/* A plan item opened from an address (#/plan/item/<uid>): the same outline, with one short pulse when it lands. */
+.video-layout .timeline-item-wrap.is-focused { outline: 2px solid var(--go-chip-bg); outline-offset: 4px; border-radius: 16px; animation: plan-item-focus 1.4s ease-out 1; }
+@keyframes plan-item-focus { 0% { outline-offset: 12px; outline-color: transparent; } 40% { outline-offset: 4px; outline-color: var(--go-chip-bg); } }
+@media (prefers-reduced-motion: reduce) { .video-layout .timeline-item-wrap.is-focused { animation: none; } }
 
 /* 1B: changed things are coral. Badge text is ink — white on #f26b3a is below 4.5:1. */
 .day-row.is-updated, .video-layout .timeline-item.is-updated { background: var(--change-tint); box-shadow: inset 0 0 0 1px var(--change-edge); }

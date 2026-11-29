@@ -47,7 +47,7 @@ describe("AC-7: one card for the whole day", () => {
     const day = await card();
     fireEvent.click(within(day).getByRole("button", { name: "Winery tour" }));
     expect(await screen.findByRole("heading", { level: 1, name: "Colmar · Plan" })).toBeInTheDocument();
-    expect(window.location.hash).toBe("#journey");
+    expect(window.location.hash).toBe("#/plan/item/winery"); // the item's own address (x-web-group-chat S2), no longer the bare #journey
   });
 
   it("the other Today panels remain: the trip clock (now the board above the card, see today-cards.test.tsx), the weather, trip anchors", async () => {

@@ -102,7 +102,7 @@ describe("tapping a row", () => {
     const { container } = renderTrip();
     const region = await card();
     fireEvent.click(within(region).getByRole("button", { name: /Rental car, Europcar/ }));
-    expect(window.location.hash).toBe("#bookings");
+    expect(window.location.hash).toBe("#/bookings/4"); // the booking's own address (x-web-group-chat S2), no longer the bare #bookings
     await waitFor(() => expect(container.querySelector("#booking-4")).not.toBeNull());
     expect(container.querySelector("#booking-4")).toHaveClass("is-focused");
     expect(container.querySelector("#booking-1")).not.toHaveClass("is-focused");
