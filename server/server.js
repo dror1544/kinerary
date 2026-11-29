@@ -1275,6 +1275,10 @@ function knownBookingPhase(id) {
 // Install after livingJourney and the stop layer create their tables. This
 // runtime and its auth credentials belong to exactly one trip; clients cannot
 // select another DB.
+// The live group chat's tables must exist first: createTripEvents puts a trigger on each table in its map, and a table that
+// is missing is a boot crash. Created whatever the `web_chat` switch says; the routes below are what the switch gates.
+const tripChat = require('./trip-chat');
+tripChat.createSchema(db);
 const tripEvents = createTripEvents(db);
 app.get('/api/events', authRequired, (req, res) => {
   const header = req.headers.authorization || '';
@@ -1392,6 +1396,12 @@ photoLibrary.registerRoutes(app, { internal: controlPlaneAuth.internal, authRequ
 // conflicts and history are never served to a member.
 tripStructure.registerRoutes(app, { organizerOrAgentRequired });
 require('./companion-conversation').registerCompanionConversation({ app, db, authRequired, organizerOrAgentRequired });
+// The live group chat (members only; the agent key is refused inside). An organizer is whoever organizerSession() admits:
+// a configured main organizer, or a secondary one authRequired already marked from the same verified session payload.
+tripChat.registerRoutes(app, {
+  db, authRequired, featureOn,
+  isOrganizer: (req) => !req.user?.isAgent && (req.user?.secondaryOrganizer === true || normalizeOrganizers(TRIP_CONFIG.agent).includes(req.user?.username)),
+});
 require('./companion-control').registerCompanionControl({ app, authRequired, organizerOrAgentRequired, fetchImpl: fetch });
 // A trip member's own Claude or ChatGPT (organizers read and write, everyone
 // else read only), signed in through OAuth. Off unless
