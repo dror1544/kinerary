@@ -22,6 +22,8 @@ export interface HermesMirror {
   approval_prompt_strings: Record<string, string>;
   /** catalog key or `file:function:variable` -> lower-cased template; `{}` is an f-string expression. */
   status_strings: Record<string, string>;
+  /** catalog key -> lower-cased template of what Hermes answers `/new` with: the header, the session-info lines, the tip. */
+  reset_banner_strings: Record<string, string>;
   relay_contract: {
     contract_version: number;
     descriptor_fields: string[];

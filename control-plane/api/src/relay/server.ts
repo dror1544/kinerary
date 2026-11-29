@@ -32,7 +32,7 @@ import { resolveOperatorNoticesChatId } from "../operator-chats.js";
 import type { SignupConfig } from "../signup.js";
 import { RelayConnector } from "./connector.js";
 import { gatewayKeyMasterProblem, type GatewayKeyMode } from "./protocol.js";
-import { renewCompanionConversation, resolveTripPerson, setCompanionExpectsReply } from "../chat-router.js";
+import { renewCompanionConversation, resolveTripPerson, setCompanionExpectsReply, tripLanguage } from "../chat-router.js";
 import { outboundScopeOptions } from "./outbound-scope.js";
 import { sayForChat,
   agentAlreadySpokeThisTurn,
@@ -569,6 +569,8 @@ async function main(): Promise<void> {
           renewConversation: async (chatId: string) => {
             await renewCompanionConversation(runtime.db!, chatId);
           },
+          // The language of the relay's own reply to `/new` (start-fresh.ts); English if the lookup fails.
+          languageOf: (tripId: string) => tripLanguage(runtime.db!, tripId),
         }
       : {}),
   });

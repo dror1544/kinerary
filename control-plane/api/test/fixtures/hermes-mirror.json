@@ -63,6 +63,16 @@
     "agent/prompt_builder.py:_truncate_content:remedy#0": "trim the file, pin a larger context_file_max_chars, or use a larger-context model!",
     "agent/prompt_builder.py:_truncate_content:remedy#1": "the full file stays readable with read_file: {}"
   },
+  "reset_banner_strings": {
+    "gateway.reset.header_default": "✨ session reset! starting fresh.",
+    "gateway.reset.header_new": "✨ new session started!",
+    "gateway.reset.header_titled": "✨ new session started: {title}",
+    "gateway.topic.new_header": "started a new hermes session in this topic.\n\ntip: for parallel work, open all messages and send a message there to create a separate topic instead of using /new here. /new replaces the session attached to the current topic.",
+    "gateway.reset.tip": "\n✦ tip: {tip}",
+    "gateway.session.info_model": "◆ model: `{model}`",
+    "gateway.session.info_provider": "◆ provider: {provider}",
+    "gateway.session.info_context": "◆ context: {tokens} tokens ({source})"
+  },
   "relay_contract": {
     "contract_version": 1,
     "descriptor_fields": [

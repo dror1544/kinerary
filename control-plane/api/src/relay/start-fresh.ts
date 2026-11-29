@@ -29,7 +29,14 @@
  * bare "from the beginning" is deliberately NOT on the list: in a trip chat it is
  * an ordinary request ("go through the plan from the beginning"), and a reset is
  * not undoable.
+ *
+ * WHAT THE FAMILY READS AFTERWARDS (owner's decision, 2026-11-29). Hermes answers a reset with a banner: "Session reset!
+ * Starting fresh.", then the model, the provider, the context length and a random English tip. The leak guard does not
+ * catch it, and a family has no use for the model's name. So the connector drops that banner and sends the relay's own
+ * short reply in the trip's language (`resetAcknowledgement`). The reset itself is Hermes's and still happens; only the
+ * words that reach the chat change. How the relay knows a reply belongs to a reset it forwarded: `PendingResets`.
  */
+import { uiString, type Language } from "../intake-copy.js";
 import { mentionsName, mentionsUsername } from "./addressing.js";
 
 /** The one text this feature ever sends to the gateway. */
@@ -173,4 +180,125 @@ export function asksToStartFresh(text: string, context: StartFreshContext): Star
   const words = wordsOf(rest).filter((w) => !FILLER.has(w));
   if (words.length === 0 || words.length > 4) return null;
   return PHRASES.has(words.join(" ")) ? { via: "words", namedAssistant: named } : null;
+}
+
+// ── What the family reads after a reset ────────────────────────────────────────────────────────────────────────────
+
+/**
+ * How Hermes opens the reply to `/new` (`_handle_reset_command`, `gateway/slash_commands_session.py`, at the revision
+ * `deployment/hermes-patches/BASE_REV` pins), lower-cased and with any leading emoji or punctuation removed:
+ *
+ * - `gateway.reset.header_default` "Session reset! Starting fresh." - the sender had a session.
+ * - `gateway.reset.header_new` "New session started!" - the sender had none (a member's first `/new` in a group), and
+ *   `gateway.reset.header_titled` "New session started: {title}" (the relay never sends an argument; kept for the day it does).
+ * - `gateway.topic.new_header` "Started a new Hermes session in this topic." - a Telegram topic lane.
+ *
+ * Only the OPENING is matched: the model / provider / context block and the tip after it are each optional, and a reply
+ * that opens like this is the banner whatever follows. `test/relay-reset-reply.test.ts` holds these against
+ * `reset_banner_strings` in `test/fixtures/hermes-mirror.json` (captured from Hermes's own locale), so a Hermes upgrade
+ * that rewords one fails a test instead of leaking the model's name.
+ */
+export const HERMES_RESET_BANNER_OPENINGS: readonly string[] = [
+  "session reset! starting fresh",
+  "new session started",
+  "started a new hermes session in this topic",
+];
+
+/** Is this gateway reply Hermes's reset banner? Case, leading space and a leading emoji do not matter. */
+export function isHermesResetBanner(text: string): boolean {
+  const opening = text.trim().toLowerCase().replace(/^[^\p{L}\p{N}]+/u, "");
+  return HERMES_RESET_BANNER_OPENINGS.some((stem) => opening.startsWith(stem));
+}
+
+/** The relay's own, short answer to a reset, in the trip's language. Says nothing about a model or a provider. */
+export function resetAcknowledgement(language: Language): string {
+  return uiString("sessionFresh", language);
+}
+
+/**
+ * How long a forwarded `/new` waits for Hermes's banner. The reset itself can take a while behind a busy gateway (its
+ * agent clean-up alone is bounded at 30 s, then the model's context is resolved), so this is generous, and short enough
+ * that a marker never outlives the moment it was made for.
+ */
+export const PENDING_RESET_TTL_MS = 120_000;
+const PENDING_PER_CHAT = 16;
+const PENDING_CHATS = 1000;
+
+interface PendingReset {
+  senderId: string;
+  messageId: string | undefined;
+  at: number;
+}
+
+/**
+ * The relay's memory of `/new` messages it has handed to a gateway and whose banner has not come back yet. In memory
+ * only, bounded, and holding no text: a chat id, the sender's id and the message id.
+ *
+ * WHY A MARKER AT ALL. The gateway's reply is a plain `send` with a chat id and, at best, the id of the message it
+ * answers. Nothing in it says "this is the answer to a reset". A banner is recognised by its words, but words alone would
+ * rewrite any message that happens to open like one; the marker says the relay really did forward a `/new` here a moment
+ * ago, so a banner with no marker is left exactly as the leak check finds it.
+ *
+ * ONE MARKER PER `/new`, kept per chat and sender. Hermes keys a group's session by chat AND sender, so two members
+ * resetting at once get two banners; each banner consumes the marker of the message it answers (`reply_to`), or, when it
+ * names no message the relay knows, the oldest live one in the chat. The same member resetting twice owes two replies.
+ * A marker is consumed only by a banner: any other reply in the chat (a confirmation prompt, an error, another member's
+ * answer) leaves it, because the banner may still follow. It lapses after `PENDING_RESET_TTL_MS`; a banner that never
+ * arrives sends the family nothing, and the reset still happened.
+ */
+export class PendingResets {
+  private readonly chats = new Map<string, PendingReset[]>();
+
+  constructor(private readonly now: () => number = Date.now) {}
+
+  /** A `/new` was handed to a gateway. */
+  note(chatId: string, senderId: string, messageId: string | undefined): void {
+    const list = this.live(chatId);
+    list.push({ senderId, messageId, at: this.now() });
+    while (list.length > PENDING_PER_CHAT) list.shift();
+    // Re-insert so the map's order is least-recently-noted first.
+    this.chats.delete(chatId);
+    this.chats.set(chatId, list);
+    while (this.chats.size > PENDING_CHATS) {
+      const oldest = this.chats.keys().next().value;
+      if (oldest === undefined) break;
+      this.chats.delete(oldest);
+    }
+  }
+
+  /** Takes the marker a banner answers: the one `replyTo` names, else the oldest live one. `null` when the chat has none. */
+  claim(chatId: string, replyTo?: string): { senderId: string; messageId: string | undefined } | null {
+    const list = this.live(chatId);
+    if (list.length === 0) return null;
+    const named = replyTo ? list.findIndex((p) => p.messageId === replyTo) : -1;
+    const [taken] = list.splice(named >= 0 ? named : 0, 1);
+    if (list.length === 0) this.chats.delete(chatId);
+    return taken ? { senderId: taken.senderId, messageId: taken.messageId } : null;
+  }
+
+  /** Live markers in a chat. */
+  count(chatId: string): number {
+    return this.live(chatId).length;
+  }
+
+  /** The senders of the live markers in a chat, oldest first. */
+  senders(chatId: string): string[] {
+    return this.live(chatId).map((p) => p.senderId);
+  }
+
+  /** Chats holding at least one marker (an expired one is dropped when its chat is next looked at). */
+  size(): number {
+    return this.chats.size;
+  }
+
+  private live(chatId: string): PendingReset[] {
+    const list = this.chats.get(chatId);
+    if (!list) return [];
+    const cutoff = this.now() - PENDING_RESET_TTL_MS;
+    const kept = list.filter((p) => p.at > cutoff);
+    // The array returned is the one in the map, so a caller that edits it edits the memory.
+    if (kept.length === 0) this.chats.delete(chatId);
+    else if (kept.length !== list.length) this.chats.set(chatId, kept);
+    return kept.length === list.length ? list : kept;
+  }
 }
