@@ -416,11 +416,11 @@ async function readSessionScope(deps: PortalDependencies, userId: string, telegr
   return loadSessionScope(deps.db, { userId, telegramLinkId }).catch(() => ({ tripIds: new Set<string>(), telegramDigest: null }));
 }
 
-/** The route whose policy decides whether a session may OPEN a trip: the launch that produced the trip session. */
 /** The trip switch for the organizer dashboard's new trip page (docs/specs/sprint-9/x-dashboard-user-pages.md, D9). A layout only. */
 const DASHBOARD_V2_SWITCH = "dashboard_v2";
 /** Owner or organizer: the roles that run a trip (a member never does, whatever their dashboard access). */
 const isOrganizerRole = (role: string) => role === "owner" || role === "organizer";
+/** The route whose policy decides whether a session may OPEN a trip: the launch that produced the trip session. */
 const OPEN_TRIP_ROUTE = "POST /v1/trips/:id/launch";
 
 /**
