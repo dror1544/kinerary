@@ -284,7 +284,8 @@ Changing a default never changes an existing trip.
 ## Contracts → Rollout (D9)
 
 - `GET /v1/trips/:id` gains `ui: { dashboardV2: boolean }`, from `featureEnabled(db, tripId, "dashboard_v2")`,
-  for any viewer of the trip page. It is `false` on any error (fail closed to the old page).
+  only for an organizer-side viewer with dashboard access (the switch is not member-visible). A member's
+  payload carries no `ui` field. It is `false` on any error (fail closed to the old page).
 - `GET /v1/me` gains `ui: { dashboardV2: boolean }` from `web.dashboard_v2`.
 - `shared/feature-switches.js` gains the `dashboard_v2` entry. It enables a layout only: no route, role or
   visibility changes with it.
