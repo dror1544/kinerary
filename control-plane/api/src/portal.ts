@@ -303,6 +303,11 @@ export interface RuntimeAccountAdapter {
   }): Promise<void>;
 }
 
+/** The trip site answered 409 to a binding: the person, or the traveller name, is already bound there. Not an outage. */
+export class RuntimeIdentityConflictError extends Error {
+  constructor() { super("RUNTIME_IDENTITY_CONFLICT"); }
+}
+
 export class HttpRuntimeAccountAdapter implements RuntimeAccountAdapter {
   constructor(private readonly runtimeOrigin: string, private readonly apiKey: string) {}
 
@@ -322,6 +327,7 @@ export class HttpRuntimeAccountAdapter implements RuntimeAccountAdapter {
       headers: { "content-type": "application/json", "x-api-key": this.apiKey },
       body: JSON.stringify(input),
     });
+    if (response.status === 409) throw new RuntimeIdentityConflictError();
     if (!response.ok) throw new Error("RUNTIME_PARTICIPANT_PROVISION_FAILED");
   }
 }
@@ -2152,6 +2158,14 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       return { status: "redeemed", tripId: invite.trip_id, appPath: `/trips/${invite.trip_id}/app`, ...(telegramLink ? { telegramLink } : {}) };
     } catch (error) {
       await client.query("ROLLBACK");
+      if (error instanceof RuntimeIdentityConflictError) {
+        // Nothing was spent: the invite row, the new account and the membership all rolled back.
+        // A signed-in account that is already on this trip (the organizer testing their own link) gets its trip back to open;
+        // anyone else is told the traveller is bound elsewhere, with no id.
+        const onTrip = signedIn ? await membership(deps, invite.trip_id, signedIn.id) : null;
+        if (onTrip?.runtime_access) return reply.code(409).send({ error: "ALREADY_ON_TRIP", tripId: invite.trip_id });
+        return reply.code(409).send({ error: "IDENTITY_CONFLICT" });
+      }
       throw error;
     } finally { client.release(); }
   });
