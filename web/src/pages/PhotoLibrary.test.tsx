@@ -100,6 +100,12 @@ describe("Photo library section (#699 S1b)", () => {
     fireEvent.click(within(box).getByRole("button", { name: "Connect Immich" }));
     expect(await within(box).findByLabelText("Server address")).toHaveAttribute("placeholder", SERVER);
     expect(within(box).getByText(/Account Settings, then API Keys/)).toBeInTheDocument();
+    // The key's permissions are named, each one (the Immich calls the control plane makes), and nothing vaguer than that.
+    const needed = within(box).getByRole("list", { name: "Permissions the key needs" });
+    expect(within(needed).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "asset.upload", "asset.update", "album.read", "album.create", "albumAsset.create", "sharedLink.read", "sharedLink.create",
+    ]);
+    expect(box.textContent).not.toMatch(/allow the album permissions/);
     fireEvent.click(within(box).getByRole("button", { name: "Back" }));
     expect(within(box).queryByLabelText("Server address")).toBeNull();
     const text = box.textContent ?? "";
@@ -288,6 +294,13 @@ describe("Photo library section (#699 S1b)", () => {
     expect(screen.queryByText(/needs reconnecting/i)).toBeNull();
     expect(JSON.parse(posts(calls, "/v1/photo-connections/immich")[0]!.body!)).toEqual({ serverUrl: SERVER, apiKey: KEY, publicUrl: PUBLIC });
     expectKeyGone();
+  });
+
+  it("4a. a connection that cannot make share links says why in words, never the raw code", async () => {
+    mount({ list: [immich({ lastErrorCode: "no_public_address" })] });
+    const box = await section();
+    expect(await within(box).findByText(/no public address is set/i)).toBeInTheDocument();
+    expect(box.textContent).not.toContain("no_public_address");
   });
 
   it("4b. an active connection whose last check could not reach Immich is a last-check line, not a reconnect", async () => {

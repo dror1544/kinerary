@@ -335,6 +335,18 @@ export const setDefaultPhotoConnection = (id: string) =>
 export const disconnectPhotoConnection = (id: string) =>
   api<unknown>(photoConnectionPath(id), { method: "DELETE" }).then((value) => photoConnectionsSchema.parse(value).connections);
 
+/** A trip's photo-copying setting (#699 S2a): whether the trip copies its photos, whether the `photo_library` feature is switched on for the trip at all, and which library (its OWNER's, never the asker's). No credential is in it. */
+export type TripPhotoLibrary = { syncEnabled: boolean; switchEnabled: boolean; library: { id: string; service: "immich" | "google_photos"; serverHost?: string } | null };
+const tripPhotoLibrarySchema: z.ZodType<TripPhotoLibrary> = z.object({
+  syncEnabled: z.boolean(),
+  switchEnabled: z.boolean(),
+  library: z.object({ id: z.string(), service: z.enum(["immich", "google_photos"]), serverHost: z.string().optional() }).nullable(),
+});
+const tripPhotoLibraryPath = (tripId: string) => `/v1/trips/${encodeURIComponent(tripId)}/photo-library`;
+export const getTripPhotoLibrary = (tripId: string) => api<unknown>(tripPhotoLibraryPath(tripId)).then((value) => tripPhotoLibrarySchema.parse(value));
+export const setTripPhotoLibrary = (tripId: string, syncEnabled: boolean) =>
+  api<unknown>(tripPhotoLibraryPath(tripId), { method: "PUT", body: JSON.stringify({ syncEnabled }) }).then((value) => tripPhotoLibrarySchema.parse(value));
+
 export const getMe = () => api<unknown>("/v1/me").then((value) => meSchema.parse(value));
 export const getTrips = () => api<unknown>("/v1/trips").then((value) => z.object({ trips: z.array(z.union([tripSchema, memberTripSchema])) }).parse(value));
 export const getTrip = (id: string) => api<unknown>(`/v1/trips/${encodeURIComponent(id)}`).then((value) => tripSchema.parse(value));
