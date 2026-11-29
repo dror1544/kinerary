@@ -1495,6 +1495,42 @@ def stage_bridge_reach(ctx: dict, system: "str | None" = None, run=subprocess.ru
     return True
 
 
+def relay_log_lines() -> "list[str] | None":
+    """The relay's log, one entry per line: `docker logs` of KINERARY_RELAY_CONTAINER (the VM's compose service),
+    else the file scripts/relay-restart.sh writes (RELAY_LOG, /tmp/relay.log). None when it cannot be read."""
+    container = os.environ.get("KINERARY_RELAY_CONTAINER")
+    if container:
+        result = subprocess.run(["docker", "logs", container], capture_output=True, text=True, errors="replace")
+        if result.returncode != 0:
+            return None
+        return (result.stdout + result.stderr).splitlines()
+    try:
+        return Path(os.environ.get("RELAY_LOG") or "/tmp/relay.log").read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+
+
+def gateway_connected_since(lines: "list[str]", mark: int, gateway_id: str) -> bool:
+    """Did the relay accept a gateway key for exactly `gateway_id` after line `mark`? The relay logs
+    `relay.gateway_authenticated` when a bearer token verifies and `relay.gateway_connected` once the socket is up;
+    a key the relay refuses (HTTP 401) logs neither. The log has no timestamps, so a run's start is a line count; a
+    log shorter than the mark was restarted since, and all of it is newer."""
+    if mark > len(lines):
+        mark = 0
+    for raw in lines[mark:]:
+        start = raw.find("{")
+        if start < 0:
+            continue
+        try:
+            event = json.loads(raw[start:])
+        except ValueError:
+            continue
+        if (isinstance(event, dict) and event.get("gateway_id") == gateway_id
+                and event.get("event") in ("relay.gateway_authenticated", "relay.gateway_connected")):
+            return True
+    return False
+
+
 def stage_companion(ctx: dict) -> None:
     stage("The companion — installed, rendered, running, routable")
     slug = ctx["slug"]
@@ -1532,6 +1568,33 @@ def stage_companion(ctx: dict) -> None:
         f"WHERE trip_id='{ctx['trip_id']}' AND closed_at IS NULL LIMIT 1")
     check(bound == profile, f"chat bound to {profile}",
           f"no open binding for this trip (got {bound!r})")
+
+    # Enrolled and running is not connected. A relay in `derived` mode answers 401 to a key it does not derive, and
+    # the companion then sits up and unreachable (2026-11-28). Here, while the trip exists and before any teardown
+    # (this stage is the last the run does with the companion before it is torn down): the relay accepted THIS id's
+    # key after this run began. Which relay Telegram is pointed at does not matter; the gateway socket is the same.
+    mark = ctx.get("relay_log_mark")
+    if mark is None or relay_log_lines() is None:
+        message = ("the relay's log cannot be read here (set KINERARY_RELAY_CONTAINER, or RELAY_LOG to its file): "
+                   "that the companion CONNECTED to the relay is NOT verified")
+        # Quiet only where the log has no fixed home (a Mac relay someone started by hand). On the VM, or wherever a
+        # relay container is named, an unreadable log is exactly how this hid, so it fails the run.
+        if os.environ.get("KINERARY_RELAY_CONTAINER") or not MAC_STACK:
+            raise Failed(message)
+        note(message)
+        return
+
+    def connected() -> bool:
+        lines = relay_log_lines()
+        return lines is not None and gateway_connected_since(lines, mark, profile)
+
+    try:
+        wait_for(f"the relay to accept {profile}'s key", connected, timeout=120, interval=5)
+    except Failed:
+        raise Failed(f"the relay never accepted a key for gateway '{profile}': the companion is enrolled and running "
+                     "but NOT connected (a relay in derived mode answers 401 to a key it does not derive — check "
+                     "GATEWAY_RELAY_SECRET in the profile's .env against relay.gateway_key_mode)") from None
+    ok(f"the relay accepted {profile}'s key (relay.gateway_authenticated)")
 
 
 def stage_mcp(ctx: dict) -> None:
@@ -2574,6 +2637,10 @@ def main() -> int:
 
 def run_scenario(scenario: str, args: argparse.Namespace, auto: "Auto | None", ctx: dict, work: Path) -> int:
     trip_name = args.trip_name if (args.trip_name and args.scenario != "all") else TRIP_NAMES[scenario]
+    # Where the relay's log stands before this trip exists, so a stale line from an earlier run with the same
+    # profile name cannot pass for this one's connection (stage_companion).
+    existing = relay_log_lines()
+    ctx["relay_log_mark"] = None if existing is None else len(existing)
     try:
         ctx.update(stage_existing_account(args.account_file) if args.account_file else stage_signup(trip_name))
         if scenario == GATECITY:

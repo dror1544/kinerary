@@ -485,7 +485,7 @@ class EnrollRelay(unittest.TestCase):
         result = subprocess.run(["bash", str(SCRIPT)], input=json.dumps(request), capture_output=True,
                                 text=True, env=env, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("left UNENROLLED", result.stderr)
+        self.assertIn("RELAY UNENROLLED testprofile:", result.stderr)
         self.assertFalse((self.profile_dir / ".env").exists())
         self.assertFalse((self.profile_dir / "write-sandbox").exists())
 

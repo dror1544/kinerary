@@ -360,3 +360,100 @@ class VmContainerPlacementTests(unittest.TestCase):
     def test_only_read_site_file_may_pct_exec_into_a_trips_container(self) -> None:
         # every read of a site's own file goes through read_site_file, the one place that branches on placement
         self.assertEqual(1, SCRIPT.read_text().count("pct exec {ctx['vmid']}"))
+
+
+class CompanionConnectsToTheRelay(unittest.TestCase):
+    """A NEW companion must have authenticated with the REAL relay, not only be enrolled and running.
+
+    2026-11-28: the relay ran `gateway_key_mode: derived`, the installer wrote the shared secret, the relay answered 401
+    and the companion never connected. Nothing in this run noticed: GATEWAY_RELAY_ID was right, the process was up.
+    The relay logs `relay.gateway_authenticated` / `relay.gateway_connected` with the gateway id when a key is accepted.
+    The log has no timestamps, so "this run" is a line count taken before the trip existed.
+    """
+
+    PROFILE = "newtrip"
+
+    def setUp(self) -> None:
+        self.mod = load()
+
+    @staticmethod
+    def line(event: str, gateway_id: str) -> str:
+        return '{"level":"info","event":"%s","gateway_id":"%s"}' % (event, gateway_id)
+
+    def test_an_authenticated_or_connected_event_for_exactly_this_id_after_the_mark_counts(self) -> None:
+        for event in ("relay.gateway_authenticated", "relay.gateway_connected"):
+            lines = ["noise", self.line(event, self.PROFILE)]
+            self.assertTrue(self.mod.gateway_connected_since(lines, 1, self.PROFILE), event)
+
+    def test_a_line_from_before_the_mark_is_a_stale_run_and_does_not_count(self) -> None:
+        lines = [self.line("relay.gateway_authenticated", self.PROFILE), "later noise"]
+        self.assertFalse(self.mod.gateway_connected_since(lines, 1, self.PROFILE))
+
+    def test_another_gateway_or_a_prefix_or_another_event_does_not_count(self) -> None:
+        lines = [self.line("relay.gateway_authenticated", "newtrip2"), self.line("relay.gateway_authenticated", "new"),
+                 self.line("relay.gateway_connected", "trip-intake"), self.line("relay.gateways_awaited", self.PROFILE),
+                 '{"level":"warn","event":"relay.gateway_rejected","gateway_id":"newtrip"}',
+                 'relay.gateway_authenticated newtrip (not json)']
+        self.assertFalse(self.mod.gateway_connected_since(lines, 0, self.PROFILE))
+
+    def test_a_log_shorter_than_the_mark_was_restarted_so_all_of_it_is_this_run(self) -> None:
+        lines = [self.line("relay.gateway_connected", self.PROFILE)]
+        self.assertTrue(self.mod.gateway_connected_since(lines, 500, self.PROFILE))
+
+    def test_the_log_is_read_from_the_relay_container_when_one_is_named_else_from_the_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "relay.log"
+            log.write_text("a\nb\n")
+            with mock.patch.dict(os.environ, {"RELAY_LOG": str(log)}, clear=False):
+                os.environ.pop("KINERARY_RELAY_CONTAINER", None)
+                self.assertEqual(["a", "b"], self.mod.relay_log_lines())
+            log.unlink()
+            with mock.patch.dict(os.environ, {"RELAY_LOG": str(log)}, clear=False):
+                os.environ.pop("KINERARY_RELAY_CONTAINER", None)
+                self.assertIsNone(self.mod.relay_log_lines())
+        seen: list = []
+
+        def fake_run(argv, **kw):
+            seen.append(list(argv))
+            return mock.Mock(returncode=0, stdout="x\n", stderr="y\n")
+
+        with mock.patch.dict(os.environ, {"KINERARY_RELAY_CONTAINER": "relay-c"}, clear=False), \
+                mock.patch.object(self.mod.subprocess, "run", fake_run):
+            self.assertEqual(["x", "y"], self.mod.relay_log_lines())
+        self.assertEqual(["docker", "logs", "relay-c"], seen[0])
+
+    def run_stage_with_unreadable_log(self, container: "str | None") -> list:
+        notes: list = []
+        env = {"KINERARY_RELAY_CONTAINER": container} if container else {}
+        profile = "newtrip"
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "profiles" / profile
+            home.mkdir(parents=True)
+            for part in ("SOUL.md", "config.yaml", "profile.yaml"):
+                (home / part).write_text("trip companion for x\n" if part == "SOUL.md" else "x\n")
+            (home / ".env").write_text(f"GATEWAY_RELAY_ID={profile}\n")
+            with mock.patch.dict(os.environ, env, clear=False), \
+                    mock.patch.object(self.mod, "HERMES_HOME", Path(tmp)), \
+                    mock.patch.object(self.mod, "psql", lambda sql: profile), \
+                    mock.patch.object(self.mod.subprocess, "run", lambda *a, **k: mock.Mock(returncode=0)), \
+                    mock.patch.object(self.mod, "relay_log_lines", lambda: None), \
+                    mock.patch.object(self.mod, "note", notes.append):
+                os.environ.pop("KINERARY_RELAY_CONTAINER", None) if not container else None
+                self.mod.stage_companion({"slug": "new-trip", "trip_id": "t1", "relay_log_mark": 0})
+        return notes
+
+    def test_an_unreadable_relay_log_fails_the_run_where_a_relay_container_is_named_or_off_the_mac(self) -> None:
+        with self.assertRaises(self.mod.Failed):
+            self.run_stage_with_unreadable_log("relay-c")
+        with mock.patch.object(self.mod, "MAC_STACK", False), self.assertRaises(self.mod.Failed):
+            self.run_stage_with_unreadable_log(None)
+
+    def test_an_unreadable_relay_log_is_only_a_note_on_the_mac_with_no_container(self) -> None:
+        with mock.patch.object(self.mod, "MAC_STACK", True):
+            notes = self.run_stage_with_unreadable_log(None)
+        self.assertTrue(any("NOT verified" in n for n in notes), notes)
+
+    def test_the_companion_stage_asks_the_relay(self) -> None:
+        # The stage must call the check: a verdict nobody reads is how this hid.
+        stage = SCRIPT.read_text().split("def stage_companion")[1].split("def stage_mcp")[0]
+        self.assertIn("gateway_connected_since(", stage)
