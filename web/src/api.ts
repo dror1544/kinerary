@@ -83,17 +83,19 @@ function csrfToken() {
 
 export class ApiError extends Error {
   /**
-   * `detail`: the two extra fields an error body may name, each checked for shape (#699): which permission a key lacks,
-   * and which field was refused. Nothing else of the body is kept, so no server text reaches a page through it.
+   * `detail`: the extra fields an error body may name, each checked for shape (#699): which permission a key lacks,
+   * which field was refused, and (invitations) the trip the person is already on. Nothing else of the body is kept, so no server text reaches a page through it.
    */
-  constructor(public readonly code: string, message: string, public readonly detail: { permission?: string; field?: string } = {}) { super(message); }
+  constructor(public readonly code: string, message: string, public readonly detail: { permission?: string; field?: string; tripId?: string } = {}) { super(message); }
 }
 
-function errorDetail(payload: Record<string, unknown> | null): { permission?: string; field?: string } {
-  const detail: { permission?: string; field?: string } = {};
+function errorDetail(payload: Record<string, unknown> | null): { permission?: string; field?: string; tripId?: string } {
+  const detail: { permission?: string; field?: string; tripId?: string } = {};
   if (!payload || typeof payload !== "object") return detail;
   if (typeof payload.permission === "string" && /^[A-Za-z]+(?:\.[A-Za-z]+){1,2}$/.test(payload.permission) && payload.permission.length <= 40) detail.permission = payload.permission;
   if (typeof payload.field === "string" && /^[A-Za-z]{1,40}$/.test(payload.field)) detail.field = payload.field;
+  // The one trip an "already on this trip" answer points at; shape-checked so nothing else can ride in it.
+  if (typeof payload.tripId === "string" && /^trip_[A-Za-z0-9]{4,64}$/.test(payload.tripId)) detail.tripId = payload.tripId;
   return detail;
 }
 
