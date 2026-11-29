@@ -46,14 +46,17 @@ function createSchema(db) {
       text TEXT NOT NULL,
       blocks TEXT,
       addressed INTEGER NOT NULL DEFAULT 1,
-      audience TEXT NOT NULL DEFAULT 'all',
+      -- Fail safe: a writer that names no audience writes for organizers only. Every route that means 'everyone' says so.
+      audience TEXT NOT NULL DEFAULT 'organizers',
       client_nonce TEXT,
       relay_state TEXT NOT NULL DEFAULT 'pending'
         CHECK (relay_state IN ('pending', 'delivered', 'answered', 'unanswered', 'expired', 'local')),
       change_seq INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL,
-      UNIQUE (author, client_nonce)
+      created_at TEXT NOT NULL
     );
+    -- One stored message per member and nonce. Scoped to member rows: a companion or system row never blocks a member's nonce.
+    CREATE UNIQUE INDEX IF NOT EXISTS chat_messages_member_nonce ON chat_messages (author, client_nonce)
+      WHERE author_kind = 'member' AND client_nonce IS NOT NULL;
     CREATE INDEX IF NOT EXISTS chat_messages_change_seq ON chat_messages (change_seq);
 
     CREATE TABLE IF NOT EXISTS chat_attachments (
@@ -180,9 +183,13 @@ function registerRoutes(app, { db, authRequired, featureOn, isOrganizer }) {
     const organizer = isOrganizer(req) ? 1 : 0;
     const findByNonce = () => (nonce === undefined ? null
       : db.prepare("SELECT * FROM chat_messages WHERE author_kind = 'member' AND author = ? AND client_nonce = ?").get(username, nonce));
-    // A retry of a message that was stored is answered with the stored row, before the limiter: the retry is not a new message.
+    // A retry of a stored message is answered with the stored row, before the limiter: the retry is not a new message. A row
+    // the caller may not see (its audience is not 'all' and the caller is no organizer) is never returned: the nonce is taken.
+    const replay = (row) => (organizer || row.audience === 'all'
+      ? res.status(200).json(toRow(row, organizer))
+      : res.status(409).json({ error: 'client_nonce_in_use' }));
     const existing = findByNonce();
-    if (existing) return res.status(200).json(toRow(existing, organizer));
+    if (existing) return replay(existing);
     const wait = rateLimited(username, Date.now());
     if (wait) { res.setHeader('Retry-After', String(wait)); return res.status(429).json({ error: 'rate_limited' }); }
     let seq;
@@ -195,7 +202,7 @@ function registerRoutes(app, { db, authRequired, featureOn, isOrganizer }) {
     } catch (err) {
       if (err && String(err.code).startsWith('SQLITE_CONSTRAINT')) { // a concurrent retry won the unique index
         const raced = findByNonce();
-        if (raced) return res.status(200).json(toRow(raced, organizer));
+        if (raced) return replay(raced);
       }
       throw err;
     }

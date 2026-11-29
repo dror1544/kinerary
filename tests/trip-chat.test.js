@@ -108,7 +108,7 @@ describe('web_chat OFF (AC-6, AC-10)', () => {
       for (const c of ['username', 'last_seq']) assert.ok(cols('chat_read_state').includes(c), `chat_read_state.${c}`);
       assert.ok(cols('chat_room_state').includes('typing_until'));
       const audience = db.prepare('PRAGMA table_info(chat_messages)').all().find((c) => c.name === 'audience');
-      assert.equal(audience.dflt_value, "'all'");
+      assert.equal(audience.dflt_value, "'organizers'"); // fail safe: no audience named means organizers only
     } finally { db.close(); }
   });
 
@@ -218,10 +218,44 @@ describe('web_chat ON', () => {
     try { assert.equal(db.prepare("SELECT count(*) n FROM chat_messages WHERE client_nonce = ?").get(nonce).n, 2); } finally { db.close(); }
   });
 
+  // Boundary review F1: the schema default is the restrictive option, so a later writer that forgets the audience hides the row.
+  test('a row written without an audience is organizers-only: a member never gets it, an organizer does', async () => {
+    const db = sqlite();
+    try {
+      db.prepare("INSERT INTO chat_messages (author_kind, author, text, created_at) VALUES ('system', NULL, 'NO-AUDIENCE-NAMED', ?)")
+        .run(new Date().toISOString());
+    } finally { db.close(); }
+    const member = JSON.stringify((await get(bob, '/api/chat/changes?after=0')).body);
+    assert.ok(!member.includes('NO-AUDIENCE-NAMED'), 'a member must not receive a row with no audience named');
+    const organizer = JSON.stringify((await get(alice, '/api/chat/changes?after=0')).body);
+    assert.ok(organizer.includes('NO-AUDIENCE-NAMED'));
+    const clean = sqlite(); // leave the room as the later counting tests expect it
+    try { clean.prepare("DELETE FROM chat_messages WHERE text = 'NO-AUDIENCE-NAMED'").run(); } finally { clean.close(); }
+  });
+
+  // Boundary review F3: the nonce replay never returns a row the caller may not see, and a non-member row never blocks it.
+  test('a nonce taken by a hidden row answers 409 without its text; a companion row with the same nonce blocks nothing', async () => {
+    const db = sqlite();
+    const now = new Date().toISOString();
+    try {
+      db.prepare("INSERT INTO chat_messages (author_kind, author, text, audience, client_nonce, created_at) VALUES ('member', 'bob', 'HIDDEN-MEMBER-ROW', 'organizers', 'n-hidden', ?)").run(now);
+      db.prepare("INSERT INTO chat_messages (author_kind, author, text, audience, client_nonce, created_at) VALUES ('companion', 'bob', 'COMPANION-ROW', 'all', 'n-comp', ?)").run(now);
+    } finally { db.close(); }
+    const hidden = await post(bob, { text: 'try', client_nonce: 'n-hidden' });
+    assert.equal(hidden.status, 409);
+    assert.ok(!(await hidden.text()).includes('HIDDEN-MEMBER-ROW'));
+    const comp = await post(bob, { text: 'mine', client_nonce: 'n-comp' });
+    assert.equal(comp.status, 201);
+    const body = await comp.json();
+    assert.equal(body.text, 'mine'); assert.equal(body.author_kind, 'member');
+    const clean = sqlite(); // leave the room as the later counting tests expect it
+    try { clean.prepare("DELETE FROM chat_messages WHERE client_nonce IN ('n-hidden', 'n-comp')").run(); } finally { clean.close(); }
+  });
+
   test('AC-11: history pages backwards 50 at a time and the unread count is per member and clears on read', async () => {
     const db = sqlite();
     try {
-      const ins = db.prepare("INSERT INTO chat_messages (author_kind, author, text, created_at) VALUES ('member', ?, ?, ?)");
+      const ins = db.prepare("INSERT INTO chat_messages (author_kind, author, text, audience, created_at) VALUES ('member', ?, ?, 'all', ?)");
       db.transaction(() => { for (let i = 0; i < 250; i++) ins.run(i % 2 ? 'alice' : 'eve', `bulk ${i}`, new Date(Date.now() + i).toISOString()); })();
     } finally { db.close(); }
     const total = (await get(bob, '/api/chat/messages?limit=50')).body;
