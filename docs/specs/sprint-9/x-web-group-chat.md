@@ -151,6 +151,9 @@ S6
   `outboundChatAllowed`; the silence sentinel and the leak filter apply as on Telegram.
 - AC-24 With the switch off for a trip, the loop does not poll that trip and outbound to its
   room is refused.
+- AC-24a Every forwarded event carries `chat_type: "group"` and `thread_id: "room"` (spike
+  lever 1). At most one turn per room is in flight: the next addressed message is forwarded
+  after the companion's `send` for the room or after 120 s, in the order they were written.
 
 S7
 
@@ -281,7 +284,38 @@ companion registered it in its own profile.
 
 ## Spike findings
 
-(empty until S0 is done)
+Done 2026-11-29 by the lead session. AC-0: **passed, lever 1.**
+
+Method: Hermes's own wire decoder (`gateway/relay/ws_transport.py` `_event_from_wire`) and
+session-key builder (`gateway/session.py` `build_session_key`) were run on two wire events
+from different senders in one room, under the default `GatewayConfig`
+(`group_sessions_per_user=True`, `thread_sessions_per_user=False`; the companion template
+sets neither). Local checkout `4097709b`. The production build was read in its `hermes`
+container: the same three code paths are present at the same lines (`session.py:710`,
+`ws_transport.py:194`, `session.py:425`, `run.py:3386`).
+
+| Wire source | Maya's key | Dana's key | One session |
+|---|---|---|---|
+| no lever | `agent:tripx:telegram:group:web_…@r:u-maya` | `…:u-dana` | no |
+| `thread_id: "room"` | `agent:tripx:telegram:group:web_…@r:room` | same | **yes** |
+| constant `user_id` | `…@r:web-room` | same | yes |
+| the trip's Telegram group, for comparison | `agent:tripx:telegram:group:-1001:42` | — | unchanged |
+
+- **Lever chosen: a constant wire `thread_id` with `chat_type: "group"`.** It makes the
+  session a shared multi-user session (`is_shared_multi_user_session`), so Hermes tells the
+  model "Multi-user thread — messages are prefixed with [sender name]" and prefixes every
+  message with its sender (`session.py:422-428`). Lever 2 (constant `user_id`) also gives one
+  key but is **not** marked shared: the prompt would name one user as "the User". Rejected.
+- **The sender's name** reaches the model through `user_name` and that prefix; `user_id`
+  stays each member's own.
+- **Outbound is unaffected.** The relay's `parseOutboundAction` (`relay/protocol.ts`) ignores
+  `metadata.thread_id`, and the descriptor keeps `supports_threads: false`.
+- **A second sender during a running turn interrupts it.** The gateway's default
+  `busy_input_mode` is `interrupt` (`run.py:3386`) and the session is now shared. So S6 adds
+  a rule: **one turn in flight per room**. The relay forwards the next addressed message only
+  after the companion's `send` for the room, or after 120 s. Changing `busy_input_mode` on the
+  profile was rejected: it would change the trip's Telegram groups too.
+- **The Telegram group's session does not change**, because its chat id differs.
 
 ## Open questions
 
