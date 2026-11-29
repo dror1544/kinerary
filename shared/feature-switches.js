@@ -109,6 +109,15 @@ const FEATURE_SWITCHES = Object.freeze([
     surfaces: Object.freeze(['site', 'control_plane']),
     memberVisible: false,
   }),
+  // The trip's live group chat on the site (docs/specs/sprint-9/x-web-group-chat.md). On: the site shows the chat button and
+  // serves /api/chat/*, the relay pulls the room's messages to the companion and delivers its answers, and the companion is
+  // told about the room's cards. memberVisible because every member's browser reads features.web_chat to show the button.
+  Object.freeze({
+    name: 'web_chat',
+    summary: 'A live group chat for every trip member on the website, through the relay to the trip companion, with plan cards, actions and files',
+    surfaces: Object.freeze(['site', 'relay', 'companion', 'control_plane']),
+    memberVisible: true,
+  }),
 ]);
 
 // Fail loud at load: a malformed registry is a code bug, not a runtime state.
