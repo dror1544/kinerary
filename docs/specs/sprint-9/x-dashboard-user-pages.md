@@ -1,6 +1,6 @@
 # The organizer's pages: a calm dashboard, account settings and trip settings
 
-Status: draft (2026-11-29) · Issue: none yet (`x-`) · Track: dashboard · Size: L · Tier: High
+Status: approved (2026-11-29, by Dror) · Issue: none yet (`x-`) · Track: dashboard · Size: L · Tier: High
 Security path: yes (S3 changes sign-in credentials; S6 issues a link that grants the organizer role) ·
 Migration: yes (S3, S5, S6, S7) · Live-trip behaviour: yes (S4 and S5 change what a live trip and its companion do)
 
@@ -57,7 +57,7 @@ The organizer's dashboard (`web/`) explains instead of showing, and is missing s
 
 | Slice | What the organizer gets | Server | Size |
 |---|---|---|---|
-| S1 | New look for My trips and the trip page, over today's data and routes | none | M |
+| S1 | New look for My trips and the trip page, over today's data and routes | switch reads only (D9) | M |
 | S2 | Trip page shows the cover photo and the trip address | read routes | S |
 | S3 | Account: profile, change email, phone, change password | yes, security | M |
 | S4 | Edit trip: name, destination, dates, type, cover photo; plan follows the dates | yes, live trip | L |
@@ -263,19 +263,33 @@ Changing a default never changes an existing trip.
 - The invite-link bug fix: a separate change, which this spec builds on.
 - A dashboard for secondary organizers.
 
-## Open questions
+## Decisions on the open questions (Dror, 2026-11-29: "go with your recommendations")
 
-- **Q1. How does a phone number get confirmed?** Recommended: send the code through the account's linked
-  Telegram or WhatsApp chat. No SMS provider exists in the product, and adding one is a new external service
-  and cost. Alternative: store the number unconfirmed and label it so.
-- **Q2. How are the new pages rolled out?** Feature switches are per trip, and the account pages are per
-  account. Recommended: the trip-page parts (S1, S2, S4, S5, S6) behind a trip switch `dashboard_v2`, and the
-  account page behind a portal config key until it is the only page.
-- **Q3. Where do tone, languages and the morning note reach the companion?** Recommended: in the trip
-  briefing the companion already reads at the start of a conversation, and re-read when the setting's
-  version changes, so no profile file is rewritten.
-- **Q4. Is a WhatsApp group's reply level in scope?** `proactive_level` is a Telegram binding column today.
-  Recommended: S5 sets both kinds when the WhatsApp side has the column, and Telegram only until then.
-- **Q5. What happens to an organizer link in a trip that already has its maximum number of organizers?**
-  Recommended: the same limit as the Telegram organizer link.
-- **Q6.** All new Hebrew copy goes to Dror for review before the switch is turned on for a live trip.
+- **D8 (Q1): phone confirmation.** The code is sent through the account's linked Telegram or WhatsApp chat. No
+  SMS provider is added. An account with neither cannot add a phone yet, and is told why in one line.
+- **D9 (Q2): rollout.**
+  - The trip-page parts (S1 trip page, S2, S4, S5, S6) sit behind the trip switch `dashboard_v2`: surface
+    `control_plane`, `memberVisible: false`.
+  - The account-level pages (S1 My trips, S3, S7) sit behind the control-plane config key
+    `web.dashboard_v2` (boolean, default false).
+  - Both are read on the server, and the web app is told through the payloads in Contracts → Rollout. The
+    old pages stay until both are on everywhere; then a cleanup PR removes them and the switch.
+- **D10 (Q3): tone, languages and morning note** reach the companion through the trip briefing it already
+  reads, re-read when the setting's version changes. No profile file is rewritten.
+- **D11 (Q4): the WhatsApp reply level.** S5 sets WhatsApp groups too once their binding has the level
+  column. Until then it sets Telegram only, and says so on the WhatsApp tile.
+- **D12 (Q5): organizer links** follow the same limit as the Telegram organizer link.
+- **D13 (Q6): Hebrew copy** goes to Dror for review before either switch is turned on for a live trip.
+
+## Contracts → Rollout (D9)
+
+- `GET /v1/trips/:id` gains `ui: { dashboardV2: boolean }`, from `featureEnabled(db, tripId, "dashboard_v2")`,
+  for any viewer of the trip page. It is `false` on any error (fail closed to the old page).
+- `GET /v1/me` gains `ui: { dashboardV2: boolean }` from `web.dashboard_v2`.
+- `shared/feature-switches.js` gains the `dashboard_v2` entry. It enables a layout only: no route, role or
+  visibility changes with it.
+- S1 rollout ACs:
+  - AC-R1: with the switch off, a trip page renders exactly today's page (existing tests unchanged).
+  - AC-R2: with the switch on, the trip page renders the new layout.
+  - AC-R3: with `web.dashboard_v2` false, My trips renders exactly today's page.
+  - AC-R4: an unknown or errored switch read renders the old page.
