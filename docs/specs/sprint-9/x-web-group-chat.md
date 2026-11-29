@@ -1,0 +1,283 @@
+# Live group chat in the trip site
+
+Status: draft (2026-11-29). Design decisions D1–D6 below were made by Dror on 2026-11-29; the spec as a whole is not yet approved · Issue: none yet · Track: companion · Size: L (eleven slices) · Tier: High
+Security path: yes (`server/server.js` auth, the internal routes behind `server/control-plane-auth.js`, organizer-only rows, the relay's outbound scope) · Migration: yes · Live-trip behaviour: no, until the `web_chat` switch is turned on for a trip
+
+## Problem
+
+A trip's travellers reach the companion through Telegram or WhatsApp. The site's own
+"Trip conversation" is not a conversation:
+
+- `trip-web/src/CompanionPanel.tsx` and `server/companion-conversation.js` are a message
+  board. The companion reads it from a recurring job every five minutes and gives one
+  reply per question, with no follow-up turn. It does not go through the relay.
+  `docs/sprint6-tracks.md:258-294` parked "a synchronous in-site conversation".
+- A chat app can only show text and links. It cannot show the plan as the site draws it,
+  jump to a place in the site, or offer the site's own actions.
+- The site has no address for a day, a plan item or a booking. `App.tsx` focuses them in
+  memory only (`openMapItinerary`, `openBooking`); the hash router stops at tab and module.
+
+## Decisions (Dror, 2026-11-29)
+
+- **D1 Look.** "A with the glass cards of B": a sheet over the page on a phone, a docked
+  side panel on desktop; the landing page's landscape in the chat header; messages as soft
+  glass cards on a quiet surface.
+- **D2 Room.** The web chat is its own room, one per trip. It is not a mirror of the
+  trip's Telegram or WhatsApp group.
+- **D3 Addressing.** The composer has an "Ask companion" toggle that starts **on**. Off
+  means the message is for the family only.
+- **D4 Organizer layer.** Pending plan changes with Approve, draft bookings from files with
+  Approve, questions with no answer and the companion's status. No private notes from the
+  companion: "he can see it on the Telegram if needed".
+- **D5 The old board.** The chat replaces "Trip conversation".
+- **D6 The button.** "Make sure it will not hide data behind it."
+
+## Behaviour
+
+- A signed-in member sees one chat button on every page of the site. It shows the count of
+  unread messages. A new message shows for a few seconds as a small card above the button.
+- The button never covers content the member cannot move clear of it (D6): the page reserves
+  room below its last content for the button, the button shrinks and fades while the page
+  scrolls and returns when scrolling stops, and the new-message card goes away on scroll.
+- Opening the button shows the room: every member's messages, the companion's answers, in
+  order, live. On a phone it is a sheet over the page; on desktop a panel docked at the
+  trailing side, and the site stays usable beside it.
+- A member writes a message and may attach files. With "Ask companion" on, the companion
+  reads the message and its files and answers in the room. With it off, only the family
+  sees it. The group rules that hold in a Telegram group also hold here: the assistant's
+  name, a reply to it, and the conversation windows count as addressing.
+- A message shows its state: sending, the companion is writing, no answer yet (with "Send
+  again"), the companion is offline.
+- The companion's answer may name a day, a plan item or a booking. The site shows it as its
+  own card (the same rows as the Plan page) and a tap opens that place in the site. On a
+  phone the chat folds to a small bar so the place is visible; a tap on the bar returns to
+  the same message. On desktop the panel stays open.
+- An answer may offer actions: navigate, ride, call, open the booking, open the
+  confirmation, show the day.
+- An organizer also sees organizer rows in the room (D4). A member's browser never
+  receives them.
+- The chat mirrors for Hebrew; each message keeps its own direction.
+- The login page, the enrol page and `classic.html` have no chat button.
+
+## Slices
+
+Each is behind the `web_chat` switch and useful or inert alone.
+
+| Slice | What | Risk class |
+|---|---|---|
+| S0 | Spike: one shared Hermes session for the room (AC-0) | none (findings recorded here) |
+| S1 | The `web_chat` switch | no |
+| S2 | Deep-link addresses for day, item, booking | no |
+| S3 | The room for people only: tables, member routes, the dock, live updates | auth |
+| S4 | Control-plane migration and the third platform in routing | migration |
+| S5 | Internal chat routes through the runtime gateway | boundary |
+| S6 | The relay's web loop and web transport | relay |
+| S7 | Attachments | boundary |
+| S8 | Blocks, cards and actions; token rewrite for other platforms | relay (rewrite part) |
+| S9 | Organizer rows | auth |
+| S10 | Retire the board | no |
+
+## Acceptance criteria
+
+S0 (spike, before S6 is briefed)
+
+- AC-0 On the staging stack and on the production Hermes build, a recorded test shows two
+  different senders in the room reaching **one** Hermes session, names the lever used
+  (a constant wire `thread_id` with `chat_type: "group"`; failing that, one constant wire
+  `user_id` with the real name in `user_name`), shows how each sender's name reaches the
+  model, and says what a second sender's message does to a turn that is still running. The
+  findings are written into this spec's "Spike findings" before S6 starts. If neither lever
+  works, S6 is not briefed and the spec returns to Dror.
+
+S1
+
+- AC-1 `web_chat` is in `shared/feature-switches.js` with `memberVisible: true`, mirrored in
+  `control-plane/worker/control_plane_worker/feature_block.py`; resolved for a trip that
+  has no setting, it is off.
+
+S2
+
+- AC-2 `#/plan/<date>`, `#/plan/item/<uid>`, `#/bookings/<id>`, `#/chat` and
+  `#/chat/m/<id>` each open the named place; an item is scrolled into view and marked.
+- AC-3 `#journey`, `#bookings`, `#companion` and `#enroll=<token>` behave as before.
+- AC-4 A deep link opened while signed out opens its place after sign-in.
+- AC-5 A malformed or unknown address opens the default tab and throws nothing.
+
+S3
+
+- AC-6 With the switch off, every `/api/chat/*` route answers 409 and the button is absent.
+- AC-7 A member's message is stored with the author taken from the session, never from the
+  body; a request authenticated by the agent key is refused on member routes.
+- AC-8 A second open browser shows a new message within two seconds, without a reload.
+- AC-9 The same `client_nonce` from the same author stores one message.
+- AC-10 The site boots with the chat tables' triggers registered in `trip-events.js`; the
+  tables exist before `createTripEvents` runs.
+- AC-11 History pages backwards 50 at a time; unread count is per member and clears on read.
+- AC-12 The button and its new-message card never cover content that cannot be scrolled
+  clear of them, at 360, 390 and 1280 px widths, in both directions (D6).
+- AC-13 In Hebrew the panel docks on the other side and bubbles, avatars and buttons mirror.
+
+S4
+
+- AC-14 The migration extends the platform CHECK on `telegram_chat_bindings` to `web` and
+  constrains a web chat id to `web_<32 hex>@r`; it carries `-- rollback: compatible`; code
+  from before the migration treats a web row as unbound.
+- AC-15 A web room is never in the `trip_group` audience of `trip-audience.ts`.
+
+S5
+
+- AC-16 Every `/internal/t/<trip>/chat/*` route requires the exchange key and a matching
+  trip id; a request without either is refused with no body.
+- AC-17 The long-poll, send, edit, typing, ack and media routes each have their own timeout
+  and size cap; the long-poll outlives the default upstream timeout.
+
+S6
+
+- AC-18 An addressed message reaches the gateway of the trip's profile through
+  `companionGate` and `pushInbound`; the profile comes from the binding row.
+- AC-19 The site row is acknowledged only after `pushInbound` returns true. With no gateway
+  socket the row stays pending and the member sees "offline".
+- AC-20 After a relay restart, pending rows are delivered once; nothing is lost or doubled.
+- AC-21 A row pending for more than ten minutes expires and is never delivered.
+- AC-22 A message with "Ask companion" off follows the same path as an unaddressed group
+  message: not forwarded, held as overheard context.
+- AC-23 The companion's `send`, `edit` and `typing` for the room's chat id reach the site;
+  for a chat id whose binding belongs to another profile they are refused by
+  `outboundChatAllowed`; the silence sentinel and the leak filter apply as on Telegram.
+- AC-24 With the switch off for a trip, the loop does not poll that trip and outbound to its
+  room is refused.
+
+S7
+
+- AC-25 A member can attach files up to 25 MB each; larger is refused with a reason.
+- AC-26 The relay fetches a file's bytes only for a message that is forwarded.
+- AC-27 After delivery the attachment shows "read by the companion".
+
+S8
+
+- AC-28 A token of a known type with a well-formed id becomes a block stored with the
+  message; any other token stays in the text as written.
+- AC-29 No URL, phone number or HTML from a message's text reaches an `href` or the DOM as
+  markup; every action URL is built by the site from its own data.
+- AC-30 A block whose id the viewer cannot read renders nothing.
+- AC-31 `ride` shows only for an item with a usable address; `call` only for a stored phone.
+- AC-32 For Telegram and WhatsApp the relay rewrites each token to a deep link to the site.
+
+S9
+
+- AC-33 A member's `GET /api/chat/changes` and history responses contain no row whose
+  audience is not `all`; shown as a live request and response.
+- AC-34 A row whose audience value is unknown is served to organizers only.
+- AC-35 Approve on a pending plan change or a draft booking calls the existing organizer
+  route and the row updates for every organizer.
+
+S10
+
+- AC-36 With the switch on, `#companion` opens the chat; scheduled tasks, the group link and
+  the binding command are reachable from the organizer menu.
+- AC-37 The board's question and reply routes, its two MCP tools and its SOUL paragraphs are
+  removed only after the switch is on for every trip.
+
+## Contracts
+
+**Transport.** The site never calls out (`plan-change-poller.ts`: "The site never calls out
+and holds no key for this"). The relay pulls, as it does from the WhatsApp bridge.
+
+```
+browser  POST /api/chat/messages            -> chat_messages row, relay_state 'pending'
+relay    GET  /internal/t/<trip>/chat/pending?after=<seq>&wait=25   (through runtime-gateway)
+relay    companionGate(turn) -> connector.pushInbound(event)
+relay    POST /internal/t/<trip>/chat/ack {seq}                      (only after delivery)
+gateway  outbound send|edit|typing -> performAction web branch
+relay    POST|PATCH /internal/t/<trip>/chat/messages[/<id>], POST …/chat/typing
+site     trip-events revision 'chat' -> GET /api/events -> GET /api/chat/changes?after=<change_seq>
+```
+
+**Site tables** (`server/trip-chat.js`, `createSchema(db)` called before `createTripEvents`):
+`chat_messages` (`seq`, `author_kind` member|companion|system, `author`, `text`, `blocks`
+JSON, `addressed`, `audience` all|organizers, `client_nonce`, `relay_state`
+pending|delivered|answered|unanswered|expired|local, `change_seq`, `created_at`),
+`chat_attachments`, `chat_read_state`, `chat_room_state`. `chat_messages` and
+`chat_room_state` map to the resource `chat` in `trip-events.js`; `chat_read_state` does not.
+
+**Member routes** (`authRequired`, agent refused): `GET /api/chat/changes`,
+`GET /api/chat/messages?before&limit`, `POST /api/chat/messages`,
+`POST /api/chat/attachments`, `GET /api/chat/attachments/:id`, `POST /api/chat/read`.
+
+**Wire event.** `platform` carries the primary platform stamp, as WhatsApp's does
+(`relay/whatsapp/poller.ts`, spec 625 AC-0); `chat_id` is the room's own binding;
+`chat_type` is `group`, never `dm` (the SOUL grants organizer-only actions in a private
+chat); the sender's role is not put on the wire.
+
+**Blocks** (`shared/chat-blocks.js`, a closed registry): `[[day:<date>]]`,
+`[[item:<uid>]]`, `[[booking:<id>]]`,
+`[[action:<navigate|ride|call|open_booking|open_confirmation|show_day> <item|booking|day>:<id>]]`.
+Ids only. The companion learns the tokens from a per-turn web mark beside `whatsappMark`
+and a SOUL section. A tool call was rejected: it carries no chat correlation and would
+bypass the outbound checks.
+
+**Deep links** (`trip-web/src/deep-link.ts`): `parseDeepLink(hash)`, `hrefFor(link)`.
+
+**Migration.** `control-plane/db/migrations/<timestamp>_chat_binding_web.sql`,
+`-- rollback: compatible — widens a CHECK; old code reads a web row as unbound`.
+
+**Files expected to change.** New: `server/trip-chat.js`, `shared/chat-blocks.js`,
+`trip-web/src/ChatDock.tsx`, `trip-web/src/chat-blocks.tsx`, `trip-web/src/chat-actions.ts`,
+`trip-web/src/deep-link.ts`, `control-plane/api/src/relay/web/poller.ts`, the migration.
+Changed: `server/server.js`, `server/trip-events.js`, `trip-web/src/App.tsx`,
+`live-updates.ts`, `styles.css`, `nav-links.ts`, `shared/feature-switches.js`,
+`feature_block.py`, `control-plane/runtime-gateway/server.js`, `relay/connector.ts`,
+`relay/companion-gate.ts`, `relay/outbound-scope.ts`, `relay/server.ts`, `identity.ts`,
+`chat-router.ts`, `trip-audience.ts`, `provisioning/trip-site-nginx.conf`, the companion's
+`SOUL.md.tpl`, `mcp/mcp.js`, `CompanionPanel.tsx`, `FRAMEWORK.md`, and `site/modern/`
+(rebuilt by each trip-web slice).
+
+## Non-goals
+
+- Mirroring a Telegram or WhatsApp group into the room, or the room into them (D2).
+- Private notes from the companion to organizers, and a private chat between one member
+  and the companion (D4).
+- Scheduled messages, plan-change lines and other outbox messages in the room.
+- HTML or URLs authored by the companion. WebSockets. A chat on `classic.html`.
+
+## Security and boundary notes
+
+- **Auth scoping.** Member routes use `authRequired` and refuse the agent; relay routes use
+  `controlPlaneAuth.internal` only. Organizer rows are filtered in SQL per viewer with the
+  logic `organizerSession` uses, not with `authRequired` alone.
+- **Fail safe.** An unknown `audience` reads as organizers-only; an unknown block type
+  stays text; an unknown platform resolves as unbound; an unknown switch is off.
+- **No raw config.** The chat serves nothing from `trip.config.json`; cards render from the
+  routes that already serve the viewer.
+- **Trust.** The room's trip and profile come from the binding row and the route's trip id,
+  never from a message. The live SSE stream carries revision numbers only.
+- **Shared session.** Every member's messages are in one model context, so nothing private
+  is ever written into the room by the companion (D4).
+- S3, S5, S7 and S9 get a boundary review with live request and response evidence.
+
+## Test plan
+
+Tests are written first from the criteria above. Suites: `tests/` (site routes, events,
+blocks), `trip-web` unit tests (deep links, dock, blocks, actions), `control-plane/api`
+(relay web loop, connector, scope, migrations list) against an own `cptest_<name>`
+database, `control-plane/runtime-gateway` tests, `tests/test_feature_block.py`.
+Manual: the room on a staging trip with two browsers and one phone, in English and Hebrew.
+
+## Rollout and regression
+
+No trip feels this until `web_chat` is on for it. S4, S6 and the rewrite in S8 change relay
+behaviour or the schema; S3, S5, S7 and S9 are auth or boundary paths: each of those needs a
+regression plan before it merges. S1, S2 and S10: "assessment: not needed (site-only or
+registry-only, behind a switch that is off)". Order: a staging trip, then one trip, then the
+rest. Retiring the board's five-minute job is a per-trip rollout step, because each
+companion registered it in its own profile.
+
+## Spike findings
+
+(empty until S0 is done)
+
+## Open questions
+
+- How long attachments stay on the site's disk.
+- Whether the companion's own reminders may be sent to the room in a later version
+  (spec 625 left companion-initiated sends to relayed chats unsettled).
