@@ -40,6 +40,7 @@ import {
   type ScopeRoute,
 } from "./outbound-scope.js";
 import { ExplicitTurns, silenceVerdict } from "./stay-silent.js";
+import { isHermesResetBanner, PendingResets, resetAcknowledgement, SESSION_RESET_WIRE_TEXT } from "./start-fresh.js";
 import {
   decodeFrame,
   encodeFrame,
@@ -278,6 +279,13 @@ export interface ConnectorOptions {
   outboundGuard?: (chatId: string, replyTo: string | undefined, latestTurnId: string | undefined, content: string) =>
     | { kind: "deliver"; replyMarkup?: InlineKeyboard; sent?: (messageId: string) => void }
     | { kind: "suppress"; reason: string };
+  /**
+   * The trip's language, for the relay's own reply to `/new` (start-fresh.ts, `resetAcknowledgement`). A function rather than
+   * a database handle, like `resolveRoute`. Absent or failing, the reply is English: the family still gets one.
+   */
+  languageOf?: (tripId: string) => Promise<"he" | "en">;
+  /** The clock for the pending-reset markers (`PendingResets`); tests move it. Default `Date.now`. */
+  now?: () => number;
 }
 
 /** Ids the relay gives its own turns (trip-moments.ts): never a Telegram message id. */
@@ -300,6 +308,11 @@ export class RelayConnector {
   private readonly log: (line: string) => void;
   /** Which forwarded group turns named the assistant, so a silence reply to one is counted (stay-silent.ts). */
   private readonly explicitTurns = new ExplicitTurns();
+  /**
+   * `/new` messages handed to a gateway whose Hermes reset banner has not come back yet (start-fresh.ts, `PendingResets`).
+   * Public for tests, which read it; nothing outside this class writes to it.
+   */
+  readonly pendingResets: PendingResets;
   /** Buttons the relay put on a message (trip moments' Save), by chat and message id, so an edit does not lose them. Bounded. */
   private readonly keyboards = new Map<string, InlineKeyboard>();
   private readonly path: string;
@@ -317,6 +330,7 @@ export class RelayConnector {
     );
     if (masterProblem) throw new Error(masterProblem);
     this.log = options.log ?? (() => {});
+    this.pendingResets = new PendingResets(options.now);
     this.path = options.path ?? "/relay";
     this.whatsapp = options.whatsapp
       ? new WhatsAppOutbound({
@@ -672,7 +686,24 @@ export class RelayConnector {
           );
           return { success: true };
         }
-        const content = verdict.content;
+        let content = verdict.content;
+        let expectsReply = action.expectsReply;
+
+        // Hermes's reply to a `/new` this relay forwarded: its banner names the model and the provider, in English, and the leak
+        // check does not catch it. It is DROPPED and the relay's own short reply goes out in its place (start-fresh.ts). Only a
+        // banner, and only with a marker made by a `/new` forwarded to this chat a moment ago; anything else - a confirmation
+        // prompt, an error, an ordinary answer, a banner nobody asked for - is left to the checks below as it came. The reset
+        // itself already happened in Hermes: this changes the words, never the effect. The replacement ends the matter, so it
+        // never opens the reply-capture window, whatever the banner's random tip ended with.
+        if (route.kind === "companion" && this.pendingResets.count(action.chat_id) > 0 && isHermesResetBanner(content)) {
+          const marker = this.pendingResets.claim(action.chat_id, action.reply_to);
+          if (marker) {
+            const language = await this.options.languageOf?.(route.tripId).catch(() => "en" as const) ?? "en";
+            content = resetAcknowledgement(language);
+            expectsReply = false;
+            this.log(structuredLog("info", "trip_bot.session_reset_banner_replaced", { language }));
+          }
+        }
 
         // A reply to a trip-moment turn (trip-moments.ts): held back, or sent with its Save button. Reported as delivered, like
         // the suppressions around it: the gateway's per-request future has to resolve and there is nothing it could retry.
@@ -746,10 +777,10 @@ export class RelayConnector {
         // as failed over.
         if (sent.ok && this.options.setExpectsReply) {
           try {
-            await this.options.setExpectsReply(action.chat_id, action.expectsReply);
+            await this.options.setExpectsReply(action.chat_id, expectsReply);
             // The "?" window is the only one of the two that was invisible: a
             // missed capture could not be told from a window that never opened.
-            if (action.expectsReply) this.log(structuredLog("info", "relay.reply_window_opened", { expects: true }));
+            if (expectsReply) this.log(structuredLog("info", "relay.reply_window_opened", { expects: true }));
           } catch (error) {
             this.log(structuredLog("warn", "relay.expects_reply_write_failed", {
               safe_error_code: error instanceof Error ? error.name : "UNKNOWN",
@@ -924,6 +955,12 @@ export class RelayConnector {
     // judged against it in performAction.
     if (delivered && turn && event.source.chat_id) {
       this.explicitTurns.note(event.source.chat_id, event.message_id, turn.explicit === true);
+    }
+    // A bare `/new` that reached a gateway will be answered with Hermes's reset banner: remember it, so the banner can be told
+    // from any other reply and swapped for the relay's own (performAction, "send"). The wire text is exact on purpose - it is
+    // what Hermes reads as the command, and the only thing the gate ever sends for a reset (start-fresh.ts).
+    if (delivered && event.source.chat_id && event.text.trim() === SESSION_RESET_WIRE_TEXT) {
+      this.pendingResets.note(event.source.chat_id, event.source.user_id ?? "", event.message_id);
     }
     if (!delivered) {
       this.log(

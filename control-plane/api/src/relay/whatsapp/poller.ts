@@ -17,7 +17,9 @@
  *   3. @mentions are rewritten BEFORE the text is used for anything: the number's own
  *      becomes the assistant's name, anyone else's "someone" (Sender ids). From here on
  *      no id or number is in the text.
- *   4. A command is dropped (AC-25): there is no router command on WhatsApp.
+ *   4. A command is dropped (AC-25): there is no router command on WhatsApp. One exception (2026-11-28): `/new`, `/reset`
+ *      and the plain words for them, on a companion chat (a group's only when addressed to the assistant), go on to the
+ *      gate as a request to start the conversation afresh - the gateway receives a bare `/new` (start-fresh.ts).
  *   5. A code attempt goes to the code path (AC-8 to AC-12), in any chat, bound or not:
  *      a `me` code rebinds a bound private chat, a `group` code in a group bound to the
  *      same trip is answered "already connected". A code never reaches a companion.
@@ -67,6 +69,7 @@ import { companionGate, type GateDecision, type GateDeps, type GateOutcome, type
 import { GroupContext } from "../group-context.js";
 import type { GroupJudge, JudgeOutcome } from "../group-judge.js";
 import { resolveInbound } from "../normalize.js";
+import { asksToStartFresh } from "../start-fresh.js";
 import { PendingAttachments, type AttachmentRef } from "../pending-attachments.js";
 import type { WireMessageEvent } from "../protocol.js";
 import { bindGroupByAdding } from "./add-to-bind.js";
@@ -483,8 +486,20 @@ class WhatsAppEventHandler {
     const quotedRaw = m.quotedText === undefined ? undefined : rewriteMentions(m.quotedText, m.mentionedIds, this.ownIds, ownName);
     const quotedText = quotedRaw !== undefined && extractChatBindingCode(quotedRaw) === null ? quotedRaw : undefined;
 
-    // 4. Commands (AC-25).
-    if (parseInbound(text).kind !== "text") return this.drop("COMMAND");
+    // 4. Commands (AC-25) - except one. `/new`, `/reset` and the plain words for them (start-fresh.ts) are a request to
+    // start the companion's conversation afresh, and reach the gateway as a bare `/new`. Only for a companion chat, and in a
+    // group only when it is addressed to the assistant (a name, or a reply to it): WhatsApp has no menu that names a bot, so
+    // a slash in a group's chatter is not a command for it. Never with a file. Every other command is dropped, as before.
+    const askedFresh = route?.kind === "companion" && !m.media
+      ? asksToStartFresh(text, { assistantNames: route.assistantNames })
+      : null;
+    const startFresh = askedFresh !== null && (kind === "private" || isAddressedToAssistant({
+      chatType: "group",
+      text,
+      assistantNames: assistantNames,
+      isReplyToAssistant: this.repliesToAssistant(m, alias),
+    }));
+    if (!startFresh && parseInbound(text).kind !== "text") return this.drop("COMMAND");
 
     // 5. Codes, in any chat (AC-8 to AC-12). Never forwarded.
     if (extractChatBindingCode(text) !== null) return this.code(m, alias, kind, senderId, text);
@@ -525,7 +540,10 @@ class WhatsAppEventHandler {
     if (!text.trim() && !attachment) return this.drop("NO_TEXT");
 
     // 8. The gate.
-    const turn = this.turnOf(m, alias, kind === "group" ? "group" : "dm", senderId, text, quotedText, attachment);
+    const turn: InboundTurn = {
+      ...this.turnOf(m, alias, kind === "group" ? "group" : "dm", senderId, text, quotedText, attachment),
+      ...(startFresh ? { sessionReset: true as const } : {}),
+    };
     const outcome: GateOutcome = resolution.kind === "routed"
       ? { kind: "event", event: this.eventOf(turn, resolution.route.hermesProfile), route: resolution.route }
       : { kind: "dropped", reason: resolution.reason, ...(resolution.route ? { route: resolution.route } : {}) };
@@ -542,6 +560,11 @@ class WhatsAppEventHandler {
     });
   }
 
+  /** A reply to something the assistant itself sent: the number's own id was quoted, or the message is one this relay sent. */
+  private repliesToAssistant(m: BridgeMessage, alias: string): boolean {
+    return (m.quotedParticipant !== undefined && this.ownIds.has(m.quotedParticipant)) || this.deps.ledger.sentHere(alias, m.quotedMessageId);
+  }
+
   private turnOf(
     m: BridgeMessage,
     alias: string,
@@ -554,7 +577,7 @@ class WhatsAppEventHandler {
     const { ledger, senderKey } = this.deps;
     const quotedId = m.quotedMessageId;
     const quotedBy = m.quotedParticipant ? whatsappOpaqueId(senderKey, m.quotedParticipant) : undefined;
-    const isReplyToAssistant = (m.quotedParticipant !== undefined && this.ownIds.has(m.quotedParticipant)) || ledger.sentHere(alias, quotedId);
+    const isReplyToAssistant = this.repliesToAssistant(m, alias);
     const remembered = ledger.mediaOf(alias, quotedId);
     // Never stored with a code (see `message`); checked again here so no later change can let one through.
     const rememberedCaption = remembered?.caption !== undefined && extractChatBindingCode(remembered.caption) === null ? remembered.caption : undefined;

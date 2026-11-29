@@ -176,7 +176,7 @@ describe("dispatchUpdate — the branch table", () => {
   });
 
   test("Hermes's own commands never reach the gateway", { skip: SKIP }, async () => {
-    // The hole this closes: /help, /model, /reset, /sethome are Hermes's, not
+    // The hole this closes: /help, /model, /sethome are Hermes's, not
     // the trip's, and under the relay they arrive as ordinary text. Forwarded,
     // they handed a family group the controls of the runtime their assistant
     // runs on — on 2026-09-12 a group's first contact answered "type /help to
@@ -190,7 +190,9 @@ describe("dispatchUpdate — the branch table", () => {
           assistant_name: "Rio", private_url: "https://japan-2026.example", language: "en",
         })],
       );
-      for (const command of ["/help", "/model gpt-5", "/reset", "/sethome", "/new"]) {
+      // `/new` and `/reset` are NOT in this list since 2026-11-28: on a bound chat the relay forwards them, bare, so the
+      // companion can start fresh (relay-start-fresh.test.ts). Every other command of Hermes's stays here.
+      for (const command of ["/help", "/model gpt-5", "/sethome", "/clear", "/restart"]) {
         const decision = await dispatchUpdate(fix.pool, msg("700000555", command));
         assert.equal(decision.kind, "reply", `${command} must not reach a gateway`);
         if (decision.kind !== "reply") return;
@@ -198,6 +200,8 @@ describe("dispatchUpdate — the branch table", () => {
         // The answer is the opposite of a command list: there is nothing here
         // to operate, and saying so is the point.
         assert.match(decision.reply.text, /just talk to me/i);
+        // ...except the one command that does exist for starting over, which the help names.
+        assert.match(decision.reply.text, /\/new — start a fresh conversation/);
       }
     });
   });

@@ -82,6 +82,20 @@ STATUS_LOCALE_KEYS = [
     "gateway.notify.no_home_channel",
 ]
 
+#: Catalog keys of the banner Hermes answers `/new` with (`_handle_reset_command`): the header, the model / provider /
+#: context lines, and the tip. The relay swaps that banner for a short reply of its own (relay/start-fresh.ts), so the
+#: openings it recognises are checked against these.
+RESET_BANNER_LOCALE_KEYS = [
+    "gateway.reset.header_default",
+    "gateway.reset.header_new",
+    "gateway.reset.header_titled",
+    "gateway.topic.new_header",
+    "gateway.reset.tip",
+    "gateway.session.info_model",
+    "gateway.session.info_provider",
+    "gateway.session.info_context",
+]
+
 #: (file, function, what to read inside it) for status text that is built in code.
 #: what: a variable name (every assignment to it) or "return".
 STATUS_CODE_ANCHORS: List[Tuple[str, str, str]] = [
@@ -476,6 +490,7 @@ def extract(root: Path, revision: str, captured: str) -> Dict[str, Any]:
     contract = relay_contract(src)
     approval = locale_strings(src, APPROVAL_LOCALE_KEYS)
     status = locale_strings(src, STATUS_LOCALE_KEYS)
+    reset_banner = locale_strings(src, RESET_BANNER_LOCALE_KEYS)
     for rel, function, what in STATUS_CODE_ANCHORS:
         status.update(code_strings(src, rel, function, what))
     logs = log_formats(src)
@@ -486,6 +501,7 @@ def extract(root: Path, revision: str, captured: str) -> Dict[str, Any]:
     result["outbound_timeout_seconds"] = timeout
     result["approval_prompt_strings"] = approval
     result["status_strings"] = status
+    result["reset_banner_strings"] = reset_banner
     result["relay_contract"] = contract
     result["log_formats"] = logs
     result["retired_config_notice_stems"] = stems

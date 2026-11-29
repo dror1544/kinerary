@@ -744,6 +744,9 @@ export const UI_STRINGS: Record<Language, Record<string, string>> = {
     // The organizer has no trips linked to this Telegram account. Says what to
     // do about it rather than only what is missing.
     tripsEmpty: "I don't have any trips linked to this chat yet. Open the link from your Kinerary signup and I'll set one up with you.",
+    // The relay's own answer to `/new` in a trip chat (relay/start-fresh.ts, owner's decision 2026-11-29): it replaces Hermes's reset
+    // banner, which names the model and the provider. Short, and says nothing about either. Neutral in Hebrew (no first person).
+    sessionFresh: "✨ Fresh start. Our earlier conversation is set aside - tell me what you need.",
     // In a group the answer would list trips the rest of the room has no claim
     // to — including, on a shared bot, another family's.
     tripsInGroup: "I can only show your trips in our private chat.",
@@ -1058,6 +1061,7 @@ export const UI_STRINGS: Record<Language, Record<string, string>> = {
     tripsCurrent: "← הצ׳אט הזה",
     tripsFooter: "בחרו אחד כדי לחבר אליו את הצ׳אט הזה.",
     tripsEmpty: "אין לי עדיין טיולים המשויכים לצ׳אט הזה. פתחו את הקישור מההרשמה ל‑Kinerary ונקים אחד יחד.",
+    sessionFresh: "✨ מתחילים מחדש. השיחה הקודמת נסגרה - ספרו לי במה אפשר לעזור.",
     tripsInGroup: "אני יכול להראות את הטיולים שלך רק בצ׳אט הפרטי בינינו.",
     // Owner's wording, masculine like the strings around it: no trip is known
     // for this chat, so there is no stated bot_gender to honour.

@@ -247,6 +247,38 @@ const CASES: Case[] = [
     },
   },
   {
+    // `/new` is a COMMAND for the gateway: Hermes reads it only at the start of the text, so no mark, overheard block or
+    // addressing prefix may ever stand in front of it - on a DM (WhatsApp's mark is on every DM) or in a group.
+    name: "a session reset is forwarded as exactly /new: no mark, no overheard block, no addressing text, in a DM or a group",
+    async run(platform, fix) {
+      const wording = platform === "whatsapp" ? { platformWording: "whatsapp" as const } : {};
+      const context = new GroupContext();
+      const chatter = turnFor(platform, { text: "should we book the 9am train?", sender: BEN });
+      await companionGate(chatter, eventOutcome(chatter, fix), depsFor(fix, { groupContext: context, ...wording }));
+      const inGroup = { ...turnFor(platform, { text: "Liv /new now please", group: true }), sessionReset: true as const };
+      const inDm = { ...turnFor(platform, { text: "start fresh", group: false }), sessionReset: true as const };
+      const group = await companionGate(inGroup, eventOutcome(inGroup, fix), depsFor(fix, { groupContext: context, ...wording }));
+      const dm = await companionGate(inDm, eventOutcome(inDm, fix), depsFor(fix, wording));
+      // Not spent by the reset: the next ordinary turn still carries what was overheard.
+      const next = turnFor(platform, { text: "Liv, what time is the train?" });
+      const after = await companionGate(next, eventOutcome(next, fix), depsFor(fix, { groupContext: context, ...wording }));
+      // Asserted here, not in `expect`: a WhatsApp turn's mark is worded for WhatsApp, which the table compares across platforms.
+      assert.equal(after.kind, "to_gateway");
+      const afterText = (after as { event: WireMessageEvent }).event.text;
+      assert.match(afterText, /should we book the 9am train/, "the overheard context was not taken by the reset");
+      assert.notEqual(afterText, "Liv, what time is the train?", "an ordinary addressed turn IS marked, so the reset's bare text is the gate's doing");
+      return [group, dm];
+    },
+    expect(d) {
+      const [group, dm] = d as unknown as Array<{ kind: string; explicit?: boolean; event: WireMessageEvent }>;
+      for (const decision of [group!, dm!]) {
+        assert.equal(decision.kind, "to_gateway");
+        assert.equal(decision.event.text, "/new");
+        assert.equal(decision.explicit, undefined);
+      }
+    },
+  },
+  {
     name: "a group message that addresses nobody is NOT_ADDRESSED, and held as overheard context",
     async run(platform, fix) {
       const context = new GroupContext();

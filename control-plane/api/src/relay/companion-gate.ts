@@ -42,6 +42,7 @@ import { classifyTrigger, inboundFacts, type InboundFacts, type JudgeFacts } fro
 import { uiString } from "../intake-copy.js";
 import { structuredLog } from "../redaction.js";
 import { isAddressedToAssistant } from "./addressing.js";
+import { SESSION_RESET_WIRE_TEXT } from "./start-fresh.js";
 import type { GroupContext } from "./group-context.js";
 import type { GroupJudge, JudgeOutcome } from "./group-judge.js";
 import { MEDIA_MAX_BYTES, type MediaKind } from "./media-store.js";
@@ -89,6 +90,12 @@ export interface InboundTurn {
   sentAtMs?: number;
   /** When the message replied to was sent, in ms. */
   repliedToSentAtMs?: number;
+  /**
+   * The platform loop has decided this message IS a request to start a fresh conversation (`/new`, or its plain words,
+   * start-fresh.ts) and that it is addressed to the assistant. The gate then forwards exactly `/new`, bare: it never
+   * decides addressing for it, never prefixes a mark, never carries context or files with it.
+   */
+  sessionReset?: true;
 }
 
 /** A person the trip knows, by the control plane's own link record. */
@@ -246,6 +253,14 @@ async function eventTurn<Extra>(
     return { kind: "drop", reason: "ROUTE_MISMATCH" };
   }
   const chatId = turn.chatId;
+  // A request to start fresh is a COMMAND for the gateway, and Hermes reads a command only at the very start of the text:
+  // every mark, overheard block or file this gate adds below would turn it into a sentence the model answers while the
+  // conversation goes on. The platform loop has already decided it is for the assistant; nothing here may touch it.
+  if (turn.sessionReset === true) {
+    outcome.event.text = SESSION_RESET_WIRE_TEXT;
+    log(structuredLog("info", "trip_bot.session_reset_forwarded", { group: outcome.event.source.chat_type !== "dm" }));
+    return { kind: "to_gateway", event: outcome.event };
+  }
   const attachment = turn.attachment;
   // The relevance gate. A DM is addressed by construction; a group message
   // has to actually address the assistant, or the shared bot answers a
