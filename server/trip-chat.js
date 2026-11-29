@@ -13,6 +13,11 @@
 //   4. the audience filter     a member is served `audience = 'all'` rows and nothing else (an unknown value is
 //                              organizers-only: the filter is an allow-list of one, never a deny-list)
 //
+// The relay's half (slice S5) is a second router, `/api/internal/control-plane/chat/*`, behind `controlPlaneAuth.internal` (the
+// dedicated exchange key and this trip's own id: never a member's session, never the agent key) and then the same switch. It is
+// reached only through the runtime gateway. A caller that fails the key or the trip id is refused with no body. See
+// `registerInternalRoutes` below for the contract of each route.
+//
 // The author of a message is `req.user.username`. Nothing else in a request body is trusted: not the author, the kind,
 // the audience, the delivery state or the blocks. Text is stored exactly as written and served as JSON; a client must
 // render it as text.
@@ -28,6 +33,26 @@ const CHANGES_MAX = 200;
 // (with fresh nonces) cannot fill the room or the relay's queue.
 const POST_LIMIT = 30;
 const POST_WINDOW_MS = 60_000;
+
+// The relay's side (S5).
+const COMPANION_TEXT_MAX = 8000;
+const PENDING_MAX_ROWS = 50;
+// A page of /pending is bounded by bytes as well as rows: the gateway caps the answer (256 KB), and fifty rows of long Hebrew
+// text can outgrow that, which would be a permanent 502 on the same cursor. Always at least one row, so a page is never empty
+// while rows wait.
+const PENDING_MAX_BYTES = 200_000;
+const PENDING_WAIT_MAX_SECONDS = 25;
+const PENDING_POLL_MS = 2000; // the fallback re-check while a long-poll is held (a write by anything but this process)
+// AC-21: an addressed message nobody picked up within this long is never delivered. Stale answers to a question asked ten
+// minutes ago would read as the companion ignoring what was said since.
+const PENDING_EXPIRES_MS = 10 * 60_000;
+const TYPING_MAX_SECONDS = 10;
+const REQUEST_ID_MAX = 64;
+// relay_state moves the relay may make. Anything else is refused, in particular unanswered -> pending: that row sits below the
+// relay's cursor (it would never be pulled again) and its age would expire it at the next sweep.
+const STATE_MOVES = { delivered: ['answered', 'unanswered'], pending: ['expired'] };
+const RELAY_STATES = ['pending', 'delivered', 'answered', 'unanswered', 'expired', 'local'];
+
 
 // The chat's own schema version. Every object below is `IF NOT EXISTS`, so editing a default, a CHECK or a trigger
 // in place would silently never reach a trip that already booted an older version (measured in the S3 regression plan:
@@ -79,6 +104,10 @@ function createVersionOne(db) {
     -- One stored message per member and nonce. Scoped to member rows: a companion or system row never blocks a member's nonce.
     CREATE UNIQUE INDEX IF NOT EXISTS chat_messages_member_nonce ON chat_messages (author, client_nonce)
       WHERE author_kind = 'member' AND client_nonce IS NOT NULL;
+    -- The companion's request id lives in the same column and is unique among companion rows (a retried send stores one row).
+    -- It is never served to a member.
+    CREATE UNIQUE INDEX IF NOT EXISTS chat_messages_companion_request ON chat_messages (client_nonce)
+      WHERE author_kind = 'companion' AND client_nonce IS NOT NULL;
     CREATE INDEX IF NOT EXISTS chat_messages_change_seq ON chat_messages (change_seq);
 
     CREATE TABLE IF NOT EXISTS chat_attachments (
@@ -119,9 +148,33 @@ function queryInt(value, { min = 0 } = {}) {
   return n >= min ? n : null;
 }
 
-// deps: db, authRequired, featureOn, isOrganizer(req) -> boolean (server.js builds it from the logic organizerSession uses).
-function registerRoutes(app, { db, authRequired, featureOn, isOrganizer }) {
+// A body that is a plain object with only these keys (the trip id the gateway adds for `internal` is one of them).
+function exactBody(body, allowed) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return null;
+  const keys = Object.keys(body);
+  return keys.every((k) => k === 'tripId' || allowed.includes(k)) ? body : null;
+}
+const positiveInt = (v) => (Number.isSafeInteger(v) && v >= 1 ? v : null);
+function companionText(v) {
+  const text = typeof v === 'string' ? v.trim() : '';
+  return text && text.length <= COMPANION_TEXT_MAX && !text.includes('\u0000') ? text : null;
+}
+// `internal` answers a refusal with a JSON body. The relay's chat routes refuse with none (AC-16): the same decision, stripped.
+function refusingWithoutBody(internal) {
+  return (req, res, next) => {
+    const original = res.json;
+    res.json = function emptyRefusal() { this.removeHeader('Content-Type'); return this.end(); };
+    internal(req, res, (err) => { res.json = original; next(err); });
+  };
+}
+
+// deps: db, authRequired, internal (controlPlaneAuth.internal), featureOn, isOrganizer(req) -> boolean (server.js builds it from
+// the logic organizerSession uses).
+function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganizer }) {
+  if (typeof internal !== 'function') throw new Error('trip-chat: the relay routes need controlPlaneAuth.internal');
   const recent = new Map(); // username -> timestamps of accepted messages in the window
+  const waiters = new Set(); // long-polls held open: woken by a member's message
+  const wake = () => { for (const check of [...waiters]) check(); };
 
   function rateLimited(username, now) {
     const stamps = (recent.get(username) || []).filter((t) => now - t < POST_WINDOW_MS);
@@ -228,6 +281,7 @@ function registerRoutes(app, { db, authRequired, featureOn, isOrganizer }) {
       }
       throw err;
     }
+    wake();
     res.status(201).json(toRow(db.prepare('SELECT * FROM chat_messages WHERE seq = ?').get(seq), organizer));
   });
 
@@ -245,7 +299,172 @@ function registerRoutes(app, { db, authRequired, featureOn, isOrganizer }) {
   });
 
   app.use('/api/chat', authRequired, router);
+  registerInternalRoutes(app, { db, internal, featureOn, waiters });
 }
 
-module.exports = {
-  CHAT_MIGRATIONS, createSchema, registerRoutes, TEXT_MAX, PAGE_MAX, CHANGES_MAX, POST_LIMIT };
+// The relay's routes (S5). `req.user` does not exist here: the caller is the control plane, proved by the exchange key.
+//   GET   /pending?after&wait   member rows with seq > after (addressed or not: an unaddressed one is overheard context), oldest
+//                               first, at most 50 rows and PENDING_MAX_BYTES, as {messages, cursor, has_more}. Only audience
+//                               'all' rows: a row for organizers is never handed to the companion's shared session. A row
+//                               pending past ten minutes is expired first and served as relay_state 'expired' (so the relay can
+//                               move its cursor past it and knows not to deliver it). cursor is the highest seq returned, or
+//                               `after` when there is none. Holds up to `wait` (0..25) seconds for a new row.
+//   POST  /ack {seq}            addressed pending -> delivered. Idempotent; any other state is left as it is and reported.
+//   POST  /state {seq, relay_state}   delivered -> answered|unanswered, pending -> expired; the same state again is a no-op; 409 else.
+//   POST  /messages {text, request_id, reply_to_seq?}   the companion's message: audience 'all' (said here, the column's default
+//                               is the restrictive one), relay_state 'local' (never pulled back). request_id is idempotent.
+//   PATCH /messages/<seq> {text}   edit a companion row; any other row is 404.
+//   POST  /typing {seconds}     0..10; the room's typing_until moves (the `chat` live resource wakes); 0 clears.
+function registerInternalRoutes(app, { db, internal, featureOn, waiters }) {
+  const router = express.Router();
+  router.use((req, res, next) => {
+    if (!featureOn('web_chat')) return res.status(409).json({ error: 'feature_off' });
+    next();
+  });
+
+  const sweepExpired = () => db.prepare(`UPDATE chat_messages SET relay_state = 'expired'
+    WHERE author_kind = 'member' AND addressed = 1 AND relay_state = 'pending' AND created_at < ?`)
+    .run(new Date(Date.now() - PENDING_EXPIRES_MS).toISOString());
+  const memberRow = (seq) => db.prepare("SELECT * FROM chat_messages WHERE seq = ? AND author_kind = 'member'").get(seq);
+  const bad = (res, error = 'invalid_request') => res.status(400).json({ error });
+
+  function page(after) {
+    sweepExpired();
+    const rows = db.prepare(`SELECT m.seq, m.author, m.text, m.addressed, m.relay_state, m.created_at, u.name, u.name_en
+      FROM chat_messages m LEFT JOIN users u ON u.username = m.author
+      WHERE m.author_kind = 'member' AND m.audience = 'all' AND m.seq > ? ORDER BY m.seq LIMIT ${PENDING_MAX_ROWS + 1}`).all(after);
+    const messages = [];
+    let bytes = 0;
+    let truncated = rows.length > PENDING_MAX_ROWS;
+    for (const r of rows.slice(0, PENDING_MAX_ROWS)) {
+      const out = {
+        seq: r.seq, author: r.author, display_name: r.name_en || r.name || r.author, text: r.text,
+        addressed: r.addressed, relay_state: r.relay_state, created_at: r.created_at,
+      };
+      const size = Buffer.byteLength(JSON.stringify(out)) + 1;
+      if (messages.length && bytes + size > PENDING_MAX_BYTES) { truncated = true; break; }
+      bytes += size;
+      messages.push(out);
+    }
+    return { messages, cursor: messages.length ? messages[messages.length - 1].seq : after, has_more: truncated };
+  }
+
+  router.get('/pending', (req, res) => {
+    const after = req.query.after === undefined ? 0 : queryInt(req.query.after);
+    const wait = req.query.wait === undefined ? 0 : queryInt(req.query.wait);
+    if (after === null || wait === null || wait > PENDING_WAIT_MAX_SECONDS) return bad(res);
+    const deadline = Date.now() + wait * 1000;
+    let finished = false; let deadlineTimer = null; let pollTimer = null;
+    const finish = () => {
+      finished = true;
+      waiters.delete(check); clearTimeout(deadlineTimer); clearInterval(pollTimer);
+    };
+    function check() {
+      if (finished) return;
+      let answer;
+      try { answer = page(after); } catch (err) { finish(); if (!res.headersSent) res.status(500).json({ error: 'internal_error' }); return; }
+      if (answer.messages.length || Date.now() >= deadline) { finish(); res.json(answer); }
+    }
+    res.on('close', finish); // a relay that went away leaves nothing behind
+    check();
+    if (finished) return;
+    waiters.add(check);
+    deadlineTimer = setTimeout(check, Math.max(0, deadline - Date.now())); deadlineTimer.unref?.();
+    pollTimer = setInterval(check, PENDING_POLL_MS); pollTimer.unref?.();
+  });
+
+  router.post('/ack', (req, res) => {
+    const body = exactBody(req.body, ['seq']);
+    const seq = body && positiveInt(body.seq);
+    if (!seq) return bad(res);
+    const out = db.transaction(() => {
+      sweepExpired();
+      const row = memberRow(seq);
+      if (!row) return null;
+      if (row.addressed === 1 && row.relay_state === 'pending') {
+        db.prepare("UPDATE chat_messages SET relay_state = 'delivered' WHERE seq = ? AND relay_state = 'pending'").run(seq);
+        return { seq, relay_state: 'delivered' };
+      }
+      return { seq, relay_state: row.relay_state };
+    })();
+    if (!out) return res.status(404).json({ error: 'not_found' });
+    res.json(out);
+  });
+
+  router.post('/state', (req, res) => {
+    const body = exactBody(req.body, ['seq', 'relay_state']);
+    const seq = body && positiveInt(body.seq);
+    if (!seq || typeof body.relay_state !== 'string' || !RELAY_STATES.includes(body.relay_state)) return bad(res);
+    const target = body.relay_state;
+    const out = db.transaction(() => {
+      sweepExpired();
+      const row = memberRow(seq);
+      if (!row) return { status: 404, body: { error: 'not_found' } };
+      if (row.relay_state === target) return { status: 200, body: { seq, relay_state: target } };
+      if (!(STATE_MOVES[row.relay_state] || []).includes(target)) {
+        return { status: 409, body: { error: 'transition_not_allowed', relay_state: row.relay_state } };
+      }
+      db.prepare('UPDATE chat_messages SET relay_state = ? WHERE seq = ? AND relay_state = ?').run(target, seq, row.relay_state);
+      return { status: 200, body: { seq, relay_state: target } };
+    })();
+    res.status(out.status).json(out.body);
+  });
+
+  router.post('/messages', (req, res) => {
+    const body = exactBody(req.body, ['text', 'request_id', 'reply_to_seq']);
+    const text = body && companionText(body.text);
+    const id = body?.request_id;
+    if (!text || typeof id !== 'string' || id.length < 1 || id.length > REQUEST_ID_MAX || !NONCE_PATTERN.test(id)) return bad(res);
+    let replyTo = null;
+    if (body.reply_to_seq !== undefined) { replyTo = positiveInt(body.reply_to_seq); if (!replyTo) return bad(res); }
+    const stored = () => db.prepare("SELECT seq FROM chat_messages WHERE author_kind = 'companion' AND client_nonce = ?").get(id);
+    const replay = (row) => res.status(200).json({ seq: row.seq });
+    const again = stored();
+    if (again) return replay(again);
+    let result;
+    try {
+      result = db.transaction(() => {
+        const target = replyTo === null ? null : memberRow(replyTo);
+        if (replyTo !== null && !target) return null;
+        // audience is named here on purpose: the column's default is organizers-only, and this row is for the whole room.
+        const seq = db.prepare(`INSERT INTO chat_messages (author_kind, author, text, addressed, audience, client_nonce, relay_state, created_at)
+          VALUES ('companion', NULL, @text, 1, 'all', @id, 'local', @createdAt)`)
+          .run({ text, id, createdAt: new Date().toISOString() }).lastInsertRowid;
+        if (target && target.relay_state === 'delivered') {
+          db.prepare("UPDATE chat_messages SET relay_state = 'answered' WHERE seq = ? AND relay_state = 'delivered'").run(replyTo);
+        }
+        return { seq: Number(seq) };
+      })();
+    } catch (err) {
+      if (err && String(err.code).startsWith('SQLITE_CONSTRAINT')) { const raced = stored(); if (raced) return replay(raced); }
+      throw err;
+    }
+    if (!result) return res.status(404).json({ error: 'reply_to_not_found' });
+    res.status(201).json(result);
+  });
+
+  router.patch('/messages/:seq', (req, res) => {
+    const seq = /^\d{1,15}$/.test(req.params.seq) ? Number(req.params.seq) : 0;
+    const body = exactBody(req.body, ['text']);
+    const text = body && companionText(body.text);
+    if (!seq || !text) return bad(res);
+    const changed = db.prepare("UPDATE chat_messages SET text = ? WHERE seq = ? AND author_kind = 'companion'").run(text, seq).changes;
+    if (!changed) return res.status(404).json({ error: 'not_found' });
+    res.json({ seq });
+  });
+
+  router.post('/typing', (req, res) => {
+    const body = exactBody(req.body, ['seconds']);
+    const seconds = body?.seconds;
+    if (!Number.isInteger(seconds) || seconds < 0 || seconds > TYPING_MAX_SECONDS) return bad(res);
+    const now = Date.now();
+    db.prepare('UPDATE chat_room_state SET typing_until = ?, updated_at = ? WHERE id = 1')
+      .run(seconds ? new Date(now + seconds * 1000).toISOString() : null, new Date(now).toISOString());
+    res.json({ ok: true });
+  });
+
+  router.use((_req, res) => res.status(404).json({ error: 'not_found' }));
+  app.use('/api/internal/control-plane/chat', refusingWithoutBody(internal), router);
+}
+
+module.exports = { CHAT_MIGRATIONS, createSchema, registerRoutes, TEXT_MAX, COMPANION_TEXT_MAX, PENDING_MAX_BYTES, PAGE_MAX, CHANGES_MAX, POST_LIMIT };

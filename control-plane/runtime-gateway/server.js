@@ -534,6 +534,135 @@ async function tripPhotoRoute(req, res, tripId, { method, upstreamPath, bodyLimi
   res.end(payload);
 }
 
+// The relay's live group chat (docs/specs/sprint-9/x-web-group-chat.md, S5). Six server-to-server routes on the exchange key, shaped
+// like the photo routes above: this gateway reaches the trip's own site with the key the ROUTE says that trip holds (tripKeyFor), the
+// control-plane key is never sent to a trip, a redirect is never followed, and what is sent upstream is built HERE from the path's
+// trip id and a closed set of fields (never the raw path, query or body), so a caller cannot name another trip or add a field.
+//   GET   /internal/t/<trip>/chat/pending?after&wait   long-poll for the room's new member messages
+//   POST  /internal/t/<trip>/chat/ack                  {seq}
+//   POST  /internal/t/<trip>/chat/state                {seq, relay_state}
+//   POST  /internal/t/<trip>/chat/messages             {text, request_id, reply_to_seq?}
+//   PATCH /internal/t/<trip>/chat/messages/<seq>       {text}
+//   POST  /internal/t/<trip>/chat/typing               {seconds}
+// (The media route is slice S7, not here.) AC-16: a caller without the exchange key, a malformed or unknown trip id, a path or method
+// that is not one of the six, and a site that refuses the key or the trip id, are all refused with a status and NO body: nothing here
+// says which of them it was. Answers the site gives (409 feature_off, 400, 404, ...) pass through as JSON at its status.
+// AC-17: every route has its own timeout and size caps. The long-poll's timeout is the wait it asked for plus CHAT_POLL_GRACE_MS (so it
+// outlives UPSTREAM_TIMEOUT_MS, which would cut every wait past five seconds); its answer cap is 256 KB, which the site's own page bound
+// (200 KB) stays under. A request body may carry `tripId`, optional: if it is there it must be the path's trip. The caller going away
+// ends the upstream request.
+const CHAT_POLL_GRACE_MS = Math.max(50, Number(process.env.RUNTIME_CHAT_POLL_GRACE_MS ?? 10_000) || 10_000);
+const CHAT_SEND_TIMEOUT_MS = Math.max(50, Number(process.env.RUNTIME_CHAT_SEND_TIMEOUT_MS ?? 10_000) || 10_000);
+const CHAT_WAIT_MAX_SECONDS = 25;
+const CHAT_POLL_ANSWER_MAX_BYTES = 256 * 1024;
+const CHAT_SMALL_ANSWER_MAX_BYTES = 4096;
+const CHAT_ROUTES = {
+  ack: { method: "POST", fields: ["seq"], bodyLimit: 1024 },
+  state: { method: "POST", fields: ["seq", "relay_state"], bodyLimit: 1024 },
+  messages: { method: "POST", fields: ["text", "request_id", "reply_to_seq"], bodyLimit: 32 * 1024, timeoutMs: CHAT_SEND_TIMEOUT_MS },
+  edit: { method: "PATCH", fields: ["text"], bodyLimit: 32 * 1024, timeoutMs: CHAT_SEND_TIMEOUT_MS },
+  typing: { method: "POST", fields: ["seconds"], bodyLimit: 1024 },
+};
+
+function refuseWithoutBody(req, res, status) {
+  req.resume();
+  res.writeHead(status, { "content-length": 0, "cache-control": "no-store" });
+  res.end();
+}
+
+async function tripChatRoute(req, res, rawTrip, rawRest, searchParams) {
+  if (!sameKey(req.headers["x-api-key"])) return refuseWithoutBody(req, res, 401);
+  let tripId;
+  try { tripId = decodeURIComponent(rawTrip); } catch { return refuseWithoutBody(req, res, 404); }
+  if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return refuseWithoutBody(req, res, 404);
+
+  let spec = null;
+  let upstreamPath;
+  let bodyFields = null;
+  if (rawRest === "/pending" && req.method === "GET") {
+    spec = { method: "GET" };
+    const after = searchParams.getAll("after"); const wait = searchParams.getAll("wait");
+    const plain = (list, max) => list.length === 0 || (list.length === 1 && /^\d{1,15}$/.test(list[0]) && Number(list[0]) <= max);
+    if (!plain(after, Number.MAX_SAFE_INTEGER) || !plain(wait, CHAT_WAIT_MAX_SECONDS) || [...searchParams.keys()].some((k) => k !== "after" && k !== "wait")) {
+      req.resume();
+      return json(res, 400, { error: "INVALID_REQUEST" });
+    }
+    const waitSeconds = wait.length ? Number(wait[0]) : 0;
+    upstreamPath = `/api/internal/control-plane/chat/pending?after=${after.length ? Number(after[0]) : 0}&wait=${waitSeconds}`;
+    spec.timeoutMs = waitSeconds * 1000 + CHAT_POLL_GRACE_MS;
+    spec.answerLimit = CHAT_POLL_ANSWER_MAX_BYTES;
+  } else if (req.method === "POST" && /^\/(ack|state|messages|typing)$/.test(rawRest || "")) {
+    spec = CHAT_ROUTES[rawRest.slice(1)];
+    upstreamPath = `/api/internal/control-plane/chat/${rawRest.slice(1)}`;
+  } else {
+    const edit = req.method === "PATCH" && /^\/messages\/([^/]+)$/.exec(rawRest || "");
+    if (!edit) return refuseWithoutBody(req, res, 404);
+    if (!/^[1-9]\d{0,14}$/.test(edit[1])) return refuseWithoutBody(req, res, 404);
+    spec = CHAT_ROUTES.edit;
+    upstreamPath = `/api/internal/control-plane/chat/messages/${edit[1]}`;
+  }
+
+  if (spec.method !== "GET") {
+    let given;
+    try { given = await readJson(req, spec.bodyLimit); }
+    catch (error) { return json(res, error?.message === "BODY_TOO_LARGE" ? 413 : 400, { error: error?.message === "BODY_TOO_LARGE" ? "BODY_TOO_LARGE" : "INVALID_REQUEST" }); }
+    if (!given || typeof given !== "object" || Array.isArray(given)) return json(res, 400, { error: "INVALID_REQUEST" });
+    if (given.tripId !== undefined && given.tripId !== tripId) return refuseWithoutBody(req, res, 403);
+    if (Object.keys(given).some((k) => k !== "tripId" && !spec.fields.includes(k))) return json(res, 400, { error: "INVALID_REQUEST" });
+    bodyFields = { tripId };
+    for (const field of spec.fields) if (given[field] !== undefined) bodyFields[field] = given[field];
+  } else {
+    req.resume();
+  }
+
+  const abort = new AbortController();
+  res.on("close", () => { if (!res.writableFinished) abort.abort(); });
+  let response;
+  try {
+    const route = await routeFor(tripId);
+    const key = tripKeyFor(tripId, route); // throws 503 before any request to the trip
+    response = await fetch(`${route.upstreamOrigin}${route.upstreamBasePath}${upstreamPath}`, {
+      method: spec.method, redirect: "manual",
+      signal: AbortSignal.any([AbortSignal.timeout(spec.timeoutMs ?? UPSTREAM_TIMEOUT_MS), abort.signal]),
+      headers: spec.method === "GET"
+        ? { "x-api-key": key, "x-control-plane-trip-id": tripId, accept: "application/json" }
+        : { "x-api-key": key, "content-type": "application/json", accept: "application/json" },
+      ...(spec.method === "GET" ? {} : { body: JSON.stringify(bodyFields) }),
+    });
+  } catch (error) {
+    if (res.destroyed) return;
+    // The registry does not know the trip: no body, like any other trip-id refusal. Anything else is the runtime being away.
+    if (error?.message === "CONTROL_PLANE_REJECTED" && error.statusCode === 404) return refuseWithoutBody(req, res, 404);
+    const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError";
+    console.error(`runtime_gateway.trip_chat_unavailable: trip=${tripId} route=${rawRest} reason=${timedOut ? "timeout" : (error?.message || "error")}`);
+    return refuseWithoutBody(req, res, timedOut ? 504 : 503);
+  }
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.trip_chat_redirect: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+  }
+  // The site refusing this gateway's key or trip id is the same refusal as the gateway's own: a status, no body.
+  if (response.status === 401 || response.status === 403) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.trip_chat_refused_by_site: trip=${tripId} status=${response.status}`);
+    return refuseWithoutBody(req, res, response.status);
+  }
+  const payload = await readCapped(response, spec.answerLimit ?? CHAT_SMALL_ANSWER_MAX_BYTES);
+  if (payload === null) {
+    console.error(`runtime_gateway.trip_chat_body_too_large: trip=${tripId} route=${rawRest}`);
+    return json(res, 502, { error: "UPSTREAM_BODY_TOO_LARGE" });
+  }
+  let parsedOk = true;
+  try { JSON.parse(payload); } catch { parsedOk = false; }
+  if (!parsedOk) {
+    if (response.ok) return json(res, 502, { error: "UPSTREAM_NOT_JSON" });
+    return json(res, response.status, { error: "UPSTREAM_ERROR" });
+  }
+  res.writeHead(response.status, { "content-type": "application/json", "cache-control": "no-store" });
+  res.end(payload);
+}
+
 // Ask again while a stream is open, at half the cache window so a revocation
 // is seen within one window after the cached "live" runs out (30 s + 15 s with
 // the defaults). A negative answer, an outage and a hung control plane all end
@@ -814,6 +943,8 @@ export function createRuntimeGateway() {
       if (url.pathname === "/health") return json(res, 200, { ok: true });
       const internal = url.pathname.match(/^\/internal\/t\/([^/]+)\/participants$/);
       if (internal && req.method === "POST") return await provisionParticipant(req, res, decodeURIComponent(internal[1]));
+      const internalChat = url.pathname.match(/^\/internal\/t\/([^/]+)\/chat(\/.*)?$/);
+      if (internalChat) return await tripChatRoute(req, res, internalChat[1], internalChat[2] || "", url.searchParams);
       const internalPlanChanges = url.pathname.match(/^\/internal\/t\/([^/]+)\/plan-changes$/);
       if (internalPlanChanges && req.method === "GET") return await planChanges(req, res, decodeURIComponent(internalPlanChanges[1]), url.searchParams);
       const internalGroupPhoto = url.pathname.match(/^\/internal\/t\/([^/]+)\/group-photo\/(claim|result)$/);
