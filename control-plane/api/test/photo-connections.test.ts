@@ -17,10 +17,11 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, before, beforeEach, test } from "node:test";
+import { after, before, beforeEach, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { buildApp } from "../src/app.js";
+import { createPhotoAttemptLimiter, PHOTO_ATTEMPT_WINDOW_MS, PHOTO_CONNECT_ATTEMPT_LIMIT, PHOTO_TEST_ATTEMPT_LIMIT } from "../src/photo-attempt-limit.js";
 import { photoLibraryPortalSettings, validateArchitectureProfile } from "../src/config.js";
 import { applyMigrations } from "../src/migrations.js";
 import { credentialKeyFromSecret, credentialKeyId, decryptCredential, encryptCredential } from "../src/photo-credentials.js";
@@ -186,6 +187,20 @@ after(async () => {
 const connect = (app: App, who: string, apiKey: string, serverUrl = immichUrl, extra: Record<string, unknown> = {}) =>
   call(app, who, "POST", "/v1/photo-connections/immich", { serverUrl, apiKey, ...extra });
 
+/**
+ * The connect limit is per app instance (photo-attempt-limit.ts) and counts refused attempts too. A test that is about
+ * something else and makes more connects than the limit allows asks for a fresh app every few of them, instead of the
+ * limit being raised. `current()` answers the app to use next; `closeAll` closes every one built.
+ */
+function rotatingApps(make: () => App, perApp = 4) {
+  const built: App[] = [];
+  let used = 0;
+  return {
+    current(): App { if (built.length === 0 || used >= perApp) { built.push(make()); used = 0; } used += 1; return built[built.length - 1]!; },
+    async closeAll() { for (const a of built) await a.close(); },
+  };
+}
+
 // ── not configured ────────────────────────────────────────────────────────────────────────────────────────────────────
 
 test("without photo_library.credential_key_secret_ref every route answers 503 photo_library_not_configured and stores nothing", { skip }, async () => {
@@ -242,30 +257,30 @@ test("AC-1: a valid address and key make an active connection, the key sealed, a
 });
 
 test("AC-1: a wrong key, a key without album.read, an address that is not Immich, and one that does not answer each store nothing and say which", { skip }, async () => {
-  const app = buildApp(profile, { portal: portalDeps(settings()) });
+  const apps = rotatingApps(() => buildApp(profile, { portal: portalDeps(settings()) }));
   try {
-    const wrong = await connect(app, "alice", WRONG);
+    const wrong = await connect(apps.current(), "alice", WRONG);
     assert.deepEqual([wrong.statusCode, wrong.json()], [422, { error: "invalid_key", message: "Immich did not accept that API key." }]);
-    const noPermission = await connect(app, "alice", NO_PERMISSION);
+    const noPermission = await connect(apps.current(), "alice", NO_PERMISSION);
     assert.deepEqual([noPermission.statusCode, noPermission.json()],
       [422, { error: "key_lacks_permission", message: "The API key works, but lacks a permission Kinerary needs.", permission: "album.read" }]);
-    const notImmichAnswer = await connect(app, "alice", GOOD, notImmichUrl);
+    const notImmichAnswer = await connect(apps.current(), "alice", GOOD, notImmichUrl);
     assert.deepEqual([notImmichAnswer.statusCode, notImmichAnswer.json().error], [422, "not_immich"]);
-    const unreachable = await connect(app, "alice", GOOD, closedUrl);
+    const unreachable = await connect(apps.current(), "alice", GOOD, closedUrl);
     assert.deepEqual([unreachable.statusCode, unreachable.json().error], [502, "unreachable"]);
     // An API key is base64url, as Immich issues them: anything else is refused before it is used or could be logged.
     for (const shape of ["two words\r\nx-injected: 1", "abc,def", "abc;def", "abc}def", "abc'def", 'abc"def', "abc=", "abc+/", "a".repeat(513), ""]) {
-      const badKey = await connect(app, "alice", shape);
+      const badKey = await connect(apps.current(), "alice", shape);
       assert.deepEqual([badKey.statusCode, badKey.json().error], [400, "invalid_request"], JSON.stringify(shape.slice(0, 20)));
     }
-    const badPublic = await connect(app, "alice", GOOD, immichUrl, { publicUrl: "javascript:alert(1)" });
+    const badPublic = await connect(apps.current(), "alice", GOOD, immichUrl, { publicUrl: "javascript:alert(1)" });
     assert.deepEqual([badPublic.statusCode, badPublic.json().error, badPublic.json().field], [400, "invalid_address", "publicUrl"]);
     assert.deepEqual(await rowsOf(ids.alice), []);
-  } finally { await app.close(); }
+  } finally { await apps.closeAll(); }
 });
 
 test("AC-1 / AC-4 at the route: the metadata address, loopback without the allow-list, a private name and a non-http scheme are refused before any request, and nothing is stored", { skip }, async () => {
-  const app = buildApp(profile, { portal: portalDeps(settings({ allowedPrivateHosts: [], resolveHost: async () => [{ address: "10.20.30.40", family: 4 }] })) });
+  const apps = rotatingApps(() => buildApp(profile, { portal: portalDeps(settings({ allowedPrivateHosts: [], resolveHost: async () => [{ address: "10.20.30.40", family: 4 }] })) }));
   try {
     const port = new URL(immichUrl).port;
     for (const [serverUrl, code, status] of [
@@ -275,12 +290,12 @@ test("AC-1 / AC-4 at the route: the metadata address, loopback without the allow
       ["ftp://photos.example.test/", "invalid_address", 400], ["file:///etc/passwd", "invalid_address", 400],
       [`http://user:pass@127.0.0.1:${port}`, "invalid_address", 400],
     ] as const) {
-      const response = await connect(app, "alice", GOOD, serverUrl);
+      const response = await connect(apps.current(), "alice", GOOD, serverUrl);
       assert.deepEqual([response.statusCode, response.json().error], [status, code], serverUrl);
     }
     assert.deepEqual(immichHits, [], "the stand-in was never contacted");
     assert.deepEqual(await rowsOf(ids.alice), []);
-  } finally { await app.close(); }
+  } finally { await apps.closeAll(); }
 });
 
 test("a second connect replaces the Immich connection in place: same id, re-sealed, active again", { skip }, async () => {
@@ -526,21 +541,25 @@ test("AC-19: another account's connection id answers 404 on every route, byte fo
 // ── AC-3: the scan ────────────────────────────────────────────────────────────────────────────────────────────────────
 
 test("AC-3: no test key appears in any response, log line, error text, stderr or stored column, across success, wrong key, unreachable and refused", { skip }, async () => {
-  const app = buildApp(profile, { portal: portalDeps(settings()) });
+  // Seven connects per target is over the per-account limit (photo-attempt-limit.ts), so each target is two apps built the same way.
+  const makers = [() => buildApp(profile, { portal: portalDeps(settings()) }), () => buildApp(profile, { portal: portalDeps(settings({ log: undefined })) })];
+  const built: App[] = [];
+  const make = (which: number): App => { const a = makers[which]!(); built.push(a); return a; };
   const stderr: string[] = [];
   const realWrite = process.stderr.write.bind(process.stderr);
   process.stderr.write = ((chunk: unknown, ...rest: unknown[]) => { stderr.push(String(chunk)); return (realWrite as (...a: unknown[]) => boolean)(chunk, ...rest); }) as typeof process.stderr.write;
-  // A second app that logs to stderr (no injected sink), so the default path is scanned too.
-  const stderrApp = buildApp(profile, { portal: portalDeps(settings({ log: undefined })) });
+  // The second maker logs to stderr (no injected sink), so the default path is scanned too.
   try {
-    for (const target of [app, stderrApp]) {
+    for (const which of [0, 1]) {
+      const target = make(which);
       await connect(target, "carol", WRONG);
       await connect(target, "carol", NO_PERMISSION);
       await connect(target, "carol", GOOD, notImmichUrl);
       await connect(target, "carol", GOOD, closedUrl);
       await connect(target, "carol", GOOD, "http://169.254.169.254/");
-      const id = (await connect(target, "carol", GOOD)).json().connection.id;
-      await connect(target, "carol", GOOD_2);
+      const second = make(which);
+      const id = (await connect(second, "carol", GOOD)).json().connection.id;
+      await connect(second, "carol", GOOD_2);
       await call(target, "carol", "GET", "/v1/photo-connections");
       validKeys.delete(GOOD_2);
       await call(target, "carol", "POST", `/v1/photo-connections/${id}/test`);
@@ -563,8 +582,118 @@ test("AC-3: no test key appears in any response, log line, error text, stderr or
     assertNoSecret(`${String(thrown)} ${(thrown as Error).stack} ${JSON.stringify(thrown)} ${JSON.stringify(refusedCheck)}`, "an error");
   } finally {
     process.stderr.write = realWrite;
-    await app.close(); await stderrApp.close();
+    for (const a of built) await a.close();
   }
+});
+
+// ── the per-account limit on connect and test ────────────────────────────────────────────────────────────────────────
+
+test("rate limit: the numbers are 5 connects and 10 tests per rolling 10 minutes", () => {
+  assert.deepEqual([PHOTO_CONNECT_ATTEMPT_LIMIT, PHOTO_TEST_ATTEMPT_LIMIT, PHOTO_ATTEMPT_WINDOW_MS], [5, 10, 600_000]);
+});
+
+test("rate limit (module): a sliding window per key, Retry-After from the oldest attempt, a refused attempt is not recorded", () => {
+  let clock = 1_000_000;
+  const limiter = createPhotoAttemptLimiter(2, 60_000, () => clock);
+  assert.deepEqual(limiter.admit("u1"), { allowed: true });
+  clock += 10_000;
+  assert.deepEqual(limiter.admit("u1"), { allowed: true });
+  assert.deepEqual(limiter.admit("u2"), { allowed: true }, "another key is not affected");
+  clock += 10_000;
+  assert.deepEqual(limiter.admit("u1"), { allowed: false, retryAfterSeconds: 40 }, "the first attempt (20 s ago) leaves the window in 40 s");
+  clock += 20_000; // 40 s since the first; the refusal above did not extend anything
+  assert.deepEqual(limiter.admit("u1"), { allowed: false, retryAfterSeconds: 20 });
+  clock += 20_001; // the first attempt is now outside the 60 s window; the second is not
+  assert.deepEqual(limiter.admit("u1"), { allowed: true });
+  assert.equal(limiter.admit("u1").allowed, false, "the second and third are inside, so the window is full again");
+});
+
+test("rate limit: the 6th connect in the window is 429 RATE_LIMITED with Retry-After, and the library is never called", { skip }, async () => {
+  const app = buildApp(profile, { portal: portalDeps(settings()) });
+  try {
+    // Attempts count, not successes: a wrong key and an address the guard refuses spend allowance like a good connect.
+    const outcomes = [
+      (await connect(app, "alice", WRONG)).statusCode,
+      (await connect(app, "alice", GOOD, "http://169.254.169.254/")).statusCode,
+      (await connect(app, "alice", "abc,def")).statusCode,
+      (await connect(app, "alice", GOOD)).statusCode,
+      (await connect(app, "alice", GOOD)).statusCode,
+    ];
+    assert.deepEqual(outcomes, [422, 400, 400, 201, 200], "five attempts, none limited");
+    const hitsBefore = immichHits.length;
+    const rowsBefore = JSON.stringify(await rowsOf(ids.alice));
+    const logsBefore = logLines.length;
+    const limited = await connect(app, "alice", GOOD_2, immichUrl, { publicUrl: "https://photos.example.test/" });
+    assert.equal(limited.statusCode, 429);
+    assert.deepEqual(limited.json(), { error: "RATE_LIMITED" });
+    assert.match(String(limited.headers["retry-after"]), /^[1-9][0-9]*$/);
+    assert.ok(Number(limited.headers["retry-after"]) <= 600, "never longer than the window");
+    assert.equal(limited.headers["cache-control"], "private, no-store");
+    assert.equal(immichHits.length, hitsBefore, "nothing was sent to the library");
+    assert.equal(JSON.stringify(await rowsOf(ids.alice)), rowsBefore, "nothing was stored");
+    // An attempt the limiter itself refuses is not recorded, so retrying does not push the wait out.
+    const again = await connect(app, "alice", GOOD);
+    assert.equal(again.statusCode, 429);
+    assert.ok(Number(again.headers["retry-after"]) <= Number(limited.headers["retry-after"]));
+    // No key, address or id is echoed by the refusal, in the body, the headers or the log.
+    for (const text of [limited.body, JSON.stringify(limited.headers), logLines.slice(logsBefore).join("\n")]) {
+      assertNoSecret(text, "a rate-limited answer");
+      assert.ok(!text.includes(immichUrl) && !text.includes("photos.example.test"), "no address in a rate-limited answer");
+    }
+  } finally { await app.close(); }
+});
+
+test("rate limit: it is per account, and a signed-out caller is refused by the session check, not counted", { skip }, async () => {
+  const app = buildApp(profile, { portal: portalDeps(settings()) });
+  try {
+    for (let i = 0; i < 5; i += 1) await connect(app, "alice", WRONG);
+    assert.equal((await connect(app, "alice", GOOD)).statusCode, 429);
+    // Another account is unaffected, and its attempt reaches the library.
+    immichHits.length = 0;
+    assert.equal((await connect(app, "bob", GOOD)).statusCode, 201);
+    assert.ok(immichHits.length > 0);
+    // Not signed in: the session check answers first, whatever the limiter holds for anyone.
+    const signedOut = await call(app, null, "POST", "/v1/photo-connections/immich", { serverUrl: immichUrl, apiKey: GOOD });
+    assert.ok(signedOut.statusCode === 401 || signedOut.statusCode === 403, `signed out is ${signedOut.statusCode}`);
+  } finally { await app.close(); }
+});
+
+test("rate limit: test is limited separately, 10 per window, and does not spend the connect allowance", { skip }, async () => {
+  const app = buildApp(profile, { portal: portalDeps(settings()) });
+  try {
+    const id = (await connect(app, "alice", GOOD)).json().connection.id;
+    for (let i = 0; i < 10; i += 1) {
+      const checked = await call(app, "alice", "POST", `/v1/photo-connections/${id}/test`);
+      assert.equal(checked.statusCode, 200, `test ${i + 1}`);
+    }
+    const hitsBefore = immichHits.length;
+    const limited = await call(app, "alice", "POST", `/v1/photo-connections/${id}/test`);
+    assert.equal(limited.statusCode, 429);
+    assert.deepEqual(limited.json(), { error: "RATE_LIMITED" });
+    assert.match(String(limited.headers["retry-after"]), /^[1-9][0-9]*$/);
+    assert.equal(immichHits.length, hitsBefore, "nothing was sent to the library");
+    assertNoSecret(`${limited.body} ${JSON.stringify(limited.headers)}`, "a rate-limited test answer");
+    // Four connects are still allowed (one was spent above); the test limit did not touch them.
+    for (let i = 0; i < 4; i += 1) assert.notEqual((await connect(app, "alice", GOOD)).statusCode, 429, `connect ${i + 2}`);
+    assert.equal((await connect(app, "alice", GOOD)).statusCode, 429, "and the sixth connect is limited");
+    // Another account testing the same id is its own count, and the same 404 as ever.
+    assert.equal((await call(app, "bob", "POST", `/v1/photo-connections/${id}/test`)).statusCode, 404);
+  } finally { await app.close(); }
+});
+
+test("rate limit: the window expires, 10 minutes after the attempts, and the account can connect again", { skip }, async () => {
+  const app = buildApp(profile, { portal: portalDeps(settings()) });
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  try {
+    for (let i = 0; i < 5; i += 1) await connect(app, "carol", WRONG);
+    assert.equal((await connect(app, "carol", GOOD)).statusCode, 429);
+    mock.timers.tick(PHOTO_ATTEMPT_WINDOW_MS - 5_000);
+    assert.equal((await connect(app, "carol", GOOD)).statusCode, 429, "still inside the window");
+    mock.timers.tick(5_001);
+    immichHits.length = 0;
+    assert.equal((await connect(app, "carol", GOOD)).statusCode, 201, "the window has passed");
+    assert.ok(immichHits.length > 0, "and the attempt reached the library");
+  } finally { mock.timers.reset(); await app.close(); }
 });
 
 // ── the wiring in the real entrypoint ─────────────────────────────────────────────────────────────────────────────────

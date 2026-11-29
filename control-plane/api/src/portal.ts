@@ -26,6 +26,9 @@ import {
   type PhotoLibrarySettings,
 } from "./photo-library.js";
 import {
+  createPhotoAttemptLimiter, PHOTO_CONNECT_ATTEMPT_LIMIT, PHOTO_TEST_ATTEMPT_LIMIT, type PhotoAttemptLimiter,
+} from "./photo-attempt-limit.js";
+import {
   TRIP_ID_PATTERN, claimSessionSlot, enqueueSignInNotice, linkMemberOrSkip,
   recordLinkSignIn, resolveMiniAppLaunch, telegramLinksByTrip, unlinkTelegramLink, unlinkedTelegramLinksByTrip,
   type LabelVisibility, type TelegramMiniAppConfig,
@@ -1432,11 +1435,24 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     return { connections: await listConnections(deps.db, user.id) };
   });
 
+  // Connect and test each call out to an address the person typed, so each has a per-account limit of its own (photo-attempt-limit.ts:
+  // the numbers, the window and what a restart does). Over it: 429 RATE_LIMITED with Retry-After, and nothing is sent to the library.
+  // The body is fixed text: no key, address or id is echoed.
+  const photoConnectLimiter = createPhotoAttemptLimiter(PHOTO_CONNECT_ATTEMPT_LIMIT);
+  const photoTestLimiter = createPhotoAttemptLimiter(PHOTO_TEST_ATTEMPT_LIMIT);
+  function admitPhotoAttempt(limiter: PhotoAttemptLimiter, userId: string, reply: FastifyReply): boolean {
+    const decision = limiter.admit(userId);
+    if (decision.allowed) return true;
+    void reply.header("retry-after", String(decision.retryAfterSeconds)).code(429).send({ error: "RATE_LIMITED" });
+    return false;
+  }
+
   app.post("/v1/photo-connections/immich", async (request, reply) => {
     reply.header("cache-control", "private, no-store");
     const user = await requireMutation(request, reply, deps);
     if (!user) return;
     if (!deps.photoLibrary) return reply.code(PHOTO_NOT_CONFIGURED.status).send(PHOTO_NOT_CONFIGURED.body);
+    if (!admitPhotoAttempt(photoConnectLimiter, user.id, reply)) return;
     const out = await connectImmich(deps.db, deps.photoLibrary, user.id, request.body);
     return reply.code(out.status).send(out.body);
   });
@@ -1446,6 +1462,7 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     const user = await requireMutation(request, reply, deps);
     if (!user) return;
     if (!deps.photoLibrary) return reply.code(PHOTO_NOT_CONFIGURED.status).send(PHOTO_NOT_CONFIGURED.body);
+    if (!admitPhotoAttempt(photoTestLimiter, user.id, reply)) return;
     const out = await testConnection(deps.db, deps.photoLibrary, user.id, (request.params as { id: string }).id);
     return reply.code(out.status).send(out.body);
   });
