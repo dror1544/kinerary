@@ -135,6 +135,8 @@ describe("Trip photo library section (#699 S2c)", () => {
     expect(within(box).getByText("Not available yet")).toBeInTheDocument();
     const toggle = within(box).getByRole("switch");
     expect(toggle).toBeDisabled();
+    // Shown off, whatever the stored setting is: a trip the feature is not on for cannot show "on".
+    expect(toggle).not.toBeChecked();
     fireEvent.click(toggle);
     expect(puts(calls)).toEqual([]);
   });

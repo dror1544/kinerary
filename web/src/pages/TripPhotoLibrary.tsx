@@ -69,7 +69,7 @@ export function TripPhotoLibrary({ trip }: { trip: TripSummary }) {
           <div className="trip-photo-switch">
             <label>
               <input
-                type="checkbox" role="switch" checked={data.syncEnabled} disabled={save.isPending || !data.switchEnabled}
+                type="checkbox" role="switch" checked={data.syncEnabled && data.switchEnabled} disabled={save.isPending || !data.switchEnabled}
                 aria-describedby={`photo-library-note-${trip.id}`}
                 onChange={() => { save.reset(); save.mutate(!data.syncEnabled); }}
               />
