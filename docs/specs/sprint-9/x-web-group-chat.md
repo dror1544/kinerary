@@ -1,6 +1,6 @@
 # Live group chat in the trip site
 
-Status: draft (2026-11-29). Design decisions D1–D8 below were made by Dror on 2026-11-29; the spec as a whole is not yet approved · Issue: none yet · Track: companion · Size: L (eleven slices) · Tier: High
+Status: approved (2026-11-29, by Dror: "approved, go ahead") · Issue: none yet · Track: companion · Size: L (eleven slices) · Tier: High
 Security path: yes (`server/server.js` auth, the internal routes behind `server/control-plane-auth.js`, organizer-only rows, the relay's outbound scope) · Migration: yes · Live-trip behaviour: no, until the `web_chat` switch is turned on for a trip
 
 ## Problem
