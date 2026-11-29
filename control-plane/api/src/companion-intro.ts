@@ -599,9 +599,11 @@ export function organizerIntroMessages(facts: CompanionIntroFacts): IntroMessage
  * typing a slash.
  *
  * So the router answers commands itself, and this is what it says. The message
- * is deliberately not a command list: there is nothing here to operate. The one
- * command that exists — /group — is the organizer's, in the organizer's own
- * chat, which is why it appears only there.
+ * is deliberately not a command list: there is nothing here to operate. The
+ * commands that exist are the router's own — /group, the organizer's, in the
+ * organizer's own chat, which is why it appears only there — and /new, the one
+ * Hermes command the relay hands on (since 2026-11-28, relay/start-fresh.ts) so a
+ * family can make the assistant forget the conversation and start fresh.
  */
 export function companionHelpText(facts: {
   assistantName?: string | null;
@@ -623,7 +625,7 @@ export function companionHelpText(facts: {
       "אפשר לשאול מה בתוכנית היום, מתי יוצאים, איפה לאכול בסביבה — או לשלוח לי תמונה או אישור הזמנה ואשמור אותם לטיול.",
     );
     if (facts.siteUrl) parts.push("", `האתר של הטיול: ${facts.siteUrl}`);
-    parts.push("", "‎/name — לשנות את השם שלי.");
+    parts.push("", "‎/name — לשנות את השם שלי.", "‎/new — להתחיל איתי שיחה חדשה.");
     if (!facts.isPrivateChat) parts.push("", "‎/proactive — רמת המעורבות שלי בשיחה בקבוצה (1–3)");
     if (facts.isPrivateChat) parts.push("", "‎/group — לחבר אותי לקבוצה המשפחתית שלכם.");
     return parts.join("\n");
@@ -635,7 +637,7 @@ export function companionHelpText(facts: {
     "Ask what's on today, when we leave, where to eat nearby — or send me a photo or a booking confirmation and I'll keep it with the trip.",
   );
   if (facts.siteUrl) parts.push("", `The trip site: ${facts.siteUrl}`);
-  parts.push("", "/name — change what I'm called.");
+  parts.push("", "/name — change what I'm called.", "/new — start a fresh conversation with me.");
   if (!facts.isPrivateChat) parts.push("", "/proactive — how much I join the conversation in the group (1-3)");
   if (facts.isPrivateChat) parts.push("", "/group — connect me to your family group.");
   return parts.join("\n");

@@ -213,6 +213,23 @@ session_reset:
 # this key, so its 04:00 boundary is unaffected.
 timezone: $TIMEZONE
 
+# `/new` (and `/reset`, the same command) is the one Hermes slash command the relay hands to a
+# companion's gateway (relay/start-fresh.ts, 2026-11-28): a family uses it to make the assistant
+# start the conversation afresh. Hermes asks for CONFIRMATION first by default
+# (`approvals.destructive_slash_confirm`, true), and behind the relay that never completes: the
+# prompt is plain text ("reply `/approve`..."), the connector's leak guard drops exactly that
+# stem (internal-leak.ts), and the relay answers the `/approve` that nobody could see as an
+# unknown command. The reset would then do nothing and say nothing. A reset costs a family
+# nothing that matters (the trip's facts live on the site, not in the history), so it runs at
+# once. Only this key: the rest of `approvals` stays at Hermes's defaults.
+#
+# merge_overlay (companion-install-host.sh) fills a TOP-LEVEL gap and never overwrites a key the
+# profile already has, so a profile that already carries an `approvals:` block of its own keeps
+# it and does NOT get this key; set it there by hand (`/new` then shows the confirmation text
+# to nobody, and `relay.internal_leak_suppressed` is the only sign).
+approvals:
+  destructive_slash_confirm: false
+
 # Hermes's own first-contact onboarding, switched OFF.
 #
 # On 2026-09-12 a family group's first message to their companion was answered

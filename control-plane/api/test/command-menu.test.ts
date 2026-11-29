@@ -5,7 +5,8 @@ import type { TelegramClient } from "../src/relay/telegram-api.js";
 
 // What the router answers itself (relay/dispatch.ts). Anything else a menu
 // offers is a command the command gate refuses.
-const ROUTER_COMMANDS = new Set(["help", "name", "app", "proactive", "group", "trips", "switch"]);
+// `new` is the relay's one pass-through: on a chat bound to a trip it reaches the companion's gateway (relay/start-fresh.ts).
+const ROUTER_COMMANDS = new Set(["help", "name", "new", "app", "proactive", "group", "trips", "switch"]);
 
 describe("routerCommandMenus — the menu is the router's, not Hermes's", () => {
   test("every advertised command is one the router handles", () => {
@@ -26,6 +27,19 @@ describe("routerCommandMenus — the menu is the router's, not Hermes's", () => 
         assert.equal(names.includes(outsideGroups), menu.scope !== "all_group_chats", `${menu.scope} /${outsideGroups} placement`);
       }
     }
+  });
+
+  test("/new is offered in every scope and language, with a description in the language of the menu", () => {
+    for (const menu of [...routerCommandMenus(), ...routerCommandMenus({ tripApp: true })]) {
+      const entry = menu.commands.find((c) => c.command === "new");
+      assert.ok(entry, `${menu.scope}/${menu.languageCode ?? "-"} lacks /new`);
+      assert.ok(entry.description.length >= 3 && entry.description.length <= 256);
+      if (menu.languageCode === "he") assert.match(entry.description, /[֐-׿]/);
+    }
+  });
+
+  test("/reset is accepted by the relay but is not listed: one name in the menu for one action", () => {
+    for (const menu of routerCommandMenus()) assert.equal(menu.commands.some((c) => c.command === "reset"), false);
   });
 
   test("/app is in NO menu until the Mini App is ready - the menus are exactly what they were before #443", () => {

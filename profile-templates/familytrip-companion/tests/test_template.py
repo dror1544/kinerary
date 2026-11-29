@@ -91,6 +91,13 @@ class Tests(unittest.TestCase):
   self.assertNotIn('SessionResetPolicy defaults',raw)
   self.assertIn('hermes-session-reset-policy',raw)
   self.assertIn('reads NOTHING under `session_reset`',raw)
+ def test_rendered_overlay_lets_a_family_reset_the_conversation_without_a_confirmation_nobody_can_answer(self):
+  # 2026-11-28: the relay now forwards `/new` to the companion's gateway. Hermes's handler asks for confirmation unless
+  # approvals.destructive_slash_confirm is false, and behind the relay the prompt is dropped by the leak guard and its
+  # `/approve` is refused: a reset that does nothing and says nothing. Only this key: the rest of `approvals` is Hermes's.
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
+  self.assertEqual(overlay['approvals'],{'destructive_slash_confirm':False})
  def test_the_plugin_list_the_installer_reads_names_the_plugin_the_overlay_depends_on(self):
   listed=[l.strip() for l in (ROOT/'hermes-plugins.txt').read_text().splitlines() if l.strip() and not l.lstrip().startswith('#')]
   self.assertEqual(listed,['hermes-session-reset-policy'])

@@ -115,6 +115,7 @@ import type { StructuredModelRunner } from "../model-runner.js";
 import { handleModelCommand, isSwitchableRunner } from "../model-task-settings.js";
 import type { WireMessageEvent } from "./protocol.js";
 import { asksForTripApp, couldAskForTripApp, openTripMessage, type OpenTripMessage } from "./open-trip.js";
+import { asksToStartFresh, couldAskToStartFresh } from "./start-fresh.js";
 import { normaliseBotUsername } from "../bot-username.js";
 
 /** A message the connector should send itself, rather than routing to an agent. */
@@ -1395,9 +1396,44 @@ export async function dispatchUpdate(
     // /app mid-interview falls to the command gate below (`notMyCommand`).
   }
 
+  // ── `/new`, and the words for it: the ONE command that reaches the gateway ─────
+  //
+  // A family needs a way to make the companion drop the conversation it has been carrying, and Hermes's own `/new` handler
+  // is the thing that does it (the 04:00 UTC plugin resets lazily and silently). So on a chat bound to a trip, `/new` - and
+  // `/reset`, which Hermes treats as the same command, and a closed list of plain phrases (start-fresh.ts) - is handed to
+  // the gateway as exactly `/new`. Nothing else of Hermes's command surface is: see the gate below.
+  //
+  // Only a companion route. An interview chat and an unbound chat keep their own answer (`notMyCommand` / `unbound`):
+  // `/new` must never reach the interviewer, whose session the router owns. Words need the message to be addressed to the
+  // assistant, as `/app`'s do; a command is addressed to it by being a command (Telegram puts the bot's @name on one in a
+  // group's menu), unless the @name is another bot's, which start-fresh.ts refuses. A message with a file is not a command.
+  let startFresh = false;
+  if (
+    message.chat?.type !== undefined &&
+    describeAttachment(message) === null &&
+    ((parsed.kind === "command" && (parsed.name === "new" || parsed.name === "reset")) ||
+      (parsed.kind === "text" && couldAskToStartFresh(text)))
+  ) {
+    const route = await resolveChatRoute(db, chatId);
+    if (route.kind === "companion") {
+      const ask = asksToStartFresh(text, { assistantNames: route.assistantNames, botUsername: botIdentity.username });
+      if (ask) {
+        const chatType = mapChatType(message.chat?.type, message.is_topic_message === true && message.message_thread_id !== undefined);
+        startFresh = ask.via === "command" || chatType === "dm" || ask.namedAssistant || isAddressedToAssistant({
+          chatType,
+          text,
+          assistantNames: route.assistantNames,
+          botUsername: botIdentity.username,
+          isReplyToAssistant: repliesToAssistant(message, botIdentity),
+        });
+        log(structuredLog("info", "trip_bot.session_reset_requested", { via: ask.via, group: chatType !== "dm", accepted: startFresh }));
+      }
+    }
+  }
+
   // ── A command is answered HERE, or it is not answered at all ───────────────
   //
-  // Every command this router owns has been handled above. What is left is
+  // Every command this router owns has been handled above, and `/new` has been set apart for the gateway. What is left is
   // somebody else's command surface — and under the relay, "somebody else"
   // means Hermes, whose own slash commands (/help, /model, /reset, /new,
   // /sethome …) arrive as ordinary text and used to be forwarded to the
@@ -1412,7 +1448,7 @@ export async function dispatchUpdate(
   // happened to be reported. A chat with no trip is left alone: `unbound`
   // already says the one true thing about it, and a help text for an assistant
   // that does not exist would be worse.
-  if (parsed.kind === "command") {
+  if (parsed.kind === "command" && !startFresh) {
     const route = await resolveChatRoute(db, chatId);
     if (route.kind === "companion") {
       const facts = await companionIntroFacts(db, route.tripId);
@@ -1448,7 +1484,7 @@ export async function dispatchUpdate(
     // (companion-gate.ts); this builds its input from the Telegram message and
     // applies what it decides.
     return fromGate(await companionGate(
-      telegramTurn(message, chatId, botIdentity),
+      { ...telegramTurn(message, chatId, botIdentity), ...(startFresh ? { sessionReset: true as const } : {}) },
       outcome,
       telegramGateDeps(db, message, chatId, strings, log, botIdentity, options),
     ));

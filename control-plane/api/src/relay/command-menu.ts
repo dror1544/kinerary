@@ -6,8 +6,17 @@
  * commands (/new, /model, /restart, /approve …), registered by a Hermes gateway
  * back when it polled this bot directly. Telegram keeps a menu until somebody
  * replaces it, and under the relay nobody did. So the menu offered commands the
- * router refuses by design — a command never reaches a gateway — and did not
- * show /name, the one command that renames the assistant.
+ * router refuses by design — a command never reaches a gateway, with ONE
+ * exception since 2026-11-28 (below) — and did not show /name, the one command
+ * that renames the assistant.
+ *
+ * /new IS THAT EXCEPTION, and it is in every scope: on a chat bound to a trip the
+ * relay hands it to the companion's gateway, which starts that sender's
+ * conversation afresh (relay/start-fresh.ts). A menu is per scope, not per chat,
+ * so a private chat that is still an interview or has no trip yet also lists it;
+ * there the router answers it itself ("not a command I handle"), and nothing
+ * reaches the interviewer. `/reset` is accepted as the same command and is not
+ * listed: one name in the menu, not two for one action.
  *
  * SCOPED. Groups get a menu too, not only private chats: leaving a group's
  * menu alone is exactly what kept Hermes's list there. /group, /trips and
@@ -47,6 +56,7 @@ const DESCRIPTIONS = {
   en: {
     help: "What I can do",
     name: "Show or change my name",
+    new: "Start a fresh conversation with me",
     app: "Open the trip in the Telegram app",
     proactive: "How much I join the conversation (1-3)",
     group: "Connect me to your family group",
@@ -56,6 +66,7 @@ const DESCRIPTIONS = {
   he: {
     help: "מה אני יודע לעשות",
     name: "להציג או לשנות את השם שלי",
+    new: "להתחיל איתי שיחה חדשה",
     app: "לפתוח את הטיול באפליקציה בטלגרם",
     proactive: "רמת המעורבות שלי בשיחה (1–3)",
     group: "לחבר אותי לקבוצה המשפחתית",
@@ -79,6 +90,7 @@ export function routerCommandMenus(options: { tripApp?: boolean } = {}): Command
     const everywhere = [
       { command: "help", description: text.help },
       { command: "name", description: text.name },
+      { command: "new", description: text.new },
       ...(options.tripApp === true ? [{ command: "app", description: text.app }] : []),
     ];
     const privateChat = [

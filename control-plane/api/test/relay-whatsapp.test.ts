@@ -329,6 +329,38 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
     } finally { await done(); }
   });
 
+  test("a request to start fresh (2026-11-28): /new and its plain words reach the companion as a bare /new; a group's only when addressed; every other command is still dropped", async () => {
+    const { relay, trip, gateway, done } = await scene();
+    try {
+      await bindPrivate(pool, trip, ALICE);
+      await bindGroup(pool, trip, NEW_GROUP);
+      const frames = () => gateway.inbound().map((f) => (f.event as { text: string; source: { chat_type: string } }));
+
+      // A private chat: the command, its alias and the words. No WhatsApp mark in front: Hermes reads a command only at the start.
+      relay.fake.control.message({ chatId: ALICE, senderId: ALICE, text: "/new", messageId: "WAN1" });
+      relay.fake.control.message({ chatId: ALICE, senderId: ALICE, text: "/reset", messageId: "WAN2" });
+      relay.fake.control.message({ chatId: ALICE, senderId: ALICE, text: "start fresh", messageId: "WAN3" });
+      await waitFor(() => gateway.inbound().length >= 3, 6000, "three reset frames");
+      assert.deepEqual(frames().map((f) => f.text), ["/new", "/new", "/new"]);
+      assert.deepEqual(frames().map((f) => f.source.chat_type), ["dm", "dm", "dm"]);
+
+      // A group: a bare slash in the chatter is nobody's request; naming the assistant makes it one.
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: BOB, senderName: "Bob", text: "/new", messageId: "WAN4" });
+      await relay.until("whatsapp.inbound_dropped", { reason: "COMMAND" });
+      assert.equal(gateway.inbound().length, 3, "an unaddressed /new in a group is dropped as every command is");
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: ALICE, senderName: "Alice", text: "Liv /new", messageId: "WAN5" });
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: BOB, senderName: "Bob", text: "Liv, start over", messageId: "WAN6" });
+      await waitFor(() => gateway.inbound().length >= 5, 6000, "two group reset frames");
+      assert.deepEqual(frames().slice(3).map((f) => [f.text, f.source.chat_type]), [["/new", "group"], ["/new", "group"]]);
+
+      // Everything else is as before, and a file with a /new caption is not a command.
+      relay.fake.control.message({ chatId: ALICE, senderId: ALICE, text: "/trips", messageId: "WAN7" });
+      relay.fake.control.message({ chatId: ALICE, senderId: ALICE, text: "/new", messageId: "WAN8", media: { kind: "image", mime: "image/jpeg", base64: Buffer.from([0xff, 0xd8, 0xff, 0x00]).toString("base64") } });
+      await relay.until("whatsapp.inbound_dropped", { reason: "COMMAND" }, 3);
+      assert.equal(frames().filter((f) => f.text === "/new").length, 5, "no sixth reset");
+    } finally { await done(); }
+  });
+
   test("AC-26: media joins a turn only under the gate's rules, and nothing is downloaded for a message that did not join one", async () => {
     const { relay, trip, gateway, done } = await scene();
     try {
