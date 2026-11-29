@@ -35,6 +35,9 @@ export type AudienceSkipReason = "binding_closed" | "binding_trip_mismatch" | "n
  * WHATSAPP (spec 625, "Chat kind"): a WhatsApp group's chat id (`wa_<hex>@g`) matches neither shape, so it is EXCLUDED on
  * purpose and no outbox message goes to a WhatsApp group in this slice (plan-change lines, scheduled messages and
  * notifications stay on Telegram; whatsapp-exclusions.test.ts pins it). Do not widen this to `chatKind`: that would send them.
+ * WEB ROOM (spec x-web-group-chat, AC-15): a trip's web chat room (`web_<hex>@r`) is a GROUP to `chatKind` and to the router, and
+ * is excluded here for the same reason and by the same shape test: the room is the family's own conversation with the
+ * companion, not a place for outbox lines (web-room-binding.test.ts pins it, for `resolveTripAudience` and `confirmAudience`).
  */
 function isGroupChatId(chatId: string): boolean {
   return !isPrivateChatId(chatId) && /^-\d{1,20}$/.test(chatId);

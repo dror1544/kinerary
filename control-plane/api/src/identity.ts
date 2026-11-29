@@ -247,12 +247,40 @@ export function whatsappChatAlias(key: string | Buffer, realId: string, kind: "p
   return `${whatsappOpaqueId(key, realId)}@${kind === "group" ? "g" : "p"}`;
 }
 
-export type ChatPlatform = "telegram" | "whatsapp";
+// ── Web chat room ids (docs/specs/sprint-9/x-web-group-chat.md, "Contracts") ─────────────────────────────────────────
+// A trip's web chat room is ONE group-like chat on the trip's own site: `web_<32 hex>@r`, a keyed hash of the trip id (never
+// the trip id itself). It has no address (the room is the trip), so nothing but the id is stored. The migration
+// (20261129100000_chat_binding_web.sql) repeats the shape in its CHECK; change them together. The shape overlaps neither a
+// Telegram id (digits) nor a WhatsApp alias (`wa_…`), so a chat id alone still names its platform.
+
+/** A web chat room's chat id as stored and sent on the wire. */
+export const WEB_ROOM_CHAT_ID = /^web_[0-9a-f]{32}@r$/;
+/** SQL (POSIX regex) form of `WEB_ROOM_CHAT_ID`. */
+export const WEB_ROOM_CHAT_ID_SQL = "^web_[0-9a-f]{32}@r$";
+
+/** The shortest key `webRoomChatId` accepts, in bytes (the same floor as the WhatsApp sender-id key). */
+export const WEB_ROOM_MIN_KEY_BYTES = WHATSAPP_MIN_KEY_BYTES;
+
+/**
+ * A trip's web room chat id: `web_` plus the first 32 hex characters of HMAC-SHA256(key, "web-room:" + trip id), plus `@r`.
+ * The same keyed-hash construction as `whatsappOpaqueId`, with its own domain prefix so a key shared with the WhatsApp
+ * helpers can never make a room id equal to any WhatsApp alias input. THE KEY IS PASSED IN: this reads no environment and
+ * throws on a key shorter than 32 BYTES and on an empty trip id, rather than hashing under a key nobody set. Deterministic:
+ * the same key and trip always give the same id.
+ */
+export function webRoomChatId(key: string | Buffer, tripId: string): string {
+  if (!key || Buffer.byteLength(key) < WEB_ROOM_MIN_KEY_BYTES) throw new Error(`webRoomChatId: the room-id key must be at least ${WEB_ROOM_MIN_KEY_BYTES} bytes`);
+  if (typeof tripId !== "string" || tripId.length === 0) throw new Error("webRoomChatId: a trip id is required");
+  return `web_${createHmac("sha256", key).update(`web-room:${tripId}`).digest("hex").slice(0, 32)}@r`;
+}
+
+export type ChatPlatform = "telegram" | "whatsapp" | "web";
 export type ChatKind = "private" | "group" | "unknown";
 
 /**
  * Private, group or unknown, from the SHAPE of the id alone (so no reader needs the platform column).
- * Telegram: digits are private, minus-digits a group. WhatsApp: `wa_<hex>@g` a group, `wa_<hex>@p` private. Anything else is
+ * Telegram: digits are private, minus-digits a group. WhatsApp: `wa_<hex>@g` a group, `wa_<hex>@p` private. Web: `web_<hex>@r`
+ * is the trip's room, a GROUP (never private: a private chat is where the SOUL grants organizer-only actions). Anything else is
  * `unknown`, which every caller treats as the most restrictive answer. `isPrivateChatId` keeps meaning "a TELEGRAM
  * private chat": a WhatsApp private chat is never an interview handover and never a Mini App chat.
  */
@@ -262,6 +290,7 @@ export function chatKind(chatId: string): ChatKind {
   if (new RegExp(TELEGRAM_GROUP_CHAT_ID_SQL).test(chatId)) return "group";
   if (WHATSAPP_GROUP_CHAT_ID.test(chatId)) return "group";
   if (WHATSAPP_PRIVATE_CHAT_ID.test(chatId)) return "private";
+  if (WEB_ROOM_CHAT_ID.test(chatId)) return "group";
   return "unknown";
 }
 
@@ -270,5 +299,6 @@ export function chatPlatformOf(chatId: string): ChatPlatform | null {
   if (typeof chatId !== "string") return null;
   if (/^-?[0-9]{1,20}$/.test(chatId)) return "telegram";
   if (WHATSAPP_GROUP_CHAT_ID.test(chatId) || WHATSAPP_PRIVATE_CHAT_ID.test(chatId)) return "whatsapp";
+  if (WEB_ROOM_CHAT_ID.test(chatId)) return "web";
   return null;
 }

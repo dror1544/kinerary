@@ -616,6 +616,13 @@ export class RelayConnector {
       this.log(structuredLog("warn", "relay.outbound_platform_unavailable", { op: action.op, platform: "whatsapp" }));
       return { success: false, error: PLATFORM_UNAVAILABLE };
     }
+    // A web chat room (`web_<hex>@r`) has no transport here until the relay's web loop exists (spec x-web-group-chat, S6). It is
+    // refused BEFORE the switch below, for every op: that switch sends anything that is not WhatsApp to Telegram, and a room
+    // must never reach Telegram. The scope check has already run, so only the room's own gateway gets this far to be refused.
+    if (route.kind === "companion" && route.platform === "web") {
+      this.log(structuredLog("warn", "relay.outbound_platform_unavailable", { op: action.op, platform: "web" }));
+      return { success: false, error: PLATFORM_UNAVAILABLE };
+    }
     switch (action.op) {
       case "send": {
         // Last gate before the organizer. See internal-leak.ts: the agent has
@@ -919,7 +926,10 @@ export class RelayConnector {
     // whose shape disagrees with its row is refused, whichever way round.
     const rowIsWhatsapp = route.kind === "companion" && route.platform === "whatsapp";
     const idIsWhatsapp = chatPlatformOf(action.chat_id) === "whatsapp";
-    if (rowIsWhatsapp !== idIsWhatsapp) {
+    // The same for a web room: a `web_<hex>@r` id on any other row (or another id on a web row) is refused, whichever way round.
+    const rowIsWeb = route.kind === "companion" && route.platform === "web";
+    const idIsWeb = chatPlatformOf(action.chat_id) === "web";
+    if (rowIsWhatsapp !== idIsWhatsapp || rowIsWeb !== idIsWeb) {
       return refuse(CHAT_NOT_IN_SCOPE, route.kind === "companion" ? "companion" : "unbound", "platform_mismatch");
     }
     return { ok: true, route };
