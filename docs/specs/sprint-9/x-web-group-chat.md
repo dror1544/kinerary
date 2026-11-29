@@ -37,6 +37,21 @@ A trip's travellers reach the companion through Telegram or WhatsApp. The site's
 - **D8 Reminders in the room.** Yes, in a later version: "when this will become an iOS app
   and notification will be supported it makes a lot of sense". Not in this version.
 
+- **D9 The phone's location** (Dror, 2026-11-29: "Add ability to get location from the mobile
+  phone so when asked a location based question try to the current location to answer
+  accurately"). The defaults below are the lead's, for Dror to confirm or change:
+  - **Opt-in, per member, per device.** A switch in the chat, "Let the companion use my
+    location", off until the member turns it on; the browser asks for permission then.
+  - **Sent with the member's own addressed messages only**, taken when the message is sent
+    (a fix at most 2 minutes old), rounded to about 100 m (3 decimals). Never sent in the
+    background, never with a "family only" message.
+  - **For the companion only.** No other member sees the coordinates: no member route serves
+    them, and the companion is told not to write coordinates or a place name that pinpoints a
+    person into the room ("a pharmacy 300 m from you" is fine).
+  - **One person's location is never told to another.** "Where is Dad?" is answered with the
+    plan, not with Dad's position.
+  - **Kept 24 hours**, then removed from the message.
+
 ## Behaviour
 
 - A signed-in member sees one chat button on every page of the site. It shows the count of
@@ -81,6 +96,7 @@ Each is behind the `web_chat` switch and useful or inert alone.
 | S8 | Blocks, cards and actions; token rewrite for other platforms | relay (rewrite part) |
 | S9 | Organizer rows | auth |
 | S10 | Retire the board | no |
+| S11 | The phone's location for location questions (D9) | auth (who may read it) |
 
 ## Acceptance criteria
 
@@ -187,6 +203,22 @@ S10
   the binding command are reachable from the organizer menu.
 - AC-37 The board's question and reply routes, its two MCP tools and its SOUL paragraphs are
   removed only after the switch is on for every trip.
+
+S11 (after S6 and S8)
+
+- AC-38 The location switch is off by default on every device; with it off, no message carries
+  a location and the browser never asks for permission.
+- AC-39 With it on, an addressed message carries `{lat, lng, accuracy_m, taken_at}` rounded to
+  3 decimals, from a fix at most 2 minutes old; a "family only" message carries none. Refused
+  or failed permission sends the message without a location and turns the switch off with a
+  short reason.
+- AC-40 No member route, history page, change feed or SSE event carries a location; shown as a
+  live request and response for a second member and for an organizer.
+- AC-41 The relay adds the sender's location to the companion's turn as one context line, and
+  only for that sender's own addressed message.
+- AC-42 A location is removed from its message 24 hours after it was taken.
+- AC-43 The companion's prompt says: use the location for "near me" questions; never write
+  coordinates into the room; never tell one member where another is.
 
 ## Contracts
 
