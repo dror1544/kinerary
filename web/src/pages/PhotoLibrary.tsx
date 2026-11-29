@@ -5,9 +5,11 @@ import {
   ApiError, connectImmich, disconnectPhotoConnection, getMe, getPhotoConnections, setDefaultPhotoConnection, testPhotoConnection,
   type PhotoConnection,
 } from "../api";
+import { Hint, useInPanel } from "../components/SidePanel";
 import { formatDay } from "./dates";
 
-const QUERY_KEY = ["photo-connections"];
+export const PHOTO_CONNECTIONS_KEY = ["photo-connections"];
+const QUERY_KEY = PHOTO_CONNECTIONS_KEY;
 const NOT_CONFIGURED = "photo_library_not_configured";
 /** The permission the server checks a key for first (control-plane/api/src/photo-library.ts), named when the answer names none. */
 const CHECKED_PERMISSION = "album.read";
@@ -97,6 +99,7 @@ export function PhotoLibrary() {
   const [reconnectingId, setReconnectingId] = useState<string | null>(null);
   // The Immich connect form is its own step: a service's button opens it, so a person is asked only what that service needs.
   const [addingImmich, setAddingImmich] = useState(false);
+  const inPanel = useInPanel();
   if (inMiniApp || !me.isSuccess) return null;
   const unavailable = lostConfig || notConfigured(list.error);
   if (!scoped && (list.isPending || unavailable)) return null;
@@ -109,14 +112,14 @@ export function PhotoLibrary() {
     <section className="trip-section photo-library">
       <h2>Photo library</h2>
       <div className="workflow-card photo-library-card">
-        {scoped ? <p>Signed in with Telegram: to connect a photo library, sign in with your password.</p>
+        {scoped ? (inPanel ? null : <p>Signed in with Telegram: to connect a photo library, sign in with your password.</p>)
           : <>
-            <p>
+            <Hint><p>
               Connect your own photo library and Kinerary adds your trips' photos to an album in it, with each photo's story
               written on it: its caption, the moment it belongs to, who took it, and where and when. Kinerary never deletes
               anything in your library, not even a photo later removed from a trip, and it can create a share link for an album
               so the family can open it.
-            </p>
+            </p></Hint>
             {/* A load that failed by itself is a status, not an alert: the alert is kept for an answer to something the person did. */}
             {list.isError && <div className="notice" role="status">We could not load your photo libraries. Please retry.</div>}
             {!showForm && list.isSuccess && connections.length === 0 && <p className="subtle">No photo library is connected yet.</p>}
