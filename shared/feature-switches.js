@@ -127,6 +127,16 @@ const FEATURE_SWITCHES = Object.freeze([
     surfaces: Object.freeze(['control_plane']),
     memberVisible: false,
   }),
+  // Flight status watch (docs/specs/sprint-9/x-flight-status-watch.md, video Release 2). On: the site watches each flight
+  // inside its window and records what changed; the control plane posts one line per flight to the trip group when the
+  // organizer's own setting allows it. memberVisible because the site's organizer section reads features.flight_status_watch,
+  // and #567 S2 serves only member-visible names. With the switch off the site fetches on demand as before and serves no changes.
+  Object.freeze({
+    name: 'flight_status_watch',
+    summary: 'The site watches each flight from 24 hours before departure (gate, terminal, baggage, times, cancelled / diverted), shows changes on Today and the Trip anchors, and the control plane posts one line per flight to the trip group; two organizer switches on the site',
+    surfaces: Object.freeze(['site', 'control_plane']),
+    memberVisible: true,
+  }),
 ]);
 
 // Fail loud at load: a malformed registry is a code bug, not a runtime state.

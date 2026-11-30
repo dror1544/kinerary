@@ -54,6 +54,7 @@ REGISTERED_SWITCHES: tuple[str, ...] = (
     "photo_library",
     "web_chat",
     "dashboard_v2",
+    "flight_status_watch",
 )
 
 # The subset of REGISTERED_SWITCHES whose registry entry says `memberVisible: true`:
@@ -69,6 +70,7 @@ MEMBER_VISIBLE_SWITCHES: tuple[str, ...] = (
     "trip_moments_capture",
     "trip_group_photo",
     "web_chat",
+    "flight_status_watch",
 )
 
 FEATURES_KEY = "features"
