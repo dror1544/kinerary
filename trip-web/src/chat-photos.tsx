@@ -56,7 +56,7 @@ export function ChatPhotosSettings({ lang, autosaveOn, momentsOn }: { lang: "en"
         </div>
       ) : null}
       {momentsOn ? (
-        <div className="nav-app-setting moment-mode-setting">
+        <div className="nav-app-setting">
           <label>
             <span>{he ? "רגעי טיול חדשים" : "New trip moments"}</span>
             <select

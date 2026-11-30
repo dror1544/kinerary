@@ -1,6 +1,6 @@
 /**
- * The "New trip moments" choice is a compact, token-styled <select> (design fix, 2026-11-30): same control, same label, same three
- * options and values, same default - only its look changed. The stylesheet is read as text, the way ChatDock.test.tsx reads it, because
+ * The "New trip moments" and "Navigation app" choices are compact, token-styled <select>s that match (design fix, 2026-11-30):
+ * same controls, same labels, same options and values, same defaults - only the look changed. The stylesheet is read as text, the way ChatDock.test.tsx reads it, because
  * jsdom does not lay out CSS: these tests pin what the rules say, and the screenshots in the handover show what they look like.
  */
 import { readFileSync } from "node:fs";
@@ -9,6 +9,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { OrganizerSettings } from "./App";
+import { NavAppSetting } from "./trip-settings";
 
 const css = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
 
@@ -31,6 +32,15 @@ function renderMoments(lang: "en" | "he") {
   );
 }
 
+function renderNavApp(lang: "en" | "he") {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ nav_app: "google" }), { status: 200, headers: { "content-type": "application/json" } })));
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <NavAppSetting lang={lang} />
+    </QueryClientProvider>,
+  );
+}
+
 /** The body of the one rule whose selector list is exactly `selector`. */
 function rule(selector: string): string {
   const start = css.indexOf(`${selector} {`);
@@ -38,7 +48,8 @@ function rule(selector: string): string {
   return css.slice(start, css.indexOf("}", start));
 }
 
-const SELECT = ".modern-trip-app .moment-mode-setting select.settings-select";
+// One rule styles both settings selects: each sits in a .nav-app-setting wrapper.
+const SELECT = ".modern-trip-app .nav-app-setting select.settings-select";
 
 describe("New trip moments select: same control, new look", () => {
   it("keeps its label, its three options and values, and its default, in English", async () => {
@@ -57,8 +68,27 @@ describe("New trip moments select: same control, new look", () => {
     renderMoments("he");
     const select = (await screen.findByRole("combobox", { name: "רגעי טיול חדשים" })) as HTMLSelectElement;
     expect(select).toHaveClass("settings-select");
-    expect(select.closest(".moment-mode-setting")).not.toBeNull();
+    expect(select.closest(".nav-app-setting")).not.toBeNull();
     expect(Array.from(select.options).map((o) => o.value)).toEqual(["ask_in_chat", "organizer_draft", "publish"]);
+  });
+
+  it("gives the Navigation app select the same hooks, label, options and values, in English and Hebrew", async () => {
+    renderNavApp("en");
+    const en = (await screen.findByRole("combobox", { name: "Navigation app" })) as HTMLSelectElement;
+    expect(en).toHaveClass("settings-select");
+    expect(en.closest(".nav-app-setting")).not.toBeNull();
+    expect(en).toHaveValue("google");
+    expect(Array.from(en.options).map((o) => [o.value, o.text])).toEqual([["google", "Google Maps"], ["waze", "Waze"]]);
+    cleanup();
+    renderNavApp("he");
+    const he = await screen.findByRole("combobox", { name: "אפליקציית ניווט" });
+    expect(he).toHaveClass("settings-select");
+  });
+
+  it("the two settings selects share one rule, so they cannot drift apart", () => {
+    // Both wrappers carry .nav-app-setting, and the rule hangs off it: nothing here is specific to one control.
+    expect(SELECT).not.toContain("moment-mode");
+    expect(css).not.toContain("moment-mode-setting");
   });
 
   it("is a custom-drawn select on the site's tokens: the booking fields' size, border, radius and colours, no platform fill", () => {

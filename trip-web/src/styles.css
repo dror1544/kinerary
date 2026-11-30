@@ -813,13 +813,13 @@ textarea { min-height: 132px; resize: vertical; }
 .nav-app-setting select { min-height: 44px; }
 .nav-app-setting small { display: block; color: var(--kit-ink-soft); }
 .nav-app-setting p { margin: 6px 0 0; color: var(--kit-ink-soft); }
-/* The "New trip moments" choice: a compact, token-styled select (it stays a real <select> for the keyboard and the phone's picker).
+/* The settings selects ("New trip moments", "Navigation app"; both sit in .nav-app-setting): a compact, token-styled select (it stays a real <select> for the keyboard and the phone's picker).
    It takes the same size, border, radius and colours as the booking and budget fields above (44px, 1px --kit-line, --kit-radius, --kit-ink on
    white) with its own token-coloured chevron, which sits on the inline-end side: right in English, left in Hebrew. The selectors carry
    .modern-trip-app so they outrank the phone rule below that makes every select 60px tall and 20px bold. The chevron's colour is
    --kit-ink written into the data URI, because a custom property cannot reach inside one. */
-.modern-trip-app .moment-mode-setting label { flex-wrap: wrap; }
-.modern-trip-app .moment-mode-setting select.settings-select {
+.modern-trip-app .nav-app-setting label { flex-wrap: wrap; }
+.modern-trip-app .nav-app-setting select.settings-select {
   appearance: none;
   flex: 0 1 auto;
   width: auto;
@@ -842,11 +842,11 @@ textarea { min-height: 132px; resize: vertical; }
   line-height: 1.4;
   cursor: pointer;
 }
-[dir=rtl] .modern-trip-app .moment-mode-setting select.settings-select { background-position: left 12px center; }
-.modern-trip-app .moment-mode-setting select.settings-select:focus-visible { border-color: var(--kit-teal); box-shadow: var(--kit-focus); }
-.modern-trip-app .moment-mode-setting select.settings-select:disabled { cursor: default; opacity: .65; }
+[dir=rtl] .modern-trip-app .nav-app-setting select.settings-select { background-position: left 12px center; }
+.modern-trip-app .nav-app-setting select.settings-select:focus-visible { border-color: var(--kit-teal); box-shadow: var(--kit-focus); }
+.modern-trip-app .nav-app-setting select.settings-select:disabled { cursor: default; opacity: .65; }
 @media (forced-colors: active) {
-  .modern-trip-app .moment-mode-setting select.settings-select { appearance: auto; background-image: none; padding-inline-end: 12px; border-color: ButtonText; }
+  .modern-trip-app .nav-app-setting select.settings-select { appearance: auto; background-image: none; padding-inline-end: 12px; border-color: ButtonText; }
 }
 .member-logins { margin-top: 18px; }
 .member-logins h3 { margin: 0 0 4px; font: 800 20px/1.2 var(--kit-font-display); }
