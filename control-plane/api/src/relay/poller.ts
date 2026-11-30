@@ -3902,6 +3902,36 @@ async function runInterpretPath(
     }
   }
 
+  // THE PREVIEW IS DRAWN FROM WHAT IS HELD NOW (#716). The draft was made before this turn's answers were written
+  // (see "THE DRAFT FIRST": a crash must not lose the change), so a warning on it was computed from the answers as
+  // they were: "this ends after the last day of the trip (21 Nov)" against a return date this same message had
+  // just moved to the 22nd. The first Yes recomputes warnings from what is held and refused - "this changed after I
+  // showed it" - for a change nothing else had touched. So once the answers are down, the waiting draft is rebuilt
+  // from its stored operations, and only that version is shown. Not gated on "this turn accepted something": a
+  // replay after a crash finds its answers already written and accepts nothing, and the draft it found was built
+  // before them. Idempotent - a rebuild of a current draft is the same draft.
+  let droppedAfterRebuild: Draft | null = null;
+  {
+    const made = change as ProposeResult | null;
+    if (made && (made.kind === "created" || made.kind === "merged" || made.kind === "replay") && made.draft.status === "pending") {
+      const rebuilt = await rebuildDraft(deps.db, { draftId: made.draft.id, sessionId: burst.sessionId }, { cancelIfNothing: true });
+      // An earlier version of this draft may be on screen with live buttons (a merge, a replay): then the box that
+      // goes away is taken down and said so, as every other cancel does. A draft never shown goes quietly.
+      const onScreen = made.kind === "merged" || shownPreviews.has(made.draft.id);
+      if (rebuilt === "too_big") {
+        log(structuredLog("info", "interview.change_rebuilt", { session_id: burst.sessionId, draft_id: made.draft.id, outcome: "too_big" }));
+        if (onScreen) { droppedAfterRebuild = made.draft; change = null; }
+        else change = { kind: "too_big", merged: false };
+      } else if (rebuilt !== null && "nothing" in rebuilt) {
+        // The answers just written ARE the change: nothing is left to confirm, and an empty "update?" would block Confirm.
+        log(structuredLog("info", "interview.change_rebuilt", { session_id: burst.sessionId, draft_id: made.draft.id, outcome: "nothing_left" }));
+        change = onScreen ? { kind: "noop", cancelled: rebuilt.nothing } : { kind: "noop" };
+      } else if (rebuilt !== null) {
+        change = { kind: made.kind, draft: rebuilt };
+      }
+    }
+  }
+
   log(structuredLog("info", "interview.interpret_committed", {
     session_id: burst.sessionId,
     accepted: decisions.accepted.length,
@@ -3981,6 +4011,14 @@ async function runInterpretPath(
   let draftShown = false;
   const made = change as ProposeResult | null;
   if (made) draftShown = await announceChange(deps, burst, made, language, log, strings);
+  if (droppedAfterRebuild) {
+    // What `reshowDraft` does for a draft that has grown past what one message can say: out loud, and the interview
+    // put back - the earlier preview's buttons settle nothing now.
+    shownPreviews.delete(droppedAfterRebuild.id);
+    await deps.telegram.sendMessage({ chatId: burst.chatId, text: uiString("change.droppedTooBig", language) }).catch(() => undefined);
+    await resumeAfterChange(deps, burst.chatId, strings, droppedAfterRebuild.displacedPrompt);
+    draftShown = true;
+  }
   if (draftShown) return;
 
   if (clarifyTravellers) {
