@@ -1399,7 +1399,7 @@ require('./companion-conversation').registerCompanionConversation({ app, db, aut
 // The live group chat (members only; the agent key is refused inside). An organizer is whoever organizerSession() admits:
 // a configured main organizer, or a secondary one authRequired already marked from the same verified session payload.
 tripChat.registerRoutes(app, {
-  db, authRequired, featureOn,
+  db, authRequired, featureOn, internal: controlPlaneAuth.internal,
   isOrganizer: (req) => !req.user?.isAgent && (req.user?.secondaryOrganizer === true || normalizeOrganizers(TRIP_CONFIG.agent).includes(req.user?.username)),
 });
 require('./companion-control').registerCompanionControl({ app, authRequired, organizerOrAgentRequired, fetchImpl: fetch });
