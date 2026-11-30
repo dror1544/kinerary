@@ -26,6 +26,9 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "companion-install-host.sh"
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import trusted_python  # noqa: E402  (the interpreter the host script agrees to run, for PyYAML)
 PS_ARGV = "axww -o pid=,ppid=,uid=,args="
 
 
@@ -33,6 +36,7 @@ class GatewayVerbSandbox(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
+        self.trust_env = trusted_python.install(self.home)
         self.bin = self.home / "bin"
         self.bin.mkdir()
         # The script insists on a Hermes CLI before it reads a request; nothing
@@ -55,7 +59,7 @@ class GatewayVerbSandbox(unittest.TestCase):
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
     def send(self, request: dict) -> subprocess.CompletedProcess:
-        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin"}
+        env = {**self.trust_env, "HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin"}
         return subprocess.run(["bash", str(SCRIPT)], input=json.dumps(request), capture_output=True,
                               text=True, env=env, timeout=60)
 
@@ -328,7 +332,7 @@ class GatewayStatus(GatewayVerbSandbox):
 
     def test_a_missing_ps_is_an_error_too(self) -> None:
         (self.bin / "ps").unlink()
-        env = {"HOME": str(self.home), "PATH": str(self.bin)}
+        env = {**self.trust_env, "HOME": str(self.home), "PATH": str(self.bin)}
         result = subprocess.run(["/bin/bash", str(SCRIPT)], input=json.dumps(self.status("stopped-one")),
                                 capture_output=True, text=True, env=env, timeout=60)
         self.assertEqual(result.returncode, 2)
@@ -408,7 +412,7 @@ class GatewayActionSandbox(GatewayVerbSandbox):
                 "profile": {"name": name}, **over}
 
     def run_action(self, request: dict, *, uname: str = "Linux", wait: int = 3) -> subprocess.CompletedProcess:
-        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_UNAME": uname,
+        env = {**self.trust_env, "HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_UNAME": uname,
                "KINERARY_GATEWAY_WAIT_SECONDS": str(wait)}
         return subprocess.run(["bash", str(SCRIPT)], input=json.dumps(request), capture_output=True,
                               text=True, env=env, timeout=120)
@@ -511,7 +515,7 @@ class GatewayAction(GatewayActionSandbox):
         (tree / "profile-templates/familytrip-companion").mkdir(parents=True)
         (tree / "profile-templates/familytrip-companion/render_profile.py").write_text("")
         shutil.copy(SCRIPT, tree / "scripts/companion-install-host.sh")
-        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_UNAME": "Linux"}
+        env = {**self.trust_env, "HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_UNAME": "Linux"}
 
         def go(request: dict) -> subprocess.CompletedProcess:
             return subprocess.run(["bash", str(tree / "scripts/companion-install-host.sh")], input=json.dumps(request),
@@ -707,7 +711,7 @@ class BridgeRequestCannotMintEvidence(GatewayActionSandbox):
         (self.home / ".hermes/profiles/myownbot/kinerary-managed").unlink(missing_ok=True)
 
     def bridge(self, profile: str) -> subprocess.CompletedProcess:
-        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_UNAME": "Linux",
+        env = {**self.trust_env, "HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_UNAME": "Linux",
                "KINERARY_GATEWAY_WAIT_SECONDS": "2"}
         request = {"record_type": "trip_mcp_bridge_request", "schema_version": 1, "slug": "italy-2026",
                    "profile": {"name": profile}}
@@ -841,7 +845,7 @@ class InstallWritesTheMarkerAndDarwinHasOneStarter(GatewayActionSandbox):
             (self.home / ".hermes/profiles/freshone").mkdir()
         self._exe(self.bin / "launchctl", "#!/bin/sh\nexit 0\n")
         self._exe(self.bin / "pgrep", "#!/bin/sh\nexit 1\n")
-        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_UNAME": uname,
+        env = {**self.trust_env, "HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_UNAME": uname,
                "KINERARY_ARCHITECTURE_PROFILE": str(self.home / "none.json")}
         handoff = json.loads((REPO / "profile-templates/familytrip-companion/example.handoff.json").read_text())
         handoff["profile"]["name"] = "freshone"

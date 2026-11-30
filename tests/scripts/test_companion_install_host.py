@@ -20,6 +20,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import trusted_python  # noqa: E402  (the interpreter the host script agrees to run, for PyYAML)
+
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "companion-install-host.sh"
 
@@ -59,6 +62,7 @@ class BridgeRequest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
+        self.trust_env = trusted_python.install(self.home)
         (self.home / ".local/bin").mkdir(parents=True)
         self._exe(self.home / ".local/bin/hermes", '#!/bin/sh\n[ "$3 $4" = "plugins list" ] && echo "enabled      user     0.2.0    hermes-session-reset-policy"\nexit 0\n')
         # find_yaml_python looks for the Hermes venv first: point it at a python
@@ -114,7 +118,7 @@ class BridgeRequest(unittest.TestCase):
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
     def send(self, request: dict) -> subprocess.CompletedProcess:
-        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin"}
+        env = {**self.trust_env, "HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin"}
         return subprocess.run(["bash", str(SCRIPT)], input=json.dumps(request), capture_output=True,
                               text=True, env=env, timeout=60)
 
@@ -402,6 +406,7 @@ class EnrollRelay(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
+        self.trust_env = trusted_python.install(self.home)
         (self.home / ".local/bin").mkdir(parents=True)
         self._exe(self.home / ".local/bin/hermes", '#!/bin/sh\n[ "$3 $4" = "plugins list" ] && echo "enabled      user     0.2.0    hermes-session-reset-policy"\nexit 0\n')
         self.profile_dir = self.home / ".hermes/profiles/testprofile"
@@ -431,6 +436,7 @@ class EnrollRelay(unittest.TestCase):
 
     def send(self) -> subprocess.CompletedProcess:
         env = {
+            **self.trust_env,
             "HOME": str(self.home),
             "PATH": f"{self.home}/.local/bin:/usr/bin:/bin",
             "KINERARY_ARCHITECTURE_PROFILE": str(self.arch_profile),
@@ -479,7 +485,7 @@ class EnrollRelay(unittest.TestCase):
         # profile is left UNENROLLED). HERMES_WRITE_SAFE_ROOT rides on the
         # same write as the relay identity, so it is absent too rather than
         # half-written.
-        env = {"HOME": str(self.home), "PATH": f"{self.home}/.local/bin:/usr/bin:/bin",
+        env = {**self.trust_env, "HOME": str(self.home), "PATH": f"{self.home}/.local/bin:/usr/bin:/bin",
                "KINERARY_ARCHITECTURE_PROFILE": str(self.home / "does-not-exist.json")}
         request = {"profile": {"name": "testprofile"}}
         result = subprocess.run(["bash", str(SCRIPT)], input=json.dumps(request), capture_output=True,
@@ -506,7 +512,8 @@ class RerenderRequest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.home = self.root / "home"
-        self.home.mkdir()
+        self.home.mkdir(exist_ok=True)
+        self.trust_env = trusted_python.install(self.home)
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.calls = self.root / "gateway.calls"
@@ -539,7 +546,7 @@ class RerenderRequest(unittest.TestCase):
 
     def env(self, tree="unset") -> dict:
         tree = self.tree if tree == "unset" else tree
-        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin",
+        env = {**self.trust_env, "HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin",
                "KINERARY_ARCHITECTURE_PROFILE": str(self.home / "none.json")}
         if tree is not None:
             env["KINERARY_RELEASE_TREE"] = str(tree)
@@ -838,7 +845,8 @@ class SeededConfigDoesNotBeatTheOverlay(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.home = self.root / "home"
-        self.home.mkdir()
+        self.home.mkdir(exist_ok=True)
+        self.trust_env = trusted_python.install(self.home)
         self.bin = self.root / "bin"
         self.bin.mkdir()
         seed = (f"model:\\n  default: {self.ROOT_MODEL}\\n  provider: openrouter\\n"
@@ -856,7 +864,7 @@ class SeededConfigDoesNotBeatTheOverlay(unittest.TestCase):
         self.handoff["profile"]["name"] = self.NAME
 
     def run_request(self) -> subprocess.CompletedProcess:
-        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin",
+        env = {**self.trust_env, "HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin",
                "KINERARY_ARCHITECTURE_PROFILE": str(self.home / "none.json")}
         return subprocess.run(["bash", str(SCRIPT)], input=json.dumps(self.handoff), capture_output=True, text=True,
                               env=env, timeout=120)

@@ -163,7 +163,7 @@ All environment. Unset is never an error — it is the previous behaviour, excep
 | Variable | Read by | Effect |
 |---|---|---|
 | `DOCUMENT_STORE_DIR` | relay, worker | Where originals live: `<dir>/<trip_id>/<sha256>.<ext>` |
-| `DOCUMENT_STORE_REQUIRED=1` | relay, worker | Refuse to start unless the store is ready (below) |
+| `DOCUMENT_STORE_REQUIRED=1` | relay, worker | Worker: refuse to start unless the store is ready. Relay: log the not-ready store at error and refuse each write while it is not ready (#733, below) |
 | `PROVISIONER_TRIP_NFS_LOCAL_BASE` | worker | The trips' NFS export as the worker sees it; originals are hard-linked into `<base>/<slug>/documents` |
 | `TRIP_DOCUMENTS_DIR` | trip runtime | Where the site reads originals; written into new containers' `.env` as `<nfs mount>/documents` |
 | `EXTRACT_INTAKE_RUNNER` / `_MODEL` / `_TIMEOUT_MS` | relay | Document answer extraction; inherits `EXTRACT_*` whole (runner, model, timeout and effort) |
@@ -218,7 +218,12 @@ echo 'KINERARY_NFS_ROOT=/mnt/truenas-nfs' | sudo tee -a <vm.env>
 
 **The check that prevents ephemeral storage.** It is `checkDocumentStore`
 (`document-store.ts`) in the relay and `check_document_store` (`document_handoff.py`)
-in the worker, run at startup, and fatal when `DOCUMENT_STORE_REQUIRED=1`.
+in the worker. It runs at startup, where it is fatal for the worker when `DOCUMENT_STORE_REQUIRED=1`.
+Since #733 (2026-11-30) the relay does not exit on it: it logs the not-ready store at error, and
+`guardedDocumentStore` re-runs the full check before every write, refusing with `STORE_NOT_READY`.
+The person is told the file could not be kept and asked to send it again, so family chats keep working
+through a NAS outage. `kinerary-cp-release verify` reads the marker inside both containers
+(`docstore:relay`, `docstore:worker`).
 `compose.vm.yml` sets that flag, and makes `KINERARY_NFS_ROOT` mandatory
 (`${KINERARY_NFS_ROOT:?…}`). It checks, in order:
 1. configured, exists, is a directory

@@ -1610,6 +1610,40 @@ function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImp
     return documentGuard.streamDocument(res, opened.fd, file, headers);
   });
 
+  // The hero for the organizer dashboard (docs/specs/sprint-9/x-dashboard-user-pages.md, S2): the control plane holds the exchange
+  // key and no member session, so it cannot use the route above. Same gate as the other internal reads (exchange key + this trip's
+  // id header, 401 / 403 before anything is read); no filename is taken, the file is the one the settings row names. The file goes
+  // through the same document guard (a regular file, not a link, opened O_NOFOLLOW, really in mediaDir). Only the four types the
+  // dashboard shows are served: a GIF (which the upload accepts) or anything else is a plain 404, as is "no hero". The body of a
+  // refusal never names the file, the directory or an errno. The focal point travels as headers so the image stays bytes.
+  const HERO_DASHBOARD_TYPES = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.avif': 'image/avif' };
+  app.get('/api/internal/control-plane/hero', internal, (_req, res) => {
+    const notFound = () => res.status(404).json({ error: 'NOT_FOUND' });
+    const row = db.prepare('SELECT hero_media_file AS file, hero_focal_x AS fx, hero_focal_y AS fy FROM trip_ui_settings WHERE id = 1').get();
+    if (!row?.file) return notFound();
+    const filename = path.basename(String(row.file));
+    const type = HERO_DASHBOARD_TYPES[path.extname(filename).toLowerCase()];
+    if (!type) return notFound();
+    const file = path.join(mediaDir, filename);
+    const opened = documentGuard.openDocument(file, mediaDir);
+    if (opened.error) return opened.status === 404 ? notFound() : res.status(500).json({ error: 'UNAVAILABLE' });
+    // Four decimals, as plain digits: the stored value is whatever the organizer dragged to (0.4583333333333333), and the gateway and
+    // the control plane accept at most six decimals and no exponent, so an unrounded number would be dropped on the way, silently.
+    const focal = (value, fallback) => (Number.isFinite(Number(value)) ? Number(Math.max(0, Math.min(1, Number(value))).toFixed(4)) : fallback);
+    const headers = ['Content-Type', 'Cache-Control', 'X-Content-Type-Options', 'X-Hero-Focal-X', 'X-Hero-Focal-Y'];
+    try {
+      res.setHeader('Content-Type', type);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('X-Hero-Focal-X', String(focal(row.fx, 0.5)));
+      res.setHeader('X-Hero-Focal-Y', String(focal(row.fy, 0.45)));
+    } catch (error) {
+      try { fs.closeSync(opened.fd); } catch { /* already closed */ }
+      throw error;
+    }
+    return documentGuard.streamDocument(res, opened.fd, file, headers);
+  });
+
   app.get('/api/itinerary/active', authRequired, (req, res) => {
     const rows = activeRows(db);
     if (!rows) return res.status(404).json({ error: 'itinerary_not_ready' });
