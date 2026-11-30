@@ -58,6 +58,7 @@ import { TIMEOUT_ERROR, type TelegramClient } from "./telegram-api.js";
 import type { WhatsAppClient } from "./whatsapp/client.js";
 import { PLATFORM_UNAVAILABLE, WhatsAppOutbound } from "./whatsapp/outbound.js";
 import { WEB_NOT_IN_SCOPE, type WebRoomPort } from "./web/outbound.js";
+import { rewriteChatTokens } from "./web/tokens.js";
 import { BridgeStateTracker, WhatsAppMessageLedger } from "./whatsapp/state.js";
 
 /**
@@ -293,6 +294,13 @@ export interface ConnectorOptions {
    * a database handle, like `resolveRoute`. Absent or failing, the reply is English: the family still gets one.
    */
   languageOf?: (tripId: string) => Promise<"he" | "en">;
+  /**
+   * The trip site's address (the trip's `companion_intro.private_url`, as the group intro reads it), for the links a Telegram or
+   * WhatsApp message gets in place of the companion's id-only tokens (web/tokens.ts; S8, AC-32). A function rather than a database
+   * handle, like `languageOf`. Absent, failing or null: recognised tokens are removed from those messages and the relay logs it
+   * once per trip; a host is never guessed. The web room is not rewritten at all (the site draws its own cards).
+   */
+  siteUrlOf?: (tripId: string) => Promise<string | null>;
   /** The clock for the pending-reset markers (`PendingResets`); tests move it. Default `Date.now`. */
   now?: () => number;
 }
@@ -327,6 +335,8 @@ export class RelayConnector {
   private readonly path: string;
   /** The WhatsApp transport, when a client is configured. */
   private readonly whatsapp: WhatsAppOutbound | null;
+  /** Trips whose missing site address has been logged: once each, so a trip with none does not flood the log. */
+  private readonly tokenSiteWarned = new Set<string>();
 
   constructor(private readonly options: ConnectorOptions) {
     // A connector in `both`/`derived` with no usable derivation master, or one
@@ -760,6 +770,16 @@ export class RelayConnector {
           // usefully retry.
           return { success: true };
         }
+        // The companion's id-only tokens become links to the trip site on the platforms that cannot draw a card (the web room's own
+        // site does, from the same tokens). After the leak check on purpose: that check reads what the model wrote.
+        if (route.kind === "companion" && !web) {
+          const linked = await this.withSiteLinks(content, tripId);
+          if (linked === null) {
+            this.options.assistantEvents?.replySent(action.chat_id, "suppressed", content.length, action.reply_to);
+            return { success: true };
+          }
+          content = linked;
+        }
         // A send that THROWS is a failed delivery too: recorded, then rethrown
         // untouched so onOutbound answers the gateway exactly as before. The
         // WhatsApp transport (chosen from the row above) converts its own dialect.
@@ -867,12 +887,20 @@ export class RelayConnector {
           this.log(structuredLog("info", "trip_bot.companion_stayed_silent", { silent: true }));
           return { success: true };
         }
+        let editContent = editVerdict.content;
+        if (route.kind === "companion" && !web) {
+          // A streamed answer finishes through edits: the same rewrite as a send, or the final text would carry raw tokens. An edit
+          // of nothing but unlinkable tokens leaves the message as it stands.
+          const linked = await this.withSiteLinks(editContent, tripId);
+          if (linked === null) return { success: true };
+          editContent = linked;
+        }
         if (web) {
           const done = await webPort!.edit(action.chat_id, tripId, action.message_id, editVerdict.content);
           return done.ok ? { success: true } : { success: false, error: done.error };
         }
         if (whatsapp) {
-          const done = await this.whatsapp!.edit(action.chat_id, tripId, action.message_id, editVerdict.content);
+          const done = await this.whatsapp!.edit(action.chat_id, tripId, action.message_id, editContent);
           return done.ok ? { success: true } : { success: false, error: done.error };
         }
         const edited = await telegram.editMessageText({
@@ -881,7 +909,7 @@ export class RelayConnector {
           // Same reason as `send`: an edit is agent prose too, and an edit that
           // fails to parse leaves the ORIGINAL message on screen, so the loss
           // is even quieter. Escaped once, by telegram-api.ts.
-          text: editVerdict.content,
+          text: editContent,
           parseMode: "MarkdownV2",
           ...(this.keyboards.get(`${action.chat_id}:${action.message_id}`)
             ? { replyMarkup: this.keyboards.get(`${action.chat_id}:${action.message_id}`)! }
@@ -1043,6 +1071,24 @@ export class RelayConnector {
       if (ws.readyState === ws.OPEN) return true;
     }
     return false;
+  }
+
+  /**
+   * S8 (AC-32): the companion's id-only tokens as links to the trip site, for a Telegram or WhatsApp message (never the web room).
+   * Runs on the model's Markdown, before the transport converts it. `null` means the message was nothing but tokens and there is no
+   * site address to link them to: there is nothing left to send.
+   */
+  private async withSiteLinks(content: string, tripId: string): Promise<string | null> {
+    if (!content.includes("[[")) return content;
+    let siteUrl: string | null = null;
+    try { siteUrl = (await this.options.siteUrlOf?.(tripId)) ?? null; } catch { siteUrl = null; }
+    const language = await this.options.languageOf?.(tripId).catch(() => "en" as const) ?? "en";
+    const rewritten = rewriteChatTokens(content, { siteUrl, language });
+    if (rewritten.stripped > 0 && !this.tokenSiteWarned.has(tripId)) {
+      this.tokenSiteWarned.add(tripId);
+      this.log(structuredLog("warn", "relay.chat_tokens_without_site_url", { stripped: rewritten.stripped }));
+    }
+    return rewritten.text.trim() ? rewritten.text : null;
   }
 
   /**

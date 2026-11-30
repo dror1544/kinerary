@@ -18,11 +18,16 @@
 // reached only through the runtime gateway. A caller that fails the key or the trip id is refused with no body. See
 // `registerInternalRoutes` below for the contract of each route.
 //
+// Blocks (S8): the companion's id-only tokens (shared/chat-blocks.js) become `blocks` when the relay stores or edits a companion row, and
+// only then. The tokens leave the text; what is stored is the text without them and the blocks beside it. A member's text is never
+// parsed, so a member cannot make a card, and a block is read back through the registry again before it is served.
+//
 // The author of a message is `req.user.username`. Nothing else in a request body is trusted: not the author, the kind,
 // the audience, the delivery state or the blocks. Text is stored exactly as written and served as JSON; a client must
 // render it as text.
 
 const express = require('express');
+const { parseBlocks, canonicalBlocks } = require('../shared/chat-blocks');
 
 const TEXT_MAX = 4000;
 const NONCE_MAX = 64;
@@ -193,8 +198,16 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
   const VISIBLE = "(@organizer = 1 OR audience = 'all')";
 
   function toRow(row, organizer) {
+    // Blocks belong to the companion's rows. Each is checked against the closed registry again on the way out, so a value that
+    // got into the column some other way is dropped here, not drawn.
     let blocks = null;
-    if (row.blocks) { try { blocks = JSON.parse(row.blocks); } catch { blocks = null; } }
+    if (row.blocks && row.author_kind === 'companion') {
+      try {
+        // Rebuilt, not passed through: only the registry's keys, each block once, at most MAX_BLOCKS (boundary review of S8, L1).
+        const valid = canonicalBlocks(JSON.parse(row.blocks));
+        blocks = valid.length ? valid : null;
+      } catch { blocks = null; }
+    }
     const out = {
       seq: row.seq, change_seq: row.change_seq, author_kind: row.author_kind, author: row.author, text: row.text,
       blocks, addressed: row.addressed, relay_state: row.relay_state, created_at: row.created_at,
@@ -315,7 +328,8 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
 //   POST  /state {seq, relay_state}   delivered -> answered|unanswered, pending -> expired; the same state again is a no-op; 409 else.
 //   POST  /messages {text, request_id, reply_to_seq?}   the companion's message: audience 'all' (said here, the column's default
 //                               is the restrictive one), relay_state 'local' (never pulled back). request_id is idempotent.
-//   PATCH /messages/<seq> {text}   edit a companion row; any other row is 404.
+//                               Recognised tokens ([[item:<uid>]] ...) are lifted into `blocks` and leave the stored text (S8).
+//   PATCH /messages/<seq> {text}   edit a companion row (its blocks are re-read from the new text); any other row is 404.
 //   POST  /typing {seconds}     0..10; the room's typing_until moves (the `chat` live resource wakes); 0 clears.
 function registerInternalRoutes(app, { db, internal, featureOn, waiters }) {
   const router = express.Router();
@@ -427,15 +441,18 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters }) {
     const replay = (row) => res.status(200).json({ seq: row.seq });
     const again = stored();
     if (again) return replay(again);
+    // The text was checked whole above; the tokens come out of what is stored. A message of nothing but tokens stores '' and its blocks.
+    const parsed = parseBlocks(text);
+    const blocksJson = parsed.blocks.length ? JSON.stringify(parsed.blocks) : null;
     let result;
     try {
       result = db.transaction(() => {
         const target = replyTo === null ? null : memberRow(replyTo);
         if (replyTo !== null && !target) return null;
         // audience is named here on purpose: the column's default is organizers-only, and this row is for the whole room.
-        const seq = db.prepare(`INSERT INTO chat_messages (author_kind, author, text, addressed, audience, client_nonce, relay_state, created_at)
-          VALUES ('companion', NULL, @text, 1, 'all', @id, 'local', @createdAt)`)
-          .run({ text, id, createdAt: new Date().toISOString() }).lastInsertRowid;
+        const seq = db.prepare(`INSERT INTO chat_messages (author_kind, author, text, blocks, addressed, audience, client_nonce, relay_state, created_at)
+          VALUES ('companion', NULL, @text, @blocks, 1, 'all', @id, 'local', @createdAt)`)
+          .run({ text: parsed.text, blocks: blocksJson, id, createdAt: new Date().toISOString() }).lastInsertRowid;
         if (target && target.relay_state === 'delivered') {
           db.prepare("UPDATE chat_messages SET relay_state = 'answered' WHERE seq = ? AND relay_state = 'delivered'").run(replyTo);
         }
@@ -454,7 +471,10 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters }) {
     const body = exactBody(req.body, ['text']);
     const text = body && companionText(body.text);
     if (!seq || !text) return bad(res);
-    const changed = db.prepare("UPDATE chat_messages SET text = ? WHERE seq = ? AND author_kind = 'companion'").run(text, seq).changes;
+    // An edit is parsed like the first write: a streamed answer is a send and then edits, and the last edit is what the room keeps.
+    const parsed = parseBlocks(text);
+    const changed = db.prepare("UPDATE chat_messages SET text = ?, blocks = ? WHERE seq = ? AND author_kind = 'companion'")
+      .run(parsed.text, parsed.blocks.length ? JSON.stringify(parsed.blocks) : null, seq).changes;
     if (!changed) return res.status(404).json({ error: 'not_found' });
     res.json({ seq });
   });

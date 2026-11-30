@@ -120,6 +120,20 @@ function safeCut(text: string, index: number): number {
   return code >= 0xdc00 && code <= 0xdfff ? index - 1 : index;
 }
 
+/** A companion token ([[item:<uid>]], [[action:call item:<uid>]]...). The cap is the registry's own: a token never reaches 104 characters. */
+const TOKEN_SPAN = /\[\[[^[\]\r\n]{1,100}\]\]/g;
+
+/** `cut` moved back to the start of the token it would fall inside, so a split never separates a token's halves (S8). */
+function outsideToken(text: string, cut: number): number {
+  const window = text.slice(0, cut + 104);
+  TOKEN_SPAN.lastIndex = 0;
+  for (let match = TOKEN_SPAN.exec(window); match; match = TOKEN_SPAN.exec(window)) {
+    if (match.index < cut && match.index + match[0].length > cut) return match.index > 0 ? match.index : cut;
+    if (match.index >= cut) break;
+  }
+  return cut;
+}
+
 /** Splits at a blank line, a newline, a space, or (last) the limit itself. Nothing is dropped. */
 export function splitForWeb(text: string, max: number = WEB_MESSAGE_LIMIT): string[] {
   const out: string[] = [];
@@ -128,7 +142,7 @@ export function splitForWeb(text: string, max: number = WEB_MESSAGE_LIMIT): stri
     const window = rest.slice(0, max);
     let cut = Math.max(window.lastIndexOf("\n\n"), window.lastIndexOf("\n"), window.lastIndexOf(" "));
     if (cut < max / 2) cut = max;
-    cut = safeCut(rest, cut);
+    cut = outsideToken(rest, safeCut(rest, cut));
     out.push(rest.slice(0, cut).trim());
     rest = rest.slice(cut).trim();
   }

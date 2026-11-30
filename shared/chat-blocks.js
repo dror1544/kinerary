@@ -1,0 +1,186 @@
+// The blocks a companion message can carry: a day, a plan item, a booking, and actions on them
+// (docs/specs/sprint-9/x-web-group-chat.md, slice S8; AC-28).
+//
+// The companion writes ID-ONLY tokens in its text:
+//
+//   [[day:2026-12-03]]   [[item:itm_ab12]]   [[booking:17]]
+//   [[action:<navigate|ride|call|open_booking|open_confirmation|show_day> <item|booking|day>:<id>]]
+//
+// A token never holds a URL, a phone number or HTML, and a token a message's author is not allowed to make is not a token:
+// the site calls `parseBlocks` for the companion's rows only (server/trip-chat.js), never for a member's text.
+//
+// CLOSED on purpose. A type, an action or a pairing that is not in the tables below, or an id that is not exactly what the
+// site's own address accepts (trip-web/src/deep-link.ts: a real calendar date, a uid of `[A-Za-z0-9_-]{1,64}`, a booking id
+// of `[1-9]\d{0,8}`), is not a block: the token stays in the text, byte for byte (fail safe). trip-web cannot import this
+// CommonJS file, so it re-validates with deep-link.ts; tests/chat-blocks.test.js and trip-web/src/chat-blocks.test.tsx hold
+// the two to the same accept/reject lists.
+//
+// CommonJS, like the other shared/ modules: the trip site (`require`) and the control plane's relay (`import`, through
+// chat-blocks.d.ts) read the same registry.
+
+const MAX_BLOCKS = 8; // per message; a ninth recognised token stays in the text
+
+const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const UID = /^[A-Za-z0-9_-]{1,64}$/;
+const BOOKING_ID = /^[1-9]\d{0,8}$/;
+
+function validDate(value) {
+  if (typeof value !== 'string') return false;
+  const match = DATE.exec(value);
+  if (!match) return false;
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  if (year < 1) return false;
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  // Round-trip: a day that overflowed its month (2026-02-30) comes back as another date.
+  return parsed.getUTCFullYear() === year && parsed.getUTCMonth() === month - 1 && parsed.getUTCDate() === day;
+}
+
+/** The kinds of thing a token can name, each with the test its id must pass. */
+const TARGET_TYPES = Object.freeze({
+  day: validDate,
+  item: (value) => typeof value === 'string' && UID.test(value),
+  booking: (value) => typeof value === 'string' && BOOKING_ID.test(value),
+});
+
+/** The actions, each with the kinds of target it may be aimed at. */
+const ACTIONS = Object.freeze({
+  navigate: Object.freeze(['item', 'booking']),
+  ride: Object.freeze(['item', 'booking']),
+  call: Object.freeze(['item', 'booking']),
+  open_booking: Object.freeze(['booking', 'item']),
+  open_confirmation: Object.freeze(['booking', 'item']),
+  show_day: Object.freeze(['day', 'item']),
+});
+
+const own = (table, key) => typeof key === 'string' && Object.prototype.hasOwnProperty.call(table, key);
+
+function validTarget(target) {
+  return Boolean(target) && typeof target === 'object' && own(TARGET_TYPES, target.type) && TARGET_TYPES[target.type](target.id);
+}
+
+/** True for a block exactly as `parseBlocks` writes it, and for nothing else (a stored block is read back through this). */
+function isValidBlock(block) {
+  if (!block || typeof block !== 'object') return false;
+  if (block.type === 'action') {
+    return own(ACTIONS, block.action) && validTarget(block.target) && ACTIONS[block.action].includes(block.target.type)
+      && block.id === block.target.id;
+  }
+  return own(TARGET_TYPES, block.type) && TARGET_TYPES[block.type](block.id) && block.action === undefined && block.target === undefined;
+}
+
+/** The block one token's inner text names, or null. Strict: lower case, one space in an action, nothing else. */
+function blockFromToken(inner) {
+  const colon = inner.indexOf(':');
+  if (colon < 1) return null;
+  const type = inner.slice(0, colon);
+  const rest = inner.slice(colon + 1);
+  if (type === 'action') {
+    const parts = rest.split(' ');
+    if (parts.length !== 2) return null;
+    const [action, targetText] = parts;
+    const split = targetText.indexOf(':');
+    if (split < 1) return null;
+    const target = { type: targetText.slice(0, split), id: targetText.slice(split + 1) };
+    const block = { type: 'action', action, id: target.id, target };
+    return isValidBlock(block) ? block : null;
+  }
+  const block = { type, id: rest };
+  return isValidBlock(block) ? block : null;
+}
+
+const sameBlock = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * Every RECOGNISED token in the text, in order: `{ start, end, block, repeat }`. A token past the MAX_BLOCKS cap is not listed (it
+ * stays text), and `repeat` marks a second occurrence of a block already listed. The one scanner the site (which lifts the tokens
+ * into `blocks`) and the relay (which rewrites them into links for Telegram and WhatsApp) both read, so they never disagree about
+ * what a token is.
+ */
+function scanTokens(text) {
+  if (typeof text !== 'string') return [];
+  const found = [];
+  const seen = [];
+  const pattern = /\[\[([^[\]\r\n]{1,100})\]\]/g;
+  let match;
+  while ((match = pattern.exec(text)) !== null) {
+    const block = blockFromToken(match[1]);
+    if (!block) continue;
+    const repeat = seen.some((other) => sameBlock(other, block));
+    if (!repeat && seen.length >= MAX_BLOCKS) continue;
+    if (!repeat) seen.push(block);
+    found.push({ start: match.index, end: match.index + match[0].length, block, repeat });
+  }
+  return found;
+}
+
+/**
+ * `{ text, blocks }`. `blocks` are the recognised tokens, in order, each once, at most MAX_BLOCKS. `text` is the input with
+ * those tokens taken out and the spaces they leave tidied; a token that is not recognised (and a recognised one past the cap)
+ * stays exactly as written, and when nothing is recognised `text` is the input, unchanged. Never throws.
+ */
+function parseBlocks(text) {
+  if (typeof text !== 'string') return { text: '', blocks: [] };
+  const found = scanTokens(text);
+  const blocks = found.filter((token) => !token.repeat).map((token) => token.block);
+  const removed = found;
+  if (!removed.length) return { text, blocks };
+
+  let out = '';
+  let last = 0;
+  for (const token of removed) {
+    out += text.slice(last, token.start);
+    last = token.end;
+    const spaceBefore = /[ \t]$/.test(out);
+    out = out.replace(/[ \t]+$/, '');
+    const spaceAfter = /^[ \t]*/.exec(text.slice(last))[0].length;
+    last += spaceAfter;
+    const prev = out[out.length - 1];
+    const next = text[last];
+    const edge = prev === undefined || prev === '\n' || next === undefined || next === '\n' || /[.,;:!?)\]]/.test(next);
+    if (!edge && (spaceBefore || spaceAfter)) out += ' ';
+  }
+  out += text.slice(last);
+  return { text: out.replace(/\n{3,}/g, '\n\n').trim(), blocks };
+}
+
+/**
+ * The site address (a hash, as trip-web/src/deep-link.ts `hrefFor` writes it) of the place a block opens: a day, an item or a
+ * booking. An action opens its target's place (for `open_booking` / `open_confirmation` / `show_day` aimed at an item, the
+ * item: only the viewer's own data knows its booking or its day). Null for anything `isValidBlock` refuses.
+ */
+function hashFor(block) {
+  if (!isValidBlock(block)) return null;
+  const place = block.type === 'action' ? block.target : block;
+  if (place.type === 'day') return `#/plan/${place.id}`;
+  if (place.type === 'item') return `#/plan/item/${encodeURIComponent(place.id)}`;
+  return `#/bookings/${place.id}`;
+}
+
+/**
+ * A fresh copy of a valid block with only the registry's keys, or null (boundary review of S8, L1). What is served is always
+ * rebuilt from these keys, so a value that reached the column some other way cannot carry extra properties out.
+ */
+function canonicalBlock(block) {
+  if (!isValidBlock(block)) return null;
+  if (block.type === 'action') {
+    return { type: 'action', action: block.action, id: block.id, target: { type: block.target.type, id: block.target.id } };
+  }
+  return { type: block.type, id: block.id };
+}
+
+/** Stored blocks as served: canonical, each once, at most MAX_BLOCKS. Anything else becomes []. */
+function canonicalBlocks(list) {
+  if (!Array.isArray(list)) return [];
+  const out = []; const seen = new Set();
+  for (const item of list) {
+    const block = canonicalBlock(item);
+    if (!block) continue;
+    const key = JSON.stringify(block);
+    if (seen.has(key)) continue;
+    seen.add(key); out.push(block);
+    if (out.length >= MAX_BLOCKS) break;
+  }
+  return out;
+}
+
+module.exports = { canonicalBlock, canonicalBlocks, MAX_BLOCKS, TARGET_TYPES, ACTIONS, scanTokens, parseBlocks, isValidBlock, hashFor, validDate };

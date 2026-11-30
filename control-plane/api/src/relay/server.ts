@@ -32,7 +32,7 @@ import { resolveOperatorNoticesChatId } from "../operator-chats.js";
 import type { SignupConfig } from "../signup.js";
 import { RelayConnector } from "./connector.js";
 import { gatewayKeyMasterProblem, type GatewayKeyMode } from "./protocol.js";
-import { renewCompanionConversation, resolveTripPerson, setCompanionExpectsReply, tripLanguage } from "../chat-router.js";
+import { companionIntroFacts, renewCompanionConversation, resolveTripPerson, setCompanionExpectsReply, tripLanguage } from "../chat-router.js";
 import { outboundScopeOptions } from "./outbound-scope.js";
 import { sayForChat,
   agentAlreadySpokeThisTurn,
@@ -625,6 +625,12 @@ async function main(): Promise<void> {
           },
           // The language of the relay's own reply to `/new` (start-fresh.ts); English if the lookup fails.
           languageOf: (tripId: string) => tripLanguage(runtime.db!, tripId),
+          // The trip site's address, for the links a Telegram or WhatsApp message gets in place of the companion's tokens (S8).
+          // The same field the group intro and /help read; nothing else is ever used as a host.
+          siteUrlOf: async (tripId: string) => {
+            const facts = await companionIntroFacts(runtime.db!, tripId);
+            return typeof facts?.private_url === "string" ? facts.private_url : null;
+          },
         }
       : {}),
   });

@@ -220,6 +220,9 @@ describe("the gate's web wording", () => {
     assert.ok(mark.includes(`Never reply with ${SILENCE_SENTINEL}`));
     assert.match(mark, /website's chat room/);
     assert.ok(!/Telegram/.test(mark), "it does not say Telegram");
+    // S8: it says the room draws cards from id-only tokens, and never to write a URL, address or phone number instead.
+    assert.match(mark, /\[\[item:<uid>\]\]/);
+    assert.match(mark, /never a URL, address or phone number/);
     // the other platforms' marks are what they were
     assert.match(addressedMark("kin_bot"), /In Telegram you are @kin_bot\./);
     assert.match(addressedMark(undefined, "whatsapp"), /WhatsApp/);

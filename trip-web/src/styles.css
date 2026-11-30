@@ -1613,8 +1613,84 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .chat-notice { margin: 0 0 8px; color: #b42318; font-size: 12px; font-weight: 700; }
 .video-layout .chat-fab:focus-visible, .video-layout .chat-x:focus-visible, .video-layout .chat-send:focus-visible, .video-layout .chat-ask:focus-visible, .video-layout .chat-earlier:focus-visible, .video-layout .chat-link:focus-visible, .video-layout .chat-jump:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
 
+
+/* Blocks (S8): the companion's cards and action buttons, built from the viewer's own data (chat-blocks.tsx). The rows are the Plan
+   page's own DayRow, smaller. */
+.video-layout .chat-blocks { display: grid; gap: 8px; margin-top: 9px; }
+.video-layout .chat-card {
+  overflow: hidden;
+  color: var(--kit-ink);
+  border: 1px solid var(--chat-glass-edge);
+  border-radius: 14px;
+  background: var(--chat-glass);
+  box-shadow: 0 14px 34px rgba(16, 38, 58, .13);
+}
+.video-layout .chat-card-head { margin: 0; padding: 9px 11px 3px; font-size: 13px; }
+.video-layout .chat-card-empty, .video-layout .chat-card-more { margin: 0; padding: 6px 11px; color: var(--kit-ink-soft); font-size: 12px; }
+.video-layout .chat-card .day-row { grid-template-columns: 52px minmax(0, 1fr) auto; gap: 8px; padding: 8px 11px; font-size: 13px; }
+.video-layout .chat-card .day-row:first-child { border-top: 0; }
+.video-layout .chat-card .day-row-title { font-size: 14px; }
+.video-layout .chat-card .go-chip { min-width: 0; min-height: 32px; padding-inline: 10px; }
+.video-layout .chat-card-link {
+  display: block;
+  padding: 8px 11px;
+  border-top: 1px solid var(--kit-line);
+  color: var(--chat-deep);
+  background: rgba(14, 143, 134, .07);
+  font-size: 12px;
+  font-weight: 800;
+  text-decoration: none;
+}
+.video-layout .chat-booking { display: flex; align-items: center; gap: 10px; padding: 9px 11px; }
+.video-layout .chat-booking-icon { font-size: 20px; }
+.video-layout .chat-booking-main { display: grid; min-width: 0; font-size: 13px; }
+.video-layout .chat-booking-main b { overflow-wrap: anywhere; }
+.video-layout .chat-booking-main small { color: var(--kit-ink-soft); font-size: 12px; }
+.video-layout .chat-acts { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.video-layout .chat-pill-action, .video-layout .chat-acts .document-action button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  padding: 5px 11px;
+  color: var(--chat-deep);
+  border: 1.5px solid var(--chat-deep);
+  border-radius: 999px;
+  background: #fff;
+  font: 800 12px/1 var(--kit-font-body);
+  text-decoration: none;
+  cursor: pointer;
+}
+.video-layout .chat-pill-action:focus-visible, .video-layout .chat-card-link:focus-visible, .video-layout .chat-acts .document-action button:focus-visible,
+.video-layout .chat-pill-main:focus-visible, .video-layout .chat-pill-x:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
+
+/* Folded (a phone): a card opened a place in the page, so the sheet slides off and a small glass bar stands in for it. The panel stays
+   mounted (the thread keeps its scroll); hidden, it is out of the tab order and the reading order. */
+.video-layout .chat-panel.is-folded { transform: translateY(110%); visibility: hidden; pointer-events: none; animation: none; transition: transform 200ms ease-in, visibility 0s linear 200ms; }
+.video-layout .chat-pill {
+  position: fixed;
+  z-index: 31;
+  inset-inline: 16px;
+  inset-block-end: calc(var(--chat-nav) + 10px);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid rgba(255, 255, 255, .78);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .92);
+  box-shadow: 0 20px 50px rgba(16, 38, 58, .2);
+  backdrop-filter: blur(16px);
+}
+.video-layout .chat-pill-main { display: flex; flex: 1; align-items: center; gap: 10px; min-width: 0; padding: 5px 8px; border: 0; border-radius: 999px; color: var(--kit-ink); background: none; font-weight: 700; text-align: start; cursor: pointer; }
+.video-layout .chat-pill-main .chat-av { flex: none; margin: 0; }
+.video-layout .chat-pill-line { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.video-layout .chat-pill-main em { flex: none; color: var(--chat-deep); font-size: 12px; font-style: normal; font-weight: 800; }
+.video-layout .chat-pill-x { display: grid; place-items: center; flex: none; width: 36px; height: 36px; border: 0; border-radius: 50%; color: var(--kit-ink-soft); background: none; cursor: pointer; }
+
 @media (prefers-reduced-motion: reduce) {
   .video-layout .chat-fab { transition: none; }
+  .video-layout .chat-panel.is-folded { transition: none; }
   .video-layout .chat-panel { animation: none; }
   .video-layout .chat-msg.is-linked .chat-bubble { animation: none; }
 }

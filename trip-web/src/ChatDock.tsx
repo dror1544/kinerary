@@ -3,13 +3,16 @@
 //
 // Mounted by App only for a signed-in member of a trip whose `web_chat` switch is on; it renders nothing until the room has
 // loaded, and nothing at all when the server says the switch is off (409 feature_off), so a failure is a missing button,
-// never a half-built one. A message's text is drawn as text and never as markup; `blocks` (cards, actions) are slice S8.
+// never a half-built one. A message's text is drawn as text and never as markup; the companion's `blocks` (cards, actions: chat-blocks.tsx, S8) are drawn from the
+// viewer's own data, and a card that opens a place folds the dock to a small bar on a phone.
 //
 // The button never hides the page (D6): the page reserves room under its last content for it (styles.css, `.has-chat`),
 // it shrinks and fades while the page scrolls and returns 600 ms after, and the new-message card goes away on scroll.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { ArrowDown, ArrowUp, MessageCircle, X } from "lucide-react";
 import type { ChatRow } from "./chat-api";
+import { ChatBlocks } from "./chat-blocks";
+import type { DeepLink } from "./deep-link";
 import { useChatRoom, type Outgoing } from "./chat-room";
 
 type Lang = "he" | "en";
@@ -28,6 +31,8 @@ export type ChatDockProps = {
   focusSeq?: number;
   /** Told whether the button is on the page, so the page reserves room for it only then. */
   onPresent?: (present: boolean) => void;
+  /** A card or action in a companion message asks to open a place in the site (App's own openers). On a phone the dock then folds. */
+  onOpenPlace?: (link: DeepLink) => void;
 };
 
 export const PEEK_MS = 5000;
@@ -73,7 +78,7 @@ type Shown =
   | { key: string; kind: "row"; row: ChatRow }
   | { key: string; kind: "outgoing"; entry: Outgoing };
 
-export default function ChatDock({ lang, me, participants = [], companionName, open, onOpenChange, focusSeq, onPresent }: ChatDockProps) {
+export default function ChatDock({ lang, me, participants = [], companionName, open, onOpenChange, focusSeq, onPresent, onOpenPlace }: ChatDockProps) {
   const room = useChatRoom({ enabled: true, me });
   const state = room.state;
   const present = Boolean(state);
@@ -238,6 +243,28 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     if (far && event.type === "pointerup") close();
   };
 
+  // ── folding to the small bar (a phone) ─────────────────────────────────────────────────────────────────────────
+  // A card in the companion's message opens a place in the site. On a phone the sheet covers the page, so it folds to a small bar
+  // (the companion, the first line of the message, "Back to chat") and the place is visible; the panel stays MOUNTED, slid off the
+  // screen, so the thread keeps its scroll and its drafts. A tap on the bar unfolds it by state, never through the address (a chat
+  // address would pull the page back to Today). On desktop the dock stays open and the page changes beside it.
+  const [folded, setFolded] = useState<{ seq: number; line: string } | null>(null);
+  useEffect(() => { if (!open) setFolded(null); }, [open]);
+  const openPlace = useCallback((link: DeepLink, row: ChatRow) => {
+    onOpenPlace?.(link);
+    if (isDesktop() === false) {
+      setFolded({ seq: row.seq, line: row.text.split(/\r?\n/).find((part) => part.trim()) ?? "" });
+    }
+  }, [onOpenPlace]);
+  const unfold = () => {
+    const seq = folded?.seq;
+    setFolded(null);
+    window.requestAnimationFrame(() => {
+      if (seq) document.getElementById(`chat-msg-${seq}`)?.scrollIntoView({ block: "center" });
+      panel.current?.focus({ preventScroll: true });
+    });
+  };
+
   // ── the composer ────────────────────────────────────────────────────────────────────────────────────────────
   const [draft, setDraft] = useState("");
   const [ask, setAsk] = useState(true); // D3: starts on; off means the family only
@@ -307,7 +334,8 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
           <div className="chat-bubble">
             {!mine && !system && name ? <small className="chat-from">{name}</small> : null}
             {row.audience && row.audience !== "all" ? <small className="chat-from chat-organizers">{copy(lang, "Only organizers see this", "רק מארגנים רואים את זה")}</small> : null}
-            <p className="chat-text" dir="auto">{row.text}</p>
+            {row.text ? <p className="chat-text" dir="auto">{row.text}</p> : null}
+            {row.blocks.length ? <ChatBlocks blocks={row.blocks} lang={lang} onOpen={(link) => openPlace(link, row)} /> : null}
             {stamp.time ? <span className="chat-time"><bdi dir="ltr">{stamp.time}</bdi></span> : null}
           </div>
         </div>
@@ -356,8 +384,9 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
       ) : null}
       {open ? (
         <>
-          <div className="chat-dim" aria-hidden="true" onClick={close} />
-          <section ref={panel} tabIndex={-1} role="dialog" aria-label={label} className="chat-panel"
+          {folded ? null : <div className="chat-dim" aria-hidden="true" onClick={close} />}
+          <section ref={panel} tabIndex={-1} role="dialog" aria-label={label} className={`chat-panel${folded ? " is-folded" : ""}`}
+            aria-hidden={folded ? true : undefined}
             style={pulled ? { transform: `translateY(${pulled}px)`, transition: "none" } : undefined}>
             <header className="chat-head" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={endPull} onPointerCancel={endPull}>
               <span className="chat-grab" aria-hidden="true" />
@@ -397,6 +426,16 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
               </div>
             </form>
           </section>
+          {folded ? (
+            <div className="chat-pill" role="group" aria-label={label}>
+              <button type="button" className="chat-pill-main" onClick={unfold}>
+                <span className="chat-av bot" aria-hidden="true">{initials(companionName || "?")}</span>
+                <span className="chat-pill-line" dir="auto">{folded.line || companionName}</span>
+                <em>{copy(lang, "Back to chat", "חזרה לצ'אט")}</em>
+              </button>
+              <button type="button" className="chat-pill-x" aria-label={copy(lang, "Close chat", "סגירת הצ'אט")} onClick={close}><X size={16} aria-hidden="true" /></button>
+            </div>
+          ) : null}
         </>
       ) : null}
     </>
