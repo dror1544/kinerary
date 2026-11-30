@@ -133,6 +133,79 @@ export function newNonce(): string {
   return `w-${id}`.slice(0, 64); // the server's pattern: [A-Za-z0-9_.:-]{1,64}
 }
 
+// ── The organizer layer (slice S9) ───────────────────────────────────────────────────────────────────────────────────────
+// What needs an organizer, as GET /api/chat/organizer derives it (server/trip-chat.js). It is never part of the room: no row, no
+// seq, no cursor. A member's browser never calls it (the strip asks only for a signed-in organizer, and the server refuses anyone
+// else with 403). Everything is read through a closed shape: an item of a kind this file does not know is dropped, and the browser
+// builds each Approve path itself from the kind and an id it has checked, so the server never hands the page a URL.
+
+export type OrganizerItem =
+  | { kind: "draft_booking"; id: number; name: string; type: string }
+  | { kind: "plan_change"; target: "item"; id: number; phaseId: string; label: string; fields: string[] }
+  | { kind: "plan_change"; target: "booking"; id: number; label: string; fields: string[] }
+  | { kind: "unanswered"; seq: number; author: string | null; text: string; state: "unanswered" | "expired"; createdAt: string };
+
+export type CompanionStatus = "connected" | "disconnected" | "unknown";
+export type OrganizerState = { items: OrganizerItem[]; companion: CompanionStatus; lastPullAt: string | null };
+
+const PHASE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const FIELD_NAME = /^[a-z_]{1,32}$/;
+const rowId = (value: unknown) => (typeof value === "number" && Number.isSafeInteger(value) && value >= 1 ? value : null);
+const clipText = (value: unknown, max: number) => (typeof value === "string" ? value.slice(0, max) : "");
+
+export function readOrganizerItem(raw: unknown): OrganizerItem | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Record<string, unknown>;
+  if (item.kind === "draft_booking") {
+    const id = rowId(item.id);
+    return id ? { kind: "draft_booking", id, name: clipText(item.name, 160), type: clipText(item.type, 32) } : null;
+  }
+  if (item.kind === "plan_change") {
+    const id = rowId(item.id);
+    if (!id) return null;
+    const fields = Array.isArray(item.fields) ? item.fields.filter((f): f is string => typeof f === "string" && FIELD_NAME.test(f)).slice(0, 12) : [];
+    if (item.target === "item") {
+      return typeof item.phase_id === "string" && PHASE_ID.test(item.phase_id)
+        ? { kind: "plan_change", target: "item", id, phaseId: item.phase_id, label: clipText(item.label, 160), fields } : null;
+    }
+    if (item.target === "booking") return { kind: "plan_change", target: "booking", id, label: clipText(item.label, 160), fields };
+    return null;
+  }
+  if (item.kind === "unanswered") {
+    const seq = rowId(item.seq);
+    return seq ? {
+      kind: "unanswered", seq, author: typeof item.author === "string" ? item.author : null, text: clipText(item.text, 200),
+      state: item.state === "unanswered" ? "unanswered" : "expired", createdAt: clipText(item.created_at, 40),
+    } : null;
+  }
+  return null; // a kind nobody here knows is not drawn
+}
+
+export async function getChatOrganizer(): Promise<OrganizerState> {
+  const body = ((await api<unknown>("/api/chat/organizer")) ?? {}) as Record<string, unknown>;
+  const companion = (body.companion && typeof body.companion === "object" ? body.companion : {}) as Record<string, unknown>;
+  return {
+    items: (Array.isArray(body.items) ? body.items : []).flatMap((raw) => { const item = readOrganizerItem(raw); return item ? [item] : []; }),
+    // Anything but a plain "connected" or "unknown" reads as not connected.
+    companion: companion.status === "connected" || companion.status === "unknown" ? companion.status : "disconnected",
+    lastPullAt: typeof companion.last_pull_at === "string" ? companion.last_pull_at : null,
+  };
+}
+
+/** Where Approve goes: the organizer routes that already exist, never a path the server sent. */
+export function approvePath(item: OrganizerItem): string | null {
+  if (item.kind === "draft_booking") return `/api/bookings/${item.id}/approve`;
+  if (item.kind === "plan_change" && item.target === "item") return `/api/phases/${encodeURIComponent(item.phaseId)}/plan/${item.id}/accept-seed`;
+  if (item.kind === "plan_change") return `/api/bookings/${item.id}/accept-seed`;
+  return null;
+}
+
+export async function approveOrganizerItem(item: OrganizerItem): Promise<void> {
+  const path = approvePath(item);
+  if (!path) throw new Error("Nothing to approve");
+  await api<unknown>(path, { method: "POST" });
+}
+
 /**
  * One file to the room (S7). XMLHttpRequest, because `fetch` cannot report how much of an upload has gone. The server decides what the
  * file is and whether it may stay: a refusal comes back as an ApiError whose message is the server's code (`file_too_large`,

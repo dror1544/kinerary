@@ -645,6 +645,7 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     res.json({ ok: true, unread: unread(username, organizer) });
   });
 
+  registerOrganizerRoute(router, { db, isOrganizer });
   app.use('/api/chat', authRequired, router);
   registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir, attachmentsReady });
 }
@@ -717,6 +718,7 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
     const after = req.query.after === undefined ? 0 : queryInt(req.query.after);
     const wait = req.query.wait === undefined ? 0 : queryInt(req.query.wait);
     if (after === null || wait === null || wait > PENDING_WAIT_MAX_SECONDS) return bad(res);
+    notePull(db); // the relay reached us (S9: the organizer strip's "companion connected"); after the exchange key, never before
     // At most PENDING_MAX_HELD polls held at once (boundary review of S5, F3). The relay holds one per trip; more is a fault.
     if (wait > 0 && waiters.size >= PENDING_MAX_HELD) { res.setHeader('Retry-After', '5'); return res.status(429).json({ error: 'too_many_polls' }); }
     const deadline = Date.now() + wait * 1000;
@@ -861,4 +863,99 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
   app.use('/api/internal/control-plane/chat', refusingWithoutBody(internal), router);
 }
 
-module.exports = { CHAT_MIGRATIONS, createSchema, registerRoutes, inflightGate, UPLOAD_INFLIGHT_PER_MEMBER, UPLOAD_INFLIGHT_PER_SITE, sweepChat, sweepLocations, sweepUploads, sniffAttachment, cleanFilename, readLocation, ATTACHMENT_MAX_BYTES, LOCATION_KEEP_MS, TEXT_MAX, COMPANION_TEXT_MAX, PENDING_MAX_BYTES, PENDING_MAX_HELD, PAGE_MAX, CHANGES_MAX, POST_LIMIT };
+// ── The organizer layer (S9, decision D4) ────────────────────────────────────────────────────────────────────────────────
+// What needs an organizer, DERIVED on each request from rows that already exist. Nothing here is written into chat_messages: an
+// organizer-only row in the room would give a member the room-wide `seq`/`change_seq` and the `chat` revision to count it by
+// (S3 boundary review F2) and would need a tombstone to be withdrawn (F4). A derived list has neither, and a member's routes are
+// not touched. The list is served by one route on the member router, so it inherits the session, the `web_chat` switch and the
+// agent refusal, and then checks `isOrganizer` itself: `authRequired` alone is not an organizer check.
+//
+//   GET /api/chat/organizer ->
+//     { items: [
+//         { kind: 'draft_booking', id, name, type, phase },                      Approve = POST /api/bookings/:id/approve
+//         { kind: 'plan_change', target: 'item', id, phase_id, label, fields },  Approve = POST /api/phases/:phase_id/plan/:id/accept-seed
+//         { kind: 'plan_change', target: 'booking', id, label, fields },         Approve = POST /api/bookings/:id/accept-seed
+//         { kind: 'unanswered', seq, author, text, state, created_at } ],        an addressed question the companion did not answer
+//       companion: { status: 'connected' | 'disconnected' | 'unknown', last_pull_at } }
+// The Approve routes are the organizer routes that already exist; the browser builds each path from kind, target and id, and the
+// server serves no URL. `fields` are NAMES of what the trip file changed, never its values (a pin or a note is not repeated).
+const ORGANIZER_LIST_MAX = 20;
+const UNANSWERED_WINDOW_MS = 24 * 60 * 60_000;
+const LABEL_MAX = 160;
+const TEXT_PREVIEW_MAX = 200;
+// The relay holds a poll up to 25 s and asks again at once, so a pull in the last minute means it is there. A site that has just
+// started has not been asked yet: that is `unknown`, not `disconnected`, for a minute and a half.
+const COMPANION_FRESH_MS = 60_000;
+const COMPANION_GRACE_MS = 90_000;
+
+// Per database, in memory: a poll must not write to the room (a write wakes the `chat` revision for every member's browser).
+const pulses = new WeakMap();
+function pulseOf(db) {
+  let pulse = pulses.get(db);
+  if (!pulse) { pulse = { bootAt: Date.now(), lastPullAt: 0 }; pulses.set(db, pulse); }
+  return pulse;
+}
+function notePull(db) { pulseOf(db).lastPullAt = Date.now(); }
+// Fails toward "not connected": only a recent pull is `connected`, and only a site that is still new says `unknown`.
+function companionStatus(pulse, now) {
+  if (!pulse) return { status: 'disconnected', last_pull_at: null };
+  const last = pulse.lastPullAt ? new Date(pulse.lastPullAt).toISOString() : null;
+  if (pulse.lastPullAt && now - pulse.lastPullAt < COMPANION_FRESH_MS) return { status: 'connected', last_pull_at: last };
+  if (!pulse.lastPullAt && now - pulse.bootAt < COMPANION_GRACE_MS) return { status: 'unknown', last_pull_at: null };
+  return { status: 'disconnected', last_pull_at: last };
+}
+
+const clip = (value, max) => {
+  const text = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+};
+
+function registerOrganizerRoute(router, { db, isOrganizer }) {
+  const seedReconcile = require('./seed-reconcile');
+  pulseOf(db); // the site's start is stamped HERE, at registration, not at the first organizer request: the grace period counts from boot
+  const only = (fields, allowed) => Object.keys(fields || {}).filter((f) => allowed.includes(f)).sort();
+
+  router.get('/organizer', (req, res) => {
+    if (!isOrganizer(req)) return res.status(403).json({ error: 'organizer_only' });
+    const items = [];
+
+    for (const b of db.prepare(`SELECT id, phase, type, name FROM bookings WHERE review_status = 'draft' AND retired_at IS NULL
+      ORDER BY id LIMIT ${ORGANIZER_LIST_MAX}`).all()) {
+      items.push({ kind: 'draft_booking', id: b.id, name: clip(b.name, LABEL_MAX), type: b.type, phase: b.phase });
+    }
+
+    // The trip file changed something a person edited (#382). A row the file DROPPED has no Approve (the plan route answers 409
+    // for it and the booking one retires the row), so it stays on the Plan and Bookings pages.
+    for (const r of db.prepare(`SELECT id, phase_id, text_en, text_he, seed_pending FROM phase_plan_items
+      WHERE config_ref IS NOT NULL AND seed_pending IS NOT NULL AND COALESCE(seed_removed, 0) = 0 ORDER BY id LIMIT ${ORGANIZER_LIST_MAX}`).all()) {
+      const fields = only(seedReconcile.flagView(r.seed_pending), seedReconcile.PLAN_FIELDS);
+      if (fields.length) items.push({ kind: 'plan_change', target: 'item', id: r.id, phase_id: r.phase_id, label: clip(r.text_en || r.text_he, LABEL_MAX), fields });
+    }
+    for (const r of db.prepare(`SELECT id, name, seed_pending FROM bookings
+      WHERE seed_key IS NOT NULL AND retired_at IS NULL AND seed_pending IS NOT NULL AND COALESCE(seed_removed, 0) = 0
+      ORDER BY id LIMIT ${ORGANIZER_LIST_MAX}`).all()) {
+      const fields = only(seedReconcile.flagView(r.seed_pending), seedReconcile.BOOKING_FIELDS);
+      if (fields.length) items.push({ kind: 'plan_change', target: 'booking', id: r.id, label: clip(r.name, LABEL_MAX), fields });
+    }
+
+    // Addressed questions for the whole room, from the last 24 h, that the companion did not answer. A pending row past ten minutes
+    // is read as `expired` here: the relay's sweep only runs when it calls in, which is exactly when it is not there.
+    // Read-only: a GET never updates a row (an update would move the `chat` revision).
+    const now = Date.now();
+    const stale = new Date(now - PENDING_EXPIRES_MS).toISOString();
+    const since = new Date(now - UNANSWERED_WINDOW_MS).toISOString();
+    for (const m of db.prepare(`SELECT seq, author, text, relay_state, created_at FROM chat_messages
+      WHERE author_kind = 'member' AND audience = 'all' AND addressed = 1 AND created_at >= @since
+        AND (relay_state IN ('unanswered', 'expired') OR (relay_state = 'pending' AND created_at < @stale))
+      ORDER BY seq DESC LIMIT ${ORGANIZER_LIST_MAX}`).all({ since, stale })) {
+      items.push({ kind: 'unanswered', seq: m.seq, author: m.author, text: clip(m.text, TEXT_PREVIEW_MAX),
+        state: m.relay_state === 'unanswered' ? 'unanswered' : 'expired', created_at: m.created_at });
+    }
+
+    res.json({ items, companion: companionStatus(pulseOf(db), now) });
+  });
+}
+
+module.exports = {
+  registerOrganizerRoute, pulseOf, COMPANION_FRESH_MS, COMPANION_GRACE_MS, companionStatus, CHAT_MIGRATIONS, createSchema, registerRoutes, TEXT_MAX, COMPANION_TEXT_MAX, PENDING_MAX_BYTES, PENDING_MAX_HELD, PAGE_MAX, CHANGES_MAX, POST_LIMIT, inflightGate, UPLOAD_INFLIGHT_PER_MEMBER, UPLOAD_INFLIGHT_PER_SITE, sweepChat, sweepLocations, sweepUploads, sniffAttachment, cleanFilename, readLocation, ATTACHMENT_MAX_BYTES, LOCATION_KEEP_MS,
+};

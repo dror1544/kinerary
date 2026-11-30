@@ -14,6 +14,7 @@ import type { ChatRow } from "./chat-api";
 import { AttachButton, ComposerFiles, MessageFiles, useComposerFiles } from "./chat-attachments";
 import { ChatBlocks } from "./chat-blocks";
 import { LocationSwitch, useLocationSwitch } from "./chat-location-switch";
+import ChatOrganizerStrip from "./ChatOrganizerStrip";
 import type { DeepLink } from "./deep-link";
 import { useChatRoom, type Outgoing } from "./chat-room";
 
@@ -423,6 +424,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
             {behind && !atBottom ? (
               <button type="button" className="chat-jump" onClick={toEnd}><ArrowDown size={14} aria-hidden="true" />{copy(lang, "New messages", "הודעות חדשות")}</button>
             ) : null}
+            <ChatOrganizerStrip lang={lang} nameOf={nameOf} companionName={companionName} />
             <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); submit(); }}>
               {slow ? <p className="chat-notice" role="status">{copy(lang, "Too many messages. Wait a moment and try again.", "יותר מדי הודעות. המתינו רגע ונסו שוב.")}</p> : null}
               <ComposerFiles lang={lang} items={files.items} onRemove={files.remove} />
