@@ -1311,3 +1311,311 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .trip-logo-preview { width: 64px; height: 64px; object-fit: contain; border-radius: 12px; padding: 5px; background: rgba(14, 143, 134, .08); }
 .video-layout .trip-logo-note, .video-layout .trip-logo-hint { margin: 0; color: var(--kit-ink-soft); }
 .video-layout .trip-logo-hint { font-size: .85rem; }
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   The trip chat (docs/specs/sprint-9/x-web-group-chat.md, slice S3). "A with the glass cards of B" (D1): a sheet over the
+   page on a phone, a panel docked at the trailing side from 881px (the site's own breakpoint is max-width: 880px); the
+   landscape in the header; messages as soft glass cards. Logical properties only, so Hebrew mirrors without a second
+   sheet (AC-13) — the test in ChatDock.test.tsx reads this block and fails on a physical one. Every selector hangs off
+   `chat-`: nothing here styles a class the rest of the site uses.
+   ═══════════════════════════════════════════════════════════════════════════ */
+/* chat:start */
+.video-layout {
+  --chat-w: 360px;
+  --chat-deep: var(--go-chip-bg, #0b6f68);
+  --chat-glass: rgba(255, 255, 255, .88);
+  --chat-glass-edge: rgba(255, 255, 255, .9);
+  --chat-nav: calc(64px + 12px + env(safe-area-inset-bottom, 0px)); /* the bottom bar's top edge */
+}
+
+/* The button: above the bar (z 20) and the toast (z 21), below the menu drawer (z 40) and the dock (z 30). It is 56px and
+   sits 14px above the bar, so the page reserves room under its last content (D6, below). */
+.video-layout .chat-fab {
+  position: fixed;
+  z-index: 25;
+  inset-inline-end: 16px;
+  inset-block-end: calc(var(--chat-nav) + 14px);
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  border: 0;
+  border-radius: 50%;
+  color: #fff;
+  background: var(--chat-deep);
+  box-shadow: 0 14px 30px rgba(11, 111, 104, .38);
+  cursor: pointer;
+  transition: transform 180ms ease, opacity 180ms ease;
+}
+.video-layout .chat-fab[hidden] { display: none; }
+/* While the page scrolls the button steps back; it returns 600 ms after the last scroll (ChatDock.tsx RETURN_MS). */
+.video-layout .chat-fab.is-scrolling { transform: scale(.55); opacity: .4; }
+.video-layout .chat-fab-badge {
+  position: absolute;
+  inset-block-start: -3px;
+  inset-inline-end: -3px;
+  display: grid;
+  place-items: center;
+  min-width: 21px;
+  height: 21px;
+  padding-inline: 5px;
+  border: 2px solid #fff;
+  border-radius: 999px;
+  color: var(--kit-ink); /* white on coral is below 4.5:1 (the site's own rule for change badges) */
+  background: var(--kit-coral);
+  font-size: 11px;
+  font-weight: 800;
+}
+/* The new-message card: a glass card above the button for five seconds; it goes the moment the page scrolls. */
+.video-layout .chat-peek {
+  position: fixed;
+  z-index: 25;
+  inset-inline-end: 16px;
+  inset-block-end: calc(var(--chat-nav) + 14px + 56px + 10px);
+  display: grid;
+  gap: 2px;
+  max-width: min(250px, calc(100vw - 32px));
+  padding: 11px 15px;
+  border: 1px solid rgba(255, 255, 255, .78);
+  border-radius: 18px;
+  border-end-end-radius: 5px;
+  color: var(--kit-ink);
+  background: var(--chat-glass);
+  box-shadow: 0 20px 50px rgba(16, 38, 58, .18);
+  backdrop-filter: blur(16px);
+  font-weight: 700;
+  cursor: pointer;
+}
+.video-layout .chat-peek small { color: var(--chat-deep); font-size: 10px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; }
+.video-layout .chat-peek span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* D6: the page keeps room under its last content for the button, and the bar's scroll clearance grows with it. A phone
+   only: on a wide screen the button sits in the corner, below the 100px the page already keeps. The toast gives the
+   button's width back to it. */
+@media (max-width: 880px) {
+  .video-layout.modern-trip-app.has-chat { --chat-reserve: 64px; padding-block-end: calc(64px + 12px + 24px + env(safe-area-inset-bottom, 0px) + var(--chat-reserve)); }
+  html:has(.video-layout.has-chat) { scroll-padding-block-end: calc(64px + 12px + 24px + env(safe-area-inset-bottom, 0px) + 64px); }
+  .video-layout.has-chat h2, .video-layout.has-chat h3 { scroll-margin-block-end: calc(64px + 12px + 24px + env(safe-area-inset-bottom, 0px) + 64px); }
+  .video-layout.has-chat .toast { inset-inline-end: 84px; }
+}
+
+/* The sheet (a phone): the top of the page stays visible above it, dimmed. */
+.video-layout .chat-dim { position: fixed; inset: 0; z-index: 29; background: rgba(16, 38, 58, .32); touch-action: none; }
+.video-layout .chat-panel {
+  position: fixed;
+  z-index: 30;
+  inset-inline: 0;
+  inset-block: 96px 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  outline: 0;
+  color: var(--kit-ink);
+  background: var(--kit-paper);
+  border-start-start-radius: 24px;
+  border-start-end-radius: 24px;
+  box-shadow: 0 -18px 50px rgba(16, 38, 58, .22);
+  animation: chat-rise 220ms ease-out;
+}
+@keyframes chat-rise { from { transform: translateY(28px); opacity: 0; } }
+
+/* Desktop: docked at the trailing side. Not modal: no dim, the page beside it stays usable and shrinks to make room. */
+@media (min-width: 881px) {
+  .video-layout .chat-dim { display: none; }
+  .video-layout .chat-panel {
+    inset-inline: auto 0;
+    inset-block: 0;
+    width: var(--chat-w);
+    border-radius: 0;
+    border-inline-start: 1px solid var(--kit-line);
+    box-shadow: -18px 0 50px rgba(16, 38, 58, .1);
+    animation: chat-fade 160ms ease-out;
+  }
+  [dir="rtl"] .video-layout .chat-panel { box-shadow: 18px 0 50px rgba(16, 38, 58, .1); }
+  .video-layout .chat-fab { inset-block-end: 24px; inset-inline-end: 24px; }
+  .video-layout .chat-peek { inset-block-end: calc(24px + 56px + 10px); inset-inline-end: 24px; }
+  .video-layout.modern-trip-app.chat-docked { margin-inline-end: var(--chat-w); }
+  /* The bar and the toast are fixed to the window: they move with the page. */
+  .video-layout.modern-trip-app.chat-docked .bottom-nav, .video-layout.modern-trip-app.chat-docked .toast { inset-inline-end: calc(14px + var(--chat-w)); }
+}
+@keyframes chat-fade { from { opacity: 0; } }
+
+/* The header: the landing page's landscape (sky, mountain, dune), the title in a glass pill, the people, and ×. */
+.video-layout .chat-head {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  padding: 22px 16px 34px;
+  overflow: hidden;
+  touch-action: none;
+  background: linear-gradient(180deg, #77d7d2 0%, #bde9dd 58%, #f5c27e 59%, #eca966 100%);
+}
+.video-layout .chat-head::before { content: ""; position: absolute; inset: 38% -6% 0 -6%; background: #1c7b72; clip-path: polygon(0 62%, 20% 22%, 36% 52%, 60% 0, 80% 46%, 100% 24%, 100% 100%, 0 100%); }
+.video-layout .chat-head::after { content: ""; position: absolute; inset: 78% -10% -30% -10%; border-radius: 55% 45% 0 0; background: #f4dfb4; }
+.video-layout .chat-head > * { position: relative; z-index: 1; }
+.video-layout .chat-grab { position: absolute; inset-block-start: 7px; inset-inline: 0; width: 40px; height: 4px; margin-inline: auto; border-radius: 4px; background: rgba(16, 38, 58, .28); }
+@media (min-width: 881px) { .video-layout .chat-grab { display: none; } .video-layout .chat-head { padding-block-start: 16px; } }
+.video-layout .chat-title {
+  flex: none;
+  margin-inline-end: auto;
+  padding: 6px 13px;
+  border: 1px solid rgba(255, 255, 255, .78);
+  border-radius: 999px;
+  background: var(--chat-glass);
+  box-shadow: 0 10px 24px rgba(16, 38, 58, .16);
+  font: 800 16px/1.2 var(--kit-font-display);
+}
+.video-layout .chat-avs { display: flex; padding-inline-end: 7px; }
+.video-layout .chat-x {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 50%;
+  color: var(--kit-ink-soft);
+  background: var(--chat-glass);
+  cursor: pointer;
+}
+.video-layout .chat-av {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  color: #fff;
+  background: var(--chat-deep);
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+}
+.video-layout .chat-avs .chat-av { margin-inline-end: -7px; }
+.video-layout .chat-av.c2 { color: var(--kit-ink); background: var(--kit-coral); }
+.video-layout .chat-av.c3 { color: var(--kit-ink); background: var(--kit-sun); }
+.video-layout .chat-av.more { color: var(--kit-ink); background: #e3ebe9; }
+.video-layout .chat-av.bot { background: var(--kit-ink); }
+
+/* The thread. */
+.video-layout .chat-thread {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 14px 14px 8px;
+  background: linear-gradient(180deg, #f4dfb4 0, #faf3e6 26px, var(--kit-paper) 120px) local;
+}
+.video-layout .chat-list { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.video-layout .chat-empty { margin: 24px 0; color: var(--kit-ink-soft); text-align: center; }
+.video-layout .chat-earlier {
+  display: block;
+  min-height: 36px;
+  margin: 0 auto 12px;
+  padding: 0 14px;
+  border: 1.5px solid var(--chat-deep);
+  border-radius: 999px;
+  color: var(--chat-deep);
+  background: var(--chat-glass);
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+}
+.video-layout .chat-earlier:disabled { opacity: .6; cursor: default; }
+.video-layout .chat-msg { display: flex; flex-direction: column; gap: 3px; }
+.video-layout .chat-day { align-self: center; margin-block: 4px; padding: 3px 11px; border-radius: 999px; color: var(--kit-ink-soft); background: rgba(255, 255, 255, .72); font-size: 11px; font-weight: 800; }
+.video-layout .chat-row { display: flex; align-items: flex-end; gap: 8px; }
+.video-layout .chat-msg.is-me .chat-row { justify-content: flex-end; }
+.video-layout .chat-msg.is-system .chat-row { justify-content: center; }
+.video-layout .chat-bubble {
+  min-width: 0;
+  max-width: min(292px, 82%);
+  padding: 9px 13px;
+  border: 1px solid var(--chat-glass-edge);
+  border-radius: 18px;
+  border-end-start-radius: 5px;
+  background: var(--chat-glass);
+  box-shadow: 0 14px 34px rgba(16, 38, 58, .13);
+  backdrop-filter: blur(16px);
+}
+.video-layout .chat-msg.is-me .chat-bubble { color: #fff; border-color: transparent; border-end-start-radius: 18px; border-end-end-radius: 5px; background: rgba(11, 111, 104, .96); }
+.video-layout .chat-msg.is-system .chat-bubble { max-width: 90%; padding-block: 5px; border-radius: 999px; color: var(--kit-ink-soft); box-shadow: none; font-size: 13px; }
+.video-layout .chat-msg.is-outgoing .chat-bubble { opacity: .78; }
+.video-layout .chat-msg.is-failed .chat-bubble { background: #b42318; }
+.video-layout .chat-from { display: block; margin-bottom: 2px; color: var(--chat-deep); font-size: 10px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; }
+.video-layout .chat-from.chat-organizers { color: #b8431b; }
+.video-layout .chat-text { margin: 0; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.video-layout .chat-time { display: block; margin-top: 2px; font-size: 11px; font-variant-numeric: tabular-nums; opacity: .72; text-align: end; }
+.video-layout .chat-state { align-self: flex-end; color: var(--kit-ink-soft); font-size: 11px; font-weight: 700; text-align: end; }
+.video-layout .chat-msg:not(.is-me) .chat-state { align-self: flex-start; }
+.video-layout .chat-state.is-error { color: #b42318; }
+.video-layout .chat-link { padding: 4px 0; border: 0; color: var(--chat-deep); background: none; font: inherit; font-weight: 800; text-decoration: underline; cursor: pointer; }
+.video-layout .chat-msg.is-linked .chat-bubble { outline: 3px solid var(--chat-deep); outline-offset: 2px; animation: plan-item-focus 1.4s ease-out 1; }
+.video-layout .chat-jump {
+  position: absolute;
+  inset-inline-end: 16px;
+  inset-block-end: 78px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 999px;
+  color: #fff;
+  background: var(--chat-deep);
+  box-shadow: 0 10px 24px rgba(11, 111, 104, .32);
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+/* The composer: the text, "Ask companion" (starts on), send. Attachments are a later slice (S7), so no "+" yet. */
+.video-layout .chat-composer { flex: none; padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px)); border-block-start: 1px solid var(--kit-line); background: #fff; }
+.video-layout .chat-compose-row { display: flex; align-items: flex-end; gap: 8px; }
+.video-layout .chat-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 40px;
+  max-height: 120px;
+  padding: 9px 13px;
+  border: 1px solid var(--kit-line);
+  border-radius: 20px;
+  color: var(--kit-ink);
+  background: var(--kit-paper);
+  font-size: 16px; /* under 16px, iOS zooms the page when the field is focused */
+  line-height: 1.35;
+  resize: none;
+}
+.video-layout .chat-ask {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+  min-height: 40px;
+  padding: 0 11px;
+  border: 1.5px solid var(--kit-line);
+  border-radius: 999px;
+  color: var(--kit-ink-soft);
+  background: transparent;
+  font-size: 11px;
+  font-weight: 800;
+  cursor: pointer;
+}
+.video-layout .chat-ask::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; opacity: .35; }
+.video-layout .chat-ask.is-on { border-color: transparent; color: var(--chat-deep); background: rgba(14, 143, 134, .12); }
+.video-layout .chat-ask.is-on::before { opacity: 1; }
+.video-layout .chat-send { display: grid; place-items: center; flex: none; width: 40px; height: 40px; border: 0; border-radius: 50%; color: #fff; background: var(--chat-deep); cursor: pointer; }
+.video-layout .chat-send:disabled { opacity: .45; cursor: default; }
+.video-layout .chat-notice { margin: 0 0 8px; color: #b42318; font-size: 12px; font-weight: 700; }
+.video-layout .chat-fab:focus-visible, .video-layout .chat-x:focus-visible, .video-layout .chat-send:focus-visible, .video-layout .chat-ask:focus-visible, .video-layout .chat-earlier:focus-visible, .video-layout .chat-link:focus-visible, .video-layout .chat-jump:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
+
+@media (prefers-reduced-motion: reduce) {
+  .video-layout .chat-fab { transition: none; }
+  .video-layout .chat-panel { animation: none; }
+  .video-layout .chat-msg.is-linked .chat-bubble { animation: none; }
+}
+/* chat:end */
