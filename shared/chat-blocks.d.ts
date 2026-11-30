@@ -15,5 +15,7 @@ export declare const ACTIONS: Readonly<Record<ChatBlockAction, readonly ChatBloc
 export declare function scanTokens(text: unknown): Array<{ start: number; end: number; block: ChatBlock; repeat: boolean }>;
 export declare function parseBlocks(text: unknown): { text: string; blocks: ChatBlock[] };
 export declare function isValidBlock(block: unknown): boolean;
+export declare function canonicalBlock(block: unknown): ChatBlock | null;
+export declare function canonicalBlocks(list: unknown): ChatBlock[];
 export declare function hashFor(block: unknown): string | null;
 export declare function validDate(value: unknown): boolean;
