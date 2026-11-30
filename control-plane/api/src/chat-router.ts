@@ -167,7 +167,8 @@ export type ChatRoute =
       /**
        * Which platform the chat is on, from the BINDING ROW found by the chat id (AC-5): nothing passes a platform in.
        * A row whose platform is not one of the two known values, or disagrees with the shape of its chat id, is not
-       * routed at all (it resolves `unbound`): the fail-safe direction.
+       * routed at all (it resolves `unbound`): the fail-safe direction. `web` is the trip's own chat room
+       * (`web_<hex>@r`): a group-like chat routed to the trip's companion exactly as a group is, and never a DM.
        */
       platform: ChatPlatform;
     }
@@ -424,11 +425,14 @@ export async function resolveChatRoute(db: pg.Pool, chatId: string): Promise<Cha
   );
   const [binding] = bound.rows;
   if (binding) {
-    // Unknown platform value, or one that disagrees with the chat id's own shape: never routed.
+    // Unknown platform value, or one that disagrees with the chat id's own shape: never routed. A platform this code was not
+    // written for (a release older than the one that added it reads exactly this way) is `unbound`, never a Telegram fallback.
     const platform = binding.platform;
-    // (A Telegram row's id keeps whatever shape it always had; only a WhatsApp-shaped id on a Telegram row, or the reverse, disagrees.)
-    if (platform !== "telegram" && platform !== "whatsapp") return { kind: "unbound" };
-    if ((chatPlatformOf(chatId) === "whatsapp") !== (platform === "whatsapp")) return { kind: "unbound" };
+    // (A Telegram row's id keeps whatever shape it always had; only a WhatsApp- or web-shaped id on a Telegram row, or the reverse, disagrees.)
+    if (platform !== "telegram" && platform !== "whatsapp" && platform !== "web") return { kind: "unbound" };
+    const idPlatform = chatPlatformOf(chatId);
+    if ((idPlatform === "whatsapp") !== (platform === "whatsapp")) return { kind: "unbound" };
+    if ((idPlatform === "web") !== (platform === "web")) return { kind: "unbound" };
     return {
       kind: "companion",
       platform,

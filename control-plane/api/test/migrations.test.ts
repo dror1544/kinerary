@@ -118,6 +118,7 @@ test("fresh and upgrade migrations succeed on PostgreSQL", { skip: !databaseUrl 
       "20261117120000_owner_access_backfill.sql",
       "20261122090000_chat_binding_platform.sql",
       "20261127120000_photo_libraries.sql",
+      "20261129100000_chat_binding_web.sql",
     ]);
     assert.deepEqual(await applyMigrations(client, migrationsDir), []);
     const tables = await client.query("SELECT count(*)::int AS count FROM information_schema.tables WHERE table_schema = 'control_plane'");
@@ -216,6 +217,7 @@ test("fresh and upgrade migrations succeed on PostgreSQL", { skip: !databaseUrl 
       "20261117120000_owner_access_backfill.sql",
       "20261122090000_chat_binding_platform.sql",
       "20261127120000_photo_libraries.sql",
+      "20261129100000_chat_binding_web.sql",
     ]);
   } finally {
     await reset(client);
