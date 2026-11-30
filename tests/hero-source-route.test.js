@@ -169,3 +169,22 @@ test('the address is answered in its parsed form (host in lower case, spaces nev
   assert.equal(r.status, 200);
   assert.deepEqual(r.body, { url: 'https://images.example.test/Photo.jpg?w=1' });
 });
+
+// Boundary review of #754, F2: the route's four candidates must be exactly fields the allow-list serves to a member. If one is
+// ever withheld there, this fails and the route (which reads through publicConfig) stops serving it with no further change.
+test('the four photo fields the route may answer are all allow-listed by shared/config-visibility.js, and the route reads through that list', async () => {
+  const { createRequire } = await import('node:module');
+  const { readFileSync } = await import('node:fs');
+  const require = createRequire(import.meta.url);
+  const { publicConfig } = require('../shared/config-visibility.js');
+  const probe = { meta: { homePhoto: 'https://a.example.test/h.jpg', mapPhoto: 'https://a.example.test/m.jpg', notes: 'PRIVATE' },
+    phases: [{ id: 'p0', hero: { photo: 'https://a.example.test/0.jpg' } }, { id: 'p1', hero: { photo: 'https://a.example.test/1.jpg' } }] };
+  const served = publicConfig(probe);
+  assert.equal(served.meta.homePhoto, probe.meta.homePhoto);
+  assert.equal(served.meta.mapPhoto, probe.meta.mapPhoto);
+  assert.deepEqual(served.phases.map((phase) => phase.hero.photo), ['https://a.example.test/0.jpg', 'https://a.example.test/1.jpg']);
+  assert.equal(served.meta.notes, undefined, 'a field off the list is not in the projection the route reads');
+  const source = readFileSync(new URL('../server/living-journey.js', import.meta.url), 'utf8');
+  const handler = source.slice(source.indexOf("app.get('/api/internal/control-plane/hero-source'"));
+  assert.match(handler.slice(0, 900), /const config = publicConfig\(cfg\(\)\);/, 'the handler reads the allow-listed projection, not cfg() itself');
+});

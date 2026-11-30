@@ -435,6 +435,9 @@ const PUBLIC_HOST_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](
 // The row's own CHECK (and the worker's) is only DNS-shaped, so an IP literal or a LAN-only name in a topology file would be recorded
 // and shown (boundary review of #747, finding 1). The address shown must be public: its last label is letters (no IP literal), and it
 // is not under a name reserved for private networks.
+// This is a check of the SPELLING only: a public name that resolves to a private address (nip.io-style, DNS rebinding) or an unlisted
+// private suffix passes it. That is accepted because no server ever fetches these addresses; only the organizer's browser loads one,
+// as a link or an <img> with no referrer (boundary review of #754, F1).
 const PRIVATE_HOST_SUFFIXES = ["lan", "local", "localhost", "internal", "intranet", "home", "corp", "private", "arpa"];
 function isPublicHost(host: string): boolean {
   if (host.length > 253 || !PUBLIC_HOST_PATTERN.test(host)) return false;

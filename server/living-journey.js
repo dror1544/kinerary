@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { publicPart, makeFeatureOn } = require('../shared/config-visibility');
+const { publicPart, publicConfig, makeFeatureOn } = require('../shared/config-visibility');
 const { projectAgent } = require('../shared/agent-schema');
 const seedReconcile = require('./seed-reconcile');
 const documentGuard = require('./document-guard');
@@ -1678,7 +1678,9 @@ function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImp
   // site's own hero picks them. A candidate that is not a plain public https address is SKIPPED (a site-relative path included: this
   // slice does not serve one), and the next is tried. The same exchange-key gate as the hero route above.
   app.get('/api/internal/control-plane/hero-source', internal, (_req, res) => {
-    const config = cfg();
+    // Read through the allow-list (shared/config-visibility.js), never the raw config: a photo field that /api/config would not
+    // serve to a member is not a candidate here either, today or after the list changes (boundary review of #754, F2).
+    const config = publicConfig(cfg());
     const phases = Array.isArray(config?.phases) ? config.phases : [];
     const candidates = [config?.meta?.homePhoto, phases[0]?.hero?.photo, config?.meta?.mapPhoto, ...phases.slice(1).map((phase) => phase?.hero?.photo)];
     for (const candidate of candidates) {
