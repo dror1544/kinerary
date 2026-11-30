@@ -5,7 +5,9 @@ import { PhotoCredentialError, decryptCredential, loadCredentialKey, type Creden
 import { PhotoLibraryGuardError, type GuardOptions } from "./photo-library-guard.js";
 import {
   PHOTO_LIBRARY_SWITCH, PhotoLibraryOpError, createImmichAdapter, type OpErrorCode, type PhotoLibraryAdapter, type PhotoLibrarySettings,
+  type PhotoService,
 } from "./photo-library.js";
+import { openGoogleAdapter } from "./photo-google-connect.js";
 import { readCapped } from "./plan-change-poller.js";
 import { structuredLog } from "./redaction.js";
 import { runtimeUpstreamFor } from "./runtime-upstream.js";
@@ -29,6 +31,9 @@ import { NOT_RETIRED_SQL } from "./trip-retirement.js";
  *   - A 401 or 403 from the library makes the connection `needs_reconnect` (AC-6) with the same guard `testConnection`
  *     uses, reports `failed` once, and the trip drops out of the next tick: nothing here loops on it.
  *   - Nothing is ever deleted in the library (P1): the adapter has no such call.
+ *   - The connection's provider picks the adapter: Immich (an address the person typed) or Google Photos (S3a: fixed Google addresses,
+ *     one album per trip named like the trip, a mapping table for albums and media items, no album link). A Google connection while
+ *     Google is dark (the profile's values removed) is skipped BEFORE any claim, loudly.
  *
  * It does not use the relay and keeps no cursor table: the site's job row is the state.
  */
@@ -165,8 +170,12 @@ interface Library {
   tripId: string;
   connectionId: string;
   userId: string;
-  serverUrl: string;
+  provider: PhotoService;
+  /** Immich only: a Google Photos connection has no address (Google's are fixed constants). */
+  serverUrl: string | null;
   publicUrl: string | null;
+  /** The trip's own title, which names a Google Photos trip's one album (L2). */
+  tripTitle: string | null;
   credentialCt: string;
   credentialKeyId: string;
   /**
@@ -236,6 +245,7 @@ const REASON: Record<OpErrorCode, string> = {
   response_too_large: "library_response_too_large",
   not_found: "library_not_found",
   rejected: "library_rejected",
+  client_rejected: "library_client_rejected",
   library_error: "library_error",
   bad_answer: "library_bad_answer",
 };
@@ -298,7 +308,7 @@ async function runJob(
     // delete call, which Kinerary never makes (P1): the library keeps it, and the person removes it themselves.
     if (job.op === "best" && !job.best) return { status: "skipped", library_ref: null, album_ref: null, share_url: null, reason: "not_best" };
     if (job.op === "upload" && !photo) return failed("no_photo");
-    const albumRef = (await adapter.ensureAlbum({ tripId: library.tripId, name: job.album_name })).albumRef;
+    const albumRef = (await adapter.ensureAlbum({ tripId: library.tripId, name: job.album_name, kind: "trip" })).albumRef;
     let assetRef: string;
     let ours = true;
     if (job.op === "upload") {
@@ -320,9 +330,10 @@ async function runJob(
       await adapter.describe({ assetRef, description: job.description });
     }
     if (ours && job.best && (job.op === "upload" || job.op === "best")) {
-      const bestAlbum = await adapter.ensureAlbum({ tripId: library.tripId, name: job.best_album_name });
+      const bestAlbum = await adapter.ensureAlbum({ tripId: library.tripId, name: job.best_album_name, kind: "best" });
       const marked = await adapter.addToBest({ assetRef, albumRef: bestAlbum.albumRef });
-      if (!marked.favourite) {
+      // Google has no favourite call at all, so there is no key to blame there.
+      if (!marked.favourite && library.provider === "immich") {
         log(structuredLog("warn", "photo_library.favourite_denied", { ...context, effect: "the photo is in the Best of album but is not marked a favourite: the key lacks that permission" }));
       }
     }
@@ -333,7 +344,10 @@ async function runJob(
         // The phase's link is reported on every upload, made now or found: the site keeps the first it is told (COALESCE), so a
         // repeat is harmless, and a result lost with the link in it cannot leave the site without one (seam test, finding 2).
         if (link && link.url.length <= 500 && /^https:\/\//.test(link.url)) shareUrl = link.url;
-        if (!link) {
+        if (!link && library.provider === "google_photos") {
+          // Google has no way to make a link (AC-18): the photo is in the album and the dashboard offers "Open in Google Photos".
+          log(structuredLog("info", "photo_library.share_link_unavailable", { ...context, effect: "Google Photos offers no album link: the dashboard offers Open in Google Photos" }));
+        } else if (!link) {
           // A library with no public address has no public album link; the server's own address is never used. Said in the log
           // and on the connection, as a missing permission is, so the dashboard can ask for the address.
           log(structuredLog("warn", "photo_library.share_link_unavailable", { ...context, effect: "the connection has no public https address: no album link is made" }));
@@ -352,7 +366,13 @@ async function runJob(
     log(structuredLog("warn", "photo_library.job_failed", { ...context, safe_error_code: code ?? (error instanceof Error ? error.name : "UNKNOWN") }));
     if (code === "unauthorized") {
       const status = error instanceof PhotoLibraryOpError ? error.status : undefined;
-      await markNeedsReconnect(deps.db, library, status === 403 ? "key_lacks_permission" : "invalid_key").catch(() => {});
+      // Google: a refresh token that no longer works (or a 401 on a call) is a revoked grant.
+      const noted = library.provider === "google_photos" ? "invalid_grant" : status === 403 ? "key_lacks_permission" : "invalid_key";
+      await markNeedsReconnect(deps.db, library, noted).catch(() => {});
+    }
+    if (code === "client_rejected") {
+      // Our own client settings, not the user's: the connection is left as it is, and the operator is told loudly.
+      log(structuredLog("error", "photo_library.google_client_rejected", { ...context, effect: "Google refused this Kinerary's client or project settings; no connection is changed" }));
     }
     return failed(code ? REASON[code] : "library_failed");
   }
@@ -368,14 +388,27 @@ async function pollTrip(
   // Opened here, for this trip's turn only. A credential that no longer opens needs the person (a reconnect), not a retry.
   let adapter: PhotoLibraryAdapter;
   try {
-    const apiKey = decryptCredential(key, { ciphertext: library.credentialCt, keyId: library.credentialKeyId }, { connectionId: library.connectionId, userId: library.userId });
+    const secret = decryptCredential(key, { ciphertext: library.credentialCt, keyId: library.credentialKeyId }, { connectionId: library.connectionId, userId: library.userId });
     const guard: GuardOptions = {
       allowedPrivateHosts: deps.settings.allowedPrivateHosts,
       ...(deps.settings.resolveHost ? { resolve: deps.settings.resolveHost } : {}),
       ...(deps.settings.timeoutMs !== undefined ? { timeoutMs: deps.settings.timeoutMs } : {}),
       ...(deps.settings.maxBytes !== undefined ? { maxBytes: deps.settings.maxBytes } : {}),
     };
-    adapter = createImmichAdapter({ serverUrl: library.serverUrl, apiKey, guard });
+    if (library.provider === "google_photos") {
+      const opened = await openGoogleAdapter(deps.db, deps.settings, { id: library.connectionId }, secret, library.tripTitle);
+      if (!("check" in opened)) {
+        // Google is dark (the profile's values were removed) or its client secret does not resolve: nothing is claimed, and it is said.
+        log(structuredLog("error", "photo_library_poll.google_unavailable", {
+          trip_id: tripId, safe_error_code: opened.body.error,
+          effect: "this trip's owner has a Google Photos library but this control plane cannot serve it: no photo is claimed",
+        }));
+        return;
+      }
+      adapter = opened;
+    } else {
+      adapter = createImmichAdapter({ serverUrl: library.serverUrl ?? "", apiKey: secret, guard });
+    }
   } catch (error) {
     const code = error instanceof PhotoCredentialError ? error.code : "credential_unreadable";
     log(structuredLog("warn", "photo_library.credential_unreadable", { connection_id: library.connectionId, safe_error_code: code }));
@@ -436,16 +469,18 @@ export async function pollPhotoLibrariesOnce(deps: PhotoLibraryPollerDeps): Prom
   const eligible: Library[] = [];
   try {
     // A ready route; a live trip; the setting not turned off (no row = on); the OWNER's default connection, active (AC-7).
-    // Google Photos arrives in S3: only Immich is served here.
+    // Immich (an address) and Google Photos (none: its addresses are constants) are both served; the connection's provider picks the adapter.
     const candidates = await deps.db.query<{
-      trip_id: string; connection_id: string; user_id: string; server_url: string; public_url: string | null; credential_ct: string; credential_key_id: string; sync_since: Date | null;
+      trip_id: string; connection_id: string; user_id: string; provider: PhotoService; server_url: string | null; public_url: string | null;
+      credential_ct: string; credential_key_id: string; sync_since: Date | null; trip_title: string | null;
     }>(
-      `SELECT DISTINCT ON (r.trip_id) r.trip_id, c.id AS connection_id, c.user_id, c.server_url, c.public_url, c.credential_ct, c.credential_key_id,
-              GREATEST(c.created_at, l.updated_at) AS sync_since
+      `SELECT DISTINCT ON (r.trip_id) r.trip_id, c.id AS connection_id, c.user_id, c.provider, c.server_url, c.public_url, c.credential_ct, c.credential_key_id,
+              GREATEST(c.created_at, l.updated_at) AS sync_since, COALESCE(NULLIF(btrim(t.title), ''), NULLIF(btrim(t.destination_label), '')) AS trip_title
          FROM control_plane.runtime_routes r
          JOIN control_plane.trips t ON t.id = r.trip_id AND ${NOT_RETIRED_SQL}
          JOIN control_plane.trip_memberships m ON m.trip_id = r.trip_id AND m.role = 'owner' AND m.status = 'active'
-         JOIN control_plane.photo_connections c ON c.user_id = m.user_id AND c.is_default AND c.status = 'active' AND c.provider = 'immich' AND c.server_url IS NOT NULL
+         JOIN control_plane.photo_connections c ON c.user_id = m.user_id AND c.is_default AND c.status = 'active'
+              AND ((c.provider = 'immich' AND c.server_url IS NOT NULL) OR c.provider = 'google_photos')
          LEFT JOIN control_plane.trip_photo_library l ON l.trip_id = r.trip_id
         WHERE r.state = 'ready' AND COALESCE(l.sync_enabled, true)
         ORDER BY r.trip_id, m.created_at, m.id`,
@@ -453,7 +488,8 @@ export async function pollPhotoLibrariesOnce(deps: PhotoLibraryPollerDeps): Prom
     for (const row of candidates.rows) {
       if (!(await readSwitch(deps, row.trip_id, log))) continue;
       eligible.push({
-        tripId: row.trip_id, connectionId: row.connection_id, userId: row.user_id, serverUrl: row.server_url, publicUrl: row.public_url,
+        tripId: row.trip_id, connectionId: row.connection_id, userId: row.user_id, provider: row.provider, serverUrl: row.server_url, publicUrl: row.public_url,
+        tripTitle: row.trip_title,
         credentialCt: row.credential_ct, credentialKeyId: row.credential_key_id, syncSince: row.sync_since,
       });
     }

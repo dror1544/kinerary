@@ -21,13 +21,16 @@ import { groupAddUrl } from "./companion-intro.js";
 import { leaveClosedTelegramGroup, listTelegramGroups, ownerHasLiveTelegramLink, removeTelegramGroup } from "./telegram-group-codes.js";
 import { structuredLog } from "./redaction.js";
 import {
-  NOT_CONFIGURED as PHOTO_NOT_CONFIGURED, connectImmich, disconnectConnection, getTripPhotoLibrary, listConnections, setDefaultConnection,
+  GOOGLE_NOT_CONFIGURED as PHOTO_GOOGLE_NOT_CONFIGURED, NOT_CONFIGURED as PHOTO_NOT_CONFIGURED, connectImmich, disconnectConnection, getTripPhotoLibrary, listConnections, setDefaultConnection,
   setTripPhotoLibrary, testConnection,
   type PhotoLibrarySettings,
 } from "./photo-library.js";
 import {
   createPhotoAttemptLimiter, PHOTO_CONNECT_ATTEMPT_LIMIT, PHOTO_TEST_ATTEMPT_LIMIT, type PhotoAttemptLimiter,
 } from "./photo-attempt-limit.js";
+import {
+  GOOGLE_CONNECTED_LOCATION, finishGoogleConnect, googleErrorLocation, openGoogleForTest, startGoogleConnect,
+} from "./photo-google-connect.js";
 import {
   TRIP_ID_PATTERN, claimSessionSlot, enqueueSignInNotice, linkMemberOrSkip,
   recordLinkSignIn, resolveMiniAppLaunch, telegramLinksByTrip, unlinkTelegramLink, unlinkedTelegramLinksByTrip,
@@ -1449,7 +1452,9 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     const user = await requireUser(request, reply, deps);
     if (!user) return;
     if (!deps.photoLibrary) return reply.code(PHOTO_NOT_CONFIGURED.status).send(PHOTO_NOT_CONFIGURED.body);
-    return { connections: await listConnections(deps.db, user.id) };
+    // `providers` says which services this Kinerary can connect: Immich always (it needs only the profile's key), Google Photos only
+    // when its three profile values are set (otherwise it is dark and its routes answer 503 google_photos_not_configured).
+    return { connections: await listConnections(deps.db, user.id), providers: { immich: true, google: deps.photoLibrary.google !== undefined } };
   });
 
   // Connect and test each call out to an address the person typed, so each has a per-account limit of its own (photo-attempt-limit.ts:
@@ -1457,6 +1462,7 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
   // The body is fixed text: no key, address or id is echoed.
   const photoConnectLimiter = createPhotoAttemptLimiter(PHOTO_CONNECT_ATTEMPT_LIMIT);
   const photoTestLimiter = createPhotoAttemptLimiter(PHOTO_TEST_ATTEMPT_LIMIT);
+  const photoGoogleStartLimiter = createPhotoAttemptLimiter(PHOTO_CONNECT_ATTEMPT_LIMIT);
   function admitPhotoAttempt(limiter: PhotoAttemptLimiter, userId: string, reply: FastifyReply): boolean {
     const decision = limiter.admit(userId);
     if (decision.allowed) return true;
@@ -1480,8 +1486,46 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     if (!user) return;
     if (!deps.photoLibrary) return reply.code(PHOTO_NOT_CONFIGURED.status).send(PHOTO_NOT_CONFIGURED.body);
     if (!admitPhotoAttempt(photoTestLimiter, user.id, reply)) return;
-    const out = await testConnection(deps.db, deps.photoLibrary, user.id, (request.params as { id: string }).id);
+    const out = await testConnection(deps.db, deps.photoLibrary, user.id, (request.params as { id: string }).id, openGoogleForTest(deps.db, deps.photoLibrary));
     return reply.code(out.status).send(out.body);
+  });
+
+  // Connect Google Photos (#699 S3a, AC-16). Authorization code with PKCE; the redirect address is the profile's, never the request's.
+  //   GET /v1/photo-connections/google/start      302 to Google | 401 | 403 (a Telegram-minted session) | 429 | 503 google_photos_not_configured
+  //   GET /v1/photo-connections/google/callback   302 /trips?photo=google_connected | 302 /trips?photo=google_error&code=<fixed code>
+  //                                               | 403 (a Telegram-minted session) | 503 google_photos_not_configured
+  // Both are the account session's own (portal-scope.ts "account"). The state is bound to this session and user and spent on first read
+  // (photo-google-connect.ts); a failure here never stores a connection and never echoes what Google said.
+  app.get("/v1/photo-connections/google/start", async (request, reply) => {
+    reply.header("cache-control", "private, no-store");
+    const user = await requireUser(request, reply, deps);
+    if (!user) return;
+    if (!deps.photoLibrary) return reply.code(PHOTO_NOT_CONFIGURED.status).send(PHOTO_NOT_CONFIGURED.body);
+    if (!deps.photoLibrary.google) return reply.code(PHOTO_GOOGLE_NOT_CONFIGURED.status).send(PHOTO_GOOGLE_NOT_CONFIGURED.body);
+    if (!admitPhotoAttempt(photoGoogleStartLimiter, user.id, reply)) return;
+    const out = await startGoogleConnect(deps.db, deps.photoLibrary, { id: user.id, sessionId: user.sessionId });
+    if ("location" in out) return reply.code(302).header("location", out.location).send();
+    return reply.code(out.status).send(out.body);
+  });
+
+  app.get("/v1/photo-connections/google/callback", async (request, reply) => {
+    reply.header("cache-control", "private, no-store").header("referrer-policy", "no-referrer");
+    // The scope check comes FIRST, as on every account route: a Telegram-minted session is refused 403 whatever the configuration says.
+    const user = await portalUser(request, deps);
+    if (user && !(await enforceScope(request, reply, deps, user))) return;
+    if (!deps.photoLibrary) return reply.code(PHOTO_NOT_CONFIGURED.status).send(PHOTO_NOT_CONFIGURED.body);
+    if (!deps.photoLibrary.google) return reply.code(PHOTO_GOOGLE_NOT_CONFIGURED.status).send(PHOTO_GOOGLE_NOT_CONFIGURED.body);
+    // A browser arrives here from Google, so a missing session is sent to the dashboard with a code, not shown as JSON.
+    if (!user) return reply.code(302).header("location", googleErrorLocation("not_signed_in")).send();
+    const query = request.query && typeof request.query === "object" ? request.query as Record<string, unknown> : {};
+    const done = await finishGoogleConnect(deps.db, deps.photoLibrary, { id: user.id, sessionId: user.sessionId }, query).catch(
+      (error: unknown) => {
+        // A broken database or an unexpected throw still ends as a fixed code on the dashboard, with the cause in the log as a name only.
+        (deps.emailAuthLog ?? ((line: string) => { process.stderr.write(`${line}\n`); }))(
+          structuredLog("error", "photo_library.google_callback_failed", { safe_error_code: error instanceof Error ? error.name : "UNKNOWN" }));
+        return { ok: false as const, code: "exchange_failed" as const };
+      });
+    return reply.code(302).header("location", done.ok ? GOOGLE_CONNECTED_LOCATION : googleErrorLocation(done.code)).send();
   });
 
   app.put("/v1/photo-connections/:id/default", async (request, reply) => {
