@@ -145,6 +145,48 @@ function setAsideInvalidWhatsapp(raw: unknown): unknown {
 }
 
 /**
+ * The trip site's live group chat through the relay (docs/specs/sprint-9/x-web-group-chat.md, S6). ABSENT means this
+ * deployment has no web chat: the relay starts no loop for it and a web room's outbound is refused PLATFORM_UNAVAILABLE.
+ * The relay reaches each trip's site through the runtime gateway with the control-plane exchange key, so the origin and the
+ * key come from the profile's `web` block (as the photo gateway's do); the one value this block adds is the key of the room's
+ * chat id and of the members' opaque sender ids. Its own secret: rotating it orphans every room binding.
+ */
+export const webChatBlockSchema = z.object({
+  /** At least 32 bytes once resolved (`WEB_ROOM_MIN_KEY_BYTES`); the relay checks that, never this schema. */
+  room_id_secret_ref: secretReference,
+}).strict();
+
+/**
+ * A PRESENT `relay.web_chat` BLOCK THE SCHEMA REFUSES DISABLES WEB CHAT ONLY, as `relay.whatsapp` does (`setAsideInvalidWhatsapp`):
+ * a typo in a feature that may not be switched on anywhere must not stop the relay and every trip's Telegram companion with it.
+ * The block is set aside and replaced by `web_chat_invalid` (the first failing field and a fixed rule wording, never a value),
+ * which the relay logs once. A `web_chat_invalid` the profile itself carries is renamed so the strict schema refuses it.
+ */
+function setAsideInvalidWebChat(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const relay: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
+  if ("web_chat_invalid" in relay) {
+    relay["web_chat_invalid (not a profile key)"] = relay.web_chat_invalid;
+    delete relay.web_chat_invalid;
+  }
+  if (relay.web_chat === undefined) return relay;
+  const parsed = webChatBlockSchema.safeParse(relay.web_chat);
+  if (parsed.success) return relay;
+  const issue = parsed.error.issues[0];
+  const path = (issue?.path ?? []).filter((part) => typeof part === "string" || typeof part === "number");
+  const field = ["relay", "web_chat", ...path.map(String)].join(".");
+  const reason = issue?.code === "unrecognized_keys" ? "has a key the schema does not know"
+    : issue?.code === "invalid_type" ? "is missing or of the wrong type"
+    : "is invalid";
+  delete relay.web_chat;
+  relay.web_chat_invalid = { field, reason };
+  return relay;
+}
+
+/** Both optional relay blocks that disable only their own feature when invalid, set aside in turn. */
+const setAsideInvalidRelayBlocks = (raw: unknown): unknown => setAsideInvalidWebChat(setAsideInvalidWhatsapp(raw));
+
+/**
  * One entry of `photo_library.allowed_private_hosts`: a hostname, an IPv4 address or an IPv6 address (no brackets),
  * compared exactly with the host of the address a user typed. No CIDR blocks and no wildcards: the list opens a
  * private network to user-typed addresses, so it names hosts one by one.
@@ -375,7 +417,7 @@ export const architectureProfileSchema = z.preprocess(setAsideInvalidPhotoLibrar
    * API-only deployment simply omits it. Its absence is what keeps the bot
    * dark, which is a supported state, not a broken one.
    */
-  relay: z.preprocess(setAsideInvalidWhatsapp, z.object({
+  relay: z.preprocess(setAsideInvalidRelayBlocks, z.object({
     /**
      * Private hosts only, and not merely by convention. The gateway
      * authenticates with an HMAC upgrade token and the connector holds the bot
@@ -471,6 +513,13 @@ export const architectureProfileSchema = z.preprocess(setAsideInvalidPhotoLibrar
      * `setAsideInvalidWhatsapp`). A profile that spells it is refused like any unknown key.
      */
     whatsapp_invalid: z.object({ field: z.string(), reason: z.string() }).strict().optional(),
+    /**
+     * The trip site's live group chat through the relay (docs/specs/sprint-9/x-web-group-chat.md, S6). ABSENT means no web chat on
+     * this deployment. Its origin and exchange key are the profile's `web` block's; this adds the room-id key only.
+     */
+    web_chat: webChatBlockSchema.optional(),
+    /** NOT A PROFILE KEY: the loader's note that a `web_chat` block was present and refused (`setAsideInvalidWebChat`). */
+    web_chat_invalid: z.object({ field: z.string(), reason: z.string() }).strict().optional(),
   }).strict()).optional(),
 }).strict().superRefine((profile, ctx) => {
   if (profile.relay) {
