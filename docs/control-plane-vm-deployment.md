@@ -869,6 +869,10 @@ drifting. Notes on what you are filling in:
   `docs/specs/sprint-9/x-dashboard-user-pages.md` D9). `true` shows the redesigned My trips
   to every account, through `GET /v1/me`'s `ui.dashboardV2`. The trip page has its own
   per-trip switch, `dashboard_v2`, and does not read this key.
+  **Rollback trap:** the `web` block is strict, so any release older than the one that
+  added this key refuses a profile that names it, even as `false`. The api, relay,
+  migration runner and companion MCP then fail to start. Before rolling the VM back
+  past that release, remove `dashboard_v2` from the profile first.
 - **Sign in with Google** (`web.google_client_id`; owner decision 2026-10-23). The portal
   uses Google Identity Services: the page draws Google's button from a **public** OAuth
   client ID, Google hands back a signed ID token, and `POST /v1/auth/google` verifies it
