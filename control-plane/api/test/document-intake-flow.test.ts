@@ -18,7 +18,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
@@ -39,7 +39,7 @@ import { dispatchUpdate } from "../src/relay/dispatch.js";
 import { setInterpretPath } from "../src/interpret.js";
 import { advanceRouterOwnedQuestions, applyDecision, flushSettledInboundBursts } from "../src/relay/poller.js";
 import { DEFAULT_STRINGS } from "../src/relay/dispatch.js";
-import { filesystemDocumentStore, type DocumentBlobStore } from "../src/document-store.js";
+import { DOCUMENT_STORE_MARKER, documentStoreFromEnv, filesystemDocumentStore, guardedDocumentStore, type DocumentBlobStore } from "../src/document-store.js";
 import { uiString, type Language } from "../src/intake-copy.js";
 import type { RunnerResult, StructuredModelRequest, StructuredModelRunner } from "../src/model-runner.js";
 import { testDatabaseUrl, testPool } from "./support/test-database.js";
@@ -300,11 +300,17 @@ interface Flow {
   telegram: Recorder;
   calls: string[];
   store: DocumentBlobStore | undefined;
+  storeRoot: string;
   logs: string[];
   deps: never;
 }
 
-async function withFlow(options: { store: boolean }, fn: (flow: Flow) => Promise<void>): Promise<void> {
+/**
+ * `store: "unmounted"` is the relay as the VM runs it (#733): a configured store
+ * whose directory is empty - what Docker binds when the share was not mounted -
+ * behind the same write guard `documentStoreFromEnv` builds.
+ */
+async function withFlow(options: { store: boolean | "unmounted" }, fn: (flow: Flow) => Promise<void>): Promise<void> {
   const pool = testPool();
   const client = await pool.connect();
   try {
@@ -336,7 +342,11 @@ async function withFlow(options: { store: boolean }, fn: (flow: Flow) => Promise
     const media = new FakeMediaStore();
     const telegram = new Recorder();
     const { runner, calls } = scriptedRunner();
-    const store = options.store ? filesystemDocumentStore(root) : undefined;
+    const store = options.store === "unmounted"
+      // The write guard checks the store sits on its own mount (/proc/self/mountinfo). A test temp dir is on the
+      // CI runner's root disk, so the probe is told there is no mountinfo: the marker and writability checks still run.
+      ? guardedDocumentStore(filesystemDocumentStore(path.resolve(root)), { DOCUMENT_STORE_DIR: root }, { mountinfo: async () => null })
+      : options.store ? filesystemDocumentStore(root) : undefined;
     const logs: string[] = [];
     const deps = {
       db: pool,
@@ -359,6 +369,7 @@ async function withFlow(options: { store: boolean }, fn: (flow: Flow) => Promise
       telegram,
       calls,
       store,
+      storeRoot: root,
       logs,
       deps,
     });
@@ -613,6 +624,54 @@ describe("document intake through the interview", { skip: SKIP ? "no CONTROL_PLA
       assert.deepEqual(await flow.store!.list(flow.tripId), [], "and no bytes were written");
       const language = await languageOf(flow.pool);
       assert.ok(flow.telegram.sent.includes(uiString("documentIdentity", language)));
+    });
+  });
+
+  test("#733: a store whose share is not mounted refuses the write, writes nothing, and the person is told", async () => {
+    await withFlow({ store: "unmounted" }, async (flow) => {
+      await upload(flow, [HOTEL]);
+
+      const documents = await flow.pool.query(
+        "SELECT ingest_state, storage_key FROM control_plane.trip_documents WHERE trip_id = $1",
+        [flow.tripId],
+      );
+      assert.deepEqual(documents.rows, [{ ingest_state: "unstored", storage_key: null }]);
+      assert.deepEqual(await flow.store!.list(flow.tripId), [], "no file was written");
+      const failed = flow.logs.find((l) => l.includes("document.store_failed"));
+      assert.ok(failed, "the refusal is logged");
+      const parsed = JSON.parse(failed) as { level: string; reason: string; detail: string };
+      assert.equal(parsed.level, "warn");
+      assert.equal(parsed.reason, "STORE_NOT_READY");
+      assert.match(parsed.detail, /NO_MARKER/);
+      const language = await languageOf(flow.pool);
+      assert.ok(flow.telegram.sent.includes(uiString("documentNotKept", language)), `got: ${JSON.stringify(flow.telegram.sent)}`);
+      // The chat itself is unaffected: the file was still read and answered from.
+      const store = await answersForChat(flow.pool, CHAT);
+      assert.equal(structured(store?.answers, "travel_anchors").length, 1);
+    });
+  });
+
+  test("#733: once the share is back, sending the same file again is kept (the message promises it)", async () => {
+    await withFlow({ store: "unmounted" }, async (flow) => {
+      await upload(flow, [HOTEL]);
+      assert.deepEqual(await flow.store!.list(flow.tripId), []);
+      await writeFile(path.join(flow.storeRoot, DOCUMENT_STORE_MARKER), "");
+      await upload(flow, [HOTEL]);
+      const documents = await flow.pool.query(
+        "SELECT ingest_state, storage_key FROM control_plane.trip_documents WHERE trip_id = $1",
+        [flow.tripId],
+      );
+      assert.equal(documents.rows.length, 1, "the same document, not a second one");
+      assert.equal(documents.rows[0]?.ingest_state, "stored");
+      assert.equal((await flow.store!.list(flow.tripId)).length, 1, "and its bytes are on disk");
+    });
+  });
+
+  test("#733: with no store configured at all the person is not told anything about storage", async () => {
+    await withFlow({ store: false }, async (flow) => {
+      await upload(flow, [HOTEL]);
+      const language = await languageOf(flow.pool);
+      assert.ok(!flow.telegram.sent.includes(uiString("documentNotKept", language)));
     });
   });
 

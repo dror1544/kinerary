@@ -417,9 +417,12 @@ services:
       JUDGE_FALLBACK_EFFORT: ${JUDGE_FALLBACK_EFFORT:-}
       JUDGE_FALLBACK_TIMEOUT_MS: ${JUDGE_FALLBACK_TIMEOUT_MS:-}
       # Uploaded originals, on the trips' NFS export (see
-      # docs/document-intake-operations.md). REQUIRED: the relay refuses to start
-      # unless this is a mounted, writable volume carrying the store's marker,
-      # so originals can never land in the container's own filesystem.
+      # docs/document-intake-operations.md). REQUIRED: the relay does NOT exit when
+      # this is not a mounted, writable volume carrying the store's marker (the family
+      # chats must keep working): it logs relay.document_store_not_ready at error
+      # level, refuses to write each original, and tells the person it was not stored,
+      # so originals can never land in the container's own filesystem (#733).
+      # `kinerary-cp-release verify` reads the marker from inside this container.
       DOCUMENT_STORE_DIR: /var/lib/kinerary/document-store
       DOCUMENT_STORE_REQUIRED: "1"
       CODEX_HOME: /codex

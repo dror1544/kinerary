@@ -60,6 +60,7 @@ export function ChatPhotosSettings({ lang, autosaveOn, momentsOn }: { lang: "en"
           <label>
             <span>{he ? "רגעי טיול חדשים" : "New trip moments"}</span>
             <select
+              className="settings-select"
               value={normalizeMomentMode(settings.data.moment_capture_mode)}
               disabled={save.isPending}
               onChange={(event) => save.mutate({ moment_capture_mode: normalizeMomentMode(event.target.value) })}
