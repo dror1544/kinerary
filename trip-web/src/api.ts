@@ -106,6 +106,9 @@ export const configSchema = z.object({
       name: bilingualSchema,
       name_en: z.string().optional(),
       address: z.string().optional(),
+      // The stay's stored phone (shared/config-visibility.js serves it). The chat's `call` action reads it and nothing else; a
+      // value that is not a string is dropped, never allowed to fail the whole config.
+      phone: z.string().optional().catch(undefined),
       location_url: z.string().optional(),
       // The hotel's Waze link — supplied, or resolved on the server from its
       // name and town (server/hotel-place.js); the same one on every screen.

@@ -1,0 +1,112 @@
+/**
+ * chat-blocks.test.js — shared/chat-blocks.js, the closed registry of tokens a companion message can carry
+ * (docs/specs/sprint-9/x-web-group-chat.md, slice S8). AC-28: a token of a known type with a well-formed id becomes a block;
+ * any other token stays in the text as written. AC-29's first half: a token holds ids only.
+ */
+import { test, describe } from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const { parseBlocks, isValidBlock, hashFor, MAX_BLOCKS } = require('../shared/chat-blocks.js');
+
+describe('parseBlocks (AC-28)', () => {
+  test('a day, an item and a booking become blocks and leave the text', () => {
+    const out = parseBlocks('Dinner is at 20:30. [[item:itm_8f2c]] See [[day:2026-12-03]] and [[booking:17]].');
+    assert.deepEqual(out.blocks, [
+      { type: 'item', id: 'itm_8f2c' }, { type: 'day', id: '2026-12-03' }, { type: 'booking', id: '17' },
+    ]);
+    assert.equal(out.text, 'Dinner is at 20:30. See and.');
+  });
+
+  test('an action carries its action and its target, ids only', () => {
+    const out = parseBlocks('Go now [[action:navigate item:itm_8f2c]]');
+    assert.deepEqual(out.blocks, [{ type: 'action', action: 'navigate', id: 'itm_8f2c', target: { type: 'item', id: 'itm_8f2c' } }]);
+    assert.equal(out.text, 'Go now');
+  });
+
+  test('every action with every target type it accepts', () => {
+    const ok = ['navigate item:a', 'navigate booking:3', 'ride item:a', 'ride booking:3', 'call item:a', 'call booking:3',
+      'open_booking booking:3', 'open_booking item:a', 'open_confirmation booking:3', 'open_confirmation item:a',
+      'show_day day:2026-12-03', 'show_day item:a'];
+    for (const inner of ok) assert.equal(parseBlocks(`[[action:${inner}]]`).blocks.length, 1, inner);
+  });
+
+  test('a pairing the registry does not list stays text', () => {
+    for (const inner of ['navigate day:2026-12-03', 'call day:2026-12-03', 'show_day booking:3', 'open_booking day:2026-12-03']) {
+      const text = `x [[action:${inner}]] y`;
+      assert.deepEqual(parseBlocks(text), { text, blocks: [] }, inner);
+    }
+  });
+
+  test('unknown types, actions and malformed ids stay in the text, byte for byte', () => {
+    const lines = [
+      '[[item:<script>alert(1)</script>]]', '[[item:javascript:alert(1)]]', '[[item:]]', '[[item:a b]]', '[[item:' + 'a'.repeat(65) + ']]',
+      '[[day:2026-02-30]]', '[[day:2026-13-01]]', '[[day:2026-1-1]]', '[[day:0000-01-01]]', '[[booking:0]]', '[[booking:007]]', '[[booking:-1]]',
+      '[[booking:1e3]]', '[[booking:1234567890]]', '[[booking:1.5]]', '[[photo:12]]', '[[Item:abc]]', '[[ITEM:abc]]', '[[item: abc]]',
+      '[[action:format item:a]]', '[[action:call tel:+1555]]', '[[action:navigate item:a extra]]', '[[action:navigate  item:a]]',
+      '[[action:navigate]]', '[[action:call item:https://x.test]]', '[[action:call item:tel:+15551234567]]', '[[ item:a ]]', '[item:a]', '[[item:a]',
+      '[[constructor:x]]', '[[__proto__:x]]', '[[action:toString item:a]]', '[[action:call constructor:a]]',
+    ];
+    for (const line of lines) {
+      const text = `before ${line} after`;
+      assert.deepEqual(parseBlocks(text), { text, blocks: [] }, line);
+    }
+  });
+
+  test('a message with nothing recognised comes back unchanged, whitespace and all', () => {
+    const text = '  Hello   there\n\n\n\nbye [[nope:1]]  ';
+    assert.deepEqual(parseBlocks(text), { text, blocks: [] });
+  });
+
+  test('recognised and unrecognised tokens in one message', () => {
+    const out = parseBlocks('[[item:a]] and [[item:<b>]] and [[day:2026-12-03]]');
+    assert.equal(out.blocks.length, 2);
+    assert.equal(out.text, 'and [[item:<b>]] and');
+  });
+
+  test('the same token twice is one block; the cap leaves the rest as text', () => {
+    assert.equal(parseBlocks('[[item:a]] [[item:a]]').blocks.length, 1);
+    const tokens = Array.from({ length: MAX_BLOCKS + 2 }, (_, i) => `[[booking:${i + 1}]]`);
+    const out = parseBlocks(`list ${tokens.join(' ')}`);
+    assert.equal(out.blocks.length, MAX_BLOCKS);
+    assert.equal(out.text, `list ${tokens.slice(MAX_BLOCKS).join(' ')}`);
+  });
+
+  test('only tokens are removed: a link, a phone number and markup in the prose are left to the reader as text', () => {
+    const out = parseBlocks('Call +1 555 123 4567 or see https://example.test <b>x</b> [[item:a]]');
+    assert.equal(out.text, 'Call +1 555 123 4567 or see https://example.test <b>x</b>');
+  });
+
+  test('a token-only message leaves empty text and its blocks', () => {
+    assert.deepEqual(parseBlocks('[[item:a]]\n[[action:navigate item:a]]'), {
+      text: '',
+      blocks: [{ type: 'item', id: 'a' }, { type: 'action', action: 'navigate', id: 'a', target: { type: 'item', id: 'a' } }],
+    });
+  });
+
+  test('never throws on anything', () => {
+    for (const v of [null, undefined, 5, {}, [], '[[', ']]', '[[]]', '[[[[item:a]]]]']) assert.doesNotThrow(() => parseBlocks(v));
+    assert.deepEqual(parseBlocks(null), { text: '', blocks: [] });
+  });
+});
+
+describe('isValidBlock and hashFor', () => {
+  test('a block read back from storage is checked again', () => {
+    assert.equal(isValidBlock({ type: 'item', id: 'abc' }), true);
+    assert.equal(isValidBlock({ type: 'item', id: 'a b' }), false);
+    assert.equal(isValidBlock({ type: 'item', id: 'a', extra: 1, action: 'call' }), false);
+    assert.equal(isValidBlock({ type: 'action', action: 'call', id: 'a', target: { type: 'item', id: 'b' } }), false);
+    assert.equal(isValidBlock({ type: 'action', action: 'format', id: 'a', target: { type: 'item', id: 'a' } }), false);
+    assert.equal(isValidBlock(null), false);
+    assert.equal(isValidBlock({ type: 'hasOwnProperty', id: 'a' }), false);
+  });
+
+  test('hashFor writes the addresses trip-web/src/deep-link.ts reads', () => {
+    assert.equal(hashFor({ type: 'day', id: '2026-12-03' }), '#/plan/2026-12-03');
+    assert.equal(hashFor({ type: 'item', id: 'itm_a-1' }), '#/plan/item/itm_a-1');
+    assert.equal(hashFor({ type: 'booking', id: '17' }), '#/bookings/17');
+    assert.equal(hashFor({ type: 'action', action: 'show_day', id: '2026-12-03', target: { type: 'day', id: '2026-12-03' } }), '#/plan/2026-12-03');
+    assert.equal(hashFor({ type: 'item', id: '../x' }), null);
+  });
+});

@@ -58,11 +58,14 @@ export function addressedMark(botUsername?: string, platform: "telegram" | "what
     // The trip website's own chat room (docs/specs/sprint-9/x-web-group-chat.md, S6). One shared room: every member's message is
     // in the same conversation, each prefixed by Hermes with the sender's name. The relay stamps the gateway's primary platform
     // (Telegram) on the wire, so this line is where the companion learns where it is, and that the room shows plain text
-    // (blocks and cards are S8's). Same prefix: profile-templates' SOUL names it.
+    // (S8: and that the site can draw cards and buttons from id-only tokens, which its SOUL explains). Same prefix: profile-templates'
+    // SOUL names it.
     return (
       `[addressed to you directly — this message is for you; answer it. ` +
       `Never reply with ${SILENCE_SENTINEL} to it. This chat is the trip website's chat room, shared by the whole group: ` +
-      `answer in plain text, with no Markdown headings, tables or links in brackets.]`
+      `answer in plain text, with no Markdown headings, tables or [label](url) links. ` +
+      `The room draws the site's own cards and buttons from id-only tokens such as [[item:<uid>]] and [[action:navigate item:<uid>]] ` +
+      `(ids from your tools; never a URL, address or phone number).]`
     );
   }
   if (platform === "whatsapp") {

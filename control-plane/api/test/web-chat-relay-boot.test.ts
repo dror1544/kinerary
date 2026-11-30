@@ -51,13 +51,19 @@ async function freePort(): Promise<number> {
   });
 }
 
-interface Stand { origin: string; requests: Array<{ method: string; url: string; key: unknown }>; methods: string[]; close(): Promise<void> }
+interface Stand { origin: string; requests: Array<{ method: string; url: string; key: unknown }>; methods: string[]; sent: Array<Record<string, unknown>>; close(): Promise<void> }
 /** A loopback server that answers anything with a harmless JSON body and records the requests (key included) and Telegram methods. */
 async function stand(): Promise<Stand> {
   const requests: Stand["requests"] = [];
   const methods: string[] = [];
+  const sent: Array<Record<string, unknown>> = []; // the bodies of Telegram's sendMessage calls (S8: what the family would read)
   const server: Server = createHttpServer((req, res) => {
     const url = req.url ?? "";
+    if (url.endsWith("/sendMessage")) {
+      let raw = "";
+      req.on("data", (chunk) => { raw += String(chunk); });
+      req.on("end", () => { try { sent.push(JSON.parse(raw) as Record<string, unknown>); } catch { /* not JSON: not recorded */ } });
+    }
     requests.push({ method: req.method ?? "", url, key: req.headers["x-api-key"] });
     const method = url.split("?")[0]!.split("/").at(-1) ?? "";
     methods.push(method);
@@ -67,7 +73,7 @@ async function stand(): Promise<Stand> {
     if (method === "getUpdates") setTimeout(reply, 200); else reply();
   });
   const port = await new Promise<number>((resolve) => server.listen(0, "127.0.0.1", () => resolve((server.address() as { port: number }).port)));
-  return { origin: `http://127.0.0.1:${port}`, requests, methods, close: () => new Promise<void>((resolve) => { server.closeAllConnections?.(); server.close(() => resolve()); }) };
+  return { origin: `http://127.0.0.1:${port}`, requests, methods, sent, close: () => new Promise<void>((resolve) => { server.closeAllConnections?.(); server.close(() => resolve()); }) };
 }
 
 async function profileWith(site: Stand, options: { webChat?: Record<string, unknown> | null; withWebBlock?: boolean }): Promise<Record<string, unknown>> {
@@ -254,6 +260,36 @@ describe("web chat at the real relay entrypoint", { skip: SKIP }, () => {
         assert.deepEqual(result, { success: false, error: "CHAT_NOT_IN_SCOPE" });
         assert.ok(!site.methods.includes("sendMessage"), "never to Telegram");
       }
+    } finally { await relay.stop(); await site.close(); }
+  });
+
+  // S8 (AC-32), at the real entrypoint: the trip's own site address, read from the trip row the way the group intro reads it, is the
+  // host of the links a Telegram message gets in place of the companion's tokens; a trip with none gets the tokens removed and one warning.
+  test("S8/AC-32: a Telegram send's tokens become links to the trip's own site address (companion_intro.private_url); with none, they are removed with one warning", async () => {
+    const site = await stand();
+    const withSite = await tripWithRoom();
+    const withoutSite = await tripWithRoom();
+    await pool.query("UPDATE control_plane.trips SET companion_intro = $2::jsonb WHERE id = $1", [withSite.tripId, JSON.stringify({ private_url: "https://colmar.trips.boot.test", language: "en" })]);
+    const prof = await profileWith(site, { webChat: { room_id_secret_ref: "env://BOOT_ROOM_KEY" } });
+    const relay = await boot(prof, site.origin);
+    try {
+      await until(() => relay.stderr().includes('"event":"relay.ready"') || relay.exited() !== null, 30_000, "relay.ready");
+      assert.equal(relay.exited(), null, relay.stderr());
+      const port = (prof.relay as { port: number }).port;
+      const text = "Dinner is at 20:30. [[item:itm_8f2c]] [[action:navigate item:itm_8f2c]]";
+      assert.equal((await act(port, withSite.profile, { op: "send", chat_id: withSite.group, content: text })).success, true);
+      assert.equal((await act(port, withoutSite.profile, { op: "send", chat_id: withoutSite.group, content: text })).success, true);
+      await until(() => site.sent.length >= 2, 5000, "both sends");
+      const byChat = new Map(site.sent.map((body) => [String(body.chat_id), String(body.text)]));
+      console.log(`EVIDENCE S8 telegram: with site -> ${JSON.stringify(byChat.get(withSite.group))}; without -> ${JSON.stringify(byChat.get(withoutSite.group))}`);
+      // What reached Telegram is MarkdownV2 (its escapes of reserved characters, e.g. `20:30\.`): read it as Telegram does, without them.
+      const linked = byChat.get(withSite.group)!.replace(/\\(.)/g, "$1");
+      assert.ok(linked.includes("[Open in the plan](https://colmar.trips.boot.test/#/plan/item/itm_8f2c)"), linked);
+      assert.ok(linked.includes("[Navigate](https://colmar.trips.boot.test/#/plan/item/itm_8f2c)"), linked);
+      assert.ok(!linked.includes("[[") && !linked.includes("itm_8f2c]]"), "no raw token reaches the chat");
+      assert.equal(byChat.get(withoutSite.group)!.replace(/\\(.)/g, "$1"), "Dinner is at 20:30.");
+      const warns = events(relay.stderr()).filter((l) => l.event === "relay.chat_tokens_without_site_url");
+      assert.equal(warns.length, 1, "said once");
     } finally { await relay.stop(); await site.close(); }
   });
 });

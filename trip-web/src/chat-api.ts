@@ -3,8 +3,10 @@
 //
 // A row is data from other people. `readRow` takes what the server sent and returns a row the page can draw
 // without checking again: text is a string (and is only ever drawn as text), an author kind or delivery state
-// it does not know is read as the most restrained one, and `blocks` is dropped (cards and actions are slice S8).
+// it does not know is read as the most restrained one, and `blocks` (the companion's cards and actions, slice S8) are kept only
+// on a companion row and only when each is exactly what the closed registry (chat-actions.ts) knows.
 import { api } from "./api";
+import { readBlocks, type ChatBlock } from "./chat-actions";
 
 export type ChatAuthorKind = "member" | "companion" | "system";
 export type ChatRelayState = "pending" | "delivered" | "answered" | "unanswered" | "expired" | "local";
@@ -18,6 +20,8 @@ export type ChatRow = {
   addressed: boolean;
   relay_state: ChatRelayState;
   created_at: string;
+  /** The companion's cards and actions for this message (S8). Empty for every other row. */
+  blocks: ChatBlock[];
   /** Present only in an organizer's responses; anything but "all" is for organizers alone. */
   audience?: string;
 };
@@ -34,11 +38,12 @@ export function readRow(raw: unknown): ChatRow | null {
   if (!raw || typeof raw !== "object") return null;
   const row = raw as Record<string, unknown>;
   if (!wholeNumber(row.seq) || (row.seq as number) < 1 || typeof row.text !== "string") return null;
+  const author_kind: ChatAuthorKind = KINDS.includes(row.author_kind as string) ? row.author_kind as ChatAuthorKind : "system";
   return {
     seq: row.seq as number,
     change_seq: wholeNumber(row.change_seq) ? (row.change_seq as number) : 0,
     // An author kind nobody knows is drawn as a system line: no name, no avatar, nothing that looks like a person.
-    author_kind: KINDS.includes(row.author_kind as string) ? row.author_kind as ChatAuthorKind : "system",
+    author_kind,
     author: typeof row.author === "string" ? row.author : null,
     text: row.text,
     // Anything but a plain "not addressed" counts as addressed (the server's own reading).
@@ -46,6 +51,7 @@ export function readRow(raw: unknown): ChatRow | null {
     // A state nobody knows promises nothing: "local" has no status line.
     relay_state: STATES.includes(row.relay_state as string) ? row.relay_state as ChatRelayState : "local",
     created_at: typeof row.created_at === "string" ? row.created_at : "",
+    blocks: readBlocks(row.blocks, author_kind),
     ...(typeof row.audience === "string" ? { audience: row.audience } : {}),
   };
 }

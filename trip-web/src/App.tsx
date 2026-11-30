@@ -26,7 +26,7 @@ import { hrefFor, isValidDeepLink, parseDeepLink, type DeepLink } from "./deep-l
 import { GroupPhotoControl } from "./group-photo";
 import { GroupLineToggle } from "./group-line";
 import { ChatPhotosSettings } from "./chat-photos";
-import { hasGoChip, mapUrlFor, navUrlFor, wazeUrlFor } from "./nav-links";
+import { coordinatesFromLocationUrl, hasGoChip, mapUrlFor, navUrlFor, wazeUrlFor } from "./nav-links";
 import { useNavApp } from "./trip-settings";
 import { WeatherFlightsCard } from "./today-cards";
 import { heroIntroSeen, markHeroIntroSeen, prefersReducedMotion, useHeroScroll } from "./hero-scroll";
@@ -267,7 +267,7 @@ function itemTitle(item: ItineraryItem, lang: Lang) {
   return lang === "he" ? item.text_he || item.text_en || "" : item.text_en || item.text_he || "";
 }
 
-function safeFileUrl(path: string, file?: string | null) {
+export function safeFileUrl(path: string, file?: string | null) {
   if (!file) return "";
   return runtimeUrl(`${path}/${encodeURIComponent(file)}`);
 }
@@ -1523,7 +1523,7 @@ function isStandaloneAppMode() {
     || (typeof window.matchMedia === "function" && window.matchMedia("(display-mode: standalone)").matches);
 }
 
-function AuthenticatedDocumentAction({ url, filename, download, label }: { url: string; filename: string; download?: boolean; label: React.ReactNode }) {
+export function AuthenticatedDocumentAction({ url, filename, download, label }: { url: string; filename: string; download?: boolean; label: React.ReactNode }) {
   const [error, setError] = useState("");
   // Fetch first, then open a tab with the blob URL already in hand. Opening a
   // blank tab before the fetch and filling it in afterwards left that tab blank
@@ -2026,19 +2026,8 @@ function validCoordinates(lat: number, lng: number) {
   return Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
 }
 
-export function coordinatesFromLocationUrl(locationUrl: string | null | undefined) {
-  if (!locationUrl) return null;
-  try {
-    const url = new URL(locationUrl);
-    const fromPath = url.pathname.match(/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/);
-    const candidate = fromPath?.slice(1) || (url.searchParams.get("ll") || url.searchParams.get("q") || url.searchParams.get("query") || "").match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/)?.slice(1);
-    if (!candidate) return null;
-    const [lat, lng] = candidate.map(Number);
-    return validCoordinates(lat, lng) ? { lat, lng } : null;
-  } catch {
-    return null;
-  }
-}
+// The reading lives in nav-links.ts (the chat's `ride` action uses it too); re-exported so every importer keeps its address.
+export { coordinatesFromLocationUrl };
 
 export function mapPins(config: TripConfig | undefined, items: ItineraryItem[] | undefined, lang: Lang): MapPin[] {
   const stopsByPhase = new globalThis.Map<string, MapPin[]>();
@@ -3276,6 +3265,15 @@ export default function App() {
     setMenuOpen(false);
     window.scrollTo({ top: 0 });
   };
+  // A card or action in the chat opens its place through the same openers a tap in the page uses (so the address and the focus
+  // mark are the page's own), and a second tap on the same place works though its address has not changed. The dock decides
+  // whether to fold; an address the itinerary cannot resolve opens nothing.
+  const openChatPlace = (link: DeepLink) => {
+    if (link.kind === "booking") { openBooking(link.id); return; }
+    if (link.kind !== "day" && link.kind !== "item") return;
+    const focus = itinerary.data ? resolvePlanLink(link, itinerary.data, config.data?.phases, lang) : null;
+    if (focus) openMapItinerary(focus);
+  };
   const openVideoTab = (tab: VideoTab) => {
     if (tab === "bookings") setBookingFocus(null);
     if (tab === "today") openTab("today");
@@ -3328,7 +3326,7 @@ export default function App() {
       </nav>
       {chatOn ? (
         <ChatDock lang={lang} me={me.data?.username} participants={config.data?.participants} companionName={companionName}
-          open={chatOpen} onOpenChange={onChatOpenChange} focusSeq={chatLink?.messageId} onPresent={setChatPresent} />
+          open={chatOpen} onOpenChange={onChatOpenChange} focusSeq={chatLink?.messageId} onPresent={setChatPresent} onOpenPlace={openChatPlace} />
       ) : null}
       {(config.isError || itinerary.isError) ? (
         <div className="toast"><RefreshCw size={16} /> Offline or stale data may be shown from the app cache.</div>

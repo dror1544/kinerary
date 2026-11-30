@@ -572,6 +572,114 @@ describe('web_chat ON', () => {
     });
   });
 
+  describe('blocks (S8: AC-28, AC-29)', () => {
+    const blockRow = async (who, seq) => (await t.memberRead(who)).messages.find((m) => m.seq === seq);
+    // WEB_CHAT_EVIDENCE=1 prints the request and the response a member's browser then gets (the handover's live evidence).
+    const EVIDENCE = process.env.WEB_CHAT_EVIDENCE === '1';
+
+    test('evidence: a hostile companion message and a member message with tokens, as a member reads them', { skip: !EVIDENCE }, async () => {
+      const hostile = 'Hi [[item:<script>alert(1)</script>]] [[item:javascript:alert(1)]] [[action:call tel:+15551234567]] [[item:itm_real]] [[action:navigate item:itm_real]]';
+      const sent = await t.say({ text: hostile, request_id: 'evidence-1' });
+      console.log(`EVIDENCE S8 relay -> site: POST ${BASE}/messages ${JSON.stringify({ text: hostile, request_id: 'evidence-1' })} => ${sent.status} ${JSON.stringify(sent.body)}`);
+      const read = await t.call(t.asMember('bob'), '/api/chat/messages?limit=1');
+      console.log(`EVIDENCE S8 member bob: GET /api/chat/messages?limit=1 => ${read.status} ${JSON.stringify(read.body)}`);
+      const memberText = 'try [[item:itm_real]] [[action:navigate item:itm_real]]';
+      const posted = await t.memberPost('eve', { text: memberText, client_nonce: 'evidence-m1' });
+      console.log(`EVIDENCE S8 member eve: POST /api/chat/messages ${JSON.stringify({ text: memberText })} => ${posted.status} ${JSON.stringify(posted.body)}`);
+    });
+
+    test('AC-28: a companion row\'s tokens become blocks, leave the text, and reach every member through the existing routes', async () => {
+      const res = await t.say({ text: 'Dinner is at 20:30. [[item:itm_8f2c]] [[action:navigate item:itm_8f2c]] [[booking:17]]', request_id: 'blk-1' });
+      assert.equal(res.status, 201);
+      const expected = [
+        { type: 'item', id: 'itm_8f2c' },
+        { type: 'action', action: 'navigate', id: 'itm_8f2c', target: { type: 'item', id: 'itm_8f2c' } },
+        { type: 'booking', id: '17' },
+      ];
+      const d = t.db();
+      try {
+        const stored = d.prepare('SELECT text, blocks FROM chat_messages WHERE seq = ?').get(res.body.seq);
+        assert.equal(stored.text, 'Dinner is at 20:30.');
+        assert.deepEqual(JSON.parse(stored.blocks), expected);
+      } finally { d.close(); }
+      for (const who of ['bob', 'eve']) {
+        const seen = await blockRow(who, res.body.seq);
+        assert.equal(seen.text, 'Dinner is at 20:30.'); assert.deepEqual(seen.blocks, expected);
+        const changes = await t.memberRead(who, '/api/chat/changes?after=0');
+        assert.deepEqual(changes.changes.find((m) => m.seq === res.body.seq).blocks, expected);
+      }
+    });
+
+    test('AC-28/AC-29: a token that is not exactly a known type with a well-formed id stays in the text; no block is made', async () => {
+      const text = 'x [[item:<script>alert(1)</script>]] [[item:javascript:alert(1)]] [[action:call tel:+15551234567]] [[action:navigate item:a extra]] [[day:2026-02-30]] [[booking:0]] [[photo:1]] y';
+      const res = await t.say({ text, request_id: 'blk-2' });
+      assert.equal(res.status, 201);
+      const seen = await blockRow('bob', res.body.seq);
+      assert.equal(seen.text, text); assert.equal(seen.blocks, null);
+      const d = t.db();
+      try { assert.equal(d.prepare('SELECT blocks FROM chat_messages WHERE seq = ?').get(res.body.seq).blocks, null); } finally { d.close(); }
+    });
+
+    test('a message of nothing but tokens is stored with empty text and its blocks (the raw text was checked first); real nothing is still 400', async () => {
+      const res = await t.say({ text: '[[day:2026-12-03]]', request_id: 'blk-3' });
+      assert.equal(res.status, 201);
+      const seen = await blockRow('bob', res.body.seq);
+      assert.equal(seen.text, ''); assert.deepEqual(seen.blocks, [{ type: 'day', id: '2026-12-03' }]);
+      assert.equal((await t.say({ text: '   ', request_id: 'blk-3b' })).status, 400);
+    });
+
+    test('a retried request id stores one row with one set of blocks', async () => {
+      const a = await t.say({ text: 'Here [[item:itm_r1]]', request_id: 'blk-4' });
+      const b = await t.say({ text: 'Here [[item:itm_r1]]', request_id: 'blk-4' });
+      assert.equal(a.body.seq, b.body.seq);
+      assert.deepEqual((await blockRow('bob', a.body.seq)).blocks, [{ type: 'item', id: 'itm_r1' }]);
+    });
+
+    test('PATCH re-reads the blocks: tokens in the edit replace the old ones, an edit with none clears them, a half-written token is text', async () => {
+      const made = await t.say({ text: 'draft [[booking:3]]', request_id: 'blk-5' });
+      assert.deepEqual((await blockRow('bob', made.body.seq)).blocks, [{ type: 'booking', id: '3' }]);
+      assert.equal((await t.edit(made.body.seq, { text: 'draft [[item:itm_' })).status, 200);
+      let seen = await blockRow('bob', made.body.seq);
+      assert.equal(seen.text, 'draft [[item:itm_'); assert.equal(seen.blocks, null);
+      assert.equal((await t.edit(made.body.seq, { text: 'final [[item:itm_ab]] [[action:ride item:itm_ab]]' })).status, 200);
+      seen = await blockRow('bob', made.body.seq);
+      assert.equal(seen.text, 'final');
+      assert.deepEqual(seen.blocks.map((b) => b.type === 'action' ? `${b.action}:${b.target.id}` : `${b.type}:${b.id}`), ['item:itm_ab', 'ride:itm_ab']);
+      const changes = await t.memberRead('bob', '/api/chat/changes?after=0');
+      assert.deepEqual(changes.changes.find((m) => m.seq === made.body.seq).blocks, seen.blocks, 'the edited row reaches the change feed with its new blocks');
+    });
+
+    test('a member\'s message is never parsed: tokens stay in its text and it has no blocks, whoever reads it', async () => {
+      const text = 'try [[item:itm_8f2c]] [[action:navigate item:itm_8f2c]] [[booking:17]]';
+      const res = await t.memberPost('bob', { text, client_nonce: 'blk-member-1' });
+      assert.equal(res.status, 201);
+      assert.equal(res.body.text, text); assert.equal(res.body.blocks, null);
+      const seen = await blockRow('eve', res.body.seq);
+      assert.equal(seen.text, text); assert.equal(seen.blocks, null);
+      // The relay hands the companion the text as written, too.
+      const pulled = (await t.pending(`?after=${res.body.seq - 1}`)).body.messages.find((m) => m.seq === res.body.seq);
+      assert.equal(pulled.text, text);
+      const d = t.db();
+      try {
+        assert.equal(d.prepare('SELECT blocks FROM chat_messages WHERE seq = ?').get(res.body.seq).blocks, null);
+        // Even a value that got into a member row's column some other way is never served.
+        d.prepare('UPDATE chat_messages SET blocks = ? WHERE seq = ?').run(JSON.stringify([{ type: 'item', id: 'itm_x' }]), res.body.seq);
+      } finally { d.close(); }
+      assert.equal((await blockRow('eve', res.body.seq)).blocks, null);
+    });
+
+    test('a block that is not in the registry is dropped on the way out, not served', async () => {
+      const made = await t.say({ text: 'plain words', request_id: 'blk-6' });
+      const d = t.db();
+      try {
+        d.prepare('UPDATE chat_messages SET blocks = ? WHERE seq = ?').run(JSON.stringify([
+          { type: 'item', id: '<img onerror=x>' }, { type: 'link', id: 'https://evil.test' }, { type: 'item', id: 'itm_ok' },
+        ]), made.body.seq);
+      } finally { d.close(); }
+      assert.deepEqual((await blockRow('bob', made.body.seq)).blocks, [{ type: 'item', id: 'itm_ok' }]);
+    });
+  });
+
   describe('typing', () => {
     test('typing sets the room\'s typing_until up to ten seconds ahead, wakes the chat resource, and 0 clears it', async () => {
       const d = t.db();
