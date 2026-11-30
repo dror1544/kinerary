@@ -53,7 +53,18 @@ export function conversationMark(): string {
  * Starts with `[addressed to you directly` - profile-templates' SOUL names that
  * exact prefix, so the two change together.
  */
-export function addressedMark(botUsername?: string, platform: "telegram" | "whatsapp" = "telegram"): string {
+export function addressedMark(botUsername?: string, platform: "telegram" | "whatsapp" | "web" = "telegram"): string {
+  if (platform === "web") {
+    // The trip website's own chat room (docs/specs/sprint-9/x-web-group-chat.md, S6). One shared room: every member's message is
+    // in the same conversation, each prefixed by Hermes with the sender's name. The relay stamps the gateway's primary platform
+    // (Telegram) on the wire, so this line is where the companion learns where it is, and that the room shows plain text
+    // (blocks and cards are S8's). Same prefix: profile-templates' SOUL names it.
+    return (
+      `[addressed to you directly — this message is for you; answer it. ` +
+      `Never reply with ${SILENCE_SENTINEL} to it. This chat is the trip website's chat room, shared by the whole group: ` +
+      `answer in plain text, with no Markdown headings, tables or links in brackets.]`
+    );
+  }
   if (platform === "whatsapp") {
     // WhatsApp (#625 S3): no @handle to learn (the number's own mention reaches the
     // model rewritten to the assistant's first name), and the companion's prompt says

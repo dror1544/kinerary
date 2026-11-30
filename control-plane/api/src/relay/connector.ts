@@ -56,6 +56,7 @@ import {
 import { TIMEOUT_ERROR, type TelegramClient } from "./telegram-api.js";
 import type { WhatsAppClient } from "./whatsapp/client.js";
 import { PLATFORM_UNAVAILABLE, WhatsAppOutbound } from "./whatsapp/outbound.js";
+import { WEB_NOT_IN_SCOPE, type WebRoomPort } from "./web/outbound.js";
 import { BridgeStateTracker, WhatsAppMessageLedger } from "./whatsapp/state.js";
 
 /**
@@ -188,6 +189,13 @@ export interface ConnectorOptions {
   /** Shared with the WhatsApp loop, so the two halves agree (edit targets, reply targets, one state line). */
   whatsappLedger?: WhatsAppMessageLedger;
   whatsappState?: BridgeStateTracker;
+  /**
+   * The web chat room's transport (docs/specs/sprint-9/x-web-group-chat.md, S6), present only when the profile has a working
+   * `relay.web_chat` block. Chosen from the chat's BINDING ROW (`route.platform === "web"`), never from the frame, exactly as
+   * WhatsApp's is: a web room with no transport here is refused `PLATFORM_UNAVAILABLE` and no Telegram call is made, and a room
+   * whose trip has the `web_chat` switch off (or unreadable) is refused `CHAT_NOT_IN_SCOPE` before any side effect.
+   */
+  web?: WebRoomPort;
   port: number;
   host?: string;
   path?: string;
@@ -616,12 +624,21 @@ export class RelayConnector {
       this.log(structuredLog("warn", "relay.outbound_platform_unavailable", { op: action.op, platform: "whatsapp" }));
       return { success: false, error: PLATFORM_UNAVAILABLE };
     }
-    // A web chat room (`web_<hex>@r`) has no transport here until the relay's web loop exists (spec x-web-group-chat, S6). It is
-    // refused BEFORE the switch below, for every op: that switch sends anything that is not WhatsApp to Telegram, and a room
-    // must never reach Telegram. The scope check has already run, so only the room's own gateway gets this far to be refused.
-    if (route.kind === "companion" && route.platform === "web") {
-      this.log(structuredLog("warn", "relay.outbound_platform_unavailable", { op: action.op, platform: "web" }));
-      return { success: false, error: PLATFORM_UNAVAILABLE };
+    // A web chat room (`web_<hex>@r`) is refused BEFORE the switch below unless it has a transport and its trip's switch is on, for
+    // every op: that switch sends anything that is not WhatsApp to Telegram, and a room must never reach Telegram. The scope check
+    // has already run, so only the room's own gateway gets this far; the trip is the one the scope check approved.
+    const web = route.kind === "companion" && route.platform === "web";
+    const webPort = this.options.web;
+    if (web) {
+      if (!webPort) {
+        this.log(structuredLog("warn", "relay.outbound_platform_unavailable", { op: action.op, platform: "web" }));
+        return { success: false, error: PLATFORM_UNAVAILABLE };
+      }
+      // AC-24: with the switch off for the trip, outbound to its room is refused. Unreadable is off.
+      if (!(await webPort.enabled(tripId))) {
+        this.log(structuredLog("warn", "relay.outbound_platform_switched_off", { op: action.op, platform: "web" }));
+        return { success: false, error: WEB_NOT_IN_SCOPE };
+      }
     }
     switch (action.op) {
       case "send": {
@@ -682,6 +699,8 @@ export class RelayConnector {
           // WhatsApp keeps "typing..." up until it is switched off or expires (~25 s), unlike
           // Telegram's 5 s: the companion's own typing would hang over a reply that never comes.
           if (whatsapp) await this.whatsapp!.typing(action.chat_id, tripId, "paused").catch(() => undefined);
+          // The room's turn is over: the companion chose to say nothing, so the next addressed message may go.
+          if (web) webPort!.replied(action.chat_id, "silent");
           // Silence on a message that NAMED the assistant is a defect, not a
           // judgement call: nothing can be sent (no answer to invent), but it is
           // logged and recorded so the daily report counts it. Booleans only.
@@ -718,6 +737,7 @@ export class RelayConnector {
         if (guarded?.kind === "suppress") {
           this.log(structuredLog("warn", "relay.moment_reply_held_back", { reason: guarded.reason }));
           if (whatsapp) await this.whatsapp!.typing(action.chat_id, tripId, "paused").catch(() => undefined);
+          if (web) webPort!.replied(action.chat_id, "silent");
           this.options.assistantEvents?.replySent(action.chat_id, "suppressed", content.length, action.reply_to);
           return { success: true };
         }
@@ -727,6 +747,7 @@ export class RelayConnector {
           this.log(structuredLog("warn", "relay.internal_leak_suppressed", {
             matched: leak.term ?? "",
           }));
+          if (web) webPort!.replied(action.chat_id, "silent");
           this.options.assistantEvents?.replySent(action.chat_id, "suppressed", content.length, action.reply_to);
           // Reported as delivered on purpose: the gateway's per-request future
           // has to resolve, and this is not a transport failure it could
@@ -736,7 +757,12 @@ export class RelayConnector {
         // A send that THROWS is a failed delivery too: recorded, then rethrown
         // untouched so onOutbound answers the gateway exactly as before. The
         // WhatsApp transport (chosen from the row above) converts its own dialect.
-        const sent = whatsapp
+        const sent = web
+          ? await webPort!.send(action.chat_id, tripId, content, action.reply_to).catch((error: unknown) => {
+              this.options.assistantEvents?.replySent(action.chat_id, "failed", content.length, action.reply_to);
+              throw error;
+            })
+          : whatsapp
           ? await this.whatsapp!.send(action.chat_id, tripId, content, action.reply_to).catch((error: unknown) => {
               this.options.assistantEvents?.replySent(action.chat_id, "failed", content.length, action.reply_to);
               throw error;
@@ -776,6 +802,8 @@ export class RelayConnector {
         this.options.assistantEvents?.replySent(
           action.chat_id, sent.ok ? "delivered" : "failed", content.length, action.reply_to,
         );
+        // The companion's answer reached the room: the turn in flight is done and the next addressed message may be forwarded.
+        if (web && sent.ok) webPort!.replied(action.chat_id, "sent");
         // Only a message that actually reached Telegram may open (or clear) a
         // capture window — a failed send asked nothing, so nothing here
         // should change. A write failure is logged and swallowed: the send
@@ -833,6 +861,10 @@ export class RelayConnector {
           this.log(structuredLog("info", "trip_bot.companion_stayed_silent", { silent: true }));
           return { success: true };
         }
+        if (web) {
+          const done = await webPort!.edit(action.chat_id, tripId, action.message_id, editVerdict.content);
+          return done.ok ? { success: true } : { success: false, error: done.error };
+        }
         if (whatsapp) {
           const done = await this.whatsapp!.edit(action.chat_id, tripId, action.message_id, editVerdict.content);
           return done.ok ? { success: true } : { success: false, error: done.error };
@@ -852,6 +884,10 @@ export class RelayConnector {
         return edited.ok ? { success: true } : { success: false, error: gatewayError(edited.error, "EDIT_FAILED") };
       }
       case "typing":
+        if (web) {
+          const typed = await webPort!.typing(action.chat_id, tripId);
+          return typed.ok ? { success: true } : { success: false, error: typed.error };
+        }
         if (whatsapp) {
           const typed = await this.whatsapp!.typing(action.chat_id, tripId);
           return typed.ok ? { success: true } : { success: false, error: typed.error };
@@ -859,6 +895,10 @@ export class RelayConnector {
         await telegram.sendChatAction({ chatId: action.chat_id });
         return { success: true };
       case "get_chat_info": {
+        if (web) {
+          const info = webPort!.chatInfo(action.chat_id, tripId);
+          return { success: true, name: info.name, type: info.type };
+        }
         if (whatsapp) {
           const info = await this.whatsapp!.chatInfo(action.chat_id, tripId);
           return info.ok ? { success: true, name: info.name, type: info.type } : { success: false, error: info.error };
