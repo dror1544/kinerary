@@ -534,6 +534,17 @@ def main(argv: list[str] | None = None) -> int:
             vmid_map = json.loads(args.vmid_map)
             if not isinstance(vmid_map, dict):
                 raise ValueError("--vmid-map must be a JSON object of slug→vmid")
+            # Originals cannot be rebuilt, so this is the FIRST thing the worker
+            # decides, before a secret is read or an adapter built (#733). A store
+            # that is REQUIRED (DOCUMENT_STORE_REQUIRED=1, compose.vm.yml) but is
+            # not the real volume - an empty directory under an unmounted share
+            # - stops the worker here, with the path in the message; the
+            # container exits non-zero and Docker's restart policy retries until
+            # the share is there, as a trip container does for TRIP.txt. An
+            # optional store that is not ready is simply not used. (The relay
+            # does NOT exit: it keeps the chats up and refuses each write.)
+            from .document_handoff import resolve_document_store
+            store_dir = resolve_document_store(os.environ)
             from .companion_profile import NullCompanionProfileAdapter, RenderProfileAdapter
             from .compute import LxcProvisionAdapter, NullComputeAdapter
             from .mcp_bridge import NullMcpBridgeAdapter, ShellMcpBridgeAdapter, SshMcpBridgeAdapter
@@ -821,19 +832,6 @@ def main(argv: list[str] | None = None) -> int:
                     destination_info_lookup=_destination_info_lookup,
                 )
 
-            # Originals cannot be rebuilt. A store that is REQUIRED
-            # (DOCUMENT_STORE_REQUIRED=1, compose.vm.yml) but is not the real
-            # volume stops the worker here, exactly as it stops the relay; an
-            # optional one that is not ready is simply not used.
-            from .document_handoff import check_document_store
-            store_dir = os.environ.get("DOCUMENT_STORE_DIR", "")
-            store_required = os.environ.get("DOCUMENT_STORE_REQUIRED") == "1"
-            if store_dir or store_required:
-                store_ok, store_reason, store_detail = check_document_store(store_dir or None)
-                if not store_ok:
-                    if store_required:
-                        raise ValueError(f"document store not ready ({store_reason}): {store_detail}")
-                    store_dir = ""
             worker_obj = ProvisionerWorker(
                 db_url=db_url, deploy=deploy_adapter,
                 companion=companion_adapter, mcp_bridge=mcp_bridge_adapter,

@@ -234,6 +234,32 @@ describe("applying the draft: one transaction, compare-and-swap from base to res
     });
   });
 
+  test("#716: a draft the held answers have since made empty is cancelled when rebuilt with cancelIfNothing, never kept as an empty box", async () => {
+    await withChats(async (pool, a) => {
+      await hold(pool, a, "phases", [stop("Tokyo", "2026-05-19", "2026-05-24"), stop("Kyoto", "2026-05-27", "2026-05-30")]);
+      const { draft } = await propose(pool, a, tokyoEnd25);
+      // The turn's own answer write lands what the change was going to say.
+      await hold(pool, a, "phases", [stop("Tokyo", "2026-05-19", "2026-05-25"), stop("Kyoto", "2026-05-27", "2026-05-30")]);
+      const plain = await rebuildDraft(pool, { draftId: draft.id, sessionId: a.sessionId });
+      assert.ok(plain && plain !== "too_big", "the plain rebuild is unchanged: it keeps what it is given");
+      const rebuilt = await rebuildDraft(pool, { draftId: draft.id, sessionId: a.sessionId }, { cancelIfNothing: true });
+      assert.ok(rebuilt && typeof rebuilt === "object" && "nothing" in rebuilt, `nothing left to confirm - got ${JSON.stringify(rebuilt)}`);
+      const row = await getDraft(pool, draft.id);
+      assert.equal(row?.status, "cancelled", "nothing waits, so Confirm is free");
+      assert.equal(await getOpenDraft(pool, a.sessionId), null);
+    });
+  });
+
+  test("#716: with cancelIfNothing a draft that still changes something is rebuilt as usual", async () => {
+    await withChats(async (pool, a) => {
+      await hold(pool, a, "phases", [stop("Tokyo", "2026-05-19", "2026-05-24"), stop("Kyoto", "2026-05-27", "2026-05-30")]);
+      const { draft } = await propose(pool, a, tokyoEnd25);
+      const rebuilt = await rebuildDraft(pool, { draftId: draft.id, sessionId: a.sessionId }, { cancelIfNothing: true });
+      assert.ok(rebuilt && typeof rebuilt === "object" && "id" in rebuilt && rebuilt.id === draft.id);
+      assert.equal((await getDraft(pool, draft.id))?.status, "pending");
+    });
+  });
+
   test("a change touching two questions is applied together or not at all", async () => {
     await withChats(async (pool, a) => {
       await hold(pool, a, "phases", [stop("Tokyo", "2026-05-19", "2026-05-24")]);

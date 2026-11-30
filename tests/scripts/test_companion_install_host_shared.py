@@ -33,6 +33,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_companion_gateway_verbs as gateway_verbs  # noqa: E402  (sandbox base only; not collected twice)
+import trusted_python  # noqa: E402  (the interpreter the host script agrees to run, for PyYAML)
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "companion-install-host.sh"
@@ -92,6 +93,7 @@ class SharedSandbox(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
+        self.trust_env = trusted_python.install(self.home)
         (self.home / ".local/bin").mkdir(parents=True)
         venv = self.home / ".hermes/hermes-agent/venv/bin"
         venv.mkdir(parents=True)
@@ -162,7 +164,7 @@ cat "{self.health}"
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
     def env(self, **over) -> dict:
-        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin",
+        env = {**self.trust_env, "HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin",
                "KINERARY_SHARED_BRIDGE_ROUTES_DIR": str(self.routes),
                "KINERARY_SHARED_BRIDGE_URL": SHARED_URL}
         env.update(over)
@@ -596,7 +598,7 @@ class SharedGatewayStart(gateway_verbs.GatewayActionSandbox):
         self._exe(self.bin / "curl", f'#!/bin/sh\necho "$*" >> "{self.curl_argv}"\ncat >/dev/null\ncat "{self.ready}"\n')
 
     def start(self, shared: bool = True, **over) -> subprocess.CompletedProcess:
-        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_UNAME": "Linux",
+        env = {**self.trust_env, "HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_UNAME": "Linux",
                "KINERARY_GATEWAY_WAIT_SECONDS": "3"}
         if shared:
             env["KINERARY_SHARED_BRIDGE_ROUTES_DIR"] = str(self.routes)
@@ -632,7 +634,7 @@ class SharedGatewayStart(gateway_verbs.GatewayActionSandbox):
 
     def test_a_trip_with_no_slug_has_no_bridge_step(self) -> None:
         self.ready.write_text("")
-        env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_UNAME": "Linux",
+        env = {**self.trust_env, "HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_UNAME": "Linux",
                "KINERARY_GATEWAY_WAIT_SECONDS": "3", "KINERARY_SHARED_BRIDGE_ROUTES_DIR": str(self.routes),
                "KINERARY_SHARED_BRIDGE_URL": SHARED_URL}
         result = subprocess.run(["bash", str(SCRIPT)], input=json.dumps(self.action("italy2026", "start")),

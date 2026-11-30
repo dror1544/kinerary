@@ -331,7 +331,22 @@ export async function cancelDraft(db: Db, input: { draftId: string; sessionId: s
  * confirmation that found its `base` out of date. Nothing is applied; the
  * refreshed change is shown again. Null when the session has no such open draft.
  */
-export async function rebuildDraft(db: Db, input: { draftId: string; sessionId: string }): Promise<Draft | null | "too_big"> {
+export async function rebuildDraft(db: Db, input: { draftId: string; sessionId: string }): Promise<Draft | null | "too_big">;
+/**
+ * With `cancelIfNothing`, a draft the held answers have since made empty (#647: an "update?" over a change already
+ * held) is CANCELLED, by `system`, and `{ nothing: <the draft as it was> }` is returned - it must never be put on
+ * screen, because that box blocks Confirm and has nothing to confirm.
+ */
+export async function rebuildDraft(
+  db: Db,
+  input: { draftId: string; sessionId: string },
+  options: { cancelIfNothing: true },
+): Promise<Draft | null | "too_big" | { nothing: Draft }>;
+export async function rebuildDraft(
+  db: Db,
+  input: { draftId: string; sessionId: string },
+  options: { cancelIfNothing?: boolean } = {},
+): Promise<Draft | null | "too_big" | { nothing: Draft }> {
   const client = await db.connect();
   try {
     await client.query("BEGIN");
@@ -350,6 +365,11 @@ export async function rebuildDraft(db: Db, input: { draftId: string; sessionId: 
       await dropTooBig(client, input.draftId);
       await client.query("COMMIT");
       return "too_big";
+    }
+    if (options.cancelIfNothing && changesNothing(state)) {
+      await dropTooBig(client, input.draftId);
+      await client.query("COMMIT");
+      return { nothing: toDraft(open.rows[0]) };
     }
     const updated = await client.query<DraftRow>(
       `UPDATE control_plane.intake_pending_changes

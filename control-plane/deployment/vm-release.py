@@ -117,6 +117,16 @@ SITE_REQUIRED = ("CP_VMID", "CP_EXPECT_BOT", "CP_PROXMOX_SSH_KEY_ON_VM", "CP_PRO
 COMPOSE_PROJECT = "kinerary-cp"
 PG_CONTAINER = ENV.get("KINERARY_CP_PG_CONTAINER", "kinerary-cp-postgres-1")
 RELAY_CONTAINER = "kinerary-cp-relay-1"
+# The file that says a document store is the real share (#733). Created once on the mounted share by
+# scripts/bootstrap-document-store.sh; the relay and the worker refuse the store without it. Must equal
+# DOCUMENT_STORE_MARKER in control-plane/api/src/document-store.ts and control_plane_worker/document_handoff.py;
+# tests/scripts/test_vm_release.py pins the three together.
+DOCUMENT_STORE_MARKER = ".kinerary-document-store"
+DOCUMENT_STORE_SERVICES = ("relay", "worker")
+# Run INSIDE a container with `sh -c <this> sh <marker>`: reads the container's own DOCUMENT_STORE_DIR and says
+# `unset`, `present <dir>` or `absent <dir>`. Plain POSIX sh, present in the relay's and the worker's images.
+DOCUMENT_STORE_PROBE = ('d="$DOCUMENT_STORE_DIR"; if [ -z "$d" ]; then echo unset; '
+                        'elif [ -e "$d/$1" ]; then echo "present $d"; else echo "absent $d"; fi')
 HERMES_CONTAINER = "hermes"
 # Hermes runs one s6-supervised gateway per profile: a service directory named
 # gateway-<profile> in the container's scan directory (the Hermes image's layout,
@@ -823,7 +833,10 @@ class Gateways(NamedTuple):
 #: switch restarts or replaces (readyz, migrations, image tags, the relay, the gateways and
 #: their tools) is its own work and always counts. The one derived exemption: a companion's
 #: site-connection tools while its bridge is pre-existing (see classify()).
-EXEMPTABLE = ("bridge:", "companion-connected:")
+#: `docstore:` is exemptable because an unmounted share is not the upgrade's doing: a store that was missing
+#: before and is missing the same way after is pre-existing, and a store that WAS there and is not now (the
+#: restart lost it) still counts against the upgrade.
+EXEMPTABLE = ("bridge:", "companion-connected:", "docstore:")
 UNVERIFIABLE_CODE = "NO_HEALTH_ROUTE"
 
 
@@ -2631,9 +2644,45 @@ class ControlPlane:
         f.check("relay:409", not conflicts, "CONFLICT",
                 "no 409/Conflict — this relay is the only getUpdates loop" if not conflicts else f"{len(conflicts)} 409/Conflict line(s) — a second poller exists")
 
+        self.document_store_checks(f, running)
+
         creds = self.sh.text(["sudo", "-u", "hermes", "-H", "hermes", "auth", "list"], timeout=60)
         count = len(re.findall(r"openai-codex|anthropic|openrouter|ollama", creds))
         f.check("hermes:credentials", bool(count), "NO_CREDENTIALS", f"Hermes has {count} provider credential entr{'y' if count == 1 else 'ies'}")
+
+    def document_store_checks(self, f: Findings, running: Dict[str, str]) -> None:
+        """Whether the relay and the worker can SEE the document store's marker from inside their own containers (#733).
+
+        Both services bind the share at start; if it mounted after Docker did, they sit on the empty directory
+        beneath it and write nothing anyone will find. The marker is what tells the two apart, so it is read
+        where the service reads it: through `docker exec`, at the path the container's own DOCUMENT_STORE_DIR
+        names (never one this tool guesses). One id and one stable code per service: `docstore:<service>`,
+        NO_MARKER / NOT_CONFIGURED / UNREADABLE / NOT_RUNNING, because classify() compares codes between the
+        baseline and now. A worker that is restart-looping because the marker is missing answers
+        NO_MARKER, or UNREADABLE when it cannot be exec'd into at all: a failed check, never an exception."""
+        for service in DOCUMENT_STORE_SERVICES:
+            container = f"{COMPOSE_PROJECT}-{service}-1"
+            check_id = f"docstore:{service}"
+            if container not in running:
+                f.check(check_id, False, "NOT_RUNNING", f"{container}: NOT RUNNING — its document store cannot be read")
+                continue
+            try:
+                proc = self.sh.read(["docker", "exec", container, "sh", "-c", DOCUMENT_STORE_PROBE, "sh", DOCUMENT_STORE_MARKER], timeout=30)
+                answer = proc.stdout.decode(errors="replace").strip()
+                rc = proc.returncode
+            except (subprocess.TimeoutExpired, OSError):
+                rc, answer = 1, ""
+            state, _, where = answer.partition(" ")
+            if rc == 0 and state == "present":
+                f.check(check_id, True, "ok", f"{service}: document store marker present ({where})")
+            elif rc == 0 and state == "absent":
+                f.check(check_id, False, "NO_MARKER",
+                        f"{service}: document store marker {DOCUMENT_STORE_MARKER} is MISSING at {where} — the share was not "
+                        "mounted when this container started; mount it, then restart the service")
+            elif rc == 0 and state == "unset":
+                f.check(check_id, False, "NOT_CONFIGURED", f"{service}: DOCUMENT_STORE_DIR is not set in the container")
+            else:
+                f.check(check_id, False, "UNREADABLE", f"{service}: its document store marker could not be read (the container may be restarting)")
 
     def server_expectations(self, f: Findings) -> Dict[str, List[str]]:
         """The tools each switch-recreated server must offer, from the checkout's own source."""
@@ -3264,7 +3313,7 @@ def cmd_upgrade(cp: ControlPlane, rev: str, hermes_rev: Optional[str], force_liv
 
     r.head("5/5 Verify")
     if cp.dry_run:
-        r.step("would verify: readyz, migrations, image tags, relay bot + polling + no 409, every running gateway's tools "
+        r.step("would verify: readyz, migrations, image tags, relay bot + polling + no 409, the document store's marker inside the relay and the worker, every running gateway's tools "
                "(against its own config.yaml, from lines newer than its restart), Hermes credentials, every live trip's "
                "companion and trip-mcp bridge (/health)"
                + (", the portal's /v1 proxy and the runtime gateway" if cp.web_enabled() else "")
@@ -3414,7 +3463,7 @@ def cmd_rollback(cp: ControlPlane, to: Optional[str], restore_db: bool, keep_db:
 
     r.head("5/5 Verify")
     if cp.dry_run:
-        r.step("would verify: readyz, migrations, image tags, relay, every running gateway's tools, Hermes credentials, live trips and their bridges"
+        r.step("would verify: readyz, migrations, image tags, relay, the document store's marker in the relay and the worker, every running gateway's tools, Hermes credentials, live trips and their bridges"
                + (", the portal's /v1 proxy and the runtime gateway" if cp.web_enabled() else "")
                + (", the WhatsApp bridge's /health (state only) and the relay's WhatsApp lines — warnings only" if cp.whatsapp_enabled() else ""))
         r.line(); r.line(f"Dry run complete: {r.failures} problem(s). Nothing was changed.")

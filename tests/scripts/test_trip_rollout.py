@@ -70,6 +70,8 @@ from unittest import mock
 from urllib.parse import unquote, urlparse
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import trusted_python  # noqa: E402  (the interpreter the companion installer agrees to run, for PyYAML)
 SCRIPT = ROOT / "scripts" / "trip-rollout.py"
 MIGRATIONS = ROOT / "control-plane" / "db" / "migrations"
 RELEASE_SOURCE = ROOT / "control-plane" / "worker" / "control_plane_worker" / "release_source.py"
@@ -216,6 +218,8 @@ env["HOME"] = os.environ["RIG_HERMES_HOME"]
 env["PATH"] = os.environ["RIG_FAKE_BIN"] + ":/usr/bin:/bin"
 env["KINERARY_REFRESH_POLL_SECONDS"] = "1"
 env["KINERARY_ARCHITECTURE_PROFILE"] = os.path.join(os.environ["RIG_HERMES_HOME"], "none.json")
+env["KINERARY_YAML_PYTHON"] = os.environ["RIG_YAML_PYTHON"]
+env["KINERARY_TRUSTED_INTERPRETER_UIDS"] = os.environ["RIG_TRUSTED_UIDS"]
 import json
 open(os.path.join(os.environ["FAKE_DIR"], "companion-env.log"), "a").write(json.dumps({"kind": sys.argv[1], "env": sorted(os.environ)}) + "\n")
 script = {"install": "companion-install-host.sh", "refresh": "companion-refresh-prompts.sh"}[sys.argv[1]]
@@ -433,6 +437,7 @@ class Rig:
             '[ "$1 $2" = "profile create" ] && mkdir -p "$HOME/.hermes/profiles/$3"\nexit 0\n')
         exe(self.fake_bin / "launchctl", FAKE_LAUNCHCTL.replace("#!PYTHON", f"#!{PYTHON}"))
         (self.fake_bin / "python3").symlink_to(PYTHON)       # PyYAML for the overlay merge
+        self.trust_env = trusted_python.install(self.hermes_home)
 
     def install_companion(self, slug: str) -> str:
         """What a provision leaves behind: a companion profile, installed by the real installer from the handoff the
@@ -440,7 +445,7 @@ class Rig:
         trip = self.trips[slug]
         handoff = trip["handoff"]()
         name = handoff["profile"]["name"]
-        env = {"HOME": str(self.hermes_home), "PATH": f"{self.fake_bin}:/usr/bin:/bin",
+        env = {**self.trust_env, "HOME": str(self.hermes_home), "PATH": f"{self.fake_bin}:/usr/bin:/bin",
                "KINERARY_ARCHITECTURE_PROFILE": str(self.hermes_home / "none.json")}
         done = subprocess.run(["bash", str(ROOT / "scripts" / "companion-install-host.sh")], input=json.dumps(handoff),
                               capture_output=True, text=True, env=env, timeout=120)
@@ -669,7 +674,9 @@ class Rig:
             "KINERARY_CONTAINER_HOSTNAME_CMD": shlex.join([PYTHON, str(self.dir / "hostname.py")]),
             "KINERARY_ROLLOUT_PSQL_CMD": shlex.join(self.psql[0]) if self.psql else "false",
             "KINERARY_ROLLOUT_REPO_ROOT": str(self.repo),
-            "KINERARY_ROLLOUT_CHILD_ENV": "FAKE_DIR,RIG_HERMES_HOME,RIG_FAKE_BIN,RIG_REPO",
+            "KINERARY_ROLLOUT_CHILD_ENV": "FAKE_DIR,RIG_HERMES_HOME,RIG_FAKE_BIN,RIG_REPO,RIG_YAML_PYTHON,RIG_TRUSTED_UIDS",
+            "RIG_YAML_PYTHON": self.trust_env["KINERARY_YAML_PYTHON"],
+            "RIG_TRUSTED_UIDS": self.trust_env["KINERARY_TRUSTED_INTERPRETER_UIDS"],
             "FAKE_DIR": str(self.fake),
             "RIG_HERMES_HOME": str(self.hermes_home),
             "RIG_FAKE_BIN": str(self.fake_bin),

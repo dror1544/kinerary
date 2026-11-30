@@ -39,6 +39,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import trusted_python  # noqa: E402  (the interpreter the host script agrees to run, for PyYAML)
+
 REPO = Path(__file__).resolve().parents[2]
 NAME = "sampletrip2027"
 OTHER = "someotherprofile"
@@ -115,6 +118,7 @@ class Sandbox(unittest.TestCase):
         root = Path(self.tmp.name)
         self.home = root / "home"
         self.home.mkdir()
+        self.trust_env = trusted_python.install(self.home)
         self.bin = root / "bin"
         self.bin.mkdir()
         self.repo = root / "repo"
@@ -133,7 +137,7 @@ class Sandbox(unittest.TestCase):
         self.handoff["profile"]["name"] = NAME
 
     def run_install(self, request: dict | None = None, **env: str) -> subprocess.CompletedProcess:
-        full = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin",
+        full = {**self.trust_env, "HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin",
                 "KINERARY_ARCHITECTURE_PROFILE": str(self.home / "none.json"),
                 "KINERARY_GATEWAY_LOG_WAIT": "2", **env}
         return subprocess.run(["bash", str(self.script)], input=json.dumps(request or self.handoff),

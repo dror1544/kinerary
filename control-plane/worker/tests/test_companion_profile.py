@@ -386,6 +386,72 @@ class SshCompanionProfileAdapterTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         self._adapter().install({"profile": {"name": "trip-a"}})
 
+    # -- #718: a companion the host could not enrol in a configured relay is a failed install -----------------------
+
+    def _run_returning(self, returncode: int, stdout: str, stderr: str = ""):
+        def fake_run(argv, **kwargs):
+            return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+        return mock.patch("control_plane_worker.companion_profile.subprocess.run", fake_run)
+
+    def test_a_companion_left_unenrolled_with_a_relay_configured_is_a_failed_install_with_a_safe_code(self) -> None:
+        # AC-1. The host exits 3 and ends RELAY_UNENROLLED <profile> <token>. The error carries the closed code and
+        # the token and nothing of the host's prose, which names paths of the deployment (stderr, below).
+        from control_plane_worker.companion_profile import CompanionRelayUnenrolled
+        stderr = "companion-install-host: RELAY UNENROLLED trip-r: relay secret /srv/deploy/secrets/relay.key is empty\n"
+        with self._run_returning(3, "WARN SESSION_RESET_INACTIVE trip-r enable_failed\nRELAY_UNENROLLED trip-r secret_empty\n", stderr):
+            with self.assertRaises(CompanionRelayUnenrolled) as caught:
+                self._adapter().install({"profile": {"name": "trip-r"}})
+        error = caught.exception
+        self.assertEqual(error.error_code, "relay_unenrolled")
+        self.assertEqual((error.profile, error.reason), ("trip-r", "secret_empty"))
+        self.assertIn("relay_unenrolled", str(error))
+        self.assertNotIn("/srv/deploy", str(error))
+        self.assertIsInstance(error, RuntimeError, "the provisioner's except Exception, and an older worker, see the same kind of failure")
+
+    def test_the_verdict_is_believed_whatever_the_exit_code_says(self) -> None:
+        # A host that prints the verdict and exits 0 (or any other code) is still telling us the companion is not enrolled.
+        from control_plane_worker.companion_profile import CompanionRelayUnenrolled
+        for code in (0, 1, 3):
+            with self.subTest(exit=code), self._run_returning(code, "RELAY_UNENROLLED trip-r key_hook_failed\n"):
+                with self.assertRaises(CompanionRelayUnenrolled):
+                    self._adapter().install({"profile": {"name": "trip-r"}})
+
+    def test_a_verdict_about_another_profile_or_in_another_shape_is_not_taken_for_this_ones(self) -> None:
+        # The output is another program's. Only the closed shape for THIS request's profile is the verdict; anything
+        # else is whatever it was before: a plain failure on a non-zero exit, an unrecognised result on a zero one.
+        from control_plane_worker.companion_profile import CompanionRelayUnenrolled
+        hostile = (
+            "RELAY_UNENROLLED someone-else secret_empty",
+            "RELAY_UNENROLLED trip-r Secret_Empty",
+            "RELAY_UNENROLLED trip-r two words",
+            "RELAY_UNENROLLED trip-r " + "a" * 80,
+            "RELAY_UNENROLLED trip-r",
+            "relay_unenrolled trip-r secret_empty",
+        )
+        for line in hostile:
+            for code in (3, 0):
+                with self.subTest(line=line[:40], exit=code), self._run_returning(code, line + "\n"):
+                    with self.assertRaises(RuntimeError) as caught:
+                        self._adapter().install({"profile": {"name": "trip-r"}})
+                    self.assertNotIsInstance(caught.exception, CompanionRelayUnenrolled)
+
+    def test_a_host_that_predates_the_verdict_is_still_a_success(self) -> None:
+        # Compatibility, old host and new worker: the old script exits 0 and ends INSTALLED / ALREADY_PRESENT even when it
+        # printed RELAY UNENROLLED on stderr, and the worker does not guess from that prose (a deployment with no relay at
+        # all prints the same words and is correct). Case (a), a host with no relay configured, is this shape too.
+        line = "companion-install-host: RELAY UNENROLLED trip-r: no relay in architecture.json (this deployment has none)\n"
+        for verdict in ("INSTALLED trip-r", "ALREADY_PRESENT trip-r"):
+            with self.subTest(verdict=verdict), self._run_returning(0, verdict + "\n", line):
+                with self._no_warnings():
+                    self.assertEqual(self._adapter().install({"profile": {"name": "trip-r"}}), "trip-r")
+
+    def test_a_non_zero_exit_without_the_verdict_is_still_the_generic_failure(self) -> None:
+        # What an OLD worker does with a NEW host's exit 3 (it knows no verdict, only "non-zero is a failed install"),
+        # and what this worker does with an exit it has no verdict for: the same plain RuntimeError.
+        with self._run_returning(3, "something this worker never heard of\n", "stderr text"):
+            with self.assertRaisesRegex(RuntimeError, "exited 3"):
+                self._adapter().install({"profile": {"name": "trip-r"}})
+
     def test_preflight_fails_at_startup_when_the_key_is_absent(self) -> None:
         with self.assertRaises(RuntimeError):
             self._adapter().preflight()
