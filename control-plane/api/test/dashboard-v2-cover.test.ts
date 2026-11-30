@@ -182,6 +182,20 @@ describe("dashboard_v2: the trip address and the cover photo", { skip: SKIP }, (
       assert.ok(!noHost1.body.includes("192.0.2.77"), "the LAN origin is never a substitute");
     });
 
+    test("a recorded public_host that is an IP literal or a private-network name is never shown (boundary review of #747, finding 1)", async () => {
+      for (const host of ["10.0.0.5", "192.168.0.60", "trip.lan", "x.local", "svc.internal", "box.home", "a.localhost", "5.4.3.2.in-addr.arpa"]) {
+        const f = await fixture();
+        await route(f.tripId, { host });
+        const r = await get(f.owner, `/v1/trips/${f.tripId}`);
+        assert.equal(r.statusCode, 200);
+        assert.ok(!("siteUrl" in r.json()), `no siteUrl for public_host ${host}`);
+        assert.ok(!r.body.includes(host), `${host} is not in the payload`);
+      }
+      const ok = await fixture();
+      await route(ok.tripId, { host: "alsace.trips.example.test" });
+      assert.equal((await get(ok.owner, `/v1/trips/${ok.tripId}`)).json().siteUrl, "https://alsace.trips.example.test");
+    });
+
     test("a member's payload carries no siteUrl and no ui: the member route is a 404, even with the switch on and a route", async () => {
       const f = await fixture();
       await route(f.tripId, { host: "alsace-member.example.test" });

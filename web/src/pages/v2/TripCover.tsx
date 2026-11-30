@@ -32,7 +32,8 @@ export function useTripCover(tripId: string, enabled: boolean): { image: CoverIm
 
 /**
  * The address to show: ONLY a plain public https origin (`https://<name with a dot>`): no port, path, query, credentials, IP
- * address or single-label name. The server already sends nothing else; this is the second wall, so that an internal upstream URL,
+ * address or single-label name. The server's own check (portal.ts `isPublicHost`, which also refuses names under private-network
+ * suffixes such as .lan and .local) is the first wall; this is the second, so that an internal upstream URL,
  * a LAN origin or a gateway path can never be drawn, whatever reaches the page.
  */
 export function publicAddress(value: unknown): string | null {

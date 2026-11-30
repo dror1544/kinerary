@@ -432,12 +432,21 @@ const OPEN_TRIP_ROUTE = "POST /v1/trips/:id/launch";
 // ── The trip page's address and cover photo (docs/specs/sprint-9/x-dashboard-user-pages.md, S2) ──────────────────────────
 /** The trip's public address: `https://<public_host>` of its READY route, or null. Never the upstream URL or a gateway path. */
 const PUBLIC_HOST_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+// The row's own CHECK (and the worker's) is only DNS-shaped, so an IP literal or a LAN-only name in a topology file would be recorded
+// and shown (boundary review of #747, finding 1). The address shown must be public: its last label is letters (no IP literal), and it
+// is not under a name reserved for private networks.
+const PRIVATE_HOST_SUFFIXES = ["lan", "local", "localhost", "internal", "intranet", "home", "corp", "private", "arpa"];
+function isPublicHost(host: string): boolean {
+  if (host.length > 253 || !PUBLIC_HOST_PATTERN.test(host)) return false;
+  const last = host.slice(host.lastIndexOf(".") + 1);
+  return /^[a-z]{2,63}$/.test(last) && !PRIVATE_HOST_SUFFIXES.includes(last);
+}
 async function tripSiteUrl(deps: PortalDependencies, tripId: string): Promise<string | null> {
   try {
     const result = await deps.db.query<{ public_host: string | null }>(
       "SELECT public_host FROM control_plane.runtime_routes WHERE trip_id = $1 AND state = 'ready' AND public_host IS NOT NULL", [tripId]);
     const host = result.rows[0]?.public_host;
-    return typeof host === "string" && host.length <= 253 && PUBLIC_HOST_PATTERN.test(host) ? `https://${host}` : null;
+    return typeof host === "string" && isPublicHost(host) ? `https://${host}` : null;
   } catch (error) {
     // No address is shown, as for a trip without one; the read failing is said once in the log, never to the caller.
     (deps.emailAuthLog ?? ((line: string) => process.stderr.write(`${line}\n`)))(structuredLog("warn", "trip_site_url.read_failed", { safe_error_code: error instanceof Error ? error.name : "UNKNOWN" }));
