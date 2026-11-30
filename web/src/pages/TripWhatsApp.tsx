@@ -5,6 +5,7 @@ import {
 } from "../api";
 import { ServiceMark, ServiceStatusIcon, type MenuControl } from "./chat-service";
 import { formatDay } from "./dates";
+import { Hint, useInPanel } from "../components/SidePanel";
 import { OneClickLink, useOneClickLink, worksOnce } from "./one-click-link";
 
 const HOW: Record<WhatsAppConnection["via"], string> = {
@@ -146,6 +147,7 @@ export function TripWhatsAppMenu({ trip, menu }: { trip: TripSummary; menu?: Men
 export function TripWhatsApp({ trip }: { trip: TripSummary }) {
   const { scoped, owner, available, connections, canLink } = useWhatsAppAccess(trip);
   const [groupCode, setGroupCode] = useState(false);
+  const inPanel = useInPanel();
   const group = useOneClickLink({
     limiter: "whatsapp", service: "whatsapp-group", id: [trip.id], enabled: groupCode && owner && canLink, mint: () => issueWhatsAppCode(trip.id, "group"),
   });
@@ -154,7 +156,7 @@ export function TripWhatsApp({ trip }: { trip: TripSummary }) {
     return (
       <aside className="workflow-card chat-card chat-service-whatsapp-card" id="whatsapp">
         <h2><ServiceMark service="whatsapp" size={22} /> WhatsApp</h2>
-        <p>Signed in with Telegram: to connect WhatsApp, sign in with your password.</p>
+        {!inPanel && <p>Signed in with Telegram: to connect WhatsApp, sign in with your password.</p>}
       </aside>
     );
   }
@@ -163,9 +165,9 @@ export function TripWhatsApp({ trip }: { trip: TripSummary }) {
   return (
     <aside className="workflow-card chat-card chat-service-whatsapp-card" id="whatsapp">
       <h2><ServiceMark service="whatsapp" size={22} /> WhatsApp</h2>
-      <p>Talk to the trip's companion on WhatsApp.</p>
+      <Hint><p>Talk to the trip's companion on WhatsApp.</p></Hint>
       {owner && connections.data !== undefined && <p className="subtle telegram-state">{linkedSentence(count)}</p>}
-      <p className="subtle">{LINK_NOTE}</p>
+      <Hint><p className="subtle">{LINK_NOTE}</p></Hint>
       <LinkWhatsApp trip={trip} active={canLink} />
 
       {owner && (

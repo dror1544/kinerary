@@ -13,6 +13,11 @@ export type Me = {
    * False (or absent) once they answered or said "not now", and for a Telegram-minted session, which cannot answer.
    */
   needsName?: boolean;
+  /**
+   * Which look My trips takes (docs/specs/sprint-9/x-dashboard-user-pages.md, D9): the server's `web.dashboard_v2`. Anything but
+   * `dashboardV2: true` - absent, malformed, an older server - is today's page.
+   */
+  ui?: { dashboardV2: boolean };
 };
 
 export type InviteSummary = {
@@ -55,6 +60,11 @@ export type TripSummary = {
    * only when the deployment has a number AND the trip's switch is on AND the viewer runs the trip; absent means "show nothing".
    */
   whatsapp?: { number: string; owner: boolean };
+  /**
+   * Which look this trip's page takes (D9): the trip switch `dashboard_v2`. Present only for an organizer-side viewer with dashboard
+   * access; a member's payload has none. Anything but `dashboardV2: true` is today's page, so an unknown or failed read is safe.
+   */
+  ui?: { dashboardV2: boolean };
 };
 
 /** A person the main organizer added with a trip link. Display data from Telegram (first name, @username); `id` is only the handle for Remove. */
@@ -170,6 +180,8 @@ const tripSchema: z.ZodType<TripSummary> = z.object({
   telegram: telegramSchema.optional(),
   secondaryOrganizers: z.array(z.object({ id: z.string(), name: z.string().nullable(), username: z.string().nullable(), joinedAt: z.string() })).optional(),
   whatsapp: z.object({ number: z.string(), owner: z.boolean() }).optional(),
+  // Tolerant on purpose: a `ui` of a shape this page does not know is "no ui" (the old page), never a failed trip load.
+  ui: z.object({ dashboardV2: z.boolean() }).optional().catch(undefined),
 });
 // What a member WITHOUT dashboard access gets in their list: name, place, dates, their own
 // permissions and whether it opens. Filled out to a TripSummary with neutral defaults.
@@ -182,7 +194,10 @@ const memberTripSchema = z.object({
   ...trip, tripType: "other", lifecycleState: "ready_private", nextAction: trip.runtimeReady ? "open_trip" : "view_status",
   interview: null, provisioning: null,
 }));
-const meSchema: z.ZodType<Me> = z.object({ id: z.string(), displayName: z.string(), scope: z.enum(["telegram", "full"]).optional(), needsName: z.boolean().optional() });
+const meSchema: z.ZodType<Me> = z.object({
+  id: z.string(), displayName: z.string(), scope: z.enum(["telegram", "full"]).optional(), needsName: z.boolean().optional(),
+  ui: z.object({ dashboardV2: z.boolean() }).optional().catch(undefined),
+});
 /** The name this person gives the product, stored on their own account. The server cleans it and refuses an unusable one (INVALID_NAME). */
 export const saveAccountName = (displayName: string) => api<{ ok: true }>("/v1/account/name", { method: "POST", body: JSON.stringify({ displayName }) });
 /** "Not now": the dashboard does not ask again, and no name is stored. */

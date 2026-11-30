@@ -7,6 +7,7 @@ import {
 } from "../api";
 import { ServiceMark, ServiceStatusIcon, type MenuControl } from "./chat-service";
 import { formatDay } from "./dates";
+import { Hint, useInPanel } from "../components/SidePanel";
 import { OneClickLink, useOneClickLink, worksOnce } from "./one-click-link";
 
 const HOW: Record<TelegramLinkVia, string> = {
@@ -259,15 +260,17 @@ export function TripTelegramCard({ trip }: { trip: TripSummary }) {
   const links = trip.telegram?.links ?? [];
   const { organizerSide, scoped, canLink } = useTelegramAccess(trip);
   const groupAccess = useTelegramGroups(trip, canLink);
+  // In a side panel (the new look) the page's one banner says "sign in"; the sentence is not repeated here.
+  const inPanel = useInPanel();
   if (!organizerSide && links.length === 0) return null;
   const groupCount = groupAccess.groups.data?.length ?? 0;
   return (
     <aside className="workflow-card chat-card chat-service-telegram-card" id="telegram">
       <h2><ServiceMark service="telegram" size={22} /> Telegram</h2>
-      <p>Talk to the trip's companion on Telegram.</p>
+      <Hint><p>Talk to the trip's companion on Telegram.</p></Hint>
       <p className="subtle telegram-state">{linkedSentence(links.length)}</p>
-      {organizerSide && scoped && <p>Signed in with Telegram: to link another Telegram account, sign in with your password.</p>}
-      {canLink && <p className="subtle">{MAIN_ACCOUNT_NOTE}</p>}
+      {organizerSide && scoped && !inPanel && <p>Signed in with Telegram: to link another Telegram account, sign in with your password.</p>}
+      {canLink && <Hint><p className="subtle">{MAIN_ACCOUNT_NOTE}</p></Hint>}
       {canLink && <LinkTelegram trip={trip} active />}
       <div className="chat-entries">
         <TelegramEntries trip={trip} canLink={canLink} onDone={() => undefined} />
@@ -278,7 +281,7 @@ export function TripTelegramCard({ trip }: { trip: TripSummary }) {
           <h3>Add the companion to a group</h3>
           {groupAccess.linked
             ? <>
-              <p>Add the companion to your family's Telegram group in one step: Telegram asks which group and adds it as an admin, so it can pin the trip button.</p>
+              <Hint><p>Add the companion to your family's Telegram group in one step: Telegram asks which group and adds it as an admin, so it can pin the trip button.</p></Hint>
               <AddTelegramGroup trip={trip} active />
             </>
             : <p>Link Telegram first, then add the companion to a group from your own Telegram.</p>}

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { getMe, issueSecondaryOrganizerLink, removeSecondaryOrganizer, type TripSummary } from "../api";
+import { Hint, useInPanel } from "../components/SidePanel";
 import { formatDay, formatTime } from "./dates";
 
 /**
@@ -17,6 +18,7 @@ import { formatDay, formatTime } from "./dates";
  */
 export function SecondaryOrganizersPanel({ trip }: { trip: TripSummary }) {
   const queryClient = useQueryClient();
+  const inPanel = useInPanel();
   const [confirming, setConfirming] = useState<string | null>(null);
   const scoped = useQuery({ queryKey: ["me"], queryFn: getMe, retry: false }).data?.scope === "telegram";
   const refresh = () => Promise.all([
@@ -34,7 +36,7 @@ export function SecondaryOrganizersPanel({ trip }: { trip: TripSummary }) {
     return (
       <aside className="workflow-card" id="other-organizers">
         <h2>Other organizers</h2>
-        <p>Signed in with Telegram: to add or remove an organizer, sign in with your password.</p>
+        {!inPanel && <p>Signed in with Telegram: to add or remove an organizer, sign in with your password.</p>}
       </aside>
     );
   }
@@ -42,7 +44,7 @@ export function SecondaryOrganizersPanel({ trip }: { trip: TripSummary }) {
   return (
     <aside className="workflow-card" id="other-organizers">
       <h2>Other organizers</h2>
-      <p>Add someone who helps organize this trip. They can organize it from Telegram and open its organizer view on the trip site. They can't add organizers, create links or see your other trips, and they have no dashboard.</p>
+      <Hint><p>Add someone who helps organize this trip. They can organize it from Telegram and open its organizer view on the trip site. They can't add organizers, create links or see your other trips, and they have no dashboard.</p></Hint>
       {people.length > 0 && (
         <ul className="invite-list">
           {people.map((person) => (

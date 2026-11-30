@@ -1,0 +1,135 @@
+import { expect, test, type Page } from "@playwright/test";
+
+/**
+ * AC-5 of the organizer dashboard's new look (docs/specs/sprint-9/x-dashboard-user-pages.md, S1): at 375 px wide nothing
+ * overflows horizontally and every control is reachable. The API is answered by `page.route`: this spec needs the web app and a
+ * browser, not a control plane (the payload's `ui` flags are proved by control-plane/api/test/dashboard-v2-ui.test.ts).
+ */
+test.use({ viewport: { width: 375, height: 812 } });
+
+const future = () => new Date(Date.now() + 15 * 60_000).toISOString();
+const link = { id: "otl_0123456789abcdef", via: "interview_link", linkedAt: "2026-10-03T10:00:00.000Z", firstSignedInAt: null, lastSignedInAt: "2026-11-20T10:00:00.000Z", name: "Dana With A Rather Long Telegram Name", username: "dana_with_a_long_handle_here" };
+const done = { planId: "plan_1", planStatus: "approved", jobState: "succeeded", releaseId: "rel_1", digest: "abc", safeErrorCode: null };
+const live = {
+  id: "trip_alsace0001", title: "Alsace Christmas markets with the whole extended family and friends", destination: "Colmar, Alsace, France", startDate: "2026-12-02", endDate: "2026-12-06", tripType: "couple",
+  lifecycleState: "ready_private", nextAction: "open_trip", interview: { sessionId: "sess_1", state: "confirmed" }, provisioning: done, runtimeReady: true,
+  invites: [{ id: "inv_1", displayName: "Tal", runtimeUsername: "tal_the_traveller_with_a_long_name", status: "unused", expiresAt: "2026-12-09T00:00:00.000Z" }],
+  members: [
+    { id: "memb_1", displayName: "Dana", role: "owner", runtimeUsername: null, you: true, removable: false },
+    { id: "memb_2", displayName: "Noa", role: "member", runtimeUsername: "noa", you: false, removable: true },
+  ],
+  secondaryOrganizers: [{ id: "so_1", name: "Sec", username: "sec", joinedAt: "2026-11-01T00:00:00.000Z" }],
+  telegram: { links: [link], groups: { owner: true } },
+  whatsapp: { number: "15550100123", owner: true },
+  permissions: { role: "owner", dashboard: true, runtime: true, invite: true, requestProvisioning: true },
+  ui: { dashboardV2: true },
+};
+const planning = { ...live, id: "trip_japan00001", title: "Japan in spring", destination: "Tokyo, Kyoto", lifecycleState: "draft", nextAction: "continue_interview", interview: null, provisioning: null, runtimeReady: false, telegram: { links: [] }, whatsapp: undefined, invites: [], members: [], secondaryOrganizers: [] };
+const ended = { ...live, id: "trip_lisbon0001", title: "Lisbon long weekend", destination: "Lisbon", lifecycleState: "completed", nextAction: "view_trip", telegram: { links: [] }, whatsapp: undefined };
+
+async function mockApi(page: Page, scope: "full" | "telegram" = "full") {
+  await page.route("**/v1/**", async (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname;
+    const method = route.request().method();
+    const ok = (body: unknown, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+    if (path === "/v1/me") return ok({ id: "user_1", displayName: "Dana", scope, ui: { dashboardV2: true } });
+    if (path === "/v1/trips") return ok({ trips: [live, planning, ended] });
+    if (path === `/v1/trips/${live.id}`) return ok(live);
+    if (path.endsWith("/telegram-groups") && method === "GET") return ok({ groups: [{ bindingId: "tcb_g1", name: "A Telegram group with a very long name that goes on and on", connectedAt: "2026-11-01T10:00:00.000Z" }] });
+    if (path.endsWith("/whatsapp-connections") && method === "GET") return ok({ connections: [{ bindingId: "tcb_w1", kind: "group", name: "Family and friends of the extended family", via: "group_code", connectedAt: "2026-11-02T10:00:00.000Z", lastFour: "4567" }] });
+    if (path.endsWith("/photo-library") && method === "GET") return ok({ syncEnabled: true, switchEnabled: true, library: { id: "pc_1", service: "immich", serverHost: "photos.example.net" } });
+    if (path === "/v1/photo-connections") return ok({ connections: [{ id: "pc_1", service: "immich", serverUrl: "https://photos.example.net", publicUrl: null, state: "active", isDefault: true, lastCheckedAt: "2026-11-20T10:00:00.000Z", lastErrorCode: null }] });
+    if (path.endsWith("/telegram-link")) return ok({ deepLink: "https://t.me/example_bot?start=abc", expiresAt: future() }, 201);
+    if (path.endsWith("/telegram-group-link")) return ok({ link: "https://t.me/example_bot?startgroup=abc&admin=pin_messages", expiresAt: future() }, 201);
+    if (path.endsWith("/whatsapp-codes")) return ok({ link: "https://wa.me/15550100123?text=KWA-ABCDEFGH", expiresAt: future() }, 201);
+    if (path.endsWith("/secondary-organizer-link")) return ok({ deepLink: "https://t.me/example_bot?start=org", expiresAt: future() }, 201);
+    return ok({ error: "NOT_FOUND" }, 404);
+  });
+}
+
+/** No horizontal scroll, and nothing that can be pressed starts left of the screen or ends right of it. */
+async function expectFits(page: Page, label: string) {
+  const problems = await page.evaluate(() => {
+    const width = document.documentElement.clientWidth;
+    const found: string[] = [];
+    if (document.documentElement.scrollWidth > width) found.push(`page scrolls sideways: ${document.documentElement.scrollWidth} > ${width}`);
+    for (const el of document.querySelectorAll<HTMLElement>("a[href], button, input, select, textarea, [role=switch]")) {
+      const style = getComputedStyle(el);
+      if (style.visibility === "hidden" || style.display === "none") continue;
+      const box = el.getBoundingClientRect();
+      if (box.width === 0 || box.height === 0) continue;
+      if (box.left < -0.5 || box.right > width + 0.5) found.push(`${el.tagName.toLowerCase()} "${(el.getAttribute("aria-label") || el.textContent || "").trim().slice(0, 40)}" spans ${Math.round(box.left)}..${Math.round(box.right)}`);
+    }
+    return found;
+  });
+  expect(problems, label).toEqual([]);
+}
+
+test("My trips at 375 px: nothing overflows, the rows, chat menus and the services card are all reachable", async ({ page }) => {
+  await mockApi(page);
+  await page.goto("/trips");
+  await expect(page.getByRole("heading", { level: 1, name: "My trips" })).toBeVisible();
+  await expect(page.getByRole("complementary", { name: "Your services" })).toBeVisible();
+  await expect(page.locator(".v2-row")).toHaveCount(3);
+  await expectFits(page, "My trips");
+  // a chat menu hangs from its row without leaving the screen
+  await page.getByRole("button", { name: `Telegram options for ${live.title}` }).click();
+  await expect(page.getByRole("menu")).toBeVisible();
+  await expectFits(page, "My trips with a chat menu open");
+  const menu = await page.getByRole("menu").boundingBox();
+  expect(menu!.x).toBeGreaterThanOrEqual(0);
+  expect(menu!.x + menu!.width).toBeLessThanOrEqual(375.5);
+  await page.keyboard.press("Escape");
+  // the photo library panel
+  await page.getByRole("button", { name: /^Immich/ }).click();
+  const dialog = page.getByRole("dialog", { name: "Photo library" });
+  await expect(dialog).toBeVisible();
+  await expectFits(page, "My trips, photo library panel");
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await page.getByRole("button", { name: "Close" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("button", { name: /^Immich/ })).toBeFocused();
+});
+
+test("the trip page at 375 px: nothing overflows, every tile opens a panel whose controls are all on screen, Escape closes it", async ({ page }) => {
+  await mockApi(page);
+  await page.goto(`/trips/${live.id}/setup`);
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("Alsace Christmas markets");
+  await expect(page.getByText("Setup complete")).toBeVisible();
+  await expectFits(page, "trip page");
+  for (const [tile, title, ready] of [
+    [/^Telegram/, "Telegram", /Unlink Telegram · linked/], [/^WhatsApp/, "WhatsApp", /Unlink WhatsApp · linked/],
+    [/^People/, "People", /Confirm remove|Remove$/], [/^Immich/, "Photos", null],
+  ] as const) {
+    const opener = page.getByRole("button", { name: tile });
+    await opener.click();
+    const dialog = page.getByRole("dialog", { name: title });
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toBeFocused();
+    if (ready) await expect(dialog.getByRole("button", { name: ready }).first()).toBeVisible();
+    else await expect(dialog.getByRole("switch")).toBeVisible();
+    await expectFits(page, `${title} panel`);
+    expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), `${title} panel scrolls sideways`).toBe(true);
+    // every control in the panel can be scrolled to and pressed: the Close button is the first stop of the panel's own Tab cycle
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(opener).toBeFocused();
+  }
+  // the (i) and an unlink confirmation also fit
+  await page.getByRole("button", { name: /^Telegram/ }).click();
+  const panel = page.getByRole("dialog", { name: "Telegram" });
+  await panel.getByRole("button", { name: "How this works" }).click();
+  await panel.getByRole("button", { name: /Unlink Telegram · linked/ }).click();
+  await expect(panel.getByRole("group", { name: "Confirm unlink" })).toBeVisible();
+  await expectFits(page, "Telegram panel with the explanation and a confirmation open");
+});
+
+test("a Telegram-scoped session at 375 px: one banner, Locked tiles, and still nothing overflows", async ({ page }) => {
+  await mockApi(page, "telegram");
+  await page.goto(`/trips/${live.id}/setup`);
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("Alsace Christmas markets");
+  await expect(page.getByText("Locked").first()).toBeVisible();
+  await expect(page.locator(".scope-banner")).toHaveCount(1);
+  await expectFits(page, "scoped trip page");
+});
