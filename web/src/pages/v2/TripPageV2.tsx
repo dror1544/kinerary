@@ -125,7 +125,7 @@ export function TripPageV2({ trip, scoped, setup, people }: { trip: TripSummary;
       <header className={`v2-trip-header${cover.image ? " has-cover" : ""}`}>
         {cover.image && (
           <>
-            <img className="v2-trip-cover" src={cover.image.url} alt="" style={{ objectPosition: `${cover.image.focalX * 100}% ${cover.image.focalY * 100}%` }} onError={cover.drop} />
+            <img className="v2-trip-cover" src={cover.image.url} alt="" referrerPolicy="no-referrer" decoding="async" style={{ objectPosition: `${cover.image.focalX * 100}% ${cover.image.focalY * 100}%` }} onError={cover.drop} />
             <span className="v2-trip-scrim" aria-hidden="true" />
           </>
         )}

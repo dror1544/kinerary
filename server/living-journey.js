@@ -1391,6 +1391,32 @@ function moveDayRows(rows, { from, to, date, lodging, headline }) {
   return { items: moved, headline: headlineMoved };
 }
 
+// ── The dashboard's external hero photo (S2b): which address may be handed on at all ─────────────────────────────────────────────
+// The SAME rule is applied at every hop (this route, the runtime gateway, the control-plane portal, the web page), each with its own
+// copy: a plain public https address (no credentials, no port, no IP literal, no name reserved for a private network, at most 2048
+// characters, no control character, space or backslash). The raw string is checked BEFORE it is parsed, because the URL parser
+// silently drops tabs and newlines, hides an explicit `:443`, reads `2130706433` and `0x7f.1` as addresses and treats `\` as `/`.
+// With `canonicalise` the parsed form is returned (this route emits it); without, the string must already BE that form.
+const HERO_URL_MAX = 2048;
+const HERO_HOST_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const HERO_PRIVATE_SUFFIXES = ['lan', 'local', 'localhost', 'internal', 'intranet', 'home', 'corp', 'private', 'arpa'];
+function isPublicHeroHost(host) {
+  if (host.length > 253 || !HERO_HOST_PATTERN.test(host)) return false;
+  const last = host.slice(host.lastIndexOf('.') + 1);
+  return /^[a-z]{2,63}$/.test(last) && !HERO_PRIVATE_SUFFIXES.includes(last);
+}
+function publicHeroUrl(value, canonicalise = false) {
+  if (typeof value !== 'string' || value.length > HERO_URL_MAX) return null;
+  if (/[\u0000- \u007f-\u009f\\]/.test(value)) return null;
+  const match = /^https:\/\/([A-Za-z0-9.-]+)(?:[/?#]|$)/.exec(value);
+  if (!match || !isPublicHeroHost(match[1].toLowerCase())) return null;
+  let parsed;
+  try { parsed = new URL(value); } catch { return null; }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port || parsed.hostname !== match[1].toLowerCase()) return null;
+  if (parsed.href.length > HERO_URL_MAX) return null;
+  return canonicalise || parsed.href === value ? parsed.href : null;
+}
+
 function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImpl, mediaDir, effectiveLogo, authRequired, organizerOrAgentRequired, internal, requestItemEnrichment, phaseKnown, stopKnown, onPhasesReshuffled, reviewConfigured, isOrganizer, featureOn, onMomentChanged }) {
   // The trip as it is now. server.js passes the effective config (the file
   // with the stop layer merged over it, server/trip-structure.js); a caller
@@ -1642,6 +1668,24 @@ function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImp
       throw error;
     }
     return documentGuard.streamDocument(res, opened.fd, file, headers);
+  });
+
+  // The photo the trip site itself shows as its hero, for the dashboard's header when no hero was UPLOADED
+  // (docs/specs/sprint-9/x-dashboard-user-pages.md, S2b, AC-6b). The photo is named in the trip's own config (an https address that
+  // provisioning picked from an open source); this route says WHICH one, as a string, and nothing else: neither this site nor the
+  // control plane nor the gateway fetches it, the organizer's browser does. The config read is the one the site serves from (cfg()),
+  // and only these fields: meta.homePhoto, phases[0].hero.photo, meta.mapPhoto, then the other phases' hero.photo, in the order the
+  // site's own hero picks them. A candidate that is not a plain public https address is SKIPPED (a site-relative path included: this
+  // slice does not serve one), and the next is tried. The same exchange-key gate as the hero route above.
+  app.get('/api/internal/control-plane/hero-source', internal, (_req, res) => {
+    const config = cfg();
+    const phases = Array.isArray(config?.phases) ? config.phases : [];
+    const candidates = [config?.meta?.homePhoto, phases[0]?.hero?.photo, config?.meta?.mapPhoto, ...phases.slice(1).map((phase) => phase?.hero?.photo)];
+    for (const candidate of candidates) {
+      const url = publicHeroUrl(typeof candidate === 'string' ? candidate.trim() : candidate, true);
+      if (url) { res.setHeader('Cache-Control', 'no-store'); return res.json({ url }); }
+    }
+    return res.status(404).json({ error: 'NOT_FOUND' });
   });
 
   app.get('/api/itinerary/active', authRequired, (req, res) => {

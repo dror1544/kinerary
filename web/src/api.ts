@@ -378,8 +378,11 @@ export const getTrips = () => api<unknown>("/v1/trips").then((value) => z.object
  * `focalX`/`focalY` are 0..1 from the response headers, or the site's own defaults when the server sent none.
  */
 export type TripCover = { blob: Blob; focalX: number; focalY: number };
+export const COVER_NOT_FOUND = "NO_COVER_404";
 export async function getTripCover(tripId: string): Promise<TripCover> {
   const response = await fetch(`/v1/trips/${encodeURIComponent(tripId)}/cover`, { credentials: "same-origin" });
+  // Only the portal's own "no cover" (404) lets the page ask for the site's photo address (S2b); any other failure is just no cover.
+  if (response.status === 404) throw new Error(COVER_NOT_FOUND);
   if (!response.ok) throw new Error("NO_COVER");
   const blob = await response.blob();
   if (!/^image\/(?:jpeg|png|webp|avif)$/.test(blob.type || response.headers.get("content-type") || "")) throw new Error("NO_COVER");
@@ -389,6 +392,42 @@ export async function getTripCover(tripId: string): Promise<TripCover> {
     return raw !== null && Number.isFinite(value) && value >= 0 && value <= 1 ? value : fallback;
   };
   return { blob, focalX: focal("x-cover-focal-x", 0.5), focalY: focal("x-cover-focal-y", 0.45) };
+}
+
+/**
+ * Where the trip header's photo is when none was uploaded (S2b): the ADDRESS of the photo the trip site itself shows, which the
+ * browser loads. Asked only after the cover answered 404. Like the cover, every failure is the same "none"; and the address is
+ * checked here again (`publicCoverSource`), whatever the server said, because this is the last wall before it becomes an `<img src>`.
+ */
+export async function getTripCoverSource(tripId: string): Promise<string> {
+  const response = await fetch(`/v1/trips/${encodeURIComponent(tripId)}/cover-source`, { credentials: "same-origin" });
+  if (!response.ok) throw new Error("NO_COVER");
+  const body: unknown = await response.json().catch(() => null);
+  const url = publicCoverSource((body as { url?: unknown } | null)?.url);
+  if (!url) throw new Error("NO_COVER");
+  return url;
+}
+
+/**
+ * The only address that may become the header's `<img src>`: a plain public https address (no credentials, no port, no IP literal, no
+ * name reserved for a private network, at most 2048 characters, no control character, space or backslash), checked on the raw string
+ * before it is parsed and already in its parsed form. The trip site, the runtime gateway and the portal each apply the same rule on
+ * their own; this is the last of the four.
+ */
+const PRIVATE_COVER_SUFFIXES = ["lan", "local", "localhost", "internal", "intranet", "home", "corp", "private", "arpa"];
+export function publicCoverSource(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > 2048) return null;
+  if (/[\u0000- \u007f-\u009f\\]/.test(value)) return null;
+  const match = /^https:\/\/([A-Za-z0-9.-]+)(?:[/?#]|$)/.exec(value);
+  if (!match) return null;
+  const host = match[1]!.toLowerCase();
+  const last = host.slice(host.lastIndexOf(".") + 1);
+  if (host.length > 253 || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(host)
+    || !/^[a-z]{2,63}$/.test(last) || PRIVATE_COVER_SUFFIXES.includes(last)) return null;
+  let parsed: URL;
+  try { parsed = new URL(value); } catch { return null; }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port || parsed.hostname !== host) return null;
+  return parsed.href === value ? value : null;
 }
 
 export const getTrip = (id: string) => api<unknown>(`/v1/trips/${encodeURIComponent(id)}`).then((value) => tripSchema.parse(value));

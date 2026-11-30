@@ -507,6 +507,58 @@ async function fetchTripCover(deps: PortalDependencies, tripId: string): Promise
 }
 
 /**
+ * The address of the photo the trip site itself shows as its hero, for the header when no hero was uploaded (S2b, AC-6b). An ADDRESS
+ * only: this process never requests the photo (no request to any host but the gateway), the organizer's browser does. The rule is the
+ * trip site's, the gateway's and the web page's own copy: a plain public https address (no credentials, no port, no IP literal, no
+ * name `isPublicHost` refuses, at most 2048 characters, no control character, space or backslash), checked on the raw string before
+ * it is parsed, and already in its parsed form. null for ANY failure; the reason goes to a log line without the address.
+ */
+const COVER_SOURCE_MAX_BYTES = 4096;
+const COVER_SOURCE_URL_MAX = 2048;
+function publicCoverUrl(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > COVER_SOURCE_URL_MAX) return null;
+  if (/[\u0000- \u007f-\u009f\\]/.test(value)) return null;
+  const match = /^https:\/\/([A-Za-z0-9.-]+)(?:[/?#]|$)/.exec(value);
+  if (!match || !isPublicHost(match[1]!.toLowerCase())) return null;
+  let parsed: URL;
+  try { parsed = new URL(value); } catch { return null; }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port || parsed.hostname !== match[1]!.toLowerCase()) return null;
+  return parsed.href === value ? value : null;
+}
+async function fetchTripCoverSource(deps: PortalDependencies, tripId: string): Promise<string | null> {
+  const log = (reason: string) => (deps.emailAuthLog ?? ((line: string) => process.stderr.write(`${line}\n`)))(structuredLog("warn", "trip_cover_source.unavailable", { reason }));
+  try {
+    const response = await fetch(`${deps.runtimeOrigin}/internal/t/${encodeURIComponent(tripId)}/hero-source`, {
+      method: "GET", redirect: "manual", signal: AbortSignal.timeout(COVER_FETCH_TIMEOUT_MS),
+      headers: { "x-api-key": deps.runtimeExchangeKey, accept: "application/json" },
+    });
+    if (response.status === 404) { await response.body?.cancel().catch(() => {}); return null; }
+    const type = (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+    if (response.status !== 200 || type !== "application/json") {
+      await response.body?.cancel().catch(() => {});
+      log(response.status === 200 ? "type_not_allowed" : `status_${response.status}`);
+      return null;
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    if (response.body) {
+      for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+        size += chunk.length;
+        if (size > COVER_SOURCE_MAX_BYTES) { await response.body.cancel().catch(() => {}); log("too_large"); return null; }
+        chunks.push(Buffer.from(chunk));
+      }
+    }
+    let url: string | null = null;
+    try { url = publicCoverUrl((JSON.parse(Buffer.concat(chunks).toString("utf8")) as { url?: unknown } | null)?.url); } catch { url = null; }
+    if (!url) { log("address_refused"); return null; }
+    return url;
+  } catch (error) {
+    log(error instanceof Error && error.name === "TimeoutError" ? "timeout" : "unreachable");
+    return null;
+  }
+}
+
+/**
  * Is a live portal session of this user one that may still open this trip? A full session (no
  * Telegram link) may; a scoped one only if the trip is in its scope TODAY, by the same
  * `scopeDecision` `requireUser` applies to the launch. Without `sessionId` (a grant minted before
@@ -1701,6 +1753,22 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     reply.header("content-type", cover.type).header("cache-control", "private, max-age=300").header("x-content-type-options", "nosniff");
     if (cover.focalX !== null && cover.focalY !== null) reply.header("x-cover-focal-x", cover.focalX).header("x-cover-focal-y", cover.focalY);
     return reply.send(cover.bytes);
+  });
+
+  // Where the header's photo is when none was uploaded (S2b, AC-6b): the address of the photo the trip site itself shows, which the
+  // organizer's BROWSER loads. EXACTLY the cover route's gate (an owner or organizer with dashboard access, a full or a Telegram-minted
+  // session; the scope policy row says "trip"), 404 for everyone else and while the switch is off, BEFORE the gateway is asked. Any
+  // failure is the same 404. This process never requests the photo.
+  app.get("/v1/trips/:id/cover-source", async (request, reply) => {
+    const user = await requireUser(request, reply, deps);
+    if (!user) return;
+    const tripId = (request.params as { id?: string }).id ?? "";
+    const member = await membership(deps, tripId, user.id);
+    if (!member || !isOrganizerRole(member.role) || !member.dashboard_access) return reply.code(404).send({ error: "NOT_FOUND" });
+    if (!(await featureEnabled(deps.db, tripId, DASHBOARD_V2_SWITCH, deps.emailAuthLog))) return reply.code(404).send({ error: "NOT_FOUND" });
+    const url = await fetchTripCoverSource(deps, tripId);
+    if (!url) return reply.code(404).send({ error: "NOT_FOUND" });
+    return reply.header("cache-control", "private, no-store").send({ url });
   });
 
   app.post("/v1/trips/:id/interview-link", async (request, reply) => {
