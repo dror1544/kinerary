@@ -165,6 +165,8 @@ export function webSenderId(key: string | Buffer, tripId: string, username: stri
 export function webDisplayName(name: unknown): string | null {
   if (typeof name !== "string") return null;
   // eslint-disable-next-line no-control-regex
-  const clean = name.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80).trim();
+  // Square brackets go too: Hermes wraps a shared session's sender as "[name]" and the relay's own marks are bracketed, so
+  // a name must not be able to close one and open another (boundary review of S6, Low 2).
+  const clean = name.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ").replace(/[[\]]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80).trim();
   return clean || null;
 }
