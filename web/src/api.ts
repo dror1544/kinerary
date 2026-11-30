@@ -65,6 +65,11 @@ export type TripSummary = {
    * access; a member's payload has none. Anything but `dashboardV2: true` is today's page, so an unknown or failed read is safe.
    */
   ui?: { dashboardV2: boolean };
+  /**
+   * The trip's public address, `https://<public host>` (x-dashboard-user-pages S2, D6): present only for an organizer-side viewer
+   * while the trip switch is on and the trip has a ready route with a public host. Never an upstream or LAN address.
+   */
+  siteUrl?: string;
 };
 
 /** A person the main organizer added with a trip link. Display data from Telegram (first name, @username); `id` is only the handle for Remove. */
@@ -182,6 +187,7 @@ const tripSchema: z.ZodType<TripSummary> = z.object({
   whatsapp: z.object({ number: z.string(), owner: z.boolean() }).optional(),
   // Tolerant on purpose: a `ui` of a shape this page does not know is "no ui" (the old page), never a failed trip load.
   ui: z.object({ dashboardV2: z.boolean() }).optional().catch(undefined),
+  siteUrl: z.string().optional().catch(undefined),
 });
 // What a member WITHOUT dashboard access gets in their list: name, place, dates, their own
 // permissions and whether it opens. Filled out to a TripSummary with neutral defaults.
@@ -366,6 +372,25 @@ export const setTripPhotoLibrary = (tripId: string, syncEnabled: boolean) =>
 
 export const getMe = () => api<unknown>("/v1/me").then((value) => meSchema.parse(value));
 export const getTrips = () => api<unknown>("/v1/trips").then((value) => z.object({ trips: z.array(z.union([tripSchema, memberTripSchema])) }).parse(value));
+/**
+ * The trip site's hero photo, as the dashboard's header shows it (S2). Not `api()`: the answer is an image, and every failure is the
+ * same "no cover" (the page shows its plain band), so nothing here distinguishes one from another or carries a message.
+ * `focalX`/`focalY` are 0..1 from the response headers, or the site's own defaults when the server sent none.
+ */
+export type TripCover = { blob: Blob; focalX: number; focalY: number };
+export async function getTripCover(tripId: string): Promise<TripCover> {
+  const response = await fetch(`/v1/trips/${encodeURIComponent(tripId)}/cover`, { credentials: "same-origin" });
+  if (!response.ok) throw new Error("NO_COVER");
+  const blob = await response.blob();
+  if (!/^image\/(?:jpeg|png|webp|avif)$/.test(blob.type || response.headers.get("content-type") || "")) throw new Error("NO_COVER");
+  const focal = (name: string, fallback: number) => {
+    const raw = response.headers.get(name);
+    const value = Number(raw);
+    return raw !== null && Number.isFinite(value) && value >= 0 && value <= 1 ? value : fallback;
+  };
+  return { blob, focalX: focal("x-cover-focal-x", 0.5), focalY: focal("x-cover-focal-y", 0.45) };
+}
+
 export const getTrip = (id: string) => api<unknown>(`/v1/trips/${encodeURIComponent(id)}`).then((value) => tripSchema.parse(value));
 
 export const getAuthCapabilities = () => api<unknown>("/v1/auth/capabilities").then(value => z.object({ google: z.boolean(), googleClientId: z.string().optional(), emailPassword: z.boolean(), emailSignUp: z.boolean().optional(), telegramMiniApp: z.boolean().optional() }).parse(value));

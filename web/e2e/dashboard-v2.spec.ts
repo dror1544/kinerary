@@ -1,3 +1,4 @@
+import { deflateSync } from "node:zlib";
 import { expect, test, type Page } from "@playwright/test";
 
 /**
@@ -22,17 +23,39 @@ const live = {
   telegram: { links: [link], groups: { owner: true } },
   whatsapp: { number: "15550100123", owner: true },
   permissions: { role: "owner", dashboard: true, runtime: true, invite: true, requestProvisioning: true },
-  ui: { dashboardV2: true },
+  ui: { dashboardV2: true }, siteUrl: "https://alsace-with-a-rather-long-family-name.example.test",
 };
 const planning = { ...live, id: "trip_japan00001", title: "Japan in spring", destination: "Tokyo, Kyoto", lifecycleState: "draft", nextAction: "continue_interview", interview: null, provisioning: null, runtimeReady: false, telegram: { links: [] }, whatsapp: undefined, invites: [], members: [], secondaryOrganizers: [] };
 const ended = { ...live, id: "trip_lisbon0001", title: "Lisbon long weekend", destination: "Lisbon", lifecycleState: "completed", nextAction: "view_trip", telegram: { links: [] }, whatsapp: undefined };
 
-async function mockApi(page: Page, scope: "full" | "telegram" = "full") {
+/** A solid-colour PNG built in memory (hard rule 3: no image file is committed). */
+function solidPng(width: number, height: number, [r, g, b]: [number, number, number]): Buffer {
+  const crcTable = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+  const crc = (bytes: Buffer) => { let c = 0xffffffff; for (const byte of bytes) c = crcTable[(c ^ byte) & 0xff]! ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+  const chunk = (type: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(type), data]);
+    const length = Buffer.alloc(4); length.writeUInt32BE(data.length);
+    const sum = Buffer.alloc(4); sum.writeUInt32BE(crc(body));
+    return Buffer.concat([length, body, sum]);
+  };
+  const header = Buffer.alloc(13); header.writeUInt32BE(width, 0); header.writeUInt32BE(height, 4); header[8] = 8; header[9] = 2;
+  const row = Buffer.concat([Buffer.from([0]), Buffer.from(Array.from({ length: width }, () => [r, g, b]).flat())]);
+  const raw = Buffer.concat(Array.from({ length: height }, () => row));
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", header), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
+}
+
+type Cover = "none" | "photo" | "white";
+async function mockApi(page: Page, scope: "full" | "telegram" = "full", cover: Cover = "photo") {
   await page.route("**/v1/**", async (route) => {
     const url = new URL(route.request().url());
     const path = url.pathname;
     const method = route.request().method();
     const ok = (body: unknown, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+    if (path === `/v1/trips/${live.id}/cover`) {
+      if (cover === "none") return ok({ error: "NOT_FOUND" }, 404);
+      const body = cover === "white" ? solidPng(64, 32, [255, 255, 255]) : solidPng(64, 32, [200, 120, 60]);
+      return route.fulfill({ status: 200, contentType: "image/png", headers: { "x-cover-focal-x": "0.3", "x-cover-focal-y": "0.6" }, body });
+    }
     if (path === "/v1/me") return ok({ id: "user_1", displayName: "Dana", scope, ui: { dashboardV2: true } });
     if (path === "/v1/trips") return ok({ trips: [live, planning, ended] });
     if (path === `/v1/trips/${live.id}`) return ok(live);
@@ -132,4 +155,66 @@ test("a Telegram-scoped session at 375 px: one banner, Locked tiles, and still n
   await expect(page.getByText("Locked").first()).toBeVisible();
   await expect(page.locator(".scope-banner")).toHaveCount(1);
   await expectFits(page, "scoped trip page");
+});
+
+// ── S2: the cover photo and the address (AC-6, AC-7) ─────────────────────────────────────────────────────────────────
+
+test("the trip header at 375 px with a cover photo: the image fills it at the site's focal point, the address, Copy and Change photo all fit and Copy copies the public address", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await mockApi(page, "full", "photo");
+  await page.goto(`/trips/${live.id}/setup`);
+  const header = page.locator("header.v2-trip-header");
+  await expect(header).toHaveClass(/has-cover/);
+  const image = header.locator("img.v2-trip-cover");
+  await expect(image).toBeVisible();
+  expect(await image.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0), "the picture decoded").toBe(true);
+  expect(await image.evaluate((el) => getComputedStyle(el).objectPosition)).toBe("30% 60%");
+  const [head, picture] = [await header.boundingBox(), await image.boundingBox()];
+  expect(Math.abs(picture!.width - head!.width)).toBeLessThanOrEqual(2);
+  expect(Math.abs(picture!.height - head!.height)).toBeLessThanOrEqual(2);
+  await expect(header.getByText(live.siteUrl)).toBeVisible();
+  await expect(header.getByRole("link", { name: "Change photo" })).toBeVisible();
+  await expect(header.getByRole("link", { name: /Open trip/ })).toBeVisible();
+  await expectFits(page, "trip page with a cover photo");
+  await header.getByRole("button", { name: "Copy the trip site address" }).click();
+  await expect(header.getByText("Copied", { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(live.siteUrl);
+  await expectFits(page, "trip page after Copy");
+});
+
+test("the trip header at 375 px without a hero is the plain band: no image anywhere, the address and Copy still fit", async ({ page }) => {
+  await mockApi(page, "full", "none");
+  await page.goto(`/trips/${live.id}/setup`);
+  const header = page.locator("header.v2-trip-header");
+  await expect(header.getByRole("heading", { level: 1 })).toContainText("Alsace Christmas markets");
+  await expect(header.getByRole("button", { name: "Copy the trip site address" })).toBeVisible();
+  await page.waitForTimeout(150);
+  await expect(header.locator("img")).toHaveCount(0);
+  await expect(header).not.toHaveClass(/has-cover/);
+  await expectFits(page, "trip page without a hero");
+});
+
+test("white text over the WORST photo (a pure white one) keeps at least 4.5:1: the scrim alone, measured in the browser", async ({ page }) => {
+  await mockApi(page, "full", "white");
+  await page.goto(`/trips/${live.id}/setup`);
+  const header = page.locator("header.v2-trip-header");
+  await expect(header).toHaveClass(/has-cover/);
+  await expect.poll(() => header.locator("img.v2-trip-cover").evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0)).toBe(true);
+  // Everything drawn ON the header is hidden, so the screenshot is the background only: the picture under its scrim.
+  await page.addStyleTag({ content: ".v2-trip-header-main, .v2-trip-actions { visibility: hidden !important; }" });
+  const box = (await header.boundingBox())!;
+  const shot = await page.screenshot({ clip: { x: box.x + 16, y: box.y + 16, width: box.width - 32, height: box.height - 32 } });
+  const brightest = await page.evaluate(async (base64) => {
+    const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${base64}`)).blob());
+    const canvas = document.createElement("canvas"); canvas.width = bitmap.width; canvas.height = bitmap.height;
+    const context = canvas.getContext("2d")!; context.drawImage(bitmap, 0, 0);
+    const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+    const channel = (value: number) => { const s = value / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; };
+    let max = 0;
+    for (let i = 0; i < data.length; i += 4) max = Math.max(max, 0.2126 * channel(data[i]!) + 0.7152 * channel(data[i + 1]!) + 0.0722 * channel(data[i + 2]!));
+    return max;
+  }, shot.toString("base64"));
+  const contrast = 1.05 / (brightest + 0.05);
+  console.log(`white text on the brightest background pixel of a white photo: ${contrast.toFixed(2)}:1`);
+  expect(contrast).toBeGreaterThanOrEqual(4.5);
 });
