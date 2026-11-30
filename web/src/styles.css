@@ -633,6 +633,12 @@ h1 { margin: 0; max-width: 700px; font: 800 clamp(48px, 5.1vw, 78px)/1.01 "Manro
 .photo-permissions code { direction: ltr; unicode-bidi: isolate; display: inline-block; padding: 2px 8px; border-radius: 6px; background: #fff; border: 1px solid #d4dadd; font-size: 13px; }
 @media (max-width: 560px) { .photo-service-tile { grid-template-columns: auto 1fr; } .photo-service-tile .button { grid-column: 1 / -1; } }
 .photo-library-form { margin: 0; }
+/* Google Photos' step is a block, not a form: the same rhythm as the Immich form. Logical properties only, so it reads right in RTL and at phone width. */
+div.photo-library-form { display: grid; gap: 14px; }
+.photo-explain ul { margin: 6px 0; padding-inline-start: 22px; display: grid; gap: 6px; }
+/* The line after the return from Google: `.notice`'s physical left bar swapped for the logical one. */
+.photo-return { margin: 0; border-left: 0; border-inline-start: 4px solid var(--coral); overflow-wrap: anywhere; }
+.photo-return-connected { background: #e8f5f3; border-inline-start-color: #167b74; color: #0f4f4b; }
 .photo-library-form h3 { margin: 0; font-size: 16px; }
 .photo-library-form small { margin-top: -8px; color: #73838c; }
 /* The trip page's "Photo library" section (#699 S2c): one switch row, the library in its own service colours, a note. Logical properties only, so RTL needs nothing. */
