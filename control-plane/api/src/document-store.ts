@@ -52,7 +52,8 @@ export type DocumentStoreErrorCode =
   | "INVALID_KEY"
   | "DIGEST_MISMATCH"
   | "CONFLICTING_CONTENT"
-  | "INVALID_DESTINATION";
+  | "INVALID_DESTINATION"
+  | "STORE_NOT_READY";
 
 export class DocumentStoreError extends Error {
   constructor(readonly code: DocumentStoreErrorCode, message: string) {
@@ -406,8 +407,9 @@ export function mountPointFor(target: string, mountinfo: string): string | null 
  * Originals are the one thing here that cannot be rebuilt: an intake version
  * references them by digest, and the organizer may never send them again. So a
  * deployment that REQUIRES the store (`DOCUMENT_STORE_REQUIRED=1`, which
- * compose.vm.yml sets) must refuse to start rather than write them somewhere a
- * container recreate erases. Checked, in order:
+ * compose.vm.yml sets) must not write them somewhere a container recreate
+ * erases: the worker refuses to start; the relay stays up for the chats and
+ * refuses each write (`guardedDocumentStore`, #733). Checked, in order:
  *
  *  - it is configured, exists, and is a directory;
  *  - it carries DOCUMENT_STORE_MARKER — created once on the real volume, so an
@@ -459,8 +461,38 @@ export async function checkDocumentStore(
   return { ok: true, root };
 }
 
+/**
+ * A store whose every WRITE first asks `checkDocumentStore` whether the volume
+ * is really there (#733).
+ *
+ * The start-up check proves the store was the real volume when the relay
+ * began; it says nothing about the minutes after. The relay no longer exits
+ * when the share is missing (family chats must outlive a NAS outage), so the
+ * gate moves to the write: without the marker, a document is refused with
+ * `STORE_NOT_READY` and no byte and no directory is created. The caller's
+ * existing failure path (`document.store_failed`, the row stays 'unstored')
+ * records it. The FULL check runs, not a bare stat of the marker: a store on the
+ * container's own filesystem, or one that cannot be written, must not be used
+ * either. Reads, listings and the sweeper are untouched; they cannot put a new
+ * original somewhere it will be lost.
+ */
+export function guardedDocumentStore(
+  inner: DocumentBlobStore,
+  env: NodeJS.ProcessEnv = process.env,
+  probe: { mountinfo?: () => Promise<string | null> } = {},
+): DocumentBlobStore {
+  return {
+    ...inner,
+    async put(key, bytes) {
+      const ready = await checkDocumentStore(env, probe);
+      if (!ready.ok) throw new DocumentStoreError("STORE_NOT_READY", `${ready.reason}: ${ready.detail}`);
+      return inner.put(key, bytes);
+    },
+  };
+}
+
 export function documentStoreFromEnv(env: NodeJS.ProcessEnv = process.env): DocumentBlobStore | undefined {
   const root = (env.DOCUMENT_STORE_DIR ?? "").trim();
   if (!root) return undefined;
-  return filesystemDocumentStore(path.resolve(root));
+  return guardedDocumentStore(filesystemDocumentStore(path.resolve(root)), env);
 }

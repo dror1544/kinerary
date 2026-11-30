@@ -456,9 +456,12 @@ async function main(): Promise<void> {
   // Undefined unless DOCUMENT_STORE_DIR is set. Documents are then still read
   // and registered; their bytes are simply not kept.
   // Originals cannot be rebuilt, so a store that is not a real, writable,
-  // mounted volume is refused. DOCUMENT_STORE_REQUIRED=1 (compose.vm.yml) makes
-  // that fatal at startup; elsewhere the relay runs without keeping originals
-  // rather than keeping them somewhere they will be lost.
+  // mounted volume is refused - at each WRITE, not at start (#733): the relay
+  // stays up for the family chats whether or not the share is mounted, says so
+  // at error level here when the deployment requires it
+  // (DOCUMENT_STORE_REQUIRED=1, compose.vm.yml), and `guardedDocumentStore`
+  // re-checks the volume before every original it puts. The worker, which has
+  // no chats to keep, is the one that refuses to start.
   //
   // CHECKED EVEN WHEN UNSET (#544): unset is the case that drops every original,
   // so it is the one that has to say so at start - it used to be the one case
@@ -466,8 +469,9 @@ async function main(): Promise<void> {
   const storeReadiness = await checkDocumentStore(process.env);
   const storeNotice = documentStoreNotice(storeReadiness);
   log(structuredLog(storeNotice.level, storeNotice.event, storeNotice.fields));
-  if (storeNotice.fatal) process.exit(1);
-  const documentStore = storeReadiness.ok ? documentStoreFromEnv() : undefined;
+  // Configured is enough: the store is guarded per write, so a share that is
+  // missing now (or mounted later) is judged at each original, not once here.
+  const documentStore = documentStoreFromEnv();
   // The environment's pinned models, overridable per task at runtime by the
   // super admin (/model) — see model-task-settings.ts. Undefined when nothing is
   // configured, which keeps the no-runner behaviour exactly as it was.

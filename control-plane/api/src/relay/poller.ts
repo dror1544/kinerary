@@ -834,10 +834,11 @@ async function runDocumentCorrection(
   // What the read came to, for the relay's assistant events (#177). Here the
   // relay IS the tool, so this is a substantive outcome, not a delivery fact.
   const read = (outcome: RelayToolOutcome) => ({ outcome, documents: documents.length });
-  const { registered, identity, unreadable } = await ingestBurstDocuments(
+  const { registered, identity, unreadable, notKept } = await ingestBurstDocuments(
     deps, { sessionId: decision.sessionId, chatId }, tripId, documents, log, "pending",
   );
   if (identity > 0) await say(uiString("documentIdentity", language));
+  if (notKept > 0) await say(uiString("documentNotKept", language));
   if (registered.length === 0) {
     if (identity === 0) await say(uiString(unreadable > 0 ? "documentUnreadable" : "documentNothing", language));
     return read(identity > 0 ? "blocked_by_policy" : "failed_tool");
@@ -1870,12 +1871,14 @@ async function runDocumentPath(
     return;
   }
 
-  const { registered, identity, unreadable } = await ingestBurstDocuments(deps, burst, tripId, documents, log);
+  const { registered, identity, unreadable, notKept } = await ingestBurstDocuments(deps, burst, tripId, documents, log);
 
   // Said whenever one arrived, even alongside readable files — someone who
   // sent a passport should be told it was left unread, not have it silently
   // disappear into a batch.
   if (identity > 0) await say(uiString("documentIdentity", language));
+  // The file was read but its original could not be stored (#733).
+  if (notKept > 0) await say(uiString("documentNotKept", language));
 
   if (registered.length === 0) {
     if (identity === 0) await say(uiString(unreadable > 0 ? "documentUnreadable" : "documentNothing", language));
@@ -1965,7 +1968,7 @@ async function ingestBurstDocuments(
   // written as they go; 'pending' after confirmation, where a document only
   // proposes and the organizer decides.
   reviewStatus: "approved" | "pending" = "approved",
-): Promise<{ registered: RegisteredDocument[]; identity: number; unreadable: number }> {
+): Promise<{ registered: RegisteredDocument[]; identity: number; unreadable: number; notKept: number }> {
   const registered: RegisteredDocument[] = [];
   let identity = 0;
   let unreadable = 0;
@@ -2037,7 +2040,11 @@ async function ingestBurstDocuments(
         : "DOCUMENT_STORE_DIR is unset on this relay: documents are read but their originals are dropped",
     }));
   }
-  return { registered: unique, identity, unreadable };
+  // A store that IS configured but refused or failed the write (#733: the share
+  // is not mounted) is the one case where the person must be told: the file was
+  // read, and it will not be attached. An unconfigured store is a deployment
+  // that never kept originals, and says nothing to the person.
+  return { registered: unique, identity, unreadable, notKept: deps.documentStore ? unkept.length : 0 };
 }
 
 /** How many times a document write is re-gated after the answers changed underneath it. */
