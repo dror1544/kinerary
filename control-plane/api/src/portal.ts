@@ -429,6 +429,74 @@ const isOrganizerRole = (role: string) => role === "owner" || role === "organize
 /** The route whose policy decides whether a session may OPEN a trip: the launch that produced the trip session. */
 const OPEN_TRIP_ROUTE = "POST /v1/trips/:id/launch";
 
+// ── The trip page's address and cover photo (docs/specs/sprint-9/x-dashboard-user-pages.md, S2) ──────────────────────────
+/** The trip's public address: `https://<public_host>` of its READY route, or null. Never the upstream URL or a gateway path. */
+const PUBLIC_HOST_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+async function tripSiteUrl(deps: PortalDependencies, tripId: string): Promise<string | null> {
+  try {
+    const result = await deps.db.query<{ public_host: string | null }>(
+      "SELECT public_host FROM control_plane.runtime_routes WHERE trip_id = $1 AND state = 'ready' AND public_host IS NOT NULL", [tripId]);
+    const host = result.rows[0]?.public_host;
+    return typeof host === "string" && host.length <= 253 && PUBLIC_HOST_PATTERN.test(host) ? `https://${host}` : null;
+  } catch (error) {
+    // No address is shown, as for a trip without one; the read failing is said once in the log, never to the caller.
+    (deps.emailAuthLog ?? ((line: string) => process.stderr.write(`${line}\n`)))(structuredLog("warn", "trip_site_url.read_failed", { safe_error_code: error instanceof Error ? error.name : "UNKNOWN" }));
+    return null;
+  }
+}
+
+/** The four image types the header shows, with the first bytes each must start with: a type the site claims is checked against the bytes. */
+const COVER_MAX_BYTES = 8 * 1024 * 1024;
+const COVER_FETCH_TIMEOUT_MS = 10_000;
+function coverBytesMatch(type: string, bytes: Buffer): boolean {
+  if (type === "image/jpeg") return bytes.length > 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  if (type === "image/png") return bytes.length > 8 && bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  if (type === "image/webp") return bytes.length > 12 && bytes.subarray(0, 4).toString("latin1") === "RIFF" && bytes.subarray(8, 12).toString("latin1") === "WEBP";
+  if (type === "image/avif") return bytes.length > 12 && bytes.subarray(4, 8).toString("latin1") === "ftyp" && ["avif", "avis"].includes(bytes.subarray(8, 12).toString("latin1"));
+  return false;
+}
+const focalValue = (value: string | null): string | null => (value !== null && /^(?:0(?:\.\d{1,6})?|1(?:\.0{1,6})?)$/.test(value) ? value : null);
+
+/**
+ * The trip site's hero, through the runtime gateway's internal channel with the exchange key (the channel the participant and
+ * photo-settings reads use). null for ANY failure, and the reason goes to a log line, never to the caller: no status, body or
+ * header of the gateway or the site is ever passed on except the checked type, the bytes and the two focal numbers.
+ */
+async function fetchTripCover(deps: PortalDependencies, tripId: string): Promise<{ type: string; bytes: Buffer; focalX: string | null; focalY: string | null } | null> {
+  const log = (reason: string) => (deps.emailAuthLog ?? ((line: string) => process.stderr.write(`${line}\n`)))(structuredLog("warn", "trip_cover.unavailable", { reason }));
+  try {
+    const response = await fetch(`${deps.runtimeOrigin}/internal/t/${encodeURIComponent(tripId)}/hero`, {
+      method: "GET", redirect: "manual", signal: AbortSignal.timeout(COVER_FETCH_TIMEOUT_MS),
+      headers: { "x-api-key": deps.runtimeExchangeKey, accept: "image/jpeg, image/png, image/webp, image/avif" },
+    });
+    // A trip without a hero (or a site that predates the route) answers 404: the ordinary case, not worth a log line.
+    if (response.status === 404) { await response.body?.cancel().catch(() => {}); return null; }
+    const type = (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+    if (response.status !== 200 || !["image/jpeg", "image/png", "image/webp", "image/avif"].includes(type)) {
+      await response.body?.cancel().catch(() => {});
+      log(response.status === 200 ? "type_not_allowed" : `status_${response.status}`);
+      return null;
+    }
+    const declared = Number(response.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > COVER_MAX_BYTES) { await response.body?.cancel().catch(() => {}); log("too_large"); return null; }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    if (response.body) {
+      for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+        size += chunk.length;
+        if (size > COVER_MAX_BYTES) { await response.body.cancel().catch(() => {}); log("too_large"); return null; }
+        chunks.push(Buffer.from(chunk));
+      }
+    }
+    const bytes = Buffer.concat(chunks);
+    if (!coverBytesMatch(type, bytes)) { log("bytes_do_not_match_type"); return null; }
+    return { type, bytes, focalX: focalValue(response.headers.get("x-hero-focal-x")), focalY: focalValue(response.headers.get("x-hero-focal-y")) };
+  } catch (error) {
+    log(error instanceof Error && error.name === "TimeoutError" ? "timeout" : "unreachable");
+    return null;
+  }
+}
+
 /**
  * Is a live portal session of this user one that may still open this trip? A full session (no
  * Telegram link) may; a scoped one only if the trip is in its scope TODAY, by the same
@@ -1599,9 +1667,31 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     // session alike: the layout is the same, only the locks differ); a member's payload has no `ui` field, since the switch is
     // not member-visible. `featureEnabled` answers false for an unregistered name and for any error, so a failed read is the old page.
     if (isOrganizerRole(detail.permissions.role)) {
-      return { ...detail, ui: { dashboardV2: await featureEnabled(deps.db, tripId, DASHBOARD_V2_SWITCH, deps.emailAuthLog) } };
+      const dashboardV2 = await featureEnabled(deps.db, tripId, DASHBOARD_V2_SWITCH, deps.emailAuthLog);
+      // The trip's public address (S2), for the same audience and ONLY while the switch is on; absent when the trip has no ready
+      // route with a public host. Its own query, selecting that one column: the upstream URL is never in scope here.
+      const siteUrl = dashboardV2 ? await tripSiteUrl(deps, tripId) : null;
+      return { ...detail, ui: { dashboardV2 }, ...(siteUrl ? { siteUrl } : {}) };
     }
     return detail;
+  });
+
+  // The trip site's hero photo for the trip page's header (S2). The same audience as `ui` (an owner or organizer with dashboard
+  // access, a full or a Telegram-minted session; the scope policy row says "trip"), 404 for everyone else exactly as the trip
+  // routes answer, and 404 while the switch is off, BEFORE anything is fetched. Any failure is the same 404: the page then shows
+  // its plain band. The focal point travels as two headers so the body stays the image.
+  app.get("/v1/trips/:id/cover", async (request, reply) => {
+    const user = await requireUser(request, reply, deps);
+    if (!user) return;
+    const tripId = (request.params as { id?: string }).id ?? "";
+    const member = await membership(deps, tripId, user.id);
+    if (!member || !isOrganizerRole(member.role) || !member.dashboard_access) return reply.code(404).send({ error: "NOT_FOUND" });
+    if (!(await featureEnabled(deps.db, tripId, DASHBOARD_V2_SWITCH, deps.emailAuthLog))) return reply.code(404).send({ error: "NOT_FOUND" });
+    const cover = await fetchTripCover(deps, tripId);
+    if (!cover) return reply.code(404).send({ error: "NOT_FOUND" });
+    reply.header("content-type", cover.type).header("cache-control", "private, max-age=300").header("x-content-type-options", "nosniff");
+    if (cover.focalX !== null && cover.focalY !== null) reply.header("x-cover-focal-x", cover.focalX).header("x-cover-focal-y", cover.focalY);
+    return reply.send(cover.bytes);
   });
 
   app.post("/v1/trips/:id/interview-link", async (request, reply) => {

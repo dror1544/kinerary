@@ -534,6 +534,61 @@ async function tripPhotoRoute(req, res, tripId, { method, upstreamPath, bodyLimi
   res.end(payload);
 }
 
+// The trip's hero photo for the organizer dashboard (docs/specs/sprint-9/x-dashboard-user-pages.md, S2).
+//   GET /internal/t/<trip>/hero   the site's current hero, as image bytes
+// Shaped like photo-settings (exchange key in, the trip's OWN key out, no redirect followed), but the answer is bytes, so it is
+// checked here rather than passed through: one of the four image types the dashboard shows, at most HERO_MAX_BYTES, and the
+// focal point as two numbers in 0..1. The response headers are built here; nothing the trip sent is forwarded as it came, and a
+// failure at the trip is one fixed body that carries none of what the trip said.
+const HERO_MAX_BYTES = 8 * 1024 * 1024;
+const HERO_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/avif"]);
+async function readCappedBytes(response, limit) {
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > limit) { await response.body?.cancel().catch(() => {}); return null; }
+  const chunks = [];
+  let size = 0;
+  if (response.body) {
+    for await (const chunk of response.body) {
+      size += chunk.length;
+      if (size > limit) { await response.body.cancel().catch(() => {}); return null; }
+      chunks.push(chunk);
+    }
+  }
+  return Buffer.concat(chunks);
+}
+const focalHeader = (value) => (typeof value === "string" && /^(?:0(?:\.\d{1,6})?|1(?:\.0{1,6})?)$/.test(value) ? value : null);
+async function tripHeroRoute(req, res, tripId) {
+  if (!sameKey(req.headers["x-api-key"])) return json(res, 401, { error: "AUTHENTICATION_REQUIRED" });
+  if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return json(res, 404, { error: "NOT_FOUND" });
+  const route = await routeFor(tripId);
+  const key = tripKeyFor(tripId, route); // throws 503 before any request to the trip
+  const response = await fetch(`${route.upstreamOrigin}${route.upstreamBasePath}/api/internal/control-plane/hero`, {
+    method: "GET", redirect: "manual", signal: AbortSignal.timeout(PHOTO_UPSTREAM_TIMEOUT_MS),
+    headers: { "x-api-key": key, "x-control-plane-trip-id": tripId, accept: "image/jpeg, image/png, image/webp, image/avif" },
+  });
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.trip_hero_redirect: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+  }
+  // No hero, and a site that has no such route yet (an older release), both answer 404: the dashboard shows its plain band.
+  if (response.status === 404) { await response.body?.cancel().catch(() => {}); return json(res, 404, { error: "NOT_FOUND" }); }
+  const type = String(response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  if (response.status !== 200 || !HERO_TYPES.has(type)) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.trip_hero_unusable: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_ERROR" });
+  }
+  const bytes = await readCappedBytes(response, HERO_MAX_BYTES);
+  if (bytes === null) return json(res, 502, { error: "UPSTREAM_BODY_TOO_LARGE" });
+  const headers = { "content-type": type, "content-length": bytes.length, "cache-control": "no-store", "x-content-type-options": "nosniff" };
+  const focalX = focalHeader(response.headers.get("x-hero-focal-x"));
+  const focalY = focalHeader(response.headers.get("x-hero-focal-y"));
+  if (focalX !== null && focalY !== null) { headers["x-hero-focal-x"] = focalX; headers["x-hero-focal-y"] = focalY; }
+  res.writeHead(200, headers);
+  res.end(bytes);
+}
+
 // Ask again while a stream is open, at half the cache window so a revocation
 // is seen within one window after the cached "live" runs out (30 s + 15 s with
 // the defaults). A negative answer, an outage and a hung control plane all end
@@ -827,6 +882,8 @@ export function createRuntimeGateway() {
         if (internalPhotos[2] === "photo-notice" && req.method === "POST") return await tripPhotoRoute(req, res, tripArg, { method: "POST", upstreamPath: "/api/internal/control-plane/photo-notice", bodyLimit: 4096, timeoutMs: UPSTREAM_TIMEOUT_MS });
         if (internalPhotos[2] === "photo-settings" && req.method === "GET") return await tripPhotoRoute(req, res, tripArg, { method: "GET", upstreamPath: "/api/internal/control-plane/photo-settings", timeoutMs: UPSTREAM_TIMEOUT_MS });
       }
+      const internalHero = url.pathname.match(/^\/internal\/t\/([^/]+)\/hero$/);
+      if (internalHero && req.method === "GET") return await tripHeroRoute(req, res, decodeURIComponent(internalHero[1]));
       const internalParticipant = url.pathname.match(/^\/internal\/t\/([^/]+)\/participants\/([^/]+)$/);
       if (internalParticipant && req.method === "GET") return await participantExists(req, res, decodeURIComponent(internalParticipant[1]), decodeURIComponent(internalParticipant[2]));
       const match = url.pathname.match(/^\/t\/([^/]+)(\/.*)?$/);
