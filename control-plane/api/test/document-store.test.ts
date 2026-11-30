@@ -18,8 +18,10 @@ import { describe, test } from "node:test";
 import {
   contentDigest,
   DocumentStoreError,
+  DOCUMENT_STORE_MARKER,
   documentStoreFromEnv,
   filesystemDocumentStore,
+  guardedDocumentStore,
   parseStorageKey,
   storageKeyFor,
 } from "../src/document-store.js";
@@ -227,5 +229,68 @@ describe("filesystemDocumentStore", () => {
     assert.equal(documentStoreFromEnv({}), undefined);
     assert.equal(documentStoreFromEnv({ DOCUMENT_STORE_DIR: "  " }), undefined);
     assert.ok(documentStoreFromEnv({ DOCUMENT_STORE_DIR: tmpdir() }));
+  });
+});
+
+describe("the relay's write guard (#733)", () => {
+  const MOUNTED = { mountinfo: async () => null };
+
+  test("a write into a directory without the marker is refused and nothing is written", async () => {
+    await withRoot(async (root) => {
+      const bytes = bytesOf("a hotel voucher");
+      const key = storageKeyFor(TRIP, contentDigest(bytes), "pdf");
+      const guarded = guardedDocumentStore(filesystemDocumentStore(root), { DOCUMENT_STORE_DIR: root }, MOUNTED);
+      await assert.rejects(
+        () => guarded.put(key, bytes),
+        (error: unknown) => error instanceof DocumentStoreError && error.code === "STORE_NOT_READY" && /\.kinerary-document-store/.test(error.message),
+      );
+      assert.deepEqual(await readdir(root), [], "not even the trip directory is created under an unmounted share");
+    });
+  });
+
+  test("with the marker the write is the ordinary one", async () => {
+    await withRoot(async (root) => {
+      await writeFile(path.join(root, DOCUMENT_STORE_MARKER), "");
+      const bytes = bytesOf("a hotel voucher");
+      const key = storageKeyFor(TRIP, contentDigest(bytes), "pdf");
+      const guarded = guardedDocumentStore(filesystemDocumentStore(root), { DOCUMENT_STORE_DIR: root }, MOUNTED);
+      assert.deepEqual(await guarded.put(key, bytes), { created: true });
+      assert.equal(await guarded.exists(key), true);
+      assert.deepEqual(await guarded.put(key, bytes), { created: false });
+    });
+  });
+
+  test("the marker is checked on every write, not once at boot: a share that goes away is noticed", async () => {
+    await withRoot(async (root) => {
+      const marker = path.join(root, DOCUMENT_STORE_MARKER);
+      await writeFile(marker, "");
+      const guarded = guardedDocumentStore(filesystemDocumentStore(root), { DOCUMENT_STORE_DIR: root }, MOUNTED);
+      const first = bytesOf("first");
+      await guarded.put(storageKeyFor(TRIP, contentDigest(first), "pdf"), first);
+      await rm(marker);
+      const second = bytesOf("second");
+      const secondKey = storageKeyFor(TRIP, contentDigest(second), "pdf");
+      await assert.rejects(() => guarded.put(secondKey, second), DocumentStoreError);
+      assert.equal(await guarded.exists(secondKey), false);
+    });
+  });
+
+  test("a directory on the container's own filesystem is refused even with a marker", async () => {
+    await withRoot(async (root) => {
+      await writeFile(path.join(root, DOCUMENT_STORE_MARKER), "");
+      const onRoot = { mountinfo: async () => "20 1 0:1 / / rw - overlay overlay rw" };
+      const guarded = guardedDocumentStore(filesystemDocumentStore(root), { DOCUMENT_STORE_DIR: root }, onRoot);
+      const bytes = bytesOf("x");
+      await assert.rejects(() => guarded.put(storageKeyFor(TRIP, contentDigest(bytes), "pdf"), bytes), /container's own filesystem/);
+    });
+  });
+
+  test("documentStoreFromEnv hands back the guarded store", async () => {
+    await withRoot(async (root) => {
+      const store = documentStoreFromEnv({ DOCUMENT_STORE_DIR: root })!;
+      const bytes = bytesOf("y");
+      await assert.rejects(() => store.put(storageKeyFor(TRIP, contentDigest(bytes), "pdf"), bytes), DocumentStoreError);
+      assert.deepEqual(await readdir(root), []);
+    });
   });
 });

@@ -69,6 +69,8 @@ no agent — and silently grows one back", for the same bug class).
   `relay.document_store_not_ready` at warn with `reason: "NOT_CONFIGURED"` and
   `keeps_originals: false`; with `DOCUMENT_STORE_REQUIRED=1` it is an error and the
   relay exits; with a ready store it logs `relay.document_store_ready`.
+  *Superseded in part by #733 (2026-11-30): the relay no longer exits. It logs the error and refuses each
+  write while the store is not ready (`STORE_NOT_READY`). See docs/document-intake-operations.md.*
 - AC-5 (worker handoff, ad hoc evidence — not pinned by a repo test; see
   Carry-forward) Given a manifest whose `travel_anchors` sources name two `.jpg`
   originals, then `build_document_links` links each as its own booking's

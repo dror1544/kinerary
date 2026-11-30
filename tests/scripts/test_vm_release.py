@@ -2044,7 +2044,104 @@ class BaselineClassification(unittest.TestCase):
         self.assertEqual(len(result.checks), 1)
 
     def test_the_exemptable_classes_are_exactly_those_the_upgrade_does_not_own(self):
-        self.assertEqual(sorted(vr.EXEMPTABLE), ["bridge:", "companion-connected:"])
+        self.assertEqual(sorted(vr.EXEMPTABLE), ["bridge:", "companion-connected:", "docstore:"])
+
+
+class StoreShell:
+    """Answers `docker exec <container> sh -c <probe> sh <marker>` the way a container would: one word and the path."""
+
+    def __init__(self, answers):
+        self.answers = answers      # container -> (returncode, stdout) | Exception
+        self.argvs = []
+
+    def read(self, argv, **kwargs):
+        argv = [str(a) for a in argv]
+        self.argvs.append(argv)
+        answer = self.answers[argv[2]]
+        if isinstance(answer, Exception):
+            raise answer
+        rc, out = answer
+        return subprocess.CompletedProcess(argv, rc, out.encode(), b"")
+
+
+class DocumentStoreMarkerChecks(FleetWorld):
+    """#733: verify reads the store marker from INSIDE the relay and the worker."""
+
+    RELAY, WORKER = "kinerary-cp-relay-1", "kinerary-cp-worker-1"
+
+    def run_checks(self, answers, running=None):
+        shell = StoreShell(answers)
+        cp = FleetCP(FakeShell())
+        cp.sh = shell
+        findings = vr.Findings()
+        cp.document_store_checks(findings, {self.RELAY: "img", self.WORKER: "img"} if running is None else running)
+        return {c.id: c for c in findings.checks}, shell
+
+    def test_present_in_both_is_two_passes(self):
+        checks, shell = self.run_checks({self.RELAY: (0, "present /var/lib/store"), self.WORKER: (0, "present /srv/share/store")})
+        self.assertEqual(sorted(checks), ["docstore:relay", "docstore:worker"])
+        self.assertTrue(all(c.ok for c in checks.values()))
+        # the path is the container's own DOCUMENT_STORE_DIR, never one this tool names; only the marker's name is passed in
+        self.assertTrue(all(a[-1] == vr.DOCUMENT_STORE_MARKER and "DOCUMENT_STORE_DIR" in a[5] for a in shell.argvs))
+
+    def test_a_missing_marker_is_a_failed_check_naming_the_service(self):
+        checks, _ = self.run_checks({self.RELAY: (0, "present /a"), self.WORKER: (0, "absent /srv/share/store")})
+        self.assertTrue(checks["docstore:relay"].ok)
+        self.assertFalse(checks["docstore:worker"].ok)
+        self.assertEqual(checks["docstore:worker"].code, "NO_MARKER")
+        self.assertIn("MISSING", checks["docstore:worker"].text)
+
+    def test_a_store_that_is_not_configured_in_the_container_fails_too(self):
+        checks, _ = self.run_checks({self.RELAY: (0, "unset"), self.WORKER: (0, "present /a")})
+        self.assertEqual(checks["docstore:relay"].code, "NOT_CONFIGURED")
+
+    def test_a_restarting_container_is_a_failed_check_not_an_exception(self):
+        checks, _ = self.run_checks({
+            self.RELAY: (0, "present /a"),
+            self.WORKER: (1, "Error response from daemon: Container is restarting"),
+        })
+        self.assertEqual(checks["docstore:worker"].code, "UNREADABLE")
+        timeout = self.run_checks({self.RELAY: subprocess.TimeoutExpired("docker", 30), self.WORKER: (0, "present /a")})[0]
+        self.assertEqual(timeout["docstore:relay"].code, "UNREADABLE")
+
+    def test_a_container_that_is_not_running_is_a_failed_check(self):
+        checks, shell = self.run_checks({self.RELAY: (0, "present /a")}, running={self.RELAY: "img"})
+        self.assertEqual(checks["docstore:worker"].code, "NOT_RUNNING")
+        self.assertEqual([a[2] for a in shell.argvs], [self.RELAY], "nothing is exec'd into a container docker does not list")
+
+    def test_the_same_failure_before_the_upgrade_does_not_fail_it_but_a_new_one_does(self):
+        gone = vr.Check("docstore:worker", False, "NO_MARKER")
+        fine = vr.Check("docstore:worker", True, "ok")
+        before_and_after = vr.classify([gone], [gone])
+        self.assertTrue(before_and_after.ok, "a share that was unmounted before the upgrade is not the upgrade's doing")
+        self.assertEqual([c.id for c in before_and_after.preexisting], ["docstore:worker"])
+        lost = vr.classify([fine], [gone])
+        self.assertFalse(lost.ok, "a share the restart lost counts against the upgrade")
+        self.assertEqual([c.id for c in lost.caused], ["docstore:worker"])
+
+    def test_the_probe_itself_says_present_absent_unset(self):
+        """The shell text that runs inside the container, run for real against a directory."""
+        store = self.tmp / "store"
+        store.mkdir()
+
+        def probe(env):
+            run = subprocess.run(["sh", "-c", vr.DOCUMENT_STORE_PROBE, "sh", vr.DOCUMENT_STORE_MARKER],
+                                 capture_output=True, text=True, env={"PATH": os.environ["PATH"], **env})
+            return run.returncode, run.stdout.strip()
+
+        self.assertEqual(probe({}), (0, "unset"))
+        self.assertEqual(probe({"DOCUMENT_STORE_DIR": str(store)}), (0, f"absent {store}"))
+        (store / vr.DOCUMENT_STORE_MARKER).mkdir()
+        self.assertEqual(probe({"DOCUMENT_STORE_DIR": str(store)}), (0, f"present {store}"))
+
+    def test_the_marker_name_is_the_one_the_services_check(self):
+        root = Path(vr.__file__).resolve().parents[2]
+        ts = (root / "control-plane/api/src/document-store.ts").read_text()
+        py = (root / "control-plane/worker/control_plane_worker/document_handoff.py").read_text()
+        sh = (root / "scripts/bootstrap-document-store.sh").read_text()
+        self.assertIn(f'DOCUMENT_STORE_MARKER = "{vr.DOCUMENT_STORE_MARKER}"', ts)
+        self.assertIn(f'DOCUMENT_STORE_MARKER = "{vr.DOCUMENT_STORE_MARKER}"', py)
+        self.assertIn(f'MARKER="{vr.DOCUMENT_STORE_MARKER}"', sh)
 
 
 class BaselineFile(FleetWorld):

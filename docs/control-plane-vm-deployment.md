@@ -80,7 +80,33 @@ guessing any address.
 **Why the marker matters.** Its only job is to be *absent* when the export is not
 mounted. Without it a service starting against an empty local directory would
 quietly write a family's documents to a filesystem the next redeploy discards.
-`DOCUMENT_STORE_REQUIRED=1` turns that into a loud startup failure instead.
+`DOCUMENT_STORE_REQUIRED=1` turns that into a loud failure instead, differently for
+the two services (#733):
+
+- **Worker.** It refuses to **start** when the store is not the mounted volume (no
+  marker, or the folder under an unmounted share is absent): one `error:` line naming
+  the path and a non-zero exit, so Docker's restart policy retries until the share is
+  there, as a trip container does without its `TRIP.txt`. Unset and not required
+  (no share, Mac dev) is unchanged.
+- **Relay.** It does **not** exit, because the family chats must keep working through
+  a NAS outage. It logs `relay.document_store_not_ready` at error level at start, and
+  **before every document write** re-runs the full store check; without the marker
+  the write is refused (`document.store_failed`, reason `STORE_NOT_READY`), nothing is
+  written, and the person is told the file was read but could not be stored right now.
+  The relay has no health route, so there is no `document_store: mounted|missing`
+  field; the log line and `verify` are the surface.
+- **`kinerary-cp-release verify`** reads the marker from inside both containers
+  (`docstore:relay`, `docstore:worker`): a late mount shows as a failed line, not
+  silence. A share that was already unmounted before an upgrade is reported as
+  pre-existing and does not fail it; one the restart lost does.
+
+**Who creates the marker, and when.** Only `scripts/bootstrap-document-store.sh`,
+after it has confirmed the share is mounted (`is_mounted`), by `touch`ing
+`<root>/.kinerary-document-store/.kinerary-document-store` once on the real volume;
+`--check` and the release tool's `verify` only read. The name is
+`.kinerary-document-store` (it was never `.kinerary-store`: renaming it would fail
+the running VM's startup check at its next restart), and a test pins the copies in
+the relay, the worker, the script and the release tool together.
 
 As of 2026-09-19 this VM has none of it — no `nfs-common`, no fstab entry, no
 mount, and no `KINERARY_NFS_ROOT` in `vm.env`. Document intake cannot deploy here
