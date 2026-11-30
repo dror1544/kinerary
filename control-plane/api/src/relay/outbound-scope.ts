@@ -55,6 +55,8 @@ export interface OutboundRoles {
  *
  * | route                              | allowed for                                   |
  * | companion, profile P               | P, or the declared multiplex gateway          |
+ *   (a web room's route is a `companion` route like any group's: P is its binding row's profile, and no other gateway
+ *    may act in it; whether the room can be SENT to is the connector's platform branch, not this table)
  * | companion, no profile              | nobody                                        |
  * | interview                          | the interviewer profile, or the multiplex id  |
  * | interview handover (see ScopeRoute)| the interviewer profile, or the multiplex id  |

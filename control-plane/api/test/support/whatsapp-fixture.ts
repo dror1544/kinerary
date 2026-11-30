@@ -14,11 +14,13 @@ import { testPool } from "./test-database.js";
 
 export const MIGRATIONS_DIR = fileURLToPath(new URL("../../../db/migrations/", import.meta.url));
 export const S2_MIGRATION = "20261122090000_chat_binding_platform.sql";
+/** Extends S2's platform CHECKs to `web`, so it cannot be applied to a database without S2: "the old schema" has neither. */
+export const WEB_MIGRATION = "20261129100000_chat_binding_web.sql";
 
 const hex = (n = 8) => randomBytes(n).toString("hex");
 export const uid = (prefix: string) => `${prefix}_${hex(10)}`;
 
-/** A fresh schema. `oldSchema` applies every migration EXCEPT the S2 one. */
+/** A fresh schema. `oldSchema` applies every migration EXCEPT the S2 one and the web one that builds on it. */
 export async function freshDatabase(options: { oldSchema?: boolean } = {}): Promise<pg.Pool> {
   const pool = testPool({ max: 8 });
   const client = await pool.connect();
@@ -29,7 +31,7 @@ export async function freshDatabase(options: { oldSchema?: boolean } = {}): Prom
     if (options.oldSchema) {
       dir = await mkdtemp(join(tmpdir(), "mig-old-"));
       for (const name of await readdir(MIGRATIONS_DIR)) {
-        if (name !== S2_MIGRATION && name.endsWith(".sql")) await copyFile(join(MIGRATIONS_DIR, name), join(dir, name));
+        if (name !== S2_MIGRATION && name !== WEB_MIGRATION && name.endsWith(".sql")) await copyFile(join(MIGRATIONS_DIR, name), join(dir, name));
       }
     }
     await applyMigrations(client, dir);
@@ -90,7 +92,7 @@ export const FIXTURE_ADDRESS = "100000000000001@lid";
 export const FIXTURE_PHONE_LAST4 = "4567";
 
 export async function openBinding(pool: pg.Pool, input: {
-  tripId: string; chatId: string; platform?: "telegram" | "whatsapp"; profile?: string | null; title?: string | null;
+  tripId: string; chatId: string; platform?: "telegram" | "whatsapp" | "web"; profile?: string | null; title?: string | null;
   transportAddress?: string | null; phoneLast4?: string | null;
 }): Promise<string> {
   const id = uid("tcb");

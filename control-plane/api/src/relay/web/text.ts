@@ -1,0 +1,156 @@
+/**
+ * Text and ids on the web chat's wire (docs/specs/sprint-9/x-web-group-chat.md, S6).
+ *
+ * - `toWebText`: the companion's Markdown as the room shows it. The room renders text as TEXT (the site never turns a message
+ *   into markup), so every Markdown marker is dropped and what is left reads as itself: a link is "label (url)", a heading is its
+ *   line, a table is its rows joined with " | ". The input is the model's own Markdown (the connector's `action.content`, which
+ *   Telegram and WhatsApp convert from too), NOT Telegram's MarkdownV2; a MarkdownV2 backslash escape is unescaped as a
+ *   defence, so a gateway that did send escaped prose still reads right. Pure, never throws.
+ * - `webSenderId`: a member's opaque, stable id for the wire (`user_id`), derived from the trip and the username under the room
+ *   key, so a username never travels to the model's host and no one can compute another member's id without the key.
+ * - `webDisplayName`: the name the companion sees, one line, bounded.
+ * - `splitForWeb`: a long answer as several room messages, none past the site's cap.
+ */
+import { createHmac } from "node:crypto";
+import { WEB_ROOM_MIN_KEY_BYTES } from "../../identity.js";
+
+// Private-use sentinels, stripped from the input first so a message cannot forge one.
+const PUA = /[-]/g;
+const SLOT_OPEN = "";
+const SLOT_CLOSE = "";
+
+/** The site's cap on one companion message (`COMPANION_TEXT_MAX` in server/trip-chat.js is 8000), with headroom. */
+export const WEB_MESSAGE_LIMIT = 7500;
+/** Past this the text is passed through as written (and split): a run of brackets cannot hold the relay's loop. */
+const MAX_CONVERT_CHARS = 64_000;
+
+const FENCE = /```(?:[\w+#.-]*[ \t]*\n)?([\s\S]*?)```/g;
+const INLINE_CODE = /`([^`\n]+)`/g;
+const IMAGE = /!\[([^\]\n]{0,500})\]\(\s*(https?:\/\/[^\s)]{1,2000})(?:\s[^)]{0,300})?\)/g;
+const LINK = /\[([^\]\n]{0,500})\]\(\s*(https?:\/\/[^\s)]{1,2000})(?:\s[^)]{0,300})?\)/g;
+const BARE_URL = /https?:\/\/[^\s<>()[\]]{1,2000}[^\s<>()[\].,;:!?'"»”’)]/g;
+const HEADING = /^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/;
+const RULE = /^[ \t]*([-*_])([ \t]*\1){2,}[ \t]*$/;
+const TABLE_SEPARATOR = /^[ \t]*\|?[ \t]*:?-+:?[ \t]*(\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
+const BULLET = /^([ \t]*)[*+-][ \t]+/;
+const LD = "\\p{L}\\p{N}";
+
+function lift(text: string, pattern: RegExp, slots: string[], render: (match: string[]) => string): string {
+  return text.replace(pattern, (...args: unknown[]) => {
+    const end = args.findIndex((a) => typeof a === "number");
+    slots.push(render(args.slice(0, end) as string[]));
+    return `${SLOT_OPEN}${slots.length - 1}${SLOT_CLOSE}`;
+  });
+}
+
+function lift1(value: string, slots: string[]): string {
+  slots.push(value);
+  return `${SLOT_OPEN}${slots.length - 1}${SLOT_CLOSE}`;
+}
+
+function restore(text: string, slots: string[]): string {
+  let out = text;
+  for (let i = 0; i < 4 && out.includes(SLOT_OPEN); i += 1) {
+    out = out.replace(new RegExp(`${SLOT_OPEN}(\\d+)${SLOT_CLOSE}`, "g"), (_m, n: string) => slots[Number(n)] ?? "");
+  }
+  return out;
+}
+
+function convertLine(line: string): string {
+  const heading = HEADING.exec(line);
+  if (heading) return heading[1] ?? "";
+  if (RULE.test(line)) return "";
+  if (line.trimStart().startsWith("|") && line.includes("|")) {
+    if (TABLE_SEPARATOR.test(line)) return "";
+    return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim()).join(" | ");
+  }
+  return line.replace(BULLET, "$1- ");
+}
+
+/** Emphasis markers removed, their words kept. The same boundaries as the WhatsApp converter (Unicode letters, not `\w`). */
+function stripEmphasis(text: string): string {
+  let out = text;
+  const before = `(?<![*${LD}])`;
+  const after = `(?![*${LD}])`;
+  out = out.replace(/\*\*\*(?!\s)([^\n]{1,2000}?)(?<!\s)\*\*\*/gu, "$1");
+  out = out.replace(/\*\*(?!\s)([^\n]{1,2000}?)(?<!\s)\*\*/gu, "$1");
+  out = out.replace(new RegExp(`(?<![_${LD}])__(?!\\s)([^\\n]{1,2000}?)(?<!\\s)__(?![_${LD}])`, "gu"), "$1");
+  out = out.replace(/~~(?!\s)([^\n]{1,2000}?)(?<!\s)~~/gu, "$1");
+  out = out.replace(new RegExp(`${before}\\*(?!\\s)([^*\\n]{1,2000}?)(?<!\\s)\\*${after}`, "gu"), "$1");
+  out = out.replace(new RegExp(`(?<![_${LD}])_(?!\\s)([^_\\n]{1,2000}?)(?<!\\s)_(?![_${LD}])`, "gu"), "$1");
+  return out;
+}
+
+/** A MarkdownV2 escape (a backslash before one of its reserved characters) read as the character itself. */
+const unescapeMarkdownV2 = (text: string): string => text.replace(/\\([_*[\]()~`>#+\-=|{}.!\\])/g, "$1");
+
+export function toWebText(markdown: string): string {
+  if (!markdown) return "";
+  if (markdown.length > MAX_CONVERT_CHARS) return markdown.replace(/\r\n?/g, "\n").trim();
+  try {
+    const slots: string[] = [];
+    let text = markdown.replace(/\r\n?/g, "\n").replace(PUA, "");
+    // Code first: nothing inside it is touched, and its language tag is dropped.
+    text = lift(text, FENCE, slots, (m) => (m[1] ?? "").replace(/^\n+|\n+$/g, ""));
+    text = lift(text, INLINE_CODE, slots, (m) => m[1] ?? "");
+    // Links and images: the URL is lifted whole (no emphasis rule reaches into it), the label stays as prose.
+    text = text.replace(IMAGE, (_m, alt: string, url: string) => (alt.trim() ? `${alt.trim()} (${lift1(url, slots)})` : lift1(url, slots)));
+    text = text.replace(LINK, (_m, label: string, url: string) => {
+      const l = label.trim();
+      return !l || l === url ? lift1(url, slots) : `${l} (${lift1(url, slots)})`;
+    });
+    text = lift(text, BARE_URL, slots, (m) => m[0] ?? "");
+    text = text.split("\n").map(convertLine).filter((line) => line !== "").join("\n");
+    text = unescapeMarkdownV2(stripEmphasis(text));
+    return restore(text, slots)
+      .split("\n")
+      .map((line) => line.replace(/[ \t]+$/g, ""))
+      .join("\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  } catch {
+    return markdown.trim();
+  }
+}
+
+/** Cut at a code-point boundary at or before `index`. */
+function safeCut(text: string, index: number): number {
+  if (index <= 0 || index >= text.length) return index;
+  const code = text.charCodeAt(index);
+  return code >= 0xdc00 && code <= 0xdfff ? index - 1 : index;
+}
+
+/** Splits at a blank line, a newline, a space, or (last) the limit itself. Nothing is dropped. */
+export function splitForWeb(text: string, max: number = WEB_MESSAGE_LIMIT): string[] {
+  const out: string[] = [];
+  let rest = text.trim();
+  while (rest.length > max) {
+    const window = rest.slice(0, max);
+    let cut = Math.max(window.lastIndexOf("\n\n"), window.lastIndexOf("\n"), window.lastIndexOf(" "));
+    if (cut < max / 2) cut = max;
+    cut = safeCut(rest, cut);
+    out.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) out.push(rest);
+  return out.filter(Boolean);
+}
+
+/**
+ * A member's opaque id on the wire: `webu_` plus 32 hex of HMAC-SHA256(key, "web-user:" + trip + ":" + username). Domain-separated
+ * from the room id (`web-room:`), so one key serves both. Stable for a trip and username; a different trip gives a different id.
+ * THE KEY IS PASSED IN and must be at least 32 bytes.
+ */
+export function webSenderId(key: string | Buffer, tripId: string, username: string): string {
+  if (!key || Buffer.byteLength(key) < WEB_ROOM_MIN_KEY_BYTES) throw new Error(`webSenderId: the key must be at least ${WEB_ROOM_MIN_KEY_BYTES} bytes`);
+  if (!tripId || !username) throw new Error("webSenderId: a trip and a username are required");
+  return `webu_${createHmac("sha256", key).update(`web-user:${tripId}:${username}`).digest("hex").slice(0, 32)}`;
+}
+
+/** The name the companion sees: one line, no control characters, bounded; empty reads as null. */
+export function webDisplayName(name: unknown): string | null {
+  if (typeof name !== "string") return null;
+  // eslint-disable-next-line no-control-regex
+  const clean = name.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80).trim();
+  return clean || null;
+}

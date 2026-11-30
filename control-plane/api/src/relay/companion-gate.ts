@@ -63,7 +63,7 @@ export type RoutedCompanionRoute = CompanionRoute & { hermesProfile: string };
  * builds it from its own message; the gate never sees the message itself.
  */
 export interface InboundTurn {
-  platform: "telegram" | "whatsapp";
+  platform: "telegram" | "whatsapp" | "web";
   chatId: string;
   chatType: ChatType;
   /** The platform's own chat type, for analytics' channel classification. */
@@ -96,6 +96,13 @@ export interface InboundTurn {
    * decides addressing for it, never prefixes a mark, never carries context or files with it.
    */
   sessionReset?: true;
+  /**
+   * The platform's OWN control says this message is for the assistant, so it counts as EXPLICIT addressing, like a name or an
+   * @mention, and is not discounted as a bare reaction (a web composer's "Ask companion" switch, which the member set by
+   * hand: a lone "?" or a thumbs-up with it on is still a message to the assistant). Only the web loop sets it, and only on a
+   * row whose switch was on; a message with the switch OFF never reaches the gate at all (relay/web/poller.ts).
+   */
+  explicitAddress?: true;
 }
 
 /** A person the trip knows, by the control plane's own link record. */
@@ -220,7 +227,7 @@ export interface GateDeps<Extra = never> {
    * (companion-gate.test.ts pins that, WhatsApp turns included), and only the loop
    * that will deliver the turn knows which chat app the companion is answering in.
    */
-  platformWording?: "telegram" | "whatsapp";
+  platformWording?: "telegram" | "whatsapp" | "web";
 }
 
 /** What re-hosting needs of the media plane's store. */
@@ -283,7 +290,7 @@ async function eventTurn<Extra>(
   const inGroup = outcome.event.source.chat_type !== "dm";
   // EXPLICIT addressing: the assistant's name, an @mention of the bot, or a reply
   // to one of its messages. Decided on the message alone - no window, no model.
-  const explicitlyAddressed = isAddressedToAssistant({
+  const explicitlyAddressed = turn.explicitAddress === true || isAddressedToAssistant({
     chatType: outcome.event.source.chat_type,
     text: outcome.event.text,
     assistantNames: outcome.route.assistantNames,
@@ -307,7 +314,7 @@ async function eventTurn<Extra>(
   const reactionAnswersQuestion = reactionOnly && isReplyToAssistant && looksLikeAQuestion(repliedToText);
   // Explicit addressing as it counts for THIS message: a reaction that replies
   // to a statement is not explicit, whoever's message it replies to.
-  const explicitHere = explicitlyAddressed && (!reactionOnly || reactionAnswersQuestion);
+  const explicitHere = turn.explicitAddress === true || (explicitlyAddressed && (!reactionOnly || reactionAnswersQuestion));
 
   let capturedAsReply = false;
   try {
@@ -542,7 +549,10 @@ async function eventTurn<Extra>(
   // keeps today's unmarked form. A DM is addressed by construction, never marked.
   const explicit = inGroup && explicitHere;
   if (explicit) {
-    outcome.event.text = `${deps.platformWording === "whatsapp" ? addressedMark(undefined, "whatsapp") : addressedMark(deps.assistantHandle)}\n\n${outcome.event.text}`.trimEnd();
+    const mark = deps.platformWording === "whatsapp" ? addressedMark(undefined, "whatsapp")
+      : deps.platformWording === "web" ? addressedMark(undefined, "web")
+      : addressedMark(deps.assistantHandle);
+    outcome.event.text = `${mark}\n\n${outcome.event.text}`.trimEnd();
   } else if (inGroup && reactionOnly && capturedAsReply) {
     // A reaction that took the "?" window: not addressed by name, so a silence
     // is allowed, but it is told what the bare emoji answers.
@@ -703,7 +713,7 @@ async function prepareGroupJudge(
   chatId: string,
   text: string,
   log: (line: string) => void,
-  platformWording?: "telegram" | "whatsapp",
+  platformWording?: "telegram" | "whatsapp" | "web",
 ): Promise<(() => Promise<JudgeOutcome>) | null> {
   try {
     if ((await groupProactiveLevel(db, chatId)) !== PROACTIVE_JOINS_IN) return null;
@@ -718,7 +728,7 @@ async function prepareGroupJudge(
     // The platform rides along only for WhatsApp, so a Telegram judge input is what it always was.
     const judged = await judge.judge({
       chatId, text, assistantNames: route.assistantNames, language,
-      ...(platformWording === "whatsapp" ? { platform: "whatsapp" as const } : {}),
+      ...(platformWording === "whatsapp" || platformWording === "web" ? { platform: platformWording } : {}),
     });
     log(structuredLog("info", "trip_bot.group_judged", {
       verdict: judged.kind,
