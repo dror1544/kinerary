@@ -1,0 +1,110 @@
+/**
+ * Coordinates never leave the relay on the way INTO the room (docs/specs/sprint-9/x-web-group-chat.md, AC-41; boundary review of
+ * PR #741, M1). The companion is told, in the turn, "never write coordinates in the chat" and in its SOUL; that is a request. This is
+ * the relay's own check, on the text the room will show, before it is sent or edited:
+ *
+ *   - a latitude/longitude pair, both numbers with at least three decimals and in range, in either order, separated by a comma
+ *     and/or spaces (with an optional degree sign and hemisphere letter on each);
+ *   - a URL that carries such a pair in its path or query (`?q=`, `/@lat,lng,17z`, `ll=`, `query=`, `daddr=`, `lat=&lon=`,
+ *     `!3d!4d`), judged on its percent-decoded form and replaced WHOLE;
+ *   - a line that starts with `[location of`: the shape of the relay's own location line (poller.ts `locationLine`), which the model
+ *     must not repeat, whatever its numbers.
+ *
+ * What is left alone on purpose: a number with fewer than three decimals (prices, times, versions), a number with more than three
+ * integer digits, a pair that is out of range both ways. The cost of that choice is that two unrelated three-decimal numbers that
+ * happen to sit side by side and in range ("1.234, 2.345") are hidden too; the other way round, a coordinate gets through.
+ *
+ * Pure. Never throws. Never logs, and never returns the value it found: `kinds` is a set of fixed words.
+ */
+
+export const LOCATION_HIDDEN_EN = "(location hidden)";
+export const LOCATION_HIDDEN_HE = "(המיקום הוסתר)";
+
+export type ScrubKind = "pair" | "url" | "line";
+export interface Scrubbed { text: string; scrubbed: boolean; kinds: Set<ScrubKind> }
+
+const SP = "[^\\S\\r\\n]"; // whitespace that is not a line break
+const NUM = "[-\\u2212+]?\\d{1,3}\\.\\d{3,}";
+const SUFFIX = `(?:${SP}*\\u00b0)?(?:${SP}*[NSEWnsew](?![A-Za-z]))?`;
+const PAIR = new RegExp(`(?<![\\d.])(${NUM})${SUFFIX}(?:${SP}*,${SP}*|${SP}+)(${NUM})${SUFFIX}(?!\\d|\\.\\d)`, "gu");
+const LOCATION_LINE = /^[ \t\u00a0\ue000-\uf8ff\u200b-\u200d\u2060\ufeff]*[[\uff3b]\s*location\s+of\b.*$/gimu;
+const URL_CANDIDATE = /https?:\/\/[^\s<>"'«»]+/giu;
+const URL_TRAILING = /[).,;:!?\]}’”]+$/u;
+
+const inRange = (a: number, b: number): boolean => (Math.abs(a) <= 90 && Math.abs(b) <= 180) || (Math.abs(b) <= 90 && Math.abs(a) <= 180);
+const toNumber = (s: string): number => Number(s.replace("\u2212", "-"));
+
+function hasPair(text: string): boolean {
+  PAIR.lastIndex = 0;
+  for (let m = PAIR.exec(text); m; m = PAIR.exec(text)) {
+    if (inRange(toNumber(m[1]!), toNumber(m[2]!))) { PAIR.lastIndex = 0; return true; }
+  }
+  PAIR.lastIndex = 0;
+  return false;
+}
+
+/** The URL as a person's browser would read it: percent-decoded (twice at most), `+` a space. */
+function decoded(url: string): string {
+  let out = url;
+  for (let i = 0; i < 2; i += 1) {
+    try {
+      const next = decodeURIComponent(out.replace(/\+/g, " "));
+      if (next === out) break;
+      out = next;
+    } catch { break; }
+  }
+  return out.replace(/\+/g, " ");
+}
+
+const THREE_D = /!3d(-?\d{1,3}\.\d{3,})!4d(-?\d{1,3}\.\d{3,})/iu;
+const COORD = /^-?\d{1,3}\.\d{3,}$/;
+const LAT_KEYS = new Set(["lat", "latitude"]);
+const LNG_KEYS = new Set(["lng", "lon", "long", "longitude"]);
+
+/** `lat=..&lon=..` (either order, anything between) read by splitting the query once: linear however long the URL is. */
+function paramsCarryPair(text: string): boolean {
+  let lat: number | undefined;
+  let lng: number | undefined;
+  for (const part of text.split(/[?&;#]/u)) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).toLowerCase();
+    const value = part.slice(eq + 1);
+    if (!COORD.test(value)) continue;
+    if (lat === undefined && LAT_KEYS.has(key)) lat = Number(value);
+    else if (lng === undefined && LNG_KEYS.has(key)) lng = Number(value);
+    if (lat !== undefined && lng !== undefined) return inRange(lat, lng);
+  }
+  return false;
+}
+
+function urlCarriesPair(url: string): boolean {
+  const text = decoded(url);
+  if (hasPair(text) || paramsCarryPair(text)) return true;
+  const m = THREE_D.exec(text);
+  return m !== null && inRange(Number(m[1]), Number(m[2]));
+}
+
+export function scrubLocation(input: string, replacement: string): Scrubbed {
+  const kinds = new Set<ScrubKind>();
+  if (!input) return { text: input, scrubbed: false, kinds };
+  try {
+    let text = input.replace(LOCATION_LINE, () => { kinds.add("line"); return replacement; });
+    text = text.replace(URL_CANDIDATE, (match) => {
+      const tail = URL_TRAILING.exec(match)?.[0] ?? "";
+      const url = tail ? match.slice(0, -tail.length) : match;
+      if (!urlCarriesPair(url)) return match;
+      kinds.add("url");
+      return `${replacement}${tail}`;
+    });
+    text = text.replace(PAIR, (match, a: string, b: string) => {
+      if (!inRange(toNumber(a), toNumber(b))) return match;
+      kinds.add("pair");
+      return replacement;
+    });
+    return { text, scrubbed: kinds.size > 0, kinds };
+  } catch {
+    // A text this code cannot read is not sent as it was: it is the one thing this function exists to prevent.
+    return { text: replacement, scrubbed: true, kinds: new Set<ScrubKind>(["line"]) };
+  }
+}

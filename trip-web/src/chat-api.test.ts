@@ -7,7 +7,7 @@ const base = { seq: 5, change_seq: 9, author_kind: "member", author: "avi", text
 
 describe("readRow: what the server sent, as something the page can draw", () => {
   it("reads a well-formed row", () => {
-    expect(readRow(base)).toEqual({ seq: 5, change_seq: 9, author_kind: "member", author: "avi", text: "hello", addressed: true, relay_state: "pending", created_at: "2026-12-03T09:00:00Z", blocks: [] });
+    expect(readRow(base)).toEqual({ seq: 5, change_seq: 9, author_kind: "member", author: "avi", text: "hello", addressed: true, relay_state: "pending", created_at: "2026-12-03T09:00:00Z", blocks: [], attachments: [] });
   });
 
   it("drops what is not a row: no seq, a seq that is not a whole number, text that is not a string", () => {

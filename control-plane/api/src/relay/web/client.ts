@@ -5,11 +5,12 @@
  * never sees a trip's key. Nothing here knows a username: the site names its own members.
  *
  *   GET   <runtimeOrigin>/internal/t/<trip>/chat/pending?after&wait   the long-poll (up to 25 s)
- *   POST  <runtimeOrigin>/internal/t/<trip>/chat/ack                  {seq}
+ *   POST  <runtimeOrigin>/internal/t/<trip>/chat/ack                  {seq, read_attachments?}
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/state                {seq, relay_state}
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/messages             {text, request_id, reply_to_seq?}
  *   PATCH <runtimeOrigin>/internal/t/<trip>/chat/messages/<seq>       {text}
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/typing               {seconds}
+ *   GET   <runtimeOrigin>/internal/t/<trip>/chat/media/<id>           one attachment's bytes (S7), binary, at most 25 MB
  *
  * The routes are the site's (`server/trip-chat.js`, `registerInternalRoutes`) behind the gateway's `tripChatRoute`; this file
  * does not change them. Every answer is CLASSIFIED, never thrown:
@@ -35,9 +36,21 @@ export type WebCall =
   | { kind: "refused"; status: number; error: string; body: Record<string, unknown> }
   | { kind: "unreachable"; reason: "TIMEOUT" | "NETWORK" | "UPSTREAM" | "TRUNCATED" | "ABORTED" };
 
+/** One attachment fetched (S7): the bytes and the type the site sniffed. Anything else is a failure with a reason code and no detail. */
+export type WebMedia =
+  | { kind: "ok"; bytes: Buffer; mime: string }
+  | { kind: "failed"; reason: "NOT_FOUND" | "TOO_LARGE" | "TIMEOUT" | "NETWORK" | "REFUSED" | "UPSTREAM" };
+
+/** The ids the site gives a file (`ATTACHMENT_ID` in server/trip-chat.js). */
+export const ATTACHMENT_ID = /^[0-9a-f]{32}$/;
+/** The site's upload cap, and so the most a media answer can be. */
+export const MEDIA_MAX_BYTES = 25 * 1024 * 1024;
+
 export interface WebRoomClient {
   pending(tripId: string, after: number, waitSeconds: number, signal?: AbortSignal): Promise<WebCall>;
-  ack(tripId: string, seq: number): Promise<WebCall>;
+  /** `readAttachments`: the ids of the files this relay took in for the row; sent only when there are some (a site from before S7 refuses an unknown field). */
+  ack(tripId: string, seq: number, readAttachments?: readonly string[]): Promise<WebCall>;
+  media(tripId: string, id: string, maxBytes: number): Promise<WebMedia>;
   state(tripId: string, seq: number, relayState: "expired" | "answered" | "unanswered"): Promise<WebCall>;
   send(tripId: string, message: { text: string; requestId: string; replyToSeq?: number }): Promise<WebCall>;
   edit(tripId: string, seq: number, text: string): Promise<WebCall>;
@@ -51,6 +64,8 @@ const SEND_TIMEOUT_MS = 15_000;
 /** The site's page is bounded by 200 KB and the gateway's answer cap is 256 KB. */
 const PENDING_ANSWER_MAX_BYTES = 300 * 1024;
 const SMALL_ANSWER_MAX_BYTES = 8 * 1024;
+/** The gateway gives the site 30 s for a file; this outlives that so the gateway's answer is what ends it. */
+const MEDIA_TIMEOUT_MS = 40_000;
 
 export interface HttpWebRoomClientOptions {
   runtimeOrigin: string;
@@ -153,8 +168,56 @@ export class HttpWebRoomClient implements WebRoomClient {
     });
   }
 
-  ack(tripId: string, seq: number): Promise<WebCall> {
-    return this.call(tripId, "ack", { method: "POST", body: { seq }, timeoutMs: SMALL_TIMEOUT_MS, answerMax: SMALL_ANSWER_MAX_BYTES });
+  ack(tripId: string, seq: number, readAttachments?: readonly string[]): Promise<WebCall> {
+    const read = (readAttachments ?? []).filter((id) => ATTACHMENT_ID.test(id));
+    return this.call(tripId, "ack", { method: "POST", body: read.length ? { seq, read_attachments: read } : { seq }, timeoutMs: SMALL_TIMEOUT_MS, answerMax: SMALL_ANSWER_MAX_BYTES });
+  }
+
+  /**
+   * One file's bytes through the gateway's media route. Never throws and never returns a partial body: a file longer than `maxBytes`
+   * (declared or actual), a cut-off stream, a redirect or any non-200 is a failure the caller logs by its reason code alone.
+   */
+  async media(tripId: string, id: string, maxBytes: number): Promise<WebMedia> {
+    if (!ATTACHMENT_ID.test(id)) return { kind: "failed", reason: "NOT_FOUND" };
+    const limit = Math.min(maxBytes, MEDIA_MAX_BYTES);
+    let response: Response;
+    try {
+      response = await this.fetchImpl(this.url(tripId, `media/${id}`), {
+        method: "GET", redirect: "manual", signal: AbortSignal.timeout(MEDIA_TIMEOUT_MS),
+        headers: { "x-api-key": this.options.exchangeKey, accept: "*/*" },
+      });
+    } catch (error) {
+      return { kind: "failed", reason: error instanceof Error && error.name === "TimeoutError" ? "TIMEOUT" : "NETWORK" };
+    }
+    if (response.status !== 200) {
+      await response.body?.cancel().catch(() => {});
+      if (response.status === 404) return { kind: "failed", reason: "NOT_FOUND" };
+      if (response.status === 401 || response.status === 403) return { kind: "failed", reason: "REFUSED" };
+      return { kind: "failed", reason: "UPSTREAM" };
+    }
+    const declared = Number(response.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > limit) {
+      await response.body?.cancel().catch(() => {});
+      return { kind: "failed", reason: "TOO_LARGE" };
+    }
+    try {
+      const reader = response.body?.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for (;;) {
+        if (!reader) break;
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > limit) { await reader.cancel().catch(() => {}); return { kind: "failed", reason: "TOO_LARGE" }; }
+        chunks.push(value);
+      }
+      const bytes = Buffer.concat(chunks);
+      if (Number.isFinite(declared) && declared !== bytes.length) return { kind: "failed", reason: "NETWORK" };
+      return { kind: "ok", bytes, mime: (response.headers.get("content-type") ?? "application/octet-stream").split(";")[0]!.trim().toLowerCase() };
+    } catch (error) {
+      return { kind: "failed", reason: error instanceof Error && error.name === "TimeoutError" ? "TIMEOUT" : "NETWORK" };
+    }
   }
 
   state(tripId: string, seq: number, relayState: "expired" | "answered" | "unanswered"): Promise<WebCall> {

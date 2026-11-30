@@ -539,12 +539,13 @@ async function tripPhotoRoute(req, res, tripId, { method, upstreamPath, bodyLimi
 // control-plane key is never sent to a trip, a redirect is never followed, and what is sent upstream is built HERE from the path's
 // trip id and a closed set of fields (never the raw path, query or body), so a caller cannot name another trip or add a field.
 //   GET   /internal/t/<trip>/chat/pending?after&wait   long-poll for the room's new member messages
-//   POST  /internal/t/<trip>/chat/ack                  {seq}
+//   POST  /internal/t/<trip>/chat/ack                  {seq, read_attachments?}
 //   POST  /internal/t/<trip>/chat/state                {seq, relay_state}
 //   POST  /internal/t/<trip>/chat/messages             {text, request_id, reply_to_seq?}
 //   PATCH /internal/t/<trip>/chat/messages/<seq>       {text}
 //   POST  /internal/t/<trip>/chat/typing               {seconds}
-// (The media route is slice S7, not here.) AC-16: a caller without the exchange key, a malformed or unknown trip id, a path or method
+//   GET   /internal/t/<trip>/chat/media/<id>           one attachment's bytes, binary (S7; see tripChatMedia below)
+// AC-16: a caller without the exchange key, a malformed or unknown trip id, a path or method
 // that is not one of the six, and a site that refuses the key or the trip id, are all refused with a status and NO body: nothing here
 // says which of them it was. Answers the site gives (409 feature_off, 400, 404, ...) pass through as JSON at its status.
 // AC-17: every route has its own timeout and size caps. The long-poll's timeout is the wait it asked for plus CHAT_POLL_GRACE_MS (so it
@@ -557,7 +558,7 @@ const CHAT_WAIT_MAX_SECONDS = 25;
 const CHAT_POLL_ANSWER_MAX_BYTES = 256 * 1024;
 const CHAT_SMALL_ANSWER_MAX_BYTES = 4096;
 const CHAT_ROUTES = {
-  ack: { method: "POST", fields: ["seq"], bodyLimit: 1024 },
+  ack: { method: "POST", fields: ["seq", "read_attachments"], bodyLimit: 2048 },
   state: { method: "POST", fields: ["seq", "relay_state"], bodyLimit: 1024 },
   messages: { method: "POST", fields: ["text", "request_id", "reply_to_seq"], bodyLimit: 32 * 1024, timeoutMs: CHAT_SEND_TIMEOUT_MS },
   edit: { method: "PATCH", fields: ["text"], bodyLimit: 32 * 1024, timeoutMs: CHAT_SEND_TIMEOUT_MS },
@@ -570,11 +571,90 @@ function refuseWithoutBody(req, res, status) {
   res.end();
 }
 
+// One attachment's bytes for the relay (x-web-group-chat S7, AC-26). The only binary route here: the site answers with the file itself,
+// this gateway reads it up to CHAT_MEDIA_MAX_BYTES (the site's own upload cap) within CHAT_MEDIA_TIMEOUT_MS and hands it on with the
+// type the site SNIFFED (a value that is not a plain mime type becomes octet-stream) and `nosniff`. The id is 32 lowercase hex characters,
+// matched by the caller before this runs, so nothing of the request reaches the upstream path but those characters. Refusals are the
+// chat routes': no key, an unknown trip and a site that refuses the key or the trip id are a status and NO body; a redirect is never followed.
+const CHAT_MEDIA_MAX_BYTES = 25 * 1024 * 1024;
+const CHAT_MEDIA_TIMEOUT_MS = Math.max(50, Number(process.env.RUNTIME_CHAT_MEDIA_TIMEOUT_MS ?? 30_000) || 30_000);
+const CHAT_MEDIA_MIME = /^[a-z0-9][a-z0-9.+-]{0,60}\/[a-z0-9][a-z0-9.+-]{0,100}(; charset=utf-8)?$/;
+
+async function readCappedBytes(response, limit) {
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > limit) { await response.body?.cancel().catch(() => {}); return null; }
+  const chunks = [];
+  let size = 0;
+  if (response.body) {
+    for await (const chunk of response.body) {
+      size += chunk.length;
+      if (size > limit) { await response.body.cancel().catch(() => {}); return null; }
+      chunks.push(chunk);
+    }
+  }
+  return Buffer.concat(chunks);
+}
+
+async function tripChatMedia(req, res, tripId, mediaId) {
+  req.resume();
+  const abort = new AbortController();
+  res.on("close", () => { if (!res.writableFinished) abort.abort(); });
+  let response;
+  try {
+    const route = await routeFor(tripId);
+    const key = tripKeyFor(tripId, route); // throws 503 before any request to the trip
+    response = await fetch(`${route.upstreamOrigin}${route.upstreamBasePath}/api/internal/control-plane/chat/media/${mediaId}`, {
+      method: "GET", redirect: "manual",
+      signal: AbortSignal.any([AbortSignal.timeout(CHAT_MEDIA_TIMEOUT_MS), abort.signal]),
+      headers: { "x-api-key": key, "x-control-plane-trip-id": tripId, accept: "*/*" },
+    });
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => {});
+      console.error(`runtime_gateway.trip_chat_redirect: trip=${tripId} status=${response.status}`);
+      return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+    }
+    if (response.status === 401 || response.status === 403) {
+      await response.body?.cancel().catch(() => {});
+      console.error(`runtime_gateway.trip_chat_refused_by_site: trip=${tripId} status=${response.status}`);
+      return refuseWithoutBody(req, res, response.status);
+    }
+    if (response.status !== 200) {
+      // The site's own answer about the file (404 not_found, 409 feature_off): small JSON, passed at its status.
+      const small = await readCapped(response, CHAT_SMALL_ANSWER_MAX_BYTES);
+      let parsedOk = small !== null;
+      try { JSON.parse(small ?? ""); } catch { parsedOk = false; }
+      if (!parsedOk) return json(res, response.status >= 400 ? response.status : 502, { error: "UPSTREAM_ERROR" });
+      res.writeHead(response.status, { "content-type": "application/json", "cache-control": "no-store" });
+      return res.end(small);
+    }
+    const bytes = await readCappedBytes(response, CHAT_MEDIA_MAX_BYTES);
+    if (bytes === null) {
+      console.error(`runtime_gateway.trip_chat_body_too_large: trip=${tripId} route=media`);
+      return json(res, 502, { error: "UPSTREAM_BODY_TOO_LARGE" });
+    }
+    const declaredType = (response.headers.get("content-type") || "").toLowerCase();
+    res.writeHead(200, {
+      "content-type": CHAT_MEDIA_MIME.test(declaredType) ? declaredType : "application/octet-stream",
+      "content-length": bytes.length, "cache-control": "no-store", "x-content-type-options": "nosniff",
+    });
+    res.end(bytes);
+  } catch (error) {
+    if (res.destroyed) return;
+    if (error?.message === "CONTROL_PLANE_REJECTED" && error.statusCode === 404) return refuseWithoutBody(req, res, 404);
+    const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError";
+    console.error(`runtime_gateway.trip_chat_unavailable: trip=${tripId} route=media reason=${timedOut ? "timeout" : (error?.message || "error")}`);
+    return refuseWithoutBody(req, res, timedOut ? 504 : 503);
+  }
+}
+
 async function tripChatRoute(req, res, rawTrip, rawRest, searchParams) {
   if (!sameKey(req.headers["x-api-key"])) return refuseWithoutBody(req, res, 401);
   let tripId;
   try { tripId = decodeURIComponent(rawTrip); } catch { return refuseWithoutBody(req, res, 404); }
   if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return refuseWithoutBody(req, res, 404);
+
+  const mediaId = req.method === "GET" ? /^\/media\/([0-9a-f]{32})$/.exec(rawRest || "") : null;
+  if (mediaId) return await tripChatMedia(req, res, tripId, mediaId[1]);
 
   let spec = null;
   let upstreamPath;
