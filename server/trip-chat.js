@@ -37,7 +37,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const multer = require('multer');
-const { parseBlocks, isValidBlock } = require('../shared/chat-blocks');
+const { parseBlocks, canonicalBlocks } = require('../shared/chat-blocks');
 
 const TEXT_MAX = 4000;
 const NONCE_MAX = 64;
@@ -398,8 +398,8 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     let blocks = null;
     if (row.blocks && row.author_kind === 'companion') {
       try {
-        const parsed = JSON.parse(row.blocks);
-        const valid = Array.isArray(parsed) ? parsed.filter(isValidBlock) : [];
+        // Rebuilt, not passed through: only the registry's keys, each block once, at most MAX_BLOCKS (boundary review of S8, L1).
+        const valid = canonicalBlocks(JSON.parse(row.blocks));
         blocks = valid.length ? valid : null;
       } catch { blocks = null; }
     }

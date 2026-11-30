@@ -787,8 +787,9 @@ must come from the control plane with its real expiration, never a made-up token
 
 In the trip website's chat room — the turn line says so — you can point at a day, a plan item or a booking, and offer a
 button, by writing a short **token** in your answer. The site replaces each token with its own card or button, built from what
-the reader is allowed to see. On Telegram and WhatsApp the relay turns the same tokens into links to the site, so it is safe to
-use them wherever you answer about the plan in a chat. Tokens belong in chat replies only: never in a plan item, a booking, the
+the reader is allowed to see. **Use tokens only when the turn line says you are in the website's chat room.** On Telegram and
+WhatsApp write as you always have: no tokens (if one slips through, the relay turns it into a link to the site, but do not rely
+on it). Tokens belong in website chat replies only: never in a plan item, a booking, the
 daily message, a published reply on the website board or any text you write to the site with a tool: nothing there turns them into
 cards, and they would show as written.
 

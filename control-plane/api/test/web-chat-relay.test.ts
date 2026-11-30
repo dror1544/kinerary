@@ -467,6 +467,22 @@ describe("the relay's web loop and web transport", { skip: SKIP }, () => {
     assert.deepEqual(s.telegram.calls, []);
   });
 
+  // Boundary review of S6, Low 1: the room shows toWebText(content), which undoes MarkdownV2 escapes. An escaped sentinel or
+  // leak term must be caught on what the room would show, not only on the raw text.
+  test("an escaped silence sentinel and an escaped leak term are caught on the text the room would show", async () => {
+    const s = await stack();
+    const gw = await s.gateway();
+    const a = s.site.post("maya", "q");
+    await until(() => gw.inbound.length === 1, "turn");
+    assert.equal((await gw.ask(sendAction(s.chatId, "\\[\\[KINERARY\\_STAY\\_SILENT\\]\\]", String(a.seq)))).success, true);
+    assert.equal(s.site.companionRows().length, 0, "the escaped sentinel posted nothing");
+    const b = s.site.post("dana", "q2");
+    await until(() => gw.inbound.length === 2, "next turn");
+    assert.equal((await gw.ask(sendAction(s.chatId, "I will call ask\\_question\\_for\\_chat now", String(b.seq)))).success, true);
+    assert.equal(s.site.companionRows().length, 0, "the escaped leak term posted nothing");
+    assert.ok(s.logs.some((l) => l.includes("relay.internal_leak_suppressed")));
+  });
+
   test("AC-23: the leak filter applies as on Telegram: a message that names the companion's own plumbing is suppressed, reported as delivered, and the slot is released", async () => {
     const s = await stack();
     const gw = await s.gateway();

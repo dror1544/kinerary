@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { parseBlocks, isValidBlock, hashFor, MAX_BLOCKS } = require('../shared/chat-blocks.js');
+const { parseBlocks, isValidBlock, hashFor, MAX_BLOCKS, canonicalBlocks } = require('../shared/chat-blocks.js');
 
 describe('parseBlocks (AC-28)', () => {
   test('a day, an item and a booking become blocks and leave the text', () => {
@@ -108,5 +108,18 @@ describe('isValidBlock and hashFor', () => {
     assert.equal(hashFor({ type: 'booking', id: '17' }), '#/bookings/17');
     assert.equal(hashFor({ type: 'action', action: 'show_day', id: '2026-12-03', target: { type: 'day', id: '2026-12-03' } }), '#/plan/2026-12-03');
     assert.equal(hashFor({ type: 'item', id: '../x' }), null);
+  });
+});
+
+// Boundary review of S8, L1: what is served is rebuilt from the registry's keys, deduped and capped.
+describe('canonicalBlocks', () => {
+  test('extra keys are dropped, duplicates served once, at most MAX_BLOCKS, junk ignored', () => {
+    const hostile = { type: 'item', id: 'a', url: 'javascript:x', html: '<img>' };
+    const action = { type: 'action', action: 'navigate', id: 'a', target: { type: 'item', id: 'a', url: 'javascript:y' }, href: 'javascript:z' };
+    const out = canonicalBlocks([hostile, hostile, action, null, 'x', { type: 'item', id: '"><script>' }]);
+    assert.deepEqual(out, [{ type: 'item', id: 'a' }, { type: 'action', action: 'navigate', id: 'a', target: { type: 'item', id: 'a' } }]);
+    const many = Array.from({ length: 24 }, (_, i) => ({ type: 'item', id: `i${i}` }));
+    assert.equal(canonicalBlocks(many).length, MAX_BLOCKS);
+    assert.deepEqual(canonicalBlocks('not a list'), []);
   });
 });
