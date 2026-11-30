@@ -11,6 +11,9 @@
  *   accepts, each with a request id that is the same on a re-send of the same words (a timed-out send that was in fact stored is
  *   not stored twice). `reply_to_seq` is the row the message answers: the id the gateway names when it is a seq, else the turn in
  *   flight, else the last turn forwarded. The message id returned is the site's seq of the first message: what an edit targets.
+ * - Coordinates never reach the room (`location-scrub.ts`, AC-41; boundary review of PR #741): what the companion wrote is scrubbed of a
+ *   latitude/longitude pair, a URL that carries one and a line shaped like the relay's own location line, after the Markdown is
+ *   converted and BEFORE the text is cut into messages, on a send and on an edit alike. One fixed-word log line per call, never the value.
  * - `edit`: only a seq. The site edits companion rows only; anything else is a 404 there.
  * - `typing`: eight seconds of "the companion is writing", at most once every TYPING_GAP_MS per room.
  * - The error words are fixed, never the site's detail: Hermes reads the string with its own classifier, and a timed-out send may
@@ -20,6 +23,7 @@ import { createHash } from "node:crypto";
 import { structuredLog } from "../../redaction.js";
 import { REQUEST_ID, type WebCall, type WebRoomClient } from "./client.js";
 import type { WebRooms } from "./rooms.js";
+import { LOCATION_HIDDEN_EN, LOCATION_HIDDEN_HE, scrubLocation } from "./location-scrub.js";
 import { splitForWeb, toWebText } from "./text.js";
 
 /** No web transport on this relay (no `relay.web_chat` block, or one that cannot work), and the chat's binding is a web room. */
@@ -50,6 +54,8 @@ export interface WebOutboundDeps {
   rooms: WebRooms;
   /** The trip's `web_chat` switch. Unreadable must read as off. */
   switchOn(tripId: string): Promise<boolean>;
+  /** The trip's language, for the phrase a scrubbed place becomes. Absent, or unreadable: English. */
+  language?(tripId: string): Promise<"he" | "en">;
   log?: (line: string) => void;
   now?: () => number;
 }
@@ -85,6 +91,17 @@ export class WebOutbound implements WebRoomPort {
     return { name: "Trip chat", type: "group" };
   }
 
+  /** The text the room will show, with every coordinate taken out. One fixed-word line when anything was. */
+  private async scrubbed(op: "send" | "edit", tripId: string, text: string): Promise<string> {
+    // Cheap first: most replies carry no digit and no bracket, and then there is nothing to read the trip's language for.
+    if (!/[\d[\uff3b]/u.test(text)) return text;
+    let language: "he" | "en" = "en";
+    try { language = (await this.deps.language?.(tripId)) === "he" ? "he" : "en"; } catch { /* unreadable reads as English */ }
+    const result = scrubLocation(text, language === "he" ? LOCATION_HIDDEN_HE : LOCATION_HIDDEN_EN);
+    if (result.scrubbed) this.log(structuredLog("warn", "relay.web_chat_reply_scrubbed", { op, kinds: [...result.kinds].sort().join(",") }));
+    return result.text;
+  }
+
   private failure(op: string, call: WebCall): WebDelivery {
     if (call.kind === "unreachable") {
       this.log(structuredLog("warn", "relay.web_chat_outbound_failed", { op, reason: call.reason }));
@@ -103,7 +120,7 @@ export class WebOutbound implements WebRoomPort {
   }
 
   async send(chatId: string, tripId: string, content: string, replyTo?: string): Promise<WebDelivery> {
-    const parts = splitForWeb(toWebText(content));
+    const parts = splitForWeb(await this.scrubbed("send", tripId, toWebText(content)));
     if (parts.length === 0) return { ok: true };
     const room = this.deps.rooms.get(chatId);
     // The row this answers: the id the gateway named when it is one of ours, else the turn in flight, else the last one forwarded.
@@ -128,7 +145,7 @@ export class WebOutbound implements WebRoomPort {
       this.log(structuredLog("warn", "relay.web_chat_edit_refused", { reason: "not_a_message_of_this_room" }));
       return { ok: false, error: WEB_REFUSED };
     }
-    const parts = splitForWeb(toWebText(content));
+    const parts = splitForWeb(await this.scrubbed("edit", tripId, toWebText(content)));
     if (parts.length === 0) return { ok: true };
     const call = await this.deps.client.edit(tripId, Number(messageId), parts[0]!);
     if (call.kind !== "ok") return this.failure("edit", call);

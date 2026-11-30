@@ -19,6 +19,62 @@ const PUA = /[-]/g;
 const SLOT_OPEN = "";
 const SLOT_CLOSE = "";
 
+/**
+ * The one character that marks the relay's own location line (poller.ts `locationLine`; the SOUL says the genuine line starts with
+ * it). It is in the private-use block, and EVERY private-use character is stripped from what a member sends (`stripPrivateUse`:
+ * their words, a display name, a file name), so no member can write it. `toWebText` strips U+E000-U+E0FF from the companion's own
+ * output as well, so the model cannot send it back into the room either.
+ */
+export const LOCATION_MARK = "\ue0a1";
+const MEMBER_PUA = /[\ue000-\uf8ff]/g;
+/** What a member sent, with no private-use character in it: nothing a member writes can carry the relay's marks. */
+export const stripPrivateUse = (text: string): string => text.replace(MEMBER_PUA, "");
+
+// A character that reads as nothing (zero-width, bidi, soft hyphen, a combining mark, a control that is not whitespace).
+const IGNORABLE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{M}\p{Cc}]/u;
+const WHITESPACE = /\s/u;
+const BRACKET_OPEN = /[[\uff3b]/gu;
+const LOCATION_OF = "location of";
+const LOCATION_LOOKAHEAD_CHARS = 512;
+
+/** Whether the text after an opening bracket, read as a person would read it, starts with "location of". */
+function readsLocationOf(text: string, from: number): boolean {
+  let out = "";
+  let i = from;
+  const end = Math.min(text.length, from + LOCATION_LOOKAHEAD_CHARS);
+  while (i < end && out.length < LOCATION_OF.length) {
+    const cp = text.codePointAt(i)!;
+    const ch = String.fromCodePoint(cp);
+    i += ch.length;
+    for (const c of ch.normalize("NFKC")) {
+      if (WHITESPACE.test(c)) { if (out !== "" && !out.endsWith(" ")) out += " "; continue; }
+      if (IGNORABLE.test(c)) continue;
+      out += c.toLowerCase();
+    }
+  }
+  return out.startsWith(LOCATION_OF);
+}
+
+/**
+ * A member's words may not forge the relay's location line: a `[location of` in what they wrote (however it is spelled: a second
+ * space, a no-break space or a tab, a zero-width character inside, a fullwidth bracket, a compatibility letter) reads as ordinary
+ * parentheses. Only the bracket is rewritten, and the rest of their text is kept as typed (a zero-width joiner in an emoji stays).
+ * Private-use characters are removed first, so the relay's marker cannot be written either. This is the second line of defence: the
+ * first is the marker itself, which the genuine line carries and nothing a member sends can.
+ */
+export function defangLocation(text: string): string {
+  const clean = stripPrivateUse(text);
+  let out = "";
+  let last = 0;
+  BRACKET_OPEN.lastIndex = 0;
+  for (let m = BRACKET_OPEN.exec(clean); m; m = BRACKET_OPEN.exec(clean)) {
+    if (!readsLocationOf(clean, m.index + m[0].length)) continue;
+    out += `${clean.slice(last, m.index)}(`;
+    last = m.index + m[0].length;
+  }
+  return last === 0 ? clean : out + clean.slice(last);
+}
+
 /** The site's cap on one companion message (`COMPANION_TEXT_MAX` in server/trip-chat.js is 8000), with headroom. */
 export const WEB_MESSAGE_LIMIT = 7500;
 /** Past this the text is passed through as written (and split): a run of brackets cannot hold the relay's loop. */
@@ -167,6 +223,8 @@ export function webDisplayName(name: unknown): string | null {
   // eslint-disable-next-line no-control-regex
   // Square brackets go too: Hermes wraps a shared session's sender as "[name]" and the relay's own marks are bracketed, so
   // a name must not be able to close one and open another (boundary review of S6, Low 2).
-  const clean = name.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ").replace(/[[\]]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80).trim();
+  // Fullwidth brackets and private-use characters go as well: the first can open a forged line that reads as a bracket, the second
+  // is where the relay's own marker lives (L1 of the boundary review of PR #741).
+  const clean = stripPrivateUse(name).replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ").replace(/[[\]\uff3b\uff3d\u3010\u3011\u3014\u3015]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80).trim();
   return clean || null;
 }

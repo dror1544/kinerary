@@ -11,7 +11,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { ArrowDown, ArrowUp, MessageCircle, X } from "lucide-react";
 import type { ChatRow } from "./chat-api";
+import { AttachButton, ComposerFiles, MessageFiles, useComposerFiles } from "./chat-attachments";
 import { ChatBlocks } from "./chat-blocks";
+import { LocationSwitch, useLocationSwitch } from "./chat-location-switch";
 import ChatOrganizerStrip from "./ChatOrganizerStrip";
 import type { DeepLink } from "./deep-link";
 import { useChatRoom, type Outgoing } from "./chat-room";
@@ -270,6 +272,8 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
   const [draft, setDraft] = useState("");
   const [ask, setAsk] = useState(true); // D3: starts on; off means the family only
   const [resent, setResent] = useState<Set<number>>(new Set());
+  const files = useComposerFiles(); // S7: the files being attached to the message being written
+  const where = useLocationSwitch(lang); // S11: off until the member turns it on, per device
   useEffect(() => {
     const el = field.current;
     if (!el) return;
@@ -278,10 +282,12 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
   }, [draft, open]);
   const submit = () => {
     const text = draft.trim();
-    if (!text) return;
+    if ((!text && !files.uploaded.length) || files.busy) return;
     stick.current = true;
-    room.send(text, ask);
+    // S11: a location is taken only for an addressed message, and only when the switch is on; a family-only message never asks.
+    room.send(text, ask, { files: files.uploaded, ...(ask && where.on ? { fix: where.fixForSend() } : {}) });
     setDraft("");
+    files.clear();
   };
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || isDesktop() === false) return;
@@ -291,7 +297,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
   const sendAgain = (row: ChatRow) => {
     setResent((current) => new Set(current).add(row.seq));
     stick.current = true;
-    room.send(row.text, true);
+    room.send(row.text, true, where.on ? { fix: where.fixForSend() } : {});
   };
 
   if (!state || room.off) return null;
@@ -313,7 +319,9 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
       case "pending": return <span className="chat-state">{copy(lang, "Waiting for the companion…", "ממתין לעוזר…")}</span>;
       case "delivered": return <span className="chat-state">{copy(lang, "The companion is writing…", "העוזר כותב…")}</span>;
       case "expired": return <span className="chat-state">{copy(lang, "The companion did not get this message", "העוזר לא קיבל את ההודעה")}</span>;
-      case "unanswered": return resent.has(row.seq)
+      case "unanswered": return row.attachments.length
+        ? <span className="chat-state">{copy(lang, "No answer yet · attach the files again to ask again", "עדיין אין תשובה · צרפו את הקבצים שוב כדי לשאול שוב")}</span>
+        : resent.has(row.seq)
         ? <span className="chat-state">{copy(lang, "Sent again below", "נשלחה שוב למטה")}</span>
         : <span className="chat-state">{copy(lang, "No answer yet", "עדיין אין תשובה")} · <button type="button" className="chat-link" onClick={() => sendAgain(row)}>{copy(lang, "Send again", "שליחה חוזרת")}</button></span>;
       default: return null;
@@ -336,6 +344,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
             {!mine && !system && name ? <small className="chat-from">{name}</small> : null}
             {row.audience && row.audience !== "all" ? <small className="chat-from chat-organizers">{copy(lang, "Only organizers see this", "רק מארגנים רואים את זה")}</small> : null}
             {row.text ? <p className="chat-text" dir="auto">{row.text}</p> : null}
+            <MessageFiles files={row.attachments} lang={lang} />
             {row.blocks.length ? <ChatBlocks blocks={row.blocks} lang={lang} onOpen={(link) => openPlace(link, row)} /> : null}
             {stamp.time ? <span className="chat-time"><bdi dir="ltr">{stamp.time}</bdi></span> : null}
           </div>
@@ -353,7 +362,8 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
         {stamp.day && stamp.day !== prevDay ? <time className="chat-day" dateTime={entry.created_at}>{dayLabel(entry.created_at, lang)}</time> : null}
         <div className="chat-row">
           <div className="chat-bubble">
-            <p className="chat-text" dir="auto">{entry.text}</p>
+            {entry.text ? <p className="chat-text" dir="auto">{entry.text}</p> : null}
+            {entry.files.length ? <ul className="chat-files">{entry.files.map((file) => <li key={file.id} className="chat-file-item"><span className="chat-file"><span className="chat-file-name" dir="auto">{file.filename}</span></span></li>)}</ul> : null}
             {stamp.time ? <span className="chat-time"><bdi dir="ltr">{stamp.time}</bdi></span> : null}
           </div>
         </div>
@@ -417,15 +427,18 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
             <ChatOrganizerStrip lang={lang} nameOf={nameOf} companionName={companionName} />
             <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); submit(); }}>
               {slow ? <p className="chat-notice" role="status">{copy(lang, "Too many messages. Wait a moment and try again.", "יותר מדי הודעות. המתינו רגע ונסו שוב.")}</p> : null}
+              <ComposerFiles lang={lang} items={files.items} onRemove={files.remove} />
               <div className="chat-compose-row">
+                <AttachButton lang={lang} onPick={files.add} />
                 <textarea ref={field} rows={1} maxLength={4000} value={draft} dir="auto" className="chat-input"
                   aria-label={copy(lang, "Message", "הודעה")} placeholder={copy(lang, "Message the family…", "הודעה למשפחה…")}
                   onChange={(event) => setDraft(event.target.value)} onKeyDown={onKeyDown} />
                 <button type="button" role="switch" aria-checked={ask} className={`chat-ask${ask ? " is-on" : ""}`} onClick={() => setAsk(!ask)}>
                   {copy(lang, "Ask companion", "לשאול את העוזר")}
                 </button>
-                <button type="submit" className="chat-send" aria-label={copy(lang, "Send", "שליחה")} disabled={!draft.trim()}><ArrowUp size={18} aria-hidden="true" /></button>
+                <button type="submit" className="chat-send" aria-label={copy(lang, "Send", "שליחה")} disabled={(!draft.trim() && !files.uploaded.length) || files.busy}><ArrowUp size={18} aria-hidden="true" /></button>
               </div>
+              <LocationSwitch lang={lang} state={where} />
             </form>
           </section>
           {folded ? (

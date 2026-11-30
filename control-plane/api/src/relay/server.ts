@@ -547,7 +547,11 @@ async function main(): Promise<void> {
   if (runtime.webChat && runtime.db) {
     webRooms = new WebRooms();
     webClient = new HttpWebRoomClient({ runtimeOrigin: runtime.webChat.runtimeOrigin, exchangeKey: runtime.webChat.exchangeKey, log });
-    webOutbound = new WebOutbound({ client: webClient, rooms: webRooms, switchOn: webChatSwitchOn(runtime.db, log), log });
+    webOutbound = new WebOutbound({
+      client: webClient, rooms: webRooms, switchOn: webChatSwitchOn(runtime.db, log), log,
+      // The phrase that replaces a scrubbed location, in the trip's language (S7/S11 review, M1).
+      language: async (tripId) => (runtime.db ? tripLanguage(runtime.db, tripId) : "en"),
+    });
   }
 
   // Trip photos and moments (trip-moments.ts): built after the connector, which it hands turns to, so the connector's send guard
@@ -747,6 +751,8 @@ async function main(): Promise<void> {
         connector,
         groupContext,
         switchOn: webChatSwitchOn(runtime.db, log),
+        // Files a member attaches reach the companion through the same media plane as WhatsApp and Telegram (S7).
+        media: { store: mediaStore, baseUrl: mediaBaseUrl, log },
         log,
       });
       stopWebChat = () => loop.stop();
