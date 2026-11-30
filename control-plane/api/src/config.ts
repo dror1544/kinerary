@@ -380,6 +380,13 @@ export const architectureProfileSchema = z.preprocess(setAsideInvalidPhotoLibrar
     email_provider: z.enum(["resend", "log"]).optional(),
     email_api_key_secret_ref: secretReference.optional(),
     email_from: z.string().email().max(254).optional(),
+    /**
+     * The organizer dashboard's new account-level pages (docs/specs/sprint-9/x-dashboard-user-pages.md, D9): My trips now, the
+     * account and trip-preference pages in later slices. OFF by default, and an absent key is off: `GET /v1/me` carries it as
+     * `ui.dashboardV2` and the web app renders today's page unless it is exactly true. The per-trip pages have their own trip
+     * switch, `dashboard_v2` (shared/feature-switches.js).
+     */
+    dashboard_v2: z.boolean().default(false),
   }).strict().refine((web) => web.email_provider !== undefined || (web.email_api_key_secret_ref === undefined && web.email_from === undefined), {
     message: "email_api_key_secret_ref and email_from need email_provider",
     path: ["email_provider"],

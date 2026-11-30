@@ -195,7 +195,8 @@ test("a scoped session lists and opens only its linked trips; the full session o
     assert.equal((await call(app, full, "GET", `/v1/trips/${oslo}`)).statusCode, 200);
 
     const me = await call(app, scoped, "GET", "/v1/me");
-    assert.deepEqual(me.json(), { id: user, displayName: "Olive", scope: "telegram" });
+    // `ui` is the config key's value (x-dashboard-user-pages D9): false here, because this app sets none.
+    assert.deepEqual(me.json(), { id: user, displayName: "Olive", scope: "telegram", ui: { dashboardV2: false } });
     assert.equal((await call(app, full, "GET", "/v1/me")).json().scope, "full");
 
     // Acting on the linked trip works as an organizer's session does - except minting a way INTO the

@@ -118,6 +118,15 @@ const FEATURE_SWITCHES = Object.freeze([
     surfaces: Object.freeze(['site', 'relay', 'companion', 'control_plane']),
     memberVisible: true,
   }),
+  // The organizer's new trip page (docs/specs/sprint-9/x-dashboard-user-pages.md, S1; decision D9). It enables a LAYOUT only:
+  // no route, role or visibility changes with it. The control plane reads it for `GET /v1/trips/:id` and tells the web app
+  // through `ui.dashboardV2`, for an organizer-side viewer with dashboard access only. Not memberVisible: no member is told.
+  Object.freeze({
+    name: 'dashboard_v2',
+    summary: 'The organizer dashboard\'s new trip page layout (x-dashboard-user-pages)',
+    surfaces: Object.freeze(['control_plane']),
+    memberVisible: false,
+  }),
 ]);
 
 // Fail loud at load: a malformed registry is a code bug, not a runtime state.

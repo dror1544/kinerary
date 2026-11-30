@@ -215,6 +215,8 @@ if (profile.web) {
 // page shows a section.
 if (portal) portal.whatsapp = whatsappPortalSettings(profile);
 if (portal) portal.photoLibrary = photoLibraryPortalSettings(profile);
+// The organizer dashboard's new My trips (x-dashboard-user-pages D9): `web.dashboard_v2`, reported on GET /v1/me as `ui.dashboardV2`.
+if (portal) portal.dashboardV2 = profile.web?.dashboard_v2 === true;
 
 // The interviewer agent's chat-addressed interview routes, which the MCP
 // sidecar forwards `get_interview_for_chat` / `submit_answer_for_chat` to.

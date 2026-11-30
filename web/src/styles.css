@@ -699,3 +699,107 @@ h1 { margin: 0; max-width: 700px; font: 800 clamp(48px, 5.1vw, 78px)/1.01 "Manro
 .field-hint { margin: -4px 0 0; font-size: 13px; }
 .form-links { margin: 6px 0 0; font-size: 14px; }
 .form-links a, .placeholder-card p a { color: var(--teal); font-weight: 800; }
+
+/* ---------------------------------------------------------------------------------------------------------------------------
+   The organizer dashboard's new look (docs/specs/sprint-9/x-dashboard-user-pages.md, S1): My trips and the trip page, behind the
+   `web.dashboard_v2` config key and the `dashboard_v2` trip switch. Every rule is under a `.v2-`, `.service-tile`, `.state-pill`
+   or `.side-panel` name, so the page the switches leave on is untouched. Text is at least 4.5:1 on its background.
+   --------------------------------------------------------------------------------------------------------------------------- */
+.v2-label { margin: 0 0 12px; font: 700 12px/1.2 "DM Sans", sans-serif; letter-spacing: .08em; text-transform: uppercase; color: #566672; }
+.v2-card { background: #fff; border: 1px solid var(--line); border-radius: 14px; }
+.state-pill { display: inline-flex; align-items: center; gap: 6px; min-height: 24px; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; background: #eef1f3; color: #3f4f5a; }
+.state-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
+.state-pill-on, .state-pill-live { background: #e6f4ec; color: #146c3c; }
+.state-pill-attention, .state-pill-setup { background: #fdf0e0; color: #8a4a06; }
+.state-pill-ended, .state-pill-soon, .state-pill-plain, .state-pill-locked { background: #eef1f3; color: #3f4f5a; }
+.state-pill-connect { background: #10263a; color: #fff; }
+
+.icon-button { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; border: 0; border-radius: 10px; background: transparent; color: #405363; cursor: pointer; }
+.icon-button:hover { background: #f3f1ed; }
+
+/* One tile per service */
+.service-tile { display: flex; align-items: center; gap: 14px; width: 100%; padding: 16px 18px; text-align: left; background: #fff; border: 1px solid var(--line); border-radius: 14px; color: var(--ink); font: inherit; }
+button.service-tile { cursor: pointer; transition: border-color .15s, box-shadow .15s; }
+button.service-tile:hover { border-color: rgba(16, 38, 58, .3); box-shadow: 0 6px 18px rgba(16, 38, 58, .07); }
+.service-tile-attention { border-color: #f0c98f; background: #fffaf2; }
+.service-tile-soon { background: #fbfaf8; }
+.service-tile-mark { display: flex; align-items: center; justify-content: center; flex: none; width: 44px; height: 44px; border-radius: 11px; background: #f3f1ed; color: var(--ink-soft); }
+.service-tile-soon .service-tile-mark { opacity: .7; }
+.service-tile-text { display: grid; gap: 2px; flex: 1; min-width: 0; }
+.service-tile-name { font-weight: 700; font-size: 16px; overflow-wrap: anywhere; }
+.service-tile-line { font-size: 14px; color: #566672; overflow-wrap: anywhere; }
+.service-tile-chevron { flex: none; color: #5f6f7a; }
+
+/* The trip page */
+.v2-trip .back-link { display: inline-block; margin-bottom: 18px; color: #0b6f68; }
+.v2-trip-header { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; flex-wrap: wrap; margin-bottom: 28px; padding: 28px clamp(18px, 3vw, 32px); background: linear-gradient(135deg, #eaf4f2, #f6efe6); border: 1px solid var(--line); border-radius: 18px; }
+.v2-trip-header-main { min-width: 0; }
+.v2-trip-header h1 { margin: 12px 0 0; font: 800 clamp(28px, 5vw, 44px)/1.08 "Manrope", sans-serif; letter-spacing: -.03em; overflow-wrap: anywhere; }
+.v2-trip-header p { margin: 8px 0 0; font-size: 16px; color: #3f4f5a; }
+.v2-trip-header .button { gap: 6px; }
+.v2-setup-done { margin-bottom: 28px; }
+.v2-setup-done-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 14px 18px; background: #fff; border: 1px solid var(--line); border-radius: 14px; color: #146c3c; }
+.v2-setup-done-line strong { color: var(--ink); }
+.v2-setup-done-line .text-button { margin-left: auto; min-height: 44px; color: #0b6f68; }
+.v2-setup-done .workflow-card { margin-top: 14px; }
+.v2-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 14px; margin-bottom: 32px; }
+.v2-tiles-split { gap: 32px 14px; }
+.v2-tiles-split > div { min-width: 0; }
+
+/* The side panel */
+.side-panel-layer { position: fixed; inset: 0; z-index: 100; }
+.side-panel-backdrop { position: absolute; inset: 0; background: rgba(16, 38, 58, .32); }
+.side-panel { position: absolute; top: 0; right: 0; bottom: 0; width: min(460px, 100%); display: flex; flex-direction: column; gap: 14px; padding: 20px; background: #fff; box-shadow: -16px 0 42px rgba(16, 38, 58, .16); overflow-y: auto; overflow-x: hidden; outline: none; color: var(--ink); }
+.side-panel-head { display: flex; align-items: center; gap: 4px; }
+.side-panel-head h2 { flex: 1; min-width: 0; margin: 0; font: 800 22px/1.2 "Manrope", sans-serif; letter-spacing: -.02em; }
+.side-panel-body { display: grid; gap: 16px; min-width: 0; }
+.side-panel-body > * { min-width: 0; }
+.panel-info { padding: 12px 14px; background: #f3f1ed; border-radius: 12px; font-size: 13px; line-height: 1.55; color: #3f4f5a; }
+.panel-info p { margin: 0; }
+/* Today's cards, re-housed: the panel's title is the card's heading, and the card's own chrome would double it. */
+.side-panel .chat-card, .side-panel .trip-photo-card { padding: 0; border: 0; border-radius: 0; box-shadow: none; background: transparent; }
+.side-panel .chat-card > h2, .side-panel .trip-photo-card > h2, .side-panel .photo-library > h2 { display: none; }
+.side-panel .photo-library { margin-top: 0; }
+.side-panel .photo-library-card { padding: 0; border: 0; box-shadow: none; background: transparent; }
+.side-panel .workflow-card { padding: 16px; box-shadow: none; border-radius: 14px; }
+.side-panel .text-button, .side-panel .telegram-confirm .text-button { color: #0b6f68; min-height: 44px; }
+.side-panel .telegram-confirm, .side-panel .telegram-issued { overflow-wrap: anywhere; }
+.side-panel input, .side-panel .share-box input { max-width: 100%; }
+.side-panel .share-actions { flex-wrap: wrap; }
+.side-panel .button, .side-panel .button-small { max-width: 100%; white-space: normal; text-align: center; }
+
+/* My trips */
+.v2-trips .page-title { margin-bottom: 32px; }
+.v2-trips .page-title p { margin: 6px 0 0; font-size: 15px; color: #566672; }
+.v2-trips-layout { display: flex; flex-wrap: wrap; gap: 28px; align-items: flex-start; }
+.v2-trips-list { flex: 999 1 560px; min-width: 0; display: grid; gap: 24px; }
+.v2-rows { list-style: none; margin: 0; padding: 0; }
+.v2-row { display: flex; align-items: center; flex-wrap: wrap; gap: 14px 16px; padding: 16px 20px; border-top: 1px solid rgba(16, 38, 58, .08); }
+.v2-row:first-child { border-top: 0; }
+.v2-initials { display: flex; align-items: center; justify-content: center; flex: none; width: 52px; height: 52px; border-radius: 12px; font: 800 18px "Manrope", sans-serif; }
+.v2-initials-live { background: #0b6f68; color: #fff; }
+.v2-initials-planning { background: #f2d178; color: var(--ink); }
+.v2-initials-ended { background: #e4e9ed; color: #405363; }
+.v2-row-main { display: grid; gap: 3px; flex: 1 1 200px; min-width: 0; }
+.v2-row-title { font: 700 17px/1.3 "Manrope", sans-serif; color: var(--ink); text-decoration: none; overflow-wrap: anywhere; }
+a.v2-row-title:hover { text-decoration: underline; }
+.v2-row-meta { font-size: 14px; color: #566672; overflow-wrap: anywhere; }
+.v2-row-note { color: #566672; }
+.v2-row .chat-statuses { flex: none; }
+.v2-services { flex: 1 1 300px; min-width: 0; max-width: 100%; }
+.v2-services-card { display: grid; gap: 0; }
+.v2-services-card .service-tile { border: 0; border-radius: 0; border-top: 1px solid rgba(16, 38, 58, .08); background: transparent; }
+.v2-services-card .service-tile:first-child { border-top: 0; }
+.v2-services-card button.service-tile:hover { box-shadow: none; background: #fbfaf8; }
+.v2-services-note { margin: 14px 4px 0; font-size: 13px; color: #566672; line-height: 1.5; }
+/* The chat menus hang from the row, not from the pair of icons: the icons sit mid-row, and a 290 px menu right-aligned to them runs off a phone's left edge. */
+.v2-row { position: relative; }
+.v2-row .chat-statuses { position: static; }
+.v2-row .telegram-menu { right: 12px; width: min(320px, calc(100% - 24px)); }
+
+@media (max-width: 560px) {
+  .v2-trip-header { padding: 22px 18px; }
+  .v2-row { padding: 14px; }
+  .v2-row .v2-row-action { flex: 1 1 100%; }
+  .side-panel { padding: 16px; }
+}

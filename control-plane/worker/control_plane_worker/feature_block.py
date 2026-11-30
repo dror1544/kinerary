@@ -53,6 +53,7 @@ REGISTERED_SWITCHES: tuple[str, ...] = (
     "trip_group_photo",
     "photo_library",
     "web_chat",
+    "dashboard_v2",
 )
 
 # The subset of REGISTERED_SWITCHES whose registry entry says `memberVisible: true`:

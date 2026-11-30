@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { ApiError, getMe, getTripPhotoLibrary, setTripPhotoLibrary, type TripPhotoLibrary as TripPhotoSetting, type TripSummary } from "../api";
+import { useInPanel } from "../components/SidePanel";
 import { PhotoServiceMark } from "./PhotoLibrary";
 
 const NOT_CONFIGURED = "photo_library_not_configured";
@@ -41,6 +42,7 @@ export function TripPhotoLibrary({ trip }: { trip: TripSummary }) {
   const key = ["trip-photo-library", trip.id];
   const setting = useQuery({ queryKey: key, queryFn: () => getTripPhotoLibrary(trip.id), retry: false, enabled: organizer && me.isSuccess && !scoped });
   const [lostConfig, setLostConfig] = useState(false);
+  const inPanel = useInPanel();
   const save = useMutation({
     mutationFn: (syncEnabled: boolean) => setTripPhotoLibrary(trip.id, syncEnabled),
     onSuccess: (next) => queryClient.setQueryData(key, next),
@@ -52,7 +54,7 @@ export function TripPhotoLibrary({ trip }: { trip: TripSummary }) {
     return (
       <section className="workflow-card trip-photo-card" id="photo-library" aria-labelledby={headingId}>
         <h2 id={headingId}>Photo library</h2>
-        <p>Signed in with Telegram: to change this trip's photo library setting, sign in with your password.</p>
+        {!inPanel && <p>Signed in with Telegram: to change this trip's photo library setting, sign in with your password.</p>}
       </section>
     );
   }

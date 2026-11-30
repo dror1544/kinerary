@@ -377,6 +377,11 @@ export interface PortalDependencies {
    */
   photoLibrary?: PhotoLibrarySettings;
   /**
+   * `web.dashboard_v2` from the profile (config.ts; docs/specs/sprint-9/x-dashboard-user-pages.md, D9): whether My trips renders
+   * the new look. ABSENT is false. Reported to the web app as `ui.dashboardV2` on `GET /v1/me`; it changes no route or role.
+   */
+  dashboardV2?: boolean;
+  /**
    * Carries the verification and password-reset messages. ABSENT means email is
    * not configured: `POST /v1/auth/sign-up` and `/v1/auth/password/forgot` answer
    * 503 SIGN_UP_UNAVAILABLE and `capabilities.emailSignUp` is false. There is no
@@ -417,6 +422,10 @@ async function readSessionScope(deps: PortalDependencies, userId: string, telegr
   return loadSessionScope(deps.db, { userId, telegramLinkId }).catch(() => ({ tripIds: new Set<string>(), telegramDigest: null }));
 }
 
+/** The trip switch for the organizer dashboard's new trip page (docs/specs/sprint-9/x-dashboard-user-pages.md, D9). A layout only. */
+const DASHBOARD_V2_SWITCH = "dashboard_v2";
+/** Owner or organizer: the roles that run a trip (a member never does, whatever their dashboard access). */
+const isOrganizerRole = (role: string) => role === "owner" || role === "organizer";
 /** The route whose policy decides whether a session may OPEN a trip: the launch that produced the trip session. */
 const OPEN_TRIP_ROUTE = "POST /v1/trips/:id/launch";
 
@@ -1401,6 +1410,8 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     return {
       id: user.id, displayName: user.displayName, scope: user.scope ? "telegram" : "full",
       ...(needsName ? { needsName: true } : {}),
+      // Which look My trips takes (D9): only ever the literal config value, so an unset key is the old page.
+      ui: { dashboardV2: deps.dashboardV2 === true },
     };
   });
 
@@ -1584,6 +1595,12 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     if (!tripId) return reply.code(400).send({ error: "INVALID_REQUEST" });
     const detail = await tripDetail(deps, tripId, user.id, linkView(user));
     if (!detail || !detail.permissions.dashboard) return reply.code(404).send({ error: "NOT_FOUND" });
+    // Which look the trip page takes (D9). Told ONLY to an organizer-side viewer with dashboard access (a full or a scoped
+    // session alike: the layout is the same, only the locks differ); a member's payload has no `ui` field, since the switch is
+    // not member-visible. `featureEnabled` answers false for an unregistered name and for any error, so a failed read is the old page.
+    if (isOrganizerRole(detail.permissions.role)) {
+      return { ...detail, ui: { dashboardV2: await featureEnabled(deps.db, tripId, DASHBOARD_V2_SWITCH, deps.emailAuthLog) } };
+    }
     return detail;
   });
 
