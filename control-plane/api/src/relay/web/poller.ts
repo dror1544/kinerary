@@ -60,7 +60,7 @@ import { resolveInbound } from "../normalize.js";
 import type { WireMessageEvent } from "../protocol.js";
 import { ATTACHMENT_ID, MEDIA_MAX_BYTES, type WebCall, type WebRoomClient } from "./client.js";
 import { HOLD_MS, MAX_AGE_MS, QUEUE_SOFT_CAP, WebRoom, type AckResult, type GateResult, type RoomAttachment, type RoomLocation, type RoomRow, type WebRooms } from "./rooms.js";
-import { webDisplayName, webSenderId } from "./text.js";
+import { defangLocation, LOCATION_MARK, webDisplayName, webSenderId } from "./text.js";
 
 /** The platform the relay stamps on a room's turn: the gateway's PRIMARY one (the same rule as WhatsApp's). A constant, so a test pins it. */
 export const WEB_WIRE_PLATFORM = "telegram";
@@ -154,7 +154,8 @@ function readAttachments(value: unknown): RoomAttachment[] {
     const a = item as Record<string, unknown>;
     if (typeof a.id !== "string" || !ATTACHMENT_ID.test(a.id)) continue;
     const mime = typeof a.mime === "string" && /^[a-z0-9][a-z0-9.+-]{0,60}\/[a-z0-9][a-z0-9.+-]{0,100}$/.test(a.mime) ? a.mime : "application/octet-stream";
-    const filename = typeof a.filename === "string" && a.filename.length > 0 && a.filename.length <= 255 ? a.filename : "file";
+    // The name reaches the companion's turn; it may not forge the location line, nor carry the relay's marker (L1).
+    const filename = typeof a.filename === "string" && a.filename.length > 0 && a.filename.length <= 255 ? (defangLocation(a.filename) || "file") : "file";
     const size = typeof a.size === "number" && Number.isSafeInteger(a.size) && a.size >= 0 && a.size <= MEDIA_MAX_BYTES ? a.size : 0;
     out.push({ id: a.id, filename, mime, size });
   }
@@ -173,11 +174,14 @@ function readLocation(value: unknown, nowMs: number): RoomLocation | undefined {
   return { lat: l.lat, lng: l.lng, accuracyM: Math.round(l.accuracy_m), takenAtMs: at };
 }
 
-/** The ONE line a location becomes in the companion's turn (AC-41). The words say what the SOUL says: for this question only. */
+/**
+ * The ONE line a location becomes in the companion's turn (AC-41). The words say what the SOUL says: for this question only. It
+ * starts with `LOCATION_MARK`, a private-use character no member can send (text.ts), and the SOUL says the genuine line has it.
+ */
 export function locationLine(name: string | null, location: RoomLocation): string {
-  const who = (name ?? "the sender").replace(/[\[\]\r\n]+/g, " ").trim() || "the sender";
+  const who = defangLocation(name ?? "the sender").replace(/[\[\]\uff3b\uff3d\r\n]+/g, " ").trim() || "the sender";
   const time = new Date(location.takenAtMs).toISOString().slice(11, 16);
-  return `[location of ${who} at ${time} UTC: ${location.lat.toFixed(3)}, ${location.lng.toFixed(3)} (±${location.accuracyM} m) — for this question only; never write coordinates in the chat]`;
+  return `${LOCATION_MARK}[location of ${who} at ${time} UTC: ${location.lat.toFixed(3)}, ${location.lng.toFixed(3)} (±${location.accuracyM} m) — for this question only; never write coordinates in the chat]`;
 }
 
 /** One row as the site gave it, or null when it is not one this relay can read. */
@@ -214,8 +218,11 @@ const toRoomRow = (row: RawRow, turn = false): RoomRow => ({
   ...(turn && row.location ? { location: row.location } : {}),
 });
 
-/** The member's own words may not forge the line a location becomes: a "[location of" in their text reads as ordinary parentheses. */
-const defang = (text: string): string => text.replace(/\[(\s*location of)/gi, "($1");
+/**
+ * The member's own words may not forge the line a location becomes: a "[location of" in their text reads as ordinary parentheses
+ * however it is spelled (text.ts `defangLocation`), and no private-use character, the relay's marker included, survives in it.
+ */
+const defang = defangLocation;
 
 export function startWebLoop(deps: WebLoopDeps, options: WebLoopOptions = {}): WebLoop {
   const log = deps.log ?? (() => {});

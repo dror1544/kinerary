@@ -18,6 +18,7 @@ import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 import { mkdtempSync, rmSync, cpSync, readFileSync, writeFileSync, mkdirSync, existsSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -45,7 +46,7 @@ const form = (bytes, name, type = 'application/octet-stream', field = 'file') =>
   return f;
 };
 
-async function withServer(features, fn) {
+async function withServer(features, fn, { prepare } = {}) {
   const port = await freePort();
   const base = `http://localhost:${port}`;
   const dataDir = mkdtempSync(join(tmpdir(), 'trip-chat-attach-'));
@@ -55,6 +56,7 @@ async function withServer(features, fn) {
   if (features !== undefined) cfg.features = features;
   writeFileSync(join(tripDir, 'trip.config.json'), JSON.stringify(cfg, null, 2));
   mkdirSync(join(dataDir, 'site'), { recursive: true });
+  if (prepare) prepare(dataDir);
   const manifest = join(dataDir, 'identity.json');
   writeFileSync(manifest, JSON.stringify({ version: 1, tripId: TRIP_ID, owner: { userId: 'user_chatowner001', username: 'alice' } }));
   const proc = spawn('node', [join(REPO, 'server', 'server.js')], {
@@ -98,7 +100,7 @@ async function withServer(features, fn) {
     const pending = () => raw(internal(), `${BASE}/pending`);
     const media = (id, opts) => raw(internal(opts), `${BASE}/media/${id}`);
     const ack = (seq, extra = {}) => raw(internal({ trip: null }), `${BASE}/ack`, { method: 'POST', body: JSON.stringify({ tripId: TRIP_ID, seq, ...extra }) });
-    await fn({ raw, as, internal, upload, say, read, pending, media, ack, db, base, tokens, dataDir });
+    await fn({ raw, as, internal, upload, say, read, pending, media, ack, db, base, tokens, dataDir, port, log: () => log });
   } finally {
     proc.kill();
     await new Promise((resolve) => { proc.on('exit', resolve); setTimeout(resolve, 2000); });
@@ -513,10 +515,147 @@ describe('S11 the companion\'s prompt (AC-43)', () => {
     assert.match(section, /Use it for "near me" questions/);
     assert.match(section, /Never write coordinates into the room/);
     assert.match(section, /Never tell one member where another is/);
-    assert.match(section, /\[location of <name> at <HH:MM> UTC: <lat>, <lng> \(±<metres> m\) — for this question only; never write coordinates in the chat\]/);
+    assert.match(section, /\ue0a1\[location of <name> at <HH:MM> UTC: <lat>, <lng> \(±<metres> m\) — for this question only; never write coordinates in the chat\]/);
   });
   test('the line the SOUL describes is the line the relay writes', () => {
     const poller = readFileSync(join(REPO, 'control-plane', 'api', 'src', 'relay', 'web', 'poller.ts'), 'utf8');
-    assert.ok(poller.includes('[location of ${who} at ${time} UTC: ${location.lat.toFixed(3)}, ${location.lng.toFixed(3)} (±${location.accuracyM} m) — for this question only; never write coordinates in the chat]'));
+    assert.ok(poller.includes('${LOCATION_MARK}[location of ${who} at ${time} UTC: ${location.lat.toFixed(3)}, ${location.lng.toFixed(3)} (±${location.accuracyM} m) — for this question only; never write coordinates in the chat]'));
+  });
+  test('L1 (review of #741): the SOUL names the marker the genuine line starts with, and it is the character the relay writes and strips', () => {
+    const text = readFileSync(join(REPO, 'control-plane', 'api', 'src', 'relay', 'web', 'text.ts'), 'utf8');
+    assert.ok(text.includes('export const LOCATION_MARK = "\\ue0a1";'), 'the relay\'s marker is U+E0A1');
+    assert.ok(section.includes('\ue0a1[location of <name>'), 'the example line in the SOUL starts with the literal marker');
+    assert.match(section, /U\+E0A1/);
+    assert.match(section, /without that marker/);
+  });
+});
+
+// ── review of PR #741: L2 (upload limits before the body), the boot of the attachments folder, and D7 (a photo is kept as it came) ──
+
+// A raw upload request that declares `declared` bytes and sends only what it is told to: the server reads no body it is not given.
+function rawUpload(port, token, { declared, send = '' }) {
+  const boundary = '----limitsboundary';
+  const req = http.request({
+    host: '127.0.0.1', port, method: 'POST', path: '/api/chat/attachments',
+    headers: { authorization: `Bearer ${token}`, 'content-type': `multipart/form-data; boundary=${boundary}`, 'content-length': String(declared) },
+  });
+  const out = { req, response: null };
+  req.on('response', (res) => {
+    const chunks = [];
+    res.on('data', (c) => chunks.push(c));
+    res.on('end', () => { out.response = { status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }; });
+    res.on('error', () => {});
+  });
+  req.on('error', () => {}); // an aborted hold ends in an error: expected
+  req.flushHeaders();
+  if (send) req.write(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="a.png"\r\nContent-Type: image/png\r\n\r\n${send}`);
+  return out;
+}
+async function until(check, label, ms = 3000) {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) assert.fail(`timed out waiting for: ${label}`);
+    await sleep(20);
+  }
+}
+
+describe('L2 (review of #741): upload limits answer before the body is read', () => {
+  test('the in-flight gate: a per-key and a whole-site cap, released once, never below zero', () => {
+    const gate = chat.inflightGate(2, 4);
+    const a1 = gate.acquire('a'); const a2 = gate.acquire('a');
+    assert.ok(a1 && a2);
+    assert.equal(gate.acquire('a'), null, 'a third from one member');
+    const b1 = gate.acquire('b'); const b2 = gate.acquire('b');
+    assert.ok(b1 && b2);
+    assert.equal(gate.acquire('c'), null, 'the site is at its cap of 4 for someone who holds none');
+    a1(); a1(); // a second release of the same slot changes nothing
+    assert.equal(gate.held(), 3);
+    assert.ok(gate.acquire('c'), 'a slot freed is a slot given');
+    assert.equal(chat.UPLOAD_INFLIGHT_PER_MEMBER, 2);
+    assert.equal(chat.UPLOAD_INFLIGHT_PER_SITE, 8);
+  });
+
+  test('a third concurrent upload from one member is refused 429 with Retry-After while the first two still hold their bodies open; an abort frees the slots', async () => {
+    await withServer({ web_chat: true }, async (t) => {
+      const big = 20 * 1024 * 1024;
+      const holds = [rawUpload(t.port, t.tokens.bob, { declared: big, send: 'x'.repeat(1000) }), rawUpload(t.port, t.tokens.bob, { declared: big, send: 'x'.repeat(1000) })];
+      await sleep(300);
+      // Declares 20 MB and sends not one byte of body: the answer cannot have waited for it.
+      const third = rawUpload(t.port, t.tokens.bob, { declared: big });
+      await until(() => third.response, 'the refusal, with no body sent');
+      assert.equal(third.response.status, 429);
+      assert.ok(Number(third.response.headers['retry-after']) >= 1, JSON.stringify(third.response.headers));
+      assert.equal(JSON.parse(third.response.body).error, 'too_many_uploads_in_flight');
+      assert.equal(holds[0].response, null, 'the first two are still waiting for their bodies');
+      // A client that is really sending 12 MB when it is refused gets the 429, not a reset (so a browser can show the reason).
+      const streamed = await t.raw(t.as('bob'), '/api/chat/attachments', { method: 'POST', body: form(Buffer.concat([PNG, Buffer.alloc(12 * 1024 * 1024, 7)]), 'big.png', 'image/png') });
+      assert.equal(streamed.status, 429);
+      assert.ok(Number(streamed.headers.get('retry-after')) >= 1);
+      // Another member is not held up by bob's two.
+      assert.equal((await t.upload('eve', PNG, 'e.png')).status, 201);
+      for (const h of holds) h.req.destroy();
+      third.req.destroy();
+      const deadline = Date.now() + 3000;
+      let status = 0;
+      while (Date.now() < deadline) { status = (await t.upload('bob', PNG, 'b.png')).status; if (status === 201) break; await sleep(50); }
+      assert.equal(status, 201, 'an aborted upload gives its slot back: bob can upload again');
+    });
+  });
+
+  test('past the per-minute limit the answer is 429 with Retry-After, and it is given without reading the body', async () => {
+    await withServer({ web_chat: true }, async (t) => {
+      for (let i = 0; i < 20; i += 1) assert.equal((await t.upload('alice', PNG, `a${i}.png`)).status, 201, `upload ${i}`);
+      const refused = await t.upload('alice', PNG, 'one-too-many.png');
+      assert.equal(refused.status, 429);
+      assert.ok(Number(refused.headers.get('retry-after')) >= 1);
+      const bodiless = rawUpload(t.port, t.tokens.alice, { declared: 20 * 1024 * 1024 });
+      await until(() => bodiless.response, 'the refusal, with no body sent');
+      assert.equal(bodiless.response.status, 429);
+      assert.ok(Number(bodiless.response.headers['retry-after']) >= 1);
+      bodiless.req.destroy();
+    });
+  });
+});
+
+describe('the attachments folder at boot (regression plan of #741)', () => {
+  test('a folder that cannot be made does not stop the site: chat works, every attachment route answers 503, and one line says so', async () => {
+    await withServer({ web_chat: true }, async (t) => {
+      assert.equal((await t.say('bob', { text: 'still here' })).status, 201);
+      assert.equal((await t.upload('bob', PNG, 'a.png')).status, 503);
+      const get = await t.raw(t.as('bob'), `/api/chat/attachments/${'a'.repeat(32)}`);
+      assert.equal(get.status, 503);
+      assert.equal((await t.media('a'.repeat(32))).status, 503);
+      assert.equal(t.log().split('trip-chat: attachments unavailable').length - 1, 1, 'said once');
+      const said = t.log().split('\n').find((l) => l.includes('trip-chat: attachments unavailable'));
+      assert.match(said, /\(EEXIST\)/, 'it carries the error code');
+      assert.ok(!said.includes(t.dataDir), 'and not a path');
+      assert.equal((await t.raw({}, '/api/health')).status, 200);
+    }, { prepare: (dataDir) => writeFileSync(join(dataDir, 'chat-attachments'), 'a file where the folder should be') });
+  });
+});
+
+describe('D7 (Dror, 2026-11-30): a photo is kept exactly as it was uploaded, its location data included', () => {
+  // A JPEG made here: SOI, an APP0, an APP1 Exif segment carrying coordinates, SOS, data and EOI. Never committed (hard rule 3).
+  const gpsJpeg = () => {
+    const exif = Buffer.concat([Buffer.from('Exif\0\0MM\0*\0\0\0\x08', 'latin1'), Buffer.from('GPSLatitude 48.0794 GPSLongitude 7.3581', 'latin1')]);
+    const seg = (marker, body) => Buffer.concat([Buffer.from([0xff, marker]), Buffer.from([(body.length + 2) >> 8, (body.length + 2) & 0xff]), body]);
+    return Buffer.concat([Buffer.from([0xff, 0xd8]), seg(0xe0, Buffer.from('JFIF\0\x01\x01\0\0\x01\0\x01\0\0')), seg(0xe1, exif), seg(0xda, Buffer.from([1, 1, 0, 0, 0x3f, 0])), Buffer.alloc(32, 9), Buffer.from([0xff, 0xd9])]);
+  };
+  test('the member route and the relay\'s media route serve the bytes that were uploaded', async () => {
+    await withServer({ web_chat: true }, async (t) => {
+      const bytes = gpsJpeg();
+      assert.ok(bytes.includes('GPSLatitude'));
+      const up = await t.upload('bob', bytes, 'photo.jpg', 'image/jpeg');
+      assert.equal(up.status, 201);
+      assert.equal(up.body.size, bytes.length);
+      const mine = await t.raw(t.as('bob'), `/api/chat/attachments/${up.body.id}`);
+      assert.equal(mine.status, 200);
+      assert.ok(mine.bytes.equals(bytes), 'served byte for byte');
+      const sent = await t.say('bob', { text: 'q', attachments: [up.body.id] });
+      assert.equal(sent.status, 201);
+      const relay = await t.media(up.body.id);
+      assert.equal(relay.status, 200);
+      assert.ok(relay.bytes.equals(bytes), 'the companion is given the same bytes');
+    });
   });
 });

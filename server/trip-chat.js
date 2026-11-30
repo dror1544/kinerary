@@ -177,6 +177,10 @@ const ATTACHMENTS_PER_MESSAGE = 10;
 const ATTACHMENT_ID = /^[0-9a-f]{32}$/;
 const UPLOAD_LIMIT = 20; // per member per minute
 const UPLOAD_UNCLAIMED_MAX = 20; // uploads one member holds that no message has claimed yet
+// Uploads being read at this moment (boundary review of PR #741, L2): a file is buffered in memory up to 25 MB, so what is allowed to
+// be in flight is bounded before a body is read, not only what is allowed per minute.
+const UPLOAD_INFLIGHT_PER_MEMBER = 2;
+const UPLOAD_INFLIGHT_PER_SITE = 8;
 // A message may claim an upload its own author made in this window. An upload nobody claimed is removed after ORPHAN_AGE_MS. That is
 // the ONLY thing the sweep removes (D7, AC-27a): a file a message holds is never touched by age.
 const ATTACHMENT_CLAIM_WINDOW_MS = 30 * 60_000;
@@ -310,6 +314,29 @@ function windowLimiter(limit, windowMs) {
   };
 }
 
+// Slots for work in flight: `acquire(key)` gives a release function, or null when the key or the whole site is at its cap. A release
+// frees its slot once, however many times it is called (a request ends with `close` after a `finish`, or on its own when it is cut).
+function inflightGate(perKey, total) {
+  const held = new Map();
+  let all = 0;
+  return {
+    acquire(key) {
+      if (all >= total || (held.get(key) || 0) >= perKey) return null;
+      held.set(key, (held.get(key) || 0) + 1);
+      all += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        all -= 1;
+        const left = (held.get(key) || 1) - 1;
+        if (left <= 0) held.delete(key); else held.set(key, left);
+      };
+    },
+    held: () => all,
+  };
+}
+
 class AttachmentRefused extends Error {}
 
 // Streams a stored file. The path is the directory plus an id that came out of the table and matched ATTACHMENT_ID: no part of a
@@ -369,7 +396,20 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
   if (typeof internal !== 'function') throw new Error('trip-chat: the relay routes need controlPlaneAuth.internal');
   // S7: where uploaded files live. Not optional: without it a member could post a file nothing could store.
   if (typeof attachmentsDir !== 'string' || !path.isAbsolute(attachmentsDir)) throw new Error('trip-chat: attachments need an absolute attachmentsDir');
-  fs.mkdirSync(attachmentsDir, { recursive: true });
+  // The folder must never take the site's boot with it (regression plan of PR #741): if it cannot be made, one line says so and the
+  // attachment routes answer 503 until it can; chat text, the one thing every member has, is untouched. Each attachment request
+  // tries again, so a folder that appears (a mount that came up late) heals without a restart.
+  let attachmentsUsable = false;
+  const attachmentsReady = () => {
+    if (attachmentsUsable) return true;
+    try { fs.mkdirSync(attachmentsDir, { recursive: true }); attachmentsUsable = fs.statSync(attachmentsDir).isDirectory(); } catch { attachmentsUsable = false; }
+    return attachmentsUsable;
+  };
+  if (!attachmentsReady()) {
+    let code = 'ENOTDIR';
+    try { fs.mkdirSync(attachmentsDir, { recursive: true }); } catch (err) { code = err.code || err.name; }
+    console.error(`trip-chat: attachments unavailable (${code}); the attachment routes answer 503 until the folder can be made`);
+  }
   // S7/S11: once at boot and then every ten minutes. Locations older than a day and uploads nobody claimed; nothing a message holds.
   const sweep = () => { try { sweepChat(db, attachmentsDir); } catch (err) { console.error(`trip-chat: sweep failed: ${err.code || err.name}`); } };
   sweep();
@@ -532,20 +572,38 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
   //                     while no message holds it. Anything else, and anything that is not an id, is the same 404.
   const uploadOne = multer({ storage: multer.memoryStorage(), limits: { fileSize: ATTACHMENT_MAX_BYTES + 1, files: 1, fields: 2, parts: 4 } }).single('file');
   const uploadLimited = windowLimiter(UPLOAD_LIMIT, 60_000);
+  const uploadsInFlight = inflightGate(UPLOAD_INFLIGHT_PER_MEMBER, UPLOAD_INFLIGHT_PER_SITE);
+  // Everything that can refuse an upload runs BEFORE multer reads a byte (boundary review of PR #741, L2): the folder, the unclaimed
+  // count, the in-flight caps, the per-minute window. Nothing of the body is buffered for a refused request: multer never sees it, and
+  // Node discards what is still arriving. (A `Connection: close` on the refusal was tried and dropped: a browser or fetch that is
+  // still sending a large body then sees a reset instead of the 429.) The slot an upload holds is given back when the request ends,
+  // however it ends (`close`).
+  const refuseUpload = (res, status, error, retryAfter) => {
+    res.setHeader('Retry-After', String(retryAfter));
+    return res.status(status).json({ error });
+  };
+  const guardUpload = (req, res, next) => {
+    if (!attachmentsReady()) return res.status(503).json({ error: 'attachments_unavailable' });
+    const username = req.user.username;
+    const claimAfter = new Date(Date.now() - ATTACHMENT_CLAIM_WINDOW_MS).toISOString();
+    if (db.prepare('SELECT count(*) AS n FROM chat_attachments WHERE owner = ? AND message_seq IS NULL AND created_at >= ?').get(username, claimAfter).n >= UPLOAD_UNCLAIMED_MAX) {
+      return refuseUpload(res, 429, 'too_many_unsent_files', 60);
+    }
+    const release = uploadsInFlight.acquire(username);
+    if (!release) return refuseUpload(res, 429, 'too_many_uploads_in_flight', 2);
+    res.once('close', release);
+    const wait = uploadLimited(username, Date.now());
+    if (wait) { release(); return refuseUpload(res, 429, 'rate_limited', wait); }
+    next();
+  };
   const readUpload = (req, res, next) => uploadOne(req, res, (err) => {
     if (!err) return next();
     if (err.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: 'file_too_large', max_bytes: ATTACHMENT_MAX_BYTES });
     return res.status(400).json({ error: 'invalid_upload' });
   });
-  router.post('/attachments', readUpload, (req, res) => {
+  router.post('/attachments', guardUpload, readUpload, (req, res) => {
     if (!req.file || !req.file.buffer.length) return res.status(400).json({ error: 'no_file' });
     const username = req.user.username;
-    const wait = uploadLimited(username, Date.now());
-    if (wait) { res.setHeader('Retry-After', String(wait)); return res.status(429).json({ error: 'rate_limited' }); }
-    const claimAfter = new Date(Date.now() - ATTACHMENT_CLAIM_WINDOW_MS).toISOString();
-    if (db.prepare('SELECT count(*) AS n FROM chat_attachments WHERE owner = ? AND message_seq IS NULL AND created_at >= ?').get(username, claimAfter).n >= UPLOAD_UNCLAIMED_MAX) {
-      return res.status(429).json({ error: 'too_many_unsent_files' });
-    }
     const declared = path.extname(String(req.file.originalname || '')).toLowerCase();
     const mime = sniffAttachment(req.file.buffer, declared);
     if (!mime) return res.status(415).json({ error: 'unsupported_file_type' });
@@ -564,6 +622,7 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
   });
 
   router.get('/attachments/:id', (req, res) => {
+    if (!attachmentsReady()) return res.status(503).json({ error: 'attachments_unavailable' });
     const id = req.params.id;
     if (!ATTACHMENT_ID.test(id)) return res.status(404).json({ error: 'not_found' });
     const row = db.prepare(`SELECT a.id, a.message_seq, a.filename, a.mime, a.size, a.owner, m.audience
@@ -587,7 +646,7 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
   });
 
   app.use('/api/chat', authRequired, router);
-  registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir });
+  registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir, attachmentsReady });
 }
 
 // The relay's routes (S5). `req.user` does not exist here: the caller is the control plane, proved by the exchange key.
@@ -604,7 +663,7 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
 //                               Recognised tokens ([[item:<uid>]] ...) are lifted into `blocks` and leave the stored text (S8).
 //   PATCH /messages/<seq> {text}   edit a companion row (its blocks are re-read from the new text); any other row is 404.
 //   POST  /typing {seconds}     0..10; the room's typing_until moves (the `chat` live resource wakes); 0 clears.
-function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir }) {
+function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir, attachmentsReady }) {
   const router = express.Router();
   router.use((req, res, next) => {
     if (!featureOn('web_chat')) return res.status(409).json({ error: 'feature_off' });
@@ -789,6 +848,7 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
   //                    rows the relay forwards. A file of an overheard row, of an organizers-only row, of a delivered or expired row,
   //                    an unclaimed upload and anything that is not an id are the same 404, and the relay asks only when it forwards.
   router.get('/media/:id', (req, res) => {
+    if (!attachmentsReady()) return res.status(503).json({ error: 'attachments_unavailable' });
     if (!ATTACHMENT_ID.test(req.params.id)) return res.status(404).json({ error: 'not_found' });
     sweepExpired();
     const row = db.prepare(`SELECT a.id, a.filename, a.mime FROM chat_attachments a JOIN chat_messages m ON m.seq = a.message_seq
@@ -801,4 +861,4 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
   app.use('/api/internal/control-plane/chat', refusingWithoutBody(internal), router);
 }
 
-module.exports = { CHAT_MIGRATIONS, createSchema, registerRoutes, sweepChat, sweepLocations, sweepUploads, sniffAttachment, cleanFilename, readLocation, ATTACHMENT_MAX_BYTES, LOCATION_KEEP_MS, TEXT_MAX, COMPANION_TEXT_MAX, PENDING_MAX_BYTES, PENDING_MAX_HELD, PAGE_MAX, CHANGES_MAX, POST_LIMIT };
+module.exports = { CHAT_MIGRATIONS, createSchema, registerRoutes, inflightGate, UPLOAD_INFLIGHT_PER_MEMBER, UPLOAD_INFLIGHT_PER_SITE, sweepChat, sweepLocations, sweepUploads, sniffAttachment, cleanFilename, readLocation, ATTACHMENT_MAX_BYTES, LOCATION_KEEP_MS, TEXT_MAX, COMPANION_TEXT_MAX, PENDING_MAX_BYTES, PENDING_MAX_HELD, PAGE_MAX, CHANGES_MAX, POST_LIMIT };
