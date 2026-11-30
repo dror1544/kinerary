@@ -32,6 +32,32 @@ logger = logging.getLogger(__name__)
 # is a short token (a reason code, or a config path such as `session_reset.mode`), never free text.
 _INSTALL_WARNING = re.compile(r"^WARN ([A-Z][A-Z_]{2,39}) ([a-z0-9][a-z0-9-]{1,62}) ([A-Za-z0-9_.-]{1,60})$")
 
+# The install host's verdict when a relay IS configured and the companion could not be enrolled in it (#718):
+# `RELAY_UNENROLLED <profile> <reason>` as the last stdout line, exit 3. The reason is one closed lower-case
+# token chosen by the host script (never its prose, which names paths of the deployment), so it is the only
+# part of the host's answer this worker ever puts in an error or a log. A host that predates this prints
+# INSTALLED / ALREADY_PRESENT for the same companion and exits 0: nothing here can tell, and nothing guesses
+# from stderr (the same words are printed, informationally, by a deployment with no relay at all).
+_RELAY_UNENROLLED = re.compile(r"^RELAY_UNENROLLED ([a-z0-9][a-z0-9-]{1,62}) ([a-z][a-z_]{1,39})$")
+
+#: The safe error code a failed step carries for that verdict.
+RELAY_UNENROLLED_CODE = "relay_unenrolled"
+
+
+class CompanionRelayUnenrolled(RuntimeError):
+    """The companion profile exists on the host but is not enrolled in the relay, so it can never receive a
+    message. A RuntimeError on purpose: the provisioner's existing failure path (any exception out of
+    `install()`) records it as COMPANION_INSTALL_FAILED, and an older worker that never heard of this class
+    sees the same non-zero exit as any other failed install. `error_code` is what a caller may log or branch on;
+    `reason` is the host's closed token; the message is built from those two and the profile name alone."""
+
+    error_code = RELAY_UNENROLLED_CODE
+
+    def __init__(self, profile: str, reason: str) -> None:
+        self.profile = profile
+        self.reason = reason
+        super().__init__(f"{RELAY_UNENROLLED_CODE}: companion {profile} is not enrolled in the relay ({reason})")
+
 
 def _slugify_profile_name(slug: str) -> str:
     """Hermes profile names must match ^[a-z][a-z0-9]{2,31}$ — trip slugs
@@ -277,14 +303,20 @@ class SshCompanionProfileAdapter:
             forced_command_argv(self._host, self._user, self._key_path, self._port, self._known_hosts),
             input=payload, capture_output=True, text=True, timeout=self._timeout,
         )
+        lines = (result.stdout or "").strip().splitlines() if (result.stdout or "").strip() else []
+        line = lines[-1] if lines else ""
+        # Checked before the exit code: the host exits 3 with this line, and a generic "exited 3: <stderr>" would
+        # carry the host's prose (paths of the deployment) into the error instead of the closed reason. Only THIS
+        # request's profile counts; a line naming another is not a verdict about this companion.
+        unenrolled = _RELAY_UNENROLLED.match(line.strip())
+        if unenrolled and unenrolled.group(1) == (handoff.get("profile") or {}).get("name"):
+            raise CompanionRelayUnenrolled(unenrolled.group(1), unenrolled.group(2))
         if result.returncode != 0:
             raise RuntimeError(
                 f"companion install over ssh exited {result.returncode}: "
                 f"{(result.stderr or result.stdout)[:500]}"
             )
         # The wrapper's contract: the LAST line is a verb and the profile name.
-        lines = (result.stdout or "").strip().splitlines() if result.stdout.strip() else []
-        line = lines[-1] if lines else ""
         verb, _, name = line.partition(" ")
         if verb not in {"INSTALLED", "ALREADY_PRESENT"} or not name:
             raise RuntimeError(f"unrecognized companion install result: {line[:200]!r}")

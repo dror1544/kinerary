@@ -152,7 +152,7 @@ class OneProvenanceMarkerAndDenyList(unittest.TestCase):
         host = read(HOST)
         calls = re.findall(r"^\s*mark_managed \"\$PROFILE_NAME\"", host, re.M)
         self.assertEqual(len(calls), 1, "exactly one place installs the marker: the fresh-install path")
-        present_block = host[host.index('if [ -d "$HOME/.hermes/profiles/$PROFILE_NAME" ]; then'):host.index("ALREADY_PRESENT %s")]
+        present_block = host[host.index('if [ -d "$HOME/.hermes/profiles/$PROFILE_NAME" ]; then'):host.index("finish_install ALREADY_PRESENT")]
         self.assertNotIn("mark_managed", present_block)
         self.assertIn("companion-provenance.json", host.split("evidenced(deploy_root)")[1][:900])
 
