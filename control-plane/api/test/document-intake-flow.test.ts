@@ -39,7 +39,7 @@ import { dispatchUpdate } from "../src/relay/dispatch.js";
 import { setInterpretPath } from "../src/interpret.js";
 import { advanceRouterOwnedQuestions, applyDecision, flushSettledInboundBursts } from "../src/relay/poller.js";
 import { DEFAULT_STRINGS } from "../src/relay/dispatch.js";
-import { DOCUMENT_STORE_MARKER, documentStoreFromEnv, filesystemDocumentStore, type DocumentBlobStore } from "../src/document-store.js";
+import { DOCUMENT_STORE_MARKER, documentStoreFromEnv, filesystemDocumentStore, guardedDocumentStore, type DocumentBlobStore } from "../src/document-store.js";
 import { uiString, type Language } from "../src/intake-copy.js";
 import type { RunnerResult, StructuredModelRequest, StructuredModelRunner } from "../src/model-runner.js";
 import { testDatabaseUrl, testPool } from "./support/test-database.js";
@@ -343,7 +343,9 @@ async function withFlow(options: { store: boolean | "unmounted" }, fn: (flow: Fl
     const telegram = new Recorder();
     const { runner, calls } = scriptedRunner();
     const store = options.store === "unmounted"
-      ? documentStoreFromEnv({ DOCUMENT_STORE_DIR: root })
+      // The write guard checks the store sits on its own mount (/proc/self/mountinfo). A test temp dir is on the
+      // CI runner's root disk, so the probe is told there is no mountinfo: the marker and writability checks still run.
+      ? guardedDocumentStore(filesystemDocumentStore(path.resolve(root)), { DOCUMENT_STORE_DIR: root }, { mountinfo: async () => null })
       : options.store ? filesystemDocumentStore(root) : undefined;
     const logs: string[] = [];
     const deps = {
