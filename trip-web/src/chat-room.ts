@@ -16,7 +16,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "./api";
 import {
   getChatChanges, getEarlierMessages, getNewestMessages, newNonce, postChatMessage, postChatRead,
-  type ChatPage, type ChatRow,
+  type ChatFix, type ChatPage, type ChatRow, type UploadedFile,
 } from "./chat-api";
 
 /** A message this browser has written and the server has not yet answered for. */
@@ -24,6 +24,8 @@ export type Outgoing = {
   nonce: string;
   text: string;
   addressed: boolean;
+  /** The files this message claims (S7), already uploaded. */
+  files: UploadedFile[];
   /** `sending` until the server answers; `failed` keeps the text for another try. */
   status: "sending" | "failed";
   /** Why it failed: too many messages in a minute, the nonce was taken by another message, or the network. */
@@ -59,7 +61,7 @@ function settleOutgoing(outgoing: Outgoing[], rows: ChatRow[], me: string | unde
   const used = new Set<number>();
   for (const pending of outgoing) {
     const match = rows.find((row) => row.author_kind === "member" && row.author === me && row.text === pending.text.trim()
-      && row.seq > pending.afterSeq && !used.has(row.seq));
+      && row.attachments.length === pending.files.length && row.seq > pending.afterSeq && !used.has(row.seq));
     if (match) { used.add(match.seq); left = left.filter((entry) => entry !== pending); }
   }
   return left;
@@ -156,9 +158,16 @@ export function useChatRoom({ enabled, me }: { enabled: boolean; me?: string }) 
     }
   }, [patch, noteFailure]);
 
-  const deliver = useCallback(async (entry: Outgoing) => {
+  /** `fix`: the location being taken for this message (S11). Awaited here, after the message is already on screen as "sending". */
+  const deliver = useCallback(async (entry: Outgoing, fix?: Promise<ChatFix | undefined>) => {
     try {
-      const row = await postChatMessage({ text: entry.text, addressed: entry.addressed, client_nonce: entry.nonce });
+      // Only the first try carries a location (S11): the fix is taken for it, and a retry never resends an old one.
+      const location = entry.addressed && fix ? await fix : undefined;
+      const row = await postChatMessage({
+        text: entry.text, addressed: entry.addressed, client_nonce: entry.nonce,
+        ...(entry.files.length ? { attachments: entry.files.map((file) => file.id) } : {}),
+        ...(location ? { location } : {}),
+      });
       patch((current) => ({
         ...current,
         rows: upsertRows(current.rows, [row], true),
@@ -176,17 +185,21 @@ export function useChatRoom({ enabled, me }: { enabled: boolean; me?: string }) 
     }
   }, [patch, noteFailure]);
 
-  /** Write a message: it shows at once as "sending" and is settled by the server's answer. */
-  const send = useCallback((text: string, addressed: boolean) => {
+  /**
+   * Write a message: it shows at once as "sending" and is settled by the server's answer. `files` are uploads already made (S7);
+   * `fix` is the location being taken (S11) and only an addressed message ever uses it.
+   */
+  const send = useCallback((text: string, addressed: boolean, extras: { files?: UploadedFile[]; fix?: Promise<ChatFix | undefined> } = {}) => {
     const state = client.getQueryData<RoomState>(ROOM_KEY);
-    if (!state || !text.trim()) return;
+    const files = extras.files ?? [];
+    if (!state || (!text.trim() && !files.length)) return;
     const entry: Outgoing = {
-      nonce: newNonce(), text, addressed, status: "sending",
+      nonce: newNonce(), text, addressed, files, status: "sending",
       afterSeq: state.rows.length ? state.rows[state.rows.length - 1]!.seq : 0,
       created_at: new Date().toISOString(),
     };
     patch((current) => ({ ...current, outgoing: [...current.outgoing, entry] }));
-    void deliver(entry);
+    void deliver(entry, extras.fix);
   }, [client, patch, deliver]);
 
   /** Try a failed message again. The same nonce is safe (a stored message is returned, not stored twice), except when

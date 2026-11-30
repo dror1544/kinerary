@@ -1,0 +1,522 @@
+/**
+ * trip-chat-attachments.test.js — the trip site's half of chat attachments (S7) and the phone's location (S11)
+ * (docs/specs/sprint-9/x-web-group-chat.md).
+ *
+ * Criteria pinned here:
+ *   AC-25  a member attaches files up to 25 MB; larger is refused with a reason
+ *   AC-26  (site half) the relay's media route serves a file only for an addressed, pending, everyone-audience message
+ *   AC-27  the relay's ack says which files it read; the member's row then shows them read
+ *   AC-27a an attachment is served as long as its message exists; the sweep removes no file a message holds, by any age (D7)
+ *   AC-39  (site half) a location rides an addressed message only; coordinates are rounded to 3 decimals; the fix is at most 2 minutes old
+ *   AC-40  no member route, history page, change feed or SSE event carries a location (a second member and an organizer)
+ *   AC-42  a location is removed 24 hours after it was taken
+ * and, from "Security and boundary notes": the audience rule for files, no traversal, the agent key is not a member, MIME is sniffed.
+ *
+ * Fixtures are generated here, never committed (hard rule 3): a few magic bytes plus padding.
+ */
+import { test, describe, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync, cpSync, readFileSync, writeFileSync, mkdirSync, existsSync, utimesSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { freePort } from './helpers/port-guard.js';
+
+const require = createRequire(import.meta.url);
+const Database = require('../server/node_modules/better-sqlite3');
+const chat = require('../server/trip-chat.js');
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO = join(HERE, '..');
+const FIXTURE = JSON.parse(readFileSync(join(HERE, 'fixtures', 'trip.config.json'), 'utf8'));
+const AGENT_KEY = 'test-hermes-key';
+const EXCHANGE_KEY = 'test-dedicated-exchange-key';
+const TRIP_ID = 'trip_chatattach001';
+const BASE = '/api/internal/control-plane/chat';
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(64, 7)]);
+const PDF = Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(64, 7)]);
+const DOCX = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(64, 7)]);
+const form = (bytes, name, type = 'application/octet-stream', field = 'file') => {
+  const f = new FormData();
+  f.append(field, new Blob([bytes], { type }), name);
+  return f;
+};
+
+async function withServer(features, fn) {
+  const port = await freePort();
+  const base = `http://localhost:${port}`;
+  const dataDir = mkdtempSync(join(tmpdir(), 'trip-chat-attach-'));
+  const tripDir = join(dataDir, 'trip');
+  cpSync(join(HERE, 'fixtures'), tripDir, { recursive: true });
+  const cfg = JSON.parse(JSON.stringify(FIXTURE));
+  if (features !== undefined) cfg.features = features;
+  writeFileSync(join(tripDir, 'trip.config.json'), JSON.stringify(cfg, null, 2));
+  mkdirSync(join(dataDir, 'site'), { recursive: true });
+  const manifest = join(dataDir, 'identity.json');
+  writeFileSync(manifest, JSON.stringify({ version: 1, tripId: TRIP_ID, owner: { userId: 'user_chatowner001', username: 'alice' } }));
+  const proc = spawn('node', [join(REPO, 'server', 'server.js')], {
+    cwd: join(REPO, 'server'),
+    env: { ...process.env, PORT: String(port), TRIP_DIR: tripDir, DATA_DIR: dataDir,
+      SITE_DIR: join(dataDir, 'site'), AVATARS_DIR: join(dataDir, 'avatars'),
+      JWT_SECRET: 'test-secret-000', IMMICH_URL: '', IMMICH_API_KEY: '', HERMES_API_KEY: AGENT_KEY, SEED_PASSWORD: '1234',
+      CONTROL_PLANE_EXCHANGE_KEY: EXCHANGE_KEY, CONTROL_PLANE_IDENTITY_FILE: manifest },
+  });
+  let log = '';
+  proc.stderr.on('data', (c) => { log += c; });
+  proc.stdout.on('data', (c) => { log += c; });
+  const db = () => { const d = new Database(join(dataDir, 'trip.db')); d.pragma('busy_timeout = 3000'); return d; };
+  try {
+    await new Promise((resolve, reject) => {
+      const t = setInterval(() => { if (log.includes('Trip server running on')) { clearInterval(t); resolve(); } }, 20);
+      proc.on('exit', (code) => { clearInterval(t); reject(new Error(`server exited ${code}: ${log}`)); });
+      setTimeout(() => { clearInterval(t); reject(new Error(`boot timeout: ${log}`)); }, 15_000);
+    });
+    const tokenFor = async (username) => {
+      for (let i = 0; i < 30; i++) {
+        const r = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password: '1234' }) });
+        if (r.ok) return (await r.json()).token;
+        await sleep(100);
+      }
+      throw new Error(`${username} could not log in`);
+    };
+    const tokens = { bob: await tokenFor('bob'), eve: await tokenFor('eve'), alice: await tokenFor('alice') };
+    const raw = async (headers, path, init = {}) => {
+      const res = await fetch(`${base}${path}`, { ...init, headers: { ...headers, ...(typeof init.body === 'string' ? { 'Content-Type': 'application/json' } : {}) } });
+      const bytes = Buffer.from(await res.arrayBuffer());
+      let body = null;
+      try { body = JSON.parse(bytes.toString('utf8')); } catch { /* not JSON */ }
+      return { status: res.status, bytes, text: bytes.toString('utf8'), body, headers: res.headers };
+    };
+    const as = (name) => ({ Authorization: `Bearer ${tokens[name]}` });
+    const internal = ({ key = EXCHANGE_KEY, trip = TRIP_ID } = {}) => ({ ...(key ? { 'x-api-key': key } : {}), ...(trip ? { 'x-control-plane-trip-id': trip } : {}) });
+    const upload = (name, bytes, fileName, type) => raw(as(name), '/api/chat/attachments', { method: 'POST', body: form(bytes, fileName, type) });
+    const say = (name, body) => raw(as(name), '/api/chat/messages', { method: 'POST', body: JSON.stringify(body) });
+    const read = async (name, path = '/api/chat/messages') => (await raw(as(name), path)).body;
+    const pending = () => raw(internal(), `${BASE}/pending`);
+    const media = (id, opts) => raw(internal(opts), `${BASE}/media/${id}`);
+    const ack = (seq, extra = {}) => raw(internal({ trip: null }), `${BASE}/ack`, { method: 'POST', body: JSON.stringify({ tripId: TRIP_ID, seq, ...extra }) });
+    await fn({ raw, as, internal, upload, say, read, pending, media, ack, db, base, tokens, dataDir });
+  } finally {
+    proc.kill();
+    await new Promise((resolve) => { proc.on('exit', resolve); setTimeout(resolve, 2000); });
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+
+const fix = (over = {}) => ({ lat: 48.0794, lng: 7.3581, accuracy_m: 96.4, taken_at: new Date(Date.now() - 20_000).toISOString(), ...over });
+
+describe('web_chat OFF', () => {
+  test('the upload and the file route answer 409 for a member, and 401 without a session', async () => {
+    await withServer(undefined, async (t) => {
+      assert.equal((await t.upload('bob', PNG, 'a.png')).status, 409);
+      assert.equal((await t.raw(t.as('bob'), `/api/chat/attachments/${'a'.repeat(32)}`)).status, 409);
+      assert.equal((await t.raw({}, '/api/chat/attachments', { method: 'POST', body: form(PNG, 'a.png') })).status, 401);
+      const media = await t.media('a'.repeat(32));
+      assert.equal(media.status, 409);
+    });
+  });
+});
+
+describe('S7 attachments', () => {
+  let stop; let t;
+  before(async () => {
+    await new Promise((resolve, reject) => {
+      withServer({ web_chat: true }, async (ctx) => { t = ctx; resolve(); await new Promise((r) => { stop = r; }); }).catch(reject);
+    });
+  });
+  after(() => stop());
+
+  test('the schema is at version 3 and a database made at version 2 gains the owner column and the locations table', () => {
+    const db = new Database(':memory:');
+    try {
+      chat.createSchema(db, { migrations: chat.CHAT_MIGRATIONS.filter((m) => m.version <= 2) });
+      assert.deepEqual(db.prepare('SELECT version FROM chat_schema_version').all(), [{ version: 2 }]);
+      assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name = 'chat_locations'").get().n, 0);
+      db.prepare("INSERT INTO chat_attachments (id, message_seq, filename, mime, size, created_at) VALUES ('old', NULL, 'x', 'image/png', 1, 'now')").run();
+      chat.createSchema(db);
+      assert.deepEqual(db.prepare('SELECT version FROM chat_schema_version').all(), [{ version: 3 }]);
+      assert.ok(db.prepare('PRAGMA table_info(chat_attachments)').all().some((c) => c.name === 'owner'));
+      assert.ok(db.prepare('PRAGMA table_info(chat_locations)').all().map((c) => c.name).includes('taken_at'));
+      assert.equal(db.prepare("SELECT id FROM chat_attachments").get().id, 'old', 'a row from before survives');
+    } finally { db.close(); }
+  });
+
+  test('AC-25: a member uploads a file; the type comes from its bytes, not its name or its declared type; the name is made safe', async () => {
+    const res = await t.upload('eve', PNG, '../../etc/pa\u202esswd.txt', 'text/html');
+    assert.equal(res.status, 201);
+    assert.match(res.body.id, /^[0-9a-f]{32}$/);
+    assert.equal(res.body.mime, 'image/png');
+    assert.equal(res.body.size, PNG.length);
+    assert.match(res.body.filename, /^[^/\\<>\u202e\u0000]+\.png$/, `name: ${res.body.filename}`);
+    assert.ok(!res.body.filename.includes('..'));
+    const hebrew = await t.upload('eve', PDF, 'חשבונית.pdf', 'application/pdf');
+    assert.equal(hebrew.body.filename, 'חשבונית.pdf');
+    assert.equal((await t.upload('eve', DOCX, 'plan.docx')).body.mime, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    assert.equal((await t.upload('eve', Buffer.from('a,b\n1,2\n'), 'x.csv')).body.mime, 'text/plain');
+  });
+
+  test('a long name that would be cut through an emoji does not crash the site: it is cut by code point, and the file is served by both routes', async () => {
+    const name = `${'a'.repeat(115)}😀😀.png`;
+    const up = await t.upload('eve', PNG, name);
+    assert.equal(up.status, 201);
+    assert.ok(!/[\ud800-\udfff]/.test(up.body.filename.replace(/[\ud800-\udbff][\udc00-\udfff]/g, '')), 'no lone surrogate is stored');
+    assert.ok(up.body.filename.endsWith('.png') && Array.from(up.body.filename).length <= 120);
+    assert.equal((await t.say('eve', { text: 'emoji name', attachments: [up.body.id] })).status, 201);
+    assert.equal((await t.raw(t.as('bob'), `/api/chat/attachments/${up.body.id}`)).status, 200);
+    assert.equal((await t.media(up.body.id)).status, 200);
+    assert.equal((await t.raw(t.as('bob'), '/api/chat/messages')).status, 200, 'the site still answers');
+  });
+
+  test('a file of a type nobody should serve is refused: HTML, SVG, an executable, a bare zip, text under a picture name', async () => {
+    for (const [bytes, name] of [
+      [Buffer.from('<html><script>alert(1)</script></html>'), 'x.html'],
+      [Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>1</script></svg>'), 'x.svg'],
+      [Buffer.from('<html></html>'), 'x.png'],
+      [Buffer.from([0x4d, 0x5a, 0x90, 0, 3, 0, 0, 0]), 'x.exe'],
+      [Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(8)]), 'x.zip'],
+      [Buffer.from('#!/bin/sh\necho hi\n'), 'x.sh'],
+    ]) {
+      const res = await t.upload('alice', bytes, name, 'image/png');
+      assert.equal(res.status, 415, name);
+      assert.deepEqual(res.body, { error: 'unsupported_file_type' });
+    }
+    assert.equal((await t.upload('alice', Buffer.alloc(0), 'empty.png')).status, 400);
+    assert.equal((await t.raw(t.as('alice'), '/api/chat/attachments', { method: 'POST', body: JSON.stringify({ file: 'x' }) })).status, 400, 'not multipart');
+  });
+
+  test('AC-25: 25 MB is accepted and one byte more is refused with a reason', async () => {
+    const exactly = Buffer.concat([PNG, Buffer.alloc(25 * 1024 * 1024 - PNG.length)]);
+    assert.equal(exactly.length, 25 * 1024 * 1024);
+    const ok = await t.upload('eve', exactly, 'big.png');
+    assert.equal(ok.status, 201, ok.text.slice(0, 200));
+    const over = await t.upload('eve', Buffer.concat([exactly, Buffer.from([0])]), 'bigger.png');
+    assert.equal(over.status, 413);
+    assert.deepEqual(over.body, { error: 'file_too_large', max_bytes: 25 * 1024 * 1024 });
+  });
+
+  test('the agent key is refused on the upload and the file route; no cookie-less access', async () => {
+    const agent = { 'x-api-key': AGENT_KEY };
+    assert.equal((await t.raw(agent, '/api/chat/attachments', { method: 'POST', body: form(PNG, 'a.png') })).status, 403);
+    const { id } = (await t.upload('bob', PNG, 'a.png')).body;
+    assert.equal((await t.raw(agent, `/api/chat/attachments/${id}`)).status, 403);
+    assert.equal((await t.raw({}, `/api/chat/attachments/${id}`)).status, 401);
+  });
+
+  test('a message claims only the uploader\'s own, unclaimed, existing files; the message may be files alone (AC-25)', async () => {
+    const mine = (await t.upload('bob', PNG, 'mine.png')).body;
+    const theirs = (await t.upload('eve', PNG, 'theirs.png')).body;
+    for (const attachments of [[theirs.id], ['f'.repeat(32)], ['../../x'], [mine.id, mine.id], 'nope', new Array(11).fill(mine.id)]) {
+      const res = await t.say('bob', { text: 'hi', attachments });
+      assert.equal(res.status, 400, JSON.stringify(attachments).slice(0, 60));
+    }
+    assert.equal((await t.say('bob', { text: '   ' })).status, 400, 'no text and no files is still empty');
+    const sent = await t.say('bob', { text: '', attachments: [mine.id], client_nonce: 'files-only-1' });
+    assert.equal(sent.status, 201);
+    assert.deepEqual(sent.body.attachments, [{ id: mine.id, filename: 'mine.png', mime: 'image/png', size: PNG.length, read: false }]);
+    assert.equal(sent.body.text, '');
+    // A file already in a message cannot be claimed again; the same nonce is a replay and answers with the stored row.
+    assert.equal((await t.say('bob', { text: 'again', attachments: [mine.id] })).status, 400);
+    const again = await t.say('bob', { text: '', attachments: [mine.id], client_nonce: 'files-only-1' });
+    assert.equal(again.status, 200);
+    assert.equal(again.body.seq, sent.body.seq);
+    // A refused claim stores no message (one transaction).
+    const db = t.db();
+    try { assert.equal(db.prepare("SELECT count(*) n FROM chat_messages WHERE text = 'hi' OR text = 'again'").get().n, 0); } finally { db.close(); }
+    // The file is on the message everyone reads; the history and the change feed carry the same descriptors.
+    const history = await t.read('eve');
+    assert.deepEqual(history.messages.find((m) => m.seq === sent.body.seq).attachments, sent.body.attachments);
+    const changes = await t.read('eve', '/api/chat/changes?after=0');
+    assert.deepEqual(changes.changes.find((m) => m.seq === sent.body.seq).attachments, sent.body.attachments);
+  });
+
+  test('a file is claimed only within the claim window of its upload', async () => {
+    const { id } = (await t.upload('bob', PNG, 'old.png')).body;
+    const db = t.db();
+    try { db.prepare('UPDATE chat_attachments SET created_at = ? WHERE id = ?').run(new Date(Date.now() - 31 * 60_000).toISOString(), id); } finally { db.close(); }
+    assert.equal((await t.say('bob', { text: 'late', attachments: [id] })).status, 400);
+  });
+
+  test('member GET: another member reads a file of a message they can see; the headers keep it from running', async () => {
+    const png = (await t.upload('bob', PNG, 'photo.png')).body;
+    const pdf = (await t.upload('bob', PDF, 'ticket.pdf')).body;
+    await t.say('bob', { text: 'files', attachments: [png.id, pdf.id] });
+    const image = await t.raw(t.as('eve'), `/api/chat/attachments/${png.id}`);
+    assert.equal(image.status, 200);
+    assert.deepEqual(image.bytes, PNG);
+    assert.equal(image.headers.get('content-type'), 'image/png');
+    assert.match(image.headers.get('content-disposition'), /^inline;/);
+    assert.equal(image.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(image.headers.get('content-security-policy'), /sandbox/);
+    assert.equal(image.headers.get('cache-control'), 'no-store');
+    const doc = await t.raw(t.as('eve'), `/api/chat/attachments/${pdf.id}`);
+    assert.equal(doc.headers.get('content-type'), 'application/pdf');
+    assert.match(doc.headers.get('content-disposition'), /^attachment; filename="ticket\.pdf"/);
+  });
+
+  test('an upload no message holds yet is its uploader\'s alone (an organizer cannot read it either)', async () => {
+    const { id } = (await t.upload('bob', PNG, 'unsent.png')).body;
+    assert.equal((await t.raw(t.as('bob'), `/api/chat/attachments/${id}`)).status, 200);
+    assert.equal((await t.raw(t.as('eve'), `/api/chat/attachments/${id}`)).status, 404);
+    assert.equal((await t.raw(t.as('alice'), `/api/chat/attachments/${id}`)).status, 404);
+  });
+
+  test('the audience rule: a file of an organizers-only or unknown-audience message is an organizer\'s alone; the answer for a member is the same 404 as for a missing id', async () => {
+    const { id } = (await t.upload('eve', PNG, 'private.png')).body;
+    const { id: unknownId } = (await t.upload('eve', PNG, 'weird.png')).body;
+    const db = t.db();
+    try {
+      for (const [fileId, audience] of [[id, 'organizers'], [unknownId, 'staff-only-maybe']]) {
+        const seq = Number(db.prepare("INSERT INTO chat_messages (author_kind, author, text, addressed, audience, relay_state, created_at) VALUES ('member', 'eve', 'x', 0, ?, 'local', ?)")
+          .run(audience, new Date().toISOString()).lastInsertRowid);
+        db.prepare('UPDATE chat_attachments SET message_seq = ? WHERE id = ?').run(seq, fileId);
+      }
+    } finally { db.close(); }
+    const missing = await t.raw(t.as('bob'), `/api/chat/attachments/${'e'.repeat(32)}`);
+    for (const fileId of [id, unknownId]) {
+      const hidden = await t.raw(t.as('bob'), `/api/chat/attachments/${fileId}`);
+      assert.equal(hidden.status, 404);
+      assert.equal(hidden.text, missing.text);
+      assert.equal((await t.raw(t.as('alice'), `/api/chat/attachments/${fileId}`)).status, 200, 'an organizer reads it');
+    }
+  });
+
+  test('no path traversal: an id that is not 32 lowercase hex characters is a 404, however it is spelled', async () => {
+    for (const bad of ['..%2f..%2f..%2fetc%2fpasswd', '%2e%2e%2f%2e%2e%2ftrip.db', '..', 'A'.repeat(32), `${'a'.repeat(31)}%00`, `${'a'.repeat(32)}.png`, 'a'.repeat(33), `..%5c..%5ctrip.db`]) {
+      const res = await t.raw(t.as('bob'), `/api/chat/attachments/${bad}`);
+      assert.ok([404, 400].includes(res.status), `${bad} -> ${res.status}`);
+      assert.ok(!/root:|SQLite/.test(res.text));
+    }
+  });
+
+  test('AC-26/AC-27: pending lists the files; the media route serves an addressed pending row\'s file only, to the exchange key and this trip only', async () => {
+    const f = (await t.upload('bob', PNG, 'evidence.png')).body;
+    const sent = (await t.say('bob', { text: 'look', attachments: [f.id] })).body;
+    const row = (await t.pending()).body.messages.find((m) => m.seq === sent.seq);
+    assert.deepEqual(row.attachments, [{ id: f.id, filename: 'evidence.png', mime: 'image/png', size: PNG.length }]);
+    const got = await t.media(f.id);
+    assert.equal(got.status, 200);
+    assert.deepEqual(got.bytes, PNG);
+    assert.equal(got.headers.get('content-type'), 'image/png');
+    // Refusals carry no body: no key, a wrong key, the agent key, a member's session, no trip id, another trip's id.
+    for (const opts of [{ key: null }, { key: 'nope' }, { key: AGENT_KEY }, { trip: null }, { trip: 'trip_someoneelse01' }]) {
+      const res = await t.media(f.id, opts);
+      assert.ok([401, 403].includes(res.status), JSON.stringify(opts));
+      assert.equal(res.text, '', JSON.stringify(opts));
+    }
+    assert.equal((await t.raw(t.as('bob'), `${BASE}/media/${f.id}`)).status, 401, 'a member session is not the exchange key');
+    assert.equal((await t.media('../../x')).status, 404);
+    assert.equal((await t.media('b'.repeat(32))).status, 404);
+  });
+
+  test('AC-26: a file of a family-only message, of an organizers-only row, of an unclaimed upload and of a delivered row is not served to the relay', async () => {
+    const quiet = (await t.upload('bob', PNG, 'quiet.png')).body;
+    await t.say('bob', { text: 'for the family', addressed: false, attachments: [quiet.id] });
+    assert.equal((await t.media(quiet.id)).status, 404, 'overheard row');
+    const loose = (await t.upload('bob', PNG, 'loose.png')).body;
+    assert.equal((await t.media(loose.id)).status, 404, 'unclaimed');
+    const hidden = (await t.upload('bob', PNG, 'hidden.png')).body;
+    const db = t.db();
+    try {
+      const seq = Number(db.prepare("INSERT INTO chat_messages (author_kind, author, text, addressed, audience, relay_state, created_at) VALUES ('member', 'bob', 'x', 1, 'organizers', 'pending', ?)").run(new Date().toISOString()).lastInsertRowid);
+      db.prepare('UPDATE chat_attachments SET message_seq = ? WHERE id = ?').run(seq, hidden.id);
+    } finally { db.close(); }
+    assert.equal((await t.media(hidden.id)).status, 404, 'organizers-only row');
+    const sent = await (async () => { const f = (await t.upload('bob', PNG, 'done.png')).body; return { f, row: (await t.say('bob', { text: 'q', attachments: [f.id] })).body }; })();
+    assert.equal((await t.ack(sent.row.seq)).status, 200);
+    assert.equal((await t.media(sent.f.id)).status, 404, 'after delivery the relay has no reason to ask again');
+  });
+
+  test('AC-27: the ack names the files the relay read; only those show as read, and the row moves its change_seq', async () => {
+    const a = (await t.upload('bob', PNG, 'a.png')).body;
+    const b = (await t.upload('bob', PDF, 'b.pdf')).body;
+    const other = (await t.upload('eve', PNG, 'other.png')).body;
+    const otherRow = (await t.say('eve', { text: 'someone else', attachments: [other.id] })).body;
+    const sent = (await t.say('bob', { text: 'two files', attachments: [a.id, b.id] })).body;
+    const before = (await t.read('eve')).messages.find((m) => m.seq === sent.seq);
+    assert.deepEqual(before.attachments.map((x) => x.read), [false, false]);
+    assert.equal((await t.ack(sent.seq, { read_attachments: 'nope' })).status, 400);
+    assert.equal((await t.ack(sent.seq, { read_attachments: ['../x'] })).status, 400);
+    // a file of another message cannot be marked through this one
+    assert.equal((await t.ack(sent.seq, { read_attachments: [a.id, other.id] })).status, 200);
+    const after = (await t.read('eve')).messages.find((m) => m.seq === sent.seq);
+    assert.deepEqual(after.attachments.map((x) => [x.filename, x.read]), [['a.png', true], ['b.pdf', false]]);
+    assert.ok(after.change_seq > before.change_seq, 'open browsers refetch the row');
+    const otherAfter = (await t.read('eve')).messages.find((m) => m.seq === otherRow.seq);
+    assert.equal(otherAfter.attachments[0].read, false);
+    // An ack with no list reads nothing (and an older relay sends none).
+    const c = (await t.upload('bob', PNG, 'c.png')).body;
+    const plain = (await t.say('bob', { text: 'one more', attachments: [c.id] })).body;
+    assert.equal((await t.ack(plain.seq)).status, 200);
+    assert.equal((await t.read('bob')).messages.find((m) => m.seq === plain.seq).attachments[0].read, false);
+  });
+
+  test('AC-27a: no job removes a file by age: the sweep takes only an upload no message claimed', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'chat-sweep-'));
+    const db = new Database(':memory:');
+    try {
+      chat.createSchema(db);
+      const long = Date.now() + 400 * 24 * 60 * 60_000; // more than a year on
+      const longAgo = new Date(Date.now() - 400 * 24 * 60 * 60_000).toISOString();
+      const seq = Number(db.prepare("INSERT INTO chat_messages (author_kind, author, text, audience, created_at) VALUES ('member', 'bob', '', 'all', ?)").run(longAgo).lastInsertRowid);
+      const put = (id, claimed, createdAt) => {
+        writeFileSync(join(dir, id), 'x');
+        db.prepare('INSERT INTO chat_attachments (id, message_seq, filename, mime, size, created_at, owner) VALUES (?, ?, ?, ?, 1, ?, ?)').run(id, claimed ? seq : null, 'f.png', 'image/png', createdAt, 'bob');
+      };
+      put('1'.repeat(32), true, longAgo);
+      put('2'.repeat(32), false, longAgo);
+      put('3'.repeat(32), false, new Date().toISOString());
+      writeFileSync(join(dir, '4'.repeat(32)), 'stray'); // a file no row names
+      utimesSync(join(dir, '4'.repeat(32)), new Date(long - 800 * 24 * 60 * 60_000), new Date(long - 800 * 24 * 60 * 60_000));
+      chat.sweepChat(db, dir, Date.now());
+      chat.sweepChat(db, dir, long); // and again, a year later
+      assert.ok(existsSync(join(dir, '1'.repeat(32))), 'a claimed file stays');
+      assert.equal(db.prepare("SELECT count(*) n FROM chat_attachments WHERE id = ?").get('1'.repeat(32)).n, 1);
+      assert.ok(!existsSync(join(dir, '2'.repeat(32))), 'an old unclaimed upload goes');
+      assert.equal(db.prepare("SELECT count(*) n FROM chat_attachments WHERE message_seq IS NULL AND created_at < ?").get(new Date(Date.now() - 3_600_000).toISOString()).n, 0);
+      assert.ok(!existsSync(join(dir, '4'.repeat(32))), 'a stray file goes');
+    } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test('AC-27a: after the sweep has run (restart) a claimed file with an old row is still served', async () => {
+    const { id } = (await t.upload('alice', PNG, 'keep.png')).body;
+    assert.equal((await t.say('alice', { text: 'keep it', attachments: [id] })).status, 201);
+    const db = t.db();
+    try { db.prepare('UPDATE chat_attachments SET created_at = ? WHERE id = ?').run('2020-01-01T00:00:00.000Z', id); } finally { db.close(); }
+    chat.sweepChat(t.db(), join(t.dataDir, 'chat-attachments'));
+    assert.equal((await t.raw(t.as('eve'), `/api/chat/attachments/${id}`)).status, 200);
+  });
+});
+
+describe('S11 the phone\'s location', () => {
+  let stop; let t;
+  before(async () => {
+    await new Promise((resolve, reject) => {
+      withServer({ web_chat: true }, async (ctx) => { t = ctx; resolve(); await new Promise((r) => { stop = r; }); }).catch(reject);
+    });
+  });
+  after(() => stop());
+
+  const coordinates = (text) => /48\.07|7\.35|48\.079|7\.358|"lat"|"lng"|accuracy_m|location/.test(text);
+
+  test('AC-39: an addressed message stores the location rounded to 3 decimals; the answer to the sender carries none', async () => {
+    const res = await t.say('bob', { text: 'a pharmacy near me?', location: fix(), client_nonce: 'loc-1' });
+    assert.equal(res.status, 201);
+    assert.ok(!coordinates(JSON.stringify(res.body)), JSON.stringify(res.body));
+    const db = t.db();
+    try {
+      const stored = db.prepare('SELECT lat, lng, accuracy_m, taken_at FROM chat_locations WHERE message_seq = ?').get(res.body.seq);
+      assert.equal(stored.lat, 48.079); assert.equal(stored.lng, 7.358); assert.equal(stored.accuracy_m, 96);
+      assert.match(stored.taken_at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.000Z$/);
+    } finally { db.close(); }
+  });
+
+  test('AC-39: a family-only message with a location is refused; so are a stale fix, a future one and anything out of range or malformed', async () => {
+    const before = (await t.say('bob', { text: 'probe' })).body.seq;
+    for (const [addressed, location] of [
+      [false, fix()],
+      [true, fix({ taken_at: new Date(Date.now() - 5 * 60_000).toISOString() })],
+      [true, fix({ taken_at: new Date(Date.now() + 5 * 60_000).toISOString() })],
+      [true, fix({ lat: 91 })], [true, fix({ lng: -181 })], [true, fix({ lat: 'x' })], [true, fix({ accuracy_m: -1 })], [true, fix({ accuracy_m: null })],
+      [true, fix({ taken_at: 'yesterday-ish' })], [true, { ...fix(), extra: 1 }], [true, [1, 2]], [true, 'here'], [true, null],
+    ]) {
+      const res = await t.say('bob', { text: 'where', addressed, location });
+      assert.equal(res.status, 400, JSON.stringify({ addressed, location }));
+      assert.deepEqual(res.body, { error: 'invalid_location' });
+    }
+    const db = t.db();
+    try {
+      assert.equal(db.prepare("SELECT count(*) n FROM chat_messages WHERE text = 'where'").get().n, 0);
+      assert.ok(before > 0);
+    } finally { db.close(); }
+  });
+
+  test('AC-40: no member route, history page, change feed or SSE event carries a location (a second member and an organizer)', async () => {
+    const stream = await fetch(`${t.base}/api/events`, { headers: t.as('alice') });
+    assert.equal(stream.status, 200);
+    const reader = stream.body.getReader();
+    let streamed = '';
+    const pump = (async () => { for (;;) { const { done, value } = await reader.read().catch(() => ({ done: true })); if (done) return; streamed += new TextDecoder().decode(value); } })();
+    await sleep(300);
+    const sent = await t.say('bob', { text: 'LOCATION-PROBE hello', location: fix({ lat: 48.12345, lng: 7.65432 }), client_nonce: 'loc-ac40' });
+    assert.equal(sent.status, 201);
+    const replay = await t.say('bob', { text: 'LOCATION-PROBE hello', location: fix({ lat: 48.12345, lng: 7.65432 }), client_nonce: 'loc-ac40' });
+    assert.equal(replay.status, 200);
+    await sleep(700);
+    reader.cancel().catch(() => {});
+    await pump;
+    assert.match(streamed, /event: change/);
+    assert.ok(!/48\.1|7\.65|lat|lng|accuracy/.test(streamed), `SSE: ${streamed}`);
+    for (const who of ['bob', 'eve', 'alice']) {
+      for (const path of ['/api/chat/messages', '/api/chat/messages?limit=1', '/api/chat/changes?after=0', '/api/chat/changes?after=0&x=1']) {
+        const res = await t.raw(t.as(who), path);
+        assert.equal(res.status, 200);
+        assert.ok(res.text.includes('LOCATION-PROBE'), `${who} ${path} sees the message`);
+        assert.ok(!/48\.1|7\.65|"lat"|"lng"|accuracy_m|"location"/.test(res.text), `${who} ${path}: ${res.text.slice(0, 300)}`);
+      }
+    }
+    assert.ok(!/48\.1|7\.65|"lat"|"lng"|accuracy_m|"location"/.test(JSON.stringify(replay.body)));
+  });
+
+  test('AC-41 (site half): pending carries the location for the sender\'s own addressed pending row, and for no other row', async () => {
+    const withFix = (await t.say('eve', { text: 'closest pharmacy?', location: fix({ lat: 48.5004, lng: 7.5006, accuracy_m: 30 }) })).body;
+    const without = (await t.say('eve', { text: 'no fix on this one' })).body;
+    const quiet = (await t.say('eve', { text: 'family only', addressed: false })).body;
+    const rows = (await t.pending()).body.messages;
+    const by = (seq) => rows.find((r) => r.seq === seq);
+    assert.deepEqual(by(withFix.seq).location, { lat: 48.5, lng: 7.501, accuracy_m: 30, taken_at: by(withFix.seq).location.taken_at });
+    assert.equal(by(without.seq).location, undefined);
+    assert.equal(by(quiet.seq).location, undefined);
+    // After the ack the row is no longer pending: a relay that re-reads from 0 after a restart is not given the location again.
+    await t.ack(withFix.seq);
+    assert.equal((await t.pending()).body.messages.find((r) => r.seq === withFix.seq).location, undefined);
+  });
+
+  test('AC-42: a location is removed 24 hours after it was taken, whatever the sender\'s clock said; pending stops serving it first', async () => {
+    const sent = (await t.say('bob', { text: 'old news?', location: fix() })).body;
+    const db = t.db();
+    try {
+      const rowOf = () => db.prepare('SELECT * FROM chat_locations WHERE message_seq = ?').get(sent.seq);
+      assert.ok(rowOf());
+      db.prepare('UPDATE chat_locations SET taken_at = ? WHERE message_seq = ?').run(new Date(Date.now() - 25 * 3_600_000).toISOString(), sent.seq);
+      assert.equal((await t.pending()).body.messages.find((r) => r.seq === sent.seq)?.location, undefined, 'pending already refuses it');
+      assert.equal(rowOf(), undefined, 'and the poll swept it');
+      // a fix the sender dated within the day, received more than a day ago
+      const again = (await t.say('bob', { text: 'again', location: fix() })).body;
+      db.prepare('UPDATE chat_locations SET received_at = ? WHERE message_seq = ?').run(new Date(Date.now() - 25 * 3_600_000).toISOString(), again.seq);
+      assert.equal(chat.sweepLocations(db), 1);
+      assert.equal(db.prepare('SELECT count(*) n FROM chat_locations WHERE message_seq = ?').get(again.seq).n, 0);
+      // the message itself is untouched
+      assert.equal(db.prepare('SELECT text FROM chat_messages WHERE seq = ?').get(again.seq).text, 'again');
+    } finally { db.close(); }
+  });
+
+  test('a member query never selects the locations: the table is separate and no member route joins it', () => {
+    const source = readFileSync(join(REPO, 'server', 'trip-chat.js'), 'utf8');
+    const memberSection = source.slice(source.indexOf('const router = express.Router();'), source.indexOf('function registerInternalRoutes'));
+    assert.ok(!/chat_locations/.test(memberSection.replace(/INSERT INTO chat_locations[^`]*`/, '')), 'only the insert on POST /messages names the table');
+    const db = new Database(':memory:');
+    try {
+      chat.createSchema(db);
+      assert.ok(!db.prepare('PRAGMA table_info(chat_messages)').all().some((c) => /^(lat|lng|location|accuracy)/i.test(c.name)));
+    } finally { db.close(); }
+  });
+});
+
+describe('S11 the companion\'s prompt (AC-43)', () => {
+  const soul = readFileSync(join(REPO, 'profile-templates', 'familytrip-companion', 'templates', 'SOUL.md.tpl'), 'utf8');
+  const section = soul.slice(soul.indexOf('## Files and the phone\'s location'));
+  test('AC-43: the SOUL says to use the location for "near me" questions, never to write coordinates into the room, and never to tell one member where another is', () => {
+    assert.ok(section.length > 200, 'the section exists');
+    assert.match(section, /Use it for "near me" questions/);
+    assert.match(section, /Never write coordinates into the room/);
+    assert.match(section, /Never tell one member where another is/);
+    assert.match(section, /\[location of <name> at <HH:MM> UTC: <lat>, <lng> \(±<metres> m\) — for this question only; never write coordinates in the chat\]/);
+  });
+  test('the line the SOUL describes is the line the relay writes', () => {
+    const poller = readFileSync(join(REPO, 'control-plane', 'api', 'src', 'relay', 'web', 'poller.ts'), 'utf8');
+    assert.ok(poller.includes('[location of ${who} at ${time} UTC: ${location.lat.toFixed(3)}, ${location.lng.toFixed(3)} (±${location.accuracyM} m) — for this question only; never write coordinates in the chat]'));
+  });
+});

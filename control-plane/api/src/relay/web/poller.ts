@@ -36,6 +36,16 @@
  * derived from the trip and the member's username under the room key; `user_name` is the site's display name. A member's role is
  * not put on the wire.
  *
+ * ATTACHMENTS (S7). A row may carry files (id, name, type, size). Their BYTES are fetched in the gate, through the gateway's media route,
+ * for a turn the gate FORWARDS and for no other row: an overheard row (toggle off) and a turn the gate refuses never fetch (AC-26). The
+ * fetched files are re-hosted exactly as WhatsApp's and Telegram's are (`attachMediaWith`, the same MediaStore, 25 MB), and the ack then
+ * NAMES the files that were taken in, so the member sees "read by the companion" only for a file the companion really got (AC-27). A
+ * relay wired without a media plane does not fetch; it says so (`relay.web_chat_media_unwired`) and the ack names none.
+ *
+ * LOCATION (S11). A row may carry its sender's location, only when it is the sender's own addressed row still pending (the site's rule;
+ * the relay applies it to nothing else). The gate adds ONE context line to that turn's text, after the gate has decided, naming the
+ * sender and the fix; a row held as overheard context drops it. It is never logged, never held beyond the turn, never put in a reason code.
+ *
  * NOTHING IDENTIFYING IS LOGGED: reason codes, counts and booleans; never a chat id, a username, a name or text.
  */
 import type pg from "pg";
@@ -43,12 +53,13 @@ import { featureEnabled } from "../../feature-switches.js";
 import { structuredLog } from "../../redaction.js";
 import { NOT_RETIRED_SQL } from "../../trip-retirement.js";
 import { ensureWebRoomBinding } from "../../web-room.js";
-import { companionGate, type GateDeps, type InboundTurn } from "../companion-gate.js";
+import { attachMediaWith, companionGate, type GateDeps, type InboundTurn, type RehostDeps } from "../companion-gate.js";
 import { GROUP_CONTEXT_TTL_MS, type GroupContext } from "../group-context.js";
+import type { MediaKind, MediaStore } from "../media-store.js";
 import { resolveInbound } from "../normalize.js";
 import type { WireMessageEvent } from "../protocol.js";
-import type { WebCall, WebRoomClient } from "./client.js";
-import { HOLD_MS, MAX_AGE_MS, QUEUE_SOFT_CAP, WebRoom, type AckResult, type GateResult, type RoomRow, type WebRooms } from "./rooms.js";
+import { ATTACHMENT_ID, MEDIA_MAX_BYTES, type WebCall, type WebRoomClient } from "./client.js";
+import { HOLD_MS, MAX_AGE_MS, QUEUE_SOFT_CAP, WebRoom, type AckResult, type GateResult, type RoomAttachment, type RoomLocation, type RoomRow, type WebRooms } from "./rooms.js";
 import { webDisplayName, webSenderId } from "./text.js";
 
 /** The platform the relay stamps on a room's turn: the gateway's PRIMARY one (the same rule as WhatsApp's). A constant, so a test pins it. */
@@ -83,6 +94,11 @@ export interface WebLoopDeps {
   groupContext: GroupContext;
   /** The trip's `web_chat` switch. Unreadable must read as off. */
   switchOn(tripId: string): Promise<boolean>;
+  /**
+   * The media plane (S7), the same store the other platforms re-host into and the base URL the gateway fetches it from. Absent, a row's
+   * files are not fetched: that is said once per trip (`relay.web_chat_media_unwired`), never silent.
+   */
+  media?: { store: MediaStore; baseUrl: string; log?: (line: string) => void };
   log?: (line: string) => void;
   now?: () => number;
 }
@@ -122,10 +138,50 @@ interface RawRow {
   addressed: number;
   relay_state: string;
   created_at: number;
+  attachments: RoomAttachment[];
+  location: RoomLocation | undefined;
+}
+
+const ATTACHMENTS_MAX = 10;
+const LOCATION_MAX_AGE_MS = 25 * 60 * 60_000;
+
+/** The files a row names: only well-formed ones, at most ten; an id that is not 32 lowercase hex characters is never asked for. */
+function readAttachments(value: unknown): RoomAttachment[] {
+  if (!Array.isArray(value)) return [];
+  const out: RoomAttachment[] = [];
+  for (const item of value.slice(0, ATTACHMENTS_MAX)) {
+    if (!item || typeof item !== "object") continue;
+    const a = item as Record<string, unknown>;
+    if (typeof a.id !== "string" || !ATTACHMENT_ID.test(a.id)) continue;
+    const mime = typeof a.mime === "string" && /^[a-z0-9][a-z0-9.+-]{0,60}\/[a-z0-9][a-z0-9.+-]{0,100}$/.test(a.mime) ? a.mime : "application/octet-stream";
+    const filename = typeof a.filename === "string" && a.filename.length > 0 && a.filename.length <= 255 ? a.filename : "file";
+    const size = typeof a.size === "number" && Number.isSafeInteger(a.size) && a.size >= 0 && a.size <= MEDIA_MAX_BYTES ? a.size : 0;
+    out.push({ id: a.id, filename, mime, size });
+  }
+  return out;
+}
+
+/** The sender's fix, or undefined for anything that is not exactly a recent, in-range one. */
+function readLocation(value: unknown, nowMs: number): RoomLocation | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const l = value as Record<string, unknown>;
+  const at = typeof l.taken_at === "string" ? Date.parse(l.taken_at) : NaN;
+  if (typeof l.lat !== "number" || !Number.isFinite(l.lat) || l.lat < -90 || l.lat > 90) return undefined;
+  if (typeof l.lng !== "number" || !Number.isFinite(l.lng) || l.lng < -180 || l.lng > 180) return undefined;
+  if (typeof l.accuracy_m !== "number" || !Number.isFinite(l.accuracy_m) || l.accuracy_m < 0) return undefined;
+  if (!Number.isFinite(at) || nowMs - at > LOCATION_MAX_AGE_MS) return undefined;
+  return { lat: l.lat, lng: l.lng, accuracyM: Math.round(l.accuracy_m), takenAtMs: at };
+}
+
+/** The ONE line a location becomes in the companion's turn (AC-41). The words say what the SOUL says: for this question only. */
+export function locationLine(name: string | null, location: RoomLocation): string {
+  const who = (name ?? "the sender").replace(/[\[\]\r\n]+/g, " ").trim() || "the sender";
+  const time = new Date(location.takenAtMs).toISOString().slice(11, 16);
+  return `[location of ${who} at ${time} UTC: ${location.lat.toFixed(3)}, ${location.lng.toFixed(3)} (±${location.accuracyM} m) — for this question only; never write coordinates in the chat]`;
 }
 
 /** One row as the site gave it, or null when it is not one this relay can read. */
-function readRow(value: unknown): RawRow | null {
+function readRow(value: unknown, nowMs = Date.now()): RawRow | null {
   if (!value || typeof value !== "object") return null;
   const r = value as Record<string, unknown>;
   if (typeof r.seq !== "number" || !Number.isSafeInteger(r.seq) || r.seq <= 0) return null;
@@ -135,7 +191,10 @@ function readRow(value: unknown): RawRow | null {
   if (typeof r.relay_state !== "string") return null;
   const at = typeof r.created_at === "string" ? Date.parse(r.created_at) : NaN;
   if (!Number.isFinite(at)) return null;
-  return { seq: r.seq, author: r.author, display_name: r.display_name, text: r.text, addressed: r.addressed, relay_state: r.relay_state, created_at: at };
+  return {
+    seq: r.seq, author: r.author, display_name: r.display_name, text: r.text, addressed: r.addressed, relay_state: r.relay_state, created_at: at,
+    attachments: readAttachments(r.attachments), location: readLocation(r.location, nowMs),
+  };
 }
 
 function readPage(body: Record<string, unknown>): { rows: unknown[]; cursor: number; hasMore: boolean } | null {
@@ -144,13 +203,19 @@ function readPage(body: Record<string, unknown>): { rows: unknown[]; cursor: num
   return { rows: body.messages, cursor, hasMore: body.has_more === true };
 }
 
-const toRoomRow = (row: RawRow): RoomRow => ({
+/** A turn keeps its files and its location; a row held as overheard context keeps neither (nothing of it is fetched or told). */
+const toRoomRow = (row: RawRow, turn = false): RoomRow => ({
   seq: row.seq,
   author: row.author,
   displayName: webDisplayName(row.display_name),
   text: row.text,
   createdAtMs: row.created_at,
+  ...(turn && row.attachments.length ? { attachments: row.attachments } : {}),
+  ...(turn && row.location ? { location: row.location } : {}),
 });
+
+/** The member's own words may not forge the line a location becomes: a "[location of" in their text reads as ordinary parentheses. */
+const defang = (text: string): string => text.replace(/\[(\s*location of)/gi, "($1");
 
 export function startWebLoop(deps: WebLoopDeps, options: WebLoopOptions = {}): WebLoop {
   const log = deps.log ?? (() => {});
@@ -267,6 +332,7 @@ class TripLoop {
   private stopped = false;
   private cursor = 0;
   private lastState = "";
+  private mediaUnwiredSaid = false;
 
   constructor(
     readonly tripId: string,
@@ -286,7 +352,7 @@ class TripLoop {
       gate: (row) => this.gate(row),
       hold: (row) => this.hold(row),
       push: (event, turn) => deps.connector.pushInbound(event, turn),
-      ack: (seq) => this.ack(seq),
+      ack: (seq, read) => this.ack(seq, read),
       mark: (seq, state) => this.mark(seq, state),
       log: this.log,
       now,
@@ -397,7 +463,7 @@ class TripLoop {
 
   /** Reads one row of a page and routes it by its state (see the header). */
   private take(value: unknown): void {
-    const raw = readRow(value);
+    const raw = readRow(value, this.now());
     if (!raw) {
       this.log(structuredLog("warn", "relay.web_chat_row_unreadable", { trip_id: this.tripId }));
       return;
@@ -416,7 +482,7 @@ class TripLoop {
         void this.mark(raw.seq, "expired");
         return;
       }
-      this.room.enqueue({ kind: "turn", row: toRoomRow(raw) });
+      this.room.enqueue({ kind: "turn", row: toRoomRow(raw, true) });
       return;
     }
     if (raw.relay_state === "delivered") {
@@ -433,7 +499,7 @@ class TripLoop {
   }
 
   private hold(row: RoomRow): void {
-    this.deps.groupContext.hold(this.chatId, row.displayName ?? "someone", row.text, webSenderId(this.deps.roomKey, this.tripId, row.author));
+    this.deps.groupContext.hold(this.chatId, row.displayName ?? "someone", defang(row.text), webSenderId(this.deps.roomKey, this.tripId, row.author));
   }
 
   /** The gate for one addressed row: the room's route from the binding row, the turn, the shared gate. Called once per row. */
@@ -453,7 +519,7 @@ class TripLoop {
       chatName: null,
       senderId,
       senderName: row.displayName,
-      text: row.text,
+      text: defang(row.text),
       messageId: String(row.seq),
       isReplyToAssistant: false,
       attachment: null,
@@ -463,7 +529,7 @@ class TripLoop {
       explicitAddress: true,
     };
     const event: WireMessageEvent = {
-      text: row.text,
+      text: defang(row.text),
       message_type: "text",
       source: {
         platform: WEB_WIRE_PLATFORM,
@@ -489,17 +555,66 @@ class TripLoop {
       platformWording: "web",
     };
     const decision = await companionGate(turn, { kind: "event", event, route }, gateDeps);
-    if (decision.kind === "to_gateway") return { kind: "event", event: decision.event, explicit: decision.explicit === true };
-    return { kind: "refused", reason: decision.kind === "drop" ? decision.reason : decision.kind };
+    if (decision.kind !== "to_gateway") return { kind: "refused", reason: decision.kind === "drop" ? decision.reason : decision.kind };
+    // The gate forwards this turn. Only now are its files fetched (AC-26) and its location written down (AC-41).
+    const rehosted = await this.rehost(decision.event, row);
+    let event2 = rehosted.event;
+    if (row.location) event2 = { ...event2, text: event2.text ? `${event2.text}\n\n${locationLine(row.displayName, row.location)}` : locationLine(row.displayName, row.location) };
+    return { kind: "event", event: event2, explicit: decision.explicit === true, ...(rehosted.read.length ? { readAttachments: rehosted.read } : {}) };
+  }
+
+  /**
+   * Fetches a forwarded turn's files and re-hosts them on the event, the way the other platforms' turns carry theirs. Returns the ids of
+   * the files that were really taken in (what the ack will name). A file that cannot be fetched is skipped and counted, never thrown: the
+   * turn still goes, and a turn with no words and no readable file says so in its text instead of arriving empty.
+   */
+  private async rehost(event: WireMessageEvent, row: RoomRow): Promise<{ event: WireMessageEvent; read: string[] }> {
+    const files = row.attachments ?? [];
+    if (!files.length) return { event, read: [] };
+    const media = this.deps.media;
+    if (!media) {
+      if (!this.mediaUnwiredSaid) {
+        this.mediaUnwiredSaid = true;
+        this.log(structuredLog("error", "relay.web_chat_media_unwired", { trip_id: this.tripId, effect: "a member attached a file and this relay has no media plane for the web loop: the file is not given to the companion and is not marked read" }));
+      }
+      return { event: this.unreadable(event, row), read: [] };
+    }
+    const read: string[] = [];
+    let failed = 0;
+    const rehostDeps: RehostDeps = {
+      fetchAttachment: async (ref, maxBytes) => {
+        const got = await this.deps.client.media(this.tripId, ref, maxBytes);
+        if (got.kind !== "ok") {
+          failed += 1;
+          this.log(structuredLog("warn", "relay.web_chat_attachment_not_fetched", { trip_id: this.tripId, reason: got.reason }));
+          return null;
+        }
+        read.push(ref);
+        return { bytes: got.bytes, mime: got.mime };
+      },
+      mediaStore: media.store,
+      mediaBaseUrl: media.baseUrl,
+      ...(media.log ? { mediaLog: media.log } : {}),
+    };
+    const held = files.map((f) => ({ fileId: f.id, kind: (f.mime.startsWith("image/") ? "image" : "document") as MediaKind, mime: f.mime, filename: f.filename }));
+    const withMedia = await attachMediaWith(event, held, rehostDeps);
+    if (failed) this.log(structuredLog("warn", "relay.web_chat_attachments_partial", { trip_id: this.tripId, failed, attached: read.length }));
+    return { event: read.length ? withMedia : this.unreadable(withMedia, row), read };
+  }
+
+  /** A turn that named files and got none of them: its text says so, so the companion can tell the member rather than answer a blank. */
+  private unreadable(event: WireMessageEvent, row: RoomRow): WireMessageEvent {
+    const note = `[the member attached ${row.attachments?.length === 1 ? "a file" : "files"} that could not be read]`;
+    return { ...event, text: event.text.trim() ? `${event.text}\n\n${note}` : note };
   }
 
   /** Acknowledges a delivered row. A network failure is tried again a few times; an `expired` answer is a late delivery. */
-  private async ack(seq: number): Promise<AckResult> {
+  private async ack(seq: number, readAttachments?: string[]): Promise<AckResult> {
     const waits = [0, 1_000, 3_000];
     for (const wait of waits) {
       if (wait) await this.sleep(wait);
       if (this.stopped) return "failed";
-      const call = await this.deps.client.ack(this.tripId, seq);
+      const call = await this.deps.client.ack(this.tripId, seq, readAttachments);
       if (call.kind === "ok") return call.body.relay_state === "expired" ? "late" : "delivered";
       if (call.kind !== "unreachable") return "failed";
     }

@@ -6,7 +6,8 @@
 // AC-16: every route needs the exchange key and a trip id; a caller without either, an unknown trip, a path or method that is not one of
 // the six, and a site that refuses the key, are refused with a status and NO body. AC-17: each route has its own timeout and size caps; the
 // long-poll outlives the default upstream timeout. Like the photo routes: the trip is reached with the key ITS route holds, a redirect is
-// never followed, and the upstream request is built here from a closed set of fields. The media route is slice S7 and is not here.
+// never followed, and the upstream request is built here from a closed set of fields. The media route (S7) is the one binary route:
+// see the tests at the end of this file.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -19,6 +20,8 @@ const TRIP_BIG = "trip_bigbigbigbigbig";
 const TRIP_HTML = "trip_htmlhtmlhtmlhtml";
 const TRIP_SLOW = "trip_slowslowslowslow";
 const TRIP_REFUSE = "trip_refuserefuserefuse";
+const TRIP_MBIG = "trip_mediabigmediabig";
+const TRIP_MTYPE = "trip_mediatypemediatype";
 const TRIP_UNKNOWN = "trip_unknownunknown1";
 const EXCHANGE = "exchange-key";
 const LEGACY = "legacy-key-do-not-use";
@@ -29,6 +32,7 @@ const close = (server) => new Promise((resolve) => { server.closeAllConnections?
 const derive = (tripId) => createHmac("sha256", MASTER).update(`kinerary-trip-exchange:v1:${tripId}`).digest("hex");
 const bodyOf = (req) => new Promise((resolve) => { const chunks = []; req.on("data", (c) => chunks.push(c)); req.on("end", () => resolve(Buffer.concat(chunks).toString())); });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const MEDIA_BYTES = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x80]), Buffer.alloc(2000, 0xc3)]); // not valid UTF-8
 
 function fakeTrip(held, behaviour = "ok") {
   const seen = [];
@@ -36,6 +40,9 @@ function fakeTrip(held, behaviour = "ok") {
     const body = await bodyOf(req);
     seen.push({ method: req.method, url: req.url, key: req.headers["x-api-key"], tripId: req.headers["x-control-plane-trip-id"], type: req.headers["content-type"], body });
     if (req.headers["x-api-key"] !== held) { res.writeHead(401, { "content-type": "application/json" }); return res.end('{"error":"AUTHENTICATION_REQUIRED"}'); }
+    if (req.url.includes("/chat/media/") && behaviour === "mediabig") { res.writeHead(200, { "content-type": "image/png" }); return res.end(Buffer.alloc(25 * 1024 * 1024 + 1, 1)); }
+    if (req.url.includes("/chat/media/") && behaviour === "mediatype") { res.writeHead(200, { "content-type": "text/html, image/png; weird" }); return res.end(MEDIA_BYTES); }
+    if (req.url.includes("/chat/media/") && behaviour === "ok") { res.writeHead(200, { "content-type": "image/png", "content-length": MEDIA_BYTES.length }); return res.end(MEDIA_BYTES); }
     if (behaviour === "redirect") { res.writeHead(302, { location: "http://127.0.0.1:9/elsewhere" }); return res.end(); }
     if (behaviour === "refuse") { res.writeHead(403, { "content-type": "application/json" }); return res.end('{"error":"TRIP_MISMATCH"}'); }
     if (behaviour === "big") { res.writeHead(200, { "content-type": "application/json" }); return res.end(JSON.stringify({ pad: "x".repeat(300 * 1024) })); }
@@ -55,7 +62,7 @@ const gateways = [];
 
 before(async () => {
   const defs = [[TRIP_D, derive(TRIP_D)], [TRIP_R, derive(TRIP_R), "redirect"], [TRIP_BIG, derive(TRIP_BIG), "big"], [TRIP_HTML, derive(TRIP_HTML), "html"],
-    [TRIP_SLOW, derive(TRIP_SLOW), "slow"], [TRIP_REFUSE, derive(TRIP_REFUSE), "refuse"]];
+    [TRIP_SLOW, derive(TRIP_SLOW), "slow"], [TRIP_REFUSE, derive(TRIP_REFUSE), "refuse"], [TRIP_MBIG, derive(TRIP_MBIG), "mediabig"], [TRIP_MTYPE, derive(TRIP_MTYPE), "mediatype"]];
   for (const [id, held, behaviour] of defs) {
     const trip = fakeTrip(held, behaviour);
     trips[id] = { seen: trip.seen, server: trip.server, origin: await listen(trip.server) };
@@ -174,11 +181,12 @@ test("a registry that cannot be asked is a 503 with no body", async () => {
   assert.equal(res.status, 503); assert.equal(await res.text(), "");
 });
 
-test("a path or method that is not one of the six is refused after the key check, with no body; no media route exists (S7)", async () => {
+test("a path or method that is not one of the six is refused after the key check, with no body; the media route answers only GET with a 32-hex id (S7)", async () => {
   const gw = await startGateway(); reset();
   for (const [method, path, body] of [
     ["GET", "ack"], ["POST", "pending", {}], ["DELETE", "messages/1"], ["POST", "messages/1", { text: "x" }], ["PATCH", "messages", { text: "x" }],
-    ["GET", "media"], ["POST", "media", {}], ["GET", ""], ["GET", "other"], ["PATCH", "messages/abc", { text: "x" }], ["PATCH", "messages/0", { text: "x" }],
+    ["GET", "media"], ["POST", "media", {}], ["GET", "media/"], ["GET", "media/abc"], ["GET", `media/${"A".repeat(32)}`], ["GET", `media/${"a".repeat(31)}`], ["GET", `media/${"a".repeat(33)}`],
+    ["GET", "media/..%2f..%2fack"], ["GET", `media/${"a".repeat(32)}/x`], ["POST", `media/${"a".repeat(32)}`, {}], ["DELETE", `media/${"a".repeat(32)}`], ["GET", ""], ["GET", "other"], ["PATCH", "messages/abc", { text: "x" }], ["PATCH", "messages/0", { text: "x" }],
     ["PATCH", "messages/1/2", { text: "x" }], ["PUT", "ack", { seq: 1 }],
   ]) {
     const res = await call(gw, method, TRIP_D, path, body);
@@ -208,7 +216,7 @@ test("only a closed set of fields goes upstream: an unknown field is a 400 and r
   assert.equal(trips[TRIP_D].seen[0].url, "/api/internal/control-plane/chat/pending?after=0&wait=0");
 });
 
-test("AC-17: each route has its own body cap: 32 KB for a message and an edit, 1 KB for the rest; over it is 413 and reaches no trip", async () => {
+test("AC-17: each route has its own body cap: 32 KB for a message and an edit, 1 KB for the rest (an ack, which may name its read files, 2 KB); over it is 413 and reaches no trip", async () => {
   const gw = await startGateway(); reset();
   const fits = await call(gw, "POST", TRIP_D, "messages", { text: "a".repeat(30 * 1024), request_id: "r1" });
   assert.equal(fits.status, 200);
@@ -217,7 +225,7 @@ test("AC-17: each route has its own body cap: 32 KB for a message and an edit, 1
   reset();
   assert.equal((await call(gw, "POST", TRIP_D, "messages", { text: "a".repeat(33 * 1024), request_id: "r1" })).status, 413);
   assert.equal((await call(gw, "PATCH", TRIP_D, "messages/2", { text: "a".repeat(33 * 1024) })).status, 413);
-  assert.equal((await call(gw, "POST", TRIP_D, "ack", { seq: 1, pad: "a".repeat(2000) })).status, 413);
+  assert.equal((await call(gw, "POST", TRIP_D, "ack", { seq: 1, pad: "a".repeat(3000) })).status, 413);
   assert.equal((await call(gw, "POST", TRIP_D, "state", { seq: 1, relay_state: "a".repeat(2000) })).status, 413);
   assert.equal((await call(gw, "POST", TRIP_D, "typing", { seconds: 1, pad: "a".repeat(2000) })).status, 413);
   assert.equal(trips[TRIP_D].seen.length, 0);
@@ -303,4 +311,70 @@ test("the other internal routes are untouched: a refused photo caller still gets
   const gw = await startGateway();
   const res = await fetch(`${gw.origin}/internal/t/${TRIP_D}/photo-settings`);
   assert.equal(res.status, 401); assert.deepEqual(await res.json(), { error: "AUTHENTICATION_REQUIRED" });
+});
+
+// ── S7: the media route ────────────────────────────────────────────────────────────────────────────────────────────────────────
+const MEDIA_ID = "ab".repeat(16);
+
+test("media: the file's bytes pass through unchanged and binary, with the trip's own key; the upstream path is built from the 32 hex characters alone", async () => {
+  const gw = await startGateway(); reset();
+  const res = await call(gw, "GET", TRIP_D, `media/${MEDIA_ID}`);
+  assert.equal(res.status, 200);
+  assert.deepEqual(Buffer.from(await res.arrayBuffer()), MEDIA_BYTES, "binary-safe: bytes that are not UTF-8 arrive intact");
+  assert.equal(res.headers.get("content-type"), "image/png");
+  assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  const [seen] = trips[TRIP_D].seen;
+  assert.equal(seen.url, `/api/internal/control-plane/chat/media/${MEDIA_ID}`);
+  assert.equal(seen.key, derive(TRIP_D));
+  assert.equal(seen.tripId, TRIP_D);
+  assert.notEqual(seen.key, EXCHANGE, "the control-plane key is never sent to a trip");
+});
+
+test("media: no key, a wrong key and an unknown trip are refused with NO body; a site that refuses the key or the trip id is the same refusal", async () => {
+  const gw = await startGateway(); reset();
+  const noKey = await call(gw, "GET", TRIP_D, `media/${MEDIA_ID}`, undefined, { key: null });
+  assert.equal(noKey.status, 401); assert.equal(await noKey.text(), "");
+  const wrong = await call(gw, "GET", TRIP_D, `media/${MEDIA_ID}`, undefined, { key: "nope" });
+  assert.equal(wrong.status, 401); assert.equal(await wrong.text(), "");
+  const unknown = await call(gw, "GET", TRIP_UNKNOWN, `media/${MEDIA_ID}`);
+  assert.equal(unknown.status, 404); assert.equal(await unknown.text(), "");
+  const malformed = await call(gw, "GET", "not-a-trip", `media/${MEDIA_ID}`);
+  assert.equal(malformed.status, 404); assert.equal(await malformed.text(), "");
+  const refused = await call(gw, "GET", TRIP_REFUSE, `media/${MEDIA_ID}`);
+  assert.equal(refused.status, 403); assert.equal(await refused.text(), "");
+  assert.equal(trips[TRIP_D].seen.length, 0, "nothing reached the trip for a refused caller");
+});
+
+test("media: a redirect is never followed; a file over 25 MB is a 502 and is not passed on; a slow site is a 504 with no body", async () => {
+  const gw = await startGateway({ RUNTIME_CHAT_MEDIA_TIMEOUT_MS: "400" }); reset();
+  const redirect = await call(gw, "GET", TRIP_R, `media/${MEDIA_ID}`);
+  assert.equal(redirect.status, 502); assert.deepEqual(await redirect.json(), { error: "UPSTREAM_REDIRECT" });
+  const big = await call(gw, "GET", TRIP_MBIG, `media/${MEDIA_ID}`);
+  assert.equal(big.status, 502); assert.deepEqual(await big.json(), { error: "UPSTREAM_BODY_TOO_LARGE" });
+  const slow = await call(gw, "GET", TRIP_SLOW, `media/${MEDIA_ID}`);
+  assert.equal(slow.status, 504); assert.equal(await slow.text(), "");
+});
+
+test("media: a content type that is not a plain mime type becomes octet-stream; the site's own JSON answers (409) pass through", async () => {
+  const gw = await startGateway(); reset();
+  const odd = await call(gw, "GET", TRIP_MTYPE, `media/${MEDIA_ID}`);
+  assert.equal(odd.status, 200);
+  assert.equal(odd.headers.get("content-type"), "application/octet-stream");
+  assert.equal(odd.headers.get("x-content-type-options"), "nosniff");
+  const off = fakeTrip(derive("trip_mediaoffmediaoff1"), "feature-off");
+  trips.trip_mediaoffmediaoff1 = { seen: off.seen, server: off.server, origin: await listen(off.server) };
+  const res = await call(gw, "GET", "trip_mediaoffmediaoff1", `media/${MEDIA_ID}`);
+  assert.equal(res.status, 409); assert.deepEqual(await res.json(), { error: "feature_off" });
+});
+
+test("ack: read_attachments goes through to the site beside seq, and nothing else does", async () => {
+  const gw = await startGateway(); reset();
+  const res = await call(gw, "POST", TRIP_D, "ack", { seq: 4, read_attachments: [MEDIA_ID] });
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(trips[TRIP_D].seen[0].body), { tripId: TRIP_D, seq: 4, read_attachments: [MEDIA_ID] });
+  const extra = await call(gw, "POST", TRIP_D, "ack", { seq: 4, read_attachments: [], location: { lat: 1 } });
+  assert.equal(extra.status, 400);
+  const big = await call(gw, "POST", TRIP_D, "ack", { seq: 4, read_attachments: ["x".repeat(3000)] });
+  assert.equal(big.status, 413);
 });

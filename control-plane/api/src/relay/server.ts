@@ -747,6 +747,8 @@ async function main(): Promise<void> {
         connector,
         groupContext,
         switchOn: webChatSwitchOn(runtime.db, log),
+        // Files a member attaches reach the companion through the same media plane as WhatsApp and Telegram (S7).
+        media: { store: mediaStore, baseUrl: mediaBaseUrl, log },
         log,
       });
       stopWebChat = () => loop.stop();

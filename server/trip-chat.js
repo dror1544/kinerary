@@ -22,11 +22,21 @@
 // only then. The tokens leave the text; what is stored is the text without them and the blocks beside it. A member's text is never
 // parsed, so a member cannot make a card, and a block is read back through the registry again before it is served.
 //
+// Attachments (S7) and the phone's location (S11) are in the section marked S7/S11 at the end of this file and in the routes
+// marked the same way. A file is stored under DATA_DIR/chat-attachments/<id> and is served only through a route that applies the
+// message's audience; it stays as long as its message does (D7: no job removes it by age; only an upload no message ever claimed is
+// swept). A location lives in its own table, `chat_locations`, which no member query selects: the only reader is the relay's
+// `pending`, for the sender's own addressed row, and a sweep removes it 24 hours after it was taken (D9).
+//
 // The author of a message is `req.user.username`. Nothing else in a request body is trusted: not the author, the kind,
 // the audience, the delivery state or the blocks. Text is stored exactly as written and served as JSON; a client must
 // render it as text.
 
 const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const multer = require('multer');
 const { parseBlocks, isValidBlock } = require('../shared/chat-blocks');
 
 const TEXT_MAX = 4000;
@@ -70,6 +80,20 @@ const CHAT_MIGRATIONS = Object.freeze([
   // one row. It is never served to a member.
   Object.freeze({ version: 2, up: (db) => db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS chat_messages_companion_request
     ON chat_messages (client_nonce) WHERE author_kind = 'companion' AND client_nonce IS NOT NULL`) }),
+  // v3 (S7/S11): who uploaded a file (a message may claim only its own member's uploads), and the phone's location in a table of its own
+  // so that no `SELECT * FROM chat_messages` a member route runs can ever carry it. Neither table is on the live-update map.
+  Object.freeze({ version: 3, up: (db) => db.exec(`
+    ALTER TABLE chat_attachments ADD COLUMN owner TEXT;
+    CREATE INDEX IF NOT EXISTS chat_attachments_message ON chat_attachments (message_seq);
+    CREATE TABLE IF NOT EXISTS chat_locations (
+      message_seq INTEGER PRIMARY KEY REFERENCES chat_messages (seq),
+      lat REAL NOT NULL,
+      lng REAL NOT NULL,
+      accuracy_m INTEGER,
+      taken_at TEXT NOT NULL,
+      received_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS chat_locations_taken_at ON chat_locations (taken_at);`) }),
 ]);
 
 function createSchema(db, { migrations = CHAT_MIGRATIONS } = {}) {
@@ -147,6 +171,170 @@ function createVersionOne(db) {
   `);
 }
 
+// ── S7/S11: attachments and the phone's location ──────────────────────────────────────────────────────────────────────────────
+const ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024; // AC-25, and the relay's MEDIA_MAX_BYTES
+const ATTACHMENTS_PER_MESSAGE = 10;
+const ATTACHMENT_ID = /^[0-9a-f]{32}$/;
+const UPLOAD_LIMIT = 20; // per member per minute
+const UPLOAD_UNCLAIMED_MAX = 20; // uploads one member holds that no message has claimed yet
+// A message may claim an upload its own author made in this window. An upload nobody claimed is removed after ORPHAN_AGE_MS. That is
+// the ONLY thing the sweep removes (D7, AC-27a): a file a message holds is never touched by age.
+const ATTACHMENT_CLAIM_WINDOW_MS = 30 * 60_000;
+const ATTACHMENT_ORPHAN_AGE_MS = 60 * 60_000;
+// D9 / AC-39 / AC-42.
+const LOCATION_KEEP_MS = 24 * 60 * 60_000;
+const LOCATION_FIX_MAX_AGE_MS = 2 * 60_000 + 30_000; // two minutes, and the time a request takes to arrive
+const LOCATION_FUTURE_SKEW_MS = 60_000;
+const SWEEP_EVERY_MS = 10 * 60_000;
+
+const startsWith = (bytes, signature, at = 0) => bytes.length >= at + signature.length && signature.every((b, i) => bytes[at + i] === b);
+const ascii = (bytes, from, to) => bytes.subarray(from, to).toString('latin1');
+const OFFICE_ZIP = {
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.odt': 'application/vnd.oasis.opendocument.text',
+  '.ods': 'application/vnd.oasis.opendocument.spreadsheet',
+};
+const OFFICE_OLE = { '.doc': 'application/msword', '.xls': 'application/vnd.ms-excel', '.ppt': 'application/vnd.ms-powerpoint' };
+const TEXT_EXTENSIONS = new Set(['.txt', '.csv', '.md']);
+// What a browser may draw inline from the member route: raster images only. SVG and HTML never get here (they sniff as nothing).
+const INLINE_MIMES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
+const CANONICAL_EXTENSIONS = { 'image/jpeg': ['.jpg', '.jpeg'], 'image/png': ['.png'], 'image/gif': ['.gif'], 'image/webp': ['.webp'], 'image/heic': ['.heic', '.heif'], 'application/pdf': ['.pdf'] };
+
+// What a file IS, from its bytes. The mime the browser sent and the name it was given are never believed: a file is accepted only if
+// its own signature says it is a picture, a PDF, an office document or plain text, and the type served later is the one found here.
+function sniffAttachment(bytes, extension) {
+  if (startsWith(bytes, [0xff, 0xd8, 0xff])) return 'image/jpeg';
+  if (startsWith(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return 'image/png';
+  if (ascii(bytes, 0, 6) === 'GIF87a' || ascii(bytes, 0, 6) === 'GIF89a') return 'image/gif';
+  if (ascii(bytes, 0, 4) === 'RIFF' && ascii(bytes, 8, 12) === 'WEBP') return 'image/webp';
+  if (ascii(bytes, 4, 8) === 'ftyp' && ['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'mif1', 'msf1'].includes(ascii(bytes, 8, 12))) return 'image/heic';
+  if (ascii(bytes, 0, 5) === '%PDF-') return 'application/pdf';
+  if (startsWith(bytes, [0x50, 0x4b, 0x03, 0x04])) return OFFICE_ZIP[extension] || null; // a bare .zip is not a document
+  if (startsWith(bytes, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])) return OFFICE_OLE[extension] || null;
+  if (TEXT_EXTENSIONS.has(extension) && bytes.length > 0 && !bytes.includes(0)) {
+    try { new TextDecoder('utf-8', { fatal: true }).decode(bytes); return 'text/plain'; } catch { return null; }
+  }
+  return null;
+}
+
+// A name a person typed, made safe to store and to put in a header: no path, no control or direction characters, no leading dot, a
+// bounded length, and an extension that agrees with what the file turned out to be.
+function cleanFilename(raw, mime) {
+  let name = String(raw ?? '');
+  // multer reads a header as latin1; a name in Hebrew arrives as bytes read that way and is read back as UTF-8 here.
+  const utf8 = Buffer.from(name, 'latin1').toString('utf8');
+  if (!utf8.includes('�')) name = utf8;
+  name = name.replace(/\\/g, '/').split('/').pop() ?? '';
+  name = name.replace(/[\u0000-\u001f\u007f-\u009f‎‏‪-‮⁦-⁩<>:"|?*]/g, '').replace(/^[.\s]+/, '').trim();
+  const ext = path.extname(name).toLowerCase();
+  const canonical = CANONICAL_EXTENSIONS[mime];
+  if (canonical && !canonical.includes(ext)) name = `${ext ? name.slice(0, -ext.length) : name}${canonical[0]}`;
+  if (!name || name === ext) name = `file${ext || (canonical ? canonical[0] : '')}`;
+  if (name.length > 120) {
+    // By code point, never through the middle of a surrogate pair: a lone half cannot be percent-encoded for a header.
+    const keep = path.extname(name).slice(0, 12);
+    name = `${Array.from(name.slice(0, name.length - keep.length)).slice(0, 120 - keep.length).join('')}${keep}`;
+  }
+  return name.toWellFormed();
+}
+
+// The phone's location as the browser sends it (D9). Returns the rounded record and the fix time, or null for anything that is not
+// exactly four finite, in-range fields: a location is never half-stored.
+function readLocation(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (Object.keys(value).some((k) => !['lat', 'lng', 'accuracy_m', 'taken_at'].includes(k))) return null;
+  const { lat, lng, accuracy_m: accuracy, taken_at: takenAt } = value;
+  if (typeof lat !== 'number' || !Number.isFinite(lat) || lat < -90 || lat > 90) return null;
+  if (typeof lng !== 'number' || !Number.isFinite(lng) || lng < -180 || lng > 180) return null;
+  if (typeof accuracy !== 'number' || !Number.isFinite(accuracy) || accuracy < 0 || accuracy > 100_000) return null;
+  if (typeof takenAt !== 'string' || takenAt.length > 40) return null;
+  const takenMs = Date.parse(takenAt);
+  if (!Number.isFinite(takenMs)) return null;
+  const round3 = (n) => Math.round(n * 1000) / 1000;
+  return {
+    takenMs,
+    record: { lat: round3(lat), lng: round3(lng), accuracy_m: Math.round(accuracy), taken_at: new Date(Math.floor(takenMs / 1000) * 1000).toISOString() },
+  };
+}
+// AC-39: a fix at most two minutes old when the message was sent (a few seconds more for the request to arrive), and not from the future.
+const fixIsFresh = (takenMs, now) => now - takenMs <= LOCATION_FIX_MAX_AGE_MS && takenMs - now <= LOCATION_FUTURE_SKEW_MS;
+
+// A location is kept 24 hours from the EARLIER of the time the fix says it was taken and the time it arrived, so a clock that lies
+// cannot make it outlive the day.
+function sweepLocations(db, now = Date.now()) {
+  const cut = new Date(now - LOCATION_KEEP_MS).toISOString();
+  return db.prepare('DELETE FROM chat_locations WHERE taken_at < ? OR received_at < ?').run(cut, cut).changes;
+}
+
+// The only removal by age in the chat: an upload that no message claimed within the hour (its sender never sent the message), and a
+// stored file with no row (a crash between the write and the insert). A file a message holds is not selected here (D7, AC-27a).
+function sweepUploads(db, dir, now = Date.now()) {
+  const cut = new Date(now - ATTACHMENT_ORPHAN_AGE_MS).toISOString();
+  let removed = 0;
+  for (const row of db.prepare('SELECT id FROM chat_attachments WHERE message_seq IS NULL AND created_at < ?').all(cut)) {
+    db.prepare('DELETE FROM chat_attachments WHERE id = ? AND message_seq IS NULL').run(row.id);
+    try { fs.unlinkSync(path.join(dir, row.id)); } catch { /* already gone */ }
+    removed += 1;
+  }
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { /* no directory yet */ }
+  for (const name of names) {
+    if (!ATTACHMENT_ID.test(name) || db.prepare('SELECT 1 FROM chat_attachments WHERE id = ?').get(name)) continue;
+    try {
+      if (now - fs.statSync(path.join(dir, name)).mtimeMs > ATTACHMENT_ORPHAN_AGE_MS) { fs.unlinkSync(path.join(dir, name)); removed += 1; }
+    } catch { /* gone meanwhile */ }
+  }
+  return removed;
+}
+
+const sweepChat = (db, dir, now = Date.now()) => ({ locations: sweepLocations(db, now), uploads: sweepUploads(db, dir, now) });
+
+// An attachment id list from a request body: absent is none, anything that is not a short list of ids is not a list.
+function readAttachmentIds(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > ATTACHMENTS_PER_MESSAGE) return null;
+  if (!value.every((id) => typeof id === 'string' && ATTACHMENT_ID.test(id)) || new Set(value).size !== value.length) return null;
+  return value;
+}
+
+// A per-key sliding window (the members' message limiter's shape, for uploads).
+function windowLimiter(limit, windowMs) {
+  const seen = new Map();
+  return (key, now) => {
+    const stamps = (seen.get(key) || []).filter((t) => now - t < windowMs);
+    if (stamps.length >= limit) { seen.set(key, stamps); return Math.max(1, Math.ceil((windowMs - (now - stamps[0])) / 1000)); }
+    stamps.push(now); seen.set(key, stamps);
+    return 0;
+  };
+}
+
+class AttachmentRefused extends Error {}
+
+// Streams a stored file. The path is the directory plus an id that came out of the table and matched ATTACHMENT_ID: no part of a
+// request is ever a path. The type is the one the bytes were sniffed as at upload; `nosniff` and a sandboxing CSP stop a browser from
+// reading it as anything else, and only a raster image is ever shown inline.
+function sendAttachment(res, dir, row) {
+  fs.stat(path.join(dir, row.id), (statError, stats) => {
+    if (statError || !stats.isFile()) return res.status(404).json({ error: 'not_found' });
+    const fallback = String(row.filename || 'file').replace(/[^\x20-\x7e]|["\\;]/g, '_');
+    // A name the table holds is encoded before anything is sent: a value that cannot be (a row written some other way) is a plain 'file'.
+    let encoded;
+    try { encoded = encodeURIComponent(String(row.filename || 'file')); } catch { encoded = 'file'; }
+    res.status(200);
+    res.setHeader('Content-Type', row.mime === 'text/plain' ? 'text/plain; charset=utf-8' : row.mime);
+    res.setHeader('Content-Length', String(stats.size));
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Content-Disposition', `${INLINE_MIMES.has(row.mime) ? 'inline' : 'attachment'}; filename="${fallback}"; filename*=UTF-8''${encoded}`);
+    const stream = fs.createReadStream(path.join(dir, row.id));
+    stream.on('error', () => res.destroy());
+    stream.pipe(res);
+  });
+}
+
 // A non-negative integer from a query string; anything else (an array from `a=1&a=2`, an object from `a[b]=1`, a float,
 // a sign, an exponent) is not a number.
 function queryInt(value, { min = 0 } = {}) {
@@ -177,8 +365,15 @@ function refusingWithoutBody(internal) {
 
 // deps: db, authRequired, internal (controlPlaneAuth.internal), featureOn, isOrganizer(req) -> boolean (server.js builds it from
 // the logic organizerSession uses).
-function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganizer }) {
+function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganizer, attachmentsDir }) {
   if (typeof internal !== 'function') throw new Error('trip-chat: the relay routes need controlPlaneAuth.internal');
+  // S7: where uploaded files live. Not optional: without it a member could post a file nothing could store.
+  if (typeof attachmentsDir !== 'string' || !path.isAbsolute(attachmentsDir)) throw new Error('trip-chat: attachments need an absolute attachmentsDir');
+  fs.mkdirSync(attachmentsDir, { recursive: true });
+  // S7/S11: once at boot and then every ten minutes. Locations older than a day and uploads nobody claimed; nothing a message holds.
+  const sweep = () => { try { sweepChat(db, attachmentsDir); } catch (err) { console.error(`trip-chat: sweep failed: ${err.code || err.name}`); } };
+  sweep();
+  setInterval(sweep, SWEEP_EVERY_MS).unref();
   const recent = new Map(); // username -> timestamps of accepted messages in the window
   const waiters = new Set(); // long-polls held open: woken by a member's message
   const wake = () => { for (const check of [...waiters]) check(); };
@@ -213,7 +408,13 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
       blocks, addressed: row.addressed, relay_state: row.relay_state, created_at: row.created_at,
     };
     if (organizer) out.audience = row.audience;
+    out.attachments = attachmentsOf(row.seq); // S7: descriptors only; the bytes are behind GET /attachments/:id
     return out;
+  }
+  // S7. A member row's files as the member sees them. `read` is the companion having taken the file in (set by the relay's ack).
+  const attachmentsStmt = db.prepare('SELECT id, filename, mime, size, read_at FROM chat_attachments WHERE message_seq = ? ORDER BY rowid');
+  function attachmentsOf(seq) {
+    return attachmentsStmt.all(seq).map((a) => ({ id: a.id, filename: a.filename, mime: a.mime, size: a.size, read: a.read_at !== null }));
   }
 
   const unreadStmt = db.prepare(`SELECT count(*) AS n FROM chat_messages
@@ -262,9 +463,16 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     const body = req.body;
     if (body === null || typeof body !== 'object' || Array.isArray(body)) return res.status(400).json({ error: 'invalid_message' });
     const text = typeof body.text === 'string' ? body.text.trim() : '';
-    if (!text || text.length > TEXT_MAX || text.includes('\u0000')) return res.status(400).json({ error: 'invalid_message' });
+    // S7: a message may be files alone. It always has text or at least one file.
+    const attachmentIds = readAttachmentIds(body.attachments);
+    if (attachmentIds === null) return res.status(400).json({ error: 'invalid_attachments' });
+    if ((!text && !attachmentIds.length) || text.length > TEXT_MAX || text.includes('\u0000')) return res.status(400).json({ error: 'invalid_message' });
     if (body.addressed !== undefined && typeof body.addressed !== 'boolean') return res.status(400).json({ error: 'invalid_addressed' });
     const addressed = body.addressed === false ? 0 : 1;
+    // S11 (D9): the phone's location rides the member's own ADDRESSED message and nothing else. A family-only message that carries
+    // one is refused, not quietly stripped: the client must never send it, and a bug that does should be loud.
+    const location = body.location === undefined ? null : readLocation(body.location);
+    if (body.location !== undefined && (!location || !addressed)) return res.status(400).json({ error: 'invalid_location' });
     const nonce = body.client_nonce;
     if (nonce !== undefined && (typeof nonce !== 'string' || nonce.length < 1 || nonce.length > NONCE_MAX || !NONCE_PATTERN.test(nonce))) {
       return res.status(400).json({ error: 'invalid_client_nonce' });
@@ -282,14 +490,30 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     if (existing) return replay(existing);
     const wait = rateLimited(username, Date.now());
     if (wait) { res.setHeader('Retry-After', String(wait)); return res.status(429).json({ error: 'rate_limited' }); }
+    // The fix's age is judged on arrival, after a retry of a stored message was answered with the stored row.
+    if (location && !fixIsFresh(location.takenMs, Date.now())) return res.status(400).json({ error: 'invalid_location' });
     let seq;
     try {
-      seq = db.prepare(`INSERT INTO chat_messages (author_kind, author, text, addressed, audience, client_nonce, relay_state, created_at)
-        VALUES ('member', @author, @text, @addressed, 'all', @nonce, @state, @createdAt)`).run({
-        author: username, text, addressed, nonce: nonce === undefined ? null : nonce,
-        state: addressed ? 'pending' : 'local', createdAt: new Date().toISOString(),
-      }).lastInsertRowid;
+      // The message, the files it claims and its location are written together or not at all. A claim is an UPDATE that names the
+      // uploader, an unclaimed file and the claim window, and must change exactly one row each: a file of someone else's, one already
+      // in a message, one that does not exist and one that is too old all fail the same way (the caller learns nothing about which).
+      const claimAfter = new Date(Date.now() - ATTACHMENT_CLAIM_WINDOW_MS).toISOString();
+      seq = db.transaction(() => {
+        const created = db.prepare(`INSERT INTO chat_messages (author_kind, author, text, addressed, audience, client_nonce, relay_state, created_at)
+          VALUES ('member', @author, @text, @addressed, 'all', @nonce, @state, @createdAt)`).run({
+          author: username, text, addressed, nonce: nonce === undefined ? null : nonce,
+          state: addressed ? 'pending' : 'local', createdAt: new Date().toISOString(),
+        }).lastInsertRowid;
+        const claim = db.prepare('UPDATE chat_attachments SET message_seq = ? WHERE id = ? AND owner = ? AND message_seq IS NULL AND created_at >= ?');
+        for (const id of attachmentIds) if (claim.run(created, id, username, claimAfter).changes !== 1) throw new AttachmentRefused();
+        if (location) {
+          db.prepare('INSERT INTO chat_locations (message_seq, lat, lng, accuracy_m, taken_at, received_at) VALUES (?, ?, ?, ?, ?, ?)')
+            .run(created, location.record.lat, location.record.lng, location.record.accuracy_m, location.record.taken_at, new Date().toISOString());
+        }
+        return created;
+      })();
     } catch (err) {
+      if (err instanceof AttachmentRefused) return res.status(400).json({ error: 'invalid_attachments' });
       if (err && String(err.code).startsWith('SQLITE_CONSTRAINT')) { // a concurrent retry won the unique index
         const raced = findByNonce();
         if (raced) return replay(raced);
@@ -298,6 +522,55 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     }
     wake();
     res.status(201).json(toRow(db.prepare('SELECT * FROM chat_messages WHERE seq = ?').get(seq), organizer));
+  });
+
+  // ── S7: files ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  // POST /attachments   one file (multipart field `file`), up to 25 MB (AC-25). The auth, the switch and the agent refusal above ran
+  //                     before multer reads a byte. The file is stored under a random id, never under its name, and what it is comes
+  //                     from its bytes. It belongs to its uploader until a message claims it (POST /messages {attachments}).
+  // GET  /attachments/:id   the bytes, to whoever may read the message that holds the file (the audience rule), or to the uploader
+  //                     while no message holds it. Anything else, and anything that is not an id, is the same 404.
+  const uploadOne = multer({ storage: multer.memoryStorage(), limits: { fileSize: ATTACHMENT_MAX_BYTES + 1, files: 1, fields: 2, parts: 4 } }).single('file');
+  const uploadLimited = windowLimiter(UPLOAD_LIMIT, 60_000);
+  const readUpload = (req, res, next) => uploadOne(req, res, (err) => {
+    if (!err) return next();
+    if (err.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: 'file_too_large', max_bytes: ATTACHMENT_MAX_BYTES });
+    return res.status(400).json({ error: 'invalid_upload' });
+  });
+  router.post('/attachments', readUpload, (req, res) => {
+    if (!req.file || !req.file.buffer.length) return res.status(400).json({ error: 'no_file' });
+    const username = req.user.username;
+    const wait = uploadLimited(username, Date.now());
+    if (wait) { res.setHeader('Retry-After', String(wait)); return res.status(429).json({ error: 'rate_limited' }); }
+    const claimAfter = new Date(Date.now() - ATTACHMENT_CLAIM_WINDOW_MS).toISOString();
+    if (db.prepare('SELECT count(*) AS n FROM chat_attachments WHERE owner = ? AND message_seq IS NULL AND created_at >= ?').get(username, claimAfter).n >= UPLOAD_UNCLAIMED_MAX) {
+      return res.status(429).json({ error: 'too_many_unsent_files' });
+    }
+    const declared = path.extname(String(req.file.originalname || '')).toLowerCase();
+    const mime = sniffAttachment(req.file.buffer, declared);
+    if (!mime) return res.status(415).json({ error: 'unsupported_file_type' });
+    const id = crypto.randomBytes(16).toString('hex');
+    const filename = cleanFilename(req.file.originalname, mime);
+    try {
+      fs.writeFileSync(path.join(attachmentsDir, id), req.file.buffer, { flag: 'wx', mode: 0o600 });
+      db.prepare('INSERT INTO chat_attachments (id, message_seq, filename, mime, size, read_at, created_at, owner) VALUES (?, NULL, ?, ?, ?, NULL, ?, ?)')
+        .run(id, filename, mime, req.file.buffer.length, new Date().toISOString(), username);
+    } catch (err) {
+      try { fs.unlinkSync(path.join(attachmentsDir, id)); } catch { /* nothing was written */ }
+      console.error(`trip-chat: attachment not stored: ${err.code || err.name}`);
+      return res.status(500).json({ error: 'save_failed' });
+    }
+    res.status(201).json({ id, filename, mime, size: req.file.buffer.length });
+  });
+
+  router.get('/attachments/:id', (req, res) => {
+    const id = req.params.id;
+    if (!ATTACHMENT_ID.test(id)) return res.status(404).json({ error: 'not_found' });
+    const row = db.prepare(`SELECT a.id, a.message_seq, a.filename, a.mime, a.size, a.owner, m.audience
+      FROM chat_attachments a LEFT JOIN chat_messages m ON m.seq = a.message_seq WHERE a.id = ?`).get(id);
+    const allowed = row && (row.message_seq === null ? row.owner === req.user.username : (isOrganizer(req) || row.audience === 'all'));
+    if (!allowed) return res.status(404).json({ error: 'not_found' });
+    sendAttachment(res, attachmentsDir, row);
   });
 
   router.post('/read', (req, res) => {
@@ -314,7 +587,7 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
   });
 
   app.use('/api/chat', authRequired, router);
-  registerInternalRoutes(app, { db, internal, featureOn, waiters });
+  registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir });
 }
 
 // The relay's routes (S5). `req.user` does not exist here: the caller is the control plane, proved by the exchange key.
@@ -331,7 +604,7 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
 //                               Recognised tokens ([[item:<uid>]] ...) are lifted into `blocks` and leave the stored text (S8).
 //   PATCH /messages/<seq> {text}   edit a companion row (its blocks are re-read from the new text); any other row is 404.
 //   POST  /typing {seconds}     0..10; the room's typing_until moves (the `chat` live resource wakes); 0 clears.
-function registerInternalRoutes(app, { db, internal, featureOn, waiters }) {
+function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir }) {
   const router = express.Router();
   router.use((req, res, next) => {
     if (!featureOn('web_chat')) return res.status(409).json({ error: 'feature_off' });
@@ -346,8 +619,15 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters }) {
   const memberRow = (seq) => db.prepare("SELECT * FROM chat_messages WHERE seq = ? AND author_kind = 'member' AND audience = 'all'").get(seq);
   const bad = (res, error = 'invalid_request') => res.status(400).json({ error });
 
+  // S7/S11: what a pending row carries beyond its text. The files are descriptors (the bytes come from /media/<id>). The location is
+  // served for ONE kind of row only: the sender's own addressed row that is still waiting to be delivered, and only while it is under a
+  // day old. After a restart the relay re-reads old rows from seq 0; none of those gets its location again.
+  const filesStmt = db.prepare('SELECT id, filename, mime, size FROM chat_attachments WHERE message_seq = ? ORDER BY rowid');
+  const locationStmt = db.prepare('SELECT lat, lng, accuracy_m, taken_at FROM chat_locations WHERE message_seq = ? AND taken_at >= ? AND received_at >= ?');
+
   function page(after) {
     sweepExpired();
+    sweepLocations(db);
     const rows = db.prepare(`SELECT m.seq, m.author, m.text, m.addressed, m.relay_state, m.created_at, u.name, u.name_en
       FROM chat_messages m LEFT JOIN users u ON u.username = m.author
       WHERE m.author_kind = 'member' AND m.audience = 'all' AND m.seq > ? ORDER BY m.seq LIMIT ${PENDING_MAX_ROWS + 1}`).all(after);
@@ -359,6 +639,13 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters }) {
         seq: r.seq, author: r.author, display_name: r.name_en || r.name || r.author, text: r.text,
         addressed: r.addressed, relay_state: r.relay_state, created_at: r.created_at,
       };
+      const files = filesStmt.all(r.seq);
+      if (files.length) out.attachments = files;
+      if (r.addressed === 1 && r.relay_state === 'pending') {
+        const cut = new Date(Date.now() - LOCATION_KEEP_MS).toISOString();
+        const where = locationStmt.get(r.seq, cut, cut);
+        if (where) out.location = where;
+      }
       const size = Buffer.byteLength(JSON.stringify(out)) + 1;
       if (messages.length && bytes + size > PENDING_MAX_BYTES) { truncated = true; break; }
       bytes += size;
@@ -394,13 +681,22 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters }) {
   });
 
   router.post('/ack', (req, res) => {
-    const body = exactBody(req.body, ['seq']);
+    const body = exactBody(req.body, ['seq', 'read_attachments']);
     const seq = body && positiveInt(body.seq);
-    if (!seq) return bad(res);
+    // S7: the files the relay actually took in, by id. Absent means none: a file is shown as read only when the relay says it read it.
+    const read = body ? readAttachmentIds(body.read_attachments) : null;
+    if (!seq || read === null) return bad(res);
     const out = db.transaction(() => {
       sweepExpired();
       const row = memberRow(seq);
       if (!row) return null;
+      if (row.addressed === 1 && read.length) {
+        const mark = db.prepare('UPDATE chat_attachments SET read_at = ? WHERE id = ? AND message_seq = ? AND read_at IS NULL');
+        const now = new Date().toISOString();
+        const changed = read.reduce((n, id) => n + mark.run(now, id, seq).changes, 0);
+        // The attachments table is not on the live-update map: touching the message moves its change_seq, so open browsers refetch it.
+        if (changed) db.prepare('UPDATE chat_messages SET relay_state = relay_state WHERE seq = ?').run(seq);
+      }
       if (row.addressed === 1 && row.relay_state === 'pending') {
         db.prepare("UPDATE chat_messages SET relay_state = 'delivered' WHERE seq = ? AND relay_state = 'pending'").run(seq);
         return { seq, relay_state: 'delivered' };
@@ -489,8 +785,20 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters }) {
     res.json({ ok: true });
   });
 
+  // GET /media/<id>   a file's bytes for the relay (S7, AC-26). Only a file of an ADDRESSED, still-pending member row for everyone: the
+  //                    rows the relay forwards. A file of an overheard row, of an organizers-only row, of a delivered or expired row,
+  //                    an unclaimed upload and anything that is not an id are the same 404, and the relay asks only when it forwards.
+  router.get('/media/:id', (req, res) => {
+    if (!ATTACHMENT_ID.test(req.params.id)) return res.status(404).json({ error: 'not_found' });
+    sweepExpired();
+    const row = db.prepare(`SELECT a.id, a.filename, a.mime FROM chat_attachments a JOIN chat_messages m ON m.seq = a.message_seq
+      WHERE a.id = ? AND m.author_kind = 'member' AND m.audience = 'all' AND m.addressed = 1 AND m.relay_state = 'pending'`).get(req.params.id);
+    if (!row) return res.status(404).json({ error: 'not_found' });
+    sendAttachment(res, attachmentsDir, row);
+  });
+
   router.use((_req, res) => res.status(404).json({ error: 'not_found' }));
   app.use('/api/internal/control-plane/chat', refusingWithoutBody(internal), router);
 }
 
-module.exports = { CHAT_MIGRATIONS, createSchema, registerRoutes, TEXT_MAX, COMPANION_TEXT_MAX, PENDING_MAX_BYTES, PENDING_MAX_HELD, PAGE_MAX, CHANGES_MAX, POST_LIMIT };
+module.exports = { CHAT_MIGRATIONS, createSchema, registerRoutes, sweepChat, sweepLocations, sweepUploads, sniffAttachment, cleanFilename, readLocation, ATTACHMENT_MAX_BYTES, LOCATION_KEEP_MS, TEXT_MAX, COMPANION_TEXT_MAX, PENDING_MAX_BYTES, PENDING_MAX_HELD, PAGE_MAX, CHANGES_MAX, POST_LIMIT };

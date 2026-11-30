@@ -10,6 +10,9 @@
  *   - `ack` moves an addressed pending row to delivered (or reports its state), `state` makes only the moves the site allows
  *   - `messages` is idempotent on `request_id`, marks the replied-to delivered row answered; `PATCH messages/<seq>` edits companion rows only
  *   - `typing` takes 0..10
+ *   - S7: a row may carry `attachments` (descriptors, in `pending`) whose bytes are in `files`; `GET chat/media/<id>` serves a file of an
+ *     ADDRESSED, still-PENDING member row and 404s anything else (as the site does); `ack` records the `read_attachments` it was told
+ *   - S11: a row may carry a `location`, served by `pending` for an addressed pending row only
  *
  * Every request is recorded (method, path, parsed body), so a test can say what the relay asked and what it did not.
  */
@@ -27,9 +30,16 @@ export interface SiteRow {
   created_at: string;
   request_id?: string;
   reply_to?: number | null;
+  attachments?: Array<{ id: string; filename: string; mime: string; size: number }>;
+  location?: { lat: number; lng: number; accuracy_m: number; taken_at: string };
+  /** The ids the relay named in this row's ack. */
+  read?: string[];
 }
 
 export interface RecordedRequest { method: string; path: string; query: string; body: Record<string, unknown> | null; status: number }
+
+/** A file the fake site holds: its bytes and the type it would have sniffed. */
+export interface SiteFile { bytes: Buffer; mime: string }
 
 const EXPIRES_MS = 10 * 60_000;
 
@@ -43,7 +53,16 @@ export class FakeWebChatSite {
   pendingMisbehaviour: null | "truncated" | "not_json" | "server_error" | "no_routes" = null;
   /** Make `ack` answer `expired` for these seqs (the site's own sweep won the race). */
   ackAnswersExpired = new Set<number>();
+  /** Attachment bytes by id (S7). */
+  readonly files = new Map<string, SiteFile>();
+  /** Ids the media route fails for (a 502), to see the relay's handling of a file it cannot fetch. */
+  readonly mediaFails = new Set<string>();
+  /** The site predates S7: its ack refuses a field it does not know (400), as the real one did before this slice. */
+  oldAck = false;
+  /** A misbehaving site that serves a location on rows it should not (the relay must not use it). */
+  serveLocationAlways = false;
   private nextSeq = 1;
+  private nextFile = 1;
   private server: Server | null = null;
   private waiters = new Set<() => void>();
   origin = "";
@@ -65,13 +84,21 @@ export class FakeWebChatSite {
   }
 
   /** A member writes. */
-  post(author: string, text: string, options: { addressed?: boolean; ageMs?: number; state?: SiteRow["relay_state"]; displayName?: string } = {}): SiteRow {
+  post(author: string, text: string, options: { addressed?: boolean; ageMs?: number; state?: SiteRow["relay_state"]; displayName?: string; files?: Array<{ name: string; bytes: Buffer; mime: string }>; location?: SiteRow["location"] } = {}): SiteRow {
     const addressed = options.addressed === false ? 0 : 1;
     const row: SiteRow = {
       seq: this.nextSeq++, author_kind: "member", author, display_name: options.displayName ?? author[0]!.toUpperCase() + author.slice(1), text, addressed,
       relay_state: options.state ?? (addressed ? "pending" : "local"),
       created_at: new Date(Date.now() - (options.ageMs ?? 0)).toISOString(),
     };
+    if (options.files?.length) {
+      row.attachments = options.files.map((f, i) => {
+        const id = (this.nextFile++).toString(16).padStart(30, "0") + i.toString(16).padStart(2, "0");
+        this.files.set(id, { bytes: f.bytes, mime: f.mime });
+        return { id, filename: f.name, mime: f.mime, size: f.bytes.length };
+      });
+    }
+    if (options.location) row.location = options.location;
     this.rows.push(row);
     for (const wake of this.waiters) wake();
     return row;
@@ -119,12 +146,27 @@ export class FakeWebChatSite {
     if (rest === "pending" && req.method === "GET") return this.pending(url, finish, res, record);
     if (!this.featureOn) return finish(409, { error: "feature_off" });
 
+    const media = req.method === "GET" && /^media\/([0-9a-f]{32})$/.exec(rest);
+    if (media) {
+      this.sweep();
+      const id = media[1]!;
+      const file = this.files.get(id);
+      const row = this.rows.find((r) => r.attachments?.some((a) => a.id === id));
+      if (!file || !row || row.author_kind !== "member" || row.addressed !== 1 || row.relay_state !== "pending") return finish(404, { error: "not_found" });
+      if (this.mediaFails.has(id)) return finish(502, { error: "UPSTREAM_ERROR" });
+      record.status = 200;
+      res.writeHead(200, { "content-type": file.mime, "content-length": file.bytes.length });
+      res.end(file.bytes);
+      return;
+    }
     if (req.method === "POST" && rest === "ack") {
       this.sweep();
+      if (this.oldAck && body && Object.keys(body).some((k) => k !== "tripId" && k !== "seq")) return finish(400, { error: "invalid_request" });
       const seq = Number(body?.seq);
       const row = this.rows.find((r) => r.seq === seq && r.author_kind === "member");
       if (!row) return finish(404, { error: "not_found" });
       if (this.ackAnswersExpired.has(seq)) { row.relay_state = "expired"; return finish(200, { seq, relay_state: "expired" }); }
+      if (Array.isArray(body?.read_attachments)) row.read = [...(row.read ?? []), ...(body.read_attachments as string[])];
       if (row.addressed === 1 && row.relay_state === "pending") row.relay_state = "delivered";
       return finish(200, { seq, relay_state: row.relay_state });
     }
@@ -198,7 +240,11 @@ export class FakeWebChatSite {
       if (rows.length || Date.now() >= deadline) {
         done = true; this.waiters.delete(check);
         if (this.misbehave(finish, res, record)) return;
-        const messages = rows.map((r) => ({ seq: r.seq, author: r.author, display_name: r.display_name, text: r.text, addressed: r.addressed, relay_state: r.relay_state, created_at: r.created_at }));
+        const messages = rows.map((r) => ({
+          seq: r.seq, author: r.author, display_name: r.display_name, text: r.text, addressed: r.addressed, relay_state: r.relay_state, created_at: r.created_at,
+          ...(r.attachments ? { attachments: r.attachments } : {}),
+          ...(r.location && (this.serveLocationAlways || (r.addressed === 1 && r.relay_state === "pending")) ? { location: r.location } : {}),
+        }));
         finish(200, { messages, cursor: messages.length ? messages[messages.length - 1]!.seq : after, has_more: false });
       }
     };
