@@ -42,6 +42,7 @@ const PENDING_MAX_ROWS = 50;
 // while rows wait.
 const PENDING_MAX_BYTES = 200_000;
 const PENDING_WAIT_MAX_SECONDS = 25;
+const PENDING_MAX_HELD = 8;
 const PENDING_POLL_MS = 2000; // the fallback re-check while a long-poll is held (a write by anything but this process)
 // AC-21: an addressed message nobody picked up within this long is never delivered. Stale answers to a question asked ten
 // minutes ago would read as the companion ignoring what was said since.
@@ -59,7 +60,12 @@ const RELAY_STATES = ['pending', 'delivered', 'answered', 'unanswered', 'expired
 // the audience default stayed 'all' on a database first created before the fail-safe fix). So the statements below are
 // version 1 and FROZEN. A later change is a new entry in CHAT_MIGRATIONS: { version, up(db) }, applied once, in order,
 // in one transaction, and recorded in chat_schema_version.
-const CHAT_MIGRATIONS = Object.freeze([]);
+const CHAT_MIGRATIONS = Object.freeze([
+  // v2 (S5): the companion's request id lives in client_nonce and is unique among companion rows, so a retried send stores
+  // one row. It is never served to a member.
+  Object.freeze({ version: 2, up: (db) => db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS chat_messages_companion_request
+    ON chat_messages (client_nonce) WHERE author_kind = 'companion' AND client_nonce IS NOT NULL`) }),
+]);
 
 function createSchema(db, { migrations = CHAT_MIGRATIONS } = {}) {
   createVersionOne(db);
@@ -104,10 +110,6 @@ function createVersionOne(db) {
     -- One stored message per member and nonce. Scoped to member rows: a companion or system row never blocks a member's nonce.
     CREATE UNIQUE INDEX IF NOT EXISTS chat_messages_member_nonce ON chat_messages (author, client_nonce)
       WHERE author_kind = 'member' AND client_nonce IS NOT NULL;
-    -- The companion's request id lives in the same column and is unique among companion rows (a retried send stores one row).
-    -- It is never served to a member.
-    CREATE UNIQUE INDEX IF NOT EXISTS chat_messages_companion_request ON chat_messages (client_nonce)
-      WHERE author_kind = 'companion' AND client_nonce IS NOT NULL;
     CREATE INDEX IF NOT EXISTS chat_messages_change_seq ON chat_messages (change_seq);
 
     CREATE TABLE IF NOT EXISTS chat_attachments (
@@ -323,9 +325,11 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters }) {
   });
 
   const sweepExpired = () => db.prepare(`UPDATE chat_messages SET relay_state = 'expired'
-    WHERE author_kind = 'member' AND addressed = 1 AND relay_state = 'pending' AND created_at < ?`)
+    WHERE author_kind = 'member' AND audience = 'all' AND addressed = 1 AND relay_state = 'pending' AND created_at < ?`)
     .run(new Date(Date.now() - PENDING_EXPIRES_MS).toISOString());
-  const memberRow = (seq) => db.prepare("SELECT * FROM chat_messages WHERE seq = ? AND author_kind = 'member'").get(seq);
+  // Only rows `pending` could have served: a member row for everyone. An organizers-only row does not exist for the relay
+  // (boundary review of S5, F2: ack, state and reply_to_seq must not touch it or confirm that it exists).
+  const memberRow = (seq) => db.prepare("SELECT * FROM chat_messages WHERE seq = ? AND author_kind = 'member' AND audience = 'all'").get(seq);
   const bad = (res, error = 'invalid_request') => res.status(400).json({ error });
 
   function page(after) {
@@ -353,6 +357,8 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters }) {
     const after = req.query.after === undefined ? 0 : queryInt(req.query.after);
     const wait = req.query.wait === undefined ? 0 : queryInt(req.query.wait);
     if (after === null || wait === null || wait > PENDING_WAIT_MAX_SECONDS) return bad(res);
+    // At most PENDING_MAX_HELD polls held at once (boundary review of S5, F3). The relay holds one per trip; more is a fault.
+    if (wait > 0 && waiters.size >= PENDING_MAX_HELD) { res.setHeader('Retry-After', '5'); return res.status(429).json({ error: 'too_many_polls' }); }
     const deadline = Date.now() + wait * 1000;
     let finished = false; let deadlineTimer = null; let pollTimer = null;
     const finish = () => {
@@ -467,4 +473,4 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters }) {
   app.use('/api/internal/control-plane/chat', refusingWithoutBody(internal), router);
 }
 
-module.exports = { CHAT_MIGRATIONS, createSchema, registerRoutes, TEXT_MAX, COMPANION_TEXT_MAX, PENDING_MAX_BYTES, PAGE_MAX, CHANGES_MAX, POST_LIMIT };
+module.exports = { CHAT_MIGRATIONS, createSchema, registerRoutes, TEXT_MAX, COMPANION_TEXT_MAX, PENDING_MAX_BYTES, PENDING_MAX_HELD, PAGE_MAX, CHANGES_MAX, POST_LIMIT };

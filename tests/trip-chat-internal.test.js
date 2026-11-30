@@ -316,6 +316,18 @@ describe('web_chat ON', () => {
       assert.ok(took < 1500, `woke after ${took} ms`);
     });
 
+    // Boundary review of S5, F3: the held long-polls are capped; the relay holds one per trip.
+    test('at most PENDING_MAX_HELD long-polls are held; one more answers 429 at once; a short poll still works', async () => {
+      const { PENDING_MAX_HELD } = require('../server/trip-chat.js');
+      const d = t.db(); const top = Number(d.prepare('SELECT COALESCE(MAX(seq),0) m FROM chat_messages').get().m); d.close();
+      const held = Array.from({ length: PENDING_MAX_HELD }, () => t.pending(`?after=${top}&wait=3`));
+      await sleep(300);
+      const extra = await t.pending(`?after=${top}&wait=3`);
+      assert.equal(extra.status, 429);
+      assert.equal((await t.pending(`?after=${top}&wait=0`)).status, 200, 'a poll that does not hold is never refused');
+      for (const r of await Promise.all(held)) assert.equal(r.status, 200);
+    });
+
     test('a client that goes away leaves no waiter behind (the next poll still works)', async () => {
       const d = t.db(); const top = Number(d.prepare('SELECT COALESCE(MAX(seq),0) m FROM chat_messages').get().m); d.close();
       const controller = new AbortController();
@@ -354,6 +366,22 @@ describe('web_chat ON', () => {
         assert.equal((await t.ack(companion)).status, 404);
         assert.equal((await t.ack(99999999)).status, 404);
         assert.equal(stateOf(d, companion), 'local');
+      } finally { d.close(); }
+    });
+
+    // Boundary review of S5, F2: a row pending never served does not exist for the relay.
+    test('an organizers-only member row: ack, state and reply_to_seq answer as if it did not exist, and change nothing', async () => {
+      const d = t.db();
+      try {
+        const hidden = insertMember(d, 'bob', 'ORGANIZERS ONLY', { audience: 'organizers' });
+        assert.equal((await t.ack(hidden)).status, 404);
+        assert.equal((await t.state(hidden, 'expired')).status, 404);
+        const reply = await t.say({ text: 'a reply', request_id: 'f2-reply', reply_to_seq: hidden });
+        assert.equal(reply.status, 404);
+        assert.equal(stateOf(d, hidden), 'pending');
+        d.prepare("UPDATE chat_messages SET created_at = ? WHERE seq = ?").run(new Date(Date.now() - 11 * 60_000).toISOString(), hidden);
+        await t.ack(insertMember(d, 'bob', 'sweep trigger'));
+        assert.equal(stateOf(d, hidden), 'pending', 'the expiry sweep leaves an organizers-only row alone');
       } finally { d.close(); }
     });
 
