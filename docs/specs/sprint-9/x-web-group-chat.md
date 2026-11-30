@@ -53,6 +53,13 @@ A trip's travellers reach the companion through Telegram or WhatsApp. The site's
     plan, not with Dad's position.
   - **Kept 24 hours**, then removed from the message.
 
+- **D10 Location history is kept** (Dror, 2026-11-30: "It is fine to keep location history so in the future when
+  creating a memory album or video to share. This is aligned with the product roadmap strategy."). This narrows D9's
+  "kept 24 hours" to the trip site's own `chat_locations` table, which still sweeps at 24 hours. A location that reached
+  the companion's shared session, and the GPS data inside uploaded photos, are kept with the trip; photos are stored
+  byte-for-byte as uploaded. What does not change: one member's coordinates are never posted into the room for the other
+  members, and one member's location is never told to another (D9).
+
 ## Behaviour
 
 - A signed-in member sees one chat button on every page of the site. It shows the count of
@@ -217,7 +224,7 @@ S11 (after S6 and S8)
   live request and response for a second member and for an organizer.
 - AC-41 The relay adds the sender's location to the companion's turn as one context line, and
   only for that sender's own addressed message.
-- AC-42 A location is removed from its message 24 hours after it was taken.
+- AC-42 A location is removed from its message 24 hours after it was taken (the site's table; see D10 for what is kept).
 - AC-43 The companion's prompt says: use the location for "near me" questions; never write
   coordinates into the room; never tell one member where another is.
 
