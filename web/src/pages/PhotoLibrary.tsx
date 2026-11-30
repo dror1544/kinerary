@@ -64,9 +64,17 @@ function sentenceFor(code: string, detail: { permission?: string; field?: string
 type GoogleReturn = { kind: "connected" | "error"; text: string };
 function googleErrorSentence(code: string): string {
   switch (code) {
+    case "access_denied":
     case "google_denied": return "You did not allow Kinerary to use Google Photos, so nothing was connected. You can try again whenever you like.";
     case "state_invalid": return "That Google sign-in expired or was already used. Start again from Connect Google Photos.";
+    case "google_refused":
+    case "code_rejected":
+    case "exchange_failed":
     case "token_exchange_failed": return "Google did not finish connecting. Please try again.";
+    case "no_refresh_token": return "Google did not give Kinerary lasting access. Try again and allow everything it asks for.";
+    case "scope_missing": return "Kinerary needs all three permissions it asked for. Try again and leave them all ticked.";
+    case "not_signed_in": return "Sign in first, then try connecting Google Photos again.";
+    case "not_configured":
     case "google_not_configured": return "Google Photos is not set up on this site yet.";
     case "rate_limited": return "Too many attempts. Please wait a minute and try again.";
     default: return "Google Photos could not be connected. Please try again.";

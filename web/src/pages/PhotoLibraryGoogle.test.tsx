@@ -243,6 +243,15 @@ describe("The return from Google (#699 S3b)", () => {
     ["token_exchange_failed", /^Google did not finish connecting/],
     ["google_not_configured", /^Google Photos is not set up on this site yet/],
     ["rate_limited", /^Too many attempts/],
+    // The codes the control plane actually sends (S3a): each has its own plain sentence, never the raw code.
+    ["access_denied", /^You did not allow Kinerary to use Google Photos/],
+    ["google_refused", /^Google did not finish connecting/],
+    ["code_rejected", /^Google did not finish connecting/],
+    ["exchange_failed", /^Google did not finish connecting/],
+    ["no_refresh_token", /^Google did not give Kinerary lasting access/],
+    ["scope_missing", /^Kinerary needs all three permissions/],
+    ["not_signed_in", /^Sign in first/],
+    ["not_configured", /^Google Photos is not set up on this site yet/],
     ["something_new", /^Google Photos could not be connected\. Please try again\.$/],
   ])("5. ?photo=google_error&code=%s: one plain sentence in a status line, the raw code never shown, the query removed", async (code, sentence) => {
     mount({ path: `/trips?photo=google_error&code=${code}` });
