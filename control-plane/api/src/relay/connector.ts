@@ -40,6 +40,7 @@ import {
   type ScopeRoute,
 } from "./outbound-scope.js";
 import { ExplicitTurns, silenceVerdict } from "./stay-silent.js";
+import { toWebText } from "./web/text.js";
 import { isHermesResetBanner, PendingResets, resetAcknowledgement, SESSION_RESET_WIRE_TEXT } from "./start-fresh.js";
 import {
   decodeFrame,
@@ -694,7 +695,10 @@ export class RelayConnector {
         // renewed and the "?" window is neither opened nor cleared, because the
         // companion said nothing. Booleans only in the log.
         const verdict = silenceVerdict(action.content);
-        if (verdict.kind === "silent") {
+        // The room shows toWebText(content), which undoes MarkdownV2 escapes, so an escaped sentinel would pass the check
+        // on the raw text and appear clean in the room. Check what the room will show too (boundary review of S6, Low 1).
+        const webVerdict = web ? silenceVerdict(toWebText(action.content)) : null;
+        if (verdict.kind === "silent" || webVerdict?.kind === "silent") {
           this.log(structuredLog("info", "trip_bot.companion_stayed_silent", { silent: true }));
           // WhatsApp keeps "typing..." up until it is switched off or expires (~25 s), unlike
           // Telegram's 5 s: the companion's own typing would hang over a reply that never comes.
@@ -742,7 +746,9 @@ export class RelayConnector {
           return { success: true };
         }
 
-        const leak = detectInternalLeak(content);
+        const rawLeak = detectInternalLeak(content);
+        // As above: on the web path also check the text the room will show (boundary review of S6, Low 1).
+        const leak = web && !rawLeak.leaks ? detectInternalLeak(toWebText(content)) : rawLeak;
         if (leak.leaks) {
           this.log(structuredLog("warn", "relay.internal_leak_suppressed", {
             matched: leak.term ?? "",
