@@ -248,7 +248,8 @@ export function resolveAction(block: ChatBlock, data: ChatData): ResolvedAction 
         return href ? { kind: "link", label, href, external: true } : null;
       }
       // A booking navigates only to a place it stores: its own link or its place's, never a search made up from its name.
-      const asItem: NavItem = { location_url: booking!.location_url || booking!.place?.maps_url, waze_url: booking!.place?.waze_url };
+      // The first stored link that is usable, so an unusable location_url does not hide a good place link (S8 review).
+      const asItem: NavItem = { location_url: safeExternalUrl(booking!.location_url) || safeExternalUrl(booking!.place?.maps_url) || undefined, waze_url: booking!.place?.waze_url };
       if (!safeExternalUrl(asItem.location_url) && !safeExternalUrl(asItem.waze_url)) return null;
       const href = navUrlFor(asItem, booking!.name, undefined, data.navApp);
       return href ? { kind: "link", label, href, external: true } : null;

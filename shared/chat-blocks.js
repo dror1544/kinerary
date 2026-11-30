@@ -156,4 +156,31 @@ function hashFor(block) {
   return `#/bookings/${place.id}`;
 }
 
-module.exports = { MAX_BLOCKS, TARGET_TYPES, ACTIONS, scanTokens, parseBlocks, isValidBlock, hashFor, validDate };
+/**
+ * A fresh copy of a valid block with only the registry's keys, or null (boundary review of S8, L1). What is served is always
+ * rebuilt from these keys, so a value that reached the column some other way cannot carry extra properties out.
+ */
+function canonicalBlock(block) {
+  if (!isValidBlock(block)) return null;
+  if (block.type === 'action') {
+    return { type: 'action', action: block.action, id: block.id, target: { type: block.target.type, id: block.target.id } };
+  }
+  return { type: block.type, id: block.id };
+}
+
+/** Stored blocks as served: canonical, each once, at most MAX_BLOCKS. Anything else becomes []. */
+function canonicalBlocks(list) {
+  if (!Array.isArray(list)) return [];
+  const out = []; const seen = new Set();
+  for (const item of list) {
+    const block = canonicalBlock(item);
+    if (!block) continue;
+    const key = JSON.stringify(block);
+    if (seen.has(key)) continue;
+    seen.add(key); out.push(block);
+    if (out.length >= MAX_BLOCKS) break;
+  }
+  return out;
+}
+
+module.exports = { canonicalBlock, canonicalBlocks, MAX_BLOCKS, TARGET_TYPES, ACTIONS, scanTokens, parseBlocks, isValidBlock, hashFor, validDate };

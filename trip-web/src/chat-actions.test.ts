@@ -118,6 +118,18 @@ describe("resolveAction: built from the viewer's own data (AC-29, AC-30, AC-31)"
     expect(resolveAction(act("navigate", "booking", "6"), data())).toBeNull();
   });
 
+  it("navigate to a booking takes its first usable stored link: an unusable location_url does not hide a good place link", () => {
+    const d = data({ bookings: [booking({ id: 8, type: "attraction", location_url: "data:text/html,x", place: { maps_url: "https://www.google.com/maps/@48.1,7.4,17z" } } as Booking & { id: number })] });
+    const nav = resolveAction(act("navigate", "booking", "8"), d) as { href: string } | null;
+    expect(nav?.href).toBe("https://www.google.com/maps/@48.1,7.4,17z");
+  });
+
+  it("a stored link with a username or password part is never a button (S8 review, L2)", () => {
+    const d = data({ items: [item({ item_uid: "creds", location_url: "https://www.google.com@evil.example/maps/@1,2" })] });
+    const nav = resolveAction(act("navigate", "item", "creds"), d) as { href: string } | null;
+    expect(nav?.href ?? "").not.toContain("evil.example");
+  });
+
   it("ride shows for coordinates in a stored link, in the path, in a Waze link, and for a stored link's own query text (AC-31)", () => {
     const urlOf = (id: string, type = "item") => (resolveAction(act("ride", type, id), data()) as { href: string } | null)?.href;
     expect(urlOf("coords")).toBe("https://m.uber.com/ul/?action=setPickup&pickup=my_location&dropoff%5Blatitude%5D=48.0794&dropoff%5Blongitude%5D=7.3585&dropoff%5Bnickname%5D=Old+town+walk");
