@@ -40,6 +40,7 @@ import {
   type ScopeRoute,
 } from "./outbound-scope.js";
 import { ExplicitTurns, silenceVerdict } from "./stay-silent.js";
+import { toWebText } from "./web/text.js";
 import { isHermesResetBanner, PendingResets, resetAcknowledgement, SESSION_RESET_WIRE_TEXT } from "./start-fresh.js";
 import {
   decodeFrame,
@@ -56,6 +57,8 @@ import {
 import { TIMEOUT_ERROR, type TelegramClient } from "./telegram-api.js";
 import type { WhatsAppClient } from "./whatsapp/client.js";
 import { PLATFORM_UNAVAILABLE, WhatsAppOutbound } from "./whatsapp/outbound.js";
+import { WEB_NOT_IN_SCOPE, type WebRoomPort } from "./web/outbound.js";
+import { rewriteChatTokens } from "./web/tokens.js";
 import { BridgeStateTracker, WhatsAppMessageLedger } from "./whatsapp/state.js";
 
 /**
@@ -188,6 +191,13 @@ export interface ConnectorOptions {
   /** Shared with the WhatsApp loop, so the two halves agree (edit targets, reply targets, one state line). */
   whatsappLedger?: WhatsAppMessageLedger;
   whatsappState?: BridgeStateTracker;
+  /**
+   * The web chat room's transport (docs/specs/sprint-9/x-web-group-chat.md, S6), present only when the profile has a working
+   * `relay.web_chat` block. Chosen from the chat's BINDING ROW (`route.platform === "web"`), never from the frame, exactly as
+   * WhatsApp's is: a web room with no transport here is refused `PLATFORM_UNAVAILABLE` and no Telegram call is made, and a room
+   * whose trip has the `web_chat` switch off (or unreadable) is refused `CHAT_NOT_IN_SCOPE` before any side effect.
+   */
+  web?: WebRoomPort;
   port: number;
   host?: string;
   path?: string;
@@ -284,6 +294,13 @@ export interface ConnectorOptions {
    * a database handle, like `resolveRoute`. Absent or failing, the reply is English: the family still gets one.
    */
   languageOf?: (tripId: string) => Promise<"he" | "en">;
+  /**
+   * The trip site's address (the trip's `companion_intro.private_url`, as the group intro reads it), for the links a Telegram or
+   * WhatsApp message gets in place of the companion's id-only tokens (web/tokens.ts; S8, AC-32). A function rather than a database
+   * handle, like `languageOf`. Absent, failing or null: recognised tokens are removed from those messages and the relay logs it
+   * once per trip; a host is never guessed. The web room is not rewritten at all (the site draws its own cards).
+   */
+  siteUrlOf?: (tripId: string) => Promise<string | null>;
   /** The clock for the pending-reset markers (`PendingResets`); tests move it. Default `Date.now`. */
   now?: () => number;
 }
@@ -318,6 +335,8 @@ export class RelayConnector {
   private readonly path: string;
   /** The WhatsApp transport, when a client is configured. */
   private readonly whatsapp: WhatsAppOutbound | null;
+  /** Trips whose missing site address has been logged: once each, so a trip with none does not flood the log. */
+  private readonly tokenSiteWarned = new Set<string>();
 
   constructor(private readonly options: ConnectorOptions) {
     // A connector in `both`/`derived` with no usable derivation master, or one
@@ -616,12 +635,21 @@ export class RelayConnector {
       this.log(structuredLog("warn", "relay.outbound_platform_unavailable", { op: action.op, platform: "whatsapp" }));
       return { success: false, error: PLATFORM_UNAVAILABLE };
     }
-    // A web chat room (`web_<hex>@r`) has no transport here until the relay's web loop exists (spec x-web-group-chat, S6). It is
-    // refused BEFORE the switch below, for every op: that switch sends anything that is not WhatsApp to Telegram, and a room
-    // must never reach Telegram. The scope check has already run, so only the room's own gateway gets this far to be refused.
-    if (route.kind === "companion" && route.platform === "web") {
-      this.log(structuredLog("warn", "relay.outbound_platform_unavailable", { op: action.op, platform: "web" }));
-      return { success: false, error: PLATFORM_UNAVAILABLE };
+    // A web chat room (`web_<hex>@r`) is refused BEFORE the switch below unless it has a transport and its trip's switch is on, for
+    // every op: that switch sends anything that is not WhatsApp to Telegram, and a room must never reach Telegram. The scope check
+    // has already run, so only the room's own gateway gets this far; the trip is the one the scope check approved.
+    const web = route.kind === "companion" && route.platform === "web";
+    const webPort = this.options.web;
+    if (web) {
+      if (!webPort) {
+        this.log(structuredLog("warn", "relay.outbound_platform_unavailable", { op: action.op, platform: "web" }));
+        return { success: false, error: PLATFORM_UNAVAILABLE };
+      }
+      // AC-24: with the switch off for the trip, outbound to its room is refused. Unreadable is off.
+      if (!(await webPort.enabled(tripId))) {
+        this.log(structuredLog("warn", "relay.outbound_platform_switched_off", { op: action.op, platform: "web" }));
+        return { success: false, error: WEB_NOT_IN_SCOPE };
+      }
     }
     switch (action.op) {
       case "send": {
@@ -677,11 +705,16 @@ export class RelayConnector {
         // renewed and the "?" window is neither opened nor cleared, because the
         // companion said nothing. Booleans only in the log.
         const verdict = silenceVerdict(action.content);
-        if (verdict.kind === "silent") {
+        // The room shows toWebText(content), which undoes MarkdownV2 escapes, so an escaped sentinel would pass the check
+        // on the raw text and appear clean in the room. Check what the room will show too (boundary review of S6, Low 1).
+        const webVerdict = web ? silenceVerdict(toWebText(action.content)) : null;
+        if (verdict.kind === "silent" || webVerdict?.kind === "silent") {
           this.log(structuredLog("info", "trip_bot.companion_stayed_silent", { silent: true }));
           // WhatsApp keeps "typing..." up until it is switched off or expires (~25 s), unlike
           // Telegram's 5 s: the companion's own typing would hang over a reply that never comes.
           if (whatsapp) await this.whatsapp!.typing(action.chat_id, tripId, "paused").catch(() => undefined);
+          // The room's turn is over: the companion chose to say nothing, so the next addressed message may go.
+          if (web) webPort!.replied(action.chat_id, "silent");
           // Silence on a message that NAMED the assistant is a defect, not a
           // judgement call: nothing can be sent (no answer to invent), but it is
           // logged and recorded so the daily report counts it. Booleans only.
@@ -718,25 +751,44 @@ export class RelayConnector {
         if (guarded?.kind === "suppress") {
           this.log(structuredLog("warn", "relay.moment_reply_held_back", { reason: guarded.reason }));
           if (whatsapp) await this.whatsapp!.typing(action.chat_id, tripId, "paused").catch(() => undefined);
+          if (web) webPort!.replied(action.chat_id, "silent");
           this.options.assistantEvents?.replySent(action.chat_id, "suppressed", content.length, action.reply_to);
           return { success: true };
         }
 
-        const leak = detectInternalLeak(content);
+        const rawLeak = detectInternalLeak(content);
+        // As above: on the web path also check the text the room will show (boundary review of S6, Low 1).
+        const leak = web && !rawLeak.leaks ? detectInternalLeak(toWebText(content)) : rawLeak;
         if (leak.leaks) {
           this.log(structuredLog("warn", "relay.internal_leak_suppressed", {
             matched: leak.term ?? "",
           }));
+          if (web) webPort!.replied(action.chat_id, "silent");
           this.options.assistantEvents?.replySent(action.chat_id, "suppressed", content.length, action.reply_to);
           // Reported as delivered on purpose: the gateway's per-request future
           // has to resolve, and this is not a transport failure it could
           // usefully retry.
           return { success: true };
         }
+        // The companion's id-only tokens become links to the trip site on the platforms that cannot draw a card (the web room's own
+        // site does, from the same tokens). After the leak check on purpose: that check reads what the model wrote.
+        if (route.kind === "companion" && !web) {
+          const linked = await this.withSiteLinks(content, tripId);
+          if (linked === null) {
+            this.options.assistantEvents?.replySent(action.chat_id, "suppressed", content.length, action.reply_to);
+            return { success: true };
+          }
+          content = linked;
+        }
         // A send that THROWS is a failed delivery too: recorded, then rethrown
         // untouched so onOutbound answers the gateway exactly as before. The
         // WhatsApp transport (chosen from the row above) converts its own dialect.
-        const sent = whatsapp
+        const sent = web
+          ? await webPort!.send(action.chat_id, tripId, content, action.reply_to).catch((error: unknown) => {
+              this.options.assistantEvents?.replySent(action.chat_id, "failed", content.length, action.reply_to);
+              throw error;
+            })
+          : whatsapp
           ? await this.whatsapp!.send(action.chat_id, tripId, content, action.reply_to).catch((error: unknown) => {
               this.options.assistantEvents?.replySent(action.chat_id, "failed", content.length, action.reply_to);
               throw error;
@@ -776,6 +828,8 @@ export class RelayConnector {
         this.options.assistantEvents?.replySent(
           action.chat_id, sent.ok ? "delivered" : "failed", content.length, action.reply_to,
         );
+        // The companion's answer reached the room: the turn in flight is done and the next addressed message may be forwarded.
+        if (web && sent.ok) webPort!.replied(action.chat_id, "sent");
         // Only a message that actually reached Telegram may open (or clear) a
         // capture window — a failed send asked nothing, so nothing here
         // should change. A write failure is logged and swallowed: the send
@@ -833,8 +887,20 @@ export class RelayConnector {
           this.log(structuredLog("info", "trip_bot.companion_stayed_silent", { silent: true }));
           return { success: true };
         }
+        let editContent = editVerdict.content;
+        if (route.kind === "companion" && !web) {
+          // A streamed answer finishes through edits: the same rewrite as a send, or the final text would carry raw tokens. An edit
+          // of nothing but unlinkable tokens leaves the message as it stands.
+          const linked = await this.withSiteLinks(editContent, tripId);
+          if (linked === null) return { success: true };
+          editContent = linked;
+        }
+        if (web) {
+          const done = await webPort!.edit(action.chat_id, tripId, action.message_id, editVerdict.content);
+          return done.ok ? { success: true } : { success: false, error: done.error };
+        }
         if (whatsapp) {
-          const done = await this.whatsapp!.edit(action.chat_id, tripId, action.message_id, editVerdict.content);
+          const done = await this.whatsapp!.edit(action.chat_id, tripId, action.message_id, editContent);
           return done.ok ? { success: true } : { success: false, error: done.error };
         }
         const edited = await telegram.editMessageText({
@@ -843,7 +909,7 @@ export class RelayConnector {
           // Same reason as `send`: an edit is agent prose too, and an edit that
           // fails to parse leaves the ORIGINAL message on screen, so the loss
           // is even quieter. Escaped once, by telegram-api.ts.
-          text: editVerdict.content,
+          text: editContent,
           parseMode: "MarkdownV2",
           ...(this.keyboards.get(`${action.chat_id}:${action.message_id}`)
             ? { replyMarkup: this.keyboards.get(`${action.chat_id}:${action.message_id}`)! }
@@ -852,6 +918,10 @@ export class RelayConnector {
         return edited.ok ? { success: true } : { success: false, error: gatewayError(edited.error, "EDIT_FAILED") };
       }
       case "typing":
+        if (web) {
+          const typed = await webPort!.typing(action.chat_id, tripId);
+          return typed.ok ? { success: true } : { success: false, error: typed.error };
+        }
         if (whatsapp) {
           const typed = await this.whatsapp!.typing(action.chat_id, tripId);
           return typed.ok ? { success: true } : { success: false, error: typed.error };
@@ -859,6 +929,10 @@ export class RelayConnector {
         await telegram.sendChatAction({ chatId: action.chat_id });
         return { success: true };
       case "get_chat_info": {
+        if (web) {
+          const info = webPort!.chatInfo(action.chat_id, tripId);
+          return { success: true, name: info.name, type: info.type };
+        }
         if (whatsapp) {
           const info = await this.whatsapp!.chatInfo(action.chat_id, tripId);
           return info.ok ? { success: true, name: info.name, type: info.type } : { success: false, error: info.error };
@@ -997,6 +1071,24 @@ export class RelayConnector {
       if (ws.readyState === ws.OPEN) return true;
     }
     return false;
+  }
+
+  /**
+   * S8 (AC-32): the companion's id-only tokens as links to the trip site, for a Telegram or WhatsApp message (never the web room).
+   * Runs on the model's Markdown, before the transport converts it. `null` means the message was nothing but tokens and there is no
+   * site address to link them to: there is nothing left to send.
+   */
+  private async withSiteLinks(content: string, tripId: string): Promise<string | null> {
+    if (!content.includes("[[")) return content;
+    let siteUrl: string | null = null;
+    try { siteUrl = (await this.options.siteUrlOf?.(tripId)) ?? null; } catch { siteUrl = null; }
+    const language = await this.options.languageOf?.(tripId).catch(() => "en" as const) ?? "en";
+    const rewritten = rewriteChatTokens(content, { siteUrl, language });
+    if (rewritten.stripped > 0 && !this.tokenSiteWarned.has(tripId)) {
+      this.tokenSiteWarned.add(tripId);
+      this.log(structuredLog("warn", "relay.chat_tokens_without_site_url", { stripped: rewritten.stripped }));
+    }
+    return rewritten.text.trim() ? rewritten.text : null;
   }
 
   /**

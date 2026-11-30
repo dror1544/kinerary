@@ -1,0 +1,254 @@
+// The trip's group chat, as the browser talks to it (docs/specs/sprint-9/x-web-group-chat.md, slice S3).
+// The routes are server/trip-chat.js; this file is the contract's client half and nothing else: no React.
+//
+// A row is data from other people. `readRow` takes what the server sent and returns a row the page can draw
+// without checking again: text is a string (and is only ever drawn as text), an author kind or delivery state
+// it does not know is read as the most restrained one, and `blocks` (the companion's cards and actions, slice S8) are kept only
+// on a companion row and only when each is exactly what the closed registry (chat-actions.ts) knows.
+import { ApiError, api, runtimeUrl, tokenStore } from "./api";
+import { readBlocks, type ChatBlock } from "./chat-actions";
+
+export type ChatAuthorKind = "member" | "companion" | "system";
+export type ChatRelayState = "pending" | "delivered" | "answered" | "unanswered" | "expired" | "local";
+
+/** A file on a message (S7): the descriptor only; the bytes come from `fetchChatAttachment` (the member route applies the audience rule). */
+export type ChatAttachment = { id: string; filename: string; mime: string; size: number; read: boolean };
+/** What the server answers to an upload. */
+export type UploadedFile = { id: string; filename: string; mime: string; size: number };
+/** The phone's location as a message carries it (S11): 3 decimals, a fix at most two minutes old. Never read back from the server. */
+export type ChatFix = { lat: number; lng: number; accuracy_m: number; taken_at: string };
+
+export const ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024;
+const ATTACHMENT_ID = /^[0-9a-f]{32}$/;
+
+export type ChatRow = {
+  seq: number;
+  change_seq: number;
+  author_kind: ChatAuthorKind;
+  author: string | null;
+  text: string;
+  addressed: boolean;
+  relay_state: ChatRelayState;
+  created_at: string;
+  /** The companion's cards and actions for this message (S8). Empty for every other row. */
+  blocks: ChatBlock[];
+  /** The files a member attached (S7). Empty for a row from a site that predates attachments. */
+  attachments: ChatAttachment[];
+  /** Present only in an organizer's responses; anything but "all" is for organizers alone. */
+  audience?: string;
+};
+
+export type ChatPage = { rows: ChatRow[]; hasMore: boolean; cursor: number; unread: number };
+
+const KINDS: readonly string[] = ["member", "companion", "system"];
+const STATES: readonly string[] = ["pending", "delivered", "answered", "unanswered", "expired", "local"];
+
+const wholeNumber = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+/** The files a row names: only well-formed ones, so an id is always safe to put in a route. */
+export function readAttachments(raw: unknown): ChatAttachment[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((item): ChatAttachment[] => {
+    if (!item || typeof item !== "object") return [];
+    const a = item as Record<string, unknown>;
+    if (typeof a.id !== "string" || !ATTACHMENT_ID.test(a.id)) return [];
+    return [{
+      id: a.id,
+      filename: typeof a.filename === "string" && a.filename ? a.filename : "file",
+      mime: typeof a.mime === "string" ? a.mime : "application/octet-stream",
+      size: wholeNumber(a.size) ? a.size as number : 0,
+      read: a.read === true,
+    }];
+  });
+}
+
+/** A row the page can draw, or null for something that is not a row at all. */
+export function readRow(raw: unknown): ChatRow | null {
+  if (!raw || typeof raw !== "object") return null;
+  const row = raw as Record<string, unknown>;
+  if (!wholeNumber(row.seq) || (row.seq as number) < 1 || typeof row.text !== "string") return null;
+  const author_kind: ChatAuthorKind = KINDS.includes(row.author_kind as string) ? row.author_kind as ChatAuthorKind : "system";
+  return {
+    seq: row.seq as number,
+    change_seq: wholeNumber(row.change_seq) ? (row.change_seq as number) : 0,
+    // An author kind nobody knows is drawn as a system line: no name, no avatar, nothing that looks like a person.
+    author_kind,
+    author: typeof row.author === "string" ? row.author : null,
+    text: row.text,
+    // Anything but a plain "not addressed" counts as addressed (the server's own reading).
+    addressed: !(row.addressed === 0 || row.addressed === false),
+    // A state nobody knows promises nothing: "local" has no status line.
+    relay_state: STATES.includes(row.relay_state as string) ? row.relay_state as ChatRelayState : "local",
+    created_at: typeof row.created_at === "string" ? row.created_at : "",
+    blocks: readBlocks(row.blocks, author_kind),
+    attachments: readAttachments(row.attachments),
+    ...(typeof row.audience === "string" ? { audience: row.audience } : {}),
+  };
+}
+
+function readPage(payload: unknown, key: "changes" | "messages"): ChatPage {
+  const body = (payload && typeof payload === "object" ? payload : {}) as Record<string, unknown>;
+  const list = Array.isArray(body[key]) ? body[key] as unknown[] : [];
+  return {
+    rows: list.flatMap((raw) => { const row = readRow(raw); return row ? [row] : []; }),
+    hasMore: body.has_more === true,
+    cursor: wholeNumber(body.cursor) ? body.cursor as number : 0,
+    unread: wholeNumber(body.unread) ? body.unread as number : 0,
+  };
+}
+
+export const CHAT_PAGE = 50;
+
+/** The newest page of the room, oldest first. Its cursor is where `getChatChanges` starts. */
+export async function getNewestMessages(): Promise<ChatPage> {
+  return readPage(await api<unknown>(`/api/chat/messages?limit=${CHAT_PAGE}`), "messages");
+}
+
+/** The page before `before` (a seq). The cursor it carries is NOT adopted by the caller: it is the room's newest. */
+export async function getEarlierMessages(before: number): Promise<ChatPage> {
+  return readPage(await api<unknown>(`/api/chat/messages?before=${before}&limit=${CHAT_PAGE}`), "messages");
+}
+
+/** Rows added or edited after `after` (a change_seq). */
+export async function getChatChanges(after: number): Promise<ChatPage> {
+  return readPage(await api<unknown>(`/api/chat/changes?after=${after}`), "changes");
+}
+
+export async function postChatMessage(input: { text: string; addressed: boolean; client_nonce: string; attachments?: string[]; location?: ChatFix }): Promise<ChatRow> {
+  const row = readRow(await api<unknown>("/api/chat/messages", { method: "POST", body: JSON.stringify(input) }));
+  if (!row) throw new Error("Unreadable chat message");
+  return row;
+}
+
+export async function postChatRead(seq: number): Promise<number | null> {
+  const body = await api<{ unread?: unknown }>("/api/chat/read", { method: "POST", body: JSON.stringify({ seq }) });
+  return wholeNumber(body?.unread) ? body.unread as number : null;
+}
+
+/** One nonce per message the person writes: the server stores a message once per author and nonce (AC-9). */
+export function newNonce(): string {
+  const id = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}${Math.random().toString(36).slice(2, 12)}`;
+  return `w-${id}`.slice(0, 64); // the server's pattern: [A-Za-z0-9_.:-]{1,64}
+}
+
+// ── The organizer layer (slice S9) ───────────────────────────────────────────────────────────────────────────────────────
+// What needs an organizer, as GET /api/chat/organizer derives it (server/trip-chat.js). It is never part of the room: no row, no
+// seq, no cursor. A member's browser never calls it (the strip asks only for a signed-in organizer, and the server refuses anyone
+// else with 403). Everything is read through a closed shape: an item of a kind this file does not know is dropped, and the browser
+// builds each Approve path itself from the kind and an id it has checked, so the server never hands the page a URL.
+
+export type OrganizerItem =
+  | { kind: "draft_booking"; id: number; name: string; type: string }
+  | { kind: "plan_change"; target: "item"; id: number; phaseId: string; label: string; fields: string[] }
+  | { kind: "plan_change"; target: "booking"; id: number; label: string; fields: string[] }
+  | { kind: "unanswered"; seq: number; author: string | null; text: string; state: "unanswered" | "expired"; createdAt: string };
+
+export type CompanionStatus = "connected" | "disconnected" | "unknown";
+export type OrganizerState = { items: OrganizerItem[]; companion: CompanionStatus; lastPullAt: string | null };
+
+const PHASE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const FIELD_NAME = /^[a-z_]{1,32}$/;
+const rowId = (value: unknown) => (typeof value === "number" && Number.isSafeInteger(value) && value >= 1 ? value : null);
+const clipText = (value: unknown, max: number) => (typeof value === "string" ? value.slice(0, max) : "");
+
+export function readOrganizerItem(raw: unknown): OrganizerItem | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Record<string, unknown>;
+  if (item.kind === "draft_booking") {
+    const id = rowId(item.id);
+    return id ? { kind: "draft_booking", id, name: clipText(item.name, 160), type: clipText(item.type, 32) } : null;
+  }
+  if (item.kind === "plan_change") {
+    const id = rowId(item.id);
+    if (!id) return null;
+    const fields = Array.isArray(item.fields) ? item.fields.filter((f): f is string => typeof f === "string" && FIELD_NAME.test(f)).slice(0, 12) : [];
+    if (item.target === "item") {
+      return typeof item.phase_id === "string" && PHASE_ID.test(item.phase_id)
+        ? { kind: "plan_change", target: "item", id, phaseId: item.phase_id, label: clipText(item.label, 160), fields } : null;
+    }
+    if (item.target === "booking") return { kind: "plan_change", target: "booking", id, label: clipText(item.label, 160), fields };
+    return null;
+  }
+  if (item.kind === "unanswered") {
+    const seq = rowId(item.seq);
+    return seq ? {
+      kind: "unanswered", seq, author: typeof item.author === "string" ? item.author : null, text: clipText(item.text, 200),
+      state: item.state === "unanswered" ? "unanswered" : "expired", createdAt: clipText(item.created_at, 40),
+    } : null;
+  }
+  return null; // a kind nobody here knows is not drawn
+}
+
+export async function getChatOrganizer(): Promise<OrganizerState> {
+  const body = ((await api<unknown>("/api/chat/organizer")) ?? {}) as Record<string, unknown>;
+  const companion = (body.companion && typeof body.companion === "object" ? body.companion : {}) as Record<string, unknown>;
+  return {
+    items: (Array.isArray(body.items) ? body.items : []).flatMap((raw) => { const item = readOrganizerItem(raw); return item ? [item] : []; }),
+    // Anything but a plain "connected" or "unknown" reads as not connected.
+    companion: companion.status === "connected" || companion.status === "unknown" ? companion.status : "disconnected",
+    lastPullAt: typeof companion.last_pull_at === "string" ? companion.last_pull_at : null,
+  };
+}
+
+/** Where Approve goes: the organizer routes that already exist, never a path the server sent. */
+export function approvePath(item: OrganizerItem): string | null {
+  if (item.kind === "draft_booking") return `/api/bookings/${item.id}/approve`;
+  if (item.kind === "plan_change" && item.target === "item") return `/api/phases/${encodeURIComponent(item.phaseId)}/plan/${item.id}/accept-seed`;
+  if (item.kind === "plan_change") return `/api/bookings/${item.id}/accept-seed`;
+  return null;
+}
+
+export async function approveOrganizerItem(item: OrganizerItem): Promise<void> {
+  const path = approvePath(item);
+  if (!path) throw new Error("Nothing to approve");
+  await api<unknown>(path, { method: "POST" });
+}
+
+/**
+ * One file to the room (S7). XMLHttpRequest, because `fetch` cannot report how much of an upload has gone. The server decides what the
+ * file is and whether it may stay: a refusal comes back as an ApiError whose message is the server's code (`file_too_large`,
+ * `unsupported_file_type`, `rate_limited`, `too_many_unsent_files`) and whose status is the HTTP status.
+ */
+export function uploadChatAttachment(file: File, onProgress: (fraction: number) => void, signal?: AbortSignal): Promise<UploadedFile> {
+  return new Promise((resolve, reject) => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    const request = new XMLHttpRequest();
+    request.open("POST", runtimeUrl("/api/chat/attachments"));
+    const token = tokenStore.get();
+    if (token) request.setRequestHeader("Authorization", `Bearer ${token}`);
+    request.upload.onprogress = (event) => { if (event.lengthComputable && event.total > 0) onProgress(Math.min(1, event.loaded / event.total)); };
+    request.onerror = () => reject(new ApiError("network", 0, {}));
+    request.onabort = () => reject(new ApiError("aborted", 0, {}));
+    request.onload = () => {
+      let body: Record<string, unknown> = {};
+      try { body = JSON.parse(request.responseText) as Record<string, unknown>; } catch { /* not JSON */ }
+      if (request.status >= 200 && request.status < 300 && typeof body.id === "string" && ATTACHMENT_ID.test(body.id)) {
+        onProgress(1);
+        resolve({
+          id: body.id,
+          filename: typeof body.filename === "string" ? body.filename : file.name,
+          mime: typeof body.mime === "string" ? body.mime : "application/octet-stream",
+          size: wholeNumber(body.size) ? body.size as number : file.size,
+        });
+        return;
+      }
+      reject(new ApiError(typeof body.error === "string" ? body.error : `HTTP_${request.status}`, request.status, body));
+    };
+    signal?.addEventListener("abort", () => request.abort(), { once: true });
+    request.send(form);
+  });
+}
+
+/** A file's bytes, through the member route (the Authorization header cannot ride an <img src>, so the page fetches and shows a blob). */
+export async function fetchChatAttachment(id: string): Promise<Blob> {
+  if (!ATTACHMENT_ID.test(id)) throw new ApiError("not_found", 404, {});
+  const headers = new Headers();
+  const token = tokenStore.get();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  const response = await fetch(runtimeUrl(`/api/chat/attachments/${id}`), { headers });
+  if (!response.ok) throw new ApiError(`HTTP_${response.status}`, response.status, {});
+  return response.blob();
+}

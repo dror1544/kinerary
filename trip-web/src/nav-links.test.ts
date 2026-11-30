@@ -67,3 +67,24 @@ describe("navUrlFor — the trip's navigation app decides", () => {
     expect(normalizeNavApp("waze")).toBe("waze");
   });
 });
+
+describe("what a stored link says about where (the chat's ride action, S8)", () => {
+  it("coordinates: /@lat,lng in the path, ll= / q= / query= holding exactly a pair; anything else is none", async () => {
+    const { coordinatesFromLocationUrl } = await import("./nav-links");
+    expect(coordinatesFromLocationUrl("https://www.google.com/maps/place/X/@48.1,7.4,17z")).toEqual({ lat: 48.1, lng: 7.4 });
+    expect(coordinatesFromLocationUrl("https://waze.com/ul?ll=48.2,7.5&navigate=yes")).toEqual({ lat: 48.2, lng: 7.5 });
+    expect(coordinatesFromLocationUrl("https://www.google.com/maps/search/?api=1&query=48.0794,7.3585")).toEqual({ lat: 48.0794, lng: 7.3585 });
+    for (const none of ["https://www.google.com/maps/search/?api=1&query=Colmar", "https://x.test/?ll=91,7", "https://x.test/?ll=1,181", "not a url", "", null, undefined]) {
+      expect(coordinatesFromLocationUrl(none as string)).toBeNull();
+    }
+  });
+
+  it("an address: the text of a stored link's query=; never a coordinate pair, a bad scheme, an over-long or empty query", async () => {
+    const { addressFromLocationUrl } = await import("./nav-links");
+    expect(addressFromLocationUrl("https://www.google.com/maps/search/?api=1&query=Rue%20du%20Vin%2012%20Colmar")).toBe("Rue du Vin 12 Colmar");
+    expect(addressFromLocationUrl("https://waze.com/ul?q=Place+Rapp%0A&navigate=yes")).toBe("Place Rapp");
+    for (const none of ["https://x.test/?query=48.1,7.4", "javascript:alert(1)?query=x", "https://x.test/", `https://x.test/?query=${"a".repeat(201)}`, "https://x.test/?query=", null, undefined]) {
+      expect(addressFromLocationUrl(none as string)).toBeNull();
+    }
+  });
+});

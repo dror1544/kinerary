@@ -18,7 +18,7 @@
  */
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { MediaStore, MEDIA_MAX_BYTES } from "../src/relay/media-store.js";
+import { MediaStore, MEDIA_MAX_BYTES, MEDIA_TTL_MS } from "../src/relay/media-store.js";
 import { toWireEventWithMedia, sniffContentType } from "../src/relay/normalize.js";
 import { contentDispositionFor } from "../src/relay/connector.js";
 
@@ -63,6 +63,34 @@ describe("media store", () => {
     const tooBig = Buffer.alloc(MEDIA_MAX_BYTES + 1);
     assert.equal(store.put({ kind: "document", mime: "application/pdf", size: tooBig.length, bytes: tooBig }), null);
     assert.equal(store.size, 0);
+  });
+});
+
+describe("media store total cap", () => {
+  const entry = (size: number) => ({ kind: "document" as const, mime: "application/pdf", size, bytes: Buffer.alloc(size) });
+
+  test("a put that would pass the total is refused, and nothing held is evicted to make room", () => {
+    const store = new MediaStore(Date.now, 100);
+    const a = store.put(entry(60));
+    assert.ok(a);
+    assert.equal(store.put(entry(50)), null, "60 + 50 > 100");
+    assert.ok(store.get(a!), "the held entry is still there");
+    assert.ok(store.put(entry(40)), "60 + 40 fits exactly");
+    assert.equal(store.bytesHeld, 100);
+  });
+
+  test("expired entries free their bytes: a refused put sweeps first, and get/sweep release them", () => {
+    let now = 1_000;
+    const store = new MediaStore(() => now, 100);
+    const a = store.put(entry(80));
+    assert.ok(a);
+    now += MEDIA_TTL_MS + 1;
+    assert.ok(store.put(entry(80)), "the expired 80 is swept to make room");
+    assert.equal(store.bytesHeld, 80);
+    assert.equal(store.get(a!), null);
+    now += MEDIA_TTL_MS + 1;
+    assert.equal(store.sweep(), 1);
+    assert.equal(store.bytesHeld, 0);
   });
 });
 

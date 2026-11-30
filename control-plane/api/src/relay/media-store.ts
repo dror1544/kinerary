@@ -25,6 +25,14 @@ import { randomBytes } from "node:crypto";
 /** Contract §"Inbound media": connector `mediaStore.ts` MEDIA_MAX_BYTES. */
 export const MEDIA_MAX_BYTES = 25 * 1024 * 1024;
 
+/**
+ * The most the store holds at once, across every trip and platform. The relay container has no memory limit and the store
+ * is shared, so without a total one busy hour of 25 MB files could exhaust the host (regression plan for the web chat's
+ * attachments, PR #741). A put that would pass it is refused, the same as an oversize file: nothing already held, which a
+ * gateway may still be fetching, is evicted to make room.
+ */
+export const MEDIA_TOTAL_MAX_BYTES = 512 * 1024 * 1024;
+
 /** Contract: "Re-hosts expire (TTL ~1h) — download on receipt, not lazily." */
 export const MEDIA_TTL_MS = 60 * 60 * 1000;
 
@@ -53,7 +61,9 @@ export interface WireMediaDescriptor {
 export class MediaStore {
   private readonly entries = new Map<string, StoredMedia>();
 
-  constructor(private readonly now: () => number = Date.now) {}
+  private heldBytes = 0;
+
+  constructor(private readonly now: () => number = Date.now, private readonly totalMax: number = MEDIA_TOTAL_MAX_BYTES) {}
 
   /**
    * Stores bytes and returns the reference id.
@@ -64,8 +74,13 @@ export class MediaStore {
    */
   put(input: Omit<StoredMedia, "id" | "expiresAt">): string | null {
     if (input.bytes.length > MEDIA_MAX_BYTES) return null;
+    if (this.heldBytes + input.bytes.length > this.totalMax) {
+      this.sweep();
+      if (this.heldBytes + input.bytes.length > this.totalMax) return null;
+    }
     const id = randomBytes(16).toString("hex");
     this.entries.set(id, { ...input, id, expiresAt: this.now() + MEDIA_TTL_MS });
+    this.heldBytes += input.bytes.length;
     return id;
   }
 
@@ -75,6 +90,7 @@ export class MediaStore {
     if (!entry) return null;
     if (entry.expiresAt <= this.now()) {
       this.entries.delete(id);
+      this.heldBytes -= entry.bytes.length;
       return null;
     }
     return entry;
@@ -87,10 +103,16 @@ export class MediaStore {
     for (const [id, entry] of this.entries) {
       if (entry.expiresAt <= now) {
         this.entries.delete(id);
+        this.heldBytes -= entry.bytes.length;
         dropped += 1;
       }
     }
     return dropped;
+  }
+
+  /** Bytes held now, expired entries not yet swept included. */
+  get bytesHeld(): number {
+    return this.heldBytes;
   }
 
   get size(): number {

@@ -20,6 +20,8 @@ const DEPENDENCIES: Record<string, string[]> = {
   comments: ['venue-comments', 'moments', 'today'], ratings: ['ratings', 'moments', 'today'],
   tasks: ['tasks'], rsvps: ['rsvps'], 'lost-found': ['lost-found'],
   moments: ['moments', 'today'], ui: ['ui'], 'daily-message': ['today'],
+  // The trip's group chat (server/trip-chat.js): the room's query follows it with `changes?after=<cursor>`, not a reload.
+  chat: ['chat'],
 };
 const ALL = [...new Set(Object.values(DEPENDENCIES).flat())];
 

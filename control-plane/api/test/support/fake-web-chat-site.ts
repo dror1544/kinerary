@@ -1,0 +1,257 @@
+/**
+ * An in-process stand-in for a trip site's chat room as the relay reaches it THROUGH THE RUNTIME GATEWAY: the six
+ * `/internal/t/<trip>/chat/*` routes (docs/specs/sprint-9/x-web-group-chat.md, S5; `server/trip-chat.js` `registerInternalRoutes` behind
+ * `control-plane/runtime-gateway/server.js` `tripChatRoute`). It keeps the contract the relay depends on and nothing more:
+ *
+ *   - no key, a wrong key, an unknown trip: refused with no body (401 / 403)
+ *   - `feature_off` (409) when the room's switch is off; an unknown route is a bodiless 404 (the gateway's own)
+ *   - `pending` serves MEMBER rows after the cursor in seq order (addressed or not, whatever their state), holds up to `wait` seconds
+ *     for a new row, and answers rows older than ten minutes as `expired` (the site's sweep)
+ *   - `ack` moves an addressed pending row to delivered (or reports its state), `state` makes only the moves the site allows
+ *   - `messages` is idempotent on `request_id`, marks the replied-to delivered row answered; `PATCH messages/<seq>` edits companion rows only
+ *   - `typing` takes 0..10
+ *   - S7: a row may carry `attachments` (descriptors, in `pending`) whose bytes are in `files`; `GET chat/media/<id>` serves a file of an
+ *     ADDRESSED, still-PENDING member row and 404s anything else (as the site does); `ack` records the `read_attachments` it was told
+ *   - S11: a row may carry a `location`, served by `pending` for an addressed pending row only
+ *
+ * Every request is recorded (method, path, parsed body), so a test can say what the relay asked and what it did not.
+ */
+import { createServer, type IncomingMessage, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+
+export interface SiteRow {
+  seq: number;
+  author_kind: "member" | "companion";
+  author: string | null;
+  display_name: string;
+  text: string;
+  addressed: 0 | 1;
+  relay_state: "pending" | "delivered" | "answered" | "unanswered" | "expired" | "local";
+  created_at: string;
+  request_id?: string;
+  reply_to?: number | null;
+  attachments?: Array<{ id: string; filename: string; mime: string; size: number }>;
+  location?: { lat: number; lng: number; accuracy_m: number; taken_at: string };
+  /** The ids the relay named in this row's ack. */
+  read?: string[];
+}
+
+export interface RecordedRequest { method: string; path: string; query: string; body: Record<string, unknown> | null; status: number }
+
+/** A file the fake site holds: its bytes and the type it would have sniffed. */
+export interface SiteFile { bytes: Buffer; mime: string }
+
+const EXPIRES_MS = 10 * 60_000;
+
+export class FakeWebChatSite {
+  readonly rows: SiteRow[] = [];
+  readonly requests: RecordedRequest[] = [];
+  readonly trips = new Set<string>();
+  featureOn = true;
+  typingSeconds: number | null = null;
+  /** Make the next pending answers misbehave (cut short, not JSON, 5xx), to see what the relay does with a bad site. */
+  pendingMisbehaviour: null | "truncated" | "not_json" | "server_error" | "no_routes" = null;
+  /** Make `ack` answer `expired` for these seqs (the site's own sweep won the race). */
+  ackAnswersExpired = new Set<number>();
+  /** Attachment bytes by id (S7). */
+  readonly files = new Map<string, SiteFile>();
+  /** Ids the media route fails for (a 502), to see the relay's handling of a file it cannot fetch. */
+  readonly mediaFails = new Set<string>();
+  /** The site predates S7: its ack refuses a field it does not know (400), as the real one did before this slice. */
+  oldAck = false;
+  /** A misbehaving site that serves a location on rows it should not (the relay must not use it). */
+  serveLocationAlways = false;
+  private nextSeq = 1;
+  private nextFile = 1;
+  private server: Server | null = null;
+  private waiters = new Set<() => void>();
+  origin = "";
+
+  constructor(readonly exchangeKey: string, tripId: string) {
+    this.trips.add(tripId);
+  }
+
+  async listen(): Promise<void> {
+    this.server = createServer((req, res) => { void this.handle(req, res); });
+    await new Promise<void>((resolve) => this.server!.listen(0, "127.0.0.1", resolve));
+    this.origin = `http://127.0.0.1:${(this.server.address() as AddressInfo).port}`;
+  }
+
+  async close(): Promise<void> {
+    for (const wake of this.waiters) wake();
+    this.server?.closeAllConnections();
+    await new Promise<void>((resolve) => this.server ? this.server.close(() => resolve()) : resolve());
+  }
+
+  /** A member writes. */
+  post(author: string, text: string, options: { addressed?: boolean; ageMs?: number; state?: SiteRow["relay_state"]; displayName?: string; files?: Array<{ name: string; bytes: Buffer; mime: string }>; location?: SiteRow["location"] } = {}): SiteRow {
+    const addressed = options.addressed === false ? 0 : 1;
+    const row: SiteRow = {
+      seq: this.nextSeq++, author_kind: "member", author, display_name: options.displayName ?? author[0]!.toUpperCase() + author.slice(1), text, addressed,
+      relay_state: options.state ?? (addressed ? "pending" : "local"),
+      created_at: new Date(Date.now() - (options.ageMs ?? 0)).toISOString(),
+    };
+    if (options.files?.length) {
+      row.attachments = options.files.map((f, i) => {
+        const id = (this.nextFile++).toString(16).padStart(30, "0") + i.toString(16).padStart(2, "0");
+        this.files.set(id, { bytes: f.bytes, mime: f.mime });
+        return { id, filename: f.name, mime: f.mime, size: f.bytes.length };
+      });
+    }
+    if (options.location) row.location = options.location;
+    this.rows.push(row);
+    for (const wake of this.waiters) wake();
+    return row;
+  }
+
+  row(seq: number): SiteRow | undefined { return this.rows.find((r) => r.seq === seq); }
+  companionRows(): SiteRow[] { return this.rows.filter((r) => r.author_kind === "companion"); }
+  count(method: string, route: string): number { return this.requests.filter((r) => r.method === method && r.path.endsWith(`/chat/${route}`)).length; }
+  ofRoute(route: string): RecordedRequest[] { return this.requests.filter((r) => r.path.endsWith(`/chat/${route}`) || r.path.includes(`/chat/${route}/`)); }
+
+  private sweep(): void {
+    const cutoff = Date.now() - EXPIRES_MS;
+    for (const r of this.rows) {
+      // The site expires what is still pending after ten minutes; a test that wants the relay to see a stale row as `pending` (the
+      // site not having swept yet) sets `relay_state` back after posting.
+      if (r.author_kind === "member" && r.addressed === 1 && r.relay_state === "pending" && Date.parse(r.created_at) < cutoff && !this.noSweep) r.relay_state = "expired";
+    }
+  }
+  noSweep = false;
+
+  private async readBody(req: IncomingMessage): Promise<Record<string, unknown> | null> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    if (!chunks.length) return null;
+    try { return JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>; } catch { return null; }
+  }
+
+  private async handle(req: IncomingMessage, res: import("node:http").ServerResponse): Promise<void> {
+    const url = new URL(req.url ?? "/", "http://x");
+    const body = req.method === "GET" ? null : await this.readBody(req);
+    const record: RecordedRequest = { method: req.method ?? "", path: url.pathname, query: url.search, body, status: 0 };
+    this.requests.push(record);
+    const finish = (status: number, json?: unknown) => {
+      record.status = status;
+      if (json === undefined) { res.writeHead(status, { "content-length": 0 }); res.end(); return; }
+      const text = JSON.stringify(json);
+      res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(text) });
+      res.end(text);
+    };
+    if (req.headers["x-api-key"] !== this.exchangeKey) return finish(401);
+    const match = /^\/internal\/t\/([^/]+)\/chat\/(.*)$/.exec(url.pathname);
+    if (!match) return finish(404);
+    if (!this.trips.has(decodeURIComponent(match[1]!))) return finish(403);
+    const rest = match[2]!;
+    if (rest === "pending" && req.method === "GET") return this.pending(url, finish, res, record);
+    if (!this.featureOn) return finish(409, { error: "feature_off" });
+
+    const media = req.method === "GET" && /^media\/([0-9a-f]{32})$/.exec(rest);
+    if (media) {
+      this.sweep();
+      const id = media[1]!;
+      const file = this.files.get(id);
+      const row = this.rows.find((r) => r.attachments?.some((a) => a.id === id));
+      if (!file || !row || row.author_kind !== "member" || row.addressed !== 1 || row.relay_state !== "pending") return finish(404, { error: "not_found" });
+      if (this.mediaFails.has(id)) return finish(502, { error: "UPSTREAM_ERROR" });
+      record.status = 200;
+      res.writeHead(200, { "content-type": file.mime, "content-length": file.bytes.length });
+      res.end(file.bytes);
+      return;
+    }
+    if (req.method === "POST" && rest === "ack") {
+      this.sweep();
+      if (this.oldAck && body && Object.keys(body).some((k) => k !== "tripId" && k !== "seq")) return finish(400, { error: "invalid_request" });
+      const seq = Number(body?.seq);
+      const row = this.rows.find((r) => r.seq === seq && r.author_kind === "member");
+      if (!row) return finish(404, { error: "not_found" });
+      if (this.ackAnswersExpired.has(seq)) { row.relay_state = "expired"; return finish(200, { seq, relay_state: "expired" }); }
+      if (Array.isArray(body?.read_attachments)) row.read = [...(row.read ?? []), ...(body.read_attachments as string[])];
+      if (row.addressed === 1 && row.relay_state === "pending") row.relay_state = "delivered";
+      return finish(200, { seq, relay_state: row.relay_state });
+    }
+    if (req.method === "POST" && rest === "state") {
+      this.sweep();
+      const seq = Number(body?.seq);
+      const target = body?.relay_state;
+      const row = this.rows.find((r) => r.seq === seq && r.author_kind === "member");
+      if (!row) return finish(404, { error: "not_found" });
+      if (row.relay_state === target) return finish(200, { seq, relay_state: target });
+      const allowed: Record<string, string[]> = { delivered: ["answered", "unanswered"], pending: ["expired"] };
+      if (!(allowed[row.relay_state] ?? []).includes(String(target))) return finish(409, { error: "transition_not_allowed", relay_state: row.relay_state });
+      row.relay_state = target as SiteRow["relay_state"];
+      return finish(200, { seq, relay_state: target });
+    }
+    if (req.method === "POST" && rest === "messages") {
+      const id = body?.request_id;
+      if (typeof body?.text !== "string" || !body.text || typeof id !== "string" || !/^[A-Za-z0-9_.:-]{1,64}$/.test(id)) return finish(400, { error: "invalid_request" });
+      const again = this.rows.find((r) => r.author_kind === "companion" && r.request_id === id);
+      if (again) return finish(200, { seq: again.seq });
+      const replyTo = body.reply_to_seq === undefined ? null : Number(body.reply_to_seq);
+      const target = replyTo === null ? null : this.rows.find((r) => r.seq === replyTo && r.author_kind === "member");
+      if (replyTo !== null && !target) return finish(404, { error: "reply_to_not_found" });
+      if (target?.relay_state === "delivered") target.relay_state = "answered";
+      const row: SiteRow = { seq: this.nextSeq++, author_kind: "companion", author: null, display_name: "", text: body.text, addressed: 1, relay_state: "local", created_at: new Date().toISOString(), request_id: id, reply_to: replyTo };
+      this.rows.push(row);
+      return finish(201, { seq: row.seq });
+    }
+    const edit = req.method === "PATCH" && /^messages\/([1-9]\d{0,14})$/.exec(rest);
+    if (edit) {
+      const row = this.rows.find((r) => r.seq === Number(edit[1]) && r.author_kind === "companion");
+      if (!row || typeof body?.text !== "string" || !body.text) return finish(404, { error: "not_found" });
+      row.text = body.text;
+      return finish(200, { seq: row.seq });
+    }
+    if (req.method === "POST" && rest === "typing") {
+      const seconds = body?.seconds;
+      if (!Number.isInteger(seconds) || (seconds as number) < 0 || (seconds as number) > 10) return finish(400, { error: "invalid_request" });
+      this.typingSeconds = seconds as number;
+      return finish(200, { ok: true });
+    }
+    return finish(404);
+  }
+
+  /** The bad-site behaviours, and the switch, are read when the answer is made, so a poll already held when they change is affected too. */
+  private misbehave(finish: (status: number, json?: unknown) => void, res: import("node:http").ServerResponse, record: RecordedRequest): boolean {
+    if (!this.featureOn) { finish(409, { error: "feature_off" }); return true; }
+    if (this.pendingMisbehaviour === "no_routes") { finish(404); return true; }
+    if (this.pendingMisbehaviour === "server_error") { finish(502, { error: "UPSTREAM_ERROR" }); return true; }
+    if (this.pendingMisbehaviour === "not_json") { record.status = 200; res.writeHead(200, { "content-type": "text/html" }); res.end("<html>nginx</html>"); return true; }
+    if (this.pendingMisbehaviour === "truncated") {
+      // Declares a body, delivers half of it, and hangs up.
+      record.status = 200;
+      res.writeHead(200, { "content-type": "application/json", "content-length": 500 });
+      res.write('{"messages":[{"seq":1,');
+      setTimeout(() => res.destroy(), 5);
+      return true;
+    }
+    return false;
+  }
+
+  private pending(url: URL, finish: (status: number, json?: unknown) => void, res: import("node:http").ServerResponse, record: RecordedRequest): void {
+    const after = Number(url.searchParams.get("after") ?? 0);
+    const wait = Number(url.searchParams.get("wait") ?? 0);
+    const deadline = Date.now() + wait * 1000;
+    let done = false;
+    const check = () => {
+      if (done) return;
+      this.sweep();
+      const rows = this.rows.filter((r) => r.author_kind === "member" && r.seq > after).slice(0, 50);
+      if (rows.length || Date.now() >= deadline) {
+        done = true; this.waiters.delete(check);
+        if (this.misbehave(finish, res, record)) return;
+        const messages = rows.map((r) => ({
+          seq: r.seq, author: r.author, display_name: r.display_name, text: r.text, addressed: r.addressed, relay_state: r.relay_state, created_at: r.created_at,
+          ...(r.attachments ? { attachments: r.attachments } : {}),
+          ...(r.location && (this.serveLocationAlways || (r.addressed === 1 && r.relay_state === "pending")) ? { location: r.location } : {}),
+        }));
+        finish(200, { messages, cursor: messages.length ? messages[messages.length - 1]!.seq : after, has_more: false });
+      }
+    };
+    res.on("close", () => { done = true; this.waiters.delete(check); });
+    // A site that is misbehaving does not hold the poll: it answers at once, as a broken one would.
+    if (this.pendingMisbehaviour || !this.featureOn) { done = true; this.misbehave(finish, res, record); return; }
+    check();
+    if (!done) { this.waiters.add(check); const t = setTimeout(check, Math.max(0, deadline - Date.now())); t.unref?.(); }
+  }
+}

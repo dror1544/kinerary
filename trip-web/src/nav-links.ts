@@ -52,3 +52,41 @@ export function navUrlFor(item: NavItem, title: string, destination: string | un
     || safeExternalUrl(`https://waze.com/ul?q=${encodeURIComponent([title, destination].filter(Boolean).join(", "))}&navigate=yes`)
     || mapUrlFor(item, title, destination);
 }
+
+// ── What a stored map link says about WHERE (the chat's `ride` action; docs/specs/sprint-9/x-web-group-chat.md S8, AC-31) ──────
+// A ride needs a destination the trip itself stores: coordinates in a link, or the explicit text of a link's `query=`. The
+// title-derived search `mapUrlFor` falls back to is NOT an address, and nothing here ever reads a string a message carried.
+
+function validCoordinates(lat: number, lng: number) {
+  return Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
+}
+
+/** `/@lat,lng` in the path, or `ll=` / `q=` / `query=` holding exactly "lat,lng". The one reading every screen uses. */
+export function coordinatesFromLocationUrl(locationUrl: string | null | undefined) {
+  if (!locationUrl) return null;
+  try {
+    const url = new URL(locationUrl);
+    const fromPath = url.pathname.match(/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/);
+    const candidate = fromPath?.slice(1) || (url.searchParams.get("ll") || url.searchParams.get("q") || url.searchParams.get("query") || "").match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/)?.slice(1);
+    if (!candidate) return null;
+    const [lat, lng] = candidate.map(Number);
+    return validCoordinates(lat!, lng!) ? { lat: lat!, lng: lng! } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The text of a stored link's `query=` (or `q=`): a place the organizer or a booking named, bounded and without control characters. */
+export function addressFromLocationUrl(locationUrl: string | null | undefined): string | null {
+  const safe = safeExternalUrl(locationUrl);
+  if (!safe) return null;
+  try {
+    const url = new URL(safe);
+    // eslint-disable-next-line no-control-regex
+    const raw = (url.searchParams.get("query") || url.searchParams.get("q") || "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+    if (!raw || raw.length > 200) return null;
+    return coordinatesFromLocationUrl(safe) ? null : raw;
+  } catch {
+    return null;
+  }
+}

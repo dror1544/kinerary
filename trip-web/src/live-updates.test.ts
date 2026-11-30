@@ -35,6 +35,28 @@ it('coalesces notifications, refreshes dependencies, ignores duplicates, and cat
   stop(); // Shared transport cancels and closes the reader during cleanup.
 });
 
+it('a chat revision refreshes the chat room query (and only it): the room then asks for changes after its cursor', async () => {
+  vi.useFakeTimers();
+  let source!: ReadableStreamDefaultController<Uint8Array>;
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(new ReadableStream<Uint8Array>({ start(controller) { source = controller; } }), { headers: { 'content-type': 'text/event-stream' } })));
+  localStorage.setItem('tripToken', 'private-token');
+  const client = new QueryClient();
+  const invalidate = vi.spyOn(client, 'invalidateQueries');
+  stop = startTripUpdates(client);
+  await vi.advanceTimersByTimeAsync(0);
+  const emit = (event: string, revisions: Record<string, number>) => source.enqueue(new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify({ revisions })}\n\n`));
+  emit('ready', { chat: 0 });
+  await vi.advanceTimersByTimeAsync(150);
+  invalidate.mockClear();
+  emit('change', { chat: 1 });
+  await vi.advanceTimersByTimeAsync(150);
+  expect(invalidate.mock.calls.map(call => call[0]?.queryKey)).toEqual([['chat']]);
+  invalidate.mockClear(); emit('change', { chat: 1 });
+  await vi.advanceTimersByTimeAsync(150);
+  expect(invalidate).not.toHaveBeenCalled();
+  stop();
+});
+
 it('polls when streaming fails and refreshes on foreground', async () => {
   vi.useFakeTimers();
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));

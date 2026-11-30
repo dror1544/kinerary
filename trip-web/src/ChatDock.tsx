@@ -1,0 +1,458 @@
+// The trip's group chat in the site: one button on every page and the dock it opens
+// (docs/specs/sprint-9/x-web-group-chat.md, slice S3 — D1 look, D3 addressing, D6 the button, AC-6/8/11/12/13).
+//
+// Mounted by App only for a signed-in member of a trip whose `web_chat` switch is on; it renders nothing until the room has
+// loaded, and nothing at all when the server says the switch is off (409 feature_off), so a failure is a missing button,
+// never a half-built one. A message's text is drawn as text and never as markup; the companion's `blocks` (cards, actions: chat-blocks.tsx, S8) are drawn from the
+// viewer's own data, and a card that opens a place folds the dock to a small bar on a phone.
+//
+// The button never hides the page (D6): the page reserves room under its last content for it (styles.css, `.has-chat`),
+// it shrinks and fades while the page scrolls and returns 600 ms after, and the new-message card goes away on scroll.
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { ArrowDown, ArrowUp, MessageCircle, X } from "lucide-react";
+import type { ChatRow } from "./chat-api";
+import { AttachButton, ComposerFiles, MessageFiles, useComposerFiles } from "./chat-attachments";
+import { ChatBlocks } from "./chat-blocks";
+import { LocationSwitch, useLocationSwitch } from "./chat-location-switch";
+import ChatOrganizerStrip from "./ChatOrganizerStrip";
+import type { DeepLink } from "./deep-link";
+import { useChatRoom, type Outgoing } from "./chat-room";
+
+type Lang = "he" | "en";
+const copy = (lang: Lang, en: string, he: string) => (lang === "he" ? he : en);
+
+export type ChatPerson = { username: string; name?: string; name_en?: string; color?: string };
+export type ChatDockProps = {
+  lang: Lang;
+  /** The signed-in member's username: which messages are mine. */
+  me?: string;
+  participants?: ChatPerson[];
+  companionName: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  /** `#/chat/m/<id>`: the message to scroll to once the dock is open and the message is loaded. */
+  focusSeq?: number;
+  /** Told whether the button is on the page, so the page reserves room for it only then. */
+  onPresent?: (present: boolean) => void;
+  /** A card or action in a companion message asks to open a place in the site (App's own openers). On a phone the dock then folds. */
+  onOpenPlace?: (link: DeepLink) => void;
+};
+
+export const PEEK_MS = 5000;
+export const RETURN_MS = 600; // how long after scrolling stops the button comes back
+const BOTTOM_SLACK = 48; // px from the end that still counts as "at the bottom"
+const TOP_SLACK = 60; // px from the top at which the next older page is fetched
+const CLOSE_DRAG = 90; // px a sheet must be pulled down to close
+const FOCUS_PAGES = 10; // older pages followed to find a linked message
+
+/** true / false when the viewport says, null when it cannot (no matchMedia: a test, an old browser). */
+function isDesktop(): boolean | null {
+  return typeof window.matchMedia === "function" ? window.matchMedia("(min-width: 881px)").matches : null;
+}
+
+function personName(person: ChatPerson | undefined, username: string, lang: Lang) {
+  if (!person) return username;
+  return lang === "he" ? person.name || person.name_en || username : person.name_en || person.name || username;
+}
+
+function initials(name: string) {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  const letters = words.length > 1 ? [words[0]![0], words[1]![0]] : [...(words[0] ?? "?")].slice(0, 2);
+  return letters.join("").toUpperCase();
+}
+
+const tone = (username: string) => (["", "c2", "c3"] as const)[[...username].reduce((sum, ch) => sum + ch.charCodeAt(0), 0) % 3]!;
+
+function when(value: string, lang: Lang): { day: string; time: string } {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return { day: "", time: "" };
+  const locale = lang === "he" ? "he-IL" : "en-GB";
+  return {
+    day: date.toDateString(),
+    time: date.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }),
+  };
+}
+
+function dayLabel(value: string, lang: Lang) {
+  return new Date(value).toLocaleDateString(lang === "he" ? "he-IL" : "en-GB", { weekday: "long", day: "numeric", month: "long" });
+}
+
+type Shown =
+  | { key: string; kind: "row"; row: ChatRow }
+  | { key: string; kind: "outgoing"; entry: Outgoing };
+
+export default function ChatDock({ lang, me, participants = [], companionName, open, onOpenChange, focusSeq, onPresent, onOpenPlace }: ChatDockProps) {
+  const room = useChatRoom({ enabled: true, me });
+  const state = room.state;
+  const present = Boolean(state);
+  useEffect(() => { onPresent?.(present); return () => onPresent?.(false); }, [present, onPresent]);
+
+  const people = useMemo(() => new Map(participants.map((person) => [person.username, person])), [participants]);
+  const nameOf = useCallback((username: string | null) => (username ? personName(people.get(username), username, lang) : ""), [people, lang]);
+
+  // ── the button, the new-message card and the page's scrolling ───────────────────────────────────────────────
+  const [scrolling, setScrolling] = useState(false);
+  const [peek, setPeek] = useState<{ seq: number; name: string; line: string } | null>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onScroll = () => {
+      setScrolling(true);
+      setPeek(null); // D6: the card goes away the moment the page moves
+      clearTimeout(timer);
+      timer = setTimeout(() => setScrolling(false), RETURN_MS);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => { window.removeEventListener("scroll", onScroll); clearTimeout(timer); };
+  }, []);
+
+  const incoming = state?.incoming ?? null;
+  const seenIncoming = useRef<number | null | undefined>(undefined);
+  useEffect(() => {
+    if (!state) return;
+    if (seenIncoming.current === undefined) { seenIncoming.current = incoming?.seq ?? null; return; } // what was there at the first look is not news
+    if (!incoming || incoming.seq === seenIncoming.current) return;
+    seenIncoming.current = incoming.seq;
+    if (openRef.current) return;
+    setPeek({
+      seq: incoming.seq,
+      name: incoming.author_kind === "companion" ? companionName : nameOf(incoming.author),
+      line: incoming.text.split(/\r?\n/).find((part) => part.trim()) ?? "",
+    });
+  }, [state, incoming, companionName, nameOf]);
+  useEffect(() => {
+    if (!peek) return;
+    const timer = setTimeout(() => setPeek(null), PEEK_MS);
+    return () => clearTimeout(timer);
+  }, [peek]);
+  useEffect(() => { if (open) setPeek(null); }, [open]);
+
+  // ── the dock ────────────────────────────────────────────────────────────────────────────────────────────────
+  const panel = useRef<HTMLElement>(null);
+  const fab = useRef<HTMLButtonElement>(null);
+  const thread = useRef<HTMLDivElement>(null);
+  const field = useRef<HTMLTextAreaElement>(null);
+  const stick = useRef(true);
+  const restore = useRef<{ height: number; top: number } | null>(null);
+  const wasOpen = useRef(false);
+  const lastNewest = useRef(0);
+  const [atBottom, setAtBottom] = useState(true);
+  const [behind, setBehind] = useState(false); // messages arrived while the member is reading older ones
+  const close = useCallback(() => onOpenChange(false), [onOpenChange]);
+
+  useEffect(() => {
+    if (open) {
+      wasOpen.current = true;
+      stick.current = !focusSeq;
+      setAtBottom(!focusSeq);
+      panel.current?.focus({ preventScroll: true });
+    } else if (wasOpen.current) {
+      wasOpen.current = false;
+      fab.current?.focus({ preventScroll: true });
+    }
+    // The focus belongs to the moment of opening, not to a later change of the linked message.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: globalThis.KeyboardEvent) => { if (event.key === "Escape") close(); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [open, close]);
+
+  const rows = state?.rows ?? [];
+  const outgoing = state?.outgoing ?? [];
+  const newest = rows.length ? rows[rows.length - 1]!.seq : 0;
+  const oldest = rows.length ? rows[0]!.seq : 0;
+
+  // The end of the thread follows new messages while the member is at it; reading older ones is left alone.
+  useLayoutEffect(() => {
+    const el = thread.current;
+    if (!open || !el) return;
+    if (restore.current) {
+      el.scrollTop = el.scrollHeight - restore.current.height + restore.current.top;
+      restore.current = null;
+    } else if (stick.current) {
+      el.scrollTop = el.scrollHeight;
+    } else if (lastNewest.current && newest > lastNewest.current) {
+      setBehind(true);
+    }
+    lastNewest.current = newest;
+  }, [open, newest, oldest, outgoing.length, Boolean(state)]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Read when the end is on screen.
+  const { markRead } = room;
+  useEffect(() => { if (open && atBottom && newest) void markRead(newest); }, [open, atBottom, newest, markRead]);
+
+  const earlier = useCallback(() => {
+    const el = thread.current;
+    if (el) restore.current = { height: el.scrollHeight, top: el.scrollTop };
+    void room.loadEarlier();
+  }, [room]);
+  const onThreadScroll = () => {
+    const el = thread.current;
+    if (!el) return;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < BOTTOM_SLACK;
+    stick.current = near;
+    setAtBottom(near);
+    if (near) setBehind(false);
+    if (el.scrollTop < TOP_SLACK && state?.hasEarlier && !room.loadingEarlier) earlier();
+  };
+  const toEnd = () => {
+    const el = thread.current;
+    stick.current = true;
+    setAtBottom(true);
+    setBehind(false);
+    if (el) el.scrollTop = el.scrollHeight;
+  };
+
+  // A link to one message (#/chat/m/<id>): find it, paging back if it is older than what is loaded.
+  const [linked, setLinked] = useState<number | null>(null);
+  const focusPages = useRef(0);
+  const focusDone = useRef<number | undefined>(undefined);
+  useEffect(() => { focusPages.current = 0; focusDone.current = undefined; setLinked(null); }, [focusSeq, open]);
+  const { loadEarlier } = room;
+  useEffect(() => {
+    if (!open || !focusSeq || !state || focusDone.current === focusSeq) return;
+    const el = document.getElementById(`chat-msg-${focusSeq}`);
+    if (el) {
+      focusDone.current = focusSeq;
+      setLinked(focusSeq);
+      el.scrollIntoView({ block: "center" });
+    } else if (state.hasEarlier && oldest > focusSeq && focusPages.current < FOCUS_PAGES && !room.loadingEarlier) {
+      focusPages.current += 1;
+      void loadEarlier();
+    }
+  }, [open, focusSeq, state, oldest, room.loadingEarlier, loadEarlier]);
+
+  // The sheet is pulled down by its header to close (a phone only: the desktop dock has no sheet to pull).
+  const drag = useRef<{ id: number; from: number } | null>(null);
+  const [pulled, setPulled] = useState(0);
+  const onPointerDown = (event: ReactPointerEvent<HTMLElement>) => {
+    if (isDesktop() === true || (event.target as HTMLElement).closest("button")) return;
+    drag.current = { id: event.pointerId, from: event.clientY };
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+  };
+  const onPointerMove = (event: ReactPointerEvent<HTMLElement>) => {
+    if (!drag.current || drag.current.id !== event.pointerId) return;
+    setPulled(Math.max(0, event.clientY - drag.current.from));
+  };
+  const endPull = (event: ReactPointerEvent<HTMLElement>) => {
+    if (!drag.current || drag.current.id !== event.pointerId) return;
+    const far = event.clientY - drag.current.from > CLOSE_DRAG;
+    drag.current = null;
+    setPulled(0);
+    if (far && event.type === "pointerup") close();
+  };
+
+  // ── folding to the small bar (a phone) ─────────────────────────────────────────────────────────────────────────
+  // A card in the companion's message opens a place in the site. On a phone the sheet covers the page, so it folds to a small bar
+  // (the companion, the first line of the message, "Back to chat") and the place is visible; the panel stays MOUNTED, slid off the
+  // screen, so the thread keeps its scroll and its drafts. A tap on the bar unfolds it by state, never through the address (a chat
+  // address would pull the page back to Today). On desktop the dock stays open and the page changes beside it.
+  const [folded, setFolded] = useState<{ seq: number; line: string } | null>(null);
+  useEffect(() => { if (!open) setFolded(null); }, [open]);
+  const openPlace = useCallback((link: DeepLink, row: ChatRow) => {
+    onOpenPlace?.(link);
+    if (isDesktop() === false) {
+      setFolded({ seq: row.seq, line: row.text.split(/\r?\n/).find((part) => part.trim()) ?? "" });
+    }
+  }, [onOpenPlace]);
+  const unfold = () => {
+    const seq = folded?.seq;
+    setFolded(null);
+    window.requestAnimationFrame(() => {
+      if (seq) document.getElementById(`chat-msg-${seq}`)?.scrollIntoView({ block: "center" });
+      panel.current?.focus({ preventScroll: true });
+    });
+  };
+
+  // ── the composer ────────────────────────────────────────────────────────────────────────────────────────────
+  const [draft, setDraft] = useState("");
+  const [ask, setAsk] = useState(true); // D3: starts on; off means the family only
+  const [resent, setResent] = useState<Set<number>>(new Set());
+  const files = useComposerFiles(); // S7: the files being attached to the message being written
+  const where = useLocationSwitch(lang); // S11: off until the member turns it on, per device
+  useEffect(() => {
+    const el = field.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+  }, [draft, open]);
+  const submit = () => {
+    const text = draft.trim();
+    if ((!text && !files.uploaded.length) || files.busy) return;
+    stick.current = true;
+    // S11: a location is taken only for an addressed message, and only when the switch is on; a family-only message never asks.
+    room.send(text, ask, { files: files.uploaded, ...(ask && where.on ? { fix: where.fixForSend() } : {}) });
+    setDraft("");
+    files.clear();
+  };
+  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || isDesktop() === false) return;
+    event.preventDefault();
+    submit();
+  };
+  const sendAgain = (row: ChatRow) => {
+    setResent((current) => new Set(current).add(row.seq));
+    stick.current = true;
+    room.send(row.text, true, where.on ? { fix: where.fixForSend() } : {});
+  };
+
+  if (!state || room.off) return null;
+
+  const unread = state.unread;
+  const label = copy(lang, "Trip chat", "צ'אט הטיול");
+  const unreadText = unread ? copy(lang, `${unread} unread`, `${unread} הודעות שלא נקראו`) : "";
+  const shown: Shown[] = [
+    ...rows.map((row): Shown => ({ key: `m${row.seq}`, kind: "row", row })),
+    ...outgoing.map((entry): Shown => ({ key: `o${entry.nonce}`, kind: "outgoing", entry })),
+  ];
+  const slow = outgoing.some((entry) => entry.status === "failed" && entry.why === "rate");
+  const others = participants.slice(0, 3);
+
+  const line = (row: ChatRow) => {
+    if (row.author_kind !== "member" || row.author !== me) return null;
+    if (!row.addressed) return <span className="chat-state">{copy(lang, "Family only · the companion does not answer", "למשפחה בלבד · העוזר לא עונה")}</span>;
+    switch (row.relay_state) {
+      case "pending": return <span className="chat-state">{copy(lang, "Waiting for the companion…", "ממתין לעוזר…")}</span>;
+      case "delivered": return <span className="chat-state">{copy(lang, "The companion is writing…", "העוזר כותב…")}</span>;
+      case "expired": return <span className="chat-state">{copy(lang, "The companion did not get this message", "העוזר לא קיבל את ההודעה")}</span>;
+      case "unanswered": return row.attachments.length
+        ? <span className="chat-state">{copy(lang, "No answer yet · attach the files again to ask again", "עדיין אין תשובה · צרפו את הקבצים שוב כדי לשאול שוב")}</span>
+        : resent.has(row.seq)
+        ? <span className="chat-state">{copy(lang, "Sent again below", "נשלחה שוב למטה")}</span>
+        : <span className="chat-state">{copy(lang, "No answer yet", "עדיין אין תשובה")} · <button type="button" className="chat-link" onClick={() => sendAgain(row)}>{copy(lang, "Send again", "שליחה חוזרת")}</button></span>;
+      default: return null;
+    }
+  };
+
+  const bubble = (row: ChatRow, mine: boolean, previous: Shown | undefined) => {
+    const companion = row.author_kind === "companion";
+    const system = row.author_kind === "system";
+    const stamp = when(row.created_at, lang);
+    const prevDay = previous?.kind === "row" ? when(previous.row.created_at, lang).day : previous?.kind === "outgoing" ? when(previous.entry.created_at, lang).day : null;
+    const name = companion ? companionName : nameOf(row.author);
+    return (
+      <li key={`m${row.seq}`} id={`chat-msg-${row.seq}`}
+        className={`chat-msg${mine ? " is-me" : ""}${companion ? " is-companion" : ""}${system ? " is-system" : ""}${linked === row.seq ? " is-linked" : ""}`}>
+        {stamp.day && stamp.day !== prevDay ? <time className="chat-day" dateTime={row.created_at}>{dayLabel(row.created_at, lang)}</time> : null}
+        <div className="chat-row">
+          {!mine && !system ? <span className={`chat-av ${companion ? "bot" : tone(row.author ?? "")}`} aria-hidden="true">{initials(name || "?")}</span> : null}
+          <div className="chat-bubble">
+            {!mine && !system && name ? <small className="chat-from">{name}</small> : null}
+            {row.audience && row.audience !== "all" ? <small className="chat-from chat-organizers">{copy(lang, "Only organizers see this", "רק מארגנים רואים את זה")}</small> : null}
+            {row.text ? <p className="chat-text" dir="auto">{row.text}</p> : null}
+            <MessageFiles files={row.attachments} lang={lang} />
+            {row.blocks.length ? <ChatBlocks blocks={row.blocks} lang={lang} onOpen={(link) => openPlace(link, row)} /> : null}
+            {stamp.time ? <span className="chat-time"><bdi dir="ltr">{stamp.time}</bdi></span> : null}
+          </div>
+        </div>
+        {line(row)}
+      </li>
+    );
+  };
+
+  const pending = (entry: Outgoing, previous: Shown | undefined) => {
+    const stamp = when(entry.created_at, lang);
+    const prevDay = previous?.kind === "row" ? when(previous.row.created_at, lang).day : previous?.kind === "outgoing" ? when(previous.entry.created_at, lang).day : null;
+    return (
+      <li key={`o${entry.nonce}`} className={`chat-msg is-me is-outgoing${entry.status === "failed" ? " is-failed" : ""}`}>
+        {stamp.day && stamp.day !== prevDay ? <time className="chat-day" dateTime={entry.created_at}>{dayLabel(entry.created_at, lang)}</time> : null}
+        <div className="chat-row">
+          <div className="chat-bubble">
+            {entry.text ? <p className="chat-text" dir="auto">{entry.text}</p> : null}
+            {entry.files.length ? <ul className="chat-files">{entry.files.map((file) => <li key={file.id} className="chat-file-item"><span className="chat-file"><span className="chat-file-name" dir="auto">{file.filename}</span></span></li>)}</ul> : null}
+            {stamp.time ? <span className="chat-time"><bdi dir="ltr">{stamp.time}</bdi></span> : null}
+          </div>
+        </div>
+        {entry.status === "sending"
+          ? <span className="chat-state">{copy(lang, "Sending…", "שולח…")}</span>
+          : <span className="chat-state is-error">
+            {entry.why === "rate" ? copy(lang, "Too many messages. Wait a moment and try again.", "יותר מדי הודעות. המתינו רגע ונסו שוב.") : copy(lang, "Not sent", "לא נשלחה")}
+            {" · "}
+            <button type="button" className="chat-link" onClick={() => room.retry(entry.nonce)}>{copy(lang, "Try again", "ניסיון חוזר")}</button>
+            {" · "}
+            <button type="button" className="chat-link" onClick={() => room.discard(entry.nonce)}>{copy(lang, "Remove", "הסרה")}</button>
+          </span>}
+      </li>
+    );
+  };
+
+  return (
+    <>
+      <button ref={fab} type="button" hidden={open} className={`chat-fab${scrolling ? " is-scrolling" : ""}`}
+        aria-label={unreadText ? `${label}, ${unreadText}` : label} onClick={() => onOpenChange(true)}>
+        <MessageCircle size={26} aria-hidden="true" />
+        {unread ? <span className="chat-fab-badge" aria-hidden="true">{unread > 99 ? "99+" : unread}</span> : null}
+      </button>
+      {peek && !open ? (
+        <div className="chat-peek" role="status" onClick={() => onOpenChange(true)}>
+          <small>{peek.name}</small>
+          <span dir="auto">{peek.line}</span>
+        </div>
+      ) : null}
+      {open ? (
+        <>
+          {folded ? null : <div className="chat-dim" aria-hidden="true" onClick={close} />}
+          <section ref={panel} tabIndex={-1} role="dialog" aria-label={label} className={`chat-panel${folded ? " is-folded" : ""}`}
+            aria-hidden={folded ? true : undefined}
+            style={pulled ? { transform: `translateY(${pulled}px)`, transition: "none" } : undefined}>
+            <header className="chat-head" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={endPull} onPointerCancel={endPull}>
+              <span className="chat-grab" aria-hidden="true" />
+              <b className="chat-title">{label}</b>
+              <span className="chat-avs" aria-hidden="true">
+                {others.map((person, index) => <span key={person.username} className={`chat-av ${(["", "c2", "c3"] as const)[index % 3]}`}>{initials(personName(person, person.username, lang))}</span>)}
+                {participants.length > others.length ? <span className="chat-av more" dir="ltr">+{participants.length - others.length}</span> : null}
+              </span>
+              <button type="button" className="chat-x" aria-label={copy(lang, "Close chat", "סגירת הצ'אט")} onClick={close}><X size={18} aria-hidden="true" /></button>
+            </header>
+            <div ref={thread} className="chat-thread" role="log" aria-label={label} onScroll={onThreadScroll}>
+              {state.hasEarlier ? (
+                <button type="button" className="chat-earlier" disabled={room.loadingEarlier} onClick={earlier}>
+                  {room.loadingEarlier ? copy(lang, "Loading…", "טוען…") : copy(lang, "Earlier messages", "הודעות קודמות")}
+                </button>
+              ) : null}
+              {!shown.length ? <p className="chat-empty">{copy(lang, "No messages yet. Say hello!", "עוד אין הודעות. אפשר להתחיל.")}</p> : null}
+              <ol className="chat-list">
+                {shown.map((entry, index) => entry.kind === "row"
+                  ? bubble(entry.row, entry.row.author_kind === "member" && entry.row.author === me, shown[index - 1])
+                  : pending(entry.entry, shown[index - 1]))}
+              </ol>
+            </div>
+            {behind && !atBottom ? (
+              <button type="button" className="chat-jump" onClick={toEnd}><ArrowDown size={14} aria-hidden="true" />{copy(lang, "New messages", "הודעות חדשות")}</button>
+            ) : null}
+            <ChatOrganizerStrip lang={lang} nameOf={nameOf} companionName={companionName} />
+            <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); submit(); }}>
+              {slow ? <p className="chat-notice" role="status">{copy(lang, "Too many messages. Wait a moment and try again.", "יותר מדי הודעות. המתינו רגע ונסו שוב.")}</p> : null}
+              <ComposerFiles lang={lang} items={files.items} onRemove={files.remove} />
+              <div className="chat-compose-row">
+                <AttachButton lang={lang} onPick={files.add} />
+                <textarea ref={field} rows={1} maxLength={4000} value={draft} dir="auto" className="chat-input"
+                  aria-label={copy(lang, "Message", "הודעה")} placeholder={copy(lang, "Message the family…", "הודעה למשפחה…")}
+                  onChange={(event) => setDraft(event.target.value)} onKeyDown={onKeyDown} />
+                <button type="button" role="switch" aria-checked={ask} className={`chat-ask${ask ? " is-on" : ""}`} onClick={() => setAsk(!ask)}>
+                  {copy(lang, "Ask companion", "לשאול את העוזר")}
+                </button>
+                <button type="submit" className="chat-send" aria-label={copy(lang, "Send", "שליחה")} disabled={(!draft.trim() && !files.uploaded.length) || files.busy}><ArrowUp size={18} aria-hidden="true" /></button>
+              </div>
+              <LocationSwitch lang={lang} state={where} />
+            </form>
+          </section>
+          {folded ? (
+            <div className="chat-pill" role="group" aria-label={label}>
+              <button type="button" className="chat-pill-main" onClick={unfold}>
+                <span className="chat-av bot" aria-hidden="true">{initials(companionName || "?")}</span>
+                <span className="chat-pill-line" dir="auto">{folded.line || companionName}</span>
+                <em>{copy(lang, "Back to chat", "חזרה לצ'אט")}</em>
+              </button>
+              <button type="button" className="chat-pill-x" aria-label={copy(lang, "Close chat", "סגירת הצ'אט")} onClick={close}><X size={16} aria-hidden="true" /></button>
+            </div>
+          ) : null}
+        </>
+      ) : null}
+    </>
+  );
+}

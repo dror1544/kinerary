@@ -32,7 +32,7 @@ import { resolveOperatorNoticesChatId } from "../operator-chats.js";
 import type { SignupConfig } from "../signup.js";
 import { RelayConnector } from "./connector.js";
 import { gatewayKeyMasterProblem, type GatewayKeyMode } from "./protocol.js";
-import { renewCompanionConversation, resolveTripPerson, setCompanionExpectsReply, tripLanguage } from "../chat-router.js";
+import { companionIntroFacts, renewCompanionConversation, resolveTripPerson, setCompanionExpectsReply, tripLanguage } from "../chat-router.js";
 import { outboundScopeOptions } from "./outbound-scope.js";
 import { sayForChat,
   agentAlreadySpokeThisTurn,
@@ -62,6 +62,12 @@ import { WhatsAppConfigError, createWhatsAppTransport, whatsappRuntimeConfig, ty
 import { GroupContext } from "./group-context.js";
 import { HttpTripPhotoGateway } from "./trip-photo-gateway.js";
 import { TripMoments } from "./trip-moments.js";
+import { findSwitch } from "../../../../shared/feature-switches.js";
+import { HttpWebRoomClient } from "./web/client.js";
+import { WebOutbound } from "./web/outbound.js";
+import { startWebLoop, webChatSwitchOn, WEB_CHAT_SWITCH } from "./web/poller.js";
+import { WebRooms } from "./web/rooms.js";
+import { WebChatConfigError, webChatRuntimeConfig, type WebChatRuntimeConfig } from "./web/runtime.js";
 
 const log = (line: string) => process.stderr.write(`${line}\n`);
 
@@ -163,6 +169,22 @@ interface Runtime {
    * whatever a trip's switches say.
    */
   tripPhotos?: { runtimeOrigin: string; exchangeKey: string };
+  /**
+   * From `relay.web_chat` plus the `web` block's gateway origin and exchange key, validated. ABSENT when the profile has no such
+   * block, or one that cannot work (said loudly at start): then no web loop runs, no trip site is polled, and every action for a
+   * web room is answered PLATFORM_UNAVAILABLE.
+   */
+  webChat?: WebChatRuntimeConfig;
+}
+
+/** The one line a web chat block that cannot work leaves, naming the field and the rule (never a value). */
+function webChatDisabled(error: unknown): void {
+  const known = error instanceof WebChatConfigError;
+  log(structuredLog("error", "relay.web_chat_disabled", {
+    field: known ? error.field : "relay.web_chat",
+    reason: known ? error.reason : (error instanceof Error ? error.name : "UNKNOWN"),
+    effect: "the trip site's chat room is off on this relay: no site is polled, web rooms answered PLATFORM_UNAVAILABLE; Telegram and WhatsApp unaffected",
+  }));
 }
 
 /** The one line a WhatsApp block that cannot work leaves, naming the field and the rule (never a value). */
@@ -362,6 +384,24 @@ async function serveRuntime(path: string): Promise<Runtime> {
     }));
   }
 
+  // The trip site's live group chat (x-web-group-chat S6): absent block, nothing built. A present block that cannot work disables
+  // web chat ONLY, with one error line naming the field and the rule, as WhatsApp's does.
+  let webChat: WebChatRuntimeConfig | null = null;
+  try {
+    webChat = await webChatRuntimeConfig(relay.web_chat, tripPhotos, resolveSecretRef, relay.web_chat_invalid);
+  } catch (error) {
+    webChatDisabled(error);
+  }
+  log(structuredLog("info", "relay.web_chat", { configured: webChat !== null }));
+  if (webChat && !findSwitch(WEB_CHAT_SWITCH)) {
+    // A relay that is configured for web chat and a registry that does not know its switch: the switch reads off for every trip
+    // (an unregistered name is off), so nothing is polled and nothing says why. Said here.
+    log(structuredLog("error", "relay.web_chat_switch_unregistered", {
+      switch: WEB_CHAT_SWITCH,
+      effect: "web_chat is not in this build's feature-switch registry, so it is off for every trip and the room loop polls nothing",
+    }));
+  }
+
   return {
     gatewaySecrets: resolved,
     gatewayKeyMasters: masters,
@@ -378,6 +418,7 @@ async function serveRuntime(path: string): Promise<Runtime> {
     approvals,
     ...(whatsapp ? { whatsapp } : {}),
     ...(tripPhotos ? { tripPhotos } : {}),
+    ...(webChat ? { webChat } : {}),
     ...(opsChatId ? { opsChatId } : {}),
     ...(profile.signup?.super_admin_subject_digest
       ? { superAdminSubjectDigest: profile.signup.super_admin_subject_digest }
@@ -497,6 +538,22 @@ async function main(): Promise<void> {
     }
   }
 
+  // The trip site's chat room (relay/web/): the client, the rooms and the outbound transport are built here, before the connector that
+  // routes a room's outbound through them; the loop that fills the rooms starts below, once the connector is listening. Only with a
+  // working `relay.web_chat` block AND a database (serve mode).
+  let webRooms: WebRooms | undefined;
+  let webClient: HttpWebRoomClient | undefined;
+  let webOutbound: WebOutbound | undefined;
+  if (runtime.webChat && runtime.db) {
+    webRooms = new WebRooms();
+    webClient = new HttpWebRoomClient({ runtimeOrigin: runtime.webChat.runtimeOrigin, exchangeKey: runtime.webChat.exchangeKey, log });
+    webOutbound = new WebOutbound({
+      client: webClient, rooms: webRooms, switchOn: webChatSwitchOn(runtime.db, log), log,
+      // The phrase that replaces a scrubbed location, in the trip's language (S7/S11 review, M1).
+      language: async (tripId) => (runtime.db ? tripLanguage(runtime.db, tripId) : "en"),
+    });
+  }
+
   // Trip photos and moments (trip-moments.ts): built after the connector, which it hands turns to, so the connector's send guard
   // reads it through this holder. Absent - no database, or no way to reach the sites - the guard delivers everything.
   let moments: TripMoments | undefined;
@@ -523,6 +580,7 @@ async function main(): Promise<void> {
     // this process's stderr too: the same sink as `log`.)
     ...outboundScopeOptions(runtime.db, runtime.interviewerProfile),
     ...(whatsapp ? { whatsapp: whatsapp.client, whatsappLedger: whatsapp.ledger, whatsappState: whatsapp.state } : {}),
+    ...(webOutbound ? { web: webOutbound } : {}),
     ...(runtime.db
       ? {
           // Anything the agent writes to an organizer mid-interview is routed
@@ -571,6 +629,12 @@ async function main(): Promise<void> {
           },
           // The language of the relay's own reply to `/new` (start-fresh.ts); English if the lookup fails.
           languageOf: (tripId: string) => tripLanguage(runtime.db!, tripId),
+          // The trip site's address, for the links a Telegram or WhatsApp message gets in place of the companion's tokens (S8).
+          // The same field the group intro and /help read; nothing else is ever used as a host.
+          siteUrlOf: async (tripId: string) => {
+            const facts = await companionIntroFacts(runtime.db!, tripId);
+            return typeof facts?.private_url === "string" ? facts.private_url : null;
+          },
         }
       : {}),
   });
@@ -586,6 +650,7 @@ async function main(): Promise<void> {
   let stopOverrides: (() => void) | undefined;
   let stopEventsPurge: (() => void) | undefined;
   let stopWhatsApp: (() => void) | undefined;
+  let stopWebChat: (() => void) | undefined;
   if (runtime.db) {
     // …and poll only once the companions are back. Every restart (upgrade,
     // rollback, reboot, runner switch) otherwise answers the messages Telegram
@@ -675,6 +740,23 @@ async function main(): Promise<void> {
       });
       stopWhatsApp = () => loop.stop();
     }
+    // The trip site's chat room (x-web-group-chat S6), beside the others and independent of them: a site that is down pauses its own
+    // room and nothing else. One loop per trip whose `web_chat` switch is on; the list is re-read every minute.
+    if (webClient && webRooms && runtime.webChat) {
+      const loop = startWebLoop({
+        db: runtime.db,
+        client: webClient,
+        roomKey: runtime.webChat.roomKey,
+        rooms: webRooms,
+        connector,
+        groupContext,
+        switchOn: webChatSwitchOn(runtime.db, log),
+        // Files a member attaches reach the companion through the same media plane as WhatsApp and Telegram (S7).
+        media: { store: mediaStore, baseUrl: mediaBaseUrl, log },
+        log,
+      });
+      stopWebChat = () => loop.stop();
+    }
     // Clears interrupted document writes and claims — see document-sweeper.ts.
     stopSweeping = startDocumentSweeper(runtime.db, documentStore, log);
     // Retention for assistant events (#186): a daily purge, scheduled only
@@ -692,6 +774,7 @@ async function main(): Promise<void> {
     host: runtime.host,
     polling: Boolean(runtime.db),
     whatsapp: Boolean(whatsapp),
+    web_chat: Boolean(webOutbound),
     // Says out loud which routing regime this process is in. "Exact" is the
     // destination state; a named multiplex gateway is the transition.
     routing: runtime.multiplexGatewayId ? "fallback" : "exact",
@@ -702,6 +785,7 @@ async function main(): Promise<void> {
       log(structuredLog("info", "relay.shutting_down", { signal }));
       stopPolling?.();
       stopWhatsApp?.();
+      stopWebChat?.();
       runtime.tripApp?.stop();
       stopSweeping?.();
       stopOverrides?.();
