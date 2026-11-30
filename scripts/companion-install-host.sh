@@ -495,15 +495,116 @@ fi
 # after a partial success is a safe error rather than a silent clobber. Report
 # it as already-present instead of failing the whole provisioning run: the
 # profile from the earlier attempt is still there and still correct.
-# Locate a python that can read YAML. Only the Hermes venv's has it on a
-# stock macOS, and this script already requires the Hermes install to exist.
+#
+# ── Which python this script RUNS (security finding 2026-11-28) ───────────────
+#
+# On the VM the host user that runs this script and the Hermes container share a
+# uid, and ~/.hermes is the data directory the companions can write. This script
+# used to run `~/.hermes/hermes-agent/venv/bin/python3` FIRST, on every install,
+# and then `python3` from a PATH that begins with ~/.local/bin: a companion able
+# to create either file would get code execution as the host user (docker group,
+# root-equivalent) at the next install. So a python is run only when ROOT owns
+# every component of its path and nothing in the path is writable by a group or
+# by others:
+#
+#   - the candidates are fixed, not looked up on PATH: /usr/bin/python3,
+#     /usr/local/bin/python3 and /opt/homebrew/bin/python3, or ONLY
+#     $KINERARY_YAML_PYTHON when this script's environment sets it (a deployment's
+#     own forced command or provisioning env; never the handoff, which is JSON on
+#     stdin and cannot set an environment variable). Set, it is the single
+#     candidate and nothing falls back from it.
+#   - KINERARY_TRUSTED_INTERPRETER_UIDS (digits and commas, from the same
+#     environment) names further uids whose files are trusted as root's are: a
+#     host with no root-owned PyYAML, and a single-user Mac, sets its own uid
+#     here, in its own environment. Unset it is root alone. Anything that is not
+#     digits and commas refuses every candidate.
+#   - whatever the setting, a path under $HOME/.hermes, as written or once its
+#     symlinks are resolved, is never run.
+#   - it is run with -I (no user site, no PYTHONPATH, no script directory on the
+#     path), so a trusted python cannot be made to import a planted module.
+#
+# A host with no trusted interpreter that has PyYAML says so on the WARN channel
+# (merge_overlay, below) instead of quietly leaving a companion with no config.
+# The check is a file of its own, not a here-document inside $( ... ): macOS
+# /bin/bash 3.2 mis-parses quotes in one (see write_gateway_probe).
+write_interpreter_check() {
+  cat > "$WORK/interpreter_check.py" <<'PYTRUST'
+import os, re, stat, sys
+
+home, uids, candidate = sys.argv[1:4]
+
+
+def refuse(code):
+    print(code)
+    raise SystemExit(1)
+
+
+if uids and not re.fullmatch(r"[0-9]+(,[0-9]+)*", uids):
+    refuse("bad_trusted_uids")
+trusted = {0} | {int(u) for u in uids.split(",") if u}
+if not candidate.startswith("/") or os.path.normpath(candidate) != candidate:
+    refuse("not_a_normalised_absolute_path")
+hermes_dirs = {os.path.join(home, ".hermes"), os.path.join(os.path.realpath(home), ".hermes")}
+
+
+def under(path, base):
+    return path == base or path.startswith(base.rstrip("/") + "/")
+
+
+def walk(path):
+    """Every component from / down: its owner is trusted, and nothing but a sticky
+    directory is writable by a group or by others. A sticky one is accepted
+    because the NEXT component's owner is held to the same rule, and in a sticky
+    directory only that owner (or the directory's) can replace it."""
+    parts = [p for p in path.split("/") if p]
+    here = "/"
+    for i in range(len(parts) + 1):
+        st = os.lstat(here)
+        if st.st_uid not in trusted:
+            refuse("owner_not_trusted")
+        last = i == len(parts)
+        if not stat.S_ISLNK(st.st_mode) and st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            if last or not (stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX):
+                refuse("writable_by_group_or_others")
+        if not last:
+            here = os.path.join(here, parts[i])
+
+
+try:
+    real = os.path.realpath(candidate)
+    if any(under(p, d) for p in (candidate, real) for d in hermes_dirs):
+        refuse("under_the_hermes_data_dir")
+    walk(candidate)
+    walk(real)
+    if not stat.S_ISREG(os.stat(real).st_mode) or not os.access(candidate, os.X_OK):
+        refuse("not_an_executable_file")
+except OSError:
+    refuse("unreadable")
+print("OK")
+PYTRUST
+}
+
+# The first candidate that is trusted AND can read YAML, printed. Each existing
+# candidate that is refused says why on stderr: the operator's only clue that a
+# host's python is not the one being used.
 find_yaml_python() {
-  for candidate in \
-      "$HOME/.hermes/hermes-agent/venv/bin/python3" \
-      "$(command -v python3 || true)" \
-      /usr/bin/python3; do
-    [ -x "$candidate" ] || continue
-    "$candidate" -c 'import yaml' >/dev/null 2>&1 && { printf '%s' "$candidate"; return 0; }
+  local candidate verdict trusted_uids="${KINERARY_TRUSTED_INTERPRETER_UIDS:-}"
+  local -a candidates
+  if [ -n "${KINERARY_YAML_PYTHON+x}" ]; then
+    candidates=("$KINERARY_YAML_PYTHON")
+  else
+    candidates=(/usr/bin/python3 /usr/local/bin/python3 /opt/homebrew/bin/python3)
+  fi
+  [ -f "$WORK/interpreter_check.py" ] || write_interpreter_check
+  for candidate in "${candidates[@]}"; do
+    [ -e "$candidate" ] || continue
+    verdict="$(/usr/bin/python3 -I "$WORK/interpreter_check.py" "$HOME" "$trusted_uids" "$candidate" 2>/dev/null || true)"
+    if [ "$verdict" != OK ]; then
+      printf 'companion-install-host: not running %s: %s\n' "$candidate" "${verdict:-check_failed}" >&2
+      continue
+    fi
+    "$candidate" -I -c 'import yaml' >/dev/null 2>&1 && { printf '%s' "$candidate"; return 0; }
+    printf 'companion-install-host: %s is trusted but has no PyYAML\n' "$candidate" >&2
   done
   return 1
 }
@@ -532,11 +633,13 @@ merge_overlay() {
 
   local py
   py="$(find_yaml_python)" || {
-    printf 'companion-install-host: no python with PyYAML; %s left unconfigured\n' "$name" >&2
+    # LOUD: a companion with no config.yaml has no model and answers every message with an error. The WARN line
+    # reaches the worker's log; the sentence is for whoever runs the install by hand.
+    install_warn YAML_PYTHON_UNTRUSTED "$name" no_trusted_python "no trusted python with PyYAML; the overlay was not merged, so $name has no config.yaml (see KINERARY_YAML_PYTHON in this script)"
     return 0
   }
 
-  "$py" - "$overlay" "$config" <<'PYMERGE'
+  "$py" -I - "$overlay" "$config" <<'PYMERGE'
 import sys, yaml
 overlay_path, config_path = sys.argv[1], sys.argv[2]
 PLACEHOLDER = "SET_VIA_SECURE_CONFIG"
@@ -590,7 +693,8 @@ PYMERGE
 # A failure here never fails the install: the companion still answers, it just does not reset.
 # It is REPORTED, on stdout as `WARN <CODE> <profile> <detail>` lines BEFORE the verdict, because
 # the worker and the rollout read the LAST stdout line as the verdict (`INSTALLED`,
-# `ALREADY_PRESENT`, `RERENDER ...`) and must keep doing so.
+# `ALREADY_PRESENT`, `RERENDER ...`, and since #718 `RELAY_UNENROLLED <profile> <token>`
+# with exit 3: see enroll_relay) and must keep doing so.
 PLUGIN_LIST="$REPO_ROOT/profile-templates/familytrip-companion/hermes-plugins.txt"
 NOTICE_STEMS="$REPO_ROOT/profile-templates/familytrip-companion/hermes-notice-stems.txt"
 PLUGIN_SOURCES="$REPO_ROOT/.agents/hermes-plugins"
@@ -647,7 +751,7 @@ PYDIGEST
 record_plugin_enabled() {
   local name="$1" plugin="$2" config="$HOME/.hermes/profiles/$1/config.yaml" py
   py="$(find_yaml_python)" || { printf 'no python with PyYAML to write %s\n' "$config" > "$WORK/plugin-enable.err"; return 1; }
-  "$py" - "$config" "$plugin" 2>"$WORK/plugin-enable.err" <<'PYENABLE'
+  "$py" -I - "$config" "$plugin" 2>"$WORK/plugin-enable.err" <<'PYENABLE'
 import os, sys, tempfile, yaml
 config_path, plugin = sys.argv[1], sys.argv[2]
 try:
@@ -829,18 +933,63 @@ ARCH_PROFILE="${KINERARY_ARCHITECTURE_PROFILE:-$REPO_ROOT/control-plane/deployme
 # shared secret and takes its identity from the id, so per-trip enrollment is
 # "same secret, distinct id" — and the id is the profile name, which is the
 # rule docs/per-trip-gateway-architecture.md already states.
+#
+# THE VERDICT (#718). Whether a companion that is NOT enrolled is a failure depends on whether this host
+# has a relay for it to be enrolled in:
+#
+#   (a) NO RELAY IS CONFIGURED: the architecture profile file is absent, or it parses and names no `relay`
+#       (absent, null or {}). A deployment that does not use the relay is not failing to enrol anything.
+#       Informational: the RELAY UNENROLLED line below, exit 0, INSTALLED / ALREADY_PRESENT as before.
+#   (b) A RELAY IS CONFIGURED AND ENROLMENT DID NOT HAPPEN: a profile that cannot be parsed or whose
+#       `relay` is not an object, an unreadable secret or master, a refused key mode, a hook that is
+#       wrong or fails, and so on. Every one of those sets RELAY_UNENROLLED_CODE to ONE closed token
+#       ([a-z_]), and the script finishes with `RELAY_UNENROLLED <profile> <token>` as its last stdout
+#       line and exit 3 (finish_install, at the bottom) instead of INSTALLED / ALREADY_PRESENT. The
+#       rest of the install still ran (marker, plugins, gateway), so a retry that finds the cause fixed
+#       takes the ALREADY_PRESENT path, enrols, and ends 0. The worker reads the token, never the prose.
+#
+# enroll_relay itself still returns 0 in every case: under `set -e` a return here would stop the install
+# before mark_managed, and the retry (ALREADY_PRESENT) never marks.
+RELAY_UNENROLLED_CODE=""
 enroll_relay() {
   local name="$1"
-  # Every refusal below says so on ONE fixed, greppable line. The verdict contract is unchanged: a refusal still
-  # returns 0 and the script still ends INSTALLED / ALREADY_PRESENT, so this line is the only trace.
-  relay_unenrolled() { printf 'companion-install-host: RELAY UNENROLLED %s: %s\n' "$1" "$2" >&2; }
+  RELAY_UNENROLLED_CODE=""
+  # Every refusal says so on ONE fixed, greppable line (stderr), prose for a person. Case (b) also sets the
+  # closed token the verdict is built from: `relay_unenrolled <profile> <token> <sentence>`.
+  # tests/scripts/test_enroll_relay.py counts the call sites and requires each to pass a token.
+  relay_unenrolled() { RELAY_UNENROLLED_CODE="$2"; printf 'companion-install-host: RELAY UNENROLLED %s: %s\n' "$1" "$3" >&2; }
+  # Case (a): the same line, no token, so the verdict is unchanged.
+  relay_not_configured() { printf 'companion-install-host: RELAY UNENROLLED %s: %s\n' "$1" "$2" >&2; }
   local profile_dir="$HOME/.hermes/profiles/$name"
   local env_file="$profile_dir/.env"
 
   if [ ! -f "$ARCH_PROFILE" ]; then
-    relay_unenrolled "$name" "no architecture profile at $ARCH_PROFILE (it would answer as the interviewer)"
+    relay_not_configured "$name" "no architecture profile at $ARCH_PROFILE (it would answer as the interviewer)"
     return 0
   fi
+
+  local relay_state
+  relay_state="$(/usr/bin/python3 - "$ARCH_PROFILE" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    print("INVALID"); sys.exit(0)
+if not isinstance(d, dict):
+    print("INVALID"); sys.exit(0)
+r = d.get("relay")
+print("NONE" if r is None or r == {} else "CONFIGURED" if isinstance(r, dict) else "INVALID")
+PY
+  )" || relay_state="INVALID"
+  case "$relay_state" in
+    NONE)
+      relay_not_configured "$name" "no relay in $ARCH_PROFILE (this deployment has none for a companion to enrol in)"
+      return 0 ;;
+    CONFIGURED) ;;
+    *)
+      relay_unenrolled "$name" arch_profile_invalid "$ARCH_PROFILE is not a JSON object whose relay is an object"
+      return 0 ;;
+  esac
 
   local relay_url secret_file
   relay_url="$(/usr/bin/python3 - "$ARCH_PROFILE" <<'PY'
@@ -873,14 +1022,14 @@ PY
       *) key_hook="" ;;
     esac
     if [ -z "$key_hook" ]; then
-      relay_unenrolled "$name" "KINERARY_RELAY_GATEWAY_KEY_HOOK is not an absolute path to an executable file"
+      relay_unenrolled "$name" key_hook_unusable "KINERARY_RELAY_GATEWAY_KEY_HOOK is not an absolute path to an executable file"
       return 0
     fi
   fi
 
   # With a hook the shared secret is not what is written, so it need not be readable here.
   if [ -z "$relay_url" ] || { [ -z "$key_hook" ] && { [ -z "$secret_file" ] || [ ! -r "$secret_file" ]; }; }; then
-    relay_unenrolled "$name" "relay url/secret not resolvable from $ARCH_PROFILE"
+    relay_unenrolled "$name" relay_unresolvable "relay url/secret not resolvable from $ARCH_PROFILE"
     return 0
   fi
 
@@ -905,7 +1054,7 @@ PY
     case "$KINERARY_RELAY_GATEWAY_KEY_MODE" in
       shared|both|derived) key_mode="$KINERARY_RELAY_GATEWAY_KEY_MODE" ;;
       *)
-        relay_unenrolled "$name" "KINERARY_RELAY_GATEWAY_KEY_MODE is not shared, both or derived"
+        relay_unenrolled "$name" key_mode_invalid "KINERARY_RELAY_GATEWAY_KEY_MODE is not shared, both or derived"
         return 0 ;;
     esac
   fi
@@ -918,7 +1067,7 @@ print(mode if mode in ("shared", "both", "derived") else "INVALID")
 PY
   )" || profile_mode="INVALID"
   if [ "$profile_mode" = INVALID ]; then
-    relay_unenrolled "$name" "relay.gateway_key_mode in $ARCH_PROFILE is not shared, both or derived"
+    relay_unenrolled "$name" key_mode_invalid "relay.gateway_key_mode in $ARCH_PROFILE is not shared, both or derived"
     return 0
   fi
   if [ -z "$key_mode" ]; then
@@ -931,7 +1080,7 @@ PY
     case "$profile_mode" in both) rank_profile=1 ;; derived) rank_profile=2 ;; esac
     case "$key_mode" in both) rank_env=1 ;; derived) rank_env=2 ;; esac
     if [ "$rank_env" -lt "$rank_profile" ]; then
-      relay_unenrolled "$name" "KINERARY_RELAY_GATEWAY_KEY_MODE ($key_mode) is lower than relay.gateway_key_mode ($profile_mode) in $ARCH_PROFILE; the environment may only raise the mode"
+      relay_unenrolled "$name" key_mode_lowered "KINERARY_RELAY_GATEWAY_KEY_MODE ($key_mode) is lower than relay.gateway_key_mode ($profile_mode) in $ARCH_PROFILE; the environment may only raise the mode"
       return 0
     fi
   fi
@@ -939,7 +1088,7 @@ PY
   # deployment that thinks it is deriving and is not: the shared secret would go
   # out under a hook's name, which is the downgrade this script exists to refuse.
   if [ -n "$key_hook" ] && [ "$key_mode" = shared ]; then
-    relay_unenrolled "$name" "KINERARY_RELAY_GATEWAY_KEY_HOOK is set but the relay key mode is shared (set KINERARY_RELAY_GATEWAY_KEY_MODE to both or derived)"
+    relay_unenrolled "$name" key_hook_with_shared_mode "KINERARY_RELAY_GATEWAY_KEY_HOOK is set but the relay key mode is shared (set KINERARY_RELAY_GATEWAY_KEY_MODE to both or derived)"
     return 0
   fi
 
@@ -1003,23 +1152,23 @@ PY
     case "$master_verdict" in
       OK) secret_file="${master_check#*$'\n'}" ;;
       MISSING)
-        relay_unenrolled "$name" "relay.gateway_key_mode is $key_mode but relay.gateway_key_master_refs is missing in $ARCH_PROFILE"
+        relay_unenrolled "$name" master_missing "relay.gateway_key_mode is $key_mode but relay.gateway_key_master_refs is missing in $ARCH_PROFILE"
         return 0 ;;
       SHAREDUNREADABLE)
-        relay_unenrolled "$name" "a relay.gateway_secret_refs entry in $ARCH_PROFILE cannot be read here (only file:// and env:// can), so the derivation master cannot be proved different from it"
+        relay_unenrolled "$name" shared_secret_unreadable "a relay.gateway_secret_refs entry in $ARCH_PROFILE cannot be read here (only file:// and env:// can), so the derivation master cannot be proved different from it"
         return 0 ;;
       EQUAL)
-        relay_unenrolled "$name" "a relay.gateway_key_master_refs secret equals a relay.gateway_secret_refs secret in $ARCH_PROFILE (the derivation master must be one no gateway profile has held)"
+        relay_unenrolled "$name" master_equals_shared "a relay.gateway_key_master_refs secret equals a relay.gateway_secret_refs secret in $ARCH_PROFILE (the derivation master must be one no gateway profile has held)"
         return 0 ;;
       *)
-        relay_unenrolled "$name" "relay.gateway_key_master_refs in $ARCH_PROFILE is not readable file:// references ($master_verdict)"
+        relay_unenrolled "$name" master_unreadable "relay.gateway_key_master_refs in $ARCH_PROFILE is not readable file:// references ($master_verdict)"
         return 0 ;;
     esac
   fi
   if [ "$key_mode" != shared ]; then
     case "$name" in
       *:*|kinerary-relay-gateway:*)
-        relay_unenrolled "$name" "gateway id $name cannot take a derived key"
+        relay_unenrolled "$name" gateway_id_underivable "gateway id $name cannot take a derived key"
         return 0 ;;
     esac
   fi
@@ -1035,7 +1184,7 @@ PY
   if [ -n "$key_hook" ] && [ "$key_mode" != shared ]; then
     local hook_verdict
     key_dir="$(mktemp -d "${WORK:-${TMPDIR:-/tmp}}/relay-key.XXXXXX")" || {
-      relay_unenrolled "$name" "no temporary directory for the relay key"
+      relay_unenrolled "$name" no_tempdir "no temporary directory for the relay key"
       return 0
     }
     # Bounded: a hook that waits on sudo or a lock must not hang the install. coreutils `timeout` (or Homebrew's
@@ -1048,7 +1197,7 @@ PY
     fi
     if ! ( umask 077; set -o pipefail; ${bound[@]+"${bound[@]}"} "$key_hook" "$name" < /dev/null 2>/dev/null | head -c 4097 > "$key_dir/key" ); then
       rm -rf "$key_dir"
-      relay_unenrolled "$name" "KINERARY_RELAY_GATEWAY_KEY_HOOK failed (non-zero exit, a time bound of ${hook_timeout:-none}s exceeded, or output over 4 KiB)"
+      relay_unenrolled "$name" key_hook_failed "KINERARY_RELAY_GATEWAY_KEY_HOOK failed (non-zero exit, a time bound of ${hook_timeout:-none}s exceeded, or output over 4 KiB)"
       return 0
     fi
     hook_verdict="$(/usr/bin/python3 - "$key_dir/key" "$secret_file" <<'PY'
@@ -1069,7 +1218,7 @@ PY
     )" || hook_verdict="BAD"
     if [ "$hook_verdict" != OK ]; then
       rm -rf "$key_dir"
-      relay_unenrolled "$name" "KINERARY_RELAY_GATEWAY_KEY_HOOK did not print one 64-hex key that differs from the shared secret ($hook_verdict)"
+      relay_unenrolled "$name" key_hook_bad_key "KINERARY_RELAY_GATEWAY_KEY_HOOK did not print one 64-hex key that differs from the shared secret ($hook_verdict)"
       return 0
     fi
     secret_file="$key_dir/key"
@@ -1078,7 +1227,7 @@ PY
     # The key itself is read from its file by the Python below and never passes
     # through a shell variable or a command line: argv is visible to `ps`.
     [ -n "$(tr -d '[:space:]' < "$secret_file")" ] || {
-      relay_unenrolled "$name" "relay secret file is empty"
+      relay_unenrolled "$name" secret_empty "relay secret file is empty"
       return 0
     }
   fi
@@ -1773,7 +1922,7 @@ wire_shared_bridge() {
   shared_bridge_ready || die "the shared bridge is not answering /ready at $SHARED_URL; nothing was written"
   shared_trip_key_file
   write_shared_wire_script
-  "$py" "$WORK/shared_wire.py" "$SHARED_ROUTES_DIR" "$TRIP_SLUG" "$api" "$WORK/trip-key" "$profile_dir" "$SHARED_URL" \
+  "$py" -I "$WORK/shared_wire.py" "$SHARED_ROUTES_DIR" "$TRIP_SLUG" "$api" "$WORK/trip-key" "$profile_dir" "$SHARED_URL" \
     || die "could not write the shared-bridge route and profile entry for $TRIP_SLUG"
   rm -f "$WORK/trip-key"
 
@@ -1842,7 +1991,7 @@ read_trip_wiring() {
   # bad value dies the script instead of a subshell.
   local mode=per_trip
   if shared_bridge_on; then mode=shared; fi
-  "$py" - "$TRIP_DIR/topology.yaml" "$TRIP_SLUG" "$mode" > "$WORK/wiring" <<'PYTOPO' || die "could not read $TRIP_SLUG's topology"
+  "$py" -I - "$TRIP_DIR/topology.yaml" "$TRIP_SLUG" "$mode" > "$WORK/wiring" <<'PYTOPO' || die "could not read $TRIP_SLUG's topology"
 import re, sys, yaml
 topo = yaml.safe_load(open(sys.argv[1])) or {}
 slug = sys.argv[2]
@@ -2238,7 +2387,7 @@ rerender_profile() {
   if [ "$RERENDER_ALLOW" = 1 ] && [ "$GATEWAY_ACTION" = apply ]; then flags+=(--allow-edited); fi
   out="$WORK/rerender.out"
   code=0
-  /usr/bin/env python3 "$render" --input "$WORK/rerender-handoff.json" --output "$WORK/rerender-bundle" "${flags[@]}" \
+  /usr/bin/python3 -I "$render" --input "$WORK/rerender-handoff.json" --output "$WORK/rerender-bundle" "${flags[@]}" \
     > "$out" 2> "$WORK/rerender.err" || code=$?
   if [ "$code" -ne 0 ] && [ "$code" -ne 3 ]; then
     # The release's own renderer said no. The usual cause is the handoff's SHAPE: this host builds it with the
@@ -2289,6 +2438,20 @@ if [ "$REQUEST_KIND" = "companion_profile_rerender" ]; then
   exit 0
 fi
 
+# The verdict of an install (INSTALLED or ALREADY_PRESENT), the last stdout line. WARN lines come first. A companion
+# whose enrolment was refused with a relay configured (enroll_relay, case (b)) is not reported as installed: the last line
+# is `RELAY_UNENROLLED <profile> <token>` and the exit is 3, which no other path of this script uses for an install
+# (die is 2). The token is one of the closed set enroll_relay names, never free text.
+RELAY_UNENROLLED_EXIT=3
+finish_install() {  # VERB profile
+  flush_install_warnings
+  if [ -n "$RELAY_UNENROLLED_CODE" ]; then
+    printf 'RELAY_UNENROLLED %s %s\n' "$2" "$RELAY_UNENROLLED_CODE"
+    exit "$RELAY_UNENROLLED_EXIT"
+  fi
+  printf '%s %s\n' "$1" "$2"
+}
+
 if [ -d "$HOME/.hermes/profiles/$PROFILE_NAME" ]; then
   # Idempotent, and it repairs: a profile installed before the merge existed
   # is still missing its provider, and a retry should fix that rather than
@@ -2304,12 +2467,11 @@ if [ -d "$HOME/.hermes/profiles/$PROFILE_NAME" ]; then
   snapshot_gateway_logs "$PROFILE_NAME"
   start_gateway "$PROFILE_NAME"
   check_ignored_config "$PROFILE_NAME"
-  flush_install_warnings
-  printf 'ALREADY_PRESENT %s\n' "$PROFILE_NAME"
+  finish_install ALREADY_PRESENT "$PROFILE_NAME"
   exit 0
 fi
 
-/usr/bin/env python3 "$RENDER" \
+/usr/bin/python3 -I "$RENDER" \
   --input "$HANDOFF" \
   --output "$WORK/rendered" \
   --install-profile "$PROFILE_NAME" >/dev/null
@@ -2322,5 +2484,4 @@ snapshot_gateway_logs "$PROFILE_NAME"
 start_gateway "$PROFILE_NAME"
 check_ignored_config "$PROFILE_NAME"
 
-flush_install_warnings
-printf 'INSTALLED %s\n' "$PROFILE_NAME"
+finish_install INSTALLED "$PROFILE_NAME"
