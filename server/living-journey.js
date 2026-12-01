@@ -6,7 +6,7 @@ const { projectAgent } = require('../shared/agent-schema');
 const seedReconcile = require('./seed-reconcile');
 const documentGuard = require('./document-guard');
 const planConflicts = require('./plan-conflicts');
-const { createFlightWatch } = require('./flight-watch');
+const { createFlightWatch, flightIdentifier: watchFlightIdentifier } = require('./flight-watch');
 const { recentChanges, diffPlanVersions, revisionCreatedAt, withRecentChange } = require('./recent-changes');
 // Every plan date a route below is SENT must be a day on the calendar, not
 // only the shape (second boundary re-check of PR #373); reads keep ISO_DATE_RE.
@@ -1063,10 +1063,10 @@ function uiSettings(db, effectiveLogo) {
   };
 }
 
+// Name only, as the flight watch reads it (server/flight-watch.js): a confirmation such as AB1234 or a note such as "PIN 4421" fits
+// the old pattern and was being sent to the provider in the URL.
 function flightIdentifier(booking) {
-  const text = [booking.name, booking.confirmation, booking.notes].filter(Boolean).join(' ');
-  const match = text.match(/\b([A-Z]{2,3}|[A-Z][0-9]|[0-9][A-Z])\s?([0-9]{1,4})\b/);
-  return match ? `${match[1]}${match[2]}`.toUpperCase() : null;
+  return watchFlightIdentifier(booking);
 }
 
 function withinFlightWindow(booking, clock = new Date()) {
@@ -1460,9 +1460,17 @@ function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImp
   // follows trip_ui_settings's own established shape (one row, PATCH to
   // change it, no redeploy needed). Today this is only the timezone override;
   // a future non-UI setting belongs here too rather than growing a new table.
+  // With the flight switch off the flight settings are not served at all (as if the code were absent; the provider field would also tell
+  // any member whether the deployment holds a key).
+  const settingsOut = () => {
+    const out = tripSettings(db);
+    if (typeof featureOn === 'function' && featureOn('flight_status_watch') === true) return out;
+    const { flight_status_check, flight_group_report, flight_status_provider, ...rest } = out;
+    return rest;
+  };
   app.get('/api/settings', authRequired, (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json(tripSettings(db));
+    res.json(settingsOut());
   });
 
   app.patch('/api/settings', organizerOrAgentRequired, (req, res) => {
@@ -1511,7 +1519,7 @@ function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImp
     db.prepare(
       "UPDATE trip_settings SET timezone = COALESCE(?, timezone), group_change_line = COALESCE(?, group_change_line), nav_app = COALESCE(?, nav_app), group_photo_autosave = COALESCE(?, group_photo_autosave), moment_capture_mode = COALESCE(?, moment_capture_mode), flight_status_check = COALESCE(?, flight_status_check), flight_group_report = COALESCE(?, flight_group_report), photo_autosave_notified = CASE WHEN ? THEN 0 ELSE photo_autosave_notified END, updated_by = ?, updated_at = datetime('now') WHERE id = 1"
     ).run(canonical, hasLine ? (body.group_change_line ? 1 : 0) : null, hasNav ? body.nav_app : null, hasAutosave ? (body.group_photo_autosave ? 1 : 0) : null, hasMode ? body.moment_capture_mode : null, hasCheck ? (body.flight_status_check ? 1 : 0) : null, hasReport ? (body.flight_group_report ? 1 : 0) : null, clearsNotice ? 1 : 0, req.user.username);
-    res.json(tripSettings(db));
+    res.json(settingsOut());
   });
 
   // Video Release 1C (docs/specs/sprint-9/x-video-r1-group-line.md): what the control plane reads, about

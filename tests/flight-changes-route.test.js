@@ -36,6 +36,7 @@ const CHANGE_KEYS = ['current', 'date_from', 'destination_code', 'destination_tz
 async function withServer(features, fn) {
   const state = { gate: 'B12', departure: 0 };
   const provider = http.createServer((req, res) => {
+    state.asked?.push(req.url);
     const out = new Date(state.out);
     const eff = new Date(out.getTime() + state.departure * 60_000);
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -192,6 +193,17 @@ test('AC-10 AC-11 AC-13: a change reaches the member route, the internal route (
   });
 });
 
+test('AC-1 (old path): even with the switch off the provider is asked about the NAME\'s flight number only', async () => {
+  await withServer({}, async ({ organizer, member, call, state }) => {
+    state.asked = [];
+    await call(organizer, '/api/bookings', { method: 'POST', body: JSON.stringify({ phase: 'ny', type: 'flight', name: 'Return flight', date_from: new Date(state.out).toISOString().slice(0, 10), confirmation: 'AB1234', notes: 'door PIN 4421' }) });
+    const served = await call(member, '/api/operations/flights');
+    assert.equal(served.status, 200);
+    for (const entry of served.body.statuses) assert.ok(entry.facts.identifier === null || entry.facts.identifier === 'LY8801', String(entry.facts.identifier));
+    assert.equal(state.asked.some((url) => /AB1234|PIN4421/.test(url)), false);
+  });
+});
+
 test('AC-12: the two organizer switches: organizer-only, booleans only, each on its own, on by default', async () => {
   await withServer(ON, async ({ member, organizer, agent, call }) => {
     const read = async () => (await call(member, '/api/settings')).body;
@@ -214,8 +226,10 @@ test('AC-12: the two organizer switches: organizer-only, booleans only, each on 
   });
 });
 
-test('with the switch off the route answers as before: no changes key, no internal data', async () => {
+test('with the switch off the route answers as before: no changes key, no flight settings served, a confirmation never leaves', async () => {
   await withServer({}, async ({ member, call, poll }) => {
+    const settings = (await call(member, '/api/settings')).body;
+    for (const key of ['flight_status_check', 'flight_group_report', 'flight_status_provider']) assert.equal(key in settings, false, key);
     const served = await call(member, '/api/operations/flights');
     assert.equal(served.status, 200);
     assert.equal(served.body.statuses[0].changes, undefined);

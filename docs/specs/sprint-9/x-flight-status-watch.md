@@ -1,6 +1,6 @@
 # Flight status watch: changes on the site, and one line to the group
 
-Status: draft (2026-11-30), requested by Dror the same day in chat ("on flight day check for the relevant flight change … reflect on the flight tab and the Trip Anchors, and report to the connected chat group; the organizer can turn the check and the group report on and off from the organizer board"). Built in the same PR; the approval is at the PR. · Issue: none yet · Track: video Release 2 ("Speaks up when it matters", the approved video-to-product plan in the notes vault) · Size: L · Tier: High
+Status: draft (2026-11-30), built on feat/flight-status-watch (2026-12-01), requested by Dror the same day in chat ("on flight day check for the relevant flight change … reflect on the flight tab and the Trip Anchors, and report to the connected chat group; the organizer can turn the check and the group report on and off from the organizer board"). Built in the same PR; the approval is at the PR. · Issue: none yet · Track: video Release 2 ("Speaks up when it matters", the approved video-to-product plan in the notes vault) · Size: L · Tier: High
 Security path: yes (a new `internal()` route on the site, a settings write, the switch registry in `shared/`, a gateway route) · Migration: yes (one new control-plane table) · Live-trip behaviour: no, until the switch `flight_status_watch` is on for a trip
 
 ## Problem
@@ -70,7 +70,7 @@ Web (`trip-web/src`)
 **Site tables** (created in `server/living-journey.js` `schema()`, additive, idempotent):
 
 ```
-flight_watch   (flight_key TEXT PRIMARY KEY, identifier TEXT NOT NULL, date_from TEXT NOT NULL,
+flight_watch   (flight_key TEXT PRIMARY KEY, identifier TEXT NOT NULL, date_from TEXT NOT NULL, flight_name TEXT,
                 fa_flight_id TEXT, observation TEXT, observed_at TEXT, checked_at TEXT, last_error TEXT)
 flight_changes (id INTEGER PRIMARY KEY AUTOINCREMENT, flight_key TEXT NOT NULL, identifier TEXT NOT NULL,
                 date_from TEXT NOT NULL, observed_at TEXT NOT NULL, kind TEXT NOT NULL, previous TEXT, current TEXT)
@@ -80,6 +80,8 @@ trip_settings  + flight_status_check INTEGER NOT NULL DEFAULT 1, + flight_group_
 `flight_key` is `<date_from>|<IDENTIFIER>`. `kind` is one of `gate_origin`, `gate_destination`, `terminal_origin`, `terminal_destination`, `baggage_claim`, `departure_time`, `arrival_time`, `status`. For the time kinds `previous` and `current` are ISO instants; for `status` they are `scheduled`, `cancelled` or `diverted`.
 
 **Provider** (`server/flight-watch.js`): FlightAware AeroAPI v4, `GET /flights/{ident}?ident_type=designator&start=<date_from>&end=<date_from + 2 days>` to find the instance, then `GET /flights/{fa_flight_id}?ident_type=fa_flight_id`. Base URL `FLIGHTAWARE_API_BASE_URL` (tests point it at a stand-in), key `FLIGHTAWARE_API_KEY`, 8-second timeout. How the key reaches a trip's `.env` is the deployment's (`kinerary-deploy`); the site only reads it.
+
+**Test hook.** `FLIGHT_WATCH_CADENCE_MS` (a number of milliseconds, 0 allowed) replaces the cadence above when set. It exists only so a test can look twice without waiting ten minutes; no deployment sets it.
 
 **Internal route** `GET /api/internal/control-plane/flight-changes[?since=<1..12 digits>]` →
 

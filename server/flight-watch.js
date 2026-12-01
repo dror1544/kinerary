@@ -271,7 +271,7 @@ function createFlightWatch({ db, fetchImpl, featureOn, now = () => Date.now() })
     return out;
   }
 
-  /** The control plane's read: changes after `since`, oldest first; with no `since`, none and the newest id (a first reader starts now). */
+  /** The control plane's read (the group's flight name is the flight number and airports, never the booking's free text): changes after `since`, oldest first; with no `since`, none and the newest id (a first reader starts now). */
   function changesSince(since) {
     const last = db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM flight_changes').get().id;
     if (since == null) return { last_change_id: last, changes: [], changes_omitted: 0 };
@@ -280,7 +280,7 @@ function createFlightWatch({ db, fetchImpl, featureOn, now = () => Date.now() })
       const w = db.prepare('SELECT flight_name, observation FROM flight_watch WHERE flight_key = ?').get(r.flight_key);
       const o = w?.observation ? JSON.parse(w.observation) : {};
       return {
-        id: r.id, flight_key: r.flight_key, flight_name: cleanName(w?.flight_name || r.identifier), identifier: r.identifier, date_from: r.date_from,
+        id: r.id, flight_key: r.flight_key, flight_name: cleanName(o.origin_code && o.destination_code ? `${r.identifier} ${o.origin_code} → ${o.destination_code}` : r.identifier), identifier: r.identifier, date_from: r.date_from,
         kind: r.kind, previous: r.previous, current: r.current, observed_at: r.observed_at,
         origin_code: o.origin_code || null, destination_code: o.destination_code || null, origin_tz: o.origin_tz || null, destination_tz: o.destination_tz || null,
         effective_departure: effectiveOut(o), effective_arrival: effectiveIn(o),

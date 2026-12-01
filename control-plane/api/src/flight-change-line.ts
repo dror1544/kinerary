@@ -104,6 +104,8 @@ function lineFor(change: FlightLineChange, flight: FlightLineFlight, language: L
     }
     case "status":
       return change.current === "cancelled" ? w.cancelled : change.current === "diverted" ? w.diverted : null;
+    default:
+      return null;
   }
 }
 
