@@ -371,15 +371,20 @@ export const setTripPhotoLibrary = (tripId: string, syncEnabled: boolean) =>
   api<unknown>(tripPhotoLibraryPath(tripId), { method: "PUT", body: JSON.stringify({ syncEnabled }) }).then((value) => tripPhotoLibrarySchema.parse(value));
 
 /**
- * The companion's name and how it behaves in the trip's Telegram groups (x-dashboard-user-pages S5a). `level` is what the organizer
+ * The companion's name and how it behaves in the trip's groups (x-dashboard-user-pages S5a, S5a2). `level` is what the organizer
  * set (one level when every group has it, "mixed" when they differ, null with no group); `effectiveLevel` is what the companion acts
- * on (1 when the trip turned reply capture off, whatever is set). No chat id or group name is in it.
+ * on (1 when the trip turned reply capture off, whatever is set). `groups` counts every open group of the trip, Telegram and WhatsApp
+ * (never a one-to-one chat); `platforms` splits that count by app. No chat id or group name is in it.
  */
 export type CompanionLevel = 1 | 2 | 3;
-export type Companion = { name: string | null; names: string[]; level: CompanionLevel | "mixed" | null; effectiveLevel: CompanionLevel | "mixed" | null; groups: number };
+export type Companion = {
+  name: string | null; names: string[]; level: CompanionLevel | "mixed" | null; effectiveLevel: CompanionLevel | "mixed" | null; groups: number;
+  platforms: { telegram: number; whatsapp: number };
+};
 const companionLevelSchema = z.union([z.literal(1), z.literal(2), z.literal(3), z.literal("mixed")]).nullable();
 const companionSchema: z.ZodType<Companion> = z.object({
   name: z.string().nullable(), names: z.array(z.string()), level: companionLevelSchema, effectiveLevel: companionLevelSchema, groups: z.number().int().min(0),
+  platforms: z.object({ telegram: z.number().int().min(0), whatsapp: z.number().int().min(0) }),
 });
 const companionPath = (tripId: string) => `/v1/trips/${encodeURIComponent(tripId)}/companion`;
 export const getCompanion = (tripId: string) => api<unknown>(companionPath(tripId)).then((value) => companionSchema.parse(value));

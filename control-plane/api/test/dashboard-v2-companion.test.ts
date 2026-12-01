@@ -22,9 +22,13 @@ import { digestTelegramId } from "../src/identity.js";
 import { sha256, type PortalDependencies } from "../src/portal.js";
 import { PORTAL_SCOPE_POLICY } from "../src/portal-scope.js";
 import { isAddressedToAssistant } from "../src/relay/addressing.js";
+import { companionGate, type GateDeps, type InboundTurn } from "../src/relay/companion-gate.js";
+import type { GroupJudge, JudgeOutcome } from "../src/relay/group-judge.js";
+import type { WireMessageEvent } from "../src/relay/protocol.js";
+import { conversationMark } from "../src/relay/stay-silent.js";
 import { TEST_BOT_TOKEN, launchFields, signedInitData } from "./support/mini-app-init-data.js";
 import { testDatabaseUrl } from "./support/test-database.js";
-import { freshDatabase, mkMember, mkTrip, mkUser, openBinding, uid, waGroupId } from "./support/whatsapp-fixture.js";
+import { freshDatabase, mkMember, mkTrip, mkUser, openBinding, uid, waGroupId, waSender } from "./support/whatsapp-fixture.js";
 
 const SKIP = !testDatabaseUrl();
 const ORIGIN = "http://portal.example.test";
@@ -133,12 +137,12 @@ describe("dashboard_v2: the companion's name and group level", { skip: SKIP }, (
     evidence("owner GET (no groups)", got);
     assert.equal(got.statusCode, 200);
     assert.equal(got.headers["cache-control"], "private, no-store");
-    assert.deepEqual(got.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: null, effectiveLevel: null, groups: 0 });
+    assert.deepEqual(got.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: null, effectiveLevel: null, groups: 0, platforms: { telegram: 0, whatsapp: 0 } });
     const put = await call(f.owner, "PUT", url(f.tripId), { name: "Solo / סולו" });
     evidence("owner PUT name", put);
     assert.equal(put.statusCode, 200);
     assert.equal(put.headers["cache-control"], "private, no-store");
-    assert.deepEqual(put.json(), { name: "Solo", names: ["Solo", "סולו"], level: null, effectiveLevel: null, groups: 0 });
+    assert.deepEqual(put.json(), { name: "Solo", names: ["Solo", "סולו"], level: null, effectiveLevel: null, groups: 0, platforms: { telegram: 0, whatsapp: 0 } });
     assert.deepEqual((await tripRow(f.tripId)).assistant_names, ["Solo", "סולו"]);
   });
 
@@ -151,19 +155,20 @@ describe("dashboard_v2: the companion's name and group level", { skip: SKIP }, (
     await openBinding(pool, { tripId: f.tripId, chatId: closed });
     await pool.query("UPDATE control_plane.telegram_chat_bindings SET closed_at = now(), closed_reason = 'test' WHERE chat_id = $1", [closed]);
     await openBinding(pool, { tripId: f.otherTrip, chatId: c });
-    // The owner's own private chat, a WhatsApp group and a web chat on the SAME trip are not Telegram groups: untouched.
-    const dm = "7123456789", wa = waGroupId();
+    // The owner's own private chat, a WhatsApp one-to-one chat and a web chat on the SAME trip are not groups: untouched.
+    // (WhatsApp GROUPS follow the level too since S5a2: the next test.)
+    const dm = "7123456789", wa = waSender().chatId;
     await openBinding(pool, { tripId: f.tripId, chatId: dm });
     await openBinding(pool, { tripId: f.tripId, chatId: wa, platform: "whatsapp" });
 
     const before = await call(f.owner, "GET", url(f.tripId));
     evidence("owner GET (two groups, both at the default)", before);
-    assert.deepEqual(before.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 3, groups: 2 });
+    assert.deepEqual(before.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 3, groups: 2, platforms: { telegram: 2, whatsapp: 0 } });
 
     const put = await call(f.owner, "PUT", url(f.tripId), { level: 1 });
     evidence("owner PUT level 1", put);
     assert.equal(put.statusCode, 200);
-    assert.deepEqual(put.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 1, effectiveLevel: 1, groups: 2 });
+    assert.deepEqual(put.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 1, effectiveLevel: 1, groups: 2, platforms: { telegram: 2, whatsapp: 0 } });
     assert.deepEqual(await levelsOf(f.tripId), { [a]: 1, [b]: 1, [closed]: "closed:3", [dm]: 3, [wa]: 3 });
     assert.deepEqual(await levelsOf(f.otherTrip), { [c]: 3 }, "another trip's group is untouched");
 
@@ -172,12 +177,153 @@ describe("dashboard_v2: the companion's name and group level", { skip: SKIP }, (
     assert.deepEqual(await levelsOf(f.tripId), { [a]: 2, [b]: 1, [closed]: "closed:3", [dm]: 3, [wa]: 3 });
     const mixed = await call(f.owner, "GET", url(f.tripId));
     evidence("owner GET after /proactive 2 in one group", mixed);
-    assert.deepEqual(mixed.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: "mixed", effectiveLevel: "mixed", groups: 2 });
+    assert.deepEqual(mixed.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: "mixed", effectiveLevel: "mixed", groups: 2, platforms: { telegram: 2, whatsapp: 0 } });
 
     // A second dashboard write evens them out again.
     const again = await call(f.owner, "PUT", url(f.tripId), { level: 2 });
     assert.deepEqual(again.json().level, 2);
     assert.deepEqual(await levelsOf(f.tripId), { [a]: 2, [b]: 2, [closed]: "closed:3", [dm]: 3, [wa]: 3 });
+  });
+
+  /**
+   * The Alsace-shaped trip (S5a2): one Telegram group, two WhatsApp groups (all at the default 3), a Telegram DM, a WhatsApp one-to-one
+   * chat, a web room, one CLOSED group per platform, and a second trip with a group of each platform.
+   */
+  const alsace = async () => {
+    const f = await fixture();
+    const g = {
+      tg: groupChat(), wa1: waGroupId(), wa2: waGroupId(), tgDm: String(7_000_000_000 + Math.floor(Math.random() * 1_000_000_000)), waDm: waSender().chatId, web: `web_${randomBytes(16).toString("hex")}@r`,
+      tgClosed: groupChat(), waClosed: waGroupId(), otherTg: groupChat(), otherWa: waGroupId(),
+    };
+    await openBinding(pool, { tripId: f.tripId, chatId: g.tg, title: "Family chat" });
+    await openBinding(pool, { tripId: f.tripId, chatId: g.wa1, platform: "whatsapp", title: "Alsace 1" });
+    await openBinding(pool, { tripId: f.tripId, chatId: g.wa2, platform: "whatsapp", title: "Alsace 2" });
+    await openBinding(pool, { tripId: f.tripId, chatId: g.tgDm });
+    await openBinding(pool, { tripId: f.tripId, chatId: g.waDm, platform: "whatsapp" });
+    await openBinding(pool, { tripId: f.tripId, chatId: g.web, platform: "web", transportAddress: null });
+    await openBinding(pool, { tripId: f.tripId, chatId: g.tgClosed });
+    await openBinding(pool, { tripId: f.tripId, chatId: g.waClosed, platform: "whatsapp" });
+    await pool.query("UPDATE control_plane.telegram_chat_bindings SET closed_at = now(), closed_reason = 'test', transport_address = NULL WHERE chat_id = ANY($1::text[])", [[g.tgClosed, g.waClosed]]);
+    await openBinding(pool, { tripId: f.otherTrip, chatId: g.otherTg });
+    await openBinding(pool, { tripId: f.otherTrip, chatId: g.otherWa, platform: "whatsapp" });
+    return { f, g };
+  };
+
+  test("S5a2: the level reaches every OPEN group of the trip, Telegram AND WhatsApp, and never a DM, a one-to-one chat, a web room, a closed group or another trip", async () => {
+    const { f, g } = await alsace();
+    const before = await call(f.owner, "GET", url(f.tripId));
+    evidence("owner GET (Alsace-shaped: 1 Telegram + 2 WhatsApp groups)", before);
+    assert.deepEqual(before.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 3, groups: 3, platforms: { telegram: 1, whatsapp: 2 } });
+
+    const put = await call(f.owner, "PUT", url(f.tripId), { level: 1 });
+    evidence("owner PUT level 1 (Alsace-shaped)", put);
+    assert.equal(put.statusCode, 200);
+    assert.deepEqual(put.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 1, effectiveLevel: 1, groups: 3, platforms: { telegram: 1, whatsapp: 2 } });
+    assert.deepEqual(await levelsOf(f.tripId), {
+      [g.tg]: 1, [g.wa1]: 1, [g.wa2]: 1, [g.tgDm]: 3, [g.waDm]: 3, [g.web]: 3, [g.tgClosed]: "closed:3", [g.waClosed]: "closed:3",
+    });
+    assert.deepEqual(await levelsOf(f.otherTrip), { [g.otherTg]: 3, [g.otherWa]: 3 }, "another trip's groups, of both apps, are untouched");
+
+    // Each app's group moved by the existing per-group write is "mixed" in the panel; a dashboard write evens them all out again.
+    assert.equal(await setGroupProactiveLevel(pool, g.wa2, 2, f.tripId), 1);
+    const mixed = await call(f.owner, "GET", url(f.tripId));
+    evidence("owner GET after one WhatsApp group moved by the per-group write", mixed);
+    assert.deepEqual(mixed.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: "mixed", effectiveLevel: "mixed", groups: 3, platforms: { telegram: 1, whatsapp: 2 } });
+    await call(f.owner, "PUT", url(f.tripId), { level: 2 });
+    assert.deepEqual(Object.values(await levelsOf(f.tripId)).slice(0, 3), [2, 2, 2]);
+  });
+
+  test("S5a2: a trip with WhatsApp groups only (no Telegram group) has a level to set, and 'no group' means neither app", async () => {
+    const f = await fixture();
+    const wa = waGroupId();
+    await openBinding(pool, { tripId: f.tripId, chatId: wa, platform: "whatsapp" });
+    await openBinding(pool, { tripId: f.tripId, chatId: waSender().chatId, platform: "whatsapp" });
+    const put = await call(f.owner, "PUT", url(f.tripId), { level: 2 });
+    evidence("owner PUT level 2 (one WhatsApp group, one WhatsApp one-to-one chat)", put);
+    assert.equal(put.statusCode, 200);
+    assert.deepEqual(put.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 2, effectiveLevel: 2, groups: 1, platforms: { telegram: 0, whatsapp: 1 } });
+    // Only a one-to-one WhatsApp chat: not a group, so the same 409 as a trip with nothing.
+    const g = await fixture();
+    await openBinding(pool, { tripId: g.tripId, chatId: waSender().chatId, platform: "whatsapp" });
+    const none = await call(g.owner, "PUT", url(g.tripId), { level: 2 });
+    evidence("owner PUT level 2 (a WhatsApp one-to-one chat only)", none);
+    assert.equal(none.statusCode, 409);
+    assert.equal(none.json().error, "NO_GROUPS");
+    assert.deepEqual((await call(g.owner, "GET", url(g.tripId))).json().platforms, { telegram: 0, whatsapp: 0 });
+  });
+
+  test("S5a2: reply capture off reads as level 1 for the WhatsApp groups too, and the level set stays what the organizer chose", async () => {
+    const { f } = await alsace();
+    await pool.query("UPDATE control_plane.trips SET companion_reply_capture_enabled = false WHERE id = $1", [f.tripId]);
+    const got = await call(f.owner, "GET", url(f.tripId));
+    evidence("owner GET, reply capture off, 1 Telegram + 2 WhatsApp groups", got);
+    assert.deepEqual(got.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 1, groups: 3, platforms: { telegram: 1, whatsapp: 2 } });
+  });
+
+  test("S5a2: a body that names another trip, a chat id, a platform or a list of groups changes nothing about WHICH groups move", async () => {
+    const { f, g } = await alsace();
+    const r = await call(f.owner, "PUT", url(f.tripId), {
+      level: 1, tripId: f.otherTrip, trip_id: f.otherTrip, chatId: g.otherWa, chat_id: g.otherTg, chatIds: [g.otherTg, g.tgDm, g.waDm],
+      platform: "whatsapp", platforms: { telegram: 0, whatsapp: 99 }, groups: [g.otherWa], bindingId: "tcb_x", kind: "person",
+    });
+    evidence("owner PUT level 1 with hostile fields in the body", r);
+    assert.equal(r.statusCode, 200);
+    assert.deepEqual(r.json().platforms, { telegram: 1, whatsapp: 2 });
+    assert.equal(r.json().groups, 3);
+    assert.deepEqual(await levelsOf(f.otherTrip), { [g.otherTg]: 3, [g.otherWa]: 3 });
+    const own = await levelsOf(f.tripId);
+    assert.deepEqual([own[g.tgDm], own[g.waDm], own[g.web]], [3, 3, 3], "no one-to-one chat or web room moved");
+    assert.deepEqual([own[g.tg], own[g.wa1], own[g.wa2]], [1, 1, 1]);
+  });
+
+  // ── The relay-side check: the group gate itself, on the database the route wrote (no relay is booted) ──
+  const YES: JudgeOutcome = { kind: "yes", confidence: 0.9, ms: 300, model: "fake/judge" };
+  const scriptedJudge = (): GroupJudge & { calls: string[] } => {
+    const calls: string[] = [];
+    return { calls, model: () => "fake/judge", async judge(input) { calls.push(input.text); return YES; } };
+  };
+  /** An unaddressed message in a WhatsApp group, through `companionGate` the way the WhatsApp loop calls it (the alias as chat id, WhatsApp wording). */
+  const unaddressedInWhatsAppGroup = async (chatId: string, judge: GroupJudge) => {
+    const route = await resolveChatRoute(pool, chatId);
+    assert.equal(route.kind, "companion");
+    if (route.kind !== "companion") throw new Error("not a companion route");
+    const turn: InboundTurn = {
+      platform: "whatsapp", chatId, chatType: "group", rawChatType: "supergroup", chatName: null, senderId: `wa_${"3".repeat(32)}`, senderName: "Ann",
+      text: "does anyone know the wifi password?", messageId: "9", isReplyToAssistant: false, attachment: null, repliedToAttachment: null,
+    };
+    const event: WireMessageEvent = {
+      text: turn.text, message_type: "text", message_id: turn.messageId,
+      source: { platform: "whatsapp", chat_id: chatId, chat_type: "group", chat_name: null, user_id: turn.senderId, user_name: "Ann", thread_id: null, chat_topic: null, profile: route.hermesProfile ?? "gw" },
+    };
+    const deps: GateDeps = {
+      db: pool, log: () => {}, assistantHandle: "KinneryBot", resolvePerson: async () => null, outageNotices: { allow: () => true },
+      companionPendingText: "still finishing", platformWording: "whatsapp", groupJudge: judge,
+    };
+    return companionGate(turn, { kind: "event", event, route: route as never }, deps);
+  };
+
+  test("S5a2: the level the dashboard sets is the level the relay's group gate acts on in a WhatsApp group: 1 no longer lets an unaddressed message in, 3 does", async () => {
+    const { f, g } = await alsace();
+    const put1 = await call(f.owner, "PUT", url(f.tripId), { level: 1 });
+    assert.equal(put1.statusCode, 200);
+    const quiet = scriptedJudge();
+    const held = await unaddressedInWhatsAppGroup(g.wa1, quiet);
+    assert.deepEqual(held, { kind: "drop", reason: "NOT_ADDRESSED" }, "level 1: an unaddressed message is not forwarded");
+    assert.equal(quiet.calls.length, 0, "level 1: the judge is never even asked (so the drop is the level's doing, not a 'no')");
+
+    const put2 = await call(f.owner, "PUT", url(f.tripId), { level: 2 });
+    assert.equal(put2.statusCode, 200);
+    const level2 = scriptedJudge();
+    assert.deepEqual(await unaddressedInWhatsAppGroup(g.wa2, level2), { kind: "drop", reason: "NOT_ADDRESSED" });
+    assert.equal(level2.calls.length, 0, "level 2: no judge either");
+
+    const put3 = await call(f.owner, "PUT", url(f.tripId), { level: 3 });
+    assert.equal(put3.statusCode, 200);
+    const joins = scriptedJudge();
+    const let3 = await unaddressedInWhatsAppGroup(g.wa1, joins);
+    assert.equal(let3.kind, "to_gateway", "level 3: the judge said yes, so it is forwarded");
+    assert.equal((let3 as { event: WireMessageEvent }).event.text.includes(conversationMark()), true);
+    assert.equal(joins.calls.length, 1, "level 3: the judge was asked once");
   });
 
   test("a level change is logged once per group that moved, the way /proactive logs it: no chat id, a repeat of the current level is silent", async () => {
@@ -190,6 +336,7 @@ describe("dashboard_v2: the companion's name and group level", { skip: SKIP }, (
     assert.equal(changed.length, 2);
     for (const line of changed) { assert.equal(line.proactive_level, 1); assert.equal(line.previous_level, 3); assert.equal(line.via, "dashboard"); }
     assert.ok(!logLines.join("\n").includes("-100"), "no chat id in the log");
+    assert.ok(!logLines.join("\n").includes("wa_"), "no WhatsApp alias in the log");
     logLines.length = 0;
     await call(f.owner, "PUT", url(f.tripId), { level: 1 });
     assert.equal(logLines.map((line) => JSON.parse(line)).filter((line) => line.event === "trip_bot.proactive_changed").length, 0);
@@ -201,16 +348,16 @@ describe("dashboard_v2: the companion's name and group level", { skip: SKIP }, (
     await pool.query("UPDATE control_plane.trips SET companion_reply_capture_enabled = false WHERE id = $1", [f.tripId]);
     const got = await call(f.owner, "GET", url(f.tripId));
     evidence("owner GET, reply capture off", got);
-    assert.deepEqual(got.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 1, groups: 1 });
+    assert.deepEqual(got.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 1, groups: 1, platforms: { telegram: 1, whatsapp: 0 } });
     const put = await call(f.owner, "PUT", url(f.tripId), { level: 2 });
-    assert.deepEqual(put.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 2, effectiveLevel: 1, groups: 1 });
+    assert.deepEqual(put.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 2, effectiveLevel: 1, groups: 1, platforms: { telegram: 1, whatsapp: 0 } });
     // Groups that differ, with capture off: what was set is "mixed", what the companion does is level 1 in all of them.
     const second = groupChat();
     await openBinding(pool, { tripId: f.tripId, chatId: second });
     await setGroupProactiveLevel(pool, second, 3, f.tripId);
     const mixedOff = await call(f.owner, "GET", url(f.tripId));
     evidence("owner GET, two groups set differently, reply capture off", mixedOff);
-    assert.deepEqual(mixedOff.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: "mixed", effectiveLevel: 1, groups: 2 });
+    assert.deepEqual(mixedOff.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: "mixed", effectiveLevel: 1, groups: 2, platforms: { telegram: 2, whatsapp: 0 } });
     await pool.query("UPDATE control_plane.trips SET companion_reply_capture_enabled = true WHERE id = $1", [f.tripId]);
     assert.equal((await call(f.owner, "GET", url(f.tripId))).json().effectiveLevel, "mixed");
   });
@@ -374,18 +521,25 @@ describe("dashboard_v2: the companion's name and group level", { skip: SKIP }, (
     assert.equal(JSON.stringify([await tripRow(f.tripId), await levelsOf(f.tripId)]), before, "and the name beside it was not written either");
   });
 
-  test("no response body ever carries a chat id, a group title, a user id or a number", async () => {
+  test("no response body ever carries a chat id, a WhatsApp alias or address, a group title, a user id or a number", async () => {
     const f = await fixture();
-    const chat = groupChat();
+    const chat = groupChat(), wa = waGroupId(), waAddress = "120363041000001@g.us";
     await openBinding(pool, { tripId: f.tripId, chatId: chat, title: "The Cohen family trip" });
+    await openBinding(pool, { tripId: f.tripId, chatId: wa, platform: "whatsapp", title: "Cohen WhatsApp group", transportAddress: waAddress });
     const bodies = [
       (await call(f.owner, "GET", url(f.tripId))).body,
       (await call(f.owner, "PUT", url(f.tripId), { level: 2, name: "Solo" })).body,
       (await call(f.owner, "PUT", url(f.tripId), { name: "@" })).body,
       (await call(f.organizer, "GET", url(f.tripId))).body,
     ].join("\n");
-    for (const forbidden of [chat, chat.slice(1), "Cohen", f.ownerId, f.tripId, "telegram", "binding"]) assert.ok(!bodies.includes(forbidden), `${forbidden} must not be in a body`);
-    assert.deepEqual(Object.keys(JSON.parse(bodies.split("\n")[0]!)).sort(), ["effectiveLevel", "groups", "level", "name", "names"]);
+    for (const forbidden of [chat, chat.slice(1), wa, wa.slice(3, 20), waAddress, "120363041000001", "g.us", "wa_", "@g", "@p", "Cohen", f.ownerId, f.tripId, "binding"]) {
+      assert.ok(!bodies.includes(forbidden), `${forbidden} must not be in a body`);
+    }
+    const first = JSON.parse(bodies.split("\n")[0]!);
+    assert.deepEqual(Object.keys(first).sort(), ["effectiveLevel", "groups", "level", "name", "names", "platforms"]);
+    assert.deepEqual(Object.keys(first.platforms).sort(), ["telegram", "whatsapp"]);
+    assert.deepEqual(first.platforms, { telegram: 1, whatsapp: 1 });
+    assert.equal(first.groups, 2);
   });
 
   test("ten writes a minute per user, then 429 with retry-after, before anything is written", async () => {
