@@ -92,6 +92,22 @@ S6 after the invite fix. S4's plan move and S5's live tone are the risk-class pa
 - The trip's public address is shown with Copy. This is the address a member opens, never an internal
   upstream.
 
+**S2b: the site's own photo** (owner decision, 2026-11-30: "take the cover photo from the trip website"). A trip
+provisioned from an open source has no UPLOADED hero; its site shows a photo named in the trip config by an https
+address (`meta.homePhoto`, `phases[].hero.photo`, `meta.mapPhoto`). With no uploaded hero (S2, unchanged, always
+first), the header falls back to the first of those, in the order `meta.homePhoto`, `phases[0].hero.photo`,
+`meta.mapPhoto`, then the other phases' `hero.photo`, that is a plain public https address; none is the plain band.
+- **Only the address travels.** The trip site (`GET /api/internal/control-plane/hero-source`), the runtime gateway
+  (`GET /internal/t/:trip/hero-source`) and the portal (`GET /v1/trips/:id/cover-source`, the cover route's exact gate)
+  pass `{ url }`. The control plane and the gateway never fetch the photo: the organizer's browser loads it as an
+  `<img>` with `referrerpolicy="no-referrer"` and `decoding="async"`, at the default focal point (0.5 / 0.45); an
+  image that does not load is the plain band, with no error text. The page asks for the address only after the cover
+  answered 404.
+- **The address rule**, enforced at all four hops (site, gateway, portal, web) on the raw string before it is parsed:
+  `https:` only, no credentials, no port, a host that is a public name (the portal's `isPublicHost`: an alphabetic
+  last label, no IP literal, no `.lan`, `.local`, `.internal` and the like), at most 2048 characters, no control
+  character, space or backslash. A site-relative path is not a candidate in this slice: it is skipped.
+
 ### S3: account
 
 - **Name:** inline edit, through the existing `POST /v1/account/name`.
@@ -183,6 +199,8 @@ Changing a default never changes an existing trip.
 ### S2
 - AC-6 Given a trip whose site has a hero photo, then the trip header shows it. Given none, then the header
   shows the initials band and no broken image.
+- AC-6b Given no uploaded hero but the trip config names a hero photo at a public https address, then the header
+  shows that photo, loaded by the organizer's browser; the control plane never fetches it.
 - AC-7 The address shown is the trip's public address. A test proves an internal upstream URL is never
   rendered.
 

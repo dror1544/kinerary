@@ -1,8 +1,8 @@
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
-import { ArrowUpRight, CheckCircle2, ImagePlus, Users } from "lucide-react";
-import { ApiError, getMe, getTripPhotoLibrary, getWhatsAppConnections, type TripSummary } from "../../api";
+import { ArrowUpRight, Bot, CheckCircle2, ImagePlus, Users } from "lucide-react";
+import { ApiError, getCompanion, getMe, getTripPhotoLibrary, getWhatsAppConnections, type TripSummary } from "../../api";
 import { ServiceTile } from "../../components/ServiceTile";
 import { SidePanel } from "../../components/SidePanel";
 import { ServiceMark } from "../chat-service";
@@ -12,10 +12,11 @@ import { SecondaryOrganizersPanel } from "../SecondaryOrganizersPanel";
 import { TripPhotoLibrary } from "../TripPhotoLibrary";
 import { TripTelegramCard } from "../TripTelegram";
 import { TripWhatsApp } from "../TripWhatsApp";
+import { COMPANION_KEY, CompanionPanel, companionState } from "./CompanionPanel";
 import { dateRange, humanize, setupIsComplete, tripStage } from "./trip-stage";
 import { publicAddress, TripAddress, useTripCover } from "./TripCover";
 
-type PanelName = "telegram" | "whatsapp" | "photos" | "people";
+type PanelName = "telegram" | "whatsapp" | "photos" | "people" | "companion";
 
 const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
 
@@ -64,6 +65,25 @@ export function TripPageV2({ trip, scoped, setup, people }: { trip: TripSummary;
   });
   const photosHidden = !organizerSide || !me.isSuccess
     || (!scoped && (photoSetting.isPending || (photoSetting.error instanceof ApiError && photoSetting.error.code === "photo_library_not_configured")));
+
+  // Companion (S5a): the name and how it behaves in the trip's Telegram groups. Asked only of an organizer-side viewer on a full
+  // session. A 404 (the server says this viewer or this trip has no such tile) draws nothing; a read still pending draws nothing yet.
+  const companion = useQuery({
+    queryKey: COMPANION_KEY(trip.id), queryFn: () => getCompanion(trip.id), retry: false,
+    enabled: organizerSide && me.isSuccess && !scoped,
+  });
+  const companionHidden = !organizerSide || !me.isSuccess
+    || (!scoped && (companion.isPending || (companion.error instanceof ApiError && companion.error.code === "NOT_FOUND")));
+  let companionTile: ReactNode = null;
+  if (!companionHidden) {
+    const mark = <Bot size={22} aria-hidden="true" />;
+    if (scoped) companionTile = <ServiceTile mark={mark} name="Companion" line="Name and group replies" state="locked" />;
+    else if (!companion.data) companionTile = <ServiceTile mark={mark} name="Companion" line="Could not load" state="attention" onOpen={openPanel("companion")} />;
+    else {
+      const named = companion.data.name ?? "Not named yet";
+      companionTile = <ServiceTile mark={mark} name="Companion" line={`${named} · ${companionState(companion.data)}`} state="plain" onOpen={openPanel("companion")} />;
+    }
+  }
 
   const invites = (trip.invites ?? []).filter((invite) => invite.status === "unused").length;
   const peopleCount = trip.members?.length ?? 0;
@@ -125,7 +145,7 @@ export function TripPageV2({ trip, scoped, setup, people }: { trip: TripSummary;
       <header className={`v2-trip-header${cover.image ? " has-cover" : ""}`}>
         {cover.image && (
           <>
-            <img className="v2-trip-cover" src={cover.image.url} alt="" style={{ objectPosition: `${cover.image.focalX * 100}% ${cover.image.focalY * 100}%` }} onError={cover.drop} />
+            <img className="v2-trip-cover" src={cover.image.url} alt="" referrerPolicy="no-referrer" decoding="async" style={{ objectPosition: `${cover.image.focalX * 100}% ${cover.image.focalY * 100}%` }} onError={cover.drop} />
             <span className="v2-trip-scrim" aria-hidden="true" />
           </>
         )}
@@ -162,6 +182,12 @@ export function TripPageV2({ trip, scoped, setup, people }: { trip: TripSummary;
         {whatsappTile}
       </div>
 
+      {companionTile && (
+        <div className="v2-tiles v2-tiles-split">
+          <div><h2 className="v2-label">Companion</h2>{companionTile}</div>
+        </div>
+      )}
+
       {(peopleTile || photosTile) && (
         <div className="v2-tiles v2-tiles-split">
           {peopleTile && <div><h2 className="v2-label">People</h2>{peopleTile}</div>}
@@ -172,6 +198,7 @@ export function TripPageV2({ trip, scoped, setup, people }: { trip: TripSummary;
       {open === "telegram" && <SidePanel title="Telegram" returnFocusTo={opener} onClose={() => setOpen(null)}><TripTelegramCard trip={trip} /></SidePanel>}
       {open === "whatsapp" && <SidePanel title="WhatsApp" returnFocusTo={opener} onClose={() => setOpen(null)}><TripWhatsApp trip={trip} /></SidePanel>}
       {open === "photos" && <SidePanel title="Photos" returnFocusTo={opener} onClose={() => setOpen(null)}><TripPhotoLibrary trip={trip} /></SidePanel>}
+      {open === "companion" && <SidePanel title="Companion" returnFocusTo={opener} onClose={() => setOpen(null)}><CompanionPanel tripId={trip.id} owner={trip.permissions.role === "owner"} /></SidePanel>}
       {open === "people" && (
         <SidePanel title="People" returnFocusTo={opener} onClose={() => setOpen(null)}>
           {people}

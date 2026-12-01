@@ -45,7 +45,7 @@ Site (`server/`, `tests/`)
 
 Control plane (`control-plane/api`, `control-plane/db/migrations`, `control-plane/runtime-gateway`)
 
-- AC-14 The migration `20261130120000_flight_change_cursors.sql` is `-- rollback: compatible` and adds `control_plane.flight_change_cursors` only; `migrations.test.ts` lists it.
+- AC-14 The migration `20261201120000_flight_change_cursors.sql` is `-- rollback: compatible` and adds `control_plane.flight_change_cursors` only; `migrations.test.ts` lists it.
 - AC-15 Given a trip with the switch on and an open Telegram group, when the poller sees it for the first time, then it stores the site's `last_change_id` and sends nothing, however many changes the site holds.
 - AC-16 Given new changes since the cursor, when `flight_group_report` is true, then ONE outbox row per flight (target `trip_group`, type `trip_flight_changed`, dedupe key `flight-change:<trip id>:<flight key>:<newest change id>`) is written in the same transaction as the cursor move; a second poll of the same changes writes nothing.
 - AC-17 Given `flight_group_report` false, or `flight_status_check` false, when there are new changes, then the cursor moves and nothing is written (turning it on later starts from then).
@@ -97,7 +97,7 @@ trip_settings  + flight_status_check INTEGER NOT NULL DEFAULT 1, + flight_group_
 
 **Control plane** (`control-plane/api/src/`): `flight-change-poller.ts` (`startFlightChangePoller`, `pollFlightChangesOnce`, `flightChangesSchema`), `flight-change-line.ts` (`renderFlightChangeLine`), `outbox-dispatcher.ts` (`TRIP_FLIGHT_CHANGED_TYPE`), `server.ts` (started beside the plan-change poller). Payload of an outbox row: `{ language, time_zone, as_of, flight: { name, identifier, date_from, origin_code, destination_code, origin_tz, destination_tz }, changes: [ { kind, previous, current, observed_at } ] }`.
 
-**Migration** `control-plane/db/migrations/20261130120000_flight_change_cursors.sql`:
+**Migration** `control-plane/db/migrations/20261201120000_flight_change_cursors.sql`:
 
 ```
 control_plane.flight_change_cursors (trip_id text PRIMARY KEY REFERENCES control_plane.trips(id),

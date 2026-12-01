@@ -6,7 +6,7 @@ import { NamePrompt } from "../../components/NamePrompt";
 import { ServiceTile } from "../../components/ServiceTile";
 import { SidePanel } from "../../components/SidePanel";
 import { ServiceMark } from "../chat-service";
-import { PHOTO_CONNECTIONS_KEY, PhotoLibrary, PhotoServiceMark } from "../PhotoLibrary";
+import { PHOTO_CONNECTIONS_KEY, PhotoLibrary, PhotoServiceMark, readGoogleReturn } from "../PhotoLibrary";
 import { TripTelegram } from "../TripTelegram";
 import { TripWhatsAppMenu } from "../TripWhatsApp";
 import { dateRange, humanize, initials, tripStage } from "./trip-stage";
@@ -93,14 +93,18 @@ function TripRow({ trip, stage }: { trip: TripSummary; stage: ReturnType<typeof 
  * link is shown per trip; there is no account-level route to ask), the photo library from the same list as its panel.
  */
 function YourServices({ trips, scoped, loaded }: { trips: TripSummary[]; scoped: boolean; loaded: boolean }) {
-  const [panel, setPanel] = useState(false);
+  const location = useLocation();
+  const inMiniApp = location.pathname.startsWith("/mini-app");
+  // Coming back from Google (`?photo=...`) opens the photo library's panel: that is where the status line is, and the section
+  // inside it removes the parameters. Read once, on arrival; a Telegram-minted session has no such section.
+  const [panel, setPanel] = useState(() => !scoped && !inMiniApp && readGoogleReturn(location.search) !== null);
   const [opener, setOpener] = useState<HTMLElement | null>(null);
-  const inMiniApp = useLocation().pathname.startsWith("/mini-app");
   const connections = useQuery({ queryKey: PHOTO_CONNECTIONS_KEY, queryFn: getPhotoConnections, retry: false, enabled: !scoped && !inMiniApp });
   const linkedTrips = trips.filter((trip) => (trip.telegram?.links.length ?? 0) > 0).length;
   const unavailable = connections.error instanceof ApiError && connections.error.code === "photo_library_not_configured";
-  const immich = connections.data?.find((connection) => connection.service === "immich");
-  const google = connections.data?.some((connection) => connection.service === "google_photos");
+  const immich = connections.data?.connections.find((connection) => connection.service === "immich");
+  const googleConnection = connections.data?.connections.find((connection) => connection.service === "google_photos");
+  const googleOffered = connections.data?.providers.google === true;
   const showPhotos = !inMiniApp && (scoped || (!connections.isPending && !unavailable));
   let photos: ReactNode = null;
   if (showPhotos) {
@@ -126,9 +130,16 @@ function YourServices({ trips, scoped, loaded }: { trips: TripSummary[]; scoped:
           state={linkedTrips > 0 ? "on" : "plain"} label={linkedTrips > 0 ? undefined : (loaded && trips.length > 0 ? "Off" : "")}
         />
         {photos}
-        {!scoped && !inMiniApp && !unavailable && !connections.isPending && !google && (
-          <ServiceTile mark={<PhotoServiceMark service="google_photos" size={22} />} name="Google Photos" line="Not available yet" state="soon" />
-        )}
+        {!scoped && !inMiniApp && !unavailable && !connections.isPending && (googleConnection || googleOffered
+          ? <ServiceTile
+            mark={<PhotoServiceMark service="google_photos" size={22} />} name="Google Photos" onOpen={(from) => { setOpener(from); setPanel(true); }}
+            {...(!googleConnection
+              ? { line: "Not connected", state: "connect" as const }
+              : googleConnection.state === "needs_reconnect"
+                ? { line: "Access no longer accepted · photos are safe", state: "attention" as const, label: "Reconnect" }
+                : { line: "Connected", state: "on" as const })}
+          />
+          : <ServiceTile mark={<PhotoServiceMark service="google_photos" size={22} />} name="Google Photos" line="Not available yet" state="soon" />)}
       </div>
       <p className="v2-services-note">Used by all your trips. WhatsApp and groups are set per trip.</p>
       {panel && <SidePanel title="Photo library" returnFocusTo={opener} onClose={() => setPanel(false)}><PhotoLibrary /></SidePanel>}

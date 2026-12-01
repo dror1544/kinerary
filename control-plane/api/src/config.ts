@@ -196,10 +196,30 @@ const photoLibraryAllowedHost = z.string().trim().min(1).max(253).transform((val
   "must be a hostname or an IP address, with no scheme, port, path or wildcard",
 );
 
+/**
+ * The address Google sends the browser back to after "Connect Google Photos" (#699 S3a). Fixed here, never taken from a request. https,
+ * or http on a loopback name for a developer's own machine; no credentials, query or fragment (Google matches it exactly).
+ */
+const googlePhotosRedirectUri = z.string().max(2048).refine((value) => {
+  try {
+    const url = new URL(value);
+    if (url.username || url.password || url.search || url.hash) return false;
+    if (url.protocol === "https:") return true;
+    return url.protocol === "http:" && (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]");
+  } catch { return false; }
+}, "must be an https address (http only for localhost) with no credentials, query or fragment");
+
 /** The `photo_library` block, checked on its own first (`setAsideInvalidPhotoLibrary`) and then again in the profile. */
 const photoLibraryBlockSchema = z.object({
   credential_key_secret_ref: secretReference.optional(),
   allowed_private_hosts: z.array(photoLibraryAllowedHost).max(64).optional(),
+  /**
+   * Google Photos (S3a), all optional and all three needed together: without every one, Google is dark (the routes answer 503
+   * `google_photos_not_configured`). References and ids only (hard rule 6). The client id is public; the secret is a reference.
+   */
+  google_photos_client_id: z.string().max(256).regex(GOOGLE_CLIENT_ID_PATTERN, "must be an OAuth client ID ending in .apps.googleusercontent.com").optional(),
+  google_photos_client_secret_ref: secretReference.optional(),
+  google_photos_redirect_uri: googlePhotosRedirectUri.optional(),
 }).strict();
 
 /**
@@ -405,6 +425,11 @@ export const architectureProfileSchema = z.preprocess(setAsideInvalidPhotoLibrar
    * `allowed_private_hosts` names the hosts, exactly as a user types them in a library address, that may resolve to a
    * private or loopback address (a deployment whose Immich is on its own network). Absent or empty, only public
    * addresses are reachable. The metadata address is never reachable, listed or not (photo-library-guard.ts).
+   *
+   * Google Photos (S3a) adds `google_photos_client_id`, `google_photos_client_secret_ref` and `google_photos_redirect_uri`, all optional
+   * and needed together; with all three absent Google is dark (503 `google_photos_not_configured`), with only some set it is dark and
+   * `photoLibraryPortalSettings` says which are missing. They sit inside this block, so a typo in one sets the WHOLE block aside
+   * (Immich too), the existing rule for an invalid `photo_library`.
    */
   photo_library: photoLibraryBlockSchema.optional(),
   /** NOT A PROFILE KEY: the loader's note that a `photo_library` block was present and set aside. A profile that spells it is refused. */
@@ -625,7 +650,7 @@ export function whatsappPortalSettings(profile: ArchitectureProfile): { number: 
 export function photoLibraryPortalSettings(
   profile: ArchitectureProfile,
   log: (line: string) => void = (line) => { process.stderr.write(`${line}\n`); },
-): { credentialKeySecretRef: string; allowedPrivateHosts: readonly string[] } | undefined {
+): { credentialKeySecretRef: string; allowedPrivateHosts: readonly string[]; google?: { clientId: string; clientSecretRef: string; redirectUri: string } } | undefined {
   if (profile.photo_library_invalid) {
     log(structuredLog("error", "photo_library.disabled", {
       field: profile.photo_library_invalid.field,
@@ -636,5 +661,21 @@ export function photoLibraryPortalSettings(
   }
   const block = profile.photo_library;
   if (!block?.credential_key_secret_ref) return undefined;
-  return { credentialKeySecretRef: block.credential_key_secret_ref, allowedPrivateHosts: block.allowed_private_hosts ?? [] };
+  // Google Photos: all three or none. Some but not all is a typo that would otherwise leave Google quietly dark: say which are missing.
+  const googleFields = {
+    google_photos_client_id: block.google_photos_client_id,
+    google_photos_client_secret_ref: block.google_photos_client_secret_ref,
+    google_photos_redirect_uri: block.google_photos_redirect_uri,
+  };
+  const present = Object.values(googleFields).filter((value) => value !== undefined).length;
+  if (present > 0 && present < 3) {
+    log(structuredLog("error", "photo_library.google_incomplete", {
+      missing: Object.entries(googleFields).filter(([, value]) => value === undefined).map(([name]) => name),
+      effect: "Google Photos is off on this control plane: its routes answer 503 google_photos_not_configured until all three photo_library.google_photos_* values are set",
+    }));
+  }
+  const google = block.google_photos_client_id && block.google_photos_client_secret_ref && block.google_photos_redirect_uri
+    ? { clientId: block.google_photos_client_id, clientSecretRef: block.google_photos_client_secret_ref, redirectUri: block.google_photos_redirect_uri }
+    : undefined;
+  return { credentialKeySecretRef: block.credential_key_secret_ref, allowedPrivateHosts: block.allowed_private_hosts ?? [], ...(google ? { google } : {}) };
 }

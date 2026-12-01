@@ -4,6 +4,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type pg from "pg";
 import { OAuth2Client } from "google-auth-library";
 import { issueEnrollment, pausedInterviewSessionId, pausedInterviewSessionSql, replaceEnrollment } from "./enrollment.js";
+import { WHATSAPP_GROUP_CHAT_ID_SQL } from "./identity.js";
 import { ensureUnknownPasswordCredential, hashPassword, resolveOrCreateEmailAccount, verifyPasswordLogin } from "./password-identity.js";
 import type { Mailer } from "./mailer.js";
 import {
@@ -18,16 +19,21 @@ import { removeMember } from "./member-removal.js";
 import { issueChatBindingCode, listWhatsAppConnections, removeWhatsAppConnection, tripEntitlement, WHATSAPP_SWITCH } from "./chat-binding-codes.js";
 import { featureEnabled } from "./feature-switches.js";
 import { groupAddUrl } from "./companion-intro.js";
+import { getRenamePolicy, isRenamePolicy, parseAssistantNames, setAssistantNames, setRenamePolicy, type RenamePolicy } from "./assistant-names.js";
+import { groupProactiveLevel, setGroupProactiveLevel, type ProactiveLevel } from "./chat-router.js";
 import { leaveClosedTelegramGroup, listTelegramGroups, ownerHasLiveTelegramLink, removeTelegramGroup } from "./telegram-group-codes.js";
 import { structuredLog } from "./redaction.js";
 import {
-  NOT_CONFIGURED as PHOTO_NOT_CONFIGURED, connectImmich, disconnectConnection, getTripPhotoLibrary, listConnections, setDefaultConnection,
+  GOOGLE_NOT_CONFIGURED as PHOTO_GOOGLE_NOT_CONFIGURED, NOT_CONFIGURED as PHOTO_NOT_CONFIGURED, connectImmich, disconnectConnection, getTripPhotoLibrary, listConnections, setDefaultConnection,
   setTripPhotoLibrary, testConnection,
   type PhotoLibrarySettings,
 } from "./photo-library.js";
 import {
   createPhotoAttemptLimiter, PHOTO_CONNECT_ATTEMPT_LIMIT, PHOTO_TEST_ATTEMPT_LIMIT, type PhotoAttemptLimiter,
 } from "./photo-attempt-limit.js";
+import {
+  GOOGLE_CONNECTED_LOCATION, finishGoogleConnect, googleErrorLocation, openGoogleForTest, startGoogleConnect,
+} from "./photo-google-connect.js";
 import {
   TRIP_ID_PATTERN, claimSessionSlot, enqueueSignInNotice, linkMemberOrSkip,
   recordLinkSignIn, resolveMiniAppLaunch, telegramLinksByTrip, unlinkTelegramLink, unlinkedTelegramLinksByTrip,
@@ -435,6 +441,9 @@ const PUBLIC_HOST_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](
 // The row's own CHECK (and the worker's) is only DNS-shaped, so an IP literal or a LAN-only name in a topology file would be recorded
 // and shown (boundary review of #747, finding 1). The address shown must be public: its last label is letters (no IP literal), and it
 // is not under a name reserved for private networks.
+// This is a check of the SPELLING only: a public name that resolves to a private address (nip.io-style, DNS rebinding) or an unlisted
+// private suffix passes it. That is accepted because no server ever fetches these addresses; only the organizer's browser loads one,
+// as a link or an <img> with no referrer (boundary review of #754, F1).
 const PRIVATE_HOST_SUFFIXES = ["lan", "local", "localhost", "internal", "intranet", "home", "corp", "private", "arpa"];
 function isPublicHost(host: string): boolean {
   if (host.length > 253 || !PUBLIC_HOST_PATTERN.test(host)) return false;
@@ -504,6 +513,156 @@ async function fetchTripCover(deps: PortalDependencies, tripId: string): Promise
     log(error instanceof Error && error.name === "TimeoutError" ? "timeout" : "unreachable");
     return null;
   }
+}
+
+/**
+ * The address of the photo the trip site itself shows as its hero, for the header when no hero was uploaded (S2b, AC-6b). An ADDRESS
+ * only: this process never requests the photo (no request to any host but the gateway), the organizer's browser does. The rule is the
+ * trip site's, the gateway's and the web page's own copy: a plain public https address (no credentials, no port, no IP literal, no
+ * name `isPublicHost` refuses, at most 2048 characters, no control character, space or backslash), checked on the raw string before
+ * it is parsed, and already in its parsed form. null for ANY failure; the reason goes to a log line without the address.
+ */
+const COVER_SOURCE_MAX_BYTES = 4096;
+const COVER_SOURCE_URL_MAX = 2048;
+function publicCoverUrl(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > COVER_SOURCE_URL_MAX) return null;
+  if (/[\u0000- \u007f-\u009f\\]/.test(value)) return null;
+  const match = /^https:\/\/([A-Za-z0-9.-]+)(?:[/?#]|$)/.exec(value);
+  if (!match || !isPublicHost(match[1]!.toLowerCase())) return null;
+  let parsed: URL;
+  try { parsed = new URL(value); } catch { return null; }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port || parsed.hostname !== match[1]!.toLowerCase()) return null;
+  return parsed.href === value ? value : null;
+}
+async function fetchTripCoverSource(deps: PortalDependencies, tripId: string): Promise<string | null> {
+  const log = (reason: string) => (deps.emailAuthLog ?? ((line: string) => process.stderr.write(`${line}\n`)))(structuredLog("warn", "trip_cover_source.unavailable", { reason }));
+  try {
+    const response = await fetch(`${deps.runtimeOrigin}/internal/t/${encodeURIComponent(tripId)}/hero-source`, {
+      method: "GET", redirect: "manual", signal: AbortSignal.timeout(COVER_FETCH_TIMEOUT_MS),
+      headers: { "x-api-key": deps.runtimeExchangeKey, accept: "application/json" },
+    });
+    if (response.status === 404) { await response.body?.cancel().catch(() => {}); return null; }
+    const type = (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+    if (response.status !== 200 || type !== "application/json") {
+      await response.body?.cancel().catch(() => {});
+      log(response.status === 200 ? "type_not_allowed" : `status_${response.status}`);
+      return null;
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    if (response.body) {
+      for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+        size += chunk.length;
+        if (size > COVER_SOURCE_MAX_BYTES) { await response.body.cancel().catch(() => {}); log("too_large"); return null; }
+        chunks.push(Buffer.from(chunk));
+      }
+    }
+    let url: string | null = null;
+    try { url = publicCoverUrl((JSON.parse(Buffer.concat(chunks).toString("utf8")) as { url?: unknown } | null)?.url); } catch { url = null; }
+    if (!url) { log("address_refused"); return null; }
+    return url;
+  } catch (error) {
+    log(error instanceof Error && error.name === "TimeoutError" ? "timeout" : "unreachable");
+    return null;
+  }
+}
+
+// ── The Companion tile (x-dashboard-user-pages S5a, S5a2): the companion's name and how it behaves in the trip's groups ───────────
+// No state of its own: the settings exist already (the rename policy's column arrived with it, 2026-12-01) and the companion reads
+// them on every message, so a change is heard from the next message with no restart.
+//   name   `trips.assistant_names`, written ONLY through `setAssistantNames` (assistant-names.ts), the one home the router's `/name`
+//          command and the companion's `set_assistant_names` tool use. A rename replaces the list.
+//   level  `telegram_chat_bindings.proactive_level`, written ONLY through `setGroupProactiveLevel` (chat-router.ts), the function
+//          `/proactive` uses, one open GROUP binding at a time, Telegram AND WhatsApp (S5a2: the relay's group gate reads the level by
+//          chat id on both, and `setGroupProactiveLevel` filters by chat and trip, never by platform). A Telegram group's own
+//          `/proactive N` still sets that group alone; WhatsApp has no router command, so there the dashboard is the only door.
+//   renamePolicy  `trips.companion_rename_policy`, who may rename the companion with `/name`: "organizers" (default) or "everyone".
+//          Written ONLY through `setRenamePolicy` (assistant-names.ts), read by the relay's `/name` through `getRenamePolicy`.
+// What is read here is what those functions do not give: which groups the trip has (a chat id is needed to call them). Chat ids stay
+// in this section; a response carries counts and levels only. The level the companion ACTS on is `groupProactiveLevel`'s answer
+// (it knows the trip's reply-capture opt-out), never a rule re-derived here.
+type CompanionLevel = ProactiveLevel | "mixed" | null;
+interface CompanionSettings {
+  /** The first of the trip's assistant names: the one the companion introduces itself with. Null when the trip has none. */
+  name: string | null;
+  names: string[];
+  /** What the organizer SET: one level when every open group has it, "mixed" when they differ, null with no group. */
+  level: CompanionLevel;
+  /** What the router ACTS on, per `groupProactiveLevel` (a trip that turned reply capture off is level 1 whatever is stored). Null with no group. */
+  effectiveLevel: CompanionLevel;
+  /** Every open group of the trip, both apps. */
+  groups: number;
+  /** Who may rename the companion with `/name` on this trip. */
+  renamePolicy: RenamePolicy;
+  /** The same groups, by app. A count, never a chat id. */
+  platforms: { telegram: number; whatsapp: number };
+}
+const COMPANION_NO_GROUPS = "There is no group yet. Add the companion to a Telegram or WhatsApp group first, then you can choose how it behaves there.";
+const COMPANION_INVALID_LEVEL = "Choose one of the three: waits to be called, follows the chat, or joins in.";
+const COMPANION_INVALID_RENAME_POLICY = "Choose who may rename the companion: organizers only, or everyone.";
+const COMPANION_NAME_SENTENCES = {
+  EMPTY: "Enter a name for the companion.",
+  TOO_MANY: "Use up to 3 names, separated by a slash.",
+  TOO_LONG: "Each name can have up to 40 characters.",
+  INVALID: "A name needs 2 to 40 characters, with no @, < >, backtick or line break.",
+} as const;
+/**
+ * Control and invisible/bidirectional characters, which a name can carry when it is pasted: a U+202E in a name reverses what the
+ * family reads, a zero-width space makes it never match what they type. `parseAssistantNames` (the rules `/name` shares) refuses
+ * line breaks, `@ < >` and a backtick but not these, so the dashboard door refuses them first. Stricter than `/name`, never looser.
+ */
+const COMPANION_HIDDEN_CHARACTERS = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/u;
+
+type CompanionGroup = { chatId: string; level: ProactiveLevel; platform: "telegram" | "whatsapp" };
+
+/**
+ * The trip's open GROUP bindings, both apps: a Telegram group (a negative chat id: the organizer's private chat has no group level;
+ * `listTelegramGroups`'s predicate) and a WhatsApp group (`wa_<32 hex>@g`, the alias `listWhatsAppConnections` calls kind "group":
+ * its one-to-one chat is `@p`). Never a closed binding, a web room, or a chat of another trip. The WhatsApp `chat_id` is an alias, so
+ * a real address (`transport_address`) is never selected here.
+ */
+async function companionGroups(db: pg.Pool, tripId: string): Promise<CompanionGroup[]> {
+  const result = await db.query<{ chat_id: string; level: number; platform: "telegram" | "whatsapp" }>(
+    `SELECT chat_id, proactive_level AS level, platform FROM control_plane.telegram_chat_bindings
+      WHERE trip_id = $1 AND closed_at IS NULL
+        AND ((platform = 'telegram' AND chat_id ~ '^-[0-9]+$') OR (platform = 'whatsapp' AND chat_id ~ $2))
+      ORDER BY created_at, id`,
+    [tripId, WHATSAPP_GROUP_CHAT_ID_SQL],
+  );
+  return result.rows.flatMap((row) => (row.level === 1 || row.level === 2 || row.level === 3 ? [{ chatId: row.chat_id, level: row.level, platform: row.platform }] : []));
+}
+
+const oneOrMixed = (levels: Array<ProactiveLevel | null>): CompanionLevel => {
+  const present = new Set(levels.filter((level): level is ProactiveLevel => level !== null));
+  return present.size === 0 ? null : present.size === 1 ? [...present][0]! : "mixed";
+};
+
+async function readCompanionSettings(db: pg.Pool, tripId: string): Promise<CompanionSettings> {
+  const trip = await db.query<{ assistant_names: string[] | null }>("SELECT assistant_names FROM control_plane.trips WHERE id = $1", [tripId]);
+  const names = trip.rows[0]?.assistant_names ?? [];
+  const groups = await companionGroups(db, tripId);
+  const acting = await Promise.all(groups.map((group) => groupProactiveLevel(db, group.chatId)));
+  const platforms = { telegram: groups.filter((group) => group.platform === "telegram").length, whatsapp: groups.filter((group) => group.platform === "whatsapp").length };
+  const renamePolicy = await getRenamePolicy(db, tripId);
+  return { name: names[0] ?? null, names, level: oneOrMixed(groups.map((group) => group.level)), effectiveLevel: oneOrMixed(acting), groups: groups.length, platforms, renamePolicy };
+}
+
+/** Validates a rename from the dashboard: a string, "Lumi / לומי" style. One plain sentence per refusal, never a code. */
+function checkCompanionName(input: unknown): { ok: true; names: string[] } | { ok: false; sentence: string } {
+  if (typeof input !== "string" || input.length > 200) return { ok: false, sentence: typeof input === "string" ? COMPANION_NAME_SENTENCES.TOO_LONG : COMPANION_NAME_SENTENCES.EMPTY };
+  if (COMPANION_HIDDEN_CHARACTERS.test(input)) return { ok: false, sentence: COMPANION_NAME_SENTENCES.INVALID };
+  const parsed = parseAssistantNames(input);
+  return parsed.ok ? { ok: true, names: parsed.names } : { ok: false, sentence: COMPANION_NAME_SENTENCES[parsed.reason] };
+}
+
+/** Sets the level on every open group of the trip (Telegram and WhatsApp), one `setGroupProactiveLevel` call each. Returns what each group that actually moved had before. */
+async function setCompanionLevel(db: pg.Pool, tripId: string, level: ProactiveLevel): Promise<ProactiveLevel[]> {
+  const moved: ProactiveLevel[] = [];
+  for (const group of await companionGroups(db, tripId)) {
+    const previous = await setGroupProactiveLevel(db, group.chatId, level, tripId);
+    if (previous !== null && previous !== level) moved.push(previous);
+  }
+  return moved;
 }
 
 /**
@@ -682,6 +841,17 @@ async function requireUser(request: FastifyRequest, reply: FastifyReply, deps: P
 function originRefused(request: FastifyRequest, deps: PortalDependencies): boolean {
   const origin = request.headers.origin;
   return origin !== undefined && origin !== deps.publicOrigin;
+}
+
+/**
+ * True when the browser says this request was started by a page on another SITE (`Sec-Fetch-Site: cross-site`). Only for a GET that
+ * changes state and so has no CSRF token to carry (the Connect Google Photos start). `same-origin`, `same-site` and `none` (typed in
+ * the address bar, a bookmark) pass, and so does an absent header (older browsers, non-browser clients): this is a second wall, like
+ * the Origin check in `requireMutation`, not an authentication.
+ */
+function crossSiteRequest(request: FastifyRequest): boolean {
+  const header = request.headers["sec-fetch-site"];
+  return typeof header === "string" && header.trim().toLowerCase() === "cross-site";
 }
 
 async function requireMutation(request: FastifyRequest, reply: FastifyReply, deps: PortalDependencies): Promise<PortalUser | null> {
@@ -1526,7 +1696,9 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     const user = await requireUser(request, reply, deps);
     if (!user) return;
     if (!deps.photoLibrary) return reply.code(PHOTO_NOT_CONFIGURED.status).send(PHOTO_NOT_CONFIGURED.body);
-    return { connections: await listConnections(deps.db, user.id) };
+    // `providers` says which services this Kinerary can connect: Immich always (it needs only the profile's key), Google Photos only
+    // when its three profile values are set (otherwise it is dark and its routes answer 503 google_photos_not_configured).
+    return { connections: await listConnections(deps.db, user.id), providers: { immich: true, google: deps.photoLibrary.google !== undefined } };
   });
 
   // Connect and test each call out to an address the person typed, so each has a per-account limit of its own (photo-attempt-limit.ts:
@@ -1534,6 +1706,7 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
   // The body is fixed text: no key, address or id is echoed.
   const photoConnectLimiter = createPhotoAttemptLimiter(PHOTO_CONNECT_ATTEMPT_LIMIT);
   const photoTestLimiter = createPhotoAttemptLimiter(PHOTO_TEST_ATTEMPT_LIMIT);
+  const photoGoogleStartLimiter = createPhotoAttemptLimiter(PHOTO_CONNECT_ATTEMPT_LIMIT);
   function admitPhotoAttempt(limiter: PhotoAttemptLimiter, userId: string, reply: FastifyReply): boolean {
     const decision = limiter.admit(userId);
     if (decision.allowed) return true;
@@ -1557,8 +1730,55 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     if (!user) return;
     if (!deps.photoLibrary) return reply.code(PHOTO_NOT_CONFIGURED.status).send(PHOTO_NOT_CONFIGURED.body);
     if (!admitPhotoAttempt(photoTestLimiter, user.id, reply)) return;
-    const out = await testConnection(deps.db, deps.photoLibrary, user.id, (request.params as { id: string }).id);
+    const out = await testConnection(deps.db, deps.photoLibrary, user.id, (request.params as { id: string }).id, openGoogleForTest(deps.db, deps.photoLibrary));
     return reply.code(out.status).send(out.body);
+  });
+
+  // Connect Google Photos (#699 S3a, AC-16). Authorization code with PKCE; the redirect address is the profile's, never the request's.
+  //   GET /v1/photo-connections/google/start      302 to Google | 401 | 403 (a Telegram-minted session) | 403 CROSS_SITE_REFUSED (Sec-Fetch-Site: cross-site)
+  //                                               | 429 | 503 google_photos_not_configured
+  //   GET /v1/photo-connections/google/callback   302 /trips?photo=google_connected | 302 /trips?photo=google_error&code=<fixed code>
+  //                                               (not_signed_in for any caller with no session, lit or dark)
+  //                                               | 403 (a Telegram-minted session) | 503 google_photos_not_configured (signed in only)
+  // Both are the account session's own (portal-scope.ts "account"). The state is bound to this session and user and spent on first read
+  // (photo-google-connect.ts); a failure here never stores a connection and never echoes what Google said.
+  app.get("/v1/photo-connections/google/start", async (request, reply) => {
+    reply.header("cache-control", "private, no-store");
+    const user = await requireUser(request, reply, deps);
+    if (!user) return;
+    // This GET changes state (it replaces the user's pending connect and spends the rate limit), so a page on another site must not be
+    // able to cause it by a link or an image: refuse a browser that says the request is cross-site, BEFORE either is touched. The
+    // dashboard navigates here from the portal itself (same-origin, or `none` when typed), and an older browser sends no header.
+    if (crossSiteRequest(request)) return reply.code(403).send({ error: "CROSS_SITE_REFUSED" });
+    if (!deps.photoLibrary) return reply.code(PHOTO_NOT_CONFIGURED.status).send(PHOTO_NOT_CONFIGURED.body);
+    if (!deps.photoLibrary.google) return reply.code(PHOTO_GOOGLE_NOT_CONFIGURED.status).send(PHOTO_GOOGLE_NOT_CONFIGURED.body);
+    if (!admitPhotoAttempt(photoGoogleStartLimiter, user.id, reply)) return;
+    const out = await startGoogleConnect(deps.db, deps.photoLibrary, { id: user.id, sessionId: user.sessionId });
+    if ("location" in out) return reply.code(302).header("location", out.location).send();
+    return reply.code(out.status).send(out.body);
+  });
+
+  app.get("/v1/photo-connections/google/callback", async (request, reply) => {
+    reply.header("cache-control", "private, no-store").header("referrer-policy", "no-referrer");
+    // Authentication comes FIRST, before the configuration is looked at. A Telegram-minted session is refused 403 by the scope check
+    // whatever the configuration says; a caller with NO session is sent to the dashboard with `not_signed_in` whether Google is lit or
+    // dark, so an anonymous request cannot learn whether this deployment has Google Photos switched on. Only a signed-in caller of the
+    // right scope is told "not configured" (503). A browser arrives here from Google, so a missing session is a redirect with a code,
+    // not JSON.
+    const user = await portalUser(request, deps);
+    if (!user) return reply.code(302).header("location", googleErrorLocation("not_signed_in")).send();
+    if (!(await enforceScope(request, reply, deps, user))) return;
+    if (!deps.photoLibrary) return reply.code(PHOTO_NOT_CONFIGURED.status).send(PHOTO_NOT_CONFIGURED.body);
+    if (!deps.photoLibrary.google) return reply.code(PHOTO_GOOGLE_NOT_CONFIGURED.status).send(PHOTO_GOOGLE_NOT_CONFIGURED.body);
+    const query = request.query && typeof request.query === "object" ? request.query as Record<string, unknown> : {};
+    const done = await finishGoogleConnect(deps.db, deps.photoLibrary, { id: user.id, sessionId: user.sessionId }, query).catch(
+      (error: unknown) => {
+        // A broken database or an unexpected throw still ends as a fixed code on the dashboard, with the cause in the log as a name only.
+        (deps.emailAuthLog ?? ((line: string) => { process.stderr.write(`${line}\n`); }))(
+          structuredLog("error", "photo_library.google_callback_failed", { safe_error_code: error instanceof Error ? error.name : "UNKNOWN" }));
+        return { ok: false as const, code: "exchange_failed" as const };
+      });
+    return reply.code(302).header("location", done.ok ? GOOGLE_CONNECTED_LOCATION : googleErrorLocation(done.code)).send();
   });
 
   app.put("/v1/photo-connections/:id/default", async (request, reply) => {
@@ -1701,6 +1921,22 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     reply.header("content-type", cover.type).header("cache-control", "private, max-age=300").header("x-content-type-options", "nosniff");
     if (cover.focalX !== null && cover.focalY !== null) reply.header("x-cover-focal-x", cover.focalX).header("x-cover-focal-y", cover.focalY);
     return reply.send(cover.bytes);
+  });
+
+  // Where the header's photo is when none was uploaded (S2b, AC-6b): the address of the photo the trip site itself shows, which the
+  // organizer's BROWSER loads. EXACTLY the cover route's gate (an owner or organizer with dashboard access, a full or a Telegram-minted
+  // session; the scope policy row says "trip"), 404 for everyone else and while the switch is off, BEFORE the gateway is asked. Any
+  // failure is the same 404. This process never requests the photo.
+  app.get("/v1/trips/:id/cover-source", async (request, reply) => {
+    const user = await requireUser(request, reply, deps);
+    if (!user) return;
+    const tripId = (request.params as { id?: string }).id ?? "";
+    const member = await membership(deps, tripId, user.id);
+    if (!member || !isOrganizerRole(member.role) || !member.dashboard_access) return reply.code(404).send({ error: "NOT_FOUND" });
+    if (!(await featureEnabled(deps.db, tripId, DASHBOARD_V2_SWITCH, deps.emailAuthLog))) return reply.code(404).send({ error: "NOT_FOUND" });
+    const url = await fetchTripCoverSource(deps, tripId);
+    if (!url) return reply.code(404).send({ error: "NOT_FOUND" });
+    return reply.header("cache-control", "private, no-store").send({ url });
   });
 
   app.post("/v1/trips/:id/interview-link", async (request, reply) => {
@@ -1890,6 +2126,84 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       //    no trip for, and a message in that window gets the unbound-group answer: a stray line, once, at worst.
       await leaveClosedTelegramGroup(deps.db, deps.telegramGroups, removed.chatId, deps.emailAuthLog ?? ((line: string) => process.stderr.write(`${line}\n`)));
       return { status: "removed" };
+    });
+  });
+
+  // THE COMPANION TILE (x-dashboard-user-pages S5a, S5a2): the companion's name and how it behaves in the trip's groups, Telegram and WhatsApp. Both live
+  // where the companion already reads them on every message (see "The Companion tile" above), so a change is heard from the next message.
+  // READ is the cover routes' gate (an owner or organizer with dashboard access, a full or a Telegram-minted session; policy "trip");
+  // WRITE is #690's (the trip's OWNER on a full session; policy "account"; ten a minute per user). Both answer 404 BEFORE anything is
+  // read or written for everyone else and while the per-trip switch `dashboard_v2` is off. A body carries no chat id, title or user.
+  const companionWriteAttempts: Attempts = new Map();
+  const companionSwitchOn = (tripId: string) => featureEnabled(deps.db, tripId, DASHBOARD_V2_SWITCH, deps.emailAuthLog);
+
+  app.get("/v1/trips/:id/companion", async (request, reply) => {
+    const user = await requireUser(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    const tripId = (request.params as { id?: string }).id ?? "";
+    return telegramGroupRoute(reply, "GET /v1/trips/:id/companion", async () => {
+      const member = await membership(deps, tripId, user.id);
+      if (!member || !isOrganizerRole(member.role) || !member.dashboard_access) return reply.code(404).send({ error: "NOT_FOUND" });
+      if (!(await companionSwitchOn(tripId))) return reply.code(404).send({ error: "NOT_FOUND" });
+      return readCompanionSettings(deps.db, tripId);
+    });
+  });
+
+  app.put("/v1/trips/:id/companion", async (request, reply) => {
+    const user = await requireMutation(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    if (!admitLogin(companionWriteAttempts, user.id, 10)) {
+      return reply.header("retry-after", "60").code(429).send({ error: "RATE_LIMITED" });
+    }
+    const tripId = (request.params as { id?: string }).id ?? "";
+    return telegramGroupRoute(reply, "PUT /v1/trips/:id/companion", async () => {
+      // 1. Entitled first: a caller who is not the owner learns nothing from a malformed body.
+      if (!(await telegramGroupOwnerOf(tripId, user.id))) return reply.code(404).send({ error: "NOT_FOUND" });
+      if (!(await companionSwitchOn(tripId))) return reply.code(404).send({ error: "NOT_FOUND" });
+      // 2. Everything validated BEFORE anything is written, so a bad level never leaves a half-applied rename.
+      const body = request.body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) return reply.code(400).send({ error: "INVALID_REQUEST" });
+      const { name, level, renamePolicy } = body as { name?: unknown; level?: unknown; renamePolicy?: unknown };
+      if (name === undefined && level === undefined && renamePolicy === undefined) return reply.code(400).send({ error: "INVALID_REQUEST" });
+      let names: string[] | null = null;
+      if (name !== undefined) {
+        const checked = checkCompanionName(name);
+        if (!checked.ok) return reply.code(400).send({ error: "INVALID_COMPANION_NAME", message: checked.sentence });
+        names = checked.names;
+      }
+      if (level !== undefined && level !== 1 && level !== 2 && level !== 3) {
+        return reply.code(400).send({ error: "INVALID_COMPANION_LEVEL", message: COMPANION_INVALID_LEVEL });
+      }
+      // Exactly one of the two literal strings; a null, a list, a number or a near miss ("Everyone") is refused, never coerced.
+      if (renamePolicy !== undefined && !isRenamePolicy(renamePolicy)) {
+        return reply.code(400).send({ error: "INVALID_COMPANION_RENAME_POLICY", message: COMPANION_INVALID_RENAME_POLICY });
+      }
+      if (level !== undefined && (await companionGroups(deps.db, tripId)).length === 0) {
+        return reply.code(409).send({ error: "NO_GROUPS", message: COMPANION_NO_GROUPS });
+      }
+      // 3. The writes: the same functions `/name` and `/proactive` call (and one for the rename policy, which `/name` reads).
+      if (names && (await setAssistantNames(deps.db, tripId, names)) === null) return reply.code(404).send({ error: "NOT_FOUND" });
+      if (renamePolicy !== undefined) {
+        const previous = await setRenamePolicy(deps.db, tripId, renamePolicy);
+        if (previous === null) return reply.code(404).send({ error: "NOT_FOUND" });
+        // Logged when it MOVED, with the new value only: no chat id, no name, no user.
+        if (previous !== renamePolicy) {
+          const log = deps.emailAuthLog ?? ((line: string) => process.stderr.write(`${line}\n`));
+          log(structuredLog("info", "trip_bot.rename_policy_changed", { via: "dashboard", rename_policy: renamePolicy }));
+        }
+      }
+      if (level !== undefined) {
+        const log = deps.emailAuthLog ?? ((line: string) => process.stderr.write(`${line}\n`));
+        // The portal has no analytics emitter (it lives in the relay's queue), so the change is logged the way `/proactive` logs it
+        // (relay/dispatch.ts, `trip_bot.proactive_changed`): one line per group that moved, never a chat id.
+        for (const previous of await setCompanionLevel(deps.db, tripId, level)) {
+          log(structuredLog("info", "trip_bot.proactive_changed", { via: "dashboard", proactive_level: level, previous_level: previous }));
+        }
+      }
+      // 4. The answer is read back, never echoed from the request: it is what the companion will act on.
+      return readCompanionSettings(deps.db, tripId);
     });
   });
 

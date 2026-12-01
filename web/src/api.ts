@@ -333,10 +333,25 @@ export type PhotoConnection = {
   state: "active" | "needs_reconnect"; isDefault: boolean; lastCheckedAt: string | null; lastErrorCode: string | null;
 };
 const photoConnectionSchema: z.ZodType<PhotoConnection> = z.object({
-  id: z.string(), service: z.enum(["immich", "google_photos"]), serverUrl: z.string().nullable(), publicUrl: z.string().nullable(),
+  // A Google Photos connection has no address at all: the keys may be absent, and are read as null.
+  id: z.string(), service: z.enum(["immich", "google_photos"]),
+  serverUrl: z.string().nullish().transform((value) => value ?? null), publicUrl: z.string().nullish().transform((value) => value ?? null),
   state: z.enum(["active", "needs_reconnect"]), isDefault: z.boolean(), lastCheckedAt: z.string().nullable(), lastErrorCode: z.string().nullable(),
 });
 const photoConnectionsSchema = z.object({ connections: z.array(photoConnectionSchema) });
+/**
+ * Which photo services this deployment offers. Fails safe: absent (an older server) or malformed is "Google not offered", so
+ * the Google tile stays "coming soon" until the server says so.
+ */
+export type PhotoProviders = { immich: boolean; google: boolean };
+const NO_GOOGLE: PhotoProviders = { immich: true, google: false };
+const photoProvidersSchema = z.object({ immich: z.boolean().catch(true), google: z.boolean().catch(false) }).catch(NO_GOOGLE);
+export type PhotoConnectionList = { connections: PhotoConnection[]; providers: PhotoProviders };
+const photoConnectionListSchema: z.ZodType<PhotoConnectionList> = z.object({
+  connections: z.array(photoConnectionSchema), providers: photoProvidersSchema.optional().transform((value) => value ?? NO_GOOGLE),
+});
+/** The browser is sent here by a full page load, never a fetch; the server redirects to Google and, afterwards, back to /trips?photo=... */
+export const GOOGLE_PHOTOS_START_PATH = "/v1/photo-connections/google/start";
 export type PhotoCheck = { ok: true } | { ok: false; error: string; permission?: string };
 const photoCheckSchema = z.union([
   z.object({ ok: z.literal(true) }).transform((): PhotoCheck => ({ ok: true })),
@@ -344,7 +359,7 @@ const photoCheckSchema = z.union([
     .transform(({ error, permission }): PhotoCheck => ({ ok: false, error, ...(permission ? { permission } : {}) })),
 ]);
 const photoConnectionPath = (id: string) => `/v1/photo-connections/${encodeURIComponent(id)}`;
-export const getPhotoConnections = () => api<unknown>("/v1/photo-connections").then((value) => photoConnectionsSchema.parse(value).connections);
+export const getPhotoConnections = () => api<unknown>("/v1/photo-connections").then((value) => photoConnectionListSchema.parse(value));
 /** Connects Immich, or replaces the account's Immich connection in place (one per service): a 201 the first time, 200 after. */
 export const connectImmich = (input: { serverUrl: string; apiKey: string; publicUrl?: string }) =>
   api<unknown>("/v1/photo-connections/immich", { method: "POST", body: JSON.stringify(input) })
@@ -359,16 +374,40 @@ export const disconnectPhotoConnection = (id: string) =>
   api<unknown>(photoConnectionPath(id), { method: "DELETE" }).then((value) => photoConnectionsSchema.parse(value).connections);
 
 /** A trip's photo-copying setting (#699 S2a): whether the trip copies its photos, whether the `photo_library` feature is switched on for the trip at all, and which library (its OWNER's, never the asker's). No credential is in it. */
-export type TripPhotoLibrary = { syncEnabled: boolean; switchEnabled: boolean; library: { id: string; service: "immich" | "google_photos"; serverHost?: string } | null };
+export type TripPhotoLibrary = { syncEnabled: boolean; switchEnabled: boolean; library: { id: string; service: "immich" | "google_photos"; serverHost?: string; ownerName?: string } | null };
 const tripPhotoLibrarySchema: z.ZodType<TripPhotoLibrary> = z.object({
   syncEnabled: z.boolean(),
   switchEnabled: z.boolean(),
-  library: z.object({ id: z.string(), service: z.enum(["immich", "google_photos"]), serverHost: z.string().optional() }).nullable(),
+  library: z.object({ id: z.string(), service: z.enum(["immich", "google_photos"]), serverHost: z.string().optional(), ownerName: z.string().optional() }).nullable(),
 });
 const tripPhotoLibraryPath = (tripId: string) => `/v1/trips/${encodeURIComponent(tripId)}/photo-library`;
 export const getTripPhotoLibrary = (tripId: string) => api<unknown>(tripPhotoLibraryPath(tripId)).then((value) => tripPhotoLibrarySchema.parse(value));
 export const setTripPhotoLibrary = (tripId: string, syncEnabled: boolean) =>
   api<unknown>(tripPhotoLibraryPath(tripId), { method: "PUT", body: JSON.stringify({ syncEnabled }) }).then((value) => tripPhotoLibrarySchema.parse(value));
+
+/**
+ * The companion's name and how it behaves in the trip's groups (x-dashboard-user-pages S5a, S5a2). `level` is what the organizer
+ * set (one level when every group has it, "mixed" when they differ, null with no group); `effectiveLevel` is what the companion acts
+ * on (1 when the trip turned reply capture off, whatever is set). `groups` counts every open group of the trip, Telegram and WhatsApp
+ * (never a one-to-one chat); `platforms` splits that count by app. No chat id or group name is in it.
+ */
+export type CompanionLevel = 1 | 2 | 3;
+/** Who may rename the companion with `/name` on this trip (2026-12-01): the owner and organizers (the default), or anyone in its chats. */
+export type RenamePolicy = "organizers" | "everyone";
+export type Companion = {
+  name: string | null; names: string[]; level: CompanionLevel | "mixed" | null; effectiveLevel: CompanionLevel | "mixed" | null; groups: number;
+  platforms: { telegram: number; whatsapp: number }; renamePolicy: RenamePolicy;
+};
+const companionLevelSchema = z.union([z.literal(1), z.literal(2), z.literal(3), z.literal("mixed")]).nullable();
+const companionSchema: z.ZodType<Companion> = z.object({
+  name: z.string().nullable(), names: z.array(z.string()), level: companionLevelSchema, effectiveLevel: companionLevelSchema, groups: z.number().int().min(0),
+  platforms: z.object({ telegram: z.number().int().min(0), whatsapp: z.number().int().min(0) }),
+  renamePolicy: z.union([z.literal("organizers"), z.literal("everyone")]),
+});
+const companionPath = (tripId: string) => `/v1/trips/${encodeURIComponent(tripId)}/companion`;
+export const getCompanion = (tripId: string) => api<unknown>(companionPath(tripId)).then((value) => companionSchema.parse(value));
+export const setCompanion = (tripId: string, change: { name?: string; level?: CompanionLevel; renamePolicy?: RenamePolicy }) =>
+  api<unknown>(companionPath(tripId), { method: "PUT", body: JSON.stringify(change) }).then((value) => companionSchema.parse(value));
 
 export const getMe = () => api<unknown>("/v1/me").then((value) => meSchema.parse(value));
 export const getTrips = () => api<unknown>("/v1/trips").then((value) => z.object({ trips: z.array(z.union([tripSchema, memberTripSchema])) }).parse(value));
@@ -378,8 +417,11 @@ export const getTrips = () => api<unknown>("/v1/trips").then((value) => z.object
  * `focalX`/`focalY` are 0..1 from the response headers, or the site's own defaults when the server sent none.
  */
 export type TripCover = { blob: Blob; focalX: number; focalY: number };
+export const COVER_NOT_FOUND = "NO_COVER_404";
 export async function getTripCover(tripId: string): Promise<TripCover> {
   const response = await fetch(`/v1/trips/${encodeURIComponent(tripId)}/cover`, { credentials: "same-origin" });
+  // Only the portal's own "no cover" (404) lets the page ask for the site's photo address (S2b); any other failure is just no cover.
+  if (response.status === 404) throw new Error(COVER_NOT_FOUND);
   if (!response.ok) throw new Error("NO_COVER");
   const blob = await response.blob();
   if (!/^image\/(?:jpeg|png|webp|avif)$/.test(blob.type || response.headers.get("content-type") || "")) throw new Error("NO_COVER");
@@ -389,6 +431,42 @@ export async function getTripCover(tripId: string): Promise<TripCover> {
     return raw !== null && Number.isFinite(value) && value >= 0 && value <= 1 ? value : fallback;
   };
   return { blob, focalX: focal("x-cover-focal-x", 0.5), focalY: focal("x-cover-focal-y", 0.45) };
+}
+
+/**
+ * Where the trip header's photo is when none was uploaded (S2b): the ADDRESS of the photo the trip site itself shows, which the
+ * browser loads. Asked only after the cover answered 404. Like the cover, every failure is the same "none"; and the address is
+ * checked here again (`publicCoverSource`), whatever the server said, because this is the last wall before it becomes an `<img src>`.
+ */
+export async function getTripCoverSource(tripId: string): Promise<string> {
+  const response = await fetch(`/v1/trips/${encodeURIComponent(tripId)}/cover-source`, { credentials: "same-origin" });
+  if (!response.ok) throw new Error("NO_COVER");
+  const body: unknown = await response.json().catch(() => null);
+  const url = publicCoverSource((body as { url?: unknown } | null)?.url);
+  if (!url) throw new Error("NO_COVER");
+  return url;
+}
+
+/**
+ * The only address that may become the header's `<img src>`: a plain public https address (no credentials, no port, no IP literal, no
+ * name reserved for a private network, at most 2048 characters, no control character, space or backslash), checked on the raw string
+ * before it is parsed and already in its parsed form. The trip site, the runtime gateway and the portal each apply the same rule on
+ * their own; this is the last of the four.
+ */
+const PRIVATE_COVER_SUFFIXES = ["lan", "local", "localhost", "internal", "intranet", "home", "corp", "private", "arpa"];
+export function publicCoverSource(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > 2048) return null;
+  if (/[\u0000- \u007f-\u009f\\]/.test(value)) return null;
+  const match = /^https:\/\/([A-Za-z0-9.-]+)(?:[/?#]|$)/.exec(value);
+  if (!match) return null;
+  const host = match[1]!.toLowerCase();
+  const last = host.slice(host.lastIndexOf(".") + 1);
+  if (host.length > 253 || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(host)
+    || !/^[a-z]{2,63}$/.test(last) || PRIVATE_COVER_SUFFIXES.includes(last)) return null;
+  let parsed: URL;
+  try { parsed = new URL(value); } catch { return null; }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port || parsed.hostname !== host) return null;
+  return parsed.href === value ? value : null;
 }
 
 export const getTrip = (id: string) => api<unknown>(`/v1/trips/${encodeURIComponent(id)}`).then((value) => tripSchema.parse(value));

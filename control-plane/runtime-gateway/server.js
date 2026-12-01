@@ -673,6 +673,61 @@ async function tripHeroRoute(req, res, tripId) {
   res.end(bytes);
 }
 
+// The address of the photo the trip site itself shows as its hero (x-dashboard-user-pages S2b). An ADDRESS, never bytes: the gateway does
+// not fetch the image, the organizer's browser does. The trip answers `{ url }` or 404; this builds its own `{ url }` from the one
+// string that passes the rule below and forwards nothing the trip sent (no header, no other field, no status text). The same rule is
+// applied by the trip site, the portal and the web page, each with its own copy: a plain public https address (no credentials, no
+// port, no IP literal, no name reserved for a private network, at most 2048 characters, no control character, space or backslash).
+// The raw string is checked before it is parsed (the parser drops tabs and newlines, hides `:443`, reads `0x7f.1` as an address and
+// treats `\` as `/`), and it must already be in the parsed form, so no two hops read it differently. The address is never logged.
+const HERO_SOURCE_MAX_BYTES = 4096;
+const HERO_URL_MAX = 2048;
+const HERO_HOST_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const HERO_PRIVATE_SUFFIXES = ["lan", "local", "localhost", "internal", "intranet", "home", "corp", "private", "arpa"];
+function isPublicHeroHost(host) {
+  if (host.length > 253 || !HERO_HOST_PATTERN.test(host)) return false;
+  const last = host.slice(host.lastIndexOf(".") + 1);
+  return /^[a-z]{2,63}$/.test(last) && !HERO_PRIVATE_SUFFIXES.includes(last);
+}
+function publicHeroUrl(value) {
+  if (typeof value !== "string" || value.length > HERO_URL_MAX) return null;
+  if (/[\u0000- \u007f-\u009f\\]/.test(value)) return null;
+  const match = /^https:\/\/([A-Za-z0-9.-]+)(?:[/?#]|$)/.exec(value);
+  if (!match || !isPublicHeroHost(match[1].toLowerCase())) return null;
+  let parsed;
+  try { parsed = new URL(value); } catch { return null; }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port || parsed.hostname !== match[1].toLowerCase()) return null;
+  return parsed.href === value ? value : null;
+}
+async function tripHeroSourceRoute(req, res, tripId) {
+  if (!sameKey(req.headers["x-api-key"])) return json(res, 401, { error: "AUTHENTICATION_REQUIRED" });
+  if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return json(res, 404, { error: "NOT_FOUND" });
+  const route = await routeFor(tripId);
+  const key = tripKeyFor(tripId, route); // throws 503 before any request to the trip
+  const response = await fetch(`${route.upstreamOrigin}${route.upstreamBasePath}/api/internal/control-plane/hero-source`, {
+    method: "GET", redirect: "manual", signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    headers: { "x-api-key": key, "x-control-plane-trip-id": tripId, accept: "application/json" },
+  });
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.trip_hero_source_redirect: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+  }
+  // No usable photo, and a site that has no such route yet (an older release), both answer 404: the dashboard shows its plain band.
+  if (response.status === 404) { await response.body?.cancel().catch(() => {}); return json(res, 404, { error: "NOT_FOUND" }); }
+  const type = String(response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  let small = null;
+  if (response.status === 200 && type === "application/json") small = await readCapped(response, HERO_SOURCE_MAX_BYTES);
+  else await response.body?.cancel().catch(() => {});
+  let url = null;
+  try { url = publicHeroUrl(JSON.parse(small ?? "")?.url); } catch { url = null; }
+  if (!url) {
+    console.error(`runtime_gateway.trip_hero_source_unusable: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_ERROR" });
+  }
+  return json(res, 200, { url });
+}
+
 async function tripChatMedia(req, res, tripId, mediaId) {
   req.resume();
   const abort = new AbortController();
@@ -1120,6 +1175,8 @@ export function createRuntimeGateway() {
       }
       const internalHero = url.pathname.match(/^\/internal\/t\/([^/]+)\/hero$/);
       if (internalHero && req.method === "GET") return await tripHeroRoute(req, res, decodeURIComponent(internalHero[1]));
+      const internalHeroSource = url.pathname.match(/^\/internal\/t\/([^/]+)\/hero-source$/);
+      if (internalHeroSource && req.method === "GET") return await tripHeroSourceRoute(req, res, decodeURIComponent(internalHeroSource[1]));
       const internalParticipant = url.pathname.match(/^\/internal\/t\/([^/]+)\/participants\/([^/]+)$/);
       if (internalParticipant && req.method === "GET") return await participantExists(req, res, decodeURIComponent(internalParticipant[1]), decodeURIComponent(internalParticipant[2]));
       const match = url.pathname.match(/^\/t\/([^/]+)(\/.*)?$/);

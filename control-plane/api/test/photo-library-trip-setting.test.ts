@@ -132,7 +132,7 @@ test("the owner reads the setting: on by default, and no library until the owner
     const shown = await call(app, "owner", "GET", path());
     assert.equal(shown.statusCode, 200);
     // The host only: no scheme, no path, no key, no stored address, no ciphertext.
-    assert.deepEqual(shown.json(), { syncEnabled: true, switchEnabled: false, library: { id, service: "immich", serverHost: "immich.lan.test:2283" } });
+    assert.deepEqual(shown.json(), { syncEnabled: true, switchEnabled: false, library: { id, service: "immich", serverHost: "immich.lan.test:2283", ownerName: users.owner } });
     assert.equal(shown.headers["cache-control"], "private, no-store");
     // A connection that needs reconnecting, or is not the default, is no library (AC-7).
     await pool.query("UPDATE control_plane.photo_connections SET status = 'needs_reconnect' WHERE id = $1", [id]);
@@ -148,7 +148,7 @@ test("L4: GET and PUT answer switchEnabled: true only when the photo_library swi
   const app = buildApp(profile, { portal: portalDeps(settings) });
   try {
     const id = await connection(users.owner);
-    const library = { id, service: "immich", serverHost: "immich.lan.test:2283" };
+    const library = { id, service: "immich", serverHost: "immich.lan.test:2283", ownerName: users.owner };
     assert.deepEqual((await call(app, "owner", "GET", path())).json(), { syncEnabled: true, switchEnabled: false, library }, "never set is off");
     await flip(OTHER_TRIP, true);
     assert.equal((await call(app, "owner", "GET", path())).json().switchEnabled, false, "another trip's switch is not this trip's");
@@ -183,7 +183,7 @@ test("AC-9: an organizer turns the trip's copying off and on; the answer shows t
     await connection(users.organizer, { serverUrl: "http://organizers-own.example.test" });
     const off = await call(app, "organizer", "PUT", path(), { syncEnabled: false });
     assert.equal(off.statusCode, 200);
-    assert.deepEqual(off.json(), { syncEnabled: false, switchEnabled: false, library: { id: ownerLibrary, service: "immich", serverHost: "immich.lan.test:2283" } });
+    assert.deepEqual(off.json(), { syncEnabled: false, switchEnabled: false, library: { id: ownerLibrary, service: "immich", serverHost: "immich.lan.test:2283", ownerName: users.owner } });
     const row = await setting();
     assert.deepEqual([row.sync_enabled, row.updated_by], [false, users.organizer]);
     assert.deepEqual((await call(app, "owner", "GET", path())).json().syncEnabled, false);
@@ -285,3 +285,29 @@ test("no response or error carries the credential, the stored ciphertext or the 
 
 // The evidence the boundary review reads: every request and its answer, printed when asked for.
 after(() => { if (process.env.PHOTO_SETTING_TRANSCRIPT) process.stdout.write(`\n${transcript.join("\n")}\n`); });
+
+test("L5 (dashboard notice): the library names its OWNER by its display name, whoever asks, and a refusal names nobody", { skip }, async () => {
+  const app = buildApp(profile, { portal: portalDeps(settings) });
+  try {
+    await pool.query("UPDATE control_plane.users SET display_name = $2 WHERE id = $1", [users.owner, "Dana Owner"]);
+    await pool.query("UPDATE control_plane.users SET display_name = $2 WHERE id = $1", [users.organizer, "Olive Organizer"]);
+    await connection(users.organizer, { serverUrl: "http://organizers-own.example.test" });
+    // No owner connection yet: no library, so no name either.
+    assert.equal((await call(app, "organizer", "GET", path())).json().library, null);
+    const id = await connection(users.owner);
+    const asOrganizer = (await call(app, "organizer", "GET", path())).json();
+    assert.deepEqual(asOrganizer.library, { id, service: "immich", serverHost: "immich.lan.test:2283", ownerName: "Dana Owner" }, "the owner's name, never the asker's");
+    assert.deepEqual((await call(app, "owner", "GET", path())).json().library, asOrganizer.library);
+    assert.deepEqual((await call(app, "organizer", "PUT", path(), { syncEnabled: false })).json().library, asOrganizer.library, "the PUT answer carries it too");
+    // Nothing else about the owner: no id, no email, no other member's name.
+    const body = JSON.stringify(asOrganizer);
+    for (const secret of [users.owner, users.organizer, "Olive Organizer", "organizers-own", "never-shown", CT_MARK, "credential"]) assert.equal(body.includes(secret), false, `${secret} must not be in the answer`);
+    // A member (403) and a stranger (404) learn nobody's name.
+    for (const [who, status] of [["member", 403], ["stranger", 404], ["secondary", 403]] as const) {
+      const refused = await call(app, who, "GET", path());
+      assert.equal(refused.statusCode, status);
+      assert.equal(refused.body.includes("Dana Owner"), false);
+    }
+    assert.equal((await call(app, null, "GET", path())).body.includes("Dana Owner"), false);
+  } finally { await app.close(); }
+});

@@ -34,7 +34,7 @@ export function NavAppSetting({ lang }: { lang: "en" | "he" }) {
     <div className="nav-app-setting">
       <label>
         <span>{label}</span>
-        <select value={current} disabled={save.isPending} onChange={(event) => save.mutate(normalizeNavApp(event.target.value))}>
+        <select className="settings-select" value={current} disabled={save.isPending} onChange={(event) => save.mutate(normalizeNavApp(event.target.value))}>
           <option value="google">Google Maps</option>
           <option value="waze">Waze</option>
         </select>

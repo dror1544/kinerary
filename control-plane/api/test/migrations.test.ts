@@ -119,7 +119,9 @@ test("fresh and upgrade migrations succeed on PostgreSQL", { skip: !databaseUrl 
       "20261122090000_chat_binding_platform.sql",
       "20261127120000_photo_libraries.sql",
       "20261129100000_chat_binding_web.sql",
-      "20261130120000_flight_change_cursors.sql",
+      "20261130100000_photo_google.sql",
+      "20261201100000_companion_rename_policy.sql",
+      "20261201120000_flight_change_cursors.sql",
     ]);
     assert.deepEqual(await applyMigrations(client, migrationsDir), []);
     const tables = await client.query("SELECT count(*)::int AS count FROM information_schema.tables WHERE table_schema = 'control_plane'");
@@ -219,7 +221,9 @@ test("fresh and upgrade migrations succeed on PostgreSQL", { skip: !databaseUrl 
       "20261122090000_chat_binding_platform.sql",
       "20261127120000_photo_libraries.sql",
       "20261129100000_chat_binding_web.sql",
-      "20261130120000_flight_change_cursors.sql",
+      "20261130100000_photo_google.sql",
+      "20261201100000_companion_rename_policy.sql",
+      "20261201120000_flight_change_cursors.sql",
     ]);
   } finally {
     await reset(client);
@@ -752,6 +756,36 @@ test("20261116140000 adds runtime_routes.trip_key: a route from before holds the
     for (const bad of ["legacy", "", "SHARED"]) {
       await assert.rejects(client.query("UPDATE control_plane.runtime_routes SET trip_key = $2 WHERE trip_id = $1", [trip(2), bad]), /runtime_routes_trip_key_check/);
     }
+  } finally {
+    await reset(client);
+    client.release();
+    await pool.end();
+  }
+});
+
+test("20261201100000 gives every trip that exists the policy `organizers`, a fresh trip the same, and the CHECK refuses any other value", { skip: !databaseUrl }, async () => {
+  const pool = testPool();
+  const client = await pool.connect();
+  try {
+    await reset(client);
+    assert.ok((await applyMigrations(client, migrationsDir)).includes("20261201100000_companion_rename_policy.sql"));
+    // Un-apply it, so the trips below are what a database looked like BEFORE the column existed.
+    await client.query("ALTER TABLE control_plane.trips DROP COLUMN companion_rename_policy");
+    await client.query("DELETE FROM public.control_plane_schema_migrations WHERE version = '20261201100000_companion_rename_policy.sql'");
+    for (const name of ["a", "b"]) {
+      await client.query("INSERT INTO control_plane.trips(id, slug, lifecycle_state) VALUES ($1,$2,'ready_private')", [`trip_${name.repeat(8)}`, `before-${name}`]);
+    }
+
+    assert.deepEqual(await applyMigrations(client, migrationsDir), ["20261201100000_companion_rename_policy.sql"]);
+    await client.query("INSERT INTO control_plane.trips(id, slug, lifecycle_state) VALUES ('trip_cccccccc','after-c','draft')");
+    const rows = await client.query<{ slug: string; companion_rename_policy: string }>("SELECT slug, companion_rename_policy FROM control_plane.trips ORDER BY slug");
+    assert.deepEqual(Object.fromEntries(rows.rows.map((r) => [r.slug, r.companion_rename_policy])), { "after-c": "organizers", "before-a": "organizers", "before-b": "organizers" });
+
+    await client.query("UPDATE control_plane.trips SET companion_rename_policy = 'everyone' WHERE id = 'trip_aaaaaaaa'");
+    for (const bad of ["", "Everyone", "owner", "anyone", "organizers "]) {
+      await assert.rejects(client.query("UPDATE control_plane.trips SET companion_rename_policy = $1 WHERE id = 'trip_bbbbbbbb'", [bad]), /companion_rename_policy_check/, JSON.stringify(bad));
+    }
+    await assert.rejects(client.query("UPDATE control_plane.trips SET companion_rename_policy = NULL WHERE id = 'trip_bbbbbbbb'"), /not-null|null value/i);
   } finally {
     await reset(client);
     client.release();

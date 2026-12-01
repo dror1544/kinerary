@@ -252,7 +252,7 @@ test("AC-1: a valid address and key make an active connection, the key sealed, a
     assertNoSecret(JSON.stringify(row), "the stored row");
     const listed = await call(app, "alice", "GET", "/v1/photo-connections");
     assert.equal(listed.statusCode, 200);
-    assert.deepEqual(listed.json(), { connections: [connection] });
+    assert.deepEqual(listed.json(), { connections: [connection], providers: { immich: true, google: false } });
   } finally { await app.close(); }
 });
 
@@ -337,7 +337,7 @@ test("AC-2: none, one is the default, two have exactly one; the user moves it; d
   const app = buildApp(profile, { portal: portalDeps(settings()) });
   const defaults = async () => (await pool.query("SELECT id FROM control_plane.photo_connections WHERE user_id = $1 AND is_default", [ids.alice])).rows.map((r) => r.id);
   try {
-    assert.deepEqual((await call(app, "alice", "GET", "/v1/photo-connections")).json(), { connections: [] }, "none: nothing is a default");
+    assert.deepEqual((await call(app, "alice", "GET", "/v1/photo-connections")).json(), { connections: [], providers: { immich: true, google: false } }, "none: nothing is a default");
     const immichId = (await connect(app, "alice", GOOD)).json().connection.id;
     assert.deepEqual(await defaults(), [immichId], "one connection is the default");
     const googleId = await insertGooglePhotosRow(ids.alice, false);
@@ -525,7 +525,7 @@ test("AC-19: another account's connection id answers 404 on every route, byte fo
       assert.equal(malformed.body, nobodys.body);
     }
     const bobList = await call(app, "bob", "GET", "/v1/photo-connections");
-    assert.deepEqual(bobList.json(), { connections: [] }, "the list is the session's own");
+    assert.deepEqual(bobList.json(), { connections: [], providers: { immich: true, google: false } }, "the list is the session's own");
     assert.deepEqual(await rowsOf(ids.alice), before, "Alice's connection is untouched");
     assert.deepEqual(immichHits, [], "Bob's requests never reached Alice's library");
     // No session, and a mutation without CSRF or from another origin, are refused before anything is looked at.
@@ -831,7 +831,7 @@ test("the real server entrypoint wires photo_library: with the setting the route
   try {
     const response = await fetch(`${configured.origin}/v1/photo-connections`, { headers: { cookie: sessions.alice!.cookie } });
     assert.equal(response.status, 200, "server.ts handed the portal its photo_library settings");
-    assert.deepEqual(await response.json(), { connections: [] });
+    assert.deepEqual(await response.json(), { connections: [], providers: { immich: true, google: false } });
   } finally { await configured.stop(); }
   const unconfigured = await bootServer(undefined);
   try {
@@ -849,4 +849,31 @@ test("the real server entrypoint wires photo_library: with the setting the route
     assert.equal(JSON.parse(lines[0]!).field, "photo_library.allowed_private_hosts.0");
     assert.ok(!lines[0]!.includes("10.0.0.0/8") && !lines[0]!.includes(KEY_REF), "the line quotes no value");
   } finally { await malformed.stop(); }
+});
+
+test("the real server entrypoint wires Google Photos: all three values light it (start redirects to Google's own endpoint, with the profile's redirect address); two of three leave it dark and the boot log names the missing one", { skip }, async () => {
+  const redirect = "https://portal.example.test/v1/photo-connections/google/callback";
+  const full = { credential_key_secret_ref: KEY_REF, google_photos_client_id: "123-abc.apps.googleusercontent.com", google_photos_client_secret_ref: KEY_REF, google_photos_redirect_uri: redirect };
+  const lit = await bootServer(full);
+  try {
+    const listed = await fetch(`${lit.origin}/v1/photo-connections`, { headers: { cookie: sessions.alice!.cookie } });
+    assert.deepEqual((await listed.json()).providers, { immich: true, google: true });
+    const started = await fetch(`${lit.origin}/v1/photo-connections/google/start`, { headers: { cookie: sessions.alice!.cookie }, redirect: "manual" });
+    assert.equal(started.status, 302);
+    const location = new URL(started.headers.get("location")!);
+    assert.equal(`${location.origin}${location.pathname}`, "https://accounts.google.com/o/oauth2/v2/auth", "the real Google endpoint, a constant");
+    assert.equal(location.searchParams.get("redirect_uri"), redirect);
+    assert.doesNotMatch(lit.stderr(), /google_incomplete/);
+  } finally { await lit.stop(); await pool.query("DELETE FROM control_plane.photo_oauth_states"); }
+  const { google_photos_redirect_uri: _omitted, ...partial } = full;
+  const dark = await bootServer(partial);
+  try {
+    const listed = await fetch(`${dark.origin}/v1/photo-connections`, { headers: { cookie: sessions.alice!.cookie } });
+    assert.deepEqual((await listed.json()).providers, { immich: true, google: false });
+    const started = await fetch(`${dark.origin}/v1/photo-connections/google/start`, { headers: { cookie: sessions.alice!.cookie }, redirect: "manual" });
+    assert.deepEqual([started.status, (await started.json()).error], [503, "google_photos_not_configured"]);
+    const lines = dark.stderr().split("\n").filter((line) => line.includes("photo_library.google_incomplete"));
+    assert.equal(lines.length, 1);
+    assert.deepEqual(JSON.parse(lines[0]!).missing, ["google_photos_redirect_uri"]);
+  } finally { await dark.stop(); }
 });

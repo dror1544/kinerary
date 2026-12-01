@@ -690,7 +690,8 @@ test("the policy sweep: the route is `open`, and the redirect flow's two routes 
   assert.equal("GET /v1/auth/google/callback" in PORTAL_SCOPE_POLICY, false);
   const source = await readFile(fileURLToPath(new URL("../src/portal.ts", import.meta.url)), "utf8");
   assert.match(source, /app\.post\("\/v1\/auth\/google"/, "portal-scope-db.test.ts's scan of portal.ts finds the route and so demands its policy row");
-  assert.doesNotMatch(source, /google\/start|google\/callback|GoogleOidc/);
+  // The SIGN-IN redirect flow is gone. (`/v1/photo-connections/google/start|callback` are Connect Google Photos, #699 S3a, a different flow.)
+  assert.doesNotMatch(source, /auth\/google\/start|auth\/google\/callback|GoogleOidc/);
   // A Telegram-scoped session is irrelevant to an open route, but the route must not read it either way:
   // the response to a bad token with a (junk) session cookie is the stranger's 401, not a 403 or a 500.
   const { app } = harness();
