@@ -8,6 +8,7 @@ import { SIGN_IN_NOTICE_TYPE, signInNoticeText } from "./telegram-mini-app.js";
 import { CONNECTION_NOTICE_TYPE, whatsappConnectionNoticeText } from "./chat-binding-codes.js";
 import { confirmAudience, skippedLine } from "./trip-audience.js";
 import { renderPlanChangeLine, type PlanChange } from "./plan-change-line.js";
+import { FLIGHT_CHANGE_KINDS, renderFlightChangeLine, type FlightChangeKind, type FlightLineChange } from "./flight-change-line.js";
 import type { GroupPhotoApi } from "./adapters/telegram.js";
 import {
   GROUP_PHOTO_TYPE, describeTelegramFailure, mayChangeGroupPhoto, settleGroupPhoto, whyNotAllowed,
@@ -28,6 +29,26 @@ interface OutboxRow {
 }
 
 export const TRIP_PLAN_CHANGED_TYPE = "trip_plan_changed";
+export const TRIP_FLIGHT_CHANGED_TYPE = "trip_flight_changed";
+
+/** The flight line, worded from the row's structured payload through the same closed shape the poller writes. Null when nothing in it can be worded. */
+function flightChangedText(row: OutboxRow): string | null {
+  const payload = row.payload;
+  if (!payload || typeof payload.flight !== "object" || payload.flight === null || !Array.isArray(payload.changes)) return null;
+  const f = payload.flight as Record<string, unknown>;
+  const str = (value: unknown) => (typeof value === "string" ? value : null);
+  const changes = payload.changes.flatMap((entry): FlightLineChange[] => {
+    if (!entry || typeof entry !== "object") return [];
+    const e = entry as Record<string, unknown>;
+    if (typeof e.kind !== "string" || !(FLIGHT_CHANGE_KINDS as readonly string[]).includes(e.kind)) return [];
+    return [{ kind: e.kind as FlightChangeKind, previous: str(e.previous), current: str(e.current) }];
+  });
+  return renderFlightChangeLine(
+    { name: str(f.name) ?? "", date_from: str(f.date_from) ?? "", origin_tz: str(f.origin_tz), destination_tz: str(f.destination_tz) },
+    changes,
+    payload.language === "he" ? "he" : "en",
+  );
+}
 
 /**
  * The group line, worded from the row's structured payload (`changes` and the trip's language, zone and the instant
@@ -134,6 +155,7 @@ function operatorMessageTextFor(row: OutboxRow): string | null {
 function messageTextFor(row: OutboxRow, options?: DispatchOptions): string | IntroMessage[] | null {
   if (row.notification_type.startsWith("operator_")) return operatorMessageTextFor(row);
   if (row.notification_type === TRIP_PLAN_CHANGED_TYPE) return planChangedText(row);
+  if (row.notification_type === TRIP_FLIGHT_CHANGED_TYPE) return flightChangedText(row);
   // WhatsApp (spec 625, AC-18): the owner's Telegram fallback for "a group or a person connected". Wording lives with the code
   // that queues it; the payload carries a title or a traveller's name and never a number.
   if (row.notification_type === CONNECTION_NOTICE_TYPE) return whatsappConnectionNoticeText(row.payload ?? {});

@@ -4,6 +4,7 @@ import { loadArchitectureProfile, photoLibraryPortalSettings, validateBeforeProv
 import { createDatabasePool, databaseReadiness } from "./database.js";
 import { dispatchPendingTripNotifications } from "./outbox-dispatcher.js";
 import { startPlanChangePoller } from "./plan-change-poller.js";
+import { startFlightChangePoller } from "./flight-change-poller.js";
 import { startGroupPhotoPoller } from "./group-photo-poller.js";
 import { createPhotoLibraryReporter, startPhotoLibraryPoller } from "./photo-library-poller.js";
 import { GROUP_PHOTO_SWITCH, createGroupPhotoReporter } from "./group-photo.js";
@@ -400,6 +401,15 @@ if (outboxNotification && outboxBotToken) {
   // rather than never sending without a word.
   if (portal?.runtimeExchangeKey) {
     startPlanChangePoller({
+      db: pool,
+      exchangeKey: portal.runtimeExchangeKey,
+      runtimeOrigin: portal.runtimeOrigin,
+      upstreamHostSuffixes: portal.runtimeUpstreamHostSuffixes,
+      upstreamAllowedHosts: portal.runtimeUpstreamAllowedHosts,
+      log: (line) => process.stderr.write(`${line}\n`),
+    });
+    // The flight line: the same road and the same exchange key. Off per trip until the switch `flight_status_watch` is on.
+    startFlightChangePoller({
       db: pool,
       exchangeKey: portal.runtimeExchangeKey,
       runtimeOrigin: portal.runtimeOrigin,

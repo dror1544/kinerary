@@ -369,6 +369,43 @@ async function planChanges(req, res, tripId, searchParams) {
   res.end(payload);
 }
 
+// The flight line's read (docs/specs/sprint-9/x-flight-status-watch.md, AC-21): exactly as plan-changes above, for the one route
+// that answers "what flight changes are there after change N". The caller's exchange key is checked, the trip is read with ITS
+// OWN key (tripKeyFor throws 503 before any request), only `since` is forwarded and only as 1 to 12 digits, a redirect, an
+// oversized body or a 2xx that is not JSON is the gateway's 502.
+const FLIGHT_SINCE_RE = /^\d{1,12}$/;
+async function flightChanges(req, res, tripId, searchParams) {
+  if (!sameKey(req.headers["x-api-key"])) return json(res, 401, { error: "AUTHENTICATION_REQUIRED" });
+  if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return json(res, 404, { error: "NOT_FOUND" });
+  const sinceValues = searchParams.getAll("since");
+  if (sinceValues.length > 1 || (sinceValues.length === 1 && !FLIGHT_SINCE_RE.test(sinceValues[0]))) return json(res, 400, { error: "INVALID_REQUEST" });
+  const route = await routeFor(tripId);
+  const key = tripKeyFor(tripId, route);
+  const query = sinceValues.length ? `?since=${sinceValues[0]}` : "";
+  const response = await timedFetch(`${route.upstreamOrigin}${route.upstreamBasePath}/api/internal/control-plane/flight-changes${query}`, {
+    method: "GET", redirect: "manual",
+    headers: { "x-api-key": key, "x-control-plane-trip-id": tripId, accept: "application/json" },
+  });
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.flight_changes_redirect: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+  }
+  const payload = await readCapped(response, PLAN_CHANGES_MAX_BYTES);
+  if (payload === null) {
+    console.error(`runtime_gateway.flight_changes_body_too_large: trip=${tripId}`);
+    return json(res, 502, { error: "UPSTREAM_BODY_TOO_LARGE" });
+  }
+  let parsedOk = true;
+  try { JSON.parse(payload); } catch { parsedOk = false; }
+  if (!parsedOk) {
+    if (response.ok) return json(res, 502, { error: "UPSTREAM_NOT_JSON" });
+    return json(res, response.status, { error: "UPSTREAM_ERROR" });
+  }
+  res.writeHead(response.status, { "content-type": "application/json", "cache-control": "no-store" });
+  res.end(payload);
+}
+
 // The trip group's photo (docs/specs/sprint-9/x-trip-group-photo.md): the control plane CLAIMS the newest pending request
 // (and the logo as a PNG) and REPORTS how it ended. Two POSTs, both on the exchange key like the routes above; this
 // gateway reads the trip's own site with that trip's key (tripKeyFor) and nothing else is carried over. The site's gate
@@ -1068,6 +1105,8 @@ export function createRuntimeGateway() {
       if (internalChat) return await tripChatRoute(req, res, internalChat[1], internalChat[2] || "", url.searchParams);
       const internalPlanChanges = url.pathname.match(/^\/internal\/t\/([^/]+)\/plan-changes$/);
       if (internalPlanChanges && req.method === "GET") return await planChanges(req, res, decodeURIComponent(internalPlanChanges[1]), url.searchParams);
+      const internalFlightChanges = url.pathname.match(/^\/internal\/t\/([^/]+)\/flight-changes$/);
+      if (internalFlightChanges && req.method === "GET") return await flightChanges(req, res, decodeURIComponent(internalFlightChanges[1]), url.searchParams);
       const internalGroupPhoto = url.pathname.match(/^\/internal\/t\/([^/]+)\/group-photo\/(claim|result)$/);
       if (internalGroupPhoto && req.method === "POST") return await groupPhoto(req, res, decodeURIComponent(internalGroupPhoto[1]), internalGroupPhoto[2]);
       const internalPhotoLibrary = url.pathname.match(/^\/internal\/t\/([^/]+)\/photo-library\/(claim|result)$/);
