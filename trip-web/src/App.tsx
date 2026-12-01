@@ -1,7 +1,8 @@
 import { CompanionPanel } from "./CompanionPanel";
 import { CompanionOrganizerTools } from "./CompanionOrganizerTools";
 import { VenueLinks } from "./venue-links";
-import { safeExternalUrl } from "./external-url";
+import { safeExternalUrl, safeTelegramGroupUrl } from "./external-url";
+import { useTelegramGroupLink } from "./group-link";
 import { dashboardHref } from "./dashboard-link";
 export { safeExternalUrl } from "./external-url";
 import { MobileSelect } from "./MobileSelect";
@@ -2994,6 +2995,7 @@ export function AppMenu({
   openModule,
   openVideoTab,
   onOpenChat,
+  telegramGroupUrl,
 }: {
   open: boolean;
   lang: Lang;
@@ -3006,6 +3008,8 @@ export function AppMenu({
   openVideoTab: (tab: VideoTab) => void;
   /** With the `web_chat` switch on: "Trip conversation" opens the chat instead of the old board page. */
   onOpenChat?: () => void;
+  /** With `web_chat` on, the trip's Telegram group link, for every member ("Also on Telegram"). Drawn only if it is a `https://t.me/` link. */
+  telegramGroupUrl?: string | null;
 }) {
   useEffect(() => {
     if (!open) return;
@@ -3015,6 +3019,7 @@ export function AppMenu({
   }, [open]);
   if (!open) return null;
   const dashboardLink = dashboardHref(currentUser?.dashboard_url);
+  const telegramLink = safeTelegramGroupUrl(telegramGroupUrl);
   return (
     <div className="menu-overlay" role="presentation" onClick={() => setOpen(false)}>
       <aside className="app-menu" role="dialog" aria-modal="true" aria-label="Trip menu" onClick={(event) => event.stopPropagation()}>
@@ -3058,6 +3063,7 @@ export function AppMenu({
             <button key={shortcut.id} type="button" onClick={() => openModule(shortcut.id)}>{shortcut[lang]}</button>
           ))}
           <button type="button" onClick={() => onOpenChat ? onOpenChat() : openModule("companion")}>{companionShortcut[lang]}</button>
+          {telegramLink ? <a href={telegramLink} target="_blank" rel="noopener noreferrer" data-testid="telegram-group-link"><ExternalLink size={17} />{copy(lang, "Also on Telegram", "גם בטלגרם")}</a> : null}
           {isOrganizer ? <button type="button" onClick={() => openModule("organizer-settings")}>{organizerSettingsShortcut[lang]}</button> : null}
         </div>
         <div className="menu-section">
@@ -3209,6 +3215,8 @@ export default function App() {
   // The dock opens from an address (a new object per address, so the same place can be followed again). It never writes
   // the hash: that would scroll the page to its top, and the button needs no address to open.
   const chatOn = authed && featureOn(config.data, "web_chat");
+  // Every member, not only organizers, keeps the trip's Telegram group link in the menu while the chat is on (AC-36, D5).
+  const telegramGroupUrl = useTelegramGroupLink(chatOn);
   useEffect(() => { if (chatLink && chatOn) setChatOpen(true); }, [chatLink, chatOn]);
   const closeChat = useCallback(() => {
     setChatOpen(false);
@@ -3351,7 +3359,7 @@ export default function App() {
     <div className={`modern-trip-app video-layout${chatPresent ? " has-chat" : ""}${chatPresent && chatOpen ? " chat-docked" : ""}`} data-chat-link={chatLink && featureOn(config.data, "web_chat") ? (chatLink.messageId ?? "") : undefined}>
       <VideoHero config={config.data} settings={ui.data} lang={lang} placePhaseId={videoPlacePhaseId(config.data, itinerary.data, today.data)} pageName={videoPageName} pageKey={shownModule ?? activeTab} active={videoActive} openVideoTab={openVideoTab} openMenu={() => setMenuOpen(true)} openAccount={() => openModule("account")} currentUser={me.data} />
       <main className="app-content">{content}</main>
-      <AppMenu open={menuOpen} lang={lang} currentUser={me.data} isOrganizer={me.data?.is_organizer} setOpen={setMenuOpen} setLang={setLang} openModule={openModule} openVideoTab={openVideoTab} onOpenChat={chatReady ? () => { setChatOpen(true); setMenuOpen(false); } : undefined} />
+      <AppMenu open={menuOpen} lang={lang} currentUser={me.data} isOrganizer={me.data?.is_organizer} setOpen={setMenuOpen} setLang={setLang} openModule={openModule} openVideoTab={openVideoTab} onOpenChat={chatReady ? () => { setChatOpen(true); setMenuOpen(false); } : undefined} telegramGroupUrl={telegramGroupUrl} />
       <nav className="bottom-nav" aria-label="Primary">
         {videoTabs.map((tab) => {
           const Icon = tab.icon;

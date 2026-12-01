@@ -12,6 +12,8 @@ function registerCompanionConversation({ app, db, authRequired, organizerOrAgent
     id INTEGER PRIMARY KEY CHECK(id = 1), group_url TEXT, bot_username TEXT,
     binding_command TEXT, binding_expires_at TEXT, checked_at TEXT NOT NULL
   );`);
+  // One pattern for what a stored group link may be: the write route checks it, and the member route checks it again on the way out.
+  const GROUP_URL = /^https:\/\/t\.me\/(?:\+[A-Za-z0-9_-]+|[A-Za-z0-9_]+)$/;
   const agentOnly = (req, res, next) => req.user.isAgent ? next() : res.status(403).json({ error: 'agent_required' });
   const validText = value => typeof value === 'string' && value.trim().length > 0 && value.length <= 2000;
   const insert = (author, text, kind, replyTo = null) => {
@@ -50,6 +52,14 @@ function registerCompanionConversation({ app, db, authRequired, organizerOrAgent
     }
     res.status(201).json(insert('companion', text, kind, kind === 'reply' ? replyTo : null));
   });
+  // The trip's Telegram group link and nothing else, for every signed-in member (the organizer's /api/companion/connection also carries
+  // the group-binding command, so members are never pointed at it). The agent key is allowed: authRequired lets it in and the
+  // link is data any member reads. A stored value that is not a t.me link reads as null, whatever wrote it.
+  app.get('/api/companion/group-link', authRequired, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const stored = db.prepare('SELECT group_url FROM companion_connection WHERE id=1').get()?.group_url;
+    res.json({ group_url: typeof stored === 'string' && GROUP_URL.test(stored) ? stored : null });
+  });
   app.get('/api/companion/connection', organizerOrAgentRequired, (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const row = db.prepare('SELECT * FROM companion_connection WHERE id=1').get();
@@ -57,7 +67,7 @@ function registerCompanionConversation({ app, db, authRequired, organizerOrAgent
   });
   app.post('/api/agent/companion/connection', authRequired, agentOnly, (req, res) => {
     const { group_url = null, bot_username = null, binding_command = null, binding_expires_at = null } = req.body || {};
-    if ((group_url !== null && (typeof group_url !== 'string' || !/^https:\/\/t\.me\/(?:\+[A-Za-z0-9_-]+|[A-Za-z0-9_]+)$/.test(group_url))) ||
+    if ((group_url !== null && (typeof group_url !== 'string' || !GROUP_URL.test(group_url))) ||
         (bot_username !== null && (typeof bot_username !== 'string' || !/^[A-Za-z0-9_]{5,32}$/.test(bot_username))) ||
         (binding_command !== null && (typeof binding_command !== 'string' || !/^\/group KIN-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{8}$/.test(binding_command) || typeof binding_expires_at !== 'string' || !(Date.parse(binding_expires_at) > Date.now())))) return res.status(400).json({ error: 'invalid_connection' });
     db.prepare('INSERT OR REPLACE INTO companion_connection VALUES (1,?,?,?,?,?)').run(group_url, bot_username, binding_command, binding_expires_at, new Date().toISOString());
