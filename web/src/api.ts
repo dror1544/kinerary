@@ -333,10 +333,25 @@ export type PhotoConnection = {
   state: "active" | "needs_reconnect"; isDefault: boolean; lastCheckedAt: string | null; lastErrorCode: string | null;
 };
 const photoConnectionSchema: z.ZodType<PhotoConnection> = z.object({
-  id: z.string(), service: z.enum(["immich", "google_photos"]), serverUrl: z.string().nullable(), publicUrl: z.string().nullable(),
+  // A Google Photos connection has no address at all: the keys may be absent, and are read as null.
+  id: z.string(), service: z.enum(["immich", "google_photos"]),
+  serverUrl: z.string().nullish().transform((value) => value ?? null), publicUrl: z.string().nullish().transform((value) => value ?? null),
   state: z.enum(["active", "needs_reconnect"]), isDefault: z.boolean(), lastCheckedAt: z.string().nullable(), lastErrorCode: z.string().nullable(),
 });
 const photoConnectionsSchema = z.object({ connections: z.array(photoConnectionSchema) });
+/**
+ * Which photo services this deployment offers. Fails safe: absent (an older server) or malformed is "Google not offered", so
+ * the Google tile stays "coming soon" until the server says so.
+ */
+export type PhotoProviders = { immich: boolean; google: boolean };
+const NO_GOOGLE: PhotoProviders = { immich: true, google: false };
+const photoProvidersSchema = z.object({ immich: z.boolean().catch(true), google: z.boolean().catch(false) }).catch(NO_GOOGLE);
+export type PhotoConnectionList = { connections: PhotoConnection[]; providers: PhotoProviders };
+const photoConnectionListSchema: z.ZodType<PhotoConnectionList> = z.object({
+  connections: z.array(photoConnectionSchema), providers: photoProvidersSchema.optional().transform((value) => value ?? NO_GOOGLE),
+});
+/** The browser is sent here by a full page load, never a fetch; the server redirects to Google and, afterwards, back to /trips?photo=... */
+export const GOOGLE_PHOTOS_START_PATH = "/v1/photo-connections/google/start";
 export type PhotoCheck = { ok: true } | { ok: false; error: string; permission?: string };
 const photoCheckSchema = z.union([
   z.object({ ok: z.literal(true) }).transform((): PhotoCheck => ({ ok: true })),
@@ -344,7 +359,7 @@ const photoCheckSchema = z.union([
     .transform(({ error, permission }): PhotoCheck => ({ ok: false, error, ...(permission ? { permission } : {}) })),
 ]);
 const photoConnectionPath = (id: string) => `/v1/photo-connections/${encodeURIComponent(id)}`;
-export const getPhotoConnections = () => api<unknown>("/v1/photo-connections").then((value) => photoConnectionsSchema.parse(value).connections);
+export const getPhotoConnections = () => api<unknown>("/v1/photo-connections").then((value) => photoConnectionListSchema.parse(value));
 /** Connects Immich, or replaces the account's Immich connection in place (one per service): a 201 the first time, 200 after. */
 export const connectImmich = (input: { serverUrl: string; apiKey: string; publicUrl?: string }) =>
   api<unknown>("/v1/photo-connections/immich", { method: "POST", body: JSON.stringify(input) })

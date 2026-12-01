@@ -1,10 +1,11 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useLocation } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import {
-  ApiError, connectImmich, disconnectPhotoConnection, getMe, getPhotoConnections, setDefaultPhotoConnection, testPhotoConnection,
-  type PhotoConnection,
+  ApiError, GOOGLE_PHOTOS_START_PATH, connectImmich, disconnectPhotoConnection, getMe, getPhotoConnections, setDefaultPhotoConnection,
+  testPhotoConnection, type PhotoConnection, type PhotoConnectionList,
 } from "../api";
+import { navigateTo } from "../browser-navigation";
 import { Hint, useInPanel } from "../components/SidePanel";
 import { formatDay } from "./dates";
 
@@ -55,6 +56,49 @@ function sentenceFor(code: string, detail: { permission?: string; field?: string
   }
 }
 
+/**
+ * What the server's redirect back from Google says (`/trips?photo=google_connected` or `?photo=google_error&code=<code>`).
+ * Only the two exact `photo` values are read; the `code` is looked up here and never shown, so a code that is not in this table
+ * (or one somebody typed into the address bar) gets the general sentence.
+ */
+type GoogleReturn = { kind: "connected" | "error"; text: string };
+function googleErrorSentence(code: string): string {
+  switch (code) {
+    case "access_denied":
+    case "google_denied": return "You did not allow Kinerary to use Google Photos, so nothing was connected. You can try again whenever you like.";
+    case "state_invalid": return "That Google sign-in expired or was already used. Start again from Connect Google Photos.";
+    case "google_refused":
+    case "code_rejected":
+    case "exchange_failed":
+    case "token_exchange_failed": return "Google did not finish connecting. Please try again.";
+    case "no_refresh_token": return "Google did not give Kinerary lasting access. Try again and allow everything it asks for.";
+    case "scope_missing": return "Kinerary needs all three permissions it asked for. Try again and leave them all ticked.";
+    case "not_signed_in": return "Sign in first, then try connecting Google Photos again.";
+    case "not_configured":
+    case "google_not_configured": return "Google Photos is not set up on this site yet.";
+    case "rate_limited": return "Too many attempts. Please wait a minute and try again.";
+    default: return "Google Photos could not be connected. Please try again.";
+  }
+}
+export function readGoogleReturn(search: string): GoogleReturn | null {
+  const params = new URLSearchParams(search);
+  const photo = params.get("photo");
+  if (photo === "google_connected") return { kind: "connected", text: "Google Photos is connected. Kinerary will add each trip's photos to an album it makes there." };
+  if (photo === "google_error") return { kind: "error", text: googleErrorSentence(params.get("code") ?? "") };
+  return null;
+}
+/**
+ * The same query string without what the return carried, every other parameter kept. Besides `photo` and `code`, the names an
+ * OAuth return itself uses (`state`, `error`, `scope`) go too: the server's redirect carries none of them, but a URL this page
+ * keeps (history, a bookmark, a shared address) must never hold one.
+ */
+function withoutGoogleReturn(search: string): string {
+  const params = new URLSearchParams(search);
+  for (const name of ["photo", "code", "state", "error", "scope"]) params.delete(name);
+  const rest = params.toString();
+  return rest ? `?${rest}` : "";
+}
+
 const sentenceOf = (error: unknown) => error instanceof ApiError ? sentenceFor(error.code, error.detail) : sentenceFor("");
 const notConfigured = (error: unknown) => error instanceof ApiError && error.code === NOT_CONFIGURED;
 const serviceName = (connection: PhotoConnection) => connection.service === "immich" ? "Immich" : "Google Photos";
@@ -94,20 +138,40 @@ export function PhotoLibrary() {
   const me = useQuery({ queryKey: ["me"], queryFn: getMe, retry: false });
   const scoped = me.data?.scope === "telegram";
   const list = useQuery({ queryKey: QUERY_KEY, queryFn: getPhotoConnections, retry: false, enabled: me.isSuccess && !scoped && !inMiniApp });
+  const location = useLocation();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  // The status line from the return from Google. Kept in state so it outlives the URL it came in: the parameters are removed
+  // (a replace, no reload) as soon as they are read, so a refresh or a shared address never replays them.
+  const [returned, setReturned] = useState<GoogleReturn | null>(null);
+  useEffect(() => {
+    if (inMiniApp) return;
+    const result = readGoogleReturn(location.search);
+    if (!result) return;
+    setReturned(result);
+    void queryClient.invalidateQueries({ queryKey: QUERY_KEY });
+    navigate({ pathname: location.pathname, search: withoutGoogleReturn(location.search), hash: location.hash }, { replace: true });
+  }, [inMiniApp, location.pathname, location.search, location.hash, navigate, queryClient]);
   const [lostConfig, setLostConfig] = useState(false);
   // An id, looked up in the live list: a connection disconnected while its form was open takes the form with it.
   const [reconnectingId, setReconnectingId] = useState<string | null>(null);
   // The Immich connect form is its own step: a service's button opens it, so a person is asked only what that service needs.
   const [addingImmich, setAddingImmich] = useState(false);
+  // Google's step is an explanation, then a full page load to Google (no form: nothing is typed here).
+  const [addingGoogle, setAddingGoogle] = useState(false);
   const inPanel = useInPanel();
   if (inMiniApp || !me.isSuccess) return null;
   const unavailable = lostConfig || notConfigured(list.error);
   if (!scoped && (list.isPending || unavailable)) return null;
-  const connections = list.data ?? [];
+  const connections = list.data?.connections ?? [];
+  const googleOffered = list.data?.providers.google === true;
   const immich = connections.find((connection) => connection.service === "immich");
+  const googleConnection = connections.find((connection) => connection.service === "google_photos");
   const many = connections.length > 1;
-  const reconnecting = connections.find((connection) => connection.id === reconnectingId) ?? null;
-  const showForm = list.isSuccess && ((addingImmich && !immich) || reconnecting !== null);
+  const reconnecting = connections.find((connection) => connection.id === reconnectingId && connection.service === "immich") ?? null;
+  const showImmichForm = list.isSuccess && ((addingImmich && !immich) || reconnecting !== null);
+  const showGoogleStep = list.isSuccess && addingGoogle && googleOffered && !googleConnection && !showImmichForm;
+  const showForm = showImmichForm || showGoogleStep;
   return (
     <section className="trip-section photo-library">
       <h2>Photo library</h2>
@@ -122,6 +186,7 @@ export function PhotoLibrary() {
             </p></Hint>
             {/* A load that failed by itself is a status, not an alert: the alert is kept for an answer to something the person did. */}
             {list.isError && <div className="notice" role="status">We could not load your photo libraries. Please retry.</div>}
+            {returned && <div className={`notice photo-return photo-return-${returned.kind}`} role="status">{returned.text}</div>}
             {!showForm && list.isSuccess && connections.length === 0 && <p className="subtle">No photo library is connected yet.</p>}
             {!showForm && connections.length > 0 && (
               <ul className="photo-connections">
@@ -133,7 +198,8 @@ export function PhotoLibrary() {
                 ))}
               </ul>
             )}
-            {showForm && (
+            {showGoogleStep && <GoogleStep onBack={() => setAddingGoogle(false)} />}
+            {showImmichForm && (
               <ImmichForm
                 key={reconnecting?.id ?? "new"} reconnect={reconnecting}
                 onDone={() => { setReconnectingId(null); setAddingImmich(false); }} onUnavailable={() => setLostConfig(true)}
@@ -148,11 +214,13 @@ export function PhotoLibrary() {
                     <button type="button" className="button button-small photo-connect" onClick={() => setAddingImmich(true)}>Connect Immich</button>
                   </div>
                 )}
-                {!connections.some((connection) => connection.service === "google_photos") && (
+                {!googleConnection && (
                   <div className="photo-service-tile photo-service-google_photos">
                     <PhotoServiceMark service="google_photos" size={28} />
-                    <div><strong>Google Photos</strong><small>Coming soon: you will sign in on Google's own page and choose to let Kinerary add photos.</small></div>
-                    <button type="button" className="button button-small photo-connect" disabled>Connect Google Photos</button>
+                    {googleOffered
+                      ? <div><strong>Google Photos</strong><small>Your own Google Photos. You sign in on Google's own page and choose to let Kinerary add photos.</small></div>
+                      : <div><strong>Google Photos</strong><small>Coming soon: you will sign in on Google's own page and choose to let Kinerary add photos.</small></div>}
+                    <button type="button" className="button button-small photo-connect" disabled={!googleOffered} onClick={() => setAddingGoogle(true)}>Connect Google Photos</button>
                   </div>
                 )}
               </div>
@@ -160,6 +228,31 @@ export function PhotoLibrary() {
           </>}
       </div>
     </section>
+  );
+}
+
+/**
+ * Google Photos' own step: what Kinerary will do, said before the browser leaves for Google. Continue is a full page load to the
+ * server's start address (never a fetch: Google's page must be the top page); the server sends the browser back to My trips.
+ * Nothing is typed here and nothing is kept: no code, state or token ever passes through this page.
+ */
+function GoogleStep({ onBack }: { onBack: () => void }) {
+  return (
+    <div className="photo-library-form photo-service-google_photos">
+      <h3 className="photo-service-title"><PhotoServiceMark service="google_photos" size={20} />Connect Google Photos</h3>
+      <div className="photo-explain">
+        <p>You will sign in on Google's own page and choose to let Kinerary use your Google Photos. Kinerary:</p>
+        <ul>
+          <li>adds each trip's photos to an album it makes in your Google Photos, with one album per trip;</li>
+          <li>never reads or changes your own albums, and never deletes anything;</li>
+          <li>cannot always make a share link for the album, so you share the album from Google Photos yourself unless Kinerary can make a link.</li>
+        </ul>
+      </div>
+      <div className="button-row">
+        <button type="button" className="button button-small photo-connect" onClick={() => navigateTo(GOOGLE_PHOTOS_START_PATH)}>Continue</button>
+        <button type="button" className="text-button" onClick={onBack}>Back</button>
+      </div>
+    </div>
   );
 }
 
@@ -234,6 +327,7 @@ function ConnectionRow({ connection, many, onReconnect, onUnavailable }: {
   connection: PhotoConnection; many: boolean; onReconnect: () => void; onUnavailable: () => void;
 }) {
   const queryClient = useQueryClient();
+  const google = connection.service === "google_photos";
   const [verdict, setVerdict] = useState("");
   const [confirming, setConfirming] = useState(false);
   const failed = (error: unknown) => {
@@ -241,13 +335,15 @@ function ConnectionRow({ connection, many, onReconnect, onUnavailable }: {
     else if (error instanceof ApiError && error.code === "NOT_FOUND") void queryClient.invalidateQueries({ queryKey: QUERY_KEY });
   };
   const replace = (next: PhotoConnection) =>
-    queryClient.setQueryData<PhotoConnection[]>(QUERY_KEY, (old) => old?.map((entry) => entry.id === next.id ? next : entry));
+    queryClient.setQueryData<PhotoConnectionList>(QUERY_KEY, (old) => old && { ...old, connections: old.connections.map((entry) => entry.id === next.id ? next : entry) });
   const test = useMutation({
     mutationFn: () => testPhotoConnection(connection.id),
     onMutate: () => setVerdict(""),
     onSuccess: ({ connection: next, check }) => {
       replace(next);
-      setVerdict(check.ok ? "Immich answered and accepted the key." : sentenceFor(check.error, { permission: check.permission }));
+      setVerdict(check.ok
+        ? (google ? "Google Photos answered and still accepts the connection." : "Immich answered and accepted the key.")
+        : sentenceFor(check.error, { permission: check.permission }));
     },
     onError: failed,
   });
@@ -258,7 +354,11 @@ function ConnectionRow({ connection, many, onReconnect, onUnavailable }: {
   });
   const disconnect = useMutation({
     mutationFn: () => disconnectPhotoConnection(connection.id),
-    onSuccess: (remaining) => { setConfirming(false); queryClient.setQueryData(QUERY_KEY, remaining); },
+    // The answer carries the remaining connections only: the providers the list already had stay.
+    onSuccess: (remaining) => {
+      setConfirming(false);
+      queryClient.setQueryData<PhotoConnectionList>(QUERY_KEY, (old) => old && { ...old, connections: remaining });
+    },
     onError: failed,
   });
   const error = test.error ?? makeDefault.error ?? disconnect.error;
@@ -273,7 +373,9 @@ function ConnectionRow({ connection, many, onReconnect, onUnavailable }: {
       </div>
       {connection.serverUrl && <bdi dir="ltr" className="photo-address">{connection.serverUrl}</bdi>}
       {needsReconnect
-        ? <p className="photo-state photo-state-reconnect">Needs reconnecting: the library no longer accepts the key Kinerary has. Photos are kept on the trip site until you reconnect.</p>
+        ? <p className="photo-state photo-state-reconnect">{google
+          ? "Needs reconnecting: Google no longer accepts the access it gave Kinerary. Photos are kept on the trip site until you reconnect."
+          : "Needs reconnecting: the library no longer accepts the key Kinerary has. Photos are kept on the trip site until you reconnect."}</p>
         : <p className="photo-state"><span>Connected</span></p>}
       {connection.lastCheckedAt && <small className="subtle">Last checked {formatDay(connection.lastCheckedAt)}</small>}
       {!needsReconnect && connection.lastErrorCode && <small className="subtle">The last check failed: {sentenceFor(connection.lastErrorCode)}</small>}
@@ -281,15 +383,17 @@ function ConnectionRow({ connection, many, onReconnect, onUnavailable }: {
       {Boolean(error) && !notConfigured(error) && <p className="notice" role="alert">{sentenceOf(error)}</p>}
       {confirming
         ? <div className="telegram-confirm" role="group" aria-label="Confirm disconnect">
-          <small>Disconnect {serviceName(connection)}? Kinerary deletes the key it keeps for it, and your trips stop copying photos to it. Nothing in your library is touched.</small>
+          <small>{google
+            ? "Disconnect Google Photos? Kinerary forgets the access Google gave it, and your trips stop copying photos to it. Nothing in your library is touched."
+            : `Disconnect ${serviceName(connection)}? Kinerary deletes the key it keeps for it, and your trips stop copying photos to it. Nothing in your library is touched.`}</small>
           <span>
             <button type="button" className="text-button" onClick={() => disconnect.mutate()} disabled={disconnect.isPending}>Confirm disconnect</button>
             <button type="button" className="text-button" onClick={() => setConfirming(false)}>Keep</button>
           </span>
         </div>
         : <div className="button-row photo-actions">
-          {needsReconnect && connection.service === "immich" && <button type="button" className="button button-small photo-connect" onClick={onReconnect}>Reconnect</button>}
-          {connection.service === "immich" && <button type="button" className="text-button" onClick={() => test.mutate()} disabled={busy}>Test connection</button>}
+          {needsReconnect && <button type="button" className="button button-small photo-connect" onClick={google ? () => navigateTo(GOOGLE_PHOTOS_START_PATH) : onReconnect}>Reconnect</button>}
+          <button type="button" className="text-button" onClick={() => test.mutate()} disabled={busy}>Test connection</button>
           {many && !connection.isDefault && <button type="button" className="text-button" onClick={() => makeDefault.mutate()} disabled={busy}>Make default</button>}
           <button type="button" className="text-button" onClick={() => { disconnect.reset(); setConfirming(true); }} disabled={busy}>Disconnect</button>
         </div>}
