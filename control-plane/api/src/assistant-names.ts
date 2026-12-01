@@ -25,6 +25,11 @@ import type pg from "pg";
 export const MAX_ASSISTANT_NAMES = 3;
 const MIN_NAME_LENGTH = 2;
 const MAX_NAME_LENGTH = 40;
+// Letters, combining marks, digits, then those and single spaces and . ' ’ ׳ - . (Hebrew geresh ׳ and Arabic/Latin apostrophes included.)
+const VISIBLE_NAME = /^[\p{L}\p{N}](?:[\p{L}\p{M}\p{N} .'’׳-])*$/u;
+// Characters that ARE letters or marks to Unicode but render as nothing or as a joiner: variation selectors, the grapheme joiner, Hangul and
+// halfwidth fillers, the Mongolian vowel separator.
+const INVISIBLE_LOOKALIKES = /[\u034f\u115f\u1160\u180e\u3164\uffa0\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/u;
 
 export type ParsedAssistantNames =
   | { ok: true; names: string[] }
@@ -37,6 +42,8 @@ export type ParsedAssistantNames =
  * not a format rule.
  */
 export function parseAssistantNames(input: string | readonly string[]): ParsedAssistantNames {
+  // "/start" as an ARGUMENT would be split on its slash into the name "start" and saved; a leading slash is a command, never a name.
+  if (typeof input === "string" && input.trim().startsWith("/")) return { ok: false, reason: "INVALID" };
   const raw = typeof input === "string" ? input.split(/[/,،|]/) : [...input];
   // Line breaks are refused BEFORE whitespace is collapsed. Collapsing first
   // turned "סולו\nתודה" — a rename followed by a thank-you on the next line —
@@ -52,6 +59,11 @@ export function parseAssistantNames(input: string | readonly string[]): ParsedAs
     if (name.length < MIN_NAME_LENGTH || name.startsWith("/") || /[@<>`\n\r\t]/.test(name)) {
       return { ok: false, reason: "INVALID" };
     }
+    // And one a person can SEE: only letters, marks, digits, spaces, and . ' - ׳ ’ in the middle. Everything else is refused: format and
+    // control characters (bidi overrides, zero-width, TAG characters), look-alike blanks, fullwidth punctuation, quotes and colons that can
+    // end a quoted name or start an instruction in a model prompt. Boundary review of #760, findings F1 and F2: this one rule serves /name,
+    // the companion's rename tool and the dashboard.
+    if (!VISIBLE_NAME.test(name) || INVISIBLE_LOOKALIKES.test(name)) return { ok: false, reason: "INVALID" };
   }
   return { ok: true, names };
 }

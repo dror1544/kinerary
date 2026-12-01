@@ -18,6 +18,8 @@ import { removeMember } from "./member-removal.js";
 import { issueChatBindingCode, listWhatsAppConnections, removeWhatsAppConnection, tripEntitlement, WHATSAPP_SWITCH } from "./chat-binding-codes.js";
 import { featureEnabled } from "./feature-switches.js";
 import { groupAddUrl } from "./companion-intro.js";
+import { parseAssistantNames, setAssistantNames } from "./assistant-names.js";
+import { groupProactiveLevel, setGroupProactiveLevel, type ProactiveLevel } from "./chat-router.js";
 import { leaveClosedTelegramGroup, listTelegramGroups, ownerHasLiveTelegramLink, removeTelegramGroup } from "./telegram-group-codes.js";
 import { structuredLog } from "./redaction.js";
 import {
@@ -562,6 +564,84 @@ async function fetchTripCoverSource(deps: PortalDependencies, tripId: string): P
     log(error instanceof Error && error.name === "TimeoutError" ? "timeout" : "unreachable");
     return null;
   }
+}
+
+// ── The Companion tile (x-dashboard-user-pages S5a): the companion's name and how it behaves in the trip's Telegram groups ──────
+// No state of its own and no column of its own: both settings exist already and the companion reads them on every message, so a
+// change is heard from the next message with no restart.
+//   name   `trips.assistant_names`, written ONLY through `setAssistantNames` (assistant-names.ts), the one home the router's `/name`
+//          command and the companion's `set_assistant_names` tool use. A rename replaces the list.
+//   level  `telegram_chat_bindings.proactive_level`, written ONLY through `setGroupProactiveLevel` (chat-router.ts), the function
+//          `/proactive` uses, one open Telegram GROUP binding at a time. A group's own `/proactive N` still sets that group alone.
+// What is read here is what those functions do not give: which groups the trip has (a chat id is needed to call them). Chat ids stay
+// in this section; a response carries counts and levels only. The level the companion ACTS on is `groupProactiveLevel`'s answer
+// (it knows the trip's reply-capture opt-out), never a rule re-derived here.
+type CompanionLevel = ProactiveLevel | "mixed" | null;
+interface CompanionSettings {
+  /** The first of the trip's assistant names: the one the companion introduces itself with. Null when the trip has none. */
+  name: string | null;
+  names: string[];
+  /** What the organizer SET: one level when every open group has it, "mixed" when they differ, null with no group. */
+  level: CompanionLevel;
+  /** What the router ACTS on, per `groupProactiveLevel` (a trip that turned reply capture off is level 1 whatever is stored). Null with no group. */
+  effectiveLevel: CompanionLevel;
+  groups: number;
+}
+const COMPANION_NO_GROUPS = "There is no group yet. Add the companion to a Telegram group first, then you can choose how it behaves there.";
+const COMPANION_INVALID_LEVEL = "Choose one of the three: waits to be called, follows the chat, or joins in.";
+const COMPANION_NAME_SENTENCES = {
+  EMPTY: "Enter a name for the companion.",
+  TOO_MANY: "Use up to 3 names, separated by a slash.",
+  TOO_LONG: "Each name can have up to 40 characters.",
+  INVALID: "A name needs 2 to 40 characters, with no @, < >, backtick or line break.",
+} as const;
+/**
+ * Control and invisible/bidirectional characters, which a name can carry when it is pasted: a U+202E in a name reverses what the
+ * family reads, a zero-width space makes it never match what they type. `parseAssistantNames` (the rules `/name` shares) refuses
+ * line breaks, `@ < >` and a backtick but not these, so the dashboard door refuses them first. Stricter than `/name`, never looser.
+ */
+const COMPANION_HIDDEN_CHARACTERS = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/u;
+
+/** The trip's open Telegram GROUP bindings (a negative chat id: the organizer's private chat has no group level), `listTelegramGroups`'s predicate. */
+async function companionGroups(db: pg.Pool, tripId: string): Promise<Array<{ chatId: string; level: ProactiveLevel }>> {
+  const result = await db.query<{ chat_id: string; level: number }>(
+    `SELECT chat_id, proactive_level AS level FROM control_plane.telegram_chat_bindings
+      WHERE trip_id = $1 AND platform = 'telegram' AND chat_id ~ '^-[0-9]+$' AND closed_at IS NULL
+      ORDER BY created_at, id`,
+    [tripId],
+  );
+  return result.rows.flatMap((row) => (row.level === 1 || row.level === 2 || row.level === 3 ? [{ chatId: row.chat_id, level: row.level }] : []));
+}
+
+const oneOrMixed = (levels: Array<ProactiveLevel | null>): CompanionLevel => {
+  const present = new Set(levels.filter((level): level is ProactiveLevel => level !== null));
+  return present.size === 0 ? null : present.size === 1 ? [...present][0]! : "mixed";
+};
+
+async function readCompanionSettings(db: pg.Pool, tripId: string): Promise<CompanionSettings> {
+  const trip = await db.query<{ assistant_names: string[] | null }>("SELECT assistant_names FROM control_plane.trips WHERE id = $1", [tripId]);
+  const names = trip.rows[0]?.assistant_names ?? [];
+  const groups = await companionGroups(db, tripId);
+  const acting = await Promise.all(groups.map((group) => groupProactiveLevel(db, group.chatId)));
+  return { name: names[0] ?? null, names, level: oneOrMixed(groups.map((group) => group.level)), effectiveLevel: oneOrMixed(acting), groups: groups.length };
+}
+
+/** Validates a rename from the dashboard: a string, "Lumi / לומי" style. One plain sentence per refusal, never a code. */
+function checkCompanionName(input: unknown): { ok: true; names: string[] } | { ok: false; sentence: string } {
+  if (typeof input !== "string" || input.length > 200) return { ok: false, sentence: typeof input === "string" ? COMPANION_NAME_SENTENCES.TOO_LONG : COMPANION_NAME_SENTENCES.EMPTY };
+  if (COMPANION_HIDDEN_CHARACTERS.test(input)) return { ok: false, sentence: COMPANION_NAME_SENTENCES.INVALID };
+  const parsed = parseAssistantNames(input);
+  return parsed.ok ? { ok: true, names: parsed.names } : { ok: false, sentence: COMPANION_NAME_SENTENCES[parsed.reason] };
+}
+
+/** Sets the level on every open Telegram group of the trip, one `setGroupProactiveLevel` call each. Returns what each group that actually moved had before. */
+async function setCompanionLevel(db: pg.Pool, tripId: string, level: ProactiveLevel): Promise<ProactiveLevel[]> {
+  const moved: ProactiveLevel[] = [];
+  for (const group of await companionGroups(db, tripId)) {
+    const previous = await setGroupProactiveLevel(db, group.chatId, level, tripId);
+    if (previous !== null && previous !== level) moved.push(previous);
+  }
+  return moved;
 }
 
 /**
@@ -2025,6 +2105,71 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       //    no trip for, and a message in that window gets the unbound-group answer: a stray line, once, at worst.
       await leaveClosedTelegramGroup(deps.db, deps.telegramGroups, removed.chatId, deps.emailAuthLog ?? ((line: string) => process.stderr.write(`${line}\n`)));
       return { status: "removed" };
+    });
+  });
+
+  // THE COMPANION TILE (x-dashboard-user-pages S5a): the companion's name and how it behaves in the trip's Telegram groups. Both live
+  // where the companion already reads them on every message (see "The Companion tile" above), so a change is heard from the next message.
+  // READ is the cover routes' gate (an owner or organizer with dashboard access, a full or a Telegram-minted session; policy "trip");
+  // WRITE is #690's (the trip's OWNER on a full session; policy "account"; ten a minute per user). Both answer 404 BEFORE anything is
+  // read or written for everyone else and while the per-trip switch `dashboard_v2` is off. A body carries no chat id, title or user.
+  const companionWriteAttempts: Attempts = new Map();
+  const companionSwitchOn = (tripId: string) => featureEnabled(deps.db, tripId, DASHBOARD_V2_SWITCH, deps.emailAuthLog);
+
+  app.get("/v1/trips/:id/companion", async (request, reply) => {
+    const user = await requireUser(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    const tripId = (request.params as { id?: string }).id ?? "";
+    return telegramGroupRoute(reply, "GET /v1/trips/:id/companion", async () => {
+      const member = await membership(deps, tripId, user.id);
+      if (!member || !isOrganizerRole(member.role) || !member.dashboard_access) return reply.code(404).send({ error: "NOT_FOUND" });
+      if (!(await companionSwitchOn(tripId))) return reply.code(404).send({ error: "NOT_FOUND" });
+      return readCompanionSettings(deps.db, tripId);
+    });
+  });
+
+  app.put("/v1/trips/:id/companion", async (request, reply) => {
+    const user = await requireMutation(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    if (!admitLogin(companionWriteAttempts, user.id, 10)) {
+      return reply.header("retry-after", "60").code(429).send({ error: "RATE_LIMITED" });
+    }
+    const tripId = (request.params as { id?: string }).id ?? "";
+    return telegramGroupRoute(reply, "PUT /v1/trips/:id/companion", async () => {
+      // 1. Entitled first: a caller who is not the owner learns nothing from a malformed body.
+      if (!(await telegramGroupOwnerOf(tripId, user.id))) return reply.code(404).send({ error: "NOT_FOUND" });
+      if (!(await companionSwitchOn(tripId))) return reply.code(404).send({ error: "NOT_FOUND" });
+      // 2. Everything validated BEFORE anything is written, so a bad level never leaves a half-applied rename.
+      const body = request.body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) return reply.code(400).send({ error: "INVALID_REQUEST" });
+      const { name, level } = body as { name?: unknown; level?: unknown };
+      if (name === undefined && level === undefined) return reply.code(400).send({ error: "INVALID_REQUEST" });
+      let names: string[] | null = null;
+      if (name !== undefined) {
+        const checked = checkCompanionName(name);
+        if (!checked.ok) return reply.code(400).send({ error: "INVALID_COMPANION_NAME", message: checked.sentence });
+        names = checked.names;
+      }
+      if (level !== undefined && level !== 1 && level !== 2 && level !== 3) {
+        return reply.code(400).send({ error: "INVALID_COMPANION_LEVEL", message: COMPANION_INVALID_LEVEL });
+      }
+      if (level !== undefined && (await companionGroups(deps.db, tripId)).length === 0) {
+        return reply.code(409).send({ error: "NO_GROUPS", message: COMPANION_NO_GROUPS });
+      }
+      // 3. The writes: the same two functions `/name` and `/proactive` call.
+      if (names && (await setAssistantNames(deps.db, tripId, names)) === null) return reply.code(404).send({ error: "NOT_FOUND" });
+      if (level !== undefined) {
+        const log = deps.emailAuthLog ?? ((line: string) => process.stderr.write(`${line}\n`));
+        // The portal has no analytics emitter (it lives in the relay's queue), so the change is logged the way `/proactive` logs it
+        // (relay/dispatch.ts, `trip_bot.proactive_changed`): one line per group that moved, never a chat id.
+        for (const previous of await setCompanionLevel(deps.db, tripId, level)) {
+          log(structuredLog("info", "trip_bot.proactive_changed", { via: "dashboard", proactive_level: level, previous_level: previous }));
+        }
+      }
+      // 4. The answer is read back, never echoed from the request: it is what the companion will act on.
+      return readCompanionSettings(deps.db, tripId);
     });
   });
 

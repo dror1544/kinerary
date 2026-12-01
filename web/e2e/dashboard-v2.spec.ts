@@ -51,6 +51,10 @@ const EXTERNAL_PHOTO = "https://images.example.test/alsace.jpg?w=2400&q=80";
 const externalRequests: Array<{ url: string; referer: string | undefined }> = [];
 async function mockApi(page: Page, scope: "full" | "telegram" = "full", cover: Cover = "photo") {
   externalRequests.length = 0;
+  // S5a: the companion, with a long name so the 375 px panel is tested at its worst; a PUT moves it the way the server would.
+  const companion: { name: string; names: string[]; level: 1 | 2 | 3; effectiveLevel: 1 | 2 | 3; groups: number } = {
+    name: "Lumi the very friendly travel companion", names: ["Lumi the very friendly travel companion", "לומי"], level: 3, effectiveLevel: 3, groups: 2,
+  };
   await page.route("https://images.example.test/**", async (route) => {
     externalRequests.push({ url: route.request().url(), referer: route.request().headers().referer });
     if (cover === "external-broken") return route.fulfill({ status: 404, contentType: "text/plain", body: "gone" });
@@ -70,6 +74,10 @@ async function mockApi(page: Page, scope: "full" | "telegram" = "full", cover: C
     if (path === "/v1/me") return ok({ id: "user_1", displayName: "Dana", scope, ui: { dashboardV2: true } });
     if (path === "/v1/trips") return ok({ trips: [live, planning, ended] });
     if (path === `/v1/trips/${live.id}`) return ok(live);
+    if (path === `/v1/trips/${live.id}/companion`) {
+      if (method === "PUT") { const change = JSON.parse(route.request().postData() ?? "{}"); if (change.level) companion.level = companion.effectiveLevel = change.level; if (change.name) { companion.names = change.name.split(" / "); companion.name = companion.names[0]; } }
+      return ok(companion);
+    }
     if (path.endsWith("/telegram-groups") && method === "GET") return ok({ groups: [{ bindingId: "tcb_g1", name: "A Telegram group with a very long name that goes on and on", connectedAt: "2026-11-01T10:00:00.000Z" }] });
     if (path.endsWith("/whatsapp-connections") && method === "GET") return ok({ connections: [{ bindingId: "tcb_w1", kind: "group", name: "Family and friends of the extended family", via: "group_code", connectedAt: "2026-11-02T10:00:00.000Z", lastFour: "4567" }] });
     if (path.endsWith("/photo-library") && method === "GET") return ok({ syncEnabled: true, switchEnabled: true, library: { id: "pc_1", service: "immich", serverHost: "photos.example.net" } });
@@ -157,6 +165,34 @@ test("the trip page at 375 px: nothing overflows, every tile opens a panel whose
   await panel.getByRole("button", { name: /Unlink Telegram · linked/ }).click();
   await expect(panel.getByRole("group", { name: "Confirm unlink" })).toBeVisible();
   await expectFits(page, "Telegram panel with the explanation and a confirmation open");
+});
+
+test("the Companion panel at 375 px: the tile, the name field, the three levels (each at least 44 px) and the placeholder all fit, and a change moves the control", async ({ page }) => {
+  await mockApi(page);
+  await page.goto(`/trips/${live.id}/setup`);
+  const tile = page.getByRole("button", { name: /^Companion/ });
+  await expect(tile).toContainText("Joins in");
+  await expectFits(page, "trip page with the Companion tile");
+  await tile.click();
+  const dialog = page.getByRole("dialog", { name: "Companion" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toBeFocused();
+  await expect(dialog.getByText("Coming later")).toBeVisible();
+  await expect(dialog.getByRole("textbox", { name: "Name" })).toHaveValue("Lumi the very friendly travel companion / לומי");
+  await expectFits(page, "Companion panel");
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), "Companion panel scrolls sideways").toBe(true);
+  for (const label of ["Waits to be called", "Follows the chat", "Joins in"]) {
+    const box = await dialog.getByRole("button", { name: label }).boundingBox();
+    expect(box!.height, `${label} is at least 44 px tall`).toBeGreaterThanOrEqual(43.5);
+  }
+  await dialog.getByRole("button", { name: "Waits to be called" }).click();
+  await expect(dialog.getByRole("button", { name: "Waits to be called" })).toHaveAttribute("aria-pressed", "true");
+  await expect(dialog.getByText(/uses it from the next message/)).toBeVisible();
+  await expectFits(page, "Companion panel after a change");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(tile).toBeFocused();
+  await expect(tile).toContainText("Waits to be called");
 });
 
 test("a Telegram-scoped session at 375 px: one banner, Locked tiles, and still nothing overflows", async ({ page }) => {

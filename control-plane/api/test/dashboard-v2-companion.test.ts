@@ -1,0 +1,400 @@
+/**
+ * The Companion tile's two routes (docs/specs/sprint-9/x-dashboard-user-pages.md, S5a: AC-17, AC-18; decisions D3, D4, D7, D11).
+ *
+ *   GET /v1/trips/:id/companion  -> { name, names, level: 1|2|3|"mixed"|null, effectiveLevel, groups }
+ *   PUT /v1/trips/:id/companion  { name?, level? } -> the same shape
+ *
+ * Gates (each one a test below): GET is the S2 cover gate (an owner or an organizer with dashboard access, a full or a Telegram-minted
+ * session, the trip switch `dashboard_v2` on, else 404 before anything); PUT is #690's gate (the OWNER on a full session, rate-limited)
+ * plus the switch. A rename writes through assistant-names.ts, the home `/name` and the companion's tool use; the level goes through
+ * `setGroupProactiveLevel`, the function `/proactive` uses. Every response that matters to the boundary review is an `EVIDENCE` line.
+ */
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { after, before, describe, test } from "node:test";
+import pg from "pg";
+import { buildApp } from "../src/app.js";
+import { setAssistantNames } from "../src/assistant-names.js";
+import { resolveChatRoute, setGroupProactiveLevel } from "../src/chat-router.js";
+import { validateArchitectureProfile } from "../src/config.js";
+import { setFeatureSwitch } from "../src/feature-switches.js";
+import { digestTelegramId } from "../src/identity.js";
+import { sha256, type PortalDependencies } from "../src/portal.js";
+import { PORTAL_SCOPE_POLICY } from "../src/portal-scope.js";
+import { isAddressedToAssistant } from "../src/relay/addressing.js";
+import { TEST_BOT_TOKEN, launchFields, signedInitData } from "./support/mini-app-init-data.js";
+import { testDatabaseUrl } from "./support/test-database.js";
+import { freshDatabase, mkMember, mkTrip, mkUser, openBinding, uid, waGroupId } from "./support/whatsapp-fixture.js";
+
+const SKIP = !testDatabaseUrl();
+const ORIGIN = "http://portal.example.test";
+const hex = () => randomBytes(8).toString("hex");
+
+const profile = validateArchitectureProfile({
+  version: 1, environment: "test", public_api: { bind_host: "127.0.0.1", port: 4310 },
+  worker: { queue: "postgres", health_bind_host: "127.0.0.1", health_port: 4311 },
+  database: { connection_secret_ref: "env://CONTROL_PLANE_DATABASE_URL" },
+  adapters: { compute: "fake", ingress: "fake", agent_runtime: "fake", messaging: "fake", secrets: "fake" },
+  test_resources: { enabled: false },
+});
+
+describe("dashboard_v2: the companion's name and group level", { skip: SKIP }, () => {
+  let pool: pg.Pool;
+  const logLines: string[] = [];
+  const makeApp = () => buildApp(profile, {
+    portal: {
+      db: pool, runtimeAccounts: { participantExists: async () => true, provisionParticipant: async () => {} },
+      publicOrigin: ORIGIN, runtimeOrigin: "http://runtime.example.test", runtimeExchangeKey: "exchange-key",
+      runtimeUpstreamHostSuffixes: ["internal"], telegramBotUsername: "kinerary_bot", sessionTtlSeconds: 3600,
+      enrollmentTtlSeconds: 3600, approvalTtlSeconds: 3600, emailAuthLog: (line: string) => { logLines.push(line); },
+      telegramMiniApp: { botToken: TEST_BOT_TOKEN, maxAgeSeconds: 300, enabled: () => true },
+    } as PortalDependencies,
+  });
+  let app: ReturnType<typeof makeApp>;
+  before(async () => { pool = await freshDatabase(); app = makeApp(); });
+  after(async () => { await app.close(); await pool.end(); });
+
+  type Sess = { cookie: string; csrf: string };
+  async function fullSession(userId: string): Promise<Sess> {
+    const raw = `sess-${hex()}`, csrf = `csrf-${hex()}`;
+    await pool.query(
+      "INSERT INTO control_plane.web_sessions(id,user_id,token_digest,csrf_digest,expires_at) VALUES ($1,$2,$3,$4,now() + interval '1 hour')",
+      [uid("wsess"), userId, sha256(raw), sha256(csrf)]);
+    return { cookie: `kit_session=${raw}; kit_csrf=${csrf}`, csrf };
+  }
+  async function telegramSession(userId: string, tripId: string): Promise<Sess> {
+    const telegramId = 8_000_000_000 + Math.floor(Math.random() * 1_000_000_000);
+    await pool.query(
+      "INSERT INTO control_plane.telegram_organizer_trip_links(id,user_id,trip_id,telegram_subject_digest,verified_via) VALUES ($1,$2,$3,$4,'enrollment_redemption')",
+      [`otl_${randomBytes(16).toString("hex")}`, userId, tripId, digestTelegramId(String(telegramId))]);
+    const initData = signedInitData(launchFields(telegramId, Date.now(), { query_id: `AA${hex()}`, start_param: tripId }));
+    const response = await app.inject({ method: "POST", url: "/v1/auth/telegram-mini-app", headers: { "content-type": "application/json", origin: ORIGIN }, payload: JSON.stringify({ initData }) });
+    assert.equal(response.statusCode, 200, response.body);
+    const cookies = ([] as string[]).concat(response.headers["set-cookie"] as string[]);
+    const pick = (name: string) => decodeURIComponent(cookies.find((c) => c.startsWith(`${name}=`))!.split(";")[0]!.slice(name.length + 1));
+    return { cookie: `kit_session=${pick("kit_session")}; kit_csrf=${pick("kit_csrf")}`, csrf: pick("kit_csrf") };
+  }
+  // The request each response answered, so an EVIDENCE line is a request/response PAIR (the session cookie and CSRF token are never printed).
+  const asked = new WeakMap<object, string>();
+  const call = async (session: Sess | null, method: string, url: string, payload?: unknown) => {
+    const r = await app.inject({
+      method: method as "GET", url,
+      headers: { ...(session ? { cookie: session.cookie, "x-csrf-token": session.csrf } : {}), origin: ORIGIN, ...(payload !== undefined ? { "content-type": "application/json" } : {}) },
+      ...(payload !== undefined ? { payload: JSON.stringify(payload) } : {}),
+    });
+    asked.set(r, `${method} ${url}${session ? "" : " (no session)"}${payload !== undefined ? ` ${JSON.stringify(payload)}` : ""}`);
+    return r;
+  };
+  const evidence = (label: string, r: { statusCode: number; headers: Record<string, unknown>; body: string }) =>
+    console.log(`EVIDENCE ${label}: REQUEST ${asked.get(r) ?? "?"} -> HTTP ${r.statusCode} cache-control=${String(r.headers["cache-control"])} body=${r.body}`);
+  const notFound = (r: { statusCode: number; body: string }) => { assert.equal(r.statusCode, 404, r.body); assert.deepEqual(JSON.parse(r.body), { error: "NOT_FOUND" }); };
+  const groupChat = () => `-100${Math.floor(1e9 + Math.random() * 8e9)}`;
+  const setSwitch = async (tripId: string, enabled: boolean) => {
+    const result = await setFeatureSwitch(pool, { switch: "dashboard_v2", enabled, scope: "trip", trip: tripId, live: true, by: "test" });
+    if (!result.ok) throw new Error(`could not set the switch: ${JSON.stringify(result)}`);
+  };
+  const levelsOf = async (tripId: string) => Object.fromEntries((await pool.query<{ chat_id: string; proactive_level: number; closed_at: Date | null }>(
+    "SELECT chat_id, proactive_level, closed_at FROM control_plane.telegram_chat_bindings WHERE trip_id = $1 ORDER BY created_at, id", [tripId]))
+    .rows.map((row) => [row.chat_id, row.closed_at ? `closed:${row.proactive_level}` : row.proactive_level]));
+  const tripRow = async (tripId: string) => (await pool.query<{ assistant_names: string[] | null; companion_intro: unknown }>(
+    "SELECT assistant_names, companion_intro FROM control_plane.trips WHERE id = $1", [tripId])).rows[0]!;
+
+  /** A trip with the switch on, an owner, an organizer with dashboard access, a secondary organizer, members, another trip with its owner. */
+  const fixture = async (opts: { switchOn?: boolean; names?: string[] } = {}) => {
+    const tripId = await mkTrip(pool, { title: "Alsace" });
+    await pool.query("UPDATE control_plane.trips SET assistant_names = $2::text[], companion_intro = $3::jsonb WHERE id = $1",
+      [tripId, opts.names ?? ["Lumi", "לומי"], JSON.stringify({ assistant_name: (opts.names ?? ["Lumi"])[0], language: "en" })]);
+    const ownerId = await mkUser(pool, "Dana Owner"); await mkMember(pool, tripId, ownerId, "owner");
+    const organizerId = await mkUser(pool, "Olive Organizer"); await mkMember(pool, tripId, organizerId, "organizer");
+    const secondaryId = await mkUser(pool, "Sec Organizer"); await mkMember(pool, tripId, secondaryId, "organizer");
+    await pool.query("UPDATE control_plane.trip_memberships SET dashboard_access = false WHERE trip_id = $1 AND user_id = $2", [tripId, secondaryId]);
+    const memberId = await mkUser(pool, "Noa Member"); await mkMember(pool, tripId, memberId, "member");
+    const accessMemberId = await mkUser(pool, "Gal Member With Access"); await mkMember(pool, tripId, accessMemberId, "member");
+    await pool.query("UPDATE control_plane.trip_memberships SET dashboard_access = true WHERE trip_id = $1 AND user_id = $2", [tripId, accessMemberId]);
+    const otherTrip = await mkTrip(pool, { title: "Elsewhere" });
+    const otherOwnerId = await mkUser(pool, "Other Owner"); await mkMember(pool, otherTrip, otherOwnerId, "owner");
+    if (opts.switchOn !== false) await setSwitch(tripId, true);
+    return {
+      tripId, ownerId, otherTrip,
+      owner: await fullSession(ownerId), organizer: await fullSession(organizerId), secondary: await fullSession(secondaryId),
+      member: await fullSession(memberId), accessMember: await fullSession(accessMemberId), otherOwner: await fullSession(otherOwnerId),
+    };
+  };
+  const url = (tripId: string) => `/v1/trips/${tripId}/companion`;
+
+  test("the policy rows: reading is a 'trip' route (a Telegram-minted session may read), writing is 'account' (it may not)", () => {
+    assert.equal(PORTAL_SCOPE_POLICY["GET /v1/trips/:id/companion"], "trip");
+    assert.equal(PORTAL_SCOPE_POLICY["PUT /v1/trips/:id/companion"], "account");
+  });
+
+  test("owner GET: the first name, the list, no groups yet; PUT with a name renames, answers the same shape, no-store", async () => {
+    const f = await fixture();
+    const got = await call(f.owner, "GET", url(f.tripId));
+    evidence("owner GET (no groups)", got);
+    assert.equal(got.statusCode, 200);
+    assert.equal(got.headers["cache-control"], "private, no-store");
+    assert.deepEqual(got.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: null, effectiveLevel: null, groups: 0 });
+    const put = await call(f.owner, "PUT", url(f.tripId), { name: "Solo / סולו" });
+    evidence("owner PUT name", put);
+    assert.equal(put.statusCode, 200);
+    assert.equal(put.headers["cache-control"], "private, no-store");
+    assert.deepEqual(put.json(), { name: "Solo", names: ["Solo", "סולו"], level: null, effectiveLevel: null, groups: 0 });
+    assert.deepEqual((await tripRow(f.tripId)).assistant_names, ["Solo", "סולו"]);
+  });
+
+  test("AC-18: the level set on the dashboard reaches every open Telegram group of THIS trip and nothing else; /proactive 2 in one group changes that group only", async () => {
+    const f = await fixture();
+    const [a, b, c] = [groupChat(), groupChat(), groupChat()] as [string, string, string];
+    await openBinding(pool, { tripId: f.tripId, chatId: a });
+    await openBinding(pool, { tripId: f.tripId, chatId: b });
+    const closed = groupChat();
+    await openBinding(pool, { tripId: f.tripId, chatId: closed });
+    await pool.query("UPDATE control_plane.telegram_chat_bindings SET closed_at = now(), closed_reason = 'test' WHERE chat_id = $1", [closed]);
+    await openBinding(pool, { tripId: f.otherTrip, chatId: c });
+    // The owner's own private chat, a WhatsApp group and a web chat on the SAME trip are not Telegram groups: untouched.
+    const dm = "7123456789", wa = waGroupId();
+    await openBinding(pool, { tripId: f.tripId, chatId: dm });
+    await openBinding(pool, { tripId: f.tripId, chatId: wa, platform: "whatsapp" });
+
+    const before = await call(f.owner, "GET", url(f.tripId));
+    evidence("owner GET (two groups, both at the default)", before);
+    assert.deepEqual(before.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 3, groups: 2 });
+
+    const put = await call(f.owner, "PUT", url(f.tripId), { level: 1 });
+    evidence("owner PUT level 1", put);
+    assert.equal(put.statusCode, 200);
+    assert.deepEqual(put.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 1, effectiveLevel: 1, groups: 2 });
+    assert.deepEqual(await levelsOf(f.tripId), { [a]: 1, [b]: 1, [closed]: "closed:3", [dm]: 3, [wa]: 3 });
+    assert.deepEqual(await levelsOf(f.otherTrip), { [c]: 3 }, "another trip's group is untouched");
+
+    // The existing /proactive write still moves one group alone, and the panel then reads "mixed".
+    assert.equal(await setGroupProactiveLevel(pool, a, 2, f.tripId), 1);
+    assert.deepEqual(await levelsOf(f.tripId), { [a]: 2, [b]: 1, [closed]: "closed:3", [dm]: 3, [wa]: 3 });
+    const mixed = await call(f.owner, "GET", url(f.tripId));
+    evidence("owner GET after /proactive 2 in one group", mixed);
+    assert.deepEqual(mixed.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: "mixed", effectiveLevel: "mixed", groups: 2 });
+
+    // A second dashboard write evens them out again.
+    const again = await call(f.owner, "PUT", url(f.tripId), { level: 2 });
+    assert.deepEqual(again.json().level, 2);
+    assert.deepEqual(await levelsOf(f.tripId), { [a]: 2, [b]: 2, [closed]: "closed:3", [dm]: 3, [wa]: 3 });
+  });
+
+  test("a level change is logged once per group that moved, the way /proactive logs it: no chat id, a repeat of the current level is silent", async () => {
+    const f = await fixture();
+    await openBinding(pool, { tripId: f.tripId, chatId: groupChat() });
+    await openBinding(pool, { tripId: f.tripId, chatId: groupChat() });
+    logLines.length = 0;
+    await call(f.owner, "PUT", url(f.tripId), { level: 1 });
+    const changed = logLines.map((line) => JSON.parse(line)).filter((line) => line.event === "trip_bot.proactive_changed");
+    assert.equal(changed.length, 2);
+    for (const line of changed) { assert.equal(line.proactive_level, 1); assert.equal(line.previous_level, 3); assert.equal(line.via, "dashboard"); }
+    assert.ok(!logLines.join("\n").includes("-100"), "no chat id in the log");
+    logLines.length = 0;
+    await call(f.owner, "PUT", url(f.tripId), { level: 1 });
+    assert.equal(logLines.map((line) => JSON.parse(line)).filter((line) => line.event === "trip_bot.proactive_changed").length, 0);
+  });
+
+  test("effectiveLevel: a trip with reply capture off acts at level 1 whatever is stored, and the response says so", async () => {
+    const f = await fixture();
+    await openBinding(pool, { tripId: f.tripId, chatId: groupChat() });
+    await pool.query("UPDATE control_plane.trips SET companion_reply_capture_enabled = false WHERE id = $1", [f.tripId]);
+    const got = await call(f.owner, "GET", url(f.tripId));
+    evidence("owner GET, reply capture off", got);
+    assert.deepEqual(got.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 1, groups: 1 });
+    const put = await call(f.owner, "PUT", url(f.tripId), { level: 2 });
+    assert.deepEqual(put.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 2, effectiveLevel: 1, groups: 1 });
+    // Groups that differ, with capture off: what was set is "mixed", what the companion does is level 1 in all of them.
+    const second = groupChat();
+    await openBinding(pool, { tripId: f.tripId, chatId: second });
+    await setGroupProactiveLevel(pool, second, 3, f.tripId);
+    const mixedOff = await call(f.owner, "GET", url(f.tripId));
+    evidence("owner GET, two groups set differently, reply capture off", mixedOff);
+    assert.deepEqual(mixedOff.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: "mixed", effectiveLevel: 1, groups: 2 });
+    await pool.query("UPDATE control_plane.trips SET companion_reply_capture_enabled = true WHERE id = $1", [f.tripId]);
+    assert.equal((await call(f.owner, "GET", url(f.tripId))).json().effectiveLevel, "mixed");
+  });
+
+  test("AC-17: a rename through the route is the same write /name makes, and the next group message using the new name (not the old) is addressed", async () => {
+    const f = await fixture({ names: ["Lumi"] });
+    const chat = groupChat();
+    await openBinding(pool, { tripId: f.tripId, chatId: chat });
+    const addressed = async (text: string) => {
+      const route = await resolveChatRoute(pool, chat);
+      assert.equal(route.kind, "companion");
+      return isAddressedToAssistant({ chatType: "group", text, assistantNames: route.kind === "companion" ? route.assistantNames : [] });
+    };
+    assert.equal(await addressed("Lumi, what is the plan?"), true);
+    assert.equal(await addressed("Solo, what is the plan?"), false);
+
+    const put = await call(f.owner, "PUT", url(f.tripId), { name: "Solo" });
+    assert.equal(put.statusCode, 200);
+    assert.equal(await addressed("Solo, what is the plan?"), true, "the new name is heard from the very next message, no restart");
+    assert.equal(await addressed("Lumi, what is the plan?"), false, "a rename REPLACES the list: the old name no longer wakes it");
+    const viaRoute = await tripRow(f.tripId);
+    assert.deepEqual(viaRoute.assistant_names, ["Solo"]);
+    assert.equal((viaRoute.companion_intro as { assistant_name: string }).assistant_name, "Solo", "the stored introduction moves with it");
+
+    // The same single home /name and the companion's tool call: what they write is exactly what the route wrote.
+    assert.deepEqual(await setAssistantNames(pool, f.tripId, ["Solo"]), ["Solo"]);
+    const viaCommand = await tripRow(f.tripId);
+    assert.deepEqual(viaCommand, viaRoute);
+  });
+
+  test("a rename sends the whole list: two names stay two names, a slash or a comma separates them, and a one-name save replaces both", async () => {
+    const f = await fixture();
+    assert.deepEqual((await call(f.owner, "PUT", url(f.tripId), { name: "Lumi / לומי" })).json().names, ["Lumi", "לומי"]);
+    assert.deepEqual((await call(f.owner, "PUT", url(f.tripId), { name: "  Tal   Bot  " })).json().names, ["Tal Bot"]);
+    assert.deepEqual((await tripRow(f.tripId)).assistant_names, ["Tal Bot"]);
+  });
+
+  test("who may read: the owner and an organizer with dashboard access (200); everyone else gets one 404 and no switch/trip detail leaks", async () => {
+    const f = await fixture();
+    for (const [label, session] of [["owner", f.owner], ["organizer with dashboard access", f.organizer]] as const) {
+      const r = await call(session, "GET", url(f.tripId));
+      evidence(`${label} GET`, r);
+      assert.equal(r.statusCode, 200, label);
+      assert.equal(r.json().name, "Lumi");
+    }
+    for (const [label, session] of [
+      ["secondary organizer (no dashboard access)", f.secondary], ["member", f.member], ["member with dashboard_access", f.accessMember], ["other trip's owner", f.otherOwner],
+    ] as const) {
+      const r = await call(session, "GET", url(f.tripId));
+      evidence(`${label} GET`, r);
+      notFound(r);
+    }
+    const none = await call(null, "GET", url(f.tripId));
+    evidence("no session GET", none);
+    assert.equal(none.statusCode, 401);
+    const missing = await call(f.owner, "GET", url("trip_doesnotexist"));
+    notFound(missing);
+  });
+
+  test("who may write: only the owner (200); an organizer with dashboard access, a secondary organizer, a member, a member with dashboard_access and another trip's owner get one 404 and NOTHING is written", async () => {
+    const f = await fixture();
+    await openBinding(pool, { tripId: f.tripId, chatId: groupChat() });
+    const before = JSON.stringify([await tripRow(f.tripId), await levelsOf(f.tripId)]);
+    for (const [label, session] of [
+      ["organizer with dashboard access", f.organizer], ["secondary organizer", f.secondary], ["member", f.member],
+      ["member with dashboard_access", f.accessMember], ["other trip's owner", f.otherOwner],
+    ] as const) {
+      const r = await call(session, "PUT", url(f.tripId), { name: "Hacked", level: 1 });
+      evidence(`${label} PUT`, r);
+      notFound(r);
+    }
+    // A caller who is not entitled learns nothing from a malformed body either: 404, not 400.
+    notFound(await call(f.member, "PUT", url(f.tripId), { name: "x", level: 9 }));
+    assert.equal(JSON.stringify([await tripRow(f.tripId), await levelsOf(f.tripId)]), before);
+    const none = await call(null, "PUT", url(f.tripId), { level: 1 });
+    evidence("no session PUT", none);
+    assert.equal(none.statusCode, 401);
+    assert.equal(JSON.stringify([await tripRow(f.tripId), await levelsOf(f.tripId)]), before);
+  });
+
+  test("a Telegram-minted session may READ the trip it is linked to, and a write is refused 403 ACCOUNT_SIGN_IN_REQUIRED with nothing written", async () => {
+    const f = await fixture();
+    await openBinding(pool, { tripId: f.tripId, chatId: groupChat() });
+    const scoped = await telegramSession(f.ownerId, f.tripId);
+    const got = await call(scoped, "GET", url(f.tripId));
+    evidence("scoped Telegram session GET", got);
+    assert.equal(got.statusCode, 200);
+    assert.equal(got.json().name, "Lumi");
+    const put = await call(scoped, "PUT", url(f.tripId), { name: "Hacked", level: 1 });
+    evidence("scoped Telegram session PUT", put);
+    assert.equal(put.statusCode, 403);
+    assert.equal(put.json().error, "ACCOUNT_SIGN_IN_REQUIRED");
+    assert.deepEqual((await tripRow(f.tripId)).assistant_names, ["Lumi", "לומי"]);
+    assert.equal((await call(f.owner, "GET", url(f.tripId))).json().level, 3);
+  });
+
+  test("the switch off: 404 before anything for the owner, on read and on write, and no write happens", async () => {
+    const f = await fixture({ switchOn: false });
+    await openBinding(pool, { tripId: f.tripId, chatId: groupChat() });
+    notFound(await call(f.owner, "GET", url(f.tripId)));
+    const put = await call(f.owner, "PUT", url(f.tripId), { name: "Solo", level: 1 });
+    evidence("owner PUT, switch off", put);
+    notFound(put);
+    assert.deepEqual((await tripRow(f.tripId)).assistant_names, ["Lumi", "לומי"]);
+    assert.deepEqual(Object.values(await levelsOf(f.tripId)), [3]);
+    // Switched on for THIS trip only: another trip with the switch off stays dark.
+    await setSwitch(f.otherTrip, false);
+    notFound(await call(f.otherOwner, "GET", url(f.otherTrip)));
+  });
+
+  // One fixture per attempt: the route admits ten writes a minute per user (tested last), so a loop of refusals gets a fresh owner each time.
+  const refusedWrite = async (payload: unknown) => {
+    const f = await fixture();
+    await openBinding(pool, { tripId: f.tripId, chatId: groupChat() });
+    const before = JSON.stringify([await tripRow(f.tripId), await levelsOf(f.tripId)]);
+    const r = await call(f.owner, "PUT", url(f.tripId), payload);
+    assert.equal(JSON.stringify([await tripRow(f.tripId), await levelsOf(f.tripId)]), before, `nothing written for ${JSON.stringify(payload)}`);
+    return r;
+  };
+
+  test("an invalid name is one fixed 400 sentence and NOTHING is written (the valid level beside it is not applied either)", async () => {
+    const cases: Array<[string, unknown]> = [
+      ["too short", "a"], ["too long", "x".repeat(41)], ["more than three names", "A1 / B2 / C3 / D4"], ["empty", "   "],
+      ["only separators", " / , / "], ["an @handle", "@kinerary_bot"], ["markup", "<b>Tal</b>"], ["a line break", "Tal\nBot"],
+      ["a control character", "Tal\u0007Bot"], ["a bidi override", "Lumi\u202eimuL"], ["a bidi isolate", "Lu\u2066mi"], ["a zero-width space", "Lu\u200bmi"],
+      ["not a string", 42], ["a list", ["Lumi"]], ["null", null],
+    ];
+    for (const [label, name] of cases) {
+      const r = await refusedWrite({ name, level: 1 });
+      evidence(`PUT name ${label}`, r);
+      assert.equal(r.statusCode, 400, `${label}: ${r.body}`);
+      assert.equal(r.json().error, "INVALID_COMPANION_NAME", label);
+      assert.match(r.json().message, /^[A-Z][^\n]+\.$/, `${label}: one plain sentence`);
+      assert.deepEqual(Object.keys(r.json()).sort(), ["error", "message"]);
+    }
+    const f = await fixture();
+    // exactly three names, at the limit, are fine; Hebrew, a hyphen, an apostrophe and a dot are ordinary names
+    assert.equal((await call(f.owner, "PUT", url(f.tripId), { name: "Ab / Cd / Ef" })).statusCode, 200);
+    assert.equal((await call(f.owner, "PUT", url(f.tripId), { name: "לומי-בוט / O'Lumi / Mr. Lu" })).statusCode, 200);
+  });
+
+  test("an invalid level is a 400 and nothing is written; a request with neither field, or no groups for a level, is refused with a sentence", async () => {
+    for (const level of [0, 4, -1, 1.5, "2", "high", null, true, [], {}]) {
+      const r = await refusedWrite({ name: "Solo", level });
+      assert.equal(r.statusCode, 400, `${JSON.stringify(level)}: ${r.body}`);
+      assert.equal(r.json().error, "INVALID_COMPANION_LEVEL");
+    }
+    evidence("PUT level 4", await refusedWrite({ level: 4 }));
+    const empty = await refusedWrite({});
+    assert.equal(empty.statusCode, 400);
+    assert.equal(empty.json().error, "INVALID_REQUEST");
+    assert.equal((await refusedWrite([1])).statusCode, 400);
+    // No group yet: a level has nothing to apply to, and the answer says so rather than doing nothing.
+    const f = await fixture();
+    const before = JSON.stringify([await tripRow(f.tripId), await levelsOf(f.tripId)]);
+    const none = await call(f.owner, "PUT", url(f.tripId), { name: "Solo", level: 2 });
+    evidence("PUT level with no groups", none);
+    assert.equal(none.statusCode, 409);
+    assert.equal(none.json().error, "NO_GROUPS");
+    assert.match(none.json().message, /group/i);
+    assert.equal(JSON.stringify([await tripRow(f.tripId), await levelsOf(f.tripId)]), before, "and the name beside it was not written either");
+  });
+
+  test("no response body ever carries a chat id, a group title, a user id or a number", async () => {
+    const f = await fixture();
+    const chat = groupChat();
+    await openBinding(pool, { tripId: f.tripId, chatId: chat, title: "The Cohen family trip" });
+    const bodies = [
+      (await call(f.owner, "GET", url(f.tripId))).body,
+      (await call(f.owner, "PUT", url(f.tripId), { level: 2, name: "Solo" })).body,
+      (await call(f.owner, "PUT", url(f.tripId), { name: "@" })).body,
+      (await call(f.organizer, "GET", url(f.tripId))).body,
+    ].join("\n");
+    for (const forbidden of [chat, chat.slice(1), "Cohen", f.ownerId, f.tripId, "telegram", "binding"]) assert.ok(!bodies.includes(forbidden), `${forbidden} must not be in a body`);
+    assert.deepEqual(Object.keys(JSON.parse(bodies.split("\n")[0]!)).sort(), ["effectiveLevel", "groups", "level", "name", "names"]);
+  });
+
+  test("ten writes a minute per user, then 429 with retry-after, before anything is written", async () => {
+    const f = await fixture();
+    for (let i = 0; i < 10; i += 1) assert.equal((await call(f.owner, "PUT", url(f.tripId), { name: `Name${i}` })).statusCode, 200);
+    const eleventh = await call(f.owner, "PUT", url(f.tripId), { name: "Eleventh" });
+    evidence("eleventh PUT in a minute", eleventh);
+    assert.equal(eleventh.statusCode, 429);
+    assert.equal(eleventh.headers["retry-after"], "60");
+    assert.deepEqual((await tripRow(f.tripId)).assistant_names, ["Name9"]);
+  });
+});
