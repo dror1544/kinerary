@@ -52,8 +52,8 @@ const externalRequests: Array<{ url: string; referer: string | undefined }> = []
 async function mockApi(page: Page, scope: "full" | "telegram" = "full", cover: Cover = "photo") {
   externalRequests.length = 0;
   // S5a: the companion, with a long name so the 375 px panel is tested at its worst; a PUT moves it the way the server would.
-  const companion: { name: string; names: string[]; level: 1 | 2 | 3; effectiveLevel: 1 | 2 | 3; groups: number } = {
-    name: "Lumi the very friendly travel companion", names: ["Lumi the very friendly travel companion", "לומי"], level: 3, effectiveLevel: 3, groups: 2,
+  const companion: { name: string; names: string[]; level: 1 | 2 | 3; effectiveLevel: 1 | 2 | 3; groups: number; platforms: { telegram: number; whatsapp: number } } = {
+    name: "Lumi the very friendly travel companion", names: ["Lumi the very friendly travel companion", "לומי"], level: 3, effectiveLevel: 3, groups: 3, platforms: { telegram: 1, whatsapp: 2 },
   };
   await page.route("https://images.example.test/**", async (route) => {
     externalRequests.push({ url: route.request().url(), referer: route.request().headers().referer });
@@ -179,6 +179,9 @@ test("the Companion panel at 375 px: the tile, the name field, the three levels 
   await expect(dialog).toBeFocused();
   await expect(dialog.getByText("Coming later")).toBeVisible();
   await expect(dialog.getByRole("textbox", { name: "Name" })).toHaveValue("Lumi the very friendly travel companion / לומי");
+  // S5a2: the count by app and the Telegram-only /proactive line wrap inside the panel
+  await expect(dialog.getByText("Applies to every group of this trip: 1 Telegram, 2 WhatsApp.")).toBeVisible();
+  await expect(dialog.getByText("A Telegram group's own /proactive command still changes that group alone.")).toBeVisible();
   await expectFits(page, "Companion panel");
   expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), "Companion panel scrolls sideways").toBe(true);
   for (const label of ["Waits to be called", "Follows the chat", "Joins in"]) {

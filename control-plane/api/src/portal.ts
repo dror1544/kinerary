@@ -4,6 +4,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type pg from "pg";
 import { OAuth2Client } from "google-auth-library";
 import { issueEnrollment, pausedInterviewSessionId, pausedInterviewSessionSql, replaceEnrollment } from "./enrollment.js";
+import { WHATSAPP_GROUP_CHAT_ID_SQL } from "./identity.js";
 import { ensureUnknownPasswordCredential, hashPassword, resolveOrCreateEmailAccount, verifyPasswordLogin } from "./password-identity.js";
 import type { Mailer } from "./mailer.js";
 import {
@@ -566,13 +567,15 @@ async function fetchTripCoverSource(deps: PortalDependencies, tripId: string): P
   }
 }
 
-// ── The Companion tile (x-dashboard-user-pages S5a): the companion's name and how it behaves in the trip's Telegram groups ──────
+// ── The Companion tile (x-dashboard-user-pages S5a, S5a2): the companion's name and how it behaves in the trip's groups ───────────
 // No state of its own and no column of its own: both settings exist already and the companion reads them on every message, so a
 // change is heard from the next message with no restart.
 //   name   `trips.assistant_names`, written ONLY through `setAssistantNames` (assistant-names.ts), the one home the router's `/name`
 //          command and the companion's `set_assistant_names` tool use. A rename replaces the list.
 //   level  `telegram_chat_bindings.proactive_level`, written ONLY through `setGroupProactiveLevel` (chat-router.ts), the function
-//          `/proactive` uses, one open Telegram GROUP binding at a time. A group's own `/proactive N` still sets that group alone.
+//          `/proactive` uses, one open GROUP binding at a time, Telegram AND WhatsApp (S5a2: the relay's group gate reads the level by
+//          chat id on both, and `setGroupProactiveLevel` filters by chat and trip, never by platform). A Telegram group's own
+//          `/proactive N` still sets that group alone; WhatsApp has no router command, so there the dashboard is the only door.
 // What is read here is what those functions do not give: which groups the trip has (a chat id is needed to call them). Chat ids stay
 // in this section; a response carries counts and levels only. The level the companion ACTS on is `groupProactiveLevel`'s answer
 // (it knows the trip's reply-capture opt-out), never a rule re-derived here.
@@ -585,9 +588,12 @@ interface CompanionSettings {
   level: CompanionLevel;
   /** What the router ACTS on, per `groupProactiveLevel` (a trip that turned reply capture off is level 1 whatever is stored). Null with no group. */
   effectiveLevel: CompanionLevel;
+  /** Every open group of the trip, both apps. */
   groups: number;
+  /** The same groups, by app. A count, never a chat id. */
+  platforms: { telegram: number; whatsapp: number };
 }
-const COMPANION_NO_GROUPS = "There is no group yet. Add the companion to a Telegram group first, then you can choose how it behaves there.";
+const COMPANION_NO_GROUPS = "There is no group yet. Add the companion to a Telegram or WhatsApp group first, then you can choose how it behaves there.";
 const COMPANION_INVALID_LEVEL = "Choose one of the three: waits to be called, follows the chat, or joins in.";
 const COMPANION_NAME_SENTENCES = {
   EMPTY: "Enter a name for the companion.",
@@ -602,15 +608,23 @@ const COMPANION_NAME_SENTENCES = {
  */
 const COMPANION_HIDDEN_CHARACTERS = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/u;
 
-/** The trip's open Telegram GROUP bindings (a negative chat id: the organizer's private chat has no group level), `listTelegramGroups`'s predicate. */
-async function companionGroups(db: pg.Pool, tripId: string): Promise<Array<{ chatId: string; level: ProactiveLevel }>> {
-  const result = await db.query<{ chat_id: string; level: number }>(
-    `SELECT chat_id, proactive_level AS level FROM control_plane.telegram_chat_bindings
-      WHERE trip_id = $1 AND platform = 'telegram' AND chat_id ~ '^-[0-9]+$' AND closed_at IS NULL
+type CompanionGroup = { chatId: string; level: ProactiveLevel; platform: "telegram" | "whatsapp" };
+
+/**
+ * The trip's open GROUP bindings, both apps: a Telegram group (a negative chat id: the organizer's private chat has no group level;
+ * `listTelegramGroups`'s predicate) and a WhatsApp group (`wa_<32 hex>@g`, the alias `listWhatsAppConnections` calls kind "group":
+ * its one-to-one chat is `@p`). Never a closed binding, a web room, or a chat of another trip. The WhatsApp `chat_id` is an alias, so
+ * a real address (`transport_address`) is never selected here.
+ */
+async function companionGroups(db: pg.Pool, tripId: string): Promise<CompanionGroup[]> {
+  const result = await db.query<{ chat_id: string; level: number; platform: "telegram" | "whatsapp" }>(
+    `SELECT chat_id, proactive_level AS level, platform FROM control_plane.telegram_chat_bindings
+      WHERE trip_id = $1 AND closed_at IS NULL
+        AND ((platform = 'telegram' AND chat_id ~ '^-[0-9]+$') OR (platform = 'whatsapp' AND chat_id ~ $2))
       ORDER BY created_at, id`,
-    [tripId],
+    [tripId, WHATSAPP_GROUP_CHAT_ID_SQL],
   );
-  return result.rows.flatMap((row) => (row.level === 1 || row.level === 2 || row.level === 3 ? [{ chatId: row.chat_id, level: row.level }] : []));
+  return result.rows.flatMap((row) => (row.level === 1 || row.level === 2 || row.level === 3 ? [{ chatId: row.chat_id, level: row.level, platform: row.platform }] : []));
 }
 
 const oneOrMixed = (levels: Array<ProactiveLevel | null>): CompanionLevel => {
@@ -623,7 +637,8 @@ async function readCompanionSettings(db: pg.Pool, tripId: string): Promise<Compa
   const names = trip.rows[0]?.assistant_names ?? [];
   const groups = await companionGroups(db, tripId);
   const acting = await Promise.all(groups.map((group) => groupProactiveLevel(db, group.chatId)));
-  return { name: names[0] ?? null, names, level: oneOrMixed(groups.map((group) => group.level)), effectiveLevel: oneOrMixed(acting), groups: groups.length };
+  const platforms = { telegram: groups.filter((group) => group.platform === "telegram").length, whatsapp: groups.filter((group) => group.platform === "whatsapp").length };
+  return { name: names[0] ?? null, names, level: oneOrMixed(groups.map((group) => group.level)), effectiveLevel: oneOrMixed(acting), groups: groups.length, platforms };
 }
 
 /** Validates a rename from the dashboard: a string, "Lumi / לומי" style. One plain sentence per refusal, never a code. */
@@ -634,7 +649,7 @@ function checkCompanionName(input: unknown): { ok: true; names: string[] } | { o
   return parsed.ok ? { ok: true, names: parsed.names } : { ok: false, sentence: COMPANION_NAME_SENTENCES[parsed.reason] };
 }
 
-/** Sets the level on every open Telegram group of the trip, one `setGroupProactiveLevel` call each. Returns what each group that actually moved had before. */
+/** Sets the level on every open group of the trip (Telegram and WhatsApp), one `setGroupProactiveLevel` call each. Returns what each group that actually moved had before. */
 async function setCompanionLevel(db: pg.Pool, tripId: string, level: ProactiveLevel): Promise<ProactiveLevel[]> {
   const moved: ProactiveLevel[] = [];
   for (const group of await companionGroups(db, tripId)) {
@@ -2108,7 +2123,7 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     });
   });
 
-  // THE COMPANION TILE (x-dashboard-user-pages S5a): the companion's name and how it behaves in the trip's Telegram groups. Both live
+  // THE COMPANION TILE (x-dashboard-user-pages S5a, S5a2): the companion's name and how it behaves in the trip's groups, Telegram and WhatsApp. Both live
   // where the companion already reads them on every message (see "The Companion tile" above), so a change is heard from the next message.
   // READ is the cover routes' gate (an owner or organizer with dashboard access, a full or a Telegram-minted session; policy "trip");
   // WRITE is #690's (the trip's OWNER on a full session; policy "account"; ten a minute per user). Both answer 404 BEFORE anything is

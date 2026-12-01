@@ -20,8 +20,8 @@ const live = {
   permissions: { role: "owner", dashboard: true, runtime: true, invite: true, requestProvisioning: true },
   ui: { dashboardV2: true },
 };
-type Companion = { name: string | null; names: string[]; level: 1 | 2 | 3 | "mixed" | null; effectiveLevel: 1 | 2 | 3 | "mixed" | null; groups: number };
-const lumi: Companion = { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 3, groups: 1 };
+type Companion = { name: string | null; names: string[]; level: 1 | 2 | 3 | "mixed" | null; effectiveLevel: 1 | 2 | 3 | "mixed" | null; groups: number; platforms: { telegram: number; whatsapp: number } };
+const lumi: Companion = { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 3, groups: 1, platforms: { telegram: 1, whatsapp: 0 } };
 
 type Handler = (path: string, init?: RequestInit) => Response | undefined;
 function mount(opts: { companion?: Companion | Response; scope?: "full" | "telegram"; trip?: Record<string, unknown>; handler?: Handler } = {}) {
@@ -60,9 +60,9 @@ describe("the Companion tile", () => {
   it.each([
     [{ ...lumi, level: 2, effectiveLevel: 2 }, /Lumi · Follows the chat/],
     [{ ...lumi, level: 1, effectiveLevel: 1 }, /Lumi · Waits to be called/],
-    [{ ...lumi, level: "mixed", effectiveLevel: "mixed", groups: 2 }, /Lumi · 2 groups, mixed/],
-    [{ ...lumi, level: null, effectiveLevel: null, groups: 0 }, /Lumi · Not in a group yet/],
-    [{ name: null, names: [], level: null, effectiveLevel: null, groups: 0 }, /Not named yet · Not in a group yet/],
+    [{ ...lumi, level: "mixed", effectiveLevel: "mixed", groups: 2, platforms: { telegram: 1, whatsapp: 1 } }, /Lumi · 2 groups, mixed/],
+    [{ ...lumi, level: null, effectiveLevel: null, groups: 0, platforms: { telegram: 0, whatsapp: 0 } }, /Lumi · Not in a group yet/],
+    [{ name: null, names: [], level: null, effectiveLevel: null, groups: 0, platforms: { telegram: 0, whatsapp: 0 } }, /Not named yet · Not in a group yet/],
   ] as const)("the tile line for %j", async (companion, line) => {
     mount({ companion: companion as Companion });
     expect(await screen.findByRole("button", { name: line })).toBeInTheDocument();
@@ -124,7 +124,10 @@ describe("the Companion panel", () => {
     expect(within(dialog).getByText("Coming later")).toBeInTheDocument();
     for (const label of ["Waits to be called", "Follows the chat", "Joins in"]) expect(within(dialog).getByRole("button", { name: label })).toBeInTheDocument();
     expect(within(dialog).getByRole("button", { name: "Joins in" })).toHaveAttribute("aria-pressed", "true");
-    expect(within(dialog).getByText(/covers Telegram groups/)).toBeInTheDocument();
+    // S5a2: the level covers the trip's groups in both apps; the old "covers Telegram groups" line is gone
+    expect(within(dialog).queryByText(/covers Telegram groups/)).toBeNull();
+    expect(within(dialog).getByText("Applies to every group of this trip: 1 Telegram.")).toBeInTheDocument();
+    expect(within(dialog).getByText("A Telegram group's own /proactive command still changes that group alone.")).toBeInTheDocument();
     // none of S5b's controls
     expect(within(dialog).queryByText(/tone|language|morning/i)).toBeNull();
     fireEvent.keyDown(document, { key: "Escape" });
@@ -170,8 +173,8 @@ describe("the Companion panel", () => {
 
   it("mixed groups: no level is pressed, the panel says so, and choosing one sets them all", async () => {
     mount({
-      companion: { ...lumi, level: "mixed", effectiveLevel: "mixed", groups: 2 },
-      handler: (path, init) => (path.endsWith("/companion") && init?.method === "PUT" ? json({ ...lumi, level: 2, effectiveLevel: 2, groups: 2 }) : undefined),
+      companion: { ...lumi, level: "mixed", effectiveLevel: "mixed", groups: 2, platforms: { telegram: 1, whatsapp: 1 } },
+      handler: (path, init) => (path.endsWith("/companion") && init?.method === "PUT" ? json({ ...lumi, level: 2, effectiveLevel: 2, groups: 2, platforms: { telegram: 1, whatsapp: 1 } }) : undefined),
     });
     const { dialog } = await openPanel();
     await within(dialog).findByRole("button", { name: "Follows the chat" });
@@ -182,10 +185,40 @@ describe("the Companion panel", () => {
   });
 
   it("with no group there is one line and no level control", async () => {
-    mount({ companion: { ...lumi, level: null, effectiveLevel: null, groups: 0 } });
+    mount({ companion: { ...lumi, level: null, effectiveLevel: null, groups: 0, platforms: { telegram: 0, whatsapp: 0 } } });
     const { dialog } = await openPanel();
-    expect(await within(dialog).findByText(/not in a Telegram group yet/)).toBeInTheDocument();
+    expect(await within(dialog).findByText("The companion is not in a group yet. Once it is, you can choose here how it behaves there.")).toBeInTheDocument();
     expect(within(dialog).queryByRole("button", { name: "Joins in" })).toBeNull();
+    expect(within(dialog).queryByText(/Applies to every group/)).toBeNull();
+    expect(within(dialog).queryByText(/\/proactive/)).toBeNull();
+  });
+
+  it.each([
+    [{ telegram: 1, whatsapp: 2 }, "Applies to every group of this trip: 1 Telegram, 2 WhatsApp.", true],
+    [{ telegram: 3, whatsapp: 1 }, "Applies to every group of this trip: 3 Telegram, 1 WhatsApp.", true],
+    [{ telegram: 0, whatsapp: 2 }, "Applies to every group of this trip: 2 WhatsApp.", false],
+    [{ telegram: 1, whatsapp: 0 }, "Applies to every group of this trip: 1 Telegram.", true],
+  ] as const)("S5a2: the groups by app %j: '%s'; the /proactive sentence only when a Telegram group exists (WhatsApp has no such command)", async (platforms, line, proactive) => {
+    mount({ companion: { ...lumi, groups: platforms.telegram + platforms.whatsapp, platforms } });
+    const { dialog } = await openPanel();
+    expect(await within(dialog).findByText(line)).toBeInTheDocument();
+    if (proactive) expect(within(dialog).getByText("A Telegram group's own /proactive command still changes that group alone.")).toBeInTheDocument();
+    else expect(within(dialog).queryByText(/\/proactive/)).toBeNull();
+    expect(within(dialog).queryByText(/covers Telegram groups/)).toBeNull();
+  });
+
+  it("S5a2: a level chosen with groups in both apps is sent as the one level; the panel reads what the server answers back", async () => {
+    const both = { ...lumi, groups: 3, platforms: { telegram: 1, whatsapp: 2 } };
+    const calls = mount({
+      companion: both,
+      handler: (path, init) => (path.endsWith("/companion") && init?.method === "PUT" ? json({ ...both, level: 1, effectiveLevel: 1 }) : undefined),
+    });
+    const { dialog } = await openPanel();
+    fireEvent.click(await within(dialog).findByRole("button", { name: "Waits to be called" }));
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Waits to be called" })).toHaveAttribute("aria-pressed", "true"));
+    const put = calls.find((call) => call.method === "PUT");
+    expect(JSON.parse(put!.body!)).toEqual({ level: 1 });
+    expect(within(dialog).getByText("Applies to every group of this trip: 1 Telegram, 2 WhatsApp.")).toBeInTheDocument();
   });
 
   it("the level buttons are real buttons, one pressed, each at least 44 px tall by the stylesheet", async () => {
@@ -225,8 +258,8 @@ describe("the Companion panel", () => {
 
   it("reply capture off: a saved level is NOT confirmed as used, the panel says it has no effect for now, and mixed groups can still be set", async () => {
     mount({
-      companion: { ...lumi, level: "mixed", effectiveLevel: 1, groups: 2 },
-      handler: (path, init) => (path.endsWith("/companion") && init?.method === "PUT" ? json({ ...lumi, level: 2, effectiveLevel: 1, groups: 2 }) : undefined),
+      companion: { ...lumi, level: "mixed", effectiveLevel: 1, groups: 2, platforms: { telegram: 1, whatsapp: 1 } },
+      handler: (path, init) => (path.endsWith("/companion") && init?.method === "PUT" ? json({ ...lumi, level: 2, effectiveLevel: 1, groups: 2, platforms: { telegram: 1, whatsapp: 1 } }) : undefined),
     });
     const { dialog } = await openPanel();
     const waits = await within(dialog).findByRole("button", { name: "Waits to be called" });

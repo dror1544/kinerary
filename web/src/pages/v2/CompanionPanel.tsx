@@ -5,7 +5,7 @@ import { ApiError, getCompanion, setCompanion, type Companion, type CompanionLev
 
 /**
  * The Companion tile and its panel (docs/specs/sprint-9/x-dashboard-user-pages.md, S5a): the companion's name, and how it behaves in
- * the trip's Telegram groups. The server owns both (the same stores `/name` and `/proactive` write), so nothing here is optimistic:
+ * the trip's groups, Telegram and WhatsApp. The server owns both (the same stores `/name` and `/proactive` write), so nothing here is optimistic:
  * a control moves only when the server answers, and what it answers is what the companion will do from its next message.
  */
 export const COMPANION_KEY = (tripId: string) => ["companion", tripId];
@@ -22,6 +22,11 @@ export function companionState(companion: Companion): string {
   if (companion.groups === 0 || companion.effectiveLevel === null) return "Not in a group yet";
   if (companion.effectiveLevel === "mixed") return `${companion.groups} groups, mixed`;
   return levelLabel(companion.effectiveLevel);
+}
+
+/** "1 Telegram, 2 WhatsApp": the groups by app, an app with none left out. */
+export function groupsByApp(platforms: Companion["platforms"]): string {
+  return [platforms.telegram > 0 ? `${platforms.telegram} Telegram` : "", platforms.whatsapp > 0 ? `${platforms.whatsapp} WhatsApp` : ""].filter(Boolean).join(", ");
 }
 
 /** One plain sentence for any failure. The server's own words are kept only for the three answers it wrote for a person. */
@@ -99,7 +104,7 @@ export function CompanionPanel({ tripId, owner }: { tripId: string; owner: boole
       <div className="v2-companion-level" role="group" aria-labelledby={`companion-level-${tripId}`}>
         <strong id={`companion-level-${tripId}`}>In groups, {name}</strong>
         {companion.groups === 0
-          ? <p className="subtle">The companion is not in a Telegram group yet. Once it is, you can choose here how it behaves there.</p>
+          ? <p className="subtle">The companion is not in a group yet. Once it is, you can choose here how it behaves there.</p>
           : (
             <>
               <div className="v2-segmented">
@@ -118,7 +123,13 @@ export function CompanionPanel({ tripId, owner }: { tripId: string; owner: boole
               {held && <p className="notice" role="status">This trip is set so the companion answers only when it is called, so the choice you made for groups has no effect for now.</p>}
             </>
           )}
-        <p className="subtle">This covers Telegram groups. A group's own /proactive command still changes that group alone.</p>
+        {companion.groups > 0 && (
+          <>
+            <p className="subtle">{`Applies to every group of this trip: ${groupsByApp(companion.platforms)}.`}</p>
+            {/* WhatsApp has no router command, so /proactive is a Telegram group's alone: say it only when there is one. */}
+            {companion.platforms.telegram > 0 && <p className="subtle">A Telegram group's own /proactive command still changes that group alone.</p>}
+          </>
+        )}
       </div>
 
       {readOnly && <p className="notice" role="status">Only the trip's owner can change this.</p>}
