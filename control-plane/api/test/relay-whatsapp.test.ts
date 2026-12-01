@@ -329,6 +329,24 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
     } finally { await done(); }
   });
 
+  test("/name does not exist on WhatsApp (2026-12-01): dropped as a command, in a DM and in a group, and the names do not move", async () => {
+    // The Telegram `/name <new>` is the trip's owner and organizers only (dispatch.ts). On WhatsApp there is no router command to
+    // gate: this pins that, so that adding one later has to bring its own organizer proof with it.
+    const { relay, trip, gateway, done } = await scene();
+    try {
+      await bindPrivate(pool, trip, ALICE);
+      await bindGroup(pool, trip, NEW_GROUP);
+      const names = async () => (await pool.query("SELECT assistant_names FROM control_plane.trips WHERE id = $1", [trip.tripId])).rows[0].assistant_names;
+      const before = await names();
+      relay.fake.control.message({ chatId: ALICE, senderId: ALICE, text: "/name the", messageId: "WAR1" });
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: BOB, senderName: "Bob", text: "/name the", messageId: "WAR2" });
+      await relay.until("whatsapp.inbound_dropped", { reason: "COMMAND" }, 2);
+      assert.equal(gateway.inbound().length, 0);
+      assert.deepEqual(relay.fake.control.sent(), []);
+      assert.deepEqual(await names(), before);
+    } finally { await done(); }
+  });
+
   test("a request to start fresh (2026-11-28): /new and its plain words reach the companion as a bare /new; a group's only when addressed; every other command is still dropped", async () => {
     const { relay, trip, gateway, done } = await scene();
     try {

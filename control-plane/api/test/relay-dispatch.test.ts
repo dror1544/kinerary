@@ -396,7 +396,7 @@ describe("dispatchUpdate — the branch table", () => {
     });
   });
 
-  test("/name renames the assistant — and the router hears the new name", { skip: SKIP }, async () => {
+  test("/name renames the assistant (organizer) — and the router hears the new name", { skip: SKIP }, async () => {
     // 2026-09-13: a family renamed their assistant in the group, it agreed, and
     // every message that used the new name was dropped as NOT_ADDRESSED — the
     // router only listens for `trips.assistant_names`, and nothing could change
@@ -404,6 +404,7 @@ describe("dispatchUpdate — the branch table", () => {
     await withFixture(async (fix) => {
       const group = "-1002000444";
       await bindCompanion(fix, group, "companion-japan");
+      await makeOrganizer(fix); // msg() sends from 777; /name <new> is for the trip's owner and organizers (2026-12-01)
       await fix.pool.query(
         "UPDATE control_plane.trips SET assistant_names = $2, companion_intro = $3::jsonb WHERE id = $1",
         [fix.tripId, ["מרגולין"], JSON.stringify({ assistant_name: "מרגולין", language: "he" })],
@@ -450,6 +451,7 @@ describe("dispatchUpdate — the branch table", () => {
   test("a name nobody could type is refused, and the names stay as they were", { skip: SKIP }, async () => {
     await withFixture(async (fix) => {
       await bindCompanion(fix, "700000612", "companion-japan");
+      await makeOrganizer(fix);
       await fix.pool.query(
         "UPDATE control_plane.trips SET assistant_names = $2, companion_intro = $3::jsonb WHERE id = $1",
         [fix.tripId, ["Rio"], JSON.stringify({ assistant_name: "Rio", language: "en" })],
