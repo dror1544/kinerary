@@ -130,6 +130,8 @@ export const PORTAL_SCOPE_POLICY: Readonly<Record<string, RouteScope>> = Object.
   // The trip page's cover photo (x-dashboard-user-pages S2): a read, like the page it dresses, so a Telegram-minted session may
   // fetch it for a trip in its scope; the handler's own gate (organizer-side with dashboard access, switch on) decides the rest.
   "GET /v1/trips/:id/cover": "trip",
+  // Where the cover photo is when none was uploaded (S2b): an address the browser loads, read like the cover.
+  "GET /v1/trips/:id/cover-source": "trip",
   "GET /v1/trips/:id/interview-link": "trip",
   // These three MINT a way into the account: an interview link or a Telegram link redeemed by
   // another Telegram account becomes a link of its own, one that outlives the Unlink of the

@@ -26,13 +26,14 @@ const live = {
 };
 
 type Handler = (path: string) => Response | Promise<Response> | undefined;
-function mount(opts: { trip?: Record<string, unknown>; cover?: Handler } = {}) {
+function mount(opts: { trip?: Record<string, unknown>; cover?: Handler; source?: Handler } = {}) {
   const trip = opts.trip ?? live;
   const calls: string[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: unknown) => {
     const path = String(input);
     calls.push(path);
     if (path.endsWith("/cover")) return (await opts.cover?.(path)) ?? json({ error: "NOT_FOUND" }, 404);
+    if (path.endsWith("/cover-source")) return (await opts.source?.(path)) ?? json({ error: "NOT_FOUND" }, 404);
     if (path === "/v1/me") return json({ id: "user_1", displayName: "Dana", scope: "full" });
     if (path === "/v1/trips") return json({ trips: [trip] });
     if (path === `/v1/trips/${String(trip.id)}`) return json(trip);
@@ -198,5 +199,109 @@ describe("Change photo", () => {
     mount({ trip: { ...live, permissions: { ...live.permissions, role: "member" } } });
     await screen.findByRole("heading", { level: 1, name: "Alsace Christmas markets" });
     expect(screen.queryByRole("link", { name: "Change photo" })).toBeNull();
+  });
+});
+
+// ── S2b: no uploaded hero, so the photo the trip site itself shows (AC-6b) ────────────────────────────────────────────
+const EXTERNAL = "https://images.example.test/photo.jpg?w=2400&q=80&auto=format&fit=crop";
+describe("the trip header's cover, falling back to the site's own photo (AC-6b)", () => {
+  it("an uploaded hero still wins: the address is never even asked for", async () => {
+    const calls = mount({ cover: () => png(), source: () => json({ url: EXTERNAL }) });
+    const image = await waitFor(() => { const found = document.querySelector("img.v2-trip-cover"); expect(found).not.toBeNull(); return found as HTMLImageElement; });
+    expect(image.getAttribute("src")).toBe("blob:cover-1");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(calls.filter((path) => path.endsWith("/cover-source"))).toEqual([]);
+  });
+
+  it("cover 404 and an address: the browser loads that address as the header image (no referrer, async decode, default focal point, decorative alt)", async () => {
+    const calls = mount({ source: () => json({ url: EXTERNAL }) });
+    const head = await header();
+    const image = await waitFor(() => { const found = head.querySelector("img.v2-trip-cover"); expect(found).not.toBeNull(); return found as HTMLImageElement; });
+    expect(image.getAttribute("src")).toBe(EXTERNAL);
+    expect(image.getAttribute("referrerpolicy")).toBe("no-referrer");
+    expect(image.getAttribute("decoding")).toBe("async");
+    expect(image.getAttribute("crossorigin")).toBeNull();
+    expect(image.getAttribute("alt")).toBe("");
+    expect(image.style.objectPosition).toBe("50% 45%");
+    expect(head.className).toContain("has-cover");
+    expect(calls.indexOf(`/v1/trips/${live.id}/cover`)).toBeLessThan(calls.indexOf(`/v1/trips/${live.id}/cover-source`));
+    expect(created).toHaveLength(0);
+  });
+
+  it("cover 404 and no address (404): the plain band, no image and no error text", async () => {
+    const calls = mount();
+    const head = await header();
+    await waitFor(() => expect(calls.some((path) => path.endsWith("/cover-source"))).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(head.querySelector("img")).toBeNull();
+    expect(head.className).not.toContain("has-cover");
+    expect(document.body.textContent ?? "").not.toMatch(/NOT_FOUND|NO_COVER|couldn.t load the photo|error/i);
+  });
+
+  it("an external photo that fails to load is dropped for the plain band, and nothing is revoked (an address is not an object URL)", async () => {
+    mount({ source: () => json({ url: EXTERNAL }) });
+    const image = await waitFor(() => { const found = document.querySelector("img.v2-trip-cover"); expect(found).not.toBeNull(); return found as HTMLImageElement; });
+    fireEvent.error(image);
+    await waitFor(() => expect(document.querySelector("img.v2-trip-cover")).toBeNull());
+    expect((await header()).className).not.toContain("has-cover");
+    expect(revoked).toEqual([]);
+  });
+
+  // The SAME table as the trip site's, the gateway's and the portal's tests: this page is the last wall.
+  it.each([
+    ["http", "http://images.example.test/a.jpg"],
+    ["credentials", "https://user:pass@images.example.test/a.jpg"],
+    ["an explicit port", "https://images.example.test:8443/a.jpg"],
+    ["the default port written out", "https://images.example.test:443/a.jpg"],
+    ["an IPv4 literal", "https://203.0.113.9/a.jpg"],
+    ["an integer address", "https://2130706433/a.jpg"],
+    ["a hex address", "https://0x7f.1/a.jpg"],
+    ["an IPv6 literal", "https://[::1]/a.jpg"],
+    ["a .lan name", "https://nas.lan/a.jpg"],
+    ["a .local name", "https://printer.local/a.jpg"],
+    ["an .internal name", "https://photos.internal/a.jpg"],
+    ["a name with no dot", "https://intranet/a.jpg"],
+    ["a percent-encoded host", "https://images.exampl%65.test/a.jpg"],
+    ["a trailing-dot host", "https://images.example.test./a.jpg"],
+    ["data:", "data:image/png;base64,iVBORw0KGgo="],
+    ["javascript:", "javascript:alert(1)"],
+    ["a protocol-relative address", "//images.example.test/a.jpg"],
+    ["a site-relative path", "/media/hero.jpg"],
+    ["over 2048 characters", `https://images.example.test/${"a".repeat(2048)}.jpg`],
+    ["a tab inside", "https://images.exam\tple.test/a.jpg"],
+    ["a newline inside", "https://images.example.test/a\n.jpg"],
+    ["a space inside", "https://images.example.test/a b.jpg"],
+    ["a backslash", "https://images.example.test\\@evil.test/a.jpg"],
+    ["an upper-case host (not the parsed form)", "https://Images.Example.TEST/a.jpg"],
+    ["not a string", 42],
+  ])("a bad address reaching the page (%s) is not drawn: the plain band", async (_name, bad) => {
+    const calls = mount({ source: () => json({ url: bad }) });
+    const head = await header();
+    await waitFor(() => expect(calls.some((path) => path.endsWith("/cover-source"))).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(head.querySelector("img")).toBeNull();
+    expect(head.className).not.toContain("has-cover");
+  });
+
+  it.each([
+    ["the request fails outright", () => Promise.reject(new TypeError("network down"))],
+    ["the server errors (500)", () => json({ error: "INTERNAL" }, 500)],
+    ["the answer is not an image", () => new Response("<html>nope</html>", { status: 200, headers: { "content-type": "text/html" } })],
+  ])("when %s the address is NOT asked for (only a 404 opens the fallback), and the header is the plain band", async (_name, cover) => {
+    const calls = mount({ cover: cover as Handler, source: () => json({ url: EXTERNAL }) });
+    const head = await header();
+    await waitFor(() => expect(calls.some((path) => path.endsWith("/cover"))).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(calls.filter((path) => path.endsWith("/cover-source"))).toEqual([]);
+    expect(head.querySelector("img")).toBeNull();
+    expect(head.className).not.toContain("has-cover");
+  });
+
+  it("switch off: neither the cover nor its address is requested", async () => {
+    const calls = mount({ trip: { ...live, ui: { dashboardV2: false } }, source: () => json({ url: EXTERNAL }) });
+    expect(await screen.findByRole("heading", { name: "Alsace Christmas markets" })).toBeInTheDocument();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(calls.filter((path) => path.includes("/cover"))).toEqual([]);
+    expect(document.querySelector("img.v2-trip-cover")).toBeNull();
   });
 });
