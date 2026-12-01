@@ -98,6 +98,19 @@ export function TripPhotoLibrary({ trip }: { trip: TripSummary }) {
                 {owner ? <>Connect one, or reconnect it, under Photo library on <Link to="/trips">My trips</Link>.</> : <>The trip owner connects a library on My trips.</>}
               </p>
             )}
+          {data.library && data.switchEnabled && (() => {
+            // Who receives the copies (#699 L5, amended 2026-12-01): said here, to the organizer, before and after switching on; the bot tells the group nothing.
+            // The owner's name is the server's `ownerName` (the owner's display name, as the trip's member list shows it); the owner themself is told "your".
+            const whose = owner ? "your" : data.library.ownerName ? `${data.library.ownerName}'s` : "the trip owner's";
+            const where = data.library.service === "immich" ? "in albums named after this trip, one for each stop" : "in an album named after this trip";
+            return (
+              <p className="trip-photo-notice">
+                {data.syncEnabled ? "Photos added to this trip are copied to " : "If you switch this on, photos added to this trip will be copied to "}
+                {whose} {serviceName(data.library.service)} library, {where}.
+                {" "}An organizer can switch this off at any time. Only {whose} library receives copies.
+              </p>
+            );
+          })()}
           <p id={`photo-library-note-${trip.id}`} className="subtle">
             Only photos saved from the moment it is on are copied; earlier photos are not. Kinerary never deletes anything in the library.
             {data.library && !owner && " This library is the trip owner's, not yours: you can switch copying off or on for this trip, nothing more."}
