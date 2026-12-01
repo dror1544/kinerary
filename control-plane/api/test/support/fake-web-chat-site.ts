@@ -233,11 +233,14 @@ export class FakeWebChatSite {
     const wait = Number(url.searchParams.get("wait") ?? 0);
     const deadline = Date.now() + wait * 1000;
     let done = false;
-    const check = () => {
+    // `expired` is the hold's own timer firing. A Node timer can run a millisecond before Date.now() reaches the deadline it was
+    // set from, so comparing the clock alone left a poll hanging with no timer left to end it (a rare CI failure in
+    // "a site built before the chat ..."). The timer firing IS the deadline.
+    const check = (expired = false) => {
       if (done) return;
       this.sweep();
       const rows = this.rows.filter((r) => r.author_kind === "member" && r.seq > after).slice(0, 50);
-      if (rows.length || Date.now() >= deadline) {
+      if (rows.length || expired === true || Date.now() >= deadline) {
         done = true; this.waiters.delete(check);
         if (this.misbehave(finish, res, record)) return;
         const messages = rows.map((r) => ({
@@ -252,6 +255,6 @@ export class FakeWebChatSite {
     // A site that is misbehaving does not hold the poll: it answers at once, as a broken one would.
     if (this.pendingMisbehaviour || !this.featureOn) { done = true; this.misbehave(finish, res, record); return; }
     check();
-    if (!done) { this.waiters.add(check); const t = setTimeout(check, Math.max(0, deadline - Date.now())); t.unref?.(); }
+    if (!done) { this.waiters.add(check); const t = setTimeout(() => check(true), Math.max(0, deadline - Date.now())); t.unref?.(); }
   }
 }

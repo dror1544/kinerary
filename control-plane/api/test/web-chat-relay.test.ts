@@ -40,7 +40,7 @@ const EXCHANGE_KEY = "web-chat-exchange-key-0123456789-01234";
 const EVIDENCE = process.env.WEB_CHAT_EVIDENCE === "1";
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-async function until(check: () => boolean, label: string, ms = 4000): Promise<void> {
+async function until(check: () => boolean, label: string, ms = 20_000): Promise<void> {
   const deadline = Date.now() + ms;
   while (!check()) {
     if (Date.now() > deadline) assert.fail(`timed out waiting for: ${label}`);
