@@ -19,7 +19,7 @@ import { removeMember } from "./member-removal.js";
 import { issueChatBindingCode, listWhatsAppConnections, removeWhatsAppConnection, tripEntitlement, WHATSAPP_SWITCH } from "./chat-binding-codes.js";
 import { featureEnabled } from "./feature-switches.js";
 import { groupAddUrl } from "./companion-intro.js";
-import { parseAssistantNames, setAssistantNames } from "./assistant-names.js";
+import { getRenamePolicy, isRenamePolicy, parseAssistantNames, setAssistantNames, setRenamePolicy, type RenamePolicy } from "./assistant-names.js";
 import { groupProactiveLevel, setGroupProactiveLevel, type ProactiveLevel } from "./chat-router.js";
 import { leaveClosedTelegramGroup, listTelegramGroups, ownerHasLiveTelegramLink, removeTelegramGroup } from "./telegram-group-codes.js";
 import { structuredLog } from "./redaction.js";
@@ -568,14 +568,16 @@ async function fetchTripCoverSource(deps: PortalDependencies, tripId: string): P
 }
 
 // ── The Companion tile (x-dashboard-user-pages S5a, S5a2): the companion's name and how it behaves in the trip's groups ───────────
-// No state of its own and no column of its own: both settings exist already and the companion reads them on every message, so a
-// change is heard from the next message with no restart.
+// No state of its own: the settings exist already (the rename policy's column arrived with it, 2026-12-01) and the companion reads
+// them on every message, so a change is heard from the next message with no restart.
 //   name   `trips.assistant_names`, written ONLY through `setAssistantNames` (assistant-names.ts), the one home the router's `/name`
 //          command and the companion's `set_assistant_names` tool use. A rename replaces the list.
 //   level  `telegram_chat_bindings.proactive_level`, written ONLY through `setGroupProactiveLevel` (chat-router.ts), the function
 //          `/proactive` uses, one open GROUP binding at a time, Telegram AND WhatsApp (S5a2: the relay's group gate reads the level by
 //          chat id on both, and `setGroupProactiveLevel` filters by chat and trip, never by platform). A Telegram group's own
 //          `/proactive N` still sets that group alone; WhatsApp has no router command, so there the dashboard is the only door.
+//   renamePolicy  `trips.companion_rename_policy`, who may rename the companion with `/name`: "organizers" (default) or "everyone".
+//          Written ONLY through `setRenamePolicy` (assistant-names.ts), read by the relay's `/name` through `getRenamePolicy`.
 // What is read here is what those functions do not give: which groups the trip has (a chat id is needed to call them). Chat ids stay
 // in this section; a response carries counts and levels only. The level the companion ACTS on is `groupProactiveLevel`'s answer
 // (it knows the trip's reply-capture opt-out), never a rule re-derived here.
@@ -590,11 +592,14 @@ interface CompanionSettings {
   effectiveLevel: CompanionLevel;
   /** Every open group of the trip, both apps. */
   groups: number;
+  /** Who may rename the companion with `/name` on this trip. */
+  renamePolicy: RenamePolicy;
   /** The same groups, by app. A count, never a chat id. */
   platforms: { telegram: number; whatsapp: number };
 }
 const COMPANION_NO_GROUPS = "There is no group yet. Add the companion to a Telegram or WhatsApp group first, then you can choose how it behaves there.";
 const COMPANION_INVALID_LEVEL = "Choose one of the three: waits to be called, follows the chat, or joins in.";
+const COMPANION_INVALID_RENAME_POLICY = "Choose who may rename the companion: organizers only, or everyone.";
 const COMPANION_NAME_SENTENCES = {
   EMPTY: "Enter a name for the companion.",
   TOO_MANY: "Use up to 3 names, separated by a slash.",
@@ -638,7 +643,8 @@ async function readCompanionSettings(db: pg.Pool, tripId: string): Promise<Compa
   const groups = await companionGroups(db, tripId);
   const acting = await Promise.all(groups.map((group) => groupProactiveLevel(db, group.chatId)));
   const platforms = { telegram: groups.filter((group) => group.platform === "telegram").length, whatsapp: groups.filter((group) => group.platform === "whatsapp").length };
-  return { name: names[0] ?? null, names, level: oneOrMixed(groups.map((group) => group.level)), effectiveLevel: oneOrMixed(acting), groups: groups.length, platforms };
+  const renamePolicy = await getRenamePolicy(db, tripId);
+  return { name: names[0] ?? null, names, level: oneOrMixed(groups.map((group) => group.level)), effectiveLevel: oneOrMixed(acting), groups: groups.length, platforms, renamePolicy };
 }
 
 /** Validates a rename from the dashboard: a string, "Lumi / לומי" style. One plain sentence per refusal, never a code. */
@@ -2159,8 +2165,8 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       // 2. Everything validated BEFORE anything is written, so a bad level never leaves a half-applied rename.
       const body = request.body;
       if (!body || typeof body !== "object" || Array.isArray(body)) return reply.code(400).send({ error: "INVALID_REQUEST" });
-      const { name, level } = body as { name?: unknown; level?: unknown };
-      if (name === undefined && level === undefined) return reply.code(400).send({ error: "INVALID_REQUEST" });
+      const { name, level, renamePolicy } = body as { name?: unknown; level?: unknown; renamePolicy?: unknown };
+      if (name === undefined && level === undefined && renamePolicy === undefined) return reply.code(400).send({ error: "INVALID_REQUEST" });
       let names: string[] | null = null;
       if (name !== undefined) {
         const checked = checkCompanionName(name);
@@ -2170,11 +2176,24 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       if (level !== undefined && level !== 1 && level !== 2 && level !== 3) {
         return reply.code(400).send({ error: "INVALID_COMPANION_LEVEL", message: COMPANION_INVALID_LEVEL });
       }
+      // Exactly one of the two literal strings; a null, a list, a number or a near miss ("Everyone") is refused, never coerced.
+      if (renamePolicy !== undefined && !isRenamePolicy(renamePolicy)) {
+        return reply.code(400).send({ error: "INVALID_COMPANION_RENAME_POLICY", message: COMPANION_INVALID_RENAME_POLICY });
+      }
       if (level !== undefined && (await companionGroups(deps.db, tripId)).length === 0) {
         return reply.code(409).send({ error: "NO_GROUPS", message: COMPANION_NO_GROUPS });
       }
-      // 3. The writes: the same two functions `/name` and `/proactive` call.
+      // 3. The writes: the same functions `/name` and `/proactive` call (and one for the rename policy, which `/name` reads).
       if (names && (await setAssistantNames(deps.db, tripId, names)) === null) return reply.code(404).send({ error: "NOT_FOUND" });
+      if (renamePolicy !== undefined) {
+        const previous = await setRenamePolicy(deps.db, tripId, renamePolicy);
+        if (previous === null) return reply.code(404).send({ error: "NOT_FOUND" });
+        // Logged when it MOVED, with the new value only: no chat id, no name, no user.
+        if (previous !== renamePolicy) {
+          const log = deps.emailAuthLog ?? ((line: string) => process.stderr.write(`${line}\n`));
+          log(structuredLog("info", "trip_bot.rename_policy_changed", { via: "dashboard", rename_policy: renamePolicy }));
+        }
+      }
       if (level !== undefined) {
         const log = deps.emailAuthLog ?? ((line: string) => process.stderr.write(`${line}\n`));
         // The portal has no analytics emitter (it lives in the relay's queue), so the change is logged the way `/proactive` logs it

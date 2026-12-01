@@ -78,6 +78,49 @@ export async function getAssistantNames(db: pg.Pool, tripId: string): Promise<st
 }
 
 /**
+ * Who may rename the companion on a trip (`trips.companion_rename_policy`, Dror 2026-12-01): `organizers` (the trip's owner and
+ * organizers, the default) or `everyone` (anyone in a bound chat). The relay's `/name` reads it and the dashboard's Companion
+ * panel writes it, both here, so there is one place that knows the two words.
+ */
+export type RenamePolicy = "organizers" | "everyone";
+
+/** Anything that is not exactly one of the two literal strings is not a policy. */
+export function isRenamePolicy(value: unknown): value is RenamePolicy {
+  return value === "organizers" || value === "everyone";
+}
+
+/**
+ * The trip's policy. Fails CLOSED: a missing trip and a value that is not exactly `everyone` read as `organizers` (the column's
+ * CHECK means the second cannot happen, so this is the router refusing to depend on that). A read that THROWS is the caller's to
+ * catch and treat as `organizers`; it is not swallowed here so that the caller can log it.
+ */
+export async function getRenamePolicy(db: pg.Pool, tripId: string): Promise<RenamePolicy> {
+  const { rows } = await db.query<{ companion_rename_policy: string | null }>(
+    "SELECT companion_rename_policy FROM control_plane.trips WHERE id = $1",
+    [tripId],
+  );
+  return rows[0]?.companion_rename_policy === "everyone" ? "everyone" : "organizers";
+}
+
+/**
+ * Sets the policy. Returns the policy the trip had before (so a caller can tell a change from a repeat), or null when the trip
+ * does not exist. One statement: the old value is read from the same row version it replaces.
+ */
+export async function setRenamePolicy(db: pg.Pool, tripId: string, policy: RenamePolicy): Promise<RenamePolicy | null> {
+  if (!isRenamePolicy(policy)) throw new TypeError("rename policy must be 'organizers' or 'everyone'");
+  const { rows } = await db.query<{ previous: string }>(
+    `UPDATE control_plane.trips t
+        SET companion_rename_policy = $2, updated_at = now()
+       FROM (SELECT id, companion_rename_policy AS previous FROM control_plane.trips WHERE id = $1 FOR UPDATE) old
+      WHERE t.id = old.id
+      RETURNING old.previous AS previous`,
+    [tripId, policy],
+  );
+  const previous = rows[0]?.previous;
+  return rows.length === 0 ? null : previous === "everyone" ? "everyone" : "organizers";
+}
+
+/**
  * Replaces the names, and the name the stored introduction uses. Returns the
  * names now in force, or null when the trip does not exist.
  */
