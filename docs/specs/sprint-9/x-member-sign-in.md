@@ -293,9 +293,18 @@ Write the tests first, from the ACs.
   for anyone who does not want to be on Telegram. It is not a fallback to be dropped later.
 - **D2, from Q2: someone in the group who is not on the traveller list is told to ask the
   organizer, and nothing is created.**
-  - If the organizer then sends that person a personal invite, it works.
-  - This is today's site-invite path, which adds a new traveller.
-  - S2 must keep that path working beside the new "invite an existing traveller" path.
+  - Corrected 2026-12-01 (Dror). This text used to say a personal invite "adds a new traveller".
+    It does not: today's site invite only binds an **existing** traveller. Creating one for an
+    unknown name answers 409 `RUNTIME_PARTICIPANT_NOT_FOUND`, and the trip site refuses to bind a
+    name it does not know. That matches AC-10.
+  - Today the only way to add a traveller is the interview. So for someone who is not on the
+    list, the organizer must first add them as a traveller, then send the personal invite.
+  - **Wanted, not a priority:** the organizer adds a guest, or someone met on the trip, as a
+    traveller from the dashboard. That is the "add a traveller" capability of the dashboard
+    redesign (`x-dashboard-user-pages.md`, slice S6) and needs a trip-site route that adds a
+    participant, a security path of its own. Until it lands, "ask the organizer" ends with the
+    organizer having no way to add that person except a new interview.
+  - S2 stays "invite an existing traveller" and does not create travellers.
 - **D3, from Q3: a recorded exception.**
   - Add a paragraph to the header of `shared/feature-switches.js`: a switch may gate a new
     sign-in path, as long as it never changes an allow-list, a role or a visibility rule. Cite

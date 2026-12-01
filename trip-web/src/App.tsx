@@ -1,6 +1,8 @@
 import { CompanionPanel } from "./CompanionPanel";
+import { CompanionOrganizerTools } from "./CompanionOrganizerTools";
 import { VenueLinks } from "./venue-links";
-import { safeExternalUrl } from "./external-url";
+import { safeExternalUrl, safeTelegramGroupUrl } from "./external-url";
+import { useTelegramGroupLink } from "./group-link";
 import { dashboardHref } from "./dashboard-link";
 export { safeExternalUrl } from "./external-url";
 import { MobileSelect } from "./MobileSelect";
@@ -26,13 +28,14 @@ import { hrefFor, isValidDeepLink, parseDeepLink, type DeepLink } from "./deep-l
 import { GroupPhotoControl } from "./group-photo";
 import { GroupLineToggle } from "./group-line";
 import { ChatPhotosSettings } from "./chat-photos";
+import { ROOM_KEY } from "./chat-room";
 import { coordinatesFromLocationUrl, hasGoChip, mapUrlFor, navUrlFor, wazeUrlFor } from "./nav-links";
 import { useNavApp } from "./trip-settings";
 import { WeatherFlightsCard } from "./today-cards";
 import { FlightSettings } from "./flight-settings";
 import { heroIntroSeen, markHeroIntroSeen, prefersReducedMotion, useHeroScroll } from "./hero-scroll";
 import { ChangeBadge, ChangeTime, UpdatedForEveryone, changeClass, changeOf, movedFromLabel, useFreshChanges, weekdayName } from "./recent-change";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -2897,6 +2900,8 @@ export function OrganizerSettings({ config, isOrganizer, lang }: { config?: Trip
           <ChatPhotosSettings lang={lang} autosaveOn={featureOn(config, "chat_photos_to_album")} momentsOn={featureOn(config, "trip_moments_capture")} />
         </section>
       ) : null}
+      {/* With the chat on, the old "Trip conversation" page is not reachable (S10, AC-36): what lived there besides the board is here. */}
+      {featureOn(config, "web_chat") ? <CompanionOrganizerTools lang={lang} headingId="os-companion" /> : null}
       <section className="organizer-tools" aria-labelledby="os-look">
         <h3 id="os-look">{copy(lang,"Trip look","מראה הטיול")}</h3>
         <HeroPictureControl lang={lang} />
@@ -2996,6 +3001,8 @@ export function AppMenu({
   setLang,
   openModule,
   openVideoTab,
+  onOpenChat,
+  telegramGroupUrl,
 }: {
   open: boolean;
   lang: Lang;
@@ -3006,6 +3013,10 @@ export function AppMenu({
   openModule: (module: Module) => void;
   /** Bookings and Photos are tabs, so the menu holds the rest, and "Organizer settings" for an organizer. */
   openVideoTab: (tab: VideoTab) => void;
+  /** With the `web_chat` switch on: "Trip conversation" opens the chat instead of the old board page. */
+  onOpenChat?: () => void;
+  /** With `web_chat` on, the trip's Telegram group link, for every member ("Also on Telegram"). Drawn only if it is a `https://t.me/` link. */
+  telegramGroupUrl?: string | null;
 }) {
   useEffect(() => {
     if (!open) return;
@@ -3015,6 +3026,7 @@ export function AppMenu({
   }, [open]);
   if (!open) return null;
   const dashboardLink = dashboardHref(currentUser?.dashboard_url);
+  const telegramLink = safeTelegramGroupUrl(telegramGroupUrl);
   return (
     <div className="menu-overlay" role="presentation" onClick={() => setOpen(false)}>
       <aside className="app-menu" role="dialog" aria-modal="true" aria-label="Trip menu" onClick={(event) => event.stopPropagation()}>
@@ -3057,7 +3069,8 @@ export function AppMenu({
           {moduleShortcuts.filter(m=>m.id!=="plan-tools"||isOrganizer).filter(m => m.id !== "bookings" && m.id !== "photos").map((shortcut) => (
             <button key={shortcut.id} type="button" onClick={() => openModule(shortcut.id)}>{shortcut[lang]}</button>
           ))}
-          <button type="button" onClick={() => openModule("companion")}>{companionShortcut[lang]}</button>
+          <button type="button" onClick={() => onOpenChat ? onOpenChat() : openModule("companion")}>{companionShortcut[lang]}</button>
+          {telegramLink ? <a href={telegramLink} target="_blank" rel="noopener noreferrer" data-testid="telegram-group-link"><ExternalLink size={17} />{copy(lang, "Also on Telegram", "גם בטלגרם")}</a> : null}
           {isOrganizer ? <button type="button" onClick={() => openModule("organizer-settings")}>{organizerSettingsShortcut[lang]}</button> : null}
         </div>
         <div className="menu-section">
@@ -3123,6 +3136,22 @@ function planHash(pin: JourneyFocus): string {
   if (pin.date) candidates.push({ kind: "day", date: pin.date });
   const link = candidates.find(isValidDeepLink);
   return link ? hrefFor(link) : "#journey";
+}
+
+/**
+ * Whether the chat room the dock reads is usable: "loading" (not asked yet, or still asking), "ready" (its first page is in) or
+ * "failed" (it could not be read, or the server said `feature_off`). The dock draws nothing until the room is ready, so App reads the
+ * same cached query, without a request of its own, to know whether sending a member to the chat would send them nowhere.
+ */
+function useChatRoomStatus(): "loading" | "ready" | "failed" {
+  const client = useQueryClient();
+  return useSyncExternalStore(
+    (notify) => client.getQueryCache().subscribe(notify),
+    () => {
+      const state = client.getQueryState(ROOM_KEY);
+      return state?.data ? "ready" : state?.status === "error" ? "failed" : "loading";
+    },
+  );
 }
 
 export default function App() {
@@ -3193,14 +3222,28 @@ export default function App() {
   // The dock opens from an address (a new object per address, so the same place can be followed again). It never writes
   // the hash: that would scroll the page to its top, and the button needs no address to open.
   const chatOn = authed && featureOn(config.data, "web_chat");
+  // Every member, not only organizers, keeps the trip's Telegram group link in the menu while the chat is on (AC-36, D5).
+  const telegramGroupUrl = useTelegramGroupLink(chatOn);
   useEffect(() => { if (chatLink && chatOn) setChatOpen(true); }, [chatLink, chatOn]);
   const closeChat = useCallback(() => {
     setChatOpen(false);
     setChatLink(null);
     // The address that opened it is spent: leave it in the bar and following the same link again would do nothing.
-    if (parseDeepLink(window.location.hash)?.kind === "chat") window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    if (parseDeepLink(window.location.hash)?.kind === "chat" || window.location.hash === "#companion") window.history.replaceState(null, "", window.location.pathname + window.location.search);
   }, []);
   const onChatOpenChange = useCallback((next: boolean) => { if (next) setChatOpen(true); else closeChat(); }, [closeChat]);
+  // With the switch on, `#companion` is the chat, not the old board page (S10, AC-36). Until the config has said whether the switch
+  // is on, and then until the room has loaded, the page is held back, so a trip with a working chat never asks the board for
+  // anything. If the room cannot be read (a failure, or `feature_off`) the dock never appears, and the board page opens as it does
+  // with the switch off: no address or menu entry leads nowhere.
+  const chatRoom = useChatRoomStatus();
+  const chatReady = chatOn && chatRoom === "ready";
+  const chatReadyRef = useRef(false);
+  chatReadyRef.current = chatReady;
+  const companionHeld = activeModule === "companion" && ((chatOn && chatRoom !== "failed") || (authed && !config.isSuccess && !config.isError));
+  useEffect(() => {
+    if (chatReady && activeModule === "companion") { setActiveModule(null); setChatOpen(true); }
+  }, [chatReady, activeModule]);
 
   useEffect(() => {
     const syncHash = () => {
@@ -3227,7 +3270,11 @@ export default function App() {
         setActiveTab(next);
         setActiveModule(null);
       }
-      if (isModule(next)) setActiveModule(next);
+      if (isModule(next)) {
+        // The chat opens over the page that is showing; the board page is not swapped in behind it.
+        if (next === "companion" && chatReadyRef.current) setChatOpen(true);
+        else setActiveModule(next);
+      }
     };
     window.addEventListener("hashchange", syncHash);
     return () => window.removeEventListener("hashchange", syncHash);
@@ -3288,7 +3335,7 @@ export default function App() {
     else openModule(tab);
   };
   // `#moments` is Photos (Moments is a section inside it); `#journey` is Plan.
-  const shownModule: Module | null = activeModule ?? (activeTab === "moments" ? "photos" : null);
+  const shownModule: Module | null = (companionHeld ? null : activeModule) ?? (activeTab === "moments" ? "photos" : null);
   const videoActive: VideoTab | null = shownModule === "bookings" ? "bookings" : shownModule === "photos" ? "photos"
     : shownModule ? null : activeTab === "today" ? "today" : activeTab === "journey" ? "plan" : null;
   const videoPageName = shownModule ? moduleLabel(shownModule, lang) : activeTab === "more" ? moduleLabel("account", lang) : videoTabLabel(activeTab === "journey" ? "plan" : "today", lang);
@@ -3319,7 +3366,7 @@ export default function App() {
     <div className={`modern-trip-app video-layout${chatPresent ? " has-chat" : ""}${chatPresent && chatOpen ? " chat-docked" : ""}`} data-chat-link={chatLink && featureOn(config.data, "web_chat") ? (chatLink.messageId ?? "") : undefined}>
       <VideoHero config={config.data} settings={ui.data} lang={lang} placePhaseId={videoPlacePhaseId(config.data, itinerary.data, today.data)} pageName={videoPageName} pageKey={shownModule ?? activeTab} active={videoActive} openVideoTab={openVideoTab} openMenu={() => setMenuOpen(true)} openAccount={() => openModule("account")} currentUser={me.data} />
       <main className="app-content">{content}</main>
-      <AppMenu open={menuOpen} lang={lang} currentUser={me.data} isOrganizer={me.data?.is_organizer} setOpen={setMenuOpen} setLang={setLang} openModule={openModule} openVideoTab={openVideoTab} />
+      <AppMenu open={menuOpen} lang={lang} currentUser={me.data} isOrganizer={me.data?.is_organizer} setOpen={setMenuOpen} setLang={setLang} openModule={openModule} openVideoTab={openVideoTab} onOpenChat={chatReady ? () => { setChatOpen(true); setMenuOpen(false); } : undefined} telegramGroupUrl={telegramGroupUrl} />
       <nav className="bottom-nav" aria-label="Primary">
         {videoTabs.map((tab) => {
           const Icon = tab.icon;
