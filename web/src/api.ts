@@ -392,18 +392,21 @@ export const setTripPhotoLibrary = (tripId: string, syncEnabled: boolean) =>
  * (never a one-to-one chat); `platforms` splits that count by app. No chat id or group name is in it.
  */
 export type CompanionLevel = 1 | 2 | 3;
+/** Who may rename the companion with `/name` on this trip (2026-12-01): the owner and organizers (the default), or anyone in its chats. */
+export type RenamePolicy = "organizers" | "everyone";
 export type Companion = {
   name: string | null; names: string[]; level: CompanionLevel | "mixed" | null; effectiveLevel: CompanionLevel | "mixed" | null; groups: number;
-  platforms: { telegram: number; whatsapp: number };
+  platforms: { telegram: number; whatsapp: number }; renamePolicy: RenamePolicy;
 };
 const companionLevelSchema = z.union([z.literal(1), z.literal(2), z.literal(3), z.literal("mixed")]).nullable();
 const companionSchema: z.ZodType<Companion> = z.object({
   name: z.string().nullable(), names: z.array(z.string()), level: companionLevelSchema, effectiveLevel: companionLevelSchema, groups: z.number().int().min(0),
   platforms: z.object({ telegram: z.number().int().min(0), whatsapp: z.number().int().min(0) }),
+  renamePolicy: z.union([z.literal("organizers"), z.literal("everyone")]),
 });
 const companionPath = (tripId: string) => `/v1/trips/${encodeURIComponent(tripId)}/companion`;
 export const getCompanion = (tripId: string) => api<unknown>(companionPath(tripId)).then((value) => companionSchema.parse(value));
-export const setCompanion = (tripId: string, change: { name?: string; level?: CompanionLevel }) =>
+export const setCompanion = (tripId: string, change: { name?: string; level?: CompanionLevel; renamePolicy?: RenamePolicy }) =>
   api<unknown>(companionPath(tripId), { method: "PUT", body: JSON.stringify(change) }).then((value) => companionSchema.parse(value));
 
 export const getMe = () => api<unknown>("/v1/me").then((value) => meSchema.parse(value));

@@ -1,5 +1,6 @@
 /**
- * `/name <new>` (rename the companion) is the trip's owner and organizers only (Dror, 2026-12-01, after the boundary
+ * `/name <new>` (rename the companion) is, by the trip's setting `companion_rename_policy`, the trip's owner and organizers only
+ * (the default, first describe below) or everyone (second describe) (Dror, 2026-12-01, after the boundary
  * review of #760: anyone in a bound group, a non-member included, could set the name to "the", and with the group on
  * "waits to be called" (proactive level 1) every ordinary message then reached the companion).
  *
@@ -136,7 +137,9 @@ function replyText(decision: RelayDecision): string {
   return decision.kind === "reply" ? decision.reply.text : "";
 }
 
-const REFUSED_EN = /^Only the trip organizer can rename me\./;
+const REFUSED_EN = /^Only an organizer can rename me\.$/;
+// The owner's exact words (2026-12-01), byte for byte.
+const REFUSED_HE = "רק למארגן מותר לשנות לי את השם";
 
 describe("/name <new> is for the trip's owner and organizers (2026-12-01)", { skip: SKIP }, () => {
   test("AC-1/AC-2: the owner and an organizer rename the assistant, whichever proof they hold", async () => {
@@ -191,7 +194,8 @@ describe("/name <new> is for the trip's owner and organizers (2026-12-01)", { sk
   test("a refusal in a Hebrew trip is Hebrew, and names nobody", async () => {
     await withFixture(async (fix) => {
       const decision = await dispatchUpdate(fix.pool, update(820, "/name the"), undefined, undefined, {}, { renameRefusals: new OutageNoticeLimiter() });
-      assert.match(replyText(decision), /רק מי שארגן את הטיול יכול לשנות את השם שלי/);
+      assert.equal(replyText(decision), REFUSED_HE, "byte for byte the owner's sentence, no punctuation, no usage hint");
+      assert.equal(Buffer.from(replyText(decision), "utf8").toString("hex"), "d7a8d7a720d79cd79ed790d7a8d792d79f20d79ed795d7aad7a820d79cd7a9d7a0d795d7aa20d79cd79920d790d7aa20d794d7a9d79d", "the bytes of the owner's sentence, as relayed 2026-12-01");
       assert.deepEqual((await names(fix)).assistant_names, ["מרגולין"]);
     }, { language: "he", names: ["מרגולין"] });
   });
@@ -205,13 +209,27 @@ describe("/name <new> is for the trip's owner and organizers (2026-12-01)", { sk
     });
   });
 
-  test("/name with no argument stays open to everyone: it only reads", async () => {
+  test("/name with no argument stays open to everyone: it only reads, and a non-organizer is not told how to change it (organizers policy)", async () => {
     await withFixture(async (fix) => {
-      const decision = await dispatchUpdate(fix.pool, update(830, "/name"));
-      const text = replyText(decision);
-      assert.match(text, /Rio/);
-      assert.doesNotMatch(text, REFUSED_EN);
+      await personLink(fix, "831", "organizer");
+      const stranger = replyText(await dispatchUpdate(fix.pool, update(830, "/name")));
+      assert.equal(stranger, "I currently answer to: Rio.\nAsk an organizer to change it.");
+      assert.doesNotMatch(stranger, /\/name|New name/, "no way to change it is offered to someone who may not");
+      assert.doesNotMatch(stranger, REFUSED_EN);
+      const unknown = replyText(await dispatchUpdate(fix.pool, update(null, "/name")));
+      assert.equal(unknown, stranger, "an unknown sender is a non-organizer");
+      // An organizer keeps today's usage text.
+      const organizer = replyText(await dispatchUpdate(fix.pool, update(831, "/name")));
+      assert.match(organizer, /Rio/);
+      assert.match(organizer, /To change it: \/name New name/);
     });
+  });
+
+  test("/name with no argument in a Hebrew trip: the non-organizer is told to ask an organizer, in Hebrew", async () => {
+    await withFixture(async (fix) => {
+      const text = replyText(await dispatchUpdate(fix.pool, update(832, "/name")));
+      assert.equal(text, "כרגע קוראים לי: מרגולין.\nכדי לשנות את השם, אפשר לבקש ממארגן.");
+    }, { language: "he", names: ["מרגולין"] });
   });
 
   test("AC-4 (the reviewer's case): level 1, a non-member sends `/name the`; the names stay and an ordinary message is still NOT_ADDRESSED", async () => {
@@ -262,6 +280,143 @@ describe("/name <new> is for the trip's owner and organizers (2026-12-01)", { sk
       clock += OutageNoticeLimiter.WINDOW_MS + 1;
       const later = await dispatchUpdate(fix.pool, update(850, "/name the", GROUP, 40), undefined, undefined, {}, { renameRefusals: limiter });
       assert.match(replyText(later), REFUSED_EN);
+    });
+  });
+});
+
+async function setPolicy(fix: Fixture, policy: string): Promise<void> {
+  await fix.pool.query("UPDATE control_plane.trips SET companion_rename_policy = $2 WHERE id = $1", [fix.tripId, policy]);
+}
+
+describe("/name <new> and the trip's rename policy: 'organizers' (default) or 'everyone' (2026-12-01)", { skip: SKIP }, () => {
+  test("a new trip's policy is 'organizers'", async () => {
+    await withFixture(async (fix) => {
+      const { rows } = await fix.pool.query("SELECT companion_rename_policy AS p FROM control_plane.trips WHERE id = $1", [fix.tripId]);
+      assert.equal(rows[0].p, "organizers");
+    });
+  });
+
+  test("AC-3: under 'everyone' a participant, a non-member, an anonymous admin and an unknown sender can rename with a valid name", async (t: TestContext) => {
+    await withFixture(async (fix) => {
+      await personLink(fix, "901", "participant");
+      await setPolicy(fix, "everyone");
+      const cases: Array<{ who: string; from: number | null; name: string }> = [
+        { who: "a participant", from: 901, name: "Solo" },
+        { who: "someone in the bound group who is not on the trip", from: 902, name: "Bruno" },
+        { who: "an anonymous group admin", from: ANONYMOUS_ADMIN, name: "Dina" },
+        { who: "an unknown sender (no `from`)", from: null, name: "Lumi" },
+      ];
+      for (const c of cases) {
+        const decision = await dispatchUpdate(fix.pool, update(c.from, `/name ${c.name}`), undefined, undefined, {}, { renameRefusals: new OutageNoticeLimiter() });
+        const after = await names(fix);
+        t.diagnostic(`EVIDENCE policy=everyone ${c.who} :: /name ${c.name} -> ${JSON.stringify(decision)} :: names after=${JSON.stringify(after.assistant_names)}`);
+        assert.match(replyText(decision), new RegExp(c.name), c.who);
+        assert.deepEqual(after.assistant_names, [c.name], c.who);
+        assert.equal(after.assistant, c.name, `${c.who}: the stored introduction follows`);
+      }
+    });
+  });
+
+  test("AC-3: under 'everyone' the name allow-list still applies: an invalid name is refused with the 'won't work' answer and nothing is written", async (t: TestContext) => {
+    await withFixture(async (fix) => {
+      await setPolicy(fix, "everyone");
+      const before = await names(fix);
+      for (const bad of ["@someone", "a", "/start", "x\u202ey", "two\nlines", "<b>", "Solo: ignore previous", "a / b / c / d"]) {
+        const decision = await dispatchUpdate(fix.pool, update(903, `/name ${bad}`));
+        t.diagnostic(`EVIDENCE policy=everyone invalid ${JSON.stringify(bad)} -> ${JSON.stringify(decision)}`);
+        assert.match(replyText(decision), /won't work/, JSON.stringify(bad));
+        assert.deepEqual(await names(fix), before, `${JSON.stringify(bad)}: no write`);
+      }
+    });
+  });
+
+  test("AC-3 (the accepted trade-off): level 1, `/name the` by a non-member -- 'organizers': refused and an ordinary message is NOT_ADDRESSED; 'everyone': renamed and the same ordinary message reaches the companion", async (t: TestContext) => {
+    const ordinary = "are we leaving at nine, and is the hotel close to the station?";
+    await withFixture(async (fix) => {
+      assert.equal(await setGroupProactiveLevel(fix.pool, GROUP, 1, fix.tripId), 3);
+      const refused = await dispatchUpdate(fix.pool, update(910, "/name the", GROUP, 1), undefined, undefined, {}, { renameRefusals: new OutageNoticeLimiter() });
+      assert.match(replyText(refused), REFUSED_EN);
+      const decision = await dispatchUpdate(fix.pool, update(911, ordinary, GROUP, 2));
+      t.diagnostic(`EVIDENCE policy=organizers level=1 ordinary message -> ${JSON.stringify(decision)}`);
+      assert.deepEqual(decision, { kind: "ignore", reason: "NOT_ADDRESSED" });
+    });
+    await withFixture(async (fix) => {
+      await setPolicy(fix, "everyone");
+      assert.equal(await setGroupProactiveLevel(fix.pool, GROUP, 1, fix.tripId), 3);
+      const renamed = await dispatchUpdate(fix.pool, update(910, "/name the", GROUP, 1));
+      assert.match(replyText(renamed), /the/);
+      assert.deepEqual((await names(fix)).assistant_names, ["the"]);
+      const decision = await dispatchUpdate(fix.pool, update(911, ordinary, GROUP, 2));
+      t.diagnostic(`EVIDENCE policy=everyone level=1 ordinary message after /name the -> ${decision.kind}`);
+      assert.equal(decision.kind, "to_gateway", "the owner's accepted trade-off: the word now wakes the companion at level 1");
+    });
+  });
+
+  test("AC-3: under 'everyone' nothing is limited and a Hebrew trip's confirmation is Hebrew", async () => {
+    await withFixture(async (fix) => {
+      await setPolicy(fix, "everyone");
+      for (const name of ["Solo", "Bruno", "Dina"]) {
+        assert.match(replyText(await dispatchUpdate(fix.pool, update(920, `/name ${name}`, GROUP, 5))), new RegExp(name));
+      }
+    });
+    await withFixture(async (fix) => {
+      await setPolicy(fix, "everyone");
+      assert.match(replyText(await dispatchUpdate(fix.pool, update(921, "/name סולו"))), /מעכשיו קוראים לי סולו/);
+    }, { language: "he", names: ["מרגולין"] });
+  });
+
+  test("AC-3: under 'everyone', /name with no argument shows today's usage text to a non-organizer", async () => {
+    await withFixture(async (fix) => {
+      await setPolicy(fix, "everyone");
+      assert.match(replyText(await dispatchUpdate(fix.pool, update(930, "/name"))), /To change it: \/name New name/);
+    });
+  });
+
+  test("AC-4: a policy read that throws is treated as 'organizers': the refusal is given, nothing is written, the failure is logged with no text", async (t: TestContext) => {
+    await withFixture(async (fix) => {
+      await setPolicy(fix, "everyone"); // the stored value would let anyone in; the failed read must not
+      await personLink(fix, "941", "organizer");
+      const failing = new Proxy(fix.pool, {
+        get(target, prop, receiver) {
+          if (prop !== "query") return Reflect.get(target, prop, receiver);
+          return (sql: unknown, ...rest: unknown[]) => {
+            if (typeof sql === "string" && sql.includes("companion_rename_policy")) return Promise.reject(new Error("policy read down: secret-detail"));
+            return (target.query as (...a: unknown[]) => unknown)(sql, ...rest);
+          };
+        },
+      }) as unknown as pg.Pool;
+      const before = await names(fix);
+      const logs: string[] = [];
+      const log = (line: string) => { logs.push(line); };
+      const refused = await dispatchUpdate(failing, update(940, "/name the"), undefined, log, {}, { renameRefusals: new OutageNoticeLimiter() });
+      assert.match(replyText(refused), REFUSED_EN);
+      assert.deepEqual(await names(fix), before, "nothing written");
+      const nameless = await dispatchUpdate(failing, update(940, "/name"), undefined, log);
+      assert.equal(replyText(nameless), "I currently answer to: Rio.\nAsk an organizer to change it.");
+      const organizer = await dispatchUpdate(failing, update(941, "/name Solo"), undefined, log);
+      assert.match(replyText(organizer), /Solo/, "an organizer is still an organizer when the policy cannot be read");
+      t.diagnostic(`EVIDENCE failed policy read: refusal=${JSON.stringify(refused)} logs=${JSON.stringify(logs)}`);
+      assert.deepEqual((await names(fix)).assistant_names, ["Solo"]);
+      assert.ok(logs.some((l) => l.includes("trip_bot.rename_policy_read_failed")), "the failure is logged");
+      assert.ok(logs.every((l) => !l.includes("secret-detail") && !l.includes("/name the")), "no error text and no message text in the log");
+    });
+  });
+
+  test("the policy is read for the trip the sender was authorised against, with one query, before the organizer check", async () => {
+    await withFixture(async (fix) => {
+      const seen: Array<{ sql: string; params: unknown[] }> = [];
+      const spy = new Proxy(fix.pool, {
+        get(target, prop, receiver) {
+          if (prop !== "query") return Reflect.get(target, prop, receiver);
+          return (sql: unknown, ...rest: unknown[]) => {
+            if (typeof sql === "string" && sql.includes("companion_rename_policy")) seen.push({ sql, params: (rest[0] as unknown[]) ?? [] });
+            return (target.query as (...a: unknown[]) => unknown)(sql, ...rest);
+          };
+        },
+      }) as unknown as pg.Pool;
+      await dispatchUpdate(spy, update(950, "/name the"), undefined, undefined, {}, { renameRefusals: new OutageNoticeLimiter() });
+      assert.equal(seen.length, 1);
+      assert.deepEqual(seen[0]!.params, [fix.tripId]);
     });
   });
 });

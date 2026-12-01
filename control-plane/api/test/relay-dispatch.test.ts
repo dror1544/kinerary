@@ -440,6 +440,15 @@ describe("dispatchUpdate — the branch table", () => {
         "UPDATE control_plane.trips SET assistant_names = $2, companion_intro = $3::jsonb WHERE id = $1",
         [fix.tripId, ["Rio"], JSON.stringify({ assistant_name: "Rio", language: "en" })],
       );
+      // A sender who is not an organizer (the trip's rename policy is `organizers` by default, 2026-12-01) is told what it answers to
+      // and who can change it, not how.
+      const stranger = await dispatchUpdate(fix.pool, msg("700000611", "/name"));
+      assert.equal(stranger.kind, "reply");
+      if (stranger.kind !== "reply") return;
+      assert.match(stranger.reply.text, /Rio/);
+      assert.match(stranger.reply.text, /Ask an organizer/);
+      assert.doesNotMatch(stranger.reply.text, /\/name/);
+      await makeOrganizer(fix); // msg() sends from 777
       const decision = await dispatchUpdate(fix.pool, msg("700000611", "/name"));
       assert.equal(decision.kind, "reply");
       if (decision.kind !== "reply") return;

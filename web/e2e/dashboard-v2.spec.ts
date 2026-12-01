@@ -52,8 +52,8 @@ const externalRequests: Array<{ url: string; referer: string | undefined }> = []
 async function mockApi(page: Page, scope: "full" | "telegram" = "full", cover: Cover = "photo") {
   externalRequests.length = 0;
   // S5a: the companion, with a long name so the 375 px panel is tested at its worst; a PUT moves it the way the server would.
-  const companion: { name: string; names: string[]; level: 1 | 2 | 3; effectiveLevel: 1 | 2 | 3; groups: number; platforms: { telegram: number; whatsapp: number } } = {
-    name: "Lumi the very friendly travel companion", names: ["Lumi the very friendly travel companion", "לומי"], level: 3, effectiveLevel: 3, groups: 3, platforms: { telegram: 1, whatsapp: 2 },
+  const companion: { name: string; names: string[]; level: 1 | 2 | 3; effectiveLevel: 1 | 2 | 3; groups: number; platforms: { telegram: number; whatsapp: number }; renamePolicy: "organizers" | "everyone" } = {
+    name: "Lumi the very friendly travel companion", names: ["Lumi the very friendly travel companion", "לומי"], level: 3, effectiveLevel: 3, groups: 3, platforms: { telegram: 1, whatsapp: 2 }, renamePolicy: "organizers",
   };
   await page.route("https://images.example.test/**", async (route) => {
     externalRequests.push({ url: route.request().url(), referer: route.request().headers().referer });
@@ -75,7 +75,7 @@ async function mockApi(page: Page, scope: "full" | "telegram" = "full", cover: C
     if (path === "/v1/trips") return ok({ trips: [live, planning, ended] });
     if (path === `/v1/trips/${live.id}`) return ok(live);
     if (path === `/v1/trips/${live.id}/companion`) {
-      if (method === "PUT") { const change = JSON.parse(route.request().postData() ?? "{}"); if (change.level) companion.level = companion.effectiveLevel = change.level; if (change.name) { companion.names = change.name.split(" / "); companion.name = companion.names[0]; } }
+      if (method === "PUT") { const change = JSON.parse(route.request().postData() ?? "{}"); if (change.level) companion.level = companion.effectiveLevel = change.level; if (change.name) { companion.names = change.name.split(" / "); companion.name = companion.names[0]; } if (change.renamePolicy) companion.renamePolicy = change.renamePolicy; }
       return ok(companion);
     }
     if (path.endsWith("/telegram-groups") && method === "GET") return ok({ groups: [{ bindingId: "tcb_g1", name: "A Telegram group with a very long name that goes on and on", connectedAt: "2026-11-01T10:00:00.000Z" }] });
@@ -192,6 +192,26 @@ test("the Companion panel at 375 px: the tile, the name field, the three levels 
   await expect(dialog.getByRole("button", { name: "Waits to be called" })).toHaveAttribute("aria-pressed", "true");
   await expect(dialog.getByText(/uses it from the next message/)).toBeVisible();
   await expectFits(page, "Companion panel after a change");
+  // Who may rename it (2026-12-01): a real checkbox, the whole labelled row at least 44 px tall, checked by default; unchecking by
+  // the keyboard shows the one-line consequence, and nothing overflows with the long name.
+  const renameBox = dialog.getByRole("checkbox", { name: /^Only organizers can rename Lumi the very friendly/ });
+  await expect(renameBox).toBeChecked();
+  const row = await renameBox.locator("xpath=ancestor::label").boundingBox();
+  expect(row!.height, "the rename row is at least 44 px tall").toBeGreaterThanOrEqual(43.5);
+  // the box itself stays a box: the text-field rule (full width, bordered) must not reach it
+  const tick = await renameBox.boundingBox();
+  expect(tick!.width, "the checkbox is not stretched like a text field").toBeLessThanOrEqual(30);
+  expect(tick!.height, "the checkbox is not stretched like a text field").toBeLessThanOrEqual(30);
+  await renameBox.focus();
+  await page.keyboard.press("Space");
+  await expect(renameBox).not.toBeChecked();
+  const consequence = dialog.getByText(/^Anyone in the chats can then rename Lumi the very friendly travel companion, including people who aren't on the trip\.$/);
+  await expect(consequence).toBeVisible();
+  await expectFits(page, "Companion panel with the rename consequence line");
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), "Companion panel scrolls sideways with the consequence line").toBe(true);
+  await page.keyboard.press("Space");
+  await expect(renameBox).toBeChecked();
+  await expect(consequence).toBeHidden();
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
   await expect(tile).toBeFocused();

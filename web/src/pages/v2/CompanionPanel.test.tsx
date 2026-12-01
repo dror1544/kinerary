@@ -20,8 +20,8 @@ const live = {
   permissions: { role: "owner", dashboard: true, runtime: true, invite: true, requestProvisioning: true },
   ui: { dashboardV2: true },
 };
-type Companion = { name: string | null; names: string[]; level: 1 | 2 | 3 | "mixed" | null; effectiveLevel: 1 | 2 | 3 | "mixed" | null; groups: number; platforms: { telegram: number; whatsapp: number } };
-const lumi: Companion = { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 3, groups: 1, platforms: { telegram: 1, whatsapp: 0 } };
+type Companion = { name: string | null; names: string[]; level: 1 | 2 | 3 | "mixed" | null; effectiveLevel: 1 | 2 | 3 | "mixed" | null; groups: number; platforms: { telegram: number; whatsapp: number }; renamePolicy: "organizers" | "everyone" };
+const lumi: Companion = { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 3, groups: 1, platforms: { telegram: 1, whatsapp: 0 }, renamePolicy: "organizers" };
 
 type Handler = (path: string, init?: RequestInit) => Response | undefined;
 function mount(opts: { companion?: Companion | Response; scope?: "full" | "telegram"; trip?: Record<string, unknown>; handler?: Handler } = {}) {
@@ -62,7 +62,7 @@ describe("the Companion tile", () => {
     [{ ...lumi, level: 1, effectiveLevel: 1 }, /Lumi · Waits to be called/],
     [{ ...lumi, level: "mixed", effectiveLevel: "mixed", groups: 2, platforms: { telegram: 1, whatsapp: 1 } }, /Lumi · 2 groups, mixed/],
     [{ ...lumi, level: null, effectiveLevel: null, groups: 0, platforms: { telegram: 0, whatsapp: 0 } }, /Lumi · Not in a group yet/],
-    [{ name: null, names: [], level: null, effectiveLevel: null, groups: 0, platforms: { telegram: 0, whatsapp: 0 } }, /Not named yet · Not in a group yet/],
+    [{ name: null, names: [], level: null, effectiveLevel: null, groups: 0, platforms: { telegram: 0, whatsapp: 0 }, renamePolicy: "organizers" }, /Not named yet · Not in a group yet/],
   ] as const)("the tile line for %j", async (companion, line) => {
     mount({ companion: companion as Companion });
     expect(await screen.findByRole("button", { name: line })).toBeInTheDocument();
@@ -292,5 +292,105 @@ describe("the Companion panel", () => {
     const alert = await within(dialog).findByRole("alert");
     expect(alert).toHaveTextContent("We could not save this. Please try again.");
     expect(alert.textContent).not.toMatch(/SQL|relation/);
+  });
+  describe("who may rename the companion (2026-12-01)", () => {
+    const putOf = (calls: Array<{ method: string; path: string; body?: string }>) => calls.filter((call) => call.method === "PUT");
+    const policyHandler = (answer: Companion): Handler => (path, init) => (path.endsWith("/companion") && init?.method === "PUT" ? json(answer) : undefined);
+
+    it("a real checkbox with a label: checked while only organizers may rename, no consequence line", async () => {
+      mount();
+      const { dialog } = await openPanel();
+      const box = await within(dialog).findByRole("checkbox", { name: "Only organizers can rename Lumi" });
+      expect(box.tagName).toBe("INPUT");
+      expect(box).toHaveAttribute("type", "checkbox");
+      expect(box).toBeChecked();
+      expect(box).toBeEnabled();
+      expect(within(dialog).queryByText(/Anyone in the chats can then rename/)).toBeNull();
+    });
+
+    it("unchecked means everyone: the box is clear and the one-line consequence is shown", async () => {
+      mount({ companion: { ...lumi, renamePolicy: "everyone" } });
+      const { dialog } = await openPanel();
+      const box = await within(dialog).findByRole("checkbox", { name: "Only organizers can rename Lumi" });
+      expect(box).not.toBeChecked();
+      expect(within(dialog).getByText("Anyone in the chats can then rename Lumi, including people who aren't on the trip.")).toBeInTheDocument();
+    });
+
+    it("unchecking sends only renamePolicy 'everyone', moves on the server's answer and confirms; checking again sends 'organizers'", async () => {
+      const calls = mount({ handler: policyHandler({ ...lumi, renamePolicy: "everyone" }) });
+      const { dialog } = await openPanel();
+      const box = await within(dialog).findByRole("checkbox", { name: "Only organizers can rename Lumi" });
+      fireEvent.click(box);
+      expect(await within(dialog).findByText("Lumi uses it from the next message.")).toBeInTheDocument();
+      expect(putOf(calls).map((call) => JSON.parse(call.body!))).toEqual([{ renamePolicy: "everyone" }]);
+      await waitFor(() => expect(within(dialog).getByRole("checkbox", { name: "Only organizers can rename Lumi" })).not.toBeChecked());
+      expect(within(dialog).getByText("Anyone in the chats can then rename Lumi, including people who aren't on the trip.")).toBeInTheDocument();
+    });
+
+    it("checking it again sends 'organizers'", async () => {
+      const calls = mount({ companion: { ...lumi, renamePolicy: "everyone" }, handler: policyHandler(lumi) });
+      const { dialog } = await openPanel();
+      fireEvent.click(await within(dialog).findByRole("checkbox", { name: "Only organizers can rename Lumi" }));
+      await waitFor(() => expect(putOf(calls)).toHaveLength(1));
+      expect(JSON.parse(putOf(calls)[0]!.body!)).toEqual({ renamePolicy: "organizers" });
+      await waitFor(() => expect(within(dialog).getByRole("checkbox", { name: "Only organizers can rename Lumi" })).toBeChecked());
+      expect(within(dialog).queryByText(/Anyone in the chats can then rename/)).toBeNull();
+    });
+
+    it("it is the box's own state, not an optimistic one: a failed save leaves it as it was, with one sentence", async () => {
+      mount({ handler: (path, init) => (path.endsWith("/companion") && init?.method === "PUT" ? json({ error: "BOOM" }, 500) : undefined) });
+      const { dialog } = await openPanel();
+      fireEvent.click(await within(dialog).findByRole("checkbox", { name: "Only organizers can rename Lumi" }));
+      expect(await within(dialog).findByRole("alert")).toHaveTextContent("We could not save this. Please try again.");
+      expect(within(dialog).getByRole("checkbox", { name: "Only organizers can rename Lumi" })).toBeChecked();
+    });
+
+    it("the server's own sentence for a refused value is shown", async () => {
+      mount({ handler: (path, init) => (path.endsWith("/companion") && init?.method === "PUT" ? json({ error: "INVALID_COMPANION_RENAME_POLICY", message: "Choose who may rename the companion: organizers only, or everyone." }, 400) : undefined) });
+      const { dialog } = await openPanel();
+      fireEvent.click(await within(dialog).findByRole("checkbox", { name: "Only organizers can rename Lumi" }));
+      expect(await within(dialog).findByRole("alert")).toHaveTextContent("Choose who may rename the companion: organizers only, or everyone.");
+    });
+
+    it("an organizer who is not the owner sees the box as it is, disabled, with the existing owner-only line; no request", async () => {
+      const calls = mount({ companion: { ...lumi, renamePolicy: "everyone" }, trip: { ...live, permissions: { ...live.permissions, role: "organizer" } } });
+      const { dialog } = await openPanel();
+      const box = await within(dialog).findByRole("checkbox", { name: "Only organizers can rename Lumi" });
+      expect(box).toBeDisabled();
+      expect(box).not.toBeChecked();
+      fireEvent.click(box);
+      expect(within(dialog).getByText("Only the trip's owner can change this.")).toBeInTheDocument();
+      expect(putOf(calls)).toEqual([]);
+    });
+
+    it("keyboard: the box takes focus, its label is the whole row (at least 44 px by the stylesheet's class), and a space press toggles it", async () => {
+      const calls = mount({ handler: policyHandler({ ...lumi, renamePolicy: "everyone" }) });
+      const { dialog } = await openPanel();
+      const box = await within(dialog).findByRole("checkbox", { name: "Only organizers can rename Lumi" });
+      box.focus();
+      expect(box).toHaveFocus();
+      expect(box.tabIndex).toBeGreaterThanOrEqual(0);
+      expect(box.closest(".trip-photo-switch")).not.toBeNull();
+      expect(box.closest("label")).toHaveStyle({ minHeight: "44px" });
+      // not inside the text-field wrapper, whose stylesheet rule would stretch an <input> to the full width
+      expect(box.closest(".v2-companion-field")).toBeNull();
+      // a browser turns Space on a focused checkbox into a click; the test stands in for it
+      fireEvent.keyUp(box, { key: " " });
+      fireEvent.click(box);
+      await waitFor(() => expect(putOf(calls)).toHaveLength(1));
+    });
+
+    it("the box is described by the consequence line when there is one", async () => {
+      mount({ companion: { ...lumi, renamePolicy: "everyone" } });
+      const { dialog } = await openPanel();
+      const box = await within(dialog).findByRole("checkbox", { name: "Only organizers can rename Lumi" });
+      expect(box).toHaveAccessibleDescription("Anyone in the chats can then rename Lumi, including people who aren't on the trip.");
+    });
+
+    it("a trip with no name yet reads 'the companion'", async () => {
+      mount({ companion: { ...lumi, name: null, names: [] } });
+      const { dialog } = await openPanel();
+      expect(await within(dialog).findByRole("checkbox", { name: "Only organizers can rename the companion" })).toBeInTheDocument();
+    });
   });
 });

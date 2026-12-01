@@ -1,8 +1,11 @@
 /**
  * The Companion tile's two routes (docs/specs/sprint-9/x-dashboard-user-pages.md, S5a: AC-17, AC-18; decisions D3, D4, D7, D11).
  *
- *   GET /v1/trips/:id/companion  -> { name, names, level: 1|2|3|"mixed"|null, effectiveLevel, groups }
- *   PUT /v1/trips/:id/companion  { name?, level? } -> the same shape
+ *   GET /v1/trips/:id/companion  -> { name, names, level: 1|2|3|"mixed"|null, effectiveLevel, groups, platforms, renamePolicy }
+ *   PUT /v1/trips/:id/companion  { name?, level?, renamePolicy? } -> the same shape
+ *
+ * `renamePolicy` ("organizers" | "everyone", Dror 2026-12-01) is who may rename the companion with `/name`; the same gate as the name and
+ * the level (the owner on a full session), validated with them before anything is written.
  *
  * Gates (each one a test below): GET is the S2 cover gate (an owner or an organizer with dashboard access, a full or a Telegram-minted
  * session, the trip switch `dashboard_v2` on, else 404 before anything); PUT is #690's gate (the OWNER on a full session, rate-limited)
@@ -15,6 +18,8 @@ import { after, before, describe, test } from "node:test";
 import pg from "pg";
 import { buildApp } from "../src/app.js";
 import { setAssistantNames } from "../src/assistant-names.js";
+import { dispatchUpdate, OutageNoticeLimiter } from "../src/relay/dispatch.js";
+import type { TelegramUpdate } from "../src/relay/normalize.js";
 import { resolveChatRoute, setGroupProactiveLevel } from "../src/chat-router.js";
 import { validateArchitectureProfile } from "../src/config.js";
 import { setFeatureSwitch } from "../src/feature-switches.js";
@@ -100,8 +105,8 @@ describe("dashboard_v2: the companion's name and group level", { skip: SKIP }, (
   const levelsOf = async (tripId: string) => Object.fromEntries((await pool.query<{ chat_id: string; proactive_level: number; closed_at: Date | null }>(
     "SELECT chat_id, proactive_level, closed_at FROM control_plane.telegram_chat_bindings WHERE trip_id = $1 ORDER BY created_at, id", [tripId]))
     .rows.map((row) => [row.chat_id, row.closed_at ? `closed:${row.proactive_level}` : row.proactive_level]));
-  const tripRow = async (tripId: string) => (await pool.query<{ assistant_names: string[] | null; companion_intro: unknown }>(
-    "SELECT assistant_names, companion_intro FROM control_plane.trips WHERE id = $1", [tripId])).rows[0]!;
+  const tripRow = async (tripId: string) => (await pool.query<{ assistant_names: string[] | null; companion_intro: unknown; companion_rename_policy: string }>(
+    "SELECT assistant_names, companion_intro, companion_rename_policy FROM control_plane.trips WHERE id = $1", [tripId])).rows[0]!;
 
   /** A trip with the switch on, an owner, an organizer with dashboard access, a secondary organizer, members, another trip with its owner. */
   const fixture = async (opts: { switchOn?: boolean; names?: string[] } = {}) => {
@@ -137,12 +142,12 @@ describe("dashboard_v2: the companion's name and group level", { skip: SKIP }, (
     evidence("owner GET (no groups)", got);
     assert.equal(got.statusCode, 200);
     assert.equal(got.headers["cache-control"], "private, no-store");
-    assert.deepEqual(got.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: null, effectiveLevel: null, groups: 0, platforms: { telegram: 0, whatsapp: 0 } });
+    assert.deepEqual(got.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: null, effectiveLevel: null, groups: 0, platforms: { telegram: 0, whatsapp: 0 }, renamePolicy: "organizers" });
     const put = await call(f.owner, "PUT", url(f.tripId), { name: "Solo / סולו" });
     evidence("owner PUT name", put);
     assert.equal(put.statusCode, 200);
     assert.equal(put.headers["cache-control"], "private, no-store");
-    assert.deepEqual(put.json(), { name: "Solo", names: ["Solo", "סולו"], level: null, effectiveLevel: null, groups: 0, platforms: { telegram: 0, whatsapp: 0 } });
+    assert.deepEqual(put.json(), { name: "Solo", names: ["Solo", "סולו"], level: null, effectiveLevel: null, groups: 0, platforms: { telegram: 0, whatsapp: 0 }, renamePolicy: "organizers" });
     assert.deepEqual((await tripRow(f.tripId)).assistant_names, ["Solo", "סולו"]);
   });
 
@@ -163,12 +168,12 @@ describe("dashboard_v2: the companion's name and group level", { skip: SKIP }, (
 
     const before = await call(f.owner, "GET", url(f.tripId));
     evidence("owner GET (two groups, both at the default)", before);
-    assert.deepEqual(before.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 3, groups: 2, platforms: { telegram: 2, whatsapp: 0 } });
+    assert.deepEqual(before.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 3, groups: 2, platforms: { telegram: 2, whatsapp: 0 }, renamePolicy: "organizers" });
 
     const put = await call(f.owner, "PUT", url(f.tripId), { level: 1 });
     evidence("owner PUT level 1", put);
     assert.equal(put.statusCode, 200);
-    assert.deepEqual(put.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 1, effectiveLevel: 1, groups: 2, platforms: { telegram: 2, whatsapp: 0 } });
+    assert.deepEqual(put.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 1, effectiveLevel: 1, groups: 2, platforms: { telegram: 2, whatsapp: 0 }, renamePolicy: "organizers" });
     assert.deepEqual(await levelsOf(f.tripId), { [a]: 1, [b]: 1, [closed]: "closed:3", [dm]: 3, [wa]: 3 });
     assert.deepEqual(await levelsOf(f.otherTrip), { [c]: 3 }, "another trip's group is untouched");
 
@@ -177,7 +182,7 @@ describe("dashboard_v2: the companion's name and group level", { skip: SKIP }, (
     assert.deepEqual(await levelsOf(f.tripId), { [a]: 2, [b]: 1, [closed]: "closed:3", [dm]: 3, [wa]: 3 });
     const mixed = await call(f.owner, "GET", url(f.tripId));
     evidence("owner GET after /proactive 2 in one group", mixed);
-    assert.deepEqual(mixed.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: "mixed", effectiveLevel: "mixed", groups: 2, platforms: { telegram: 2, whatsapp: 0 } });
+    assert.deepEqual(mixed.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: "mixed", effectiveLevel: "mixed", groups: 2, platforms: { telegram: 2, whatsapp: 0 }, renamePolicy: "organizers" });
 
     // A second dashboard write evens them out again.
     const again = await call(f.owner, "PUT", url(f.tripId), { level: 2 });
@@ -213,12 +218,12 @@ describe("dashboard_v2: the companion's name and group level", { skip: SKIP }, (
     const { f, g } = await alsace();
     const before = await call(f.owner, "GET", url(f.tripId));
     evidence("owner GET (Alsace-shaped: 1 Telegram + 2 WhatsApp groups)", before);
-    assert.deepEqual(before.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 3, groups: 3, platforms: { telegram: 1, whatsapp: 2 } });
+    assert.deepEqual(before.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 3, groups: 3, platforms: { telegram: 1, whatsapp: 2 }, renamePolicy: "organizers" });
 
     const put = await call(f.owner, "PUT", url(f.tripId), { level: 1 });
     evidence("owner PUT level 1 (Alsace-shaped)", put);
     assert.equal(put.statusCode, 200);
-    assert.deepEqual(put.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 1, effectiveLevel: 1, groups: 3, platforms: { telegram: 1, whatsapp: 2 } });
+    assert.deepEqual(put.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 1, effectiveLevel: 1, groups: 3, platforms: { telegram: 1, whatsapp: 2 }, renamePolicy: "organizers" });
     assert.deepEqual(await levelsOf(f.tripId), {
       [g.tg]: 1, [g.wa1]: 1, [g.wa2]: 1, [g.tgDm]: 3, [g.waDm]: 3, [g.web]: 3, [g.tgClosed]: "closed:3", [g.waClosed]: "closed:3",
     });
@@ -228,7 +233,7 @@ describe("dashboard_v2: the companion's name and group level", { skip: SKIP }, (
     assert.equal(await setGroupProactiveLevel(pool, g.wa2, 2, f.tripId), 1);
     const mixed = await call(f.owner, "GET", url(f.tripId));
     evidence("owner GET after one WhatsApp group moved by the per-group write", mixed);
-    assert.deepEqual(mixed.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: "mixed", effectiveLevel: "mixed", groups: 3, platforms: { telegram: 1, whatsapp: 2 } });
+    assert.deepEqual(mixed.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: "mixed", effectiveLevel: "mixed", groups: 3, platforms: { telegram: 1, whatsapp: 2 }, renamePolicy: "organizers" });
     await call(f.owner, "PUT", url(f.tripId), { level: 2 });
     assert.deepEqual(Object.values(await levelsOf(f.tripId)).slice(0, 3), [2, 2, 2]);
   });
@@ -241,7 +246,7 @@ describe("dashboard_v2: the companion's name and group level", { skip: SKIP }, (
     const put = await call(f.owner, "PUT", url(f.tripId), { level: 2 });
     evidence("owner PUT level 2 (one WhatsApp group, one WhatsApp one-to-one chat)", put);
     assert.equal(put.statusCode, 200);
-    assert.deepEqual(put.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 2, effectiveLevel: 2, groups: 1, platforms: { telegram: 0, whatsapp: 1 } });
+    assert.deepEqual(put.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 2, effectiveLevel: 2, groups: 1, platforms: { telegram: 0, whatsapp: 1 }, renamePolicy: "organizers" });
     // Only a one-to-one WhatsApp chat: not a group, so the same 409 as a trip with nothing.
     const g = await fixture();
     await openBinding(pool, { tripId: g.tripId, chatId: waSender().chatId, platform: "whatsapp" });
@@ -257,7 +262,7 @@ describe("dashboard_v2: the companion's name and group level", { skip: SKIP }, (
     await pool.query("UPDATE control_plane.trips SET companion_reply_capture_enabled = false WHERE id = $1", [f.tripId]);
     const got = await call(f.owner, "GET", url(f.tripId));
     evidence("owner GET, reply capture off, 1 Telegram + 2 WhatsApp groups", got);
-    assert.deepEqual(got.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 1, groups: 3, platforms: { telegram: 1, whatsapp: 2 } });
+    assert.deepEqual(got.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 1, groups: 3, platforms: { telegram: 1, whatsapp: 2 }, renamePolicy: "organizers" });
   });
 
   test("S5a2: a body that names another trip, a chat id, a platform or a list of groups changes nothing about WHICH groups move", async () => {
@@ -348,16 +353,16 @@ describe("dashboard_v2: the companion's name and group level", { skip: SKIP }, (
     await pool.query("UPDATE control_plane.trips SET companion_reply_capture_enabled = false WHERE id = $1", [f.tripId]);
     const got = await call(f.owner, "GET", url(f.tripId));
     evidence("owner GET, reply capture off", got);
-    assert.deepEqual(got.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 1, groups: 1, platforms: { telegram: 1, whatsapp: 0 } });
+    assert.deepEqual(got.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 1, groups: 1, platforms: { telegram: 1, whatsapp: 0 }, renamePolicy: "organizers" });
     const put = await call(f.owner, "PUT", url(f.tripId), { level: 2 });
-    assert.deepEqual(put.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 2, effectiveLevel: 1, groups: 1, platforms: { telegram: 1, whatsapp: 0 } });
+    assert.deepEqual(put.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: 2, effectiveLevel: 1, groups: 1, platforms: { telegram: 1, whatsapp: 0 }, renamePolicy: "organizers" });
     // Groups that differ, with capture off: what was set is "mixed", what the companion does is level 1 in all of them.
     const second = groupChat();
     await openBinding(pool, { tripId: f.tripId, chatId: second });
     await setGroupProactiveLevel(pool, second, 3, f.tripId);
     const mixedOff = await call(f.owner, "GET", url(f.tripId));
     evidence("owner GET, two groups set differently, reply capture off", mixedOff);
-    assert.deepEqual(mixedOff.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: "mixed", effectiveLevel: 1, groups: 2, platforms: { telegram: 2, whatsapp: 0 } });
+    assert.deepEqual(mixedOff.json(), { name: "Lumi", names: ["Lumi", "לומי"], level: "mixed", effectiveLevel: 1, groups: 2, platforms: { telegram: 2, whatsapp: 0 }, renamePolicy: "organizers" });
     await pool.query("UPDATE control_plane.trips SET companion_reply_capture_enabled = true WHERE id = $1", [f.tripId]);
     assert.equal((await call(f.owner, "GET", url(f.tripId))).json().effectiveLevel, "mixed");
   });
@@ -536,10 +541,142 @@ describe("dashboard_v2: the companion's name and group level", { skip: SKIP }, (
       assert.ok(!bodies.includes(forbidden), `${forbidden} must not be in a body`);
     }
     const first = JSON.parse(bodies.split("\n")[0]!);
-    assert.deepEqual(Object.keys(first).sort(), ["effectiveLevel", "groups", "level", "name", "names", "platforms"]);
+    assert.deepEqual(Object.keys(first).sort(), ["effectiveLevel", "groups", "level", "name", "names", "platforms", "renamePolicy"]);
     assert.deepEqual(Object.keys(first.platforms).sort(), ["telegram", "whatsapp"]);
     assert.deepEqual(first.platforms, { telegram: 1, whatsapp: 1 });
     assert.equal(first.groups, 2);
+  });
+
+
+  // ── Who may rename the companion (2026-12-01): `renamePolicy` ─────────────────────────────────────────────────────────────────────────
+  const policyOf = async (tripId: string) => (await tripRow(tripId)).companion_rename_policy;
+  const telegramMessage = (from: number | null, chat: string, text: string, id: number): TelegramUpdate => ({
+    update_id: id,
+    message: { message_id: id, ...(from === null ? {} : { from: { id: from, first_name: "Sender" } }), chat: { id: chat, type: "supergroup" }, text },
+  }) as TelegramUpdate;
+  const slashName = async (chat: string, from: number, text: string) =>
+    dispatchUpdate(pool, telegramMessage(from, chat, text, Math.floor(Math.random() * 1e6)), undefined, undefined, {}, { renameRefusals: new OutageNoticeLimiter() });
+  const POLICY_SENTENCE = "Choose who may rename the companion: organizers only, or everyone.";
+
+  test("renamePolicy: GET shows 'organizers' by default; the owner sets 'everyone' alone, and the answer is read back; a body with no groups needs none", async () => {
+    const f = await fixture();
+    const got = await call(f.owner, "GET", url(f.tripId));
+    evidence("owner GET (policy default)", got);
+    assert.equal(got.json().renamePolicy, "organizers");
+    const put = await call(f.owner, "PUT", url(f.tripId), { renamePolicy: "everyone" });
+    evidence("owner PUT renamePolicy everyone", put);
+    assert.equal(put.statusCode, 200, put.body);
+    assert.equal(put.json().renamePolicy, "everyone");
+    assert.deepEqual(put.json().names, ["Lumi", "לומי"], "the name is untouched by a policy-only body");
+    assert.equal(await policyOf(f.tripId), "everyone");
+    assert.equal((await call(f.organizer, "GET", url(f.tripId))).json().renamePolicy, "everyone", "an organizer with dashboard access sees it");
+    const back = await call(f.owner, "PUT", url(f.tripId), { renamePolicy: "organizers" });
+    assert.equal(back.json().renamePolicy, "organizers");
+    assert.equal(await policyOf(f.tripId), "organizers");
+  });
+
+  test("renamePolicy together with a name and a level: all three apply, in one answer", async () => {
+    const f = await fixture();
+    await openBinding(pool, { tripId: f.tripId, chatId: groupChat() });
+    const put = await call(f.owner, "PUT", url(f.tripId), { name: "Solo", level: 1, renamePolicy: "everyone" });
+    evidence("owner PUT name+level+renamePolicy", put);
+    assert.equal(put.statusCode, 200, put.body);
+    assert.deepEqual(put.json(), { name: "Solo", names: ["Solo"], level: 1, effectiveLevel: 1, groups: 1, platforms: { telegram: 1, whatsapp: 0 }, renamePolicy: "everyone" });
+  });
+
+  test("AC-5: the policy the owner sets is the one /name obeys: 'everyone' lets a non-organizer rename, setting it back refuses them", async () => {
+    const f = await fixture();
+    const chat = groupChat();
+    await openBinding(pool, { tripId: f.tripId, chatId: chat });
+    const stranger = 7_100_001;
+    const refused = await slashName(chat, stranger, "/name Zed");
+    assert.equal(refused.kind === "reply" && refused.reply.text, "Only an organizer can rename me.");
+    assert.deepEqual((await tripRow(f.tripId)).assistant_names, ["Lumi", "לומי"]);
+
+    assert.equal((await call(f.owner, "PUT", url(f.tripId), { renamePolicy: "everyone" })).statusCode, 200);
+    const allowed = await slashName(chat, stranger, "/name Zed");
+    console.log(`EVIDENCE /name Zed by a non-organizer after the owner set 'everyone' -> ${JSON.stringify(allowed)}`);
+    assert.equal(allowed.kind === "reply" && /Zed/.test(allowed.reply.text), true);
+    assert.deepEqual((await tripRow(f.tripId)).assistant_names, ["Zed"]);
+    const invalid = await slashName(chat, stranger, "/name @nobody");
+    assert.equal(invalid.kind === "reply" && /won't work/.test(invalid.reply.text), true, "the allow-list still applies");
+    assert.deepEqual((await tripRow(f.tripId)).assistant_names, ["Zed"]);
+
+    assert.equal((await call(f.owner, "PUT", url(f.tripId), { renamePolicy: "organizers" })).statusCode, 200);
+    const refusedAgain = await slashName(chat, stranger, "/name Yan");
+    console.log(`EVIDENCE /name Yan by a non-organizer after the owner set 'organizers' again -> ${JSON.stringify(refusedAgain)}`);
+    assert.equal(refusedAgain.kind === "reply" && refusedAgain.reply.text, "Only an organizer can rename me.");
+    assert.deepEqual((await tripRow(f.tripId)).assistant_names, ["Zed"]);
+  });
+
+  test("renamePolicy: only the trip's owner on a full session writes it; everyone else gets one 404 and NOTHING is written", async () => {
+    const f = await fixture();
+    const before = JSON.stringify(await tripRow(f.tripId));
+    for (const [label, session] of [
+      ["organizer with dashboard access", f.organizer], ["secondary organizer", f.secondary], ["member", f.member],
+      ["member with dashboard_access", f.accessMember], ["other trip's owner", f.otherOwner],
+    ] as const) {
+      const r = await call(session, "PUT", url(f.tripId), { renamePolicy: "everyone" });
+      evidence(`${label} PUT renamePolicy`, r);
+      notFound(r);
+    }
+    notFound(await call(f.member, "PUT", url(f.tripId), { renamePolicy: "nonsense" }));
+    assert.equal(JSON.stringify(await tripRow(f.tripId)), before);
+    assert.equal((await call(null, "PUT", url(f.tripId), { renamePolicy: "everyone" })).statusCode, 401);
+    assert.equal(JSON.stringify(await tripRow(f.tripId)), before);
+  });
+
+  test("renamePolicy: a Telegram-minted session may read it and is refused 403 ACCOUNT_SIGN_IN_REQUIRED on write; the switch off is 404 for the owner", async () => {
+    const f = await fixture();
+    const scoped = await telegramSession(f.ownerId, f.tripId);
+    assert.equal((await call(scoped, "GET", url(f.tripId))).json().renamePolicy, "organizers");
+    const put = await call(scoped, "PUT", url(f.tripId), { renamePolicy: "everyone" });
+    evidence("scoped Telegram session PUT renamePolicy", put);
+    assert.equal(put.statusCode, 403);
+    assert.equal(put.json().error, "ACCOUNT_SIGN_IN_REQUIRED");
+    assert.equal(await policyOf(f.tripId), "organizers");
+
+    const dark = await fixture({ switchOn: false });
+    const off = await call(dark.owner, "PUT", url(dark.tripId), { renamePolicy: "everyone" });
+    evidence("owner PUT renamePolicy, switch off", off);
+    notFound(off);
+    notFound(await call(dark.owner, "GET", url(dark.tripId)));
+    assert.equal(await policyOf(dark.tripId), "organizers");
+  });
+
+  test("renamePolicy: anything but the two literal strings is one fixed 400, and NOTHING beside it is written (a valid name, a valid level)", async () => {
+    for (const bad of ["Everyone", "EVERYONE", "organizer", "anyone", "owner", "", " everyone", "everyone ", true, false, 1, 0, null, ["everyone"], { v: "everyone" }]) {
+      const r = await refusedWrite({ name: "Solo", level: 1, renamePolicy: bad });
+      assert.equal(r.statusCode, 400, `${JSON.stringify(bad)}: ${r.body}`);
+      assert.deepEqual(r.json(), { error: "INVALID_COMPANION_RENAME_POLICY", message: POLICY_SENTENCE }, JSON.stringify(bad));
+    }
+    evidence("PUT renamePolicy 'anyone' with a valid name and level", await refusedWrite({ name: "Solo", level: 1, renamePolicy: "anyone" }));
+    // The refusal order: an invalid policy beside a valid name is refused whole; a valid policy beside an invalid name is too.
+    const r = await refusedWrite({ name: "@", renamePolicy: "everyone" });
+    assert.equal(r.statusCode, 400);
+    // A valid policy beside a level that cannot apply (no group) is refused whole: the policy is not applied either.
+    const f = await fixture();
+    const none = await call(f.owner, "PUT", url(f.tripId), { level: 2, renamePolicy: "everyone" });
+    assert.equal(none.statusCode, 409);
+    assert.equal(await policyOf(f.tripId), "organizers");
+  });
+
+  test("renamePolicy: a change is logged as trip_bot.rename_policy_changed (via dashboard, the new value, no chat id, no name); a repeat is silent", async () => {
+    const f = await fixture();
+    await openBinding(pool, { tripId: f.tripId, chatId: groupChat() });
+    logLines.length = 0;
+    await call(f.owner, "PUT", url(f.tripId), { renamePolicy: "everyone", name: "Secretname" });
+    const changed = logLines.map((line) => JSON.parse(line)).filter((line) => line.event === "trip_bot.rename_policy_changed");
+    console.log(`EVIDENCE log line: ${JSON.stringify(changed)}`);
+    assert.equal(changed.length, 1);
+    assert.deepEqual(changed[0], { ...changed[0], level: "info", event: "trip_bot.rename_policy_changed", via: "dashboard", rename_policy: "everyone" });
+    assert.ok(!logLines.join("\n").includes("-100"), "no chat id in the log");
+    assert.ok(!logLines.join("\n").includes("Secretname"), "no name text in the log");
+    logLines.length = 0;
+    await call(f.owner, "PUT", url(f.tripId), { renamePolicy: "everyone" });
+    assert.equal(logLines.map((line) => JSON.parse(line)).filter((line) => line.event === "trip_bot.rename_policy_changed").length, 0);
+    await call(f.owner, "PUT", url(f.tripId), { renamePolicy: "organizers" });
+    assert.equal(logLines.map((line) => JSON.parse(line)).filter((line) => line.event === "trip_bot.rename_policy_changed").length, 1);
   });
 
   test("ten writes a minute per user, then 429 with retry-after, before anything is written", async () => {

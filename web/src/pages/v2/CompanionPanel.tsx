@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bot } from "lucide-react";
-import { ApiError, getCompanion, setCompanion, type Companion, type CompanionLevel } from "../../api";
+import { ApiError, getCompanion, setCompanion, type Companion, type CompanionLevel, type RenamePolicy } from "../../api";
 
 /**
  * The Companion tile and its panel (docs/specs/sprint-9/x-dashboard-user-pages.md, S5a): the companion's name, and how it behaves in
@@ -29,10 +29,10 @@ export function groupsByApp(platforms: Companion["platforms"]): string {
   return [platforms.telegram > 0 ? `${platforms.telegram} Telegram` : "", platforms.whatsapp > 0 ? `${platforms.whatsapp} WhatsApp` : ""].filter(Boolean).join(", ");
 }
 
-/** One plain sentence for any failure. The server's own words are kept only for the three answers it wrote for a person. */
+/** One plain sentence for any failure. The server's own words are kept only for the answers it wrote for a person. */
 function sentenceFor(error: unknown, doing: "load" | "save"): string {
   if (error instanceof ApiError) {
-    if (["INVALID_COMPANION_NAME", "INVALID_COMPANION_LEVEL", "NO_GROUPS"].includes(error.code) && error.message) return error.message;
+    if (["INVALID_COMPANION_NAME", "INVALID_COMPANION_LEVEL", "INVALID_COMPANION_RENAME_POLICY", "NO_GROUPS"].includes(error.code) && error.message) return error.message;
     if (error.code === "ACCOUNT_SIGN_IN_REQUIRED") return "Sign in with your password to do this.";
     if (error.code === "RATE_LIMITED") return "Too many requests. Please wait a minute and try again.";
     if (error.code === "NOT_FOUND") return "This trip is no longer available.";
@@ -48,7 +48,7 @@ export function CompanionPanel({ tripId, owner }: { tripId: string; owner: boole
   const [draft, setDraft] = useState<string | null>(null);
   const [saved, setSaved] = useState<string | null>(null);
   const save = useMutation({
-    mutationFn: (change: { name?: string; level?: CompanionLevel }) => setCompanion(tripId, change),
+    mutationFn: (change: { name?: string; level?: CompanionLevel; renamePolicy?: RenamePolicy }) => setCompanion(tripId, change),
     onSuccess: (next, change) => {
       queryClient.setQueryData(key, next);
       if (change.name !== undefined) setDraft(null);
@@ -129,6 +129,24 @@ export function CompanionPanel({ tripId, owner }: { tripId: string; owner: boole
             {/* WhatsApp has no router command, so /proactive is a Telegram group's alone: say it only when there is one. */}
             {companion.platforms.telegram > 0 && <p className="subtle">A Telegram group's own /proactive command still changes that group alone.</p>}
           </>
+        )}
+      </div>
+
+      {/* Who may rename it: saved the moment it is changed, like the level, and moved only by the server's answer (the box shows what
+          the server holds, never what was clicked). Checked is the default: only organizers. */}
+      <div className="v2-companion-level">
+        <div className="trip-photo-switch">
+        <label htmlFor={`companion-rename-${tripId}`} style={{ minHeight: 44 }}>
+          <input
+            id={`companion-rename-${tripId}`} type="checkbox" checked={companion.renamePolicy === "organizers"} disabled={readOnly}
+            aria-describedby={companion.renamePolicy === "everyone" ? `companion-rename-hint-${tripId}` : undefined}
+            onChange={() => { if (save.isPending) return; setSaved(null); save.mutate({ renamePolicy: companion.renamePolicy === "organizers" ? "everyone" : "organizers" }); }}
+          />
+          <span>Only organizers can rename {companion.name ?? "the companion"}</span>
+        </label>
+        </div>
+        {companion.renamePolicy === "everyone" && (
+          <p id={`companion-rename-hint-${tripId}`} className="subtle">Anyone in the chats can then rename {companion.name ?? "the companion"}, including people who aren't on the trip.</p>
         )}
       </div>
 
