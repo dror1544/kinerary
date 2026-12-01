@@ -7,6 +7,7 @@ import { useId, useRef, useState, type KeyboardEvent } from "react";
 import { CloudSun, Plane, TicketCheck } from "lucide-react";
 import { TodayWeather } from "./TodayWeather";
 import type { ActiveItinerary, TripConfig } from "./api";
+import { describeChange, flightFacts, hasChanges, type FlightChangeRow } from "./flight-changes";
 
 type Lang = "en" | "he";
 const copy = (lang: Lang, en: string, he: string) => (lang === "he" ? he : en);
@@ -19,6 +20,8 @@ export type FlightEntry = {
   source: string;
   stale?: boolean;
   status: unknown;
+  /** What the server recorded changing (the flight status watch); absent from a site where the watch is off. */
+  changes?: FlightChangeRow[];
 };
 
 export type FlightChange = "cancelled" | "diverted" | "delayed" | "time_changed";
@@ -78,24 +81,34 @@ function FlightsPanel({ entries, booked, lang, bare, onOpenFlight }: {
 }) {
   const dates = new Map(booked.map((flight) => [flight.id, flight.date_from]));
   const rows = entries.length
-    ? entries.map((entry) => ({ id: entry.facts.id, name: entry.facts.name, date: dates.get(entry.facts.id), change: flightChange(entry),
+    ? entries.map((entry) => ({ id: entry.facts.id, name: entry.facts.name, date: dates.get(entry.facts.id),
+      // A change the server recorded counts, stale or not (it happened); the estimate rule needs a fresh observation.
+      change: flightChange(entry) ?? (hasChanges(entry.changes) ? ("time_changed" as FlightChange) : null),
+      recorded: entry.changes ?? [], facts: flightFacts(entry.status, lang), status: entry.status,
       stale: Boolean(entry.stale), live: entry.source === "flightaware" && !entry.stale && Boolean(entry.status) && typeof entry.status === "object" }))
-    : booked.map((flight) => ({ id: flight.id, name: flight.name, date: flight.date_from, change: null as FlightChange | null, stale: false, live: false }));
+    : booked.map((flight) => ({ id: flight.id, name: flight.name, date: flight.date_from, change: null as FlightChange | null, recorded: [] as FlightChangeRow[], facts: [] as string[], status: null as unknown, stale: false, live: false }));
   return (
     <div className="mini-panel flights-panel">
       {bare ? null : <><Plane size={20} aria-hidden="true" /><h3>{copy(lang, "Flights", "טיסות")}</h3></>}
       <ul>
         {rows.map((row) => (
-          <li key={row.id} className={row.change ? "flight-changed" : undefined}>
+          <li key={row.id} className={row.change || row.recorded.length ? "flight-changed" : undefined}>
             <button type="button" className="flight-row" onClick={() => onOpenFlight?.(row.id)}
-              aria-label={`${row.name}${row.change ? ` — ${changeLabel(row.change, lang)}` : ""} — ${copy(lang, "open the booking", "פתיחת ההזמנה")}`}>
+              aria-label={`${row.name}${row.recorded.length ? ` — ${copy(lang, "changed", "השתנתה")}` : row.change ? ` — ${changeLabel(row.change, lang)}` : ""} — ${copy(lang, "open the booking", "פתיחת ההזמנה")}`}>
               <span className="flight-row-main">
                 <strong>{row.name}</strong>
                 <span className="flight-row-meta">
                   {flightDate(row.date, lang) ? <span>{flightDate(row.date, lang)}</span> : null}
-                  {row.change ? <b className="flight-change">{changeLabel(row.change, lang)}</b>
+                  {row.recorded.length ? <b className="flight-change">{copy(lang, "Changed", "השתנתה")}</b>
+                    : row.change ? <b className="flight-change">{changeLabel(row.change, lang)}</b>
                     : row.live ? <span className="flight-ok">{copy(lang, "On schedule", "לפי הלו״ז")}</span> : null}
                 </span>
+                {row.facts.length ? <span className="flight-facts">{row.facts.join(" · ")}</span> : null}
+                {row.recorded.length ? (
+                  <span className="flight-change-list">
+                    {row.recorded.map((recorded) => <span key={recorded.id} className="flight-change-line">{describeChange(recorded, row.status && typeof row.status === "object" ? row.status : null, lang)}</span>)}
+                  </span>
+                ) : null}
                 {row.stale ? <small>{copy(lang, "Using last known status", "מציגים את המצב האחרון הידוע")}</small> : null}
               </span>
               <TicketCheck size={20} aria-hidden="true" className="flight-row-ticket" />
@@ -123,7 +136,7 @@ export function WeatherFlightsCard({ config, itinerary, today, flights, bookedFl
   const [selected, setSelected] = useState<"weather" | "flights">("weather");
   const tabs = useRef<Record<string, HTMLButtonElement | null>>({});
   const hasFlights = flights.length > 0 || bookedFlights.length > 0;
-  const changed = flights.some((entry) => flightChange(entry) !== null);
+  const changed = flights.some((entry) => flightChange(entry) !== null || hasChanges(entry.changes));
 
   // One thing to show: show it, with no tabs around it.
   if (!hasFlights) return today ? <div className="weather-flights is-single"><TodayWeather key={today} config={config} itinerary={itinerary} today={today} lang={lang} /></div> : null;

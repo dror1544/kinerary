@@ -29,6 +29,7 @@ import { ChatPhotosSettings } from "./chat-photos";
 import { coordinatesFromLocationUrl, hasGoChip, mapUrlFor, navUrlFor, wazeUrlFor } from "./nav-links";
 import { useNavApp } from "./trip-settings";
 import { WeatherFlightsCard } from "./today-cards";
+import { FlightSettings } from "./flight-settings";
 import { heroIntroSeen, markHeroIntroSeen, prefersReducedMotion, useHeroScroll } from "./hero-scroll";
 import { ChangeBadge, ChangeTime, UpdatedForEveryone, changeClass, changeOf, movedFromLabel, useFreshChanges, weekdayName } from "./recent-change";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -2882,6 +2883,12 @@ export function OrganizerSettings({ config, isOrganizer, lang }: { config?: Trip
         <section className="organizer-tools" aria-labelledby="os-notifications">
           <h3 id="os-notifications">{copy(lang,"Notifications","התראות")}</h3>
           <GroupLineToggle lang={lang} />
+        </section>
+      ) : null}
+      {featureOn(config, "flight_status_watch") ? (
+        <section className="organizer-tools" aria-labelledby="os-flights">
+          <h3 id="os-flights">{copy(lang,"Flights","טיסות")}</h3>
+          <FlightSettings lang={lang} />
         </section>
       ) : null}
       {featureOn(config, "chat_photos_to_album") || featureOn(config, "trip_moments_capture") ? (

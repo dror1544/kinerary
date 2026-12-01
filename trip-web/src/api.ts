@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { FlightChangeRow } from "./flight-changes";
 import { parityFields, phaseParityFields } from "./parity-schema";
 
 export const runtimeUrl = (window as unknown as { runtimePath?: (path: string) => string }).runtimePath || ((path: string) => path);
@@ -461,5 +462,5 @@ export const createMoment = (input: { caption: string; body?: string; date?: str
 export const getHermes = () => api<{ identity: { name: string }; available: boolean; ask_in_telegram: boolean; telegram_username: string | null; verification_freshness: { open_issues: number; checked_at: string } }>("/api/hermes/status");
 export const reportIssue = (input: { title: string; detail?: string; phase_id?: string | null; date?: string | null; item_uid?: string | null; severity?: "info" | "warning" | "critical" }) => api<{ id: string }>("/api/issues/report", { method: "POST", body: JSON.stringify(input) });
 export const getConfirmations = () => api<{ items: Array<{ id: number; type: string; name: string; state: string; next_action?: string | null }> }>("/api/confirmations/summary");
-export const getFlightStatus = () => api<{ statuses: Array<{ facts: { id: number; name: string; identifier: string | null }; source: string; stale?: boolean; status: unknown }> }>("/api/operations/flights");
+export const getFlightStatus = () => api<{ statuses: Array<{ facts: { id: number; name: string; identifier: string | null }; source: string; stale?: boolean; checked_at?: string | null; status: unknown; changes?: FlightChangeRow[] }> }>("/api/operations/flights");
 export const getWeather = (lat: number, lon: number, date: string) => api<{ source: string; date: string; forecast_dates?: string[]; stale?: boolean; fetched_at?: string | null; temperature_max?: number | null; temperature_min?: number | null; precipitation_probability?: number | null }>(`/api/operations/weather?lat=${lat}&lon=${lon}&date=${date}`);
