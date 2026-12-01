@@ -22,6 +22,8 @@ const DEPENDENCIES: Record<string, string[]> = {
   moments: ['moments', 'today'], ui: ['ui'], 'daily-message': ['today'],
   // The trip's group chat (server/trip-chat.js): the room's query follows it with `changes?after=<cursor>`, not a reload.
   chat: ['chat'],
+  // The flight status watch (server/flight-watch.js): an observation or a change moves Today's Flights tab and the Trip anchors.
+  flights: ['flights'],
 };
 const ALL = [...new Set(Object.values(DEPENDENCIES).flat())];
 

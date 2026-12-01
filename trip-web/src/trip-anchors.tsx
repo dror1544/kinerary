@@ -10,7 +10,8 @@
 // Three states, none mistaken for another: still loading, could not load, and loaded with nothing. "Nothing booked yet" is
 // said only after a successful read; a failed read says it failed.
 import { useQuery } from "@tanstack/react-query";
-import { getBookings, type Booking, type TripConfig } from "./api";
+import { getBookings, getFlightStatus, type Booking, type TripConfig } from "./api";
+import { describeChange, hasChanges } from "./flight-changes";
 import { bookingTypeIcon, bookingTypeLabel } from "./item-types";
 
 type Lang = "en" | "he";
@@ -58,6 +59,10 @@ export function TripAnchorsCard({ config, lang, isOrganizer, onOpenBooking, onOp
 }) {
   const bookings = useQuery({ queryKey: ["bookings"], queryFn: getBookings });
   const rows = sortAnchors(bookings.data || []);
+  // The flight status watch's changes, from the same query the Flights tab reads. Only a booking the server says changed is marked;
+  // a failed or empty read marks nothing and never hides a row.
+  const flights = useQuery({ queryKey: ["flights"], queryFn: getFlightStatus });
+  const flightChanges = new Map((flights.data?.statuses || []).filter((entry) => hasChanges(entry.changes)).map((entry) => [entry.facts.id, entry]));
   // A trip with one place has nothing to tell apart by phase; with several, the row says which one it is in.
   const showPhase = (config?.phases?.length || 0) > 1;
   const title = copy(lang, "Trip anchors", "עוגני הטיול");
@@ -76,13 +81,19 @@ export function TripAnchorsCard({ config, lang, isOrganizer, onOpenBooking, onOp
           {rows.map((booking) => {
             const date = anchorDateLine(booking, lang);
             const phase = showPhase ? phaseName(config, booking.phase, lang) : "";
+            const changed = booking.type === "flight" ? flightChanges.get(booking.id) : undefined;
             return (
               <li key={booking.id}>
-                <button type="button" className="anchor-row" data-booking-type={booking.type} onClick={() => onOpenBooking?.(booking.id)}>
+                <button type="button" className={changed ? "anchor-row anchor-flight-changed" : "anchor-row"} data-booking-type={booking.type} data-flight-changed={changed ? "true" : undefined} onClick={() => onOpenBooking?.(booking.id)}>
                   <span className="anchor-icon" aria-hidden="true">{bookingTypeIcon(booking.type)}</span>
                   <span className="anchor-main">
                     <strong>{booking.name}</strong>
                     <small>{bookingTypeLabel(booking.type, lang)}{phase ? ` · ${phase}` : ""}</small>
+                    {changed ? (
+                      <small className="anchor-flight-change">
+                        {changed.changes!.map((change) => describeChange(change, changed.status && typeof changed.status === "object" ? changed.status : null, lang)).join(" · ")}
+                      </small>
+                    ) : null}
                   </span>
                   <span className="anchor-date">{date ?? copy(lang, "No date yet", "ללא תאריך")}</span>
                 </button>

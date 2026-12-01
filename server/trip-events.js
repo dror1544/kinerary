@@ -16,6 +16,8 @@ const TABLES = {
   // The live group chat (server/trip-chat.js, created before createTripEvents runs). chat_read_state is NOT here: one
   // member reading must not wake every browser.
   chat_messages: 'chat', chat_room_state: 'chat',
+  // The flight status watch (server/flight-watch.js): an observation or a change is news to every open Today.
+  flight_watch: 'flights', flight_changes: 'flights',
 };
 
 function createTripEvents(db, { tables = TABLES, pollMs = 250 } = {}) {

@@ -1780,3 +1780,12 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
   .video-layout .chat-msg.is-linked .chat-bubble { animation: none; }
 }
 /* chat:end */
+
+/* The flight status watch (docs/specs/sprint-9/x-flight-status-watch.md): what a flight row says under its name, and a flight anchor that changed. */
+.video-layout .flight-facts { color: var(--kit-ink-soft); font-size: 13px; font-weight: 700; }
+.video-layout .flight-change-list { display: grid; gap: 2px; margin-top: 2px; }
+.video-layout .flight-change-line { color: var(--kit-ink); font-size: 13px; font-weight: 700; overflow-wrap: anywhere; }
+.video-layout .anchor-flight-changed { background: var(--change-tint, rgba(245, 158, 11, .12)); border-radius: var(--kit-radius, 12px); }
+.video-layout .anchor-main .anchor-flight-change { color: var(--kit-ink); font-weight: 700; overflow-wrap: anywhere; }
+.video-layout .flight-settings { display: grid; gap: 12px; }
+.video-layout .flight-settings-note { margin: 0; color: var(--kit-ink-soft); font-size: 14px; }

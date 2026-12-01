@@ -1,0 +1,32 @@
+{
+  "route_answer": {
+    "last_change_id": 0,
+    "changes": [
+      {
+        "id": 1,
+        "flight_key": "2026-12-02|LY8801",
+        "flight_name": "LY 8801 JFK → TLV",
+        "identifier": "LY8801",
+        "date_from": "2026-12-02",
+        "kind": "gate_origin",
+        "previous": "B12",
+        "current": "B42",
+        "observed_at": "2026-12-02T05:00:00.000Z",
+        "origin_code": "JFK",
+        "destination_code": "TLV",
+        "origin_tz": "America/New_York",
+        "destination_tz": "Asia/Jerusalem",
+        "effective_departure": "2026-12-02T06:00:00.000Z",
+        "effective_arrival": "2026-12-02T09:30:00.000Z"
+      }
+    ],
+    "changes_omitted": 0,
+    "flight_status_check": true,
+    "flight_group_report": true,
+    "flight_gate_report": false,
+    "time_zone": "UTC",
+    "language": "he",
+    "today": "2026-12-01",
+    "now_local": "18:44"
+  }
+}
