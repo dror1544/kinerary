@@ -769,7 +769,9 @@ export async function isMainTripOrganizer(db: Queryable, tripId: string, telegra
  *
  * WHICH ONE EACH CALLER ASKS (decided in #523 after the boundary review; every caller of either function, by file):
  *   any organizer   `/proactive` (relay/dispatch.ts) - how talkative the assistant is in the family group. It changes no person,
- *                   group or link, which is what a secondary organizer is there to do.
+ *                   group or link, which is what a secondary organizer is there to do;
+ *                   `/name <new>` (relay/dispatch.ts) - what the assistant answers to. Same line as `/proactive`: it changes no person,
+ *                   group or link (2026-12-01; the dashboard's Companion panel is the everyday way to rename).
  *   main only       `/group` (relay/dispatch.ts) - hands out a link that BINDS a group to the trip;
  *                   `senderMayMoveGroup` (group-binding.ts) - both the trip a group leaves and the one it goes to. A secondary
  *                   organizer of A who runs their own trip B could otherwise carry A's family group to B.

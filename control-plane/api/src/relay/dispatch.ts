@@ -81,7 +81,7 @@ import {
   renameRefused,
   renameUsage,
 } from "../companion-intro.js";
-import { getAssistantNames, parseAssistantNames, setAssistantNames } from "../assistant-names.js";
+import { getAssistantNames, getRenamePolicy, parseAssistantNames, setAssistantNames, type RenamePolicy } from "../assistant-names.js";
 import {
   extractGroupBindingToken,
   groupBindingTokenFromStartPayload,
@@ -500,6 +500,11 @@ export interface DispatchOptions {
    */
   outageNotices?: OutageNoticeLimiter;
   /**
+   * Per-chat limit on the refusal `/name` sends to someone who is not the trip's owner or an organizer. Absent, the relay
+   * process's own is used; tests pass a fresh one. Only the refusal is limited, never an organizer's rename.
+   */
+  renameRefusals?: OutageNoticeLimiter;
+  /**
    * The organizer's private-chat document route (#178) — a file the organizer
    * sends after confirmation, read by the relay and proposed back to them,
    * whose Approve re-provisions the site. ON only when exactly `true`, which
@@ -576,6 +581,28 @@ export class OutageNoticeLimiter {
 
 /** The relay process's own, used when a caller supplies none. */
 const processOutageNotices = new OutageNoticeLimiter();
+const processRenameRefusals = new OutageNoticeLimiter();
+
+/**
+ * `/name <new>` from someone who is not the trip's owner or an organizer, on a trip whose rename policy is `organizers`. The
+ * Hebrew is the owner's own sentence (Dror, 2026-12-01), byte for byte: no punctuation, no usage hint. Written here, not in
+ * companion-intro.ts, because the refusal `/proactive` sends points at `/proactive`.
+ */
+function renameNotOrganizer(language: "he" | "en"): string {
+  return language === "he" ? "רק למארגן מותר לשנות לי את השם" : "Only an organizer can rename me.";
+}
+
+/**
+ * `/name` with nothing after it, from someone who may not change the name (policy `organizers`, and not an organizer): what it
+ * answers to now, and who can change it. It must not tell them HOW, which is what `renameUsage` does.
+ */
+function renameAskOrganizer(language: "he" | "en", current: readonly string[]): string {
+  const he = language === "he";
+  const list = current.length ? current.join(" / ") : he ? "(אין שם)" : "(no name)";
+  return he
+    ? `כרגע קוראים לי: ${list}.\nכדי לשנות את השם, אפשר לבקש ממארגן.`
+    : `I currently answer to: ${list}.\nAsk an organizer to change it.`;
+}
 
 /** Whether a message replies to something the assistant itself sent. */
 function repliesToAssistant(message: TelegramMessage, botIdentity: BotIdentity): boolean {
@@ -1134,17 +1161,23 @@ export async function dispatchUpdate(
 
   // Renaming the assistant: `/name סולו` or `/name סולו / Solo`.
   //
-  // Anyone in a chat bound to the trip, group or DM — no approval, by Dror's
-  // rule of 2026-09-13. Router-owned because the router is what has to HEAR a
-  // new name: a group message reaches the companion only when it names the
-  // assistant, and the names that count are `trips.assistant_names`. A family
-  // renamed their assistant in conversation that day; it agreed, saved the
-  // name to its own memory, and every message using it was dropped here as
-  // NOT_ADDRESSED. The companion's `set_assistant_names` tool does the same
-  // write from its side (companion-mcp.ts).
+  // Who may rename is a setting of the trip, `companion_rename_policy` (Dror, 2026-12-01, after #760's boundary review): by
+  // default the trip's owner and organizers only; "everyone" is the owner's choice, made on the dashboard's Companion panel,
+  // and then anyone in a bound chat may, as before. Before the setting ANYONE could, by his rule of 2026-09-13, and a stranger
+  // setting the name to a common word ("the") made every ordinary group message reach the companion, silently
+  // cancelling the owner's "waits to be called" (proactive level 1). The proof is `/proactive`'s: `isTripOrganizer`,
+  // server-side facts (the trip's own person link, a verified identity linked for this trip to an active owner
+  // membership, or a secondary organizer, #523), never the message. Unknown, an anonymous group admin and a failed
+  // lookup are all "no", and so is a policy that cannot be read (it fails to "organizers"). Reading the name (`/name` alone)
+  // needs no role, but only someone who may change it is told how (otherwise: "ask an organizer"). Telegram only: WhatsApp drops every command
+  // but /new (whatsapp/poller.ts), so the companion's `set_assistant_names` tool is its only way in.
   //
-  // Mid-interview it is not ours to handle — the assistant's name is still a
-  // question there — so it falls through to the command gate's answer.
+  // Router-owned because the router is what has to HEAR a new name: a group message reaches the companion only when it
+  // names the assistant, and the names that count are `trips.assistant_names`. The companion's `set_assistant_names`
+  // tool does the same write from its side (companion-mcp.ts) and is NOT gated here.
+  //
+  // Mid-interview it is not ours to handle — the assistant's name is still a question there — so it falls through to the
+  // command gate's answer.
   if (parsed.kind === "command" && (parsed.name === "name" || parsed.name === "rename")) {
     const route = await resolveChatRoute(db, chatId);
     if (route.kind === "unbound") {
@@ -1154,8 +1187,45 @@ export async function dispatchUpdate(
       const facts = await companionIntroFacts(db, route.tripId);
       const language = facts?.language === "he" ? "he" : "en";
       const argument = /^\/[A-Za-z0-9_]+(?:@[A-Za-z0-9_]+)?\s+([\s\S]+)$/.exec(text.trim())?.[1]?.trim() ?? "";
+      // Who may rename is a setting of the trip (`companion_rename_policy`, Dror 2026-12-01), read for THE trip this chat is bound
+      // to: the one the sender is checked against below. One query, before the organizer check; `/name` is rare. A read that fails
+      // is `organizers`, the restrictive value, and is logged (no text, no error message).
+      let policy: RenamePolicy = "organizers";
+      try {
+        policy = await getRenamePolicy(db, route.tripId);
+      } catch (error) {
+        log(structuredLog("warn", "trip_bot.rename_policy_read_failed", {
+          safe_error_code: error instanceof Error ? error.name : "UNKNOWN",
+        }));
+      }
+      const senderId = message.from?.id === undefined ? null : String(message.from.id);
+      const senderIsOrganizer = async (): Promise<boolean> => {
+        if (!senderId) return false;
+        try {
+          return await isTripOrganizer(db, route.tripId, senderId);
+        } catch (error) {
+          // A lookup that fails is "no" (fail closed), and loud.
+          log(structuredLog("warn", "trip_bot.rename_lookup_failed", {
+            safe_error_code: error instanceof Error ? error.name : "UNKNOWN",
+          }));
+          return false;
+        }
+      };
       if (!argument) {
-        return { kind: "reply", reply: { chatId, text: renameUsage(language, await getAssistantNames(db, route.tripId)) } };
+        const current = await getAssistantNames(db, route.tripId);
+        // Anyone may READ the name. Whether they are told how to change it depends on whether they may.
+        const mayChange = policy === "everyone" || await senderIsOrganizer();
+        return { kind: "reply", reply: { chatId, text: mayChange ? renameUsage(language, current) : renameAskOrganizer(language, current) } };
+      }
+      // Who, before what: the refusal is the same whatever was typed, so it says nothing about which names would work.
+      const mayRename = policy === "everyone" || await senderIsOrganizer();
+      if (!mayRename) {
+        log(structuredLog("info", "trip_bot.rename_refused", { reason: "NOT_ORGANIZER" }));
+        // One answer per chat per window: a spammed command must not become a stream of replies.
+        if (!(options.renameRefusals ?? processRenameRefusals).allow(chatId)) {
+          return { kind: "ignore", reason: "RENAME_REFUSAL_LIMITED" };
+        }
+        return { kind: "reply", reply: { chatId, text: renameNotOrganizer(language) } };
       }
       const names = parseAssistantNames(argument);
       if (!names.ok) {

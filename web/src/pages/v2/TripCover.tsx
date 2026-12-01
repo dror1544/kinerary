@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Check, Copy } from "lucide-react";
-import { getTripCover } from "../../api";
+import { COVER_NOT_FOUND, getTripCover, getTripCoverSource, publicCoverSource } from "../../api";
 
 /**
  * The trip header's cover photo and address (docs/specs/sprint-9/x-dashboard-user-pages.md, S2, D6).
@@ -14,8 +14,24 @@ import { getTripCover } from "../../api";
  */
 export type CoverImage = { url: string; focalX: number; focalY: number };
 
+/** The site's own default focal point (the trip site's hero, with none set), for a photo whose focal point nobody chose. */
+const DEFAULT_FOCAL = { focalX: 0.5, focalY: 0.45 };
+
+/**
+ * S2b: with no UPLOADED hero (the cover route answered 404), the header falls back to the photo the trip site itself shows
+ * (an https address in the trip's config). The control plane only says WHICH address; this browser loads it as a plain `<img>`
+ * (no referrer, async decode, no credentials of ours), and a photo that does not load is the plain band again. The address is asked
+ * for only once the cover has answered 404 (not while it is pending, and not after a 500 or a dropped connection), so an uploaded
+ * hero always wins without a flash.
+ */
 export function useTripCover(tripId: string, enabled: boolean): { image: CoverImage | null; drop: () => void } {
   const cover = useQuery({ queryKey: ["trip-cover", tripId], queryFn: () => getTripCover(tripId), retry: false, staleTime: 300_000, enabled });
+  // Only the portal's own "no cover" (404) opens the fallback: a 500, a dropped connection or a non-image answer is no cover and no ask.
+  const coverMissing = cover.isError && cover.error instanceof Error && cover.error.message === COVER_NOT_FOUND;
+  const source = useQuery({
+    queryKey: ["trip-cover-source", tripId], queryFn: () => getTripCoverSource(tripId), retry: false, staleTime: 300_000,
+    enabled: enabled && coverMissing,
+  });
   const [url, setUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   useEffect(() => {
@@ -24,10 +40,18 @@ export function useTripCover(tripId: string, enabled: boolean): { image: CoverIm
     setUrl(made);
     return () => { setUrl(null); URL.revokeObjectURL(made); };
   }, [cover.data]);
-  // `drop` is the image's own onError: a picture the browser cannot decode is no cover.
-  const drop = () => { setFailed(url); if (url) URL.revokeObjectURL(url); };
-  if (!cover.data || !url || failed === url) return { image: null, drop };
-  return { image: { url, focalX: cover.data.focalX, focalY: cover.data.focalY }, drop };
+  // The address is the last wall again here, whatever the query handed over: only a plain public https address is ever a `src`.
+  const external = !cover.data && coverMissing ? publicCoverSource(source.data) : null;
+  // `drop` is the image's own onError: a picture the browser cannot decode (or an address that does not load) is no cover. An object
+  // URL is let go; an address is not ours to revoke.
+  const drop = () => {
+    if (external) { setFailed(external); return; }
+    setFailed(url);
+    if (url) URL.revokeObjectURL(url);
+  };
+  if (cover.data && url && failed !== url) return { image: { url, focalX: cover.data.focalX, focalY: cover.data.focalY }, drop };
+  if (external && failed !== external) return { image: { url: external, ...DEFAULT_FOCAL }, drop };
+  return { image: null, drop };
 }
 
 /**

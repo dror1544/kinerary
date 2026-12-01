@@ -633,6 +633,12 @@ h1 { margin: 0; max-width: 700px; font: 800 clamp(48px, 5.1vw, 78px)/1.01 "Manro
 .photo-permissions code { direction: ltr; unicode-bidi: isolate; display: inline-block; padding: 2px 8px; border-radius: 6px; background: #fff; border: 1px solid #d4dadd; font-size: 13px; }
 @media (max-width: 560px) { .photo-service-tile { grid-template-columns: auto 1fr; } .photo-service-tile .button { grid-column: 1 / -1; } }
 .photo-library-form { margin: 0; }
+/* Google Photos' step is a block, not a form: the same rhythm as the Immich form. Logical properties only, so it reads right in RTL and at phone width. */
+div.photo-library-form { display: grid; gap: 14px; }
+.photo-explain ul { margin: 6px 0; padding-inline-start: 22px; display: grid; gap: 6px; }
+/* The line after the return from Google: `.notice`'s physical left bar swapped for the logical one. */
+.photo-return { margin: 0; border-left: 0; border-inline-start: 4px solid var(--coral); overflow-wrap: anywhere; }
+.photo-return-connected { background: #e8f5f3; border-inline-start-color: #167b74; color: #0f4f4b; }
 .photo-library-form h3 { margin: 0; font-size: 16px; }
 .photo-library-form small { margin-top: -8px; color: #73838c; }
 /* The trip page's "Photo library" section (#699 S2c): one switch row, the library in its own service colours, a note. Logical properties only, so RTL needs nothing. */
@@ -760,6 +766,22 @@ button.service-tile:hover { border-color: rgba(16, 38, 58, .3); box-shadow: 0 6p
 .v2-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 14px; margin-bottom: 32px; }
 .v2-tiles-split { gap: 32px 14px; }
 .v2-tiles-split > div { min-width: 0; }
+
+/* The Companion panel (S5a): a name, a three-way choice, and the picture that comes later */
+.v2-companion { display: grid; gap: 22px; min-width: 0; }
+.v2-companion p { margin: 0; }
+.v2-companion-avatar { display: flex; align-items: center; gap: 14px; }
+.v2-companion-avatar-mark { display: flex; align-items: center; justify-content: center; flex: none; width: 56px; height: 56px; border-radius: 50%; border: 2px dashed #b8c2c9; background: #f3f1ed; color: #566672; }
+.v2-companion-avatar-text { display: grid; gap: 2px; font-size: 14px; color: #566672; }
+.v2-companion-avatar-text strong { color: var(--ink); }
+.v2-companion-field, .v2-companion-level { display: grid; gap: 10px; min-width: 0; }
+.v2-companion-field input { width: 100%; min-height: 44px; padding: 0 12px; border: 1px solid #b8c2c9; border-radius: 10px; font: inherit; color: var(--ink); background: #fff; }
+.v2-companion-field .button { justify-self: start; min-height: 44px; }
+.v2-segmented { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; padding: 4px; border-radius: 12px; background: #eef1f3; }
+.v2-segment { min-height: 44px; padding: 8px 6px; border: 0; border-radius: 9px; background: transparent; color: #3f4f5a; font: 700 14px/1.2 inherit; cursor: pointer; overflow-wrap: anywhere; }
+.v2-segment[aria-pressed="true"] { background: #fff; color: var(--ink); box-shadow: 0 1px 4px rgba(16, 38, 58, .18); }
+.v2-segment:disabled { cursor: progress; opacity: .7; }
+@media (max-width: 420px) { .v2-segmented { grid-template-columns: 1fr; } }
 
 /* The side panel */
 .side-panel-layer { position: fixed; inset: 0; z-index: 100; }

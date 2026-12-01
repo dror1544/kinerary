@@ -14,8 +14,8 @@ const base = {
   nextAction: "view_status", interview: null, provisioning: null, runtimeReady: false, invites: [], members: [],
   permissions: { role: "owner", dashboard: true, runtime: true, invite: true, requestProvisioning: true },
 };
-type View = { syncEnabled: boolean; switchEnabled: boolean; library: { id: string; service: "immich" | "google_photos"; serverHost?: string } | null };
-const withImmich = (over: Partial<View> = {}): View => ({ syncEnabled: true, switchEnabled: true, library: { id: "phc_aaaaaaaaaaaaaaaa", service: "immich", serverHost: "photos.example.com" }, ...over });
+type View = { syncEnabled: boolean; switchEnabled: boolean; library: { id: string; service: "immich" | "google_photos"; serverHost?: string; ownerName?: string } | null };
+const withImmich = (over: Partial<View> = {}): View => ({ syncEnabled: true, switchEnabled: true, library: { id: "phc_aaaaaaaaaaaaaaaa", service: "immich", serverHost: "photos.example.com", ownerName: "Dana" }, ...over });
 const LABEL = "Copy this trip's photos to my photo library";
 
 type Call = { call: string; body?: string; headers: Headers };
@@ -237,5 +237,83 @@ describe("Trip photo library section (#699 S2c)", () => {
     expect(box.textContent).toMatch(/sign in with your password/i);
     expect(within(box).queryByRole("switch")).toBeNull();
     expect(calls.some((c) => c.call.includes("photo-library"))).toBe(false);
+  });
+
+  // "Who receives the copies" (#699 L5, amended 2026-12-01): the notice lives on this dashboard only; the bot says nothing to the group.
+  const notice = (box: HTMLElement) => box.querySelector(".trip-photo-notice") as HTMLElement | null;
+  const asOrganizer = { permissions: { ...base.permissions, role: "organizer", requestProvisioning: false } };
+
+  it("15. on: says plainly whose library and which service receive the copies, and that it can be switched off", async () => {
+    mount({ trip: asOrganizer });
+    const box = await section();
+    await within(box).findByRole("switch", { name: /Copy this trip's photos to/ });
+    const text = notice(box)!.textContent!;
+    expect(text).toMatch(/Photos added to this trip are copied to Dana's Immich library, in albums named after this trip/);
+    expect(text).toMatch(/switch this off at any time/i);
+    expect(text).toMatch(/Only Dana's library receives copies/);
+    // Nothing of the connection itself.
+    expect(text).not.toMatch(/photos\.example\.com|api key|credential|phc_/i);
+  });
+
+  it("16. off: the same notice in the future tense, so it is read before switching on", async () => {
+    mount({ view: withImmich({ syncEnabled: false }), trip: asOrganizer });
+    const box = await section();
+    await within(box).findByRole("switch", { name: /Copy this trip's photos to/ });
+    const text = notice(box)!.textContent!;
+    expect(text).toMatch(/If you switch this on, photos added to this trip will be copied to Dana's Immich library/);
+    expect(text).not.toMatch(/are copied to/);
+    expect(text).toMatch(/Only Dana's library receives copies/);
+  });
+
+  it("17. the notice follows the switch when it is turned on and off", async () => {
+    mount({ view: withImmich({ syncEnabled: false }) });
+    const box = await section();
+    const toggle = await within(box).findByRole("switch", { name: LABEL });
+    expect(notice(box)!.textContent).toMatch(/will be copied to/);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(notice(box)!.textContent).toMatch(/are copied to/));
+  });
+
+  it("18. the owner is told it is their own library; a Google Photos library says so, with one album", async () => {
+    mount({ view: withImmich({ library: { id: "phc_bbbbbbbbbbbbbbbb", service: "google_photos", ownerName: "Dana" } }) });
+    const box = await section();
+    await within(box).findByRole("switch", { name: LABEL });
+    const text = notice(box)!.textContent!;
+    expect(text).toMatch(/are copied to your Google Photos library, in an album named after this trip/);
+    expect(text).toMatch(/Only your library receives copies/);
+  });
+
+  it("19. with no name from the server it says the trip owner's, never a blank or the viewer's name", async () => {
+    mount({ view: withImmich({ library: { id: "phc_aaaaaaaaaaaaaaaa", service: "immich" } }), trip: asOrganizer, me: { displayName: "Olive" } });
+    const box = await section();
+    await within(box).findByRole("switch", { name: /Copy this trip's photos to/ });
+    const text = notice(box)!.textContent!;
+    expect(text).toMatch(/copied to the trip owner's Immich library/);
+    expect(text).toMatch(/Only the trip owner's library receives copies/);
+    expect(text).not.toMatch(/Olive|undefined|null/);
+  });
+
+  it("20. no notice when the photo_library switch is off for the trip", async () => {
+    mount({ view: withImmich({ switchEnabled: false }) });
+    const box = await section();
+    expect(within(box).getByText(/not turned on for this trip yet/i)).toBeInTheDocument();
+    expect(notice(box)).toBeNull();
+    expect(box.textContent).not.toMatch(/copied to/i);
+  });
+
+  it("20b. no notice with no working library", async () => {
+    mount({ view: { syncEnabled: true, switchEnabled: true, library: null } });
+    const box = await section();
+    await within(box).findByRole("switch", { name: LABEL });
+    expect(notice(box)).toBeNull();
+    expect(box.textContent).not.toMatch(/copied to/i);
+  });
+
+  it("21. a name from the server is shown as text, never as markup", async () => {
+    mount({ view: withImmich({ library: { id: "phc_aaaaaaaaaaaaaaaa", service: "immich", ownerName: "<img src=x onerror=alert(1)>" } }), trip: asOrganizer });
+    const box = await section();
+    await within(box).findByRole("switch", { name: /Copy this trip's photos to/ });
+    expect(notice(box)!.querySelector("img")).toBeNull();
+    expect(notice(box)!.textContent).toContain("<img src=x onerror=alert(1)>");
   });
 });

@@ -23,6 +23,7 @@ import {
   PhotoLibraryGuardError, guardedFetch, libraryAddressString, parseLibraryAddress, type GuardErrorCode, type GuardOptions, type Resolver,
 } from "./photo-library-guard.js";
 import { featureEnabled } from "./feature-switches.js";
+import type { GoogleClientSettings, GoogleEndpoints } from "./photo-google.js";
 import { structuredLog } from "./redaction.js";
 import { NOT_RETIRED_SQL } from "./trip-retirement.js";
 
@@ -33,7 +34,7 @@ export const PHOTO_LIBRARY_SWITCH = "photo_library";
 
 export type PhotoService = "immich" | "google_photos";
 
-export type CheckFailureCode = GuardErrorCode | "not_immich" | "invalid_key" | "key_lacks_permission";
+export type CheckFailureCode = GuardErrorCode | "not_immich" | "invalid_key" | "key_lacks_permission" | "invalid_grant" | "client_rejected" | "scope_missing";
 
 export type CheckResult = { ok: true } | { ok: false; code: CheckFailureCode; permission?: string };
 
@@ -44,8 +45,10 @@ export interface PhotoLibraryAdapter {
    * The album Kinerary made FOR THIS TRIP with this name, else a new one. The name is the site's, kept readable; what
    * identifies the album is its description, `albumMark(tripId)`. Only an album carrying exactly that mark is ever matched, so
    * two trips never share an album (nor its public link) and a person's own album of the same name is never used.
+   * `kind` says which album: "trip" (the poller's per-job album: Immich keeps one per phase, named `name`; Google ONE per trip, named like
+   * the trip) or "best" ("Best of <trip>"). Immich ignores it.
    */
-  ensureAlbum(input: { tripId: string; name: string }): Promise<{ albumRef: string }>;
+  ensureAlbum(input: { tripId: string; name: string; kind?: "trip" | "best" }): Promise<{ albumRef: string }>;
   /**
    * The photo's ORIGINAL bytes, untouched, into the library and into the album. Idempotent on `deviceAssetId`: an answer
    * that says the library already has it is success. `ours` is false when that existing asset is one Kinerary did not
@@ -70,7 +73,7 @@ export interface PhotoLibraryAdapter {
   shareLink(input: { albumRef: string; publicUrl: string | null }): Promise<{ url: string; created: boolean } | null>;
 }
 
-export type OpErrorCode = GuardErrorCode | "unauthorized" | "not_found" | "rejected" | "library_error" | "bad_answer";
+export type OpErrorCode = GuardErrorCode | "unauthorized" | "not_found" | "rejected" | "library_error" | "bad_answer" | "client_rejected";
 
 /** A library call that did not work. The code is fixed vocabulary: the library's own text is never kept or passed on. */
 export class PhotoLibraryOpError extends Error {
@@ -335,6 +338,13 @@ export interface PhotoLibrarySettings {
   maxBytes?: number;
   resolveSecret?: (ref: string) => Promise<string>;
   log?: (line: string) => void;
+  /**
+   * Google Photos (S3a): the profile's `photo_library.google_photos_*` values, present only when ALL THREE are set. Absent, Google is
+   * dark: its routes answer 503 `google_photos_not_configured` and `GET /v1/photo-connections` says `providers.google: false`.
+   */
+  google?: GoogleClientSettings;
+  /** Tests only: a stand-in Google. Never a profile value and never a request: the real addresses are constants (photo-google.ts). */
+  googleEndpoints?: GoogleEndpoints;
 }
 
 export const CONNECTION_ID_PATTERN = /^phc_[A-Za-z0-9]{8,64}$/;
@@ -350,7 +360,7 @@ export interface ConnectionView {
   lastErrorCode: string | null;
 }
 
-interface ConnectionRow {
+export interface ConnectionRow {
   id: string;
   user_id: string;
   provider: PhotoService;
@@ -365,7 +375,7 @@ interface ConnectionRow {
 }
 
 /** The ONLY shape a connection leaves the control plane in. Field by field; the credential columns are not read. */
-function connectionView(row: ConnectionRow): ConnectionView {
+export function connectionView(row: ConnectionRow): ConnectionView {
   return {
     id: row.id,
     service: row.provider,
@@ -378,14 +388,18 @@ function connectionView(row: ConnectionRow): ConnectionView {
   };
 }
 
-const COLUMNS = "id, user_id, provider, server_url, public_url, credential_ct, credential_key_id, status, is_default, last_checked_at, last_error_code";
+export const COLUMNS = "id, user_id, provider, server_url, public_url, credential_ct, credential_key_id, status, is_default, last_checked_at, last_error_code";
 
 export interface RouteAnswer {
   status: number;
   body: Record<string, unknown>;
 }
 
-const NOT_FOUND: RouteAnswer = { status: 404, body: { error: "NOT_FOUND" } };
+export const NOT_FOUND: RouteAnswer = { status: 404, body: { error: "NOT_FOUND" } };
+export const GOOGLE_NOT_CONFIGURED: RouteAnswer = {
+  status: 503,
+  body: { error: "google_photos_not_configured", message: "Google Photos is not set up on this Kinerary yet." },
+};
 export const NOT_CONFIGURED: RouteAnswer = {
   status: 503,
   body: { error: "photo_library_not_configured", message: "Photo libraries are not set up on this Kinerary yet." },
@@ -394,6 +408,7 @@ export const NOT_CONFIGURED: RouteAnswer = {
 const FAILURE_STATUS: Record<CheckFailureCode, number> = {
   invalid_address: 400, address_not_allowed: 400,
   not_immich: 422, invalid_key: 422, key_lacks_permission: 422, redirect_refused: 422, response_too_large: 422,
+  invalid_grant: 422, client_rejected: 502, scope_missing: 422,
   unreachable: 502, timeout: 502, method_not_allowed: 500,
 };
 
@@ -403,6 +418,9 @@ const FAILURE_MESSAGE: Record<CheckFailureCode, string> = {
   not_immich: "There is no Immich server at that address.",
   invalid_key: "Immich did not accept that API key.",
   key_lacks_permission: "The API key works, but lacks a permission Kinerary needs.",
+  scope_missing: "Google Photos was connected without a permission Kinerary needs. Connect again and keep every box ticked.",
+  invalid_grant: "Google no longer accepts the access you gave Kinerary. Connect Google Photos again.",
+  client_rejected: "Google did not accept this Kinerary's own sign-in settings. You cannot fix this; it has been logged for the operator.",
   redirect_refused: "The server answered with a redirect. Enter the address Immich itself is served at.",
   response_too_large: "The server's answer was larger than an Immich server sends.",
   unreachable: "The server could not be reached.",
@@ -411,19 +429,19 @@ const FAILURE_MESSAGE: Record<CheckFailureCode, string> = {
 };
 
 /** A 401 or 403 from the library: the person has to give Kinerary a working key again (AC-6). */
-const NEEDS_RECONNECT: ReadonlySet<CheckFailureCode> = new Set(["invalid_key", "key_lacks_permission"]);
+const NEEDS_RECONNECT: ReadonlySet<CheckFailureCode> = new Set(["invalid_key", "key_lacks_permission", "invalid_grant", "scope_missing"]);
 
-function failure(result: Extract<CheckResult, { ok: false }>): Record<string, unknown> {
+export function failure(result: Extract<CheckResult, { ok: false }>): Record<string, unknown> {
   return { error: result.code, message: FAILURE_MESSAGE[result.code], ...(result.permission ? { permission: result.permission } : {}) };
 }
 
-function log(settings: PhotoLibrarySettings, level: "warn" | "error", event: string, fields: Record<string, unknown>): void {
+export function log(settings: PhotoLibrarySettings, level: "warn" | "error", event: string, fields: Record<string, unknown>): void {
   const line = structuredLog(level, event, fields);
   if (settings.log) settings.log(line);
   else process.stderr.write(`${line}\n`);
 }
 
-function guardOf(settings: PhotoLibrarySettings): GuardOptions {
+export function guardOf(settings: PhotoLibrarySettings): GuardOptions {
   return {
     allowedPrivateHosts: settings.allowedPrivateHosts,
     ...(settings.resolveHost ? { resolve: settings.resolveHost } : {}),
@@ -432,7 +450,7 @@ function guardOf(settings: PhotoLibrarySettings): GuardOptions {
   };
 }
 
-async function currentKey(settings: PhotoLibrarySettings): Promise<CredentialKey | null> {
+export async function currentKey(settings: PhotoLibrarySettings): Promise<CredentialKey | null> {
   try {
     return await loadCredentialKey(settings.credentialKeySecretRef, settings.resolveSecret);
   } catch (error) {
@@ -445,7 +463,7 @@ async function currentKey(settings: PhotoLibrarySettings): Promise<CredentialKey
   }
 }
 
-async function inTransaction<T>(db: pg.Pool, userId: string, run: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+export async function inTransaction<T>(db: pg.Pool, userId: string, run: (client: pg.PoolClient) => Promise<T>): Promise<T> {
   const client = await db.connect();
   try {
     await client.query("BEGIN");
@@ -522,7 +540,7 @@ export async function connectImmich(db: pg.Pool, settings: PhotoLibrarySettings,
   });
 }
 
-async function ownRow(db: pg.Pool | pg.PoolClient, userId: string, id: string, lock = false): Promise<ConnectionRow | null> {
+export async function ownRow(db: pg.Pool | pg.PoolClient, userId: string, id: string, lock = false): Promise<ConnectionRow | null> {
   if (!CONNECTION_ID_PATTERN.test(id)) return null;
   const row = await db.query<ConnectionRow>(
     `SELECT ${COLUMNS} FROM control_plane.photo_connections WHERE id = $1 AND user_id = $2${lock ? " FOR UPDATE" : ""}`, [id, userId]);
@@ -533,16 +551,27 @@ async function ownRow(db: pg.Pool | pg.PoolClient, userId: string, id: string, l
  * One check of a stored connection. A 401 or 403 from the library makes it `needs_reconnect`; one call, never retried
  * here (AC-6). A failure that is not the key's (unreachable, timeout, a refused address) is recorded and leaves the state.
  */
-export async function testConnection(db: pg.Pool, settings: PhotoLibrarySettings, userId: string, id: string): Promise<RouteAnswer> {
+export async function testConnection(
+  db: pg.Pool, settings: PhotoLibrarySettings, userId: string, id: string,
+  /** Opens the adapter for a Google Photos row from its decrypted refresh token (photo-google-connect.ts), or answers why it cannot. */
+  openGoogle?: (row: ConnectionRow, refreshToken: string) => Promise<PhotoLibraryAdapter | RouteAnswer>,
+): Promise<RouteAnswer> {
   const row = await ownRow(db, userId, id);
   if (!row) return NOT_FOUND;
-  if (row.provider !== "immich") return { status: 409, body: { error: "not_supported", message: "This library cannot be tested yet." } };
+  if (row.provider === "google_photos" && !openGoogle) return { status: 409, body: { error: "not_supported", message: "This library cannot be tested yet." } };
+  if (row.provider === "google_photos" && !settings.google) return GOOGLE_NOT_CONFIGURED;
   const key = await currentKey(settings);
   if (!key) return NOT_CONFIGURED;
   let result: CheckResult;
   try {
-    const apiKey = decryptCredential(key, { ciphertext: row.credential_ct, keyId: row.credential_key_id }, { connectionId: row.id, userId });
-    result = await createImmichAdapter({ serverUrl: row.server_url ?? "", apiKey, guard: guardOf(settings) }).check();
+    const secret = decryptCredential(key, { ciphertext: row.credential_ct, keyId: row.credential_key_id }, { connectionId: row.id, userId });
+    if (row.provider === "google_photos") {
+      const opened = await openGoogle!(row, secret);
+      if ("check" in opened) result = await opened.check();
+      else return opened;
+    } else {
+      result = await createImmichAdapter({ serverUrl: row.server_url ?? "", apiKey: secret, guard: guardOf(settings) }).check();
+    }
   } catch (error) {
     // A row sealed under a key that is gone, or one that does not open: only a reconnect helps.
     const code = error instanceof PhotoCredentialError ? error.code : "credential_unreadable";
@@ -552,7 +581,10 @@ export async function testConnection(db: pg.Pool, settings: PhotoLibrarySettings
         WHERE id = $1 AND user_id = $2 AND credential_ct = $4 RETURNING ${COLUMNS}`, [row.id, userId, code, row.credential_ct]);
     return { status: 200, body: { connection: connectionView(updated.rows[0] ?? (await ownRow(db, userId, id)) ?? row), check: { ok: false, error: code } } };
   }
-  if (!result.ok) log(settings, "warn", "photo_library.check_failed", { connection_id: row.id, safe_error_code: result.code });
+  if (!result.ok) {
+    // `client_rejected` is this deployment's own sign-in settings failing, not the user's connection: loud for the operator, and the state is left.
+    log(settings, result.code === "client_rejected" ? "error" : "warn", "photo_library.check_failed", { connection_id: row.id, safe_error_code: result.code });
+  }
   const updated = await db.query<ConnectionRow>(
     `UPDATE control_plane.photo_connections
         SET status = CASE WHEN $3::boolean THEN 'active' WHEN $4::boolean THEN 'needs_reconnect' ELSE status END,
@@ -603,7 +635,12 @@ export interface TripLibraryView {
   syncEnabled: boolean;
   /** The trip's `photo_library` feature switch: true only when it is on for this trip (a switch nobody recognises is off). */
   switchEnabled: boolean;
-  library: { id: string; service: PhotoService; serverHost?: string } | null;
+  /**
+   * `ownerName` is the library owner's display name, the same one the trip's member list already shows every organizer (so it
+   * says nothing new to the people allowed to read this). It is for the dashboard's "who receives the copies" notice (#699 L5,
+   * as amended 2026-12-01: the group is not told by the bot). Never an id, an address, or anything of another member's.
+   */
+  library: { id: string; service: PhotoService; serverHost?: string; ownerName?: string } | null;
 }
 
 /**
@@ -628,13 +665,15 @@ async function tripOrganizerGate(db: pg.Pool, tripId: string, userId: string): P
 /** The trip's library is its OWNER's default connection, in state active (AC-7), whoever is asking. Never the asker's own. */
 async function tripLibraryView(db: pg.Pool, tripId: string): Promise<TripLibraryView> {
   const setting = await db.query<{ sync_enabled: boolean }>("SELECT sync_enabled FROM control_plane.trip_photo_library WHERE trip_id = $1", [tripId]);
-  const connection = await db.query<{ id: string; provider: PhotoService; server_url: string | null }>(
-    `SELECT c.id, c.provider, c.server_url
+  const connection = await db.query<{ id: string; provider: PhotoService; server_url: string | null; owner_name: string | null }>(
+    `SELECT c.id, c.provider, c.server_url, u.display_name AS owner_name
        FROM control_plane.trip_memberships m
+       JOIN control_plane.users u ON u.id = m.user_id
        JOIN control_plane.photo_connections c ON c.user_id = m.user_id AND c.is_default AND c.status = 'active'
       WHERE m.trip_id = $1 AND m.role = 'owner' AND m.status = 'active'
       ORDER BY m.created_at, m.id LIMIT 1`, [tripId]);
   const row = connection.rows[0];
+  const ownerName = row?.owner_name?.trim() || undefined;
   let serverHost: string | undefined;
   if (row?.server_url) { try { serverHost = new URL(row.server_url).host; } catch { serverHost = undefined; } }
   return {
@@ -642,7 +681,7 @@ async function tripLibraryView(db: pg.Pool, tripId: string): Promise<TripLibrary
     syncEnabled: setting.rows[0]?.sync_enabled ?? true,
     // The same resolver the poller asks (control_plane.feature_enabled): anything but a literal true, and any error, is off.
     switchEnabled: await featureEnabled(db, tripId, PHOTO_LIBRARY_SWITCH),
-    library: row ? { id: row.id, service: row.provider, ...(serverHost ? { serverHost } : {}) } : null,
+    library: row ? { id: row.id, service: row.provider, ...(serverHost ? { serverHost } : {}), ...(ownerName ? { ownerName } : {}) } : null,
   };
 }
 

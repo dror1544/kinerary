@@ -44,21 +44,40 @@ function solidPng(width: number, height: number, [r, g, b]: [number, number, num
   return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", header), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
 }
 
-type Cover = "none" | "photo" | "white";
+// "external": no uploaded hero (the cover is 404), but the trip site's own photo is named by `cover-source`, an https address the
+// BROWSER loads (S2b); "external-broken" names one that does not load.
+type Cover = "none" | "photo" | "white" | "external" | "external-broken";
+const EXTERNAL_PHOTO = "https://images.example.test/alsace.jpg?w=2400&q=80";
+const externalRequests: Array<{ url: string; referer: string | undefined }> = [];
 async function mockApi(page: Page, scope: "full" | "telegram" = "full", cover: Cover = "photo") {
+  externalRequests.length = 0;
+  // S5a: the companion, with a long name so the 375 px panel is tested at its worst; a PUT moves it the way the server would.
+  const companion: { name: string; names: string[]; level: 1 | 2 | 3; effectiveLevel: 1 | 2 | 3; groups: number; platforms: { telegram: number; whatsapp: number }; renamePolicy: "organizers" | "everyone" } = {
+    name: "Lumi the very friendly travel companion", names: ["Lumi the very friendly travel companion", "לומי"], level: 3, effectiveLevel: 3, groups: 3, platforms: { telegram: 1, whatsapp: 2 }, renamePolicy: "organizers",
+  };
+  await page.route("https://images.example.test/**", async (route) => {
+    externalRequests.push({ url: route.request().url(), referer: route.request().headers().referer });
+    if (cover === "external-broken") return route.fulfill({ status: 404, contentType: "text/plain", body: "gone" });
+    return route.fulfill({ status: 200, contentType: "image/png", body: solidPng(64, 32, [60, 120, 200]) });
+  });
   await page.route("**/v1/**", async (route) => {
     const url = new URL(route.request().url());
     const path = url.pathname;
     const method = route.request().method();
     const ok = (body: unknown, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+    if (path === `/v1/trips/${live.id}/cover-source`) return cover.startsWith("external") ? ok({ url: EXTERNAL_PHOTO }) : ok({ error: "NOT_FOUND" }, 404);
     if (path === `/v1/trips/${live.id}/cover`) {
-      if (cover === "none") return ok({ error: "NOT_FOUND" }, 404);
+      if (cover === "none" || cover.startsWith("external")) return ok({ error: "NOT_FOUND" }, 404);
       const body = cover === "white" ? solidPng(64, 32, [255, 255, 255]) : solidPng(64, 32, [200, 120, 60]);
       return route.fulfill({ status: 200, contentType: "image/png", headers: { "x-cover-focal-x": "0.3", "x-cover-focal-y": "0.6" }, body });
     }
     if (path === "/v1/me") return ok({ id: "user_1", displayName: "Dana", scope, ui: { dashboardV2: true } });
     if (path === "/v1/trips") return ok({ trips: [live, planning, ended] });
     if (path === `/v1/trips/${live.id}`) return ok(live);
+    if (path === `/v1/trips/${live.id}/companion`) {
+      if (method === "PUT") { const change = JSON.parse(route.request().postData() ?? "{}"); if (change.level) companion.level = companion.effectiveLevel = change.level; if (change.name) { companion.names = change.name.split(" / "); companion.name = companion.names[0]; } if (change.renamePolicy) companion.renamePolicy = change.renamePolicy; }
+      return ok(companion);
+    }
     if (path.endsWith("/telegram-groups") && method === "GET") return ok({ groups: [{ bindingId: "tcb_g1", name: "A Telegram group with a very long name that goes on and on", connectedAt: "2026-11-01T10:00:00.000Z" }] });
     if (path.endsWith("/whatsapp-connections") && method === "GET") return ok({ connections: [{ bindingId: "tcb_w1", kind: "group", name: "Family and friends of the extended family", via: "group_code", connectedAt: "2026-11-02T10:00:00.000Z", lastFour: "4567" }] });
     if (path.endsWith("/photo-library") && method === "GET") return ok({ syncEnabled: true, switchEnabled: true, library: { id: "pc_1", service: "immich", serverHost: "photos.example.net" } });
@@ -148,6 +167,57 @@ test("the trip page at 375 px: nothing overflows, every tile opens a panel whose
   await expectFits(page, "Telegram panel with the explanation and a confirmation open");
 });
 
+test("the Companion panel at 375 px: the tile, the name field, the three levels (each at least 44 px) and the placeholder all fit, and a change moves the control", async ({ page }) => {
+  await mockApi(page);
+  await page.goto(`/trips/${live.id}/setup`);
+  const tile = page.getByRole("button", { name: /^Companion/ });
+  await expect(tile).toContainText("Joins in");
+  await expectFits(page, "trip page with the Companion tile");
+  await tile.click();
+  const dialog = page.getByRole("dialog", { name: "Companion" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toBeFocused();
+  await expect(dialog.getByText("Coming later")).toBeVisible();
+  await expect(dialog.getByRole("textbox", { name: "Name" })).toHaveValue("Lumi the very friendly travel companion / לומי");
+  // S5a2: the count by app and the Telegram-only /proactive line wrap inside the panel
+  await expect(dialog.getByText("Applies to every group of this trip: 1 Telegram, 2 WhatsApp.")).toBeVisible();
+  await expect(dialog.getByText("A Telegram group's own /proactive command still changes that group alone.")).toBeVisible();
+  await expectFits(page, "Companion panel");
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), "Companion panel scrolls sideways").toBe(true);
+  for (const label of ["Waits to be called", "Follows the chat", "Joins in"]) {
+    const box = await dialog.getByRole("button", { name: label }).boundingBox();
+    expect(box!.height, `${label} is at least 44 px tall`).toBeGreaterThanOrEqual(43.5);
+  }
+  await dialog.getByRole("button", { name: "Waits to be called" }).click();
+  await expect(dialog.getByRole("button", { name: "Waits to be called" })).toHaveAttribute("aria-pressed", "true");
+  await expect(dialog.getByText(/uses it from the next message/)).toBeVisible();
+  await expectFits(page, "Companion panel after a change");
+  // Who may rename it (2026-12-01): a real checkbox, the whole labelled row at least 44 px tall, checked by default; unchecking by
+  // the keyboard shows the one-line consequence, and nothing overflows with the long name.
+  const renameBox = dialog.getByRole("checkbox", { name: /^Only organizers can rename Lumi the very friendly/ });
+  await expect(renameBox).toBeChecked();
+  const row = await renameBox.locator("xpath=ancestor::label").boundingBox();
+  expect(row!.height, "the rename row is at least 44 px tall").toBeGreaterThanOrEqual(43.5);
+  // the box itself stays a box: the text-field rule (full width, bordered) must not reach it
+  const tick = await renameBox.boundingBox();
+  expect(tick!.width, "the checkbox is not stretched like a text field").toBeLessThanOrEqual(30);
+  expect(tick!.height, "the checkbox is not stretched like a text field").toBeLessThanOrEqual(30);
+  await renameBox.focus();
+  await page.keyboard.press("Space");
+  await expect(renameBox).not.toBeChecked();
+  const consequence = dialog.getByText(/^Anyone in the chats can then rename Lumi the very friendly travel companion, including people who aren't on the trip\.$/);
+  await expect(consequence).toBeVisible();
+  await expectFits(page, "Companion panel with the rename consequence line");
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), "Companion panel scrolls sideways with the consequence line").toBe(true);
+  await page.keyboard.press("Space");
+  await expect(renameBox).toBeChecked();
+  await expect(consequence).toBeHidden();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(tile).toBeFocused();
+  await expect(tile).toContainText("Waits to be called");
+});
+
 test("a Telegram-scoped session at 375 px: one banner, Locked tiles, and still nothing overflows", async ({ page }) => {
   await mockApi(page, "telegram");
   await page.goto(`/trips/${live.id}/setup`);
@@ -180,6 +250,35 @@ test("the trip header at 375 px with a cover photo: the image fills it at the si
   await expect(header.getByText("Copied", { exact: true })).toBeVisible();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(live.siteUrl);
   await expectFits(page, "trip page after Copy");
+});
+
+// ── S2b: no uploaded hero, so the photo the trip site itself shows (AC-6b) ───────────────────────────────────────────
+
+test("the trip header at 375 px with no uploaded hero shows the trip site's own photo, loaded by the browser with no referrer, at the default focal point", async ({ page }) => {
+  await mockApi(page, "full", "external");
+  await page.goto(`/trips/${live.id}/setup`);
+  const header = page.locator("header.v2-trip-header");
+  await expect(header).toHaveClass(/has-cover/);
+  const image = header.locator("img.v2-trip-cover");
+  await expect(image).toBeVisible();
+  await expect(image).toHaveAttribute("src", EXTERNAL_PHOTO);
+  await expect(image).toHaveAttribute("referrerpolicy", "no-referrer");
+  expect(await image.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0), "the picture loaded").toBe(true);
+  expect(await image.evaluate((el) => getComputedStyle(el).objectPosition)).toBe("50% 45%");
+  expect(externalRequests.length, "the browser asked the photo's own host").toBeGreaterThan(0);
+  expect(externalRequests.every((request) => request.referer === undefined), "and sent no referrer").toBe(true);
+  await expect(header.getByText(live.siteUrl)).toBeVisible();
+  await expectFits(page, "trip page with the site's own photo");
+});
+
+test("an external photo that does not load leaves the plain band, with no broken image", async ({ page }) => {
+  await mockApi(page, "full", "external-broken");
+  await page.goto(`/trips/${live.id}/setup`);
+  const header = page.locator("header.v2-trip-header");
+  await expect(header.getByRole("heading", { level: 1 })).toContainText("Alsace Christmas markets");
+  await expect(header.locator("img")).toHaveCount(0);
+  await expect(header).not.toHaveClass(/has-cover/);
+  await expectFits(page, "trip page, the site's photo did not load");
 });
 
 test("the trip header at 375 px without a hero is the plain band: no image anywhere, the address and Copy still fit", async ({ page }) => {
