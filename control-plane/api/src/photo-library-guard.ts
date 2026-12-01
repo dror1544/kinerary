@@ -13,7 +13,7 @@
  *     unless the deployment's `photo_library.allowed_private_hosts` names the host. The metadata address, unspecified
  *     and multicast are refused even then: no home library lives there;
  *   - a redirect (any 3xx) is an error, never followed;
- *   - only GET, POST and PUT are ever sent, checked at run time before anything else, whatever the type says: Kinerary never
+ *   - only GET, POST and PUT are ever sent (PATCH only for a caller that opts in with `allowPatch`: Google Photos' description update), checked at run time before anything else, whatever the type says: Kinerary never
  *     deletes anything in a user's library (P1), and a cast, a lower-case spelling or a later edit cannot make a DELETE;
  *   - one deadline for the whole exchange, the name lookup included (a resolver that never answers or a trickling server
  *     cannot keep it open), and a cap on the bytes read,
@@ -63,6 +63,12 @@ export interface GuardOptions {
   resolve?: Resolver;
   timeoutMs?: number;
   maxBytes?: number;
+  /**
+   * Opt-in to PATCH, for ONE caller: the Google Photos adapter, whose documented way to rewrite a description is
+   * `mediaItems.patch`. Absent (the Immich road and everything else), PATCH is refused exactly as DELETE is. DELETE has no
+   * switch: nothing can turn it on.
+   */
+  allowPatch?: boolean;
 }
 
 export const DEFAULT_TIMEOUT_MS = 5_000;
@@ -263,6 +269,8 @@ export interface GuardedResponse {
 
 /** The methods a library is ever sent. An exact match: `delete` and `Delete` are not on it, and HEAD is not used. */
 const ALLOWED_METHODS: ReadonlySet<string> = new Set(["GET", "POST", "PUT"]);
+/** What `allowPatch` adds. Never DELETE. */
+const PATCH_METHOD = "PATCH";
 
 /**
  * One request to a library address, guarded as the file header says. `url` must come from `parseLibraryAddress` (or be
@@ -270,11 +278,12 @@ const ALLOWED_METHODS: ReadonlySet<string> = new Set(["GET", "POST", "PUT"]);
  */
 export async function guardedFetch(
   url: URL,
-  init: { method?: "GET" | "POST" | "PUT"; headers?: Record<string, string>; body?: Buffer | string },
+  init: { method?: "GET" | "POST" | "PUT" | "PATCH"; headers?: Record<string, string>; body?: Buffer | string },
   options: GuardOptions,
 ): Promise<GuardedResponse> {
   // Before the address is looked at, a name resolved or a socket opened: a method that is not on the list never leaves.
-  if (!ALLOWED_METHODS.has(init.method ?? "GET")) throw new PhotoLibraryGuardError("method_not_allowed");
+  const method = init.method ?? "GET";
+  if (!ALLOWED_METHODS.has(method) && !(options.allowPatch === true && method === PATCH_METHOD)) throw new PhotoLibraryGuardError("method_not_allowed");
   if (url.protocol !== "http:" && url.protocol !== "https:") throw new PhotoLibraryGuardError("invalid_address");
   if (url.username || url.password) throw new PhotoLibraryGuardError("invalid_address");
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -327,7 +336,7 @@ export async function guardedFetch(
         hostname: bareHost(url.hostname),
         port: url.port || undefined,
         path: `${url.pathname}${url.search}`,
-        method: init.method ?? "GET",
+        method,
         headers: { ...(init.headers ?? {}), host: url.host },
         agent: false,
         lookup: pinned,

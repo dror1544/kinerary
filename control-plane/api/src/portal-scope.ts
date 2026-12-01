@@ -115,6 +115,10 @@ export const PORTAL_SCOPE_POLICY: Readonly<Record<string, RouteScope>> = Object.
   "POST /v1/photo-connections/:id/test": "account",
   "PUT /v1/photo-connections/:id/default": "account",
   "DELETE /v1/photo-connections/:id": "account",
+  // Connect Google Photos (#699 S3a): start sends the browser to Google, callback attaches the refresh token Google hands back to the
+  // ACCOUNT. Both are the account's own, so a Telegram-minted session (a forwardee's phone) can neither start one nor finish one.
+  "GET /v1/photo-connections/google/start": "account",
+  "GET /v1/photo-connections/google/callback": "account",
   // Where a trip's photos go (#699 S2a): the setting decides whether the family's photos leave the site for the owner's library, so
   // reading and changing it are a password or Google sign-in only, and the handler's own organizer gate decides the rest.
   "GET /v1/trips/:id/photo-library": "account",
