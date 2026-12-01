@@ -635,7 +635,12 @@ export interface TripLibraryView {
   syncEnabled: boolean;
   /** The trip's `photo_library` feature switch: true only when it is on for this trip (a switch nobody recognises is off). */
   switchEnabled: boolean;
-  library: { id: string; service: PhotoService; serverHost?: string } | null;
+  /**
+   * `ownerName` is the library owner's display name, the same one the trip's member list already shows every organizer (so it
+   * says nothing new to the people allowed to read this). It is for the dashboard's "who receives the copies" notice (#699 L5,
+   * as amended 2026-12-01: the group is not told by the bot). Never an id, an address, or anything of another member's.
+   */
+  library: { id: string; service: PhotoService; serverHost?: string; ownerName?: string } | null;
 }
 
 /**
@@ -660,13 +665,15 @@ async function tripOrganizerGate(db: pg.Pool, tripId: string, userId: string): P
 /** The trip's library is its OWNER's default connection, in state active (AC-7), whoever is asking. Never the asker's own. */
 async function tripLibraryView(db: pg.Pool, tripId: string): Promise<TripLibraryView> {
   const setting = await db.query<{ sync_enabled: boolean }>("SELECT sync_enabled FROM control_plane.trip_photo_library WHERE trip_id = $1", [tripId]);
-  const connection = await db.query<{ id: string; provider: PhotoService; server_url: string | null }>(
-    `SELECT c.id, c.provider, c.server_url
+  const connection = await db.query<{ id: string; provider: PhotoService; server_url: string | null; owner_name: string | null }>(
+    `SELECT c.id, c.provider, c.server_url, u.display_name AS owner_name
        FROM control_plane.trip_memberships m
+       JOIN control_plane.users u ON u.id = m.user_id
        JOIN control_plane.photo_connections c ON c.user_id = m.user_id AND c.is_default AND c.status = 'active'
       WHERE m.trip_id = $1 AND m.role = 'owner' AND m.status = 'active'
       ORDER BY m.created_at, m.id LIMIT 1`, [tripId]);
   const row = connection.rows[0];
+  const ownerName = row?.owner_name?.trim() || undefined;
   let serverHost: string | undefined;
   if (row?.server_url) { try { serverHost = new URL(row.server_url).host; } catch { serverHost = undefined; } }
   return {
@@ -674,7 +681,7 @@ async function tripLibraryView(db: pg.Pool, tripId: string): Promise<TripLibrary
     syncEnabled: setting.rows[0]?.sync_enabled ?? true,
     // The same resolver the poller asks (control_plane.feature_enabled): anything but a literal true, and any error, is off.
     switchEnabled: await featureEnabled(db, tripId, PHOTO_LIBRARY_SWITCH),
-    library: row ? { id: row.id, service: row.provider, ...(serverHost ? { serverHost } : {}) } : null,
+    library: row ? { id: row.id, service: row.provider, ...(serverHost ? { serverHost } : {}), ...(ownerName ? { ownerName } : {}) } : null,
   };
 }
 
