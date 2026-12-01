@@ -176,6 +176,19 @@ describe("AC-26: the organizer's Flights section", () => {
     expect(check).toBeChecked();
   });
 
+  it("the gate switch is off by default, PATCHes only its own key, and is disabled while the group line is off", async () => {
+    const patches = serveSettings(ON, undefined, { flight_gate_report: false });
+    renderTrip();
+    await openSettings();
+    const gate = await screen.findByRole("switch", { name: "Also tell the group about gate changes" });
+    expect(gate).not.toBeChecked();
+    fireEvent.click(gate);
+    await waitFor(() => expect(patches).toEqual([{ flight_gate_report: true }]));
+    await waitFor(() => expect(gate).toBeChecked());
+    fireEvent.click(screen.getByRole("switch", { name: "Tell the group about flight changes" }));
+    await waitFor(() => expect(gate).toBeDisabled());
+  });
+
   it("the group switch is disabled while the check is off", async () => {
     serveSettings(ON, undefined, { flight_status_check: false });
     renderTrip();
@@ -215,5 +228,6 @@ describe("AC-26: the organizer's Flights section", () => {
     fireEvent.click(within(menu).getByRole("button", { name: "הגדרות מארגן" }));
     expect(await screen.findByRole("switch", { name: "לבדוק מצב טיסות ביום הטיסה" })).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "לעדכן את הקבוצה על שינויים בטיסה" })).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "לעדכן את הקבוצה גם על שינוי שער" })).toBeInTheDocument();
   });
 });

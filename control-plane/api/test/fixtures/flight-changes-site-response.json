@@ -23,9 +23,10 @@
     "changes_omitted": 0,
     "flight_status_check": true,
     "flight_group_report": true,
+    "flight_gate_report": false,
     "time_zone": "UTC",
     "language": "he",
-    "today": "2026-11-30",
-    "now_local": "22:59"
+    "today": "2026-12-01",
+    "now_local": "18:44"
   }
 }

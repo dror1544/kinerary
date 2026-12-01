@@ -38,7 +38,7 @@ const change = (id: number, over: Record<string, unknown> = {}) => ({
   origin_tz: "Asia/Jerusalem", destination_tz: "Europe/Athens", effective_departure: "2026-12-02T09:00:00.000Z", effective_arrival: "2026-12-02T12:30:00.000Z", ...over,
 });
 const site = (last: number, changes: Array<Record<string, unknown>> = [], over: Record<string, unknown> = {}) => {
-  answer = { last_change_id: last, flight_status_check: true, flight_group_report: true, time_zone: "Europe/Paris", language: "en", today: "2026-12-02", now_local: "10:00", changes, changes_omitted: 0, ...over };
+  answer = { last_change_id: last, flight_status_check: true, flight_group_report: true, flight_gate_report: true, time_zone: "Europe/Paris", language: "en", today: "2026-12-02", now_local: "10:00", changes, changes_omitted: 0, ...over };
 };
 
 const deps = (over: Partial<FlightChangePollerDeps> = {}): FlightChangePollerDeps => ({
@@ -207,5 +207,23 @@ describe("the flight line's trigger", { skip }, () => {
     assert.equal(sent[0]!.chatId, GROUP);
     assert.equal(sent[0]!.text, "עדכון טיסה: LY 8801 TLV → ATH — יום רביעי, 2 בדצמבר\n• שער עלייה B42 (במקום B12)\n• המראה עכשיו ב-11:40 (במקום 11:00)");
     assert.equal((await outbox())[0]!.state, "sent");
+  });
+
+  test("only a time change, a cancellation or a diversion reaches the group by default; gate, terminal and baggage need the organizer's third switch", async () => {
+    await tick();
+    const time = { kind: "departure_time", previous: "2026-12-02T09:00:00.000Z", current: "2026-12-02T09:40:00.000Z" };
+    site(3, [change(1), change(2, { kind: "baggage_claim", previous: null, current: "4" }), change(3, time)], { flight_gate_report: false });
+    await tick();
+    const rows = await outbox();
+    assert.equal(rows.length, 1);
+    assert.deepEqual(rows[0]!.payload.changes.map((c) => c.kind), ["departure_time"], "the gate and the belt stay on the site");
+    assert.equal((await cursor())?.last_change_id, 3);
+    site(4, [change(4)], { flight_gate_report: false });
+    await tick();
+    assert.equal((await outbox()).length, 1, "a gate-only batch writes nothing, and the cursor still moves");
+    assert.equal((await cursor())?.last_change_id, 4);
+    site(5, [change(5)], { flight_gate_report: true });
+    await tick();
+    assert.equal((await outbox()).length, 2, "with the third switch on, the gate goes too");
   });
 });

@@ -30,7 +30,7 @@ const EXCHANGE_KEY = 'test-dedicated-exchange-key';
 const PROVIDER_KEY = 'test-flightaware-key-not-real';
 const TRIP_ID = 'trip_flightwatch01';
 const ROUTE = '/api/internal/control-plane/flight-changes';
-const TOP_KEYS = ['changes', 'changes_omitted', 'flight_group_report', 'flight_status_check', 'language', 'last_change_id', 'now_local', 'time_zone', 'today'];
+const TOP_KEYS = ['changes', 'changes_omitted', 'flight_gate_report', 'flight_group_report', 'flight_status_check', 'language', 'last_change_id', 'now_local', 'time_zone', 'today'];
 const CHANGE_KEYS = ['current', 'date_from', 'destination_code', 'destination_tz', 'effective_arrival', 'effective_departure', 'flight_key', 'flight_name', 'id', 'identifier', 'kind', 'observed_at', 'origin_code', 'origin_tz', 'previous'];
 
 async function withServer(features, fn) {
@@ -211,9 +211,15 @@ test('AC-12: the two organizer switches: organizer-only, booleans only, each on 
     assert.equal(first.flight_status_check, true);
     assert.equal(first.flight_group_report, true);
     assert.equal(first.flight_status_provider, 'flightaware');
+    assert.equal(first.flight_gate_report, false, 'gate changes reach the group only when the organizer turns it on');
     const patch = (headers, body) => call(headers, '/api/settings', { method: 'PATCH', body: JSON.stringify(body) });
     assert.equal((await patch(organizer, { flight_group_report: false })).status, 200);
     assert.deepEqual([(await read()).flight_status_check, (await read()).flight_group_report], [true, false]);
+    assert.equal((await patch(organizer, { flight_gate_report: true })).status, 200);
+    assert.equal((await read()).flight_gate_report, true);
+    assert.equal((await patch(organizer, { flight_gate_report: 'yes' })).status, 400);
+    assert.equal((await patch(agent, { flight_gate_report: false })).status, 403);
+    assert.equal((await patch(organizer, { flight_gate_report: false })).status, 200);
     assert.equal((await patch(organizer, { flight_status_check: false })).status, 200);
     assert.deepEqual([(await read()).flight_status_check, (await read()).flight_group_report], [false, false]);
     for (const value of ['false', 0, 1, null, 'yes', [], {}]) {
@@ -229,7 +235,7 @@ test('AC-12: the two organizer switches: organizer-only, booleans only, each on 
 test('with the switch off the route answers as before: no changes key, no flight settings served, a confirmation never leaves', async () => {
   await withServer({}, async ({ member, call, poll }) => {
     const settings = (await call(member, '/api/settings')).body;
-    for (const key of ['flight_status_check', 'flight_group_report', 'flight_status_provider']) assert.equal(key in settings, false, key);
+    for (const key of ['flight_status_check', 'flight_group_report', 'flight_gate_report', 'flight_status_provider']) assert.equal(key in settings, false, key);
     const served = await call(member, '/api/operations/flights');
     assert.equal(served.status, 200);
     assert.equal(served.body.statuses[0].changes, undefined);

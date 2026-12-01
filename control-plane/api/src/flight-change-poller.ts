@@ -41,6 +41,8 @@ const SITE_TIMEOUT_MS = 5_000;
 const MAX_BODY_BYTES = 512 * 1024;
 const ROUTE = "/flight-changes";
 export const MAX_FLIGHT_CHANGES = 50;
+/** What reaches the group by default: a time change, a cancellation, a diversion. Everything else is the site's. */
+export const GROUP_KINDS: readonly string[] = ["departure_time", "arrival_time", "status"];
 
 const text = (max: number) => z.string().max(max);
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -69,6 +71,8 @@ const envelope = {
   last_change_id: z.number().int().min(0),
   flight_status_check: z.boolean(),
   flight_group_report: z.boolean(),
+  /** Gate, terminal and baggage changes go to the group only when this is on. A site that does not send it is off. */
+  flight_gate_report: z.boolean().default(false),
   time_zone: text(64),
   language: z.enum(["he", "en"]),
   today: day,
@@ -172,6 +176,7 @@ async function pollTrip(deps: FlightChangePollerDeps, tripId: string, now: Date,
 
   // 5. What is still news, per flight.
   const fresh = plan.changes.filter((change) => {
+    if (!plan.flight_gate_report && !GROUP_KINDS.includes(change.kind)) return false;
     if (now.getTime() - Date.parse(change.observed_at) > MAX_CHANGE_AGE_MS) return false;
     if (change.effective_arrival && now.getTime() - Date.parse(change.effective_arrival) > MAX_LANDED_AGE_MS) return false;
     return true;

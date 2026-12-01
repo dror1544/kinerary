@@ -18,10 +18,12 @@ Two things in that code would send the family wrong news once it watches on its 
 - **On the site.** From 24 hours before a flight's scheduled departure until two hours after it lands, the site checks the flight's status on its own: every 30 minutes far from departure, every 10 minutes in the last six hours, every 5 minutes from an hour before departure until an hour after arrival. What it checks is ONE flight instance: the booking's flight number on the booking's day (matched by the departure day in the origin airport's own time zone, and by the route when the booking name carries airport codes), pinned by the provider's instance id once found. Two bookings on one flight (#549) are one watch and one set of changes.
 - **What is a change.** Compared with the last observation of the same flight: the origin or destination gate, terminal or baggage claim (a value appearing for the first time counts: "Gate B12" is news; a value disappearing does not), the effective departure or arrival time moving by 15 minutes or more (effective = the estimate, else the schedule), and the flight becoming cancelled or diverted. The first observation is a baseline, not a change, except where it already differs from the booking's expectation: an estimate 15 minutes or more off the schedule, or cancelled / diverted.
 - **Where it shows.** The Flights tab of the Today card shows, per flight, the current gate, terminal, baggage claim and times, and what changed; a change puts the dot on the tab as today. The Trip anchors card marks the flight's row with the latest change. Open pages follow without a reload (the event stream). The Bookings page is unchanged (the row is still one tap away from Today).
+- **The group, by default, hears only the news that changes plans (owner, 2026-12-01):** a time change, a cancellation, a diversion. Gate, terminal and baggage-claim changes update the site at once and reach the group only when the organizer also turns on a third switch (off by default), or when someone asks the companion. A message is sent to every open Telegram group of the trip, one copy each. WhatsApp groups are not reached: the audience code excludes them by design (spec 625) and no send path exists for these notices.
 - **The group.** The control plane polls each switched-on trip's site once a minute through the runtime gateway, as the plan-change line does, and sends ONE message per flight per batch of new changes to the trip's Telegram group through the outbox. No night hold: a gate change at 05:00 before a 07:00 flight is exactly what the family needs (a deliberate departure from the 22:00–08:00 rule of the plan-change line; Dror decides at the PR). A change older than two hours when the poller sees it, or about a flight that landed more than an hour ago, is not sent.
-- **The organizer board** (Organizer settings on the site, section "Flights", shown while the switch is on) has two switches, both on by default:
+- **The organizer board** (Organizer settings on the site, section "Flights", shown while the switch is on) has three switches; the first two are on by default, the third off:
   - *Check flight status on flight days* (`flight_status_check`). Off: the site checks nothing, on its own or when a page opens, and the group hears nothing.
   - *Tell the group about flight changes* (`flight_group_report`). Off: the site still checks and shows changes; the group hears nothing. Turning it back on starts from then (no backlog).
+  - *Also tell the group about gate changes* (`flight_gate_report`, off by default). On: gate, terminal and baggage-claim changes go to the group as well. Disabled while the other two are off.
   When no provider key is configured for the trip, the section says so and the switches change nothing.
 - **Switch off** = as if the code were absent: the on-demand fetch behaves as before (one observation, cached ten minutes, inside the window), no watcher runs, no changes are served, no organizer section.
 
@@ -61,6 +63,7 @@ Web (`trip-web/src`)
 - AC-24 Given the flights route serves an observation with a gate and a `gate_origin` change, when Today renders, then the Flights tab carries the dot, the flight's row shows "Gate B42" and "Gate B42 (was B12)", and tapping the row still opens the booking. A row with an observation and no change says "On schedule"; a stale observation says it is the last known.
 - AC-25 Given the same data, when the Trip anchors card renders, then the flight's row shows the change in its own words and is marked; other rows are unchanged, and the card's loading, error and empty states are unchanged.
 - AC-26 Given the switch on and an organizer, when Organizer settings opens, then a "Flights" section shows the two switches with the stored values; toggling one PATCHes only that key; the group switch is disabled while the check switch is off; a member, or the switch off, sees no section. Hebrew labels in Hebrew.
+- AC-26b Given `flight_gate_report` off (the default), when a flight has a gate change and a time change, then the group message carries the time change only and the gate stays on the site; a batch of gate changes alone writes nothing and the cursor still moves; with it on, the gate goes too. The route serves `flight_gate_report` and the poller reads it, treating an absent value as off.
 - AC-27 A `flights` event invalidates the flights query.
 
 ## Contracts
@@ -111,10 +114,10 @@ control_plane.flight_change_cursors (trip_id text PRIMARY KEY REFERENCES control
 
 ## Decisions for Dror (recorded, not resolved here)
 
-1. Night sends: this line is sent at any hour (the plan-change line waits for 08:00).
-2. A first gate / terminal / baggage assignment counts as news.
+1. DECIDED (2026-12-01): time change, cancellation and diversion go to the group; gate, terminal and baggage go to the site, and to the group only with the third switch.
+2. Night sends: this line is sent at any hour (the plan-change line waits for 08:00). Not yet confirmed.
 3. The time threshold is 15 minutes, the same as the Flights tab's "delayed".
-4. The Hebrew wording of the group line and of the organizer section is for his review.
+4. The Hebrew wording of the group line and of the organizer section is for his review (shown to him 2026-12-01).
 5. The provider key: FlightAware AeroAPI, supplied per deployment; which plan, and who pays, is his.
 
 ## Non-goals

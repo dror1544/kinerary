@@ -321,6 +321,8 @@ function schema(db) {
   // Flight status watch (docs/specs/sprint-9/x-flight-status-watch.md): the organizer's two switches, on by default, read as off when unreadable.
   addColumn(db, 'ALTER TABLE trip_settings ADD COLUMN flight_status_check INTEGER NOT NULL DEFAULT 1 CHECK (flight_status_check IN (0,1))');
   addColumn(db, 'ALTER TABLE trip_settings ADD COLUMN flight_group_report INTEGER NOT NULL DEFAULT 1 CHECK (flight_group_report IN (0,1))');
+  // Gate, terminal and baggage changes always update the site; they reach the group only when the organizer also turns this on (off by default).
+  addColumn(db, 'ALTER TABLE trip_settings ADD COLUMN flight_gate_report INTEGER NOT NULL DEFAULT 0 CHECK (flight_gate_report IN (0,1))');
   createFlightWatch({ db, fetchImpl: null, featureOn: () => false }).schema();
   addColumn(db, 'ALTER TABLE trip_moments ADD COLUMN source TEXT');
   addColumn(db, 'ALTER TABLE trip_moments ADD COLUMN photo_ids TEXT');
@@ -1163,6 +1165,7 @@ function tripSettings(db) {
     // Both on only when the row says 1 (the default lives in the column); anything unreadable is off, and says so once.
     flight_status_check: flightFlag(row, 'flight_status_check'),
     flight_group_report: flightFlag(row, 'flight_group_report'),
+    flight_gate_report: flightFlag(row, 'flight_gate_report'),
     flight_status_provider: process.env.FLIGHTAWARE_API_KEY ? 'flightaware' : null,
     updated_by: row?.updated_by || null,
     updated_at: row?.updated_at || null,
@@ -1491,7 +1494,7 @@ function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImp
   const settingsOut = () => {
     const out = tripSettings(db);
     if (typeof featureOn === 'function' && featureOn('flight_status_watch') === true) return out;
-    const { flight_status_check, flight_group_report, flight_status_provider, ...rest } = out;
+    const { flight_status_check, flight_group_report, flight_gate_report, flight_status_provider, ...rest } = out;
     return rest;
   };
   app.get('/api/settings', authRequired, (_req, res) => {
@@ -1513,10 +1516,12 @@ function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImp
     }
     const hasCheck = body.flight_status_check !== undefined;
     const hasReport = body.flight_group_report !== undefined;
+    const hasGate = body.flight_gate_report !== undefined;
     // The flight switches are the organizer's: the agent key may not change them. Refused whole.
-    if (req.user?.isAgent && (hasCheck || hasReport)) return res.status(403).json({ error: 'organizer_only_setting' });
+    if (req.user?.isAgent && (hasCheck || hasReport || hasGate)) return res.status(403).json({ error: 'organizer_only_setting' });
     if (hasCheck && typeof body.flight_status_check !== 'boolean') return res.status(400).json({ error: 'flight_status_check must be true or false' });
     if (hasReport && typeof body.flight_group_report !== 'boolean') return res.status(400).json({ error: 'flight_group_report must be true or false' });
+    if (hasGate && typeof body.flight_gate_report !== 'boolean') return res.status(400).json({ error: 'flight_gate_report must be true or false' });
     const hasAutosave = body.group_photo_autosave !== undefined;
     // The photo and moment choices are the organizer's: the agent key (the companion, which a chat can talk to) may not change them.
     // It keeps the settings it changes today (the timezone and the group line). Refused whole: nothing of a mixed body is applied.
@@ -1528,7 +1533,7 @@ function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImp
     if (hasMode && !MOMENT_CAPTURE_MODES.has(body.moment_capture_mode)) {
       return res.status(400).json({ error: 'moment_capture_mode must be "ask_in_chat", "organizer_draft" or "publish"' });
     }
-    if ((body.timezone !== undefined || !(hasLine || hasNav || hasAutosave || hasMode || hasCheck || hasReport)) && !isValidTimeZone(body.timezone)) {
+    if ((body.timezone !== undefined || !(hasLine || hasNav || hasAutosave || hasMode || hasCheck || hasReport || hasGate)) && !isValidTimeZone(body.timezone)) {
       return res.status(400).json({ error: 'timezone must be a valid IANA time zone identifier, e.g. "America/New_York"' });
     }
     // Store Intl's canonical spelling, never the caller's own — the same rule
@@ -1543,8 +1548,8 @@ function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImp
     // Turning automatic saving OFF forgets that the group was told it was on, so turning it back on tells the group again.
     const clearsNotice = hasAutosave && body.group_photo_autosave === false;
     db.prepare(
-      "UPDATE trip_settings SET timezone = COALESCE(?, timezone), group_change_line = COALESCE(?, group_change_line), nav_app = COALESCE(?, nav_app), group_photo_autosave = COALESCE(?, group_photo_autosave), moment_capture_mode = COALESCE(?, moment_capture_mode), flight_status_check = COALESCE(?, flight_status_check), flight_group_report = COALESCE(?, flight_group_report), photo_autosave_notified = CASE WHEN ? THEN 0 ELSE photo_autosave_notified END, updated_by = ?, updated_at = datetime('now') WHERE id = 1"
-    ).run(canonical, hasLine ? (body.group_change_line ? 1 : 0) : null, hasNav ? body.nav_app : null, hasAutosave ? (body.group_photo_autosave ? 1 : 0) : null, hasMode ? body.moment_capture_mode : null, hasCheck ? (body.flight_status_check ? 1 : 0) : null, hasReport ? (body.flight_group_report ? 1 : 0) : null, clearsNotice ? 1 : 0, req.user.username);
+      "UPDATE trip_settings SET timezone = COALESCE(?, timezone), group_change_line = COALESCE(?, group_change_line), nav_app = COALESCE(?, nav_app), group_photo_autosave = COALESCE(?, group_photo_autosave), moment_capture_mode = COALESCE(?, moment_capture_mode), flight_status_check = COALESCE(?, flight_status_check), flight_group_report = COALESCE(?, flight_group_report), flight_gate_report = COALESCE(?, flight_gate_report), photo_autosave_notified = CASE WHEN ? THEN 0 ELSE photo_autosave_notified END, updated_by = ?, updated_at = datetime('now') WHERE id = 1"
+    ).run(canonical, hasLine ? (body.group_change_line ? 1 : 0) : null, hasNav ? body.nav_app : null, hasAutosave ? (body.group_photo_autosave ? 1 : 0) : null, hasMode ? body.moment_capture_mode : null, hasCheck ? (body.flight_status_check ? 1 : 0) : null, hasReport ? (body.flight_group_report ? 1 : 0) : null, hasGate ? (body.flight_gate_report ? 1 : 0) : null, clearsNotice ? 1 : 0, req.user.username);
     res.json(settingsOut());
   });
 
@@ -2105,6 +2110,7 @@ function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImp
         ...flightWatch.changesSince(raw === null ? null : Number(raw)),
         flight_status_check: flightWatch.readFlag('flight_status_check'),
         flight_group_report: flightWatch.readFlag('flight_group_report'),
+        flight_gate_report: flightWatch.readFlag('flight_gate_report'),
         time_zone: clock.time_zone,
         language: language === 'he' ? 'he' : 'en',
         today: clock.date,
