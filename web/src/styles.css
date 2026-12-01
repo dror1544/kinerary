@@ -743,6 +743,21 @@ button.service-tile:hover { border-color: rgba(16, 38, 58, .3); box-shadow: 0 6p
 .v2-trip-header h1 { margin: 12px 0 0; font: 800 clamp(28px, 5vw, 44px)/1.08 "Manrope", sans-serif; letter-spacing: -.03em; overflow-wrap: anywhere; }
 .v2-trip-header p { margin: 8px 0 0; font-size: 16px; color: #3f4f5a; }
 .v2-trip-header .button { gap: 6px; }
+/* S2: the trip's cover photo and address. The photo is the header's background under a dark scrim that is darkest where the text
+   sits, so white text stays at 4.5:1 or better on ANY photo (worst case a white one: the whole header is covered by at least a .66
+   layer, measured by web/e2e/dashboard-v2.spec.ts). No photo, or a photo that fails: none of this applies. */
+.v2-trip-header { position: relative; overflow: hidden; }
+.v2-trip-header-main, .v2-trip-actions { position: relative; z-index: 1; }
+.v2-trip-actions { display: flex; flex-wrap: wrap; gap: 10px; max-width: 100%; }
+.v2-trip-header .v2-trip-actions .button-quiet { border: 1px solid var(--line); background: #fff; color: var(--ink); box-shadow: none; }
+.v2-trip-header.has-cover { min-height: 250px; border-color: transparent; color: #fff; }
+.v2-trip-cover { position: absolute; inset: 0; z-index: 0; width: 100%; height: 100%; object-fit: cover; }
+.v2-trip-scrim { position: absolute; inset: 0; z-index: 0; background: linear-gradient(to top, rgba(8, 20, 30, .9) 0%, rgba(8, 20, 30, .66) 100%); }
+.v2-trip-header.has-cover h1, .v2-trip-header.has-cover p { color: #fff; text-shadow: 0 1px 2px rgba(0, 0, 0, .35); }
+.v2-trip-address { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; max-width: 100%; }
+.v2-trip-address-text { min-width: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.v2-copy { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 14px; border: 1px solid var(--line); border-radius: 999px; background: #fff; color: var(--ink); font: 700 13px/1 inherit; cursor: pointer; }
+.v2-visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .v2-setup-done { margin-bottom: 28px; }
 .v2-setup-done-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 14px 18px; background: #fff; border: 1px solid var(--line); border-radius: 14px; color: #146c3c; }
 .v2-setup-done-line strong { color: var(--ink); }

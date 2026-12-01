@@ -313,3 +313,85 @@ describe("travellers added at the summary (2026-11-08)", opts, () => {
     });
   });
 });
+
+/**
+ * #716 - VM gatecity e2e, 2026-11-28 (twice in five runs). At the summary the organizer says the flight back is
+ * on the 22nd while the one stop still ends on the 21st. ONE message, TWO readings: the new `return_date` AND an
+ * `update_stop` that moves the stop's end to the 22nd. The preview was built (`proposeOps`) BEFORE the date was
+ * written, so it carried "this ends after the last day of the trip (21 Nov)" - a warning computed from an answer
+ * the same message was about to change. The first Yes recomputed the warnings against the date as written, found
+ * them different, and refused with "this was updated after I showed it". The stall followed: the harness tapped
+ * the summary's old Confirm, which a waiting change blocks.
+ */
+describe("a date corrected together with a stop at the summary shows a preview that is true (#716)", opts, () => {
+  const STOP_TO_21 = { name: "Gatecity", name_en: "Gatecity", start: "2026-11-14", end: "2026-11-21" };
+  const message = "בעצם אנחנו טסים חזרה ב-22 בנובמבר";
+  const both = () => ({
+    proposals: [asDate("return_date", "2026-11-22", "22 בנובמבר")],
+    ops: [{ op: "update_stop", target: { name: "Gatecity" }, fields: { end: "2026-11-22" } }],
+  });
+  const stopEnd = async (pool: pg.Pool, chat: Chat) => {
+    const a = (await answersForChat(pool, chat.chatId))?.answers.phases;
+    return a?.kind === "structured" ? (a.data as { end: string }[])[0]?.end : undefined;
+  };
+  const yesOf = (tg: Telegram) => tg.last.buttons.find((b) => b.callback_data.startsWith("pc:") && b.callback_data.endsWith(":a"));
+
+  test("the preview is drawn from the date as written: no warning against the old return date, and the FIRST yes applies", async () => {
+    await withSummary("he", async (pool, chat) => {
+      await put(pool, chat, "phases", { kind: "structured", schema_version: 3, data: [STOP_TO_21] });
+      const tg = new Telegram();
+      const logs: string[] = [];
+      const m = model(both);
+      await say(pool, chat, message, tg, m.runner, logs);
+
+      assert.equal(await text(pool, chat, "return_date"), "2026-11-22", "the correction is saved");
+      assert.equal(await stopEnd(pool, chat), "2026-11-21", "the stop is shown, never written, until the Yes");
+      assert.ok(yesOf(tg), `a preview with a Yes - sent: ${JSON.stringify(tg.texts)}`);
+      assert.ok(!tg.last.text.includes("⚠️"), `no warning against the old return date - preview: ${tg.last.text}`);
+
+      await tap(pool, chat, yesOf(tg)!.callback_data, tg, m.runner, logs);
+      assert.ok(!tg.texts.includes(uiString("change.updated", "he")), `the first Yes is not refused - sent: ${JSON.stringify(tg.texts)}`);
+      assert.equal(await stopEnd(pool, chat), "2026-11-22", "the first Yes applied the change");
+    });
+  });
+
+  test("the summary's old Confirm tapped while the change waits is answered with the change, and settling it leads to confirmation (step 4)", async () => {
+    await withSummary("he", async (pool, chat) => {
+      await put(pool, chat, "phases", { kind: "structured", schema_version: 3, data: [STOP_TO_21] });
+      const tg = new Telegram();
+      const logs: string[] = [];
+      const m = model(both);
+      await say(pool, chat, message, tg, m.runner, logs);
+      const first = yesOf(tg);
+      assert.ok(first, "a preview with a Yes");
+
+      // The automated organizer's move: the summary's own Confirm, still on screen above the box.
+      const before = tg.sent.length;
+      await tap(pool, chat, CONFIRM_CALLBACK_DATA, tg, m.runner, logs);
+      const answered = tg.sent.slice(before).map((x) => x.text);
+      assert.ok(answered.includes(uiString("changePendingBlocksConfirm", "he")), `told a change is waiting - sent: ${JSON.stringify(answered)}`);
+      const view = await getSessionForChat(pool, chat.chatId);
+      assert.ok(view.ok && view.view.state === "awaiting_confirmation", "not confirmed over a change nobody settled");
+      const again = yesOf(tg);
+      assert.ok(again && !tg.last.text.includes("⚠️"), `and the change is put in front of them again, true - ${tg.last.text}`);
+      assert.ok(!tg.texts.includes(uiString("change.updated", "he")), "without a refusal");
+
+      // Accepting what is on screen now - the newest box, whichever digest it carries - applies it.
+      await tap(pool, chat, again!.callback_data, tg, m.runner, logs);
+      assert.equal(await stopEnd(pool, chat), "2026-11-22", "applied");
+      assert.ok(!tg.texts.includes(uiString("change.updated", "he")), "never refused");
+      const settled = await getSessionForChat(pool, chat.chatId);
+      assert.ok(settled.ok && settled.view.state === "awaiting_confirmation", "back at the summary");
+
+      // Settling the change brings the summary back with its own Confirm; that - and the old button above it, which
+      // is the same callback - now confirms.
+      const resent = tg.sent.slice(-3).flatMap((x) => x.buttons).find((b) => b.callback_data === CONFIRM_CALLBACK_DATA);
+      assert.ok(resent, `the summary is shown again with a Confirm - sent: ${JSON.stringify(tg.sent.slice(-3))}`);
+      await tap(pool, chat, resent!.callback_data, tg, m.runner, logs);
+      const trip = await pool.query("SELECT lifecycle_state, end_date::text AS e FROM control_plane.trips WHERE id = $1", [chat.tripId]);
+      assert.equal(trip.rows[0].e, "2026-11-22", "the confirmed intake carries the corrected date");
+      const intake = await pool.query("SELECT 1 FROM control_plane.intake_versions WHERE trip_id = $1", [chat.tripId]);
+      assert.equal(intake.rowCount, 1, `confirmed - sent: ${JSON.stringify(tg.texts.slice(-3))}`);
+    });
+  });
+});

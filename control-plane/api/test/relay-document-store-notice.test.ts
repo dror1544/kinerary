@@ -20,14 +20,22 @@ describe("the relay's start-up line about keeping originals (#544)", () => {
     assert.equal(notice.fields.reason, "NOT_CONFIGURED");
     assert.equal(notice.fields.keeps_originals, false);
     assert.match(String(notice.fields.hint), /dropped/);
-    assert.equal(notice.fatal, false, "unset stays a downgrade where the deployment did not require a store");
   });
 
-  test("unset where a store is required: error, and the relay does not start", async () => {
-    const env = { DOCUMENT_STORE_REQUIRED: "1" } as NodeJS.ProcessEnv;
-    const notice = documentStoreNotice(await checkDocumentStore(env), env);
-    assert.equal(notice.level, "error");
-    assert.equal(notice.fatal, true);
+  test("a store that is required and not ready: an error line, and the relay stays up (#733)", async () => {
+    // An empty directory is what Docker binds when the share is not mounted yet.
+    const root = await mkdtemp(path.join(tmpdir(), "doc-store-notice-"));
+    try {
+      const env = { DOCUMENT_STORE_DIR: root, DOCUMENT_STORE_REQUIRED: "1" } as NodeJS.ProcessEnv;
+      const notice = documentStoreNotice(await checkDocumentStore(env, { mountinfo: async () => null }), env);
+      assert.equal(notice.level, "error", "nothing restarts the relay afterwards, so this line is the only alarm");
+      assert.equal(notice.fields.reason, "NO_MARKER");
+      assert.equal(notice.fields.keeps_originals, false);
+      assert.match(String(notice.fields.hint), /chats keep working/);
+      assert.equal("fatal" in notice, false, "the relay no longer exits: family chats must outlive a missing share");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   test("a ready store is one info line saying originals are kept", async () => {
@@ -40,7 +48,6 @@ describe("the relay's start-up line about keeping originals (#544)", () => {
       assert.equal(notice.level, "info");
       assert.equal(notice.event, "relay.document_store_ready");
       assert.equal(notice.fields.keeps_originals, true);
-      assert.equal(notice.fatal, false);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

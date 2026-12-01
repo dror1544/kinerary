@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
-import { ArrowUpRight, CheckCircle2, Users } from "lucide-react";
+import { ArrowUpRight, CheckCircle2, ImagePlus, Users } from "lucide-react";
 import { ApiError, getMe, getTripPhotoLibrary, getWhatsAppConnections, type TripSummary } from "../../api";
 import { ServiceTile } from "../../components/ServiceTile";
 import { SidePanel } from "../../components/SidePanel";
@@ -13,6 +13,7 @@ import { TripPhotoLibrary } from "../TripPhotoLibrary";
 import { TripTelegramCard } from "../TripTelegram";
 import { TripWhatsApp } from "../TripWhatsApp";
 import { dateRange, humanize, setupIsComplete, tripStage } from "./trip-stage";
+import { publicAddress, TripAddress, useTripCover } from "./TripCover";
 
 type PanelName = "telegram" | "whatsapp" | "photos" | "people";
 
@@ -40,6 +41,9 @@ export function TripPageV2({ trip, scoped, setup, people }: { trip: TripSummary;
   const stage = tripStage(trip);
   const done = setupIsComplete(trip);
   const organizerSide = trip.permissions.dashboard && ["owner", "organizer"].includes(trip.permissions.role);
+  // S2: the hero and the address, for an organizer-side viewer only (the server answers nobody else), both off with the page.
+  const cover = useTripCover(trip.id, organizerSide);
+  const address = organizerSide ? publicAddress(trip.siteUrl) : null;
   const openPanel = (name: PanelName) => (from: HTMLElement) => { setOpener(from); setOpen(name); };
 
   // Telegram: same presence rule as today's card (an organizer, or anyone with a link to show).
@@ -115,13 +119,28 @@ export function TripPageV2({ trip, scoped, setup, people }: { trip: TripSummary;
   return (
     <main className="dashboard-main v2-trip">
       <Link className="back-link" to="/trips">← My trips</Link>
-      <header className="v2-trip-header">
+      {/* The trip site's hero (S2) is the header's background under a dark scrim, at the site's own focal point; without one, or
+          when anything about it fails, this is the plain band of S1. "Change photo" is the trip site's own hero setting, reached
+          the way Open trip reaches it (no upload of its own until S4). */}
+      <header className={`v2-trip-header${cover.image ? " has-cover" : ""}`}>
+        {cover.image && (
+          <>
+            <img className="v2-trip-cover" src={cover.image.url} alt="" style={{ objectPosition: `${cover.image.focalX * 100}% ${cover.image.focalY * 100}%` }} onError={cover.drop} />
+            <span className="v2-trip-scrim" aria-hidden="true" />
+          </>
+        )}
         <div className="v2-trip-header-main">
           <span className={`state-pill state-pill-${stage.kind}`}><span className="state-dot" aria-hidden="true" />{stage.label}</span>
           <h1>{trip.title}</h1>
           <p>{place}</p>
+          {address && <TripAddress address={address} />}
         </div>
-        {trip.runtimeReady && <Link className="button" to={`/trips/${trip.id}/app`}>Open trip <ArrowUpRight size={16} aria-hidden="true" /></Link>}
+        {trip.runtimeReady && (
+          <div className="v2-trip-actions">
+            <Link className="button" to={`/trips/${trip.id}/app`}>Open trip <ArrowUpRight size={16} aria-hidden="true" /></Link>
+            {organizerSide && <Link className="button button-quiet" to={`/trips/${trip.id}/app`}><ImagePlus size={16} aria-hidden="true" /> Change photo</Link>}
+          </div>
+        )}
       </header>
 
       {done

@@ -534,17 +534,27 @@ async function tripPhotoRoute(req, res, tripId, { method, upstreamPath, bodyLimi
   res.end(payload);
 }
 
+// The trip's hero photo for the organizer dashboard (docs/specs/sprint-9/x-dashboard-user-pages.md, S2).
+//   GET /internal/t/<trip>/hero   the site's current hero, as image bytes
+// Shaped like photo-settings (exchange key in, the trip's OWN key out, no redirect followed), but the answer is bytes, so it is
+// checked here rather than passed through: one of the four image types the dashboard shows, at most HERO_MAX_BYTES, and the
+// focal point as two numbers in 0..1. The response headers are built here; nothing the trip sent is forwarded as it came, and a
+// failure at the trip is one fixed body that carries none of what the trip said.
+const HERO_MAX_BYTES = 8 * 1024 * 1024;
+const HERO_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/avif"]);
+
 // The relay's live group chat (docs/specs/sprint-9/x-web-group-chat.md, S5). Six server-to-server routes on the exchange key, shaped
 // like the photo routes above: this gateway reaches the trip's own site with the key the ROUTE says that trip holds (tripKeyFor), the
 // control-plane key is never sent to a trip, a redirect is never followed, and what is sent upstream is built HERE from the path's
 // trip id and a closed set of fields (never the raw path, query or body), so a caller cannot name another trip or add a field.
 //   GET   /internal/t/<trip>/chat/pending?after&wait   long-poll for the room's new member messages
-//   POST  /internal/t/<trip>/chat/ack                  {seq}
+//   POST  /internal/t/<trip>/chat/ack                  {seq, read_attachments?}
 //   POST  /internal/t/<trip>/chat/state                {seq, relay_state}
 //   POST  /internal/t/<trip>/chat/messages             {text, request_id, reply_to_seq?}
 //   PATCH /internal/t/<trip>/chat/messages/<seq>       {text}
 //   POST  /internal/t/<trip>/chat/typing               {seconds}
-// (The media route is slice S7, not here.) AC-16: a caller without the exchange key, a malformed or unknown trip id, a path or method
+//   GET   /internal/t/<trip>/chat/media/<id>           one attachment's bytes, binary (S7; see tripChatMedia below)
+// AC-16: a caller without the exchange key, a malformed or unknown trip id, a path or method
 // that is not one of the six, and a site that refuses the key or the trip id, are all refused with a status and NO body: nothing here
 // says which of them it was. Answers the site gives (409 feature_off, 400, 404, ...) pass through as JSON at its status.
 // AC-17: every route has its own timeout and size caps. The long-poll's timeout is the wait it asked for plus CHAT_POLL_GRACE_MS (so it
@@ -557,7 +567,7 @@ const CHAT_WAIT_MAX_SECONDS = 25;
 const CHAT_POLL_ANSWER_MAX_BYTES = 256 * 1024;
 const CHAT_SMALL_ANSWER_MAX_BYTES = 4096;
 const CHAT_ROUTES = {
-  ack: { method: "POST", fields: ["seq"], bodyLimit: 1024 },
+  ack: { method: "POST", fields: ["seq", "read_attachments"], bodyLimit: 2048 },
   state: { method: "POST", fields: ["seq", "relay_state"], bodyLimit: 1024 },
   messages: { method: "POST", fields: ["text", "request_id", "reply_to_seq"], bodyLimit: 32 * 1024, timeoutMs: CHAT_SEND_TIMEOUT_MS },
   edit: { method: "PATCH", fields: ["text"], bodyLimit: 32 * 1024, timeoutMs: CHAT_SEND_TIMEOUT_MS },
@@ -570,11 +580,122 @@ function refuseWithoutBody(req, res, status) {
   res.end();
 }
 
+// One attachment's bytes for the relay (x-web-group-chat S7, AC-26). The only binary route here: the site answers with the file itself,
+// this gateway reads it up to CHAT_MEDIA_MAX_BYTES (the site's own upload cap) within CHAT_MEDIA_TIMEOUT_MS and hands it on with the
+// type the site SNIFFED (a value that is not a plain mime type becomes octet-stream) and `nosniff`. The id is 32 lowercase hex characters,
+// matched by the caller before this runs, so nothing of the request reaches the upstream path but those characters. Refusals are the
+// chat routes': no key, an unknown trip and a site that refuses the key or the trip id are a status and NO body; a redirect is never followed.
+const CHAT_MEDIA_MAX_BYTES = 25 * 1024 * 1024;
+const CHAT_MEDIA_TIMEOUT_MS = Math.max(50, Number(process.env.RUNTIME_CHAT_MEDIA_TIMEOUT_MS ?? 30_000) || 30_000);
+const CHAT_MEDIA_MIME = /^[a-z0-9][a-z0-9.+-]{0,60}\/[a-z0-9][a-z0-9.+-]{0,100}(; charset=utf-8)?$/;
+
+async function readCappedBytes(response, limit) {
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > limit) { await response.body?.cancel().catch(() => {}); return null; }
+  const chunks = [];
+  let size = 0;
+  if (response.body) {
+    for await (const chunk of response.body) {
+      size += chunk.length;
+      if (size > limit) { await response.body.cancel().catch(() => {}); return null; }
+      chunks.push(chunk);
+    }
+  }
+  return Buffer.concat(chunks);
+}
+const focalHeader = (value) => (typeof value === "string" && /^(?:0(?:\.\d{1,6})?|1(?:\.0{1,6})?)$/.test(value) ? value : null);
+async function tripHeroRoute(req, res, tripId) {
+  if (!sameKey(req.headers["x-api-key"])) return json(res, 401, { error: "AUTHENTICATION_REQUIRED" });
+  if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return json(res, 404, { error: "NOT_FOUND" });
+  const route = await routeFor(tripId);
+  const key = tripKeyFor(tripId, route); // throws 503 before any request to the trip
+  const response = await fetch(`${route.upstreamOrigin}${route.upstreamBasePath}/api/internal/control-plane/hero`, {
+    method: "GET", redirect: "manual", signal: AbortSignal.timeout(PHOTO_UPSTREAM_TIMEOUT_MS),
+    headers: { "x-api-key": key, "x-control-plane-trip-id": tripId, accept: "image/jpeg, image/png, image/webp, image/avif" },
+  });
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.trip_hero_redirect: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+  }
+  // No hero, and a site that has no such route yet (an older release), both answer 404: the dashboard shows its plain band.
+  if (response.status === 404) { await response.body?.cancel().catch(() => {}); return json(res, 404, { error: "NOT_FOUND" }); }
+  const type = String(response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  if (response.status !== 200 || !HERO_TYPES.has(type)) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.trip_hero_unusable: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_ERROR" });
+  }
+  const bytes = await readCappedBytes(response, HERO_MAX_BYTES);
+  if (bytes === null) return json(res, 502, { error: "UPSTREAM_BODY_TOO_LARGE" });
+  const headers = { "content-type": type, "content-length": bytes.length, "cache-control": "no-store", "x-content-type-options": "nosniff" };
+  const focalX = focalHeader(response.headers.get("x-hero-focal-x"));
+  const focalY = focalHeader(response.headers.get("x-hero-focal-y"));
+  if (focalX !== null && focalY !== null) { headers["x-hero-focal-x"] = focalX; headers["x-hero-focal-y"] = focalY; }
+  res.writeHead(200, headers);
+  res.end(bytes);
+}
+
+async function tripChatMedia(req, res, tripId, mediaId) {
+  req.resume();
+  const abort = new AbortController();
+  res.on("close", () => { if (!res.writableFinished) abort.abort(); });
+  let response;
+  try {
+    const route = await routeFor(tripId);
+    const key = tripKeyFor(tripId, route); // throws 503 before any request to the trip
+    response = await fetch(`${route.upstreamOrigin}${route.upstreamBasePath}/api/internal/control-plane/chat/media/${mediaId}`, {
+      method: "GET", redirect: "manual",
+      signal: AbortSignal.any([AbortSignal.timeout(CHAT_MEDIA_TIMEOUT_MS), abort.signal]),
+      headers: { "x-api-key": key, "x-control-plane-trip-id": tripId, accept: "*/*" },
+    });
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => {});
+      console.error(`runtime_gateway.trip_chat_redirect: trip=${tripId} status=${response.status}`);
+      return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+    }
+    if (response.status === 401 || response.status === 403) {
+      await response.body?.cancel().catch(() => {});
+      console.error(`runtime_gateway.trip_chat_refused_by_site: trip=${tripId} status=${response.status}`);
+      return refuseWithoutBody(req, res, response.status);
+    }
+    if (response.status !== 200) {
+      // The site's own answer about the file (404 not_found, 409 feature_off): small JSON, passed at its status.
+      const small = await readCapped(response, CHAT_SMALL_ANSWER_MAX_BYTES);
+      let parsedOk = small !== null;
+      try { JSON.parse(small ?? ""); } catch { parsedOk = false; }
+      if (!parsedOk) return json(res, response.status >= 400 ? response.status : 502, { error: "UPSTREAM_ERROR" });
+      res.writeHead(response.status, { "content-type": "application/json", "cache-control": "no-store" });
+      return res.end(small);
+    }
+    const bytes = await readCappedBytes(response, CHAT_MEDIA_MAX_BYTES);
+    if (bytes === null) {
+      console.error(`runtime_gateway.trip_chat_body_too_large: trip=${tripId} route=media`);
+      return json(res, 502, { error: "UPSTREAM_BODY_TOO_LARGE" });
+    }
+    const declaredType = (response.headers.get("content-type") || "").toLowerCase();
+    res.writeHead(200, {
+      "content-type": CHAT_MEDIA_MIME.test(declaredType) ? declaredType : "application/octet-stream",
+      "content-length": bytes.length, "cache-control": "no-store", "x-content-type-options": "nosniff",
+    });
+    res.end(bytes);
+  } catch (error) {
+    if (res.destroyed) return;
+    if (error?.message === "CONTROL_PLANE_REJECTED" && error.statusCode === 404) return refuseWithoutBody(req, res, 404);
+    const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError";
+    console.error(`runtime_gateway.trip_chat_unavailable: trip=${tripId} route=media reason=${timedOut ? "timeout" : (error?.message || "error")}`);
+    return refuseWithoutBody(req, res, timedOut ? 504 : 503);
+  }
+}
+
 async function tripChatRoute(req, res, rawTrip, rawRest, searchParams) {
   if (!sameKey(req.headers["x-api-key"])) return refuseWithoutBody(req, res, 401);
   let tripId;
   try { tripId = decodeURIComponent(rawTrip); } catch { return refuseWithoutBody(req, res, 404); }
   if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return refuseWithoutBody(req, res, 404);
+
+  const mediaId = req.method === "GET" ? /^\/media\/([0-9a-f]{32})$/.exec(rawRest || "") : null;
+  if (mediaId) return await tripChatMedia(req, res, tripId, mediaId[1]);
 
   let spec = null;
   let upstreamPath;
@@ -958,6 +1079,8 @@ export function createRuntimeGateway() {
         if (internalPhotos[2] === "photo-notice" && req.method === "POST") return await tripPhotoRoute(req, res, tripArg, { method: "POST", upstreamPath: "/api/internal/control-plane/photo-notice", bodyLimit: 4096, timeoutMs: UPSTREAM_TIMEOUT_MS });
         if (internalPhotos[2] === "photo-settings" && req.method === "GET") return await tripPhotoRoute(req, res, tripArg, { method: "GET", upstreamPath: "/api/internal/control-plane/photo-settings", timeoutMs: UPSTREAM_TIMEOUT_MS });
       }
+      const internalHero = url.pathname.match(/^\/internal\/t\/([^/]+)\/hero$/);
+      if (internalHero && req.method === "GET") return await tripHeroRoute(req, res, decodeURIComponent(internalHero[1]));
       const internalParticipant = url.pathname.match(/^\/internal\/t\/([^/]+)\/participants\/([^/]+)$/);
       if (internalParticipant && req.method === "GET") return await participantExists(req, res, decodeURIComponent(internalParticipant[1]), decodeURIComponent(internalParticipant[2]));
       const match = url.pathname.match(/^\/t\/([^/]+)(\/.*)?$/);

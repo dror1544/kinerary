@@ -34,6 +34,11 @@ export const RETRY_MS = 3_000;
 /** Items queued per room before the loop stops reading more (the site's page is 50 rows; backpressure, not loss). */
 export const QUEUE_SOFT_CAP = 100;
 
+/** A file a member attached (S7): described by the site, fetched by the gate only when the turn is forwarded. */
+export interface RoomAttachment { id: string; filename: string; mime: string; size: number }
+/** The sender's own location for THIS turn (S11): used once, to write one context line; never held, never logged. */
+export interface RoomLocation { lat: number; lng: number; accuracyM: number; takenAtMs: number }
+
 export interface RoomRow {
   seq: number;
   /** The site's username for the author: never put on the wire. */
@@ -41,11 +46,14 @@ export interface RoomRow {
   displayName: string | null;
   text: string;
   createdAtMs: number;
+  /** Only on a row that is a turn; a row held as overheard context drops both. */
+  attachments?: RoomAttachment[];
+  location?: RoomLocation;
 }
 
 /** What the gate made of a turn: the event to push, or why there is none. */
 export type GateResult =
-  | { kind: "event"; event: WireMessageEvent; explicit: boolean }
+  | { kind: "event"; event: WireMessageEvent; explicit: boolean; readAttachments?: string[] }
   | { kind: "refused"; reason: string };
 
 export type AckResult = "delivered" | "late" | "failed";
@@ -67,7 +75,7 @@ export interface RoomDeps {
   hold(row: RoomRow): void;
   push(event: WireMessageEvent, turn: { explicit: boolean }): boolean;
   /** Acknowledges a delivered row at the site (retried inside). */
-  ack(seq: number): Promise<AckResult>;
+  ack(seq: number, readAttachments?: string[]): Promise<AckResult>;
   /** A state move the site allows the relay (`expired`; `answered` or `unanswered` from `delivered`). Best effort, never throws. */
   mark(seq: number, state: "expired" | "answered" | "unanswered"): Promise<void>;
   log: (line: string) => void;
@@ -79,7 +87,7 @@ export interface RoomDeps {
 
 type Item =
   | { kind: "context"; row: RoomRow }
-  | { kind: "turn"; row: RoomRow; built?: { event: WireMessageEvent; explicit: boolean } };
+  | { kind: "turn"; row: RoomRow; built?: { event: WireMessageEvent; explicit: boolean; readAttachments?: string[] } };
 
 export class WebRoom {
   private readonly queue: Item[] = [];
@@ -217,7 +225,7 @@ export class WebRoom {
           await this.deps.mark(head.row.seq, "expired");
           continue;
         }
-        head.built = { event: gated.event, explicit: gated.explicit };
+        head.built = { event: gated.event, explicit: gated.explicit, ...(gated.readAttachments ? { readAttachments: gated.readAttachments } : {}) };
       }
       // The age is checked again where it counts: a turn can wait behind the slot, or behind a gate that took a moment.
       if (this.now() - head.row.createdAtMs > this.maxAgeMs) {
@@ -236,7 +244,7 @@ export class WebRoom {
       const seq = head.row.seq;
       this.lastSeq = seq;
       this.inflight = { seq, timer: this.startHoldTimer(seq) };
-      const acking = this.deps.ack(seq).then((result) => {
+      const acking = this.deps.ack(seq, head.built.readAttachments).then((result) => {
         if (result === "late") this.deps.log(structuredLog("info", "relay.web_chat_ack_late", {}));
         if (result === "failed") this.deps.log(structuredLog("warn", "relay.web_chat_ack_failed", {}));
       });

@@ -194,6 +194,32 @@ def check_document_store(root: str | None, *, mountinfo_path: str = "/proc/self/
     return True, "OK", resolved
 
 
+def resolve_document_store(env: Mapping[str, str], *, mountinfo_path: str = "/proc/self/mountinfo") -> str:
+    """The document store this worker may use: its path, or "" for none (#733).
+
+    Unset and not required (a deployment without a share, Mac dev): "", as ever.
+    Configured and ready: the path. Configured but not ready and not required:
+    "" - the store is simply not used. REQUIRED (``DOCUMENT_STORE_REQUIRED=1``)
+    and not ready - unset, missing, or an empty directory with no marker because
+    the share is not mounted yet: ``ValueError`` naming the path, which the CLI
+    turns into one error line and a non-zero exit, so Docker's restart policy
+    retries until the share is mounted.
+    """
+    store_dir = env.get("DOCUMENT_STORE_DIR", "")
+    required = env.get("DOCUMENT_STORE_REQUIRED") == "1"
+    if not (store_dir or required):
+        return ""
+    ok, reason, detail = check_document_store(store_dir or None, mountinfo_path=mountinfo_path)
+    if ok:
+        return store_dir
+    if required:
+        raise ValueError(
+            f"document store not ready ({reason}): {detail}. The worker will not start without the mounted "
+            "store; the container restarts until the share is there"
+        )
+    return ""
+
+
 def publish_document(
     document: TripDocumentFile,
     destination_dir: str,

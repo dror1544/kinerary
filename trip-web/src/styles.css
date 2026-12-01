@@ -813,6 +813,41 @@ textarea { min-height: 132px; resize: vertical; }
 .nav-app-setting select { min-height: 44px; }
 .nav-app-setting small { display: block; color: var(--kit-ink-soft); }
 .nav-app-setting p { margin: 6px 0 0; color: var(--kit-ink-soft); }
+/* The settings selects ("New trip moments", "Navigation app"; both sit in .nav-app-setting): a compact, token-styled select (it stays a real <select> for the keyboard and the phone's picker).
+   It takes the same size, border, radius and colours as the booking and budget fields above (44px, 1px --kit-line, --kit-radius, --kit-ink on
+   white) with its own token-coloured chevron, which sits on the inline-end side: right in English, left in Hebrew. The selectors carry
+   .modern-trip-app so they outrank the phone rule below that makes every select 60px tall and 20px bold. The chevron's colour is
+   --kit-ink written into the data URI, because a custom property cannot reach inside one. */
+.modern-trip-app .nav-app-setting label { flex-wrap: wrap; }
+.modern-trip-app .nav-app-setting select.settings-select {
+  appearance: none;
+  flex: 0 1 auto;
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  padding-inline-end: 36px;
+  border: 1px solid var(--kit-line);
+  border-radius: var(--kit-radius);
+  color: var(--kit-ink);
+  background-color: var(--kit-surface);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2310263a' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-size: 16px;
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+}
+[dir=rtl] .modern-trip-app .nav-app-setting select.settings-select { background-position: left 12px center; }
+.modern-trip-app .nav-app-setting select.settings-select:focus-visible { border-color: var(--kit-teal); box-shadow: var(--kit-focus); }
+.modern-trip-app .nav-app-setting select.settings-select:disabled { cursor: default; opacity: .65; }
+@media (forced-colors: active) {
+  .modern-trip-app .nav-app-setting select.settings-select { appearance: auto; background-image: none; padding-inline-end: 12px; border-color: ButtonText; }
+}
 .member-logins { margin-top: 18px; }
 .member-logins h3 { margin: 0 0 4px; font: 800 20px/1.2 var(--kit-font-display); }
 .member-logins p { margin: 0 0 12px; color: var(--kit-ink-soft); line-height: 1.6; }
@@ -1688,6 +1723,34 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .chat-pill-main em { flex: none; color: var(--chat-deep); font-size: 12px; font-style: normal; font-weight: 800; }
 .video-layout .chat-pill-x { display: grid; place-items: center; flex: none; width: 36px; height: 36px; border: 0; border-radius: 50%; color: var(--kit-ink-soft); background: none; cursor: pointer; }
 
+/* Files (S7): the "+", the chips above the composer and the chips on a message. */
+.video-layout .chat-attach { display: grid; place-items: center; flex: none; width: 40px; height: 40px; border: 1.5px solid var(--kit-line); border-radius: 50%; color: var(--chat-deep); background: transparent; cursor: pointer; }
+.video-layout .chat-attach:disabled { opacity: .45; cursor: default; }
+.video-layout .chat-attach:focus-visible, .video-layout .chat-chip-x:focus-visible, .video-layout .chat-file:focus-visible, .video-layout .chat-loc-switch:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
+.video-layout .chat-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; padding: 0; list-style: none; }
+.video-layout .chat-chip { display: inline-flex; align-items: center; gap: 6px; max-inline-size: 100%; min-block-size: 30px; padding-block: 3px; padding-inline: 10px 4px; border-radius: 999px; color: var(--kit-ink); background: rgba(14, 143, 134, .1); font-size: 12px; font-weight: 700; }
+.video-layout .chat-chip.is-failed { color: #b42318; background: rgba(180, 35, 24, .08); }
+.video-layout .chat-chip-name { min-inline-size: 0; max-inline-size: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.video-layout .chat-chip-note { color: var(--kit-ink-soft); font-size: 11px; font-weight: 700; }
+.video-layout .chat-chip-note.is-error { color: #b42318; }
+.video-layout .chat-chip-progress { inline-size: 54px; block-size: 6px; accent-color: var(--chat-deep); }
+.video-layout .chat-chip-x { display: grid; place-items: center; flex: none; inline-size: 22px; block-size: 22px; border: 0; border-radius: 50%; color: inherit; background: rgba(0, 0, 0, .06); cursor: pointer; }
+.video-layout .chat-files { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 6px 0 0; padding: 0; list-style: none; }
+.video-layout .chat-msg.is-me .chat-files { align-items: flex-end; }
+.video-layout .chat-file-item { display: flex; flex-direction: column; gap: 2px; max-inline-size: 100%; }
+.video-layout .chat-file { display: inline-flex; align-items: center; gap: 8px; max-inline-size: 100%; padding: 7px 10px; border: 1px solid var(--kit-line); border-radius: 12px; color: var(--kit-ink); background: rgba(255, 255, 255, .7); font: inherit; font-size: 13px; font-weight: 700; text-align: start; cursor: pointer; }
+.video-layout .chat-file-name { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.video-layout .chat-file small { flex: none; color: var(--kit-ink-soft); font-size: 11px; }
+.video-layout .chat-file.is-image { padding: 0; border: 0; border-radius: 12px; overflow: hidden; background: none; }
+.video-layout .chat-file-thumb { display: block; max-inline-size: 220px; max-block-size: 180px; inline-size: auto; block-size: auto; border-radius: 12px; object-fit: cover; }
+.video-layout .chat-file-read { display: inline-flex; align-items: center; gap: 4px; color: var(--chat-deep); font-size: 11px; font-weight: 800; }
+.video-layout .chat-file-note.is-error { color: #b42318; font-size: 11px; font-weight: 700; }
+
+/* The phone's location (S11): one quiet line under the composer. */
+.video-layout .chat-loc { display: flex; flex-direction: column; gap: 4px; margin-block-start: 8px; }
+.video-layout .chat-loc-switch { display: inline-flex; align-items: center; align-self: flex-start; gap: 6px; min-block-size: 30px; padding: 0 10px; border: 1.5px solid var(--kit-line); border-radius: 999px; color: var(--kit-ink-soft); background: transparent; font: inherit; font-size: 11px; font-weight: 800; cursor: pointer; }
+.video-layout .chat-loc-switch.is-on { border-color: transparent; color: var(--chat-deep); background: rgba(14, 143, 134, .12); }
+.video-layout .chat-loc-note { margin: 0; color: #b42318; font-size: 12px; font-weight: 700; }
 /* The organizer strip (S9, D4): above the composer, for organizers only. Coral and dashed, so it never reads as a message. */
 .video-layout .chat-org { flex: none; margin: 4px 12px 8px; padding: 9px 12px; border: 1.5px dashed rgba(242, 107, 58, .5); border-radius: 16px; background: rgba(242, 107, 58, .12); }
 .video-layout .chat-org-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }

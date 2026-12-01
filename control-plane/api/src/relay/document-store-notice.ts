@@ -12,8 +12,15 @@
  * file type. Unset is not an error here, it is a downgrade, and a downgrade is
  * said out loud.
  *
- * Pure, so the three outcomes can be asserted without a relay: the caller logs
- * the line and exits when `fatal`.
+ * NEVER FATAL (#733). The relay used to exit here when the deployment required a
+ * store and it was not ready, and Docker's restart policy then retried. That
+ * took every family chat down with the share. The chats now stay up and the
+ * guard moves to the write: `guardedDocumentStore` refuses each original while
+ * the volume is missing, and the person is told it was not stored. The start-up
+ * line therefore stays at error level when a required store is missing, because
+ * nothing restarts the relay afterwards and the log is the only alarm.
+ *
+ * Pure, so the outcomes can be asserted without a relay: the caller logs the line.
  */
 import type { DocumentStoreReadiness } from "../document-store.js";
 
@@ -21,26 +28,23 @@ export interface DocumentStoreNotice {
   level: "info" | "warn" | "error";
   event: "relay.document_store_ready" | "relay.document_store_not_ready";
   fields: Record<string, unknown>;
-  /** The relay must not start: originals would not be kept safely and the deployment said that matters. */
-  fatal: boolean;
 }
 
 export function documentStoreNotice(readiness: DocumentStoreReadiness, env: NodeJS.ProcessEnv = process.env): DocumentStoreNotice {
   if (readiness.ok) {
-    return { level: "info", event: "relay.document_store_ready", fields: { keeps_originals: true }, fatal: false };
+    return { level: "info", event: "relay.document_store_ready", fields: { keeps_originals: true } };
   }
-  const fatal = env.DOCUMENT_STORE_REQUIRED === "1";
+  const required = env.DOCUMENT_STORE_REQUIRED === "1";
   return {
-    level: fatal ? "error" : "warn",
+    level: required ? "error" : "warn",
     event: "relay.document_store_not_ready",
     fields: {
       keeps_originals: false,
       reason: readiness.reason,
       detail: readiness.detail,
-      hint: fatal
-        ? "refusing to start: originals would not be kept safely"
+      hint: required
+        ? "the document store is not the mounted volume: chats keep working, every original sent now is refused and the person is told it was not stored. Mount the share and restart the relay"
         : "running without keeping originals: documents are read, their files are dropped and no reservation will carry one",
     },
-    fatal,
   };
 }

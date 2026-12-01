@@ -456,9 +456,12 @@ async function main(): Promise<void> {
   // Undefined unless DOCUMENT_STORE_DIR is set. Documents are then still read
   // and registered; their bytes are simply not kept.
   // Originals cannot be rebuilt, so a store that is not a real, writable,
-  // mounted volume is refused. DOCUMENT_STORE_REQUIRED=1 (compose.vm.yml) makes
-  // that fatal at startup; elsewhere the relay runs without keeping originals
-  // rather than keeping them somewhere they will be lost.
+  // mounted volume is refused - at each WRITE, not at start (#733): the relay
+  // stays up for the family chats whether or not the share is mounted, says so
+  // at error level here when the deployment requires it
+  // (DOCUMENT_STORE_REQUIRED=1, compose.vm.yml), and `guardedDocumentStore`
+  // re-checks the volume before every original it puts. The worker, which has
+  // no chats to keep, is the one that refuses to start.
   //
   // CHECKED EVEN WHEN UNSET (#544): unset is the case that drops every original,
   // so it is the one that has to say so at start - it used to be the one case
@@ -466,8 +469,9 @@ async function main(): Promise<void> {
   const storeReadiness = await checkDocumentStore(process.env);
   const storeNotice = documentStoreNotice(storeReadiness);
   log(structuredLog(storeNotice.level, storeNotice.event, storeNotice.fields));
-  if (storeNotice.fatal) process.exit(1);
-  const documentStore = storeReadiness.ok ? documentStoreFromEnv() : undefined;
+  // Configured is enough: the store is guarded per write, so a share that is
+  // missing now (or mounted later) is judged at each original, not once here.
+  const documentStore = documentStoreFromEnv();
   // The environment's pinned models, overridable per task at runtime by the
   // super admin (/model) — see model-task-settings.ts. Undefined when nothing is
   // configured, which keeps the no-runner behaviour exactly as it was.
@@ -547,7 +551,11 @@ async function main(): Promise<void> {
   if (runtime.webChat && runtime.db) {
     webRooms = new WebRooms();
     webClient = new HttpWebRoomClient({ runtimeOrigin: runtime.webChat.runtimeOrigin, exchangeKey: runtime.webChat.exchangeKey, log });
-    webOutbound = new WebOutbound({ client: webClient, rooms: webRooms, switchOn: webChatSwitchOn(runtime.db, log), log });
+    webOutbound = new WebOutbound({
+      client: webClient, rooms: webRooms, switchOn: webChatSwitchOn(runtime.db, log), log,
+      // The phrase that replaces a scrubbed location, in the trip's language (S7/S11 review, M1).
+      language: async (tripId) => (runtime.db ? tripLanguage(runtime.db, tripId) : "en"),
+    });
   }
 
   // Trip photos and moments (trip-moments.ts): built after the connector, which it hands turns to, so the connector's send guard
@@ -747,6 +755,8 @@ async function main(): Promise<void> {
         connector,
         groupContext,
         switchOn: webChatSwitchOn(runtime.db, log),
+        // Files a member attaches reach the companion through the same media plane as WhatsApp and Telegram (S7).
+        media: { store: mediaStore, baseUrl: mediaBaseUrl, log },
         log,
       });
       stopWebChat = () => loop.stop();
