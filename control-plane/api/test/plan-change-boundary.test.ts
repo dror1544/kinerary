@@ -36,11 +36,11 @@ describe("no chat id is an input to a targeted row", () => {
     assert.match(source, /VALUES \(\$1, \$2, \$3, NULL, \$4::jsonb, NULL, \$3, 'control-plane', 'pending', \$5, \$6, \$7\)/);
   });
 
-  test("only the two pollers enqueue a targeted message (the group line's, and the group photo's): no route, tool or other module calls enqueueTripMessage", () => {
+  test("only the three pollers enqueue a targeted message (the group line's, the flight line's and the group photo's): no route, tool or other module calls enqueueTripMessage", () => {
     const callers = readdirSync(fileURLToPath(new URL("../src/", import.meta.url)), { recursive: true, encoding: "utf8" })
       .filter((file) => file.endsWith(".ts") && file !== "trip-audience.ts")
       .filter((file) => /\benqueueTripMessage\s*\(/.test(src(file)));
-    assert.deepEqual(callers.sort(), ["group-photo-poller.ts", "plan-change-poller.ts"]);
+    assert.deepEqual(callers.sort(), ["flight-change-poller.ts", "group-photo-poller.ts", "plan-change-poller.ts"]);
   });
 
   test("the dispatcher's targeted path reads the chat from confirmAudience, never from row.recipient", () => {

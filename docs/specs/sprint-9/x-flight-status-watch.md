@@ -115,7 +115,7 @@ control_plane.flight_change_cursors (trip_id text PRIMARY KEY REFERENCES control
 ## Decisions for Dror (recorded, not resolved here)
 
 1. DECIDED (2026-12-01): time change, cancellation and diversion go to the group; gate, terminal and baggage go to the site, and to the group only with the third switch.
-2. Night sends: this line is sent at any hour (the plan-change line waits for 08:00). Not yet confirmed.
+2. DECIDED (2026-12-01): night sends go out when the change occurs (the plan-change line waits for 08:00; this one does not).
 3. The time threshold is 15 minutes, the same as the Flights tab's "delayed".
 4. The Hebrew wording of the group line and of the organizer section is for his review (shown to him 2026-12-01).
 5. The provider key: FlightAware AeroAPI, supplied per deployment; which plan, and who pays, is his.
