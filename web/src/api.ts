@@ -370,6 +370,22 @@ export const getTripPhotoLibrary = (tripId: string) => api<unknown>(tripPhotoLib
 export const setTripPhotoLibrary = (tripId: string, syncEnabled: boolean) =>
   api<unknown>(tripPhotoLibraryPath(tripId), { method: "PUT", body: JSON.stringify({ syncEnabled }) }).then((value) => tripPhotoLibrarySchema.parse(value));
 
+/**
+ * The companion's name and how it behaves in the trip's Telegram groups (x-dashboard-user-pages S5a). `level` is what the organizer
+ * set (one level when every group has it, "mixed" when they differ, null with no group); `effectiveLevel` is what the companion acts
+ * on (1 when the trip turned reply capture off, whatever is set). No chat id or group name is in it.
+ */
+export type CompanionLevel = 1 | 2 | 3;
+export type Companion = { name: string | null; names: string[]; level: CompanionLevel | "mixed" | null; effectiveLevel: CompanionLevel | "mixed" | null; groups: number };
+const companionLevelSchema = z.union([z.literal(1), z.literal(2), z.literal(3), z.literal("mixed")]).nullable();
+const companionSchema: z.ZodType<Companion> = z.object({
+  name: z.string().nullable(), names: z.array(z.string()), level: companionLevelSchema, effectiveLevel: companionLevelSchema, groups: z.number().int().min(0),
+});
+const companionPath = (tripId: string) => `/v1/trips/${encodeURIComponent(tripId)}/companion`;
+export const getCompanion = (tripId: string) => api<unknown>(companionPath(tripId)).then((value) => companionSchema.parse(value));
+export const setCompanion = (tripId: string, change: { name?: string; level?: CompanionLevel }) =>
+  api<unknown>(companionPath(tripId), { method: "PUT", body: JSON.stringify(change) }).then((value) => companionSchema.parse(value));
+
 export const getMe = () => api<unknown>("/v1/me").then((value) => meSchema.parse(value));
 export const getTrips = () => api<unknown>("/v1/trips").then((value) => z.object({ trips: z.array(z.union([tripSchema, memberTripSchema])) }).parse(value));
 /**

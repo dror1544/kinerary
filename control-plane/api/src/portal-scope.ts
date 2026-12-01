@@ -132,6 +132,11 @@ export const PORTAL_SCOPE_POLICY: Readonly<Record<string, RouteScope>> = Object.
   "GET /v1/trips/:id/cover": "trip",
   // Where the cover photo is when none was uploaded (S2b): an address the browser loads, read like the cover.
   "GET /v1/trips/:id/cover-source": "trip",
+  // The Companion tile (x-dashboard-user-pages S5a): reading the companion's name and group level is a read like the cover; the
+  // handler's own gate (organizer-side with dashboard access, switch on) decides the rest.
+  "GET /v1/trips/:id/companion": "trip",
+  // Changing it changes how a live companion answers a whole family group, and only the owner may: a password or Google sign-in only.
+  "PUT /v1/trips/:id/companion": "account",
   "GET /v1/trips/:id/interview-link": "trip",
   // These three MINT a way into the account: an interview link or a Telegram link redeemed by
   // another Telegram account becomes a link of its own, one that outlives the Unlink of the
