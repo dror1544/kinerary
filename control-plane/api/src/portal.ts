@@ -610,6 +610,17 @@ function originRefused(request: FastifyRequest, deps: PortalDependencies): boole
   return origin !== undefined && origin !== deps.publicOrigin;
 }
 
+/**
+ * True when the browser says this request was started by a page on another SITE (`Sec-Fetch-Site: cross-site`). Only for a GET that
+ * changes state and so has no CSRF token to carry (the Connect Google Photos start). `same-origin`, `same-site` and `none` (typed in
+ * the address bar, a bookmark) pass, and so does an absent header (older browsers, non-browser clients): this is a second wall, like
+ * the Origin check in `requireMutation`, not an authentication.
+ */
+function crossSiteRequest(request: FastifyRequest): boolean {
+  const header = request.headers["sec-fetch-site"];
+  return typeof header === "string" && header.trim().toLowerCase() === "cross-site";
+}
+
 async function requireMutation(request: FastifyRequest, reply: FastifyReply, deps: PortalDependencies): Promise<PortalUser | null> {
   const user = await authenticate(request, reply, deps);
   if (!user) return null;
@@ -1491,15 +1502,21 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
   });
 
   // Connect Google Photos (#699 S3a, AC-16). Authorization code with PKCE; the redirect address is the profile's, never the request's.
-  //   GET /v1/photo-connections/google/start      302 to Google | 401 | 403 (a Telegram-minted session) | 429 | 503 google_photos_not_configured
+  //   GET /v1/photo-connections/google/start      302 to Google | 401 | 403 (a Telegram-minted session) | 403 CROSS_SITE_REFUSED (Sec-Fetch-Site: cross-site)
+  //                                               | 429 | 503 google_photos_not_configured
   //   GET /v1/photo-connections/google/callback   302 /trips?photo=google_connected | 302 /trips?photo=google_error&code=<fixed code>
-  //                                               | 403 (a Telegram-minted session) | 503 google_photos_not_configured
+  //                                               (not_signed_in for any caller with no session, lit or dark)
+  //                                               | 403 (a Telegram-minted session) | 503 google_photos_not_configured (signed in only)
   // Both are the account session's own (portal-scope.ts "account"). The state is bound to this session and user and spent on first read
   // (photo-google-connect.ts); a failure here never stores a connection and never echoes what Google said.
   app.get("/v1/photo-connections/google/start", async (request, reply) => {
     reply.header("cache-control", "private, no-store");
     const user = await requireUser(request, reply, deps);
     if (!user) return;
+    // This GET changes state (it replaces the user's pending connect and spends the rate limit), so a page on another site must not be
+    // able to cause it by a link or an image: refuse a browser that says the request is cross-site, BEFORE either is touched. The
+    // dashboard navigates here from the portal itself (same-origin, or `none` when typed), and an older browser sends no header.
+    if (crossSiteRequest(request)) return reply.code(403).send({ error: "CROSS_SITE_REFUSED" });
     if (!deps.photoLibrary) return reply.code(PHOTO_NOT_CONFIGURED.status).send(PHOTO_NOT_CONFIGURED.body);
     if (!deps.photoLibrary.google) return reply.code(PHOTO_GOOGLE_NOT_CONFIGURED.status).send(PHOTO_GOOGLE_NOT_CONFIGURED.body);
     if (!admitPhotoAttempt(photoGoogleStartLimiter, user.id, reply)) return;
@@ -1510,13 +1527,16 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
 
   app.get("/v1/photo-connections/google/callback", async (request, reply) => {
     reply.header("cache-control", "private, no-store").header("referrer-policy", "no-referrer");
-    // The scope check comes FIRST, as on every account route: a Telegram-minted session is refused 403 whatever the configuration says.
+    // Authentication comes FIRST, before the configuration is looked at. A Telegram-minted session is refused 403 by the scope check
+    // whatever the configuration says; a caller with NO session is sent to the dashboard with `not_signed_in` whether Google is lit or
+    // dark, so an anonymous request cannot learn whether this deployment has Google Photos switched on. Only a signed-in caller of the
+    // right scope is told "not configured" (503). A browser arrives here from Google, so a missing session is a redirect with a code,
+    // not JSON.
     const user = await portalUser(request, deps);
-    if (user && !(await enforceScope(request, reply, deps, user))) return;
+    if (!user) return reply.code(302).header("location", googleErrorLocation("not_signed_in")).send();
+    if (!(await enforceScope(request, reply, deps, user))) return;
     if (!deps.photoLibrary) return reply.code(PHOTO_NOT_CONFIGURED.status).send(PHOTO_NOT_CONFIGURED.body);
     if (!deps.photoLibrary.google) return reply.code(PHOTO_GOOGLE_NOT_CONFIGURED.status).send(PHOTO_GOOGLE_NOT_CONFIGURED.body);
-    // A browser arrives here from Google, so a missing session is sent to the dashboard with a code, not shown as JSON.
-    if (!user) return reply.code(302).header("location", googleErrorLocation("not_signed_in")).send();
     const query = request.query && typeof request.query === "object" ? request.query as Record<string, unknown> : {};
     const done = await finishGoogleConnect(deps.db, deps.photoLibrary, { id: user.id, sessionId: user.sessionId }, query).catch(
       (error: unknown) => {

@@ -9,7 +9,7 @@
  * Own database: point CONTROL_PLANE_TEST_DATABASE_URL at your own `cptest_<name>`. The suite drops and recreates the schema.
  */
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, afterEach, before, beforeEach, describe, test } from "node:test";
@@ -103,9 +103,9 @@ async function session(userId: string, label: string, scoped = false) {
 }
 
 type App = ReturnType<typeof buildApp>;
-async function call(app: App, who: string | null, method: "GET" | "POST" | "PUT" | "DELETE", url: string) {
+async function call(app: App, who: string | null, method: "GET" | "POST" | "PUT" | "DELETE", url: string, extraHeaders: Record<string, string> = {}) {
   const s = who ? sessions[who] : undefined;
-  const headers: Record<string, string> = { origin: ORIGIN };
+  const headers: Record<string, string> = { origin: ORIGIN, ...extraHeaders };
   if (s) { headers.cookie = s.cookie; headers["x-csrf-token"] = s.csrf; }
   const response = await app.inject({ method, url, headers });
   // The request's own query (Google's code and state) is the browser's, not an answer of ours; the answer's headers and body are what is scanned.
@@ -458,6 +458,71 @@ describe("Google Photos, the control-plane half", { skip }, () => {
     }
   });
 
+  test("F1: start refuses a cross-site request (Sec-Fetch-Site) before it spends the rate limit or touches the pending state; same-origin, same-site, none and an absent header go through", async () => {
+    const app = buildApp(profile, { portal: portalDeps(settings()) });
+    try {
+      const pending = await start(app, "bob"); // a connect the user has under way
+      const rows = async () => (await pool.query("SELECT state_digest FROM control_plane.photo_oauth_states WHERE user_id = $1", [ids.bob])).rows;
+      assert.equal((await rows()).length, 1);
+      for (let n = 0; n < PHOTO_CONNECT_ATTEMPT_LIMIT * 2; n++) {
+        const response = await call(app, "bob", "GET", "/v1/photo-connections/google/start", { "sec-fetch-site": "cross-site" });
+        assert.deepEqual([response.statusCode, response.json().error], [403, "CROSS_SITE_REFUSED"]);
+        assert.equal(response.headers.location, undefined, "no redirect to Google");
+      }
+      const intact = await rows();
+      assert.deepEqual(intact, [{ state_digest: createHash("sha256").update(pending.state).digest("hex") }], "the pending connect was not cancelled");
+      // The legitimate navigations all still work, and the refusals above did not use up the allowance: with the first start these are the account's whole limit of five.
+      const allowed: Array<Record<string, string>> = [{ "sec-fetch-site": "same-origin" }, { "sec-fetch-site": "same-site" }, { "sec-fetch-site": "none" }, {}];
+      assert.equal(allowed.length + 1, PHOTO_CONNECT_ATTEMPT_LIMIT);
+      for (const headers of allowed) assert.equal((await call(app, "bob", "GET", "/v1/photo-connections/google/start", headers)).statusCode, 302, JSON.stringify(headers));
+      assert.equal((await rows()).length, 1, "one pending state per user, replaced by the legitimate start");
+      assert.notDeepEqual(await rows(), intact);
+      assert.equal((await call(app, "bob", "GET", "/v1/photo-connections/google/start", { "sec-fetch-site": " Cross-Site " })).statusCode, 403, "case and padding do not get past it");
+    } finally { await app.close(); }
+  });
+
+  test("F1: a cross-site request to start is refused for an anonymous caller too (401 first), and a Telegram-minted session still gets its 403 first", async () => {
+    const app = buildApp(profile, { portal: portalDeps(settings()) });
+    try {
+      assert.equal((await call(app, null, "GET", "/v1/photo-connections/google/start", { "sec-fetch-site": "cross-site" })).statusCode, 401);
+      assert.equal((await call(app, "aliceScoped", "GET", "/v1/photo-connections/google/start", { "sec-fetch-site": "cross-site" })).statusCode, 403);
+    } finally { await app.close(); }
+  });
+
+  test("F2: an anonymous callback answers the same 302 not_signed_in whether Google is lit, dark, or the photo library absent; a Telegram-minted session still gets 403 first", async () => {
+    const url = "/v1/photo-connections/google/callback?code=x&state=y";
+    for (const photoLibrary of [settings(), settings({}, false), undefined]) {
+      const label = photoLibrary ? (photoLibrary.google ? "lit" : "dark") : "no library";
+      const app = buildApp(profile, { portal: portalDeps(photoLibrary) });
+      try {
+        const anonymous = await call(app, null, "GET", url);
+        assert.deepEqual([anonymous.statusCode, where(anonymous)], [302, "/trips?photo=google_error&code=not_signed_in"], label);
+        assert.equal((await call(app, "aliceScoped", "GET", url)).statusCode, 403, label);
+        // A signed-in caller still learns that Google is dark.
+        if (label !== "lit") assert.equal((await call(app, "alice", "GET", url)).statusCode, 503, label);
+      } finally { await app.close(); }
+    }
+  });
+
+  test("OPEN RISK (documented, not fixed): connecting again, possibly as ANOTHER Google account, keeps the connection id and the album mapping of the first; the stale mapping is only dropped when Google answers 404 for it", async () => {
+    const app = buildApp(profile, { portal: portalDeps(settings()) });
+    try {
+      const first = await connectGoogle(app, "alice");
+      assert.equal(where(first.response), "/trips?photo=google_connected");
+      const [connection] = await rowsOf(ids.alice);
+      const tripId = await setUpTrip(ids.alice);
+      await pool.query("INSERT INTO control_plane.photo_google_albums(connection_id, trip_id, kind, album_id) VALUES ($1, $2, 'trip', 'alb_of_the_first_account')", [connection.id, tripId]);
+      // The stand-in has no notion of two Google accounts, so "another account" is shown only as far as Kinerary can see it: a second
+      // consent, with a different refresh token, on the same Kinerary user.
+      const second = await connectGoogle(app, "alice");
+      assert.notEqual(second.refreshToken, first.refreshToken);
+      assert.deepEqual((await rowsOf(ids.alice)).map((r) => r.id), [connection.id], "replaced in place: one connection, the same id");
+      const kept = await pool.query("SELECT album_id FROM control_plane.photo_google_albums WHERE connection_id = $1", [connection.id]);
+      assert.deepEqual(kept.rows, [{ album_id: "alb_of_the_first_account" }],
+        "OPEN RISK: nothing clears the first account's album mapping on a reconnect. What protects the second account is Google: with only app-created scopes an id from the first account answers 404 and the adapter makes a fresh album (see the 404 tests below). Revisit if Google ever resolves it.");
+    } finally { await app.close(); }
+  });
+
   test("start is rate-limited per account like the other photo-library attempts", async () => {
     const app = buildApp(profile, { portal: portalDeps(settings()) });
     try {
@@ -550,6 +615,28 @@ describe("Google Photos, the control-plane half", { skip }, () => {
       assert.notEqual(second.albumRef, first.albumRef, "two trips with one title never share an album");
       assert.equal(google.hits.filter((h) => h.method === "POST" && h.path === "/v1/albums").length, 3);
       assert.deepEqual(google.albums.get(own.id)!.mediaItemIds, [], "the user's own album was not touched");
+    });
+
+    test("F4: the album's productUrl is stored only when it is an https address on photos.google.com or photos.app.goo.gl; anything else is stored as null", async () => {
+      const storedFor = async (productUrl: string | undefined, n: number): Promise<string | null> => {
+        google.albumProductUrl = productUrl;
+        const trip = await setUpTrip(ids.alice, `Pinned ${n}`);
+        const { albumRef } = await adapterOf().ensureAlbum({ tripId: trip, name: "Colmar", kind: "trip" });
+        const rows = await pool.query("SELECT product_url FROM control_plane.photo_google_albums WHERE connection_id = $1 AND trip_id = $2 AND album_id = $3", [connectionId, trip, albumRef]);
+        assert.equal(rows.rows.length, 1, `the album is stored whatever the address (${productUrl})`);
+        return rows.rows[0].product_url as string | null;
+      };
+      const kept = ["https://photos.google.com/lr/album/AF1Qip-abc", "https://photos.app.goo.gl/abc123", "https://PHOTOS.GOOGLE.COM/lr/album/x"];
+      const dropped = [
+        "https://evil.example.test/phish", "https://photos.google.com.evil.example.test/lr/album/x", "https://evilphotos.google.com/x",
+        "https://photos.google.com@evil.example.test/x", "https://user:pw@photos.google.com/x", "https://photos.google.com:8443/x",
+        "http://photos.google.com/lr/album/x", "javascript:alert(1)", "https://example.test/https://photos.google.com/", "https://google.com/x",
+        "https://photos.google.com/has space", "https://photos.google.com/" + "a".repeat(2100), "", "not a url",
+      ];
+      let n = 0;
+      for (const url of kept) assert.equal(await storedFor(url, n++), url, url);
+      for (const url of dropped) assert.equal(await storedFor(url, n++), null, url.slice(0, 80));
+      assert.equal(await storedFor(undefined, n++), null, "none given");
     });
 
     test("AC-17/AC-22/P2: the original bytes go into the trip's album untouched, the description follows by PATCH (cut to Google's limit), and a re-run does not upload twice", async () => {

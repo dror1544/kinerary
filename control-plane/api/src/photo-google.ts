@@ -200,6 +200,22 @@ const clip = (text: string, max: number): string => {
   return chars.length <= max ? text : `${chars.slice(0, max - 1).join("")}…`;
 };
 
+/** The only hosts an album's `productUrl` may name. It is shown to a person as "open the album", so Google's word is pinned, not trusted. */
+const PRODUCT_URL_HOSTS: ReadonlySet<string> = new Set(["photos.google.com", "photos.app.goo.gl"]);
+
+/**
+ * Google's `productUrl` for an album, or null. Kept only when it is https, on one of the two Google Photos hosts, with no userinfo and
+ * no port, printable ASCII and at most 2000 characters; anything else (a different host, `photos.google.com.evil.test`, `a@b`,
+ * `javascript:`) is dropped. The album is stored either way: only the link is lost (AC-18, no link: the photo still lands).
+ */
+export function pinnedProductUrl(value: unknown): string | null {
+  if (typeof value !== "string" || !/^[\x21-\x7e]{1,2000}$/.test(value)) return null;
+  let url: URL;
+  try { url = new URL(value); } catch { return null; }
+  if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.port !== "") return null;
+  return PRODUCT_URL_HOSTS.has(url.hostname) ? value : null;
+}
+
 export function createGoogleAdapter(input: GoogleAdapterInput): PhotoLibraryAdapter {
   const endpoints = input.endpoints ?? GOOGLE_ENDPOINTS;
   // PATCH (mediaItems.patch) is the documented way to rewrite a description. This adapter is the only caller that asks for it.
@@ -298,7 +314,7 @@ export function createGoogleAdapter(input: GoogleAdapterInput): PhotoLibraryAdap
       const title = clip(which === "trip" ? (input.tripTitle?.trim() || name) : name, TITLE_MAX);
       const created = parse(await call("POST", "/v1/albums", { ok: [200, 201], json: { album: { title } } }));
       const id = idOf(created.id);
-      const productUrl = typeof created.productUrl === "string" && /^https:\/\/[^\s]{1,2000}$/.test(created.productUrl) ? created.productUrl : null;
+      const productUrl = pinnedProductUrl(created.productUrl);
       return { albumRef: await input.store.putAlbum(tripId, which, id, productUrl) };
     },
 

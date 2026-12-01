@@ -43,6 +43,8 @@ export interface GoogleStandIn {
   refreshTokens: Set<string>;
   /** Every item of the next batchCreate fails inside a 200 answer (`status.code` 13), as Google documents a per-item failure. */
   failItems: boolean;
+  /** What `albums.create` answers as `productUrl` instead of a real-looking photos.google.com address (null = the normal one; undefined = none). */
+  albumProductUrl: string | null | undefined;
   /** The scopes a refresh-token answer reports as granted. */
   refreshScopes: string[];
   /** What `albums:share` answers; the adapter should never ask. */
@@ -73,7 +75,7 @@ export async function startGoogleStandIn(): Promise<GoogleStandIn> {
     clientSecret: `GOCSPX-${randomBytes(12).toString("hex")}`,
     redirectUri: "https://portal.example.test/v1/photo-connections/google/callback",
     hits: [], issuedAccessTokens: new Set(), batchCreateDelayMs: 0, albums: new Map(), items: new Map(), codes: new Map(), refreshTokens: new Set(),
-    shareMode: "refuse", failItems: false, refreshScopes: ALL_SCOPES,
+    shareMode: "refuse", failItems: false, albumProductUrl: null, refreshScopes: ALL_SCOPES,
     override: () => undefined,
     issueCode({ challenge, scopes = ALL_SCOPES, omitRefreshToken = false }) {
       const code = `4/0A${randomBytes(18).toString("base64url")}`;
@@ -97,7 +99,7 @@ export async function startGoogleStandIn(): Promise<GoogleStandIn> {
     },
     reset() {
       stand.hits.length = 0; stand.albums.clear(); stand.items.clear(); stand.codes.clear(); stand.refreshTokens.clear();
-      accessTokens = new Map(); stand.shareMode = "refuse"; stand.failItems = false; stand.refreshScopes = ALL_SCOPES; stand.batchCreateDelayMs = 0; stand.override = () => undefined;
+      accessTokens = new Map(); stand.shareMode = "refuse"; stand.failItems = false; stand.albumProductUrl = null; stand.refreshScopes = ALL_SCOPES; stand.batchCreateDelayMs = 0; stand.override = () => undefined;
     },
     close: async () => { await new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }); },
   };
@@ -173,7 +175,7 @@ export async function startGoogleStandIn(): Promise<GoogleStandIn> {
       if (typeof title !== "string" || !title || title.length > 500) return send(res, 400, { error: { code: 400, message: "bad title" } }, bearer);
       const album: GoogleAlbum = { id: `alb_${randomBytes(8).toString("base64url")}`, title, appCreated: true, mediaItemIds: [], productUrl: `https://photos.google.com/lr/album/${randomBytes(6).toString("hex")}` };
       stand.albums.set(album.id, album);
-      return send(res, 200, { id: album.id, title, productUrl: album.productUrl, isWriteable: true }, bearer);
+      return send(res, 200, { id: album.id, title, ...(stand.albumProductUrl === undefined ? {} : { productUrl: stand.albumProductUrl ?? album.productUrl }), isWriteable: true }, bearer);
     }
     if (url.pathname === "/v1/mediaItems:batchCreate" && method === "POST") {
       const body = json() as { albumId?: string; newMediaItems?: Array<{ description?: string; simpleMediaItem?: { uploadToken?: string; fileName?: string } }> };
