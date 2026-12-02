@@ -452,6 +452,12 @@ services:
       # profile as `relay.gateway_key_master_refs: ["env://RELAY_GATEWAY_KEY_MASTER"]`. Empty and
       # unreferenced (the default, gateway_key_mode `shared`) it does nothing. companion-mcp gets the same.
       RELAY_GATEWAY_KEY_MASTER: ${RELAY_GATEWAY_KEY_MASTER:-}
+      # The trip site's live group chat (docs/specs/sprint-9/x-web-group-chat.md, S6): the key of each room's chat id and of the
+      # members' opaque sender ids, referenced from the architecture profile as
+      # `relay.web_chat.room_id_secret_ref: env://WEB_ROOM_ID_SECRET`. At least 32 bytes (`openssl rand -hex 32`). Empty and
+      # unreferenced (the default) it does nothing: no `relay.web_chat` block means no web loop. Its own secret: rotating it
+      # orphans every room binding, so set it once.
+      WEB_ROOM_ID_SECRET: ${WEB_ROOM_ID_SECRET:-}
     # CLAUDE_CODE_OAUTH_TOKEN, minted with `claude setup-token`; and
     # OPENROUTER_API_KEY — the same key Hermes holds, since an API key has no
     # rotating state (codex and anthropic OAuth are each logged into separately:
