@@ -7,6 +7,7 @@
  *
  * Everything the relay logs goes to `lines`, so a test can scan all of it.
  */
+import type { MomentsPort } from "../../src/relay/companion-gate.js";
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import { WebSocket } from "ws";
@@ -143,6 +144,8 @@ export interface RelayOptions {
   waitReady?: boolean;
   codeAttemptsPerHour?: number;
   mediaTimeoutMs?: number;
+  /** Trip photos for the album: built once the HTTP client exists, so its fetch can use it. */
+  moments?: (client: WhatsAppClient) => MomentsPort;
 }
 
 export async function startRelay(pool: pg.Pool, options: RelayOptions = {}): Promise<Relay> {
@@ -183,6 +186,7 @@ export async function startRelay(pool: pg.Pool, options: RelayOptions = {}): Pro
     log,
     groupJudge: judge,
     media: { store: mediaStore, baseUrl, log },
+    ...(options.moments ? { moments: options.moments(client) } : {}),
   }, { waitMs: 150, minBackoffMs: 20, maxBackoffMs: 100 });
   if (options.waitReady !== false) await loop.ready;
   const parsed = () => lines.flatMap((l) => { try { return [JSON.parse(l) as Record<string, unknown>]; } catch { return []; } });

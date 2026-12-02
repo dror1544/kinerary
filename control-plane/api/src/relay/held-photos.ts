@@ -33,6 +33,8 @@ export interface HeldPhoto {
   group: boolean;
   /** When it was sent (the platform's time), in ms. */
   sentAtMs: number;
+  /** Where it was posted; absent is Telegram. */
+  platform?: "telegram" | "whatsapp";
   /** Set once the site has it. */
   photoId?: string;
 }

@@ -7,7 +7,10 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import type pg from "pg";
-import { issueChatBindingCode } from "../src/chat-binding-codes.js";
+import { issueChatBindingCode, resolveWhatsAppPerson } from "../src/chat-binding-codes.js";
+import { GroupContext } from "../src/relay/group-context.js";
+import { TripMoments } from "../src/relay/trip-moments.js";
+import { fetchWhatsAppPhoto } from "../src/relay/whatsapp/photo-fetch.js";
 import { buildJudgePrompt } from "../src/relay/group-judge.js";
 import { SILENCE_SENTINEL, addressedMark, whatsappMark } from "../src/relay/stay-silent.js";
 import { DEFAULT_STRINGS } from "../src/relay/dispatch.js";
@@ -28,6 +31,7 @@ import {
   waTrip,
   waitFor,
   type Relay,
+  type RelayOptions,
 } from "./support/whatsapp-relay-harness.js";
 
 const SKIP = !testDatabaseUrl();
@@ -130,12 +134,12 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
   after(async () => { await pool?.end(); });
 
   /** One relay and one trip's gateway per test. */
-  async function scene(options: { switchOn?: boolean; whatsappClient?: boolean } = {}) {
+  async function scene(options: { switchOn?: boolean; whatsappClient?: boolean; moments?: RelayOptions["moments"] } = {}) {
     // The fixture chats are the same in every test: each test starts with none of them bound.
     await pool.query("UPDATE control_plane.telegram_chat_bindings SET closed_at = now(), closed_reason = 'test_reset', transport_address = NULL, phone_last4 = NULL WHERE closed_at IS NULL");
     await pool.query("DELETE FROM control_plane.trip_person_links WHERE platform = 'whatsapp'");
     await pool.query("DELETE FROM control_plane.chat_binding_codes");
-    const relay = await startRelay(pool, options.whatsappClient === false ? { whatsappClient: false } : {});
+    const relay = await startRelay(pool, { ...(options.whatsappClient === false ? { whatsappClient: false } : {}), ...(options.moments ? { moments: options.moments } : {}) });
     const trip = await waTrip(pool, options.switchOn === false ? { switchOn: false } : {});
     const gateway = await dialGateway(relay.connector.address!, trip.profile);
     await waitFor(() => relay.connector.canReachProfile(trip.profile), 3000, "gateway connected");
@@ -408,6 +412,57 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
       await waitFor(() => gateway.inbound().length >= 3, 6000, "third frame");
       assert.equal((gateway.inbound()[2]!.event as { media?: unknown[] }).media, undefined, "another person's document never joins");
       assert.ok(!mediaRequests().some((r) => r.path.endsWith("/WABOBDOC") || r.path.endsWith("/WAPHOTO")));
+    } finally { await done(); }
+  });
+
+  test("photos in a WhatsApp group go to the album: fetched through the bridge, attributed by the person link, the notice said once to the group, nothing sent to the companion", async () => {
+    const calls: Array<{ tripId: string; sender: string | null; senderUsername?: string | null; messageKey: string; bytes: number }> = [];
+    let acks = 0;
+    const gatewaySite = {
+      settings: async () => ({ photosSwitch: true, momentsSwitch: false, autosave: true, mode: "organizer_draft" as const, noticePending: acks === 0, participants: [] }),
+      savePhoto: async (tripId: string, photo: { sender: string | null; senderUsername?: string | null; messageKey: string; bytes: Buffer }) => {
+        calls.push({ tripId, sender: photo.sender, ...(photo.senderUsername ? { senderUsername: photo.senderUsername } : {}), messageKey: photo.messageKey, bytes: photo.bytes.length });
+        return { kind: "saved" as const, photoId: `p${calls.length}`, duplicate: false, guest: false };
+      },
+      ackNotice: async () => { acks += 1; return true; },
+    };
+    const { relay, trip, gateway, done } = await scene({
+      moments: (client) => new TripMoments({
+        db: pool,
+        gateway: gatewaySite,
+        groupContext: new GroupContext(),
+        resolvePerson: async () => null,
+        resolveWhatsAppPerson: (tripId, senderId) => resolveWhatsAppPerson(pool, tripId, senderId),
+        fetchAttachment: async (ref, maxBytes, job) => fetchWhatsAppPhoto(pool, client, job, ref, maxBytes),
+        pushInbound: () => false,
+        log: () => {},
+        switchOn: async (_trip, name) => name === "chat_photos_to_album",
+        languageOf: async () => "en",
+      }),
+    });
+    try {
+      await bindGroup(pool, trip, NEW_GROUP);
+      await pool.query(
+        `INSERT INTO control_plane.trip_person_links
+           (id, trip_id, telegram_user_id, participant_username, display_name, role, verified_via, platform, account_user_id)
+         VALUES ('tpl_wa_photo_1', $1, $2, 'dana', 'Dana', 'participant', 'dashboard_code', 'whatsapp', NULL)`,
+        [trip.tripId, alias.sender(BOB)],
+      );
+      const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: BOB, messageId: "WAPIC1", media: { kind: "image", mime: "image/jpeg", base64: jpeg.toString("base64") } });
+      await relay.until("whatsapp.photo_notice", { sent: true });
+      await waitFor(() => calls.length >= 1, 6000, "photo saved");
+      assert.equal(calls[0]!.sender, null, "never a Telegram id");
+      assert.equal(calls[0]!.senderUsername, "dana", "the participant the person link names");
+      assert.equal(calls[0]!.messageKey, `${alias.group(NEW_GROUP)}:WAPIC1`);
+      assert.equal(calls[0]!.bytes, jpeg.length, "the bytes came through the bridge's media route");
+      assert.equal(sends(relay).filter((s) => s.chatId === NEW_GROUP).length, 1, "the group is told once that photos are saved, though nobody addressed the assistant");
+      assert.equal(gateway.inbound().length, 0, "nothing goes to the companion");
+
+      // A second photo: saved again, no second notice.
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: BOB, messageId: "WAPIC2", media: { kind: "image", mime: "image/jpeg", base64: jpeg.toString("base64") } });
+      await waitFor(() => calls.length >= 2, 6000, "second photo saved");
+      assert.equal(sends(relay).filter((s) => s.chatId === NEW_GROUP).length, 1, "the notice is said once");
     } finally { await done(); }
   });
 

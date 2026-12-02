@@ -81,7 +81,10 @@ export interface TripMomentsDeps {
   gateway: TripPhotoGateway;
   groupContext: GroupContext;
   resolvePerson(tripId: string, senderId: string): Promise<(TripPerson & { role?: string }) | null>;
-  fetchAttachment(fileId: string, maxBytes: number): Promise<{ bytes: Buffer; mime?: string } | null>;
+  /** Who a WhatsApp sender (an alias) is on a trip: the participant their person link names. Absent: WhatsApp photos are not saved. */
+  resolveWhatsAppPerson?(tripId: string, senderId: string): Promise<(TripPerson & { role?: string; username: string }) | null>;
+  /** Downloads a photo. `job.platform` says whose file id it is. */
+  fetchAttachment(fileId: string, maxBytes: number, job: SaveJob): Promise<{ bytes: Buffer; mime?: string } | null>;
   /** Hands a turn to the companion; false when no gateway took it. */
   pushInbound(event: WireMessageEvent, turn?: { explicit?: boolean }): boolean;
   /** The bot's own @username, for the addressed mark on a tapped Save. */
@@ -163,6 +166,18 @@ function isTelegramTurn(turn: InboundTurn): boolean {
     && !(turn.senderId ?? "").startsWith(WHATSAPP_ALIAS_PREFIX);
 }
 
+/**
+ * A WhatsApp GROUP turn (owner's decision 2026-12-02: photos sent in a trip's WhatsApp group go to the album as Telegram's do).
+ * Read from the turn's own platform field AND the alias prefixes, the same two-sided check as above: a turn that says "whatsapp"
+ * but carries a Telegram-looking chat is refused. Private chats are not included: a photo sent to the companion stays the companion's.
+ */
+function isWhatsAppGroupTurn(turn: InboundTurn): boolean {
+  return turn.platform === "whatsapp"
+    && turn.chatType !== "dm"
+    && turn.chatId.startsWith(WHATSAPP_ALIAS_PREFIX)
+    && (turn.senderId === null || (turn.senderId ?? "").startsWith(WHATSAPP_ALIAS_PREFIX));
+}
+
 /** An image the relay may save: a photo, or a photo sent as a file. Never an SVG, a video or a document. */
 export function isSavablePhoto(attachment: { kind: string; mime: string } | null | undefined): boolean {
   if (!attachment) return false;
@@ -199,6 +214,13 @@ export class TripMoments implements MomentsPort {
     this.saver = new PhotoSaver({
       gateway: deps.gateway,
       fetchAttachment: deps.fetchAttachment,
+      senderOf: async (job) => {
+        if (job.platform !== "whatsapp") return { sender: job.sender };
+        // A WhatsApp sender is attributed by the participant their person link names, looked up as the photo is saved so a link
+        // made or removed meanwhile is honoured. No link, or no resolver: the site files it as a guest, as for an unknown Telegram id.
+        const person = job.sender ? await this.deps.resolveWhatsAppPerson?.(job.tripId, job.sender).catch(() => null) : null;
+        return { sender: null, senderUsername: person?.username || null };
+      },
       log: deps.log,
       now: this.now,
       ...(deps.autoRunSaver === false ? { autoRun: false } : {}),
@@ -291,7 +313,8 @@ export class TripMoments implements MomentsPort {
     const cfg = await this.config(tripId);
     const site = cfg?.participants.get(senderId);
     if (site) return { username: site.username, displayName: (cfg?.language === "he" ? site.name ?? site.nameEn : site.nameEn ?? site.name) ?? null };
-    const known = await this.deps.resolvePerson(tripId, senderId).catch(() => null);
+    const lookup = senderId.startsWith(WHATSAPP_ALIAS_PREFIX) ? this.deps.resolveWhatsAppPerson : this.deps.resolvePerson;
+    const known = await lookup?.(tripId, senderId).catch(() => null);
     return known ? { username: known.username, displayName: known.displayName } : null;
   }
 
@@ -299,7 +322,7 @@ export class TripMoments implements MomentsPort {
 
   async unaddressed(turn: InboundTurn, route: RoutedCompanionRoute): Promise<{ reply?: string }> {
     // Telegram only (#670). Refused exactly as an absent port is: no hold, no fetch, no save, no notice.
-    if (!isTelegramTurn(turn)) return {};
+    if (!isTelegramTurn(turn) && !(this.deps.resolveWhatsAppPerson && isWhatsAppGroupTurn(turn))) return {};
     if (turn.chatType === "dm") return {};
     const cfg = await this.config(route.tripId);
     if (!cfg) return {};
@@ -318,7 +341,7 @@ export class TripMoments implements MomentsPort {
 
   async addressed(turn: InboundTurn, route: RoutedCompanionRoute, how: { explicit: boolean }): Promise<{ reply: string } | { context: string } | null> {
     // Telegram only (#670): null is what the gate gets from a port that is absent.
-    if (!isTelegramTurn(turn)) return null;
+    if (!isTelegramTurn(turn) && !(this.deps.resolveWhatsAppPerson && isWhatsAppGroupTurn(turn))) return null;
     const cfg = await this.config(route.tripId);
     if (!cfg || !cfg.photos) return null;
     const senderId = turn.senderId;
@@ -397,6 +420,7 @@ export class TripMoments implements MomentsPort {
       senderId: turn.repliedToSenderId ?? null,
       group: true,
       sentAtMs: turn.repliedToSentAtMs,
+      ...(turn.platform === "whatsapp" ? { platform: "whatsapp" as const } : {}),
     };
     this.held.note(photo);
     void route;
@@ -424,6 +448,7 @@ export class TripMoments implements MomentsPort {
       senderId: turn.senderId,
       group: turn.chatType !== "dm",
       sentAtMs: turn.sentAtMs ?? this.now(),
+      ...(turn.platform === "whatsapp" ? { platform: "whatsapp" as const } : {}),
     };
     void route;
     return photo;
@@ -444,6 +469,7 @@ export class TripMoments implements MomentsPort {
       chatId: photo.chatId,
       messageId: photo.messageId,
       fileId: photo.fileId,
+      ...(photo.platform ? { platform: photo.platform } : {}),
       mime: photo.mime,
       sender: photo.senderId,
       group: photo.group,
@@ -456,6 +482,8 @@ export class TripMoments implements MomentsPort {
     this.held.markSaved(job.chatId, job.messageId, photoId);
     const cfg = await this.config(job.tripId);
     // A burst is for a moment, and a moment needs its own switch.
+    // Moments (drafted from a burst of photos) are Telegram's: a WhatsApp photo is saved to the album and goes no further.
+    if (job.platform === "whatsapp") return;
     if (!cfg?.moments || !job.profile || !job.group) return;
     this.bursts.add(job.chatId, job.tripId, job.profile, { photoId, senderId: job.sender, sentAtMs: job.sentAtMs });
   }

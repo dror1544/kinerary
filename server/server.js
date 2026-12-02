@@ -2190,6 +2190,11 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
   if (mode !== 'auto' && mode !== 'requested') return res.status(400).json({ error: 'invalid_mode' });
   const sender = body.sender === null || body.sender === undefined ? null : body.sender;
   if (sender !== null && !(typeof sender === 'string' && /^\d{1,20}$/.test(sender))) return res.status(400).json({ error: 'invalid_sender' });
+  // A WhatsApp sender has no Telegram id: the relay names the participant its own control plane linked that person to. Checked here
+  // against the site's own users (never trusted), and never together with a Telegram id: one way to say who, not two.
+  const senderUsername = body.senderUsername === null || body.senderUsername === undefined ? null : body.senderUsername;
+  if (senderUsername !== null && !(typeof senderUsername === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(senderUsername))) return res.status(400).json({ error: 'invalid_sender' });
+  if (sender !== null && senderUsername !== null) return res.status(400).json({ error: 'invalid_sender' });
   const messageKey = body.messageKey;
   if (typeof messageKey !== 'string' || !/^[A-Za-z0-9:_-]{1,120}$/.test(messageKey)) return res.status(400).json({ error: 'invalid_message_key' });
   if (typeof body.data !== 'string' || body.data.length === 0 || body.data.length > Math.ceil(CHAT_PHOTO_MAX_BYTES / 3) * 4 + 8) {
@@ -2208,7 +2213,11 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
   const extension = chatPhotoExtension(bytes);
   if (!extension) return res.status(400).json({ error: 'unsupported_file_type' });
 
-  const participant = sender ? db.prepare('SELECT username FROM users WHERE telegram_id = ? AND removed_at IS NULL').get(sender) : null;
+  const participant = sender
+    ? db.prepare('SELECT username FROM users WHERE telegram_id = ? AND removed_at IS NULL').get(sender)
+    : senderUsername
+      ? db.prepare('SELECT username FROM users WHERE username = ? AND removed_at IS NULL').get(senderUsername)
+      : null;
   if (!participant && settings.group_photo_autosave !== true) return res.status(403).json({ error: 'guest_requires_autosave' });
   const owner = participant ? participant.username : GUEST_USERNAME;
 

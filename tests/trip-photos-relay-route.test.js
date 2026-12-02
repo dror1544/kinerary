@@ -190,6 +190,32 @@ describe('saving a photo', () => {
     });
   });
 
+  test('a WhatsApp sender is named by username: a real participant is attributed, an unknown or removed name is a guest, and never both ways at once', async () => {
+    await withServer(ON, async ({ send, album }) => {
+      const known = await send({ sender: null, senderUsername: 'bob', messageKey: 'wa:1' });
+      assert.equal(known.status, 200, known.text);
+      assert.equal(known.body.photo.username, 'bob');
+      assert.equal(known.body.photo.guest, false);
+      const unknown = await send({ sender: null, senderUsername: 'nobody-here', messageKey: 'wa:2' });
+      assert.equal(unknown.status, 200, unknown.text);
+      assert.equal(unknown.body.photo.guest, true, 'the site checks the name against its own users');
+      const none = await send({ sender: null, senderUsername: null, messageKey: 'wa:3' });
+      assert.equal(none.body.photo.guest, true);
+      assert.equal((await album()).length, 3);
+    });
+  });
+
+  test('a username that is not a username, or sent together with a Telegram id, is refused and writes nothing', async () => {
+    await withServer(ON, async ({ send, album, files }) => {
+      for (const bad of ['../etc', 'a b', 'x'.repeat(65), 12, {}]) {
+        assert.equal((await send({ senderUsername: bad, messageKey: 'wa:9' })).status, 400, JSON.stringify(bad));
+      }
+      assert.equal((await send({ sender: '4242', senderUsername: 'bob', messageKey: 'wa:10' })).status, 400);
+      assert.deepEqual(await album(), []);
+      assert.deepEqual(files(), []);
+    });
+  });
+
   test('AC-10: a sender who is nobody on the trip is "a guest" with no name, saved only while automatic saving is on', async () => {
     await withServer(ON, async ({ send, album, setSettings, files }) => {
       const guest = await send({ sender: '999000111', messageKey: '-100:40' });

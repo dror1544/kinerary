@@ -81,7 +81,11 @@ interface Harness {
   language: { value: string };
 }
 
-function harness(): Harness {
+// WhatsApp aliases of the people the trip's WhatsApp links name (spec 625 "Chat ids").
+const WA_ALIAS_DANA = `wa_${"a".repeat(32)}`;
+const WA_ALIAS_STRANGER = `wa_${"b".repeat(32)}`;
+
+function harness(options?: { whatsapp?: boolean }): Harness {
   const clock = { t: T0 };
   const now = () => clock.t;
   const site = new FakeSite();
@@ -97,8 +101,11 @@ function harness(): Harness {
     gateway: site,
     groupContext: context,
     resolvePerson: async (_trip, senderId) => PEOPLE[senderId] ?? null,
-    fetchAttachment: async (ref) => {
-      fetched.push(ref);
+    ...(options?.whatsapp
+      ? { resolveWhatsAppPerson: async (_trip: string, senderId: string) => (senderId === WA_ALIAS_DANA ? { username: "dana", displayName: "Dana Levi" } : null) }
+      : {}),
+    fetchAttachment: async (ref, _max, job) => {
+      fetched.push(job.platform === "whatsapp" ? `wa:${ref}` : ref);
       return { bytes: Buffer.from(`bytes-of-${ref}`), mime: "image/jpeg" };
     },
     pushInbound: (event, turn) => {
@@ -1134,5 +1141,97 @@ describe("#670: a WhatsApp turn never reaches trip photos and moments", () => {
     await h.gate(photoTurn("t1", { at: T0 - 1000 }));
     await h.settle();
     assert.equal(h.site.saved.length, 1);
+  });
+});
+
+describe("WhatsApp groups: photos go to the album as Telegram's do (2026-12-02), and no further", () => {
+  const WA_GROUP = `wa_${"1".repeat(32)}@g`;
+  const WA_DM = `wa_${"2".repeat(32)}@p`;
+  const sent = T0 - 1000;
+  const waPhoto = (id: string, sender: string, extra: Parameters<typeof turn>[0] = {}): InboundTurn => ({
+    ...photoTurn(id, { at: sent, ...extra }),
+    platform: "whatsapp",
+    chatId: extra.group === false ? WA_DM : WA_GROUP,
+    senderId: sender,
+  });
+
+  test("a group photo is saved, attributed by the participant the person link names, with no Telegram id", async () => {
+    const h = harness({ whatsapp: true });
+    const decision = await h.gate(waPhoto("m1", WA_ALIAS_DANA));
+    assert.equal(kinds(decision), "drop:NOT_ADDRESSED", "nothing goes to the companion");
+    await h.settle();
+    assert.deepEqual(h.fetched, ["wa:file-m1"], "fetched through WhatsApp's own media path");
+    assert.equal(h.site.saved.length, 1);
+    const photo = h.site.saved[0]!.photo;
+    assert.equal(photo.sender, null, "a WhatsApp sender is never sent as a Telegram id");
+    assert.equal(photo.senderUsername, "dana");
+    assert.equal(photo.messageKey, `${WA_GROUP}:m1`);
+  });
+
+  test("a sender with no link is saved with nobody's name: the site files them as a guest", async () => {
+    const h = harness({ whatsapp: true });
+    await h.gate(waPhoto("m2", WA_ALIAS_STRANGER));
+    await h.settle();
+    assert.equal(h.site.saved.length, 1);
+    assert.equal(h.site.saved[0]!.photo.sender, null);
+    assert.equal(h.site.saved[0]!.photo.senderUsername, undefined);
+  });
+
+  test("the once-only notice is a relay notice, so the WhatsApp loop sends it though nobody addressed the assistant", async () => {
+    const h = harness({ whatsapp: true });
+    h.site.settingsNow = { photosSwitch: true, momentsSwitch: true, autosave: true, mode: "ask_in_chat", noticePending: true, participants: [] };
+    const decision = await h.gate(waPhoto("m3", WA_ALIAS_DANA));
+    assert.equal(decision.kind, "reply");
+    assert.equal(decision.kind === "reply" && decision.relayNotice, true);
+    assert.equal(decision.kind === "reply" && decision.reply.text, photoText("autosaveNotice", "en"));
+  });
+
+  test("a Telegram notice is not marked a relay notice by the platform: only the gate's moments reply carries it", async () => {
+    const h = harness();
+    h.site.settingsNow = { photosSwitch: true, momentsSwitch: true, autosave: true, mode: "ask_in_chat", noticePending: true, participants: [] };
+    const decision = await h.gate(photoTurn("t9", { at: sent }));
+    assert.equal(decision.kind, "reply");
+  });
+
+  test("a photo saved from WhatsApp never makes a moment turn", async () => {
+    const h = harness({ whatsapp: true });
+    await h.gate(waPhoto("m4", WA_ALIAS_DANA));
+    await h.settle();
+    assert.equal(h.moments.bursts.open, 0, "no burst is opened");
+    h.advance(BURST_MAX_WAIT_MS + BURST_QUIET_MS);
+    await h.moments.tick();
+    assert.deepEqual(h.pushed, []);
+  });
+
+  test("a private WhatsApp photo is not held, asked about or saved", async () => {
+    const h = harness({ whatsapp: true });
+    const dm = waPhoto("m5", WA_ALIAS_DANA, { group: false });
+    assert.equal(await h.moments.addressed(dm, { kind: "companion", tripId: TRIP, hermesProfile: PROFILE, assistantNames: NAMES } as never, { explicit: true }), null);
+    await h.settle();
+    assert.deepEqual(h.site.saved, []);
+    assert.deepEqual(h.moments.held.recent(WA_DM), []);
+  });
+
+  test("a WhatsApp turn whose ids are Telegram's is still refused (the platform field alone is not enough)", async () => {
+    const h = harness({ whatsapp: true });
+    const odd: InboundTurn = { ...photoTurn("m6", { at: sent }), platform: "whatsapp" };
+    await h.gate(odd);
+    await h.settle();
+    assert.deepEqual(h.site.saved, []);
+  });
+
+  test("addressed by name and asking to save the photo it replies to works as in a Telegram group", async () => {
+    const h = harness({ whatsapp: true });
+    const request: InboundTurn = {
+      ...turn({ text: "@KinneryBot save this", messageId: "m7", replyTo: { messageId: "m0", attachment: PHOTO, sender: WA_ALIAS_DANA, sentAtMs: sent }, at: sent }),
+      platform: "whatsapp",
+      chatId: WA_GROUP,
+      senderId: WA_ALIAS_DANA,
+    };
+    const decision = await h.gate(request);
+    assert.equal(decision.kind, "reply");
+    await h.settle();
+    assert.equal(h.site.saved.length, 1);
+    assert.equal(h.site.saved[0]!.photo.senderUsername, "dana", "attributed to the sender of the photo it replied to, as resolved");
   });
 });

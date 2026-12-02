@@ -146,7 +146,16 @@ export type GateDecision<Extra = never> =
   /** Hand this turn to the gateway. `explicit` is set when it carried the addressed mark. */
   | { kind: "to_gateway"; event: WireMessageEvent; analytics?: InboundFacts; explicit?: boolean }
   /** A fixed text to the chat, from the relay itself. */
-  | { kind: "reply"; reply: { chatId: string; text: string }; analytics?: InboundFacts }
+  | {
+      kind: "reply";
+      reply: { chatId: string; text: string };
+      analytics?: InboundFacts;
+      /**
+       * The relay's own once-only notice to a group (that photos are saved automatically), not an answer to anyone. A platform sends
+       * it to the group although nobody addressed the assistant, which a companion-down line to a group never is.
+       */
+      relayNotice?: true;
+    }
   /** Only with `deferJudge`: the caller runs `ask()` off its loop and calls the gate again with the verdict. */
   | { kind: "judge_pending"; chatId: string; ask: () => Promise<JudgeOutcome> }
   /** Nothing to do. */
@@ -165,7 +174,8 @@ export interface BeforeMarksContext {
 
 /**
  * Trip photos and moments, the relay's half (trip-moments.ts; docs/specs/sprint-9/x-trip-photos-and-moments.md, Part B). Optional,
- * like the stores beside it: absent, or with the trip's switches off, the gate does exactly what it did before. Telegram only.
+ * like the stores beside it: absent, or with the trip's switches off, the gate does exactly what it did before. Telegram, and WhatsApp
+ * groups for the album alone (no moment turns).
  */
 export interface MomentsPort {
   /**
@@ -380,7 +390,7 @@ async function eventTurn<Extra>(
   // Trip photos and moments (Part B). A message that IS for the assistant may be a request the relay answers itself - "@bot save
   // this" in reply to a photo, a private chat's photo - with no model turn. It runs before any window is written or mark is put on:
   // the relay answered, nobody was talked with. Never costs the message: a failure is logged and the turn goes on as it always did.
-  if (addressed && deps.moments && turn.platform === "telegram") {
+  if (addressed && deps.moments && (turn.platform === "telegram" || turn.platform === "whatsapp")) {
     try {
       const answered = await deps.moments.addressed(turn, outcome.route, { explicit: explicitHere });
       if (answered && "reply" in answered) return { kind: "reply", reply: { chatId, text: answered.reply } };
@@ -453,10 +463,10 @@ async function eventTurn<Extra>(
     }
     // Trip photos and moments (Part B): a group photo is held by reference and, with the switch and the setting on, saved - no
     // model turn - and the group is told once that this is so. A failure here costs the photo, never the message.
-    if (deps.moments && inGroup && turn.platform === "telegram") {
+    if (deps.moments && inGroup && (turn.platform === "telegram" || turn.platform === "whatsapp")) {
       try {
         const moment = await deps.moments.unaddressed(turn, outcome.route);
-        if (moment.reply) return { kind: "reply", reply: { chatId, text: moment.reply } };
+        if (moment.reply) return { kind: "reply", reply: { chatId, text: moment.reply }, relayNotice: true };
       } catch (error) {
         log(structuredLog("warn", "relay.moments_failed", { stage: "unaddressed", safe_error_code: error instanceof Error ? error.name : "UNKNOWN" }));
       }

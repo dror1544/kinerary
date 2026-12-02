@@ -2,7 +2,8 @@
  * The relay's way to a trip's site for photos (docs/specs/sprint-9/x-trip-photos-and-moments.md, Part B): through the runtime
  * gateway, which reaches the trip with the trip's OWN key (docs/specs/sprint-9/597-per-gateway-and-per-trip-keys.md, K2). The relay
  * holds the control-plane exchange key, as the portal and the group-line poller do, sends it to the gateway's origin and nowhere
- * else, and never sees a trip's key. It never names a username: it sends the sender's Telegram id and the site maps it.
+ * else, and never sees a trip's key. For Telegram it never names a username: it sends the sender's Telegram id and the site maps it.
+ * A WhatsApp sender has no Telegram id, so the relay sends the username its own control plane linked them to, and the site checks it.
  *
  *   POST <runtimeOrigin>/internal/t/<trip>/photos         one photo (bytes in base64, JSON)
  *   GET  <runtimeOrigin>/internal/t/<trip>/photo-settings the two organizer settings and whether the group was told
@@ -36,6 +37,11 @@ export interface SitePhotoSettings {
 export interface PhotoToSave {
   /** The sender's platform id (a Telegram user id), or null when the platform did not say. */
   sender: string | null;
+  /**
+   * WhatsApp only: the participant the control plane linked the sender to, in place of a Telegram id (a WhatsApp sender has none).
+   * The site checks it against its own users and files an unknown name as a guest, exactly as it does an unknown Telegram id.
+   */
+  senderUsername?: string | null;
   /** Chat id and message id: the site's idempotency key. */
   messageKey: string;
   /** `auto` is automatic saving; `requested` is somebody asking. The site enforces the setting against `auto`. */
@@ -163,6 +169,7 @@ export class HttpTripPhotoGateway implements TripPhotoGateway {
       body: {
         tripId,
         sender: photo.sender,
+        ...(photo.senderUsername ? { senderUsername: photo.senderUsername } : {}),
         messageKey: photo.messageKey,
         mode: photo.mode,
         sentAt: new Date(photo.sentAtMs).toISOString(),
