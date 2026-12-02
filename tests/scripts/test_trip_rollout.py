@@ -221,7 +221,8 @@ env["KINERARY_ARCHITECTURE_PROFILE"] = os.path.join(os.environ["RIG_HERMES_HOME"
 env["KINERARY_YAML_PYTHON"] = os.environ["RIG_YAML_PYTHON"]
 env["KINERARY_TRUSTED_INTERPRETER_UIDS"] = os.environ["RIG_TRUSTED_UIDS"]
 import json
-open(os.path.join(os.environ["FAKE_DIR"], "companion-env.log"), "a").write(json.dumps({"kind": sys.argv[1], "env": sorted(os.environ)}) + "\n")
+tree = os.environ.get("KINERARY_RELEASE_TREE", "")
+open(os.path.join(os.environ["FAKE_DIR"], "companion-env.log"), "a").write(json.dumps({"kind": sys.argv[1], "env": sorted(os.environ), "tree": tree, "tree_owned": bool(tree) and os.path.isdir(tree) and os.stat(tree).st_uid == os.getuid()}) + "\n")
 script = {"install": "companion-install-host.sh", "refresh": "companion-refresh-prompts.sh"}[sys.argv[1]]
 os.execvpe("bash", ["bash", os.path.join(os.environ["RIG_REPO"], "scripts", script)] + sys.argv[2:], env)
 '''
@@ -2012,6 +2013,28 @@ class CompanionStep(DatabaseCase):
                          "the refresh has no use for the tree and is not handed it")
         # The installer rendered from the release's tree: only that tree holds the release's mark.
         self.assertIn("RELEASE-MARK-v2", self.soul(slug))
+
+    def test_a_tree_owner_makes_the_installer_get_a_copy_it_owns_that_is_removed_afterwards(self):
+        # The VM's rollout is root and its installer is `sudo -u hermes`, which refuses a root-owned tree. Here the owner is the
+        # user running the test (a chown to oneself needs no root), so the copy can be told apart by its path.
+        import getpass
+        slug = self.rig.trip("a", companion=True)
+        code, out, err, _, _ = self.go(slug, env=self.rig.env(KINERARY_COMPANION_TREE_OWNER=getpass.getuser()))
+        self.assertEqual(0, code, out + err)
+        installs = [c for c in self.rig.log("companion-env.log") if c["kind"] == "install"]
+        self.assertEqual(2, len(installs))
+        for c in installs:
+            self.assertIn("/companion-tree-", c["tree"], "the installer was handed the owned copy, not the materialized tree")
+            self.assertTrue(c["tree_owned"], "the copy existed and the installer's user owned it when the installer ran")
+            self.assertFalse(os.path.exists(os.path.dirname(c["tree"])), "the copy is removed when the call ends")
+        self.assertIn("RELEASE-MARK-v2", self.soul(slug), "the installer rendered from the copy")
+
+    def test_a_tree_owner_that_is_not_a_user_fails_the_companion_step_and_says_so(self):
+        slug = self.rig.trip("a", companion=True)
+        code, out, err, _, _ = self.go(slug, env=self.rig.env(KINERARY_COMPANION_TREE_OWNER="no-such-user-xyz"))
+        self.assertNotEqual(0, code)
+        self.assertIn("could not be handed to no-such-user-xyz", out + err)
+        self.assertEqual([], [c for c in self.rig.log("companion-env.log") if c["kind"] == "install"], "the installer never ran")
 
     def test_the_command_that_installs_is_not_run_when_the_plan_never_names_the_step(self):
         slug = self.rig.trip("a", companion=True)

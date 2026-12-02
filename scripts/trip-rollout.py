@@ -107,6 +107,10 @@ and, only when the companion step is planned (each refused by name when it is un
   KINERARY_COMPANION_INSTALL_CMD  the command that runs the companion installer on the host that holds the
                                   profile (scripts/companion-install-host.sh); the request arrives on stdin,
                                   KINERARY_RELEASE_TREE names the release's materialized tree
+  KINERARY_COMPANION_TREE_OWNER   optional: the user the installer runs as when that is not the user running the rollout
+                                  (a VM, where the rollout is root and the installer is `sudo -u hermes`). The installer refuses
+                                  a release tree its user does not own, so the rollout hands it a COPY owned by this user,
+                                  and removes the copy afterwards. Unset: the tree goes as it is (the Mac, one user)
   KINERARY_COMPANION_REFRESH_CMD  the command that runs scripts/companion-refresh-prompts.sh there
 and, only when the switches step is planned (refused by name when unset):
   KINERARY_TRIP_FEATURES_CMD      <cmd> <slug> <vmid> --trip-dir <dir> --restart, with the trip's features block as
@@ -144,11 +148,14 @@ import getpass
 import hashlib
 import importlib.util
 import json
+import contextlib
 import os
+import pwd
 import re
 import secrets
 import shlex
 import shutil
+import tempfile
 import signal
 import subprocess
 import sys
@@ -1361,6 +1368,34 @@ class Executor:
                        intake_schema_version=row["schema_version"], intake_digest=row["digest"], confirmed_at=row["confirmed_at"],
                        canonical_site_url=row["private_url"])
 
+    @contextlib.contextmanager
+    def tree_owned_by_installer(self, tree: str):
+        """The tree the companion installer is handed. It refuses a tree its own user does not own, and on a host where the
+        rollout is root and the installer runs as another user the materialized tree is root's. With
+        KINERARY_COMPANION_TREE_OWNER set, the installer gets a copy owned by that user (the directory above it too, so the
+        user can reach it), removed when the call ends. Unset, the tree is passed as it is."""
+        owner = (self.cfg.environ.get("KINERARY_COMPANION_TREE_OWNER") or "").strip()
+        if not owner:
+            yield tree
+            return
+        if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", owner):
+            raise StepFailed("companion", "KINERARY_COMPANION_TREE_OWNER is not a user name")
+        holder = tempfile.mkdtemp(prefix="companion-tree-")
+        try:
+            handed = os.path.join(holder, "tree")
+            shutil.copytree(tree, handed, symlinks=True)
+            uid, gid = pwd.getpwnam(owner).pw_uid, pwd.getpwnam(owner).pw_gid
+            os.lchown(holder, uid, gid)
+            for root, dirs, files in os.walk(holder):
+                for name in dirs + files:
+                    os.lchown(os.path.join(root, name), uid, gid)
+            yield handed
+        except (KeyError, PermissionError) as exc:
+            raise StepFailed("companion", f"the release tree could not be handed to {owner} ({type(exc).__name__}); "
+                                          "the rollout must run as root for KINERARY_COMPANION_TREE_OWNER")
+        finally:
+            shutil.rmtree(holder, ignore_errors=True)
+
     def installer(self, tree: str, handoff: dict, mode: str, allow: bool) -> tuple:
         """One `companion_profile_rerender` request: (verdict, scrubbed stderr). The request, which holds the handoff,
         goes on stdin and is never printed."""
@@ -1369,8 +1404,9 @@ class Executor:
                    "handoff": handoff, "mode": mode, "allow_edited": allow,
                    "release": {"id": self.release["id"], "commit": self.release["source_revision"]}}
         try:
-            done = run_child(self.cfg, self.cfg.companion_install_cmd, {"KINERARY_RELEASE_TREE": tree},
-                             input_text=json.dumps(request, ensure_ascii=False))
+            with self.tree_owned_by_installer(tree) as handed:
+                done = run_child(self.cfg, self.cfg.companion_install_cmd, {"KINERARY_RELEASE_TREE": handed},
+                                 input_text=json.dumps(request, ensure_ascii=False))
         except OSError as exc:
             raise StepFailed("companion", f"the companion installer did not run ({type(exc).__name__})")
         except subprocess.TimeoutExpired:
