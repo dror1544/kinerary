@@ -54,6 +54,15 @@ describe("saving a photo", () => {
     assert.ok(!("senderUsername" in telegram!), "a Telegram save carries no username, as before");
   });
 
+  test("a caption travels with the photo, and no caption means no field", async () => {
+    const { gateway, calls } = client(() => json(200, { ok: true, duplicate: false, photo: { id: "p3", guest: false } }));
+    await gateway.savePhoto(TRIP, { ...PHOTO, caption: "Sunset" });
+    await gateway.savePhoto(TRIP, PHOTO);
+    const [withCaption, without] = calls.map((c) => c.body as Record<string, unknown>);
+    assert.equal(withCaption!.caption, "Sunset");
+    assert.ok(!("caption" in without!));
+  });
+
   test("a duplicate answer is a save (the photo is there)", async () => {
     const { gateway } = client(() => json(200, { ok: true, duplicate: true, photo: { id: "p1", guest: true } }));
     assert.deepEqual(await gateway.savePhoto(TRIP, PHOTO), { kind: "saved", photoId: "p1", duplicate: true, guest: true });

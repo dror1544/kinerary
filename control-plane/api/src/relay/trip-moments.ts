@@ -326,7 +326,7 @@ export class TripMoments implements MomentsPort {
     if (turn.chatType === "dm") return {};
     const cfg = await this.config(route.tripId);
     if (!cfg) return {};
-    if (cfg.photos && isSavablePhoto(turn.attachment)) this.notePhoto(turn, route, cfg, "auto");
+    if (cfg.photos && isSavablePhoto(turn.attachment)) this.notePhoto(turn, route, cfg, "auto", true);
     // L2: said once, to the group, when automatic saving is on and the group has not been told. The site holds the durable flag;
     // this process remembers having said it so an acknowledgement that fails does not say it again on the next message.
     if (cfg.autosave && cfg.noticePending && !this.noticed.has(route.tripId)) {
@@ -436,7 +436,7 @@ export class TripMoments implements MomentsPort {
 
   // ── Holding and saving ───────────────────────────────────────────────────────
 
-  private heldFrom(turn: InboundTurn, route: RoutedCompanionRoute): HeldPhoto | null {
+  private heldFrom(turn: InboundTurn, route: RoutedCompanionRoute, withCaption = false): HeldPhoto | null {
     const attachment = turn.attachment;
     if (!attachment || !turn.messageId) return null;
     const photo: HeldPhoto = {
@@ -449,13 +449,16 @@ export class TripMoments implements MomentsPort {
       group: turn.chatType !== "dm",
       sentAtMs: turn.sentAtMs ?? this.now(),
       ...(turn.platform === "whatsapp" ? { platform: "whatsapp" as const } : {}),
+      // The words that came with the photo go to the album with it, but only when they were not said to the assistant ("Liv, save
+      // this" is not a caption): the caller says so.
+      ...(withCaption && turn.caption?.trim() ? { caption: turn.caption.trim().slice(0, 1000) } : {}),
     };
     void route;
     return photo;
   }
 
-  private notePhoto(turn: InboundTurn, route: RoutedCompanionRoute, cfg: MomentsConfig, mode: "auto" | "requested"): void {
-    const photo = this.heldFrom(turn, route);
+  private notePhoto(turn: InboundTurn, route: RoutedCompanionRoute, cfg: MomentsConfig, mode: "auto" | "requested", withCaption = false): void {
+    const photo = this.heldFrom(turn, route, withCaption);
     if (!photo) return;
     this.held.note(photo);
     if (cfg.autosave && mode === "auto") this.queue(photo, route, "auto");
@@ -470,6 +473,7 @@ export class TripMoments implements MomentsPort {
       messageId: photo.messageId,
       fileId: photo.fileId,
       ...(photo.platform ? { platform: photo.platform } : {}),
+      ...(photo.caption ? { caption: photo.caption } : {}),
       mime: photo.mime,
       sender: photo.senderId,
       group: photo.group,

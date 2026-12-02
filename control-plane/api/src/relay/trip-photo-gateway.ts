@@ -42,6 +42,8 @@ export interface PhotoToSave {
    * The site checks it against its own users and files an unknown name as a guest, exactly as it does an unknown Telegram id.
    */
   senderUsername?: string | null;
+  /** What the sender wrote with the photo, when it was not addressed to the assistant. The site cleans and caps it. */
+  caption?: string;
   /** Chat id and message id: the site's idempotency key. */
   messageKey: string;
   /** `auto` is automatic saving; `requested` is somebody asking. The site enforces the setting against `auto`. */
@@ -170,6 +172,7 @@ export class HttpTripPhotoGateway implements TripPhotoGateway {
         tripId,
         sender: photo.sender,
         ...(photo.senderUsername ? { senderUsername: photo.senderUsername } : {}),
+        ...(photo.caption ? { caption: photo.caption } : {}),
         messageKey: photo.messageKey,
         mode: photo.mode,
         sentAt: new Date(photo.sentAtMs).toISOString(),

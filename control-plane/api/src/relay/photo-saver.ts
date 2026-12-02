@@ -36,6 +36,8 @@ export interface SaveJob {
   fileId: string;
   /** Where the photo was posted. Absent means Telegram, the only platform before WhatsApp's. */
   platform?: "telegram" | "whatsapp";
+  /** What the sender wrote with the photo, when it was not a message to the assistant. */
+  caption?: string;
   mime: string;
   sender: string | null;
   sentAtMs: number;
@@ -157,6 +159,7 @@ export class PhotoSaver {
         const photo: PhotoToSave = {
           sender: who.sender,
           ...(who.senderUsername ? { senderUsername: who.senderUsername } : {}),
+          ...(job.caption ? { caption: job.caption } : {}),
           messageKey: `${job.chatId}:${job.messageId}`,
           mode: job.mode,
           sentAtMs: job.sentAtMs,

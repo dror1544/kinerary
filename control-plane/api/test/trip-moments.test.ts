@@ -168,6 +168,7 @@ function turn(spec: {
   replyTo?: { messageId: string; attachment?: AttachmentRef | null; sender?: string; sentAtMs?: number };
   at?: number;
   isReplyToAssistant?: boolean;
+  caption?: string;
 }): InboundTurn {
   serial += 1;
   const group = spec.group ?? true;
@@ -184,6 +185,7 @@ function turn(spec: {
     messageId: spec.messageId ?? String(5000 + serial),
     isReplyToAssistant: spec.isReplyToAssistant ?? false,
     attachment: spec.attachment === undefined ? null : spec.attachment,
+    ...(spec.caption ? { caption: spec.caption } : {}),
     repliedToAttachment: spec.replyTo?.attachment ?? null,
     ...(spec.replyTo ? { replyToMessageId: spec.replyTo.messageId } : {}),
     ...(spec.replyTo?.sender ? { repliedToSenderId: spec.replyTo.sender } : {}),
@@ -1233,5 +1235,34 @@ describe("WhatsApp groups: photos go to the album as Telegram's do (2026-12-02),
     await h.settle();
     assert.equal(h.site.saved.length, 1);
     assert.equal(h.site.saved[0]!.photo.senderUsername, "dana", "attributed to the sender of the photo it replied to, as resolved");
+  });
+});
+
+describe("the words sent with a photo are saved with it", () => {
+  test("a caption on an unaddressed group photo reaches the site with the photo, on Telegram and on WhatsApp", async () => {
+    const h = harness({ whatsapp: true });
+    await h.gate(photoTurn("c1", { at: T0 - 1000, caption: "Sunset over Petite Venise" }));
+    await h.gate({
+      ...photoTurn("c2", { at: T0 - 1000, caption: "Dinner, finally" }),
+      platform: "whatsapp",
+      chatId: `wa_${"1".repeat(32)}@g`,
+      senderId: WA_ALIAS_DANA,
+    });
+    await h.settle();
+    assert.deepEqual(h.site.saved.map((s) => s.photo.caption), ["Sunset over Petite Venise", "Dinner, finally"]);
+  });
+
+  test("a photo with no words carries no caption", async () => {
+    const h = harness();
+    await h.gate(photoTurn("c3", { at: T0 - 1000 }));
+    await h.settle();
+    assert.equal(h.site.saved[0]!.photo.caption, undefined);
+  });
+
+  test("words addressed to the assistant are not a caption", async () => {
+    const h = harness();
+    await h.gate(photoTurn("c4", { at: T0 - 1000, caption: "@KinneryBot save this", text: "@KinneryBot save this" }));
+    await h.settle();
+    for (const saved of h.site.saved) assert.equal(saved.photo.caption, undefined);
   });
 });

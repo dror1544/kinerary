@@ -205,6 +205,23 @@ describe('saving a photo', () => {
     });
   });
 
+  test('a caption is saved with the photo, cleaned; one that cannot be cleaned is dropped and the photo is still saved; a non-string is refused', async () => {
+    await withServer(ON, async ({ send, album }) => {
+      assert.equal((await send({ sender: null, caption: 'Sunset over Petite Venise', messageKey: 'cap:1' })).status, 200);
+      assert.equal((await send({ sender: null, caption: 'zero\u200bwidth <b>x</b>', messageKey: 'cap:2' })).status, 200);
+      assert.equal((await send({ sender: null, caption: '\u200b\u202e', messageKey: 'cap:3' })).status, 200);
+      assert.equal((await send({ sender: null, caption: 'x'.repeat(900), messageKey: 'cap:4' })).status, 200);
+      assert.equal((await send({ sender: null, caption: 12, messageKey: 'cap:5' })).status, 400);
+      assert.equal((await send({ sender: null, caption: { a: 1 }, messageKey: 'cap:6' })).status, 400);
+      const captions = Object.fromEntries((await album()).map((p) => [p.id, p.caption]));
+      const values = Object.values(captions);
+      assert.equal(values.length, 4);
+      assert.ok(values.includes('Sunset over Petite Venise'));
+      assert.ok(values.includes(''), 'text that cleans to nothing is no caption, and the photo is kept');
+      assert.ok(values.every((c) => !/[\u200b\u202e]/.test(c) && c.length <= 500), 'invisible characters gone, capped at 500');
+    });
+  });
+
   test('a username that is not a username, or sent together with a Telegram id, is refused and writes nothing', async () => {
     await withServer(ON, async ({ send, album, files }) => {
       for (const bad of ['../etc', 'a b', 'x'.repeat(65), 12, {}]) {

@@ -35,6 +35,8 @@ export interface HeldPhoto {
   sentAtMs: number;
   /** Where it was posted; absent is Telegram. */
   platform?: "telegram" | "whatsapp";
+  /** What the sender wrote with it, kept only from a message that was not for the assistant. */
+  caption?: string;
   /** Set once the site has it. */
   photoId?: string;
 }

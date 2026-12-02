@@ -584,7 +584,8 @@ class WhatsAppEventHandler {
     const remembered = ledger.mediaOf(alias, quotedId);
     // Never stored with a code (see `message`); checked again here so no later change can let one through.
     const rememberedCaption = remembered?.caption !== undefined && extractChatBindingCode(remembered.caption) === null ? remembered.caption : undefined;
-    const repliedToSenderId = quotedBy ?? remembered?.senderId ?? undefined;
+    // The relay's own record of who sent the photo wins over the quoting client's claim, which a modified client could forge.
+    const repliedToSenderId = remembered?.senderId ?? quotedBy ?? undefined;
     return {
       platform: "whatsapp",
       chatId: alias,
