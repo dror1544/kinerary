@@ -701,8 +701,9 @@ class WhatsAppEventHandler {
         // text, to a private chat or to a group message that addressed the companion, once per chat per window.
         if (decision.analytics) events?.companionUnreachable(alias, decision.analytics);
         if (decision.relayNotice) {
-          // The relay's once-only "photos are saved" line to a group (trip-moments.ts): said although nobody addressed the
-          // assistant, and not counted against the companion-down limiter. The moments store says it once per trip.
+          // Relay-owned text from trip photos (trip-moments.ts): the once-only "photos are saved" line to a group, said although
+          // nobody addressed the assistant, and the answers to a save request. Neither is counted against the companion-down
+          // limiter, so a confirmation never uses up the window of a real "companion is down" line.
           const told = await this.say({ alias, address: m.chatId }, decision.reply.text);
           this.log(structuredLog(told ? "info" : "warn", "whatsapp.photo_notice", { sent: told }));
           return;

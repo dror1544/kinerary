@@ -151,8 +151,9 @@ export type GateDecision<Extra = never> =
       reply: { chatId: string; text: string };
       analytics?: InboundFacts;
       /**
-       * The relay's own once-only notice to a group (that photos are saved automatically), not an answer to anyone. A platform sends
-       * it to the group although nobody addressed the assistant, which a companion-down line to a group never is.
+       * Relay-owned text from the photos feature: the once-only notice to a group (that photos are saved automatically) and the
+       * answers to a save request. A platform sends it though nobody addressed the assistant (the notice) and does not meter it
+       * with the "companion is down" lines, which it is not.
        */
       relayNotice?: true;
     }
@@ -393,7 +394,9 @@ async function eventTurn<Extra>(
   if (addressed && deps.moments && (turn.platform === "telegram" || turn.platform === "whatsapp")) {
     try {
       const answered = await deps.moments.addressed(turn, outcome.route, { explicit: explicitHere });
-      if (answered && "reply" in answered) return { kind: "reply", reply: { chatId, text: answered.reply } };
+      // The relay's own answer to a save request, said to the person who asked: relay-owned like the group notice, so a platform
+      // does not meter it with the "companion is down" lines (WhatsApp does, once per window).
+      if (answered && "reply" in answered) return { kind: "reply", reply: { chatId, text: answered.reply }, relayNotice: true };
       // The companion's own session never saw the draft this may answer; the block goes ahead of the words, under the marks.
       if (answered) outcome.event.text = `${answered.context}\n\n${outcome.event.text}`;
     } catch (error) {

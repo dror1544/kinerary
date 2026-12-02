@@ -463,6 +463,14 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
       relay.fake.control.message({ chatId: NEW_GROUP, senderId: BOB, messageId: "WAPIC2", media: { kind: "image", mime: "image/jpeg", base64: jpeg.toString("base64") } });
       await waitFor(() => calls.length >= 2, 6000, "second photo saved");
       assert.equal(sends(relay).filter((s) => s.chatId === NEW_GROUP).length, 1, "the notice is said once");
+
+      // Two "save this" requests inside ten minutes are both answered: the relay's answers are not the companion-down line.
+      const before = sends(relay).filter((s) => s.chatId === NEW_GROUP).length;
+      for (const id of ["WASAVE1", "WASAVE2"]) {
+        relay.fake.control.message({ chatId: NEW_GROUP, senderId: BOB, text: "Liv, save this", messageId: id, quotedMessageId: "WAPIC1", quotedParticipant: BOB });
+      }
+      await waitFor(() => sends(relay).filter((s) => s.chatId === NEW_GROUP).length >= before + 2, 6000, "both save requests answered");
+      assert.equal(gateway.inbound().length, 0, "answered by the relay, nothing to the companion");
     } finally { await done(); }
   });
 
