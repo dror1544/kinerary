@@ -1370,6 +1370,21 @@ message text).
    stay (generate `whatsapp_sender_id_key` once, never again, if the feature may come back) or be deleted with
    the feature for good.
 
+## Web chat (optional, off by default)
+
+The trip site's live group chat reaches the relay through the runtime gateway
+(`docs/specs/sprint-9/x-web-group-chat.md`). The relay starts its web loop only when the architecture profile carries a
+`relay.web_chat` block, and the block needs one secret:
+
+1. Put a key of at least 32 bytes in `vm.env` as `WEB_ROOM_ID_SECRET` (`openssl rand -hex 32`). Set it once: rotating it
+   orphans every room binding. Compose passes it to the relay container (`compose.vm.yml`).
+2. Add `"web_chat": { "room_id_secret_ref": "env://WEB_ROOM_ID_SECRET" }` under `relay` in the profile, then restart the relay
+   (`vm-relay-restart.sh`). The code that understands the block must already be on the VM: an older relay refuses the key.
+3. Roll the trip's site, bridge and companion prompt, then switch `web_chat` on for that trip.
+
+Way back: switch `web_chat` off for the trip, rewrite its features block. To roll the VM back, remove the `relay.web_chat`
+block first. An empty `WEB_ROOM_ID_SECRET` with no block changes nothing.
+
 ## Upgrades and rollback
 
 One VM, a snapshot before every upgrade, three ways back. A second standby VM
