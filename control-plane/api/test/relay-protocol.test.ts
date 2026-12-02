@@ -633,6 +633,28 @@ describe("normalizeUpdate (DB)", () => {
     });
   });
 
+  test("a shared pin with no text is a turn, not NO_TEXT", { skip: SKIP }, async () => {
+    await withFixture(async (fix) => {
+      await fix.pool.query(
+        "INSERT INTO control_plane.telegram_chat_bindings(id, chat_id, trip_id, hermes_profile) VALUES ('tcb_' || md5(random()::text), $1, $2, $3)",
+        ["600000112", fix.tripId, "trip-companion-japan"],
+      );
+      const update: TelegramUpdate = {
+        update_id: 2,
+        message: {
+          message_id: 43,
+          from: { id: 777, first_name: "Dror" },
+          chat: { id: "600000112", type: "private" },
+          location: { latitude: 48.0794, longitude: 7.3585 },
+        },
+      };
+      const outcome = await normalizeUpdate(fix.pool, update);
+      assert.equal(outcome.kind, "event");
+      if (outcome.kind !== "event") return;
+      assert.match(outcome.event.text, /Shared a location: 48\.07940, 7\.35850/);
+    });
+  });
+
   test("a bound trip whose gateway is not running is COMPANION_PENDING", { skip: SKIP }, async () => {
     // A binding proves a companion was INSTALLED. It never proves one is
     // SERVING, and conflating the two is what reports a healthy trip the
