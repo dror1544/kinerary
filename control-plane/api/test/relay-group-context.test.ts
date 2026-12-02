@@ -8,6 +8,7 @@
  */
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { formatLocationText } from "../src/relay/location.js";
 import {
   GroupContext,
   GROUP_CONTEXT_PER_CHAT,
@@ -24,6 +25,16 @@ describe("GroupContext", () => {
       { sender: "Shiran", text: "אני חושבת שעדיף יומיים בהוי אן" },
       { sender: "Noam", text: "ואני רוצה יום חופש בים" },
     ]);
+  });
+
+  test("a pin sent while nobody addressed the assistant is carried onto the next addressed turn", () => {
+    // "Noam shares where he is; a minute later Dana asks the assistant what is near him." The pin is held as text like any
+    // overheard line, so the companion can follow it.
+    const ctx = new GroupContext();
+    ctx.hold("-100", "Noam", formatLocationText({ latitude: 48.0794, longitude: 7.3585, name: "Place Rapp" }));
+    const [held] = ctx.take("-100");
+    assert.equal(held?.sender, "Noam");
+    assert.match(held?.text ?? "", /Shared a location: Place Rapp \(48\.07940, 7\.35850\)/);
   });
 
   test("taking clears it, so the same turns are never replayed", () => {

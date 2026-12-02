@@ -21,5 +21,5 @@ export function formatLocationText(location: SharedLocation): string {
   const label = [location.name, location.address].filter((part): part is string => Boolean(part && part.trim())).join(", ");
   const where = `${fixed(location.latitude)}, ${fixed(location.longitude)}`;
   const kind = location.live ? "a live location (its current position)" : "a location";
-  return `[Shared ${kind}: ${label ? `${label} (${where})` : where}. Use it for what I ask next, or suggest what is useful nearby.]`;
+  return `[Shared ${kind}: ${label ? `${label} (${where})` : where}. This is where the sender is: use it for what they ask next, or suggest what is useful nearby.]`;
 }
