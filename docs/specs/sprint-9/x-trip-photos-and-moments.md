@@ -166,7 +166,10 @@ L4, quoting rules and staying silent. `trip-site-operations` links to it.
 
 - Reading the group's chatter for jokes with no request and no photo (L3).
 - Videos and voice notes. Photos only. A video posted in the group is untouched, as today.
-- WhatsApp groups (they follow `625-whatsapp-via-relay.md` once it exists).
+- WhatsApp **moments** (a drafted moment from a burst of photos) and WhatsApp private chats. WhatsApp **groups** save photos to the
+  album since 2026-12-02 (owner's decision, `feat/whatsapp-photos-to-album`): the sender is attributed by the participant the trip's
+  WhatsApp person link names (the site's photos route takes `senderUsername` in place of a Telegram id and checks it against its
+  own users), and the once-only "photos are saved" notice is sent to the group.
 - Face recognition, tagging people in photos, or Immich-side albums beyond what `/api/photos/upload` already
   syncs.
 - Taking a photo out of the album when it is deleted in Telegram.

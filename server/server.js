@@ -2190,8 +2190,17 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
   if (mode !== 'auto' && mode !== 'requested') return res.status(400).json({ error: 'invalid_mode' });
   const sender = body.sender === null || body.sender === undefined ? null : body.sender;
   if (sender !== null && !(typeof sender === 'string' && /^\d{1,20}$/.test(sender))) return res.status(400).json({ error: 'invalid_sender' });
+  // A WhatsApp sender has no Telegram id: the relay names the participant its own control plane linked that person to. Checked here
+  // against the site's own users (never trusted), and never together with a Telegram id: one way to say who, not two.
+  const senderUsername = body.senderUsername === null || body.senderUsername === undefined ? null : body.senderUsername;
+  if (senderUsername !== null && !(typeof senderUsername === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(senderUsername))) return res.status(400).json({ error: 'invalid_sender' });
+  if (sender !== null && senderUsername !== null) return res.status(400).json({ error: 'invalid_sender' });
   const messageKey = body.messageKey;
   if (typeof messageKey !== 'string' || !/^[A-Za-z0-9:_-]{1,120}$/.test(messageKey)) return res.status(400).json({ error: 'invalid_message_key' });
+  // What the sender wrote with the photo. Cleaned by the same rules as the family's other free text (no markup-capable or invisible
+  // characters, capped) and never a reason to lose the photo: text that cannot be cleaned is dropped and the photo is saved without it.
+  if (body.caption !== undefined && body.caption !== null && typeof body.caption !== 'string') return res.status(400).json({ error: 'invalid_caption' });
+  const caption = typeof body.caption === 'string' ? (textRules.cleanText(body.caption, { kind: 'multiline', max: 500 }) || '') : '';
   if (typeof body.data !== 'string' || body.data.length === 0 || body.data.length > Math.ceil(CHAT_PHOTO_MAX_BYTES / 3) * 4 + 8) {
     return res.status(400).json({ error: 'invalid_photo' });
   }
@@ -2208,7 +2217,12 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
   const extension = chatPhotoExtension(bytes);
   if (!extension) return res.status(400).json({ error: 'unsupported_file_type' });
 
-  const participant = sender ? db.prepare('SELECT username FROM users WHERE telegram_id = ? AND removed_at IS NULL').get(sender) : null;
+  const participant = sender
+    ? db.prepare('SELECT username FROM users WHERE telegram_id = ? AND removed_at IS NULL').get(sender)
+    // A secondary organizer's local name (org-<hash>, derived from an internal id) is never attributable by name: it is a guest here.
+    : senderUsername && !controlPlaneAuth.isSecondaryUsername(senderUsername)
+      ? db.prepare('SELECT username FROM users WHERE username = ? AND removed_at IS NULL').get(senderUsername)
+      : null;
   if (!participant && settings.group_photo_autosave !== true) return res.status(403).json({ error: 'guest_requires_autosave' });
   const owner = participant ? participant.username : GUEST_USERNAME;
 
@@ -2226,7 +2240,7 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
     fs.writeFileSync(filePath, bytes, { flag: 'wx' });
     db.transaction(() => {
       db.prepare('INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source, source_ref) VALUES (?,?,?,?,?,?,?,?,?)')
-        .run(id, filename, originalName, phase, '', owner, sentAt, 'chat', messageKey);
+        .run(id, filename, originalName, phase, caption, owner, sentAt, 'chat', messageKey);
       photoLibrary.enqueueUpload(id, phase);
     })();
   } catch (error) {

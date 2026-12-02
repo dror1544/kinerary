@@ -190,6 +190,49 @@ describe('saving a photo', () => {
     });
   });
 
+  test('a WhatsApp sender is named by username: a real participant is attributed, an unknown or removed name is a guest, and never both ways at once', async () => {
+    await withServer(ON, async ({ send, album }) => {
+      const known = await send({ sender: null, senderUsername: 'bob', messageKey: 'wa:1' });
+      assert.equal(known.status, 200, known.text);
+      assert.equal(known.body.photo.username, 'bob');
+      assert.equal(known.body.photo.guest, false);
+      const unknown = await send({ sender: null, senderUsername: 'nobody-here', messageKey: 'wa:2' });
+      assert.equal(unknown.status, 200, unknown.text);
+      assert.equal(unknown.body.photo.guest, true, 'the site checks the name against its own users');
+      const none = await send({ sender: null, senderUsername: null, messageKey: 'wa:3' });
+      assert.equal(none.body.photo.guest, true);
+      assert.equal((await album()).length, 3);
+    });
+  });
+
+  test('a caption is saved with the photo, cleaned; one that cannot be cleaned is dropped and the photo is still saved; a non-string is refused', async () => {
+    await withServer(ON, async ({ send, album }) => {
+      assert.equal((await send({ sender: null, caption: 'Sunset over Petite Venise', messageKey: 'cap:1' })).status, 200);
+      assert.equal((await send({ sender: null, caption: 'zero\u200bwidth <b>x</b>', messageKey: 'cap:2' })).status, 200);
+      assert.equal((await send({ sender: null, caption: '\u200b\u202e', messageKey: 'cap:3' })).status, 200);
+      assert.equal((await send({ sender: null, caption: 'x'.repeat(900), messageKey: 'cap:4' })).status, 200);
+      assert.equal((await send({ sender: null, caption: 12, messageKey: 'cap:5' })).status, 400);
+      assert.equal((await send({ sender: null, caption: { a: 1 }, messageKey: 'cap:6' })).status, 400);
+      const captions = Object.fromEntries((await album()).map((p) => [p.id, p.caption]));
+      const values = Object.values(captions);
+      assert.equal(values.length, 4);
+      assert.ok(values.includes('Sunset over Petite Venise'));
+      assert.ok(values.includes(''), 'text that cleans to nothing is no caption, and the photo is kept');
+      assert.ok(values.every((c) => !/[\u200b\u202e]/.test(c) && c.length <= 500), 'invisible characters gone, capped at 500');
+    });
+  });
+
+  test('a username that is not a username, or sent together with a Telegram id, is refused and writes nothing', async () => {
+    await withServer(ON, async ({ send, album, files }) => {
+      for (const bad of ['../etc', 'a b', 'x'.repeat(65), 12, {}]) {
+        assert.equal((await send({ senderUsername: bad, messageKey: 'wa:9' })).status, 400, JSON.stringify(bad));
+      }
+      assert.equal((await send({ sender: '4242', senderUsername: 'bob', messageKey: 'wa:10' })).status, 400);
+      assert.deepEqual(await album(), []);
+      assert.deepEqual(files(), []);
+    });
+  });
+
   test('AC-10: a sender who is nobody on the trip is "a guest" with no name, saved only while automatic saving is on', async () => {
     await withServer(ON, async ({ send, album, setSettings, files }) => {
       const guest = await send({ sender: '999000111', messageKey: '-100:40' });

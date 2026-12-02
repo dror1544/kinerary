@@ -66,7 +66,7 @@ import { structuredLog } from "../../redaction.js";
 import type { InboundFacts } from "../../analytics/relay-facts.js";
 import { isAddressedToAssistant } from "../addressing.js";
 import { DEFAULT_STRINGS, OutageNoticeLimiter } from "../dispatch.js";
-import { companionGate, type GateDecision, type GateDeps, type GateOutcome, type InboundTurn, type MediaStore } from "../companion-gate.js";
+import { companionGate, type GateDecision, type GateDeps, type GateOutcome, type InboundTurn, type MediaStore, type MomentsPort } from "../companion-gate.js";
 import { GroupContext } from "../group-context.js";
 import type { GroupJudge, JudgeOutcome } from "../group-judge.js";
 import { resolveInbound } from "../normalize.js";
@@ -136,6 +136,8 @@ export interface WhatsAppLoopDeps {
   pendingAttachments?: PendingAttachments;
   groupContext?: GroupContext;
   groupJudge?: GroupJudge;
+  /** Trip photos for the album (trip-moments.ts), the same object the Telegram loop uses. Absent: nothing is saved. */
+  moments?: MomentsPort;
   /** The media plane the gateway fetches re-hosted attachments from. Absent: text only. */
   media?: { store: MediaStore; baseUrl: string; log?: (line: string) => void };
   assistantEvents?: WhatsAppAssistantEvents;
@@ -582,7 +584,8 @@ class WhatsAppEventHandler {
     const remembered = ledger.mediaOf(alias, quotedId);
     // Never stored with a code (see `message`); checked again here so no later change can let one through.
     const rememberedCaption = remembered?.caption !== undefined && extractChatBindingCode(remembered.caption) === null ? remembered.caption : undefined;
-    const repliedToSenderId = quotedBy ?? remembered?.senderId ?? undefined;
+    // The relay's own record of who sent the photo wins over the quoting client's claim, which a modified client could forge.
+    const repliedToSenderId = remembered?.senderId ?? quotedBy ?? undefined;
     return {
       platform: "whatsapp",
       chatId: alias,
@@ -650,6 +653,7 @@ class WhatsAppEventHandler {
       ...(media ? { mediaStore: media.store, mediaBaseUrl: media.baseUrl, ...(media.log ? { mediaLog: media.log } : {}) } : {}),
       pendingAttachments: this.pendingAttachments,
       groupContext: this.groupContext,
+      ...(this.deps.moments ? { moments: this.deps.moments } : {}),
       ...(groupJudge ? { groupJudge } : {}),
       ...(pass.defer ? { deferJudge: true } : {}),
       ...(pass.judgedOutcome !== undefined ? { judgedOutcome: pass.judgedOutcome } : {}),
@@ -696,6 +700,14 @@ class WhatsAppEventHandler {
         // The gate's only `reply` decisions are the "companion is down" lines (pending or unavailable). Sent as plain
         // text, to a private chat or to a group message that addressed the companion, once per chat per window.
         if (decision.analytics) events?.companionUnreachable(alias, decision.analytics);
+        if (decision.relayNotice) {
+          // Relay-owned text from trip photos (trip-moments.ts): the once-only "photos are saved" line to a group, said although
+          // nobody addressed the assistant, and the answers to a save request. Neither is counted against the companion-down
+          // limiter, so a confirmation never uses up the window of a real "companion is down" line.
+          const told = await this.say({ alias, address: m.chatId }, decision.reply.text);
+          this.log(structuredLog(told ? "info" : "warn", "whatsapp.photo_notice", { sent: told }));
+          return;
+        }
         if (turn.chatType !== "dm" && !turn.addressed()) {
           this.log(structuredLog("info", "whatsapp.companion_notice", { sent: false, reason: "not_addressed" }));
           return;

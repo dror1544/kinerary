@@ -34,6 +34,10 @@ export interface SaveJob {
   messageId: string;
   /** The platform's file id: what to download. */
   fileId: string;
+  /** Where the photo was posted. Absent means Telegram, the only platform before WhatsApp's. */
+  platform?: "telegram" | "whatsapp";
+  /** What the sender wrote with the photo, when it was not a message to the assistant. */
+  caption?: string;
   mime: string;
   sender: string | null;
   sentAtMs: number;
@@ -47,7 +51,9 @@ interface QueuedJob extends SaveJob {
 
 export interface PhotoSaverDeps {
   gateway: TripPhotoGateway;
-  fetchAttachment(fileId: string, maxBytes: number): Promise<{ bytes: Buffer; mime?: string } | null>;
+  fetchAttachment(fileId: string, maxBytes: number, job: SaveJob): Promise<{ bytes: Buffer; mime?: string } | null>;
+  /** Who the site should attribute a job's photo to, when the platform's own id is not a Telegram id. Absent: `job.sender` as it is. */
+  senderOf?(job: SaveJob): Promise<{ sender: string | null; senderUsername?: string | null }>;
   /** Called once per photo that the site now has (saved or already there). */
   onSaved(job: SaveJob, outcome: Extract<SaveOutcome, { kind: "saved" }>): void | Promise<void>;
   log: (line: string) => void;
@@ -145,12 +151,15 @@ export class PhotoSaver {
     }
     let outcome: SaveOutcome | { kind: "unreachable"; reason: string };
     try {
-      const file = await this.deps.fetchAttachment(job.fileId, PHOTO_MAX_BYTES);
+      const file = await this.deps.fetchAttachment(job.fileId, PHOTO_MAX_BYTES, job);
       if (!file) {
         outcome = { kind: "unreachable", reason: "DOWNLOAD_FAILED" };
       } else {
+        const who = this.deps.senderOf ? await this.deps.senderOf(job) : { sender: job.sender };
         const photo: PhotoToSave = {
-          sender: job.sender,
+          sender: who.sender,
+          ...(who.senderUsername ? { senderUsername: who.senderUsername } : {}),
+          ...(job.caption ? { caption: job.caption } : {}),
           messageKey: `${job.chatId}:${job.messageId}`,
           mode: job.mode,
           sentAtMs: job.sentAtMs,

@@ -57,6 +57,8 @@ import { startAssistantEventsPurge } from "../analytics/purge-schedule.js";
 import { organizerDocumentRouteFromEnv } from "../document-correction.js";
 import { groupJudgeFromEnv } from "./group-judge.js";
 import { OutageNoticeLimiter } from "./dispatch.js";
+import { resolveWhatsAppPerson } from "../chat-binding-codes.js";
+import { fetchWhatsAppPhoto } from "./whatsapp/photo-fetch.js";
 import { startWhatsAppLoop } from "./whatsapp/poller.js";
 import { WhatsAppConfigError, createWhatsAppTransport, whatsappRuntimeConfig, type WhatsAppRuntimeConfig, type WhatsAppTransport } from "./whatsapp/runtime.js";
 import { GroupContext } from "./group-context.js";
@@ -691,7 +693,11 @@ async function main(): Promise<void> {
         gateway: new HttpTripPhotoGateway({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, exchangeKey: runtime.tripPhotos.exchangeKey, log }),
         groupContext,
         resolvePerson: (tripId, senderId) => resolveTripPerson(db, tripId, senderId),
-        fetchAttachment: (ref, maxBytes) => runtime.telegram.fetchFile(ref, maxBytes),
+        ...(whatsapp ? { resolveWhatsAppPerson: (tripId: string, senderId: string) => resolveWhatsAppPerson(db, tripId, senderId) } : {}),
+        fetchAttachment: async (ref, maxBytes, job) => {
+          if (job.platform !== "whatsapp") return runtime.telegram.fetchFile(ref, maxBytes);
+          return whatsapp ? fetchWhatsAppPhoto(db, whatsapp.client, job, ref, maxBytes) : null;
+        },
         pushInbound: (event, turn) => connector.pushInbound(event, turn),
         botUsername: () => runtime.botIdentity?.username,
         log,
@@ -738,6 +744,7 @@ async function main(): Promise<void> {
         codeLimiter: whatsapp.codeLimiter,
         log,
         media: { store: mediaStore, baseUrl: mediaBaseUrl, log },
+        ...(moments ? { moments } : {}),
         ...(groupJudge ? { groupJudge } : {}),
         ...(assistantEvents ? { assistantEvents } : {}),
         outageNotices: new OutageNoticeLimiter(),
