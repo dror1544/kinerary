@@ -22,7 +22,7 @@ import { HELD_PHOTO_WINDOW_MS } from "../src/relay/held-photos.js";
 import { MEDIA_TTL_MS } from "../src/relay/media-store.js";
 import { BURST_MAX_WAIT_MS, BURST_QUIET_MS } from "../src/relay/photo-burst.js";
 import { photoText } from "../src/relay/photo-copy.js";
-import { SAVER_RETRY_BASE_MS } from "../src/relay/photo-saver.js";
+import { SAVER_RETRY_BASE_MS, siteMessageKey } from "../src/relay/photo-saver.js";
 import type { WireMessageEvent } from "../src/relay/protocol.js";
 import { SILENCE_SENTINEL } from "../src/relay/stay-silent.js";
 import { TripMoments, type MomentsConfig } from "../src/relay/trip-moments.js";
@@ -1167,7 +1167,8 @@ describe("WhatsApp groups: photos go to the album as Telegram's do (2026-12-02),
     const photo = h.site.saved[0]!.photo;
     assert.equal(photo.sender, null, "a WhatsApp sender is never sent as a Telegram id");
     assert.equal(photo.senderUsername, "dana");
-    assert.equal(photo.messageKey, `${WA_GROUP}:m1`);
+    assert.equal(photo.messageKey, siteMessageKey(WA_GROUP, "m1"));
+    assert.match(photo.messageKey, /^[A-Za-z0-9:_-]{1,120}$/, "a key the site accepts: the `@` of a WhatsApp alias is not one");
   });
 
   test("a sender with no link is saved with nobody's name: the site files them as a guest", async () => {
@@ -1264,5 +1265,23 @@ describe("the words sent with a photo are saved with it", () => {
     await h.gate(photoTurn("c4", { at: T0 - 1000, caption: "@KinneryBot save this", text: "@KinneryBot save this" }));
     await h.settle();
     for (const saved of h.site.saved) assert.equal(saved.photo.caption, undefined);
+  });
+});
+
+describe("the site's idempotency key for a photo (a WhatsApp alias carries an @ the site refuses)", () => {
+  const SITE = /^[A-Za-z0-9:_-]{1,120}$/;
+  test("a Telegram key is sent exactly as before", () => {
+    assert.equal(siteMessageKey("-1004100001", "5001"), "-1004100001:5001");
+  });
+  test("a WhatsApp alias, a private alias and an odd or very long message id all give a key the site accepts, the same each time", () => {
+    const group = `wa_${"a".repeat(32)}@g`;
+    const priv = `wa_${"b".repeat(32)}@p`;
+    for (const [chat, id] of [[group, "3EB0ABCDEF0123456789"], [priv, "ABC.def+xyz"], [group, "x".repeat(200)]] as const) {
+      const key = siteMessageKey(chat, id);
+      assert.match(key, SITE, `${chat.slice(-3)} ${id.slice(0, 12)}`);
+      assert.equal(siteMessageKey(chat, id), key, "stable");
+    }
+    assert.notEqual(siteMessageKey(group, "ID1"), siteMessageKey(priv, "ID1"), "two chats never share a key");
+    assert.notEqual(siteMessageKey(group, "x".repeat(200)), siteMessageKey(group, "x".repeat(201)), "two long ids stay apart");
   });
 });

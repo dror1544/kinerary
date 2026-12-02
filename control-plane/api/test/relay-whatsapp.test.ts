@@ -454,7 +454,8 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
       await waitFor(() => calls.length >= 1, 6000, "photo saved");
       assert.equal(calls[0]!.sender, null, "never a Telegram id");
       assert.equal(calls[0]!.senderUsername, "dana", "the participant the person link names");
-      assert.equal(calls[0]!.messageKey, `${alias.group(NEW_GROUP)}:WAPIC1`);
+      assert.match(calls[0]!.messageKey, /^[A-Za-z0-9:_-]{1,120}$/, "a key the site accepts (its route refuses an @)");
+      assert.ok(calls[0]!.messageKey.endsWith(":WAPIC1"));
       assert.equal(calls[0]!.bytes, jpeg.length, "the bytes came through the bridge's media route");
       assert.equal(sends(relay).filter((s) => s.chatId === NEW_GROUP).length, 1, "the group is told once that photos are saved, though nobody addressed the assistant");
       assert.equal(gateway.inbound().length, 0, "nothing goes to the companion");
