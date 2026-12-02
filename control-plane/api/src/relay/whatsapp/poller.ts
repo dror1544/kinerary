@@ -46,6 +46,7 @@
  * the `wa_` alias through its own WhatsApp id canonicaliser, which raises and drops the
  * relay socket. The relay alone knows a chat is WhatsApp, from the binding row.
  */
+import { formatLocationText } from "../location.js";
 import type pg from "pg";
 import { parseInbound } from "../../chat-router.js";
 import {
@@ -481,7 +482,7 @@ class WhatsAppEventHandler {
     const ownName = assistantNames.map((n) => n.trim()).find(Boolean) ?? "the assistant";
 
     // 3. Mentions, before the text is used for anything.
-    const text = rewriteMentions(m.text, m.mentionedIds, this.ownIds, ownName);
+    const text = rewriteMentions(m.text || (m.location ? formatLocationText(m.location) : ""), m.mentionedIds, this.ownIds, ownName);
     // A quoted text that holds a code is not carried at all (#655 review, F1): a code travels nowhere but the code path.
     const quotedRaw = m.quotedText === undefined ? undefined : rewriteMentions(m.quotedText, m.mentionedIds, this.ownIds, ownName);
     const quotedText = quotedRaw !== undefined && extractChatBindingCode(quotedRaw) === null ? quotedRaw : undefined;

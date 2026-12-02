@@ -16,6 +16,7 @@
  *      an unrouted turn must not reach some default profile, because on a
  *      shared bot "the default profile" is another organizer's trip.
  */
+import { formatLocationText } from "./location.js";
 import type pg from "pg";
 import { resolveChatRoute, type ChatRoute } from "../chat-router.js";
 import type { MediaKind } from "./media-store.js";
@@ -59,6 +60,9 @@ export interface TelegramMessage {
    * and trip photos treats each as the photo it is (an album is every photo saved); the field is here so a test can say it.
    */
   media_group_id?: string;
+  /** A shared pin. A venue carries one too, with the place's title and address. */
+  location?: { latitude?: number; longitude?: number; live_period?: number };
+  venue?: { location?: { latitude?: number; longitude?: number }; title?: string; address?: string };
   voice?: { file_id?: string; mime_type?: string };
   audio?: { file_id?: string; mime_type?: string; file_name?: string };
   video?: { file_id?: string; mime_type?: string; file_name?: string };
@@ -417,6 +421,18 @@ export async function resolveInbound(
  * caller re-hosts it with `attachMedia` only after that gate has passed. Doing
  * it here fetched every photo a family shared in its group, then dropped it.
  */
+function telegramLocationText(message: TelegramMessage): string | null {
+  const at = message.venue?.location ?? message.location;
+  if (typeof at?.latitude !== "number" || typeof at.longitude !== "number") return null;
+  return formatLocationText({
+    latitude: at.latitude,
+    longitude: at.longitude,
+    ...(message.venue?.title ? { name: message.venue.title } : {}),
+    ...(message.venue?.address ? { address: message.venue.address } : {}),
+    live: typeof message.location?.live_period === "number",
+  });
+}
+
 export async function normalizeUpdate(
   db: pg.Pool,
   update: TelegramUpdate,
@@ -435,7 +451,10 @@ export async function normalizeUpdate(
   // echoing our own output back into the agent is a loop, not a conversation.
   if (message.from?.is_bot) return { kind: "dropped", reason: "FROM_BOT" };
 
-  const text = message.text ?? message.caption ?? "";
+  const typed = message.text ?? message.caption ?? "";
+  const pin = telegramLocationText(message);
+  // A pin is a turn of its own: the companion is told where the person is, and acts on it or on what they send next.
+  const text = typed.trim() ? typed : pin ?? typed;
   const attachment = describeAttachment(message);
 
   // An attachment with no caption is a real turn, not an empty one. Dropping

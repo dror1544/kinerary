@@ -145,6 +145,22 @@ test("media: metadata only, nothing is downloaded until /media is asked for", as
   assert.equal(downloads, 0);
 });
 
+test("a shared pin is delivered with its coordinates and label; a live location is flagged; a bad pair is no location", async () => {
+  const { bridge, sock } = await startBridge();
+  const pin = privateText({ id: "PIN1" });
+  pin.message = { locationMessage: { degreesLatitude: 48.0794, degreesLongitude: 7.3585, name: "Hotel Colmar", address: "1 Rue X" } };
+  const live = privateText({ id: "PIN2" });
+  live.message = { liveLocationMessage: { degreesLatitude: 48.1, degreesLongitude: 7.4 } };
+  const bad = privateText({ id: "PIN3" });
+  bad.message = { locationMessage: { degreesLatitude: 999, degreesLongitude: 7.4 } };
+  await sock.emit("messages.upsert", upsertOf([pin, live, bad]));
+  const out = await events(bridge);
+  assert.equal(out.length, 2, "the out-of-range pin is skipped");
+  assert.deepEqual(out[0].location, { latitude: 48.0794, longitude: 7.3585, live: false, name: "Hotel Colmar", address: "1 Rue X" });
+  assert.equal(out[0].text, "");
+  assert.deepEqual(out[1].location, { latitude: 48.1, longitude: 7.4, live: true });
+});
+
 test("the number's own messages are delivered flagged; the echo of its own /send is not delivered", async () => {
   const { bridge, sock } = await startBridge();
   const typedOnPhone = groupText({ id: "OWN1", text: "typed on the phone" });

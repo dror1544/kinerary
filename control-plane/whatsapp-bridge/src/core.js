@@ -10,7 +10,7 @@
  * Adapted from the MIT-licensed Hermes Agent bridge (see NOTICE.md): the send
  * queue (one sendMessage at a time on a socket), the reconnect scheduler, the
  * guarded version fetch and the bounded message store come from there. What it
- * does not carry: the allow-lists, the reply prefix, polls, locations, media
+ * does not carry: the allow-lists, the reply prefix, polls, live-location tracking, media
  * caches, the owner-message gate, and every `console.log` that named an id.
  */
 import { createIdResolver, idKind, isGroupId, isMessageId, normalizeId } from "./ids.js";

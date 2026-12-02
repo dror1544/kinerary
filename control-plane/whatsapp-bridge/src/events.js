@@ -45,7 +45,7 @@ export function expirationOf(message) {
     const seconds = Number(proto.ephemeralExpiration?.toString?.() ?? proto.ephemeralExpiration ?? 0);
     return Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
   }
-  if (!textOf(content) && !mediaOf(content)) return undefined;
+  if (!textOf(content) && !mediaOf(content) && !locationOf(content)) return undefined;
   const seconds = Number(contextOf(content).expiration ?? 0);
   return Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
 }
@@ -66,6 +66,23 @@ function textOf(content) {
     if (typeof caption === "string" && caption) return caption;
   }
   return "";
+}
+
+/**
+ * A shared pin (`locationMessage`) or a live location's opening pin (`liveLocationMessage`). Only the coordinates
+ * and the place's own label travel; a malformed or out-of-range pair is no location at all.
+ */
+function locationOf(content) {
+  const item = content.locationMessage ?? content.liveLocationMessage;
+  if (!item) return undefined;
+  const latitude = Number(item.degreesLatitude);
+  const longitude = Number(item.degreesLongitude);
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return undefined;
+  if (Math.abs(latitude) > 90 || Math.abs(longitude) > 180) return undefined;
+  const out = { latitude, longitude, live: Boolean(content.liveLocationMessage) };
+  if (typeof item.name === "string" && item.name.trim()) out.name = item.name.trim().slice(0, 200);
+  if (typeof item.address === "string" && item.address.trim()) out.address = item.address.trim().slice(0, 300);
+  return out;
 }
 
 const MEDIA = [
@@ -127,7 +144,8 @@ export async function extractMessage(msg, { resolver, own }) {
   const content = unwrap(msg.message);
   const text = textOf(content);
   const media = mediaOf(content);
-  if (!text && !media) return { skip: "no_content" };
+  const location = locationOf(content);
+  if (!text && !media && !location) return { skip: "no_content" };
 
   const fromMe = key.fromMe === true;
   const ownLid = own.lid;
@@ -191,6 +209,7 @@ export async function extractMessage(msg, { resolver, own }) {
     if (quotedText) event.quotedText = quotedText;
   }
   if (media) event.media = media;
+  if (location) event.location = location;
   return { event };
 }
 

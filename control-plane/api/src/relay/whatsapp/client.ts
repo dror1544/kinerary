@@ -56,6 +56,14 @@ const mediaSchema = z.object({
   filename: z.string().max(500),
 });
 
+const locationSchema = z.object({
+  latitude: z.number().min(-90).max(90),
+  longitude: z.number().min(-180).max(180),
+  live: z.boolean().optional(),
+  name: z.string().max(200).optional(),
+  address: z.string().max(300).optional(),
+});
+
 const messageEvent = z.object({
   type: z.literal("message"),
   seq: z.number().int().positive(),
@@ -74,6 +82,7 @@ const messageEvent = z.object({
   quotedText: text.optional(),
   mentionedIds: z.array(personId).max(100),
   media: mediaSchema.optional(),
+  location: locationSchema.optional(),
 });
 
 const addedEvent = z.object({
