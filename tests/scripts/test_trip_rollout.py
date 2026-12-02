@@ -222,7 +222,7 @@ env["KINERARY_YAML_PYTHON"] = os.environ["RIG_YAML_PYTHON"]
 env["KINERARY_TRUSTED_INTERPRETER_UIDS"] = os.environ["RIG_TRUSTED_UIDS"]
 import json
 tree = os.environ.get("KINERARY_RELEASE_TREE", "")
-open(os.path.join(os.environ["FAKE_DIR"], "companion-env.log"), "a").write(json.dumps({"kind": sys.argv[1], "env": sorted(os.environ), "tree": tree, "tree_owned": bool(tree) and os.path.isdir(tree) and os.stat(tree).st_uid == os.getuid()}) + "\n")
+open(os.path.join(os.environ["FAKE_DIR"], "companion-env.log"), "a").write(json.dumps({"kind": sys.argv[1], "env": sorted(os.environ), "args": sys.argv[2:], "tree": tree, "tree_owned": bool(tree) and os.path.isdir(tree) and os.stat(tree).st_uid == os.getuid()}) + "\n")
 script = {"install": "companion-install-host.sh", "refresh": "companion-refresh-prompts.sh"}[sys.argv[1]]
 os.execvpe("bash", ["bash", os.path.join(os.environ["RIG_REPO"], "scripts", script)] + sys.argv[2:], env)
 '''
@@ -2028,6 +2028,12 @@ class CompanionStep(DatabaseCase):
             self.assertTrue(c["tree_owned"], "the copy existed and the installer's user owned it when the installer ran")
             self.assertFalse(os.path.exists(os.path.dirname(c["tree"])), "the copy is removed when the call ends")
         self.assertIn("RELEASE-MARK-v2", self.soul(slug), "the installer rendered from the copy")
+        # The prompt refresh is handed a path inside the release tree (--expect-tools-from) and reads it as the installer's
+        # user too: it must be inside the owned copy, or it fails on a root-owned /tmp directory.
+        for c in [c for c in self.rig.log("companion-env.log") if c["kind"] == "refresh"]:
+            source = c["args"][c["args"].index("--expect-tools-from") + 1]
+            self.assertIn("/companion-tree-", source, "the refresh reads the bridge source from the owned copy")
+            self.assertTrue(source.endswith("/mcp/mcp.js"))
 
     def test_a_tree_owner_that_is_not_a_user_fails_the_companion_step_and_says_so(self):
         slug = self.rig.trip("a", companion=True)
