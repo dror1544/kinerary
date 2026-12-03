@@ -66,7 +66,10 @@ const TYPING_MAX_SECONDS = 10;
 const REQUEST_ID_MAX = 64;
 // relay_state moves the relay may make. Anything else is refused, in particular unanswered -> pending: that row sits below the
 // relay's cursor (it would never be pulled again) and its age would expire it at the next sweep.
-const STATE_MOVES = { delivered: ['answered', 'unanswered'], pending: ['expired'] };
+// `unanswered -> answered` is allowed because a SLOW answer is still an answer: the relay marks a turn unanswered after two minutes of silence
+// to free the room, and the companion's reply that arrives later (a long tool run, a cold start) must not leave the organizer's strip saying
+// it never answered.
+const STATE_MOVES = { delivered: ['answered', 'unanswered'], unanswered: ['answered'], pending: ['expired'] };
 const RELAY_STATES = ['pending', 'delivered', 'answered', 'unanswered', 'expired', 'local'];
 
 
@@ -810,8 +813,8 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
         const seq = db.prepare(`INSERT INTO chat_messages (author_kind, author, text, blocks, addressed, audience, client_nonce, relay_state, created_at)
           VALUES ('companion', NULL, @text, @blocks, 1, 'all', @id, 'local', @createdAt)`)
           .run({ text: parsed.text, blocks: blocksJson, id, createdAt: new Date().toISOString() }).lastInsertRowid;
-        if (target && target.relay_state === 'delivered') {
-          db.prepare("UPDATE chat_messages SET relay_state = 'answered' WHERE seq = ? AND relay_state = 'delivered'").run(replyTo);
+        if (target && (target.relay_state === 'delivered' || target.relay_state === 'unanswered')) {
+          db.prepare("UPDATE chat_messages SET relay_state = 'answered' WHERE seq = ? AND relay_state IN ('delivered', 'unanswered')").run(replyTo);
         }
         return { seq: Number(seq) };
       })();

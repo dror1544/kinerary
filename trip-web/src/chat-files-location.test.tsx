@@ -330,7 +330,7 @@ describe("S11: the phone's location (AC-38, AC-39)", () => {
     fireEvent.click(locationSwitch()!);
     await waitFor(() => expect(locationSwitch()).toHaveAttribute("aria-checked", "true"));
     const asked = geo.calls.length;
-    fireEvent.click(within(dock()).getByRole("switch", { name: "Ask companion" }));
+    fireEvent.click(within(dock()).getByRole("switch", { name: "Ask the companion" }));
     write("lunch at one?");
     send();
     await waitFor(() => expect(posts(server)).toHaveLength(1));
@@ -409,7 +409,8 @@ describe("S11: the phone's location (AC-38, AC-39)", () => {
     localStorage.setItem("tripLang", "he");
     renderTrip();
     fireEvent.click(await screen.findByRole("button", { name: /^צ'אט הטיול/ }));
-    expect(locationSwitch()).toHaveTextContent("לאפשר לעוזר להשתמש במיקום שלי");
+    expect(locationSwitch()).toHaveAccessibleName("לאפשר לעוזר להשתמש במיקום שלי");
+    expect(locationSwitch()!.textContent).toBe(""); // an icon, no words: the message line keeps the room
   });
 });
 
