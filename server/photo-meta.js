@@ -10,6 +10,7 @@
 // Pure functions and an injected `fetch`: nothing here touches the database, the file system or the clock but through its arguments.
 'use strict';
 const crypto = require('crypto');
+const textRules = require('./text-rules');
 
 const sha256 = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
 
@@ -151,7 +152,7 @@ function createPlaceLookup({ fetchImpl = globalThis.fetch, baseUrl = 'https://no
     if (!address || typeof address !== 'object') return null;
     for (const key of CITY_KEYS) {
       const value = address[key];
-      if (typeof value === 'string' && value.trim()) return value.trim().replace(/[\u0000-\u001f\u007f<>​-‏‪-‮⁦-⁩﻿]/g, '').slice(0, 80) || null;
+      if (typeof value === 'string' && value.trim()) return textRules.cleanText(value.replace(/[<>]/g, ''), { kind: 'line', max: 80 });
     }
     return null;
   }

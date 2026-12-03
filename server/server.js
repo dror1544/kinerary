@@ -2113,7 +2113,7 @@ app.post('/api/photos/upload', authRequired, photoUpload.single('photo'), async 
   // add_photo after the site already took it, a retry, a second phone) is not saved twice: the photo already there is the answer.
   let meta = {};
   try { meta = readPhotoMeta(fs.readFileSync(req.file.path)); } catch { /* an unreadable file is saved without them */ }
-  const sameBytes = meta.sha256 ? photoWithSameBytes(meta.sha256) : null;
+  const sameBytes = meta.sha256 ? photoWithSameBytes(meta.sha256, req.user.isAgent ? null : req.user.username) : null;
   if (sameBytes) {
     try { fs.unlinkSync(req.file.path); } catch {}
     return res.json({ ok: true, duplicate: true, photo: photoJson(sameBytes) });
@@ -2289,7 +2289,10 @@ function notePhotoPlace(id, lat, lng) {
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
   placeLookup(lat, lng).then((name) => { if (name) db.prepare('UPDATE photos SET place = ? WHERE id = ? AND place IS NULL').run(name, id); }).catch(() => {});
 }
-const photoWithSameBytes = (sha) => db.prepare('SELECT * FROM photos WHERE content_sha256 = ? ORDER BY uploaded_at LIMIT 1').get(sha);
+// With `username` only that person's own copy counts: one member's upload never swallows another's (their caption, album and delete right).
+const photoWithSameBytes = (sha, username) => (username
+  ? db.prepare('SELECT * FROM photos WHERE content_sha256 = ? AND username = ? ORDER BY uploaded_at LIMIT 1').get(sha, username)
+  : db.prepare('SELECT * FROM photos WHERE content_sha256 = ? ORDER BY uploaded_at LIMIT 1').get(sha));
 
 // Photos saved before this existed have no point, day, hash or place: read their files once, in the background, a little after boot,
 // and name the places a second apart. A photo whose file is gone or unreadable is marked checked and left as it is.
@@ -2348,10 +2351,11 @@ function savePhotosFromWebChat({ username, text, addressed, createdAt, files, lo
       const extension = chatPhotoExtension(bytes); // sniffed from the bytes, as for every chat photo: a PDF or a video is not one
       if (!extension) continue;
       const meta = readPhotoMeta(bytes);
-      if (photoWithSameBytes(meta.sha256)) continue; // the companion, a retry or another chat already put this very image in the album
+      if (photoWithSameBytes(meta.sha256, username)) continue; // the companion, a retry or another chat already put this very image in the album
       // The photo's own GPS beats the point the member shared with the message, which beats the day.
-      const point = Number.isFinite(meta.lat) ? { lat: meta.lat, lng: meta.lng } : where;
-      const phase = stopForPhoto({ ...(point || {}), takenDay: plausibleDay(meta.takenDay), fallbackMs: sentMs });
+      // Only the photo's own point is stored or named: the point shared with a message is for the companion alone (chat_locations).
+      const own = Number.isFinite(meta.lat) ? { lat: meta.lat, lng: meta.lng } : null;
+      const phase = stopForPhoto({ ...(own || where || {}), takenDay: plausibleDay(meta.takenDay), fallbackMs: sentMs });
       const filename = `${Date.now()}-${Math.random().toString(36).slice(2)}${extension}`;
       const filePath = path.join(UPLOADS_DIR, filename);
       const originalName = `chat-photo${extension}`;
@@ -2360,7 +2364,7 @@ function savePhotosFromWebChat({ username, text, addressed, createdAt, files, lo
       try {
         db.transaction(() => {
           db.prepare('INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source, source_ref, lat, lng, taken_at, content_sha256, exif_checked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-            .run(id, filename, originalName, phase, first ? caption : '', username, sentAt, 'chat', messageKey, point ? point.lat : null, point ? point.lng : null, meta.takenAt || null, meta.sha256, sentAt);
+            .run(id, filename, originalName, phase, first ? caption : '', username, sentAt, 'chat', messageKey, own ? own.lat : null, own ? own.lng : null, meta.takenAt || null, meta.sha256, sentAt);
           photoLibrary.enqueueUpload(id, phase);
         })();
       } catch (error) {
@@ -2368,7 +2372,7 @@ function savePhotosFromWebChat({ username, text, addressed, createdAt, files, lo
         throw error;
       }
       first = false;
-      notePhotoPlace(id, point ? point.lat : NaN, point ? point.lng : NaN);
+      notePhotoPlace(id, own ? own.lat : NaN, own ? own.lng : NaN);
       pushPhotoToImmich({ filePath, originalName, mime: { '.jpg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp', '.heic': 'image/heic' }[extension], size: bytes.length, id, phase, now: sentAt });
     } catch (error) {
       console.error(`chat_photo.web_save_failed: ${error && error.code ? error.code : 'unknown'}`);
@@ -2441,8 +2445,6 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
   if (!extension) return res.status(400).json({ error: 'unsupported_file_type' });
   // The same image again (another group, a forward, the companion's own add_photo): the photo already in the album is the answer.
   const meta = readPhotoMeta(bytes);
-  const sameBytes = photoWithSameBytes(meta.sha256);
-  if (sameBytes) return res.json({ ok: true, duplicate: true, photo: { id: sameBytes.id, phase: sameBytes.phase, username: sameBytes.username, guest: sameBytes.username === GUEST_USERNAME } });
 
   const participant = sender
     ? db.prepare('SELECT username FROM users WHERE telegram_id = ? AND removed_at IS NULL').get(sender)
@@ -2463,6 +2465,8 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
   if (lapsed) db.prepare('UPDATE whatsapp_senders SET username = NULL, assigned_by = NULL, assigned_at = NULL WHERE sender_ref = ?').run(senderRef);
   if (!credited && settings.group_photo_autosave !== true) return res.status(403).json({ error: 'guest_requires_autosave' });
   const owner = credited ? credited.username : GUEST_USERNAME;
+  const sameBytes = photoWithSameBytes(meta.sha256, owner);
+  if (sameBytes) return res.json({ ok: true, duplicate: true, photo: { id: sameBytes.id, phase: sameBytes.phase, username: sameBytes.username, guest: sameBytes.username === GUEST_USERNAME } });
 
   // When it was sent decides the day, and the day decides the stop; a trip with no stop on that day files it as 'general'.
   const parsedSent = typeof body.sentAt === 'string' ? Date.parse(body.sentAt) : NaN;

@@ -709,7 +709,7 @@ describe('web chat photos reach the trip album', () => {
         for (const row of d.prepare('SELECT phase, lat, lng, source_ref FROM photos ORDER BY uploaded_at').all()) byCaption[row.source_ref] = row;
         const rows = d.prepare('SELECT phase, lat, lng FROM photos ORDER BY rowid').all();
         assert.equal(rows[0].phase, 'ny', 'the nearest stop with coordinates, within 60 km');
-        assert.ok(Math.abs(rows[0].lat - 40.72) < 0.01 && Math.abs(rows[0].lng + 74.0) < 0.01, 'the fix is kept on the photo');
+        assert.equal(rows[0].lat, null, 'the point shared with a message is for the companion alone: it is not kept on the photo');
         assert.notEqual(rows[1].phase, 'ny', 'a fix that is near no stop falls back to the day');
       } finally { d.close(); }
       assert.ok(!JSON.stringify(album).includes('"lat"') && !JSON.stringify(album).includes('"lng"'));
@@ -788,9 +788,9 @@ describe('a photo says where it was taken, and the same image is saved once', ()
         const image = jpegWith(STRASBOURG);
         const a = await t.upload('bob', image, 'a.jpg', 'image/jpeg');
         assert.equal((await t.say('bob', { text: 'One', attachments: [a.body.id], addressed: false })).status, 201);
-        const again = await t.upload('eve', image, 'same.jpg', 'image/jpeg');
-        assert.equal((await t.say('eve', { text: 'Same picture', attachments: [again.body.id], addressed: false })).status, 201);
-        assert.equal((await photosOf(t)).length, 1, 'the same bytes, whoever sends them, are one photo');
+        const again = await t.upload('bob', image, 'same.jpg', 'image/jpeg');
+        assert.equal((await t.say('bob', { text: 'Same picture', attachments: [again.body.id], addressed: false })).status, 201);
+        assert.equal((await photosOf(t)).length, 1, 'the same bytes from the same person are one photo');
 
         // The companion's add_photo (the agent key, multipart to the upload route) after the site already took it.
         const agent = { 'X-API-Key': AGENT_KEY };
@@ -809,6 +809,25 @@ describe('a photo says where it was taken, and the same image is saved once', ()
         assert.equal(fresh.status, 200, fresh.text);
         assert.notEqual(fresh.body.duplicate, true);
         assert.equal((await photosOf(t)).length, 2);
+      }, { env: { PLACE_LOOKUP_URL: service.url, PLACE_LOOKUP_GAP_MS: '0' } });
+    });
+  });
+
+  test("one member's upload of an image never swallows another member's copy; a place name keeps no invisible characters", async () => {
+    await withPlaceService(() => ({ address: { city: 'Stras\u2060bo\u200burg\u2800' } }), async (service) => {
+      await withServer(ON, async (t) => {
+        const image = jpegWith(STRASBOURG);
+        for (const who of ['bob', 'eve']) {
+          const form = new FormData();
+          form.append('photo', new Blob([image], { type: 'image/jpeg' }), 'x.jpg');
+          const res = await t.raw(t.as(who), '/api/photos/upload', { method: 'POST', body: form });
+          assert.equal(res.status, 200, res.text);
+          assert.notEqual(res.body.duplicate, true, `${who} keeps their own copy`);
+        }
+        assert.equal((await photosOf(t)).length, 2);
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        const places = (await photosOf(t)).map((photo) => photo.place);
+        assert.ok(places.every((place) => place === null || place === 'Strasbourg'), JSON.stringify(places));
       }, { env: { PLACE_LOOKUP_URL: service.url, PLACE_LOOKUP_GAP_MS: '0' } });
     });
   });
@@ -837,10 +856,12 @@ describe('a photo says where it was taken, and the same image is saved once', ()
       const up = await t.upload('bob', image, 'x.jpg', 'image/jpeg');
       await t.say('bob', { text: 'First', attachments: [up.body.id], addressed: false });
       const body = { tripId: TRIP_ID, sender: null, messageKey: 'wa_x-g:SAME1', mode: 'auto', sentAt: new Date().toISOString(), mime: 'image/jpeg', data: image.toString('base64') };
-      const res = await t.raw(t.internal({ trip: null }), '/api/internal/control-plane/photos', { method: 'POST', body: JSON.stringify(body) });
+      const first = await t.raw(t.internal({ trip: null }), '/api/internal/control-plane/photos', { method: 'POST', body: JSON.stringify(body) });
+      assert.equal(first.status, 200, first.text);
+      const res = await t.raw(t.internal({ trip: null }), '/api/internal/control-plane/photos', { method: 'POST', body: JSON.stringify({ ...body, messageKey: 'wa_x-g:SAME2' }) });
       assert.equal(res.status, 200, res.text);
       assert.equal(res.body.duplicate, true);
-      assert.equal((await photosOf(t)).length, 1);
+      assert.equal((await photosOf(t)).length, 2, "bob's own upload, and the one group photo");
     }, { env: { PLACE_LOOKUP: 'off' } });
   });
 
