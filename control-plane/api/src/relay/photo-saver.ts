@@ -14,6 +14,7 @@
  *
  * Each save is idempotent on the site (chat id + message id), so a timeout followed by a retry cannot save a photo twice.
  */
+import { createHash } from "node:crypto";
 import { structuredLog } from "../redaction.js";
 import { MEDIA_TTL_MS } from "./media-store.js";
 import type { PhotoToSave, SaveOutcome, TripPhotoGateway } from "./trip-photo-gateway.js";
@@ -23,6 +24,25 @@ export const PHOTO_MAX_BYTES = 20 * 1024 * 1024;
 export const SAVER_QUEUE_MAX = 200;
 export const SAVER_RETRY_BASE_MS = 30_000;
 export const SAVER_RETRY_MAX_MS = 10 * 60_000;
+
+/** What the site accepts as a photo's idempotency key (server/server.js, the internal photos route). */
+const SITE_MESSAGE_KEY = /^[A-Za-z0-9:_-]{1,120}$/;
+
+/**
+ * The site's idempotency key for one photo: the chat and the message, in the characters the site accepts. A Telegram key
+ * (`-1004100001:5001`) already is one and is sent as it always was. A WhatsApp chat alias carries an `@` (`wa_<hex>@g`) that the
+ * site refuses with 400, so the unsafe characters are replaced, and a message id too long to fit is replaced by its hash. The
+ * same photo always gives the same key, which is all the site needs it for.
+ */
+export function siteMessageKey(chatId: string, messageId: string): string {
+  const plain = `${chatId}:${messageId}`;
+  if (SITE_MESSAGE_KEY.test(plain)) return plain;
+  const chat = chatId.replace(/[^A-Za-z0-9_-]/g, "-");
+  const id = messageId.replace(/[^A-Za-z0-9_-]/g, "_");
+  const key = `${chat}:${id}`;
+  if (SITE_MESSAGE_KEY.test(key)) return key;
+  return `${chat}:h${createHash("sha256").update(messageId).digest("hex").slice(0, 32)}`.slice(0, 120);
+}
 
 export interface SaveJob {
   tripId: string;
@@ -160,7 +180,7 @@ export class PhotoSaver {
           sender: who.sender,
           ...(who.senderUsername ? { senderUsername: who.senderUsername } : {}),
           ...(job.caption ? { caption: job.caption } : {}),
-          messageKey: `${job.chatId}:${job.messageId}`,
+          messageKey: siteMessageKey(job.chatId, job.messageId),
           mode: job.mode,
           sentAtMs: job.sentAtMs,
           mime: file.mime || job.mime,
