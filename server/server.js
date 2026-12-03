@@ -502,7 +502,7 @@ try { db.exec('ALTER TABLE photos ADD COLUMN sender_ref TEXT'); } catch (err) {
 }
 // Where a photo was taken, when the member shared their location with the message that carried it (web chat photos): kept on the photo
 // for the memory album later, and NEVER in any member route (GET /api/photos names its fields).
-for (const column of ['lat REAL', 'lng REAL', 'taken_at TEXT', 'place TEXT', 'content_sha256 TEXT', 'exif_checked_at TEXT']) {
+for (const column of ['lat REAL', 'lng REAL', 'taken_at TEXT', 'place TEXT', 'content_sha256 TEXT', 'exif_checked_at TEXT', 'place_source TEXT']) {
   try { db.exec(`ALTER TABLE photos ADD COLUMN ${column}`); } catch (err) {
     if (!/duplicate column name/i.test(String(err && err.message))) throw err;
   }
@@ -2363,8 +2363,8 @@ function savePhotosFromWebChat({ username, text, addressed, createdAt, files, lo
       fs.writeFileSync(filePath, bytes, { flag: 'wx' });
       try {
         db.transaction(() => {
-          db.prepare('INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source, source_ref, lat, lng, taken_at, content_sha256, exif_checked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-            .run(id, filename, originalName, phase, first ? caption : '', username, sentAt, 'chat', messageKey, own ? own.lat : null, own ? own.lng : null, meta.takenAt || null, meta.sha256, sentAt);
+          db.prepare('INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source, source_ref, lat, lng, taken_at, content_sha256, exif_checked_at, place_source) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+            .run(id, filename, originalName, phase, first ? caption : '', username, sentAt, 'chat', messageKey, own ? own.lat : null, own ? own.lng : null, meta.takenAt || null, meta.sha256, sentAt, own ? (Number.isFinite(meta.lat) ? 'photo' : 'shared') : null);
           photoLibrary.enqueueUpload(id, phase);
         })();
       } catch (error) {
@@ -2595,6 +2595,8 @@ function photoJson(p) {
     uploadedAt: p.uploaded_at,
     // Where it was taken, as a city name only (never the point): the photo's own GPS, named in the background (photo-meta.js).
     place: p.place || null,
+    // 'shared' = taken from where the member was when they sent it, not from the photo: its owner is asked to approve or change it.
+    placeSource: p.place ? (p.place_source || 'photo') : null,
     takenAt: p.taken_at || null,
     source: PHOTO_SOURCES.has(p.source) ? p.source : 'site',
     url: photoFileUrl(p.filename),
@@ -2660,6 +2662,35 @@ app.get('/api/photos/file/:filename', photoFileAccess, (req, res) => {
   };
   if (ACTIVE_CONTENT_EXTENSIONS.has(path.extname(name).toLowerCase())) headers['Content-Type'] = 'application/octet-stream';
   res.sendFile(filePath, { headers, cacheControl: false });
+});
+
+// The owner approves the place the site gave a photo, or changes it (the town and/or the album). A place taken from the member's current
+// location is only a guess until they say so. The guest's photos are an organizer's to settle, as for deleting them.
+app.patch('/api/photos/:id/place', authRequired, (req, res) => {
+  const photo = db.prepare('SELECT * FROM photos WHERE id = ?').get(req.params.id);
+  if (!photo) return res.status(404).json({ error: 'not_found' });
+  const may = photo.username === req.user.username || (photo.username === GUEST_USERNAME && canReviewDrafts(req));
+  if (!may) return res.status(403).json({ error: 'forbidden' });
+  const body = req.body || {};
+  if (body.confirm === true) {
+    db.prepare("UPDATE photos SET place_source = 'confirmed' WHERE id = ?").run(photo.id);
+    return res.json({ ok: true, photo: photoJson(db.prepare('SELECT * FROM photos WHERE id = ?').get(photo.id)) });
+  }
+  let place = photo.place;
+  if (body.place !== undefined) {
+    place = body.place === null || body.place === '' ? null : textRules.cleanText(body.place, { kind: 'line', max: 80 });
+    if (body.place !== null && body.place !== '' && !place) return res.status(400).json({ error: 'invalid_place' });
+  }
+  let phase = photo.phase;
+  if (body.phase !== undefined) {
+    if (!knownPhase(body.phase)) return res.status(400).json({ error: 'unknown phase' });
+    phase = body.phase;
+  }
+  if (body.place === undefined && body.phase === undefined) return res.status(400).json({ error: 'nothing_to_change' });
+  // A changed place no longer matches the stored point, so the point goes; the person's word stands.
+  db.prepare("UPDATE photos SET place = ?, phase = ?, place_source = 'confirmed', lat = CASE WHEN ? THEN NULL ELSE lat END, lng = CASE WHEN ? THEN NULL ELSE lng END WHERE id = ?")
+    .run(place, phase, body.place !== undefined ? 1 : 0, body.place !== undefined ? 1 : 0, photo.id);
+  res.json({ ok: true, photo: photoJson(db.prepare('SELECT * FROM photos WHERE id = ?').get(photo.id)) });
 });
 
 app.delete('/api/photos/:id', authRequired, async (req, res) => {

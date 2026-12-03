@@ -1831,3 +1831,7 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .photo-sender-thumbs { display: flex; gap: 6px; flex-wrap: wrap; }
 .video-layout .photo-sender-thumbs img { width: 56px; height: 56px; object-fit: cover; border-radius: 10px; }
 .video-layout .photo-sender-actions { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
+
+.video-layout .photo-place-edit { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0 0; font-size: 0.82rem; }
+.video-layout .photo-place-edit input { min-height: 34px; border: 1px solid var(--kit-line); border-radius: 8px; padding: 0 8px; }
+.video-layout .photo-place-edit button { min-height: 34px; border: 1px solid var(--kit-line); border-radius: 8px; padding: 0 10px; background: white; font-weight: 700; cursor: pointer; }

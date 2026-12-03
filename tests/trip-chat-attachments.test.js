@@ -832,6 +832,29 @@ describe('a photo says where it was taken, and the same image is saved once', ()
     });
   });
 
+  test("a place taken from the member's current location waits for the owner to approve or change it; nobody else may", async () => {
+    await withPlaceService(() => ({ address: { city: 'New York' } }), async (service) => {
+      await withServer({ web_chat: true, chat_photos_to_album: true }, async (t) => {
+        const up = await t.upload('bob', pngN(31), 'p.png', 'image/png');
+        assert.equal((await t.say('bob', { text: 'Here', attachments: [up.body.id], location: fix({ lat: 40.72, lng: -74.0, accuracy_m: 30 }) })).status, 201);
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const photo = (await photosOf(t))[0];
+        assert.equal(photo.place, 'New York');
+        assert.equal(photo.placeSource, 'shared', 'the member is asked');
+        const patch = (who, body) => t.raw(t.as(who), `/api/photos/${photo.id}/place`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        assert.equal((await patch('eve', { confirm: true })).status, 403);
+        const changed = await patch('bob', { place: 'Hoboken', phase: 'colorado' });
+        assert.equal(changed.status, 200, changed.text);
+        assert.equal(changed.body.photo.place, 'Hoboken');
+        assert.equal(changed.body.photo.phase, 'colorado');
+        assert.equal(changed.body.photo.placeSource, 'confirmed');
+        assert.equal((await patch('bob', { phase: 'nowhere' })).status, 400);
+        assert.equal((await patch('bob', {})).status, 400);
+        assert.equal((await patch('bob', { confirm: true })).status, 200);
+      }, { env: { PLACE_LOOKUP_URL: service.url, PLACE_LOOKUP_GAP_MS: '0' } });
+    });
+  });
+
   test('a member upload with no album chosen is filed by where and when it was taken; a chosen album stays chosen', async () => {
     await withPlaceService(() => ({ address: { city: 'New York' } }), async (service) => {
       await withServer(ON, async (t) => {
