@@ -189,7 +189,7 @@ export interface MomentsPort {
    * model turn; a `context` goes on to the companion with that block ahead of the message (a draft moment the message may be the
    * answer to); null leaves it to the companion, exactly as before.
    */
-  addressed(turn: InboundTurn, route: RoutedCompanionRoute, how: { explicit: boolean }): Promise<{ reply: string } | { context: string } | null>;
+  addressed(turn: InboundTurn, route: RoutedCompanionRoute, how: { explicit: boolean }): Promise<{ reply: string } | { context: string } | { silent: true } | null>;
 }
 
 export interface GateDeps<Extra = never> {
@@ -397,8 +397,10 @@ async function eventTurn<Extra>(
       // The relay's own answer to a save request, said to the person who asked: relay-owned like the group notice, so a platform
       // does not meter it with the "companion is down" lines (WhatsApp does, once per window).
       if (answered && "reply" in answered) return { kind: "reply", reply: { chatId, text: answered.reply }, relayNotice: true };
+      // Handled with nothing to say (the later photos of a batch the first photo already answered): not the companion's, and no reply.
+      if (answered && "silent" in answered) return { kind: "drop", reason: "PHOTO_SAVED" };
       // The companion's own session never saw the draft this may answer; the block goes ahead of the words, under the marks.
-      if (answered) outcome.event.text = `${answered.context}\n\n${outcome.event.text}`;
+      if (answered && "context" in answered) outcome.event.text = `${answered.context}\n\n${outcome.event.text}`;
     } catch (error) {
       log(structuredLog("warn", "relay.moments_failed", { stage: "addressed", safe_error_code: error instanceof Error ? error.name : "UNKNOWN" }));
     }

@@ -475,6 +475,55 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
     } finally { await done(); }
   });
 
+  test("photos sent to the companion in a WhatsApp chat are saved by the relay with no model turn: one reply for the batch, then the caption", async () => {
+    const saved: Array<{ messageKey: string; bytes: number; caption?: string }> = [];
+    const captions: Array<{ keys: string[]; caption: string }> = [];
+    const site = {
+      settings: async () => ({ photosSwitch: true, momentsSwitch: false, autosave: true, mode: "organizer_draft" as const, noticePending: false, participants: [] }),
+      savePhoto: async (_tripId: string, photo: { messageKey: string; bytes: Buffer; caption?: string }) => {
+        saved.push({ messageKey: photo.messageKey, bytes: photo.bytes.length, ...(photo.caption ? { caption: photo.caption } : {}) });
+        return { kind: "saved" as const, photoId: `p${saved.length}`, duplicate: false, guest: true };
+      },
+      captionPhotos: async (_tripId: string, keys: string[], caption: string) => { captions.push({ keys, caption }); return { kind: "ok" as const, updated: keys.length }; },
+      ackNotice: async () => true,
+    };
+    const { relay, trip, gateway, done } = await scene({
+      moments: (client) => new TripMoments({
+        db: pool, gateway: site, groupContext: new GroupContext(),
+        resolvePerson: async () => null,
+        resolveWhatsAppPerson: (tripId, senderId) => resolveWhatsAppPerson(pool, tripId, senderId),
+        fetchAttachment: async (ref, maxBytes, job) => fetchWhatsAppPhoto(pool, client, job, ref, maxBytes),
+        pushInbound: () => false, log: () => {},
+        switchOn: async (_trip, name) => name === "chat_photos_to_album",
+        languageOf: async () => "en",
+      }),
+    });
+    try {
+      await bindPrivate(pool, trip, ALICE);
+      const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+      const photo = (id: string) => relay.fake.control.message({ chatId: ALICE, senderId: ALICE, senderName: "Alice", messageId: id, media: { kind: "image", mime: "image/jpeg", base64: jpeg.toString("base64") } });
+      photo("DMP1"); photo("DMP2"); photo("DMP3");
+      await waitFor(() => saved.length >= 3, 8000, "three photos saved");
+      assert.equal(gateway.inbound().length, 0, "no model turn: nothing reached the companion");
+      for (const s of saved) assert.match(s.messageKey, /^[A-Za-z0-9:_-]{1,120}$/);
+      const toAlice = () => sends(relay).filter((s) => s.chatId === ALICE);
+      assert.equal(toAlice().length, 1, "one reply for the whole batch");
+      assert.match(toAlice()[0]!.text, /Saving your photos to the trip album\. Want a caption/);
+
+      relay.fake.control.message({ chatId: ALICE, senderId: ALICE, senderName: "Alice", text: "Sunset at the market", messageId: "DMT1" });
+      await waitFor(() => captions.length >= 1, 6000, "caption applied");
+      assert.equal(captions[0]!.caption, "Sunset at the market");
+      assert.equal(captions[0]!.keys.length, 3);
+      await waitFor(() => toAlice().length >= 2, 6000, "caption confirmed");
+      assert.match(toAlice()[1]!.text, /caption/i);
+      assert.equal(gateway.inbound().length, 0, "the caption was not a message to the companion");
+
+      // A question afterwards is the companion's, as ever.
+      relay.fake.control.message({ chatId: ALICE, senderId: ALICE, senderName: "Alice", text: "where is the hotel?", messageId: "DMT2" });
+      await waitFor(() => gateway.inbound().length >= 1, 6000, "the question reaches the companion");
+    } finally { await done(); }
+  });
+
   test("AC-32: a bridge that is logged out or unreachable is one state line each way; WhatsApp actions fail with one result each; Telegram keeps working; WhatsApp resumes when the bridge is connected", async () => {
     const { relay, trip, gateway, done } = await scene();
     try {

@@ -538,6 +538,7 @@ async function photoLibrary(req, res, tripId, action) {
 //   POST /internal/t/<trip>/photos         one photo, JSON with the bytes in base64 and `tripId` in the body (the site checks it)
 //   GET  /internal/t/<trip>/photo-settings the two organizer settings and whether the group was told
 //   POST /internal/t/<trip>/photo-notice   the group was told
+//   POST /internal/t/<trip>/photo-captions a caption for photos already saved from the chat (by their message keys)
 // A photo is far larger than the other bodies (a 20 MB photo is ~27 MB of base64), so it has its own cap and its own, longer, wait.
 const PHOTO_BODY_MAX_BYTES = 28 * 1024 * 1024;
 const PHOTO_UPSTREAM_TIMEOUT_MS = Math.max(50, Number(process.env.RUNTIME_PHOTO_TIMEOUT_MS ?? 30_000) || 30_000);
@@ -1166,10 +1167,11 @@ export function createRuntimeGateway() {
       if (internalGroupPhoto && req.method === "POST") return await groupPhoto(req, res, decodeURIComponent(internalGroupPhoto[1]), internalGroupPhoto[2]);
       const internalPhotoLibrary = url.pathname.match(/^\/internal\/t\/([^/]+)\/photo-library\/(claim|result)$/);
       if (internalPhotoLibrary && req.method === "POST") return await photoLibrary(req, res, decodeURIComponent(internalPhotoLibrary[1]), internalPhotoLibrary[2]);
-      const internalPhotos = url.pathname.match(/^\/internal\/t\/([^/]+)\/(photos|photo-notice|photo-settings)$/);
+      const internalPhotos = url.pathname.match(/^\/internal\/t\/([^/]+)\/(photos|photo-notice|photo-settings|photo-captions)$/);
       if (internalPhotos) {
         const tripArg = decodeURIComponent(internalPhotos[1]);
         if (internalPhotos[2] === "photos" && req.method === "POST") return await tripPhotoRoute(req, res, tripArg, { method: "POST", upstreamPath: "/api/internal/control-plane/photos", bodyLimit: PHOTO_BODY_MAX_BYTES, timeoutMs: PHOTO_UPSTREAM_TIMEOUT_MS });
+        if (internalPhotos[2] === "photo-captions" && req.method === "POST") return await tripPhotoRoute(req, res, tripArg, { method: "POST", upstreamPath: "/api/internal/control-plane/photo-captions", bodyLimit: 16384, timeoutMs: UPSTREAM_TIMEOUT_MS });
         if (internalPhotos[2] === "photo-notice" && req.method === "POST") return await tripPhotoRoute(req, res, tripArg, { method: "POST", upstreamPath: "/api/internal/control-plane/photo-notice", bodyLimit: 4096, timeoutMs: UPSTREAM_TIMEOUT_MS });
         if (internalPhotos[2] === "photo-settings" && req.method === "GET") return await tripPhotoRoute(req, res, tripArg, { method: "GET", upstreamPath: "/api/internal/control-plane/photo-settings", timeoutMs: UPSTREAM_TIMEOUT_MS });
       }

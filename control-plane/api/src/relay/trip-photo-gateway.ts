@@ -58,8 +58,15 @@ export type SaveOutcome =
   | { kind: "refused"; status: number; error: string }
   | { kind: "unreachable"; reason: string };
 
+export type CaptionOutcome = { kind: "ok"; updated: number } | { kind: "refused"; status: number; error: string } | { kind: "unreachable"; reason: string };
+
 export interface TripPhotoGateway {
   settings(tripId: string): Promise<SitePhotoSettings | null>;
+  /**
+   * Puts a caption on photos already saved from the chat, by their message keys, only where they have none. Optional: a gateway
+   * without it leaves a caption said after the save unsaved (the relay then says so).
+   */
+  captionPhotos?(tripId: string, messageKeys: string[], caption: string): Promise<CaptionOutcome>;
   savePhoto(tripId: string, photo: PhotoToSave): Promise<SaveOutcome>;
   ackNotice(tripId: string): Promise<boolean>;
 }
@@ -193,6 +200,15 @@ export class HttpTripPhotoGateway implements TripPhotoGateway {
     if (answer.status >= 500 || answer.status === 408 || answer.status === 429) return { kind: "unreachable", reason: `HTTP_${answer.status}` };
     const error = typeof body.error === "string" ? body.error.slice(0, 60) : `HTTP_${answer.status}`;
     return { kind: "refused", status: answer.status, error };
+  }
+
+  async captionPhotos(tripId: string, messageKeys: string[], caption: string): Promise<CaptionOutcome> {
+    const answer = await this.call(tripId, "photo-captions", { method: "POST", timeoutMs: SETTINGS_TIMEOUT_MS, body: { tripId, messageKeys, caption } });
+    if (!answer.ok) return { kind: "unreachable", reason: answer.reason };
+    const body = (typeof answer.json === "object" && answer.json !== null ? answer.json : {}) as Record<string, unknown>;
+    if (answer.status === 200 && body.ok === true) return { kind: "ok", updated: typeof body.updated === "number" ? body.updated : 0 };
+    if (answer.status >= 500 || answer.status === 408 || answer.status === 429) return { kind: "unreachable", reason: `HTTP_${answer.status}` };
+    return { kind: "refused", status: answer.status, error: typeof body.error === "string" ? body.error.slice(0, 60) : `HTTP_${answer.status}` };
   }
 
   async ackNotice(tripId: string): Promise<boolean> {

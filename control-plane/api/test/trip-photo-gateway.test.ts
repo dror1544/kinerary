@@ -54,6 +54,17 @@ describe("saving a photo", () => {
     assert.ok(!("senderUsername" in telegram!), "a Telegram save carries no username, as before");
   });
 
+  test("a caption for photos already saved goes to its own route, by message key, and its answers are classified", async () => {
+    const ok = client(() => json(200, { ok: true, updated: 2 }));
+    assert.deepEqual(await ok.gateway.captionPhotos!(TRIP, ["a:1", "a:2"], "Sunset"), { kind: "ok", updated: 2 });
+    assert.equal(ok.calls[0]!.url, `${ORIGIN}/internal/t/${TRIP}/photo-captions`);
+    assert.deepEqual(ok.calls[0]!.body, { tripId: TRIP, messageKeys: ["a:1", "a:2"], caption: "Sunset" });
+    const refused = client(() => json(400, { error: "invalid_caption" }));
+    assert.deepEqual(await refused.gateway.captionPhotos!(TRIP, ["a:1"], "x"), { kind: "refused", status: 400, error: "invalid_caption" });
+    const down = client(() => json(503, { error: "RUNTIME_UNAVAILABLE" }));
+    assert.equal((await down.gateway.captionPhotos!(TRIP, ["a:1"], "x")).kind, "unreachable");
+  });
+
   test("a caption travels with the photo, and no caption means no field", async () => {
     const { gateway, calls } = client(() => json(200, { ok: true, duplicate: false, photo: { id: "p3", guest: false } }));
     await gateway.savePhoto(TRIP, { ...PHOTO, caption: "Sunset" });

@@ -39,12 +39,30 @@ const HE_THIS = new RegExp(`^${HE_VERB}(?: את)? (?:זה|זאת|אותה|אות
 const HE_LAST = new RegExp(`^${HE_VERB}(?: את)? (?:כל )?(?:ה)?(?:תמונות|תצלומים)(?: ה(?:אחרונות|אלה|אלו|חדשות))?${HE_TARGET}$`);
 const HE_LAST_NEEDS = /(?:אחרונות|אלה|אלו|חדשות|כל)/;
 
+// "upload the photos from the group", "save the photos I sent", "add all the pictures above": a bare plural is too loose on its own, but
+// whole-message and naming WHERE they are or WHO sent them it is a request about the photos the relay has seen, never a question.
+const EN_FROM = new RegExp(
+  `^${EN_VERB} (?:all )?(?:of )?(?:the |my |our |these |those )?(?:photos|pictures|pics|images)` +
+  `(?: (?:from|in|of) (?:the |this )?(?:group|chat|whatsapp(?: group)?|conversation))?` +
+  `(?: (?:that )?(?:i|we|they|he|she|everyone|someone) (?:sent|posted|shared|uploaded))?` +
+  `(?: (?:above|earlier|before|today|just now|so far|already))?${EN_TARGET}$`,
+);
+const EN_FROM_NEEDS = /\b(?:group|chat|whatsapp|conversation|above|earlier|before|sent|posted|shared|uploaded|so far|just now|today|already)\b/;
+const HE_FROM = new RegExp(
+  `^${HE_VERB}(?: את)? (?:כל )?(?:ה)?(?:תמונות|תצלומים)` +
+  `(?: (?:מ|ב)(?:ה)?(?:קבוצה|צ ?אט|וואטסאפ|שיחה))?` +
+  `(?: ש(?:שלחתי|שלחנו|שלחו|פרסמתי|פרסמנו))?(?: (?:למעלה|קודם|היום|עד עכשיו))?${HE_TARGET}$`,
+);
+const HE_FROM_NEEDS = /(?:קבוצה|צ ?אט|וואטסאפ|שיחה|שלחתי|שלחנו|שלחו|פרסמתי|פרסמנו|למעלה|קודם|היום|עד עכשיו)/;
+
 /** "this", "last", or null when the message is not a save request this relay knows. `plain` comes from `plainRequestText`. */
 export function parseSaveRequest(plain: string): SaveRequest | null {
   if (!plain || plain.length > 120) return null;
   if (EN_THIS.test(plain) || HE_THIS.test(plain)) return "this";
   if (EN_LAST.test(plain) && EN_LAST_NEEDS.test(plain)) return "last";
   if (HE_LAST.test(plain) && HE_LAST_NEEDS.test(plain)) return "last";
+  if (EN_FROM.test(plain) && EN_FROM_NEEDS.test(plain)) return "last";
+  if (HE_FROM.test(plain) && HE_FROM_NEEDS.test(plain)) return "last";
   return null;
 }
 

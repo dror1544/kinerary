@@ -49,6 +49,22 @@ const TEXT = {
     en: "Add it to the trip album?",
     he: "להוסיף את התמונה לאלבום של הטיול?",
   },
+  /** A photo (or the first of a batch) sent to the companion in WhatsApp: saved at once, with no model turn. */
+  dmSaved: {
+    en: "Saving your photos to the trip album.",
+    he: "שומר את התמונות באלבום של הטיול.",
+  },
+  /** The same, for photos with no words: the one question that follows. */
+  dmSavedAsk: {
+    en: "Saving your photos to the trip album. Want a caption for them? Send it now, or say no.",
+    he: "שומר את התמונות באלבום של הטיול. רוצים להוסיף להן כיתוב? אפשר לשלוח אותו עכשיו, או לענות לא.",
+  },
+  dmCaptionAdded: { en: "Added the caption to the photos.", he: "הכיתוב נוסף לתמונות." },
+  dmCaptionSkipped: { en: "OK, no caption.", he: "בסדר, בלי כיתוב." },
+  dmCaptionFailed: {
+    en: "The photos are saved, but I couldn't add the caption.",
+    he: "התמונות נשמרו, אבל לא הצלחתי להוסיף את הכיתוב.",
+  },
   /** "No" to the question above. */
   declinedDm: {
     en: "OK, I won't save it.",
