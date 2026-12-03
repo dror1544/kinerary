@@ -23,7 +23,7 @@
  * The control API (no bearer: it is the test's hand, not the relay's) scripts
  * what the bridge would deliver and records what the relay did:
  *
- *   POST /_control/message  {chatId, senderId?, senderName?, text?, messageId?, fromMe?, senderPhoneLast4?,
+ *   POST /_control/message  {chatId, senderId?, senderName?, text?, messageId?, fromMe?, senderPhoneLast4?, senderPhone?,
  *                            quotedMessageId?, quotedParticipant?, quotedText?, mentionedIds?,
  *                            media?: {kind, mime, filename?, base64}}      a message arrives
  *   POST /_control/added    {chatId, addedBy?, title?}                     the number is added to a group
@@ -194,6 +194,9 @@ export async function startFakeWhatsApp(options: FakeWhatsAppOptions): Promise<F
       };
       const last4 = str(input.senderPhoneLast4);
       if (last4 && /^[0-9]{4}$/.test(last4)) event.senderPhoneLast4 = last4;
+      // The real bridge sends the full number only on a group image from someone else; the stand-in is told when to.
+      const phone = str(input.senderPhone);
+      if (phone && /^[0-9]{7,15}$/.test(phone)) event.senderPhone = phone;
       for (const key of ["quotedMessageId", "quotedParticipant", "quotedText"] as const) {
         const v = str(input[key]);
         if (v) event[key] = v;

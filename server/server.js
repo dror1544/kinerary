@@ -493,6 +493,23 @@ try { db.exec('ALTER TABLE photos ADD COLUMN source_ref TEXT'); } catch (err) {
   if (!/duplicate column name/i.test(String(err && err.message))) throw err;
 }
 try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_photos_source_ref ON photos(source_ref) WHERE source_ref IS NOT NULL'); } catch {}
+// Who sent a WhatsApp group photo the control plane could not credit to a member (x-whatsapp-photo-senders). `sender_ref` is the relay's
+// stable anonymous id for the sender. The display name and the number are kept ONLY until an organizer identifies the sender (assign or
+// "not a member"), then erased; the id stays so the sender's later photos are credited the same way. Organizer routes alone read them.
+try { db.exec('ALTER TABLE photos ADD COLUMN sender_ref TEXT'); } catch (err) {
+  if (!/duplicate column name/i.test(String(err && err.message))) throw err;
+}
+db.exec(`CREATE TABLE IF NOT EXISTS whatsapp_senders (
+  sender_ref  TEXT PRIMARY KEY,
+  name        TEXT,
+  phone       TEXT,
+  username    TEXT,
+  ignored     INTEGER NOT NULL DEFAULT 0,
+  first_seen  TEXT NOT NULL,
+  last_seen   TEXT NOT NULL,
+  assigned_by TEXT,
+  assigned_at TEXT
+)`);
 // The reserved "best photo" mark (#699 P3): 0 or 1, who set it and when. A person sets it today (PUT /api/photos/:id/best); the
 // AI selector, when there is one, writes the same columns.
 for (const statement of [
@@ -2211,6 +2228,15 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
   const senderUsername = body.senderUsername === null || body.senderUsername === undefined ? null : body.senderUsername;
   if (senderUsername !== null && !(typeof senderUsername === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(senderUsername))) return res.status(400).json({ error: 'invalid_sender' });
   if (sender !== null && senderUsername !== null) return res.status(400).json({ error: 'invalid_sender' });
+  // A WhatsApp sender nobody linked to a member (x-whatsapp-photo-senders): the relay's stable id for them, and who WhatsApp says they
+  // are, for an organizer to identify once. Never together with a link (a Telegram id or a username), and a name or number needs the id.
+  const senderRef = body.senderRef === null || body.senderRef === undefined ? null : body.senderRef;
+  if (senderRef !== null && !(typeof senderRef === 'string' && /^wa_[0-9a-f]{32}$/.test(senderRef))) return res.status(400).json({ error: 'invalid_sender' });
+  const senderPhone = body.senderPhone === null || body.senderPhone === undefined ? null : body.senderPhone;
+  if (senderPhone !== null && !(typeof senderPhone === 'string' && /^[0-9]{7,15}$/.test(senderPhone))) return res.status(400).json({ error: 'invalid_sender' });
+  if (body.senderName !== undefined && body.senderName !== null && typeof body.senderName !== 'string') return res.status(400).json({ error: 'invalid_sender' });
+  const senderName = typeof body.senderName === 'string' ? (textRules.cleanText(body.senderName, { kind: 'line', max: 80 }) || null) : null;
+  if ((senderRef !== null || senderPhone !== null || senderName !== null) && (sender !== null || senderUsername !== null || senderRef === null)) return res.status(400).json({ error: 'invalid_sender' });
   const messageKey = body.messageKey;
   if (typeof messageKey !== 'string' || !/^[A-Za-z0-9:_-]{1,120}$/.test(messageKey)) return res.status(400).json({ error: 'invalid_message_key' });
   // What the sender wrote with the photo. Cleaned by the same rules as the family's other free text (no markup-capable or invisible
@@ -2239,8 +2265,15 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
     : senderUsername && !controlPlaneAuth.isSecondaryUsername(senderUsername)
       ? db.prepare('SELECT username FROM users WHERE username = ? AND removed_at IS NULL').get(senderUsername)
       : null;
-  if (!participant && settings.group_photo_autosave !== true) return res.status(403).json({ error: 'guest_requires_autosave' });
-  const owner = participant ? participant.username : GUEST_USERNAME;
+  // An organizer's earlier assignment of this WhatsApp sender credits the photo; the sender's record decides what is kept about them.
+  const senderRecord = senderRef ? db.prepare('SELECT username, ignored FROM whatsapp_senders WHERE sender_ref = ?').get(senderRef) : null;
+  let credited = participant;
+  if (!credited && senderRecord && senderRecord.username) {
+    credited = db.prepare('SELECT username FROM users WHERE username = ? AND removed_at IS NULL').get(senderRecord.username) || null;
+    if (credited && controlPlaneAuth.isSecondaryUsername(credited.username)) credited = null;
+  }
+  if (!credited && settings.group_photo_autosave !== true) return res.status(403).json({ error: 'guest_requires_autosave' });
+  const owner = credited ? credited.username : GUEST_USERNAME;
 
   // When it was sent decides the day, and the day decides the stop; a trip with no stop on that day files it as 'general'.
   const parsedSent = typeof body.sentAt === 'string' ? Date.parse(body.sentAt) : NaN;
@@ -2255,8 +2288,15 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
   try {
     fs.writeFileSync(filePath, bytes, { flag: 'wx' });
     db.transaction(() => {
-      db.prepare('INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source, source_ref) VALUES (?,?,?,?,?,?,?,?,?)')
-        .run(id, filename, originalName, phase, caption, owner, sentAt, 'chat', messageKey);
+      db.prepare('INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source, source_ref, sender_ref) VALUES (?,?,?,?,?,?,?,?,?,?)')
+        .run(id, filename, originalName, phase, caption, owner, sentAt, 'chat', messageKey, senderRef);
+      if (senderRef) {
+        // A sender an organizer already identified keeps nothing but the id; any other sender's name and number are refreshed.
+        const identified = senderRecord && (senderRecord.username || senderRecord.ignored === 1);
+        db.prepare(`INSERT INTO whatsapp_senders (sender_ref, name, phone, first_seen, last_seen) VALUES (?,?,?,?,?)
+                    ON CONFLICT(sender_ref) DO UPDATE SET last_seen = excluded.last_seen${identified ? '' : ', name = COALESCE(excluded.name, name), phone = COALESCE(excluded.phone, phone)'}`)
+          .run(senderRef, identified ? null : senderName, identified ? null : senderPhone, sentAt, sentAt);
+      }
       photoLibrary.enqueueUpload(id, phase);
     })();
   } catch (error) {
@@ -2268,7 +2308,66 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
     return res.status(500).json({ error: 'save_failed' });
   }
   pushPhotoToImmich({ filePath, originalName, mime: { '.jpg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp', '.heic': 'image/heic' }[extension], size: bytes.length, id, phase, now: sentAt });
-  res.json({ ok: true, duplicate: false, photo: { id, phase, username: owner, guest: !participant } });
+  res.json({ ok: true, duplicate: false, photo: { id, phase, username: owner, guest: !credited } });
+});
+
+// ── WHATSAPP PHOTO SENDERS (x-whatsapp-photo-senders) ─────────────────────────────────────────────────────────────
+// Organizers only (never a member): who sent the group photos nobody linked to a member, with the number WhatsApp gave. The site
+// suggests a member when the display name equals exactly one member's name and never credits on its own: an organizer assigns once,
+// the sender's earlier photos are re-credited and later ones follow, and the name and number are erased.
+const SENDER_REF = /^wa_[0-9a-f]{32}$/;
+const foldName = (value) => String(value || '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+const activeMembers = () => db.prepare('SELECT username, name, name_en FROM users WHERE removed_at IS NULL ORDER BY username').all()
+  .filter((u) => u.username !== GUEST_USERNAME && !controlPlaneAuth.isSecondaryUsername(u.username));
+
+app.get('/api/photo-senders', organizerOrAgentRequired, (req, res) => {
+  const includeIgnored = req.query.ignored === '1';
+  const rows = db.prepare(`SELECT s.sender_ref, s.name, s.phone, s.ignored, s.first_seen, s.last_seen,
+      (SELECT COUNT(*) FROM photos p WHERE p.sender_ref = s.sender_ref AND p.username = ?) AS photo_count
+    FROM whatsapp_senders s WHERE s.username IS NULL ${includeIgnored ? '' : 'AND s.ignored = 0'} ORDER BY s.last_seen DESC LIMIT 200`).all(GUEST_USERNAME);
+  const members = activeMembers();
+  const senders = rows.filter((s) => s.photo_count > 0 || includeIgnored).map((s) => {
+    const wanted = foldName(s.name);
+    const matches = wanted ? members.filter((m) => foldName(m.name) === wanted || foldName(m.name_en) === wanted) : [];
+    return {
+      id: s.sender_ref,
+      name: s.name,
+      phone: s.phone,
+      photoCount: s.photo_count,
+      firstSeen: s.first_seen,
+      lastSeen: s.last_seen,
+      ignored: s.ignored === 1,
+      photoIds: db.prepare('SELECT id FROM photos WHERE sender_ref = ? AND username = ? ORDER BY uploaded_at DESC LIMIT 4').all(s.sender_ref, GUEST_USERNAME).map((p) => p.id),
+      suggested: matches.length === 1 ? matches[0].username : null,
+    };
+  });
+  res.set('Cache-Control', 'no-store');
+  res.json({ senders, members: members.map((m) => ({ username: m.username, name: m.name || null, name_en: m.name_en || null })) });
+});
+
+app.post('/api/photo-senders/:ref/assign', organizerOrAgentRequired, (req, res) => {
+  const ref = req.params.ref;
+  if (!SENDER_REF.test(ref)) return res.status(400).json({ error: 'invalid_sender' });
+  const username = req.body && req.body.username;
+  if (typeof username !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(username)) return res.status(400).json({ error: 'invalid_username' });
+  if (!db.prepare('SELECT 1 FROM whatsapp_senders WHERE sender_ref = ?').get(ref)) return res.status(404).json({ error: 'sender_not_found' });
+  if (!activeMembers().some((m) => m.username === username)) return res.status(400).json({ error: 'invalid_username' });
+  const by = req.user.isAgent ? 'agent' : req.user.username;
+  let recredited = 0;
+  db.transaction(() => {
+    recredited = db.prepare('UPDATE photos SET username = ? WHERE sender_ref = ? AND username = ?').run(username, ref, GUEST_USERNAME).changes;
+    db.prepare("UPDATE whatsapp_senders SET username = ?, ignored = 0, name = NULL, phone = NULL, assigned_by = ?, assigned_at = datetime('now') WHERE sender_ref = ?").run(username, by, ref);
+  })();
+  res.json({ ok: true, recredited });
+});
+
+app.post('/api/photo-senders/:ref/ignore', organizerOrAgentRequired, (req, res) => {
+  const ref = req.params.ref;
+  if (!SENDER_REF.test(ref)) return res.status(400).json({ error: 'invalid_sender' });
+  const by = req.user.isAgent ? 'agent' : req.user.username;
+  const result = db.prepare("UPDATE whatsapp_senders SET ignored = 1, username = NULL, name = NULL, phone = NULL, assigned_by = ?, assigned_at = datetime('now') WHERE sender_ref = ?").run(by, ref);
+  if (result.changes === 0) return res.status(404).json({ error: 'sender_not_found' });
+  res.json({ ok: true });
 });
 
 // A signed link for one gallery file: an <img> cannot send a bearer token, so

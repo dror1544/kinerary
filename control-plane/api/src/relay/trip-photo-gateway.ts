@@ -42,6 +42,14 @@ export interface PhotoToSave {
    * The site checks it against its own users and files an unknown name as a guest, exactly as it does an unknown Telegram id.
    */
   senderUsername?: string | null;
+  /**
+   * WhatsApp, sender not linked to a member: who WhatsApp says sent it. `senderRef` is the relay's stable anonymous id for the
+   * sender; the name and the number are for the trip's organizers to identify them once (x-whatsapp-photo-senders). The number is
+   * never logged here and the site shows it to organizers only.
+   */
+  senderRef?: string;
+  senderName?: string;
+  senderPhone?: string;
   /** What the sender wrote with the photo, when it was not addressed to the assistant. The site cleans and caps it. */
   caption?: string;
   /** Chat id and message id: the site's idempotency key. */
@@ -179,6 +187,9 @@ export class HttpTripPhotoGateway implements TripPhotoGateway {
         tripId,
         sender: photo.sender,
         ...(photo.senderUsername ? { senderUsername: photo.senderUsername } : {}),
+        ...(photo.senderRef ? { senderRef: photo.senderRef } : {}),
+        ...(photo.senderName ? { senderName: photo.senderName } : {}),
+        ...(photo.senderPhone ? { senderPhone: photo.senderPhone } : {}),
         ...(photo.caption ? { caption: photo.caption } : {}),
         messageKey: photo.messageKey,
         mode: photo.mode,
