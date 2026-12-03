@@ -1,6 +1,6 @@
 # Owner dashboard: live monitoring, model control, accounts, cost
 
-Status: draft (2026-12-03) · Issue: (to file) · Track: T-owner · Size: L · Tier: High (auth, a new external surface, model routing)
+Status: approved by Dror (2026-12-04) · Issue: (to file) · Track: T-owner · Size: L · Tier: High (auth, a new external surface, model routing)
 
 ## Why
 
