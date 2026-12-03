@@ -595,6 +595,8 @@ class WhatsAppEventHandler {
       chatName: null,
       senderId,
       senderName: whatsappSenderName(m.senderName),
+      // The bridge sends it only on a group image; this is the second layer, so a stand-in or a later bridge cannot widen it.
+      ...(m.senderPhone && m.media?.kind === "image" && chatType === "group" ? { senderPhone: m.senderPhone } : {}),
       text,
       ...(attachment && text ? { caption: text } : {}),
       messageId: m.messageId,

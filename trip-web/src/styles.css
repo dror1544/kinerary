@@ -1789,3 +1789,12 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .anchor-main .anchor-flight-change { color: var(--kit-ink); font-weight: 700; overflow-wrap: anywhere; }
 .video-layout .flight-settings { display: grid; gap: 12px; }
 .video-layout .flight-settings-note { margin: 0; color: var(--kit-ink-soft); font-size: 14px; }
+
+/* Who sent the WhatsApp group photos nobody linked to a member (organizers only; x-whatsapp-photo-senders). */
+.video-layout .photo-senders-panel { display: grid; gap: 12px; padding: 16px; border: 1px solid var(--line, #d8d4cc); border-radius: 16px; background: var(--surface, #fff); }
+.video-layout .photo-senders-panel ul { display: grid; gap: 14px; margin: 0; padding: 0; list-style: none; }
+.video-layout .photo-sender-row { display: grid; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line, #d8d4cc); }
+.video-layout .photo-sender-row:first-child { padding-top: 0; border-top: 0; }
+.video-layout .photo-sender-thumbs { display: flex; gap: 6px; flex-wrap: wrap; }
+.video-layout .photo-sender-thumbs img { width: 56px; height: 56px; object-fit: cover; border-radius: 10px; }
+.video-layout .photo-sender-actions { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }

@@ -161,6 +161,25 @@ test("a shared pin is delivered with its coordinates and label; a live location 
   assert.deepEqual(out[1].location, { latitude: 48.1, longitude: 7.4, live: true });
 });
 
+test("the full sender number is delivered on a group image from someone else, and on nothing else", async () => {
+  const { bridge, sock } = await startBridge();
+  const image = (id, make) => { const m = make({ id }); m.message = { imageMessage: { mimetype: "image/jpeg", fileLength: 100, caption: "hi" } }; return m; };
+  const groupImage = image("IMG1", groupText);
+  const privateImage = image("IMG2", privateText);
+  const ownGroupImage = image("IMG3", groupText);
+  ownGroupImage.key.fromMe = true;
+  ownGroupImage.key.participant = OWN.lid;
+  const doc = groupText({ id: "DOC9" });
+  doc.message = { documentMessage: { mimetype: "application/pdf", fileLength: 100, fileName: "a.pdf" } };
+  const text = groupText({ id: "TXT9", text: "no number here" });
+  await sock.emit("messages.upsert", upsertOf([groupImage, privateImage, ownGroupImage, doc, text]));
+  const out = await events(bridge);
+  const by = Object.fromEntries(out.map((e) => [e.messageId, e]));
+  assert.match(by.IMG1.senderPhone, /^[0-9]{7,15}$/, "a group image from someone else carries the digits");
+  assert.equal(by.IMG1.senderPhoneLast4, by.IMG1.senderPhone.slice(-4));
+  for (const id of ["IMG2", "IMG3", "DOC9", "TXT9"]) assert.equal("senderPhone" in by[id], false, `${id} carries no full number`);
+});
+
 test("the number's own messages are delivered flagged; the echo of its own /send is not delivered", async () => {
   const { bridge, sock } = await startBridge();
   const typedOnPhone = groupText({ id: "OWN1", text: "typed on the phone" });

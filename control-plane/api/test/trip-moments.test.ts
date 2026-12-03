@@ -1390,3 +1390,56 @@ describe("a WhatsApp private chat with the companion: photos are saved by the re
     assert.deepEqual(h.site.saved, []);
   });
 });
+
+describe("who sent a WhatsApp group photo nobody linked: the site gets WhatsApp's name and number, once, for an organizer", () => {
+  const WA_GROUP = `wa_${"1".repeat(32)}@g`;
+  const sent = T0 - 1000;
+  const waPhoto = (id: string, sender: string, extra: Partial<InboundTurn> = {}): InboundTurn => ({
+    ...photoTurn(id, { at: sent }),
+    platform: "whatsapp",
+    chatId: WA_GROUP,
+    senderId: sender,
+    senderName: "Dana L",
+    senderPhone: "972501234567",
+    ...extra,
+  });
+
+  test("an unlinked sender's photo carries the sender id, display name and number, and no username", async () => {
+    const h = harness({ whatsapp: true });
+    await h.gate(waPhoto("s1", WA_ALIAS_STRANGER));
+    await h.settle();
+    const photo = h.site.saved[0]!.photo;
+    assert.equal(photo.sender, null);
+    assert.equal(photo.senderUsername ?? null, null);
+    assert.equal(photo.senderRef, WA_ALIAS_STRANGER);
+    assert.equal(photo.senderName, "Dana L");
+    assert.equal(photo.senderPhone, "972501234567");
+  });
+
+  test("a sender the bridge could not resolve (no id) is saved as the guest with no sender fields: the site refuses a name or number alone", async () => {
+    const h = harness({ whatsapp: true });
+    await h.gate(waPhoto("s0", null as unknown as string));
+    await h.settle();
+    const photo = h.site.saved[0]!.photo;
+    for (const field of ["senderRef", "senderName", "senderPhone", "senderUsername"] as const) assert.equal(photo[field] ?? undefined, undefined, field);
+  });
+
+  test("a sender the control plane linked is credited by username and none of the sender fields is sent", async () => {
+    const h = harness({ whatsapp: true });
+    await h.gate(waPhoto("s2", WA_ALIAS_DANA));
+    await h.settle();
+    const photo = h.site.saved[0]!.photo;
+    assert.equal(photo.senderUsername, "dana");
+    for (const field of ["senderRef", "senderName", "senderPhone"] as const) assert.equal(photo[field], undefined, field);
+  });
+
+  test("a Telegram photo never carries a WhatsApp sender field, and the number is in no log line", async () => {
+    const h = harness({ whatsapp: true });
+    await h.gate(photoTurn("s3", { at: sent }));
+    await h.gate(waPhoto("s4", WA_ALIAS_STRANGER));
+    await h.settle();
+    const [telegram] = h.site.saved.map((s) => s.photo);
+    for (const field of ["senderRef", "senderName", "senderPhone"] as const) assert.equal(telegram![field], undefined, field);
+    assert.ok(!h.logs.join("\n").includes("972501234567"), "the number is never logged");
+  });
+});

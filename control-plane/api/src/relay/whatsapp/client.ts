@@ -82,6 +82,8 @@ const messageEvent = z.object({
   quotedText: text.optional(),
   mentionedIds: z.array(personId).max(100),
   media: mediaSchema.optional(),
+  /** The sender's full number: only on a group image from someone else (the bridge decides), for a photo an organizer must identify. */
+  senderPhone: z.string().regex(/^[0-9]{7,15}$/).optional(),
   location: locationSchema.optional(),
 });
 

@@ -12,7 +12,7 @@
  * reactions, stickers), a group stub, and anything that arrived as history
  * (`type !== "notify"`).
  */
-import { idKind, isGroupId, normalizeId, phoneLast4 } from "./ids.js";
+import { idKind, isGroupId, normalizeId, phoneDigits, phoneLast4 } from "./ids.js";
 
 /** Peel the envelopes a message can arrive wrapped in (ephemeral, view-once, caption wrappers). */
 export function unwrap(message) {
@@ -199,6 +199,12 @@ export async function extractMessage(msg, { resolver, own }) {
   // A full number never leaves the bridge in a message: the relay needs only the last four at binding time.
   const last4 = senderPhone ? phoneLast4(senderPhone) : undefined;
   if (last4) event.senderPhoneLast4 = last4;
+  // The full number, for a group image from someone else only: the one case an organizer needs it (who sent this photo). Never in
+  // any other event, and never in a log (the bridge logs no message field at all).
+  if (media?.kind === "image" && remoteKind === "group" && !fromMe && senderPhone) {
+    const digits = phoneDigits(senderPhone);
+    if (digits) event.senderPhone = digits;
+  }
   if (typeof ctxInfo.stanzaId === "string" && ctxInfo.stanzaId) {
     event.quotedMessageId = ctxInfo.stanzaId;
     if (ctxInfo.participant) {
