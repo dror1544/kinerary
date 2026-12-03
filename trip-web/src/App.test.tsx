@@ -344,7 +344,7 @@ describe("Modern trip SPA", () => {
       expect(screen.getByText(/2 photo\(s\)/)).toBeInTheDocument();
       expect(screen.getByText(/suggested: same name/i)).toBeInTheDocument();
       expect(screen.getByLabelText(/member for dana l/i)).toHaveValue("dana");
-      fireEvent.click(screen.getByRole("button", { name: /credit to this member/i }));
+      fireEvent.click(screen.getByRole("button", { name: /credit to dana levi/i }));
       await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(`/api/photo-senders/${SENDER.id}/assign`, expect.objectContaining({ method: "POST", body: JSON.stringify({ username: "dana" }) })));
     });
 
@@ -355,7 +355,7 @@ describe("Modern trip SPA", () => {
       await screen.findByText("Dana L");
       expect(screen.getByRole("button", { name: /credit to this member/i })).toBeDisabled();
       fireEvent.change(screen.getByLabelText(/member for dana l/i), { target: { value: "ben" } });
-      fireEvent.click(screen.getByRole("button", { name: /credit to this member/i }));
+      fireEvent.click(screen.getByRole("button", { name: /credit to ben/i }));
       await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(`/api/photo-senders/${SENDER.id}/assign`, expect.objectContaining({ body: JSON.stringify({ username: "ben" }) })));
       fireEvent.click(screen.getByRole("button", { name: /not a member/i }));
       await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(`/api/photo-senders/${SENDER.id}/ignore`, expect.objectContaining({ method: "POST" })));

@@ -1416,6 +1416,14 @@ describe("who sent a WhatsApp group photo nobody linked: the site gets WhatsApp'
     assert.equal(photo.senderPhone, "972501234567");
   });
 
+  test("a sender the bridge could not resolve (no id) is saved as the guest with no sender fields: the site refuses a name or number alone", async () => {
+    const h = harness({ whatsapp: true });
+    await h.gate(waPhoto("s0", null as unknown as string));
+    await h.settle();
+    const photo = h.site.saved[0]!.photo;
+    for (const field of ["senderRef", "senderName", "senderPhone", "senderUsername"] as const) assert.equal(photo[field] ?? undefined, undefined, field);
+  });
+
   test("a sender the control plane linked is credited by username and none of the sender fields is sent", async () => {
     const h = harness({ whatsapp: true });
     await h.gate(waPhoto("s2", WA_ALIAS_DANA));

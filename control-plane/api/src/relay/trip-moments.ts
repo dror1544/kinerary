@@ -250,10 +250,13 @@ export class TripMoments implements MomentsPort {
         const person = job.sender ? await this.deps.resolveWhatsAppPerson?.(job.tripId, job.sender).catch(() => null) : null;
         if (person?.username) return { sender: null, senderUsername: person.username };
         // Nobody the control plane linked: the site gets who WhatsApp says sent it, so an organizer can assign it once.
+        // The site takes a name or a number only together with the sender id (it refuses either alone, and a refusal loses the photo), so a
+        // sender the bridge could not resolve is saved as the guest with nothing about them, exactly as before.
+        if (!job.sender) return { sender: null, senderUsername: null };
         return {
           sender: null,
           senderUsername: null,
-          ...(job.sender ? { senderRef: job.sender } : {}),
+          senderRef: job.sender,
           ...(job.senderName ? { senderName: job.senderName } : {}),
           ...(job.senderPhone ? { senderPhone: job.senderPhone } : {}),
         };

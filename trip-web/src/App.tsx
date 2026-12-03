@@ -2733,6 +2733,8 @@ function PhotoSendersPanel({ lang, photos, onChanged }: { lang: Lang; photos: { 
         {waiting.map((sender) => {
           const choice = picked[sender.id] ?? sender.suggested ?? "";
           const label = sender.name || copy(lang, "No name", "ללא שם");
+          const chosenMember = senders.data!.members.find((member) => member.username === choice);
+          const chosenName = chosenMember ? personName(chosenMember, lang) : "";
           return (
             <li key={sender.id} className="photo-sender-row">
               <div className="photo-sender-who"><strong>{label}</strong>{sender.phone ? <bdi dir="ltr"> +{sender.phone}</bdi> : null}<small> · {copy(lang, `${sender.photoCount} photo(s)`, `${sender.photoCount} תמונות`)}</small></div>
@@ -2750,7 +2752,7 @@ function PhotoSendersPanel({ lang, photos, onChanged }: { lang: Lang; photos: { 
                   </MobileSelect>
                 </label>
                 {sender.suggested && !picked[sender.id] ? <small>{copy(lang, "Suggested: same name", "הצעה: אותו שם")}</small> : null}
-                <button className="primary-action" type="button" disabled={!choice || busy === sender.id} onClick={() => act(sender.id, () => assignPhotoSender(sender.id, choice))}>{copy(lang, "Credit to this member", "רישום על שם החבר")}</button>
+                <button className="primary-action" type="button" disabled={!choice || busy === sender.id} onClick={() => act(sender.id, () => assignPhotoSender(sender.id, choice))}>{chosenName ? copy(lang, `Credit to ${chosenName}`, `רישום על שם ${chosenName}`) : copy(lang, "Credit to this member", "רישום על שם החבר")}</button>
                 <button className="secondary-action" type="button" disabled={busy === sender.id} onClick={() => act(sender.id, () => ignorePhotoSender(sender.id))}>{copy(lang, "Not a member", "לא חבר בטיול")}</button>
               </div>
             </li>
