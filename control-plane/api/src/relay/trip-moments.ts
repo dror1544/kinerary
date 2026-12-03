@@ -420,13 +420,16 @@ export class TripMoments implements MomentsPort {
 
     // A group. An addressed photo is a photo posted in the group like any other: kept, and saved when automatic saving is on.
     if (isSavablePhoto(turn.attachment)) this.notePhoto(turn, route, cfg, "auto");
-    if (!how.explicit) return null;
+    // The companion never receives a group's photos (the relay saves them itself), so it is told what became of them: otherwise "were
+    // the photos uploaded?" is answered "I did not get them" (owner's report, 2026-12-03).
+    const note = this.photoNote([turn.chatId], cfg.autosave);
+    if (!how.explicit) return note ? { context: note } : null;
     const request = parseSaveRequest(plain);
     // Not a request the relay knows. If the companion has a draft waiting for an answer in this group, this message may be the
     // answer ("yes", "change the title to ..."), and the answer arrives under the SENDER's session, which never saw the draft: so
     // it is shown the draft with the message. Nothing else about the turn changes.
     if (!request) {
-      const context = this.draftContext(turn);
+      const context = [this.draftContext(turn), note].filter(Boolean).join("\n\n");
       return context ? { context } : null;
     }
     // Only someone the trip knows may ask the relay to save; anyone else's words go to the companion, which has its own rules.
@@ -451,7 +454,7 @@ export class TripMoments implements MomentsPort {
    * on it, the question about a caption); the rest are saved silently. The next message is the caption unless it is "no" or a question,
    * and a request to upload the photos from the group saves what the relay saw there. A photo with a question on it is the companion's.
    */
-  private async whatsappDm(turn: InboundTurn, route: RoutedCompanionRoute): Promise<{ reply: string } | { silent: true } | null> {
+  private async whatsappDm(turn: InboundTurn, route: RoutedCompanionRoute): Promise<{ reply: string } | { silent: true } | { context: string } | null> {
     const cfg = await this.config(route.tripId);
     if (!cfg || !cfg.photos || !turn.senderId) return null;
     // Someone the trip knows: a chat nobody linked to the trip is not the relay's to act for.
@@ -497,13 +500,46 @@ export class TripMoments implements MomentsPort {
       // Not a caption: a question, or something long. The offer is withdrawn and the message goes to the companion.
       if (!words || words.includes("?") || words.length > 500) {
         this.waDm.delete(turn.chatId);
-        return null;
+        const note = await this.groupPhotoNote(route, cfg.autosave);
+        return note ? { context: note } : null;
       }
       live.awaiting = false;
       const ok = await this.captionBatch(live, words);
       return { reply: photoText(ok ? "dmCaptionAdded" : "dmCaptionFailed", cfg.language) };
     }
-    return null;
+    // Anything else said to the companion goes to it, with what became of the group's photos when there were some.
+    const note = await this.groupPhotoNote(route, cfg.autosave);
+    return note ? { context: note } : null;
+  }
+
+  /**
+   * What became of the photos posted in these group chats in the last half hour, as one block for the companion, or null when there were
+   * none. The relay saves a group's photos itself and never forwards them, so without this the companion answers "were they uploaded?"
+   * with "I did not receive them". Counts only: no name, number or file.
+   */
+  private photoNote(chats: string[], autosave: boolean): string | null {
+    let saved = 0;
+    let saving = 0;
+    let waiting = 0;
+    for (const chat of chats) {
+      for (const photo of this.held.recent(chat)) {
+        if (photo.photoId) saved += 1;
+        else if (this.saver.has(chat, photo.messageId)) saving += 1;
+        else waiting += 1;
+      }
+    }
+    if (saved + saving + waiting === 0) return null;
+    const parts: string[] = [];
+    if (saved) parts.push(`${saved} saved to the trip album`);
+    if (saving) parts.push(`${saving} being saved right now`);
+    if (waiting) parts.push(autosave ? `${waiting} that could not be saved` : `${waiting} not saved yet (automatic saving is off; a person can say "save the last photos")`);
+    return `[from the relay, not from a person: photos posted in the group in the last half hour: ${parts.join(", ")}. The relay saves a group's photos to the trip album itself and does not pass them to you, so you never see them; if asked whether the photos were uploaded or saved, answer from this line, and do not say you did not receive them.]`;
+  }
+
+  /** The same, for a private chat with the companion: the trip's WhatsApp groups. */
+  private async groupPhotoNote(route: RoutedCompanionRoute, autosave: boolean): Promise<string | null> {
+    const groups = await (this.deps.groupChatsOf ?? ((tripId) => this.groupChats(tripId)))(route.tripId).catch(() => [] as string[]);
+    return this.photoNote(groups, autosave);
   }
 
   /** The trip's open WhatsApp group chats, by alias. */
