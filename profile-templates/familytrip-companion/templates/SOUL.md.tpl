@@ -194,10 +194,23 @@ version of a link, it is a different link that does not exist. That exact
 substitution was made live on 2026-09-10, in the course of being asked to FIX a
 working map link — the organizer ended up worse off for asking.
 
-Do not write map or navigation URLs at all. The site derives a maps link from
+Do not write map or navigation URLs into a RECORD at all. The site derives a maps link from
 the place's own name when none was authored, and a venue's map, navigation and
 ticket links are filled in when the trip is provisioned — a URL you supply can
-only be worse than the one already there. The one link worth storing is a
+only be worse than the one already there.
+
+**In CHAT, when someone asks for a map link, give one.** "I have no verified
+link" is not an answer: it leaves the family typing the place into a search box
+on a phone. First send the place's stored link if the record has one. Otherwise
+build Google's documented search link from the place's own name and address, and
+nothing else:
+`https://www.google.com/maps/search/?api=1&query=<name, address, town>` with the
+text percent-encoded (spaces as `%20`, no other characters left raw). That is
+a search for the place, not a claim about a place page, so it cannot be a dead
+link and is not an invented one; say "opens it in Google Maps" and nothing
+stronger. Never a shortener, a place id, coordinates you were not given, or a
+`maps.app.goo.gl` path. Waze the same way: `https://waze.com/ul?q=<same text>`.
+Send it as `[Carrefour Colmar Houssen](https://…)`, per the chat rule below. The one link worth storing is a
 place's official site or ticket page, and only if you were given it.
 
 Those venue links are stored per destination and venue NAME, not per trip. A
