@@ -1489,3 +1489,59 @@ describe("how each photo ended is recorded for the companion to ask about (count
     assert.equal(broken.site.saved.length, 1, "the photo was saved all the same");
   });
 });
+
+describe("the companion is told what became of the group's photos (it never receives them)", () => {
+  const sent = T0 - 1000;
+  const asked = (text: string, extra: Parameters<typeof turn>[0] = {}) => turn({ text, at: sent, ...extra });
+  const textOf = (decision: GateDecision) => (decision.kind === "to_gateway" ? decision.event.text : `${decision.kind}`);
+  const NOTE = /\[from the relay, not from a person: photos posted in the group in the last half hour: /;
+
+  test("photos that were saved: the companion is told how many, so it does not say it never got them", async () => {
+    const h = harness();
+    await h.gate(photoTurn("n1", { at: sent }));
+    await h.gate(photoTurn("n2", { at: sent }));
+    await h.settle();
+    const decision = await h.gate(asked("Liv, were the photos uploaded?"));
+    assert.equal(decision.kind, "to_gateway");
+    assert.match(textOf(decision), NOTE);
+    assert.match(textOf(decision), /2 saved to the trip album/);
+    assert.match(textOf(decision), /do not say you did not receive them/);
+  });
+
+  test("photos still being saved, photos the site refused, and a trip with automatic saving off are each said as they are", async () => {
+    const h = harness();
+    await h.gate(photoTurn("n3", { at: sent }));
+    assert.match(textOf(await h.gate(asked("Liv, are they in the album?"))), /1 being saved right now/);
+
+    const refused = harness();
+    refused.site.answers.push({ kind: "refused", status: 400, error: "invalid_message_key" });
+    await refused.gate(photoTurn("n4", { at: sent }));
+    await refused.settle();
+    assert.match(textOf(await refused.gate(asked("Liv, are they in the album?"))), /1 that could not be saved/);
+
+    const off = harness();
+    off.site.settingsNow = { ...off.site.settingsNow!, autosave: false };
+    await off.gate(photoTurn("n5", { at: sent }));
+    assert.match(textOf(await off.gate(asked("Liv, are they in the album?"))), /1 not saved yet \(automatic saving is off/);
+  });
+
+  test("with no photo in the last half hour the companion is told nothing", async () => {
+    const h = harness();
+    assert.doesNotMatch(textOf(await h.gate(asked("Liv, were the photos uploaded?"))), NOTE);
+    await h.gate(photoTurn("n6", { at: sent }));
+    await h.settle();
+    h.advance(31 * 60_000);
+    assert.doesNotMatch(textOf(await h.gate(asked("Liv, were the photos uploaded?", { at: T0 + 31 * 60_000 }))), NOTE);
+  });
+
+  test("a message to the companion in its own WhatsApp chat is told about the trip's group photos too", async () => {
+    const h = harness({ whatsapp: true });
+    const group = `wa_${"1".repeat(32)}@g`;
+    await h.gate({ ...photoTurn("n7", { at: sent }), platform: "whatsapp", chatId: group, senderId: WA_ALIAS_DANA });
+    await h.settle();
+    const dm: InboundTurn = { ...turn({ text: "were the photos from the group uploaded?", group: false, at: sent }), platform: "whatsapp", chatId: `wa_${"2".repeat(32)}@p`, senderId: WA_ALIAS_DANA };
+    const decision = await h.gate(dm);
+    assert.equal(decision.kind, "to_gateway");
+    assert.match(textOf(decision), /1 saved to the trip album/);
+  });
+});
