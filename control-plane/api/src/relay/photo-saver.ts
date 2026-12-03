@@ -83,6 +83,11 @@ export interface PhotoSaverDeps {
     senderName?: string;
     senderPhone?: string;
   }>;
+  /**
+   * Told how each photo ended: `saved`, `refused` (the site said no) or `lost` (not fetched or not reachable before the media expired).
+   * For the history the companion can ask about; never throws into the saver.
+   */
+  onOutcome?(job: SaveJob, outcome: "saved" | "refused" | "lost"): void | Promise<void>;
   /** Called once per photo that the site now has (saved or already there). */
   onSaved(job: SaveJob, outcome: Extract<SaveOutcome, { kind: "saved" }>): void | Promise<void>;
   log: (line: string) => void;
@@ -181,12 +186,17 @@ export class PhotoSaver {
     this.timer.unref?.();
   }
 
+  private async ended(job: SaveJob, outcome: "saved" | "refused" | "lost"): Promise<void> {
+    try { await this.deps.onOutcome?.(job, outcome); } catch { /* the history is best effort */ }
+  }
+
   private async attempt(job: QueuedJob): Promise<void> {
     const { log } = this.deps;
     const deadline = job.sentAtMs + MEDIA_TTL_MS;
     if (this.now() > deadline) {
       // Past the media TTL of its own sent time: the loss is logged and the photo is let go.
       log(structuredLog("warn", "relay.photo_save_lost", { reason: "MEDIA_TTL_PASSED", mode: job.mode, attempts: job.attempts }));
+      await this.ended(job, "lost");
       return;
     }
     let outcome: SaveOutcome | { kind: "unreachable"; reason: string };
@@ -217,18 +227,21 @@ export class PhotoSaver {
 
     if (outcome.kind === "saved") {
       log(structuredLog("info", "relay.photo_saved", { mode: job.mode, duplicate: outcome.duplicate, guest: outcome.guest, attempts: job.attempts + 1 }));
+      await this.ended(job, "saved");
       try { await this.deps.onSaved(job, outcome); } catch { /* the photo is saved; what hangs off it must not undo that */ }
       return;
     }
     if (outcome.kind === "refused") {
       // The site said no. 401/403 here is a configuration fault (the key, the trip id): loud, once per photo, and not retried.
       log(structuredLog("warn", "relay.photo_save_refused", { mode: job.mode, status: outcome.status, error: outcome.error }));
+      await this.ended(job, "refused");
       return;
     }
     job.attempts += 1;
     const delay = Math.min(SAVER_RETRY_BASE_MS * 2 ** (job.attempts - 1), SAVER_RETRY_MAX_MS);
     if (this.now() + delay > deadline) {
       log(structuredLog("warn", "relay.photo_save_lost", { reason: `UNREACHABLE_UNTIL_TTL:${outcome.reason}`, mode: job.mode, attempts: job.attempts }));
+      await this.ended(job, "lost");
       return;
     }
     job.nextAt = this.now() + delay;

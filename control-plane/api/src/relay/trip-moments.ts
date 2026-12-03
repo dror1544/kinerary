@@ -37,6 +37,7 @@ import { HeldPhotos, type HeldPhoto } from "./held-photos.js";
 import { photoLanguage, photoText, savingText, type PhotoLanguage } from "./photo-copy.js";
 import { PhotoBursts, type Burst, type TripPerson } from "./photo-burst.js";
 import { isNo, isYes, parseSaveRequest, plainRequestText } from "./photo-requests.js";
+import { recordPhotoOutcome, type PhotoOutcome, type PhotoOutcomeEntry } from "./photo-save-log.js";
 import { PhotoSaver, siteMessageKey, type SaveJob } from "./photo-saver.js";
 import type { MomentMode, SiteParticipant, TripPhotoGateway } from "./trip-photo-gateway.js";
 import type { WireMessageEvent } from "./protocol.js";
@@ -83,6 +84,8 @@ export interface TripMomentsDeps {
   resolvePerson(tripId: string, senderId: string): Promise<(TripPerson & { role?: string }) | null>;
   /** Who a WhatsApp sender (an alias) is on a trip: the participant their person link names. Absent: WhatsApp photos are not saved. */
   resolveWhatsAppPerson?(tripId: string, senderId: string): Promise<(TripPerson & { role?: string; username: string }) | null>;
+  /** Where a photo's outcome is written for the companion to ask about (counts only). Absent: the control-plane database. */
+  recordPhotoOutcome?(entry: PhotoOutcomeEntry, outcome: PhotoOutcome): Promise<void>;
   /** The trip's open WhatsApp group chats (aliases), for "upload the photos from the group" said in a private chat. Absent: the database. */
   groupChatsOf?(tripId: string): Promise<string[]>;
   /** Downloads a photo. `job.platform` says whose file id it is. */
@@ -264,6 +267,7 @@ export class TripMoments implements MomentsPort {
       log: deps.log,
       now: this.now,
       ...(deps.autoRunSaver === false ? { autoRun: false } : {}),
+      onOutcome: (job, outcome) => this.recordOutcome(job, outcome),
       onSaved: (job, outcome) => this.photoSaved(job, outcome.photoId),
     });
     this.bursts = new PhotoBursts({
@@ -275,6 +279,14 @@ export class TripMoments implements MomentsPort {
       ...(deps.quietMs !== undefined ? { quietMs: deps.quietMs } : {}),
       ...(deps.maxWaitMs !== undefined ? { maxWaitMs: deps.maxWaitMs } : {}),
     });
+  }
+
+  /** The history of how photos ended, best effort: a failed write is never the photo's problem. */
+  private async recordOutcome(job: SaveJob, outcome: PhotoOutcome): Promise<void> {
+    try {
+      const entry: PhotoOutcomeEntry = { tripId: job.tripId, platform: job.platform === "whatsapp" ? "whatsapp" : "telegram", group: job.group, mode: job.mode };
+      await (this.deps.recordPhotoOutcome ?? ((e, o) => recordPhotoOutcome(this.deps.db, e, o)))(entry, outcome);
+    } catch { /* see above */ }
   }
 
   private async routeOf(chatId: string): Promise<{ kind: string; tripId?: string; hermesProfile?: string | null } | null> {

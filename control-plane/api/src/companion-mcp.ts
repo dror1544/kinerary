@@ -175,12 +175,88 @@ export async function reportBugFromCompanion(
   return { ok: true, id };
 }
 
+/* --------------------------------------------- what the relay can tell a companion --- */
+
+export type PhotoSavesResult =
+  | { ok: true; minutes: number; saved: number; refused: number; lost: number; by_place: Array<{ platform: string; kind: "group" | "private"; saved: number; refused: number; lost: number }>; latest: string | null }
+  | { ok: false; reason: "NO_TRIP" | "AMBIGUOUS_TRIP" };
+
+/** How the photos posted in this trip's chats ended in the last `minutes` (counts only), from the relay's own history. */
+export async function photoSavesForCompanion(db: pg.Pool, profile: string, minutes = 60): Promise<PhotoSavesResult> {
+  const trip = await tripForCompanion(db, profile);
+  if (!trip.ok) return trip;
+  const window = Math.max(1, Math.min(1440, Math.trunc(minutes) || 60));
+  const { rows } = await db.query<{ platform: string; group_chat: boolean; outcome: string; n: number; latest: Date }>(
+    `SELECT platform, group_chat, outcome, count(*)::int AS n, max(recorded_at) AS latest
+       FROM control_plane.photo_save_log
+      WHERE trip_id = $1 AND recorded_at > now() - ($2::int * interval '1 minute')
+      GROUP BY platform, group_chat, outcome`,
+    [trip.tripId, window],
+  );
+  const places = new Map<string, { platform: string; kind: "group" | "private"; saved: number; refused: number; lost: number }>();
+  const totals = { saved: 0, refused: 0, lost: 0 };
+  let latest: Date | null = null;
+  for (const row of rows) {
+    const key = `${row.platform}:${row.group_chat}`;
+    const place = places.get(key) ?? { platform: row.platform, kind: row.group_chat ? ("group" as const) : ("private" as const), saved: 0, refused: 0, lost: 0 };
+    if (row.outcome === "saved" || row.outcome === "refused" || row.outcome === "lost") {
+      place[row.outcome] += row.n;
+      totals[row.outcome] += row.n;
+    }
+    places.set(key, place);
+    if (!latest || row.latest > latest) latest = row.latest;
+  }
+  return { ok: true, minutes: window, ...totals, by_place: [...places.values()], latest: latest ? latest.toISOString() : null };
+}
+
+export type LinkedChatsResult =
+  | { ok: true; whatsapp_groups: number; whatsapp_private: number; telegram_groups: number; telegram_private: number; reachability: string; reachability_checked_at: string | null }
+  | { ok: false; reason: "NO_TRIP" | "AMBIGUOUS_TRIP" };
+
+/** Which kinds of chats are linked to this trip (counts only: no title, id or member) and whether the trip answers. */
+export async function linkedChatsForCompanion(db: pg.Pool, profile: string): Promise<LinkedChatsResult> {
+  const trip = await tripForCompanion(db, profile);
+  if (!trip.ok) return trip;
+  const chats = await db.query<{ platform: string; chat_id: string }>(
+    "SELECT platform, chat_id FROM control_plane.telegram_chat_bindings WHERE trip_id = $1 AND closed_at IS NULL",
+    [trip.tripId],
+  );
+  const counts = { whatsapp_groups: 0, whatsapp_private: 0, telegram_groups: 0, telegram_private: 0 };
+  for (const chat of chats.rows) {
+    if (chat.platform === "whatsapp") counts[chat.chat_id.endsWith("@g") ? "whatsapp_groups" : "whatsapp_private"] += 1;
+    else counts[chat.chat_id.startsWith("-") ? "telegram_groups" : "telegram_private"] += 1;
+  }
+  const row = (await db.query<{ reachability: string; reachability_checked_at: Date | null }>(
+    "SELECT reachability, reachability_checked_at FROM control_plane.trips WHERE id = $1",
+    [trip.tripId],
+  )).rows[0];
+  return { ok: true, ...counts, reachability: row?.reachability ?? "unknown", reachability_checked_at: row?.reachability_checked_at ? row.reachability_checked_at.toISOString() : null };
+}
+
 function ok(data: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(data) }] };
 }
 
 export function buildCompanionMcpServer(db: pg.Pool, profile: string): McpServer {
   const mcp = new McpServer({ name: "trip-control", version: "1.0.0" });
+
+  mcp.tool(
+    "get_photo_saves",
+    "Ask the relay what became of the photos posted in your trip's chats. Call this whenever anyone asks whether photos were " +
+      "uploaded, saved or added to the trip album. The relay saves group photos to the album itself and never passes them to you, so you " +
+      "never see them: this is how you know. It returns counts only (saved, refused, lost) for the last `minutes` (default 60), by " +
+      "platform and group or private chat. Say what it says; do not say you did not receive the photos.",
+    { minutes: z.number().int().min(1).max(1440).optional().describe("How far back, in minutes. Default 60.") },
+    async ({ minutes }) => ok(await photoSavesForCompanion(db, profile, minutes)),
+  );
+
+  mcp.tool(
+    "get_linked_chats",
+    "Ask which chats are linked to your trip right now, as counts (WhatsApp and Telegram groups and private chats) and whether the " +
+      "trip answers. Use it when someone asks whether you are connected to a group, or why a group is not reaching you.",
+    {},
+    async () => ok(await linkedChatsForCompanion(db, profile)),
+  );
 
   mcp.tool(
     "get_assistant_names",

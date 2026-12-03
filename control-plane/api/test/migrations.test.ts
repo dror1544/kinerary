@@ -122,6 +122,7 @@ test("fresh and upgrade migrations succeed on PostgreSQL", { skip: !databaseUrl 
       "20261130100000_photo_google.sql",
       "20261201100000_companion_rename_policy.sql",
       "20261201120000_flight_change_cursors.sql",
+    "20261203120000_photo_save_log.sql",
     "20261203130000_trip_details_edited.sql",
     ]);
     assert.deepEqual(await applyMigrations(client, migrationsDir), []);
@@ -225,6 +226,7 @@ test("fresh and upgrade migrations succeed on PostgreSQL", { skip: !databaseUrl 
       "20261130100000_photo_google.sql",
       "20261201100000_companion_rename_policy.sql",
       "20261201120000_flight_change_cursors.sql",
+      "20261203120000_photo_save_log.sql",
       "20261203130000_trip_details_edited.sql",
     ]);
   } finally {
