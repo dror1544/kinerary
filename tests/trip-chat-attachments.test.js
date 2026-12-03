@@ -659,3 +659,82 @@ describe('D7 (Dror, 2026-11-30): a photo is kept exactly as it was uploaded, its
     });
   });
 });
+
+// ── Photos attached in the web chat go to the album (owner's request, 2026-12-03) ────────────────────────────────────────────────
+describe('web chat photos reach the trip album', () => {
+  const albumOf = async (t, name = 'eve') => (await t.raw(t.as(name), '/api/photos')).body;
+  const NYC = { lat: 40.72, lng: -74.0, accuracy_m: 30 };
+
+  test('a family-only message with a photo and words: the album shows it under the member who sent it, with the words as its caption', async () => {
+    await withServer({ web_chat: true, chat_photos_to_album: true }, async (t) => {
+      const up = await t.upload('bob', PNG, 'dinner.png', 'image/png');
+      const sent = await t.say('bob', { text: 'Dinner at the winstub', attachments: [up.body.id], addressed: false });
+      assert.equal(sent.status, 201, sent.text);
+      const [photo] = await albumOf(t);
+      assert.equal(photo.username, 'bob', 'the member who sent it, not a guest');
+      assert.equal(photo.caption, 'Dinner at the winstub');
+      assert.equal(photo.source, 'chat');
+      assert.ok(!JSON.stringify(photo).includes('lat'), 'no coordinates in any member listing');
+      assert.equal((await t.raw(t.as('eve'), photo.url)).status, 200, 'the file is served like any album photo');
+    });
+  });
+
+  test('words addressed to the companion are a question, not a caption; two photos in a message are both saved, the caption on the first only', async () => {
+    await withServer({ web_chat: true, chat_photos_to_album: true }, async (t) => {
+      const a = await t.upload('bob', PNG, 'a.png', 'image/png');
+      assert.equal((await t.say('bob', { text: 'What is this building?', attachments: [a.body.id] })).status, 201); // addressed by default
+      const b = await t.upload('bob', PNG, 'b.png', 'image/png');
+      const c = await t.upload('bob', PNG, 'c.png', 'image/png');
+      assert.equal((await t.say('bob', { text: 'Both of them', attachments: [b.body.id, c.body.id], addressed: false })).status, 201);
+      const album = await albumOf(t);
+      assert.equal(album.length, 3);
+      const captions = album.map((p) => p.caption).sort();
+      assert.deepEqual(captions, ['', '', 'Both of them']);
+    });
+  });
+
+  test('a shared location picks the stop it is near and is kept on the photo; the day decides without one; no member route shows coordinates', async () => {
+    await withServer({ web_chat: true, chat_photos_to_album: true }, async (t) => {
+      const near = await t.upload('bob', PNG, 'near.png', 'image/png');
+      assert.equal((await t.say('bob', { text: 'Here', attachments: [near.body.id], location: fix(NYC) })).status, 201);
+      const far = await t.upload('bob', PNG, 'far.png', 'image/png');
+      assert.equal((await t.say('bob', { text: 'In the middle of nowhere', attachments: [far.body.id], location: fix({ lat: 0, lng: 0 }) })).status, 201);
+      const album = await albumOf(t);
+      const byCaption = {};
+      const d = t.db();
+      try {
+        for (const row of d.prepare('SELECT phase, lat, lng, source_ref FROM photos ORDER BY uploaded_at').all()) byCaption[row.source_ref] = row;
+        const rows = d.prepare('SELECT phase, lat, lng FROM photos ORDER BY rowid').all();
+        assert.equal(rows[0].phase, 'ny', 'the nearest stop with coordinates, within 60 km');
+        assert.ok(Math.abs(rows[0].lat - 40.72) < 0.01 && Math.abs(rows[0].lng + 74.0) < 0.01, 'the fix is kept on the photo');
+        assert.notEqual(rows[1].phase, 'ny', 'a fix that is near no stop falls back to the day');
+      } finally { d.close(); }
+      assert.ok(!JSON.stringify(album).includes('"lat"') && !JSON.stringify(album).includes('"lng"'));
+    });
+  });
+
+  test('a file that is not an image, the switch off, automatic saving off, or a retry: nothing extra is saved', async () => {
+    await withServer({ web_chat: true, chat_photos_to_album: true }, async (t) => {
+      const doc = await t.upload('bob', PDF, 'ticket.pdf', 'application/pdf');
+      assert.equal((await t.say('bob', { text: 'ticket', attachments: [doc.body.id], addressed: false })).status, 201);
+      assert.deepEqual(await albumOf(t), [], 'a PDF is a chat file, not a photo');
+
+      const up = await t.upload('bob', PNG, 'once.png', 'image/png');
+      const body = { text: 'Once', attachments: [up.body.id], addressed: false, client_nonce: 'photo-retry-1' };
+      assert.equal((await t.say('bob', body)).status, 201);
+      assert.equal((await t.say('bob', body)).status, 200, 'the retry answers the stored message');
+      assert.equal((await albumOf(t)).length, 1, 'and saves nothing twice');
+
+      // The organizer turns automatic saving off: the next photo is a chat file only.
+      assert.equal((await t.raw(t.as('alice'), '/api/settings', { method: 'PATCH', body: JSON.stringify({ group_photo_autosave: false }) })).status, 200);
+      const more = await t.upload('bob', PNG, 'more.png', 'image/png');
+      assert.equal((await t.say('bob', { text: 'More', attachments: [more.body.id], addressed: false })).status, 201);
+      assert.equal((await albumOf(t)).length, 1);
+    });
+    await withServer({ web_chat: true }, async (t) => {
+      const up = await t.upload('bob', PNG, 'off.png', 'image/png');
+      assert.equal((await t.say('bob', { text: 'Switch off', attachments: [up.body.id], addressed: false })).status, 201);
+      assert.deepEqual(await albumOf(t), [], 'chat_photos_to_album is off for this trip');
+    });
+  });
+});

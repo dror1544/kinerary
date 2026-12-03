@@ -499,6 +499,13 @@ try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_photos_source_ref ON photos
 try { db.exec('ALTER TABLE photos ADD COLUMN sender_ref TEXT'); } catch (err) {
   if (!/duplicate column name/i.test(String(err && err.message))) throw err;
 }
+// Where a photo was taken, when the member shared their location with the message that carried it (web chat photos): kept on the photo
+// for the memory album later, and NEVER in any member route (GET /api/photos names its fields).
+for (const column of ['lat REAL', 'lng REAL']) {
+  try { db.exec(`ALTER TABLE photos ADD COLUMN ${column}`); } catch (err) {
+    if (!/duplicate column name/i.test(String(err && err.message))) throw err;
+  }
+}
 db.exec(`CREATE TABLE IF NOT EXISTS whatsapp_senders (
   sender_ref  TEXT PRIMARY KEY,
   name        TEXT,
@@ -1418,6 +1425,7 @@ require('./companion-conversation').registerCompanionConversation({ app, db, aut
 tripChat.registerRoutes(app, {
   db, authRequired, featureOn, internal: controlPlaneAuth.internal,
   attachmentsDir: path.join(DATA_DIR, 'chat-attachments'),
+  onMessageFiles: (info) => savePhotosFromWebChat(info),
   isOrganizer: (req) => !req.user?.isAgent && (req.user?.secondaryOrganizer === true || normalizeOrganizers(TRIP_CONFIG.agent).includes(req.user?.username)),
 });
 require('./companion-control').registerCompanionControl({ app, authRequired, organizerOrAgentRequired, fetchImpl: fetch });
@@ -2210,6 +2218,72 @@ app.post('/api/internal/control-plane/photo-captions', controlPlaneAuth.internal
   db.transaction(() => { for (const key of keys) updated += update.run(caption, key).changes; })();
   res.json({ ok: true, updated });
 });
+
+// PHOTOS ATTACHED IN THE WEB CHAT go to the album too (owner's request 2026-12-03), exactly as a photo posted in the trip's Telegram or
+// WhatsApp group does: when `chat_photos_to_album` is on AND the organizer's automatic saving is on. The site knows who sent it (the
+// signed-in member, so no guest and nobody to identify later) and when; the stop is found from where the member said they were when they
+// shared a location with an addressed message (the nearest stop within 60 km that has coordinates), else from the day. Words written with
+// a family-only message are the photo's caption; words addressed to the companion are a question, not a caption. A retry, or the same
+// file again, saves nothing twice (the file's id is the key). Never able to fail the message that carried the photo.
+const WEB_PHOTO_NEAREST_STOP_KM = 60;
+const WEB_PHOTO_MAX_PER_MESSAGE = 10;
+function kmBetween(a, b) {
+  const rad = (d) => (d * Math.PI) / 180;
+  const dLat = rad(b.lat - a.lat);
+  const dLng = rad(b.lng - a.lng);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
+  return 12742 * Math.asin(Math.sqrt(h));
+}
+function nearestStopTo(point) {
+  let best = null;
+  for (const phase of tripStructure.effectiveConfig().phases || []) {
+    const at = phase && phase.mapStop;
+    if (!at || !Number.isFinite(at.lat) || !Number.isFinite(at.lng) || !phase.id) continue;
+    const km = kmBetween(point, at);
+    if (!best || km < best.km) best = { id: phase.id, km };
+  }
+  return best && best.km <= WEB_PHOTO_NEAREST_STOP_KM ? best.id : null;
+}
+function savePhotosFromWebChat({ username, text, addressed, createdAt, files, location }) {
+  if (!featureOn('chat_photos_to_album')) return;
+  if (journey.tripSettings().group_photo_autosave !== true) return;
+  if (!db.prepare('SELECT 1 FROM users WHERE username = ? AND removed_at IS NULL').get(username)) return;
+  const caption = !addressed && text ? (textRules.cleanText(text, { kind: 'multiline', max: 500 }) || '') : '';
+  const sentMs = Number.isFinite(Date.parse(createdAt)) ? Date.parse(createdAt) : Date.now();
+  const sentAt = new Date(sentMs).toISOString();
+  const where = location && Number.isFinite(location.lat) && Number.isFinite(location.lng) ? { lat: location.lat, lng: location.lng } : null;
+  let first = true;
+  for (const file of files.slice(0, WEB_PHOTO_MAX_PER_MESSAGE)) {
+    try {
+      const messageKey = `web:${file.id}`;
+      if (db.prepare('SELECT 1 FROM photos WHERE source_ref = ?').get(messageKey)) continue;
+      if (!(file.size > 0 && file.size <= CHAT_PHOTO_MAX_BYTES)) continue;
+      const bytes = fs.readFileSync(file.path);
+      const extension = chatPhotoExtension(bytes); // sniffed from the bytes, as for every chat photo: a PDF or a video is not one
+      if (!extension) continue;
+      const phase = (where && nearestStopTo(where)) || journey.stopOnDay(journey.dayAt(new Date(sentMs))) || 'general';
+      const filename = `${Date.now()}-${Math.random().toString(36).slice(2)}${extension}`;
+      const filePath = path.join(UPLOADS_DIR, filename);
+      const originalName = `chat-photo${extension}`;
+      const id = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+      fs.writeFileSync(filePath, bytes, { flag: 'wx' });
+      try {
+        db.transaction(() => {
+          db.prepare('INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source, source_ref, lat, lng) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+            .run(id, filename, originalName, phase, first ? caption : '', username, sentAt, 'chat', messageKey, where ? where.lat : null, where ? where.lng : null);
+          photoLibrary.enqueueUpload(id, phase);
+        })();
+      } catch (error) {
+        try { fs.unlinkSync(filePath); } catch {}
+        throw error;
+      }
+      first = false;
+      pushPhotoToImmich({ filePath, originalName, mime: { '.jpg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp', '.heic': 'image/heic' }[extension], size: bytes.length, id, phase, now: sentAt });
+    } catch (error) {
+      console.error(`chat_photo.web_save_failed: ${error && error.code ? error.code : 'unknown'}`);
+    }
+  }
+}
 
 app.post('/api/internal/control-plane/photo-notice', controlPlaneAuth.internal, chatPhotosOn, (_req, res) => {
   // Acknowledged only while automatic saving is on: a notice for a setting that is off is not one that was given.

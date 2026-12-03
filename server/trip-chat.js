@@ -395,7 +395,7 @@ function refusingWithoutBody(internal) {
 
 // deps: db, authRequired, internal (controlPlaneAuth.internal), featureOn, isOrganizer(req) -> boolean (server.js builds it from
 // the logic organizerSession uses).
-function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganizer, attachmentsDir }) {
+function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganizer, attachmentsDir, onMessageFiles }) {
   if (typeof internal !== 'function') throw new Error('trip-chat: the relay routes need controlPlaneAuth.internal');
   // S7: where uploaded files live. Not optional: without it a member could post a file nothing could store.
   if (typeof attachmentsDir !== 'string' || !path.isAbsolute(attachmentsDir)) throw new Error('trip-chat: attachments need an absolute attachmentsDir');
@@ -562,6 +562,18 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
         if (raced) return replay(raced);
       }
       throw err;
+    }
+    // The files this message holds are told to the site (the album takes the photos among them, x-web-group-chat and
+    // x-trip-photos-and-moments): AFTER the message is stored, and never able to fail it.
+    if (typeof onMessageFiles === 'function' && attachmentIds.length) {
+      try {
+        const files = db.prepare('SELECT id, mime, size FROM chat_attachments WHERE message_seq = ? ORDER BY rowid').all(seq)
+          .map((a) => ({ id: a.id, mime: a.mime, size: a.size, path: path.join(attachmentsDir, a.id) }));
+        onMessageFiles({
+          seq: Number(seq), username, text, addressed: Boolean(addressed), createdAt: db.prepare('SELECT created_at FROM chat_messages WHERE seq = ?').get(seq).created_at,
+          files, location: location ? { lat: location.record.lat, lng: location.record.lng, accuracy_m: location.record.accuracy_m } : null,
+        });
+      } catch (err) { console.error(`trip-chat: message files not passed on (${err && (err.code || err.name) || 'error'})`); }
     }
     wake();
     res.status(201).json(toRow(db.prepare('SELECT * FROM chat_messages WHERE seq = ?').get(seq), organizer));
