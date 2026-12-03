@@ -26,7 +26,7 @@ import { SAVER_RETRY_BASE_MS, siteMessageKey } from "../src/relay/photo-saver.js
 import type { WireMessageEvent } from "../src/relay/protocol.js";
 import { SILENCE_SENTINEL } from "../src/relay/stay-silent.js";
 import { TripMoments, type MomentsConfig } from "../src/relay/trip-moments.js";
-import type { MomentMode, PhotoToSave, SaveOutcome, SitePhotoSettings, TripPhotoGateway } from "../src/relay/trip-photo-gateway.js";
+import type { CaptionOutcome, MomentMode, PhotoToSave, SaveOutcome, SitePhotoSettings, TripPhotoGateway } from "../src/relay/trip-photo-gateway.js";
 
 const TRIP = "trip_chatphotos001";
 const GROUP = "-1004100001";
@@ -62,6 +62,12 @@ class FakeSite implements TripPhotoGateway {
   async ackNotice(): Promise<boolean> {
     this.acks += 1;
     return this.ackOk;
+  }
+  captions: Array<{ tripId: string; keys: string[]; caption: string }> = [];
+  captionAnswer: CaptionOutcome = { kind: "ok", updated: 1 };
+  async captionPhotos(tripId: string, keys: string[], caption: string): Promise<CaptionOutcome> {
+    this.captions.push({ tripId, keys, caption });
+    return this.captionAnswer;
   }
 }
 
@@ -101,6 +107,7 @@ function harness(options?: { whatsapp?: boolean }): Harness {
     gateway: site,
     groupContext: context,
     resolvePerson: async (_trip, senderId) => PEOPLE[senderId] ?? null,
+    ...(options?.whatsapp ? { groupChatsOf: async () => [`wa_${"1".repeat(32)}@g`] } : {}),
     ...(options?.whatsapp
       ? { resolveWhatsAppPerson: async (_trip: string, senderId: string) => (senderId === WA_ALIAS_DANA ? { username: "dana", displayName: "Dana Levi" } : null) }
       : {}),
@@ -1206,14 +1213,6 @@ describe("WhatsApp groups: photos go to the album as Telegram's do (2026-12-02),
     assert.deepEqual(h.pushed, []);
   });
 
-  test("a private WhatsApp photo is not held, asked about or saved", async () => {
-    const h = harness({ whatsapp: true });
-    const dm = waPhoto("m5", WA_ALIAS_DANA, { group: false });
-    assert.equal(await h.moments.addressed(dm, { kind: "companion", tripId: TRIP, hermesProfile: PROFILE, assistantNames: NAMES } as never, { explicit: true }), null);
-    await h.settle();
-    assert.deepEqual(h.site.saved, []);
-    assert.deepEqual(h.moments.held.recent(WA_DM), []);
-  });
 
   test("a WhatsApp turn whose ids are Telegram's is still refused (the platform field alone is not enough)", async () => {
     const h = harness({ whatsapp: true });
@@ -1283,5 +1282,111 @@ describe("the site's idempotency key for a photo (a WhatsApp alias carries an @ 
     }
     assert.notEqual(siteMessageKey(group, "ID1"), siteMessageKey(priv, "ID1"), "two chats never share a key");
     assert.notEqual(siteMessageKey(group, "x".repeat(200)), siteMessageKey(group, "x".repeat(201)), "two long ids stay apart");
+  });
+});
+
+describe("a WhatsApp private chat with the companion: photos are saved by the relay at once, one reply per batch, then a caption", () => {
+  const WA_DM = `wa_${"2".repeat(32)}@p`;
+  const route = { kind: "companion", tripId: TRIP, hermesProfile: PROFILE, assistantNames: NAMES } as never;
+  const sent = T0 - 1000;
+  const dmPhoto = (id: string, extra: Parameters<typeof turn>[0] = {}): InboundTurn => ({
+    ...photoTurn(id, { at: sent, group: false, ...extra }),
+    platform: "whatsapp",
+    chatId: WA_DM,
+    senderId: WA_ALIAS_DANA,
+  });
+  const dmText = (text: string, id: string): InboundTurn => ({ ...turn({ text, group: false, messageId: id, at: sent }), platform: "whatsapp", chatId: WA_DM, senderId: WA_ALIAS_DANA });
+  const reply = (decision: GateDecision) => (decision.kind === "reply" ? decision.reply.text : `${decision.kind}${decision.kind === "drop" ? `:${decision.reason}` : ""}`);
+
+  test("a photo with no words is saved at once with no model turn, and asked about a caption once; the rest of the batch is silent", async () => {
+    const h = harness({ whatsapp: true });
+    assert.equal(reply(await h.gate(dmPhoto("d1"))), photoText("dmSavedAsk", "en"));
+    assert.equal(reply(await h.gate(dmPhoto("d2"))), "drop:PHOTO_SAVED");
+    assert.equal(reply(await h.gate(dmPhoto("d3"))), "drop:PHOTO_SAVED");
+    await h.settle();
+    assert.equal(h.site.saved.length, 3, "all three are saved, whatever the model does");
+    assert.deepEqual(h.pushed, [], "nothing reached the companion");
+    assert.ok(h.site.saved.every((s) => s.photo.senderUsername === "dana"));
+    // A pause longer than a batch's gap starts a new batch with its own reply.
+    h.advance(61_000);
+    assert.equal(reply(await h.gate(dmPhoto("d4", { at: T0 + 60_000 }))), photoText("dmSavedAsk", "en"));
+  });
+
+  test("the next message is the caption: on photos already saved through the site, and on photos still waiting through the save itself", async () => {
+    const h = harness({ whatsapp: true });
+    await h.gate(dmPhoto("e1"));
+    await h.gate(dmPhoto("e2"));
+    await h.settle();
+    assert.equal(reply(await h.gate(dmText("Sunset at the market", "e3"))), photoText("dmCaptionAdded", "en"));
+    assert.equal(h.site.captions.length, 1);
+    assert.equal(h.site.captions[0]!.caption, "Sunset at the market");
+    assert.deepEqual(h.site.captions[0]!.keys.length, 2);
+    for (const key of h.site.captions[0]!.keys) assert.match(key, /^[A-Za-z0-9:_-]{1,120}$/);
+
+    // Said before the photos were saved: the caption rides the save, and the site is not asked.
+    const h2 = harness({ whatsapp: true });
+    await h2.gate(dmPhoto("f1"));
+    await h2.gate(dmText("Dinner", "f2"));
+    await h2.settle();
+    assert.equal(h2.site.captions.length, 0);
+    assert.equal(h2.site.saved[0]!.photo.caption, "Dinner");
+  });
+
+  test('"no" skips the caption; a question withdraws the offer and goes to the companion; a failed caption says so', async () => {
+    const h = harness({ whatsapp: true });
+    await h.gate(dmPhoto("g1"));
+    assert.equal(reply(await h.gate(dmText("no", "g2"))), photoText("dmCaptionSkipped", "en"));
+    assert.notEqual(reply(await h.gate(dmText("Not a caption", "g3"))), photoText("dmCaptionAdded", "en"), "the offer is over");
+
+    const q = harness({ whatsapp: true });
+    await q.gate(dmPhoto("h1"));
+    await q.settle();
+    assert.notEqual(reply(await q.gate(dmText("what is the weather tomorrow?", "h2"))), photoText("dmCaptionAdded", "en"));
+    assert.deepEqual(q.site.captions, [], "the question was nobody's caption");
+
+    const f = harness({ whatsapp: true });
+    f.site.captionAnswer = { kind: "unreachable", reason: "NETWORK" };
+    await f.gate(dmPhoto("i1"));
+    await f.settle();
+    assert.equal(reply(await f.gate(dmText("Sunset", "i2"))), photoText("dmCaptionFailed", "en"));
+  });
+
+  test("a photo that comes with words is saved with them as its caption; with a question it stays the companion's; \"save this\" is no caption", async () => {
+    const h = harness({ whatsapp: true });
+    assert.equal(reply(await h.gate(dmPhoto("j1", { caption: "Petite Venise at night" }))), photoText("dmSaved", "en"));
+    assert.equal(reply(await h.gate(dmPhoto("j2", { caption: "save this" }))), "drop:PHOTO_SAVED");
+    await h.settle();
+    assert.deepEqual(h.site.saved.map((s) => s.photo.caption), ["Petite Venise at night", undefined]);
+
+    const q = harness({ whatsapp: true });
+    const decision = await q.gate(dmPhoto("k1", { caption: "what building is this?" }));
+    assert.equal(decision.kind, "to_gateway", "a question about the photo is the companion's");
+    await q.settle();
+    assert.deepEqual(q.site.saved, []);
+  });
+
+  test("\"upload the photos from the group\", said in the chat with the companion, saves what the relay saw in the trip's group", async () => {
+    const h = harness({ whatsapp: true });
+    const group = `wa_${"1".repeat(32)}@g`;
+    // Refused by the site, so nothing is saved: the held photos are what is left to ask for.
+    h.site.settingsNow = { ...h.site.settingsNow!, autosave: false };
+    for (const id of ["l1", "l2"]) {
+      await h.gate({ ...photoTurn(id, { at: sent }), platform: "whatsapp", chatId: group, senderId: WA_ALIAS_DANA });
+    }
+    assert.equal(h.site.saved.length, 0, "automatic saving is off");
+    const request = await h.moments.addressed(dmText("upload the photos from the group", "l3"), route, { explicit: true });
+    assert.deepEqual(request, { reply: "Saving 2 photos to the trip album." });
+    await h.settle();
+    assert.equal(h.site.saved.length, 2);
+  });
+
+  test("a chat nobody linked to the trip is not the relay's to act for, and a document stays the companion's", async () => {
+    const h = harness({ whatsapp: true });
+    const stranger: InboundTurn = { ...dmPhoto("m1"), senderId: WA_ALIAS_STRANGER };
+    assert.equal(await h.moments.addressed(stranger, route, { explicit: true }), null);
+    const doc: InboundTurn = { ...dmPhoto("m2"), attachment: { fileId: "f", kind: "document", mime: "application/pdf" } };
+    assert.equal(await h.moments.addressed(doc, route, { explicit: true }), null);
+    await h.settle();
+    assert.deepEqual(h.site.saved, []);
   });
 });

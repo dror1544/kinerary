@@ -37,7 +37,7 @@ import { HeldPhotos, type HeldPhoto } from "./held-photos.js";
 import { photoLanguage, photoText, savingText, type PhotoLanguage } from "./photo-copy.js";
 import { PhotoBursts, type Burst, type TripPerson } from "./photo-burst.js";
 import { isNo, isYes, parseSaveRequest, plainRequestText } from "./photo-requests.js";
-import { PhotoSaver, type SaveJob } from "./photo-saver.js";
+import { PhotoSaver, siteMessageKey, type SaveJob } from "./photo-saver.js";
 import type { MomentMode, SiteParticipant, TripPhotoGateway } from "./trip-photo-gateway.js";
 import type { WireMessageEvent } from "./protocol.js";
 
@@ -83,6 +83,8 @@ export interface TripMomentsDeps {
   resolvePerson(tripId: string, senderId: string): Promise<(TripPerson & { role?: string }) | null>;
   /** Who a WhatsApp sender (an alias) is on a trip: the participant their person link names. Absent: WhatsApp photos are not saved. */
   resolveWhatsAppPerson?(tripId: string, senderId: string): Promise<(TripPerson & { role?: string; username: string }) | null>;
+  /** The trip's open WhatsApp group chats (aliases), for "upload the photos from the group" said in a private chat. Absent: the database. */
+  groupChatsOf?(tripId: string): Promise<string[]>;
   /** Downloads a photo. `job.platform` says whose file id it is. */
   fetchAttachment(fileId: string, maxBytes: number, job: SaveJob): Promise<{ bytes: Buffer; mime?: string } | null>;
   /** Hands a turn to the companion; false when no gateway took it. */
@@ -178,6 +180,32 @@ function isWhatsAppGroupTurn(turn: InboundTurn): boolean {
     && (turn.senderId === null || (turn.senderId ?? "").startsWith(WHATSAPP_ALIAS_PREFIX));
 }
 
+/**
+ * A WhatsApp PRIVATE chat with the companion (alias ending `@p`). A photo sent there is saved by the relay with no model turn, one
+ * reply per batch, then a caption may follow (owner's decision 2026-12-03). Read from the turn's own platform and the alias.
+ */
+function isWhatsAppDmTurn(turn: InboundTurn): boolean {
+  return turn.platform === "whatsapp"
+    && turn.chatType === "dm"
+    && turn.chatId.startsWith(WHATSAPP_ALIAS_PREFIX)
+    && turn.chatId.endsWith("@p")
+    && (turn.senderId === null || (turn.senderId ?? "").startsWith(WHATSAPP_ALIAS_PREFIX));
+}
+
+/** Photos sent in a row to the companion are one batch: a pause longer than this starts the next, and gets its own reply. */
+export const WA_DM_BATCH_GAP_MS = 60_000;
+/** A caption offered for a batch is waited for this long. */
+export const WA_DM_CAPTION_TTL_MS = 10 * 60_000;
+
+interface WaDmBatch {
+  tripId: string;
+  chatId: string;
+  messageIds: string[];
+  lastAt: number;
+  /** The caption was offered and has not been answered. */
+  awaiting: boolean;
+}
+
 /** An image the relay may save: a photo, or a photo sent as a file. Never an SVG, a video or a document. */
 export function isSavablePhoto(attachment: { kind: string; mime: string } | null | undefined): boolean {
   if (!attachment) return false;
@@ -204,6 +232,7 @@ export class TripMoments implements MomentsPort {
   private readonly drafts = new Map<string, Draft>();
   /** Trips whose group was told this process (the site's own flag is the durable one). */
   private readonly noticed = new Set<string>();
+  private readonly waDm = new Map<string, WaDmBatch>();
   private readonly dmQuestions = new Map<string, { photo: HeldPhoto; tripId: string; profile: string; at: number }>();
   private readonly turns = new Map<string, MomentTurn>();
   private readonly tokens = new Map<string, SaveToken>();
@@ -339,8 +368,9 @@ export class TripMoments implements MomentsPort {
     return {};
   }
 
-  async addressed(turn: InboundTurn, route: RoutedCompanionRoute, how: { explicit: boolean }): Promise<{ reply: string } | { context: string } | null> {
-    // Telegram only (#670): null is what the gate gets from a port that is absent.
+  async addressed(turn: InboundTurn, route: RoutedCompanionRoute, how: { explicit: boolean }): Promise<{ reply: string } | { context: string } | { silent: true } | null> {
+    if (this.deps.resolveWhatsAppPerson && isWhatsAppDmTurn(turn)) return this.whatsappDm(turn, route);
+    // Telegram, and WhatsApp groups: null is what the gate gets from a port that is absent.
     if (!isTelegramTurn(turn) && !(this.deps.resolveWhatsAppPerson && isWhatsAppGroupTurn(turn))) return null;
     const cfg = await this.config(route.tripId);
     if (!cfg || !cfg.photos) return null;
@@ -402,6 +432,88 @@ export class TripMoments implements MomentsPort {
     const recent = this.held.recent(turn.chatId);
     if (recent.length === 0) return { reply: photoText("windowEmpty", cfg.language) };
     return this.requestSave(recent, route, cfg.language);
+  }
+
+  /**
+   * A WhatsApp private chat with the companion (owner's decision 2026-12-03). A photo is saved AT ONCE by the relay, with no model turn:
+   * the companion looking at each photo of a batch is what timed out. The first photo of a batch gets the one reply (and, with no words
+   * on it, the question about a caption); the rest are saved silently. The next message is the caption unless it is "no" or a question,
+   * and a request to upload the photos from the group saves what the relay saw there. A photo with a question on it is the companion's.
+   */
+  private async whatsappDm(turn: InboundTurn, route: RoutedCompanionRoute): Promise<{ reply: string } | { silent: true } | null> {
+    const cfg = await this.config(route.tripId);
+    if (!cfg || !cfg.photos || !turn.senderId) return null;
+    // Someone the trip knows: a chat nobody linked to the trip is not the relay's to act for.
+    if (!(await this.person(route.tripId, turn.senderId))) return null;
+    const plain = plainRequestText(turn.text, route.assistantNames);
+    const now = this.now();
+    const open = this.waDm.get(turn.chatId);
+    const live = open && now - open.lastAt < WA_DM_CAPTION_TTL_MS ? open : null;
+
+    if (turn.attachment?.kind === "image" && isSavablePhoto(turn.attachment)) {
+      const words = turn.caption?.trim() ?? "";
+      if (words.includes("?")) return null; // a question about the photo is the companion's
+      // "save this" written as the words of a photo is a request, not a caption.
+      const asked = parseSaveRequest(plainRequestText(words, route.assistantNames)) !== null;
+      const photo = this.heldFrom(turn, route, words.length > 0 && !asked);
+      if (!photo) return null;
+      this.queue(photo, route, "requested");
+      const continuing = live !== null && now - live.lastAt < WA_DM_BATCH_GAP_MS;
+      const batch: WaDmBatch = continuing ? live! : { tripId: route.tripId, chatId: turn.chatId, messageIds: [], lastAt: now, awaiting: !photo.caption };
+      if (batch.messageIds.length < 50) batch.messageIds.push(photo.messageId);
+      batch.lastAt = now;
+      this.waDm.set(turn.chatId, batch);
+      if (continuing) return { silent: true };
+      return { reply: photoText(batch.awaiting ? "dmSavedAsk" : "dmSaved", cfg.language) };
+    }
+
+    if (turn.attachment) return null; // a document or anything else keeps going to the companion
+
+    // "Upload the photos from the group": the photos the relay saw in this trip's WhatsApp groups, inside the half hour it can reach.
+    if (parseSaveRequest(plain) === "last") {
+      const groups = await (this.deps.groupChatsOf ?? ((tripId) => this.groupChats(tripId)))(route.tripId).catch(() => [] as string[]);
+      const recent = groups.flatMap((chat) => this.held.recent(chat));
+      if (recent.length === 0) return { reply: photoText("windowEmpty", cfg.language) };
+      return this.requestSave(recent, route, cfg.language);
+    }
+
+    if (live?.awaiting) {
+      if (isNo(plain)) {
+        live.awaiting = false;
+        return { reply: photoText("dmCaptionSkipped", cfg.language) };
+      }
+      const words = turn.text.trim();
+      // Not a caption: a question, or something long. The offer is withdrawn and the message goes to the companion.
+      if (!words || words.includes("?") || words.length > 500) {
+        this.waDm.delete(turn.chatId);
+        return null;
+      }
+      live.awaiting = false;
+      const ok = await this.captionBatch(live, words);
+      return { reply: photoText(ok ? "dmCaptionAdded" : "dmCaptionFailed", cfg.language) };
+    }
+    return null;
+  }
+
+  /** The trip's open WhatsApp group chats, by alias. */
+  private async groupChats(tripId: string): Promise<string[]> {
+    const result = await this.deps.db.query<{ chat_id: string }>(
+      "SELECT chat_id FROM control_plane.telegram_chat_bindings WHERE trip_id = $1 AND platform = 'whatsapp' AND closed_at IS NULL AND chat_id LIKE '%@g'",
+      [tripId],
+    );
+    return result.rows.map((row) => row.chat_id);
+  }
+
+  /** Puts a caption on a batch: on the photos still waiting to be saved, and, through the site, on those already there. */
+  private async captionBatch(batch: WaDmBatch, caption: string): Promise<boolean> {
+    const onSite: string[] = [];
+    for (const id of batch.messageIds) {
+      if (this.saver.setCaption(batch.chatId, id, caption)) continue;
+      if (this.held.find(batch.chatId, id)?.photoId) onSite.push(siteMessageKey(batch.chatId, id));
+    }
+    if (onSite.length === 0) return true;
+    const outcome = await this.deps.gateway.captionPhotos?.(batch.tripId, onSite, caption).catch(() => null);
+    return outcome?.kind === "ok";
   }
 
   /** The photo a "save this" replies to: the held one, or the one the reply carries while it is inside the window. */
@@ -629,6 +741,7 @@ export class TripMoments implements MomentsPort {
     this.saver.clearChat(chatId);
     this.bursts.clearChat(chatId);
     this.dmQuestions.delete(chatId);
+    this.waDm.delete(chatId);
   }
 
   stop(): void {
@@ -645,5 +758,6 @@ export class TripMoments implements MomentsPort {
     }
     for (const [key, token] of this.tokens) if (now > token.expiresAt) this.tokens.delete(key);
     for (const [key, question] of this.dmQuestions) if (now - question.at > DM_QUESTION_TTL_MS) this.dmQuestions.delete(key);
+    for (const [key, batch] of this.waDm) if (now - batch.lastAt > WA_DM_CAPTION_TTL_MS) this.waDm.delete(key);
   }
 }

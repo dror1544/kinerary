@@ -18,7 +18,11 @@ import { mkdtempSync, rmSync, cpSync, readFileSync, writeFileSync, mkdirSync, re
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 import { freePort } from './helpers/port-guard.js';
+
+// The site's own database, read directly by the tests that must prove what was and was not kept.
+const Database = createRequire(join(dirname(fileURLToPath(import.meta.url)), '..', 'server', 'package.json'))('better-sqlite3');
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, '..');
@@ -91,7 +95,8 @@ async function withServer(features, fn, tweak) {
     const files = () => readdirSync(join(dataDir, 'uploads')).filter((f) => !f.startsWith('.'));
     const bindTelegram = (username, telegram_id) => call(agent, `/api/agent/participants/${username}/telegram`, { method: 'PATCH', body: JSON.stringify({ telegram_id }) });
     const setSettings = (body) => call(organizer, '/api/settings', { method: 'PATCH', body: JSON.stringify(body) });
-    return await fn({ member, organizer, agent, call, send, settings, notice, album, files, bindTelegram, setSettings });
+    const readDb = (sql, ...args) => { const handle = new Database(join(dataDir, 'trip.db'), { readonly: true }); try { return handle.prepare(sql).all(...args); } finally { handle.close(); } };
+    return await fn({ member, organizer, agent, call, send, settings, notice, album, files, bindTelegram, setSettings, readDb, internal });
   } finally {
     proc.kill('SIGTERM');
     await new Promise((r) => setTimeout(r, 150));
@@ -219,6 +224,29 @@ describe('saving a photo', () => {
       assert.ok(values.includes('Sunset over Petite Venise'));
       assert.ok(values.includes(''), 'text that cleans to nothing is no caption, and the photo is kept');
       assert.ok(values.every((c) => !/[\u200b\u202e]/.test(c) && c.length <= 500), 'invisible characters gone, capped at 500');
+    });
+  });
+
+  test('a caption said after the photo is put on the chat photos it names, only where there is none, cleaned; bad bodies change nothing', async () => {
+    await withServer(ON, async ({ send, call, readDb, internal }) => {
+      const captionTo = (fields) => call(internal({ trip: null }), `${BASE}/photo-captions`, { method: 'POST', body: JSON.stringify({ tripId: TRIP_ID, ...fields }) });
+      await send({ sender: null, messageKey: 'cap:a1' });
+      await send({ sender: null, messageKey: 'cap:a2' });
+      await send({ sender: null, messageKey: 'cap:a3', caption: 'Already has one' });
+      const done = await captionTo({ messageKeys: ['cap:a1', 'cap:a2', 'cap:a3', 'cap:missing'], caption: 'Sunset <b>at</b> the market\u200b' });
+      assert.equal(done.status, 200, done.text);
+      assert.equal(done.body.updated, 2, 'only the two with no caption; the third is never overwritten');
+      const captions = Object.fromEntries(readDb("SELECT source_ref, caption FROM photos").map((p) => [p.source_ref, p.caption]));
+      assert.ok(!/[<>\u200b]/.test(captions['cap:a1']) && captions['cap:a1'].startsWith('Sunset'), captions['cap:a1']);
+      assert.equal(captions['cap:a3'], 'Already has one');
+      // A second caption does not replace the first.
+      assert.equal((await captionTo({ messageKeys: ['cap:a1'], caption: 'Another' })).body.updated, 0);
+      for (const bad of [{ messageKeys: [], caption: 'x' }, { messageKeys: ['../x'], caption: 'x' }, { messageKeys: ['cap:a1'], caption: 5 }, { messageKeys: ['cap:a1'], caption: '\u200b' }, { messageKeys: 'cap:a1', caption: 'x' }, { messageKeys: Array.from({ length: 51 }, (_, i) => `k:${i}`), caption: 'x' }]) {
+        assert.equal((await captionTo(bad)).status, 400, JSON.stringify(bad).slice(0, 60));
+      }
+      // Only the exchange key, only this trip.
+      assert.equal((await call({ 'x-api-key': 'wrong' }, `${BASE}/photo-captions`, { method: 'POST', body: JSON.stringify({ tripId: TRIP_ID, messageKeys: ['cap:a1'], caption: 'x' }) })).status, 401);
+      assert.equal((await captionTo({ tripId: 'trip_other', messageKeys: ['cap:a1'], caption: 'x' })).status, 403);
     });
   });
 

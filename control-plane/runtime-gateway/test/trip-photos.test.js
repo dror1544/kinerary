@@ -137,6 +137,20 @@ test("the settings read carries the trip id in the header and no body; the notic
   assert.deepEqual([notice.method, notice.url, notice.key], ["POST", "/api/internal/control-plane/photo-notice", derive(TRIP_D)]);
 });
 
+test("a caption for photos already saved is forwarded to the trip's own route with its own key, and a body for another trip reaches nothing", async () => {
+  const gw = await startGateway();
+  reset();
+  const body = { tripId: TRIP_D, messageKeys: ["wa_x-g:ABC"], caption: "Sunset" };
+  assert.equal((await post(gw, TRIP_D, "photo-captions", body)).status, 200);
+  const [caption] = trips[TRIP_D].seen;
+  assert.deepEqual([caption.method, caption.url, caption.key], ["POST", "/api/internal/control-plane/photo-captions", derive(TRIP_D)]);
+  assert.deepEqual(JSON.parse(caption.body), body);
+  reset();
+  assert.equal((await post(gw, TRIP_D, "photo-captions", { ...body, tripId: TRIP_R })).status, 400, "the body names another trip");
+  assert.deepEqual(trips[TRIP_D].seen, []);
+  assert.deepEqual(trips[TRIP_R].seen, []);
+});
+
 test("a redirect from the trip is never followed: 502, and the key went nowhere else", async () => {
   const gw = await startGateway();
   reset();

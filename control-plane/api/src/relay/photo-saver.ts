@@ -102,6 +102,17 @@ export class PhotoSaver {
     return this.queue.length;
   }
 
+  /**
+   * Gives a photo that is still waiting its caption, so the caption rides the save itself. False when it is not waiting (already
+   * saved, being saved this moment, or never queued): the caller then asks the site to caption a photo that is there.
+   */
+  setCaption(chatId: string, messageId: string, caption: string): boolean {
+    const job = this.queue.find((candidate) => candidate.chatId === chatId && candidate.messageId === messageId);
+    if (!job) return false;
+    job.caption = caption;
+    return true;
+  }
+
   /** Whether this message is already waiting to be saved (a request for a photo that is still in the queue adds nothing). */
   has(chatId: string, messageId: string): boolean {
     return this.queue.some((job) => job.chatId === chatId && job.messageId === messageId);

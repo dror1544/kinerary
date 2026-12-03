@@ -2178,6 +2178,22 @@ app.get('/api/internal/control-plane/photo-settings', controlPlaneAuth.internal,
   });
 });
 
+// A caption said AFTER a photo was saved ("here are five photos" ... "Sunset at the market"): put on the chat photos it names, only where
+// they have none, so an organizer's or the sender's own caption is never overwritten. Same cleaning as a caption sent with the photo.
+app.post('/api/internal/control-plane/photo-captions', controlPlaneAuth.internal, chatPhotosOn, (req, res) => {
+  const body = req.body || {};
+  const keys = body.messageKeys;
+  if (!Array.isArray(keys) || keys.length === 0 || keys.length > 50
+    || !keys.every((key) => typeof key === 'string' && /^[A-Za-z0-9:_-]{1,120}$/.test(key))) return res.status(400).json({ error: 'invalid_message_key' });
+  if (typeof body.caption !== 'string') return res.status(400).json({ error: 'invalid_caption' });
+  const caption = textRules.cleanText(body.caption, { kind: 'multiline', max: 500 });
+  if (!caption) return res.status(400).json({ error: 'invalid_caption' });
+  const update = db.prepare("UPDATE photos SET caption = ? WHERE source = 'chat' AND source_ref = ? AND (caption IS NULL OR caption = '')");
+  let updated = 0;
+  db.transaction(() => { for (const key of keys) updated += update.run(caption, key).changes; })();
+  res.json({ ok: true, updated });
+});
+
 app.post('/api/internal/control-plane/photo-notice', controlPlaneAuth.internal, chatPhotosOn, (_req, res) => {
   // Acknowledged only while automatic saving is on: a notice for a setting that is off is not one that was given.
   if (journey.tripSettings().group_photo_autosave === true) journey.ackAutosaveNotice();
