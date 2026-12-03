@@ -2352,8 +2352,9 @@ function savePhotosFromWebChat({ username, text, addressed, createdAt, files, lo
       const meta = readPhotoMeta(bytes);
       if (photoWithSameBytes(meta.sha256, username)) continue; // the companion, a retry or another chat already put this very image in the album
       // The photo's own GPS beats the point the member shared with the message, which beats the day.
-      // The photo's location is the photo's own (its EXIF point). The member's current location belongs to the message, for the companion, never to the photo.
-      const own = Number.isFinite(meta.lat) ? { lat: meta.lat, lng: meta.lng } : null;
+      // The photo's own point (its EXIF data) is its location. Only when it has none, the member's current location sent with the message stands in for it (owner's decision, 2026-12-03). Never served as coordinates, only as a town name.
+      const where = location && Number.isFinite(location.lat) && Number.isFinite(location.lng) ? { lat: location.lat, lng: location.lng } : null;
+  const own = Number.isFinite(meta.lat) ? { lat: meta.lat, lng: meta.lng } : where;
       const phase = stopForPhoto({ ...(own || {}), takenDay: plausibleDay(meta.takenDay), fallbackMs: sentMs });
       const filename = `${Date.now()}-${Math.random().toString(36).slice(2)}${extension}`;
       const filePath = path.join(UPLOADS_DIR, filename);
