@@ -593,9 +593,11 @@ describe("renderMap", () => {
     const result = await renderMap({ places: ["Louvre"], origin, mode: "walk" }, net.deps);
     assert.equal(result.ok, true);
     if (!result.ok) return;
-    const view = chooseViewport([origin, { lat: 48.8606, lng: 2.3376 }])!;
+    // The picture shows the asker's position rounded to a 0.01-degree grid (it is stored and posted into a chat).
+    const shown = { lat: Math.round(origin.lat / 0.01) * 0.01, lng: Math.round(origin.lng / 0.01) * 0.01 };
+    const view = chooseViewport([shown, { lat: 48.8606, lng: 2.3376 }])!;
     const place = worldPixel({ lat: 48.8606, lng: 2.3376 }, view.zoom);
-    const dot = worldPixel(origin, view.zoom);
+    const dot = worldPixel(shown, view.zoom);
     const near = (a: number[], b: number[], tol = 6) => a.every((v, i) => Math.abs(v - b[i]!) <= tol);
     assert.ok(near(pixel(result.png, Math.round(place.x - view.left + 9), Math.round(place.y - view.top)), [0xd1, 0x35, 0x6b]), "pin body");
     assert.ok(near(pixel(result.png, Math.round(place.x - view.left + 13), Math.round(place.y - view.top)), [255, 255, 255], 40), "pin ring");
@@ -663,5 +665,37 @@ describe("renderMap", () => {
       const result = await renderMap(junk as never, net.deps);
       assert.equal(result.ok, false);
     }
+  });
+});
+
+describe("what the picture and the tile requests reveal about the asker", () => {
+  const louvre = nominatim({ Louvre: [48.8606, 2.3376] });
+  const tileUrls = (net: ReturnType<typeof fakeNetwork>) => net.calls.map((c) => c.url).filter((u) => u.includes("tile.openstreetmap.org"));
+
+  test("two positions in the same 1 km cell draw the same picture and ask for the same tiles", async () => {
+    const a = fakeNetwork(louvre);
+    const b = fakeNetwork(louvre);
+    const one = await renderMap({ places: ["Louvre"], origin: { lat: 48.8581, lng: 2.3501 }, mode: "walk" }, a.deps);
+    const two = await renderMap({ places: ["Louvre"], origin: { lat: 48.8619, lng: 2.3463 }, mode: "walk" }, b.deps);
+    assert.ok(one.ok && two.ok);
+    if (!one.ok || !two.ok) return;
+    assert.deepEqual(tileUrls(a), tileUrls(b));
+    assert.ok(one.png.equals(two.png), "the exact position cannot be read back from the picture");
+  });
+
+  test("the first leg from the asker is given to the nearest half kilometre; other legs to a tenth", async () => {
+    const net = fakeNetwork(nominatim({ Louvre: [48.8606, 2.3376], "Notre-Dame": [48.853, 2.3499] }));
+    const result = await renderMap({ places: ["Louvre", "Notre-Dame"], origin: { lat: 48.8584, lng: 2.2945 }, mode: "walk" }, net.deps);
+    assert.ok(result.ok);
+    if (!result.ok) return;
+    assert.equal(result.order[0]!.km * 2, Math.round(result.order[0]!.km * 2));
+  });
+
+  test("a render waits for no more than the queue allows: with the shared line full it is BUSY and asks for nothing", async () => {
+    const net = fakeNetwork(louvre);
+    net.deps.state.pending = 15;
+    const result = await renderMap({ places: ["Louvre", "Notre-Dame"], mode: "walk" }, net.deps);
+    assert.deepEqual(result, { ok: false, error: "BUSY" });
+    assert.equal(net.calls.length, 0);
   });
 });

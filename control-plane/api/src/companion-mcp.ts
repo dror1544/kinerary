@@ -241,6 +241,9 @@ export const MAP_LIMIT_PER_HOUR = 10;
 /** A stored picture is kept this long; older ones are removed as the next is stored. */
 export const MAP_KEEP_DAYS = 14;
 
+/** Trips that have a render running in this process: one at a time each. */
+const mapsInFlight = new Set<string>();
+
 export type MapInput = { places: readonly string[]; mode?: "walk" | "drive"; origin_lat?: number; origin_lng?: number };
 
 export type RenderMapResult =
@@ -276,23 +279,52 @@ export async function renderMapForCompanion(
   const checked = checkMapRequest(request);
   if (!checked.ok) return { ok: false, error: checked.error };
 
-  const recent = await db.query<{ count: number }>(
-    `SELECT count(*)::int AS count FROM control_plane.map_snapshots
-      WHERE trip_id = $1 AND created_at > now() - interval '1 hour'`,
-    [trip.tripId],
-  );
-  if ((recent.rows[0]?.count ?? 0) >= MAP_LIMIT_PER_HOUR) return { ok: false, error: "RATE_LIMITED" };
+  // One render per trip at a time: a trip cannot hold the shared geocoding line with several at once.
+  if (mapsInFlight.has(trip.tripId)) return { ok: false, error: "BUSY" };
+  mapsInFlight.add(trip.tripId);
+  try {
+  // The attempt is recorded BEFORE anything goes out, under a per-trip lock, so the hourly limit counts every attempt (a render that
+  // finds nothing still cost requests) and two calls at once cannot both pass the count.
+  const id = `map_${randomBytes(12).toString("hex")}`;
+  try {
+    const client = await db.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`map:${trip.tripId}`]);
+      await client.query("DELETE FROM control_plane.map_snapshots WHERE created_at < now() - ($1::int * interval '1 day')", [MAP_KEEP_DAYS]);
+      const recent = await client.query<{ count: number }>(
+        "SELECT count(*)::int AS count FROM control_plane.map_snapshots WHERE trip_id = $1 AND created_at > now() - interval '1 hour'",
+        [trip.tripId],
+      );
+      if ((recent.rows[0]?.count ?? 0) >= MAP_LIMIT_PER_HOUR) {
+        await client.query("ROLLBACK");
+        return { ok: false, error: "RATE_LIMITED" };
+      }
+      await client.query(
+        "INSERT INTO control_plane.map_snapshots (id, trip_id, status, expires_at) VALUES ($1, $2, 'pending', now() + ($3::int * interval '1 day'))",
+        [id, trip.tripId, MAP_KEEP_DAYS],
+      );
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  } catch {
+    return { ok: false, error: "STORE_FAILED" };
+  }
 
   const result = await renderMap(request, deps);
-  if (!result.ok) return { ok: false, error: result.error };
-
-  const id = `map_${randomBytes(12).toString("hex")}`;
-  await db.query("DELETE FROM control_plane.map_snapshots WHERE created_at < now() - ($1::int * interval '1 day')", [MAP_KEEP_DAYS]);
-  await db.query(
-    `INSERT INTO control_plane.map_snapshots (id, trip_id, png, expires_at)
-     VALUES ($1, $2, $3, now() + ($4::int * interval '1 day'))`,
-    [id, trip.tripId, result.png, MAP_KEEP_DAYS],
-  );
+  if (!result.ok) {
+    await db.query("UPDATE control_plane.map_snapshots SET status = 'failed' WHERE id = $1", [id]).catch(() => undefined);
+    return { ok: false, error: result.error };
+  }
+  try {
+    await db.query("UPDATE control_plane.map_snapshots SET png = $2, status = 'ok' WHERE id = $1 AND trip_id = $3", [id, result.png, trip.tripId]);
+  } catch {
+    return { ok: false, error: "STORE_FAILED" };
+  }
   // Counts and the id only: the place names are what a traveller asked about, the position is theirs.
   log(structuredLog("info", "companion_mcp.map_rendered", { profile, id, stops: result.order.length, missing: result.missing.length, bytes: result.png.length, tilesFailed: result.tilesFailed }));
   return {
@@ -304,6 +336,9 @@ export async function renderMapForCompanion(
     links: { route: result.links.googleRoute, first: result.links.googleFirst, waze: result.links.waze },
     note: result.tilesFailed > 0 ? "straight lines, approximate; part of the map background could not be loaded" : "straight lines, approximate",
   };
+  } finally {
+    mapsInFlight.delete(trip.tripId);
+  }
 }
 
 function ok(data: unknown) {

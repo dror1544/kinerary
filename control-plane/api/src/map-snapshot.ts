@@ -27,6 +27,12 @@ export const MAP_WIDTH = 600;
 export const MAP_HEIGHT = 400;
 export const MAX_STOPS = 8;
 export const MAX_TILES = 12;
+/** More geocodes than this waiting across ALL trips and a new render is refused (BUSY) instead of joining the line. */
+export const MAX_PENDING_GEOCODES = 16;
+/** A whole render gives up after this long, whatever it is waiting on. */
+export const RENDER_DEADLINE_MS = 45_000;
+/** What is drawn and fitted for the asker is their position rounded to this grid (0.01 degree, about 1.1 km): the picture is posted into a chat. */
+export const ORIGIN_GRID_DEG = 0.01;
 export const TILE_SIZE = 256;
 const MIN_ZOOM = 3;
 const MAX_ZOOM = 18;
@@ -103,6 +109,8 @@ export type MapDeps = {
     tileCache: TtlCache<Buffer>;
     queueTail: Promise<unknown>;
     lastGeocodeAt: number | null;
+    /** Geocodes waiting in or running through the shared queue. A render that would join a full queue is refused (BUSY). */
+    pending: number;
   };
 };
 
@@ -119,6 +127,7 @@ export function createMapDeps(overrides: Partial<Omit<MapDeps, "state">> = {}): 
       tileCache: new TtlCache<Buffer>(TILE_CACHE_MAX, CACHE_TTL_MS),
       queueTail: Promise.resolve(),
       lastGeocodeAt: null,
+      pending: 0,
     },
   };
 }
@@ -241,6 +250,7 @@ export async function geocode(place: string, deps: MapDeps): Promise<GeoPlace | 
 
 /** Runs `job` after every earlier job, and at least a second after the last request was made. */
 function queued<T extends { requested: boolean }>(deps: MapDeps, job: () => Promise<T>): Promise<T | null> {
+  deps.state.pending += 1;
   const run = deps.state.queueTail.then(async () => {
     const last = deps.state.lastGeocodeAt;
     if (last !== null) {
@@ -249,9 +259,13 @@ function queued<T extends { requested: boolean }>(deps: MapDeps, job: () => Prom
     }
     // The clock is read before the request, so the second counts from when it was asked, even if it then times out.
     const started = deps.now();
-    const result = await job();
-    if (result.requested) deps.state.lastGeocodeAt = started;
-    return result;
+    try {
+      const result = await job();
+      if (result.requested) deps.state.lastGeocodeAt = started;
+      return result;
+    } finally {
+      deps.state.pending -= 1;
+    }
   });
   deps.state.queueTail = run.catch(() => undefined);
   return run.catch(() => null);
@@ -807,7 +821,7 @@ function compose(view: Viewport, tiles: ReadonlyArray<Rgba | null>, origin: LatL
 
 export type MapRequest = { places: readonly string[]; origin?: LatLng; mode: Mode };
 
-export type MapError = "INVALID_REQUEST" | "TOO_MANY" | "INVALID_PLACE" | "NO_PLACES_FOUND" | "TOO_FAR_APART" | "RENDER_FAILED";
+export type MapError = "INVALID_REQUEST" | "TOO_MANY" | "INVALID_PLACE" | "NO_PLACES_FOUND" | "TOO_FAR_APART" | "RENDER_FAILED" | "BUSY";
 
 export type MapResult =
   | {
@@ -848,10 +862,27 @@ export function checkMapRequest(request: MapRequest): { ok: true; names: string[
 
 /** Validates, finds, orders, fetches tiles, draws and encodes. Never throws. Nothing is sent anywhere until the input is clean. */
 export async function renderMap(request: MapRequest, deps: MapDeps = sharedMapDeps()): Promise<MapResult> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<MapResult>((resolve) => { timer = setTimeout(() => resolve({ ok: false, error: "RENDER_FAILED" }), RENDER_DEADLINE_MS); });
+  try {
+    return await Promise.race([renderMapNow(request, deps), deadline]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+const snapToGrid = (p: LatLng): LatLng => ({
+  lat: Math.round(p.lat / ORIGIN_GRID_DEG) * ORIGIN_GRID_DEG,
+  lng: Math.round(p.lng / ORIGIN_GRID_DEG) * ORIGIN_GRID_DEG,
+});
+
+async function renderMapNow(request: MapRequest, deps: MapDeps): Promise<MapResult> {
   try {
     const checked = checkMapRequest(request);
     if (!checked.ok) return checked;
     const { names } = checked;
+
+    if (deps.state.pending + names.length > MAX_PENDING_GEOCODES) return { ok: false, error: "BUSY" };
 
     const found: Stop[] = [];
     const missing: string[] = [];
@@ -863,16 +894,20 @@ export async function renderMap(request: MapRequest, deps: MapDeps = sharedMapDe
     if (found.length === 0) return { ok: false, error: "NO_PLACES_FOUND" };
 
     const origin = request.origin ? { lat: request.origin.lat, lng: request.origin.lng } : undefined;
+    // The true position decides the ORDER and nothing else. What is drawn, and which tiles are asked for, uses it rounded to about
+    // 1 km: the picture is stored and posted into a chat, and the tile numbers go to a third party.
     const ordered = orderStops(found, origin, request.mode);
-    const view = chooseViewport([...(origin ? [origin] : []), ...ordered]);
+    const shown = origin ? snapToGrid(origin) : undefined;
+    const view = chooseViewport([...(shown ? [shown] : []), ...ordered]);
     if (!view) return { ok: false, error: "TOO_FAR_APART" };
 
     const tiles = await fetchTiles(view, deps);
-    const { rgba, tilesFailed } = compose(view, tiles, origin, ordered);
+    const { rgba, tilesFailed } = compose(view, tiles, shown, ordered);
     return {
       ok: true,
       png: encodePng(rgba),
-      order: ordered.map((s) => ({ n: s.n, name: s.name, km: Math.round(s.km * 10) / 10 })),
+      // The first leg from the asker is given to the nearest half kilometre: an exact distance to a known place helps locate them.
+      order: ordered.map((s) => ({ n: s.n, name: s.name, km: origin && s.n === 1 ? Math.round(s.km * 2) / 2 : Math.round(s.km * 10) / 10 })),
       links: buildNavLinks(ordered, origin, request.mode),
       missing,
       tilesFailed,

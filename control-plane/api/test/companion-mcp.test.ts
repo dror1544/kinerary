@@ -434,15 +434,30 @@ describe("render_map: a picture for the caller's own trip, stored, limited, and 
     });
   });
 
-  test("a render that finds nothing stores nothing and does not use up the hour's allowance", async () => {
+  test("a render that finds nothing keeps no picture but USES the hour's allowance: failed attempts cost requests too", async () => {
     await withDb(async (pool) => {
       await bind(pool, await trip(pool, ["Liv"]), "alsace");
       const maps = fakeMaps();
-      for (let i = 0; i < MAP_LIMIT_PER_HOUR + 2; i += 1) {
+      for (let i = 0; i < MAP_LIMIT_PER_HOUR; i += 1) {
         assert.deepEqual(await renderMapForCompanion(pool, "alsace", { places: ["Atlantis"] }, maps.deps), { ok: false, error: "NO_PLACES_FOUND" });
       }
-      assert.equal((await rows(pool)).rowCount, 0);
-      assert.equal((await renderMapForCompanion(pool, "alsace", { places: ["Louvre"] }, maps.deps)).ok, true);
+      assert.equal((await rows(pool)).rows.filter((r: { bytes: number | null }) => r.bytes !== null).length, 0, "no picture is stored");
+      const asked = maps.urls.length;
+      assert.deepEqual(await renderMapForCompanion(pool, "alsace", { places: ["Atlantis"] }, maps.deps), { ok: false, error: "RATE_LIMITED" });
+      assert.equal(maps.urls.length, asked, "and the refused attempt asks for nothing");
+    });
+  });
+
+  test("thirty calls at once pass the limit no more than ten times, and a second render for the same trip while one runs is BUSY", async () => {
+    await withDb(async (pool) => {
+      await bind(pool, await trip(pool, ["Liv"]), "alsace");
+      const maps = fakeMaps();
+      const results = await Promise.all(Array.from({ length: 30 }, () => renderMapForCompanion(pool, "alsace", { places: ["Louvre"] }, maps.deps)));
+      const okCount = results.filter((r) => r.ok).length;
+      const refused = results.filter((r) => !r.ok).map((r) => (r as { error: string }).error);
+      assert.ok(okCount <= MAP_LIMIT_PER_HOUR, `ok ${okCount}`);
+      assert.ok(refused.every((e) => e === "BUSY" || e === "RATE_LIMITED"), refused.join(","));
+      assert.ok((await rows(pool)).rowCount <= MAP_LIMIT_PER_HOUR);
     });
   });
 
