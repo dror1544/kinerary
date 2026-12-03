@@ -131,6 +131,8 @@ export const PORTAL_SCOPE_POLICY: Readonly<Record<string, RouteScope>> = Object.
   "POST /v1/account/telegram-links/:linkId/restore": "account",
 
   "GET /v1/trips/:id": "trip",
+  // Edit trip (x-dashboard-user-pages S4): the name, destination and type of a live trip, the owner's alone: a password or Google sign-in only.
+  "PATCH /v1/trips/:id": "account",
   // The trip page's cover photo (x-dashboard-user-pages S2): a read, like the page it dresses, so a Telegram-minted session may
   // fetch it for a trip in its scope; the handler's own gate (organizer-side with dashboard access, switch on) decides the rest.
   "GET /v1/trips/:id/cover": "trip",

@@ -409,6 +409,11 @@ export const getCompanion = (tripId: string) => api<unknown>(companionPath(tripI
 export const setCompanion = (tripId: string, change: { name?: string; level?: CompanionLevel; renamePolicy?: RenamePolicy }) =>
   api<unknown>(companionPath(tripId), { method: "PUT", body: JSON.stringify(change) }).then((value) => companionSchema.parse(value));
 
+/** Edit trip (S4, first slice): the owner changes the name, destination or type. The server's own sentences come back as the error message. */
+const tripDetailsSchema = z.object({ id: z.string(), title: z.string().nullable(), destination: z.string().nullable(), tripType: z.enum(["family", "couple", "group", "other"]) });
+export const updateTripDetails = (tripId: string, change: { name?: string; destination?: string; type?: string }) =>
+  api<unknown>(`/v1/trips/${encodeURIComponent(tripId)}`, { method: "PATCH", body: JSON.stringify(change) }).then((value) => tripDetailsSchema.parse(value));
+
 export const getMe = () => api<unknown>("/v1/me").then((value) => meSchema.parse(value));
 export const getTrips = () => api<unknown>("/v1/trips").then((value) => z.object({ trips: z.array(z.union([tripSchema, memberTripSchema])) }).parse(value));
 /**

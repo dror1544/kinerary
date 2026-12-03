@@ -151,6 +151,21 @@ test("a caption for photos already saved is forwarded to the trip's own route wi
   assert.deepEqual(trips[TRIP_R].seen, []);
 });
 
+test("the trip's name is forwarded to the trip's own route with its own key, and a body for another trip reaches nothing", async () => {
+  const gw = await startGateway();
+  reset();
+  const body = { tripId: TRIP_D, title: "Alsace Christmas", updatedBy: "user_1" };
+  assert.equal((await post(gw, TRIP_D, "trip-details", body)).status, 200);
+  const [forwarded] = trips[TRIP_D].seen;
+  assert.deepEqual([forwarded.method, forwarded.url, forwarded.key], ["POST", "/api/internal/control-plane/trip-details", derive(TRIP_D)]);
+  assert.deepEqual(JSON.parse(forwarded.body), body);
+  reset();
+  assert.equal((await post(gw, TRIP_D, "trip-details", { ...body, tripId: TRIP_R })).status, 400, "the body names another trip");
+  assert.equal((await fetch(`${gw.origin}/internal/t/${TRIP_D}/trip-details`, { headers: { "x-api-key": EXCHANGE } })).status, 404, "only a POST");
+  assert.deepEqual(trips[TRIP_D].seen, []);
+  assert.deepEqual(trips[TRIP_R].seen, []);
+});
+
 test("a redirect from the trip is never followed: 502, and the key went nowhere else", async () => {
   const gw = await startGateway();
   reset();
