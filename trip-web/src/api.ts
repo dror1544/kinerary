@@ -441,6 +441,23 @@ export const createBudgetItem = (input: BudgetItemInput) => api<{ ok: true; id: 
 export const updateBudgetItem = (id: number, input: Partial<Pick<BudgetItem, "amount" | "description">>) => api<{ ok: true }>(`/api/budget/${id}`, { method: "PATCH", body: JSON.stringify(input) });
 export const deleteBudgetItem = (id: number) => api<{ ok: true }>(`/api/budget/${id}`, { method: "DELETE" });
 export const getPhotos = (phase?: string) => api<unknown>(`/api/photos${phase ? `?phase=${encodeURIComponent(phase)}` : ""}`).then((value) => z.array(photoSchema).parse(value));
+/** A WhatsApp group photo's sender nobody linked to a member (organizers only; x-whatsapp-photo-senders). */
+export type PhotoSender = {
+  id: string;
+  name: string | null;
+  phone: string | null;
+  photoCount: number;
+  firstSeen: string;
+  lastSeen: string;
+  ignored: boolean;
+  photoIds: string[];
+  suggested: string | null;
+};
+export type PhotoSendersAnswer = { senders: PhotoSender[]; members: { username: string; name: string | null; name_en: string | null }[] };
+export const getPhotoSenders = () => api<PhotoSendersAnswer>("/api/photo-senders");
+export const assignPhotoSender = (id: string, username: string) =>
+  api<{ ok: true; recredited: number }>(`/api/photo-senders/${encodeURIComponent(id)}/assign`, { method: "POST", body: JSON.stringify({ username }) });
+export const ignorePhotoSender = (id: string) => api<{ ok: true }>(`/api/photo-senders/${encodeURIComponent(id)}/ignore`, { method: "POST" });
 export const getPhotoReactions = () => api<PhotoReactions>("/api/reactions");
 export const getPhotoComments = () => api<unknown>("/api/comments/photo").then((value) => z.record(z.string(), z.array(photoCommentSchema)).parse(value));
 export const uploadPhoto = (file: File, fields: { phase?: string; caption?: string } = {}) => {

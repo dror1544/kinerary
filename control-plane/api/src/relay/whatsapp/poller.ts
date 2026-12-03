@@ -595,6 +595,7 @@ class WhatsAppEventHandler {
       chatName: null,
       senderId,
       senderName: whatsappSenderName(m.senderName),
+      ...(m.senderPhone && m.media?.kind === "image" ? { senderPhone: m.senderPhone } : {}),
       text,
       ...(attachment && text ? { caption: text } : {}),
       messageId: m.messageId,

@@ -416,12 +416,18 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
   });
 
   test("photos in a WhatsApp group go to the album: fetched through the bridge, attributed by the person link, the notice said once to the group, nothing sent to the companion", async () => {
-    const calls: Array<{ tripId: string; sender: string | null; senderUsername?: string | null; messageKey: string; bytes: number }> = [];
+    const calls: Array<{ tripId: string; sender: string | null; senderUsername?: string | null; senderRef?: string; senderName?: string; senderPhone?: string; messageKey: string; bytes: number }> = [];
     let acks = 0;
     const gatewaySite = {
       settings: async () => ({ photosSwitch: true, momentsSwitch: false, autosave: true, mode: "organizer_draft" as const, noticePending: acks === 0, participants: [] }),
-      savePhoto: async (tripId: string, photo: { sender: string | null; senderUsername?: string | null; messageKey: string; bytes: Buffer }) => {
-        calls.push({ tripId, sender: photo.sender, ...(photo.senderUsername ? { senderUsername: photo.senderUsername } : {}), messageKey: photo.messageKey, bytes: photo.bytes.length });
+      savePhoto: async (tripId: string, photo: { sender: string | null; senderUsername?: string | null; senderRef?: string; senderName?: string; senderPhone?: string; messageKey: string; bytes: Buffer }) => {
+        calls.push({
+          tripId, sender: photo.sender, ...(photo.senderUsername ? { senderUsername: photo.senderUsername } : {}),
+          ...(photo.senderRef ? { senderRef: photo.senderRef } : {}),
+          ...(photo.senderName ? { senderName: photo.senderName } : {}),
+          ...(photo.senderPhone ? { senderPhone: photo.senderPhone } : {}),
+          messageKey: photo.messageKey, bytes: photo.bytes.length,
+        });
         return { kind: "saved" as const, photoId: `p${calls.length}`, duplicate: false, guest: false };
       },
       ackNotice: async () => { acks += 1; return true; },
@@ -471,6 +477,17 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
       }
       await waitFor(() => sends(relay).filter((s) => s.chatId === NEW_GROUP).length >= before + 2, 6000, "both save requests answered");
       assert.equal(gateway.inbound().length, 0, "answered by the relay, nothing to the companion");
+
+      // A sender nobody linked: the site gets their id, WhatsApp name and number (x-whatsapp-photo-senders); the number goes nowhere else.
+      assert.equal(calls[0]!.senderRef, undefined, "a linked sender sends no sender fields");
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: ALICE, senderName: "Alice K", senderPhone: "972501234567", messageId: "WAPIC3", media: { kind: "image", mime: "image/jpeg", base64: jpeg.toString("base64") } });
+      await waitFor(() => calls.some((c) => c.senderRef), 6000, "unlinked sender's photo saved");
+      const unlinked = calls.find((c) => c.senderRef)!;
+      assert.match(unlinked.senderRef!, /^wa_[0-9a-f]{32}$/);
+      assert.equal(unlinked.senderName, "Alice K");
+      assert.equal(unlinked.senderPhone, "972501234567");
+      assert.equal(unlinked.senderUsername, undefined);
+      assert.ok(!relay.lines.join("\n").includes("972501234567"), "the number is in no relay log line");
     } finally { await done(); }
   });
 

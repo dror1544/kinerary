@@ -219,7 +219,15 @@ export class TripMoments implements MomentsPort {
         // A WhatsApp sender is attributed by the participant their person link names, looked up as the photo is saved so a link
         // made or removed meanwhile is honoured. No link, or no resolver: the site files it as a guest, as for an unknown Telegram id.
         const person = job.sender ? await this.deps.resolveWhatsAppPerson?.(job.tripId, job.sender).catch(() => null) : null;
-        return { sender: null, senderUsername: person?.username || null };
+        if (person?.username) return { sender: null, senderUsername: person.username };
+        // Nobody the control plane linked: the site gets who WhatsApp says sent it, so an organizer can assign it once.
+        return {
+          sender: null,
+          senderUsername: null,
+          ...(job.sender ? { senderRef: job.sender } : {}),
+          ...(job.senderName ? { senderName: job.senderName } : {}),
+          ...(job.senderPhone ? { senderPhone: job.senderPhone } : {}),
+        };
       },
       log: deps.log,
       now: this.now,
@@ -449,6 +457,8 @@ export class TripMoments implements MomentsPort {
       group: turn.chatType !== "dm",
       sentAtMs: turn.sentAtMs ?? this.now(),
       ...(turn.platform === "whatsapp" ? { platform: "whatsapp" as const } : {}),
+      ...(turn.platform === "whatsapp" && turn.senderName ? { senderName: turn.senderName } : {}),
+      ...(turn.platform === "whatsapp" && turn.senderPhone ? { senderPhone: turn.senderPhone } : {}),
       // The words that came with the photo go to the album with it, but only when they were not said to the assistant ("Liv, save
       // this" is not a caption): the caller says so.
       ...(withCaption && turn.caption?.trim() ? { caption: turn.caption.trim().slice(0, 1000) } : {}),
@@ -474,6 +484,8 @@ export class TripMoments implements MomentsPort {
       fileId: photo.fileId,
       ...(photo.platform ? { platform: photo.platform } : {}),
       ...(photo.caption ? { caption: photo.caption } : {}),
+      ...(photo.senderName ? { senderName: photo.senderName } : {}),
+      ...(photo.senderPhone ? { senderPhone: photo.senderPhone } : {}),
       mime: photo.mime,
       sender: photo.senderId,
       group: photo.group,

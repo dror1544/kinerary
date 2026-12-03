@@ -75,7 +75,7 @@ import {
 } from "lucide-react";
 import brandLogo from "./assets/brand/logo.svg";
 import brandMark from "./assets/brand/mark.svg";
-import {
+import { assignPhotoSender, getPhotoSenders, ignorePhotoSender,
   ActiveItinerary,
   Booking,
   BudgetItem,
@@ -2648,6 +2648,7 @@ export function PhotosView({ config, currentUser, lang }: { config?: TripConfig;
         <button className="primary-action" type="submit" disabled={busy}>{busy ? copy(lang, "Uploading…", "מעלה…") : copy(lang, "Add to gallery", "הוספה לגלריה")}</button>
         {error ? <p className="form-error" role="alert">{error}</p> : null}
       </form>
+      {currentUser?.is_organizer ? <PhotoSendersPanel lang={lang} photos={photos.data || []} onChanged={refreshPhotos} /> : null}
       <div className="photo-filter" role="group" aria-label={copy(lang, "Photo album", "אלבום תמונות")}>
         <button className={filter === "all" ? "active" : ""} type="button" onClick={() => setFilter("all")}>{copy(lang, "All", "הכול")}</button>
         <button className={filter === "general" ? "active" : ""} type="button" onClick={() => setFilter("general")}>{copy(lang, "General", "כללי")}</button>
@@ -2692,6 +2693,71 @@ export function PhotosView({ config, currentUser, lang }: { config?: TripConfig;
         {photos.isLoading || reactions.isLoading || comments.isLoading ? <p className="empty-state">{copy(lang, "Loading photos…", "טוען תמונות…")}</p> : null}
         {photos.isError || reactions.isError || comments.isError ? <p className="form-error" role="alert">{copy(lang, "Could not load the gallery.", "לא ניתן לטעון את הגלריה.")}</p> : null}
       </div>
+    </section>
+  );
+}
+
+/**
+ * Who sent the WhatsApp group photos nobody linked to a member (organizers only; docs/specs/sprint-9/x-whatsapp-photo-senders.md). Each
+ * row shows the name and number WhatsApp gave, how many photos and a few of them, and the member the site suggests when the display name
+ * matches exactly one. Nothing is credited until an organizer picks a member; the name and number are erased once they have.
+ */
+function PhotoSendersPanel({ lang, photos, onChanged }: { lang: Lang; photos: { id: string; url?: string | null; filename: string }[]; onChanged: () => Promise<void> }) {
+  const queryClient = useQueryClient();
+  const senders = useQuery({ queryKey: ["photo-senders"], queryFn: getPhotoSenders });
+  const [picked, setPicked] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const waiting = senders.data?.senders ?? [];
+  if (!senders.data || waiting.length === 0) return null;
+
+  async function act(id: string, run: () => Promise<unknown>) {
+    setBusy(id);
+    setError("");
+    try {
+      await run();
+      await queryClient.invalidateQueries({ queryKey: ["photo-senders"] });
+      await onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : copy(lang, "Could not save.", "לא ניתן לשמור."));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <section className="photo-senders-panel" aria-label={copy(lang, "Photo senders", "שולחי תמונות")}>
+      <span className="panel-label"><Camera size={16} /> {copy(lang, "Who sent these photos?", "מי שלח את התמונות האלה?")}</span>
+      <p>{copy(lang, "These WhatsApp photos came from people the trip does not know yet. Pick the member once, and their earlier and later photos are credited to them.", "התמונות האלה מהווטסאפ הגיעו מאנשים שהטיול עדיין לא מכיר. בוחרים את החבר פעם אחת, והתמונות שלו, מאז ובהמשך, יירשמו על שמו.")}</p>
+      <ul>
+        {waiting.map((sender) => {
+          const choice = picked[sender.id] ?? sender.suggested ?? "";
+          const label = sender.name || copy(lang, "No name", "ללא שם");
+          return (
+            <li key={sender.id} className="photo-sender-row">
+              <div className="photo-sender-who"><strong>{label}</strong>{sender.phone ? <bdi dir="ltr"> +{sender.phone}</bdi> : null}<small> · {copy(lang, `${sender.photoCount} photo(s)`, `${sender.photoCount} תמונות`)}</small></div>
+              <div className="photo-sender-thumbs">
+                {sender.photoIds.map((photoId) => {
+                  const photo = photos.find((item) => item.id === photoId);
+                  return photo ? <img key={photoId} src={photo.url ? runtimeUrl(photo.url) : safeFileUrl("/api/photos/file", photo.filename)} alt="" loading="lazy" /> : null;
+                })}
+              </div>
+              <div className="photo-sender-actions">
+                <label>{copy(lang, "Member", "חבר")}
+                  <MobileSelect aria-label={`${copy(lang, "Member for", "חבר עבור")} ${label}`} value={choice} onChange={(event) => setPicked((current) => ({ ...current, [sender.id]: event.target.value }))}>
+                    <option value="">{copy(lang, "Choose…", "בחירה…")}</option>
+                    {senders.data!.members.map((member) => <option key={member.username} value={member.username}>{personName(member, lang)}</option>)}
+                  </MobileSelect>
+                </label>
+                {sender.suggested && !picked[sender.id] ? <small>{copy(lang, "Suggested: same name", "הצעה: אותו שם")}</small> : null}
+                <button className="primary-action" type="button" disabled={!choice || busy === sender.id} onClick={() => act(sender.id, () => assignPhotoSender(sender.id, choice))}>{copy(lang, "Credit to this member", "רישום על שם החבר")}</button>
+                <button className="secondary-action" type="button" disabled={busy === sender.id} onClick={() => act(sender.id, () => ignorePhotoSender(sender.id))}>{copy(lang, "Not a member", "לא חבר בטיול")}</button>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+      {error ? <p className="form-error" role="alert">{error}</p> : null}
     </section>
   );
 }

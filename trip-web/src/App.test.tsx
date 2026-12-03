@@ -315,6 +315,76 @@ describe("Modern trip SPA", () => {
     vi.unstubAllGlobals();
   });
 
+  describe("who sent the WhatsApp photos (organizers only)", () => {
+    const SENDER = { id: `wa_${"a".repeat(32)}`, name: "Dana L", phone: "972501234567", photoCount: 2, firstSeen: "2026-12-02", lastSeen: "2026-12-02", ignored: false, photoIds: ["photo-1"], suggested: "dana" };
+    const senders = { senders: [SENDER], members: [{ username: "dana", name: "דנה", name_en: "Dana Levi" }, { username: "ben", name: "בן", name_en: "Ben" }] };
+    function serve(answer: unknown) {
+      const fetchMock = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url === "/api/photos") return { ok: true, status: 200, json: async () => [{ id: "photo-1", filename: "a.jpg", url: "/api/photos/file/a.jpg?exp=1&sig=a", originalName: "a.jpg", phase: "general", caption: "", username: "_guest", uploadedAt: "2026-12-02T18:00:00.000Z", user: { username: "_guest", name_en: "A guest" } }] };
+        if (url === "/api/reactions") return { ok: true, status: 200, json: async () => ({}) };
+        if (url === "/api/comments/photo") return { ok: true, status: 200, json: async () => ({}) };
+        if (url === "/api/photo-senders") return { ok: true, status: 200, json: async () => answer };
+        if (String(url).startsWith("/api/photo-senders/") && init?.method === "POST") return { ok: true, status: 200, json: async () => ({ ok: true, recredited: 2 }) };
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+    const view = (user: Record<string, unknown>, lang: "en" | "he" = "en") => render(
+      <QueryClientProvider client={new QueryClient()}><PhotosView lang={lang} config={{ phases: [] }} currentUser={{ username: "alice", name_en: "Alice", ...user }} /></QueryClientProvider>,
+    );
+    afterEach(() => { vi.unstubAllGlobals(); });
+
+    it("shows the sender's name, number and photo count to an organizer, suggests the member with the same name, and credits on a click", async () => {
+      localStorage.clear(); tokenStore.set("organizer-token");
+      const fetchMock = serve(senders);
+      view({ is_organizer: true });
+      expect(await screen.findByText("Dana L")).toBeInTheDocument();
+      expect(screen.getByText(/\+972501234567/)).toBeInTheDocument();
+      expect(screen.getByText(/2 photo\(s\)/)).toBeInTheDocument();
+      expect(screen.getByText(/suggested: same name/i)).toBeInTheDocument();
+      expect(screen.getByLabelText(/member for dana l/i)).toHaveValue("dana");
+      fireEvent.click(screen.getByRole("button", { name: /credit to this member/i }));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(`/api/photo-senders/${SENDER.id}/assign`, expect.objectContaining({ method: "POST", body: JSON.stringify({ username: "dana" }) })));
+    });
+
+    it("lets an organizer choose another member, or say the sender is not a member", async () => {
+      localStorage.clear(); tokenStore.set("organizer-token");
+      const fetchMock = serve({ ...senders, senders: [{ ...SENDER, suggested: null }] });
+      view({ is_organizer: true });
+      await screen.findByText("Dana L");
+      expect(screen.getByRole("button", { name: /credit to this member/i })).toBeDisabled();
+      fireEvent.change(screen.getByLabelText(/member for dana l/i), { target: { value: "ben" } });
+      fireEvent.click(screen.getByRole("button", { name: /credit to this member/i }));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(`/api/photo-senders/${SENDER.id}/assign`, expect.objectContaining({ body: JSON.stringify({ username: "ben" }) })));
+      fireEvent.click(screen.getByRole("button", { name: /not a member/i }));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(`/api/photo-senders/${SENDER.id}/ignore`, expect.objectContaining({ method: "POST" })));
+    });
+
+    it("says nothing and asks nothing of a member, and shows nothing when no sender is waiting", async () => {
+      localStorage.clear(); tokenStore.set("member-token");
+      const fetchMock = serve(senders);
+      view({ is_organizer: false });
+      await screen.findByRole("heading", { name: /trip photos/i });
+      expect(fetchMock.mock.calls.some(([url]) => url === "/api/photo-senders")).toBe(false);
+      expect(screen.queryByText("Dana L")).not.toBeInTheDocument();
+      cleanup();
+      tokenStore.set("organizer-token");
+      const empty = serve({ senders: [], members: [] });
+      view({ is_organizer: true });
+      await waitFor(() => expect(empty.mock.calls.some(([url]) => url === "/api/photo-senders")).toBe(true));
+      expect(screen.queryByLabelText(/photo senders/i)).not.toBeInTheDocument();
+    });
+
+    it("is in Hebrew for a Hebrew trip", async () => {
+      localStorage.clear(); tokenStore.set("organizer-token");
+      serve(senders);
+      view({ is_organizer: true }, "he");
+      expect(await screen.findByText("מי שלח את התמונות האלה?")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "לא חבר בטיול" })).toBeInTheDocument();
+    });
+  });
+
   it("preserves a booking draft and focused input when refreshed booking props arrive", () => {
     const client = new QueryClient();
     const booking = { id: 12, phase: "tokyo", type: "flight", name: "Original flight" };

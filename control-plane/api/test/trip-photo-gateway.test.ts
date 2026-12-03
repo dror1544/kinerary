@@ -54,6 +54,15 @@ describe("saving a photo", () => {
     assert.ok(!("senderUsername" in telegram!), "a Telegram save carries no username, as before");
   });
 
+  test("a WhatsApp sender nobody linked travels as id, name and number, and only then", async () => {
+    const { gateway, calls } = client(() => json(200, { ok: true, duplicate: false, photo: { id: "p4", guest: true } }));
+    await gateway.savePhoto(TRIP, { ...PHOTO, sender: null, senderRef: `wa_${"a".repeat(32)}`, senderName: "Dana L", senderPhone: "972501234567" });
+    await gateway.savePhoto(TRIP, PHOTO);
+    const [whatsapp, telegram] = calls.map((c) => c.body as Record<string, unknown>);
+    assert.deepEqual([whatsapp!.senderRef, whatsapp!.senderName, whatsapp!.senderPhone], [`wa_${"a".repeat(32)}`, "Dana L", "972501234567"]);
+    for (const field of ["senderRef", "senderName", "senderPhone"]) assert.ok(!(field in telegram!), field);
+  });
+
   test("a caption travels with the photo, and no caption means no field", async () => {
     const { gateway, calls } = client(() => json(200, { ok: true, duplicate: false, photo: { id: "p3", guest: false } }));
     await gateway.savePhoto(TRIP, { ...PHOTO, caption: "Sunset" });

@@ -72,6 +72,11 @@ export interface InboundTurn {
   /** The platform's sender id (a Telegram user id; WhatsApp's opaque id). */
   senderId: string | null;
   senderName: string | null;
+  /**
+   * WhatsApp only, and only on a group image: the sender's full number, for the album's organizer-side sender record
+   * (x-whatsapp-photo-senders). Never logged, never in a wire event, a reply or the companion's turn.
+   */
+  senderPhone?: string;
   /** The text, or the caption when there is no text. */
   text: string;
   caption?: string;
