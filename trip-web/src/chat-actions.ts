@@ -23,7 +23,7 @@ const copy = (lang: Lang, en: string, he: string) => (lang === "he" ? he : en);
 
 export const MAX_BLOCKS = 8;
 
-export type TargetType = "day" | "item" | "booking";
+export type TargetType = "day" | "item" | "booking" | "place";
 export type ChatAction = "navigate" | "ride" | "call" | "open_booking" | "open_confirmation" | "show_day";
 
 export type ChatBlock =
@@ -32,7 +32,7 @@ export type ChatBlock =
 
 /** The closed registry: each action and the kinds of target it may be aimed at (the same table as shared/chat-blocks.js). */
 export const ACTIONS: Readonly<Record<ChatAction, readonly TargetType[]>> = Object.freeze({
-  navigate: ["item", "booking"],
+  navigate: ["item", "booking", "place"],
   ride: ["item", "booking"],
   call: ["item", "booking"],
   open_booking: ["booking", "item"],
@@ -40,8 +40,22 @@ export const ACTIONS: Readonly<Record<ChatAction, readonly TargetType[]>> = Obje
   show_day: ["day", "item"],
 });
 
-const TARGET_TYPES: readonly string[] = ["day", "item", "booking"];
+const TARGET_TYPES: readonly string[] = ["day", "item", "booking", "place"];
 const own = (table: object, key: unknown): key is string => typeof key === "string" && Object.prototype.hasOwnProperty.call(table, key);
+
+/**
+ * The text a `place` id stands for: percent-encoded name and address of a place the trip does not store, decoded strictly, 2 to 90
+ * characters, no control, format or bidi characters and no markup (the same test as shared/chat-blocks.js `placeText`).
+ */
+export function placeText(id: string): string | null {
+  if (!/^[A-Za-z0-9%._~-]{1,160}$/.test(id)) return null;
+  let text: string;
+  try { text = decodeURIComponent(id); } catch { return null; }
+  if (/[\p{C}\p{Zl}\p{Zp}<>]/u.test(text)) return null;
+  text = text.replace(/\s+/g, " ").trim();
+  const length = [...text].length;
+  return length >= 2 && length <= 90 ? text : null;
+}
 
 /** The address of a target, or null when its id is not one the site's addresses accept. */
 export function linkOf(target: { type: string; id: string }): DeepLink | null {
@@ -59,6 +73,7 @@ function readTarget(raw: unknown): { type: TargetType; id: string } | null {
   if (!raw || typeof raw !== "object") return null;
   const { type, id } = raw as Record<string, unknown>;
   if (typeof type !== "string" || !TARGET_TYPES.includes(type) || typeof id !== "string") return null;
+  if (type === "place") return placeText(id) ? { type: "place", id } : null;
   return linkOf({ type, id }) ? { type: type as TargetType, id } : null;
 }
 
@@ -72,7 +87,7 @@ export function readBlock(raw: unknown): ChatBlock | null {
     return { type: "action", action: block.action as ChatAction, id: target.id, target };
   }
   const target = readTarget(block);
-  return target ? { type: target.type, id: target.id } : null;
+  return target && target.type !== "place" ? { type: target.type, id: target.id } : null; // a place is only ever the target of an action
 }
 
 /** The blocks of a companion row, at most MAX_BLOCKS, each once. A row that is not the companion's has none (a member cannot make a card). */
@@ -228,6 +243,16 @@ export function resolveAction(block: ChatBlock, data: ChatData): ResolvedAction 
   const { action, target } = block;
   if (!ACTIONS[action].includes(target.type)) return null;
   const label = actionLabel(action, data.lang);
+
+  if (target.type === "place") {
+    // A place the companion named that the trip does not store: a search for its text in the viewer's own navigation app.
+    const text = action === "navigate" ? placeText(target.id) : null;
+    if (!text) return null;
+    const href = data.navApp === "waze"
+      ? `https://waze.com/ul?q=${encodeURIComponent(text)}&navigate=yes`
+      : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(text)}`;
+    return { kind: "link", label, href, external: true };
+  }
 
   if (target.type === "day") {
     const link = linkOf(target);

@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { parseBlocks, isValidBlock, hashFor, MAX_BLOCKS, canonicalBlocks } = require('../shared/chat-blocks.js');
+const { parseBlocks, isValidBlock, hashFor, MAX_BLOCKS, canonicalBlocks, placeSearchUrl } = require('../shared/chat-blocks.js');
 
 describe('parseBlocks (AC-28)', () => {
   test('a day, an item and a booking become blocks and leave the text', () => {
@@ -121,5 +121,37 @@ describe('canonicalBlocks', () => {
     const many = Array.from({ length: 24 }, (_, i) => ({ type: 'item', id: `i${i}` }));
     assert.equal(canonicalBlocks(many).length, MAX_BLOCKS);
     assert.deepEqual(canonicalBlocks('not a list'), []);
+  });
+});
+
+describe('a place the trip does not store: only a navigate button, built from its text', () => {
+  const ID = 'Carrefour%20Colmar%20Houssen%2C%20ZAC%20du%20Buhlfeld';
+  test('navigate may be aimed at a place; the token holds encoded text and nothing else', () => {
+    const out = parseBlocks(`Here you go [[action:navigate place:${ID}]]`);
+    assert.deepEqual(out.blocks, [{ type: 'action', action: 'navigate', id: ID, target: { type: 'place', id: ID } }]);
+    assert.equal(out.text, 'Here you go');
+    assert.equal(hashFor(out.blocks[0]), null, 'the site has no address for it');
+    assert.equal(placeSearchUrl(out.blocks[0]), 'https://www.google.com/maps/search/?api=1&query=Carrefour%20Colmar%20Houssen%2C%20ZAC%20du%20Buhlfeld');
+  });
+  test('a place is never a card on its own, and no other action takes one', () => {
+    for (const text of [`[[place:${ID}]]`, `[[action:ride place:${ID}]]`, `[[action:call place:${ID}]]`, `[[action:show_day place:${ID}]]`]) {
+      assert.deepEqual(parseBlocks(text), { text, blocks: [] }, text);
+    }
+  });
+  test('text that is not safe stays a token: markup, control or bidi characters, a bad escape, too short or too long', () => {
+    const bad = ['%3Cscript%3E', 'a%00b', 'a%E2%80%AEb', '%E0%A4%A', 'x', 'https%3A%2F%2Fx', 'a'.repeat(91), '%20%20', 'a b', 'a/b', '%0Aab'];
+    for (const id of bad) {
+      const text = `[[action:navigate place:${id}]]`;
+      const out = parseBlocks(text);
+      // 'https%3A%2F%2Fx' decodes to a string with no markup: allowed text, not a URL the page would follow; the rest are refused.
+      if (id === 'https%3A%2F%2Fx') continue;
+      assert.deepEqual(out, { text, blocks: [] }, id);
+    }
+  });
+  test('a Hebrew name fits only while its encoded form stays inside the cap; the rest stays text', () => {
+    const short = encodeURIComponent('קרפור קולמר');
+    assert.equal(parseBlocks(`[[action:navigate place:${short}]]`).blocks.length, 1);
+    const long = encodeURIComponent('ש'.repeat(40));
+    assert.equal(parseBlocks(`[[action:navigate place:${long}]]`).blocks.length, 0);
   });
 });

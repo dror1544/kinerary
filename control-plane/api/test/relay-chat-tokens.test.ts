@@ -267,3 +267,19 @@ describe("the connector (AC-32)", () => {
     });
   });
 });
+
+describe("a place the trip does not store becomes a map search link, with or without a site address", () => {
+  test("Telegram and WhatsApp get a link built from the decoded text; a site is not needed", () => {
+    const id = "Carrefour%20Colmar%20Houssen%2C%20ZAC%20du%20Buhlfeld";
+    for (const siteUrl of [SITE, null]) {
+      const out = rewriteChatTokens(`Here [[action:navigate place:${id}]]`, { siteUrl, language: "en" });
+      assert.equal(out.linked, 1);
+      assert.equal(out.stripped, 0);
+      assert.equal(out.text, `Here [Navigate](https://www.google.com/maps/search/?api=1&query=${id})`);
+    }
+  });
+  test("an unsafe place stays a plain token the model wrote, never a link", () => {
+    const out = rewriteChatTokens("x [[action:navigate place:%3Cscript%3E]]", { siteUrl: SITE, language: "en" });
+    assert.equal(out.linked, 0);
+  });
+});

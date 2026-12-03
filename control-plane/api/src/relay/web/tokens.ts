@@ -14,7 +14,7 @@
  *
  * Pure; never throws.
  */
-import { hashFor, scanTokens, type ChatBlock } from "../../../../../shared/chat-blocks.js";
+import { hashFor, placeSearchUrl, scanTokens, type ChatBlock } from "../../../../../shared/chat-blocks.js";
 
 export type TokenLanguage = "en" | "he";
 
@@ -70,7 +70,7 @@ function labelFor(block: ChatBlock, language: TokenLanguage): string {
     return words[block.action];
   }
   if (block.type === "day") return words.dayOpen(dayLabel(block.id, language));
-  return words[block.type];
+  return block.type === "place" ? words.navigate : words[block.type];
 }
 
 /**
@@ -78,7 +78,7 @@ function labelFor(block: ChatBlock, language: TokenLanguage): string {
  * such text before the site reads it (`toWebText`); the same tolerance here, only for a token that is recognised once unescaped.
  */
 function unescapeTokens(markdown: string): string {
-  return markdown.replace(/\[\[([^[\]\r\n]{1,100})\]\]/g, (whole, inner: string) => {
+  return markdown.replace(/\[\[([^[\]\r\n]{1,240})\]\]/g, (whole, inner: string) => {
     if (!/\\[_-]/.test(inner)) return whole;
     const clean = `[[${inner.replace(/\\([_-])/g, "$1")}]]`;
     return scanTokens(clean).length === 1 ? clean : whole;
@@ -101,6 +101,13 @@ export function rewriteChatTokens(raw: string, options: { siteUrl: string | null
   for (const token of tokens) {
     out += markdown.slice(last, token.start);
     last = token.end;
+    // A place the trip does not store has no address in the site: its channel gets a map search link instead (no site needed).
+    const search = token.repeat ? null : placeSearchUrl(token.block);
+    if (search) {
+      out += `[${labelFor(token.block, language)}](${search})`;
+      linked += 1;
+      continue;
+    }
     const hash = base && !token.repeat ? hashFor(token.block) : null;
     if (hash && base) {
       out += `[${labelFor(token.block, language)}](${base}${hash})`;
