@@ -47,7 +47,7 @@ describe("checkTripText: one plain sentence per refusal", () => {
 describe("dashboard_v2: Edit trip (name, destination, type)", { skip: SKIP }, () => {
   let pool: pg.Pool;
   const siteCalls: Array<{ tripId: string; title: string; updatedBy: string }> = [];
-  const site = { fail: false, absent: false };
+  const site: { fail: boolean; absent: boolean; stores: ((title: string) => string) | null } = { fail: false, absent: false, stores: null };
   const logLines: string[] = [];
   const runtimeAccounts: RuntimeAccountAdapter = {
     participantExists: async () => true,
@@ -55,6 +55,8 @@ describe("dashboard_v2: Edit trip (name, destination, type)", { skip: SKIP }, ()
     setTripName: async (input) => {
       if (site.fail) throw new Error("RUNTIME_TRIP_DETAILS_FAILED_502");
       siteCalls.push(input);
+      // The site cleans text its own way and answers with what it stored; a test can make it differ.
+      return site.stores ? site.stores(input.title) : input.title;
     },
   };
   const makeApp = () => buildApp(profile, {
@@ -87,11 +89,14 @@ describe("dashboard_v2: Edit trip (name, destination, type)", { skip: SKIP }, ()
     const result = await setFeatureSwitch(pool, { switch: "dashboard_v2", enabled, scope: "trip", trip: tripId, live: true, by: "test" });
     if (!result.ok) throw new Error(`could not set the switch: ${JSON.stringify(result)}`);
   };
-  const row = async (tripId: string) => (await pool.query<{ title: string | null; destination_label: string | null; trip_type: string | null; details_edited_at: Date | null }>(
-    "SELECT title, destination_label, trip_type, details_edited_at FROM control_plane.trips WHERE id = $1", [tripId])).rows[0]!;
+  const row = async (tripId: string) => (await pool.query<{ title: string | null; destination_label: string | null; trip_type: string | null; details_edited_at: Date | null; details_edited_fields: string[] }>(
+    "SELECT title, destination_label, trip_type, details_edited_at, details_edited_fields FROM control_plane.trips WHERE id = $1", [tripId])).rows[0]!;
 
-  const fixture = async (opts: { switchOn?: boolean } = {}) => {
+  const fixture = async (opts: { switchOn?: boolean; siteReady?: boolean } = {}) => {
     const tripId = await mkTrip(pool, { title: "Alsace" });
+    if (opts.siteReady !== false) {
+      await pool.query("INSERT INTO control_plane.runtime_routes(trip_id, route_ref, state) VALUES ($1, $2, 'ready')", [tripId, `route_${hex()}`]);
+    }
     await pool.query("UPDATE control_plane.trips SET destination_label = 'Colmar', trip_type = 'family' WHERE id = $1", [tripId]);
     const ownerId = await mkUser(pool, "Dana Owner"); await mkMember(pool, tripId, ownerId, "owner");
     const organizerId = await mkUser(pool, "Olive Organizer"); await mkMember(pool, tripId, organizerId, "organizer");
@@ -116,6 +121,7 @@ describe("dashboard_v2: Edit trip (name, destination, type)", { skip: SKIP }, ()
     const stored = await row(f.tripId);
     assert.deepEqual({ title: stored.title, destination: stored.destination_label, type: stored.trip_type }, { title: "Alsace Christmas", destination: "Colmar, France", type: "couple" });
     assert.ok(stored.details_edited_at, "marked edited");
+    assert.deepEqual(stored.details_edited_fields, ["destination", "name", "type"], "and which fields, so an interview confirmed again leaves exactly those alone");
     assert.ok(logLines.some((line) => line.includes("trip_details.edited") && line.includes("name,destination,type")), "the fields are logged");
     assert.ok(!logLines.join("\n").includes("Alsace Christmas"), "no value is logged");
   });
@@ -195,5 +201,51 @@ describe("dashboard_v2: Edit trip (name, destination, type)", { skip: SKIP }, ()
     for (let i = 0; i < 11; i += 1) results.push((await call(f.owner, { type: i % 2 ? "group" : "family" }, f.tripId)).statusCode);
     assert.deepEqual(results.slice(0, 10).every((code) => code === 200), true, results.join(","));
     assert.equal(results[10], 429);
+  });
+
+  test("the row keeps the name as the SITE stored it, so the two never differ", async () => {
+    const f = await fixture();
+    site.stores = (title) => title.replace(/ Christmas/, "");
+    try {
+      const r = await call(f.owner, { name: "Alsace Christmas" }, f.tripId);
+      assert.equal(r.statusCode, 200, r.body);
+      assert.equal(JSON.parse(r.body).title, "Alsace");
+      assert.equal((await row(f.tripId)).title, "Alsace");
+    } finally { site.stores = null; }
+  });
+
+  test("a trip whose site is not ready cannot be edited (409, nothing sent or written); the fields marked edited only accumulate", async () => {
+    const f = await fixture({ siteReady: false });
+    siteCalls.length = 0;
+    const r = await call(f.owner, { name: "Too early" }, f.tripId);
+    assert.equal(r.statusCode, 409, r.body);
+    assert.equal(JSON.parse(r.body).error, "SITE_NOT_READY");
+    assert.deepEqual(siteCalls, []);
+    assert.equal((await row(f.tripId)).details_edited_at, null);
+
+    const g = await fixture();
+    await call(g.owner, { type: "group" }, g.tripId);
+    assert.deepEqual((await row(g.tripId)).details_edited_fields, ["type"], "a type-only edit marks only the type");
+    await call(g.owner, { destination: "Basel" }, g.tripId);
+    assert.deepEqual((await row(g.tripId)).details_edited_fields, ["destination", "type"]);
+  });
+
+  test("a failure writing the row after the site took the name answers a plain sentence, never the database's own words", async () => {
+    const f = await fixture();
+    await pool.query("CREATE OR REPLACE FUNCTION control_plane.probe_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'secret database detail'; END $$");
+    await pool.query("CREATE TRIGGER probe_fail BEFORE UPDATE ON control_plane.trips FOR EACH ROW WHEN (NEW.id = " + `'${f.tripId}'` + ") EXECUTE FUNCTION control_plane.probe_fail()");
+    try {
+      const r = await call(f.owner, { name: "Half done" }, f.tripId);
+      assert.equal(r.statusCode, 500, r.body);
+      assert.equal(JSON.parse(r.body).error, "SAVE_FAILED");
+      assert.ok(!r.body.includes("secret database detail"), r.body);
+    } finally {
+      await pool.query("DROP TRIGGER IF EXISTS probe_fail ON control_plane.trips");
+    }
+  });
+
+  test("text the site would strip (a soft hyphen, a Hangul filler, a tag character) is refused here too; the marks people type with are kept", () => {
+    for (const bad of ["a\u00adb", "a\u3164b", "a\u{e0041}b", "a\u034fb", "a\ufff9b", "a\u180eb"]) assert.equal(checkTripText(bad, "destination").ok, false, JSON.stringify(bad));
+    for (const good of ["שלום Alsace\u200f", "family \u{1F468}\u200d\u{1F469}\u200d\u{1F467}", "a\u200cb", "heart \u2764\ufe0f"]) assert.equal(checkTripText(good, "destination").ok, true, JSON.stringify(good));
   });
 });

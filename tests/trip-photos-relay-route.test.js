@@ -585,9 +585,11 @@ describe('the trip name, set by the control plane through the runtime gateway', 
       assert.notEqual(meta.title, before.title);
       assert.equal((await rename(call, internal, { title: 'Colmar, December' })).status, 200);
       assert.equal((await call(member, '/api/config')).body.meta.title, 'Colmar, December');
-      const rows = readDb('SELECT title, updated_by FROM trip_details');
+      const rows = readDb('SELECT title, updated_by, original_title, original_title_en FROM trip_details');
       assert.equal(rows.length, 1, 'one row, replaced');
       assert.equal(rows[0].title, 'Colmar, December');
+      // What the trip file said is kept from the first edit, and the second edit does not replace it: the original can always come back.
+      assert.deepEqual([rows[0].original_title, rows[0].original_title_en], [before.title, before.title_en ?? null]);
     });
   });
 

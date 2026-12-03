@@ -308,7 +308,7 @@ export interface RuntimeAccountAdapter {
     displayName: string;
   }): Promise<void>;
   /** Sets the trip's name on its site (Edit trip, x-dashboard-user-pages S4). Optional so an adapter without it refuses the edit instead of half-applying it. */
-  setTripName?(input: { tripId: string; title: string; updatedBy: string }): Promise<void>;
+  setTripName?(input: { tripId: string; title: string; updatedBy: string }): Promise<string>;
 }
 
 /** The trip site answered 409 to a binding: the person, or the traveller name, is already bound there. Not an outage. */
@@ -339,7 +339,8 @@ export class HttpRuntimeAccountAdapter implements RuntimeAccountAdapter {
     if (!response.ok) throw new Error("RUNTIME_PARTICIPANT_PROVISION_FAILED");
   }
 
-  async setTripName(input: { tripId: string; title: string; updatedBy: string }): Promise<void> {
+  /** Returns the name AS THE SITE STORED IT (it cleans text its own way): the trip row keeps that one, so the two never differ. */
+  async setTripName(input: { tripId: string; title: string; updatedBy: string }): Promise<string> {
     const response = await fetch(`${this.runtimeOrigin}/internal/t/${encodeURIComponent(input.tripId)}/trip-details`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-api-key": this.apiKey },
@@ -348,13 +349,22 @@ export class HttpRuntimeAccountAdapter implements RuntimeAccountAdapter {
       signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) throw new Error(`RUNTIME_TRIP_DETAILS_FAILED_${response.status}`);
+    const answer = await response.json().catch(() => null) as { title?: unknown } | null;
+    if (!answer || typeof answer.title !== "string" || !answer.title) throw new Error("RUNTIME_TRIP_DETAILS_BAD_ANSWER");
+    return answer.title;
   }
 }
 
 /** The trip types the dashboard offers (the column's own CHECK). */
 export const TRIP_TYPES = ["family", "couple", "group", "other"] as const;
-/** Control, line-separator, bidi and zero-width characters, and angle brackets: a name is shown to a whole family and never markup. */
-const TRIP_TEXT_HIDDEN = /[\u0000-\u001f\u007f<>\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/;
+/**
+ * Control, format, line-separator and default-ignorable characters, and angle brackets: a name is shown to a whole family and never
+ * markup. Everything the trip SITE would strip is refused here too (so the two never disagree), except the marks people type with:
+ * the joiners of emoji and Persian (ZWJ, ZWNJ), the emoji presentation selector, and the left-to-right, right-to-left and Arabic
+ * letter marks of mixed Hebrew, Arabic and English text.
+ */
+const TRIP_TEXT_HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}<>]/u;
+const TRIP_TEXT_ALLOWED_MARKS = /[\u200c\u200d\ufe0f\u200e\u200f\u061c]/g;
 
 /** One plain sentence per refusal, never a code (the Edit trip panel shows it as it is). */
 export function checkTripText(input: unknown, label: "name" | "destination"): { ok: true; value: string } | { ok: false; sentence: string } {
@@ -363,7 +373,7 @@ export function checkTripText(input: unknown, label: "name" | "destination"): { 
   const length = [...value].length;
   if (length < 2) return { ok: false, sentence: `The ${label} is too short: use at least two characters.` };
   if (length > (label === "name" ? 80 : 120)) return { ok: false, sentence: `The ${label} is too long: use at most ${label === "name" ? 80 : 120} characters.` };
-  if (TRIP_TEXT_HIDDEN.test(value)) return { ok: false, sentence: `The ${label} has a character that cannot be shown. Use letters, numbers and ordinary punctuation.` };
+  if (TRIP_TEXT_HIDDEN.test(value.replace(TRIP_TEXT_ALLOWED_MARKS, ""))) return { ok: false, sentence: `The ${label} has a character that cannot be shown. Use letters, numbers and ordinary punctuation.` };
   return { ok: true, value };
 }
 
@@ -2274,26 +2284,37 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
         return reply.code(400).send({ error: "INVALID_TRIP_TYPE", message: "The trip type is family, couple, group or other." });
       }
       const log = deps.emailAuthLog ?? ((line: string) => process.stderr.write(`${line}\n`));
-      // The site first, for the name: a site that cannot take it leaves the row as it was and tells the owner to try again.
+      // A trip with no ready site has nothing to rename: the button is not shown for it, and the answer says why.
+      const ready = await deps.db.query("SELECT 1 FROM control_plane.runtime_routes WHERE trip_id = $1 AND state = 'ready'", [tripId]);
+      if (!ready.rowCount) return reply.code(409).send({ error: "SITE_NOT_READY", message: "The trip site is not ready yet, so its details cannot be changed yet." });
+      // The site first, for the name: a site that cannot take it leaves the row as it was. The row keeps the name AS THE SITE STORED IT.
       if (name !== undefined) {
         if (!deps.runtimeAccounts.setTripName) return reply.code(503).send({ error: "SITE_UNAVAILABLE", message: "The trip site cannot take a new name right now. Try again in a minute." });
         try {
-          await deps.runtimeAccounts.setTripName({ tripId, title: name, updatedBy: user.id });
+          name = await deps.runtimeAccounts.setTripName({ tripId, title: name, updatedBy: user.id });
         } catch {
           log(structuredLog("warn", "trip_details.site_unreachable", { field: "name" }));
-          return reply.code(502).send({ error: "SITE_UNREACHABLE", message: "The trip site did not take the new name. Nothing was changed; try again in a minute." });
+          return reply.code(502).send({ error: "SITE_UNREACHABLE", message: "The trip site did not confirm the new name. Try again in a minute; saving again sets it right." });
         }
       }
-      const updated = await deps.db.query(
-        `UPDATE control_plane.trips
-            SET title = COALESCE($2, title), destination_label = COALESCE($3, destination_label), trip_type = COALESCE($4, trip_type),
-                details_edited_at = now(), updated_at = now()
-          WHERE id = $1`,
-        [tripId, name ?? null, destination ?? null, typeof fields.type === "string" ? fields.type : null],
-      );
-      if (!updated.rowCount) return reply.code(404).send({ error: "NOT_FOUND" });
+      const edited = [name !== undefined && "name", destination !== undefined && "destination", fields.type !== undefined && "type"].filter(Boolean) as string[];
+      try {
+        const updated = await deps.db.query(
+          `UPDATE control_plane.trips
+              SET title = COALESCE($2, title), destination_label = COALESCE($3, destination_label), trip_type = COALESCE($4, trip_type),
+                  details_edited_at = now(), updated_at = now(),
+                  details_edited_fields = ARRAY(SELECT DISTINCT field FROM unnest(details_edited_fields || $5::text[]) AS field ORDER BY field)
+            WHERE id = $1`,
+          [tripId, name ?? null, destination ?? null, typeof fields.type === "string" ? fields.type : null, edited],
+        );
+        if (!updated.rowCount) return reply.code(404).send({ error: "NOT_FOUND" });
+      } catch {
+        // The site may already show the new name: never the database's own words, and the same action puts the two right.
+        log(structuredLog("error", "trip_details.row_write_failed", { fields: edited.join(",") }));
+        return reply.code(500).send({ error: "SAVE_FAILED", message: "The change did not save completely. Try again; saving again sets it right." });
+      }
       // Which fields moved, never their values: a name is the family's, and logs are not the place for it.
-      log(structuredLog("info", "trip_details.edited", { via: "dashboard", fields: [name !== undefined && "name", destination !== undefined && "destination", fields.type !== undefined && "type"].filter(Boolean).join(",") }));
+      log(structuredLog("info", "trip_details.edited", { via: "dashboard", fields: edited.join(",") }));
       const read = (await deps.db.query<{ title: string | null; destination_label: string | null; trip_type: string | null }>(
         "SELECT title, destination_label, trip_type FROM control_plane.trips WHERE id = $1", [tripId])).rows[0]!;
       return { id: tripId, title: read.title, destination: read.destination_label, tripType: read.trip_type ?? "other" };

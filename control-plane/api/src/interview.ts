@@ -5584,27 +5584,24 @@ async function syncCardFromIntake(
   answers: AnswerStore,
   log: (line: string) => void,
 ): Promise<void> {
-  const card =(await client.query<{ title: string | null; destination_label: string | null; start_date: string | null; end_date: string | null; details_edited_at: Date | null }>(
-    "SELECT title, destination_label, start_date::text AS start_date, end_date::text AS end_date, details_edited_at FROM control_plane.trips WHERE id = $1",
+  const card =(await client.query<{ title: string | null; destination_label: string | null; start_date: string | null; end_date: string | null; details_edited_fields: string[] }>(
+    "SELECT title, destination_label, start_date::text AS start_date, end_date::text AS end_date, details_edited_fields FROM control_plane.trips WHERE id = $1",
     [tripId],
   )).rows[0];
   if (!card) return;
-  // The owner edited the trip's details from the dashboard (x-dashboard-user-pages S4): what they chose is not undone by confirming an
-  // interview again.
-  if (card.details_edited_at) {
-    log(structuredLog("info", "interview.card_sync_skipped_edited", { trip_id: tripId }));
-    return;
-  }
+  // What the owner changed from the dashboard (x-dashboard-user-pages S4) is theirs, field by field: confirming an interview again does
+  // not undo it, and does not stop the fields they did not touch from following the interview.
+  const edited = new Set(card.details_edited_fields ?? []);
 
   const changed: string[] = [];
   const destination = textAnswer(answers, "destination")?.trim() ?? "";
-  const destinationChanged = destination.length >= 1 && destination.length <= 160 && destination !== card.destination_label;
+  const destinationChanged = !edited.has("destination") && destination.length >= 1 && destination.length <= 160 && destination !== card.destination_label;
   if (destinationChanged) changed.push("destination");
 
   const day = (value: string | null) => (value !== null ? readFullDate(value) : null);
   const start = day(textAnswer(answers, "departure_date"));
   const end = day(textAnswer(answers, "return_date"));
-  const datesUsable = start !== null && end !== null && end >= start;
+  const datesUsable = !edited.has("dates") && start !== null && end !== null && end >= start;
   // The card keeps its old dates when the confirmed ones cannot be used - and it must not do that quietly: the
   // dashboard then shows dates the organizer changed (2026-11-08: a return stored as words left the card on 21 Nov).
   if (!datesUsable && (textAnswer(answers, "departure_date")?.trim() || textAnswer(answers, "return_date")?.trim())) {
@@ -5618,7 +5615,7 @@ async function syncCardFromIntake(
   if (datesUsable && end !== card.end_date) changed.push("end_date");
   if (changed.length === 0) return;
 
-  const autoTitle = card.destination_label !== null && card.title === `${card.destination_label} trip`;
+  const autoTitle = !edited.has("name") && card.destination_label !== null && card.title === `${card.destination_label} trip`;
   const title = destinationChanged && autoTitle ? `${destination} trip`.slice(0, 120) : card.title;
 
   await client.query("SAVEPOINT card_sync");

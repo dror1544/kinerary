@@ -17,7 +17,7 @@ const TYPES: ReadonlyArray<{ value: "family" | "couple" | "group" | "other"; lab
 
 function sentenceFor(error: unknown): string {
   if (error instanceof ApiError) {
-    if (["INVALID_TRIP_NAME", "INVALID_TRIP_DESTINATION", "INVALID_TRIP_TYPE", "SITE_UNREACHABLE", "SITE_UNAVAILABLE"].includes(error.code) && error.message) return error.message;
+    if (["INVALID_TRIP_NAME", "INVALID_TRIP_DESTINATION", "INVALID_TRIP_TYPE", "SITE_UNREACHABLE", "SITE_UNAVAILABLE", "SITE_NOT_READY", "SAVE_FAILED"].includes(error.code) && error.message) return error.message;
     if (error.code === "ACCOUNT_SIGN_IN_REQUIRED") return "Sign in with your password to do this.";
     if (error.code === "RATE_LIMITED") return "Too many changes. Please wait a minute and try again.";
     if (error.code === "NOT_FOUND") return "This trip is no longer available.";
