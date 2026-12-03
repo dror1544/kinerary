@@ -151,6 +151,11 @@ receive your IP address but no account data.
 To name the town where a photo was taken, the trip site sends OpenStreetMap's place service that photo's position (or, if the photo carries none, the position you shared with the message it came in),
 rounded to about one kilometre, and nothing else: no photo, no name, no trip. Only the town name is kept.
 
+This is your choice, per person: in your account settings, "Share where my photos were taken" is on by default. Turn it off and the
+photos you upload carry no place: the position and the town name are not kept, no place lookup is made for them, and a JPEG's
+own position is cut out of the file we store. Photos you already have are cleaned the same way. Copies already sent to a
+photo library or shared outside the trip site are not changed by this.
+
 **AI assistants you connect yourself**: an organizer or traveller can connect their own Claude or ChatGPT to a
 trip. That assistant then reads trip data under your account with that company and its privacy policy. You
 can disconnect it at any time.

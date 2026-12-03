@@ -27,6 +27,7 @@ import { freePort } from './helpers/port-guard.js';
 import { jpegWith } from './helpers/exif-jpeg.js';
 
 const require = createRequire(import.meta.url);
+const photoMetaOf = require('../server/photo-meta.js').readPhotoMeta;
 const Database = require('../server/node_modules/better-sqlite3');
 const chat = require('../server/trip-chat.js');
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -851,6 +852,34 @@ describe('a photo says where it was taken, and the same image is saved once', ()
         assert.equal((await patch('bob', { phase: 'nowhere' })).status, 400);
         assert.equal((await patch('bob', {})).status, 400);
         assert.equal((await patch('bob', { confirm: true })).status, 200);
+      }, { env: { PLACE_LOOKUP_URL: service.url, PLACE_LOOKUP_GAP_MS: '0' } });
+    });
+  });
+
+  test('a member who keeps their photo places private: no point, no town, no lookup, the file loses its position, and photos already there are cleaned', async () => {
+    await withPlaceService(() => ({ address: { city: 'Strasbourg' } }), async (service) => {
+      await withServer({ web_chat: true, chat_photos_to_album: true }, async (t) => {
+        const choose = (who, share) => t.raw(t.as(who), '/api/auth/photo-location', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ share }) });
+        const before = await t.upload('bob', jpegWith(STRASBOURG), 'before.jpg', 'image/jpeg');
+        assert.equal((await t.say('bob', { text: 'Before', attachments: [before.body.id], addressed: false })).status, 201);
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        assert.equal((await photosOf(t))[0].place, 'Strasbourg');
+        assert.equal((await choose('bob', 'yes')).status, 400);
+        assert.equal((await choose('bob', false)).status, 200);
+        assert.equal((await photosOf(t))[0].place, null, 'the place already on his photo is taken off');
+
+        const later = await t.upload('bob', jpegWith({ ...STRASBOURG, big: false, lat: 48.5839, lng: 7.7455 }), 'later.jpg', 'image/jpeg');
+        assert.equal((await t.say('bob', { text: 'Later', attachments: [later.body.id], location: fix({ lat: 40.72, lng: -74.0 }) })).status, 201);
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        const d = t.db();
+        try {
+          for (const row of d.prepare('SELECT filename, lat, lng, place FROM photos').all()) {
+            assert.equal(row.lat, null); assert.equal(row.lng, null); assert.equal(row.place, null);
+            assert.equal(photoMetaOf(readFileSync(join(t.dataDir, 'uploads', row.filename))).lat, undefined, 'no position left in the file');
+          }
+        } finally { d.close(); }
+        assert.equal(service.asked.length, 1, 'no lookup after he opted out (only the first photo asked)');
+        assert.equal((await choose('bob', true)).status, 200);
       }, { env: { PLACE_LOOKUP_URL: service.url, PLACE_LOOKUP_GAP_MS: '0' } });
     });
   });

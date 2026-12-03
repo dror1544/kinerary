@@ -22,7 +22,7 @@ const { repairDayStamp, stampRest } = require('../shared/day-stamp');
 const { projectConfig, publicConfig, publicPart, featureEntries, makeFeatureOn } = require('../shared/config-visibility');
 const { publicUser } = require('./public-user');
 const textRules = require('./text-rules');
-const { readPhotoMeta, createPlaceLookup } = require('./photo-meta');
+const { readPhotoMeta, createPlaceLookup, stripJpegLocation } = require('./photo-meta');
 const { rateLimitKey } = require('./client-address');
 const { createFileTokens, createShareTokens } = require('./file-token');
 
@@ -575,6 +575,8 @@ try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_id ON users(
 // of re-provisioning under a fresh username, not something this column is
 // meant to undo.
 try { db.exec('ALTER TABLE users ADD COLUMN removed_at TEXT'); } catch {}
+// A person's choice about the place their photos carry: NULL or 1 shares it (the default), 0 keeps every photo of theirs without one.
+try { db.exec('ALTER TABLE users ADD COLUMN share_photo_location INTEGER'); } catch {}
 try { db.exec(`CREATE TABLE IF NOT EXISTS phase_plan_items (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   phase_id     TEXT NOT NULL,
@@ -1927,6 +1929,27 @@ app.delete('/api/auth/avatar', authRequired, (req, res) => {
   res.json({ ok: true });
 });
 
+// Whether the photos this person uploads carry the place they were taken at (default yes). Turning it off also takes the place off the
+// photos they already have: the stored point and town name go, and a JPEG's own position is cut out of its file.
+app.put('/api/auth/photo-location', authRequired, (req, res) => {
+  if (req.user.isAgent) return res.status(403).json({ error: 'forbidden' });
+  const share = req.body && req.body.share;
+  if (typeof share !== 'boolean') return res.status(400).json({ error: 'invalid_share' });
+  db.prepare('UPDATE users SET share_photo_location = ? WHERE username = ?').run(share ? 1 : 0, req.user.username);
+  if (!share) {
+    for (const row of db.prepare('SELECT id, filename FROM photos WHERE username = ?').all(req.user.username)) {
+      try {
+        const file = path.join(UPLOADS_DIR, row.filename);
+        const original = fs.readFileSync(file);
+        const kept = stripJpegLocation(original);
+        if (kept.stripped && kept.bytes.length !== original.length) fs.writeFileSync(file, kept.bytes);
+      } catch { /* a file that is gone or unreadable is left */ }
+    }
+    db.prepare("UPDATE photos SET lat = NULL, lng = NULL, place = NULL, place_source = NULL, exif_checked_at = COALESCE(exif_checked_at, datetime('now')) WHERE username = ?").run(req.user.username);
+  }
+  res.json({ ok: true, share });
+});
+
 app.put('/api/auth/password', authRequired, async (req, res) => {
   const { password } = req.body || {};
   if (!password || password.length < 4) return res.status(400).json({ error: 'password_too_short' });
@@ -2112,7 +2135,15 @@ app.post('/api/photos/upload', authRequired, photoUpload.single('photo'), async 
   // The photo's own GPS and day (a JPEG's EXIF block) and its hash, from the file multer just wrote. The same image again (the companion's
   // add_photo after the site already took it, a retry, a second phone) is not saved twice: the photo already there is the answer.
   let meta = {};
-  try { meta = readPhotoMeta(fs.readFileSync(req.file.path)); } catch { /* an unreadable file is saved without them */ }
+  try {
+    const original = fs.readFileSync(req.file.path);
+    meta = readPhotoMeta(original);
+    if (!sharesPhotoLocation(req.user.isAgent && typeof req.body?.uploaded_for === 'string' ? req.body.uploaded_for : req.user.username)) {
+      const kept = withoutPhotoLocation(original, meta);
+      if (kept.bytes !== original) fs.writeFileSync(req.file.path, kept.bytes);
+      meta = kept.meta;
+    }
+  } catch { /* an unreadable file is saved without them */ }
   const sameBytes = meta.sha256 ? photoWithSameBytes(meta.sha256, req.user.isAgent ? null : req.user.username) : null;
   if (sameBytes) {
     try { fs.unlinkSync(req.file.path); } catch {}
@@ -2139,7 +2170,7 @@ app.post('/api/photos/upload', authRequired, photoUpload.single('photo'), async 
     return refuse(500, 'save_failed');
   }
 
-  notePhotoPlace(id, meta.lat, meta.lng);
+  notePhotoPlace(id, meta.lat, meta.lng); // no point left for a person who keeps their places private
   const safeUser = publicUser(getUser(owner)) || { username: owner };
   res.json({ ok: true, photo: { id, filename: req.file.filename, originalName: req.file.originalname, phase: albumPhase, caption: caption || '', username: owner, uploadedAt: now, source, url: photoFileUrl(req.file.filename), shareUrl: photoShareUrl(id), user: safeUser } });
 
@@ -2289,6 +2320,18 @@ function notePhotoPlace(id, lat, lng) {
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
   placeLookup(lat, lng).then((name) => { if (name) db.prepare('UPDATE photos SET place = ? WHERE id = ? AND place IS NULL').run(name, id); }).catch(() => {});
 }
+// Whether this person lets their photos carry the place they were taken at. A guest (no account) has no choice to make: shared.
+const sharesPhotoLocation = (username) => {
+  const row = username ? db.prepare('SELECT share_photo_location AS v FROM users WHERE username = ?').get(username) : null;
+  return !row || row.v !== 0;
+};
+// For a person who keeps their photos' place to themselves: the photo loses its position, its place name and any use of the point shared
+// with its message. Its day stays. Returns the bytes to save and what is left of the metadata.
+function withoutPhotoLocation(bytes, meta) {
+  const { bytes: clean } = stripJpegLocation(bytes);
+  const { lat, lng, ...rest } = meta || {};
+  return { bytes: clean, meta: rest };
+}
 // With `username` only that person's own copy counts: one member's upload never swallows another's (their caption, album and delete right).
 const photoWithSameBytes = (sha, username) => (username
   ? db.prepare('SELECT * FROM photos WHERE content_sha256 = ? AND username = ? ORDER BY uploaded_at LIMIT 1').get(sha, username)
@@ -2298,8 +2341,9 @@ const photoWithSameBytes = (sha, username) => (username
 // and name the places a second apart. A photo whose file is gone or unreadable is marked checked and left as it is.
 async function backfillPhotoMeta() {
   try {
-    const rows = db.prepare('SELECT id, filename FROM photos WHERE exif_checked_at IS NULL ORDER BY uploaded_at DESC LIMIT 500').all();
+    const rows = db.prepare('SELECT id, filename, username FROM photos WHERE exif_checked_at IS NULL ORDER BY uploaded_at DESC LIMIT 500').all();
     for (const row of rows) {
+      if (!sharesPhotoLocation(row.username)) { db.prepare("UPDATE photos SET exif_checked_at = datetime('now') WHERE id = ?").run(row.id); continue; }
       let meta = null;
       try { meta = readPhotoMeta(fs.readFileSync(path.join(UPLOADS_DIR, row.filename))); } catch { meta = null; }
       db.prepare(`UPDATE photos SET exif_checked_at = datetime('now'),
@@ -2346,15 +2390,17 @@ function savePhotosFromWebChat({ username, text, addressed, createdAt, files, lo
       const messageKey = `web:${file.id}`;
       if (db.prepare('SELECT 1 FROM photos WHERE source_ref = ?').get(messageKey)) continue;
       if (!(file.size > 0 && file.size <= CHAT_PHOTO_MAX_BYTES)) continue;
-      const bytes = fs.readFileSync(file.path);
+      let bytes = fs.readFileSync(file.path);
       const extension = chatPhotoExtension(bytes); // sniffed from the bytes, as for every chat photo: a PDF or a video is not one
       if (!extension) continue;
-      const meta = readPhotoMeta(bytes);
+      let meta = readPhotoMeta(bytes);
+      const shares = sharesPhotoLocation(username);
+      if (!shares) { const kept = withoutPhotoLocation(bytes, meta); bytes = kept.bytes; meta = kept.meta; }
       if (photoWithSameBytes(meta.sha256, username)) continue; // the companion, a retry or another chat already put this very image in the album
       // The photo's own GPS beats the point the member shared with the message, which beats the day.
       // The photo's own point (its EXIF data) is its location. Only when it has none, the member's current location sent with the message stands in for it (owner's decision, 2026-12-03). Never served as coordinates, only as a town name.
       const where = location && Number.isFinite(location.lat) && Number.isFinite(location.lng) ? { lat: location.lat, lng: location.lng } : null;
-  const own = Number.isFinite(meta.lat) ? { lat: meta.lat, lng: meta.lng } : where;
+  const own = Number.isFinite(meta.lat) ? { lat: meta.lat, lng: meta.lng } : (shares ? where : null);
       const phase = stopForPhoto({ ...(own || {}), takenDay: plausibleDay(meta.takenDay), fallbackMs: sentMs });
       const filename = `${Date.now()}-${Math.random().toString(36).slice(2)}${extension}`;
       const filePath = path.join(UPLOADS_DIR, filename);
@@ -2439,12 +2485,12 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
   const existing = db.prepare('SELECT id, username, phase FROM photos WHERE source_ref = ?').get(messageKey);
   if (existing) return res.json({ ok: true, duplicate: true, photo: { id: existing.id, phase: existing.phase, username: existing.username, guest: existing.username === GUEST_USERNAME } });
 
-  const bytes = Buffer.from(body.data, 'base64');
+  let bytes = Buffer.from(body.data, 'base64');
   if (bytes.length === 0 || bytes.length > CHAT_PHOTO_MAX_BYTES) return res.status(400).json({ error: 'invalid_photo' });
   const extension = chatPhotoExtension(bytes);
   if (!extension) return res.status(400).json({ error: 'unsupported_file_type' });
   // The same image again (another group, a forward, the companion's own add_photo): the photo already in the album is the answer.
-  const meta = readPhotoMeta(bytes);
+  let meta = readPhotoMeta(bytes);
 
   const participant = sender
     ? db.prepare('SELECT username FROM users WHERE telegram_id = ? AND removed_at IS NULL').get(sender)
@@ -2465,6 +2511,7 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
   if (lapsed) db.prepare('UPDATE whatsapp_senders SET username = NULL, assigned_by = NULL, assigned_at = NULL WHERE sender_ref = ?').run(senderRef);
   if (!credited && settings.group_photo_autosave !== true) return res.status(403).json({ error: 'guest_requires_autosave' });
   const owner = credited ? credited.username : GUEST_USERNAME;
+  if (!sharesPhotoLocation(owner)) { const kept = withoutPhotoLocation(bytes, meta); bytes = kept.bytes; meta = kept.meta; }
   const sameBytes = photoWithSameBytes(meta.sha256, owner);
   if (sameBytes) return res.json({ ok: true, duplicate: true, photo: { id: sameBytes.id, phase: sameBytes.phase, username: sameBytes.username, guest: sameBytes.username === GUEST_USERNAME } });
 

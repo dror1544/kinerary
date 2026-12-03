@@ -173,4 +173,26 @@ function createPlaceLookup({ fetchImpl = globalThis.fetch, baseUrl = 'https://no
   };
 }
 
-module.exports = { readPhotoMeta, createPlaceLookup, sha256 };
+// A JPEG without its EXIF and XMP blocks: no position, no camera, no clock. Anything that is not a readable JPEG comes back as it was
+// (`stripped: false`), so the caller knows the file may still carry a position.
+function stripJpegLocation(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return { bytes, stripped: false };
+  const parts = [bytes.subarray(0, 2)];
+  let at = 2;
+  while (at + 2 <= bytes.length) {
+    if (bytes[at] !== 0xff) return { bytes, stripped: false };
+    const marker = bytes[at + 1];
+    if (marker === 0xff) { at += 1; continue; }
+    if (marker === 0xda || marker === 0xd9) { parts.push(bytes.subarray(at)); return { bytes: Buffer.concat(parts), stripped: true }; }
+    if (at + 4 > bytes.length) return { bytes, stripped: false };
+    const length = bytes.readUInt16BE(at + 2);
+    if (length < 2 || at + 2 + length > bytes.length) return { bytes, stripped: false };
+    const head = bytes.subarray(at + 4, at + 4 + 29).toString('latin1');
+    const dropped = marker === 0xe1 && (head.startsWith('Exif\0') || head.startsWith('http://ns.adobe.com/xap/1.0/'));
+    if (!dropped) parts.push(bytes.subarray(at, at + 2 + length));
+    at += 2 + length;
+  }
+  return { bytes, stripped: false };
+}
+
+module.exports = { readPhotoMeta, createPlaceLookup, sha256, stripJpegLocation };
