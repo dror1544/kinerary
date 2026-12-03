@@ -47,8 +47,9 @@ const own = (table: object, key: unknown): key is string => typeof key === "stri
  * The text a `place` id stands for: percent-encoded name and address of a place the trip does not store, decoded strictly, 2 to 90
  * characters, no control, format or bidi characters and no markup (the same test as shared/chat-blocks.js `placeText`).
  */
+const encodePlace = (text: string) => encodeURIComponent(text).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 export function placeText(id: string): string | null {
-  if (!/^[A-Za-z0-9%._~-]{1,160}$/.test(id)) return null;
+  if (!/^[A-Za-z0-9%._~-]{1,200}$/.test(id)) return null;
   let text: string;
   try { text = decodeURIComponent(id); } catch { return null; }
   if (/[\p{C}\p{Zl}\p{Zp}<>]/u.test(text)) return null;
@@ -249,8 +250,8 @@ export function resolveAction(block: ChatBlock, data: ChatData): ResolvedAction 
     const text = action === "navigate" ? placeText(target.id) : null;
     if (!text) return null;
     const href = data.navApp === "waze"
-      ? `https://waze.com/ul?q=${encodeURIComponent(text)}&navigate=yes`
-      : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(text)}`;
+      ? `https://waze.com/ul?q=${encodePlace(text)}&navigate=yes`
+      : `https://www.google.com/maps/search/?api=1&query=${encodePlace(text)}`;
     return { kind: "link", label, href, external: true };
   }
 

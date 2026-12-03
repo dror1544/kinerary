@@ -124,6 +124,13 @@ describe('canonicalBlocks', () => {
   });
 });
 
+describe('place links are safe in Markdown', () => {
+  test('( ) ! \' * in the text are encoded, so a link cannot end early', () => {
+    const block = parseBlocks('[[action:navigate place:Shop%29%20evil.example%28x%21]]').blocks[0];
+    assert.equal(placeSearchUrl(block), 'https://www.google.com/maps/search/?api=1&query=Shop%29%20evil.example%28x%21');
+  });
+});
+
 describe('a place the trip does not store: only a navigate button, built from its text', () => {
   const ID = 'Carrefour%20Colmar%20Houssen%2C%20ZAC%20du%20Buhlfeld';
   test('navigate may be aimed at a place; the token holds encoded text and nothing else', () => {

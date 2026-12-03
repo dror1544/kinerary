@@ -8,6 +8,8 @@
  *   (both start from the model's Markdown). The link is built here from the trip's own site URL and the registry's own address
  *   writer (`hashFor`), never from text the model wrote: a token holds ids only, and an id that is not exactly well-formed is
  *   not a token and is left as written. The label is a fixed phrase in the trip's language, never the model's.
+ *   The one exception is a `place` target (a place the trip does not store): its link is a map search built by the registry
+ *   (`placeSearchUrl`) from the token's own percent-encoded text, which is validated and re-encoded, never a URL the model wrote.
  * - A repeated token becomes one link, and a token past the registry's cap stays text, as on the site.
  * - With no usable site URL a recognised token is REMOVED (never a guessed host, never the raw token in a family chat) and the
  *   caller says so in the log; see `RewriteResult.stripped`.
@@ -115,7 +117,7 @@ export function rewriteChatTokens(raw: string, options: { siteUrl: string | null
       continue;
     }
     // A repeat or an unusable site: the token goes, and so does the space it leaves.
-    if (!base) stripped += 1;
+    if (!base && !(token.block.type === "action" && token.block.target.type === "place")) stripped += 1;
     out = out.replace(/[ \t]+$/, "");
     const spaceAfter = /^[ \t]*/.exec(markdown.slice(last))?.[0].length ?? 0;
     last += spaceAfter;

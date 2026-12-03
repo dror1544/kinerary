@@ -181,7 +181,7 @@ const TOKEN_SPAN = /\[\[[^[\]\r\n]{1,240}\]\]/g;
 
 /** `cut` moved back to the start of the token it would fall inside, so a split never separates a token's halves (S8). */
 function outsideToken(text: string, cut: number): number {
-  const window = text.slice(0, cut + 104);
+  const window = text.slice(0, cut + 244);
   TOKEN_SPAN.lastIndex = 0;
   for (let match = TOKEN_SPAN.exec(window); match; match = TOKEN_SPAN.exec(window)) {
     if (match.index < cut && match.index + match[0].length > cut) return match.index > 0 ? match.index : cut;

@@ -5,6 +5,7 @@
 //
 //   [[day:2026-12-03]]   [[item:itm_ab12]]   [[booking:17]]
 //   [[action:<navigate|ride|call|open_booking|open_confirmation|show_day> <item|booking|day>:<id>]]
+//   [[action:navigate place:<percent-encoded name and address>]]   (a place the trip does not store; text only, see placeText)
 //
 // A token never holds a URL, a phone number or HTML, and a token a message's author is not allowed to make is not a token:
 // the site calls `parseBlocks` for the companion's rows only (server/trip-chat.js), never for a member's text.
@@ -26,7 +27,7 @@ const BOOKING_ID = /^[1-9]\d{0,8}$/;
 // A place the companion names in a chat message that the trip does not store (a supermarket, a petrol station): the id is the place's
 // name and address, percent-encoded, so a token still holds no URL or markup. Only `navigate` may be aimed at one (below); it is never
 // a card on its own. The button's address is built from the decoded text by the page (and the relay), never taken from the message.
-const PLACE_ID = /^[A-Za-z0-9%._~-]{1,160}$/;
+const PLACE_ID = /^[A-Za-z0-9%._~-]{1,200}$/;
 const MAX_PLACE_CHARS = 90;
 
 function validDate(value) {
@@ -205,10 +206,13 @@ function canonicalBlocks(list) {
  * A navigation address for a `place` block, for the channels that cannot draw a button (Telegram, WhatsApp): Google's documented
  * search link, built here from the decoded text. Null for any other block. The web page builds its own, in the viewer's chosen app.
  */
+// encodeURIComponent leaves ! ' ( ) * raw; a `)` would end a Markdown link on Telegram and WhatsApp, so they are encoded too.
+const encodePlace = (text) => encodeURIComponent(text).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+
 function placeSearchUrl(block) {
   if (!isValidBlock(block) || block.type !== 'action' || block.target.type !== 'place') return null;
   const text = placeText(block.target.id);
-  return text ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(text)}` : null;
+  return text ? `https://www.google.com/maps/search/?api=1&query=${encodePlace(text)}` : null;
 }
 
-module.exports = { placeText, placeSearchUrl, canonicalBlock, canonicalBlocks, MAX_BLOCKS, TARGET_TYPES, ACTIONS, scanTokens, parseBlocks, isValidBlock, hashFor, validDate };
+module.exports = { encodePlace, placeText, placeSearchUrl, canonicalBlock, canonicalBlocks, MAX_BLOCKS, TARGET_TYPES, ACTIONS, scanTokens, parseBlocks, isValidBlock, hashFor, validDate };

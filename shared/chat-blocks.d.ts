@@ -19,5 +19,6 @@ export declare function canonicalBlock(block: unknown): ChatBlock | null;
 export declare function canonicalBlocks(list: unknown): ChatBlock[];
 export declare function hashFor(block: unknown): string | null;
 export declare function validDate(value: unknown): boolean;
+export declare function encodePlace(text: string): string;
 export declare function placeText(value: unknown): string | null;
 export declare function placeSearchUrl(block: unknown): string | null;
