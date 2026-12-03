@@ -441,7 +441,7 @@ describe('WhatsApp photo senders: captured with the photo, identified once by an
       const [one] = listed.body.senders;
       assert.deepEqual({ id: one.id, name: one.name, phone: one.phone, photoCount: one.photoCount, suggested: one.suggested }, { id: REF, name: 'Dana L', phone: '972501234567', photoCount: 1, suggested: null });
       assert.equal(one.photoIds.length, 1);
-      assert.equal((await call(agent, '/api/photo-senders')).status, 200, 'the agent key reads it too');
+      assert.equal((await call(agent, '/api/photo-senders')).status, 403, 'the agent key (the companion\'s) never reads the family\'s numbers');
 
       assert.equal((await call(member, '/api/photo-senders')).status, 403, 'a member is refused');
       assert.equal((await call({}, '/api/photo-senders')).status, 401, 'no credentials is refused');
@@ -512,11 +512,36 @@ describe('WhatsApp photo senders: captured with the photo, identified once by an
       for (const bad of ['nobody-here', '_guest', '../x', 'bob\n', '', 7]) assert.equal((await assign(organizer, REF, bad)).status, 400, JSON.stringify(bad));
       assert.equal((await assign(organizer, 'wa_short', 'bob')).status, 400);
       assert.equal((await assign(organizer, OTHER, 'bob')).status, 404);
-      assert.equal((await call(agent, `/api/photo-senders/${REF}/ignore`, { method: 'POST' })).status, 200);
+      assert.equal((await call(agent, `/api/photo-senders/${REF}/ignore`, { method: 'POST' })).status, 403);
+      assert.equal((await assign(agent, REF, 'bob')).status, 403);
+      assert.equal((await call(organizer, `/api/photo-senders/${REF}/ignore`, { method: 'POST' })).status, 200);
       assert.equal((await call(member, `/api/photo-senders/${REF}/ignore`, { method: 'POST' })).status, 403);
       // A removed participant cannot be assigned.
       assert.equal((await call(agent, '/api/agent/participants/bob', { method: 'DELETE' })).status, 200);
       assert.equal((await assign(organizer, REF, 'bob')).status, 400);
+    });
+  });
+
+  test('deleting a sender\'s last photo erases their name and number; a removed member\'s assignment lapses and the sender waits again', async () => {
+    await withServer(ON, async ({ send, organizer, agent, call, readDb }) => {
+      const photoOf = async (key) => (await send(sender({ messageKey: key }))).body.photo.id;
+      const first = await photoOf('wa:z1');
+      const second = await photoOf('wa:z2');
+      assert.equal((await call(organizer, `/api/photos/${first}`, { method: 'DELETE' })).status, 200);
+      assert.equal(readDb('SELECT phone FROM whatsapp_senders WHERE sender_ref = ?', REF)[0].phone, '972501234567', 'a photo of theirs is still here');
+      assert.equal((await call(organizer, `/api/photos/${second}`, { method: 'DELETE' })).status, 200);
+      const [gone] = readDb('SELECT name, phone FROM whatsapp_senders WHERE sender_ref = ?', REF);
+      assert.deepEqual({ name: gone.name, phone: gone.phone }, { name: null, phone: null }, 'no photo left, nothing kept');
+
+      // Assigned to a member who is later removed: the next photo is the guest's again and the sender is pending, with fresh details.
+      await send(sender({ messageKey: 'wa:z3' }));
+      assert.equal((await call(organizer, `/api/photo-senders/${REF}/assign`, { method: 'POST', body: JSON.stringify({ username: 'bob' }) })).status, 200);
+      assert.equal((await call(agent, '/api/agent/participants/bob', { method: 'DELETE' })).status, 200);
+      const later = await send(sender({ messageKey: 'wa:z4', senderName: 'Dana Back', senderPhone: '972501112222' }));
+      assert.equal(later.body.photo.guest, true);
+      const [pending] = (await call(organizer, '/api/photo-senders')).body.senders;
+      assert.equal(pending.id, REF, 'the sender is waiting for an organizer again');
+      assert.equal(pending.phone, '972501112222');
     });
   });
 

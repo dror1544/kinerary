@@ -37,7 +37,8 @@ organizer to tell two people apart or to recognise a family member.
 - **Retention: until identified.** When an organizer assigns a sender to a member, the number and the name are
   erased from that sender's record (a photo row never holds them, only the anonymous sender id); the id is kept so later
   photos match. A sender
-  an organizer marks "not a member" keeps nothing but the id.
+  an organizer marks "not a member" keeps nothing but the id. A sender whose last photo is deleted loses their name and
+  number too, and an assignment to a member who is later removed lapses, so the sender waits for an organizer again.
 
 ## Behaviour
 
@@ -62,7 +63,7 @@ organizer to tell two people apart or to recognise a family member.
 - `whatsapp_senders(sender_ref TEXT PRIMARY KEY, name TEXT, phone TEXT, username TEXT, ignored INTEGER DEFAULT 0,
   first_seen TEXT, last_seen TEXT, assigned_by TEXT, assigned_at TEXT)`.
 
-### Organizer routes (organizer or agent key, never a member)
+### Organizer routes (an organizer's own session only: never a member, and never the agent key a companion holds)
 - `GET /api/photo-senders`: the senders with photos not yet credited, newest first: id, name, phone, photo count, the
   first and last photo date, a few photo ids, and `suggested` (a member whose name or English name equals the sender's
   display name after trimming and case folding, only when exactly one matches).
@@ -86,7 +87,7 @@ organizer to tell two people apart or to recognise a family member.
   `senderPhone`, and the photo is filed as the guest with `sender_ref` set. The relay logs and database hold no number.
 - **AC-3** A sender linked to a participant is credited as before and none of the new fields is sent.
 - **AC-4** The site refuses malformed new fields and any combination with `sender`, before any write.
-- **AC-5** `GET /api/photo-senders` is refused to a member and to no key; for an organizer it lists senders with name,
+- **AC-5** `GET /api/photo-senders` is refused to a member, to the agent key and to no key; for an organizer it lists senders with name,
   number, counts and at most one suggestion; the album listing and every member route never contain a number.
 - **AC-6** Assigning re-credits the sender's earlier photos, makes the next photo from that sender credited
   automatically, and erases the number and name from the record and the photos. Assigning to a removed user, an unknown

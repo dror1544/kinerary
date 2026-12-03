@@ -493,12 +493,12 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
   });
 
   test("photos sent to the companion in a WhatsApp chat are saved by the relay with no model turn: one reply for the batch, then the caption", async () => {
-    const saved: Array<{ messageKey: string; bytes: number; caption?: string }> = [];
+    const saved: Array<{ messageKey: string; bytes: number; caption?: string; senderPhone?: string }> = [];
     const captions: Array<{ keys: string[]; caption: string }> = [];
     const site = {
       settings: async () => ({ photosSwitch: true, momentsSwitch: false, autosave: true, mode: "organizer_draft" as const, noticePending: false, participants: [] }),
-      savePhoto: async (_tripId: string, photo: { messageKey: string; bytes: Buffer; caption?: string }) => {
-        saved.push({ messageKey: photo.messageKey, bytes: photo.bytes.length, ...(photo.caption ? { caption: photo.caption } : {}) });
+      savePhoto: async (_tripId: string, photo: { messageKey: string; bytes: Buffer; caption?: string; senderPhone?: string }) => {
+        saved.push({ messageKey: photo.messageKey, bytes: photo.bytes.length, ...(photo.caption ? { caption: photo.caption } : {}), ...(photo.senderPhone ? { senderPhone: photo.senderPhone } : {}) });
         return { kind: "saved" as const, photoId: `p${saved.length}`, duplicate: false, guest: true };
       },
       captionPhotos: async (_tripId: string, keys: string[], caption: string) => { captions.push({ keys, caption }); return { kind: "ok" as const, updated: keys.length }; },
@@ -518,11 +518,13 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
     try {
       await bindPrivate(pool, trip, ALICE);
       const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
-      const photo = (id: string) => relay.fake.control.message({ chatId: ALICE, senderId: ALICE, senderName: "Alice", messageId: id, media: { kind: "image", mime: "image/jpeg", base64: jpeg.toString("base64") } });
+      // The stand-in sends a number on a private image too (the real bridge never does); the relay must not pass it on.
+      const photo = (id: string) => relay.fake.control.message({ chatId: ALICE, senderId: ALICE, senderName: "Alice", senderPhone: "972501234567", messageId: id, media: { kind: "image", mime: "image/jpeg", base64: jpeg.toString("base64") } });
       photo("DMP1"); photo("DMP2"); photo("DMP3");
       await waitFor(() => saved.length >= 3, 8000, "three photos saved");
       assert.equal(gateway.inbound().length, 0, "no model turn: nothing reached the companion");
       for (const s of saved) assert.match(s.messageKey, /^[A-Za-z0-9:_-]{1,120}$/);
+      assert.ok(saved.every((s) => s.senderPhone === undefined), "a private chat's photos carry no number to the site");
       const toAlice = () => sends(relay).filter((s) => s.chatId === ALICE);
       assert.equal(toAlice().length, 1, "one reply for the whole batch");
       assert.match(toAlice()[0]!.text, /Saving your photos to the trip album\. Want a caption/);

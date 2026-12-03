@@ -2272,6 +2272,10 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
     credited = db.prepare('SELECT username FROM users WHERE username = ? AND removed_at IS NULL').get(senderRecord.username) || null;
     if (credited && controlPlaneAuth.isSecondaryUsername(credited.username)) credited = null;
   }
+  // The member an organizer assigned has since been removed (or is no organizer-local name): the assignment lapses, and the sender waits
+  // for an organizer again instead of being stuck, hidden from the list, as the guest.
+  const lapsed = Boolean(senderRecord && senderRecord.username && !credited);
+  if (lapsed) db.prepare('UPDATE whatsapp_senders SET username = NULL, assigned_by = NULL, assigned_at = NULL WHERE sender_ref = ?').run(senderRef);
   if (!credited && settings.group_photo_autosave !== true) return res.status(403).json({ error: 'guest_requires_autosave' });
   const owner = credited ? credited.username : GUEST_USERNAME;
 
@@ -2292,7 +2296,7 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
         .run(id, filename, originalName, phase, caption, owner, sentAt, 'chat', messageKey, senderRef);
       if (senderRef) {
         // A sender an organizer already identified keeps nothing but the id; any other sender's name and number are refreshed.
-        const identified = senderRecord && (senderRecord.username || senderRecord.ignored === 1);
+        const identified = senderRecord && ((senderRecord.username && !lapsed) || senderRecord.ignored === 1);
         db.prepare(`INSERT INTO whatsapp_senders (sender_ref, name, phone, first_seen, last_seen) VALUES (?,?,?,?,?)
                     ON CONFLICT(sender_ref) DO UPDATE SET last_seen = excluded.last_seen${identified ? '' : ', name = COALESCE(excluded.name, name), phone = COALESCE(excluded.phone, phone)'}`)
           .run(senderRef, identified ? null : senderName, identified ? null : senderPhone, sentAt, sentAt);
@@ -2315,18 +2319,23 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
 // Organizers only (never a member): who sent the group photos nobody linked to a member, with the number WhatsApp gave. The site
 // suggests a member when the display name equals exactly one member's name and never credits on its own: an organizer assigns once,
 // the sender's earlier photos are re-credited and later ones follow, and the name and number are erased.
+// The agent key is the companion's, and a companion reads what travellers write: the full numbers of the family's phones are for an
+// organizer's own session alone (a main or a secondary organizer), never for a key a model holds.
+const organizerSessionOnly = [organizerOrAgentRequired, (req, res, next) => (req.user && req.user.isAgent ? res.status(403).json({ error: 'organizer_only' }) : next())];
 const SENDER_REF = /^wa_[0-9a-f]{32}$/;
 const foldName = (value) => String(value || '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
 const activeMembers = () => db.prepare('SELECT username, name, name_en FROM users WHERE removed_at IS NULL ORDER BY username').all()
   .filter((u) => u.username !== GUEST_USERNAME && !controlPlaneAuth.isSecondaryUsername(u.username));
 
-app.get('/api/photo-senders', organizerOrAgentRequired, (req, res) => {
+app.get('/api/photo-senders', organizerSessionOnly, (req, res) => {
   const includeIgnored = req.query.ignored === '1';
-  const rows = db.prepare(`SELECT s.sender_ref, s.name, s.phone, s.ignored, s.first_seen, s.last_seen,
-      (SELECT COUNT(*) FROM photos p WHERE p.sender_ref = s.sender_ref AND p.username = ?) AS photo_count
-    FROM whatsapp_senders s WHERE s.username IS NULL ${includeIgnored ? '' : 'AND s.ignored = 0'} ORDER BY s.last_seen DESC LIMIT 200`).all(GUEST_USERNAME);
+  const rows = db.prepare(`SELECT * FROM (
+      SELECT s.sender_ref, s.name, s.phone, s.ignored, s.first_seen, s.last_seen,
+        (SELECT COUNT(*) FROM photos p WHERE p.sender_ref = s.sender_ref AND p.username = ?) AS photo_count
+      FROM whatsapp_senders s WHERE s.username IS NULL ${includeIgnored ? '' : 'AND s.ignored = 0'}
+    ) WHERE photo_count > 0 OR ? = 1 ORDER BY last_seen DESC LIMIT 200`).all(GUEST_USERNAME, includeIgnored ? 1 : 0);
   const members = activeMembers();
-  const senders = rows.filter((s) => s.photo_count > 0 || includeIgnored).map((s) => {
+  const senders = rows.map((s) => {
     const wanted = foldName(s.name);
     const matches = wanted ? members.filter((m) => foldName(m.name) === wanted || foldName(m.name_en) === wanted) : [];
     return {
@@ -2345,7 +2354,7 @@ app.get('/api/photo-senders', organizerOrAgentRequired, (req, res) => {
   res.json({ senders, members: members.map((m) => ({ username: m.username, name: m.name || null, name_en: m.name_en || null })) });
 });
 
-app.post('/api/photo-senders/:ref/assign', organizerOrAgentRequired, (req, res) => {
+app.post('/api/photo-senders/:ref/assign', organizerSessionOnly, (req, res) => {
   const ref = req.params.ref;
   if (!SENDER_REF.test(ref)) return res.status(400).json({ error: 'invalid_sender' });
   const username = req.body && req.body.username;
@@ -2361,7 +2370,7 @@ app.post('/api/photo-senders/:ref/assign', organizerOrAgentRequired, (req, res) 
   res.json({ ok: true, recredited });
 });
 
-app.post('/api/photo-senders/:ref/ignore', organizerOrAgentRequired, (req, res) => {
+app.post('/api/photo-senders/:ref/ignore', organizerSessionOnly, (req, res) => {
   const ref = req.params.ref;
   if (!SENDER_REF.test(ref)) return res.status(400).json({ error: 'invalid_sender' });
   const by = req.user.isAgent ? 'agent' : req.user.username;
@@ -2486,6 +2495,10 @@ app.delete('/api/photos/:id', authRequired, async (req, res) => {
     db.prepare('DELETE FROM photo_comments WHERE photo_id = ?').run(photo.id);
     photoLibrary.photoRemoved(photo.id);
     db.prepare('DELETE FROM photos WHERE id = ?').run(photo.id);
+    // A WhatsApp sender nobody identified keeps their name and number only while a photo of theirs is still here (x-whatsapp-photo-senders).
+    if (photo.sender_ref && !db.prepare('SELECT 1 FROM photos WHERE sender_ref = ? LIMIT 1').get(photo.sender_ref)) {
+      db.prepare('UPDATE whatsapp_senders SET name = NULL, phone = NULL WHERE sender_ref = ? AND username IS NULL').run(photo.sender_ref);
+    }
   })();
 
   res.json({ ok: true });
