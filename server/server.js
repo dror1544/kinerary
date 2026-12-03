@@ -499,6 +499,30 @@ try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_photos_source_ref ON photos
 try { db.exec('ALTER TABLE photos ADD COLUMN sender_ref TEXT'); } catch (err) {
   if (!/duplicate column name/i.test(String(err && err.message))) throw err;
 }
+// What the owner changed about the trip from the dashboard (x-dashboard-user-pages S4): one row, applied over the trip file's own values
+// in memory, at boot and when the control plane sends a change. Nothing here rewrites the file: a re-provision that renders the file
+// again cannot undo an edit (the row wins at every boot), and no live site is stopped to write one. One thing does touch the file: the
+// site's own `persistConfigChange` (it writes the in-memory config when a participant is written) carries the current name with it,
+// which is harmless because the row says the same. The file's ORIGINAL name and English name are kept in this row (`original_*`), so
+// an edit can always be undone. Today the name only; the dates follow in later slices.
+db.exec(`CREATE TABLE IF NOT EXISTS trip_details (
+  id                INTEGER PRIMARY KEY CHECK (id = 1),
+  title             TEXT,
+  updated_at        TEXT NOT NULL,
+  updated_by        TEXT,
+  original_title    TEXT,
+  original_title_en TEXT
+)`);
+function applyTripDetails() {
+  const row = db.prepare('SELECT title FROM trip_details WHERE id = 1').get();
+  if (!row || !row.title) return;
+  if (!TRIP_CONFIG.meta || typeof TRIP_CONFIG.meta !== 'object') TRIP_CONFIG.meta = {};
+  // The name is one string from the dashboard, so both languages show it: leaving the other language's old title would show the
+  // family a name nobody chose.
+  TRIP_CONFIG.meta.title = row.title;
+  TRIP_CONFIG.meta.title_en = row.title;
+}
+applyTripDetails();
 db.exec(`CREATE TABLE IF NOT EXISTS whatsapp_senders (
   sender_ref  TEXT PRIMARY KEY,
   name        TEXT,
@@ -2209,6 +2233,23 @@ app.post('/api/internal/control-plane/photo-captions', controlPlaneAuth.internal
   let updated = 0;
   db.transaction(() => { for (const key of keys) updated += update.run(caption, key).changes; })();
   res.json({ ok: true, updated });
+});
+
+// The trip's name, from the dashboard's "Edit trip" (x-dashboard-user-pages S4), through the runtime gateway with the trip's own key.
+// The control plane has already checked that the caller is the trip's owner; the site checks the text again and keeps its own copy.
+app.post('/api/internal/control-plane/trip-details', controlPlaneAuth.internal, (req, res) => {
+  const body = req.body || {};
+  if (typeof body.title !== 'string') return res.status(400).json({ error: 'invalid_title' });
+  const title = textRules.cleanText(body.title, { kind: 'line', max: 80 });
+  if (!title || [...title].length < 2) return res.status(400).json({ error: 'invalid_title' });
+  const by = typeof body.updatedBy === 'string' && /^[A-Za-z0-9._:-]{1,64}$/.test(body.updatedBy) ? body.updatedBy : null;
+  // The first edit keeps what the file said, so the original can always be brought back.
+  const originalTitle = (TRIP_CONFIG.meta && typeof TRIP_CONFIG.meta.title === 'string') ? TRIP_CONFIG.meta.title : null;
+  const originalTitleEn = (TRIP_CONFIG.meta && typeof TRIP_CONFIG.meta.title_en === 'string') ? TRIP_CONFIG.meta.title_en : null;
+  db.prepare(`INSERT INTO trip_details (id, title, updated_at, updated_by, original_title, original_title_en) VALUES (1, ?, datetime('now'), ?, ?, ?)
+              ON CONFLICT(id) DO UPDATE SET title = excluded.title, updated_at = excluded.updated_at, updated_by = excluded.updated_by`).run(title, by, originalTitle, originalTitleEn);
+  applyTripDetails();
+  res.json({ ok: true, title });
 });
 
 app.post('/api/internal/control-plane/photo-notice', controlPlaneAuth.internal, chatPhotosOn, (_req, res) => {

@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
-import { ArrowUpRight, Bot, CheckCircle2, ImagePlus, Users } from "lucide-react";
+import { ArrowUpRight, Bot, CheckCircle2, ImagePlus, Pencil, Users } from "lucide-react";
 import { ApiError, getCompanion, getMe, getTripPhotoLibrary, getWhatsAppConnections, type TripSummary } from "../../api";
 import { ServiceTile } from "../../components/ServiceTile";
 import { SidePanel } from "../../components/SidePanel";
@@ -13,10 +13,11 @@ import { TripPhotoLibrary } from "../TripPhotoLibrary";
 import { TripTelegramCard } from "../TripTelegram";
 import { TripWhatsApp } from "../TripWhatsApp";
 import { COMPANION_KEY, CompanionPanel, companionState } from "./CompanionPanel";
+import { EditTripPanel } from "./EditTripPanel";
 import { dateRange, humanize, setupIsComplete, tripStage } from "./trip-stage";
 import { publicAddress, TripAddress, useTripCover } from "./TripCover";
 
-type PanelName = "telegram" | "whatsapp" | "photos" | "people" | "companion";
+type PanelName = "telegram" | "whatsapp" | "photos" | "people" | "companion" | "edit";
 
 const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
 
@@ -161,6 +162,11 @@ export function TripPageV2({ trip, scoped, setup, people }: { trip: TripSummary;
             {organizerSide && <Link className="button button-quiet" to={`/trips/${trip.id}/app`}><ImagePlus size={16} aria-hidden="true" /> Change photo</Link>}
           </div>
         )}
+        {organizerSide && !scoped && (
+          <div className="v2-trip-actions">
+            <button type="button" className="button button-quiet" onClick={(event) => openPanel("edit")(event.currentTarget)}><Pencil size={16} aria-hidden="true" /> Edit trip</button>
+          </div>
+        )}
       </header>
 
       {done
@@ -195,6 +201,7 @@ export function TripPageV2({ trip, scoped, setup, people }: { trip: TripSummary;
         </div>
       )}
 
+      {open === "edit" && <SidePanel title="Edit trip" returnFocusTo={opener} onClose={() => setOpen(null)}><EditTripPanel trip={trip} owner={trip.permissions.role === "owner"} datesLine={dateRange(trip.startDate, trip.endDate)} /></SidePanel>}
       {open === "telegram" && <SidePanel title="Telegram" returnFocusTo={opener} onClose={() => setOpen(null)}><TripTelegramCard trip={trip} /></SidePanel>}
       {open === "whatsapp" && <SidePanel title="WhatsApp" returnFocusTo={opener} onClose={() => setOpen(null)}><TripWhatsApp trip={trip} /></SidePanel>}
       {open === "photos" && <SidePanel title="Photos" returnFocusTo={opener} onClose={() => setOpen(null)}><TripPhotoLibrary trip={trip} /></SidePanel>}

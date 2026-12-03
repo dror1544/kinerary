@@ -189,6 +189,38 @@ const asDate = (questionId: "departure_date" | "return_date", value: string, evi
   questionId, confidence: 0.9, value: { kind: "text", text: value }, evidence,
 });
 
+describe("a trip the owner edited from the dashboard keeps what they chose when the interview is confirmed again (x-dashboard-user-pages S4)", opts, () => {
+  test("the card is not overwritten for the fields the owner edited, and the others still follow the interview", async () => {
+    await withSummary("en", async (pool, chat) => {
+      const tg = new Telegram();
+      const logs: string[] = [];
+      const m = model(() => ({ proposals: [asDate("return_date", "22 November 2026", "22 November")] }));
+      await say(pool, chat, "actually we fly back on 22 November", tg, m.runner, logs);
+      // The owner changed the destination and the dates on the card after the trip was made.
+      await pool.query(
+        "UPDATE control_plane.trips SET destination_label = 'My own place', start_date = '2027-01-10', end_date = '2027-01-20', details_edited_at = now(), details_edited_fields = ARRAY['destination','dates'] WHERE id = $1",
+        [chat.tripId],
+      );
+      await tap(pool, chat, CONFIRM_CALLBACK_DATA, tg, m.runner, logs);
+      const trip = await pool.query("SELECT destination_label, start_date::text AS s, end_date::text AS e FROM control_plane.trips WHERE id = $1", [chat.tripId]);
+      assert.deepEqual(trip.rows[0], { destination_label: "My own place", s: "2027-01-10", e: "2027-01-20" }, "the fields the owner edited are theirs");
+    });
+  });
+
+  test("a trip whose TYPE alone was edited still takes the confirmed dates", async () => {
+    await withSummary("en", async (pool, chat) => {
+      const tg = new Telegram();
+      const logs: string[] = [];
+      const m = model(() => ({ proposals: [asDate("return_date", "22 November 2026", "22 November")] }));
+      await say(pool, chat, "actually we fly back on 22 November", tg, m.runner, logs);
+      await pool.query("UPDATE control_plane.trips SET trip_type = 'couple', details_edited_at = now(), details_edited_fields = ARRAY['type'] WHERE id = $1", [chat.tripId]);
+      await tap(pool, chat, CONFIRM_CALLBACK_DATA, tg, m.runner, logs);
+      const trip = await pool.query("SELECT trip_type, start_date::text AS s, end_date::text AS e FROM control_plane.trips WHERE id = $1", [chat.tripId]);
+      assert.deepEqual(trip.rows[0], { trip_type: "couple", s: "2026-11-14", e: "2026-11-22" }, "the type stays, the dates follow the interview");
+    });
+  });
+});
+
 describe("a date said in words at the summary is stored as a day (2026-11-08)", opts, () => {
   for (const [language, message, evidence, words] of [
     ["he", "בעצם אנחנו חוזרים ב-22 בנובמבר", "22 בנובמבר", "22 בנובמבר 2026"],
