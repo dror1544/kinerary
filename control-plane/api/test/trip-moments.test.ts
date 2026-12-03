@@ -1388,6 +1388,9 @@ describe("a WhatsApp private chat with the companion: photos are saved by the re
     assert.equal(await h.moments.addressed(doc, route, { explicit: true }), null);
     await h.settle();
     assert.deepEqual(h.site.saved, []);
+  });
+});
+
 describe("who sent a WhatsApp group photo nobody linked: the site gets WhatsApp's name and number, once, for an organizer", () => {
   const WA_GROUP = `wa_${"1".repeat(32)}@g`;
   const sent = T0 - 1000;
