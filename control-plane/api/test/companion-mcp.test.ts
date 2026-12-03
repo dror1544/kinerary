@@ -10,16 +10,22 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import pg from "pg";
 import {
   BUG_REPORT_LIMIT_PER_HOUR,
+  MAP_LIMIT_PER_HOUR,
+  buildCompanionMcpServer,
   gatewayFromAuthorization,
   linkedChatsForCompanion,
   photoSavesForCompanion,
   renameFromCompanion,
+  renderMapForCompanion,
   reportBugFromCompanion,
   tripForCompanion,
 } from "../src/companion-mcp.js";
+import { createMapDeps, encodePng } from "../src/map-snapshot.js";
 import { applyMigrations } from "../src/migrations.js";
 import { deriveGatewayKey, makeUpgradeToken, type GatewayKeyMode } from "../src/relay/protocol.js";
 import { testDatabaseUrl, testPool } from "./support/test-database.js";
@@ -329,5 +335,251 @@ describe("what the relay can tell a companion: photo saves and linked chats (rea
       assert.equal(answer.reachability, "unknown");
       assert.ok(!JSON.stringify(answer).includes("wa_"), "no chat alias in the answer");
     });
+  });
+});
+
+describe("render_map: a picture for the caller's own trip, stored, limited, and made only after every free refusal", { skip: !databaseUrl }, () => {
+  /** A fake OpenStreetMap: the geocoder knows two places, every tile is one flat colour. Counts what it was asked. */
+  function fakeMaps() {
+    const tile = encodePng({ width: 256, height: 256, data: new Uint8Array(256 * 256 * 4).fill(235) });
+    const urls: string[] = [];
+    const known: Record<string, [number, number]> = { Louvre: [48.8606, 2.3376], "Notre-Dame": [48.853, 2.3499] };
+    const deps = createMapDeps({
+      now: () => Date.now(),
+      sleep: async () => {},
+      fetch: async (url) => {
+        urls.push(url);
+        const u = new URL(url);
+        if (u.host === "nominatim.openstreetmap.org") {
+          const hit = known[u.searchParams.get("q") ?? ""];
+          return new Response(JSON.stringify(hit ? [{ lat: String(hit[0]), lon: String(hit[1]) }] : []), { status: 200 });
+        }
+        return new Response(new Uint8Array(tile), { status: 200 });
+      },
+    });
+    return { deps, urls };
+  }
+  const rows = (pool: pg.Pool) => pool.query("SELECT id, trip_id, length(png) AS bytes, created_at, expires_at FROM control_plane.map_snapshots ORDER BY created_at");
+
+  test("the picture is stored against the caller's trip only; the answer holds the token, the order, the links and no trip id", async () => {
+    await withDb(async (pool) => {
+      const mine = await trip(pool, ["Liv"]);
+      const theirs = await trip(pool, ["Luca"]);
+      await bind(pool, mine, "alsace");
+      await bind(pool, theirs, "italy");
+      const maps = fakeMaps();
+      const answer = await renderMapForCompanion(pool, "alsace", { places: ["Louvre", "Notre-Dame"], mode: "drive", origin_lat: 48.86, origin_lng: 2.33 }, maps.deps);
+      assert.equal(answer.ok, true);
+      if (!answer.ok) return;
+      assert.match(answer.mapId, /^map_[0-9a-f]{24}$/);
+      assert.equal(answer.token, `[[map:${answer.mapId}]]`);
+      assert.deepEqual(answer.order.map((o) => o.name), ["Louvre", "Notre-Dame"]);
+      assert.deepEqual(answer.missing, []);
+      assert.match(answer.links.route, /travelmode=driving/);
+      assert.match(answer.links.waze, /^https:\/\/waze\.com\/ul\?q=Louvre&navigate=yes$/);
+      assert.equal(answer.note, "straight lines, approximate");
+      assert.ok(!JSON.stringify(answer).includes(mine) && !JSON.stringify(answer).includes(theirs), "no trip id in the answer");
+
+      const stored = await rows(pool);
+      assert.equal(stored.rowCount, 1);
+      assert.equal(stored.rows[0].id, answer.mapId);
+      assert.equal(stored.rows[0].trip_id, mine, "the caller's trip");
+      assert.ok(stored.rows[0].bytes > 100);
+      const days = (stored.rows[0].expires_at.getTime() - stored.rows[0].created_at.getTime()) / 86_400_000;
+      assert.ok(Math.abs(days - 14) < 0.01, "kept 14 days");
+      const png = await pool.query("SELECT png FROM control_plane.map_snapshots WHERE id = $1", [answer.mapId]);
+      assert.deepEqual([...png.rows[0].png.subarray(1, 4)], [0x50, 0x4e, 0x47]);
+    });
+  });
+
+  test("a profile bound to nothing, or to two trips, gets nothing and asks nobody", async () => {
+    await withDb(async (pool) => {
+      const maps = fakeMaps();
+      assert.deepEqual(await renderMapForCompanion(pool, "nobody", { places: ["Louvre"] }, maps.deps), { ok: false, error: "NO_TRIP" });
+      await bind(pool, await trip(pool, ["A1"]), "shared");
+      await bind(pool, await trip(pool, ["B1"]), "shared");
+      assert.deepEqual(await renderMapForCompanion(pool, "shared", { places: ["Louvre"] }, maps.deps), { ok: false, error: "AMBIGUOUS_TRIP" });
+      assert.equal(maps.urls.length, 0);
+      assert.equal((await rows(pool)).rowCount, 0);
+    });
+  });
+
+  test("every free refusal happens before any request and writes no row", async () => {
+    await withDb(async (pool) => {
+      await bind(pool, await trip(pool, ["Liv"]), "alsace");
+      const maps = fakeMaps();
+      const nine = Array.from({ length: 9 }, (_, i) => `Place ${i}`);
+      assert.deepEqual(await renderMapForCompanion(pool, "alsace", { places: nine }, maps.deps), { ok: false, error: "TOO_MANY" });
+      assert.deepEqual(await renderMapForCompanion(pool, "alsace", { places: [] }, maps.deps), { ok: false, error: "INVALID_REQUEST" });
+      assert.deepEqual(await renderMapForCompanion(pool, "alsace", { places: ["Louvre", "a<b>"] }, maps.deps), { ok: false, error: "INVALID_PLACE" });
+      assert.deepEqual(await renderMapForCompanion(pool, "alsace", { places: ["Louvre", "x"] }, maps.deps), { ok: false, error: "INVALID_PLACE" });
+      assert.deepEqual(await renderMapForCompanion(pool, "alsace", { places: ["Louvre"], origin_lat: 48.8 }, maps.deps), { ok: false, error: "ORIGIN_INCOMPLETE" });
+      assert.deepEqual(await renderMapForCompanion(pool, "alsace", { places: ["Louvre"], origin_lng: 2.3 }, maps.deps), { ok: false, error: "ORIGIN_INCOMPLETE" });
+      assert.deepEqual(await renderMapForCompanion(pool, "alsace", { places: ["Louvre"], origin_lat: 120, origin_lng: 2.3 }, maps.deps), { ok: false, error: "INVALID_REQUEST" });
+      assert.equal(maps.urls.length, 0, "nothing went to OpenStreetMap");
+      assert.equal((await rows(pool)).rowCount, 0);
+    });
+  });
+
+  test("the position never reaches OpenStreetMap and is not stored", async () => {
+    await withDb(async (pool) => {
+      await bind(pool, await trip(pool, ["Liv"]), "alsace");
+      const maps = fakeMaps();
+      const answer = await renderMapForCompanion(pool, "alsace", { places: ["Louvre"], origin_lat: 48.86013, origin_lng: 2.33071 }, maps.deps);
+      assert.equal(answer.ok, true);
+      assert.ok(maps.urls.length > 1);
+      for (const url of maps.urls) assert.ok(!/48\.86013|2\.33071/.test(decodeURIComponent(url)), `position in ${url}`);
+      const dump = JSON.stringify((await pool.query("SELECT * FROM control_plane.map_snapshots")).rows.map((r) => ({ ...r, png: undefined })));
+      assert.ok(!/48\.86013|2\.33071/.test(dump));
+    });
+  });
+
+  test("a render that finds nothing keeps no picture but USES the hour's allowance: failed attempts cost requests too", async () => {
+    await withDb(async (pool) => {
+      await bind(pool, await trip(pool, ["Liv"]), "alsace");
+      const maps = fakeMaps();
+      for (let i = 0; i < MAP_LIMIT_PER_HOUR; i += 1) {
+        assert.deepEqual(await renderMapForCompanion(pool, "alsace", { places: ["Atlantis"] }, maps.deps), { ok: false, error: "NO_PLACES_FOUND" });
+      }
+      assert.equal((await rows(pool)).rows.filter((r: { bytes: number | null }) => r.bytes !== null).length, 0, "no picture is stored");
+      const asked = maps.urls.length;
+      assert.deepEqual(await renderMapForCompanion(pool, "alsace", { places: ["Atlantis"] }, maps.deps), { ok: false, error: "RATE_LIMITED" });
+      assert.equal(maps.urls.length, asked, "and the refused attempt asks for nothing");
+    });
+  });
+
+  test("thirty calls at once pass the limit no more than ten times, and a second render for the same trip while one runs is BUSY", async () => {
+    await withDb(async (pool) => {
+      await bind(pool, await trip(pool, ["Liv"]), "alsace");
+      const maps = fakeMaps();
+      const results = await Promise.all(Array.from({ length: 30 }, () => renderMapForCompanion(pool, "alsace", { places: ["Louvre"] }, maps.deps)));
+      const okCount = results.filter((r) => r.ok).length;
+      const refused = results.filter((r) => !r.ok).map((r) => (r as { error: string }).error);
+      assert.ok(okCount <= MAP_LIMIT_PER_HOUR, `ok ${okCount}`);
+      assert.ok(refused.every((e) => e === "BUSY" || e === "RATE_LIMITED"), refused.join(","));
+      assert.ok((await rows(pool)).rowCount <= MAP_LIMIT_PER_HOUR);
+    });
+  });
+
+  test("ten an hour per trip, then RATE_LIMITED with no request; another trip and the next hour are unaffected", async () => {
+    await withDb(async (pool) => {
+      const mine = await trip(pool, ["Liv"]);
+      const theirs = await trip(pool, ["Luca"]);
+      await bind(pool, mine, "alsace");
+      await bind(pool, theirs, "italy");
+      const maps = fakeMaps();
+      for (let i = 0; i < MAP_LIMIT_PER_HOUR; i += 1) {
+        assert.equal((await renderMapForCompanion(pool, "alsace", { places: ["Louvre"] }, maps.deps)).ok, true, `map ${i + 1}`);
+      }
+      const asked = maps.urls.length;
+      assert.deepEqual(await renderMapForCompanion(pool, "alsace", { places: ["Louvre"] }, maps.deps), { ok: false, error: "RATE_LIMITED" });
+      assert.equal(maps.urls.length, asked, "a limited call asks OpenStreetMap for nothing");
+      assert.equal((await rows(pool)).rowCount, MAP_LIMIT_PER_HOUR);
+      assert.equal((await renderMapForCompanion(pool, "italy", { places: ["Louvre"] }, maps.deps)).ok, true, "another family's trip has its own allowance");
+      await pool.query("UPDATE control_plane.map_snapshots SET created_at = now() - interval '61 minutes' WHERE trip_id = $1", [mine]);
+      assert.equal((await renderMapForCompanion(pool, "alsace", { places: ["Louvre"] }, maps.deps)).ok, true, "an hour later it is allowed again");
+    });
+  });
+
+  test("rows past their 14 days are removed as the next is stored; a recent one stays", async () => {
+    await withDb(async (pool) => {
+      const mine = await trip(pool, ["Liv"]);
+      await bind(pool, mine, "alsace");
+      const old = `map_${hex(12)}`;
+      const recent = `map_${hex(12)}`;
+      await pool.query("INSERT INTO control_plane.map_snapshots (id, trip_id, png, created_at, expires_at) VALUES ($1, $2, '\\x00', now() - interval '15 days', now() - interval '1 day')", [old, mine]);
+      await pool.query("INSERT INTO control_plane.map_snapshots (id, trip_id, png, created_at, expires_at) VALUES ($1, $2, '\\x00', now() - interval '13 days', now() + interval '1 day')", [recent, mine]);
+      const answer = await renderMapForCompanion(pool, "alsace", { places: ["Louvre"] }, fakeMaps().deps);
+      assert.equal(answer.ok, true);
+      const ids = (await rows(pool)).rows.map((r) => r.id);
+      assert.ok(!ids.includes(old));
+      assert.ok(ids.includes(recent));
+      assert.equal(ids.length, 2);
+    });
+  });
+
+  test("the id has to be map_ and 24 hex characters; deleting a trip deletes its pictures", async () => {
+    await withDb(async (pool) => {
+      const mine = await trip(pool, ["Liv"]);
+      await assert.rejects(pool.query("INSERT INTO control_plane.map_snapshots (id, trip_id, png, expires_at) VALUES ('map_zz', $1, '\\x00', now())", [mine]));
+      await pool.query("INSERT INTO control_plane.map_snapshots (id, trip_id, png, expires_at) VALUES ($1, $2, '\\x00', now())", [`map_${hex(12)}`, mine]);
+      await pool.query("DELETE FROM control_plane.trips WHERE id = $1", [mine]);
+      assert.equal((await rows(pool)).rowCount, 0);
+    });
+  });
+});
+
+describe("render_map is registered on the companion server, with a schema that bounds its input", () => {
+  /** A database that counts what it is asked: a call refused by the schema must reach it zero times. */
+  const queries: string[] = [];
+  const stubDb = { query: async (sql: string) => { queries.push(sql); return { rows: [], rowCount: 0 }; } } as unknown as pg.Pool;
+  async function connect(env: string | null = "1") {
+    queries.length = 0;
+    if (env === null) delete process.env.MAP_SNAPSHOT_TOOL; else process.env.MAP_SNAPSHOT_TOOL = env;
+    const server = buildCompanionMcpServer(stubDb, "alsace");
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    const client = new McpClient({ name: "test", version: "1.0.0" });
+    await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+    return { client, server };
+  }
+
+  test("with MAP_SNAPSHOT_TOOL unset the tool is not offered at all (nothing draws its picture yet)", async () => {
+    const { client, server } = await connect(null);
+    try {
+      const names = (await client.listTools()).tools.map((t) => t.name);
+      assert.ok(!names.includes("render_map"));
+      assert.ok(names.includes("get_photo_saves"));
+    } finally { await client.close(); await server.close(); }
+  });
+
+  test("it is listed, takes no trip id, and bounds places 1..8, mode, and the origin ranges", async () => {
+    const { client, server } = await connect();
+    try {
+      const { tools } = await client.listTools();
+      const tool = tools.find((t) => t.name === "render_map");
+      assert.ok(tool, "render_map is registered");
+      const schema = tool.inputSchema as { properties: Record<string, any>; required?: string[] };
+      assert.deepEqual(Object.keys(schema.properties).sort(), ["mode", "origin_lat", "origin_lng", "places"]);
+      assert.equal(schema.properties.places.minItems, 1);
+      assert.equal(schema.properties.places.maxItems, 8);
+      assert.deepEqual(schema.properties.mode.enum, ["walk", "drive"]);
+      assert.equal(schema.properties.mode.default, "walk");
+      assert.deepEqual([schema.properties.origin_lat.minimum, schema.properties.origin_lat.maximum], [-90, 90]);
+      assert.deepEqual([schema.properties.origin_lng.minimum, schema.properties.origin_lng.maximum], [-180, 180]);
+      assert.deepEqual(schema.required, ["places"]);
+      assert.match(tool.description ?? "", /ONLY when the person asking has shared their position/);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  test("nine places, no places, a bad mode, an out-of-range position and a one-character name are refused by the schema before the handler runs", async () => {
+    const { client, server } = await connect();
+    try {
+      for (const args of [
+        { places: Array.from({ length: 9 }, (_, i) => `Place ${i}`) },
+        { places: [] },
+        { places: ["Louvre"], mode: "fly" },
+        { places: ["Louvre"], origin_lat: 95, origin_lng: 0 },
+        { places: ["Louvre"], origin_lat: 0, origin_lng: 181 },
+        { places: ["x"] },
+      ]) {
+        const result = (await client.callTool({ name: "render_map", arguments: args }).catch((error) => ({ isError: true, content: [{ text: String(error) }] }))) as {
+          isError?: boolean;
+          content?: Array<{ text?: string }>;
+        };
+        assert.equal(result.isError, true, `accepted ${JSON.stringify(args)}`);
+        assert.match(result.content?.[0]?.text ?? "", /validation|invalid/i, `refused for the wrong reason: ${JSON.stringify(result)}`);
+      }
+      assert.equal(queries.length, 0, "the handler (and so the database) was never reached");
+      // Control: a call the schema accepts does reach the handler, which resolves the trip first.
+      const reached = await client.callTool({ name: "render_map", arguments: { places: ["Louvre"] } });
+      assert.match(JSON.stringify(reached), /NO_TRIP/);
+      assert.ok(queries.length >= 1, "an accepted call reaches the database");
+    } finally {
+      await client.close();
+      await server.close();
+    }
   });
 });

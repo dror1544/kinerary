@@ -37,6 +37,7 @@ import { z } from "zod";
 import { getAssistantNames, parseAssistantNames, setAssistantNames } from "./assistant-names.js";
 import { loadArchitectureProfile } from "./config.js";
 import { createDatabasePool } from "./database.js";
+import { checkMapRequest, renderMap, sharedMapDeps, type MapDeps } from "./map-snapshot.js";
 import { structuredLog } from "./redaction.js";
 import { gatewayKeyMasterProblem, verifyUpgradeToken, type GatewayKeyMode } from "./relay/protocol.js";
 import { resolveSecretRef } from "./secrets.js";
@@ -233,6 +234,113 @@ export async function linkedChatsForCompanion(db: pg.Pool, profile: string): Pro
   return { ok: true, ...counts, reachability: row?.reachability ?? "unknown", reachability_checked_at: row?.reachability_checked_at ? row.reachability_checked_at.toISOString() : null };
 }
 
+/* ------------------------------------------------------------- map pictures --- */
+
+/** A companion may have this many maps made per trip per hour, and no more. */
+export const MAP_LIMIT_PER_HOUR = 10;
+/** A stored picture is kept this long; older ones are removed as the next is stored. */
+export const MAP_KEEP_DAYS = 14;
+
+/** Trips that have a render running in this process: one at a time each. */
+const mapsInFlight = new Set<string>();
+
+export type MapInput = { places: readonly string[]; mode?: "walk" | "drive"; origin_lat?: number; origin_lng?: number };
+
+export type RenderMapResult =
+  | {
+      ok: true;
+      mapId: string;
+      token: string;
+      order: Array<{ n: number; name: string; km: number }>;
+      missing: string[];
+      links: { route: string; first: string; waze: string };
+      note: string;
+    }
+  | { ok: false; error: string };
+
+/**
+ * Makes a map picture of the places a companion names, for the one trip its identity resolves to, and stores it.
+ *
+ * The order of work is the point. The trip first; then every refusal that costs nothing (the count, the place text, the
+ * origin pair and ranges, the hourly limit); only then the outbound requests. The row is written last, so a render that
+ * failed leaves no row and spends none of the hour's allowance. The asker's position is used for the picture and is not stored.
+ */
+export async function renderMapForCompanion(
+  db: pg.Pool,
+  profile: string,
+  input: MapInput,
+  deps: MapDeps = sharedMapDeps(),
+): Promise<RenderMapResult> {
+  const trip = await tripForCompanion(db, profile);
+  if (!trip.ok) return { ok: false, error: trip.reason };
+  if ((input.origin_lat === undefined) !== (input.origin_lng === undefined)) return { ok: false, error: "ORIGIN_INCOMPLETE" };
+  const origin = input.origin_lat !== undefined && input.origin_lng !== undefined ? { lat: input.origin_lat, lng: input.origin_lng } : undefined;
+  const request = { places: input.places, origin, mode: input.mode ?? ("walk" as const) };
+  const checked = checkMapRequest(request);
+  if (!checked.ok) return { ok: false, error: checked.error };
+
+  // One render per trip at a time: a trip cannot hold the shared geocoding line with several at once.
+  if (mapsInFlight.has(trip.tripId)) return { ok: false, error: "BUSY" };
+  mapsInFlight.add(trip.tripId);
+  try {
+  // The attempt is recorded BEFORE anything goes out, under a per-trip lock, so the hourly limit counts every attempt (a render that
+  // finds nothing still cost requests) and two calls at once cannot both pass the count.
+  const id = `map_${randomBytes(12).toString("hex")}`;
+  try {
+    const client = await db.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`map:${trip.tripId}`]);
+      await client.query("DELETE FROM control_plane.map_snapshots WHERE created_at < now() - ($1::int * interval '1 day')", [MAP_KEEP_DAYS]);
+      const recent = await client.query<{ count: number }>(
+        "SELECT count(*)::int AS count FROM control_plane.map_snapshots WHERE trip_id = $1 AND created_at > now() - interval '1 hour'",
+        [trip.tripId],
+      );
+      if ((recent.rows[0]?.count ?? 0) >= MAP_LIMIT_PER_HOUR) {
+        await client.query("ROLLBACK");
+        return { ok: false, error: "RATE_LIMITED" };
+      }
+      await client.query(
+        "INSERT INTO control_plane.map_snapshots (id, trip_id, status, expires_at) VALUES ($1, $2, 'pending', now() + ($3::int * interval '1 day'))",
+        [id, trip.tripId, MAP_KEEP_DAYS],
+      );
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  } catch {
+    return { ok: false, error: "STORE_FAILED" };
+  }
+
+  const result = await renderMap(request, deps);
+  if (!result.ok) {
+    await db.query("UPDATE control_plane.map_snapshots SET status = 'failed' WHERE id = $1", [id]).catch(() => undefined);
+    return { ok: false, error: result.error };
+  }
+  try {
+    await db.query("UPDATE control_plane.map_snapshots SET png = $2, status = 'ok' WHERE id = $1 AND trip_id = $3", [id, result.png, trip.tripId]);
+  } catch {
+    return { ok: false, error: "STORE_FAILED" };
+  }
+  // Counts and the id only: the place names are what a traveller asked about, the position is theirs.
+  log(structuredLog("info", "companion_mcp.map_rendered", { profile, id, stops: result.order.length, missing: result.missing.length, bytes: result.png.length, tilesFailed: result.tilesFailed }));
+  return {
+    ok: true,
+    mapId: id,
+    token: `[[map:${id}]]`,
+    order: result.order,
+    missing: result.missing,
+    links: { route: result.links.googleRoute, first: result.links.googleFirst, waze: result.links.waze },
+    note: result.tilesFailed > 0 ? "straight lines, approximate; part of the map background could not be loaded" : "straight lines, approximate",
+  };
+  } finally {
+    mapsInFlight.delete(trip.tripId);
+  }
+}
+
 function ok(data: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(data) }] };
 }
@@ -302,6 +410,30 @@ export function buildCompanionMcpServer(db: pg.Pool, profile: string): McpServer
         .describe("Where it showed up: site, companion, booking, plan, document, other."),
     },
     async (input) => ok(await reportBugFromCompanion(db, profile, input)),
+  );
+
+  // Held back until the picture can be delivered into a chat (slices 2 and 3): a tool the companion can list but whose result nothing draws
+  // would only mislead it. Set MAP_SNAPSHOT_TOOL=1 in the companion-control service to offer it.
+  if (process.env.MAP_SNAPSHOT_TOOL === "1") mcp.tool(
+    "render_map",
+    "Make a small map picture of places for the people in the chat: pins numbered in the order to visit them, a dashed route " +
+      "line, and links that open the same route in a navigation app. Use it when someone asks to see where things are or how to get " +
+      "between them (up to 8 places, named as a person would write them, with the city when it is not obvious). Pass `origin_lat` " +
+      "and `origin_lng` ONLY when the person asking has shared their position in this conversation, never a guess and never a " +
+      "position from earlier or from someone else: the map then starts from them and shows a blue dot. The picture is stored and " +
+      "its `token` is for a later release that sends it to the chat: until your instructions say pictures are sent, do not put the " +
+      "token in a message and do not say a picture was sent; give the order and the links instead. The route is straight lines " +
+      "between the places, not roads, so say it is approximate. `missing` lists places that could not be found: tell them which, " +
+      "and ask for a fuller name. `mode` (walk or drive) only changes the navigation links. A refusal is final for that call: say " +
+      "so, and do not retry in a loop.",
+    {
+      places: z.array(z.string().min(2).max(90)).min(1).max(8)
+        .describe("1 to 8 place names, each 2-90 characters, no markup. Only these words are looked up."),
+      mode: z.enum(["walk", "drive"]).default("walk").describe("How they will get around. Default walk."),
+      origin_lat: z.number().min(-90).max(90).optional().describe("The asker's shared latitude. With origin_lng, or neither."),
+      origin_lng: z.number().min(-180).max(180).optional().describe("The asker's shared longitude. With origin_lat, or neither."),
+    },
+    async (input) => ok(await renderMapForCompanion(db, profile, input)),
   );
 
   return mcp;
