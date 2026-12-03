@@ -139,6 +139,30 @@ first), the header falls back to the first of those, in the order `meta.homePhot
 - **Who can edit:** the owner, on a full session. A secondary organizer cannot edit the trip from the
   dashboard; they have none today.
 
+#### S4 decisions (Dror, 2026-12-03) and the design that follows from them
+
+- **A running trip's dates may change** (a trip can be postponed or change length), after an explicit "are you sure?" that
+  says how many days move, what "today" becomes and which reservations no longer fit. Never enabled for Alsace before it ends
+  (6 December 2026).
+- **The offset is the start date's change.** The plan's days move by it; days that fall past the new end become "Not on a day
+  yet" and are never deleted; a longer trip adds empty days. On a running trip the days before today stay as they are.
+- **Anchored reservations:** flights and hotels, and any reservation linked from a plan item with a fixed time or a ticket link;
+  a car or train only when it is named as one. One is flagged when its own dates fall outside the new range, or when its
+  linked plan item moved to another date than its own. A booking's own dates are never rewritten.
+- **The group hears one sentence** ("the trip moved by N days"); the per-item "updated" lines are suppressed for that change.
+- **The embedded chat may propose, never apply.** The companion has one read-only tool that previews a change (what moves, what
+  is flagged) and stores one pending proposal. The change is applied only by an organizer's own signed-in session pressing
+  Confirm on a card in the chat's organizer strip (any organizer who sees the strip: main or secondary; the dashboard edit stays
+  owner-only). A typed word in the chat can never confirm; a proposal expires in 15 minutes, is single use and is bound to its
+  exact digest.
+- **Where a change lives:** a site-owned overlay (`trip_details`, one row), merged into the served config and never written to
+  `trip.config.json`, so a re-provision cannot undo it and no live site is stopped to write a file. The control plane mirrors
+  the values to the trip row after the site accepts them, and a "details edited" marker stops `syncCardFromIntake` from
+  overwriting an edited destination, type or date.
+- **Build order,** each its own PR behind `dashboard_v2` or its own switch: (1) name, destination and type; (2) a read-only
+  date-change preview; (3) apply dates for a trip that is not running; (4) running trips; (5) the flags on reservations that no
+  longer fit; (6) the companion's preview and the chat's Confirm card.
+
 ### S5: companion settings
 
 - **Name:** writes `trips.assistant_names` through `assistant-names.ts`, the same single home `/name` and
