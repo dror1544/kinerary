@@ -13,7 +13,7 @@ import { resolve } from "node:path";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VideoHero } from "./App";
-import { tokenStore } from "./api";
+import { tokenStore, type ItineraryItem } from "./api";
 import { config, dayItems, item, renderTrip, stubTripFetch, todayContext, useJsdomBasics } from "./test/video-fixtures";
 
 beforeEach(() => { useJsdomBasics(); });
@@ -132,8 +132,8 @@ describe("2. the navigation app setting in Plan tools", () => {
 
 describe("4. no arrow on a row: the row itself is the control", () => {
   const withProvenance = () => dayItems().map((entry) => (entry.item_uid === "dinner" ? { ...entry, provenance: { status: "updated_from_original" } } : entry));
-  const servePlan = () => {
-    const items = withProvenance();
+  const servePlan = (extra: Partial<ItineraryItem> = {}) => {
+    const items = withProvenance().map((entry) => (entry.item_uid === "dinner" ? { ...entry, ...extra } : entry));
     stubTripFetch(() => ({ config: config({ plan_change_marks: true }), today: todayContext(items), items }));
   };
   const dinnerRow = async () => (await screen.findByRole("heading", { name: "Dinner at the Winstub" })).closest("article") as HTMLElement;
@@ -170,7 +170,7 @@ describe("4. no arrow on a row: the row itself is the control", () => {
   });
 
   it("tapping Go navigates and does not toggle the row", async () => {
-    servePlan();
+    servePlan({ location_url: "https://www.google.com/maps/place/Winstub/@48.08,7.36,17z" }); // a Go chip needs a stored place
     renderTrip({ hash: "journey" });
     const row = await dinnerRow();
     const control = within(row).getByRole("button", { name: "Dinner at the Winstub" });

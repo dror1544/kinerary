@@ -102,9 +102,11 @@ describe("AC-28/AC-30/AC-31: cards and actions from the viewer's own data", () =
     serve([row(2, "companion", "Dinner.", { blocks: [{ type: "item", id: "dinner" }, act_("navigate", "item", "dinner"), act_("ride", "item", "dinner"), act_("call", "item", "dinner")] })]);
     renderTrip();
     await openDock();
-    const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelector(".chat-acts")).not.toBeNull(); return m; });
-    expect(within(msg).getAllByRole("link").map((a) => a.textContent)).toEqual(expect.not.arrayContaining(["Ride", "Call"]));
-    expect(within(msg).getByRole("link", { name: "Navigate" })).toBeInTheDocument();
+    const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelector(".chat-card")).not.toBeNull(); return m; }); // the dinner card is drawn
+    expect(within(msg).queryAllByRole("link").map((a) => a.textContent)).toEqual(expect.not.arrayContaining(["Ride", "Call"]));
+    // the dinner stores no place (only a caption), so Navigate is absent too: no search is made up from "Dinner at the Winstub"
+    expect(within(msg).queryByRole("link", { name: "Navigate" })).toBeNull();
+    expect(msg.querySelector(".chat-acts")).toBeNull(); // no action button at all: the item stores no place and no phone
   });
 
   it("AC-30: a block whose id the viewer cannot read renders nothing, not an empty card, not a button", async () => {

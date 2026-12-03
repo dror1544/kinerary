@@ -142,7 +142,7 @@ type Destination = { lat: number; lng: number } | { address: string };
 /**
  * Where the trip itself says a target is: coordinates from a stored link (`location_url`, `waze_url`, a booking's `place`), else
  * the text of a stored link's `query=`. A link that was DERIVED from the title at serve time (`location_derived`, `place.derived`)
- * still counts for its coordinates but never for its text, and `mapUrlFor`'s own title search is not consulted at all.
+ * still counts for its coordinates but never for its text, and no title search is ever built from an item (nav-links.ts builds none).
  */
 function destinationOf(target: { item?: ItineraryItem; booking?: Booking }): Destination | null {
   const links: Array<{ url: string | null | undefined; derived: boolean }> = [];
@@ -268,16 +268,16 @@ export function resolveAction(block: ChatBlock, data: ChatData): ResolvedAction 
   switch (action) {
     case "navigate": {
       if (item) {
+        // An item navigates only to a place the trip stores (hasGoChip): never a search made up from its name or its phase.
         if (!hasGoChip(item)) return null;
-        const destination = bilingual(phaseOf(data, item.phase_id)?.title, data.lang);
-        const href = navUrlFor(item, itemName(item, data.lang), destination, data.navApp);
+        const href = navUrlFor(item, data.navApp);
         return href ? { kind: "link", label, href, external: true } : null;
       }
       // A booking navigates only to a place it stores: its own link or its place's, never a search made up from its name.
       // The first stored link that is usable, so an unusable location_url does not hide a good place link (S8 review).
       const asItem: NavItem = { location_url: safeExternalUrl(booking!.location_url) || safeExternalUrl(booking!.place?.maps_url) || undefined, waze_url: booking!.place?.waze_url };
       if (!safeExternalUrl(asItem.location_url) && !safeExternalUrl(asItem.waze_url)) return null;
-      const href = navUrlFor(asItem, booking!.name, undefined, data.navApp);
+      const href = navUrlFor(asItem, data.navApp);
       return href ? { kind: "link", label, href, external: true } : null;
     }
     case "ride": {
