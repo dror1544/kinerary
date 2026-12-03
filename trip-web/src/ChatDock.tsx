@@ -9,7 +9,7 @@
 // The button never hides the page (D6): the page reserves room under its last content for it (styles.css, `.has-chat`),
 // it shrinks and fades while the page scrolls and returns 600 ms after, and the new-message card goes away on scroll.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
-import { ArrowDown, ArrowUp, MessageCircle, X } from "lucide-react";
+import { ArrowDown, ArrowUp, MessageCircle, Sparkles, X } from "lucide-react";
 import type { ChatRow } from "./chat-api";
 import { AttachButton, ComposerFiles, MessageFiles, useComposerFiles } from "./chat-attachments";
 import { ChatBlocks } from "./chat-blocks";
@@ -42,7 +42,23 @@ export const PEEK_MS = 5000;
 export const RETURN_MS = 600; // how long after scrolling stops the button comes back
 const BOTTOM_SLACK = 48; // px from the end that still counts as "at the bottom"
 const TOP_SLACK = 60; // px from the top at which the next older page is fetched
-const CLOSE_DRAG = 90; // px a sheet must be pulled down to close
+const CLOSE_DRAG = 90; // px a sheet must be pulled down, from its smallest size, to close
+const STEP_DRAG = 40; // px a drag must travel to move the sheet one size
+const SIZE_KEY = "kinerary.chat.size";
+
+/**
+ * How much of a phone's screen the chat takes: the whole screen, three quarters (the default), or only the command line, the page
+ * left free above it. The grabber changes it: drag up for more, down for less, tap to go round. Desktop docks and has no sizes.
+ */
+export type ChatSize = "bar" | "three" | "full";
+const SIZES: ChatSize[] = ["bar", "three", "full"];
+function storedSize(): ChatSize {
+  try {
+    const value = window.localStorage.getItem(SIZE_KEY);
+    // "Only the command line" is something a person chose a moment ago, not what the next open should start as.
+    return value === "full" ? "full" : "three";
+  } catch { return "three"; }
+}
 const FOCUS_PAGES = 10; // older pages followed to find a linked message
 
 /** true / false when the viewport says, null when it cannot (no matchMedia: a test, an old browser). */
@@ -140,6 +156,13 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
   const [atBottom, setAtBottom] = useState(true);
   const [behind, setBehind] = useState(false); // messages arrived while the member is reading older ones
   const close = useCallback(() => onOpenChange(false), [onOpenChange]);
+  const [size, setSizeState] = useState<ChatSize>(storedSize);
+  const chooseSize = useCallback((next: ChatSize) => {
+    setSizeState(next);
+    try { window.localStorage.setItem(SIZE_KEY, next); } catch { /* a private window: the size is for this visit */ }
+  }, []);
+  const bigger = () => SIZES[Math.min(SIZES.length - 1, SIZES.indexOf(size) + 1)]!;
+  const smaller = () => SIZES[Math.max(0, SIZES.indexOf(size) - 1)]!;
 
   useEffect(() => {
     if (open) {
@@ -226,25 +249,79 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     }
   }, [open, focusSeq, state, oldest, room.loadingEarlier, loadEarlier]);
 
-  // The sheet is pulled down by its header to close (a phone only: the desktop dock has no sheet to pull).
-  const drag = useRef<{ id: number; from: number } | null>(null);
-  const [pulled, setPulled] = useState(0);
+  // The grabber (the whole header) sets how much of the screen the sheet takes: dragged up it grows, dragged down it shrinks, below the
+  // command line it closes, and a tap on the grabber goes round the three sizes. A phone only: the desktop dock has no sheet to pull.
+  const drag = useRef<{ id: number; from: number; height: number; moved: boolean } | null>(null);
+  const [liveHeight, setLiveHeight] = useState<number | null>(null);
   const onPointerDown = (event: ReactPointerEvent<HTMLElement>) => {
-    if (isDesktop() === true || (event.target as HTMLElement).closest("button")) return;
-    drag.current = { id: event.pointerId, from: event.clientY };
+    if (isDesktop() === true || (event.target as HTMLElement).closest("button:not(.chat-grab)")) return;
+    drag.current = { id: event.pointerId, from: event.clientY, height: panel.current?.getBoundingClientRect().height ?? 0, moved: false };
     event.currentTarget.setPointerCapture?.(event.pointerId);
   };
   const onPointerMove = (event: ReactPointerEvent<HTMLElement>) => {
-    if (!drag.current || drag.current.id !== event.pointerId) return;
-    setPulled(Math.max(0, event.clientY - drag.current.from));
+    const current = drag.current;
+    if (!current || current.id !== event.pointerId) return;
+    const delta = event.clientY - current.from;
+    if (Math.abs(delta) > 6) current.moved = true;
+    if (current.moved) setLiveHeight(Math.max(96, Math.min(window.innerHeight, current.height - delta)));
   };
   const endPull = (event: ReactPointerEvent<HTMLElement>) => {
-    if (!drag.current || drag.current.id !== event.pointerId) return;
-    const far = event.clientY - drag.current.from > CLOSE_DRAG;
+    const current = drag.current;
+    if (!current || current.id !== event.pointerId) return;
     drag.current = null;
-    setPulled(0);
-    if (far && event.type === "pointerup") close();
+    setLiveHeight(null);
+    if (event.type !== "pointerup") return;
+    const delta = event.clientY - current.from;
+    if (!current.moved) {
+      // A tap on the grabber goes round: command line, three quarters, whole screen, and back.
+      if ((event.target as HTMLElement).closest(".chat-grab")) chooseSize(SIZES[(SIZES.indexOf(size) + 1) % SIZES.length]!);
+      return;
+    }
+    if (delta < -STEP_DRAG) chooseSize(delta < -200 ? "full" : bigger());
+    else if (delta > STEP_DRAG) {
+      if (size === "bar") { if (delta > CLOSE_DRAG) close(); } else chooseSize(delta > 200 ? "bar" : smaller());
+    }
   };
+
+  // While the sheet covers the page, the page stays put: a swipe that reaches the end of the thread (or starts on the header or the
+  // composer) no longer scrolls what is behind. The browser's own `overscroll-behavior` is not honoured everywhere, so the page is
+  // frozen, and a touch is let through only where something inside the sheet can scroll the way the finger goes.
+  useEffect(() => {
+    if (!open || size === "bar" || isDesktop() === true) return undefined;
+    const body = document.body;
+    const html = document.documentElement;
+    const before = { overflow: body.style.overflow, behavior: html.style.overscrollBehavior };
+    body.style.overflow = "hidden";
+    html.style.overscrollBehavior = "none";
+    let startY = 0;
+    const scrollableUp = (node: Element | null, down: boolean): boolean => {
+      for (let el = node; el && el !== document.body; el = el.parentElement) {
+        const style = window.getComputedStyle(el);
+        if ((style.overflowY === "auto" || style.overflowY === "scroll") && el.scrollHeight > el.clientHeight) {
+          if (down ? el.scrollTop > 0 : el.scrollTop + el.clientHeight < el.scrollHeight - 1) return true;
+        }
+        if (el === panel.current) break;
+      }
+      return false;
+    };
+    const onStart = (event: TouchEvent) => { startY = event.touches[0]?.clientY ?? 0; };
+    const onMove = (event: TouchEvent) => {
+      if (!event.cancelable) return;
+      const y = event.touches[0]?.clientY ?? startY;
+      const target = event.target instanceof Element ? event.target : null;
+      const inside = Boolean(target && panel.current?.contains(target));
+      // down = the finger moves down = the content moves down = it shows what is above.
+      if (!inside || !scrollableUp(target, y > startY)) event.preventDefault();
+    };
+    document.addEventListener("touchstart", onStart, { passive: true });
+    document.addEventListener("touchmove", onMove, { passive: false });
+    return () => {
+      document.removeEventListener("touchstart", onStart);
+      document.removeEventListener("touchmove", onMove);
+      body.style.overflow = before.overflow;
+      html.style.overscrollBehavior = before.behavior;
+    };
+  }, [open, size]);
 
   // ── folding to the small bar (a phone) ─────────────────────────────────────────────────────────────────────────
   // A card in the companion's message opens a place in the site. On a phone the sheet covers the page, so it folds to a small bar
@@ -395,16 +472,24 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
       ) : null}
       {open ? (
         <>
-          {folded ? null : <div className="chat-dim" aria-hidden="true" onClick={close} />}
-          <section ref={panel} tabIndex={-1} role="dialog" aria-label={label} className={`chat-panel${folded ? " is-folded" : ""}`}
+          {folded || size === "bar" ? null : <div className="chat-dim" aria-hidden="true" onClick={close} />}
+          <section ref={panel} tabIndex={-1} role="dialog" aria-label={label} className={`chat-panel is-size-${size}${folded ? " is-folded" : ""}`}
             aria-hidden={folded ? true : undefined}
-            style={pulled ? { transform: `translateY(${pulled}px)`, transition: "none" } : undefined}>
+            style={liveHeight !== null ? { height: `${liveHeight}px`, transition: "none" } : undefined}>
             <header className="chat-head" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={endPull} onPointerCancel={endPull}>
-              <span className="chat-grab" aria-hidden="true" />
+              <button type="button" className="chat-grab" aria-label={copy(lang, "Resize the chat: drag, or tap to switch between whole screen, three quarters and only the message line", "שינוי גודל הצ'אט: גוררים, או לוחצים כדי לעבור בין מסך מלא, שלושה רבעים ושורת ההודעה בלבד")} />
               <b className="chat-title">{label}</b>
               <span className="chat-avs" aria-hidden="true">
                 {others.map((person, index) => <span key={person.username} className={`chat-av ${(["", "c2", "c3"] as const)[index % 3]}`}>{initials(personName(person, person.username, lang))}</span>)}
                 {participants.length > others.length ? <span className="chat-av more" dir="ltr">+{participants.length - others.length}</span> : null}
+              </span>
+              <span className="chat-tools">
+                <LocationSwitch lang={lang} state={where} />
+                <button type="button" role="switch" aria-checked={ask} className={`chat-tool chat-ask${ask ? " is-on" : ""}`} onClick={() => setAsk(!ask)}
+                  aria-label={copy(lang, "Ask the companion", "לשאול את העוזר")}
+                  title={ask ? copy(lang, "The companion answers this message", "העוזר יענה להודעה") : copy(lang, "Family only: the companion does not answer", "למשפחה בלבד: העוזר לא יענה")}>
+                  <Sparkles size={16} aria-hidden="true" />
+                </button>
               </span>
               <button type="button" className="chat-x" aria-label={copy(lang, "Close chat", "סגירת הצ'אט")} onClick={close}><X size={18} aria-hidden="true" /></button>
             </header>
@@ -433,12 +518,9 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
                 <textarea ref={field} rows={1} maxLength={4000} value={draft} dir="auto" className="chat-input"
                   aria-label={copy(lang, "Message", "הודעה")} placeholder={copy(lang, "Message the family…", "הודעה למשפחה…")}
                   onChange={(event) => setDraft(event.target.value)} onKeyDown={onKeyDown} />
-                <button type="button" role="switch" aria-checked={ask} className={`chat-ask${ask ? " is-on" : ""}`} onClick={() => setAsk(!ask)}>
-                  {copy(lang, "Ask companion", "לשאול את העוזר")}
-                </button>
                 <button type="submit" className="chat-send" aria-label={copy(lang, "Send", "שליחה")} disabled={(!draft.trim() && !files.uploaded.length) || files.busy}><ArrowUp size={18} aria-hidden="true" /></button>
               </div>
-              <LocationSwitch lang={lang} state={where} />
+              {where.notice ? <p className="chat-loc-note" role="status">{where.notice}</p> : null}
             </form>
           </section>
           {folded ? (

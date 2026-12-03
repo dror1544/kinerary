@@ -62,6 +62,10 @@ export default function ChatOrganizerStrip({ lang, nameOf, companionName }: Chat
   useResourceTick("itinerary", organizer, refresh);
 
   const [open, setOpen] = useState(false);
+  // The strip is a small chip until something needs the organizer. Then it opens by itself, and the organizer can reduce it again: it
+  // stays reduced for that very set of things and opens again only for a different one (a new item, the companion going down).
+  const [reducedFor, setReducedFor] = useState<string | null>(null);
+  const [looking, setLooking] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const approve = useMutation({
@@ -103,15 +107,30 @@ export default function ChatOrganizerStrip({ lang, nameOf, companionName }: Chat
   const items = state.items;
   const folded = items.length > COLLAPSE_ABOVE && !open;
   const status = state.companion;
+  const needsYou = items.length > 0 || status === "disconnected";
+  const attention = `${items.map(keyOf).sort().join("|")}#${status === "disconnected" ? "down" : "up"}`;
+  const enlarged = looking || (needsYou && reducedFor !== attention);
   const statusText = status === "connected" ? copy(lang, `${companionName} is connected`, `${companionName} מחובר`)
     : status === "unknown" ? copy(lang, `Checking ${companionName}…`, `בודק את ${companionName}…`)
       : copy(lang, `${companionName} is not connected: messages wait`, `${companionName} לא מחובר: ההודעות ממתינות`);
+
+  if (!enlarged) {
+    return (
+      <button type="button" className={`chat-org-chip is-${status}${needsYou ? " needs-you" : ""}`} aria-expanded={false}
+        aria-label={needsYou ? copy(lang, `Organizers: ${items.length || 1} thing(s) need you. Show`, `מארגנים: ${items.length || 1} דברים מחכים. הצגה`) : copy(lang, "Organizers: nothing needs you. Show", "מארגנים: שום דבר לא מחכה. הצגה")}
+        title={statusText} onClick={() => setLooking(true)}>
+        <i aria-hidden="true" />
+        {needsYou ? <b>{items.length || "!"}</b> : null}
+      </button>
+    );
+  }
 
   return (
     <section className="chat-org" aria-label={copy(lang, "Needs an organizer", "מחכה למארגן")}>
       <div className="chat-org-head">
         <small>{copy(lang, "Only organizers see this", "רק מארגנים רואים את זה")}</small>
         <span className={`chat-org-status is-${status}`} role="status"><i aria-hidden="true" />{statusText}</span>
+        <button type="button" className="chat-org-reduce" onClick={() => { setLooking(false); setReducedFor(attention); }}>{copy(lang, "Reduce", "הקטנה")}</button>
       </div>
       {folded ? (
         <button type="button" className="chat-org-count" aria-expanded={false} onClick={() => setOpen(true)}>

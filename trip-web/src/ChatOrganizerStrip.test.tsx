@@ -131,14 +131,39 @@ describe("the rows", () => {
     expect(region.querySelector("img")).toBeNull();
   });
 
-  it("companion status: connected, not connected, checking", async () => {
+  it("companion status: a connected or checking companion is a quiet chip you can open; one that is not connected opens the strip by itself", async () => {
     for (const [companion, text] of [["connected", "Victor is connected"], ["disconnected", "Victor is not connected: messages wait"], ["unknown", "Checking Victor…"]] as const) {
       chatServer({ companion });
       renderTrip();
       await openDock();
+      if (companion !== "disconnected") {
+        const chip = await screen.findByRole("button", { name: /Organizers: nothing needs you/ });
+        expect(screen.queryByText(text)).toBeNull(); // not enlarged: nothing here asks to be noticed
+        expect(chip).toHaveAttribute("title", text);
+        fireEvent.click(chip);
+      }
       expect(await screen.findByText(text)).toBeInTheDocument();
       cleanup();
     }
+  });
+
+  it("the strip opens by itself for something that needs an organizer, can be reduced, stays reduced for the same thing and opens again for a new one", async () => {
+    const server = chatServer({ items: [DRAFT] });
+    renderTrip();
+    await openDock();
+    const region = await strip();
+    await within(region).findByText("Hotel Draft");
+    fireEvent.click(within(region).getByRole("button", { name: "Reduce" }));
+    const chip = await screen.findByRole("button", { name: /1 thing\(s\) need you/ });
+    expect(screen.queryByText("Hotel Draft")).toBeNull();
+    // The same thing again (the list is read again): still reduced.
+    await server.emit("bookings", 7);
+    expect(screen.queryByText("Hotel Draft")).toBeNull();
+    expect(chip).toBeInTheDocument();
+    // A different set of things: enlarged again.
+    server.items = [DRAFT, QUESTION];
+    await server.emit("bookings", 8);
+    await within(await strip()).findByText("Hotel Draft");
   });
 
   it("more than two items fold to a count that opens and closes", async () => {
@@ -182,7 +207,7 @@ describe("AC-35: Approve calls the existing organizer route, and the row updates
     await within(region).findByText(label);
     fireEvent.click(within(region).getByRole("button", { name: "Approve" }));
     await waitFor(() => expect(server.calls.map((c) => `${c.method} ${c.path}`)).toContain(call));
-    await waitFor(() => expect(within(region).queryByText(label)).toBeNull()); // the list was read again
+    await waitFor(() => expect(screen.queryByText(label)).toBeNull()); // the list was read again (the strip is a quiet chip now)
     expect(server.organizerGets()).toBeGreaterThanOrEqual(2);
   });
 
@@ -210,7 +235,7 @@ describe("live: another organizer's approval and new companion trouble reach an 
     server.items = []; // the other organizer approved it
     await server.emit(resource, 5);
     await waitFor(() => expect(server.organizerGets()).toBeGreaterThan(before));
-    await waitFor(() => expect(within(region).queryByText("Hotel Draft")).toBeNull());
+    await waitFor(() => expect(screen.queryByText("Hotel Draft")).toBeNull());
   });
 });
 

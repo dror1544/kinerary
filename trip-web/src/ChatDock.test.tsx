@@ -406,7 +406,7 @@ describe("the composer", () => {
       init?.method === "POST" && String(input).includes("/api/chat/messages") ? gate.then(() => inner(input, init)) : inner(input, init)));
     renderTrip();
     await openDock();
-    const toggle = within(dock()).getByRole("switch", { name: "Ask companion" });
+    const toggle = within(dock()).getByRole("switch", { name: "Ask the companion" });
     expect(toggle).toHaveAttribute("aria-checked", "true");
     const field = within(dock()).getByRole("textbox", { name: "Message" });
     fireEvent.change(field, { target: { value: "What time is the boat?" } });
@@ -426,7 +426,7 @@ describe("the composer", () => {
     const server = chatServer({ rows: [] });
     renderTrip();
     await openDock();
-    const toggle = within(dock()).getByRole("switch", { name: "Ask companion" });
+    const toggle = within(dock()).getByRole("switch", { name: "Ask the companion" });
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-checked", "false");
     fireEvent.change(within(dock()).getByRole("textbox", { name: "Message" }), { target: { value: "Who has the charger?" } });
@@ -604,21 +604,80 @@ describe("deep links open the dock", () => {
 });
 
 describe("the sheet on a phone", () => {
-  it("pulling the header down closes it; a short pull does not", async () => {
+  it("the grabber sets the size: drag up for the whole screen, down for less, below the message line to close; a tap goes round; a nudge does nothing", async () => {
     chatServer({ rows: many(1, 2) });
     vi.stubGlobal("matchMedia", (query: string) => ({ matches: false, media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, onchange: null, dispatchEvent: () => false }));
+    localStorage.clear();
     renderTrip();
     await openDock();
     const head = dock().querySelector(".chat-head")!;
-    fireEvent.pointerDown(head, { pointerId: 1, clientY: 100 });
-    fireEvent.pointerMove(head, { pointerId: 1, clientY: 140 });
-    expect(dock().style.transform).toBe("translateY(40px)");
-    fireEvent.pointerUp(head, { pointerId: 1, clientY: 140 });
+    const drag = (id: number, from: number, to: number) => {
+      fireEvent.pointerDown(head, { pointerId: id, clientY: from });
+      fireEvent.pointerMove(head, { pointerId: id, clientY: to });
+      fireEvent.pointerUp(head, { pointerId: id, clientY: to });
+    };
+    expect(dock().className).toContain("is-size-three"); // three quarters to begin with
+    drag(1, 100, 97); // a nudge
+    expect(dock().className).toContain("is-size-three");
+    drag(2, 300, 240); // up: the whole screen
+    expect(dock().className).toContain("is-size-full");
+    expect(localStorage.getItem("kinerary.chat.size")).toBe("full");
+    drag(3, 100, 150); // down: three quarters
+    expect(dock().className).toContain("is-size-three");
+    drag(4, 100, 160); // down again: only the message line
+    expect(dock().className).toContain("is-size-bar");
+    expect(dock().querySelector(".chat-thread")).not.toBeNull(); // kept mounted: the thread keeps its place, a style hides it
     expect(screen.queryByRole("dialog")).not.toBeNull();
-    expect(dock().style.transform).toBe("");
-    fireEvent.pointerDown(head, { pointerId: 2, clientY: 100 });
-    fireEvent.pointerMove(head, { pointerId: 2, clientY: 230 });
-    fireEvent.pointerUp(head, { pointerId: 2, clientY: 230 });
+    drag(5, 100, 140); // a small pull from the line: still open
+    expect(screen.queryByRole("dialog")).not.toBeNull();
+    drag(6, 100, 230); // a long pull from the line: closed
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("a tap on the grabber goes round: message line, three quarters, whole screen", async () => {
+    chatServer({ rows: many(1, 2) });
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: false, media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, onchange: null, dispatchEvent: () => false }));
+    localStorage.clear();
+    renderTrip();
+    await openDock();
+    const grab = dock().querySelector(".chat-grab") as HTMLElement;
+    const tap = (id: number) => { fireEvent.pointerDown(grab, { pointerId: id, clientY: 10 }); fireEvent.pointerUp(grab, { pointerId: id, clientY: 10 }); };
+    tap(1);
+    expect(dock().className).toContain("is-size-full");
+    tap(2);
+    expect(dock().className).toContain("is-size-bar");
+    tap(3);
+    expect(dock().className).toContain("is-size-three");
+  });
+
+  it("the page behind is frozen while the sheet covers it, and free again for the message line and after it closes", async () => {
+    chatServer({ rows: many(1, 2) });
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: false, media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, onchange: null, dispatchEvent: () => false }));
+    localStorage.clear();
+    renderTrip();
+    await openDock();
+    expect(document.body.style.overflow).toBe("hidden");
+    const head = dock().querySelector(".chat-head")!;
+    fireEvent.pointerDown(head, { pointerId: 1, clientY: 100 });
+    fireEvent.pointerMove(head, { pointerId: 1, clientY: 190 });
+    fireEvent.pointerUp(head, { pointerId: 1, clientY: 190 }); // down: three quarters to the message line
+    await waitFor(() => expect(document.body.style.overflow).toBe(""));
+    fireEvent.click(within(dock()).getByRole("button", { name: "Close chat" }));
+    expect(document.body.style.overflow).toBe("");
+  });
+
+  it("a swipe on the header or past the end of the thread does not move the page behind; one that can scroll the thread is left alone", async () => {
+    chatServer({ rows: many(1, 2) });
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: false, media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, onchange: null, dispatchEvent: () => false }));
+    localStorage.clear();
+    renderTrip();
+    await openDock();
+    const move = (target: Element, from: number, to: number) => {
+      fireEvent.touchStart(target, { touches: [{ clientY: from }] });
+      return fireEvent.touchMove(target, { touches: [{ clientY: to }], cancelable: true });
+    };
+    // On the page behind (outside the sheet) and on the header (nothing scrolls there): refused, so the page does not move.
+    expect(move(document.body, 300, 200)).toBe(false);
+    expect(move(dock().querySelector(".chat-head")!, 300, 200)).toBe(false);
   });
 });

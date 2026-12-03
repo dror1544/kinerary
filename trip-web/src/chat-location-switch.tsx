@@ -46,16 +46,14 @@ export function useLocationSwitch(lang: Lang) {
   return { on, asking, notice, supported, toggle, fixForSend };
 }
 
+/** An icon and nothing else (the words are its name for a screen reader and its tooltip): the message line keeps the room. The refusal notice is `state.notice`, drawn by the dock where the message is written. */
 export function LocationSwitch({ lang, state }: { lang: Lang; state: ReturnType<typeof useLocationSwitch> }) {
   if (!state.supported) return null;
   const label = copy(lang, "Let the companion use my location", "לאפשר לעוזר להשתמש במיקום שלי");
   return (
-    <div className="chat-loc">
-      <button type="button" role="switch" aria-checked={state.on} aria-busy={state.asking} className={`chat-loc-switch${state.on ? " is-on" : ""}`} onClick={() => void state.toggle()}>
-        <MapPin size={14} aria-hidden="true" />
-        <span>{label}</span>
-      </button>
-      {state.notice ? <p className="chat-loc-note" role="status">{state.notice}</p> : null}
-    </div>
+    <button type="button" role="switch" aria-checked={state.on} aria-busy={state.asking} aria-label={label} title={label}
+      className={`chat-tool chat-loc-switch${state.on ? " is-on" : ""}`} onClick={() => void state.toggle()}>
+      <MapPin size={16} aria-hidden="true" />
+    </button>
   );
 }

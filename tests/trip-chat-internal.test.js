@@ -404,8 +404,8 @@ describe('web_chat ON', () => {
       } finally { d.close(); }
     };
 
-    test('the allowed moves: delivered to answered or unanswered, pending to expired', async () => {
-      for (const [from, to] of [['delivered', 'answered'], ['delivered', 'unanswered'], ['pending', 'expired']]) {
+    test('the allowed moves: delivered to answered or unanswered, a late answer unanswered to answered, pending to expired', async () => {
+      for (const [from, to] of [['delivered', 'answered'], ['delivered', 'unanswered'], ['unanswered', 'answered'], ['pending', 'expired']]) {
         const { res, now } = await ladder(from, to);
         assert.equal(res.status, 200, `${from} -> ${to}`); assert.equal(res.body.relay_state, to); assert.equal(now, to);
       }
@@ -413,7 +413,7 @@ describe('web_chat ON', () => {
 
     test('the same state again is a no-op 200 (a retried call); every other move is 409 and changes nothing', async () => {
       const states = ['pending', 'delivered', 'answered', 'unanswered', 'expired', 'local'];
-      const allowed = new Set(['delivered>answered', 'delivered>unanswered', 'pending>expired']);
+      const allowed = new Set(['delivered>answered', 'delivered>unanswered', 'unanswered>answered', 'pending>expired']);
       for (const from of states) {
         for (const to of states) {
           const { res, now } = await ladder(from, to);
@@ -478,6 +478,20 @@ describe('web_chat ON', () => {
         }
         // And the relay never gets its own row back.
         assert.ok(!(await t.pending('?after=0')).text.includes('Hello family'));
+      } finally { d.close(); }
+    });
+
+    test('a late reply that names a row already marked unanswered makes it answered (a slow answer is still an answer)', async () => {
+      const d = t.db();
+      try {
+        const asked = insertMember(d, 'bob', 'a question the companion took its time over', { state: 'unanswered' });
+        const late = await t.say({ text: 'sorry for the wait: here is the answer', request_id: 'req-late', reply_to_seq: asked });
+        assert.equal(late.status, 201);
+        assert.equal(stateOf(d, asked), 'answered');
+        // A reply that names nothing, or an expired row, changes nothing.
+        const expired = insertMember(d, 'bob', 'too old', { state: 'expired' });
+        await t.say({ text: 'about the old one', request_id: 'req-late2', reply_to_seq: expired });
+        assert.equal(stateOf(d, expired), 'expired');
       } finally { d.close(); }
     });
 
