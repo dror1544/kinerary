@@ -58,6 +58,9 @@ export interface SaveJob {
   platform?: "telegram" | "whatsapp";
   /** What the sender wrote with the photo, when it was not a message to the assistant. */
   caption?: string;
+  /** WhatsApp: the display name and number WhatsApp gave for the sender. Kept in memory for the save and its retries, never logged. */
+  senderName?: string;
+  senderPhone?: string;
   mime: string;
   sender: string | null;
   sentAtMs: number;
@@ -73,7 +76,13 @@ export interface PhotoSaverDeps {
   gateway: TripPhotoGateway;
   fetchAttachment(fileId: string, maxBytes: number, job: SaveJob): Promise<{ bytes: Buffer; mime?: string } | null>;
   /** Who the site should attribute a job's photo to, when the platform's own id is not a Telegram id. Absent: `job.sender` as it is. */
-  senderOf?(job: SaveJob): Promise<{ sender: string | null; senderUsername?: string | null }>;
+  senderOf?(job: SaveJob): Promise<{
+    sender: string | null;
+    senderUsername?: string | null;
+    senderRef?: string;
+    senderName?: string;
+    senderPhone?: string;
+  }>;
   /** Called once per photo that the site now has (saved or already there). */
   onSaved(job: SaveJob, outcome: Extract<SaveOutcome, { kind: "saved" }>): void | Promise<void>;
   log: (line: string) => void;
@@ -190,6 +199,9 @@ export class PhotoSaver {
         const photo: PhotoToSave = {
           sender: who.sender,
           ...(who.senderUsername ? { senderUsername: who.senderUsername } : {}),
+          ...(who.senderRef ? { senderRef: who.senderRef } : {}),
+          ...(who.senderName ? { senderName: who.senderName } : {}),
+          ...(who.senderPhone ? { senderPhone: who.senderPhone } : {}),
           ...(job.caption ? { caption: job.caption } : {}),
           messageKey: siteMessageKey(job.chatId, job.messageId),
           mode: job.mode,

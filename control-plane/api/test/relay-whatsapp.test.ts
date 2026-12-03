@@ -416,12 +416,18 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
   });
 
   test("photos in a WhatsApp group go to the album: fetched through the bridge, attributed by the person link, the notice said once to the group, nothing sent to the companion", async () => {
-    const calls: Array<{ tripId: string; sender: string | null; senderUsername?: string | null; messageKey: string; bytes: number }> = [];
+    const calls: Array<{ tripId: string; sender: string | null; senderUsername?: string | null; senderRef?: string; senderName?: string; senderPhone?: string; messageKey: string; bytes: number }> = [];
     let acks = 0;
     const gatewaySite = {
       settings: async () => ({ photosSwitch: true, momentsSwitch: false, autosave: true, mode: "organizer_draft" as const, noticePending: acks === 0, participants: [] }),
-      savePhoto: async (tripId: string, photo: { sender: string | null; senderUsername?: string | null; messageKey: string; bytes: Buffer }) => {
-        calls.push({ tripId, sender: photo.sender, ...(photo.senderUsername ? { senderUsername: photo.senderUsername } : {}), messageKey: photo.messageKey, bytes: photo.bytes.length });
+      savePhoto: async (tripId: string, photo: { sender: string | null; senderUsername?: string | null; senderRef?: string; senderName?: string; senderPhone?: string; messageKey: string; bytes: Buffer }) => {
+        calls.push({
+          tripId, sender: photo.sender, ...(photo.senderUsername ? { senderUsername: photo.senderUsername } : {}),
+          ...(photo.senderRef ? { senderRef: photo.senderRef } : {}),
+          ...(photo.senderName ? { senderName: photo.senderName } : {}),
+          ...(photo.senderPhone ? { senderPhone: photo.senderPhone } : {}),
+          messageKey: photo.messageKey, bytes: photo.bytes.length,
+        });
         return { kind: "saved" as const, photoId: `p${calls.length}`, duplicate: false, guest: false };
       },
       ackNotice: async () => { acks += 1; return true; },
@@ -472,16 +478,27 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
       }
       await waitFor(() => sends(relay).filter((s) => s.chatId === NEW_GROUP).length >= before + 2, 6000, "both save requests answered");
       assert.equal(gateway.inbound().length, 0, "answered by the relay, nothing to the companion");
+
+      // A sender nobody linked: the site gets their id, WhatsApp name and number (x-whatsapp-photo-senders); the number goes nowhere else.
+      assert.equal(calls[0]!.senderRef, undefined, "a linked sender sends no sender fields");
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: ALICE, senderName: "Alice K", senderPhone: "972501234567", messageId: "WAPIC3", media: { kind: "image", mime: "image/jpeg", base64: jpeg.toString("base64") } });
+      await waitFor(() => calls.some((c) => c.senderRef), 6000, "unlinked sender's photo saved");
+      const unlinked = calls.find((c) => c.senderRef)!;
+      assert.match(unlinked.senderRef!, /^wa_[0-9a-f]{32}$/);
+      assert.equal(unlinked.senderName, "Alice K");
+      assert.equal(unlinked.senderPhone, "972501234567");
+      assert.equal(unlinked.senderUsername, undefined);
+      assert.ok(!relay.lines.join("\n").includes("972501234567"), "the number is in no relay log line");
     } finally { await done(); }
   });
 
   test("photos sent to the companion in a WhatsApp chat are saved by the relay with no model turn: one reply for the batch, then the caption", async () => {
-    const saved: Array<{ messageKey: string; bytes: number; caption?: string }> = [];
+    const saved: Array<{ messageKey: string; bytes: number; caption?: string; senderPhone?: string }> = [];
     const captions: Array<{ keys: string[]; caption: string }> = [];
     const site = {
       settings: async () => ({ photosSwitch: true, momentsSwitch: false, autosave: true, mode: "organizer_draft" as const, noticePending: false, participants: [] }),
-      savePhoto: async (_tripId: string, photo: { messageKey: string; bytes: Buffer; caption?: string }) => {
-        saved.push({ messageKey: photo.messageKey, bytes: photo.bytes.length, ...(photo.caption ? { caption: photo.caption } : {}) });
+      savePhoto: async (_tripId: string, photo: { messageKey: string; bytes: Buffer; caption?: string; senderPhone?: string }) => {
+        saved.push({ messageKey: photo.messageKey, bytes: photo.bytes.length, ...(photo.caption ? { caption: photo.caption } : {}), ...(photo.senderPhone ? { senderPhone: photo.senderPhone } : {}) });
         return { kind: "saved" as const, photoId: `p${saved.length}`, duplicate: false, guest: true };
       },
       captionPhotos: async (_tripId: string, keys: string[], caption: string) => { captions.push({ keys, caption }); return { kind: "ok" as const, updated: keys.length }; },
@@ -501,11 +518,13 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
     try {
       await bindPrivate(pool, trip, ALICE);
       const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
-      const photo = (id: string) => relay.fake.control.message({ chatId: ALICE, senderId: ALICE, senderName: "Alice", messageId: id, media: { kind: "image", mime: "image/jpeg", base64: jpeg.toString("base64") } });
+      // The stand-in sends a number on a private image too (the real bridge never does); the relay must not pass it on.
+      const photo = (id: string) => relay.fake.control.message({ chatId: ALICE, senderId: ALICE, senderName: "Alice", senderPhone: "972501234567", messageId: id, media: { kind: "image", mime: "image/jpeg", base64: jpeg.toString("base64") } });
       photo("DMP1"); photo("DMP2"); photo("DMP3");
       await waitFor(() => saved.length >= 3, 8000, "three photos saved");
       assert.equal(gateway.inbound().length, 0, "no model turn: nothing reached the companion");
       for (const s of saved) assert.match(s.messageKey, /^[A-Za-z0-9:_-]{1,120}$/);
+      assert.ok(saved.every((s) => s.senderPhone === undefined), "a private chat's photos carry no number to the site");
       const toAlice = () => sends(relay).filter((s) => s.chatId === ALICE);
       assert.equal(toAlice().length, 1, "one reply for the whole batch");
       assert.match(toAlice()[0]!.text, /Saving your photos to the trip album\. Want a caption/);

@@ -68,6 +68,17 @@ export function phoneLast4(value) {
   return id.slice(0, id.indexOf("@")).slice(-4);
 }
 
+/**
+ * A phone id's digits, or undefined. Leaves the bridge ONLY on a group image (events.js), so an organizer can tell who sent a photo
+ * the control plane could not credit to a member (spec x-whatsapp-photo-senders, owner's decision 2026-12-02).
+ */
+export function phoneDigits(value) {
+  const id = normalizeId(value);
+  if (idKind(id) !== "pn") return undefined;
+  const digits = id.slice(0, id.indexOf("@"));
+  return /^[0-9]{7,15}$/.test(digits) ? digits : undefined;
+}
+
 /** A bounded map that forgets its oldest entry first. */
 class Lru {
   constructor(limit) {

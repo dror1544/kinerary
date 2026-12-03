@@ -35,6 +35,9 @@ export interface HeldPhoto {
   sentAtMs: number;
   /** Where it was posted; absent is Telegram. */
   platform?: "telegram" | "whatsapp";
+  /** WhatsApp: who sent it, as WhatsApp says (the display name they set and their number), for an organizer to identify. Memory only. */
+  senderName?: string;
+  senderPhone?: string;
   /** What the sender wrote with it, kept only from a message that was not for the assistant. */
   caption?: string;
   /** Set once the site has it. */
