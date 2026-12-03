@@ -1443,3 +1443,49 @@ describe("who sent a WhatsApp group photo nobody linked: the site gets WhatsApp'
     assert.ok(!h.logs.join("\n").includes("972501234567"), "the number is never logged");
   });
 });
+
+describe("how each photo ended is recorded for the companion to ask about (counts only)", () => {
+  const sent = T0 - 1000;
+  const collect = (h: Harness) => {
+    const entries: Array<{ entry: Record<string, unknown>; outcome: string }> = [];
+    (h.moments as unknown as { deps: { recordPhotoOutcome?: unknown } }).deps.recordPhotoOutcome = async (entry: Record<string, unknown>, outcome: string) => { entries.push({ entry, outcome }); };
+    return entries;
+  };
+
+  test("saved, refused and lost are each written with the platform, group, mode and trip, and nothing that names a chat or a person", async () => {
+    const h = harness();
+    const entries = collect(h);
+    await h.gate(photoTurn("o1", { at: sent }));
+    await h.settle();
+    h.site.answers.push({ kind: "refused", status: 400, error: "invalid_message_key" });
+    await h.gate(photoTurn("o2", { at: sent }));
+    await h.settle();
+    // Lost: the media expired before the site could be reached.
+    h.site.answers.push({ kind: "unreachable", reason: "NETWORK" });
+    await h.gate(photoTurn("o3", { at: sent }));
+    await h.settle();
+    h.advance(MEDIA_TTL_MS + 60_000);
+    await h.moments.saver.runDue();
+    assert.deepEqual(entries.map((e) => e.outcome), ["saved", "refused", "lost"]);
+    for (const { entry } of entries) {
+      assert.deepEqual(Object.keys(entry).sort(), ["group", "mode", "platform", "tripId"]);
+      assert.equal(entry.tripId, TRIP);
+      assert.equal(entry.platform, "telegram");
+      assert.equal(entry.group, true);
+    }
+  });
+
+  test("a WhatsApp photo is recorded as WhatsApp, and a failing history never reaches the photo", async () => {
+    const h = harness({ whatsapp: true });
+    const entries = collect(h);
+    await h.gate({ ...photoTurn("o4", { at: sent }), platform: "whatsapp", chatId: `wa_${"1".repeat(32)}@g`, senderId: WA_ALIAS_DANA });
+    await h.settle();
+    assert.equal(entries[0]?.entry.platform, "whatsapp");
+
+    const broken = harness();
+    (broken.moments as unknown as { deps: { recordPhotoOutcome?: unknown } }).deps.recordPhotoOutcome = async () => { throw new Error("history is down"); };
+    await broken.gate(photoTurn("o5", { at: sent }));
+    await broken.settle();
+    assert.equal(broken.site.saved.length, 1, "the photo was saved all the same");
+  });
+});
