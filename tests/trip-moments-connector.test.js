@@ -259,7 +259,8 @@ describe('AC-6: the photo upload page', () => {
   });
   after(() => stopTestServer());
 
-  const image = (name, type = 'image/jpeg') => new File([PIXEL], name, { type });
+  // Distinct bytes for each file: the same image is one photo in the album, whoever sends it.
+  const image = (name, type = 'image/jpeg') => new File([PIXEL, Buffer.from(`${name}-${Math.random()}`)], name, { type });
 
   async function browser(session, { files = [], caption = '', intercept = () => null } = {}) {
     const el = (extra = {}) => ({ textContent: '', disabled: true, value: '', files: [], addEventListener(event, fn) { this[event] = fn; }, ...extra });

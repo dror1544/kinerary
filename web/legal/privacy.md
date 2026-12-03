@@ -148,6 +148,9 @@ trip by trip, and off unless they choose it. Even then:
 A trip site also loads map tiles (OpenStreetMap) and weather (Open-Meteo) for the trip's places; these
 receive your IP address but no account data.
 
+To name the town where a photo was taken, the trip site sends OpenStreetMap's place service that photo's position,
+rounded to about one kilometre, and nothing else: no photo, no name, no trip. Only the town name is kept.
+
 **AI assistants you connect yourself**: an organizer or traveller can connect their own Claude or ChatGPT to a
 trip. That assistant then reads trip data under your account with that company and its privacy policy. You
 can disconnect it at any time.

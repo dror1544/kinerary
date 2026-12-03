@@ -2665,6 +2665,7 @@ export function PhotosView({ config, currentUser, lang }: { config?: TripConfig;
               <img className="photo-image" src={photo.url ? runtimeUrl(photo.url) : safeFileUrl("/api/photos/file", photo.filename)} alt={alt} loading="lazy" />
               <div className="photo-card-body">
                 <div className="photo-author"><PersonAvatar username={photo.username} name={authorName} color={photo.user.color} size="small" /><div><strong>{authorName}</strong><small>{new Date(photo.uploadedAt).toLocaleDateString(lang === "he" ? "he-IL" : "en-US", { month: "short", day: "numeric", year: "numeric" })} · {budgetPhaseName(photo.phase, config, lang)}</small></div></div>
+                {photo.place ? <p className="photo-place"><MapPin size={13} aria-hidden="true" /> <span>{photo.place}</span></p> : null}
                 {photo.caption ? <p className="photo-caption">{photo.caption}</p> : null}
                 <div className="photo-reactions">
                   {photoReactionEmojis.map((emoji) => {

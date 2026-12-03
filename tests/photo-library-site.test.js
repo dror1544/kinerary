@@ -79,7 +79,8 @@ let bob;
 let healthOn; // the anonymous health answer with the switch on: the switch-off run must equal it
 const login = async (username) => (await (await api('/api/auth/login', { method: 'POST', body: { username, password: '1234' } })).json()).token;
 
-async function upload({ caption = '', phase = 'ny', bytes = ORIGINAL, name = 'beach.jpg', token = bob } = {}) {
+// Each upload has its own bytes unless a test passes them: the same image is one photo in the album, whoever sends it.
+async function upload({ caption = '', phase = 'ny', bytes = Buffer.concat([ORIGINAL, crypto.randomBytes(8)]), name = 'beach.jpg', token = bob } = {}) {
   const form = new FormData();
   form.append('photo', new Blob([bytes], { type: 'image/jpeg' }), name);
   form.append('phase', phase);
@@ -186,7 +187,7 @@ describe('the switch on: photos go to the control plane, never to the site\'s ow
     assert.match(job.description, /^Sunset on the pier\nPhoto by Bob · New York · \d{1,2} [A-Z][a-z]+ \d{4}$/);
     assert.ok(job.description.length <= 4000 && job.album_name.length <= 200);
     assert.equal(photo.content_type, 'image/jpeg');
-    assert.ok(Buffer.from(photo.base64, 'base64').equals(ORIGINAL), 'byte for byte what was uploaded');
+    assert.ok(Buffer.from(photo.base64, 'base64').subarray(0, ORIGINAL.length).equals(ORIGINAL), 'byte for byte what was uploaded (the helper adds a few bytes after the picture so no two uploads are the same image)');
     assert.doesNotMatch(JSON.stringify(claimed), new RegExp(LEGACY_KEY));
     assert.equal(claimed.job.id, jobsFor(first.id)[0].id);
     first.job = job;

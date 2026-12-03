@@ -8,6 +8,7 @@
  */
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { startTestServer, stopTestServer, loginAsAlice, api, testTripDir } from './helpers/server.js';
@@ -30,7 +31,7 @@ const moment = (body, extra = { token: bob }) => api('/api/moments', { method: '
 const moments = async (extra = { token: bob }) => (await api('/api/moments', extra)).json();
 async function upload(fields, extra = { token: bob }, name = 'beach.jpg') {
   const form = new FormData();
-  form.append('photo', new Blob([PIXEL], { type: 'image/jpeg' }), name);
+  form.append('photo', new Blob([PIXEL, crypto.randomBytes(6)], { type: 'image/jpeg' }), name); // distinct bytes: the same image is one photo
   for (const [k, v] of Object.entries(fields)) form.append(k, v);
   return api('/api/photos/upload', { method: 'POST', body: form, ...extra });
 }

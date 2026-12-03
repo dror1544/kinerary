@@ -74,7 +74,8 @@ const login = async (username) => {
 const get = (p, token, headers = {}) => fetch(`${BASE}${p}`, {
   headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...headers },
 });
-const upload = (token, name, type, bytes = PNG) => {
+// Distinct bytes by default: the same image is one photo in the album, whoever sends it.
+const upload = (token, name, type, bytes = Buffer.concat([PNG, Buffer.from(`${Date.now()}-${Math.random()}`)])) => {
   const form = new FormData();
   form.append('photo', new Blob([bytes], { type }), name);
   form.append('phase', 'ny'); form.append('caption', 'c');

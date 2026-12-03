@@ -85,7 +85,9 @@ async function withServer(features, fn, tweak) {
       return { status: res.status, text, body, headers: res.headers };
     };
     const internal = ({ key = EXCHANGE_KEY, trip = TRIP_ID } = {}) => ({ ...(key ? { 'x-api-key': key } : {}), ...(trip ? { 'x-control-plane-trip-id': trip } : {}) });
-    const send = (fields = {}, { key = EXCHANGE_KEY, trip = TRIP_ID, bytes = JPEG } = {}) => call(
+    // Each photo sent has its own bytes unless a test passes them: the same image is one photo in the album, whoever sends it.
+    const uniqueJpeg = () => Buffer.concat([JPEG, Buffer.from(`${Date.now()}-${Math.random()}`)]);
+    const send = (fields = {}, { key = EXCHANGE_KEY, trip = TRIP_ID, bytes = uniqueJpeg() } = {}) => call(
       internal({ key, trip: null }), `${BASE}/photos`,
       { method: 'POST', body: JSON.stringify({ tripId: trip, sender: null, messageKey: `-100:${Math.random().toString(36).slice(2)}`, mode: 'auto', sentAt: new Date().toISOString(), mime: 'image/jpeg', data: bytes.toString('base64'), ...fields }) },
     );
