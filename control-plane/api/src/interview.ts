@@ -5584,11 +5584,17 @@ async function syncCardFromIntake(
   answers: AnswerStore,
   log: (line: string) => void,
 ): Promise<void> {
-  const card =(await client.query<{ title: string | null; destination_label: string | null; start_date: string | null; end_date: string | null }>(
-    "SELECT title, destination_label, start_date::text AS start_date, end_date::text AS end_date FROM control_plane.trips WHERE id = $1",
+  const card =(await client.query<{ title: string | null; destination_label: string | null; start_date: string | null; end_date: string | null; details_edited_at: Date | null }>(
+    "SELECT title, destination_label, start_date::text AS start_date, end_date::text AS end_date, details_edited_at FROM control_plane.trips WHERE id = $1",
     [tripId],
   )).rows[0];
   if (!card) return;
+  // The owner edited the trip's details from the dashboard (x-dashboard-user-pages S4): what they chose is not undone by confirming an
+  // interview again.
+  if (card.details_edited_at) {
+    log(structuredLog("info", "interview.card_sync_skipped_edited", { trip_id: tripId }));
+    return;
+  }
 
   const changed: string[] = [];
   const destination = textAnswer(answers, "destination")?.trim() ?? "";

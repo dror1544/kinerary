@@ -307,6 +307,8 @@ export interface RuntimeAccountAdapter {
     runtimeUsername: string;
     displayName: string;
   }): Promise<void>;
+  /** Sets the trip's name on its site (Edit trip, x-dashboard-user-pages S4). Optional so an adapter without it refuses the edit instead of half-applying it. */
+  setTripName?(input: { tripId: string; title: string; updatedBy: string }): Promise<void>;
 }
 
 /** The trip site answered 409 to a binding: the person, or the traveller name, is already bound there. Not an outage. */
@@ -336,6 +338,33 @@ export class HttpRuntimeAccountAdapter implements RuntimeAccountAdapter {
     if (response.status === 409) throw new RuntimeIdentityConflictError();
     if (!response.ok) throw new Error("RUNTIME_PARTICIPANT_PROVISION_FAILED");
   }
+
+  async setTripName(input: { tripId: string; title: string; updatedBy: string }): Promise<void> {
+    const response = await fetch(`${this.runtimeOrigin}/internal/t/${encodeURIComponent(input.tripId)}/trip-details`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": this.apiKey },
+      body: JSON.stringify({ tripId: input.tripId, title: input.title, updatedBy: input.updatedBy }),
+      redirect: "manual",
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) throw new Error(`RUNTIME_TRIP_DETAILS_FAILED_${response.status}`);
+  }
+}
+
+/** The trip types the dashboard offers (the column's own CHECK). */
+export const TRIP_TYPES = ["family", "couple", "group", "other"] as const;
+/** Control, line-separator, bidi and zero-width characters, and angle brackets: a name is shown to a whole family and never markup. */
+const TRIP_TEXT_HIDDEN = /[\u0000-\u001f\u007f<>\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/;
+
+/** One plain sentence per refusal, never a code (the Edit trip panel shows it as it is). */
+export function checkTripText(input: unknown, label: "name" | "destination"): { ok: true; value: string } | { ok: false; sentence: string } {
+  if (typeof input !== "string") return { ok: false, sentence: `The ${label} has to be text.` };
+  const value = input.normalize("NFC").replace(/\s+/g, " ").trim();
+  const length = [...value].length;
+  if (length < 2) return { ok: false, sentence: `The ${label} is too short: use at least two characters.` };
+  if (length > (label === "name" ? 80 : 120)) return { ok: false, sentence: `The ${label} is too long: use at most ${label === "name" ? 80 : 120} characters.` };
+  if (TRIP_TEXT_HIDDEN.test(value)) return { ok: false, sentence: `The ${label} has a character that cannot be shown. Use letters, numbers and ordinary punctuation.` };
+  return { ok: true, value };
 }
 
 export interface PortalDependencies {
@@ -2204,6 +2233,70 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       }
       // 4. The answer is read back, never echoed from the request: it is what the companion will act on.
       return readCompanionSettings(deps.db, tripId);
+    });
+  });
+
+  // EDIT TRIP (x-dashboard-user-pages S4, first slice): the name, destination and type of the trip. The owner's alone on a full session
+  // (policy "account"; ten a minute per user), behind the per-trip switch `dashboard_v2`: every other caller, and a trip that is not theirs,
+  // gets one 404 BEFORE anything is read or written. Everything is validated first. The name goes to the trip's SITE first (so a site that
+  // is down changes nothing here), then the trip row; the destination and type are labels the control plane holds, and the site shows
+  // neither. The row is marked as edited, so confirming an interview again cannot undo it. Dates are a later slice.
+  const tripDetailsAttempts: Attempts = new Map();
+  app.patch("/v1/trips/:id", async (request, reply) => {
+    const user = await requireMutation(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    if (!admitLogin(tripDetailsAttempts, user.id, 10)) {
+      return reply.header("retry-after", "60").code(429).send({ error: "RATE_LIMITED" });
+    }
+    const tripId = (request.params as { id?: string }).id ?? "";
+    return telegramGroupRoute(reply, "PATCH /v1/trips/:id", async () => {
+      if (!(await telegramGroupOwnerOf(tripId, user.id))) return reply.code(404).send({ error: "NOT_FOUND" });
+      if (!(await companionSwitchOn(tripId))) return reply.code(404).send({ error: "NOT_FOUND" });
+      const body = request.body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) return reply.code(400).send({ error: "INVALID_REQUEST" });
+      const fields = body as Record<string, unknown>;
+      if (Object.keys(fields).some((key) => key !== "name" && key !== "destination" && key !== "type")) return reply.code(400).send({ error: "INVALID_REQUEST" });
+      if (fields.name === undefined && fields.destination === undefined && fields.type === undefined) return reply.code(400).send({ error: "INVALID_REQUEST" });
+      let name: string | undefined;
+      let destination: string | undefined;
+      if (fields.name !== undefined) {
+        const checked = checkTripText(fields.name, "name");
+        if (!checked.ok) return reply.code(400).send({ error: "INVALID_TRIP_NAME", message: checked.sentence });
+        name = checked.value;
+      }
+      if (fields.destination !== undefined) {
+        const checked = checkTripText(fields.destination, "destination");
+        if (!checked.ok) return reply.code(400).send({ error: "INVALID_TRIP_DESTINATION", message: checked.sentence });
+        destination = checked.value;
+      }
+      if (fields.type !== undefined && !(TRIP_TYPES as readonly unknown[]).includes(fields.type)) {
+        return reply.code(400).send({ error: "INVALID_TRIP_TYPE", message: "The trip type is family, couple, group or other." });
+      }
+      const log = deps.emailAuthLog ?? ((line: string) => process.stderr.write(`${line}\n`));
+      // The site first, for the name: a site that cannot take it leaves the row as it was and tells the owner to try again.
+      if (name !== undefined) {
+        if (!deps.runtimeAccounts.setTripName) return reply.code(503).send({ error: "SITE_UNAVAILABLE", message: "The trip site cannot take a new name right now. Try again in a minute." });
+        try {
+          await deps.runtimeAccounts.setTripName({ tripId, title: name, updatedBy: user.id });
+        } catch {
+          log(structuredLog("warn", "trip_details.site_unreachable", { field: "name" }));
+          return reply.code(502).send({ error: "SITE_UNREACHABLE", message: "The trip site did not take the new name. Nothing was changed; try again in a minute." });
+        }
+      }
+      const updated = await deps.db.query(
+        `UPDATE control_plane.trips
+            SET title = COALESCE($2, title), destination_label = COALESCE($3, destination_label), trip_type = COALESCE($4, trip_type),
+                details_edited_at = now(), updated_at = now()
+          WHERE id = $1`,
+        [tripId, name ?? null, destination ?? null, typeof fields.type === "string" ? fields.type : null],
+      );
+      if (!updated.rowCount) return reply.code(404).send({ error: "NOT_FOUND" });
+      // Which fields moved, never their values: a name is the family's, and logs are not the place for it.
+      log(structuredLog("info", "trip_details.edited", { via: "dashboard", fields: [name !== undefined && "name", destination !== undefined && "destination", fields.type !== undefined && "type"].filter(Boolean).join(",") }));
+      const read = (await deps.db.query<{ title: string | null; destination_label: string | null; trip_type: string | null }>(
+        "SELECT title, destination_label, trip_type FROM control_plane.trips WHERE id = $1", [tripId])).rows[0]!;
+      return { id: tripId, title: read.title, destination: read.destination_label, tripType: read.trip_type ?? "other" };
     });
   });
 

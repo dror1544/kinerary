@@ -568,3 +568,53 @@ describe('WhatsApp photo senders: captured with the photo, identified once by an
     });
   });
 });
+
+// ── The trip's name from the dashboard (x-dashboard-user-pages S4) ──────────────────────────────────────────────────────────────
+describe('the trip name, set by the control plane through the runtime gateway', () => {
+  const rename = (call, internal, fields, headers) => call(headers ?? internal({ trip: null }), `${BASE}/trip-details`, { method: 'POST', body: JSON.stringify({ tripId: TRIP_ID, ...fields }) });
+
+  test('the new name is what every member reads, in both languages; the second change replaces the first; nothing is written to the trip file', async () => {
+    await withServer(ON, async ({ call, internal, member, readDb }) => {
+      const before = (await call(member, '/api/config')).body.meta;
+      const done = await rename(call, internal, { title: 'Alsace Christmas', updatedBy: 'user_chatowner001' });
+      assert.equal(done.status, 200, done.text);
+      assert.deepEqual(done.body, { ok: true, title: 'Alsace Christmas' });
+      const meta = (await call(member, '/api/config')).body.meta;
+      assert.equal(meta.title, 'Alsace Christmas');
+      assert.equal(meta.title_en, 'Alsace Christmas');
+      assert.notEqual(meta.title, before.title);
+      assert.equal((await rename(call, internal, { title: 'Colmar, December' })).status, 200);
+      assert.equal((await call(member, '/api/config')).body.meta.title, 'Colmar, December');
+      const rows = readDb('SELECT title, updated_by FROM trip_details');
+      assert.equal(rows.length, 1, 'one row, replaced');
+      assert.equal(rows[0].title, 'Colmar, December');
+    });
+  });
+
+  test('only the exchange key for this trip may set it: no key, a wrong key, the agent key, a member and an organizer are 401, another trip 403, and the name stays', async () => {
+    await withServer(ON, async ({ call, internal, member, organizer, agent }) => {
+      const title = (await call(member, '/api/config')).body.meta.title;
+      for (const headers of [{}, { 'x-api-key': 'wrong' }, agent, member, organizer]) {
+        assert.equal((await rename(call, internal, { title: 'Hijacked' }, headers)).status, 401, JSON.stringify(Object.keys(headers)));
+      }
+      const other = await call(internal({ trip: null }), `${BASE}/trip-details`, { method: 'POST', body: JSON.stringify({ tripId: 'trip_other', title: 'Hijacked' }) });
+      assert.equal(other.status, 403);
+      assert.equal((await call(member, '/api/config')).body.meta.title, title, 'the name did not move');
+    });
+  });
+
+  test('a name that is not text, is empty or one character, or carries markup or invisible characters is refused or cleaned, never stored raw', async () => {
+    await withServer(ON, async ({ call, internal, member, readDb }) => {
+      for (const bad of [{}, { title: 5 }, { title: null }, { title: '' }, { title: ' ' }, { title: 'x' }, { title: '\u200b\u202e' }]) {
+        assert.equal((await rename(call, internal, bad)).status, 400, JSON.stringify(bad));
+      }
+      assert.equal(readDb('SELECT COUNT(*) AS n FROM trip_details')[0].n, 0, 'a refusal writes nothing');
+      const cleaned = await rename(call, internal, { title: '<img src=x onerror=alert(1)>Alsace\u200b' + 'x'.repeat(200) });
+      assert.equal(cleaned.status, 200);
+      const stored = readDb('SELECT title FROM trip_details')[0].title;
+      assert.ok(!/[<>\u200b]/.test(stored), stored);
+      assert.ok([...stored].length <= 80, 'capped at 80 characters');
+      assert.equal((await call(member, '/api/config')).body.meta.title, stored);
+    });
+  });
+});
