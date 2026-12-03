@@ -318,6 +318,10 @@ const photoSchema = z.object({
   caption: z.string(),
   username: z.string(),
   uploadedAt: z.string(),
+  // Where it was taken, as a city name (from the photo's own GPS, named by the site), or null. Never the coordinates.
+  place: z.string().nullable().optional(),
+  // 'shared' = the place came from where the sender was, not from the photo: its owner approves or changes it.
+  placeSource: z.string().nullable().optional(),
   // Short-lived signed link to the file (an <img> cannot send a bearer token). Issues #191/#194.
   url: z.string().optional(),
   // Capability link for the public /photo/<id> share page (no client builds one yet).
@@ -467,6 +471,7 @@ export const uploadPhoto = (file: File, fields: { phase?: string; caption?: stri
   if (fields.caption) body.set("caption", fields.caption);
   return api<{ ok: true; photo: TripPhoto }>("/api/photos/upload", { method: "POST", body });
 };
+export const updatePhotoPlace = (id: string, body: { confirm: true } | { place?: string | null; phase?: string }) => api<{ ok: true }>(`/api/photos/${encodeURIComponent(id)}/place`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 export const deletePhoto = (id: string) => api<{ ok: true }>(`/api/photos/${encodeURIComponent(id)}`, { method: "DELETE" });
 export const togglePhotoReaction = (photoId: string, emoji: string) => api<{ ok: true; action: "added" | "removed" }>(`/api/reactions/${encodeURIComponent(photoId)}`, { method: "POST", body: JSON.stringify({ emoji }) });
 export const postPhotoComment = (photoId: string, body: string) => api<PhotoComment>(`/api/comments/photo/${encodeURIComponent(photoId)}`, { method: "POST", body: JSON.stringify({ body }) });

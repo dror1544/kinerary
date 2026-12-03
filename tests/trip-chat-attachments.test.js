@@ -24,8 +24,10 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { freePort } from './helpers/port-guard.js';
+import { jpegWith } from './helpers/exif-jpeg.js';
 
 const require = createRequire(import.meta.url);
+const photoMetaOf = require('../server/photo-meta.js').readPhotoMeta;
 const Database = require('../server/node_modules/better-sqlite3');
 const chat = require('../server/trip-chat.js');
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -38,6 +40,8 @@ const BASE = '/api/internal/control-plane/chat';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(64, 7)]);
+// Distinct PNGs: the same bytes are one photo in the album (the same image is never saved twice).
+const pngN = (n) => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(64, 100 + n)]);
 const PDF = Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(64, 7)]);
 const DOCX = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(64, 7)]);
 const form = (bytes, name, type = 'application/octet-stream', field = 'file') => {
@@ -46,7 +50,7 @@ const form = (bytes, name, type = 'application/octet-stream', field = 'file') =>
   return f;
 };
 
-async function withServer(features, fn, { prepare } = {}) {
+async function withServer(features, fn, { prepare, env = {} } = {}) {
   const port = await freePort();
   const base = `http://localhost:${port}`;
   const dataDir = mkdtempSync(join(tmpdir(), 'trip-chat-attach-'));
@@ -64,7 +68,7 @@ async function withServer(features, fn, { prepare } = {}) {
     env: { ...process.env, PORT: String(port), TRIP_DIR: tripDir, DATA_DIR: dataDir,
       SITE_DIR: join(dataDir, 'site'), AVATARS_DIR: join(dataDir, 'avatars'),
       JWT_SECRET: 'test-secret-000', IMMICH_URL: '', IMMICH_API_KEY: '', HERMES_API_KEY: AGENT_KEY, SEED_PASSWORD: '1234',
-      CONTROL_PLANE_EXCHANGE_KEY: EXCHANGE_KEY, CONTROL_PLANE_IDENTITY_FILE: manifest },
+      CONTROL_PLANE_EXCHANGE_KEY: EXCHANGE_KEY, CONTROL_PLANE_IDENTITY_FILE: manifest, ...env },
   });
   let log = '';
   proc.stderr.on('data', (c) => { log += c; });
@@ -681,10 +685,10 @@ describe('web chat photos reach the trip album', () => {
 
   test('words addressed to the companion are a question, not a caption; two photos in a message are both saved, the caption on the first only', async () => {
     await withServer({ web_chat: true, chat_photos_to_album: true }, async (t) => {
-      const a = await t.upload('bob', PNG, 'a.png', 'image/png');
+      const a = await t.upload('bob', pngN(1), 'a.png', 'image/png');
       assert.equal((await t.say('bob', { text: 'What is this building?', attachments: [a.body.id] })).status, 201); // addressed by default
-      const b = await t.upload('bob', PNG, 'b.png', 'image/png');
-      const c = await t.upload('bob', PNG, 'c.png', 'image/png');
+      const b = await t.upload('bob', pngN(2), 'b.png', 'image/png');
+      const c = await t.upload('bob', pngN(3), 'c.png', 'image/png');
       assert.equal((await t.say('bob', { text: 'Both of them', attachments: [b.body.id, c.body.id], addressed: false })).status, 201);
       const album = await albumOf(t);
       assert.equal(album.length, 3);
@@ -693,11 +697,11 @@ describe('web chat photos reach the trip album', () => {
     });
   });
 
-  test('a shared location picks the stop it is near and is kept on the photo; the day decides without one; no member route shows coordinates', async () => {
+  test('a photo with no GPS of its own takes the location shared with its message; no member route shows coordinates', async () => {
     await withServer({ web_chat: true, chat_photos_to_album: true }, async (t) => {
-      const near = await t.upload('bob', PNG, 'near.png', 'image/png');
+      const near = await t.upload('bob', pngN(4), 'near.png', 'image/png');
       assert.equal((await t.say('bob', { text: 'Here', attachments: [near.body.id], location: fix(NYC) })).status, 201);
-      const far = await t.upload('bob', PNG, 'far.png', 'image/png');
+      const far = await t.upload('bob', pngN(5), 'far.png', 'image/png');
       assert.equal((await t.say('bob', { text: 'In the middle of nowhere', attachments: [far.body.id], location: fix({ lat: 0, lng: 0 }) })).status, 201);
       const album = await albumOf(t);
       const byCaption = {};
@@ -706,7 +710,7 @@ describe('web chat photos reach the trip album', () => {
         for (const row of d.prepare('SELECT phase, lat, lng, source_ref FROM photos ORDER BY uploaded_at').all()) byCaption[row.source_ref] = row;
         const rows = d.prepare('SELECT phase, lat, lng FROM photos ORDER BY rowid').all();
         assert.equal(rows[0].phase, 'ny', 'the nearest stop with coordinates, within 60 km');
-        assert.ok(Math.abs(rows[0].lat - 40.72) < 0.01 && Math.abs(rows[0].lng + 74.0) < 0.01, 'the fix is kept on the photo');
+        assert.ok(Math.abs(rows[0].lat - 40.72) < 0.01, 'the current location stands in when the photo has none');
         assert.notEqual(rows[1].phase, 'ny', 'a fix that is near no stop falls back to the day');
       } finally { d.close(); }
       assert.ok(!JSON.stringify(album).includes('"lat"') && !JSON.stringify(album).includes('"lng"'));
@@ -727,7 +731,7 @@ describe('web chat photos reach the trip album', () => {
 
       // The organizer turns automatic saving off: the next photo is a chat file only.
       assert.equal((await t.raw(t.as('alice'), '/api/settings', { method: 'PATCH', body: JSON.stringify({ group_photo_autosave: false }) })).status, 200);
-      const more = await t.upload('bob', PNG, 'more.png', 'image/png');
+      const more = await t.upload('bob', pngN(6), 'more.png', 'image/png');
       assert.equal((await t.say('bob', { text: 'More', attachments: [more.body.id], addressed: false })).status, 201);
       assert.equal((await albumOf(t)).length, 1);
     });
@@ -735,6 +739,233 @@ describe('web chat photos reach the trip album', () => {
       const up = await t.upload('bob', PNG, 'off.png', 'image/png');
       assert.equal((await t.say('bob', { text: 'Switch off', attachments: [up.body.id], addressed: false })).status, 201);
       assert.deepEqual(await albumOf(t), [], 'chat_photos_to_album is off for this trip');
+    });
+  });
+});
+
+// ── Where a photo was taken, and never twice the same image (owner's report 2026-12-03: Strasbourg was filed as Colmar) ───────────
+describe('a photo says where it was taken, and the same image is saved once', () => {
+  const STRASBOURG = { lat: 48.5734, lng: 7.7521, taken: `${new Date().toISOString().slice(0, 10).replaceAll('-', ':')} 14:20:05` };
+  const sleepUntil = async (check, ms = 8000) => { const end = Date.now() + ms; while (Date.now() < end) { const v = await check(); if (v) return v; await sleep(100); } return null; };
+
+  /** A stand-in for OpenStreetMap's reverse service: answers a city, records what was asked. */
+  async function withPlaceService(answer, fn) {
+    const asked = [];
+    const server = http.createServer((req, res) => {
+      asked.push(req.url);
+      res.setHeader('content-type', 'application/json');
+      const body = answer(req.url);
+      res.statusCode = body ? 200 : 500;
+      res.end(JSON.stringify(body || {}));
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try { await fn({ url: `http://127.0.0.1:${server.address().port}`, asked }); } finally { await new Promise((resolve) => server.close(resolve)); }
+  }
+  const photosOf = async (t, name = 'eve') => (await t.raw(t.as(name), '/api/photos')).body;
+  const ON = { web_chat: true, chat_photos_to_album: true };
+
+  test('a photo attached in the web chat gets the place it was taken, from its own GPS: "Strasbourg", never the point', async () => {
+    await withPlaceService(() => ({ address: { city: 'Strasbourg', country: 'France' } }), async (service) => {
+      await withServer(ON, async (t) => {
+        const image = jpegWith(STRASBOURG);
+        const up = await t.upload('bob', image, 'strasbourg.jpg', 'image/jpeg');
+        assert.equal((await t.say('bob', { text: 'At the cathedral', attachments: [up.body.id], addressed: false })).status, 201);
+        const photo = await sleepUntil(async () => (await photosOf(t)).find((p) => p.place));
+        assert.ok(photo, 'the city name arrives in the background');
+        assert.equal(photo.place, 'Strasbourg');
+        assert.match(photo.takenAt, /T14:20:05$/);
+        assert.equal(photo.username, 'bob');
+        assert.ok(!JSON.stringify(photo).includes('"lat"') && !JSON.stringify(photo).includes('7.75'), 'no coordinates in any member listing');
+        assert.equal(service.asked.length, 1);
+        assert.match(service.asked[0], /lat=48\.57&lon=7\.75/, 'the service was given a point rounded to about a kilometre');
+        assert.ok(!service.asked[0].includes('48.5734'), 'never the exact point');
+      }, { env: { PLACE_LOOKUP_URL: service.url, PLACE_LOOKUP_GAP_MS: '0' } });
+    });
+  });
+
+  test('the same image sent twice, by the chat and by the companion, is one photo; a different image is another', async () => {
+    await withPlaceService(() => ({ address: { city: 'Strasbourg' } }), async (service) => {
+      await withServer(ON, async (t) => {
+        const image = jpegWith(STRASBOURG);
+        const a = await t.upload('bob', image, 'a.jpg', 'image/jpeg');
+        assert.equal((await t.say('bob', { text: 'One', attachments: [a.body.id], addressed: false })).status, 201);
+        const again = await t.upload('bob', image, 'same.jpg', 'image/jpeg');
+        assert.equal((await t.say('bob', { text: 'Same picture', attachments: [again.body.id], addressed: false })).status, 201);
+        assert.equal((await photosOf(t)).length, 1, 'the same bytes from the same person are one photo');
+
+        // The companion's add_photo (the agent key, multipart to the upload route) after the site already took it.
+        const agent = { 'X-API-Key': AGENT_KEY };
+        const form2 = new FormData();
+        form2.append('photo', new Blob([image], { type: 'image/jpeg' }), 'photo.jpg');
+        form2.append('phase', 'ny'); form2.append('source', 'chat');
+        const res = await t.raw(agent, '/api/photos/upload', { method: 'POST', body: form2 });
+        assert.equal(res.status, 200, res.text);
+        assert.equal(res.body.duplicate, true);
+        assert.equal((await photosOf(t)).length, 1, 'the companion added nothing');
+
+        const other = jpegWith({ lat: 48.0794, lng: 7.3585, taken: STRASBOURG.taken });
+        const form3 = new FormData();
+        form3.append('photo', new Blob([other], { type: 'image/jpeg' }), 'colmar.jpg');
+        const fresh = await t.raw(t.as('bob'), '/api/photos/upload', { method: 'POST', body: form3 });
+        assert.equal(fresh.status, 200, fresh.text);
+        assert.notEqual(fresh.body.duplicate, true);
+        assert.equal((await photosOf(t)).length, 2);
+      }, { env: { PLACE_LOOKUP_URL: service.url, PLACE_LOOKUP_GAP_MS: '0' } });
+    });
+  });
+
+  test("one member's upload of an image never swallows another member's copy; a place name keeps no invisible characters", async () => {
+    await withPlaceService(() => ({ address: { city: 'Stras\u2060bo\u200burg\u2800' } }), async (service) => {
+      await withServer(ON, async (t) => {
+        const image = jpegWith(STRASBOURG);
+        for (const who of ['bob', 'eve']) {
+          const form = new FormData();
+          form.append('photo', new Blob([image], { type: 'image/jpeg' }), 'x.jpg');
+          const res = await t.raw(t.as(who), '/api/photos/upload', { method: 'POST', body: form });
+          assert.equal(res.status, 200, res.text);
+          assert.notEqual(res.body.duplicate, true, `${who} keeps their own copy`);
+        }
+        assert.equal((await photosOf(t)).length, 2);
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        const places = (await photosOf(t)).map((photo) => photo.place);
+        assert.ok(places.every((place) => place === null || place === 'Strasbourg'), JSON.stringify(places));
+      }, { env: { PLACE_LOOKUP_URL: service.url, PLACE_LOOKUP_GAP_MS: '0' } });
+    });
+  });
+
+  test("a place taken from the member's current location waits for the owner to approve or change it; nobody else may", async () => {
+    await withPlaceService(() => ({ address: { city: 'New York' } }), async (service) => {
+      await withServer({ web_chat: true, chat_photos_to_album: true }, async (t) => {
+        const up = await t.upload('bob', pngN(31), 'p.png', 'image/png');
+        assert.equal((await t.say('bob', { text: 'Here', attachments: [up.body.id], location: fix({ lat: 40.72, lng: -74.0, accuracy_m: 30 }) })).status, 201);
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const photo = (await photosOf(t))[0];
+        assert.equal(photo.place, 'New York');
+        assert.equal(photo.placeSource, 'shared', 'the member is asked');
+        const patch = (who, body) => t.raw(t.as(who), `/api/photos/${photo.id}/place`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        assert.equal((await patch('eve', { confirm: true })).status, 403);
+        const changed = await patch('bob', { place: 'Hoboken', phase: 'colorado' });
+        assert.equal(changed.status, 200, changed.text);
+        assert.equal(changed.body.photo.place, 'Hoboken');
+        assert.equal(changed.body.photo.phase, 'colorado');
+        assert.equal(changed.body.photo.placeSource, 'confirmed');
+        assert.equal((await patch('bob', { phase: 'nowhere' })).status, 400);
+        assert.equal((await patch('bob', {})).status, 400);
+        assert.equal((await patch('bob', { confirm: true })).status, 200);
+      }, { env: { PLACE_LOOKUP_URL: service.url, PLACE_LOOKUP_GAP_MS: '0' } });
+    });
+  });
+
+  test('a member who keeps their photo places private: no point, no town, no lookup, the file loses its position, and photos already there are cleaned', async () => {
+    await withPlaceService(() => ({ address: { city: 'Strasbourg' } }), async (service) => {
+      await withServer({ web_chat: true, chat_photos_to_album: true }, async (t) => {
+        const choose = (who, share) => t.raw(t.as(who), '/api/auth/photo-location', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ share }) });
+        const before = await t.upload('bob', jpegWith(STRASBOURG), 'before.jpg', 'image/jpeg');
+        assert.equal((await t.say('bob', { text: 'Before', attachments: [before.body.id], addressed: false })).status, 201);
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        assert.equal((await photosOf(t))[0].place, 'Strasbourg');
+        assert.equal((await choose('bob', 'yes')).status, 400);
+        assert.equal((await choose('bob', false)).status, 200);
+        assert.equal((await photosOf(t))[0].place, null, 'the place already on his photo is taken off');
+
+        const later = await t.upload('bob', jpegWith({ ...STRASBOURG, big: false, lat: 48.5839, lng: 7.7455 }), 'later.jpg', 'image/jpeg');
+        assert.equal((await t.say('bob', { text: 'Later', attachments: [later.body.id], location: fix({ lat: 40.72, lng: -74.0 }) })).status, 201);
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        const d = t.db();
+        try {
+          for (const row of d.prepare('SELECT filename, lat, lng, place FROM photos').all()) {
+            assert.equal(row.lat, null); assert.equal(row.lng, null); assert.equal(row.place, null);
+            assert.equal(photoMetaOf(readFileSync(join(t.dataDir, 'uploads', row.filename))).lat, undefined, 'no position left in the file');
+          }
+        } finally { d.close(); }
+        assert.equal(service.asked.length, 1, 'no lookup after he opted out (only the first photo asked)');
+        assert.equal((await choose('bob', true)).status, 200);
+      }, { env: { PLACE_LOOKUP_URL: service.url, PLACE_LOOKUP_GAP_MS: '0' } });
+    });
+  });
+
+  test('a member upload with no album chosen is filed by where and when it was taken; a chosen album stays chosen', async () => {
+    await withPlaceService(() => ({ address: { city: 'New York' } }), async (service) => {
+      await withServer(ON, async (t) => {
+        const nyc = jpegWith({ lat: 40.7128, lng: -74.006, taken: STRASBOURG.taken });
+        const form = new FormData();
+        form.append('photo', new Blob([nyc], { type: 'image/jpeg' }), 'nyc.jpg');
+        const filed = await t.raw(t.as('bob'), '/api/photos/upload', { method: 'POST', body: form });
+        assert.equal(filed.body.photo.phase, 'ny', 'the stop whose coordinates it is near');
+
+        const chosen = new FormData();
+        chosen.append('photo', new Blob([jpegWith({ lat: 40.7129, lng: -74.007, taken: STRASBOURG.taken })], { type: 'image/jpeg' }), 'chosen.jpg');
+        chosen.append('phase', 'co');
+        const kept = await t.raw(t.as('bob'), '/api/photos/upload', { method: 'POST', body: chosen });
+        assert.equal(kept.body.photo.phase, 'co', 'the album the member picked');
+      }, { env: { PLACE_LOOKUP_URL: service.url, PLACE_LOOKUP_GAP_MS: '0' } });
+    });
+  });
+
+  test('a WhatsApp or Telegram group photo of an image already in the album is that photo, not a copy', async () => {
+    await withServer(ON, async (t) => {
+      const image = jpegWith({ lat: 48.0794, lng: 7.3585, taken: STRASBOURG.taken });
+      const up = await t.upload('bob', image, 'x.jpg', 'image/jpeg');
+      await t.say('bob', { text: 'First', attachments: [up.body.id], addressed: false });
+      const body = { tripId: TRIP_ID, sender: null, messageKey: 'wa_x-g:SAME1', mode: 'auto', sentAt: new Date().toISOString(), mime: 'image/jpeg', data: image.toString('base64') };
+      const first = await t.raw(t.internal({ trip: null }), '/api/internal/control-plane/photos', { method: 'POST', body: JSON.stringify(body) });
+      assert.equal(first.status, 200, first.text);
+      const res = await t.raw(t.internal({ trip: null }), '/api/internal/control-plane/photos', { method: 'POST', body: JSON.stringify({ ...body, messageKey: 'wa_x-g:SAME2' }) });
+      assert.equal(res.status, 200, res.text);
+      assert.equal(res.body.duplicate, true);
+      assert.equal((await photosOf(t)).length, 2, "bob's own upload, and the one group photo");
+    }, { env: { PLACE_LOOKUP: 'off' } });
+  });
+
+  test('a service that is off or down means no place and the photo is saved all the same; no place is asked for a photo with no GPS', async () => {
+    await withServer(ON, async (t) => {
+      const up = await t.upload('bob', jpegWith(STRASBOURG), 'a.jpg', 'image/jpeg');
+      assert.equal((await t.say('bob', { text: 'Off', attachments: [up.body.id], addressed: false })).status, 201);
+      const [photo] = await photosOf(t);
+      assert.ok(photo, 'saved');
+      await sleep(600);
+      assert.equal((await photosOf(t))[0].place, null);
+    }, { env: { PLACE_LOOKUP: 'off' } });
+    await withPlaceService(() => null, async (service) => {
+      await withServer(ON, async (t) => {
+        const up = await t.upload('bob', jpegWith(STRASBOURG), 'b.jpg', 'image/jpeg');
+        assert.equal((await t.say('bob', { text: 'Down', attachments: [up.body.id], addressed: false })).status, 201);
+        await sleepUntil(async () => service.asked.length > 0);
+        assert.equal((await photosOf(t)).length, 1);
+        assert.equal((await photosOf(t))[0].place, null);
+        const plain = await t.upload('bob', Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(80, 3)]), 'p.png', 'image/png');
+        const before = service.asked.length;
+        await t.say('bob', { text: 'No GPS', attachments: [plain.body.id], addressed: false });
+        await sleep(400);
+        assert.equal(service.asked.length, before, 'nothing is asked for a photo with no point');
+      }, { env: { PLACE_LOOKUP_URL: service.url, PLACE_LOOKUP_GAP_MS: '0' } });
+    });
+  });
+
+  test('photos saved before this existed are read once, shortly after boot: their place and hash appear, and their file is not changed', async () => {
+    await withPlaceService(() => ({ address: { city: 'Strasbourg' } }), async (service) => {
+      await withServer(ON, async (t) => {
+        const image = jpegWith(STRASBOURG);
+        const d = t.db();
+        try {
+          writeFileSync(join(t.dataDir, 'uploads', 'old-photo.jpg'), image);
+          d.prepare("INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source) VALUES ('old1', 'old-photo.jpg', 'old.jpg', 'general', '', 'bob', datetime('now'), 'chat')").run();
+        } finally { d.close(); }
+        const photo = await sleepUntil(async () => (await photosOf(t)).find((p) => p.id === 'old1' && p.place), 9000);
+        assert.ok(photo, 'the old photo was named in the background');
+        assert.equal(photo.place, 'Strasbourg');
+        const d2 = t.db();
+        try {
+          const row = d2.prepare('SELECT content_sha256, exif_checked_at FROM photos WHERE id = ?').get('old1');
+          assert.match(row.content_sha256, /^[0-9a-f]{64}$/);
+          assert.ok(row.exif_checked_at);
+        } finally { d2.close(); }
+        assert.deepEqual(readFileSync(join(t.dataDir, 'uploads', 'old-photo.jpg')), image, 'the file is untouched');
+        // And a new copy of that image is now recognised as it.
+        const dup = await t.upload('bob', image, 'again.jpg', 'image/jpeg');
+        await t.say('bob', { text: 'Again', attachments: [dup.body.id], addressed: false });
+        assert.equal((await photosOf(t)).length, 1);
+      }, { env: { PLACE_LOOKUP_URL: service.url, PLACE_LOOKUP_GAP_MS: '0', PHOTO_BACKFILL_DELAY_MS: '1500' } });
     });
   });
 });

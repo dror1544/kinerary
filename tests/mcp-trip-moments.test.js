@@ -13,13 +13,16 @@ import { after, before, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { startTestServer, stopTestServer, loginAsAlice, api } from './helpers/server.js';
 import { startTestMcp, stopTestMcp, mcpCallTool, mcpListTools } from './helpers/mcp.js';
 import { freePort } from './helpers/port-guard.js';
 
 const AGENT = { apiKey: 'test-hermes-key' };
 const PIXEL = Buffer.from('/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=', 'base64');
+// A new file with its own bytes for every add_photo: the same image is one photo in the album, whoever sends it.
+let freshCount = 0;
+const fresh = (file) => { freshCount += 1; const out = join(dirname(file), `fresh-${freshCount}.jpg`); writeFileSync(out, Buffer.concat([PIXEL, Buffer.from(`${freshCount}-${Math.random()}`)])); return out; };
 const NONE = { changed: false, message: 'This trip does not have trip moments.' };
 const json = (result) => { assert.notEqual(result.isError, true, `expected success: ${result.content?.[0]?.text}`); return JSON.parse(result.content[0].text); };
 
@@ -48,7 +51,7 @@ describe('switch ON: the moment tools work through the agent key, against the re
   });
 
   test('AC-7: add_photo with source and uploaded_for makes the participant the photo\'s author in the album', async () => {
-    const saved = json(await mcpCallTool('add_photo', { filePath: ctx.file, caption: 'Sunset', source: 'chat', uploaded_for: 'bob' }));
+    const saved = json(await mcpCallTool('add_photo', { filePath: fresh(ctx.file), caption: 'Sunset', source: 'chat', uploaded_for: 'bob' }));
     assert.equal(saved.photo.username, 'bob');
     assert.equal(saved.photo.source, 'chat');
     const listed = (await (await api('/api/photos', { token: ctx.alice })).json()).find((p) => p.id === saved.photo.id);
@@ -58,10 +61,10 @@ describe('switch ON: the moment tools work through the agent key, against the re
   });
 
   test('AC-7: add_photo with no uploaded_for is still the agent\'s; an unknown participant is a tool error and stores nothing', async () => {
-    const own = json(await mcpCallTool('add_photo', { filePath: ctx.file }));
+    const own = json(await mcpCallTool('add_photo', { filePath: fresh(ctx.file) }));
     assert.equal(own.photo.username, 'hermes');
     const before = (await (await api('/api/photos', { token: ctx.alice })).json()).length;
-    const bad = await mcpCallTool('add_photo', { filePath: ctx.file, uploaded_for: 'nobody' });
+    const bad = await mcpCallTool('add_photo', { filePath: fresh(ctx.file), uploaded_for: 'nobody' });
     assert.equal(bad.isError, true);
     assert.match(bad.content[0].text, /400/);
     assert.equal((await (await api('/api/photos', { token: ctx.alice })).json()).length, before);
@@ -179,7 +182,7 @@ describe('switch OFF (the default): the moment tools change and read nothing, an
   });
 
   test('F2: with chat_photos_to_album off the agent\'s uploaded_for is not part of the API: the photo is the agent\'s, as before', async () => {
-    const saved = json(await mcpCallTool('add_photo', { filePath: ctx.file, uploaded_for: 'bob', source: 'chat' }));
+    const saved = json(await mcpCallTool('add_photo', { filePath: fresh(ctx.file), uploaded_for: 'bob', source: 'chat' }));
     assert.equal(saved.photo.username, 'hermes');
     assert.equal(saved.photo.source, 'chat', 'the source label itself is just a label and is kept');
   });

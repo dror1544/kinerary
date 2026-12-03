@@ -192,6 +192,12 @@ export function Account({
     },
     () => setFile(null),
   );
+  const photoLocation = useAction(lang, ["me"], (share: boolean) =>
+    api("/api/auth/photo-location", {
+      method: "PUT",
+      body: JSON.stringify({ share }),
+    }),
+  );
   const choose = useAction(lang, ["me"], (avatar_file: string) =>
     api("/api/auth/avatar", {
       method: "PUT",
@@ -341,6 +347,29 @@ export function Account({
           {tr(lang, "Use default picture", "שימוש בתמונת ברירת מחדל")}
         </button>
         <ActionState action={reset} lang={lang} />
+      </Section>
+      <Section title={tr(lang, "Photo location", "מיקום התמונות")}>
+        <label className="photo-location-choice">
+          <input
+            type="checkbox"
+            checked={(user as { share_photo_location?: number | null } | undefined)?.share_photo_location !== 0}
+            disabled={photoLocation.isPending}
+            onChange={(e) => photoLocation.mutate(e.target.checked)}
+          />{" "}
+          {tr(
+            lang,
+            "Share where my photos were taken",
+            "לשתף איפה התמונות שלי צולמו",
+          )}
+        </label>
+        <p>
+          {tr(
+            lang,
+            "On by default: a photo is filed and named by its place, and a photo without one takes the location you share with its message. Turn it off and the place is removed from your photos, now and from here on.",
+            "ברירת המחדל: התמונה משויכת ומקבלת שם לפי המקום שבו צולמה, ותמונה בלי מיקום לוקחת את המיקום ששיתפת עם ההודעה. בכיבוי, המיקום מוסר מהתמונות שלך, מעכשיו ולהבא.",
+          )}
+        </p>
+        <ActionState action={photoLocation} lang={lang} />
       </Section>
       <Section title={tr(lang, "Trip password", "סיסמת הטיול")}>
         <p>

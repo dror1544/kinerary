@@ -89,6 +89,7 @@ import { assignPhotoSender, getPhotoSenders, ignorePhotoSender,
   deleteBooking,
   deleteBudgetItem,
   deletePhoto,
+  updatePhotoPlace,
   createItineraryItem,
   deleteItineraryItem,
   setItineraryItemDay,
@@ -2623,6 +2624,18 @@ export function PhotosView({ config, currentUser, lang }: { config?: TripConfig;
     }
   }
 
+  const [editingPlace, setEditingPlace] = useState<{ id: string; text: string } | null>(null);
+  async function settlePlace(photoId: string, body: { confirm: true } | { place: string | null }) {
+    setError("");
+    try {
+      await updatePhotoPlace(photoId, body);
+      setEditingPlace(null);
+      await refreshPhotos();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : copy(lang, "Could not save the place.", "לא ניתן לשמור את המקום."));
+    }
+  }
+
   async function removePhoto(photoId: string) {
     setError("");
     try {
@@ -2665,6 +2678,21 @@ export function PhotosView({ config, currentUser, lang }: { config?: TripConfig;
               <img className="photo-image" src={photo.url ? runtimeUrl(photo.url) : safeFileUrl("/api/photos/file", photo.filename)} alt={alt} loading="lazy" />
               <div className="photo-card-body">
                 <div className="photo-author"><PersonAvatar username={photo.username} name={authorName} color={photo.user.color} size="small" /><div><strong>{authorName}</strong><small>{new Date(photo.uploadedAt).toLocaleDateString(lang === "he" ? "he-IL" : "en-US", { month: "short", day: "numeric", year: "numeric" })} · {budgetPhaseName(photo.phase, config, lang)}</small></div></div>
+                {photo.place ? <p className="photo-place"><MapPin size={13} aria-hidden="true" /> <span>{photo.place}</span></p> : null}
+                {photo.username === currentUser?.username && photo.place ? (
+                  editingPlace?.id === photo.id ? (
+                    <div className="photo-place-edit">
+                      <input aria-label={copy(lang, "Place", "מקום")} value={editingPlace.text} maxLength={80} onChange={(event) => setEditingPlace({ id: photo.id, text: event.target.value })} />
+                      <button type="button" onClick={() => settlePlace(photo.id, { place: editingPlace.text.trim() || null })}>{copy(lang, "Save", "שמירה")}</button>
+                      <button type="button" onClick={() => setEditingPlace(null)}>{copy(lang, "Cancel", "ביטול")}</button>
+                    </div>
+                  ) : (
+                    <div className="photo-place-edit">
+                      {photo.placeSource === "shared" ? <><span>{copy(lang, "Taken from where you were. Right?", "נלקח ממקום הימצאותך. נכון?")}</span><button type="button" onClick={() => settlePlace(photo.id, { confirm: true })}>{copy(lang, "Yes", "כן")}</button></> : null}
+                      <button type="button" onClick={() => setEditingPlace({ id: photo.id, text: photo.place || "" })}>{copy(lang, "Change place", "שינוי מקום")}</button>
+                    </div>
+                  )
+                ) : null}
                 {photo.caption ? <p className="photo-caption">{photo.caption}</p> : null}
                 <div className="photo-reactions">
                   {photoReactionEmojis.map((emoji) => {
