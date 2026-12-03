@@ -186,7 +186,7 @@ describe("resolveAction: built from the viewer's own data (AC-29, AC-30, AC-31)"
 
   it("an id the viewer's data does not contain resolves to nothing, for every action (AC-30)", () => {
     for (const action of Object.keys(ACTIONS)) {
-      for (const type of ACTIONS[action as keyof typeof ACTIONS]) {
+      for (const type of ACTIONS[action as keyof typeof ACTIONS].filter((t) => t !== "place")) { // a place carries its own text, not an id the data holds
         const id = type === "day" ? "2027-01-01" : type === "item" ? "not_in_my_plan" : "999";
         expect(resolveAction(act(action, type, id), data()), `${action} ${type}`).toBeNull();
       }
@@ -202,5 +202,21 @@ describe("resolveAction: built from the viewer's own data (AC-29, AC-30, AC-31)"
   it("Hebrew labels", () => {
     expect(resolveAction(act("navigate", "item", "coords"), data({ lang: "he" }))).toMatchObject({ label: "ניווט" });
     expect(resolveAction(act("call", "item", "hotel1"), data({ lang: "he" }))).toMatchObject({ label: "התקשרות" });
+  });
+});
+
+describe("navigate to a place the trip does not store", () => {
+  const ID = "Carrefour%20Colmar%20Houssen%2C%20ZAC%20du%20Buhlfeld";
+  const block = (id: string) => ({ type: "action", action: "navigate", id, target: { type: "place", id } });
+  it("opens a search for its text in the viewer's own navigation app", () => {
+    const google = resolveAction(readBlock(block(ID))!, data({ navApp: "google" }));
+    expect(google).toMatchObject({ kind: "link", external: true, href: `https://www.google.com/maps/search/?api=1&query=${ID}` });
+    const waze = resolveAction(readBlock(block(ID))!, data({ navApp: "waze" }));
+    expect(waze).toMatchObject({ kind: "link", href: `https://waze.com/ul?q=${ID}&navigate=yes` });
+  });
+  it("is refused for markup, control characters, other actions, and as a card of its own", () => {
+    for (const id of ["%3Cscript%3E", "a%00b", "a%E2%80%AEb", "%E0%A4%A", "x"]) expect(readBlock(block(id))).toBeNull();
+    expect(readBlock({ type: "action", action: "ride", id: ID, target: { type: "place", id: ID } })).toBeNull();
+    expect(readBlock({ type: "place", id: ID })).toBeNull();
   });
 });

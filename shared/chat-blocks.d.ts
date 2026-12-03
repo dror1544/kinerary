@@ -1,7 +1,7 @@
 // Type declarations for chat-blocks.js, so control-plane/api's TypeScript build (rootDir: src, no allowJs) can resolve the
 // registry's types without compiling it. Same arrangement as feature-switches.d.ts; keep in sync by hand.
 
-export type ChatBlockTargetType = "day" | "item" | "booking";
+export type ChatBlockTargetType = "day" | "item" | "booking" | "place";
 export type ChatBlockAction = "navigate" | "ride" | "call" | "open_booking" | "open_confirmation" | "show_day";
 
 export interface ChatBlockTarget { type: ChatBlockTargetType; id: string }
@@ -19,3 +19,6 @@ export declare function canonicalBlock(block: unknown): ChatBlock | null;
 export declare function canonicalBlocks(list: unknown): ChatBlock[];
 export declare function hashFor(block: unknown): string | null;
 export declare function validDate(value: unknown): boolean;
+export declare function encodePlace(text: string): string;
+export declare function placeText(value: unknown): string | null;
+export declare function placeSearchUrl(block: unknown): string | null;

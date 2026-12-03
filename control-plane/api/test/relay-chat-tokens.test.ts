@@ -267,3 +267,32 @@ describe("the connector (AC-32)", () => {
     });
   });
 });
+
+describe("a long place token is never cut by the splitter, and a ')' in the text cannot end the link", () => {
+  test("splitForWeb keeps a 180-character token whole across the cut", () => {
+    const token = `[[action:navigate place:${"%D7%A9".repeat(26)}]]`;
+    const text = `${"a ".repeat(3740)}${token} ${"b ".repeat(200)}`;
+    const parts = splitForWeb(text, 7500);
+    assert.ok(parts.some((part) => part.includes(token)), "the token is whole in one part");
+  });
+  test("the rewritten link has no raw ')' from the text", () => {
+    const out = rewriteChatTokens("x [[action:navigate place:Shop%29%20evil.example]] y", { siteUrl: SITE, language: "en" });
+    assert.equal(out.text, "x [Navigate](https://www.google.com/maps/search/?api=1&query=Shop%29%20evil.example) y");
+  });
+});
+
+describe("a place the trip does not store becomes a map search link, with or without a site address", () => {
+  test("Telegram and WhatsApp get a link built from the decoded text; a site is not needed", () => {
+    const id = "Carrefour%20Colmar%20Houssen%2C%20ZAC%20du%20Buhlfeld";
+    for (const siteUrl of [SITE, null]) {
+      const out = rewriteChatTokens(`Here [[action:navigate place:${id}]]`, { siteUrl, language: "en" });
+      assert.equal(out.linked, 1);
+      assert.equal(out.stripped, 0);
+      assert.equal(out.text, `Here [Navigate](https://www.google.com/maps/search/?api=1&query=${id})`);
+    }
+  });
+  test("an unsafe place stays a plain token the model wrote, never a link", () => {
+    const out = rewriteChatTokens("x [[action:navigate place:%3Cscript%3E]]", { siteUrl: SITE, language: "en" });
+    assert.equal(out.linked, 0);
+  });
+});

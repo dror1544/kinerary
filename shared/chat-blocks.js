@@ -5,6 +5,7 @@
 //
 //   [[day:2026-12-03]]   [[item:itm_ab12]]   [[booking:17]]
 //   [[action:<navigate|ride|call|open_booking|open_confirmation|show_day> <item|booking|day>:<id>]]
+//   [[action:navigate place:<percent-encoded name and address>]]   (a place the trip does not store; text only, see placeText)
 //
 // A token never holds a URL, a phone number or HTML, and a token a message's author is not allowed to make is not a token:
 // the site calls `parseBlocks` for the companion's rows only (server/trip-chat.js), never for a member's text.
@@ -23,6 +24,11 @@ const MAX_BLOCKS = 8; // per message; a ninth recognised token stays in the text
 const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const UID = /^[A-Za-z0-9_-]{1,64}$/;
 const BOOKING_ID = /^[1-9]\d{0,8}$/;
+// A place the companion names in a chat message that the trip does not store (a supermarket, a petrol station): the id is the place's
+// name and address, percent-encoded, so a token still holds no URL or markup. Only `navigate` may be aimed at one (below); it is never
+// a card on its own. The button's address is built from the decoded text by the page (and the relay), never taken from the message.
+const PLACE_ID = /^[A-Za-z0-9%._~-]{1,200}$/;
+const MAX_PLACE_CHARS = 90;
 
 function validDate(value) {
   if (typeof value !== 'string') return false;
@@ -35,16 +41,28 @@ function validDate(value) {
   return parsed.getUTCFullYear() === year && parsed.getUTCMonth() === month - 1 && parsed.getUTCDate() === day;
 }
 
+/** The text a `place` id stands for, or null: strictly decoded, 2 to 90 characters, no control, format or bidi characters, no markup. */
+function placeText(value) {
+  if (typeof value !== 'string' || !PLACE_ID.test(value)) return null;
+  let text;
+  try { text = decodeURIComponent(value); } catch { return null; }
+  if (/[\p{C}\p{Zl}\p{Zp}<>]/u.test(text)) return null;
+  text = text.replace(/\s+/g, ' ').trim();
+  const length = [...text].length;
+  return length >= 2 && length <= MAX_PLACE_CHARS ? text : null;
+}
+
 /** The kinds of thing a token can name, each with the test its id must pass. */
 const TARGET_TYPES = Object.freeze({
   day: validDate,
   item: (value) => typeof value === 'string' && UID.test(value),
   booking: (value) => typeof value === 'string' && BOOKING_ID.test(value),
+  place: (value) => placeText(value) !== null,
 });
 
 /** The actions, each with the kinds of target it may be aimed at. */
 const ACTIONS = Object.freeze({
-  navigate: Object.freeze(['item', 'booking']),
+  navigate: Object.freeze(['item', 'booking', 'place']),
   ride: Object.freeze(['item', 'booking']),
   call: Object.freeze(['item', 'booking']),
   open_booking: Object.freeze(['booking', 'item']),
@@ -65,7 +83,7 @@ function isValidBlock(block) {
     return own(ACTIONS, block.action) && validTarget(block.target) && ACTIONS[block.action].includes(block.target.type)
       && block.id === block.target.id;
   }
-  return own(TARGET_TYPES, block.type) && TARGET_TYPES[block.type](block.id) && block.action === undefined && block.target === undefined;
+  return block.type !== 'place' && own(TARGET_TYPES, block.type) && TARGET_TYPES[block.type](block.id) && block.action === undefined && block.target === undefined;
 }
 
 /** The block one token's inner text names, or null. Strict: lower case, one space in an action, nothing else. */
@@ -100,7 +118,7 @@ function scanTokens(text) {
   if (typeof text !== 'string') return [];
   const found = [];
   const seen = [];
-  const pattern = /\[\[([^[\]\r\n]{1,100})\]\]/g;
+  const pattern = /\[\[([^[\]\r\n]{1,240})\]\]/g;
   let match;
   while ((match = pattern.exec(text)) !== null) {
     const block = blockFromToken(match[1]);
@@ -151,6 +169,7 @@ function parseBlocks(text) {
 function hashFor(block) {
   if (!isValidBlock(block)) return null;
   const place = block.type === 'action' ? block.target : block;
+  if (place.type === 'place') return null; // a place the trip does not store has no address in the site
   if (place.type === 'day') return `#/plan/${place.id}`;
   if (place.type === 'item') return `#/plan/item/${encodeURIComponent(place.id)}`;
   return `#/bookings/${place.id}`;
@@ -183,4 +202,17 @@ function canonicalBlocks(list) {
   return out;
 }
 
-module.exports = { canonicalBlock, canonicalBlocks, MAX_BLOCKS, TARGET_TYPES, ACTIONS, scanTokens, parseBlocks, isValidBlock, hashFor, validDate };
+/**
+ * A navigation address for a `place` block, for the channels that cannot draw a button (Telegram, WhatsApp): Google's documented
+ * search link, built here from the decoded text. Null for any other block. The web page builds its own, in the viewer's chosen app.
+ */
+// encodeURIComponent leaves ! ' ( ) * raw; a `)` would end a Markdown link on Telegram and WhatsApp, so they are encoded too.
+const encodePlace = (text) => encodeURIComponent(text).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+
+function placeSearchUrl(block) {
+  if (!isValidBlock(block) || block.type !== 'action' || block.target.type !== 'place') return null;
+  const text = placeText(block.target.id);
+  return text ? `https://www.google.com/maps/search/?api=1&query=${encodePlace(text)}` : null;
+}
+
+module.exports = { encodePlace, placeText, placeSearchUrl, canonicalBlock, canonicalBlocks, MAX_BLOCKS, TARGET_TYPES, ACTIONS, scanTokens, parseBlocks, isValidBlock, hashFor, validDate };

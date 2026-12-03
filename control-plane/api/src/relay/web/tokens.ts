@@ -8,13 +8,15 @@
  *   (both start from the model's Markdown). The link is built here from the trip's own site URL and the registry's own address
  *   writer (`hashFor`), never from text the model wrote: a token holds ids only, and an id that is not exactly well-formed is
  *   not a token and is left as written. The label is a fixed phrase in the trip's language, never the model's.
+ *   The one exception is a `place` target (a place the trip does not store): its link is a map search built by the registry
+ *   (`placeSearchUrl`) from the token's own percent-encoded text, which is validated and re-encoded, never a URL the model wrote.
  * - A repeated token becomes one link, and a token past the registry's cap stays text, as on the site.
  * - With no usable site URL a recognised token is REMOVED (never a guessed host, never the raw token in a family chat) and the
  *   caller says so in the log; see `RewriteResult.stripped`.
  *
  * Pure; never throws.
  */
-import { hashFor, scanTokens, type ChatBlock } from "../../../../../shared/chat-blocks.js";
+import { hashFor, placeSearchUrl, scanTokens, type ChatBlock } from "../../../../../shared/chat-blocks.js";
 
 export type TokenLanguage = "en" | "he";
 
@@ -70,7 +72,7 @@ function labelFor(block: ChatBlock, language: TokenLanguage): string {
     return words[block.action];
   }
   if (block.type === "day") return words.dayOpen(dayLabel(block.id, language));
-  return words[block.type];
+  return block.type === "place" ? words.navigate : words[block.type];
 }
 
 /**
@@ -78,7 +80,7 @@ function labelFor(block: ChatBlock, language: TokenLanguage): string {
  * such text before the site reads it (`toWebText`); the same tolerance here, only for a token that is recognised once unescaped.
  */
 function unescapeTokens(markdown: string): string {
-  return markdown.replace(/\[\[([^[\]\r\n]{1,100})\]\]/g, (whole, inner: string) => {
+  return markdown.replace(/\[\[([^[\]\r\n]{1,240})\]\]/g, (whole, inner: string) => {
     if (!/\\[_-]/.test(inner)) return whole;
     const clean = `[[${inner.replace(/\\([_-])/g, "$1")}]]`;
     return scanTokens(clean).length === 1 ? clean : whole;
@@ -101,6 +103,13 @@ export function rewriteChatTokens(raw: string, options: { siteUrl: string | null
   for (const token of tokens) {
     out += markdown.slice(last, token.start);
     last = token.end;
+    // A place the trip does not store has no address in the site: its channel gets a map search link instead (no site needed).
+    const search = token.repeat ? null : placeSearchUrl(token.block);
+    if (search) {
+      out += `[${labelFor(token.block, language)}](${search})`;
+      linked += 1;
+      continue;
+    }
     const hash = base && !token.repeat ? hashFor(token.block) : null;
     if (hash && base) {
       out += `[${labelFor(token.block, language)}](${base}${hash})`;
@@ -108,7 +117,7 @@ export function rewriteChatTokens(raw: string, options: { siteUrl: string | null
       continue;
     }
     // A repeat or an unusable site: the token goes, and so does the space it leaves.
-    if (!base) stripped += 1;
+    if (!base && !(token.block.type === "action" && token.block.target.type === "place")) stripped += 1;
     out = out.replace(/[ \t]+$/, "");
     const spaceAfter = /^[ \t]*/.exec(markdown.slice(last))?.[0].length ?? 0;
     last += spaceAfter;
