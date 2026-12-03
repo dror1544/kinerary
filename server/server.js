@@ -2340,7 +2340,6 @@ function savePhotosFromWebChat({ username, text, addressed, createdAt, files, lo
   const caption = !addressed && text ? (textRules.cleanText(text, { kind: 'multiline', max: 500 }) || '') : '';
   const sentMs = Number.isFinite(Date.parse(createdAt)) ? Date.parse(createdAt) : Date.now();
   const sentAt = new Date(sentMs).toISOString();
-  const where = location && Number.isFinite(location.lat) && Number.isFinite(location.lng) ? { lat: location.lat, lng: location.lng } : null;
   let first = true;
   for (const file of files.slice(0, WEB_PHOTO_MAX_PER_MESSAGE)) {
     try {
@@ -2353,9 +2352,9 @@ function savePhotosFromWebChat({ username, text, addressed, createdAt, files, lo
       const meta = readPhotoMeta(bytes);
       if (photoWithSameBytes(meta.sha256, username)) continue; // the companion, a retry or another chat already put this very image in the album
       // The photo's own GPS beats the point the member shared with the message, which beats the day.
-      // Only the photo's own point is stored or named: the point shared with a message is for the companion alone (chat_locations).
+      // The photo's location is the photo's own (its EXIF point). The member's current location belongs to the message, for the companion, never to the photo.
       const own = Number.isFinite(meta.lat) ? { lat: meta.lat, lng: meta.lng } : null;
-      const phase = stopForPhoto({ ...(own || where || {}), takenDay: plausibleDay(meta.takenDay), fallbackMs: sentMs });
+      const phase = stopForPhoto({ ...(own || {}), takenDay: plausibleDay(meta.takenDay), fallbackMs: sentMs });
       const filename = `${Date.now()}-${Math.random().toString(36).slice(2)}${extension}`;
       const filePath = path.join(UPLOADS_DIR, filename);
       const originalName = `chat-photo${extension}`;

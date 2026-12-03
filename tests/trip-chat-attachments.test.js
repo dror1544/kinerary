@@ -696,7 +696,7 @@ describe('web chat photos reach the trip album', () => {
     });
   });
 
-  test('a shared location picks the stop it is near and is kept on the photo; the day decides without one; no member route shows coordinates', async () => {
+  test('a location shared with a message belongs to the message, not the photo: the photo is filed by its own data or the day; no member route shows coordinates', async () => {
     await withServer({ web_chat: true, chat_photos_to_album: true }, async (t) => {
       const near = await t.upload('bob', pngN(4), 'near.png', 'image/png');
       assert.equal((await t.say('bob', { text: 'Here', attachments: [near.body.id], location: fix(NYC) })).status, 201);
@@ -708,7 +708,7 @@ describe('web chat photos reach the trip album', () => {
       try {
         for (const row of d.prepare('SELECT phase, lat, lng, source_ref FROM photos ORDER BY uploaded_at').all()) byCaption[row.source_ref] = row;
         const rows = d.prepare('SELECT phase, lat, lng FROM photos ORDER BY rowid').all();
-        assert.equal(rows[0].phase, 'ny', 'the nearest stop with coordinates, within 60 km');
+        assert.notEqual(rows[0].phase, 'ny', 'the shared point does not file the photo');
         assert.equal(rows[0].lat, null, 'the point shared with a message is for the companion alone: it is not kept on the photo');
         assert.notEqual(rows[1].phase, 'ny', 'a fix that is near no stop falls back to the day');
       } finally { d.close(); }
