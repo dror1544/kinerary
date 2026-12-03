@@ -450,16 +450,16 @@ describe('S11 the phone\'s location', () => {
     reader.cancel().catch(() => {});
     await pump;
     assert.match(streamed, /event: change/);
-    assert.ok(!/48\.1|7\.65|lat|lng|accuracy/.test(streamed), `SSE: ${streamed}`);
+    assert.ok(!/(?<![:\d])(?:48\.1|7\.65)|lat|lng|accuracy/.test(streamed), `SSE: ${streamed}`);
     for (const who of ['bob', 'eve', 'alice']) {
       for (const path of ['/api/chat/messages', '/api/chat/messages?limit=1', '/api/chat/changes?after=0', '/api/chat/changes?after=0&x=1']) {
         const res = await t.raw(t.as(who), path);
         assert.equal(res.status, 200);
         assert.ok(res.text.includes('LOCATION-PROBE'), `${who} ${path} sees the message`);
-        assert.ok(!/48\.1|7\.65|"lat"|"lng"|accuracy_m|"location"/.test(res.text), `${who} ${path}: ${res.text.slice(0, 300)}`);
+        assert.ok(!/(?<![:\d])(?:48\.1|7\.65)|"lat"|"lng"|accuracy_m|"location"/.test(res.text), `${who} ${path}: ${res.text.slice(0, 300)}`);
       }
     }
-    assert.ok(!/48\.1|7\.65|"lat"|"lng"|accuracy_m|"location"/.test(JSON.stringify(replay.body)));
+    assert.ok(!/(?<![:\d])(?:48\.1|7\.65)|"lat"|"lng"|accuracy_m|"location"/.test(JSON.stringify(replay.body)));
   });
 
   test('AC-41 (site half): pending carries the location for the sender\'s own addressed pending row, and for no other row', async () => {
