@@ -13,8 +13,11 @@ one-off queries. This page and its API make the running service legible and stee
    the trip's changes (plan, bookings, members, switches) as a timeline; the companion's helpfulness score.
 2. **Model control.** One settings page that says which model serves which part: companion (per trip, with fallbacks),
    relay tasks (interpret, extract, vision, judge, each with a fallback), interview, enrichment, and anything added
-   later. It replaces editing `vm.env` and Hermes profiles by hand. Modelled on the BHMF-crm settings page (owner to
-   share a screenshot or link; it is outside this repository).
+   later. It replaces editing `vm.env` and Hermes profiles by hand. Modelled on BHMF-CRM's settings:
+   `apps/web/src/components/settings/AiProvidersSettings.tsx` (per task, an ordered list of provider slots, each with
+   a model, a "+ fallback" button, and a provider table with capability badges Tools, JSON, Stream, Web, Files and the
+   tasks each provider serves) and `UsageSettings.tsx` (group-by tabs, a period picker, totals for calls, tokens in
+   and out and dollars, one row per group).
 3. **Accounts.** Every account with its trips, active trips and last activity. Open one account: change its model per
    service, set a limit (tokens or cost per day or month, or off), and see what it used.
 4. **Cost.** Tokens and cost sliced by trip, by service, by user, and by model, as totals and over time, with the same
@@ -48,8 +51,11 @@ fallbacks, and who changed it and when, with the history kept. Env values stay a
   companion`), never by hand edit, and shows which trips still need a restart.
 - **"Latest model" rule:** a binding may name a family (`claude-sonnet@latest`). A small `model_catalog` resolves it,
   and the owner promotes a new version once.
-- **Limits:** per user and per trip budgets; when a limit is reached the binding moves to a cheaper fallback or stops
-  with a clear message to the person (owner chooses which).
+- **Strategy profiles (decided 2026-12-03).** The owner defines named profiles, for example "Free" and "Paid". A
+  profile holds, per service, the model chain, the limits (tokens or cost, per day or month, per user and per trip) and
+  what happens at a limit: switch to a named cheaper chain, or stop with a clear message to the person. A profile is
+  applied to users, either one by one or as the default for new accounts. A user may also carry their own overrides on
+  top of their profile, and the page shows which value comes from where.
 
 ### C. Live view
 
@@ -61,15 +67,18 @@ offers the same stream.
 
 The scorecard from `.agents/skills/trip-assistant-experience-evaluation/` (`references/control-plan-metrics.md`):
 computed per trip and per day from events already recorded (answered vs unanswered, fallback replies, corrections,
-repeat questions, actions completed), plus an optional sampled LLM review. Sampled review reads conversation text, so it
-follows the alpha-tester data policy and is off unless the owner switches it on per trip.
+repeat questions, actions completed), plus a sampled LLM review of conversations (decided 2026-12-03): the review may
+read conversation text, but it outputs insights only. No text leaves the review. Any example of an issue is described
+by role only (organizer, participant, the companion), never by name, phone or chat id.
 
 ### E. Surface and auth
 
-- **URL:** a separate host, e.g. `owner.<domain>`, served by the portal app as its own route tree; not linked from the
-  organizer dashboard.
-- **Login:** a separate `owner_accounts` credential (user and password, TOTP second factor), never an organizer
-  account, short sessions, lockout after failures, every action in the audit log.
+- **URL (decided 2026-12-03):** `owner.ara-united.store` for this deployment. The host is configuration, never named
+  in code (hard rule 6). It's served by the portal app as its own route tree and isn't linked from the organizer
+  dashboard.
+- **Login (decided 2026-12-03):** a separate `owner_accounts` credential: user and password plus a required TOTP code
+  from an authenticator app, with enrolment by QR code and one-time recovery codes. It's never an organizer account.
+  Sessions are short, failures trigger a lockout, and every action goes in the audit log.
 - **API:** `/v1/owner/*` with owner API keys (named, scoped read | act, revocable, never shown twice). The page uses
   the same API, so every page action is an API action.
 - Boundary review is required (new auth surface, CLAUDE.md "Security-sensitive paths").
@@ -106,11 +115,16 @@ follows the alpha-tester data policy and is off unless the owner switches it on 
 - AC-6 A user over their limit gets the configured behaviour, and the owner sees it on the user's page.
 - AC-7 The live view shows a message on Telegram, WhatsApp and web chat within 5 seconds, without its text.
 - AC-8 Every page action is available through `/v1/owner/*` with an act-scoped key, and refused with a read key.
+- AC-9 A strategy profile applied to a user sets their model chains and limits; a user override wins over the profile,
+  and the page shows the source of each value.
+- AC-10 The helpfulness review's output contains no name, phone number, chat id or quoted message. Examples name a
+  role only.
 
-## Open decisions
+## Decisions (Dror, 2026-12-03)
 
-1. Host name for the owner surface.
-2. Second factor: TOTP (recommended) or none for now.
-3. Limit behaviour: switch to a cheaper fallback, or stop with a message.
-4. Helpfulness sampled review: allowed at all, and on which trips.
-5. The BHMF-crm settings page: a screenshot or link to model the settings page on.
+1. Host: `owner.ara-united.store`.
+2. Login needs a TOTP code from an authenticator app.
+3. Limits come from owner-defined strategy profiles (for example Free and Paid) that are applied to users. Each profile
+   says what happens at a limit.
+4. The helpfulness review may read text but shares insights only, with examples described by role, never by person.
+5. The settings and usage pages follow BHMF-CRM's `AiProvidersSettings` and `UsageSettings`.
