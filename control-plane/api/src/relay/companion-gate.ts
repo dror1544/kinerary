@@ -204,7 +204,7 @@ export interface MomentsPort {
    */
   savedPhotoId?(chatId: string, tripId: string, messageId: string): string | null;
   /** Whether the relay is saving this chat's photo to the album right now (queued, or being uploaded). Optional, like `savedPhotoId`. */
-  photoBeingSaved?(chatId: string, messageId: string): boolean;
+  photoBeingSaved?(chatId: string, messageId: string, tripId: string): boolean;
 }
 
 export interface GateDeps<Extra = never> {
@@ -724,7 +724,7 @@ async function repliedPhotoFor<Extra>(
   senderId: string | null,
   inGroup: boolean,
   deps: GateDeps<Extra>,
-): Promise<{ line: string; attachment: HeldAttachment } | null> {
+): Promise<{ line: string; attachment: HeldAttachment | null } | null> {
   const replied = turn.repliedToAttachment;
   if (!replied || replied.kind !== "image" || !inGroup || turn.isReplyToAssistant || !senderId) return null;
   const messageId = turn.replyToMessageId;
@@ -741,21 +741,30 @@ async function repliedPhotoFor<Extra>(
   let saving = false;
   try {
     photoId = deps.moments?.savedPhotoId?.(turn.chatId, tripId, messageId) ?? null;
-    saving = photoId === null && (deps.moments?.photoBeingSaved?.(turn.chatId, messageId) ?? false);
+    saving = photoId === null && (deps.moments?.photoBeingSaved?.(turn.chatId, messageId, tripId) ?? false);
   } catch {
     // The same: no id is what the line then says.
   }
   if (photoId !== null && !CARRIED_PHOTO_ID.test(photoId)) photoId = null;
   const who = firstNameOf(name);
+  // THIS TRIP's record only (boundary review of #798, F1). The photo itself joins only when the relay saved it, or is saving it, FOR
+  // THIS TRIP: a group can be moved to another trip, and the platform (and the WhatsApp ledger) still hand back a photo posted while
+  // it was the old trip's. With no such record the companion is told there is a photo, and gets neither the image nor an id.
+  if (!photoId && !saving) {
+    return {
+      line: `[replying to a photo ${who} posted in the group; the relay has no record of it for this trip, so it is not attached: if you need it, ask the member to send it again]`,
+      attachment: null,
+    };
+  }
   // Only what the relay knows. With an id: it is in the album, do not upload it. Being saved: it will have one shortly. Neither: the
   // relay cannot say whether it is in the album (a refused save, saving off, a restart, the hour passed), so it says that, promises
   // nothing, and does not forbid what the companion may still need to do - it asks it to tell the member.
   const line = photoId
     ? `[replying to a photo ${who} posted in the group; it is already in the trip album as photo_id "${photoId}": use that id (add_moment photo_ids), do not upload it again]`
-    : saving
-      ? `[replying to a photo ${who} posted in the group; the relay is saving it to the trip album right now and has no album id for it yet: do not upload it again and do not guess an id; if you need its id, ask the member to reply to the photo again in a minute]`
-      : `[replying to a photo ${who} posted in the group; the relay holds no album id for it (it may already be in the trip album, or may not have been saved): do not guess an id, and if you upload it, tell the member it may then be there twice]`;
-  return { line, attachment: replied };
+    : `[replying to a photo ${who} posted in the group; the relay is saving it to the trip album right now and has no album id for it yet: do not upload it again and do not guess an id; if you need its id, ask the member to reply to the photo again in a minute]`;
+  // Another member's caption does not ride along unattributed (F3): the photo is what was asked about.
+  const { caption: _caption, ...bare } = replied;
+  return { line, attachment: bare };
 }
 
 /**

@@ -1595,9 +1595,9 @@ describe("a reply to a photo brings that photo, and its album id, to the compani
     await h.gate(photoTurn("7004", { at: sent }));
     await h.settle();
     const event = eventOf(await h.gate(reply("7004", "@KinneryBot this one")));
-    assert.match(event.text, /\[replying to a photo Dana posted in the group; the relay holds no album id for it \(it may already be in the trip album, or may not have been saved\)/);
+    assert.match(event.text, /\[replying to a photo Dana posted in the group; the relay has no record of it for this trip, so it is not attached/);
     assert.doesNotMatch(event.text, /saving it to the trip album right now|photo_id/);
-    assert.equal(event.media?.length, 1, "the image still comes: the companion can see which photo");
+    assert.equal(event.media, undefined, "with no record of it for this trip the image does not come (a group moved from another trip looks the same)");
   });
 
   test("a photo being uploaded this very moment counts as being saved (not only one still waiting in the queue)", async () => {
@@ -1610,6 +1610,7 @@ describe("a reply to a photo brings that photo, and its album id, to the compani
     const running = h.settle();
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(h.moments.photoBeingSaved(GROUP, "7005"), true, "in flight");
+    assert.equal(h.moments.photoBeingSaved(GROUP, "7005", "trip_someone_else"), false, "being saved for ANOTHER trip is not this trip's record");
     assert.match(eventOf(await h.gate(reply("7005", "@KinneryBot this one"))).text, /saving it to the trip album right now/);
     release();
     await running;

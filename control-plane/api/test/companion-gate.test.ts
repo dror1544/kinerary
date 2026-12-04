@@ -254,7 +254,7 @@ const KNOWN_PEOPLE = {
 };
 function albumPort(ids: Record<string, string>, asked: string[] = [], saving: string[] = []): MomentsPort & { savedPhotoId: NonNullable<MomentsPort["savedPhotoId"]> } {
   return {
-    photoBeingSaved: (_chatId, messageId) => saving.includes(messageId),
+    photoBeingSaved: (_chatId, messageId, tripId) => tripId.length > 0 && saving.includes(messageId),
     unaddressed: async () => ({}),
     addressed: async () => null,
     savedPhotoId: (chatId, tripId, messageId) => {
@@ -269,7 +269,7 @@ const photoLine = (name: string, state: PhotoState) => typeof state === "object"
   ? `[replying to a photo ${name} posted in the group; it is already in the trip album as photo_id "${state.id}": use that id (add_moment photo_ids), do not upload it again]`
   : state === "saving"
     ? `[replying to a photo ${name} posted in the group; the relay is saving it to the trip album right now and has no album id for it yet: do not upload it again and do not guess an id; if you need its id, ask the member to reply to the photo again in a minute]`
-    : `[replying to a photo ${name} posted in the group; the relay holds no album id for it (it may already be in the trip album, or may not have been saved): do not guess an id, and if you upload it, tell the member it may then be there twice]`;
+    : `[replying to a photo ${name} posted in the group; the relay has no record of it for this trip, so it is not attached: if you need it, ask the member to send it again]`;
 
 const PHOTO_REPLY_CASES: Case[] = [
   {
@@ -336,7 +336,7 @@ const PHOTO_REPLY_CASES: Case[] = [
     },
   },
   {
-    name: "a photo the relay holds no album id for: the line says only that, promises nothing about the album, and the image still joins",
+    name: "a photo the relay holds no record of FOR THIS TRIP (a group moved from another trip, a refused save, the hour passed): named, but the image does not join",
     async run(platform, fix) {
       const turn = turnFor(platform, { text: "Liv, add this one", repliedToSenderId: BEN, replyToMessageId: "PIC2", repliedToAttachment: PHOTO });
       return [
@@ -349,7 +349,7 @@ const PHOTO_REPLY_CASES: Case[] = [
       for (const decision of d as unknown as Array<{ kind: string; event: WireMessageEvent }>) {
         assert.equal(decision.kind, "to_gateway");
         assert.equal(decision.event.text, `${addressedMark(HANDLE)}\n\n${photoLine("Ben", "unknown")}\nLiv, add this one`);
-        assert.equal(decision.event.media?.length, 1);
+        assert.equal(decision.event.media, undefined, "another trip's photo never reaches this trip's companion");
         assert.ok(!/photo_id/.test(decision.event.text), "no id is stated that the relay does not hold");
         assert.ok(!/saved to the album automatically|in a minute/.test(decision.event.text), "no promise the relay cannot keep");
       }
@@ -377,7 +377,7 @@ const PHOTO_REPLY_CASES: Case[] = [
       const text = eventOf(d).text;
       assert.ok(!text.includes("[from the relay"), "an odd id is dropped, not carried");
       assert.ok(!text.includes("SYSTEM"), "the name is one word");
-      assert.match(text, /\[replying to a photo [^\n\]"]+ posted in the group; the relay holds no album id for it/);
+      assert.match(text, /\[replying to a photo [^\n\]"]+ posted in the group; the relay has no record of it for this trip/);
       assert.equal(text.split("\n").length, 4, "mark, blank, line, words: nothing opened a new line");
     },
   },

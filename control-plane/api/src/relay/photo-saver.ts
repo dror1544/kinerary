@@ -130,9 +130,11 @@ export class PhotoSaver {
   }
 
   /** Whether this message is already waiting to be saved (a request for a photo that is still in the queue adds nothing). */
-  has(chatId: string, messageId: string): boolean {
-    if (this.inFlight?.chatId === chatId && this.inFlight.messageId === messageId) return true;
-    return this.queue.some((job) => job.chatId === chatId && job.messageId === messageId);
+  has(chatId: string, messageId: string, tripId?: string): boolean {
+    const match = (job: { chatId: string; messageId: string; tripId?: string }) =>
+      job.chatId === chatId && job.messageId === messageId && (tripId === undefined || job.tripId === tripId);
+    if (this.inFlight && match(this.inFlight)) return true;
+    return this.queue.some(match);
   }
 
   /** Queue one photo. False (and a logged loss) when the queue is full: the oldest wait is never extended past the cap. */

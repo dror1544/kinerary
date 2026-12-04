@@ -818,8 +818,8 @@ export class TripMoments implements MomentsPort {
   }
 
   /** Whether this message's photo is waiting for, or in the middle of, its save (the gate's "no id yet, but it is on its way"). */
-  photoBeingSaved(chatId: string, messageId: string): boolean {
-    return this.saver.has(chatId, messageId);
+  photoBeingSaved(chatId: string, messageId: string, tripId?: string): boolean {
+    return this.saver.has(chatId, messageId, tripId);
   }
 
   /** The group moved to another trip: what was held for the old one is not the new one's. */

@@ -588,7 +588,9 @@ class WhatsAppEventHandler {
     // Never stored with a code (see `message`); checked again here so no later change can let one through.
     const rememberedCaption = remembered?.caption !== undefined && extractChatBindingCode(remembered.caption) === null ? remembered.caption : undefined;
     // The relay's own record of who sent the photo wins over the quoting client's claim, which a modified client could forge.
-    const repliedToSenderId = remembered?.senderId ?? quotedBy ?? undefined;
+    // When the relay remembers the quoted media, its record decides who sent it, even when that record has no sender: the quoting
+    // client's claim is used only for a message the relay holds nothing of (boundary review of #798, F2 and P2c).
+    const repliedToSenderId = remembered ? remembered.senderId ?? undefined : quotedBy ?? undefined;
     return {
       platform: "whatsapp",
       chatId: alias,
