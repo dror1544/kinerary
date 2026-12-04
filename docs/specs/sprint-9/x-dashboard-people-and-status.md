@@ -1,6 +1,6 @@
 # The trip page tells the organizer who is on the trip and whether the companion is working
 
-Status: draft (2026-12-01) · Issue: none yet (`x-`) · Track: dashboard · Size: L · Tier: High
+Status: approved (Dror, 2026-12-04; Q1–Q4 open, recommendations stand) · Issue: none yet (`x-`) · Track: dashboard · Size: L · Tier: High
 Security path: yes (a new portal read route that joins people and chat identities; a new trip-site route read through the runtime gateway) ·
 Migration: no (P1–P3) · Live-trip behaviour: yes (P2 changes what the trip site records and serves)
 
