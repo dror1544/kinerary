@@ -68,6 +68,7 @@ import { isAddressedToAssistant } from "../addressing.js";
 import { DEFAULT_STRINGS, OutageNoticeLimiter } from "../dispatch.js";
 import { companionGate, type GateDecision, type GateDeps, type GateOutcome, type InboundTurn, type MediaStore, type MomentsPort } from "../companion-gate.js";
 import { GroupContext } from "../group-context.js";
+import type { GroupExchanges } from "../group-exchange.js";
 import type { GroupJudge, JudgeOutcome } from "../group-judge.js";
 import { resolveInbound } from "../normalize.js";
 import { asksToStartFresh } from "../start-fresh.js";
@@ -99,6 +100,8 @@ export const WHATSAPP_WIRE_PLATFORM = "telegram";
 /** What the loop needs of the connector: the same two calls the Telegram poller uses. */
 export interface WhatsAppInboundSink {
   pushInbound(event: WireMessageEvent, turn?: { explicit?: boolean }): boolean;
+  /** The connector's memory of what was asked of the companion in a group and what it answered (group-exchange.ts). A test double leaves it off: nothing is carried. */
+  readonly groupExchanges?: GroupExchanges;
   canReachProfile?(profile: string): boolean;
 }
 
@@ -655,6 +658,8 @@ class WhatsAppEventHandler {
       ...(media ? { mediaStore: media.store, mediaBaseUrl: media.baseUrl, ...(media.log ? { mediaLog: media.log } : {}) } : {}),
       pendingAttachments: this.pendingAttachments,
       groupContext: this.groupContext,
+      // The connector's own store, so the answers it records are the ones this gate reads.
+      ...(this.deps.connector.groupExchanges ? { groupExchanges: this.deps.connector.groupExchanges } : {}),
       ...(this.deps.moments ? { moments: this.deps.moments } : {}),
       ...(groupJudge ? { groupJudge } : {}),
       ...(pass.defer ? { deferJudge: true } : {}),

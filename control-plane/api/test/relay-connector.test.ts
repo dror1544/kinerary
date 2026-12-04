@@ -1715,3 +1715,87 @@ describe("RelayConnector — WhatsApp and Telegram chats never cross (#625 AC-20
     });
   });
 });
+
+describe("RelayConnector - recent exchanges (group-exchange.ts)", () => {
+  async function roundTrip(h: Harness, action: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const { ws, frames } = await dial(h.port, makeUpgradeToken("gw_1", SECRET, 300));
+    sendFrame(ws, { type: "outbound", requestId: "req_1", action });
+    const result = await waitFor(() => frames.find((f) => f.type === "outbound_result"));
+    ws.close();
+    return result.result as Record<string, unknown>;
+  }
+  /** The gate's half: the member's line that was forwarded to the companion. */
+  const asked = (h: Harness, chat = "901", trip = "trip-1") =>
+    h.connector.groupExchanges.asked(chat, trip, { messageId: "41", senderId: "maya", sender: "Maya", text: "is there a soup place nearby" });
+  const carried = (h: Harness, chat = "901", trip = "trip-1") => h.connector.groupExchanges.recent(chat, trip, "omer");
+
+  test("a delivered reply is recorded against the turn it answers", async () => {
+    await withConnector(async (h) => {
+      asked(h);
+      const result = await roundTrip(h, { op: "send", chat_id: "901", content: "Try the bakery on the square.", reply_to: "41" });
+      assert.equal(result.success, true);
+      assert.deepEqual(carried(h), [{ sender: "Maya", ask: "is there a soup place nearby", reply: "Try the bakery on the square." }]);
+    });
+  });
+
+  test("a silence, a leaking message and a failed send record nothing", async () => {
+    for (const [content, failSend] of [
+      [SILENCE_SENTINEL, false],
+      ["`bot_gender` is optionalRemaining", false],
+      ["Try the bakery.", true],
+    ] as const) {
+      await withConnector(async (h) => {
+        asked(h);
+        h.telegram.failSend = failSend;
+        await roundTrip(h, { op: "send", chat_id: "901", content, reply_to: "41" });
+        assert.deepEqual(carried(h), [], `nothing recorded for ${content.slice(0, 12)}`);
+      });
+    }
+  });
+
+  test("a silenced turn is closed, so a later send with no reply_to is not filed as its answer; a reply that fits no live turn is logged as a count", async () => {
+    const lines: string[] = [];
+    await withConnector(async (h) => {
+      asked(h);
+      await roundTrip(h, { op: "send", chat_id: "901", content: SILENCE_SENTINEL, reply_to: "41" });
+      await roundTrip(h, { op: "send", chat_id: "901", content: "A proactive post, sent an hour later with no reply_to." });
+      assert.deepEqual(carried(h), [], "the silenced turn did not take the later post as its answer");
+      const unpaired = lines.filter((l) => l.includes("relay.group_exchange_unpaired"));
+      assert.equal(unpaired.length, 1);
+      assert.ok(unpaired[0]!.includes('"reply_to_present":false'));
+      assert.ok(!unpaired[0]!.includes("proactive") && !unpaired[0]!.includes("soup"), "booleans only: no text in the line");
+    }, { log: (line) => { lines.push(line); } });
+  });
+
+  test("a reply in a chat now bound to another trip is not filed under the old trip's turn", async () => {
+    await withConnector(async (h) => {
+      asked(h, "901", "trip-old");
+      await roundTrip(h, { op: "send", chat_id: "901", content: "Try the bakery.", reply_to: "41" });
+      assert.deepEqual(carried(h, "901", "trip-old"), []);
+      assert.deepEqual(carried(h, "901", "trip-1"), []);
+    });
+  });
+
+  test("a streamed reply finishing through an edit replaces what is recorded, unless the leak filter would have stopped it", async () => {
+    await withConnector(async (h) => {
+      asked(h);
+      await roundTrip(h, { op: "send", chat_id: "901", content: "Try the", reply_to: "41" });
+      const { ws, frames } = await dial(h.port, makeUpgradeToken("gw_1", SECRET, 300));
+      sendFrame(ws, { type: "outbound", requestId: "e1", action: { op: "edit", chat_id: "901", message_id: "555", content: "Try the bakery on the square." } });
+      await waitFor(() => frames.find((f) => f.requestId === "e1"));
+      assert.equal(carried(h)[0]!.reply, "Try the bakery on the square.");
+      sendFrame(ws, { type: "outbound", requestId: "e2", action: { op: "edit", chat_id: "901", message_id: "555", content: "`bot_gender` is optionalRemaining" } });
+      await waitFor(() => frames.find((f) => f.requestId === "e2"));
+      assert.equal(carried(h)[0]!.reply, "Try the bakery on the square.", "a leaking edit is not carried into another member's turn");
+      ws.close();
+    });
+  });
+
+  test("an interview chat records nothing", async () => {
+    await withConnector(async (h) => {
+      asked(h, "900");
+      await roundTrip(h, { op: "send", chat_id: "900", content: "Which dates work?", reply_to: "41" });
+      assert.deepEqual(carried(h, "900"), []);
+    }, { interviewChats: ["900"], interviewerProfile: "gw_1", interviewSay: async () => true });
+  });
+});

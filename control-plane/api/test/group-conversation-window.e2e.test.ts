@@ -48,7 +48,7 @@ import { outboundScopeOptions } from "../src/relay/outbound-scope.js";
 import { GroupContext } from "../src/relay/group-context.js";
 import { startTripBotPoller } from "../src/relay/poller.js";
 import { makeUpgradeToken, type WireMessageEvent } from "../src/relay/protocol.js";
-import { addressedMark, conversationMark, reactionAnswerMark, SILENCE_SENTINEL } from "../src/relay/stay-silent.js";
+import { addressedMark, conversationMark, reactionAnswerMark, SILENCE_SENTINEL, windowAnswerMark } from "../src/relay/stay-silent.js";
 import { HttpTelegramClient } from "../src/relay/telegram-api.js";
 import { testDatabaseUrl, testPool } from "./support/test-database.js";
 
@@ -66,6 +66,14 @@ const BEN = { id: "102", name: "Ben" };
 const CLEO = { id: "103", name: "Cleo" };
 const DAN = { id: "104", name: "Dan" };
 type Person = typeof ANN;
+
+/**
+ * A turn without the recent-exchange block the relay may put ahead of it (group-exchange.ts): what another member asked the companion
+ * and what it answered, carried because each member's session is separate. The older tests below are about marks, which sit under it.
+ */
+function withoutExchanges(text: string): string {
+  return text.replace(/^(?:\[recent exchange in this group:[^\n]*\n)+\n/, "");
+}
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -322,6 +330,8 @@ describe("group conversation window - the real relay, a fake Telegram and a scri
     );
     await pool.query("UPDATE control_plane.trips SET companion_reply_capture_enabled = true WHERE id = $1", [tripId]);
     groupContext.take(GROUP);
+    // ...and no remembered exchanges either (group-exchange.ts): they would ride, as their own block, on another member's turn.
+    connector.groupExchanges.clear(GROUP);
     logs.length = 0;
     const { messages } = await control("/_control/sent");
     sentFloor = Math.max(0, ...(messages as SentMessage[]).map((m) => m.seq));
@@ -398,7 +408,7 @@ describe("group conversation window - the real relay, a fake Telegram and a scri
       await type(person, `thanks from ${person.name}`);
       const [event] = inboundAfter(mark);
       assert.ok(event, `${person.name} is heard without the name now`);
-      assert.ok(event.text.startsWith(conversationMark()));
+      assert.ok(withoutExchanges(event.text).startsWith(conversationMark()));
       assert.equal(event.source.user_id, person.id);
     }
 
@@ -618,7 +628,7 @@ describe("group conversation window - the real relay, a fake Telegram and a scri
     await type(BEN, "👍");
     const [yes] = inboundAfter(mark);
     assert.ok(yes, "the thumbs-up reached the companion");
-    assert.ok(yes.text.startsWith(reactionAnswerMark()), "told it answers the question");
+    assert.ok(withoutExchanges(yes.text).startsWith(reactionAnswerMark()), "told it answers the question");
     assert.ok(yes.text.endsWith("👍"));
     assert.equal(count("trip_bot.reply_window_hit"), 1);
 
@@ -637,5 +647,79 @@ describe("group conversation window - the real relay, a fake Telegram and a scri
     mark = companion.inbound.length;
     await type(DAN, "👍", { replyToMessageId: 6, replyToText: "Done, the website is updated." });
     assert.equal(inboundAfter(mark).length, 0, "a thumbs-up replying to a statement is a reaction");
+  });
+
+  test("12. a pending question (2026-12-04): a question mid-reply opens the window; another member's fragment, and a third's quote, reach the companion with what they answer", async () => {
+    const CAFE_REPLY = "Happy to help ☕ Are you still near the market square, or have you moved on? I will suggest something close to where you are.";
+    const CAFE_QUESTION = "Liv, can you suggest a quiet cafe for lunch?";
+
+    // Ann asks by name; the companion's reply asks a question in the MIDDLE of the message. Replies carry `reply_to`, as Hermes's do.
+    let mark = companion.inbound.length;
+    await type(ANN, CAFE_QUESTION);
+    const [a] = inboundAfter(mark);
+    assert.ok(a, "Ann's question was forwarded");
+    assert.ok(!a.text.includes("[recent exchange"), "nothing to carry yet");
+    assert.equal((await companion.say(CAFE_REPLY, { reply_to: a.message_id })).success, true);
+    assert.equal(count("relay.reply_window_opened"), 1, "the question in the middle of the reply opened the '?' window");
+
+    // Ben, not Ann, answers with a bare fragment: forwarded (not dropped by the judge), marked, and carrying Ann's exchange.
+    mark = companion.inbound.length;
+    await type(BEN, "yes, still here");
+    const [b] = inboundAfter(mark);
+    assert.ok(b, "Ben's fragment reached the companion: the pending question is the group's, not only Ann's");
+    assert.equal(b.source.user_id, BEN.id);
+    assert.equal(count("trip_bot.reply_window_hit"), 1);
+    assert.ok(
+      b.text.startsWith(`[recent exchange in this group: Ann asked you: "${CAFE_QUESTION}" — you answered: "${CAFE_REPLY}"]\n\n`),
+      b.text,
+    );
+    assert.ok(b.text.includes(windowAnswerMark()), "not addressed by name: the companion may stay silent");
+    assert.ok(b.text.endsWith("yes, still here"));
+    assert.equal(count("trip_bot.group_exchange_carried"), 1);
+    assert.equal((await companion.say("Lovely, then the bakery on the square, two minutes away.", { reply_to: b.message_id })).success, true);
+
+    // Cleo quotes the companion's own message with a fragment: the quote line, and the exchanges of both before her.
+    mark = companion.inbound.length;
+    await type(CLEO, "same here", { replyToMessageId: 5, replyToText: CAFE_REPLY });
+    const [c1] = inboundAfter(mark);
+    assert.ok(c1, "Cleo's quoted fragment reached the companion");
+    assert.ok(c1.text.includes(`[replying to your message: "${CAFE_REPLY}"]\nsame here`), c1.text);
+    assert.ok(c1.text.includes(`Ann asked you: "${CAFE_QUESTION}"`));
+    assert.ok(c1.text.includes('Ben asked you: "yes, still here"'));
+    assert.ok(c1.text.includes("[addressed to you directly"), "a reply to the companion is addressed");
+    assert.equal((await companion.say("Sure. What should I tell Ann?", { reply_to: c1.message_id })).success, true);
+
+    // "tell Ann": Cleo is in conversation now; the same exchange rides on her second turn, and her own is not handed back.
+    mark = companion.inbound.length;
+    await type(CLEO, "tell Ann");
+    const [c2] = inboundAfter(mark);
+    assert.ok(c2, "Cleo is heard without the name");
+    assert.ok(c2.text.includes(`Ann asked you: "${CAFE_QUESTION}"`), c2.text);
+    assert.ok(!c2.text.includes("Cleo asked you"));
+
+    // Nothing of the text was logged.
+    for (const line of logs) assert.ok(!line.includes("cafe") && !line.includes("market square") && !line.includes("bakery"), `a log line carries text: ${line}`);
+  });
+
+  test("13. chatter caught by the window is still forwarded, marked so the companion may stay silent, and a silence is dropped without recording an exchange", async () => {
+    let mark = companion.inbound.length;
+    await type(ANN, "Liv, what is the plan for tomorrow?");
+    const [a] = inboundAfter(mark);
+    await companion.say("Tomorrow is the Eguisheim day. Shall I book the 10:00 train? 🙂", { reply_to: a.message_id });
+    assert.equal(count("relay.reply_window_opened"), 1, "a question followed by an emoji opens the window");
+    mark = companion.inbound.length;
+    await type(BEN, "who has the car keys");
+    const [b] = inboundAfter(mark);
+    assert.ok(b, "forwarded: the relay cannot tell chatter from an answer");
+    assert.ok(b.text.includes(windowAnswerMark()) && b.text.includes(SILENCE_SENTINEL));
+    const before = (await sent()).length;
+    assert.equal((await companion.say(SILENCE_SENTINEL, { reply_to: b.message_id })).success, true);
+    assert.equal((await sent()).length, before, "the silence reached nobody");
+    // The silenced turn made no exchange: Cleo's turn carries Ann's, never Ben's.
+    mark = companion.inbound.length;
+    await type(CLEO, "Liv, and the day after?");
+    const [c] = inboundAfter(mark);
+    assert.ok(c.text.includes('Ann asked you: "Liv, what is the plan for tomorrow?"'), c.text);
+    assert.ok(!c.text.includes("who has the car keys"), "a silenced turn's words are not carried");
   });
 });

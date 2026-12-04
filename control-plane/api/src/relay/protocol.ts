@@ -288,22 +288,53 @@ function statesExpectsReply(metadata: unknown): boolean {
  * only fills a silence, and disappears on its own the day the other half
  * lands.
  *
- * The test is deliberately the strongest available signal rather than the most
- * general one: the message's last non-space character is a question mark, in
- * any of the scripts this product speaks. A false positive costs exactly one
- * unwanted reply, because the window is one-shot and expires in 150s — but a
- * loose rule would make a chatty assistant capture the family's next sentence
- * every time, which is the behaviour addressing.ts exists to prevent.
+ * The test is deliberately narrow rather than general, so a chatty assistant
+ * does not capture the family's next sentence every time (the behaviour
+ * addressing.ts exists to prevent). It reads two shapes, in any of the scripts
+ * this product speaks:
+ *
+ *   (a) the message ENDS with a question mark, followed by nothing but emoji,
+ *       symbols, whitespace or invisible direction marks
+ *       ("Are you at the market now? 🙂"); and
+ *   (b) a question mark ENDS A SENTENCE anywhere in the LAST paragraph, and is
+ *       not inside a URL ("...or have you moved on? I will suggest something close by.").
+ *
+ * (b) and the emoji half of (a) exist because of 2026-12-04, in a family group:
+ * the companion answered a member with a question in the MIDDLE of its reply,
+ * the old last-character rule saw a full stop, no window opened, and the next
+ * member's one-word answer was judged alone, as a bare fragment, and dropped.
+ * A question in an EARLIER paragraph is not read: the last thing the assistant
+ * said was not a question.
+ *
+ * A false positive costs one captured message, not one unwanted reply: the
+ * window is one-shot and expires in 150s, and the turn it admits is forwarded
+ * WITHOUT the "addressed to you directly" mark and with the "may stay silent"
+ * fence (companion-gate.ts), so the companion can answer it with the silence
+ * sentinel and the connector drops it.
  */
 export function looksLikeAQuestion(content: string): boolean {
   const trimmed = content.trimEnd();
   if (!trimmed) return false;
-  // "?" Latin/Hebrew, "؟" Arabic, "？" full-width. Hebrew writes "?" but the
-  // sentence runs right-to-left, so a trailing marker may sit after an
-  // invisible direction mark.
-  const last = trimmed.replace(/[\u200e\u200f\u202a-\u202e"'\u201d\u2019)\]]+$/u, "").slice(-1);
-  return last === "?" || last === "\u061f" || last === "\uff1f";
+  // (a) "?" Latin/Hebrew, U+061F Arabic, U+FF1F full-width. Hebrew writes "?" but the sentence runs right-to-left, so a trailing
+  // marker may sit after an invisible direction mark; a chat message ends in an emoji as often as in a full stop.
+  const last = trimmed.replace(TRAILING_AFTER_THE_MARK, "").slice(-1);
+  if (last === "?" || last === "\u061f" || last === "\uff1f") return true;
+  // (b) the last paragraph only, with links taken out first: "menu?day=1" is a query string, not a question.
+  const paragraphs = trimmed.split(/\n[ \t\u200e\u200f]*\n/u);
+  const lastParagraph = (paragraphs[paragraphs.length - 1] ?? "").replace(/(?:https?:\/\/|www\.)\S+/giu, " ");
+  return SENTENCE_ENDING_QUESTION_MARK.test(lastParagraph);
 }
+
+/**
+ * What may stand after a question mark without hiding it: whitespace, invisible direction marks, closing quotes and brackets,
+ * and emoji (with their skin-tone modifiers, variation selectors, joiners and flags) and other symbols. Two literals, not one
+ * string built into two regexes: a regex written as a literal can be read.
+ */
+const TRAILING_AFTER_THE_MARK =
+  /[\s\u200e\u200f\u202a-\u202e\u2066-\u2069"'\u201d\u2019)\]\u200d\ufe0e\ufe0f\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\p{So}\p{Sk}]+$/u;
+/** A question mark, then only what may follow one, then a space or the end of the paragraph: the mark ended a sentence. */
+const SENTENCE_ENDING_QUESTION_MARK =
+  /[?\u061f\uff1f][\s\u200e\u200f\u202a-\u202e\u2066-\u2069"'\u201d\u2019)\]\u200d\ufe0e\ufe0f\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\p{So}\p{Sk}]*(?:\s|$)/u;
 
 /**
  * Narrows a decoded frame to a known outbound action.

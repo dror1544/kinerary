@@ -12,7 +12,7 @@ import { GroupContext } from "../src/relay/group-context.js";
 import { TripMoments } from "../src/relay/trip-moments.js";
 import { fetchWhatsAppPhoto } from "../src/relay/whatsapp/photo-fetch.js";
 import { buildJudgePrompt } from "../src/relay/group-judge.js";
-import { SILENCE_SENTINEL, addressedMark, whatsappMark } from "../src/relay/stay-silent.js";
+import { SILENCE_SENTINEL, addressedMark, whatsappMark, windowAnswerMark } from "../src/relay/stay-silent.js";
 import { DEFAULT_STRINGS } from "../src/relay/dispatch.js";
 import { WHATSAPP_WIRE_PLATFORM, rewriteMentions, whatsappSenderName } from "../src/relay/whatsapp/poller.js";
 import { WhatsAppConfigError, whatsappRuntimeConfig } from "../src/relay/whatsapp/runtime.js";
@@ -134,12 +134,12 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
   after(async () => { await pool?.end(); });
 
   /** One relay and one trip's gateway per test. */
-  async function scene(options: { switchOn?: boolean; whatsappClient?: boolean; moments?: RelayOptions["moments"] } = {}) {
+  async function scene(options: { switchOn?: boolean; whatsappClient?: boolean; moments?: RelayOptions["moments"]; replyWindow?: boolean } = {}) {
     // The fixture chats are the same in every test: each test starts with none of them bound.
     await pool.query("UPDATE control_plane.telegram_chat_bindings SET closed_at = now(), closed_reason = 'test_reset', transport_address = NULL, phone_last4 = NULL WHERE closed_at IS NULL");
     await pool.query("DELETE FROM control_plane.trip_person_links WHERE platform = 'whatsapp'");
     await pool.query("DELETE FROM control_plane.chat_binding_codes");
-    const relay = await startRelay(pool, { ...(options.whatsappClient === false ? { whatsappClient: false } : {}), ...(options.moments ? { moments: options.moments } : {}) });
+    const relay = await startRelay(pool, { ...(options.whatsappClient === false ? { whatsappClient: false } : {}), ...(options.moments ? { moments: options.moments } : {}), ...(options.replyWindow ? { replyWindow: true } : {}) });
     const trip = await waTrip(pool, options.switchOn === false ? { switchOn: false } : {});
     const gateway = await dialGateway(relay.connector.address!, trip.profile);
     await waitFor(() => relay.connector.canReachProfile(trip.profile), 3000, "gateway connected");
@@ -221,6 +221,67 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
       const text = (frame!.event as { text: string }).text;
       assert.ok(text.endsWith("Liv can you ask someone and someone about dinner?"), text);
       assert.ok(!/[0-9]{7,}/.test(text), "no id or number in the text");
+    } finally { await done(); }
+  });
+
+  test("a pending question in a family group (2026-12-04): a question mid-reply opens the window; another member's fragment and a third member's quote reach the companion with what they answer; a DM's words never ride along", async () => {
+    const { relay, trip, gateway, done } = await scene({ replyWindow: true });
+    try {
+      await bindGroup(pool, trip, NEW_GROUP);
+      await bindPrivate(pool, trip, ALICE);
+      const REPLY = "Happy to help ☕ Are you still near the market square, or have you moved on? I will suggest something close to where you are.";
+      const ASK = "Liv, can you suggest a quiet cafe for lunch?";
+
+      // A private chat of Carol's, first: what she tells the companion there must never reach the group.
+      await bindPrivate(pool, trip, CAROL);
+      relay.fake.control.message({ chatId: CAROL, senderId: CAROL, senderName: "Carol", text: "private: my pills are at 8pm", messageId: "WADM2" });
+      const [dm] = await waitFor(() => gateway.inbound().length >= 1 && gateway.inbound(), 6000, "the DM turn");
+      await gateway.act({ op: "send", chat_id: alias.private(CAROL), content: "Noted, 8pm. Shall I remind you? 🙂", reply_to: (dm!.event as { message_id: string }).message_id });
+
+      // Alice asks by name; the companion's reply carries a question in the middle.
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: ALICE, senderName: "Alice", text: ASK, messageId: "WAP1" });
+      const [, a] = await waitFor(() => gateway.inbound().length >= 2 && gateway.inbound(), 6000, "Alice's turn");
+      assert.equal((a!.event as { message_id: string }).message_id, "WAP1");
+      const sentA = await gateway.act({ op: "send", chat_id: alias.group(NEW_GROUP), content: REPLY, reply_to: "WAP1" });
+      assert.equal(sentA.success, true);
+      await relay.until("relay.reply_window_opened");
+
+      // Bob, not Alice, answers with a bare fragment.
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: BOB, senderName: "Bob", text: "yes, still here", messageId: "WAP2" });
+      const [, , b] = await waitFor(() => gateway.inbound().length >= 3 && gateway.inbound(), 6000, "Bob's fragment");
+      const bText = (b!.event as { text: string }).text;
+      assert.equal(relay.judge.inputs.length, 0, "the window took it: the judge was never asked about a bare fragment");
+      assert.ok(bText.startsWith(`[recent exchange in this group: Alice asked you: "${ASK}" — you answered: "${REPLY}"]\n\n`), bText);
+      assert.ok(bText.includes(windowAnswerMark()) && bText.includes(SILENCE_SENTINEL), "not addressed by name: the companion may stay silent");
+      assert.ok(bText.endsWith("yes, still here"));
+      const sentB = await gateway.act({ op: "send", chat_id: alias.group(NEW_GROUP), content: "Lovely, then the bakery on the square.", reply_to: "WAP2" });
+      assert.equal(sentB.success, true);
+
+      // Carol quotes the companion's message with a fragment.
+      const companionMessageId = String(sentA.message_id);
+      relay.fake.control.message({
+        chatId: NEW_GROUP, senderId: CAROL, senderName: "Carol", text: "same here", messageId: "WAP3",
+        quotedMessageId: companionMessageId, quotedParticipant: FAKE_OWN.lid, quotedText: REPLY,
+      });
+      const [, , , c1] = await waitFor(() => gateway.inbound().length >= 4 && gateway.inbound(), 6000, "Carol's quoted fragment");
+      const c1Text = (c1!.event as { text: string }).text;
+      assert.ok(c1Text.includes(`[replying to your message: "${REPLY}"]\nsame here`), c1Text);
+      assert.ok(c1Text.includes(`Alice asked you: "${ASK}"`) && c1Text.includes('Bob asked you: "yes, still here"'), c1Text);
+      assert.ok(c1Text.includes(addressedMark(undefined, "whatsapp")), "a reply to the companion is addressed");
+      await gateway.act({ op: "send", chat_id: alias.group(NEW_GROUP), content: "Sure. What should I tell Alice?", reply_to: "WAP3" });
+
+      // "tell Alice": the exchange rides on her second turn too.
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: CAROL, senderName: "Carol", text: "tell Alice", messageId: "WAP4" });
+      const [, , , , c2] = await waitFor(() => gateway.inbound().length >= 5 && gateway.inbound(), 6000, "Carol's second turn");
+      const c2Text = (c2!.event as { text: string }).text;
+      assert.ok(c2Text.includes(`Alice asked you: "${ASK}"`), c2Text);
+      console.log(`EVIDENCE pending question, frame to the gateway for the member who answered a fragment: ${JSON.stringify(b)}`);
+      console.log(`EVIDENCE pending question, frame for the member who quoted the companion's message: ${JSON.stringify(c1)}`);
+      for (const turn of [bText, c1Text, c2Text]) {
+        assert.ok(!turn.includes("pills") && !turn.includes("remind you"), "what Carol said in her private chat never reaches the group's turns");
+        assert.ok(!/[0-9]{9,}/.test(turn), "no id or number rides along");
+      }
+      assert.ok(!relay.lines.some((l) => l.includes("cafe") || l.includes("pills")), "no log line carries the words");
     } finally { await done(); }
   });
 

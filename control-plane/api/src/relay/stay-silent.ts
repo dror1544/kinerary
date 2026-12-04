@@ -25,7 +25,7 @@ export const SILENCE_SENTINEL = "[[KINERARY_STAY_SILENT]]";
 /**
  * The line prefixed to a message admitted ONLY by the conversation window. A
  * message that named the assistant, @mentioned it, replied to it or answered
- * its "?" never gets this mark: a name, @mention or reply gets `addressedMark`, an answer to its "?" gets none.
+ * its "?" never gets this mark: a name, @mention or reply gets `addressedMark`, an answer to its "?" gets `windowAnswerMark`.
  */
 export function conversationMark(): string {
   return (
@@ -98,6 +98,24 @@ export function addressedMark(botUsername?: string, platform: "telegram" | "what
  */
 export function whatsappMark(): string {
   return `[this chat is on WhatsApp: answer in plain text, with no Markdown headings, tables or links in brackets]`;
+}
+
+/**
+ * The line prefixed to a GROUP message that took the one-shot "?" window: the assistant's last message asked something, and
+ * this is the next message in the chat, from whoever sent it. It may be the answer - and then the companion answers it - or it
+ * may be the family talking among themselves, which the window cannot tell; the companion can, and may say nothing.
+ *
+ * Until 2026-12-04 these turns went unmarked, on the reasoning that an answer to the assistant's own question is addressed to it.
+ * That held while the window opened only on a message ENDING in a question mark. Since it also opens on a question in the
+ * middle of a reply, and on one followed by an emoji, a false positive is likelier, and the cost of one must be a silent
+ * sentinel and not a reply nobody wanted. Starts with `[not addressed to you by name`, the prefix the companion's SOUL already
+ * knows for "reached you only because the conversation was open: answer only if it is meant for you".
+ */
+export function windowAnswerMark(): string {
+  return (
+    `[not addressed to you by name — sent right after a question of yours, so it may be the answer to it; ` +
+    `if it is, answer it, otherwise reply with exactly ${SILENCE_SENTINEL} and nothing else]`
+  );
 }
 
 /**

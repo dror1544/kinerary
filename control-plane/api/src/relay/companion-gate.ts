@@ -44,11 +44,12 @@ import { structuredLog } from "../redaction.js";
 import { isAddressedToAssistant } from "./addressing.js";
 import { SESSION_RESET_WIRE_TEXT } from "./start-fresh.js";
 import type { GroupContext } from "./group-context.js";
+import { exchangeBlock, quoteLine, type GroupExchanges } from "./group-exchange.js";
 import type { GroupJudge, JudgeOutcome } from "./group-judge.js";
 import { MEDIA_MAX_BYTES, type MediaKind } from "./media-store.js";
 import type { AttachmentRef, HeldAttachment, PendingAttachments } from "./pending-attachments.js";
 import { looksLikeAQuestion, type ChatType, type WireMessageEvent } from "./protocol.js";
-import { addressedMark, conversationMark, reactionAnswerMark, whatsappMark } from "./stay-silent.js";
+import { addressedMark, conversationMark, reactionAnswerMark, whatsappMark, windowAnswerMark } from "./stay-silent.js";
 
 export type { AttachmentRef, HeldAttachment };
 
@@ -85,8 +86,10 @@ export interface InboundTurn {
   isReplyToAssistant: boolean;
   /** A replied-to document joins only for the same sender. */
   repliedToSenderId?: string;
-  /** For the reaction-answers-question rule. */
+  /** For the reaction-answers-question rule, and quoted ahead of the words that reply to it. */
   repliedToText?: string;
+  /** Who wrote the message replied to, by name, when the platform says; the gate also asks the trip's own record by `repliedToSenderId`. */
+  repliedToSenderName?: string;
   /** S1: today's attachment reference (with `fileId`). S3 changes the shape. */
   attachment: AttachmentRef | null;
   /** The attachment of the message replied to, with that message's caption. */
@@ -223,6 +226,11 @@ export interface GateDeps<Extra = never> {
   pendingAttachments?: PendingAttachments;
   /** What the family said while nobody addressed the assistant. */
   groupContext?: GroupContext;
+  /**
+   * What was asked of the companion in this group and what it answered (group-exchange.ts), carried to the next member who talks
+   * to it. The connector fills in the answers. Absent - the default - nothing is recorded or carried.
+   */
+  groupExchanges?: GroupExchanges;
   /** Photos from the trip's group, saved to the album and drafted into moments. Absent: nothing of it happens. */
   moments?: MomentsPort;
   groupJudge?: GroupJudge;
@@ -276,6 +284,8 @@ async function eventTurn<Extra>(
     return { kind: "drop", reason: "ROUTE_MISMATCH" };
   }
   const chatId = turn.chatId;
+  // The member's own words, before any block or mark of the gate's is put on them: what the exchange memory records.
+  const ownWords = outcome.event.text;
   // A request to start fresh is a COMMAND for the gateway, and Hermes reads a command only at the very start of the text:
   // every mark, overheard block or file this gate adds below would turn it into a sentence the model answers while the
   // conversation goes on. The platform loop has already decided it is for the assistant; nothing here may touch it.
@@ -549,9 +559,15 @@ async function eventTurn<Extra>(
   // The judge's yes is marked the same way, for the same reason: the companion
   // is told it was not addressed by name and may stay silent (the second guard
   // against a wrong yes).
+  // The message this one REPLIES TO, quoted ahead of the words (innermost, so every mark keeps its place at the front). Nothing of
+  // it reached the companion before: the quoted text was read only by the gate's own checks, and the companion's session for
+  // THIS sender may never have seen the message being replied to (sessions are per sender). After the judge and the address
+  // checks on purpose: what the quote says must never decide whether the turn is for the assistant, nor reach the judge's prompt.
+  const quote = await quoteLineFor(turn, outcome.route.tripId, deps);
+  if (quote) outcome.event.text = `${quote}\n${outcome.event.text}`.trimEnd();
   // WhatsApp only (S3, spec Behaviour 8): a forwarded turn that the WhatsApp addressed mark below will not carry (a
   // private turn; a group turn let in by a window or the judge) says it is on WhatsApp and to answer in plain text.
-  // Innermost, so the conversation and reaction marks keep their place at the front. Absent wording: nothing changes.
+  // Innermost after the quote, so the conversation and reaction marks keep their place at the front. Absent wording: nothing changes.
   if (deps.platformWording === "whatsapp" && !(inGroup && explicitHere)) {
     outcome.event.text = `${whatsappMark()}\n\n${outcome.event.text}`.trimEnd();
   }
@@ -565,8 +581,7 @@ async function eventTurn<Extra>(
   // silence sentinel, twice. Said as a fenced line on the text (the only field
   // that reaches the model), carrying the bot's handle so the companion learns
   // it, and ordered exactly like the conversation mark. The "?" window is NOT
-  // explicit - the next message after a question may be anyone's remark - so it
-  // keeps today's unmarked form. A DM is addressed by construction, never marked.
+  // explicit - the next message after a question may be anyone's remark - so it gets the window-answer mark instead (stay-silent.ts, 2026-12-04; before that it was unmarked). A DM is addressed by construction, never marked.
   const explicit = inGroup && explicitHere;
   if (explicit) {
     const mark = deps.platformWording === "whatsapp" ? addressedMark(undefined, "whatsapp")
@@ -577,6 +592,10 @@ async function eventTurn<Extra>(
     // A reaction that took the "?" window: not addressed by name, so a silence
     // is allowed, but it is told what the bare emoji answers.
     outcome.event.text = `${reactionAnswerMark()}\n\n${outcome.event.text}`.trimEnd();
+  } else if (inGroup && capturedAsReply) {
+    // Any other message that took the "?" window: it may be the answer, or the family talking among themselves (the window
+    // opens on a question anywhere in the assistant's last paragraph). Marked, so a wrong capture costs a silent sentinel.
+    outcome.event.text = `${windowAnswerMark()}\n\n${outcome.event.text}`.trimEnd();
   }
 
   // The turns this message is a reply INTO. Prefixed onto the text rather
@@ -586,6 +605,25 @@ async function eventTurn<Extra>(
   // overheard so it reads as background, never as something said to the
   // assistant or asked of it. Empty when there is nothing to carry, so a
   // quiet group's turns look exactly as they did before.
+  // What another member just asked the companion and what it answered (group-exchange.ts): this member's own session never saw
+  // it. A group on a platform with per-sender sessions only; a DM neither records nor reads. Put on BEFORE the overheard block,
+  // so that block still leads, and a block of its own - that one is what the family said, this is what the companion was asked.
+  const exchangesHere = deps.groupExchanges !== undefined && inGroup && (turn.platform === "telegram" || turn.platform === "whatsapp");
+  if (exchangesHere) {
+    const carried = deps.groupExchanges!.recent(chatId, routedTripId, senderId);
+    if (carried.length) {
+      outcome.event.text = `${exchangeBlock(carried)}\n\n${outcome.event.text}`;
+      // Counts only: never the words, never who.
+      log(structuredLog("info", "trip_bot.group_exchange_carried", { exchanges: carried.length }));
+    }
+    // This turn is now one the companion will answer: remember it, for the members who come after.
+    deps.groupExchanges!.asked(chatId, routedTripId, {
+      messageId: outcome.event.message_id,
+      senderId,
+      sender: outcome.event.source.user_name,
+      text: ownWords,
+    });
+  }
   if (deps.groupContext && outcome.event.source.chat_type !== "dm") {
     const overheard = deps.groupContext.take(chatId);
     if (overheard.length) {
@@ -615,6 +653,27 @@ async function eventTurn<Extra>(
       documents: (forwarded.media ?? []).filter((m) => m.kind === "document").length,
     }))),
   };
+}
+
+/**
+ * The line that quotes the message this turn replies to, or null: `[replying to your message: "…"]` when it is the assistant's,
+ * `[replying to Maya: "…"]` when the trip (or the platform) names who wrote it, `[replying to an earlier message: "…"]` otherwise.
+ * Bounded, one line, no brackets inside (group-exchange.ts `carriedText`), and null for text that carries a chat-binding code -
+ * whichever platform's loop built the turn, so the filter does not rest on that loop having applied its own.
+ */
+async function quoteLineFor<Extra>(turn: InboundTurn, tripId: string, deps: GateDeps<Extra>): Promise<string | null> {
+  const quoted = turn.repliedToText;
+  if (!quoted || !quoted.trim()) return null;
+  if (turn.isReplyToAssistant) return quoteLine(quoted, "assistant");
+  let name: string | null = turn.repliedToSenderName ?? null;
+  if (turn.repliedToSenderId) {
+    try {
+      name = (await deps.resolvePerson(tripId, turn.repliedToSenderId))?.displayName ?? name;
+    } catch {
+      // A lookup that fails costs the name, not the quote.
+    }
+  }
+  return quoteLine(quoted, { name });
 }
 
 /**

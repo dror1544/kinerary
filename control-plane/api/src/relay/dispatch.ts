@@ -107,6 +107,7 @@ import {
 } from "./normalize.js";
 import type { PendingAttachments } from "./pending-attachments.js";
 import type { GroupContext } from "./group-context.js";
+import type { GroupExchanges } from "./group-exchange.js";
 import { getSessionForChat, setFinishRequestedForChat, type SessionView } from "../interview.js";
 import { organizerDocumentRoute } from "../document-correction.js";
 import { visionProcessingConfig } from "../document-vision.js";
@@ -434,6 +435,11 @@ export interface DispatchOptions {
    * 2026-09-20.
    */
   groupContext?: GroupContext;
+  /**
+   * What was asked of the companion in a group and what it answered, carried to the next member who talks to it
+   * (group-exchange.ts). The connector's own store, handed on by the poller. Absent, nothing is recorded or carried.
+   */
+  groupExchanges?: GroupExchanges;
   /**
    * Trip photos and moments (trip-moments.ts): the group's photos saved to the album, saves on request, the moment turn.
    * Absent - the default - nothing of it happens and every turn is what it was before. Owned by the poller, like the stores above.
@@ -1080,6 +1086,7 @@ export async function dispatchUpdate(
       // binding, so binding it to another trip is not a "move", yet the relay still holds the old trip's context
       // for it (up to ~15 minutes of overheard messages and held attachments). A re-bind to the SAME trip keeps it.
       options.groupContext?.clear(chatId);
+      options.groupExchanges?.clear(chatId);
       options.pendingAttachments?.clearChat(chatId);
       options.moments?.clearChat(chatId);
     }
@@ -1654,6 +1661,7 @@ function telegramTurn(message: TelegramMessage, chatId: string, botIdentity: Bot
     isReplyToAssistant: repliesToAssistant(message, botIdentity),
     ...(repliedTo?.from?.id !== undefined ? { repliedToSenderId: String(repliedTo.from.id) } : {}),
     ...(repliedToText ? { repliedToText } : {}),
+    ...(repliedTo?.from && displayName(repliedTo.from) ? { repliedToSenderName: displayName(repliedTo.from)! } : {}),
     attachment: describeAttachment(message),
     repliedToAttachment: repliedAttachment
       ? { ...repliedAttachment, ...(repliedTo?.caption ? { caption: repliedTo.caption } : {}) }
@@ -1739,6 +1747,7 @@ function telegramGateDeps(
     ...(options.media ? rehostDeps(options.media) : {}),
     ...(options.pendingAttachments ? { pendingAttachments: options.pendingAttachments } : {}),
     ...(options.groupContext ? { groupContext: options.groupContext } : {}),
+    ...(options.groupExchanges ? { groupExchanges: options.groupExchanges } : {}),
     ...(options.moments ? { moments: options.moments } : {}),
     ...(options.groupJudge ? { groupJudge: options.groupJudge } : {}),
     ...(options.deferJudge ? { deferJudge: true } : {}),
