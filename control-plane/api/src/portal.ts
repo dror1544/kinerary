@@ -19,6 +19,7 @@ import { removeMember } from "./member-removal.js";
 import { issueChatBindingCode, listWhatsAppConnections, removeWhatsAppConnection, tripEntitlement, WHATSAPP_SWITCH } from "./chat-binding-codes.js";
 import { featureEnabled } from "./feature-switches.js";
 import { groupAddUrl } from "./companion-intro.js";
+import { readCompanionStatus, unreadableCompanionStatus, type CompanionStatus } from "./companion-status.js";
 import { getRenamePolicy, isRenamePolicy, parseAssistantNames, setAssistantNames, setRenamePolicy, type RenamePolicy } from "./assistant-names.js";
 import { groupProactiveLevel, setGroupProactiveLevel, type ProactiveLevel } from "./chat-router.js";
 import { leaveClosedTelegramGroup, listTelegramGroups, ownerHasLiveTelegramLink, removeTelegramGroup } from "./telegram-group-codes.js";
@@ -620,6 +621,8 @@ async function fetchTripCoverSource(deps: PortalDependencies, tripId: string): P
 // What is read here is what those functions do not give: which groups the trip has (a chat id is needed to call them). Chat ids stay
 // in this section; a response carries counts and levels only. The level the companion ACTS on is `groupProactiveLevel`'s answer
 // (it knows the trip's reply-capture opt-out), never a rule re-derived here.
+//   status  Is it working? (x-dashboard-people-and-status P1) Read-only, from the worker's and the relay's records, in companion-status.ts:
+//          literal sentences and an `asOf`, never a profile, reason code, failure count or host. Same viewers as the rest of this route.
 type CompanionLevel = ProactiveLevel | "mixed" | null;
 interface CompanionSettings {
   /** The first of the trip's assistant names: the one the companion introduces itself with. Null when the trip has none. */
@@ -635,6 +638,8 @@ interface CompanionSettings {
   renamePolicy: RenamePolicy;
   /** The same groups, by app. A count, never a chat id. */
   platforms: { telegram: number; whatsapp: number };
+  /** Is it working? (x-dashboard-people-and-status P1) Read from this database only, as of a time; see companion-status.ts. */
+  status: CompanionStatus;
 }
 const COMPANION_NO_GROUPS = "There is no group yet. Add the companion to a Telegram or WhatsApp group first, then you can choose how it behaves there.";
 const COMPANION_INVALID_LEVEL = "Choose one of the three: waits to be called, follows the chat, or joins in.";
@@ -683,7 +688,13 @@ async function readCompanionSettings(db: pg.Pool, tripId: string): Promise<Compa
   const acting = await Promise.all(groups.map((group) => groupProactiveLevel(db, group.chatId)));
   const platforms = { telegram: groups.filter((group) => group.platform === "telegram").length, whatsapp: groups.filter((group) => group.platform === "whatsapp").length };
   const renamePolicy = await getRenamePolicy(db, tripId);
-  return { name: names[0] ?? null, names, level: oneOrMixed(groups.map((group) => group.level)), effectiveLevel: oneOrMixed(acting), groups: groups.length, platforms, renamePolicy };
+  // The status is extra to the settings: a failed read (a table the role cannot see, a timeout) must not take the name and level with it, nor
+  // fail a PUT whose write has landed. It then reads "unavailable"; the log line carries the error class only, never a row.
+  const status = await readCompanionStatus(db, tripId).catch((error: unknown) => {
+    process.stderr.write(`companion_status.read_failed error=${error instanceof Error ? error.name : "unknown"} effect=the status reads as unavailable\n`);
+    return unreadableCompanionStatus();
+  });
+  return { name: names[0] ?? null, names, level: oneOrMixed(groups.map((group) => group.level)), effectiveLevel: oneOrMixed(acting), groups: groups.length, platforms, renamePolicy, status };
 }
 
 /** Validates a rename from the dashboard: a string, "Lumi / לומי" style. One plain sentence per refusal, never a code. */

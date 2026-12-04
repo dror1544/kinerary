@@ -12,7 +12,7 @@ import { SecondaryOrganizersPanel } from "../SecondaryOrganizersPanel";
 import { TripPhotoLibrary } from "../TripPhotoLibrary";
 import { TripTelegramCard } from "../TripTelegram";
 import { TripWhatsApp } from "../TripWhatsApp";
-import { COMPANION_KEY, CompanionPanel, companionState } from "./CompanionPanel";
+import { COMPANION_KEY, CompanionPanel, companionState, companionStatusPill } from "./CompanionPanel";
 import { EditTripPanel } from "./EditTripPanel";
 import { dateRange, humanize, setupIsComplete, tripStage } from "./trip-stage";
 import { publicAddress, TripAddress, useTripCover } from "./TripCover";
@@ -82,7 +82,12 @@ export function TripPageV2({ trip, scoped, setup, people }: { trip: TripSummary;
     else if (!companion.data) companionTile = <ServiceTile mark={mark} name="Companion" line="Could not load" state="attention" onOpen={openPanel("companion")} />;
     else {
       const named = companion.data.name ?? "Not named yet";
-      companionTile = <ServiceTile mark={mark} name="Companion" line={`${named} · ${companionState(companion.data)}`} state="plain" onOpen={openPanel("companion")} />;
+      // With a status the tile says whether the companion is working, with a pill whose word carries the state; a control plane that
+      // predates it answers without one, and the tile keeps the name and group behaviour it had.
+      const pill = companion.data.status ? companionStatusPill(companion.data.status) : null;
+      companionTile = pill && companion.data.status
+        ? <ServiceTile mark={mark} name="Companion" line={companion.data.status.line} state={pill.state} label={pill.label} onOpen={openPanel("companion")} />
+        : <ServiceTile mark={mark} name="Companion" line={`${named} · ${companionState(companion.data)}`} state="plain" onOpen={openPanel("companion")} />;
     }
   }
 

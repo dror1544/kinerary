@@ -774,6 +774,18 @@ button.service-tile:hover { border-color: rgba(16, 38, 58, .3); box-shadow: 0 6p
 .v2-companion-avatar-mark { display: flex; align-items: center; justify-content: center; flex: none; width: 56px; height: 56px; border-radius: 50%; border: 2px dashed #b8c2c9; background: #f3f1ed; color: #566672; }
 .v2-companion-avatar-text { display: grid; gap: 2px; font-size: 14px; color: #566672; }
 .v2-companion-avatar-text strong { color: var(--ink); }
+/* The Companion panel's status block: the state in words with its pill, then three rows. The mark is a shape AND a word, never a colour alone. */
+.v2-companion-status { display: grid; gap: 12px; min-width: 0; }
+.v2-companion-status-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.v2-companion-status-head strong { overflow-wrap: anywhere; }
+.v2-companion-status-rows { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
+.v2-companion-status-row { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 4px 10px; align-items: start; min-width: 0; }
+.v2-companion-status-row > svg { margin-top: 2px; }
+.v2-companion-status-row-ok > svg { color: #146c3c; }
+.v2-companion-status-row-warn > svg { color: #8a4a06; }
+.v2-companion-status-row-unknown > svg { color: #566672; }
+.v2-companion-status-text { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.v2-companion-status-todo { color: #7d351d; }
 .v2-companion-field, .v2-companion-level { display: grid; gap: 10px; min-width: 0; }
 .v2-companion-field input { width: 100%; min-height: 44px; padding: 0 12px; border: 1px solid #b8c2c9; border-radius: 10px; font: inherit; color: var(--ink); background: #fff; }
 .v2-companion-field .button { justify-self: start; min-height: 44px; }
