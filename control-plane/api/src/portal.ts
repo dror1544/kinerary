@@ -690,7 +690,11 @@ async function readCompanionSettings(db: pg.Pool, tripId: string): Promise<Compa
   const renamePolicy = await getRenamePolicy(db, tripId);
   // The status is extra to the settings: a failed read (a table the role cannot see, a timeout) must not take the name and level with it, nor
   // fail a PUT whose write has landed. It then reads "unavailable"; the log line carries the error class only, never a row.
-  const status = await readCompanionStatus(db, tripId).catch((error: unknown) => {
+  const status = await Promise.race([
+    readCompanionStatus(db, tripId),
+    // A read blocked on a lock must not hold the response: after 3 s the status reads as unavailable.
+    new Promise<never>((_, reject) => { setTimeout(() => reject(Object.assign(new Error("timeout"), { name: "StatusReadTimeout" })), 3000).unref(); }),
+  ]).catch((error: unknown) => {
     process.stderr.write(`companion_status.read_failed error=${error instanceof Error ? error.name : "unknown"} effect=the status reads as unavailable\n`);
     return unreadableCompanionStatus();
   });
