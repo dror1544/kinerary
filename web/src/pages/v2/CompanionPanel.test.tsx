@@ -407,6 +407,13 @@ describe("the Companion status", () => {
   const withStatus = (state: string, line: string, marks: Mark[] = ["ok", "ok", "ok"], todo: string | null = null): Companion =>
     ({ ...lumi, status: { state, line, asOf: "2026-12-04T10:51:00.000Z", rows: rows(marks, todo) } });
 
+  it("an unknown status leaves the tile on its name and group line, with no pill", async () => {
+    mount({ companion: withStatus("unknown", "Status unavailable") });
+    const tile = await screen.findByRole("button", { name: /^Companion/ });
+    expect(tile).not.toHaveTextContent("Status unavailable");
+    expect(tile.querySelector(".state-pill")?.textContent).not.toBe("Unknown");
+  });
+
   it.each([
     ["online", "Online · answered 12 min ago", "Online"],
     ["resting", "Resting · wakes when someone writes", "Resting"],
@@ -414,7 +421,6 @@ describe("the Companion status", () => {
     ["chat", "Waiting for the chat app", "Needs a chat"],
     ["trip", "Can't read the trip site", "Can't read trip"],
     ["offline", "Not answering · we're looking into it", "Not answering"],
-    ["unknown", "Status unavailable", "Unknown"],
   ])("the tile for %s says its sentence and carries a pill with a word", async (state, line, word) => {
     mount({ companion: withStatus(state, line) });
     const tile = await screen.findByRole("button", { name: /^Companion/ });

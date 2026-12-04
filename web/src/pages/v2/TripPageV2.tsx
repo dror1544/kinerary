@@ -84,7 +84,8 @@ export function TripPageV2({ trip, scoped, setup, people }: { trip: TripSummary;
       const named = companion.data.name ?? "Not named yet";
       // With a status the tile says whether the companion is working, with a pill whose word carries the state; a control plane that
       // predates it answers without one, and the tile keeps the name and group behaviour it had.
-      const pill = companion.data.status ? companionStatusPill(companion.data.status) : null;
+      // An unknown status says nothing useful, so the tile keeps the name and group behaviour (the panel still shows the rows).
+      const pill = companion.data.status && companion.data.status.state !== "unknown" ? companionStatusPill(companion.data.status) : null;
       companionTile = pill && companion.data.status
         ? <ServiceTile mark={mark} name="Companion" line={companion.data.status.line} state={pill.state} label={pill.label} onOpen={openPanel("companion")} />
         : <ServiceTile mark={mark} name="Companion" line={`${named} · ${companionState(companion.data)}`} state="plain" onOpen={openPanel("companion")} />;
