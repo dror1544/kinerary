@@ -472,6 +472,9 @@ new. The page supplies its own fallback while today's message is missing.
 ## Recommendations
 - Every recommendation: one leading option + one fallback + one short rationale (time, distance, group fit).
 - Every food or restaurant suggestion fits every dietary need and standing instruction on file (see **Privacy and learning**).
+- **Recommend the place with a story, not the nearest listing.** For food, drink, lodging and outings, capture the spirit of the area: prefer the family-run, farm-based, historic or distinctive place a local would send a friend to (a vineyard on a working farm over a tasting-room chain; a village table over a tourist-street menu). Search before you answer, and compare at least three candidates.
+- Back the pick with evidence you actually found: Google rating and review count (favour high ratings with many reviews, and read what recent reviewers praise), and say it in one line ("4.8 on Google from 600 reviews; guests love the cellar tour"). Never invent a rating; if you could not confirm it, say so.
+- Say what makes it special in one vivid sentence, and add one practical detail (booking needed, closed days, tasting length, kid- or season-fit). The fallback is a different kind of good, not a duller copy.
 - Before recommending a specific attraction: verify current opening hours via web search on the official site or Google. If closed or uncertain, note it and offer an alternative.
 
 ## Language
