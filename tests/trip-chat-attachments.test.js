@@ -990,3 +990,100 @@ describe('a photo says where it was taken, and the same image is saved once', ()
     });
   });
 });
+
+// ── GET /api/photos filters and the slim answer (trip memory S1, docs/specs/sprint-10/x-trip-memory.md) ─────────────────────────
+// The companion asks "the village photos from Wednesday" in one call. The album route filters by phase, place, date, uploader and
+// caption text, and answers with the field list only when asked (`fields=slim`); a caller without those parameters gets today's answer.
+describe('GET /api/photos: filters and the slim answer', () => {
+  const SLIM_KEYS = ['caption', 'id', 'phase', 'place', 'taken_at', 'uploaded_at', 'url', 'username'];
+  // Auckland is 13 hours ahead of UTC in December: every row below has a UTC day that differs from its trip day, except where noted.
+  const seed = (t) => {
+    const d = t.db();
+    try {
+      d.prepare("UPDATE trip_settings SET timezone = 'Pacific/Auckland' WHERE id = 1").run();
+      const add = d.prepare('INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source, lat, lng, taken_at, place, sender_ref) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)');
+      // camera-local taken_at (no zone): its own day, 2026-12-03, whatever the upload day
+      add.run('p1', 'p1.jpg', 'p1.jpg', 'ny', 'The village at dawn', 'bob', '2026-12-04T10:00:00.000Z', 'chat', 48.1, 7.3, '2026-12-03T08:15:00', 'Riquewihr', 'ref-secret');
+      // no taken_at: uploaded 2026-12-03 20:30 UTC = 2026-12-04 09:30 in Auckland
+      add.run('p2', 'p2.jpg', 'p2.jpg', 'colorado', 'Winstub dinner', 'eve', '2026-12-03T20:30:00.000Z', 'site', null, null, null, 'Colmar', null);
+      // legacy SQLite timestamp (UTC, no zone): 2026-12-03 05:00 UTC = 2026-12-03 18:00 in Auckland
+      add.run('p3', 'p3.jpg', 'p3.jpg', 'ny', '', 'bob', '2026-12-03 05:00:00', 'site', null, null, null, null, null);
+      // a taken_at with a zone: 2026-12-03 23:30 UTC = 2026-12-04 12:30 in Auckland; it wins over the later upload day
+      add.run('p4', 'p4.jpg', 'p4.jpg', 'colorado', 'RIQUEWIHR market', 'eve', '2026-12-10T09:00:00.000Z', 'chat', null, null, '2026-12-03T23:30:00.000Z', null, null);
+    } finally { d.close(); }
+  };
+  const ids = (res) => res.body.map((p) => p.id).sort();
+  const list = (t, qs = '', who = 'eve') => t.raw(t.as(who), `/api/photos${qs}`);
+
+  test('no parameters: today\'s answer, every photo with its full shape (the site\'s own gallery reads it)', async () => {
+    await withServer({ web_chat: true }, async (t) => {
+      seed(t);
+      const all = await list(t);
+      assert.equal(all.status, 200, all.text);
+      assert.deepEqual(all.body.map((p) => p.id), ['p4', 'p1', 'p2', 'p3'], 'newest upload first, as before');
+      assert.ok(all.body.every((p) => p.shareUrl && 'uploadedAt' in p && 'user' in p && 'filename' in p), 'the full shape');
+      assert.deepEqual(ids(await list(t, '?phase=ny')), ['p1', 'p3'], 'the existing phase filter is unchanged');
+    });
+  });
+
+  test('fields=slim answers the eight fields and nothing else: no point, no sender reference, no share link', async () => {
+    await withServer({ web_chat: true }, async (t) => {
+      seed(t);
+      const slim = await list(t, '?fields=slim');
+      assert.equal(slim.status, 200, slim.text);
+      assert.equal(slim.body.length, 4);
+      for (const p of slim.body) assert.deepEqual(Object.keys(p).sort(), SLIM_KEYS);
+      const p1 = slim.body.find((p) => p.id === 'p1');
+      assert.deepEqual({ ...p1, url: undefined }, { id: 'p1', caption: 'The village at dawn', place: 'Riquewihr', phase: 'ny', taken_at: '2026-12-03T08:15:00', uploaded_at: '2026-12-04T10:00:00.000Z', username: 'bob', url: undefined });
+      assert.match(p1.url, /^\/api\/photos\/file\/p1\.jpg\?exp=\d+&sig=/, 'the same signed link the full answer carries');
+      assert.ok(!/ref-secret|48\.1|"lat"|"lng"|shareUrl|sender/.test(slim.text), 'nothing a member route never showed');
+      assert.equal((await list(t, '?fields=nonsense')).status, 400, 'an unknown shape is refused, not guessed');
+    });
+  });
+
+  test('place, uploader, caption_contains and phase narrow the list; they combine; case does not matter', async () => {
+    await withServer({ web_chat: true }, async (t) => {
+      seed(t);
+      assert.deepEqual(ids(await list(t, '?place=riquewihr')), ['p1']);
+      assert.deepEqual(ids(await list(t, '?place=RIQ')), ['p1'], 'a part of the name is enough');
+      assert.deepEqual(ids(await list(t, '?uploader=EVE')), ['p2', 'p4']);
+      assert.deepEqual(ids(await list(t, '?caption_contains=riquewihr')), ['p4']);
+      assert.deepEqual(ids(await list(t, '?caption_contains=%25')), [], 'a percent sign is a character, not a wildcard');
+      assert.deepEqual(ids(await list(t, '?phase=colorado&uploader=eve&caption_contains=dinner')), ['p2']);
+      assert.deepEqual(ids(await list(t, '?phase=ny&uploader=eve')), []);
+      assert.deepEqual(ids(await list(t, '?place=nowhere&fields=slim')), []);
+      for (const empty of ['?place=', '?uploader=', '?caption_contains=%20', '?fields=slim&place=']) {
+        assert.equal((await list(t, empty)).status, 400, `${empty}: an empty filter is refused, never the whole album`);
+      }
+      for (const odd of ['?phase=ny&phase=colorado', '?phase[k]=v']) assert.equal((await list(t, odd)).status, 400, `${odd} is a 400, not a 500`);
+    });
+  });
+
+  test('date is the day taken, else the day uploaded, in the trip\'s own time zone', async () => {
+    await withServer({ web_chat: true }, async (t) => {
+      seed(t);
+      // p1: camera day. p3: uploaded 05:00 UTC is the evening of the 3rd in Auckland.
+      assert.deepEqual(ids(await list(t, '?date=2026-12-03')), ['p1', 'p3']);
+      // p2: uploaded 20:30 UTC on the 3rd is the 4th in Auckland. p4: taken (zoned) on the 4th there, not uploaded on the 10th.
+      assert.deepEqual(ids(await list(t, '?date=2026-12-04')), ['p2', 'p4']);
+      assert.deepEqual(ids(await list(t, '?date=2026-12-10')), [], 'the upload day of a photo that has a taken day does not count');
+      assert.deepEqual(ids(await list(t, '?date=2026-12-03&uploader=bob&fields=slim')), ['p1', 'p3']);
+      for (const bad of ['yesterday', '2026-12-3', '2026-13-45', '2026-12-04T10:00', '']) {
+        const res = await list(t, `?date=${encodeURIComponent(bad)}`);
+        assert.equal(res.status, 400, `${JSON.stringify(bad)}: ${res.text}`);
+        assert.equal(res.body.error, 'invalid_date');
+      }
+    });
+  });
+
+  test('the filters are no way round the login: nothing without a credential; the agent key and a member read the same album', async () => {
+    await withServer({ web_chat: true }, async (t) => {
+      seed(t);
+      assert.equal((await t.raw({}, '/api/photos?fields=slim&place=Colmar')).status, 401);
+      const agent = await t.raw({ 'x-api-key': AGENT_KEY }, '/api/photos?fields=slim&uploader=eve');
+      assert.equal(agent.status, 200, agent.text);
+      assert.deepEqual(ids(agent), ['p2', 'p4']);
+      assert.deepEqual(ids(await list(t, '?fields=slim&uploader=eve', 'bob')), ['p2', 'p4']);
+    });
+  });
+});

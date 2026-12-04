@@ -2654,14 +2654,62 @@ function photoJson(p) {
   };
 }
 
+// The day a photo belongs to, for the album's `date` filter: the day it was taken, else the day it was uploaded, on the trip's clock.
+// A camera's own time (EXIF, "2026-12-03T08:15:00") carries no zone and is already local: its first ten characters ARE the day, and
+// converting it would move it. A time with a zone (a location fix's ISO string) and an upload time are instants, so they go through
+// the trip's time zone. SQLite's own "YYYY-MM-DD HH:MM:SS" (rows from before ISO strings) is UTC. A time that cannot be read counts
+// as no day at all: such a photo matches no `date`, rather than every one.
+function photoDay(p) {
+  const instantDay = (value) => {
+    const text = String(value).trim().replace(/^(\d{4}-\d{2}-\d{2}) /, '$1T');
+    const ms = Date.parse(/(Z|[+-]\d{2}:?\d{2})$/.test(text) ? text : `${text}Z`);
+    return Number.isFinite(ms) ? journey.dayAt(new Date(ms)) : null;
+  };
+  if (p.taken_at) {
+    const local = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.exec(String(p.taken_at).trim());
+    return local ? local[1] : instantDay(p.taken_at);
+  }
+  return p.uploaded_at ? instantDay(p.uploaded_at) : null;
+}
+
+// What the companion's `get_photos` asks for (`fields=slim`): the few fields that answer "which photo is it", never the whole row.
+// Named one by one, never spread from the row: the point, the sender reference and the share link are not part of it.
+function photoSlim(p) {
+  return {
+    id: p.id, caption: p.caption || '', place: p.place || null, phase: p.phase || null, taken_at: p.taken_at || null,
+    uploaded_at: p.uploaded_at || null, username: p.username, url: photoFileUrl(p.filename),
+  };
+}
+
+// GET /api/photos: with no parameter the whole album in its full shape (the site's gallery reads that). Optional, all of them narrowing:
+//   phase, place (part of the town name), date (YYYY-MM-DD), uploader (a username), caption_contains (part of the caption);
+//   text matches ignore case and are compared as characters (no wildcard), and `fields=slim` swaps the shape for the short one.
+// A value this route cannot honour is a 400, never a silent "everything": an answer that ignored `date=yesterday` would read as a
+// whole album of that day.
 app.get('/api/photos', authRequired, (req, res) => {
-  const { phase } = req.query;
-  const rows = phase
+  const { phase, place, date, uploader, caption_contains: captionContains, fields } = req.query;
+  for (const [name, value] of Object.entries({ phase, place, date, uploader, caption_contains: captionContains, fields })) {
+    if (value !== undefined && typeof value !== 'string') return res.status(400).json({ error: `invalid_${name}` });
+  }
+  // An empty new filter is a 400, never the whole album read as a filtered answer. (An empty phase keeps meaning "all", as before.)
+  for (const [name, value] of Object.entries({ place, uploader, caption_contains: captionContains })) {
+    if (value !== undefined && value.trim() === '') return res.status(400).json({ error: `invalid_${name}` });
+  }
+  if (fields !== undefined && fields !== 'slim') return res.status(400).json({ error: 'invalid_fields' });
+  // A real calendar day: the shape alone would let 2026-13-45 through, and a date that rolls over (Feb 30) is not what was asked.
+  const realDay = (text) => { const ms = Date.parse(`${text}T00:00:00Z`); return Number.isFinite(ms) && new Date(ms).toISOString().startsWith(text); };
+  if (date !== undefined && !(/^\d{4}-\d{2}-\d{2}$/.test(date) && realDay(date))) return res.status(400).json({ error: 'invalid_date' });
+  let rows = phase
     ? db.prepare('SELECT * FROM photos WHERE phase = ? ORDER BY uploaded_at DESC').all(phase)
     : db.prepare('SELECT * FROM photos ORDER BY uploaded_at DESC').all();
 
-  const photos = rows.map(photoJson);
-  res.json(photos);
+  const fold = (value) => String(value ?? '').toLowerCase();
+  if (place) rows = rows.filter((p) => fold(p.place).includes(fold(place)));
+  if (uploader) rows = rows.filter((p) => fold(p.username) === fold(uploader));
+  if (captionContains) rows = rows.filter((p) => fold(p.caption).includes(fold(captionContains)));
+  if (date) rows = rows.filter((p) => photoDay(p) === date);
+
+  res.json(rows.map(fields === 'slim' ? photoSlim : photoJson));
 });
 
 // Credential is EITHER a valid signed link (exp+sig, from the listing above) OR

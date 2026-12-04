@@ -248,6 +248,27 @@ describe("the Hermes mirror fixture (#380)", () => {
     assert.deepEqual(unrecognisedKeys(pathToFileURL(file), [], PLUGIN_PROVIDED_KEYS, {}), [problem("made_up.key", 6)]);
   });
 
+  test("trip memory S1: a made-up 'keep this tool visible' key under tools.tool_search is caught, and the real key set is pinned", () => {
+    // 2026-12-04: the Alsace companion could not caption photos because its album tools sat behind tool_search (22 tools
+    // visible, 85 deferred). The fix first reached for a per-tool "never defer" key. At this revision there is none:
+    // tools/tool_search.py `is_deferrable_tool_name` defers every tool in an `mcp-*` toolset, and `tools.tool_search.defer`
+    // only ADDS built-in names to what is deferred (`defer: []` still defers MCP tools). A key Hermes ignores would undo the
+    // setting without a word, so an invented one must fail here, by name and line.
+    const dir = mkdtempSync(join(tmpdir(), "overlay-"));
+    const file = join(dir, "overlay.yaml");
+    writeFileSync(file, "tools:\n  tool_search:\n    enabled: \"off\"\n    never_defer:\n      - mcp__trip_mcp__get_photos\n");
+    assert.deepEqual(unrecognisedKeys(pathToFileURL(file), COMPANION_OPEN_MAPS), [
+      `tools.tool_search.never_defer: ${file} line 4 sets a key the fixture's Hermes config defaults do not have, and no open map or plugin accounts for it (Hermes would ignore it)`,
+    ]);
+    // The keys Hermes has under tools.tool_search at BASE_REV. None pins a tool as visible. When a Hermes bump adds one, this
+    // fails: read the new key, and revisit docs/specs/sprint-10/x-trip-memory.md S1 (the album tools) before adopting it.
+    assert.deepEqual(
+      mirror.config_keys.filter((k) => k.startsWith("tools.tool_search.")),
+      ["tools.tool_search.defer", "tools.tool_search.enabled", "tools.tool_search.listing", "tools.tool_search.listing_max_tokens",
+        "tools.tool_search.max_search_limit", "tools.tool_search.search_default_limit", "tools.tool_search.threshold_pct"],
+    );
+  });
+
   test("AC-5 (#493): every list that excuses a key is still needed, so a list cannot rot into a free pass", () => {
     const companion = [...overlayLeafKeys(OVERLAY_FILE).keys()];
     const interviewer = [...overlayLeafKeys(INTERVIEWER_TEMPLATE_FILE).keys()];
