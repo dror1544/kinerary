@@ -199,6 +199,12 @@ is its only credential, and losing it made every interpret call `FAILED`.
 - **Relay env:** `INTERPRET_PATH_DEFAULT=1`, `INTERPRET_RUNNER`,
   `EXTRACT_RUNNER` set *inside* the container (compose fails `up` without
   them, on purpose).
+  The document-reading fallback (`EXTRACT_FALLBACK_*`, and the per-task
+  `EXTRACT_INTAKE_FALLBACK_*` / `EXTRACT_ITINERARY_FALLBACK_*`: runner, model,
+  timeout) must be listed in `compose.vm.yml`'s relay block to reach it; a value
+  in `vm.env` alone is inert. Check with `$C exec relay printenv | grep
+  EXTRACT_.*FALLBACK` after the relay is recreated (a restart does not re-read
+  the env).
 - **Gateway tools:** the same check as `interview-stack-deploy/deploy.sh` —
   extract the `*_for_chat` tool names from `interview-mcp.ts` and find each in
   the gateway's own `MCP server 'interview' … registered N tool(s):` line in
@@ -1402,6 +1408,20 @@ sudo kinerary-cp-release rollback [--restore-db] [--dry-run]
 sudo kinerary-cp-release verify
 sudo kinerary-cp-release prune --dry-run
 ```
+
+**The snapshot is a deployment setting** (owner decision, 2026-12-04):
+`KINERARY_RELEASE_SNAPSHOT` in `vm.env`. Unset or `on` keeps everything below
+as written. `off` skips the Proxmox snapshot, the host's preflight with its
+disk worst-case check, and the pruning of older release snapshots; the
+`pg_dump` is still taken, and `plan`, `upgrade --dry-run` and `upgrade` each
+say `snapshot: off (KINERARY_RELEASE_SNAPSHOT)`, with the upgrade's history row
+recording `off` in place of a snapshot name. Any other value (`false`, `0`, a
+typo) is **refused** before anything is fetched: it fails closed to "keep the
+snapshot", never to off. What switching it off costs: the third way back
+(`vm-restore-snapshot.sh`, the whole VM) does not exist for an upgrade made
+with it off. `rollback` is unchanged: `--keep-db` keeps the database, and
+`--restore-db` restores the pre-upgrade dump, which is a dump, not a snapshot,
+so it is still there; a rollback of such an upgrade says so in its output.
 
 **An upgrade**, in order:
 1. **Prepare.** Build the images (api, worker, agent-runtime; plus portal and

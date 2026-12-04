@@ -113,6 +113,18 @@ class Tests(unittest.TestCase):
   td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
   soul=(o/'SOUL.md').read_text(); tz=json.loads((ROOT/'example.handoff.json').read_text())['trip']['timezone']
   self.assertIn('09:00',soul); self.assertIn(f'09:00 {tz} time',soul)
+ def test_rendered_overlay_falls_back_to_codex_terra_first(self):
+  # Owner, 2026-12-04: a companion that fails on its primary tries OpenAI Codex gpt-6.1-terra before any other
+  # provider. Pinned as the FIRST entry so a re-render (a redeploy) cannot quietly put a free tier ahead of it.
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
+  fb=overlay['fallback_providers']
+  self.assertEqual(fb[0],{'provider':'openai-codex','model':'gpt-6.1-terra'})
+  self.assertEqual(overlay['model'],{'default':'gpt-6.1-terra','provider':'openai-codex'})
+  self.assertGreater(len(fb),1,'the other fallbacks stay after it')
+  self.assertEqual(len({(f['provider'],f['model']) for f in fb}),len(fb),'a fallback listed twice')
+  # Nothing stale: no Claude entry older than the families' current versions.
+  for f in fb: self.assertNotRegex(f['model'],r'claude-(sonnet-[0-4]|haiku-[0-4])',f)
  def test_rendered_overlay_has_no_delegation_toolset(self):
   # 2026-11-28: Hermes's async delegation result never reaches a chat behind the
   # Kinerary relay. On the VM, of 7 `async_delegations` rows across 3 companions, 5

@@ -416,6 +416,20 @@ services:
       JUDGE_FALLBACK_MODEL: ${JUDGE_FALLBACK_MODEL:-}
       JUDGE_FALLBACK_EFFORT: ${JUDGE_FALLBACK_EFFORT:-}
       JUDGE_FALLBACK_TIMEOUT_MS: ${JUDGE_FALLBACK_TIMEOUT_MS:-}
+      # The document-reading tasks' quota-only fallback (decision 48; model-runner.ts): used once, only
+      # when the primary answers RATE_LIMITED. Unset = no fallback. The plain EXTRACT_FALLBACK_* binding
+      # is inherited by the intake and itinerary reads unless they name their own. Listed here because a
+      # variable this block does not name never reaches the relay: set in vm.env and silently inert until
+      # 2026-12-04 (the JUDGE_FALLBACK_* lines above were the only fallback that got through).
+      EXTRACT_FALLBACK_RUNNER: ${EXTRACT_FALLBACK_RUNNER:-}
+      EXTRACT_FALLBACK_MODEL: ${EXTRACT_FALLBACK_MODEL:-}
+      EXTRACT_FALLBACK_TIMEOUT_MS: ${EXTRACT_FALLBACK_TIMEOUT_MS:-}
+      EXTRACT_INTAKE_FALLBACK_RUNNER: ${EXTRACT_INTAKE_FALLBACK_RUNNER:-}
+      EXTRACT_INTAKE_FALLBACK_MODEL: ${EXTRACT_INTAKE_FALLBACK_MODEL:-}
+      EXTRACT_INTAKE_FALLBACK_TIMEOUT_MS: ${EXTRACT_INTAKE_FALLBACK_TIMEOUT_MS:-}
+      EXTRACT_ITINERARY_FALLBACK_RUNNER: ${EXTRACT_ITINERARY_FALLBACK_RUNNER:-}
+      EXTRACT_ITINERARY_FALLBACK_MODEL: ${EXTRACT_ITINERARY_FALLBACK_MODEL:-}
+      EXTRACT_ITINERARY_FALLBACK_TIMEOUT_MS: ${EXTRACT_ITINERARY_FALLBACK_TIMEOUT_MS:-}
       # Uploaded originals, on the trips' NFS export (see
       # docs/document-intake-operations.md). REQUIRED: the relay does NOT exit when
       # this is not a mounted, writable volume carrying the store's marker (the family

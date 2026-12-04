@@ -23,12 +23,19 @@
 # round trip per turn and nothing else. The `claude` CLI is this host's working
 # Claude path, and that is the interview's runner, not a Hermes provider.
 #
-# The free tiers stay as LAST resorts rather than second choices: a slow answer
-# from a real model beats a fast one from an overloaded free endpoint.
+# The FIRST fallback is the same Codex model again (owner, 2026-12-04): a turn
+# that fails on the primary (a transient 5xx, a dropped stream) is retried on
+# the account that is known to work before anything reaches a free tier. The
+# free tiers stay as LAST resorts rather than second choices: a slow answer
+# from a real model beats a fast one from an overloaded free endpoint. The rule
+# for this list: always the latest version of a model family; none of the
+# entries below is a Claude model, so there is no Claude version to bump here.
 model:
   default: gpt-6.1-terra
   provider: openai-codex
 fallback_providers:
+  - provider: openai-codex
+    model: gpt-6.1-terra
   - provider: ollama-cloud
     model: gpt-oss:120b
   - provider: openrouter
