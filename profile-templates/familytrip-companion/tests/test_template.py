@@ -237,6 +237,18 @@ class Tests(unittest.TestCase):
   self.assertIn('The first clear yes from anyone there is the approval',skill)
   for stale in ('Only the organizer','can approve writing to the trip site','address the organizer','explicit organizer approval','after the organizer approves','group consensus alone','present a summary to the organizer'):
    self.assertNotIn(stale,skill,stale)
+ def test_album_plan_bookings_and_ratings_are_answered_by_a_tool_call(self):
+  # Trip memory S1 (2026-12-04). The Alsace companion said it could not caption album photos: the tool existed but sat
+  # behind Hermes' tool_search, and the model never searched. The SOUL names the four reads, says a call is how any
+  # answer about them is made (never memory, never an earlier turn), and says to search for a tool that is not listed
+  # before saying it cannot.
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  soul=' '.join((o/'SOUL.md').read_text().split())
+  src=soul.split('## Source of truth')[1].split('## ')[0]
+  self.assertIn('Anything about the album, the plan, bookings or ratings is answered by calling the tool in this turn',src)
+  for tool in ('get_photos','get_phase_plan','get_bookings','get_ratings'): self.assertIn('`%s`'%tool,src,tool)
+  self.assertIn('never from memory',src)
+  self.assertIn('look it up with `tool_search` before you tell anyone you cannot',src)
  def test_plan_items_are_added_on_a_day_and_never_reported_as_added_unseen(self):
   # An organizer asked for "dinner on the first day"; the companion called add_plan_item with no date, the item
   # landed on no day, and the companion said "added to day 1". The planning skill and the SOUL now say: pass the
