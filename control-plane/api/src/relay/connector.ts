@@ -57,6 +57,7 @@ import {
 import { TIMEOUT_ERROR, type TelegramClient } from "./telegram-api.js";
 import type { WhatsAppClient } from "./whatsapp/client.js";
 import { PLATFORM_UNAVAILABLE, WhatsAppOutbound } from "./whatsapp/outbound.js";
+import type { RelayActivity } from "./activity.js";
 import { WEB_NOT_IN_SCOPE, type WebRoomPort } from "./web/outbound.js";
 import { rewriteChatTokens } from "./web/tokens.js";
 import { extractMapTokens } from "./map-tokens.js";
@@ -130,7 +131,15 @@ const SCOPE_LOOKUP_TIMEOUT_MS = 5_000;
 
 class ScopeLookupTimeout extends Error {}
 
+/** The longest a forwarded turn counts as open when its companion never answers. */
+const TURN_HOLD_MS = 10 * 60_000;
+
 export interface ConnectorOptions {
+  /**
+   * Told when a turn reaches a gateway and while a gateway's action is being performed, so the relay can tell "in the middle of a
+   * chat" from "quiet" before it restarts itself (activity.ts, store-self-heal.ts, #753). Absent: nothing is recorded.
+   */
+  activity?: RelayActivity;
   /**
    * Re-host store for inbound attachments. Absent, `/relay/media/{id}` 404s —
    * which is the correct degraded behaviour for a connector that forwards no
@@ -598,6 +607,9 @@ export class RelayConnector {
     }
 
     let result: OutboundResult;
+    const endActivity = this.options.activity?.begin();
+    // The companion's message in a chat answers the turn it was handed (a typing indicator or an edit does not: it is still working).
+    if (action.op === "send") this.options.activity?.release(action.chat_id);
     try {
       result = await this.performAction(action, gatewayId);
     } catch (error) {
@@ -608,6 +620,8 @@ export class RelayConnector {
         }),
       );
       result = { success: false, error: "SEND_FAILED" };
+    } finally {
+      endActivity?.();
     }
     this.send(ws, { type: "outbound_result", requestId, result });
   }
@@ -1030,6 +1044,7 @@ export class RelayConnector {
     const profile = event.source.profile;
     const targets = this.socketsFor(profile);
     let delivered = false;
+    this.options.activity?.note();
     for (const ws of targets) {
       if (ws.readyState !== ws.OPEN) continue;
       this.send(ws, { type: "inbound", event });
@@ -1038,6 +1053,9 @@ export class RelayConnector {
     // Remembered only for a turn that reached a companion, and only when the
     // caller says what it was (a group turn): the companion's silence reply is
     // judged against it in performAction.
+    // A turn that reached a companion is open work until it answers in that chat (a send), however long it thinks; a reply that
+    // never comes stops counting after TURN_HOLD_MS. The relay does not restart itself in the middle of one (store-self-heal.ts).
+    if (delivered && event.source.chat_id) this.options.activity?.hold(event.source.chat_id, TURN_HOLD_MS);
     if (delivered && turn && event.source.chat_id) {
       this.explicitTurns.note(event.source.chat_id, event.message_id, turn.explicit === true);
     }

@@ -201,6 +201,7 @@ import { digestTelegramId } from "../identity.js";
 import { resolveTelegramCallbackRef } from "../adapters/telegram.js";
 import { processApprovalCallback, type SignupConfig } from "../signup.js";
 import type { MediaDeps } from "./normalize.js";
+import type { RelayActivity } from "./activity.js";
 import { PendingAttachments } from "./pending-attachments.js";
 import { GroupContext } from "./group-context.js";
 import { photoText } from "./photo-copy.js";
@@ -284,6 +285,11 @@ export interface TripBotPollerDeps {
    * just a slower one, and is deliberately not an error.
    */
   modelRunner?: StructuredModelRunner;
+  /**
+   * Open work is recorded here while an update is handled and while a parked judge call is out, so the relay can wait for a gap before it
+   * restarts itself (activity.ts, #753). Absent: nothing is recorded.
+   */
+  activity?: RelayActivity;
   /**
    * Where uploaded documents' original bytes are kept (`DOCUMENT_STORE_DIR`).
    * Absent, documents are still registered, read and extracted — their bytes
@@ -808,6 +814,11 @@ export async function applyDecision(
 
 /** Post-confirmation document readings in progress, one chain per chat. */
 const correctionChains = new Map<string, Promise<void>>();
+
+/** Whether a post-confirmation document reading is still running (a self-restart must not cut one off, #753). */
+export function documentCorrectionsInFlight(): boolean {
+  return correctionChains.size > 0;
+}
 
 /** Resolves when every post-confirmation reading started so far has finished. For tests and shutdown. */
 export async function settleDocumentCorrections(): Promise<void> {
@@ -6045,8 +6056,11 @@ export function startTripBotPoller(
 
   function enqueueInLane(chat: string, work: () => Promise<void>): void {
     const previous = judgeLanes.get(chat) ?? Promise.resolve();
+    // Open from the moment it is parked: a message waiting on a judge is part of a chat in progress.
+    const endActivity = deps.activity?.begin();
     // `work` never rejects (handleUpdate catches); the catch is belt and braces.
     const next: Promise<void> = previous.then(work).catch(() => {}).then(() => {
+      endActivity?.();
       if (judgeLanes.get(chat) === next) judgeLanes.delete(chat);
     });
     judgeLanes.set(chat, next);
@@ -6057,6 +6071,7 @@ export function startTripBotPoller(
    * message that needs the judge is parked on its chat's chain instead of awaited.
    */
   async function handleUpdate(update: TelegramUpdate, defer: boolean): Promise<void> {
+    const endActivity = deps.activity?.begin();
     try {
       const options = {
         interviewerProfile: deps.interviewerProfile,
@@ -6108,6 +6123,8 @@ export function startTripBotPoller(
       log(structuredLog("error", "trip_bot.update_failed", {
         safe_error_code: error instanceof Error ? error.name : "UNKNOWN",
       }));
+    } finally {
+      endActivity?.();
     }
   }
 

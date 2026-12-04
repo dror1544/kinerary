@@ -278,6 +278,12 @@ export class WebRooms {
 
   get(chatId: string): WebRoom | undefined { return this.rooms.get(chatId); }
 
+  /** A turn queued or in flight in any room: a self-restart waits for none (activity.ts, #753). */
+  busy(): boolean {
+    for (const room of this.rooms.values()) if (room.queued > 0 || room.inFlightSeq !== undefined) return true;
+    return false;
+  }
+
   set(room: WebRoom): void {
     this.rooms.get(room.chatId)?.stop();
     this.rooms.set(room.chatId, room);
