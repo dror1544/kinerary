@@ -1,0 +1,294 @@
+/**
+ * `/v1/owner/*`: the owner dashboard's API (docs/specs/sprint-10/x-owner-dashboard.md, slice S1). Mounted only when the profile has an
+ * `owner` block (config.ts); without one these routes do not exist and every one answers the same 404 as any unknown path.
+ *
+ * THE SURFACE IS SEPARATE, in four ways that each fail closed:
+ *   1. HOST. One hook on the whole plugin: a request whose `Host` header is not the configured owner host is handed to the
+ *      ordinary not-found handler (`reply.callNotFound()`), so it gets the answer, headers included, of a path that was never there
+ *      (owner-dashboard-db.test.ts compares them, malformed bodies too). KNOWN GAP, from the boundary review: an unsupported
+ *      Content-Type (415) and a path parameter over Fastify's length limit (414) are answered by the router before any hook, so on
+ *      the wrong host they differ from an unknown path. That reveals only that this control plane has an owner block.
+ *      The raw `Host` header is compared, not `request.hostname`: with `public_api.trust_proxy` set Fastify would read
+ *      `X-Forwarded-Host`, which a caller can send.
+ *   2. CREDENTIAL. An owner session (cookie `kit_owner_session`, never the organizer's `kit_session`) or an owner API key
+ *      (`Authorization: Bearer kok_...`). The organizer's session, the admin key and the operator key are each refused here, and an
+ *      owner session or key is not read by any organizer or admin route.
+ *   3. SCOPE. A route is `read` (a session or any key), `act` (a session or an `act` key) or `session` (a person at the page: key
+ *      management, which a key must not be able to do to itself).
+ *   4. CSRF. A state-changing request from a session carries its CSRF header and, when the browser says where it came from, our own
+ *      origin. A key is not a cookie and needs neither.
+ *
+ * NOTHING HERE SERVES MESSAGE TEXT. Responses carry ids, counts, states and timestamps (owner-queries.ts), and `Cache-Control: no-store`.
+ */
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type pg from "pg";
+import { structuredLog } from "./redaction.js";
+import {
+  authenticateOwnerKey, confirmEnrolment, createOwnerKey, createOwnerSession, KEY_SCOPES, listOwnerKeys, loadOwnerSession, PhantomLockout,
+  recordOwnerAudit, revokeOwnerKey, revokeOwnerSession, signIn, startEnrolment, sha256,
+  type KeyScope, type OwnerAccount, type OwnerAuditAction, type OwnerSession,
+} from "./owner-auth.js";
+import { getAccount, listAccounts, listTrips, pageOf } from "./owner-queries.js";
+import { timingSafeKeyMatch } from "./secure-compare.js";
+
+export const OWNER_SESSION_COOKIE = "kit_owner_session";
+export const OWNER_CSRF_COOKIE = "kit_owner_csrf";
+const OWNER_PATH = "/v1/owner";
+const ISSUER = "Kinerary owner";
+
+export interface OwnerDependencies {
+  db: pg.Pool;
+  /** `owner.origin` normalised: scheme://host[:port]. */
+  origin: string;
+  /** The `host` of that origin: what the `Host` header must equal. */
+  host: string;
+  secureCookies: boolean;
+  sessionTtlSeconds: number;
+  log?: (line: string) => void;
+  now?: () => number;
+}
+
+interface OwnerContext {
+  owner: OwnerAccount;
+  via: "session" | "key";
+  sessionId?: string;
+  keyId?: string;
+}
+
+type Need = "read" | "act" | "session";
+
+function parseCookies(header: unknown): Record<string, string> {
+  if (typeof header !== "string") return {};
+  return Object.fromEntries(header.split(";").flatMap((part) => {
+    const index = part.indexOf("=");
+    if (index < 1) return [];
+    try { return [[part.slice(0, index).trim(), decodeURIComponent(part.slice(index + 1).trim())]]; } catch { return []; }
+  }));
+}
+
+export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencies): void {
+  const log = deps.log ?? ((line: string) => process.stderr.write(`${line}\n`));
+  const now = deps.now ?? Date.now;
+  const phantom = new PhantomLockout(now);
+  const audit = (action: OwnerAuditAction, ownerId: string | null, target: string, evidence: Record<string, string | boolean | number> = {}) =>
+    recordOwnerAudit(deps.db, action, { ownerId }, target, evidence, log);
+
+  // Sign-in routes are open to anyone who can reach the host: a per-address budget keeps a guessing run (and the audit rows it would
+  // write) bounded before the per-account lockout is even reached.
+  const attempts = new Map<string, { count: number; expiresAt: number }>();
+  const admit = (ip: string): boolean => {
+    const t = now();
+    for (const [key, entry] of attempts) if (entry.expiresAt <= t) attempts.delete(key);
+    const previous = attempts.get(ip);
+    if (previous && previous.count >= 20) return false;
+    // Full: drop the oldest address rather than refuse every new one (a flood of distinct addresses must not lock the owner out).
+    if (!previous && attempts.size >= 4096) attempts.delete(attempts.keys().next().value as string);
+    attempts.set(ip, { count: (previous?.count ?? 0) + 1, expiresAt: previous?.expiresAt ?? t + 60_000 });
+    return true;
+  };
+
+  const cookie = (name: string, value: string, options: { maxAge: number; httpOnly: boolean; path: string }): string =>
+    `${name}=${encodeURIComponent(value)}; Path=${options.path}; SameSite=Strict${deps.secureCookies ? "; Secure" : ""}${options.httpOnly ? "; HttpOnly" : ""}; Max-Age=${options.maxAge}`;
+  const setSessionCookies = (reply: FastifyReply, session: OwnerSession): void => {
+    reply.header("set-cookie", [
+      cookie(OWNER_SESSION_COOKIE, session.token, { maxAge: deps.sessionTtlSeconds, httpOnly: true, path: OWNER_PATH }),
+      cookie(OWNER_CSRF_COOKIE, session.csrf, { maxAge: deps.sessionTtlSeconds, httpOnly: false, path: "/" }),
+    ]);
+  };
+  const clearSessionCookies = (reply: FastifyReply): void => {
+    reply.header("set-cookie", [
+      cookie(OWNER_SESSION_COOKIE, "", { maxAge: 0, httpOnly: true, path: OWNER_PATH }),
+      cookie(OWNER_CSRF_COOKIE, "", { maxAge: 0, httpOnly: false, path: "/" }),
+    ]);
+  };
+
+  /** A present Origin that is not the owner origin (including the literal "null") is refused; an absent one is left to the CSRF token. */
+  const originRefused = (request: FastifyRequest): boolean => request.headers.origin !== undefined && request.headers.origin !== deps.origin;
+
+  /** Runs the credential, scope and CSRF checks. Sends the refusal itself and returns null, or returns who is calling. */
+  async function guard(request: FastifyRequest, reply: FastifyReply, need: Need, mutation: boolean): Promise<OwnerContext | null> {
+    const authorization = request.headers.authorization;
+    if (authorization !== undefined) {
+      const presented = /^Bearer (\S+)$/.exec(authorization)?.[1];
+      const key = presented ? await authenticateOwnerKey(deps.db, presented) : null;
+      if (!key) { reply.code(401).send({ error: "AUTHENTICATION_REQUIRED" }); return null; }
+      if (need === "session") {
+        await audit("owner.key_denied", key.owner.id, key.keyId, { reason: "session_required" });
+        reply.code(403).send({ error: "SESSION_REQUIRED" });
+        return null;
+      }
+      if (need === "act" && key.scope !== "act") {
+        await audit("owner.key_denied", key.owner.id, key.keyId, { reason: "scope", scope: key.scope });
+        reply.code(403).send({ error: "INSUFFICIENT_SCOPE" });
+        return null;
+      }
+      return { owner: key.owner, via: "key", keyId: key.keyId };
+    }
+    const cookies = parseCookies(request.headers.cookie);
+    const session = await loadOwnerSession(deps.db, cookies[OWNER_SESSION_COOKIE] ?? "");
+    if (!session) { reply.code(401).send({ error: "AUTHENTICATION_REQUIRED" }); return null; }
+    if (mutation) {
+      if (originRefused(request)) { reply.code(403).send({ error: "ORIGIN_INVALID" }); return null; }
+      const header = request.headers["x-csrf-token"];
+      if (typeof header !== "string" || !cookies[OWNER_CSRF_COOKIE] || !timingSafeKeyMatch(header, cookies[OWNER_CSRF_COOKIE]!)
+        || !timingSafeKeyMatch(sha256(header), session.csrfDigest)) {
+        reply.code(403).send({ error: "CSRF_INVALID" });
+        return null;
+      }
+    }
+    return { owner: session.owner, via: "session", sessionId: session.sessionId };
+  }
+
+  /** A read of other people's data is an owner action too (as `/v1/admin/*` reads are audited): who, through what, and which. */
+  const auditRead = (who: OwnerContext, action: OwnerAuditAction, target: string) =>
+    audit(action, who.owner.id, target, { via: who.via, ...(who.keyId ? { keyRef: who.keyId } : {}) });
+
+  app.register(async (scope) => {
+    // The host gate, on every route of this plugin including ones added later. It runs AFTER the body is parsed (preValidation, not
+    // onRequest) because an unknown path is parsed first too: a malformed body gets the same 400 on both, and only a well-formed
+    // request reaches the 404. Nothing owner-specific (the `no-store` below) is added to an answer for any other host.
+    const onOwnerHost = (request: FastifyRequest): boolean => String(request.headers.host ?? "").toLowerCase() === deps.host;
+    scope.addHook("preValidation", async (request, reply) => {
+      if (!onOwnerHost(request)) return reply.callNotFound();
+      return undefined;
+    });
+    scope.addHook("onSend", async (request, reply, payload) => {
+      if (onOwnerHost(request)) reply.header("cache-control", "no-store");
+      return payload;
+    });
+
+    // ── Sign-in ────────────────────────────────────────────────────────────────
+
+    scope.post("/v1/owner/auth/login", async (request, reply) => {
+      if (originRefused(request)) return reply.code(403).send({ error: "ORIGIN_INVALID" });
+      if (!admit(request.ip)) return reply.code(429).send({ error: "RATE_LIMITED" });
+      const body = (request.body && typeof request.body === "object" ? request.body : {}) as Record<string, unknown>;
+      const result = await signIn(deps.db, phantom, body, now());
+      if (result.ok) {
+        const session = await createOwnerSession(deps.db, result.owner.id, deps.sessionTtlSeconds);
+        setSessionCookies(reply, session);
+        await audit("owner.login", result.owner.id, result.owner.id, { ok: true, method: result.usedRecoveryCode ? "recovery_code" : "authenticator" });
+        if (result.usedRecoveryCode) await audit("owner.recovery_code_used", result.owner.id, result.owner.id);
+        return { owner: { id: result.owner.id, username: result.owner.username } };
+      }
+      if (result.error === "ENROLMENT_REQUIRED") return reply.code(409).send({ error: "ENROLMENT_REQUIRED" });
+      await failureAudit("login", result);
+      return reply.code(result.error === "OWNER_LOCKED" ? 429 : 401).send({ error: result.error });
+    });
+
+    async function failureAudit(kind: "login" | "enrol", result: { error: string; ownerId?: string; lockedNow?: boolean }): Promise<void> {
+      // A refusal for an account that is ALREADY locked is not audited again (one row per lockout, not one per guess).
+      if (result.error === "OWNER_LOCKED" && !result.lockedNow) return;
+      await audit("owner.login_failed", result.ownerId ?? null, result.ownerId ?? "owner_unknown", { reason: result.error === "OWNER_LOCKED" ? "locked" : "invalid_credentials", step: kind });
+      if (result.lockedNow) await audit("owner.lockout", result.ownerId ?? null, result.ownerId ?? "owner_unknown", { minutes: 15 });
+    }
+
+    // Enrolment: the password proves who is asking, and the response shows the seed. Refused once an account is enrolled.
+    scope.post("/v1/owner/auth/enrol/start", async (request, reply) => {
+      if (originRefused(request)) return reply.code(403).send({ error: "ORIGIN_INVALID" });
+      if (!admit(request.ip)) return reply.code(429).send({ error: "RATE_LIMITED" });
+      const body = (request.body && typeof request.body === "object" ? request.body : {}) as Record<string, unknown>;
+      const result = await startEnrolment(deps.db, phantom, body, ISSUER);
+      if (!result.ok) {
+        // An account that already has an authenticator answers exactly as a wrong password does: "already enrolled" would tell a
+        // guesser that the password was right (login gives no such hint either).
+        const refusal = result.error === "ALREADY_ENROLLED" ? { ...result, error: "INVALID_CREDENTIALS" as const } : result;
+        await failureAudit("enrol", refusal);
+        return reply.code(refusal.error === "OWNER_LOCKED" ? 429 : 401).send({ error: refusal.error });
+      }
+      await audit("owner.enrol_started", result.ownerId, result.ownerId);
+      // The seed is in this response and nowhere else a person can read it again: the next call replaces it until it is confirmed.
+      return { secret: result.secret, otpauthUri: result.uri };
+    });
+
+    scope.post("/v1/owner/auth/enrol/confirm", async (request, reply) => {
+      if (originRefused(request)) return reply.code(403).send({ error: "ORIGIN_INVALID" });
+      if (!admit(request.ip)) return reply.code(429).send({ error: "RATE_LIMITED" });
+      const body = (request.body && typeof request.body === "object" ? request.body : {}) as Record<string, unknown>;
+      const result = await confirmEnrolment(deps.db, phantom, body, now());
+      if (!result.ok) {
+        if (result.error === "ENROLMENT_NOT_STARTED") return reply.code(409).send({ error: "ENROLMENT_NOT_STARTED" });
+        const refusal = result.error === "ALREADY_ENROLLED" ? { ...result, error: "INVALID_CREDENTIALS" as const } : result;
+        await failureAudit("enrol", refusal);
+        return reply.code(refusal.error === "OWNER_LOCKED" ? 429 : 401).send({ error: refusal.error });
+      }
+      const session = await createOwnerSession(deps.db, result.owner.id, deps.sessionTtlSeconds);
+      setSessionCookies(reply, session);
+      await audit("owner.enrolled", result.owner.id, result.owner.id);
+      await audit("owner.login", result.owner.id, result.owner.id, { ok: true, method: "enrolment" });
+      return { owner: { id: result.owner.id, username: result.owner.username }, recoveryCodes: result.recoveryCodes };
+    });
+
+    scope.post("/v1/owner/auth/logout", async (request, reply) => {
+      const who = await guard(request, reply, "session", true);
+      if (!who) return reply;
+      await revokeOwnerSession(deps.db, who.sessionId!);
+      clearSessionCookies(reply);
+      await audit("owner.logout", who.owner.id, who.owner.id);
+      return { ok: true };
+    });
+
+    scope.get("/v1/owner/session", async (request, reply) => {
+      const who = await guard(request, reply, "read", false);
+      if (!who) return reply;
+      return { owner: { id: who.owner.id, username: who.owner.username }, via: who.via };
+    });
+
+    // ── Read routes (scope: read) ──────────────────────────────────────────────
+
+    scope.get("/v1/owner/accounts", async (request, reply) => {
+      const who = await guard(request, reply, "read", false);
+      if (!who) return reply;
+      await auditRead(who, "owner.read.accounts", "all_accounts");
+      return listAccounts(deps.db, pageOf((request.query ?? {}) as Record<string, unknown>));
+    });
+
+    scope.get("/v1/owner/accounts/:id", async (request, reply) => {
+      const who = await guard(request, reply, "read", false);
+      if (!who) return reply;
+      const account = await getAccount(deps.db, String((request.params as { id?: unknown }).id ?? ""));
+      if (account) await auditRead(who, "owner.read.account", account.id);
+      return account ?? reply.code(404).send({ error: "ACCOUNT_NOT_FOUND" });
+    });
+
+    scope.get("/v1/owner/trips", async (request, reply) => {
+      const who = await guard(request, reply, "read", false);
+      if (!who) return reply;
+      await auditRead(who, "owner.read.trips", "all_trips");
+      return listTrips(deps.db, pageOf((request.query ?? {}) as Record<string, unknown>));
+    });
+
+    // ── API keys ───────────────────────────────────────────────────────────────
+    // Listing which keys exist is an `act` matter (a read key does not learn what other keys there are); making and revoking one is
+    // for a person at the page only, so a leaked key cannot mint itself a successor.
+
+    scope.get("/v1/owner/keys", async (request, reply) => {
+      const who = await guard(request, reply, "act", false);
+      if (!who) return reply;
+      return { keys: await listOwnerKeys(deps.db, who.owner.id) };
+    });
+
+    scope.post("/v1/owner/keys", async (request, reply) => {
+      const who = await guard(request, reply, "session", true);
+      if (!who) return reply;
+      const body = (request.body && typeof request.body === "object" ? request.body : {}) as Record<string, unknown>;
+      const name = typeof body.name === "string" ? body.name.trim() : "";
+      if (name.length < 1 || name.length > 80) return reply.code(400).send({ error: "INVALID_NAME" });
+      if (typeof body.scope !== "string" || !(KEY_SCOPES as readonly string[]).includes(body.scope)) return reply.code(400).send({ error: "INVALID_SCOPE" });
+      const created = await createOwnerKey(deps.db, who.owner.id, name, body.scope as KeyScope);
+      await audit("owner.key_created", who.owner.id, created.key.id, { scope: created.key.scope });
+      return reply.code(201).send({ key: created.key, secret: created.secret });
+    });
+
+    scope.delete("/v1/owner/keys/:id", async (request, reply) => {
+      const who = await guard(request, reply, "session", true);
+      if (!who) return reply;
+      const id = String((request.params as { id?: unknown }).id ?? "");
+      if (!/^okey_[a-f0-9]{32}$/.test(id) || !(await revokeOwnerKey(deps.db, who.owner.id, id))) return reply.code(404).send({ error: "KEY_NOT_FOUND" });
+      await audit("owner.key_revoked", who.owner.id, id);
+      return { ok: true };
+    });
+  });
+
+  log(structuredLog("info", "owner.enabled", { effect: "/v1/owner/* answers on the configured owner host only" }));
+}

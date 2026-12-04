@@ -1,6 +1,6 @@
 import { buildApp, type SignupDependencies, type InterviewDependencies, type PlannerDependencies, type ProvisionerDependencies, type ChatRoutingDependencies, type InterviewAgentDependencies, type OperatorDependencies, type AdminDependencies, type AssistantEventsIngestDependencies } from "./app.js";
 import { createNotificationAdapter } from "./adapters/notification.js";
-import { loadArchitectureProfile, photoLibraryPortalSettings, validateBeforeProvider, whatsappPortalSettings } from "./config.js";
+import { loadArchitectureProfile, ownerPortalSettings, photoLibraryPortalSettings, validateBeforeProvider, whatsappPortalSettings } from "./config.js";
 import { createDatabasePool, databaseReadiness } from "./database.js";
 import { dispatchPendingTripNotifications } from "./outbox-dispatcher.js";
 import { startPlanChangePoller } from "./plan-change-poller.js";
@@ -219,6 +219,11 @@ if (portal) portal.photoLibrary = photoLibraryPortalSettings(profile);
 // The organizer dashboard's new My trips (x-dashboard-user-pages D9): `web.dashboard_v2`, reported on GET /v1/me as `ui.dashboardV2`.
 if (portal) portal.dashboardV2 = profile.web?.dashboard_v2 === true;
 
+// The owner dashboard (docs/specs/sprint-10/x-owner-dashboard.md, S1): `/v1/owner/*`, only when the profile has an `owner` block. Absent
+// or invalid (set aside, logged once by ownerPortalSettings) means the routes are not mounted at all and answer 404.
+const ownerSettings = ownerPortalSettings(profile);
+const owner = ownerSettings ? { db: pool, origin: ownerSettings.origin, host: ownerSettings.host, secureCookies: ownerSettings.secureCookies, sessionTtlSeconds: ownerSettings.sessionTtlSeconds } : undefined;
+
 // The interviewer agent's chat-addressed interview routes, which the MCP
 // sidecar forwards `get_interview_for_chat` / `submit_answer_for_chat` to.
 // Same tier and pattern as chatRouting above, and deliberately the SAME env
@@ -321,6 +326,7 @@ const app = buildApp(profile, {
   operator,
   admin,
   assistantEventsIngest,
+  owner,
 });
 
 // Dispatches trip notifications (e.g. "your site is ready") that the worker

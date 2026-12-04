@@ -253,7 +253,58 @@ function setAsideInvalidPhotoLibrary(raw: unknown): unknown {
   return profile;
 }
 
-export const architectureProfileSchema = z.preprocess(setAsideInvalidPhotoLibrary, z.object({
+/**
+ * The `owner` block: the owner dashboard's address (docs/specs/sprint-10/x-owner-dashboard.md, slice S1). ABSENT means the owner
+ * surface does not exist on this control plane: no `/v1/owner/*` route is registered, so every one answers 404 like any unknown path.
+ *
+ * `origin` is the ONE value that decides three things: which `Host` the owner routes answer on, which `Origin` a sign-in or a
+ * state-changing request may carry, and whether the session cookie is `Secure` (https). It is an origin and not a bare host so those
+ * cannot drift apart. It names a place, never this deployment's own (hard rule 6): the deployment's profile supplies it.
+ */
+const ownerBlockSchema = z.object({
+  origin: z.string().max(300).superRefine((value, ctx) => {
+    let url: URL;
+    try { url = new URL(value); } catch { ctx.addIssue({ code: "custom", message: "must be an origin" }); return; }
+    const local = url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]";
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) ctx.addIssue({ code: "custom", message: "must be https (http only for localhost)" });
+    if (url.username || url.password || url.search || url.hash || (url.pathname !== "/" && url.pathname !== "")) ctx.addIssue({ code: "custom", message: "must be an origin with no path, credentials, query or fragment" });
+  }).transform((value) => new URL(value).origin),
+  /** How long an owner sign-in lasts before it must be done again. Short on purpose: 15 minutes to 12 hours, default 2 hours. */
+  session_ttl_seconds: z.number().int().min(900).max(43200).optional(),
+}).strict();
+
+/**
+ * A PRESENT `owner` BLOCK THE SCHEMA REFUSES TURNS THE OWNER SURFACE OFF, NOT THE CONTROL PLANE (the shape of
+ * `setAsideInvalidPhotoLibrary`). The block is dropped whole and replaced by `owner_invalid`: the first failing field and a fixed rule
+ * wording, never a value. `ownerPortalSettings` then answers absent and logs `owner.disabled` once. An `owner_invalid` the profile
+ * itself carries is renamed so the strict schema refuses it.
+ *
+ * WHAT THIS DOES NOT PROTECT: an OLDER release refuses a profile with an `owner` key at all (the top level is strict). Before a rollback
+ * to a release without the owner dashboard, remove the `owner` block (docs/control-plane-vm-deployment.md, "Owner dashboard").
+ */
+function setAsideInvalidOwner(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const profile: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
+  if ("owner_invalid" in profile) {
+    profile["owner_invalid (not a profile key)"] = profile.owner_invalid;
+    delete profile.owner_invalid;
+  }
+  if (!("owner" in profile) || profile.owner === undefined) return profile;
+  const parsed = ownerBlockSchema.safeParse(profile.owner);
+  if (parsed.success) return profile;
+  const issue = parsed.error.issues[0];
+  const path = (issue?.path ?? []).filter((part) => typeof part === "string" || typeof part === "number");
+  const field = ["owner", ...path.map(String)].join(".");
+  const reason = issue?.code === "unrecognized_keys" ? "has a key the schema does not know"
+    : issue?.code === "invalid_type" ? "is missing or of the wrong type"
+    : issue?.code === "too_small" || issue?.code === "too_big" ? "is out of range"
+    : "is invalid";
+  delete profile.owner;
+  profile.owner_invalid = { field, reason };
+  return profile;
+}
+
+export const architectureProfileSchema = z.preprocess((raw) => setAsideInvalidPhotoLibrary(setAsideInvalidOwner(raw)), z.object({
   version: z.literal(1),
   environment: z.enum(["test", "development", "production"]),
   public_api: z.object({
@@ -434,6 +485,10 @@ export const architectureProfileSchema = z.preprocess(setAsideInvalidPhotoLibrar
   photo_library: photoLibraryBlockSchema.optional(),
   /** NOT A PROFILE KEY: the loader's note that a `photo_library` block was present and set aside. A profile that spells it is refused. */
   photo_library_invalid: z.object({ field: z.string(), reason: z.string() }).strict().optional(),
+  /** The owner dashboard's address (see `ownerBlockSchema`). Absent: no owner route exists. */
+  owner: ownerBlockSchema.optional(),
+  /** NOT A PROFILE KEY: the loader's note that an `owner` block was present and set aside. A profile that spells it is refused. */
+  owner_invalid: z.object({ field: z.string(), reason: z.string() }).strict().optional(),
   /**
    * The Trip Bot relay connector — the WebSocket server Hermes's gateway dials
    * OUT to, plus the shared bot token the connector polls.
@@ -678,4 +733,36 @@ export function photoLibraryPortalSettings(
     ? { clientId: block.google_photos_client_id, clientSecretRef: block.google_photos_client_secret_ref, redirectUri: block.google_photos_redirect_uri }
     : undefined;
   return { credentialKeySecretRef: block.credential_key_secret_ref, allowedPrivateHosts: block.allowed_private_hosts ?? [], ...(google ? { google } : {}) };
+}
+
+/**
+ * `owner` from the profile, for the owner routes (owner-routes.ts). Undefined when the block is absent OR was set aside as invalid; the
+ * invalid case says so once, with the field and the rule and never a value, because an owner who typed the block and finds no dashboard
+ * has no other place to learn why.
+ */
+export function ownerPortalSettings(
+  profile: ArchitectureProfile,
+  log: (line: string) => void = (line) => { process.stderr.write(`${line}\n`); },
+): { origin: string; host: string; secureCookies: boolean; sessionTtlSeconds: number } | undefined {
+  if (profile.owner_invalid) {
+    log(structuredLog("error", "owner.disabled", {
+      field: profile.owner_invalid.field,
+      reason: profile.owner_invalid.reason,
+      effect: "the owner dashboard is off on this control plane: every /v1/owner route answers 404",
+    }));
+    return undefined;
+  }
+  if (!profile.owner) return undefined;
+  // The same origin as the organizer portal would put the owner surface on the organizer host, which is exactly what this block is
+  // for keeping apart: refused the way an invalid block is (off, one line, no value).
+  if (profile.web?.public_origin === profile.owner.origin) {
+    log(structuredLog("error", "owner.disabled", {
+      field: "owner.origin",
+      reason: "is the same origin as web.public_origin: the owner dashboard needs a host of its own",
+      effect: "the owner dashboard is off on this control plane: every /v1/owner route answers 404",
+    }));
+    return undefined;
+  }
+  const url = new URL(profile.owner.origin);
+  return { origin: profile.owner.origin, host: url.host, secureCookies: url.protocol === "https:", sessionTtlSeconds: profile.owner.session_ttl_seconds ?? 7200 };
 }
