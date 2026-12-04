@@ -62,7 +62,8 @@ export type OwnerAuditAction =
   | "owner.key_created" | "owner.key_revoked" | "owner.key_denied"
   // The operator's bootstrap command (owner-cli.ts): actor is `operator:cli`, target is the owner's id.
   | "owner.read.accounts" | "owner.read.account" | "owner.read.trips"
-  | "owner.created" | "owner.unlocked" | "owner.disabled" | "owner.enabled" | "owner.second_factor_reset";
+  | "owner.created" | "owner.unlocked" | "owner.disabled" | "owner.enabled" | "owner.second_factor_reset"
+  | "owner.password_set";
 
 /**
  * One row in `audit_events`, the table `/v1/admin/audit` reads. `actorRef` is `owner:<id>` or `owner:anonymous`; `targetRef` is an id.
@@ -149,14 +150,66 @@ export async function listOwners(db: pg.Pool): Promise<Array<{ id: string; usern
   return result.rows.map((r) => ({ id: r.id, username: r.username, enrolled: r.enrolled, disabled: r.disabled, lastLoginAt: r.last_login_at?.toISOString() ?? null }));
 }
 
-/** Turns an account off (or back on). Off ends its sessions and keys at once: both are looked up through the account. Returns its id, or null. */
+/** Ends every session and revokes every API key the owner holds. Both are rows with a `revoked_at`, so it is final: nothing un-revokes. */
+async function endAllCredentials(db: pg.PoolClient, ownerId: string): Promise<void> {
+  await db.query("UPDATE control_plane.owner_sessions SET revoked_at = now() WHERE owner_id = $1 AND revoked_at IS NULL", [ownerId]);
+  await db.query("UPDATE control_plane.owner_api_keys SET revoked_at = now() WHERE owner_id = $1 AND revoked_at IS NULL", [ownerId]);
+}
+
+/**
+ * Turns an account off (or back on). OFF REVOKES every session and API key, in the same transaction: `disabled_at` alone only masked
+ * them, so `enable` brought back every old credential (boundary review of #790). Enabling revives nothing; the owner signs in again
+ * and makes new keys. Returns the account's id, or null.
+ */
 export async function setOwnerDisabled(db: pg.Pool, usernameInput: string, disabled: boolean): Promise<string | null> {
   const username = normaliseUsername(usernameInput);
   if (!username) return null;
-  const result = await db.query<{ id: string }>(
-    "UPDATE control_plane.owner_accounts SET disabled_at = CASE WHEN $2 THEN COALESCE(disabled_at, now()) ELSE NULL END WHERE username = $1 RETURNING id", [username, disabled],
-  );
-  return result.rows[0]?.id ?? null;
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await client.query<{ id: string }>(
+      "UPDATE control_plane.owner_accounts SET disabled_at = CASE WHEN $2 THEN COALESCE(disabled_at, now()) ELSE NULL END WHERE username = $1 RETURNING id", [username, disabled],
+    );
+    const id = result.rows[0]?.id ?? null;
+    if (id && disabled) await endAllCredentials(client, id);
+    await client.query("COMMIT");
+    return id;
+  } catch (error) {
+    try { await client.query("ROLLBACK"); } catch { /* ignore */ }
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export type SetPasswordResult = { ok: true; ownerId: string } | { ok: false; error: "PASSWORD_TOO_SHORT" | "PASSWORD_TOO_LONG" | "NO_SUCH_OWNER" };
+
+/**
+ * The operator's way to change an owner's password (owner-cli.ts `set-password`; no route calls this). Every session and API key ends in
+ * the same transaction: a password is changed because it may be known to someone else, and what that someone opened with it must close.
+ * The authenticator, the recovery codes and any lockout are left as they are. Never reads the old password.
+ */
+export async function setOwnerPassword(db: pg.Pool, usernameInput: string, password: string): Promise<SetPasswordResult> {
+  const username = normaliseUsername(usernameInput);
+  if (!username) return { ok: false, error: "NO_SUCH_OWNER" };
+  if (password.length < OWNER_PASSWORD_MIN_LENGTH) return { ok: false, error: "PASSWORD_TOO_SHORT" };
+  if (password.length > OWNER_PASSWORD_MAX_LENGTH) return { ok: false, error: "PASSWORD_TOO_LONG" };
+  const passwordHash = await hashPassword(password);
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await client.query<{ id: string }>("UPDATE control_plane.owner_accounts SET password_hash = $2 WHERE username = $1 RETURNING id", [username, passwordHash]);
+    const id = result.rows[0]?.id;
+    if (!id) { await client.query("ROLLBACK"); return { ok: false, error: "NO_SUCH_OWNER" }; }
+    await endAllCredentials(client, id);
+    await client.query("COMMIT");
+    return { ok: true, ownerId: id };
+  } catch (error) {
+    try { await client.query("ROLLBACK"); } catch { /* ignore */ }
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 /** Ends a lockout early (the operator's command): the account can be tried again at once. Returns its id, or null. */
@@ -185,9 +238,8 @@ export async function resetSecondFactor(db: pg.Pool, usernameInput: string): Pro
     const id = row.rows[0]?.id;
     if (!id) { await client.query("ROLLBACK"); return null; }
     await client.query("DELETE FROM control_plane.owner_recovery_codes WHERE owner_id = $1", [id]);
-    await client.query("UPDATE control_plane.owner_sessions SET revoked_at = now() WHERE owner_id = $1 AND revoked_at IS NULL", [id]);
-    // The keys too: a key made while the second factor was in doubt must not survive its reset.
-    await client.query("UPDATE control_plane.owner_api_keys SET revoked_at = now() WHERE owner_id = $1 AND revoked_at IS NULL", [id]);
+    // Sessions and keys both: a key made while the second factor was in doubt must not survive its reset.
+    await endAllCredentials(client, id);
     const enrolmentToken = await issueEnrolmentToken(client, id);
     await client.query("COMMIT");
     return { ownerId: id, enrolmentToken };
@@ -287,7 +339,7 @@ async function passwordStep(db: pg.Pool, phantom: PhantomLockout, usernameInput:
 
 export type LoginResult =
   | { ok: true; owner: OwnerAccount; usedRecoveryCode: boolean }
-  | { ok: false; error: "INVALID_CREDENTIALS" | "OWNER_LOCKED" | "ENROLMENT_REQUIRED"; ownerId?: string; lockedNow?: boolean };
+  | { ok: false; error: "INVALID_CREDENTIALS" | "OWNER_LOCKED"; ownerId?: string; lockedNow?: boolean };
 
 /** The one function that turns username + password + code (or recovery code) into a signed-in owner, or a closed reason. */
 export async function signIn(
@@ -302,11 +354,10 @@ export async function signIn(
   const { owner } = step;
   const failed = (): LoginResult => ({ ok: false, error: step.justLocked ? "OWNER_LOCKED" : "INVALID_CREDENTIALS", ownerId: owner.id, lockedNow: step.justLocked });
 
-  // A correct password on an account that has no authenticator yet: the way forward is enrolment, never a session.
-  if (!owner.totp_enrolled_at || !owner.totp_secret) {
-    await clearFailures(db, owner.id);
-    return { ok: false, error: "ENROLMENT_REQUIRED", ownerId: owner.id };
-  }
+  // A correct password on an account that has no authenticator yet is answered EXACTLY like a wrong one, and the attempt stays counted
+  // (boundary review of #790): a different answer would tell a guesser the password was right, and resetting the count would let them
+  // keep guessing. The way forward is enrolment, which needs the password AND the operator's one-time code (startEnrolment).
+  if (!owner.totp_enrolled_at || !owner.totp_secret) return failed();
 
   if (typeof input.recoveryCode === "string" && input.recoveryCode.trim() !== "") {
     const used = await db.query(

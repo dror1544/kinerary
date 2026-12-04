@@ -260,6 +260,8 @@ function setAsideInvalidPhotoLibrary(raw: unknown): unknown {
  * `origin` is the ONE value that decides three things: which `Host` the owner routes answer on, which `Origin` a sign-in or a
  * state-changing request may carry, and whether the session cookie is `Secure` (https). It is an origin and not a bare host so those
  * cannot drift apart. It names a place, never this deployment's own (hard rule 6): the deployment's profile supplies it.
+ *
+ * The block is only honoured when `public_api.trust_proxy` is set too (`ownerPortalSettings`): the sign-in limit is per client address.
  */
 const ownerBlockSchema = z.object({
   origin: z.string().max(300).superRefine((value, ctx) => {
@@ -759,6 +761,17 @@ export function ownerPortalSettings(
     log(structuredLog("error", "owner.disabled", {
       field: "owner.origin",
       reason: "is the same origin as web.public_origin: the owner dashboard needs a host of its own",
+      effect: "the owner dashboard is off on this control plane: every /v1/owner route answers 404",
+    }));
+    return undefined;
+  }
+  // The sign-in routes keep a budget per client address (`request.ip`). Behind the portal's nginx that is the proxy's address unless
+  // `public_api.trust_proxy` names it, and then every caller, including an anonymous guesser, shares ONE budget: twenty requests a minute
+  // from anyone keep the owner out. Refused the same way: off, one line, loud.
+  if (profile.public_api.trust_proxy === undefined) {
+    log(structuredLog("error", "owner.disabled", {
+      field: "public_api.trust_proxy",
+      reason: "is not set: the owner sign-in limit is per client address, and without it every caller behind the proxy shares one budget; set it to the proxy's address or CIDR (or a hop count)",
       effect: "the owner dashboard is off on this control plane: every /v1/owner route answers 404",
     }));
     return undefined;

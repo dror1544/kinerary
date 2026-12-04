@@ -3,14 +3,18 @@
 //
 //   npm run owner -- create --username <name>     the password is read from STDIN, never from an argument
 //   npm run owner -- list
-//   npm run owner -- disable --username <name>    also ends its sessions and keys
-//   npm run owner -- enable  --username <name>
+//   npm run owner -- disable --username <name>    also REVOKES its sessions and keys, for good: enable does not bring them back
+//   npm run owner -- enable  --username <name>    the owner signs in again and makes new keys
+//   npm run owner -- set-password --username <name>   the new password is read from STDIN, never from an argument; ends its sessions and keys
 //   npm run owner -- unlock --username <name>    ends a lockout now (five wrong attempts lock an account for 15 minutes)
 //   npm run owner -- reset-2fa --username <name>  lost the authenticator AND every recovery code: enrol again at the next sign-in
 //
 // THE PASSWORD NEVER APPEARS in an argument (a process list and a shell history show those), in the output, or in the audit row. Pipe it
 // in, or type it at the prompt (not echoed):
 //     printf '%s\n' "$OWNER_PASSWORD" | npm run owner -- create --username dror
+//     printf '%s\n' "$NEW_PASSWORD"   | npm run owner -- set-password --username dror
+// (a `--password` argument is not read: an empty stdin is a too-short password and nothing changes). set-password does not touch the
+// authenticator, the recovery codes or a lockout.
 //
 // CREATING AN ACCOUNT DOES NOT ENROL AN AUTHENTICATOR. It prints a ONE-TIME ENROLMENT CODE (once; stored hashed; 24 hours). The first
 // sign-in at the owner address needs the password AND that code, then shows the seed (as an authenticator-app link and a code) and ten
@@ -28,11 +32,12 @@ import { loadArchitectureProfile } from "./config.js";
 import { createDatabasePool } from "./database.js";
 import { resolveSecretRef } from "./secrets.js";
 import {
-  createOwnerAccount, listOwners, normaliseUsername, OWNER_PASSWORD_MIN_LENGTH, recordOwnerAudit, resetSecondFactor, setOwnerDisabled, unlockOwner,
+  createOwnerAccount, listOwners, normaliseUsername, OWNER_PASSWORD_MIN_LENGTH, recordOwnerAudit, resetSecondFactor, setOwnerDisabled, setOwnerPassword, unlockOwner,
 } from "./owner-auth.js";
 
 const USAGE = [
   "usage: owner create --username <name>      (password on stdin)",
+  "       owner set-password --username <name>   (new password on stdin)",
   "       owner list",
   "       owner disable|enable --username <name>",
   "       owner reset-2fa --username <name>",
@@ -89,16 +94,17 @@ export async function runOwnerCli(argv: string[], io: { out: (text: string) => v
 }): Promise<number> {
   const [command, ...rest] = argv;
   const flags = parseFlags(rest);
-  if (!command || !["create", "list", "disable", "enable", "reset-2fa", "unlock"].includes(command)) { io.err(`${USAGE}\n`); return 2; }
+  if (!command || !["create", "set-password", "list", "disable", "enable", "reset-2fa", "unlock"].includes(command)) { io.err(`${USAGE}\n`); return 2; }
   const username = flags.get("username") ?? "";
   if (command !== "list" && !normaliseUsername(username)) {
     io.err("--username must be 3-64 characters: lower-case letters, digits, dot, dash or underscore, starting with a letter or digit.\n");
     return 2;
   }
   // Read the password BEFORE the database is touched, so a bad one is refused without a connection and nothing is half done.
-  const password = command === "create" ? await readPasswordLine() : "";
-  if (command === "create" && password.length < OWNER_PASSWORD_MIN_LENGTH) {
-    io.err(`the password must be at least ${OWNER_PASSWORD_MIN_LENGTH} characters; nothing was created.\n`);
+  const takesPassword = command === "create" || command === "set-password";
+  const password = takesPassword ? await readPasswordLine() : "";
+  if (takesPassword && password.length < OWNER_PASSWORD_MIN_LENGTH) {
+    io.err(`the password must be at least ${OWNER_PASSWORD_MIN_LENGTH} characters; nothing was ${command === "create" ? "created" : "changed"}.\n`);
     return 1;
   }
   const pool = createDatabasePool(await resolveDatabaseUrl(flags));
@@ -118,6 +124,16 @@ export async function runOwnerCli(argv: string[], io: { out: (text: string) => v
       io.out(`owner account "${normaliseUsername(username)}" created.\n${enrolmentNote(result.enrolmentToken)}`);
       return 0;
     }
+    if (command === "set-password") {
+      const result = await setOwnerPassword(pool, username, password);
+      if (!result.ok) {
+        io.err(result.error === "NO_SUCH_OWNER" ? "no such owner account; nothing was changed.\n" : `refused (${result.error}); nothing was changed.\n`);
+        return 1;
+      }
+      await recordOwnerAudit(pool, "owner.password_set", { ownerId: null, operator: true }, result.ownerId);
+      io.out("password changed: the account's sessions and API keys are ended. Its authenticator and recovery codes are unchanged.\n");
+      return 0;
+    }
     const reset = command === "reset-2fa" ? await resetSecondFactor(pool, username) : null;
     const id = command === "reset-2fa" ? (reset?.ownerId ?? null)
       : command === "unlock" ? await unlockOwner(pool, username) : await setOwnerDisabled(pool, username, command === "disable");
@@ -126,7 +142,7 @@ export async function runOwnerCli(argv: string[], io: { out: (text: string) => v
     await recordOwnerAudit(pool, action, { ownerId: null, operator: true }, id);
     io.out(command === "unlock" ? "lockout ended: the account can sign in again.\n" : command === "reset-2fa"
       ? `authenticator and recovery codes forgotten, sessions ended, API keys revoked.\n${enrolmentNote(reset!.enrolmentToken)}`
-      : command === "disable" ? "account disabled: its sessions and keys stop working now.\n" : "account enabled.\n");
+      : command === "disable" ? "account disabled: its sessions and keys are revoked (enabling it again does not bring them back).\n" : "account enabled.\n");
     return 0;
   } finally {
     await pool.end();

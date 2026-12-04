@@ -66,7 +66,7 @@ describe("owner-cli", { skip: url ? false : "no CONTROL_PLANE_TEST_DATABASE_URL"
 
     const phantom = new PhantomLockout();
     const early = await signIn(pool, phantom, { username: "dror", password: PASSWORD, code: "000000" });
-    assert.deepEqual([early.ok, (early as { error?: string }).error], [false, "ENROLMENT_REQUIRED"]);
+    assert.deepEqual([early.ok, (early as { error?: string }).error], [false, "INVALID_CREDENTIALS"], "no authenticator yet: refused like a wrong password");
     const wrong = await signIn(pool, phantom, { username: "dror", password: "not-the-password-0", code: "000000" });
     assert.equal((wrong as { error?: string }).error, "INVALID_CREDENTIALS");
   });
@@ -126,6 +126,77 @@ describe("owner-cli", { skip: url ? false : "no CONTROL_PLANE_TEST_DATABASE_URL"
     assert.equal((await run(["unlock", "--username", "nobody"], "")).code, 1);
     const actions = (await pool.query<{ action: string }>("SELECT action FROM control_plane.audit_events WHERE actor_ref = 'operator:cli'")).rows.map((r) => r.action);
     for (const wanted of ["owner.created", "owner.disabled", "owner.enabled", "owner.second_factor_reset", "owner.unlocked"]) assert.ok(actions.includes(wanted), wanted);
+  });
+
+  /** An enrolled-looking account is not needed: a live session row and a live key row are what disable and set-password must end. */
+  async function seedCredentials(username: string, tag: string): Promise<string> {
+    const ownerId = (await pool.query("SELECT id FROM control_plane.owner_accounts WHERE username = $1", [username])).rows[0].id as string;
+    await pool.query("INSERT INTO control_plane.owner_api_keys(id,owner_id,name,scope,key_digest,key_prefix) VALUES ($1,$2,'k','act',$3,'kok_abcdef')", [`okey_${tag.repeat(32)}`, ownerId, `sha256:${tag.repeat(64)}`]);
+    await pool.query("INSERT INTO control_plane.owner_sessions(id,owner_id,token_digest,csrf_digest,expires_at) VALUES ($1,$2,$3,$3,now() + interval '1 hour')", [`osess_${tag.repeat(32)}`, ownerId, `sha256:${tag.repeat(64)}`]);
+    return ownerId;
+  }
+  const liveCount = async (table: string, ownerId: string) =>
+    (await pool.query(`SELECT 1 FROM control_plane.${table} WHERE owner_id = $1 AND revoked_at IS NULL`, [ownerId])).rowCount;
+
+  test("disable revokes every session and key for good: enable does not bring them back", async () => {
+    // Boundary review finding 1: disable only set disabled_at, so enable revived every old credential.
+    assert.equal((await run(["create", "--username", "dora"], `${PASSWORD}\n`)).code, 0);
+    const ownerId = await seedCredentials("dora", "a");
+    assert.deepEqual([await liveCount("owner_sessions", ownerId), await liveCount("owner_api_keys", ownerId)], [1, 1]);
+    const off = await run(["disable", "--username", "dora"], "");
+    assert.equal(off.code, 0, off.err);
+    assert.deepEqual([await liveCount("owner_sessions", ownerId), await liveCount("owner_api_keys", ownerId)], [0, 0], "revoked in the tables");
+    assert.equal((await run(["enable", "--username", "dora"], "")).code, 0);
+    assert.deepEqual([await liveCount("owner_sessions", ownerId), await liveCount("owner_api_keys", ownerId)], [0, 0], "still revoked after enable");
+    assert.doesNotMatch((await run(["list"], "")).out.split("\n").find((line) => line.startsWith("dora")) ?? "", /DISABLED/, "and the account itself is enabled");
+  });
+
+  test("set-password reads the new password from stdin only, ends sessions and keys, is audited, and leaves no secret in argv, output, the audit row or the database", async () => {
+    const OLD = "the-old-pass-phrase-0001";
+    const NEW = "brand-new-pass-phrase-0002";
+    const made = await run(["create", "--username", "erin"], `${OLD}\n`);
+    const code = /enrolment code \(shown once, valid 24 hours\): ([A-Z2-9]{4}(?:-[A-Z2-9]{4}){4})/.exec(made.out)![1]!;
+    const ownerId = await seedCredentials("erin", "9");
+    const before = (await pool.query("SELECT password_hash FROM control_plane.owner_accounts WHERE username='erin'")).rows[0].password_hash as string;
+
+    const set = await run(["set-password", "--username", "erin", "--password", "from-argv-must-be-ignored"], `${NEW}\n`);
+    assert.equal(set.code, 0, set.err);
+    for (const secret of [OLD, NEW, "from-argv-must-be-ignored", before]) assert.equal((set.out + set.err).includes(secret), false, "nothing secret on stdout or stderr");
+    assert.match(set.out, /password changed/i);
+
+    const row = (await pool.query("SELECT * FROM control_plane.owner_accounts WHERE username='erin'")).rows[0];
+    assert.match(row.password_hash, /^scrypt:/);
+    assert.notEqual(row.password_hash, before);
+    assert.equal(JSON.stringify(row).includes(NEW), false);
+    assert.deepEqual([await liveCount("owner_sessions", ownerId), await liveCount("owner_api_keys", ownerId)], [0, 0], "sessions and keys end");
+    const audit = await pool.query("SELECT * FROM control_plane.audit_events WHERE action = 'owner.password_set'");
+    assert.equal(audit.rowCount, 1);
+    assert.equal(audit.rows[0].actor_ref, "operator:cli");
+    assert.equal(audit.rows[0].target_ref, ownerId);
+    const auditText = JSON.stringify(audit.rows);
+    for (const secret of [OLD, NEW, "from-argv-must-be-ignored", row.password_hash]) assert.equal(auditText.includes(secret), false);
+
+    // The old password no longer opens enrolment; the new one does (the same password check every sign-in route uses).
+    const stale = await startEnrolment(pool, new PhantomLockout(), { username: "erin", password: OLD, enrolmentToken: code }, "Test");
+    assert.equal((stale as { error?: string }).error, "INVALID_CREDENTIALS");
+    assert.equal((await startEnrolment(pool, new PhantomLockout(), { username: "erin", password: NEW, enrolmentToken: code }, "Test")).ok, true);
+  });
+
+  test("set-password refuses a short or empty password, an argv-only password and an unknown account, and changes nothing", async () => {
+    const hash = async () => (await pool.query("SELECT password_hash FROM control_plane.owner_accounts WHERE username='dora'")).rows[0].password_hash as string;
+    const before = await hash();
+    const ownerId = await seedCredentials("dora", "e");
+    for (const stdin of ["short\n", "\n", ""]) {
+      const refused = await run(["set-password", "--username", "dora"], stdin);
+      assert.equal(refused.code, 1, JSON.stringify(stdin));
+      assert.match(refused.err, /at least 12 characters/);
+    }
+    const viaArgv = await run(["set-password", "--username", "dora", "--password", "an-argv-password-that-is-long"], "\n");
+    assert.equal(viaArgv.code, 1, "an empty stdin is a too-short password, whatever was in argv");
+    assert.equal((await run(["set-password", "--username", "nobody-here"], `${PASSWORD}\n`)).code, 1);
+    assert.equal((await run(["set-password"], `${PASSWORD}\n`)).code, 2, "--username is required");
+    assert.equal(await hash(), before, "the password is unchanged");
+    assert.equal(await liveCount("owner_sessions", ownerId), 1, "and so are the sessions");
   });
 
   test("inside the api container there is no database variable, only the profile and the mounted secret: the command finds the database through the profile", async () => {

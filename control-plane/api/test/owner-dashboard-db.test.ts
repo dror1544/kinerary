@@ -15,8 +15,8 @@ import { buildApp } from "../src/app.js";
 import { listAuditEvents } from "../src/admin-dashboard.js";
 import { validateArchitectureProfile } from "../src/config.js";
 import { applyMigrations } from "../src/migrations.js";
-import { createOwnerAccount, PhantomLockout, signIn } from "../src/owner-auth.js";
-import { totpCode } from "../src/owner-totp.js";
+import { createOwnerAccount, PhantomLockout, setOwnerDisabled, signIn } from "../src/owner-auth.js";
+import { generateTotpSecret, totpCode } from "../src/owner-totp.js";
 import { hashPassword } from "../src/password-identity.js";
 import type { OwnerDependencies } from "../src/owner-routes.js";
 import type { PortalDependencies } from "../src/portal.js";
@@ -61,7 +61,9 @@ function appWith(extra: Parameters<typeof buildApp>[1] = {}, p = profile) {
 }
 type App = ReturnType<typeof appWith>;
 
-const onHost = (extra: Record<string, string> = {}) => ({ host: HOST, ...extra });
+/** What the owner server block of web/nginx.owner.conf adds to a request it proxies (and the organizer block strips). */
+const VHOST_HEADER = "x-kinerary-owner-vhost";
+const onHost = (extra: Record<string, string> = {}) => ({ host: HOST, [VHOST_HEADER]: "1", ...extra });
 const json = { "content-type": "application/json" };
 
 function cookiesFrom(response: { headers: Record<string, unknown> }): Record<string, string> {
@@ -179,6 +181,26 @@ describe("owner dashboard S1", { skip: skip ? "no CONTROL_PLANE_TEST_DATABASE_UR
       assert.equal(right.statusCode, 401);
     });
 
+    test("the owner host WITHOUT nginx's vhost header (or with any value but 1) answers exactly as an unknown route, for every owner route and request shape", async () => {
+      // The api profile may name the owner origin while the portal's OWNER_HOST is still its `owner.invalid` default: then the organizer
+      // server block proxies a request whose Host is the owner host. It strips the header; the api must not serve it.
+      const app = appWith();
+      for (const value of [undefined, "", "0", "true", "1, 1", " 2"]) {
+        for (const shape of shapes) {
+          for (const [method, url] of paths) {
+            const headers: Record<string, string> = { host: HOST, ...shape.headers, ...(value === undefined ? {} : { [VHOST_HEADER]: value }) };
+            const owner = await app.inject({ method: method as "GET", url, headers, payload: shape.payload });
+            const unknown = await app.inject({ method: method as "GET", url: "/v1/not-a-route", headers, payload: shape.payload });
+            assert.deepEqual(fingerprint(owner), fingerprint(unknown), `${method} ${url} with header ${JSON.stringify(value)} (${shape.name})`);
+          }
+        }
+      }
+      const without = await app.inject({ method: "GET", url: "/v1/owner/session", headers: { host: HOST } });
+      assert.equal(without.statusCode, 404);
+      assert.equal(without.headers["cache-control"], undefined, "nothing owner-specific on a turned-away request");
+      assert.equal((await app.inject({ method: "GET", url: "/v1/owner/session", headers: onHost() })).statusCode, 401, "positive control: with the header it is the owner API");
+    });
+
     test("the route list GET / serves does not advertise the owner API", async () => {
       const app = appWith();
       const body = (await app.inject({ method: "GET", url: "/", headers: { host: "organizer.example.test" } })).json() as { endpoints: string[] };
@@ -197,19 +219,38 @@ describe("owner dashboard S1", { skip: skip ? "no CONTROL_PLANE_TEST_DATABASE_UR
   describe("sign-in", () => {
     test("the password hashing is the repository's own: a hash from password-identity.ts signs in", async () => {
       const username = `legacy${suffix}`;
-      await pool.query("INSERT INTO control_plane.owner_accounts(id, username, password_hash) VALUES ($1,$2,$3)", [`ownr_${randomBytes(16).toString("hex")}`, username, await hashPassword(PASSWORD)]);
-      const result = await signIn(pool, new PhantomLockout(), { username, password: PASSWORD, code: "000000" }, clock);
-      assert.equal(result.ok, false);
-      assert.equal((result as { error: string }).error, "ENROLMENT_REQUIRED", "the password verified (otherwise this would be INVALID_CREDENTIALS)");
+      const secret = generateTotpSecret();
+      await pool.query(
+        "INSERT INTO control_plane.owner_accounts(id, username, password_hash, totp_secret, totp_enrolled_at) VALUES ($1,$2,$3,$4,now())",
+        [`ownr_${randomBytes(16).toString("hex")}`, username, await hashPassword(PASSWORD), secret],
+      );
+      const wrong = await signIn(pool, new PhantomLockout(), { username, password: "not the password at all", code: totpCode(secret, clock) }, clock);
+      assert.equal((wrong as { error?: string }).error, "INVALID_CREDENTIALS");
+      const result = await signIn(pool, new PhantomLockout(), { username, password: PASSWORD, code: totpCode(secret, tick()) }, clock);
+      assert.equal(result.ok, true, "the password verified, so the whole sign-in succeeded");
     });
 
-    test("a correct password alone is never a session: 409 ENROLMENT_REQUIRED, no cookie", async () => {
+    test("an account with no authenticator yet answers a RIGHT password exactly as a wrong one (401, same body, no cookie), counts it, and never resets the count", async () => {
+      // Finding 4 of the boundary review: a 409 for the right password was an oracle, and the reset let a guesser keep guessing.
       const app = appWith();
       await createOwnerAccount(pool, "alice", PASSWORD);
-      const response = await app.inject({ method: "POST", url: "/v1/owner/auth/login", headers: onHost(json), payload: { username: "alice", password: PASSWORD } });
-      assert.equal(response.statusCode, 409);
-      assert.deepEqual(response.json(), { error: "ENROLMENT_REQUIRED" });
-      assert.equal(response.headers["set-cookie"], undefined);
+      const ask = (password: string) => app.inject({ method: "POST", url: "/v1/owner/auth/login", headers: onHost(json), payload: { username: "alice", password, code: "000000" } });
+      const attempts = async () => (await pool.query("SELECT failed_attempts FROM control_plane.owner_accounts WHERE username = 'alice'")).rows[0].failed_attempts as number;
+      const wrong = await ask("not the password at all");
+      assert.equal(await attempts(), 1);
+      const right = await ask(PASSWORD);
+      assert.equal(right.statusCode, 401);
+      assert.deepEqual(right.json(), { error: "INVALID_CREDENTIALS" });
+      assert.deepEqual([right.statusCode, right.json(), right.headers["set-cookie"]], [wrong.statusCode, wrong.json(), undefined]);
+      assert.equal(await attempts(), 2, "the right password did not reset the counter");
+      // Five in all lock it, whichever password was typed: the fifth answers as a lock either way.
+      await ask(PASSWORD); await ask("another wrong password");
+      const fifth = await ask(PASSWORD);
+      assert.deepEqual([fifth.statusCode, fifth.json()], [429, { error: "OWNER_LOCKED" }]);
+      // Same through the function the route calls, for the record.
+      await pool.query("UPDATE control_plane.owner_accounts SET failed_attempts = 0, locked_until = NULL");
+      const result = await signIn(pool, new PhantomLockout(), { username: "alice", password: PASSWORD, code: "000000" }, clock);
+      assert.deepEqual([result.ok, (result as { error?: string }).error], [false, "INVALID_CREDENTIALS"]);
     });
 
     test("enrolment: seed shown once, a wrong code refused, the right one turns it on, ten recovery codes shown once, a session opens", async () => {
@@ -341,6 +382,32 @@ describe("owner dashboard S1", { skip: skip ? "no CONTROL_PLANE_TEST_DATABASE_UR
       assert.equal((await app.inject({ method: "GET", url: "/v1/owner/accounts", headers: onHost({ authorization: `Bearer ${secret}` }) })).statusCode, 401);
     });
 
+    test("disable ends every session and key FOR GOOD: enabling the account again does not revive them, but a fresh sign-in works", async () => {
+      // Finding 1 of the boundary review: disable only set disabled_at, so `enable` brought every old credential back.
+      const app = appWith();
+      const alice = await freshOwner(app, "alice");
+      const mint = async (scope: string) => (await app.inject({ method: "POST", url: "/v1/owner/keys", headers: onHost({ ...json, cookie: alice.cookies, "x-csrf-token": alice.csrf }), payload: { name: scope, scope } })).json() as { secret: string };
+      const act = await mint("act");
+      const read = await mint("read");
+      const status = async (headers: Record<string, string>, url = "/v1/owner/keys") => (await app.inject({ method: "GET", url, headers: onHost(headers) })).statusCode;
+      assert.deepEqual([await status({ cookie: alice.cookies }), await status({ authorization: `Bearer ${act.secret}` }), await status({ authorization: `Bearer ${read.secret}` }, "/v1/owner/accounts")], [200, 200, 200]);
+
+      assert.ok(await setOwnerDisabled(pool, "alice", true));
+      assert.deepEqual([await status({ cookie: alice.cookies }), await status({ authorization: `Bearer ${act.secret}` })], [401, 401], "disabled: refused");
+      assert.equal((await pool.query("SELECT 1 FROM control_plane.owner_sessions WHERE revoked_at IS NULL")).rowCount, 0, "revoked in the table, not merely masked by disabled_at");
+      assert.equal((await pool.query("SELECT 1 FROM control_plane.owner_api_keys WHERE revoked_at IS NULL")).rowCount, 0);
+
+      assert.ok(await setOwnerDisabled(pool, "alice", false));
+      assert.deepEqual(
+        [await status({ cookie: alice.cookies }), await status({ authorization: `Bearer ${act.secret}` }), await status({ authorization: `Bearer ${read.secret}` }, "/v1/owner/accounts")],
+        [401, 401, 401], "enabled again: the old session and both old keys stay dead",
+      );
+      const fresh = await login(app, alice);
+      assert.equal(fresh.statusCode, 200, "positive control: the account itself is enabled and a new sign-in works");
+      const set = cookiesFrom(fresh);
+      assert.equal(await status({ cookie: `kit_owner_session=${encodeURIComponent(set.kit_owner_session!)}` }), 200);
+    });
+
     test("logout ends the session; an expired session is refused", async () => {
       const app = appWith();
       const alice = await freshOwner(app, "alice");
@@ -469,6 +536,22 @@ describe("owner dashboard S1", { skip: skip ? "no CONTROL_PLANE_TEST_DATABASE_UR
       assert.equal(revoked.statusCode, 200);
       assert.equal((await app.inject({ method: "GET", url: "/v1/owner/accounts", headers: onHost({ authorization: `Bearer ${secret}` }) })).statusCode, 401, "a revoked key stops at once");
       assert.equal((await app.inject({ method: "DELETE", url: `/v1/owner/keys/${key.id}`, headers: onHost({ cookie: alice.cookies, "x-csrf-token": alice.csrf }) })).statusCode, 404);
+    });
+
+    test("a control character (NUL) in a key name is a 400 INVALID_NAME, never a database error; an account id with one is a plain 404", async () => {
+      const app = appWith();
+      const alice = await freshOwner(app, "alice");
+      for (const name of ["bad\u0000name", "\u0000", "tab\there", "line\nbreak", "bell\u0007", "del\u007f"]) {
+        const response = await app.inject({ method: "POST", url: "/v1/owner/keys", headers: withSession(alice), payload: { name, scope: "read" } });
+        assert.equal(response.statusCode, 400, `${JSON.stringify(name)}: ${response.body}`);
+        assert.deepEqual(response.json(), { error: "INVALID_NAME" });
+      }
+      assert.equal((await app.inject({ method: "POST", url: "/v1/owner/keys", headers: withSession(alice), payload: { name: "ordinary name", scope: "read" } })).statusCode, 201);
+      for (const id of ["%00", "user_%00x"]) {
+        const response = await app.inject({ method: "GET", url: `/v1/owner/accounts/${id}`, headers: onHost({ cookie: alice.cookies }) });
+        assert.equal(response.statusCode, 404, `${id}: ${response.body}`);
+        assert.deepEqual(response.json(), { error: "ACCOUNT_NOT_FOUND" });
+      }
     });
 
     test("scope: a read key reads, is refused the act route (403) and cannot manage keys; an act key lists keys but cannot create or revoke them", async () => {
@@ -691,7 +774,7 @@ describe("owner dashboard S1", { skip: skip ? "no CONTROL_PLANE_TEST_DATABASE_UR
       assert.equal(JSON.stringify(row).includes(made.enrolmentToken.replace(/-/g, "")), false);
       const spelled = made.enrolmentToken.toLowerCase().replace(/-/g, " ");
       const login = await app.inject({ method: "POST", url: "/v1/owner/auth/login", headers: onHost(json), payload: { username: "alice", password: PASSWORD, code: "000000", recoveryCode: made.enrolmentToken } });
-      assert.equal(login.statusCode, 409, "the code is not a login credential: sign-in still says enrolment is required");
+      assert.equal(login.statusCode, 401, "the code is not a login credential: sign-in refuses it like any wrong credential");
       assert.equal(login.headers["set-cookie"], undefined);
       const start = await enrol(app, "start", { enrolmentToken: spelled });
       assert.equal(start.statusCode, 200, start.body);

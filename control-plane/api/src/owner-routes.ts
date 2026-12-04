@@ -3,7 +3,8 @@
  * `owner` block (config.ts); without one these routes do not exist and every one answers the same 404 as any unknown path.
  *
  * THE SURFACE IS SEPARATE, in four ways that each fail closed:
- *   1. HOST. One hook on the whole plugin: a request whose `Host` header is not the configured owner host is handed to the
+ *   1. HOST. One hook on the whole plugin: a request whose `Host` header is not the configured owner host, or that did not come through
+ *      the owner server block of the portal's nginx (which alone adds `X-Kinerary-Owner-Vhost: 1`), is handed to the
  *      ordinary not-found handler (`reply.callNotFound()`), so it gets the answer, headers included, of a path that was never there
  *      (owner-dashboard-db.test.ts compares them, malformed bodies too). KNOWN GAP, from the boundary review: an unsupported
  *      Content-Type (415) and a path parameter over Fastify's length limit (414) are answered by the router before any hook, so on
@@ -34,6 +35,11 @@ import { timingSafeKeyMatch } from "./secure-compare.js";
 export const OWNER_SESSION_COOKIE = "kit_owner_session";
 export const OWNER_CSRF_COOKIE = "kit_owner_csrf";
 const OWNER_PATH = "/v1/owner";
+/** Set to "1" by web/nginx.owner.conf on what it proxies, stripped to nothing by web/nginx.conf (web/src/owner/owner-nginx.test.ts holds both). */
+export const OWNER_VHOST_HEADER = "x-kinerary-owner-vhost";
+const OWNER_VHOST_VALUE = "1";
+/** C0 controls and DEL. A NUL among them is refused by Postgres text parameters (a raw 500 with the driver's message). */
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/;
 const ISSUER = "Kinerary owner";
 
 export interface OwnerDependencies {
@@ -147,7 +153,12 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
     // The host gate, on every route of this plugin including ones added later. It runs AFTER the body is parsed (preValidation, not
     // onRequest) because an unknown path is parsed first too: a malformed body gets the same 400 on both, and only a well-formed
     // request reaches the 404. Nothing owner-specific (the `no-store` below) is added to an answer for any other host.
-    const onOwnerHost = (request: FastifyRequest): boolean => String(request.headers.host ?? "").toLowerCase() === deps.host;
+    // TWO conditions, one predicate, so the hook and the `no-store` header can never disagree: the Host is the owner host AND the
+    // request came through the owner server block of the portal's nginx, which adds `X-Kinerary-Owner-Vhost: 1` (the organizer block
+    // strips any client-sent copy). Without the second, an api profile that names the owner origin while nginx's OWNER_HOST is still its
+    // `owner.invalid` default would serve the owner API on the organizer site, where the organizer app shares the origin.
+    const onOwnerHost = (request: FastifyRequest): boolean =>
+      String(request.headers.host ?? "").toLowerCase() === deps.host && request.headers[OWNER_VHOST_HEADER] === OWNER_VHOST_VALUE;
     scope.addHook("preValidation", async (request, reply) => {
       if (!onOwnerHost(request)) return reply.callNotFound();
       return undefined;
@@ -171,7 +182,7 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
         if (result.usedRecoveryCode) await audit("owner.recovery_code_used", result.owner.id, result.owner.id);
         return { owner: { id: result.owner.id, username: result.owner.username } };
       }
-      if (result.error === "ENROLMENT_REQUIRED") return reply.code(409).send({ error: "ENROLMENT_REQUIRED" });
+      // An account with no authenticator yet is refused here exactly as a wrong password is (signIn); its way in is enrol/start below.
       await failureAudit("login", result);
       return reply.code(result.error === "OWNER_LOCKED" ? 429 : 401).send({ error: result.error });
     });
@@ -183,7 +194,9 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
       if (result.lockedNow) await audit("owner.lockout", result.ownerId ?? null, result.ownerId ?? "owner_unknown", { minutes: 15 });
     }
 
-    // Enrolment: the password proves who is asking, and the response shows the seed. Refused once an account is enrolled.
+    // Enrolment: the password AND the operator's one-time enrolment code prove who is asking, and the response shows the seed. It is
+    // the ONLY way for an account without an authenticator to get going: sign-in does not hint at it (a right password there answers
+    // 401 like a wrong one), so the page offers this step itself. Refused once an account is enrolled.
     scope.post("/v1/owner/auth/enrol/start", async (request, reply) => {
       if (originRefused(request)) return reply.code(403).send({ error: "ORIGIN_INVALID" });
       if (!admit(request.ip)) return reply.code(429).send({ error: "RATE_LIMITED" });
@@ -246,7 +259,8 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
     scope.get("/v1/owner/accounts/:id", async (request, reply) => {
       const who = await guard(request, reply, "read", false);
       if (!who) return reply;
-      const account = await getAccount(deps.db, String((request.params as { id?: unknown }).id ?? ""));
+      const accountId = String((request.params as { id?: unknown }).id ?? "");
+      const account = CONTROL_CHARACTER.test(accountId) ? null : await getAccount(deps.db, accountId);
       if (account) await auditRead(who, "owner.read.account", account.id);
       return account ?? reply.code(404).send({ error: "ACCOUNT_NOT_FOUND" });
     });
@@ -273,7 +287,7 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
       if (!who) return reply;
       const body = (request.body && typeof request.body === "object" ? request.body : {}) as Record<string, unknown>;
       const name = typeof body.name === "string" ? body.name.trim() : "";
-      if (name.length < 1 || name.length > 80) return reply.code(400).send({ error: "INVALID_NAME" });
+      if (name.length < 1 || name.length > 80 || CONTROL_CHARACTER.test(name)) return reply.code(400).send({ error: "INVALID_NAME" });
       if (typeof body.scope !== "string" || !(KEY_SCOPES as readonly string[]).includes(body.scope)) return reply.code(400).send({ error: "INVALID_SCOPE" });
       const created = await createOwnerKey(deps.db, who.owner.id, name, body.scope as KeyScope);
       await audit("owner.key_created", who.owner.id, created.key.id, { scope: created.key.scope });

@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Navigate, NavLink, Route, Routes, useNavigate, useParams } from "react-router-dom";
 import kineraryLogo from "../assets/brand/logo.svg";
@@ -14,17 +14,14 @@ import { QrCode } from "./QrCode";
  * `GET /v1/owner/session`, and on any other host the API answers 404, which renders the ordinary not-found page, so this tree is not
  * even visible there. It is not linked from the organizer's pages.
  *
- * The password typed at sign-in is held in memory for the enrolment step (React state, never history state, storage or a URL) and
- * dropped when that step ends.
+ * Sign-in never learns whether an account has an authenticator yet (the API answers a right password on such an account exactly as a
+ * wrong one), so the page cannot be sent to enrolment by an answer. The sign-in page always offers "first time here" instead, and the
+ * enrolment page asks for the password again together with the one-time code; nothing typed at sign-in is carried over.
  */
-
-interface PendingEnrolment { username: string; password: string }
-const Pending = createContext<{ pending: PendingEnrolment | null; setPending: (value: PendingEnrolment | null) => void }>({ pending: null, setPending: () => {} });
 
 const stamp = (value: string | null) => (value ? new Date(value).toLocaleString() : "never");
 
 export default function OwnerApp() {
-  const [pending, setPending] = useState<PendingEnrolment | null>(null);
   const session = useQuery({ queryKey: ["owner-session"], queryFn: ownerApi.session, retry: false, staleTime: 60_000 });
   useEffect(() => { document.title = "Owner — Kinerary"; }, []);
 
@@ -34,7 +31,7 @@ export default function OwnerApp() {
   const owner = session.data?.owner ?? null;
 
   return (
-    <Pending.Provider value={{ pending, setPending }}>
+    <>
       <Routes>
         <Route path="login" element={owner ? <Navigate to="/owner/accounts" replace /> : <LoginPage />} />
         <Route path="enrol" element={owner ? <Navigate to="/owner/accounts" replace /> : <EnrolPage />} />
@@ -44,7 +41,7 @@ export default function OwnerApp() {
         <Route path="keys" element={<Protected owner={owner}><KeysPage /></Protected>} />
         <Route path="*" element={<Navigate to={owner ? "/owner/accounts" : "/owner/login"} replace />} />
       </Routes>
-    </Pending.Provider>
+    </>
   );
 }
 
@@ -98,7 +95,6 @@ function Notice({ children }: { children: ReactNode }) {
 function LoginPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { setPending } = useContext(Pending);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
@@ -116,14 +112,8 @@ function LoginPage() {
       await queryClient.invalidateQueries({ queryKey: ["owner-session"] });
       navigate("/owner/accounts", { replace: true });
     } catch (failure) {
-      if (failure instanceof OwnerApiError && failure.code === "ENROLMENT_REQUIRED") {
-        setPending({ username, password });
-        setPassword("");
-        navigate("/owner/enrol");
-      } else {
-        setError(describeOwnerError(failure));
-        setCode("");
-      }
+      setError(describeOwnerError(failure));
+      setCode("");
     } finally {
       setBusy(false);
     }
@@ -146,6 +136,7 @@ function LoginPage() {
         <button type="button" className="text-button" onClick={() => { setRecovery(!recovery); setCode(""); }}>
           {recovery ? "Use the authenticator app instead" : "Use a recovery code instead"}
         </button>
+        <Link className="text-button" to="/owner/enrol">First time here? Set up your authenticator</Link>
       </form>
     </Shell>
   );
@@ -156,9 +147,8 @@ function LoginPage() {
 function EnrolPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { pending, setPending } = useContext(Pending);
-  const [username, setUsername] = useState(pending?.username ?? "");
-  const [password, setPassword] = useState(pending?.password ?? "");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
   const [enrolmentToken, setEnrolmentToken] = useState("");
   const [seed, setSeed] = useState<{ secret: string; otpauthUri: string } | null>(null);
   const [code, setCode] = useState("");
@@ -177,7 +167,7 @@ function EnrolPage() {
     try {
       const result = await ownerApi.enrolConfirm({ username, password, enrolmentToken, code });
       setRecoveryCodes(result.recoveryCodes);
-      setPassword(""); setEnrolmentToken(""); setSeed(null); setPending(null);
+      setPassword(""); setEnrolmentToken(""); setSeed(null);
     } catch (failure) {
       setError(describeOwnerError(failure)); setCode("");
     } finally { setBusy(false); }

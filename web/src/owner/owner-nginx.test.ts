@@ -40,6 +40,27 @@ it("only /v1/owner/ is proxied, to the configured api, with the Host header kept
   expect(conf).toContain("resolver ${NGINX_LOCAL_RESOLVERS}");
 });
 
+it("the owner block marks what it proxies with X-Kinerary-Owner-Vhost: 1, and the organizer block blanks any client-sent copy", () => {
+  // The api serves /v1/owner/* only for Host = the owner host AND this header = 1. The organizer server must never forward a value the
+  // client chose, or an api profile naming the owner origin would answer the owner API on the organizer site.
+  expect(blocks().get("/v1/owner/")).toContain('proxy_set_header X-Kinerary-Owner-Vhost "1";');
+  expect(conf.match(/X-Kinerary-Owner-Vhost/g)?.length).toBe(1);
+
+  const organizerConf = organizer.split("\n").filter((line: string) => !line.trim().startsWith("#")).join("\n");
+  const proxied: string[][] = [];
+  let current: string[] | null = null;
+  for (const line of organizerConf.split("\n")) {
+    if (/^ {2}location .+ \{$/.test(line)) current = [];
+    else if (current && line === "  }") { if (current.some((l) => l.startsWith("proxy_pass"))) proxied.push(current); current = null; }
+    else if (current) current.push(line.trim());
+  }
+  expect(proxied.length).toBe(1);
+  expect(proxied[0]).toContain('proxy_set_header X-Kinerary-Owner-Vhost "";');
+  // Every `proxy_pass` in the organizer file sits in a location that blanks it (one location proxies; a second would need the same line).
+  expect(organizerConf.match(/proxy_pass /g)?.length).toBe(proxied.length);
+  expect(organizerConf.match(/X-Kinerary-Owner-Vhost/g)?.length).toBe(proxied.length);
+});
+
 it("the host is configuration: the server_name is the variable, and no host name is written anywhere in the file", () => {
   expect(conf).toContain("server_name ${OWNER_HOST};");
   expect(conf).not.toMatch(/ara-united|\.store\b|example\.|\.test\b/);

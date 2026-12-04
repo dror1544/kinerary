@@ -66,24 +66,34 @@ describe("the owner dashboard pages", () => {
     expect(calls.find((call) => call.url === "/v1/owner/auth/login")!.body).toEqual({ username: "dror", password: "pw", recoveryCode: "ABCD-EFGH-JKLM" });
   });
 
-  it("first sign-in: ENROLMENT_REQUIRED leads to the setup page with a QR code and the key, then the recovery codes once", async () => {
+  it("sign-in never moves the page to enrolment by itself: a refusal stays on sign-in, and the way to enrolment is always on offer", async () => {
+    stub((_m, url) => url === "/v1/owner/session" ? json({}, 401) : json({ error: "INVALID_CREDENTIALS" }, 401));
+    renderAt("/owner/login");
+    fireEvent.change(await screen.findByLabelText(/user name/i), { target: { value: "dror" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "a long enough password" } });
+    fireEvent.change(screen.getByLabelText(/code from your authenticator/i), { target: { value: "000000" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/did not work/i);
+    expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /first time here/i })).toHaveAttribute("href", "/owner/enrol");
+  });
+
+  it("first sign-in: the sign-in page's own link leads to the setup page with a QR code and the key, then the recovery codes once", async () => {
     let signedIn = false;
     const calls = stub((method, url) => {
       if (url === "/v1/owner/session") return signedIn ? json(SESSION) : json({}, 401);
-      if (url === "/v1/owner/auth/login") return json({ error: "ENROLMENT_REQUIRED" }, 409);
       if (url === "/v1/owner/auth/enrol/start") return json({ secret: "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", otpauthUri: "otpauth://totp/Kinerary%20owner:dror?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=Kinerary%20owner" });
       if (url === "/v1/owner/auth/enrol/confirm") { signedIn = true; return json({ owner: SESSION.owner, recoveryCodes: ["AAAA-BBBB-CCCC", "DDDD-EEEE-FFFF"] }); }
       if (url.startsWith("/v1/owner/accounts")) return json({ accounts: [] });
       return json({}, 404);
     });
     renderAt("/owner/login");
-    fireEvent.change(await screen.findByLabelText(/user name/i), { target: { value: "dror" } });
-    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "a long enough password" } });
-    fireEvent.change(screen.getByLabelText(/code from your authenticator/i), { target: { value: "000000" } });
-    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    fireEvent.click(await screen.findByRole("link", { name: /first time here/i }));
     expect(await screen.findByRole("heading", { name: /set up your authenticator/i })).toBeInTheDocument();
-    // The password is carried over from sign-in; the one-time code the operator printed is typed.
-    expect((screen.getByLabelText("Password") as HTMLInputElement).value).toBe("a long enough password");
+    // Nothing is carried over from sign-in: the user name, the password and the one-time code the operator printed are typed here.
+    expect((screen.getByLabelText("Password") as HTMLInputElement).value).toBe("");
+    fireEvent.change(screen.getByLabelText(/user name/i), { target: { value: "dror" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "a long enough password" } });
     fireEvent.change(screen.getByLabelText(/enrolment code/i), { target: { value: "ABCD-EFGH-JKLM-NPQR-STUV" } });
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     expect(await screen.findByRole("img", { name: /authenticator setup code/i })).toBeInTheDocument();
