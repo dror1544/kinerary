@@ -1611,6 +1611,11 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .chat-from { display: block; margin-bottom: 2px; color: var(--chat-deep); font-size: 10px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; }
 .video-layout .chat-from.chat-organizers { color: #b8431b; }
 .video-layout .chat-text { margin: 0; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.video-layout .chat-link-wrap { white-space: normal; }
+.video-layout .chat-link { color: var(--chat-deep); font-weight: 700; text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; unicode-bidi: isolate; }
+.video-layout .chat-link-copy { display: inline-flex; align-items: center; justify-content: center; inline-size: 24px; block-size: 24px; margin-inline-start: 4px; padding: 0; vertical-align: middle; border: 1px solid var(--kit-line); border-radius: 8px; color: var(--chat-deep); background: rgba(255, 255, 255, .7); cursor: pointer; }
+.video-layout .chat-link-copy.is-copied { color: #067647; }
+.video-layout .chat-link-copy:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
 .video-layout .chat-time { display: block; margin-top: 2px; font-size: 11px; font-variant-numeric: tabular-nums; opacity: .72; text-align: end; }
 .video-layout .chat-state { align-self: flex-end; color: var(--kit-ink-soft); font-size: 11px; font-weight: 700; text-align: end; }
 .video-layout .chat-msg:not(.is-me) .chat-state { align-self: flex-start; }

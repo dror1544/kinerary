@@ -3,7 +3,7 @@
 //
 // Mounted by App only for a signed-in member of a trip whose `web_chat` switch is on; it renders nothing until the room has
 // loaded, and nothing at all when the server says the switch is off (409 feature_off), so a failure is a missing button,
-// never a half-built one. A message's text is drawn as text and never as markup; the companion's `blocks` (cards, actions: chat-blocks.tsx, S8) are drawn from the
+// never a half-built one. A message's text is drawn as text and never as markup (only an http(s) address becomes a link, chat-text.tsx); the companion's `blocks` (cards, actions: chat-blocks.tsx, S8) are drawn from the
 // viewer's own data, and a card that opens a place folds the dock to a small bar on a phone.
 //
 // The button never hides the page (D6): the page reserves room under its last content for it (styles.css, `.has-chat`),
@@ -13,6 +13,7 @@ import { ArrowDown, ArrowUp, MessageCircle, Sparkles, X } from "lucide-react";
 import type { ChatRow } from "./chat-api";
 import { AttachButton, ComposerFiles, MessageFiles, useComposerFiles } from "./chat-attachments";
 import { ChatBlocks } from "./chat-blocks";
+import { ChatText } from "./chat-text";
 import { LocationSwitch, useLocationSwitch } from "./chat-location-switch";
 import ChatOrganizerStrip from "./ChatOrganizerStrip";
 import type { DeepLink } from "./deep-link";
@@ -420,7 +421,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
           <div className="chat-bubble">
             {!mine && !system && name ? <small className="chat-from">{name}</small> : null}
             {row.audience && row.audience !== "all" ? <small className="chat-from chat-organizers">{copy(lang, "Only organizers see this", "רק מארגנים רואים את זה")}</small> : null}
-            {row.text ? <p className="chat-text" dir="auto">{row.text}</p> : null}
+            {row.text ? <ChatText text={row.text} lang={lang} /> : null}
             <MessageFiles files={row.attachments} lang={lang} />
             {row.blocks.length ? <ChatBlocks blocks={row.blocks} lang={lang} onOpen={(link) => openPlace(link, row)} /> : null}
             {stamp.time ? <span className="chat-time"><bdi dir="ltr">{stamp.time}</bdi></span> : null}
@@ -439,7 +440,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
         {stamp.day && stamp.day !== prevDay ? <time className="chat-day" dateTime={entry.created_at}>{dayLabel(entry.created_at, lang)}</time> : null}
         <div className="chat-row">
           <div className="chat-bubble">
-            {entry.text ? <p className="chat-text" dir="auto">{entry.text}</p> : null}
+            {entry.text ? <ChatText text={entry.text} lang={lang} /> : null}
             {entry.files.length ? <ul className="chat-files">{entry.files.map((file) => <li key={file.id} className="chat-file-item"><span className="chat-file"><span className="chat-file-name" dir="auto">{file.filename}</span></span></li>)}</ul> : null}
             {stamp.time ? <span className="chat-time"><bdi dir="ltr">{stamp.time}</bdi></span> : null}
           </div>

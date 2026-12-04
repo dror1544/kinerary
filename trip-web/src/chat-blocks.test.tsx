@@ -152,10 +152,15 @@ describe("AC-29: nothing from a message's text reaches an href or the DOM as mar
     await waitFor(() => expect(companionMsg().querySelector('[data-block="item"]')).not.toBeNull());
     const text = companionMsg().querySelector(".chat-text") as HTMLElement;
     expect(text.textContent).toBe(hostile); // drawn verbatim, as text
-    expect(text.children.length).toBe(0);
+    // The one exception (owner, 2026-12-04): an http(s) address written in the text is a link whose text IS that address, so the
+    // reader sees exactly where it goes. Nothing else in the text becomes an element.
+    const textLinks = [...text.querySelectorAll("a[href]")];
+    expect(textLinks.map((a) => a.getAttribute("href"))).toEqual(["https://evil.test/x"]);
+    for (const a of textLinks) expect(a.textContent).toBe(a.getAttribute("href"));
+    expect([...text.children].every((c) => c.classList.contains("chat-link-wrap"))).toBe(true);
     expect(dock().querySelector("script, img, iframe, object, embed")).toBeNull();
-    // Every link and button target in the message is a hash address of the site, an https map/ride link built from the plan, or tel:.
-    for (const a of companionMsg().querySelectorAll("a[href]")) {
+    // Every OTHER link and button target in the message is a hash address of the site, an https map/ride link built from the plan, or tel:.
+    for (const a of companionMsg().querySelectorAll("a[href]:not(.chat-link)")) {
       const href = a.getAttribute("href")!;
       expect(href, href).toMatch(/^(#\/(plan|bookings)\/|https:\/\/(www\.google\.com\/maps\/|waze\.com\/|m\.uber\.com\/ul\/)|tel:\+?\d+$)/);
       expect(href).not.toMatch(/evil|javascript|alert|script|<|>|"/);

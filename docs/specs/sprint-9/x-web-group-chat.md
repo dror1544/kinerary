@@ -191,8 +191,13 @@ S8
 
 - AC-28 A token of a known type with a well-formed id becomes a block stored with the
   message; any other token stays in the text as written.
-- AC-29 No URL, phone number or HTML from a message's text reaches an `href` or the DOM as
-  markup; every action URL is built by the site from its own data.
+- AC-29 No phone number or HTML from a message's text reaches an `href` or the DOM as
+  markup; every action URL is built by the site from its own data. One exception (owner,
+  2026-12-04: "when asked for a site or url it should be clickable and copiable"): an
+  `http(s)` address written in the text is drawn as a link whose visible text IS the address
+  (no label, no other scheme, no user name in it), opening in a new tab, with a copy button
+  beside it (`trip-web/src/chat-text.tsx`). The reader always sees where it goes, as on
+  Telegram and WhatsApp.
 - AC-30 A block whose id the viewer cannot read renders nothing.
 - AC-31 `ride` shows only for an item with a usable address; `call` only for a stored phone.
 - AC-32 For Telegram and WhatsApp the relay rewrites each token to a deep link to the site.
