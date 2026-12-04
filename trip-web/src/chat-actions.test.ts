@@ -113,6 +113,21 @@ describe("resolveAction: built from the viewer's own data (AC-29, AC-30, AC-31)"
     expect(resolveAction(act("navigate", "item", "free"), data())).toBeNull();
   });
 
+  it("navigate to an item exists only when the trip stores its place: a bare caption gets no button in either app (never a search on its name)", () => {
+    for (const navApp of ["google", "waze"] as const) {
+      for (const id of ["bare", "hotel1", "hotel_paris"]) expect(resolveAction(act("navigate", "item", id), data({ navApp })), `${id} ${navApp}`).toBeNull();
+    }
+  });
+
+  it("navigate for Waze builds its target from what is stored: coordinates, an explicit address, the booking's link", () => {
+    const hrefOf = (id: string, navApp: "google" | "waze") => (resolveAction(act("navigate", "item", id), data({ navApp })) as { href: string } | null)?.href;
+    expect(hrefOf("coords", "waze")).toBe("https://waze.com/ul?ll=48.0794,7.3585&navigate=yes");
+    expect(hrefOf("atpath", "waze")).toBe("https://waze.com/ul?ll=48.1,7.4&navigate=yes");
+    expect(hrefOf("addr", "waze")).toBe("https://waze.com/ul?q=Rue%20du%20Vin%2012%20Colmar&navigate=yes");
+    expect(hrefOf("withbooking", "waze")).toBe("https://maps.example/winery"); // no coordinates, no address: the stored link itself
+    expect(hrefOf("withbooking", "google")).toBe("https://maps.example/winery");
+  });
+
   it("navigate to a booking only when the booking stores a place; never a search made up from its name", () => {
     expect(resolveAction(act("navigate", "booking", "4"), data())).toMatchObject({ kind: "link", href: "https://maps.example/winery" });
     expect(resolveAction(act("navigate", "booking", "6"), data())).toBeNull();

@@ -454,7 +454,6 @@ function TimelineItem({
   telegramUsername,
   marks = false,
   fresh = false,
-  destination = "",
 }: {
   item: ItineraryItem;
   compact?: boolean;
@@ -468,7 +467,6 @@ function TimelineItem({
   marks?: boolean;
   /** The marker arrived while this page was open: play the short highlight. */
   fresh?: boolean;
-  destination?: string;
 }) {
   const [detailOpen, setDetailOpen] = useState(false);
   const [rsvpOpen, setRsvpOpen] = useState(false);
@@ -526,7 +524,7 @@ function TimelineItem({
         </div>
         {hasGoChip(item) ? (
           <div className="item-go-bar">
-            <GoChip item={item} title={title} destination={destination} lang={lang} />
+            <GoChip item={item} title={title} lang={lang} />
           </div>
         ) : null}
         {detailOpen ? (
@@ -630,16 +628,14 @@ export function TripClockPanel({
   );
 }
 
-export function UpcomingActivity({ item, config, lang, onOpenItinerary }: {
+export function UpcomingActivity({ item, lang, onOpenItinerary }: {
   item: ItineraryItem;
   config?: TripConfig;
   lang: Lang;
   onOpenItinerary: (focus: JourneyFocus) => void;
 }) {
   const title = itemTitle(item, lang);
-  const phase = config?.phases?.find((entry) => entry.id === item.phase_id);
-  const destination = text(phase?.title, lang);
-  const mapUrl = mapUrlFor(item, title, destination);
+  const mapUrl = mapUrlFor(item);
   const wazeUrl = wazeUrlFor(item);
   const confirmationUrl = safeFileUrl("/api/bookings/confirmation", item.booking?.conf_file);
   return <article className="timeline-item compact upcoming-activity">
@@ -649,7 +645,7 @@ export function UpcomingActivity({ item, config, lang, onOpenItinerary }: {
       <h3><button className="upcoming-plan-link" type="button" aria-label={copy(lang, `View ${title} in the plan`, `פתיחת ${title} בתוכנית`)} onClick={() => onOpenItinerary({ phaseId: item.phase_id, date: item.date || undefined, itemUid: item.item_uid })}>{title}</button></h3>
       <small className="upcoming-plan-hint">{copy(lang, "View in plan", "פתיחה בתוכנית")}</small>
       <div className="item-actions upcoming-actions">
-        <a className="item-action" href={mapUrl} target="_blank" rel="noreferrer"><MapPin size={15} />Google Maps</a>
+        {mapUrl && <a className="item-action" href={mapUrl} target="_blank" rel="noreferrer"><MapPin size={15} />Google Maps</a>}
         {wazeUrl && <a className="item-action" href={wazeUrl} target="_blank" rel="noreferrer"><Navigation size={15} />Waze</a>}
         {confirmationUrl && <AuthenticatedDocumentAction url={confirmationUrl} filename={item.booking!.conf_file!} label={<><ShieldCheck size={15} />{copy(lang, "View confirmation", "צפייה באישור")}</>} />}
       </div>
@@ -662,10 +658,12 @@ export function UpcomingActivity({ item, config, lang, onOpenItinerary }: {
 // The video layout: the Go chip, the day card and the header. (It had a switch, `site_video_layout`, until 2026-11-21.)
 
 /** The Go chip: opens the item's place in the navigation app the organizer chose for the trip (Google Maps by default). */
-export function GoChip({ item, title, destination, lang }: { item: ItineraryItem; title: string; destination?: string; lang: Lang }) {
+export function GoChip({ item, title, lang }: { item: ItineraryItem; title: string; lang: Lang }) {
   const navApp = useNavApp();
+  const href = navUrlFor(item, navApp);
+  if (!href) return null; // the trip stores no destination for this item: no chip, never a search on its caption
   return (
-    <a className="go-chip" href={navUrlFor(item, title, destination, navApp)} target="_blank" rel="noreferrer"
+    <a className="go-chip" href={href} target="_blank" rel="noreferrer"
       aria-label={copy(lang, `Go to ${title}`, `ניווט אל ${title}`)}>
       <Navigation size={14} aria-hidden="true" />{copy(lang, "Go", "ניווט")}
     </a>
@@ -682,7 +680,6 @@ export function DayRow({ item, config, lang, isNext, marks, fresh, onOpenItinera
   onOpenItinerary: (focus: JourneyFocus) => void;
 }) {
   const title = itemTitle(item, lang);
-  const destination = text(config?.phases?.find((entry) => entry.id === item.phase_id)?.title, lang);
   const change = marks ? changeOf(item) : undefined;
   const moved = movedFromLabel(change, lang);
   const previousTime = change?.fields.includes("time") && change.previous_time ? itineraryTimeLabel(change.previous_time, lang) : null;
@@ -701,7 +698,7 @@ export function DayRow({ item, config, lang, isNext, marks, fresh, onOpenItinera
         </span>
       </div>
       <div className="day-row-actions">
-        {hasGoChip(item) ? <GoChip item={item} title={title} destination={destination} lang={lang} /> : null}
+        {hasGoChip(item) ? <GoChip item={item} title={title} lang={lang} /> : null}
       </div>
     </li>
   );
@@ -1303,7 +1300,7 @@ export function JourneyView({
           {dayItems.length ? dayItems.map((item) => (
             <div className={item.item_uid === focus?.itemUid ? "timeline-item-wrap is-focused" : "timeline-item-wrap"} id={`itinerary-item-${encodeURIComponent(item.item_uid)}`} key={item.item_uid}>
               <TimelineItem item={item} {...activityLinks.get(item.item_uid)} username={username} lang={lang} botName={botName} telegramUsername={telegramUsername}
-                marks={marks} fresh={fresh.has(item.item_uid)} destination={activePhase?.title || ""} />
+                marks={marks} fresh={fresh.has(item.item_uid)} />
               {isOrganizer ? <SeedFlagNotice kind="item" id={item.item_uid} changed={item.seed_changed} removed={item.seed_removed} lang={lang} /> : null}
               {isOrganizer ? <PlanConflictNotice itemUid={item.item_uid} conflicts={item.plan_conflicts} lang={lang} /> : null}
               {isOrganizer ? <div className="timeline-editor-actions">
@@ -1330,7 +1327,6 @@ export function JourneyView({
           marks={marks}
           fresh={fresh}
           focusUid={focus?.itemUid}
-          destination={activePhase?.title || ""}
           onEdit={beginEdit}
         />
       </section>
@@ -1347,7 +1343,7 @@ export function JourneyView({
  * item on one of the phase's days. A member sees the list and nothing to press. With no such item it renders
  * nothing at all.
  */
-function UndatedPlanItems({ items, phaseId, dates, revision, isOrganizer, lang, activityLinks, username, botName, telegramUsername, marks, fresh, focusUid, destination, onEdit }: {
+function UndatedPlanItems({ items, phaseId, dates, revision, isOrganizer, lang, activityLinks, username, botName, telegramUsername, marks, fresh, focusUid, onEdit }: {
   items: ItineraryItem[];
   phaseId: string;
   dates: string[];
@@ -1362,7 +1358,6 @@ function UndatedPlanItems({ items, phaseId, dates, revision, isOrganizer, lang, 
   fresh: Set<string>;
   /** The item a link opened, marked as on the day list. */
   focusUid?: string;
-  destination: string;
   onEdit: (item: ItineraryItem) => void;
 }) {
   const queryClient = useQueryClient();
@@ -1383,7 +1378,7 @@ function UndatedPlanItems({ items, phaseId, dates, revision, isOrganizer, lang, 
         {items.map((item) => (
           <div className={item.item_uid === focusUid ? "timeline-item-wrap is-focused" : "timeline-item-wrap"} id={`itinerary-item-${encodeURIComponent(item.item_uid)}`} key={item.item_uid}>
             <TimelineItem item={item} {...activityLinks.get(item.item_uid)} username={username} lang={lang} botName={botName} telegramUsername={telegramUsername}
-              marks={marks} fresh={fresh.has(item.item_uid)} destination={destination} />
+              marks={marks} fresh={fresh.has(item.item_uid)} />
             {isOrganizer ? <div className="timeline-editor-actions plan-undated-actions">
               <label>
                 <MobileSelect
