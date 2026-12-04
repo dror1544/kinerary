@@ -8,6 +8,7 @@
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/ack                  {seq, read_attachments?}
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/state                {seq, relay_state}
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/messages             {text, request_id, reply_to_seq?}
+ *   POST  <runtimeOrigin>/internal/t/<trip>/chat/images               {request_id, png_base64, reply_to_seq?}  a companion picture
  *   PATCH <runtimeOrigin>/internal/t/<trip>/chat/messages/<seq>       {text}
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/typing               {seconds}
  *   GET   <runtimeOrigin>/internal/t/<trip>/chat/media/<id>           one attachment's bytes (S7), binary, at most 25 MB
@@ -43,6 +44,8 @@ export type WebMedia =
 
 /** The ids the site gives a file (`ATTACHMENT_ID` in server/trip-chat.js). */
 export const ATTACHMENT_ID = /^[0-9a-f]{32}$/;
+/** The most a companion picture may be (`COMPANION_IMAGE_MAX_BYTES` in server/trip-chat.js). */
+export const COMPANION_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 /** The site's upload cap, and so the most a media answer can be. */
 export const MEDIA_MAX_BYTES = 25 * 1024 * 1024;
 
@@ -53,6 +56,8 @@ export interface WebRoomClient {
   media(tripId: string, id: string, maxBytes: number): Promise<WebMedia>;
   state(tripId: string, seq: number, relayState: "expired" | "answered" | "unanswered"): Promise<WebCall>;
   send(tripId: string, message: { text: string; requestId: string; replyToSeq?: number }): Promise<WebCall>;
+  /** A picture the companion made (the map snapshot), as its own companion row. Optional: a test fake from before it may leave it out. */
+  image?(tripId: string, picture: { png: Buffer; requestId: string; replyToSeq?: number }): Promise<WebCall>;
   edit(tripId: string, seq: number, text: string): Promise<WebCall>;
   typing(tripId: string, seconds: number): Promise<WebCall>;
 }
@@ -232,6 +237,19 @@ export class HttpWebRoomClient implements WebRoomClient {
     return this.call(tripId, "messages", {
       method: "POST",
       body: { text: message.text, request_id: message.requestId, ...(message.replyToSeq ? { reply_to_seq: message.replyToSeq } : {}) },
+      timeoutMs: SEND_TIMEOUT_MS,
+      answerMax: SMALL_ANSWER_MAX_BYTES,
+    });
+  }
+
+  image(tripId: string, picture: { png: Buffer; requestId: string; replyToSeq?: number }): Promise<WebCall> {
+    if (!REQUEST_ID.test(picture.requestId) || picture.png.length > COMPANION_IMAGE_MAX_BYTES) {
+      this.log(structuredLog("error", "relay.web_chat_bad_image", {}));
+      return Promise.resolve({ kind: "refused", status: 400, error: "invalid_request", body: {} });
+    }
+    return this.call(tripId, "images", {
+      method: "POST",
+      body: { request_id: picture.requestId, png_base64: picture.png.toString("base64"), ...(picture.replyToSeq ? { reply_to_seq: picture.replyToSeq } : {}) },
       timeoutMs: SEND_TIMEOUT_MS,
       answerMax: SMALL_ANSWER_MAX_BYTES,
     });

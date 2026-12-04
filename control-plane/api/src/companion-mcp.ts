@@ -412,17 +412,18 @@ export function buildCompanionMcpServer(db: pg.Pool, profile: string): McpServer
     async (input) => ok(await reportBugFromCompanion(db, profile, input)),
   );
 
-  // Held back until the picture can be delivered into a chat (slices 2 and 3): a tool the companion can list but whose result nothing draws
-  // would only mislead it. Set MAP_SNAPSHOT_TOOL=1 in the companion-control service to offer it.
+  // Off unless MAP_SNAPSHOT_TOOL=1 in the companion-control service. The web chat draws the picture (relay/web/outbound.ts); Telegram and
+  // WhatsApp drop the token (relay/connector.ts) until slice 3 carries the picture there.
   if (process.env.MAP_SNAPSHOT_TOOL === "1") mcp.tool(
     "render_map",
     "Make a small map picture of places for the people in the chat: pins numbered in the order to visit them, a dashed route " +
       "line, and links that open the same route in a navigation app. Use it when someone asks to see where things are or how to get " +
       "between them (up to 8 places, named as a person would write them, with the city when it is not obvious). Pass `origin_lat` " +
       "and `origin_lng` ONLY when the person asking has shared their position in this conversation, never a guess and never a " +
-      "position from earlier or from someone else: the map then starts from them and shows a blue dot. The picture is stored and " +
-      "its `token` is for a later release that sends it to the chat: until your instructions say pictures are sent, do not put the " +
-      "token in a message and do not say a picture was sent; give the order and the links instead. The route is straight lines " +
+      "position from earlier or from someone else: the map then starts from them and shows a blue dot. Put the returned `token` " +
+      "on its own line in your reply, once. In the trip's web chat it becomes the picture, posted under your words; in Telegram and " +
+      "WhatsApp it is removed for now, so never rely on the picture: always give the numbered order and the links in words too, and " +
+      "do not write the token any other way or tell people to look for it. The route is straight lines " +
       "between the places, not roads, so say it is approximate. `missing` lists places that could not be found: tell them which, " +
       "and ask for a fuller name. `mode` (walk or drive) only changes the navigation links. A refusal is final for that call: say " +
       "so, and do not retry in a loop.",

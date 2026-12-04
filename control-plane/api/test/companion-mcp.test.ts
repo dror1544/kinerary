@@ -7,6 +7,7 @@
  * that identity's own chat bindings — no tool takes a trip id.
  */
 import assert from "node:assert/strict";
+import { storedMapPng } from "../src/relay/map-tokens.js";
 import { randomBytes } from "node:crypto";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -495,6 +496,25 @@ describe("render_map: a picture for the caller's own trip, stored, limited, and 
       assert.ok(!ids.includes(old));
       assert.ok(ids.includes(recent));
       assert.equal(ids.length, 2);
+    });
+  });
+
+  test("the relay's lookup (storedMapPng) gives the picture to its own trip only, and never a failed, pending or expired one", async () => {
+    await withDb(async (pool) => {
+      const mine = await trip(pool, ["Liv"]);
+      const theirs = await trip(pool, ["Luca"]);
+      await bind(pool, mine, "alsace");
+      const answer = await renderMapForCompanion(pool, "alsace", { places: ["Louvre"] }, fakeMaps().deps);
+      assert.equal(answer.ok, true);
+      if (!answer.ok) return;
+      const png = await storedMapPng(pool, mine, answer.mapId);
+      assert.ok(png && png.length > 100);
+      assert.equal(await storedMapPng(pool, theirs, answer.mapId), null, "another trip's relay send gets nothing");
+      for (const [status, expires] of [["failed", "now() + interval '1 day'"], ["pending", "now() + interval '1 day'"], ["ok", "now() - interval '1 minute'"]] as const) {
+        const id = `map_${hex(12)}`;
+        await pool.query(`INSERT INTO control_plane.map_snapshots (id, trip_id, png, status, expires_at) VALUES ($1, $2, '\\x89504e47', $3, ${expires})`, [id, mine, status]);
+        assert.equal(await storedMapPng(pool, mine, id), null, `${status} / ${expires}`);
+      }
     });
   });
 

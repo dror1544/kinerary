@@ -59,6 +59,7 @@ import type { WhatsAppClient } from "./whatsapp/client.js";
 import { PLATFORM_UNAVAILABLE, WhatsAppOutbound } from "./whatsapp/outbound.js";
 import { WEB_NOT_IN_SCOPE, type WebRoomPort } from "./web/outbound.js";
 import { rewriteChatTokens } from "./web/tokens.js";
+import { extractMapTokens } from "./map-tokens.js";
 import { BridgeStateTracker, WhatsAppMessageLedger } from "./whatsapp/state.js";
 
 /**
@@ -1080,6 +1081,13 @@ export class RelayConnector {
    */
   private async withSiteLinks(content: string, tripId: string): Promise<string | null> {
     if (!content.includes("[[")) return content;
+    // A map picture (`[[map:<id>]]`) is for the web room only, for now: here the token goes, and the words carry the order and links.
+    const withoutMaps = extractMapTokens(content);
+    if (withoutMaps.ids.length || withoutMaps.text !== content) {
+      content = withoutMaps.text;
+      if (!content.trim()) return null;
+      if (!content.includes("[[")) return content;
+    }
     let siteUrl: string | null = null;
     try { siteUrl = (await this.options.siteUrlOf?.(tripId)) ?? null; } catch { siteUrl = null; }
     const language = await this.options.languageOf?.(tripId).catch(() => "en" as const) ?? "en";
