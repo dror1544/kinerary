@@ -1052,6 +1052,10 @@ describe('GET /api/photos: filters and the slim answer', () => {
       assert.deepEqual(ids(await list(t, '?phase=colorado&uploader=eve&caption_contains=dinner')), ['p2']);
       assert.deepEqual(ids(await list(t, '?phase=ny&uploader=eve')), []);
       assert.deepEqual(ids(await list(t, '?place=nowhere&fields=slim')), []);
+      for (const empty of ['?place=', '?uploader=', '?caption_contains=%20', '?fields=slim&place=']) {
+        assert.equal((await list(t, empty)).status, 400, `${empty}: an empty filter is refused, never the whole album`);
+      }
+      for (const odd of ['?phase=ny&phase=colorado', '?phase[k]=v']) assert.equal((await list(t, odd)).status, 400, `${odd} is a 400, not a 500`);
     });
   });
 

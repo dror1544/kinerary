@@ -2688,8 +2688,12 @@ function photoSlim(p) {
 // whole album of that day.
 app.get('/api/photos', authRequired, (req, res) => {
   const { phase, place, date, uploader, caption_contains: captionContains, fields } = req.query;
-  for (const [name, value] of Object.entries({ place, date, uploader, caption_contains: captionContains, fields })) {
+  for (const [name, value] of Object.entries({ phase, place, date, uploader, caption_contains: captionContains, fields })) {
     if (value !== undefined && typeof value !== 'string') return res.status(400).json({ error: `invalid_${name}` });
+  }
+  // An empty new filter is a 400, never the whole album read as a filtered answer. (An empty phase keeps meaning "all", as before.)
+  for (const [name, value] of Object.entries({ place, uploader, caption_contains: captionContains })) {
+    if (value !== undefined && value.trim() === '') return res.status(400).json({ error: `invalid_${name}` });
   }
   if (fields !== undefined && fields !== 'slim') return res.status(400).json({ error: 'invalid_fields' });
   // A real calendar day: the shape alone would let 2026-13-45 through, and a date that rolls over (Feb 30) is not what was asked.
