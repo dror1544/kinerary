@@ -161,6 +161,7 @@ services:
       dockerfile: web/Dockerfile
     profiles: [web]
     environment:
+      OWNER_HOST: ${OWNER_HOST:-owner.invalid}
       # Where the same-origin /v1 proxy goes: the api's service name on the
       # shared network (web/nginx.conf is a template; the nginx image renders it).
       CONTROL_PLANE_API_ORIGIN: http://api:4310

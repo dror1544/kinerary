@@ -82,9 +82,13 @@ describe("the owner dashboard pages", () => {
     fireEvent.change(screen.getByLabelText(/code from your authenticator/i), { target: { value: "000000" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     expect(await screen.findByRole("heading", { name: /set up your authenticator/i })).toBeInTheDocument();
+    // The password is carried over from sign-in; the one-time code the operator printed is typed.
+    expect((screen.getByLabelText("Password") as HTMLInputElement).value).toBe("a long enough password");
+    fireEvent.change(screen.getByLabelText(/enrolment code/i), { target: { value: "ABCD-EFGH-JKLM-NPQR-STUV" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     expect(await screen.findByRole("img", { name: /authenticator setup code/i })).toBeInTheDocument();
     expect(screen.getByLabelText("Setup key")).toHaveTextContent("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP");
-    expect(calls.find((call) => call.url === "/v1/owner/auth/enrol/start")!.body).toEqual({ username: "dror", password: "a long enough password" });
+    expect(calls.find((call) => call.url === "/v1/owner/auth/enrol/start")!.body).toEqual({ username: "dror", password: "a long enough password", enrolmentToken: "ABCD-EFGH-JKLM-NPQR-STUV" });
     fireEvent.change(screen.getByLabelText(/six-digit code/i), { target: { value: "654321" } });
     fireEvent.click(screen.getByRole("button", { name: /turn on and sign in/i }));
     expect(await screen.findByRole("heading", { name: /save your recovery codes/i })).toBeInTheDocument();

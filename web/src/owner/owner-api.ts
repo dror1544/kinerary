@@ -42,8 +42,8 @@ export interface OwnerKey { id: string; name: string; scope: "read" | "act"; pre
 export const ownerApi = {
   session: () => call<{ owner: OwnerIdentity; via: string }>("GET", "/v1/owner/session"),
   login: (input: { username: string; password: string; code?: string; recoveryCode?: string }) => call<{ owner: OwnerIdentity }>("POST", "/v1/owner/auth/login", input),
-  enrolStart: (input: { username: string; password: string }) => call<{ secret: string; otpauthUri: string }>("POST", "/v1/owner/auth/enrol/start", input),
-  enrolConfirm: (input: { username: string; password: string; code: string }) => call<{ owner: OwnerIdentity; recoveryCodes: string[] }>("POST", "/v1/owner/auth/enrol/confirm", input),
+  enrolStart: (input: { username: string; password: string; enrolmentToken: string }) => call<{ secret: string; otpauthUri: string }>("POST", "/v1/owner/auth/enrol/start", input),
+  enrolConfirm: (input: { username: string; password: string; enrolmentToken: string; code: string }) => call<{ owner: OwnerIdentity; recoveryCodes: string[] }>("POST", "/v1/owner/auth/enrol/confirm", input),
   logout: () => call<{ ok: true }>("POST", "/v1/owner/auth/logout", {}),
   accounts: () => call<{ accounts: OwnerAccountSummary[] }>("GET", "/v1/owner/accounts?limit=500"),
   account: (id: string) => call<OwnerAccountSummary & { trips: OwnerAccountTrip[] }>("GET", `/v1/owner/accounts/${encodeURIComponent(id)}`),

@@ -77,12 +77,13 @@ function cookiesFrom(response: { headers: Record<string, unknown> }): Record<str
 async function freshOwner(app: App, username: string): Promise<{ username: string; secret: string; cookies: string; csrf: string; recoveryCodes: string[] }> {
   const created = await createOwnerAccount(pool, username, PASSWORD);
   assert.equal(created.ok, true);
-  const start = await app.inject({ method: "POST", url: "/v1/owner/auth/enrol/start", headers: onHost(json), payload: { username, password: PASSWORD } });
+  const enrolmentToken = (created as { enrolmentToken: string }).enrolmentToken;
+  const start = await app.inject({ method: "POST", url: "/v1/owner/auth/enrol/start", headers: onHost(json), payload: { username, password: PASSWORD, enrolmentToken } });
   assert.equal(start.statusCode, 200, start.body);
   const { secret } = start.json() as { secret: string };
   const confirm = await app.inject({
     method: "POST", url: "/v1/owner/auth/enrol/confirm", headers: onHost(json),
-    payload: { username, password: PASSWORD, code: totpCode(secret, clock) },
+    payload: { username, password: PASSWORD, enrolmentToken, code: totpCode(secret, clock) },
   });
   assert.equal(confirm.statusCode, 200, confirm.body);
   const set = cookiesFrom(confirm);
@@ -213,15 +214,15 @@ describe("owner dashboard S1", { skip: skip ? "no CONTROL_PLANE_TEST_DATABASE_UR
 
     test("enrolment: seed shown once, a wrong code refused, the right one turns it on, ten recovery codes shown once, a session opens", async () => {
       const app = appWith();
-      await createOwnerAccount(pool, "alice", PASSWORD);
-      const start = await app.inject({ method: "POST", url: "/v1/owner/auth/enrol/start", headers: onHost(json), payload: { username: "alice", password: PASSWORD } });
+      const enrolmentToken = ((await createOwnerAccount(pool, "alice", PASSWORD)) as { enrolmentToken: string }).enrolmentToken;
+      const start = await app.inject({ method: "POST", url: "/v1/owner/auth/enrol/start", headers: onHost(json), payload: { username: "alice", password: PASSWORD, enrolmentToken } });
       const { secret, otpauthUri } = start.json() as { secret: string; otpauthUri: string };
       assert.match(secret, /^[A-Z2-7]{32}$/);
       assert.ok(otpauthUri.startsWith("otpauth://totp/") && otpauthUri.includes(`secret=${secret}`));
-      const bad = await app.inject({ method: "POST", url: "/v1/owner/auth/enrol/confirm", headers: onHost(json), payload: { username: "alice", password: PASSWORD, code: "000000" } });
+      const bad = await app.inject({ method: "POST", url: "/v1/owner/auth/enrol/confirm", headers: onHost(json), payload: { username: "alice", password: PASSWORD, enrolmentToken, code: "000000" } });
       assert.equal(bad.statusCode, 401);
       assert.equal((await pool.query("SELECT totp_enrolled_at FROM control_plane.owner_accounts WHERE username='alice'")).rows[0].totp_enrolled_at, null);
-      const good = await app.inject({ method: "POST", url: "/v1/owner/auth/enrol/confirm", headers: onHost(json), payload: { username: "alice", password: PASSWORD, code: totpCode(secret, clock) } });
+      const good = await app.inject({ method: "POST", url: "/v1/owner/auth/enrol/confirm", headers: onHost(json), payload: { username: "alice", password: PASSWORD, enrolmentToken, code: totpCode(secret, clock) } });
       assert.equal(good.statusCode, 200);
       const { recoveryCodes } = good.json() as { recoveryCodes: string[] };
       assert.equal(recoveryCodes.length, 10);
@@ -625,7 +626,10 @@ describe("owner dashboard S1", { skip: skip ? "no CONTROL_PLANE_TEST_DATABASE_UR
       await app.inject({ method: "POST", url: "/v1/owner/auth/login", headers: onHost(json), payload: { username: typedByMistake, password: PASSWORD, code: "000000" } });
       for (let i = 0; i < 5; i += 1) await app.inject({ method: "POST", url: "/v1/owner/auth/login", headers: onHost(json), payload: { username: "alice", password: "wrong wrong wrong!", code: "000000" } });
       await pool.query("UPDATE control_plane.owner_accounts SET locked_until = NULL, failed_attempts = 0 WHERE id = $1", [ownerId]);
-      await login(app, alice);
+      // Signing in again ends the first session, so carry on with the new one.
+      const relogin = cookiesFrom(await login(app, alice));
+      alice.cookies = `kit_owner_session=${encodeURIComponent(relogin.kit_owner_session!)}; kit_owner_csrf=${encodeURIComponent(relogin.kit_owner_csrf!)}`;
+      alice.csrf = relogin.kit_owner_csrf!;
       const made = await app.inject({ method: "POST", url: "/v1/owner/keys", headers: onHost({ ...json, cookie: alice.cookies, "x-csrf-token": alice.csrf }), payload: { name: "audited", scope: "act" } });
       const { key, secret } = made.json() as { key: { id: string }; secret: string };
       await app.inject({ method: "GET", url: "/v1/owner/keys", headers: onHost({ authorization: `Bearer ${secret}` }) });
@@ -650,6 +654,74 @@ describe("owner dashboard S1", { skip: skip ? "no CONTROL_PLANE_TEST_DATABASE_UR
       const served = await listAuditEvents(pool, { action: "owner.login", limit: 200 });
       assert.ok(served.events.some((e) => e.actorRef === `owner:${ownerId}`));
       assert.ok(served.events.every((e) => JSON.stringify(e.evidence) === "{}"), "owner evidence is withheld by the admin allow-list by default");
+    });
+  });
+
+  // ── owner decisions after the review: the one-time enrolment code, and what a reset or a sign-in ends ──
+
+  describe("enrolment code and session ending", () => {
+    const enrol = (app: App, route: "start" | "confirm", payload: Record<string, unknown>) =>
+      app.inject({ method: "POST", url: `/v1/owner/auth/enrol/${route}`, headers: onHost(json), payload: { username: "alice", password: PASSWORD, ...payload } });
+
+    test("a password alone cannot start or confirm enrolment: without the code it is refused exactly like a wrong password, and counted", async () => {
+      const app = appWith();
+      const made = (await createOwnerAccount(pool, "alice", PASSWORD)) as { enrolmentToken: string };
+      for (const body of [{}, { enrolmentToken: "" }, { enrolmentToken: "AAAA-BBBB-CCCC-DDDD-EEEE" }, { enrolmentToken: 12345 }]) {
+        for (const route of ["start", "confirm"] as const) {
+          await pool.query("UPDATE control_plane.owner_accounts SET failed_attempts = 0, locked_until = NULL");
+          const response = await enrol(app, route, { ...body, code: "000000" });
+          assert.deepEqual([response.statusCode, response.json()], [401, { error: "INVALID_CREDENTIALS" }], `${route} ${JSON.stringify(body)}`);
+        }
+      }
+      assert.equal((await pool.query("SELECT totp_secret FROM control_plane.owner_accounts WHERE username='alice'")).rows[0].totp_secret, null, "no seed was ever made");
+      // A refusal is counted like a wrong password: at four earlier failures, the next one is the fifth and locks.
+      await pool.query("UPDATE control_plane.owner_accounts SET failed_attempts = 4, locked_until = NULL");
+      const fifth = await enrol(app, "start", { enrolmentToken: "AAAA-BBBB-CCCC-DDDD-EEEE" });
+      assert.deepEqual([fifth.statusCode, fifth.json()], [429, { error: "OWNER_LOCKED" }]);
+      assert.equal((await enrol(app, "start", { enrolmentToken: made.enrolmentToken })).statusCode, 429, "locked even for the right code");
+    });
+
+    test("the code is stored hashed, works on any spelling, opens enrolment only (never a session), and is spent by confirming", async () => {
+      const app = appWith();
+      const made = (await createOwnerAccount(pool, "alice", PASSWORD)) as { enrolmentToken: string };
+      assert.match(made.enrolmentToken, /^[A-Z2-9]{4}(-[A-Z2-9]{4}){4}$/);
+      const row = (await pool.query("SELECT enrolment_token_digest, enrolment_token_expires_at > now() + interval '23 hours 59 minutes' AS day, enrolment_token_expires_at < now() + interval '24 hours 1 minute' AS ok FROM control_plane.owner_accounts")).rows[0];
+      assert.match(row.enrolment_token_digest, /^sha256:[a-f0-9]{64}$/);
+      assert.deepEqual([row.day, row.ok], [true, true], "valid for 24 hours");
+      assert.equal(JSON.stringify(row).includes(made.enrolmentToken.replace(/-/g, "")), false);
+      const spelled = made.enrolmentToken.toLowerCase().replace(/-/g, " ");
+      const login = await app.inject({ method: "POST", url: "/v1/owner/auth/login", headers: onHost(json), payload: { username: "alice", password: PASSWORD, code: "000000", recoveryCode: made.enrolmentToken } });
+      assert.equal(login.statusCode, 409, "the code is not a login credential: sign-in still says enrolment is required");
+      assert.equal(login.headers["set-cookie"], undefined);
+      const start = await enrol(app, "start", { enrolmentToken: spelled });
+      assert.equal(start.statusCode, 200, start.body);
+      const secret = (start.json() as { secret: string }).secret;
+      const wrongCode = await enrol(app, "confirm", { enrolmentToken: made.enrolmentToken, code: "000000" });
+      assert.equal(wrongCode.statusCode, 401);
+      const confirmed = await enrol(app, "confirm", { enrolmentToken: made.enrolmentToken, code: totpCode(secret, clock) });
+      assert.equal(confirmed.statusCode, 200, confirmed.body);
+      assert.deepEqual((await pool.query("SELECT enrolment_token_digest, enrolment_token_expires_at FROM control_plane.owner_accounts")).rows[0], { enrolment_token_digest: null, enrolment_token_expires_at: null });
+      assert.equal((await enrol(app, "start", { enrolmentToken: made.enrolmentToken })).statusCode, 401, "spent");
+    });
+
+    test("an expired code is refused like a wrong one", async () => {
+      const app = appWith();
+      const made = (await createOwnerAccount(pool, "alice", PASSWORD)) as { enrolmentToken: string };
+      await pool.query("UPDATE control_plane.owner_accounts SET enrolment_token_expires_at = now() - interval '1 second'");
+      const response = await enrol(app, "start", { enrolmentToken: made.enrolmentToken });
+      assert.deepEqual([response.statusCode, response.json()], [401, { error: "INVALID_CREDENTIALS" }]);
+    });
+
+    test("a successful sign-in ends the owner's other sessions (and only theirs)", async () => {
+      const app = appWith();
+      const alice = await freshOwner(app, "alice");
+      const bob = await freshOwner(app, "bobby");
+      const second = await login(app, alice);
+      assert.equal(second.statusCode, 200);
+      const fresh = cookiesFrom(second);
+      assert.equal((await app.inject({ method: "GET", url: "/v1/owner/session", headers: onHost({ cookie: alice.cookies }) })).statusCode, 401, "the earlier session is over");
+      assert.equal((await app.inject({ method: "GET", url: "/v1/owner/session", headers: onHost({ cookie: `kit_owner_session=${encodeURIComponent(fresh.kit_owner_session!)}` }) })).statusCode, 200);
+      assert.equal((await app.inject({ method: "GET", url: "/v1/owner/session", headers: onHost({ cookie: bob.cookies }) })).statusCode, 200, "another owner's session is untouched");
     });
   });
 

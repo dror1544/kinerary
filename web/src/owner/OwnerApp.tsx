@@ -159,6 +159,7 @@ function EnrolPage() {
   const { pending, setPending } = useContext(Pending);
   const [username, setUsername] = useState(pending?.username ?? "");
   const [password, setPassword] = useState(pending?.password ?? "");
+  const [enrolmentToken, setEnrolmentToken] = useState("");
   const [seed, setSeed] = useState<{ secret: string; otpauthUri: string } | null>(null);
   const [code, setCode] = useState("");
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
@@ -168,19 +169,15 @@ function EnrolPage() {
   async function start(event?: FormEvent) {
     event?.preventDefault();
     setBusy(true); setError(null);
-    try { setSeed(await ownerApi.enrolStart({ username, password })); } catch (failure) { setError(describeOwnerError(failure)); } finally { setBusy(false); }
+    try { setSeed(await ownerApi.enrolStart({ username, password, enrolmentToken })); } catch (failure) { setError(describeOwnerError(failure)); } finally { setBusy(false); }
   }
-  // Arrived from the sign-in page with the password already typed: show the seed straight away.
-  useEffect(() => { if (pending && !seed) void start(); /* once, on arrival */ // eslint-disable-line react-hooks/exhaustive-deps
-  }, []);
-
   async function confirm(event: FormEvent) {
     event.preventDefault();
     setBusy(true); setError(null);
     try {
-      const result = await ownerApi.enrolConfirm({ username, password, code });
+      const result = await ownerApi.enrolConfirm({ username, password, enrolmentToken, code });
       setRecoveryCodes(result.recoveryCodes);
-      setPassword(""); setSeed(null); setPending(null);
+      setPassword(""); setEnrolmentToken(""); setSeed(null); setPending(null);
     } catch (failure) {
       setError(describeOwnerError(failure)); setCode("");
     } finally { setBusy(false); }
@@ -208,9 +205,10 @@ function EnrolPage() {
     <Shell title="Set up your authenticator">
       {!seed ? (
         <form className="compact-form" onSubmit={(event) => void start(event)}>
-          <p>Sign-in needs a six-digit code from an authenticator app. Confirm your password to see the code to add.</p>
+          <p>Sign-in needs a six-digit code from an authenticator app. Enter your password and the one-time enrolment code you were given (it is valid for 24 hours) to see the code to add.</p>
           <label>User name<input required autoComplete="username" value={username} onChange={(event) => setUsername(event.target.value)} /></label>
           <label>Password<input required type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
+          <label>Enrolment code<input required autoComplete="off" spellCheck={false} value={enrolmentToken} onChange={(event) => setEnrolmentToken(event.target.value)} /></label>
           {error && <Notice>{error}</Notice>}
           <button className="button wide" disabled={busy}>Continue</button>
           <Link className="text-button" to="/owner/login">Back to sign in</Link>

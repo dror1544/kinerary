@@ -32,6 +32,8 @@ function run(args: string[], stdin: string, env?: Record<string, string>): Promi
   });
 }
 
+let enrolmentCode = "";
+
 describe("owner-cli", { skip: url ? false : "no CONTROL_PLANE_TEST_DATABASE_URL" }, () => {
   let pool: pg.Pool;
   before(async () => {
@@ -49,6 +51,9 @@ describe("owner-cli", { skip: url ? false : "no CONTROL_PLANE_TEST_DATABASE_URL"
     const made = await run(["create", "--username", "Dror"], `${PASSWORD}\n`);
     assert.equal(made.code, 0, made.err);
     assert.equal((made.out + made.err).includes(PASSWORD), false, "the password is not echoed");
+    const printed = /enrolment code \(shown once, valid 24 hours\): ([A-Z2-9]{4}(?:-[A-Z2-9]{4}){4})/.exec(made.out)?.[1];
+    assert.ok(printed, `create prints a one-time enrolment code: ${made.out}`);
+    enrolmentCode = printed!;
     const row = (await pool.query("SELECT * FROM control_plane.owner_accounts WHERE username='dror'")).rows[0];
     assert.ok(row, "username is lower-cased");
     assert.equal(JSON.stringify(row).includes(PASSWORD), false);
@@ -84,9 +89,11 @@ describe("owner-cli", { skip: url ? false : "no CONTROL_PLANE_TEST_DATABASE_URL"
 
   test("list shows state without hashes; disable and enable switch the account; reset-2fa forgets the authenticator and recovery codes", async () => {
     const phantom = new PhantomLockout();
-    const start = await startEnrolment(pool, phantom, { username: "dror", password: PASSWORD }, "Test");
+    const refused = await startEnrolment(pool, phantom, { username: "dror", password: PASSWORD }, "Test");
+    assert.equal((refused as { error?: string }).error, "INVALID_CREDENTIALS", "the password alone does not start enrolment");
+    const start = await startEnrolment(pool, phantom, { username: "dror", password: PASSWORD, enrolmentToken: enrolmentCode }, "Test");
     assert.ok(start.ok);
-    const confirmed = await confirmEnrolment(pool, phantom, { username: "dror", password: PASSWORD, code: totpCode((start as { secret: string }).secret, Date.now()) });
+    const confirmed = await confirmEnrolment(pool, phantom, { username: "dror", password: PASSWORD, enrolmentToken: enrolmentCode, code: totpCode((start as { secret: string }).secret, Date.now()) });
     assert.ok(confirmed.ok);
     const listed = await run(["list"], "");
     assert.match(listed.out, /dror  authenticator set/);
@@ -98,8 +105,18 @@ describe("owner-cli", { skip: url ? false : "no CONTROL_PLANE_TEST_DATABASE_URL"
     assert.doesNotMatch((await run(["list"], "")).out, /DISABLED/);
 
     assert.equal((await pool.query("SELECT 1 FROM control_plane.owner_recovery_codes")).rowCount, 10);
+    const ownerId = (await pool.query("SELECT id FROM control_plane.owner_accounts WHERE username='dror'")).rows[0].id as string;
+    await pool.query("INSERT INTO control_plane.owner_api_keys(id,owner_id,name,scope,key_digest,key_prefix) VALUES ($1,$2,'k','act',$3,'kok_abcdef')", [`okey_${"1".repeat(32)}`, ownerId, `sha256:${"c".repeat(64)}`]);
+    await pool.query("INSERT INTO control_plane.owner_sessions(id,owner_id,token_digest,csrf_digest,expires_at) VALUES ($1,$2,$3,$3,now() + interval '1 hour')", [`osess_${"2".repeat(32)}`, ownerId, `sha256:${"d".repeat(64)}`]);
     const reset = await run(["reset-2fa", "--username", "dror"], "");
     assert.equal(reset.code, 0, reset.err);
+    const reissued = /enrolment code \(shown once, valid 24 hours\): ([A-Z2-9]{4}(?:-[A-Z2-9]{4}){4})/.exec(reset.out)?.[1];
+    assert.ok(reissued && reissued !== enrolmentCode, "reset-2fa prints a new one-time code");
+    assert.equal((await pool.query("SELECT 1 FROM control_plane.owner_api_keys WHERE owner_id = $1 AND revoked_at IS NULL", [ownerId])).rowCount, 0, "every API key is revoked");
+    assert.equal((await pool.query("SELECT 1 FROM control_plane.owner_sessions WHERE owner_id = $1 AND revoked_at IS NULL", [ownerId])).rowCount, 0, "every session is ended");
+    const again = await startEnrolment(pool, new PhantomLockout(), { username: "dror", password: PASSWORD, enrolmentToken: enrolmentCode }, "Test");
+    assert.equal((again as { error?: string }).error, "INVALID_CREDENTIALS", "the old code no longer works");
+    assert.equal((await startEnrolment(pool, new PhantomLockout(), { username: "dror", password: PASSWORD, enrolmentToken: reissued }, "Test")).ok, true);
     assert.equal((await pool.query("SELECT 1 FROM control_plane.owner_recovery_codes")).rowCount, 0);
     assert.match((await run(["list"], "")).out, /not enrolled yet/);
     assert.equal((await run(["reset-2fa", "--username", "nobody"], "")).code, 1);

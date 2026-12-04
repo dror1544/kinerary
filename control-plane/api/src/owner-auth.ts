@@ -97,7 +97,29 @@ export interface OwnerAccount {
   enrolled: boolean;
 }
 
-export type CreateOwnerResult = { ok: true; ownerId: string } | { ok: false; error: "INVALID_USERNAME" | "PASSWORD_TOO_SHORT" | "PASSWORD_TOO_LONG" | "USERNAME_TAKEN" };
+export const OWNER_ENROLMENT_TOKEN_HOURS = 24;
+
+/** Five groups of four characters (100 bits). Typed by a person from the operator's screen, so the alphabet leaves out look-alikes. */
+function newEnrolmentToken(): string {
+  const chars = Array.from(randomBytes(20), (byte) => RECOVERY_ALPHABET[byte % RECOVERY_ALPHABET.length]).join("");
+  return [0, 4, 8, 12, 16].map((i) => chars.slice(i, i + 4)).join("-");
+}
+const normaliseToken = (value: unknown): string => (typeof value === "string" ? value.replace(/[\s-]/g, "").toUpperCase() : "");
+
+/**
+ * Makes a fresh one-time enrolment code for an account, valid for 24 hours, replacing any earlier one. Returned ONCE, to the operator
+ * running the command; only its digest is stored. Enrolment (start and confirm) needs it in addition to the password.
+ */
+async function issueEnrolmentToken(db: pg.Pool | pg.PoolClient, ownerId: string): Promise<string> {
+  const token = newEnrolmentToken();
+  await db.query(
+    `UPDATE control_plane.owner_accounts SET enrolment_token_digest = $2, enrolment_token_expires_at = now() + make_interval(hours => $3) WHERE id = $1`,
+    [ownerId, sha256(normaliseToken(token)), OWNER_ENROLMENT_TOKEN_HOURS],
+  );
+  return token;
+}
+
+export type CreateOwnerResult = { ok: true; ownerId: string; enrolmentToken: string } | { ok: false; error: "INVALID_USERNAME" | "PASSWORD_TOO_SHORT" | "PASSWORD_TOO_LONG" | "USERNAME_TAKEN" };
 
 /**
  * Creates an owner account with a password and NO authenticator seed: enrolment happens at the first sign-in (the person scans it from
@@ -114,7 +136,8 @@ export async function createOwnerAccount(db: pg.Pool, usernameInput: string, pas
      ON CONFLICT (username) DO NOTHING RETURNING id`,
     [ownerId, username, await hashPassword(password)],
   );
-  return inserted.rowCount === 1 ? { ok: true, ownerId } : { ok: false, error: "USERNAME_TAKEN" };
+  if (inserted.rowCount !== 1) return { ok: false, error: "USERNAME_TAKEN" };
+  return { ok: true, ownerId, enrolmentToken: await issueEnrolmentToken(db, ownerId) };
 }
 
 /** For the operator's command: owners and whether each has an authenticator, never a hash or a seed. */
@@ -147,10 +170,10 @@ export async function unlockOwner(db: pg.Pool, usernameInput: string): Promise<s
 }
 
 /**
- * The way back in when the authenticator AND every recovery code are lost: forgets the seed and the codes, ends every session, and the
- * next sign-in with the password enrols again. The operator's command only: no route calls this.
+ * The way back in when the authenticator AND every recovery code are lost: forgets the seed and the codes, ends every session, revokes every API key and
+ * issues a new one-time enrolment code (returned once); the next sign-in with the password and that code enrols again. The operator's command only: no route calls this.
  */
-export async function resetSecondFactor(db: pg.Pool, usernameInput: string): Promise<string | null> {
+export async function resetSecondFactor(db: pg.Pool, usernameInput: string): Promise<{ ownerId: string; enrolmentToken: string } | null> {
   const username = normaliseUsername(usernameInput);
   if (!username) return null;
   const client = await db.connect();
@@ -163,8 +186,11 @@ export async function resetSecondFactor(db: pg.Pool, usernameInput: string): Pro
     if (!id) { await client.query("ROLLBACK"); return null; }
     await client.query("DELETE FROM control_plane.owner_recovery_codes WHERE owner_id = $1", [id]);
     await client.query("UPDATE control_plane.owner_sessions SET revoked_at = now() WHERE owner_id = $1 AND revoked_at IS NULL", [id]);
+    // The keys too: a key made while the second factor was in doubt must not survive its reset.
+    await client.query("UPDATE control_plane.owner_api_keys SET revoked_at = now() WHERE owner_id = $1 AND revoked_at IS NULL", [id]);
+    const enrolmentToken = await issueEnrolmentToken(client, id);
     await client.query("COMMIT");
-    return id;
+    return { ownerId: id, enrolmentToken };
   } catch (error) {
     try { await client.query("ROLLBACK"); } catch { /* ignore */ }
     throw error;
@@ -180,6 +206,8 @@ interface OwnerRow {
   totp_secret: string | null;
   totp_enrolled_at: Date | null;
   disabled_at: Date | null;
+  enrolment_token_digest: string | null;
+  token_live: boolean;
 }
 
 /** An in-memory twin of the lockout for usernames that have no row, so "locked" cannot be used to learn which usernames exist. */
@@ -239,7 +267,9 @@ async function passwordStep(db: pg.Pool, phantom: PhantomLockout, usernameInput:
   const given = typeof password === "string" && password.length <= OWNER_PASSWORD_MAX_LENGTH ? password : "";
   const row = username
     ? (await db.query<OwnerRow>(
-      `SELECT id, username, password_hash, totp_secret, totp_enrolled_at, disabled_at FROM control_plane.owner_accounts WHERE username = $1`, [username],
+      `SELECT id, username, password_hash, totp_secret, totp_enrolled_at, disabled_at, enrolment_token_digest,
+              (enrolment_token_expires_at IS NOT NULL AND enrolment_token_expires_at > now()) AS token_live
+         FROM control_plane.owner_accounts WHERE username = $1`, [username],
     )).rows[0]
     : undefined;
   if (!row) {
@@ -304,6 +334,13 @@ export async function signIn(
 
 // ── Enrolment ─────────────────────────────────────────────────────────────────
 
+/** True when the presented enrolment code is this account's live one. Constant-time over fixed-length digests. */
+function tokenMatches(owner: OwnerRow, presented: unknown): boolean {
+  const given = Buffer.from(sha256(normaliseToken(presented)));
+  const stored = Buffer.from(owner.enrolment_token_digest ?? sha256("no code was issued"));
+  return timingSafeEqual(given, stored) && owner.enrolment_token_digest !== null && owner.token_live;
+}
+
 export type EnrolStartResult =
   | { ok: true; ownerId: string; secret: string; uri: string }
   | { ok: false; error: "INVALID_CREDENTIALS" | "OWNER_LOCKED" | "ALREADY_ENROLLED"; ownerId?: string; lockedNow?: boolean };
@@ -313,7 +350,7 @@ export type EnrolStartResult =
  * abandoned one is never kept. Once an account is enrolled this refuses: a stolen password must not be able to replace the second factor.
  */
 export async function startEnrolment(
-  db: pg.Pool, phantom: PhantomLockout, input: { username?: unknown; password?: unknown }, issuer: string,
+  db: pg.Pool, phantom: PhantomLockout, input: { username?: unknown; password?: unknown; enrolmentToken?: unknown }, issuer: string,
 ): Promise<EnrolStartResult> {
   const step = await passwordStep(db, phantom, input.username, input.password);
   if (step.kind === "locked") return { ok: false, error: "OWNER_LOCKED", ...(step.ownerId ? { ownerId: step.ownerId } : {}), lockedNow: step.lockedNow ?? false };
@@ -322,6 +359,8 @@ export async function startEnrolment(
   // The attempt that locks the account answers as a lock whatever the password was, so a right password is not told apart by it.
   if (step.justLocked) return { ok: false, error: "OWNER_LOCKED", ownerId: owner.id, lockedNow: true };
   if (owner.totp_enrolled_at) return { ok: false, error: "ALREADY_ENROLLED", ownerId: owner.id };
+  // Without the operator's one-time code the answer is the one a wrong password gets: the attempt is already counted.
+  if (!tokenMatches(owner, input.enrolmentToken)) return { ok: false, error: "INVALID_CREDENTIALS", ownerId: owner.id };
   const secret = generateTotpSecret();
   const stored = await db.query(
     "UPDATE control_plane.owner_accounts SET totp_secret = $2 WHERE id = $1 AND totp_enrolled_at IS NULL RETURNING id", [owner.id, secret],
@@ -337,7 +376,7 @@ export type EnrolConfirmResult =
 
 /** Proves the person holds the seed (a code from it), then turns the second factor on and returns the ten recovery codes, once. */
 export async function confirmEnrolment(
-  db: pg.Pool, phantom: PhantomLockout, input: { username?: unknown; password?: unknown; code?: unknown }, nowMs: number = Date.now(),
+  db: pg.Pool, phantom: PhantomLockout, input: { username?: unknown; password?: unknown; code?: unknown; enrolmentToken?: unknown }, nowMs: number = Date.now(),
 ): Promise<EnrolConfirmResult> {
   const step = await passwordStep(db, phantom, input.username, input.password);
   if (step.kind === "locked") return { ok: false, error: "OWNER_LOCKED", ...(step.ownerId ? { ownerId: step.ownerId } : {}), lockedNow: step.lockedNow ?? false };
@@ -345,6 +384,7 @@ export async function confirmEnrolment(
   const { owner } = step;
   if (step.justLocked) return { ok: false, error: "OWNER_LOCKED", ownerId: owner.id, lockedNow: true };
   if (owner.totp_enrolled_at) return { ok: false, error: "ALREADY_ENROLLED", ownerId: owner.id };
+  if (!tokenMatches(owner, input.enrolmentToken)) return { ok: false, error: "INVALID_CREDENTIALS", ownerId: owner.id };
   if (!owner.totp_secret) return { ok: false, error: "ENROLMENT_NOT_STARTED", ownerId: owner.id };
   const matched = typeof input.code === "string" ? matchTotp(owner.totp_secret, input.code.trim(), nowMs) : null;
   if (matched === null) return { ok: false, error: step.justLocked ? "OWNER_LOCKED" : "INVALID_CREDENTIALS", ownerId: owner.id, lockedNow: step.justLocked };
@@ -353,7 +393,8 @@ export async function confirmEnrolment(
   try {
     await client.query("BEGIN");
     const turnedOn = await client.query(
-      `UPDATE control_plane.owner_accounts SET totp_enrolled_at = now(), totp_last_step = $2, failed_attempts = 0, locked_until = NULL, last_login_at = now()
+      `UPDATE control_plane.owner_accounts SET totp_enrolled_at = now(), totp_last_step = $2, failed_attempts = 0, locked_until = NULL, last_login_at = now(),
+              enrolment_token_digest = NULL, enrolment_token_expires_at = NULL
         WHERE id = $1 AND totp_enrolled_at IS NULL AND totp_secret = $3 RETURNING id`,
       [owner.id, matched, owner.totp_secret],
     );
@@ -399,6 +440,11 @@ export async function createOwnerSession(db: pg.Pool, ownerId: string, ttlSecond
     `INSERT INTO control_plane.owner_sessions (id, owner_id, token_digest, csrf_digest, expires_at)
      VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))`,
     [`osess_${hex(16)}`, ownerId, sha256(token), sha256(csrf), ttlSeconds],
+  );
+  // A successful sign-in ends this owner's other sessions: a session somebody else holds does not outlive the owner signing in again.
+  await db.query(
+    "UPDATE control_plane.owner_sessions SET revoked_at = now() WHERE owner_id = $1 AND revoked_at IS NULL AND token_digest <> $2",
+    [ownerId, sha256(token)],
   );
   return { token, csrf };
 }

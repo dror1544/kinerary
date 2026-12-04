@@ -12,8 +12,9 @@
 // in, or type it at the prompt (not echoed):
 //     printf '%s\n' "$OWNER_PASSWORD" | npm run owner -- create --username dror
 //
-// CREATING AN ACCOUNT DOES NOT ENROL AN AUTHENTICATOR. The first sign-in at the owner address asks for the password, then shows the
-// seed (as an authenticator-app link and a code) and ten recovery codes, once. So nothing this command prints can sign anyone in.
+// CREATING AN ACCOUNT DOES NOT ENROL AN AUTHENTICATOR. It prints a ONE-TIME ENROLMENT CODE (once; stored hashed; 24 hours). The first
+// sign-in at the owner address needs the password AND that code, then shows the seed (as an authenticator-app link and a code) and ten
+// recovery codes, once. The code opens enrolment only, never a session, so a password alone cannot take over the second factor.
 //
 // DB URL: --database-url, else CONTROL_PLANE_DATABASE_URL, else CONTROL_PLANE_DATABASE_URL_FILE, else the architecture profile's
 // database.connection_secret_ref (CONTROL_PLANE_ARCHITECTURE_PROFILE: the api container has that and the mounted secret, and no
@@ -77,6 +78,12 @@ async function readPasswordLine(): Promise<string> {
   return Buffer.concat(chunks).toString("utf8").split(/\r?\n/)[0] ?? "";
 }
 
+/** The one-time enrolment code is printed here and nowhere else; it is stored only as a digest and expires in 24 hours. */
+function enrolmentNote(token: string): string {
+  return `One-time enrolment code (shown once, valid 24 hours): ${token}\n`
+    + "Sign in at the owner address with the password AND this code to set up the authenticator app; do it now.\n";
+}
+
 export async function runOwnerCli(argv: string[], io: { out: (text: string) => void; err: (text: string) => void } = {
   out: (text) => { process.stdout.write(text); }, err: (text) => { process.stderr.write(text); },
 }): Promise<number> {
@@ -108,16 +115,17 @@ export async function runOwnerCli(argv: string[], io: { out: (text: string) => v
       const result = await createOwnerAccount(pool, username, password);
       if (!result.ok) { io.err(`refused (${result.error}); nothing was created.\n`); return 1; }
       await recordOwnerAudit(pool, "owner.created", { ownerId: null, operator: true }, result.ownerId);
-      io.out(`owner account "${normaliseUsername(username)}" created.\nThe first sign-in at the owner address enrols the authenticator app and shows the recovery codes once; do it now.\n`);
+      io.out(`owner account "${normaliseUsername(username)}" created.\n${enrolmentNote(result.enrolmentToken)}`);
       return 0;
     }
-    const id = command === "reset-2fa" ? await resetSecondFactor(pool, username)
+    const reset = command === "reset-2fa" ? await resetSecondFactor(pool, username) : null;
+    const id = command === "reset-2fa" ? (reset?.ownerId ?? null)
       : command === "unlock" ? await unlockOwner(pool, username) : await setOwnerDisabled(pool, username, command === "disable");
     if (!id) { io.err("no such owner account; nothing was changed.\n"); return 1; }
     const action = command === "reset-2fa" ? "owner.second_factor_reset" : command === "unlock" ? "owner.unlocked" : command === "disable" ? "owner.disabled" : "owner.enabled";
     await recordOwnerAudit(pool, action, { ownerId: null, operator: true }, id);
     io.out(command === "unlock" ? "lockout ended: the account can sign in again.\n" : command === "reset-2fa"
-      ? "authenticator and recovery codes forgotten, sessions ended. The next sign-in with the password enrols again.\n"
+      ? `authenticator and recovery codes forgotten, sessions ended, API keys revoked.\n${enrolmentNote(reset!.enrolmentToken)}`
       : command === "disable" ? "account disabled: its sessions and keys stop working now.\n" : "account enabled.\n");
     return 0;
   } finally {
