@@ -45,7 +45,9 @@ import type { BotIdentity } from "./dispatch.js";
 import { publishCommandMenu } from "./command-menu.js";
 import { createTripAppReadiness, type TripAppReadiness } from "./trip-app-readiness.js";
 import { checkBotIdentity } from "../telegram-mini-app.js";
-import { startTripBotPoller } from "./poller.js";
+import { documentCorrectionsInFlight, startTripBotPoller } from "./poller.js";
+import { RelayActivity } from "./activity.js";
+import { startStoreSelfHeal } from "./store-self-heal.js";
 import { checkDocumentStore, documentStoreFromEnv } from "../document-store.js";
 import { documentStoreNotice } from "./document-store-notice.js";
 import { startDocumentSweeper } from "../document-sweeper.js";
@@ -72,6 +74,9 @@ import { WebRooms } from "./web/rooms.js";
 import { WebChatConfigError, webChatRuntimeConfig, type WebChatRuntimeConfig } from "./web/runtime.js";
 
 const log = (line: string) => process.stderr.write(`${line}\n`);
+
+/** How long an orderly shutdown may take before the process exits anyway. */
+const SHUTDOWN_DEADLINE_MS = 15_000;
 
 const profilePath = process.env.CONTROL_PLANE_ARCHITECTURE_PROFILE;
 const envSecret = process.env.RELAY_GATEWAY_SECRET ?? "";
@@ -563,7 +568,11 @@ async function main(): Promise<void> {
   // Trip photos and moments (trip-moments.ts): built after the connector, which it hands turns to, so the connector's send guard
   // reads it through this holder. Absent - no database, or no way to reach the sites - the guard delivers everything.
   let moments: TripMoments | undefined;
+  // What the relay is in the middle of, for the document store's self-restart to wait on (store-self-heal.ts, #753).
+  const activity = new RelayActivity();
+  activity.addProbe(documentCorrectionsInFlight);
   const connector = new RelayConnector({
+    activity,
     outboundGuard: (chatId, replyTo, latestTurnId, content) => moments?.guard(chatId, replyTo, latestTurnId, content) ?? { kind: "deliver" },
     gatewaySecrets: runtime.gatewaySecrets,
     gatewayKeyMasters: runtime.gatewayKeyMasters,
@@ -717,6 +726,7 @@ async function main(): Promise<void> {
       approvals: runtime.approvals,
       media: { telegram: runtime.telegram, store: mediaStore, baseUrl: mediaBaseUrl, log },
       documentStore,
+      activity,
       superAdminSubjectDigest: runtime.superAdminSubjectDigest,
       ...(runtime.opsChatId ? { opsChatId: runtime.opsChatId } : {}),
       // The switchable runner computed above, so a super admin's `/model`
@@ -750,6 +760,7 @@ async function main(): Promise<void> {
         outageNotices: new OutageNoticeLimiter(),
       });
       stopWhatsApp = () => loop.stop();
+      activity.addProbe(() => loop.busy());
     }
     // The trip site's chat room (x-web-group-chat S6), beside the others and independent of them: a site that is down pauses its own
     // room and nothing else. One loop per trip whose `web_chat` switch is on; the list is re-read every minute.
@@ -767,6 +778,7 @@ async function main(): Promise<void> {
         log,
       });
       stopWebChat = () => loop.stop();
+      activity.addProbe(() => webRooms!.busy());
     }
     // Clears interrupted document writes and claims — see document-sweeper.ts.
     stopSweeping = startDocumentSweeper(runtime.db, documentStore, log);
@@ -791,25 +803,46 @@ async function main(): Promise<void> {
     routing: runtime.multiplexGatewayId ? "fallback" : "exact",
   }));
 
+  // One orderly shutdown, entered once whoever asks: a signal (exit 0), or the document store's self-restart (#753, its own exit code).
+  let stopStoreSelfHeal: (() => void) | undefined;
+  let shuttingDown = false;
+  const shutdown = (code: number, why: Record<string, unknown>): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log(structuredLog("info", "relay.shutting_down", why));
+    stopStoreSelfHeal?.();
+    stopPolling?.();
+    stopWhatsApp?.();
+    stopWebChat?.();
+    runtime.tripApp?.stop();
+    stopSweeping?.();
+    stopOverrides?.();
+    stopEventsPurge?.();
+    // A signal's shutdown is bounded by the container runtime's stop timeout; one the relay starts itself is not. If a close stalls the
+    // relay would sit with every loop stopped and no exit, which is worse than the state the self-restart cures, so there is a deadline.
+    setTimeout(() => process.exit(code === 0 ? 1 : code), SHUTDOWN_DEADLINE_MS).unref();
+    // One last bounded write of what is queued; a failure only drops events.
+    void (assistantEvents?.stop() ?? Promise.resolve())
+      .catch(() => {})
+      .then(() => connector.close())
+      .then(() => runtime.db?.end())
+      .then(() => process.exit(code))
+      // A failed close keeps the code the shutdown was asked for, so a self-restart is still told apart from a crash.
+      .catch(() => process.exit(code === 0 ? 1 : code));
+  };
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
-    process.on(signal, () => {
-      log(structuredLog("info", "relay.shutting_down", { signal }));
-      stopPolling?.();
-      stopWhatsApp?.();
-      stopWebChat?.();
-      runtime.tripApp?.stop();
-      stopSweeping?.();
-      stopOverrides?.();
-      stopEventsPurge?.();
-      // One last bounded write of what is queued; a failure only drops events.
-      void (assistantEvents?.stop() ?? Promise.resolve())
-        .catch(() => {})
-        .then(() => connector.close())
-        .then(() => runtime.db?.end())
-        .then(() => process.exit(0))
-        .catch(() => process.exit(1));
-    });
+    process.on(signal, () => shutdown(0, { signal }));
   }
+
+  // A store that was not ready at start and mounts later is picked up by one restart, not by hand (#753, store-self-heal.ts).
+  // Armed only when the start check failed and the deployment requires a store; a ready store gets no timer.
+  const selfHeal = await startStoreSelfHeal({
+    readiness: storeReadiness,
+    activity,
+    log,
+    exit: (code) => shutdown(code, { reason: "document_store_self_restart", exit_code: code }),
+  });
+  stopStoreSelfHeal = selfHeal?.stop;
 }
 
 main().catch((error) => {

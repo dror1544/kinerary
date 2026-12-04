@@ -57,6 +57,7 @@ import {
 import { TIMEOUT_ERROR, type TelegramClient } from "./telegram-api.js";
 import type { WhatsAppClient } from "./whatsapp/client.js";
 import { PLATFORM_UNAVAILABLE, WhatsAppOutbound } from "./whatsapp/outbound.js";
+import type { RelayActivity } from "./activity.js";
 import { WEB_NOT_IN_SCOPE, type WebRoomPort } from "./web/outbound.js";
 import { rewriteChatTokens } from "./web/tokens.js";
 import { BridgeStateTracker, WhatsAppMessageLedger } from "./whatsapp/state.js";
@@ -130,6 +131,11 @@ const SCOPE_LOOKUP_TIMEOUT_MS = 5_000;
 class ScopeLookupTimeout extends Error {}
 
 export interface ConnectorOptions {
+  /**
+   * Told when a turn reaches a gateway and while a gateway's action is being performed, so the relay can tell "in the middle of a
+   * chat" from "quiet" before it restarts itself (activity.ts, store-self-heal.ts, #753). Absent: nothing is recorded.
+   */
+  activity?: RelayActivity;
   /**
    * Re-host store for inbound attachments. Absent, `/relay/media/{id}` 404s —
    * which is the correct degraded behaviour for a connector that forwards no
@@ -597,6 +603,7 @@ export class RelayConnector {
     }
 
     let result: OutboundResult;
+    const endActivity = this.options.activity?.begin();
     try {
       result = await this.performAction(action, gatewayId);
     } catch (error) {
@@ -607,6 +614,8 @@ export class RelayConnector {
         }),
       );
       result = { success: false, error: "SEND_FAILED" };
+    } finally {
+      endActivity?.();
     }
     this.send(ws, { type: "outbound_result", requestId, result });
   }
@@ -1029,6 +1038,7 @@ export class RelayConnector {
     const profile = event.source.profile;
     const targets = this.socketsFor(profile);
     let delivered = false;
+    this.options.activity?.note();
     for (const ws of targets) {
       if (ws.readyState !== ws.OPEN) continue;
       this.send(ws, { type: "inbound", event });

@@ -95,6 +95,27 @@ the two services (#733):
   written, and the person is told the file was read but could not be stored right now.
   The relay has no health route, so there is no `document_store: mounted|missing`
   field; the log line and `verify` are the surface.
+- **Relay, a share that mounts after it started (#753).** Docker binds the store
+  with `rprivate` propagation, so a relay started before the share mounted stays on
+  the empty directory underneath and never sees it; only a new container start
+  re-resolves the bind. So when the start check failed and `DOCUMENT_STORE_REQUIRED=1`
+  (only this VM's compose sets it), the relay watches the marker, and if it is still
+  missing after **10 minutes** (`RELAY_STORE_SELF_RESTART_AFTER_MINUTES`; `0` switches
+  it off) **and the chats are quiet** (no update, judge call, gateway action or
+  document reading open, and nothing seen for a minute), it logs
+  `relay.document_store_self_restart` at error level and exits **75**; `restart:
+  unless-stopped` starts it again. A NAS that stays down is not a loop: the last exit
+  is kept in a file in the container's writable layer (`RELAY_STORE_SELF_HEAL_STATE`,
+  default `<tmp>/kinerary-relay-store-self-heal.json`, which a restart keeps and a
+  recreate resets), and the next exit waits **60 minutes**
+  (`RELAY_STORE_SELF_RESTART_BACKOFF_MINUTES`), then 2, 4 and 6 hours, until the store
+  is seen ready. It never exits for a check that hangs, for `NOT_WRITABLE`,
+  `NOT_A_MOUNT` or `NOT_A_DIRECTORY`, or if it cannot read or write that file (it says
+  so at error level instead). A relay whose store is ready at start arms nothing. The
+  two settings reach the container only if `compose.vm.yml` passes them; unset, the
+  defaults above apply. Exit code 75 in `docker inspect` / `docker ps` means this; the
+  orderly shutdown it starts has a 15-second deadline, after which the process exits 75
+  anyway.
 - **`kinerary-cp-release verify`** reads the marker from inside both containers
   (`docstore:relay`, `docstore:worker`): a late mount shows as a failed line, not
   silence. A share that was already unmounted before an upgrade is reported as

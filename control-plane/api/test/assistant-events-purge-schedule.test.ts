@@ -226,7 +226,9 @@ describe("assistant-events purge schedule", () => {
     assert.match(source, /stopEventsPurge = startAssistantEventsPurge\(process\.env, runtime\.db, log\)/);
     const shutdown = source.slice(source.indexOf('relay.shutting_down'));
     assert.match(shutdown, /stopEventsPurge\?\.\(\)/, "the shutdown handler clears the purge timers");
-    assert.ok(shutdown.indexOf("stopEventsPurge?.()") < shutdown.indexOf("process.exit(0)"));
+    // The shutdown is one function entered with an exit code (a signal: 0; the document store's self-restart: 75, #753).
+    assert.ok(shutdown.indexOf("process.exit(code)") > 0, "the shutdown still ends in an exit");
+    assert.ok(shutdown.indexOf("stopEventsPurge?.()") < shutdown.indexOf("process.exit(code)"));
   });
 });
 

@@ -205,6 +205,8 @@ export interface WhatsAppLoop {
   ready: Promise<void>;
   /** Resolves when every lane (parked judge calls and what queued behind them) is empty. For tests. */
   settled(): Promise<void>;
+  /** Events dispatched and not yet finished: a self-restart waits for none (activity.ts, #753). */
+  busy(): boolean;
   /** Handles one event as the loop would (for tests that drive the stand-in step by step). */
   handle(event: BridgeEvent): Promise<void>;
 }
@@ -326,6 +328,7 @@ export function startWhatsAppLoop(deps: WhatsAppLoopDeps, options: WhatsAppLoopO
     },
     ready,
     settled: () => handler.settled(),
+    busy: () => handler.inProgress > 0,
     handle: async (event) => {
       handler.dispatch(event);
       await handler.settled();
@@ -380,6 +383,8 @@ class WhatsAppEventHandler {
   private readonly slots = new Slots(MAX_CONCURRENT_CHATS);
   /** Events dispatched and not yet finished. */
   private queued = 0;
+
+  get inProgress(): number { return this.queued; }
 
   private enqueue(lane: string, work: () => Promise<void>): void {
     const previous = this.lanes.get(lane) ?? Promise.resolve();

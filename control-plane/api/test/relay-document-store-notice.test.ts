@@ -28,14 +28,26 @@ describe("the relay's start-up line about keeping originals (#544)", () => {
     try {
       const env = { DOCUMENT_STORE_DIR: root, DOCUMENT_STORE_REQUIRED: "1" } as NodeJS.ProcessEnv;
       const notice = documentStoreNotice(await checkDocumentStore(env, { mountinfo: async () => null }), env);
-      assert.equal(notice.level, "error", "nothing restarts the relay afterwards, so this line is the only alarm");
+      assert.equal(notice.level, "error", "the first alarm: it stays an error even though the relay may restart itself later (#753)");
       assert.equal(notice.fields.reason, "NO_MARKER");
       assert.equal(notice.fields.keeps_originals, false);
       assert.match(String(notice.fields.hint), /chats keep working/);
+      assert.match(String(notice.fields.hint), /restarts itself once/, "the line says what happens next (#753)");
       assert.equal("fatal" in notice, false, "the relay no longer exits: family chats must outlive a missing share");
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  test("the line promises a self-restart only for a reason a restart can cure (#753)", () => {
+    const env = { DOCUMENT_STORE_DIR: "/x", DOCUMENT_STORE_REQUIRED: "1" } as NodeJS.ProcessEnv;
+    const cured = documentStoreNotice({ ok: false, reason: "NO_MARKER", detail: "d" }, env);
+    assert.match(String(cured.fields.hint), /restarts itself once/);
+    const notCured = documentStoreNotice({ ok: false, reason: "NOT_WRITABLE", detail: "d" }, env);
+    assert.doesNotMatch(String(notCured.fields.hint), /restarts itself/);
+    assert.match(String(notCured.fields.hint), /does not cure/);
+    const off = documentStoreNotice({ ok: false, reason: "NO_MARKER", detail: "d" }, { ...env, RELAY_STORE_SELF_RESTART_AFTER_MINUTES: "0" });
+    assert.match(String(off.fields.hint), /switched off/);
   });
 
   test("a ready store is one info line saying originals are kept", async () => {

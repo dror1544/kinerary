@@ -8,6 +8,7 @@ type ChatRoute = ScopeRoute;
 import { RelayConnector } from "../src/relay/connector.js";
 import { SILENCE_SENTINEL } from "../src/relay/stay-silent.js";
 import type { ReplyObserver } from "../src/analytics/emitter.js";
+import { RelayActivity } from "../src/relay/activity.js";
 import { gatewayFromAuthorization } from "../src/companion-mcp.js";
 import { deriveGatewayKey, makeUpgradeToken, type GatewayKeyMode, type WireMessageEvent } from "../src/relay/protocol.js";
 import { digestTelegramId } from "../src/identity.js";
@@ -27,8 +28,11 @@ class FakeTelegram implements TelegramClient {
   /** The fixed word HttpTelegramClient returns for a call that failed this way (e.g. "TIMEOUT", "NETWORK"). */
   sendError: string | null = null;
   editError: string | null = null;
+  /** When set, a send waits for it: a turn the relay is in the middle of. */
+  sendGate: Promise<void> | null = null;
 
   async sendMessage(p: { chatId: string; text: string; replyTo?: string }): Promise<SendResult> {
+    if (this.sendGate) await this.sendGate;
     if (this.failSend) return { ok: false, error: "chat not found" };
     if (this.sendError) return { ok: false, error: this.sendError };
     this.sent.push(p);
@@ -105,6 +109,7 @@ async function withConnector(
     renewConversation?: (chatId: string) => Promise<void>;
     log?: (line: string) => void;
     assistantEvents?: ReplyObserver;
+    activity?: RelayActivity;
   } = {},
 ): Promise<void> {
   const telegram = new FakeTelegram();
@@ -122,6 +127,7 @@ async function withConnector(
     ...(options.renewConversation ? { renewConversation: options.renewConversation } : {}),
     ...(options.log ? { log: options.log } : {}),
     ...(options.assistantEvents ? { assistantEvents: options.assistantEvents } : {}),
+    ...(options.activity ? { activity: options.activity } : {}),
   });
   await connector.listen();
   const port = connector.address;
@@ -367,6 +373,27 @@ describe("RelayConnector — outbound actions", () => {
     ws.close();
     return result.result as Record<string, unknown>;
   }
+
+  test("an action in progress is open work for the relay's self-restart, and a finished one is not (#753)", async () => {
+    let now = 1_000_000;
+    const activity = new RelayActivity(() => now);
+    await withConnector(async (h) => {
+      let release!: () => void;
+      h.telegram.sendGate = new Promise<void>((resolve) => { release = resolve; });
+      const { ws, frames } = await dial(h.port, makeUpgradeToken("gw_1", SECRET, 300));
+      sendFrame(ws, { type: "outbound", requestId: "req_1", action: { op: "send", chat_id: "900", content: "hello" } });
+      await waitFor(() => (activity.busy() ? true : undefined));
+      now += 10 * 60_000;
+      assert.equal(activity.idle(60_000), false, "a send that has not come back is a turn in flight, however long ago it started");
+      release();
+      await waitFor(() => frames.find((f) => f.type === "outbound_result"));
+      assert.equal(activity.busy(), false);
+      assert.equal(activity.idle(60_000), false, "and the relay stays 'not quiet' for the quiet period after it");
+      now += 60_000;
+      assert.equal(activity.idle(60_000), true);
+      ws.close();
+    }, { activity });
+  });
 
   test("send reaches Telegram and returns the message id", async () => {
     await withConnector(async (h) => {
