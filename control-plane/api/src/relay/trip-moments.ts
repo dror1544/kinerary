@@ -37,6 +37,7 @@ import { HeldPhotos, type HeldPhoto } from "./held-photos.js";
 import { photoLanguage, photoText, savingText, type PhotoLanguage } from "./photo-copy.js";
 import { PhotoBursts, type Burst, type TripPerson } from "./photo-burst.js";
 import { isNo, isYes, parseSaveRequest, plainRequestText } from "./photo-requests.js";
+import { SavedPhotoIds } from "./saved-photo-ids.js";
 import { recordPhotoOutcome, type PhotoOutcome, type PhotoOutcomeEntry } from "./photo-save-log.js";
 import { PhotoSaver, siteMessageKey, type SaveJob } from "./photo-saver.js";
 import type { MomentMode, SiteParticipant, TripPhotoGateway } from "./trip-photo-gateway.js";
@@ -228,6 +229,8 @@ function draftBlock(draft: { text: string; photoIds: string[] }, minutesAgo: num
 export class TripMoments implements MomentsPort {
   readonly held: HeldPhotos;
   readonly saver: PhotoSaver;
+  /** The album id the site gave each saved photo, by chat and message: what a reply to that photo is told (see `savedPhotoId`). */
+  private readonly savedIds: SavedPhotoIds;
   readonly bursts: PhotoBursts;
   private readonly now: () => number;
   private readonly cache = new Map<string, { at: number; ttl: number; value: MomentsConfig | null; failed: boolean }>();
@@ -243,6 +246,7 @@ export class TripMoments implements MomentsPort {
   constructor(private readonly deps: TripMomentsDeps) {
     this.now = deps.now ?? Date.now;
     this.held = new HeldPhotos(this.now);
+    this.savedIds = new SavedPhotoIds(this.now);
     this.saver = new PhotoSaver({
       gateway: deps.gateway,
       fetchAttachment: deps.fetchAttachment,
@@ -432,7 +436,7 @@ export class TripMoments implements MomentsPort {
 
     // A group. An addressed photo is a photo posted in the group like any other: kept, and saved when automatic saving is on.
     if (isSavablePhoto(turn.attachment)) this.notePhoto(turn, route, cfg, "auto");
-    // The companion never receives a group's photos (the relay saves them itself), so it is told what became of them: otherwise "were
+    // The companion is not given a group's photos (the relay saves them itself; only a photo a member replies to comes with that reply), so it is told what became of them: otherwise "were
     // the photos uploaded?" is answered "I did not get them" (owner's report, 2026-12-03).
     const note = this.photoNote([turn.chatId], cfg.autosave);
     if (!how.explicit) return note ? { context: note } : null;
@@ -526,7 +530,7 @@ export class TripMoments implements MomentsPort {
 
   /**
    * What became of the photos posted in these group chats in the last half hour, as one block for the companion, or null when there were
-   * none. The relay saves a group's photos itself and never forwards them, so without this the companion answers "were they uploaded?"
+   * none. The relay saves a group's photos itself and does not forward them (bar one a member replies to), so without this the companion answers "were they uploaded?"
    * with "I did not receive them". Counts only: no name, number or file.
    */
   private photoNote(chats: string[], autosave: boolean): string | null {
@@ -545,7 +549,7 @@ export class TripMoments implements MomentsPort {
     if (saved) parts.push(`${saved} saved to the trip album`);
     if (saving) parts.push(`${saving} being saved right now`);
     if (waiting) parts.push(autosave ? `${waiting} that could not be saved` : `${waiting} not saved yet (automatic saving is off; a person can say "save the last photos")`);
-    return `[from the relay, not from a person: photos posted in the group in the last half hour: ${parts.join(", ")}. The relay saves a group's photos to the trip album itself and does not pass them to you, so you never see them; if asked whether the photos were uploaded or saved, answer from this line, and do not say you did not receive them.]`;
+    return `[from the relay, not from a person: photos posted in the group in the last half hour: ${parts.join(", ")}. The relay saves a group's photos to the trip album itself and does not pass them to you, so you do not see them unless a member replies to one (that reply carries the photo, and its album id when the relay holds one); if asked whether the photos were uploaded or saved, answer from this line, and do not say you did not receive them.]`;
   }
 
   /** The same, for a private chat with the companion: the trip's WhatsApp groups. */
@@ -659,6 +663,8 @@ export class TripMoments implements MomentsPort {
 
   private async photoSaved(job: SaveJob, photoId: string): Promise<void> {
     this.held.markSaved(job.chatId, job.messageId, photoId);
+    // Saved, or already there (a duplicate answer carries the existing id): either way this message's photo has that id in the album.
+    this.rememberSavedPhoto(job.chatId, job.messageId, job.tripId, photoId);
     const cfg = await this.config(job.tripId);
     // A burst is for a moment, and a moment needs its own switch.
     // Moments (drafted from a burst of photos) are Telegram's: a WhatsApp photo is saved to the album and goes no further.
@@ -798,9 +804,28 @@ export class TripMoments implements MomentsPort {
     return { text: photoText("tapSaved", language) };
   }
 
+  /** Remembers the album id the site gave this message's photo. Nothing is logged: an id is a reference to a family photo. */
+  rememberSavedPhoto(chatId: string, messageId: string, tripId: string, photoId: string): void {
+    this.savedIds.note(chatId, messageId, tripId, photoId);
+  }
+
+  /**
+   * The album id of the photo a member replied to, or null when the relay holds none for THIS chat and THIS trip (not saved yet, the
+   * save failed, the media's hour has passed, or the relay restarted). The gate's question when a reply to a photo is forwarded.
+   */
+  savedPhotoId(chatId: string, tripId: string, messageId: string): string | null {
+    return this.savedIds.find(chatId, messageId, tripId);
+  }
+
+  /** Whether this message's photo is waiting for, or in the middle of, its save (the gate's "no id yet, but it is on its way"). */
+  photoBeingSaved(chatId: string, messageId: string): boolean {
+    return this.saver.has(chatId, messageId);
+  }
+
   /** The group moved to another trip: what was held for the old one is not the new one's. */
   clearChat(chatId: string): void {
     this.held.clearChat(chatId);
+    this.savedIds.clearChat(chatId);
     this.saver.clearChat(chatId);
     this.bursts.clearChat(chatId);
     this.dmQuestions.delete(chatId);

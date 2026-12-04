@@ -12,7 +12,7 @@ import { GroupContext } from "../src/relay/group-context.js";
 import { TripMoments } from "../src/relay/trip-moments.js";
 import { fetchWhatsAppPhoto } from "../src/relay/whatsapp/photo-fetch.js";
 import { buildJudgePrompt } from "../src/relay/group-judge.js";
-import { SILENCE_SENTINEL, addressedMark, whatsappMark, windowAnswerMark } from "../src/relay/stay-silent.js";
+import { SILENCE_SENTINEL, addressedMark, conversationMark, whatsappMark, windowAnswerMark } from "../src/relay/stay-silent.js";
 import { DEFAULT_STRINGS } from "../src/relay/dispatch.js";
 import { WHATSAPP_WIRE_PLATFORM, rewriteMentions, whatsappSenderName } from "../src/relay/whatsapp/poller.js";
 import { WhatsAppConfigError, whatsappRuntimeConfig } from "../src/relay/whatsapp/runtime.js";
@@ -550,6 +550,101 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
       assert.equal(unlinked.senderPhone, "972501234567");
       assert.equal(unlinked.senderUsername, undefined);
       assert.ok(!relay.lines.join("\n").includes("972501234567"), "the number is in no relay log line");
+    } finally { await done(); }
+  });
+
+  test("a reply to a group photo brings the photo and its album id to the companion (2026-12-04): any member's photo, by name or by the conversation window, saved or not; never another chat's, never a DM's", async () => {
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    const image = { kind: "image" as const, mime: "image/jpeg", base64: jpeg.toString("base64") };
+    const saves: string[] = [];
+    let siteDown = false;
+    const site = {
+      settings: async () => ({ photosSwitch: true, momentsSwitch: false, autosave: true, mode: "organizer_draft" as const, noticePending: false, participants: [] }),
+      savePhoto: async (_tripId: string, photo: { messageKey: string }) => {
+        if (siteDown) return { kind: "unreachable" as const, reason: "ECONNREFUSED" };
+        saves.push(photo.messageKey);
+        return { kind: "saved" as const, photoId: `phid_${saves.length}_zq7`, duplicate: false, guest: false };
+      },
+      ackNotice: async () => true,
+    };
+    const { relay, trip, gateway, done } = await scene({
+      moments: (client) => new TripMoments({
+        db: pool, gateway: site, groupContext: new GroupContext(),
+        resolvePerson: async () => null,
+        resolveWhatsAppPerson: (tripId, senderId) => resolveWhatsAppPerson(pool, tripId, senderId),
+        fetchAttachment: async (ref, maxBytes, job) => fetchWhatsAppPhoto(pool, client, job, ref, maxBytes),
+        pushInbound: () => false, log: () => {},
+        switchOn: async (_trip, name) => name === "chat_photos_to_album",
+        languageOf: async () => "en",
+      }),
+    });
+    try {
+      await bindGroup(pool, trip, NEW_GROUP);
+      await bindGroup(pool, trip, OLD_GROUP, "Other");
+      await bindPrivate(pool, trip, ALICE);
+      await pool.query(
+        `INSERT INTO control_plane.trip_person_links
+           (id, trip_id, telegram_user_id, participant_username, display_name, role, verified_via, platform, account_user_id)
+         VALUES ('tpl_wa_photo_reply', $1, $2, 'maya', 'Maya Stone', 'participant', 'dashboard_code', 'whatsapp', NULL)`,
+        [trip.tripId, alias.sender(BOB)],
+      );
+      const mediaRequests = () => relay.fake.control.requests().filter((r) => r.path.startsWith("/media/"));
+      const frame = async (n: number) => (await waitFor(() => gateway.inbound().length >= n && gateway.inbound(), 6000, `frame ${n}`))[n - 1]!.event as { text: string; media?: Array<{ kind: string }>; media_urls?: string[] };
+
+      // Maya (Bob's number) posts a photo; the relay saves it; nothing goes to the companion.
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: BOB, senderName: "Maya", messageId: "WAPIC1", media: image });
+      await waitFor(() => saves.length >= 1, 6000, "photo saved");
+      assert.equal(gateway.inbound().length, 0, "a group photo on its own still goes to the album, not to the companion");
+      const fetchedBefore = mediaRequests().length;
+
+      // Omer (Alice's number) replies to HER photo, naming the companion: the line carries the album id, and the image joins.
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: ALICE, senderName: "Omer", text: "Liv, this one", messageId: "WAR1", quotedMessageId: "WAPIC1", quotedParticipant: BOB });
+      const named = await frame(1);
+      console.log(`EVIDENCE reply to a saved photo, text sent to the companion: ${JSON.stringify(named.text)} media=${JSON.stringify(named.media)}`);
+      assert.ok(named.text.includes('[replying to a photo Maya posted in the group; it is already in the trip album as photo_id "phid_1_zq7": use that id (add_moment photo_ids), do not upload it again]'), named.text);
+      assert.equal(named.media?.length, 1);
+      assert.equal(named.media![0]!.kind, "image");
+      assert.equal(mediaRequests().length, fetchedBefore + 1, "the photo was fetched once more, for the turn, by the same path as any attachment");
+      assert.equal(saves.length, 1, "nothing was uploaded again");
+
+      // The same kind of reply, caught by the conversation window instead of the name.
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: BOB, senderName: "Maya", messageId: "WAPIC2", media: image });
+      await waitFor(() => saves.length >= 2, 6000, "second photo saved");
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: ALICE, senderName: "Omer", text: "and this one?", messageId: "WAR2", quotedMessageId: "WAPIC2", quotedParticipant: BOB });
+      const windowed = await frame(2);
+      assert.ok(windowed.text.includes('photo_id "phid_2_zq7"'), windowed.text);
+      assert.ok(windowed.text.includes(conversationMark()), "caught by the conversation window: it carries that mark");
+      assert.equal(windowed.media?.length, 1);
+
+      // A photo the site could not save: the line has no id and does not invite an upload; the image still comes.
+      siteDown = true;
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: BOB, senderName: "Maya", messageId: "WAPIC3", media: image });
+      await waitFor(() => relay.fake.control.requests().filter((r) => r.path.startsWith("/media/")).some((r) => r.path.endsWith("/WAPIC3")), 6000, "the saver tried it");
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: ALICE, senderName: "Omer", text: "Liv, and this one", messageId: "WAR3", quotedMessageId: "WAPIC3", quotedParticipant: BOB });
+      const unsaved = await frame(3);
+      assert.match(unsaved.text, /\[replying to a photo Maya posted in the group; the relay is saving it to the trip album right now and has no album id for it yet/);
+      assert.ok(!unsaved.text.includes("photo_id"));
+      assert.equal(unsaved.media?.length, 1);
+
+      // Another group's photo and a DM's photo never join: the relay remembers media per chat, and a quoted id is read in its own chat.
+      siteDown = false;
+      relay.fake.control.message({ chatId: ALICE, senderId: ALICE, senderName: "Omer", messageId: "WADMPIC", media: image });
+      await waitFor(() => saves.length >= 3, 6000, "the DM photo is saved by the relay");
+      const before = gateway.inbound().length;
+      relay.fake.control.message({ chatId: OLD_GROUP, senderId: ALICE, senderName: "Omer", text: "Liv, this one", messageId: "WAR4", quotedMessageId: "WAPIC1", quotedParticipant: BOB });
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: ALICE, senderName: "Omer", text: "Liv, and this one", messageId: "WAR5", quotedMessageId: "WADMPIC", quotedParticipant: ALICE });
+      await waitFor(() => gateway.inbound().length >= before + 2, 6000, "both replies forwarded");
+      for (const f of gateway.inbound().slice(before)) {
+        const event = f.event as { text: string; media?: unknown[] };
+        console.log(`EVIDENCE a reply quoting another chat's photo, or a DM's photo, as the companion gets it: ${JSON.stringify({ text: event.text, media: event.media ?? null })}`);
+        assert.ok(!event.text.includes("replying to a photo"), event.text);
+        assert.equal(event.media, undefined, "no image joins from another chat or from a DM");
+      }
+
+      // Nothing about the photos is in a log line: not an id, not the sender's name.
+      const logged = relay.lines.join("\n");
+      assert.ok(!/phid_\d_zq7/.test(logged), "no photo id in any relay log line");
+      assert.ok(!logged.includes("Maya"), "no sender name in any relay log line");
     } finally { await done(); }
   });
 

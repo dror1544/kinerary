@@ -91,7 +91,7 @@ interface Harness {
 const WA_ALIAS_DANA = `wa_${"a".repeat(32)}`;
 const WA_ALIAS_STRANGER = `wa_${"b".repeat(32)}`;
 
-function harness(options?: { whatsapp?: boolean }): Harness {
+function harness(options?: { whatsapp?: boolean; rehost?: boolean }): Harness {
   const clock = { t: T0 };
   const now = () => clock.t;
   const site = new FakeSite();
@@ -140,6 +140,9 @@ function harness(options?: { whatsapp?: boolean }): Harness {
     groupContext: context,
     outageNotices: { allow: () => true },
     companionPendingText: "pending",
+    ...(options?.rehost
+      ? { fetchAttachment: async () => ({ bytes: Buffer.from([0xff, 0xd8, 0xff, 0xe0]), mime: "image/jpeg" }), mediaStore: { put: () => "mphoto" } as never, mediaBaseUrl: "http://relay.test" }
+      : {}),
     ...(withMoments ? { moments } : {}),
   });
   return {
@@ -1490,7 +1493,7 @@ describe("how each photo ended is recorded for the companion to ask about (count
   });
 });
 
-describe("the companion is told what became of the group's photos (it never receives them)", () => {
+describe("the companion is told what became of the group's photos (it is not given them, bar the one a member replies to)", () => {
   const sent = T0 - 1000;
   const asked = (text: string, extra: Parameters<typeof turn>[0] = {}) => turn({ text, at: sent, ...extra });
   const textOf = (decision: GateDecision) => (decision.kind === "to_gateway" ? decision.event.text : `${decision.kind}`);
@@ -1543,5 +1546,116 @@ describe("the companion is told what became of the group's photos (it never rece
     const decision = await h.gate(dm);
     assert.equal(decision.kind, "to_gateway");
     assert.match(textOf(decision), /1 saved to the trip album/);
+  });
+});
+
+describe("a reply to a photo brings that photo, and its album id, to the companion (2026-12-04)", () => {
+  const sent = T0 - 1000;
+  const SAVED = (id: string) => `[replying to a photo Dana posted in the group; it is already in the trip album as photo_id "${id}": use that id (add_moment photo_ids), do not upload it again]`;
+  const reply = (to: string, text: string, extra: Parameters<typeof turn>[0] = {}) =>
+    turn({ text, sender: "102", at: sent, replyTo: { messageId: to, attachment: { ...PHOTO, fileId: `file-${to}` }, sender: "101" }, ...extra });
+  const eventOf = (decision: GateDecision) => {
+    assert.equal(decision.kind, "to_gateway");
+    return (decision as Extract<GateDecision, { kind: "to_gateway" }>).event;
+  };
+
+  test("Dana posts a photo and it is saved; Ben replies to it naming the companion: the turn carries the album id the site returned, and the image", async () => {
+    const h = harness({ rehost: true });
+    assert.equal((await h.gate(photoTurn("7001", { at: sent }))).kind, "drop");
+    await h.settle();
+    const event = eventOf(await h.gate(reply("7001", "@KinneryBot this one")));
+    assert.ok(event.text.includes(SAVED("photo-1")), event.text);
+    assert.equal(event.media?.length, 1);
+    assert.equal(event.media![0]!.kind, "image");
+    assert.equal(h.site.saved.length, 1, "the reply uploaded nothing: the photo was saved once, by the relay");
+  });
+
+  test("a duplicate answer from the site (the same photo, already there) gives its existing id", async () => {
+    const h = harness({ rehost: true });
+    h.site.answers.push({ kind: "saved", photoId: "photo-existing", duplicate: true, guest: false });
+    await h.gate(photoTurn("7002", { at: sent }));
+    await h.settle();
+    assert.ok(eventOf(await h.gate(reply("7002", "@KinneryBot this one"))).text.includes(SAVED("photo-existing")));
+  });
+
+  test("a photo the site has not answered for yet (down, retrying): the line says it is being saved and carries no id; the image still comes", async () => {
+    const h = harness({ rehost: true });
+    h.site.answers.push({ kind: "unreachable", reason: "ECONNREFUSED" } as never);
+    await h.gate(photoTurn("7003", { at: sent }));
+    await h.settle();
+    const event = eventOf(await h.gate(reply("7003", "@KinneryBot this one")));
+    assert.match(event.text, /\[replying to a photo Dana posted in the group; the relay is saving it to the trip album right now and has no album id for it yet/);
+    assert.doesNotMatch(event.text, /photo_id/);
+    assert.equal(event.media?.length, 1);
+  });
+
+  test("a save the site refused: the relay holds no id and does not say the photo is on its way", async () => {
+    const h = harness({ rehost: true });
+    h.site.answers.push({ kind: "refused", status: 409, error: "autosave_off" });
+    await h.gate(photoTurn("7004", { at: sent }));
+    await h.settle();
+    const event = eventOf(await h.gate(reply("7004", "@KinneryBot this one")));
+    assert.match(event.text, /\[replying to a photo Dana posted in the group; the relay holds no album id for it \(it may already be in the trip album, or may not have been saved\)/);
+    assert.doesNotMatch(event.text, /saving it to the trip album right now|photo_id/);
+    assert.equal(event.media?.length, 1, "the image still comes: the companion can see which photo");
+  });
+
+  test("a photo being uploaded this very moment counts as being saved (not only one still waiting in the queue)", async () => {
+    const h = harness({ rehost: true });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const original = h.site.savePhoto.bind(h.site);
+    h.site.savePhoto = async (trip, photo) => { await gate; return original(trip, photo); };
+    await h.gate(photoTurn("7005", { at: sent }));
+    const running = h.settle();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.moments.photoBeingSaved(GROUP, "7005"), true, "in flight");
+    assert.match(eventOf(await h.gate(reply("7005", "@KinneryBot this one"))).text, /saving it to the trip album right now/);
+    release();
+    await running;
+    assert.equal(h.moments.photoBeingSaved(GROUP, "7005"), false);
+    assert.ok(eventOf(await h.gate(reply("7005", "@KinneryBot this one"))).text.includes('photo_id "photo-1"'));
+  });
+
+  test("the id is the chat's and the trip's only: another chat, another trip, a cleared chat and an expired entry find nothing", () => {
+    const h = harness();
+    h.moments.rememberSavedPhoto(GROUP, "7010", TRIP, "photo-ten");
+    assert.equal(h.moments.savedPhotoId(GROUP, TRIP, "7010"), "photo-ten");
+    assert.equal(h.moments.savedPhotoId("-1004100002", TRIP, "7010"), null, "never across chats");
+    assert.equal(h.moments.savedPhotoId(GROUP, "trip_other", "7010"), null, "never across trips");
+    assert.equal(h.moments.savedPhotoId(GROUP, TRIP, "7011"), null);
+    h.advance(MEDIA_TTL_MS + 1);
+    assert.equal(h.moments.savedPhotoId(GROUP, TRIP, "7010"), null, "the media's own hour");
+    h.moments.rememberSavedPhoto(GROUP, "7012", TRIP, "photo-twelve");
+    h.moments.clearChat(GROUP);
+    assert.equal(h.moments.savedPhotoId(GROUP, TRIP, "7012"), null, "a group moved to another trip forgets it");
+  });
+
+  test("the memory is bounded per chat, oldest first", () => {
+    const h = harness();
+    for (let i = 0; i < 260; i += 1) h.moments.rememberSavedPhoto(GROUP, `m${i}`, TRIP, `photo-${i}`);
+    assert.equal(h.moments.savedPhotoId(GROUP, TRIP, "m0"), null);
+    assert.equal(h.moments.savedPhotoId(GROUP, TRIP, "m259"), "photo-259");
+  });
+
+  test("a group photo on its own still goes to the album and not to the companion; the id is in no log line", async () => {
+    const h = harness({ rehost: true });
+    const decision = await h.gate(photoTurn("7020", { at: sent }));
+    assert.equal(decision.kind, "drop");
+    await h.settle();
+    await h.gate(reply("7020", "@KinneryBot this one"));
+    assert.deepEqual(h.pushed, []);
+    assert.ok(!h.logs.join("\n").includes("photo-1"), "no photo id in any log line");
+    assert.ok(!h.logs.join("\n").includes("Dana"), "no name in any log line");
+  });
+
+  test("the relay's own line about the group's photos stays true: it says a reply to one brings it", async () => {
+    const h = harness();
+    await h.gate(photoTurn("7030", { at: sent }));
+    await h.settle();
+    const text = eventOf(await h.gate(turn({ text: "Liv, were the photos uploaded?", at: sent }))).text;
+    assert.match(text, /do not say you did not receive them/);
+    assert.doesNotMatch(text, /so you never see them/);
+    assert.match(text, /unless a member replies to one/);
   });
 });

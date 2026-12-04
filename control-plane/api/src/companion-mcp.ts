@@ -351,8 +351,8 @@ export function buildCompanionMcpServer(db: pg.Pool, profile: string): McpServer
   mcp.tool(
     "get_photo_saves",
     "Ask the relay what became of the photos posted in your trip's chats. Call this whenever anyone asks whether photos were " +
-      "uploaded, saved or added to the trip album. The relay saves group photos to the album itself and never passes them to you, so you " +
-      "never see them: this is how you know. It returns counts only (saved, refused, lost) for the last `minutes` (default 60), by " +
+      "uploaded, saved or added to the trip album. The relay saves group photos to the album itself and does not pass them to you (only a photo a member replies to comes with " +
+      "that reply), so you do not see them: this is how you know. It returns counts only (saved, refused, lost) for the last `minutes` (default 60), by " +
       "platform and group or private chat. Say what it says; do not say you did not receive the photos.",
     { minutes: z.number().int().min(1).max(1440).optional().describe("How far back, in minutes. Default 60.") },
     async ({ minutes }) => ok(await photoSavesForCompanion(db, profile, minutes)),
