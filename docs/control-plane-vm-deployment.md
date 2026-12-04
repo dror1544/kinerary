@@ -1391,6 +1391,74 @@ The trip site's live group chat reaches the relay through the runtime gateway
 Way back: switch `web_chat` off for the trip, rewrite its features block. To roll the VM back, remove the `relay.web_chat`
 block first. An empty `WEB_ROOM_ID_SECRET` with no block changes nothing.
 
+## Owner dashboard (optional, off unless configured)
+
+The owner (super admin) signs in on a host of its own, with a password and a code from an authenticator app, and sees every
+account with its trips, active trips and last activity; `/v1/owner/*` offers the same reads to a script with an owner API key
+(`docs/specs/sprint-10/x-owner-dashboard.md`, slice S1). It is a separate credential from an organizer's: an owner is not a
+`users` row, and neither side's session or key opens the other's routes. Read routes serve counts, ids, states and timestamps,
+never message text.
+
+1. **Give the portal container the owner host.** The portal image carries a second nginx server block of its own for the owner
+   host (`web/nginx.owner.conf`, rendered next to `web/nginx.conf`), chosen by the container's `OWNER_HOST` variable. On that host
+   it serves **only** `/owner` (the page), the hashed files under `/assets/`, and `/v1/owner/` proxied to the api; every other
+   path, the organizer app and the rest of `/v1/` included, answers 404, under a strict policy of its own (scripts from this origin
+   only, no framing, no other site named). The organizer server is unchanged and still answers every other host. `OWNER_HOST`
+   defaults to `owner.invalid` (no request carries it), so **until the portal service is given `OWNER_HOST: <owner host>` in its
+   `environment:` the owner block matches nobody**; the host name comes from the deployment, as `CONTROL_PLANE_API_ORIGIN` does.
+   Then point the ingress for `<owner host>` at the portal like any other host. The page is at `https://<owner host>/owner`; nothing
+   links to it. Check it from outside with `curl -s -o /dev/null -w '%{http_code}' -H 'Host: <owner host>' http://<portal>/trips`
+   (404) against `.../owner` (200).
+   **The api and the portal image ship together.** The owner block of the portal's nginx adds a request header
+   (`X-Kinerary-Owner-Vhost: 1`) and the organizer block blanks any client-sent copy; the api answers `/v1/owner/*` only for the
+   owner host **and** that header, and as an unknown path otherwise. So an api profile that names the owner origin while the portal's
+   `OWNER_HOST` is still `owner.invalid` serves nothing on the organizer site (the header never arrives), and a new api behind an
+   **older** portal image (no header) answers 404 on every `/v1/owner/` call, so `/owner` loads and then shows the not-found page. If
+   that happens after an upgrade, check that the portal image is the one released with the api.
+2. **Tell the api the host.** Add an `owner` block at the top level of the architecture profile and restart the api:
+   `"owner": { "origin": "https://<owner host>" }` (optional `"session_ttl_seconds"`, 900 to 43200, default 7200). The origin
+   is the one value that decides which `Host` the owner routes answer on, which `Origin` a sign-in or a change may carry, and
+   the cookie's `Secure` flag. **Without the block, every `/v1/owner/*` route answers 404, like any unknown path.**
+   A block the schema refuses (a typo, an `http` origin that is not localhost, the same origin as `web.public_origin`) is set
+   aside whole: the api boots, the owner dashboard stays off, and the boot log carries one `owner.disabled` line with the field
+   and the rule, never the value. Write the origin without a port (the default 443): the portal's nginx forwards `Host` without
+   one, and the api compares the whole header, so an origin with a port would never match behind it.
+   **The owner block also needs `public_api.trust_proxy`** (the proxy's address or CIDR, or a hop count): the sign-in limit is per
+   client address, and without it every caller behind the portal shares one budget. With an `owner` block and no `trust_proxy` the
+   dashboard is switched off the same way (one `owner.disabled` line, field `public_api.trust_proxy`, and every `/v1/owner/*`
+   route answers 404), so set it in the same edit. The list must cover every hop between the client and the api (an ingress in
+   front of the portal included): the boot check only catches "unset", not a list that is too short.
+3. **Create the first owner** with the command in the api image, the password piped in on stdin (never an argument):
+   `printf '%s\n' "$OWNER_PASSWORD" | docker compose -f compose.vm.yml exec -T api node dist/owner-cli.js create --username <name>`
+   (12 characters at least; the command finds the database through the profile the api container already mounts, as the server does).
+   It prints no secret except a **one-time enrolment code**: shown once, stored only as a digest, valid 24 hours.
+   `list`, `disable`, `enable`, `unlock` (end a lockout now), `set-password` and `reset-2fa` (the authenticator and every recovery
+   code are lost: forgets them, ends every session, revokes every API key and prints a new one-time enrolment code) take the same
+   shape. In a checkout, `npm run owner -- <command>` does the same through `tsx`.
+   `disable` **revokes** every session and API key of the account, for good: `enable` turns the account back on but brings none of
+   them back (the owner signs in again and makes new keys). `set-password --username <name>` reads the new password from stdin
+   (`printf '%s\n' "$NEW_PASSWORD" | ... owner-cli.js set-password --username <name>`; never an argument, and a `--password`
+   argument is ignored), ends every session and revokes every API key, and leaves the authenticator, the recovery codes and any
+   lockout as they are; it is audited as `owner.password_set` with no password in the row.
+4. **Enrol at the first sign-in.** Open `/owner` and choose **First time here? Set up your authenticator** (sign-in itself never
+   says whether an account has an authenticator: a right password on an account without one is refused with the same 401 as a
+   wrong password, and counts as a failed attempt). Enter the user name, the password and the enrolment code from step 3
+   (a password alone cannot start or confirm enrolment; without the code it is refused as a wrong password is), then the page shows a QR code
+   (and the key, to type by hand) and, after the first code is proved, ten one-time recovery codes. They are shown once, and
+   the enrolment code is spent. Do this straight after step 3.
+5. **Keys for scripts**: on the API keys page, make a key named for its use, scope `read` or `act`. It is shown once. Use it as
+   `Authorization: Bearer kok_...`. Making and revoking keys is for a person at the page; a key cannot do it to itself.
+
+A successful sign-in ends that owner's other sessions. Five wrong attempts lock an account for 15 minutes, and each client address has its own budget of 20 sign-in requests a minute
+(without `public_api.trust_proxy`, every client behind the portal shares the proxy's address, and so one budget; the api therefore
+refuses to run the owner routes without it, see step 2). Sign-in, a lockout, a failed sign-in and every key made or revoked are
+written to `audit_events` (action `owner.*`; the actor is an owner id, never a user name or any secret).
+
+**Way back.** A feature switch is not the mechanism here: take the `owner` block out of the profile and restart the api, and the
+routes are gone (404). The four `owner_*` tables stay, harmless (migrations `20261204100000` and `20261204140000` are `rollback: compatible`).
+**Before rolling the VM back to a release without the owner dashboard, remove the `owner` block first**: the profile's top level
+is strict, so an older api refuses a profile that carries it (the set-aside only protects this release from a bad block).
+
 ## Upgrades and rollback
 
 One VM, a snapshot before every upgrade, three ways back. A second standby VM

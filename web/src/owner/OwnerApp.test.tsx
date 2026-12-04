@@ -1,0 +1,158 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import OwnerApp from "./OwnerApp";
+
+type Handler = (method: string, url: string, body: Record<string, unknown> | null, headers: Headers) => Response | Promise<Response>;
+
+function json(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+}
+function stub(handler: Handler) {
+  const calls: Array<{ method: string; url: string; body: Record<string, unknown> | null; headers: Headers }> = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const call = { method: init?.method ?? "GET", url: String(input), body: init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : null, headers: new Headers(init?.headers) };
+    calls.push(call);
+    return handler(call.method, call.url, call.body, call.headers);
+  }));
+  return calls;
+}
+function renderAt(path: string) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(<QueryClientProvider client={queryClient}><MemoryRouter initialEntries={[path]}><Routes><Route path="/owner/*" element={<OwnerApp />} /></Routes></MemoryRouter></QueryClientProvider>);
+}
+const SESSION = { owner: { id: "ownr_1", username: "dror" }, via: "session" };
+
+describe("the owner dashboard pages", () => {
+  beforeEach(() => { vi.unstubAllGlobals(); document.cookie = "kit_owner_csrf=; Max-Age=0; Path=/"; });
+
+  it("is the ordinary not-found page where the API says there is no owner surface (any other host)", async () => {
+    stub(() => json({ message: "Route GET:/v1/owner/session not found" }, 404));
+    renderAt("/owner/login");
+    expect(await screen.findByText(/isn't on the route/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/password/i)).not.toBeInTheDocument();
+  });
+
+  it("sends a signed-out visitor to sign-in, which asks for user name, password and a code, and shows a refusal without keeping anything", async () => {
+    const calls = stub((method, url) => {
+      if (url === "/v1/owner/session") return json({ error: "AUTHENTICATION_REQUIRED" }, 401);
+      if (url === "/v1/owner/auth/login") return json({ error: "INVALID_CREDENTIALS" }, 401);
+      return json({}, 404);
+    });
+    renderAt("/owner/accounts");
+    expect(await screen.findByRole("heading", { name: "Sign in" })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/user name/i), { target: { value: "dror" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "correct horse battery" } });
+    fireEvent.change(screen.getByLabelText(/code from your authenticator/i), { target: { value: "123456" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/did not work/i);
+    const login = calls.find((call) => call.url === "/v1/owner/auth/login")!;
+    expect(login.body).toEqual({ username: "dror", password: "correct horse battery", code: "123456" });
+    expect(login.headers.get("content-type")).toBe("application/json");
+    expect(sessionStorage.length + localStorage.length).toBe(0);
+    expect((screen.getByLabelText("Password") as HTMLInputElement).value).toBe("correct horse battery");
+  });
+
+  it("a recovery code is sent as recoveryCode, not code", async () => {
+    const calls = stub((_m, url) => url === "/v1/owner/session" ? json({}, 401) : json({ error: "INVALID_CREDENTIALS" }, 401));
+    renderAt("/owner/login");
+    fireEvent.click(await screen.findByRole("button", { name: /recovery code instead/i }));
+    fireEvent.change(screen.getByLabelText(/user name/i), { target: { value: "dror" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "pw" } });
+    fireEvent.change(screen.getByLabelText("Recovery code"), { target: { value: "ABCD-EFGH-JKLM" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(calls.some((call) => call.url === "/v1/owner/auth/login")).toBe(true));
+    expect(calls.find((call) => call.url === "/v1/owner/auth/login")!.body).toEqual({ username: "dror", password: "pw", recoveryCode: "ABCD-EFGH-JKLM" });
+  });
+
+  it("sign-in never moves the page to enrolment by itself: a refusal stays on sign-in, and the way to enrolment is always on offer", async () => {
+    stub((_m, url) => url === "/v1/owner/session" ? json({}, 401) : json({ error: "INVALID_CREDENTIALS" }, 401));
+    renderAt("/owner/login");
+    fireEvent.change(await screen.findByLabelText(/user name/i), { target: { value: "dror" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "a long enough password" } });
+    fireEvent.change(screen.getByLabelText(/code from your authenticator/i), { target: { value: "000000" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/did not work/i);
+    expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /first time here/i })).toHaveAttribute("href", "/owner/enrol");
+  });
+
+  it("first sign-in: the sign-in page's own link leads to the setup page with a QR code and the key, then the recovery codes once", async () => {
+    let signedIn = false;
+    const calls = stub((method, url) => {
+      if (url === "/v1/owner/session") return signedIn ? json(SESSION) : json({}, 401);
+      if (url === "/v1/owner/auth/enrol/start") return json({ secret: "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", otpauthUri: "otpauth://totp/Kinerary%20owner:dror?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=Kinerary%20owner" });
+      if (url === "/v1/owner/auth/enrol/confirm") { signedIn = true; return json({ owner: SESSION.owner, recoveryCodes: ["AAAA-BBBB-CCCC", "DDDD-EEEE-FFFF"] }); }
+      if (url.startsWith("/v1/owner/accounts")) return json({ accounts: [] });
+      return json({}, 404);
+    });
+    renderAt("/owner/login");
+    fireEvent.click(await screen.findByRole("link", { name: /first time here/i }));
+    expect(await screen.findByRole("heading", { name: /set up your authenticator/i })).toBeInTheDocument();
+    // Nothing is carried over from sign-in: the user name, the password and the one-time code the operator printed are typed here.
+    expect((screen.getByLabelText("Password") as HTMLInputElement).value).toBe("");
+    fireEvent.change(screen.getByLabelText(/user name/i), { target: { value: "dror" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "a long enough password" } });
+    fireEvent.change(screen.getByLabelText(/enrolment code/i), { target: { value: "ABCD-EFGH-JKLM-NPQR-STUV" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(await screen.findByRole("img", { name: /authenticator setup code/i })).toBeInTheDocument();
+    expect(screen.getByLabelText("Setup key")).toHaveTextContent("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP");
+    expect(calls.find((call) => call.url === "/v1/owner/auth/enrol/start")!.body).toEqual({ username: "dror", password: "a long enough password", enrolmentToken: "ABCD-EFGH-JKLM-NPQR-STUV" });
+    fireEvent.change(screen.getByLabelText(/six-digit code/i), { target: { value: "654321" } });
+    fireEvent.click(screen.getByRole("button", { name: /turn on and sign in/i }));
+    expect(await screen.findByRole("heading", { name: /save your recovery codes/i })).toBeInTheDocument();
+    expect(screen.getAllByRole("listitem").map((item) => item.textContent)).toEqual(["AAAA-BBBB-CCCC", "DDDD-EEEE-FFFF"]);
+    fireEvent.click(screen.getByRole("button", { name: /i have saved them/i }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Accounts" })).toBeInTheDocument());
+    expect(screen.queryByText("AAAA-BBBB-CCCC")).not.toBeInTheDocument();
+  });
+
+  it("lists accounts with their counts, opens one account with its trips, and lists every trip with its channels", async () => {
+    stub((_m, url) => {
+      if (url === "/v1/owner/session") return json(SESSION);
+      if (url.startsWith("/v1/owner/accounts?")) return json({ accounts: [{ id: "user_abcdefgh", displayName: "Dana", createdAt: "2026-11-01T10:00:00Z", tripCount: 2, activeTripCount: 1, lastActivityAt: "2026-12-01T10:00:00Z" }] });
+      if (url === "/v1/owner/accounts/user_abcdefgh") return json({ id: "user_abcdefgh", displayName: "Dana", createdAt: "2026-11-01T10:00:00Z", tripCount: 2, activeTripCount: 1, lastActivityAt: "2026-12-01T10:00:00Z", trips: [{ id: "trip_1", slug: "alsace-2026", state: "ready_private", active: true, role: "owner", lastActivityAt: null }] });
+      if (url.startsWith("/v1/owner/trips")) return json({ trips: [{ id: "trip_1", slug: "alsace-2026", state: "ready_private", active: true, owner: { id: "user_abcdefgh", displayName: "Dana" }, memberCount: 4, lastActivityAt: "2026-12-01T10:00:00Z", channels: ["telegram", "web"] }] });
+      return json({}, 404);
+    });
+    renderAt("/owner/accounts");
+    const row = (await screen.findByRole("link", { name: "Dana" })).closest("tr")!;
+    expect(within(row).getAllByRole("cell").map((cell) => cell.textContent).slice(2, 4)).toEqual(["2", "1"]);
+    fireEvent.click(within(row).getByRole("link", { name: "Dana" }));
+    expect(await screen.findByText("alsace-2026")).toBeInTheDocument();
+    expect(screen.getByText(/ready_private \(active\)/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Trips" }));
+    expect(await screen.findByText("telegram, web")).toBeInTheDocument();
+    expect(screen.getByRole("cell", { name: "4" })).toBeInTheDocument();
+  });
+
+  it("API keys: a new key is shown once with a warning, is not in the list afterwards, and revoking sends the CSRF header", async () => {
+    document.cookie = "kit_owner_csrf=csrf-token-value; Path=/";
+    let keys: Array<Record<string, unknown>> = [];
+    const calls = stub((method, url) => {
+      if (url === "/v1/owner/session") return json(SESSION);
+      if (url === "/v1/owner/keys" && method === "GET") return json({ keys });
+      if (url === "/v1/owner/keys" && method === "POST") {
+        keys = [{ id: "okey_1", name: "nightly", scope: "read", prefix: "kok_AbCdEf", createdAt: "2026-12-04T10:00:00Z", lastUsedAt: null, revokedAt: null }];
+        return json({ key: keys[0], secret: "kok_THE-WHOLE-SECRET-SHOWN-ONCE" }, 201);
+      }
+      if (url === "/v1/owner/keys/okey_1" && method === "DELETE") { keys = [{ ...keys[0], revokedAt: "2026-12-04T11:00:00Z" }]; return json({ ok: true }); }
+      return json({}, 404);
+    });
+    renderAt("/owner/keys");
+    fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "nightly" } });
+    fireEvent.click(screen.getByRole("button", { name: /create key/i }));
+    expect(await screen.findByLabelText("New key")).toHaveTextContent("kok_THE-WHOLE-SECRET-SHOWN-ONCE");
+    expect(screen.getByText(/will not be shown again/i)).toBeInTheDocument();
+    const post = calls.find((call) => call.method === "POST" && call.url === "/v1/owner/keys")!;
+    expect(post.body).toEqual({ name: "nightly", scope: "read" });
+    expect(post.headers.get("x-csrf-token")).toBe("csrf-token-value");
+    fireEvent.click(screen.getByRole("button", { name: /i have copied it/i }));
+    expect(screen.queryByText(/THE-WHOLE-SECRET/)).not.toBeInTheDocument();
+    expect(await screen.findByText("kok_AbCdEf…")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    expect(await screen.findByText("revoked")).toBeInTheDocument();
+    expect(calls.find((call) => call.method === "DELETE")!.headers.get("x-csrf-token")).toBe("csrf-token-value");
+  });
+});

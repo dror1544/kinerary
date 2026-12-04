@@ -37,6 +37,7 @@ import { createOrVerifyPasswordIdentity, verifyPasswordLogin, resolveWebAuth } f
 import { generatePlan, getPlan, listAvailableReleases, retryProvision } from "./planner.js";
 import { structuredLog } from "./redaction.js";
 import { registerPortalRoutes, type PortalDependencies } from "./portal.js";
+import { registerOwnerRoutes, type OwnerDependencies } from "./owner-routes.js";
 import { ingestHermesToolOutcomes } from "./hermes-ingest.js";
 import { timingSafeKeyMatch } from "./secure-compare.js";
 import { describeFeatureSwitches, findTrip, listFeatureSwitches, setFeatureSwitch, type SetFeatureSwitchFailure } from "./feature-switches.js";
@@ -206,6 +207,8 @@ export interface AppDependencies {
   admin?: AdminDependencies;
   /** Optional: mount the Hermes tool-outcome ingest route. Off unless a key is set. */
   assistantEventsIngest?: AssistantEventsIngestDependencies;
+  /** Optional: mount the owner dashboard's `/v1/owner/*` routes (owner-routes.ts). Off unless the profile has an `owner` block. */
+  owner?: OwnerDependencies;
 }
 
 // A driver's message and stack routinely carry the connection string, so the
@@ -229,7 +232,8 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
   // drift, and this endpoint has no other consumer to break.
   const mountedRoutes = new Set<string>();
   app.addHook("onRoute", (route) => {
-    if (route.path !== "/") mountedRoutes.add(route.path);
+    // The owner API is not advertised on the organizer host: this list is served by GET / to anyone (owner-routes.ts, host gate).
+    if (route.path !== "/" && !route.path.startsWith("/v1/owner/")) mountedRoutes.add(route.path);
   });
 
   app.get("/", async () => ({
@@ -2127,6 +2131,10 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
   });
 
   if (dependencies.portal) { app.get("/v1/auth/telegram", async (_request, reply) => reply.code(410).send({ error: "TELEGRAM_WEB_AUTH_RETIRED" })); registerPortalRoutes(app, dependencies.portal); }
+
+  // The owner dashboard (slice S1). After the portal on purpose: the portal's boot check classifies every route registered while it
+  // runs, and these are not portal routes (they have their own host, session and key rules).
+  if (dependencies.owner) registerOwnerRoutes(app, dependencies.owner);
 
   if (dependencies.close) app.addHook("onClose", dependencies.close);
   return app;
