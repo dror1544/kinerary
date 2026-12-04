@@ -75,6 +75,9 @@ export function quoteLine(quotedText: string | undefined, whose: "assistant" | {
   return `[replying to ${who}: "${text}"]`;
 }
 
+/** Message ids remembered per reply (a long reply goes out in a few chunks). */
+const SENT_IDS_KEPT = 8;
+
 interface Entry {
   tripId: string;
   /** The inbound message id of the forwarded turn, to pair the companion's reply to it. */
@@ -85,8 +88,9 @@ interface Entry {
   reply?: string;
   /** The turn was answered with nothing a member reads (a silence, a held-back reply): no later message is its answer. */
   closed?: boolean;
-  /** The id of the message the reply went out as, so a streamed reply's edit can update it. */
-  sentId?: string;
+  /** The ids of the messages the reply went out as (bounded), so a streamed reply's edit can update it and a quote of it can be
+   *  read back from the relay's own record instead of the quoting client's claim. */
+  sentIds: string[];
   at: number;
 }
 
@@ -109,7 +113,7 @@ export class GroupExchanges {
     const ask = carriedText(turn.text, EXCHANGE_ASK_CHARS);
     if (ask === null) return;
     const records = this.fresh(chatId);
-    records.push({ tripId, turnId: turn.messageId || undefined, senderId: turn.senderId, sender: firstNameOf(turn.sender), ask, at: this.now() });
+    records.push({ tripId, turnId: turn.messageId || undefined, senderId: turn.senderId, sender: firstNameOf(turn.sender), ask, sentIds: [], at: this.now() });
     while (records.length > GROUP_EXCHANGE_KEPT_PER_CHAT) records.shift();
     // Re-insert so the map's order is least-recently-used first; oldest chat out first, and only when over the cap.
     this.chats.delete(chatId);
@@ -141,7 +145,7 @@ export class GroupExchanges {
     const reply = carriedText(text, EXCHANGE_REPLY_CHARS);
     if (reply === null) return "unpaired";
     target.reply = target.reply === undefined ? reply : carriedText(`${target.reply} ${reply}`, EXCHANGE_REPLY_CHARS) ?? target.reply;
-    target.sentId ??= sentId;
+    if (sentId && !target.sentIds.includes(sentId) && target.sentIds.length < SENT_IDS_KEPT) target.sentIds.push(sentId);
     return "paired";
   }
 
@@ -161,7 +165,7 @@ export class GroupExchanges {
 
   /** A streamed reply finishing: the message the companion sent is rewritten, so what is carried is the final text. */
   edited(chatId: string, tripId: string, sentId: string, text: string): void {
-    const target = this.chats.get(chatId)?.find((r) => r.sentId === sentId && r.tripId === tripId);
+    const target = this.chats.get(chatId)?.find((r) => r.sentIds.includes(sentId) && r.tripId === tripId);
     if (!target) return;
     const reply = carriedText(text, EXCHANGE_REPLY_CHARS);
     if (reply !== null) target.reply = reply;
@@ -178,6 +182,18 @@ export class GroupExchanges {
       .filter((r) => r.reply !== undefined && r.tripId === tripId && r.at >= cutoff && !(senderId !== null && r.senderId === senderId))
       .slice(-GROUP_EXCHANGE_CARRIED)
       .map((r) => ({ sender: r.sender, ask: r.ask, reply: r.reply! }));
+  }
+
+  /**
+   * What the companion said in the message `sentId` of THIS chat and THIS trip, as the relay recorded it on delivery; null when
+   * the relay holds no such reply (a notice or intro the relay posted itself, an expired or unknown message). A quote of the
+   * companion's message is read from here, never from the quoting client, which on WhatsApp can claim any text.
+   */
+  replyBySent(chatId: string, tripId: string, sentId: string | undefined): string | null {
+    if (!sentId) return null;
+    const cutoff = this.now() - GROUP_EXCHANGE_TTL_MS;
+    const hit = (this.chats.get(chatId) ?? []).find((r) => r.tripId === tripId && r.at >= cutoff && r.reply !== undefined && r.sentIds.includes(sentId));
+    return hit?.reply ?? null;
   }
 
   /** Forget everything held for this chat (the group was bound to another trip). */

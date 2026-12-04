@@ -659,7 +659,8 @@ describe("group conversation window - the real relay, a fake Telegram and a scri
     const [a] = inboundAfter(mark);
     assert.ok(a, "Ann's question was forwarded");
     assert.ok(!a.text.includes("[recent exchange"), "nothing to carry yet");
-    assert.equal((await companion.say(CAFE_REPLY, { reply_to: a.message_id })).success, true);
+    const cafeSent = await companion.say(CAFE_REPLY, { reply_to: a.message_id });
+    assert.equal(cafeSent.success, true);
     assert.equal(count("relay.reply_window_opened"), 1, "the question in the middle of the reply opened the '?' window");
 
     // Ben, not Ann, answers with a bare fragment: forwarded (not dropped by the judge), marked, and carrying Ann's exchange.
@@ -680,7 +681,8 @@ describe("group conversation window - the real relay, a fake Telegram and a scri
 
     // Cleo quotes the companion's own message with a fragment: the quote line, and the exchanges of both before her.
     mark = companion.inbound.length;
-    await type(CLEO, "same here", { replyToMessageId: 5, replyToText: CAFE_REPLY });
+    // The quoted words are read from the relay's own record of the message, by its real id; what the client shows does not matter.
+    await type(CLEO, "same here", { replyToMessageId: Number(cafeSent.message_id), replyToText: "what the client shows" });
     const [c1] = inboundAfter(mark);
     assert.ok(c1, "Cleo's quoted fragment reached the companion");
     assert.ok(c1.text.includes(`[replying to your message: "${CAFE_REPLY}"]\nsame here`), c1.text);

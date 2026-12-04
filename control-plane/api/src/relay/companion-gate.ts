@@ -662,9 +662,20 @@ async function eventTurn<Extra>(
  * whichever platform's loop built the turn, so the filter does not rest on that loop having applied its own.
  */
 async function quoteLineFor<Extra>(turn: InboundTurn, tripId: string, deps: GateDeps<Extra>): Promise<string | null> {
+  // A reply to the companion: the quoted words come from the relay's OWN record of what it delivered, never from the quoting
+  // client (a WhatsApp client can claim any text and any author; boundary review of the pending-question fix, F1). A message the
+  // relay holds no record of - the group intro or a notice it posted itself, which may carry the site password (F2), or an
+  // expired reply - is named without its words.
+  if (turn.isReplyToAssistant) {
+    const recorded = deps.groupExchanges?.replyBySent(turn.chatId, tripId, turn.replyToMessageId) ?? null;
+    if (recorded) return quoteLine(recorded, "assistant");
+    return turn.repliedToText?.trim() ? "[replying to your earlier message]" : null;
+  }
   const quoted = turn.repliedToText;
   if (!quoted || !quoted.trim()) return null;
-  if (turn.isReplyToAssistant) return quoteLine(quoted, "assistant");
+  // Who wrote a member's message is the server's word on Telegram, but only the quoting client's claim on WhatsApp: there it is
+  // not named, so the relay never states an author it cannot vouch for.
+  if (turn.platform !== "telegram") return quoteLine(quoted, { name: null });
   let name: string | null = turn.repliedToSenderName ?? null;
   if (turn.repliedToSenderId) {
     try {
