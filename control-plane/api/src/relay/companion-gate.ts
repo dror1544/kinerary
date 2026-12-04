@@ -44,7 +44,7 @@ import { structuredLog } from "../redaction.js";
 import { isAddressedToAssistant } from "./addressing.js";
 import { SESSION_RESET_WIRE_TEXT } from "./start-fresh.js";
 import type { GroupContext } from "./group-context.js";
-import { exchangeBlock, quoteLine, type GroupExchanges } from "./group-exchange.js";
+import { exchangeBlock, firstNameOf, quoteLine, type GroupExchanges } from "./group-exchange.js";
 import type { GroupJudge, JudgeOutcome } from "./group-judge.js";
 import { MEDIA_MAX_BYTES, type MediaKind } from "./media-store.js";
 import type { AttachmentRef, HeldAttachment, PendingAttachments } from "./pending-attachments.js";
@@ -198,6 +198,13 @@ export interface MomentsPort {
    * answer to); null leaves it to the companion, exactly as before.
    */
   addressed(turn: InboundTurn, route: RoutedCompanionRoute, how: { explicit: boolean }): Promise<{ reply: string } | { context: string } | { silent: true } | null>;
+  /**
+   * The album id the relay holds for the photo a turn replies to, in THIS chat and for THIS trip: null when it holds none (not saved
+   * yet, the save failed, expired, a restart). Optional: a port without it, or an absent port, means "no id", never a guess.
+   */
+  savedPhotoId?(chatId: string, tripId: string, messageId: string): string | null;
+  /** Whether the relay is saving this chat's photo to the album right now (queued, or being uploaded). Optional, like `savedPhotoId`. */
+  photoBeingSaved?(chatId: string, messageId: string, tripId: string): boolean;
 }
 
 export interface GateDeps<Extra = never> {
@@ -564,7 +571,12 @@ async function eventTurn<Extra>(
   // THIS sender may never have seen the message being replied to (sessions are per sender). After the judge and the address
   // checks on purpose: what the quote says must never decide whether the turn is for the assistant, nor reach the judge's prompt.
   const quote = await quoteLineFor(turn, outcome.route.tripId, deps);
-  if (quote) outcome.event.text = `${quote}\n${outcome.event.text}`.trimEnd();
+  // A reply to a PHOTO of this group (2026-12-04): the photo is in the shared album already, so it comes to the companion with the
+  // album id the relay holds for it (or the plain fact that there is none yet), instead of "which photo?". After the same checks as the
+  // quote, for the same reason, and one photo per turn.
+  const repliedPhoto = await repliedPhotoFor(turn, outcome.route.tripId, senderId, inGroup, deps);
+  const lead = [quote, repliedPhoto?.line].filter(Boolean).join("\n");
+  if (lead) outcome.event.text = `${lead}\n${outcome.event.text}`.trimEnd();
   // WhatsApp only (S3, spec Behaviour 8): a forwarded turn that the WhatsApp addressed mark below will not carry (a
   // private turn; a group turn let in by a window or the judge) says it is on WhatsApp and to answer in plain text.
   // Innermost after the quote, so the conversation and reaction marks keep their place at the front. Absent wording: nothing changes.
@@ -637,7 +649,7 @@ async function eventTurn<Extra>(
     }
   }
 
-  const attachments = attachmentsForAddressedTurn(turn, chatId, senderId, deps.pendingAttachments);
+  const attachments = attachmentsForAddressedTurn(turn, chatId, senderId, deps.pendingAttachments, repliedPhoto?.attachment ?? null);
   if (attachments.joined > 0) {
     log(structuredLog("info", "trip_bot.attachments_joined", {
       held: attachments.held,
@@ -687,6 +699,72 @@ async function quoteLineFor<Extra>(turn: InboundTurn, tripId: string, deps: Gate
     }
   }
   return quoteLine(quoted, { name });
+}
+
+/** What a site's photo id may look like to be carried in a line: one token, no bracket, quote or space. Anything else is "no id". */
+const CARRIED_PHOTO_ID = /^[A-Za-z0-9_.:-]{1,80}$/;
+
+/**
+ * The photo this turn replies to, when it is a member's photo in THIS group: the line that says so (with the album id the relay holds
+ * for it, when it holds one) and the photo itself, to be re-hosted like any attachment of the turn. Null for everything else:
+ *
+ *   - not a group: a DM's photo is not "posted in the group" and was never in the shared album under this rule;
+ *   - a reply to the assistant's own message: a picture the companion sent (a map) is nobody's photo and in no album;
+ *   - not `kind: "image"`: a photo sent as a FILE is a document and stays under the document rule (the same sender only);
+ *   - a sender the platform does not identify.
+ *
+ * Any member's photo qualifies, not only the replier's own: what is shared within the trip may be shared between its participants
+ * (owner, 2026-12-04), and the photo is the chat's own - the reference is a message of this chat on both platforms. The name comes from
+ * the trip's own record of the sender (on WhatsApp, the sender the relay itself recorded for that photo; on Telegram, the platform's
+ * word); a sender the trip does not know is "someone".
+ */
+async function repliedPhotoFor<Extra>(
+  turn: InboundTurn,
+  tripId: string,
+  senderId: string | null,
+  inGroup: boolean,
+  deps: GateDeps<Extra>,
+): Promise<{ line: string; attachment: HeldAttachment | null } | null> {
+  const replied = turn.repliedToAttachment;
+  if (!replied || replied.kind !== "image" || !inGroup || turn.isReplyToAssistant || !senderId) return null;
+  const messageId = turn.replyToMessageId;
+  if (!messageId) return null;
+  let name: string | null = turn.platform === "telegram" ? turn.repliedToSenderName ?? null : null;
+  if (turn.repliedToSenderId) {
+    try {
+      name = (await deps.resolvePerson(tripId, turn.repliedToSenderId))?.displayName ?? name;
+    } catch {
+      // A lookup that fails costs the name, not the photo.
+    }
+  }
+  let photoId: string | null = null;
+  let saving = false;
+  try {
+    photoId = deps.moments?.savedPhotoId?.(turn.chatId, tripId, messageId) ?? null;
+    saving = photoId === null && (deps.moments?.photoBeingSaved?.(turn.chatId, messageId, tripId) ?? false);
+  } catch {
+    // The same: no id is what the line then says.
+  }
+  if (photoId !== null && !CARRIED_PHOTO_ID.test(photoId)) photoId = null;
+  const who = firstNameOf(name);
+  // THIS TRIP's record only (boundary review of #798, F1). The photo itself joins only when the relay saved it, or is saving it, FOR
+  // THIS TRIP: a group can be moved to another trip, and the platform (and the WhatsApp ledger) still hand back a photo posted while
+  // it was the old trip's. With no such record the companion is told there is a photo, and gets neither the image nor an id.
+  if (!photoId && !saving) {
+    return {
+      line: `[replying to a photo ${who} posted in the group; the relay has no record of it for this trip, so it is not attached: if you need it, ask the member to send it again]`,
+      attachment: null,
+    };
+  }
+  // Only what the relay knows. With an id: it is in the album, do not upload it. Being saved: it will have one shortly. Neither: the
+  // relay cannot say whether it is in the album (a refused save, saving off, a restart, the hour passed), so it says that, promises
+  // nothing, and does not forbid what the companion may still need to do - it asks it to tell the member.
+  const line = photoId
+    ? `[replying to a photo ${who} posted in the group; it is already in the trip album as photo_id "${photoId}": use that id (add_moment photo_ids), do not upload it again]`
+    : `[replying to a photo ${who} posted in the group; the relay is saving it to the trip album right now and has no album id for it yet: do not upload it again and do not guess an id; if you need its id, ask the member to reply to the photo again in a minute]`;
+  // Another member's caption does not ride along unattributed (F3): the photo is what was asked about.
+  const { caption: _caption, ...bare } = replied;
+  return { line, attachment: bare };
 }
 
 /**
@@ -924,9 +1002,10 @@ async function companionPendingFacts<Extra>(
  *
  *   1. documents this sender left in this chat, unaddressed, within the window;
  *   2. the document this message replies to - only when the sender sent it;
- *   3. whatever this message carries itself.
+ *   3. the photo this message replies to in a group, from any member (`repliedPhotoFor`);
+ *   4. whatever this message carries itself.
  *
- * Every source is scoped to the sender. Another person's document is never
+ * Every source but that photo is scoped to the sender. Another person's document is never
  * attached to this request: not from the holding area, and not by replying to
  * it, since a reply is a gesture at a message, not a claim on someone else's
  * file. A sender the platform does not identify brings only their own attachment.
@@ -936,6 +1015,7 @@ function attachmentsForAddressedTurn(
   chatId: string,
   senderId: string | null,
   pending: PendingAttachments | undefined,
+  repliedPhoto: HeldAttachment | null,
 ): { list: HeldAttachment[]; held: number; replied: boolean; joined: number } {
   const list: HeldAttachment[] = [];
   const seen = new Set<string>();
@@ -961,6 +1041,8 @@ function attachmentsForAddressedTurn(
       add(repliedAttachment);
       replied = true;
     }
+    // A photo of this group replied to, from any member (`repliedPhotoFor` decided): the one exception to "the same sender only".
+    if (repliedPhoto && add(repliedPhoto)) replied = true;
   }
   if (turn.attachment) add({ ...turn.attachment, ...(turn.caption ? { caption: turn.caption } : {}) });
 
