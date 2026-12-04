@@ -547,6 +547,13 @@ mcp.tool('delete_photo',
   photoId: z.string().describe('Photo ID from get_photos'),
 }, async ({ photoId }) => ok(await apiDelete(`/api/photos/${photoId}`)));
 
+mcp.tool('set_photo_caption',
+  'Set or change the caption (title) of a photo already in the album, e.g. "title the village photos". ' +
+  'Use get_photos to find the ids (filter by phase, and by caption or uploader). One call per photo. An empty caption clears it.', {
+  photoId: z.string().describe('Photo ID from get_photos'),
+  caption: z.string().max(500).describe('The new caption; empty to clear'),
+}, async ({ photoId, caption }) => ok(await apiPatch(`/api/photos/${encodeURIComponent(photoId)}/caption`, { caption })));
+
 mcp.tool('set_participant_avatar',
   'Set a participant\'s avatar photo — e.g. after they send the bot a selfie. ' +
   'Unlike the site\'s own upload, this can target any participant, not just the caller. ' +

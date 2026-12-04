@@ -2740,6 +2740,21 @@ app.patch('/api/photos/:id/place', authRequired, (req, res) => {
   res.json({ ok: true, photo: photoJson(db.prepare('SELECT * FROM photos WHERE id = ?').get(photo.id)) });
 });
 
+// A photo's title, set or changed after it was saved ("call these the village photos"). Its owner may, and so may an organizer or the
+// companion acting for one (canReviewDrafts), for any photo in the album; a member never retitles someone else's photo. An empty
+// caption clears it. Same cleaning as a caption sent with the photo.
+app.patch('/api/photos/:id/caption', authRequired, (req, res) => {
+  const photo = db.prepare('SELECT * FROM photos WHERE id = ?').get(req.params.id);
+  if (!photo) return res.status(404).json({ error: 'not_found' });
+  if (!(photo.username === req.user.username || canReviewDrafts(req))) return res.status(403).json({ error: 'forbidden' });
+  const body = req.body || {};
+  if (typeof body.caption !== 'string') return res.status(400).json({ error: 'invalid_caption' });
+  const caption = body.caption.trim() === '' ? '' : textRules.cleanText(body.caption, { kind: 'multiline', max: 500 });
+  if (body.caption.trim() !== '' && !caption) return res.status(400).json({ error: 'invalid_caption' });
+  db.prepare('UPDATE photos SET caption = ? WHERE id = ?').run(caption, photo.id);
+  res.json({ ok: true, photo: photoJson(db.prepare('SELECT * FROM photos WHERE id = ?').get(photo.id)) });
+});
+
 app.delete('/api/photos/:id', authRequired, async (req, res) => {
   const photo = db.prepare('SELECT * FROM photos WHERE id = ?').get(req.params.id);
   if (!photo) return res.status(404).json({ error: 'not_found' });

@@ -856,6 +856,27 @@ describe('a photo says where it was taken, and the same image is saved once', ()
     });
   });
 
+  test('a caption is set after the photo was saved: by its owner, an organizer or the companion; never by another member', async () => {
+    await withServer({ web_chat: true, chat_photos_to_album: true }, async (t) => {
+      const form = new FormData();
+      form.append('photo', new Blob([pngN(41)], { type: 'image/png' }), 'v.png');
+      const up = await t.raw(t.as('bob'), '/api/photos/upload', { method: 'POST', body: form });
+      assert.equal(up.status, 200, up.text);
+      const id = up.body.photo.id;
+      const set = (headers, caption) => t.raw(headers, `/api/photos/${id}/caption`, { method: 'PATCH', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ caption }) });
+      assert.equal((await set(t.as('eve'), 'Not mine')).status, 403, 'another member may not retitle it');
+      const own = await set(t.as('bob'), 'The village');
+      assert.equal(own.status, 200, own.text);
+      assert.equal(own.body.photo.caption, 'The village');
+      const agent = await set({ 'x-api-key': AGENT_KEY }, 'Riquewihr, the village');
+      assert.equal(agent.status, 200, agent.text);
+      assert.equal((await photosOf(t)).find((p) => p.id === id).caption, 'Riquewihr, the village');
+      assert.equal((await set(t.as('bob'), 42)).status, 400);
+      assert.equal((await set(t.as('bob'), '')).body.photo.caption, '', 'empty clears it');
+      assert.equal((await t.raw(t.as('bob'), '/api/photos/nope/caption', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: '{"caption":"x"}' })).status, 404);
+    });
+  });
+
   test('a member who keeps their photo places private: no point, no town, no lookup, the file loses its position, and photos already there are cleaned', async () => {
     await withPlaceService(() => ({ address: { city: 'Strasbourg' } }), async (service) => {
       await withServer({ web_chat: true, chat_photos_to_album: true }, async (t) => {
