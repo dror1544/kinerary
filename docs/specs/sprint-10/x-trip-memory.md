@@ -1,6 +1,6 @@
 # Trip memory: the companion remembers the trip without carrying it
 
-Status: **draft for Dror's approval** (2026-12-04) · Issue: to open on approval · Track: companion · Size: M–L, four slices
+Status: **approved 2026-12-04 by Dror** ("All as recommended"; decision 1: "See everything") · Issue: to open on approval · Track: companion · Size: M–L, four slices
 Security path: **yes**. It stores and serves what members wrote in their chats, and slice 4 crosses trips (gated on #559) ·
 Migration: yes, site SQLite only (compatible) · Live-trip behaviour: yes (new tools; the brief grows by one short block)
 
@@ -58,8 +58,8 @@ Today's failure was not a memory problem.
 - **The relay writes group and DM text** it already handles. It uses the existing internal control-plane route
   shape (`controlPlaneAuth.internal`), the same route family as photo-captions.
   - It writes addressed and overheard group messages, and the companion's replies.
-  - It never writes a message whose audience is organizers-only, an organizer's private DM to the companion, or
-    anything a member marked "family only" in a way that excludes the companion.
+  - It writes organizer-only messages and an organizer's DMs too (decision 1), with `audience` kept on the row;
+    `recall` returns them only to an organizer. An unknown audience is stored as organizer-only.
 - **Site events are written too, as one line each:**
   - a plan change, a booking added or changed;
   - a rating, a moment published, a stop moved;
@@ -93,7 +93,11 @@ Today's failure was not a memory problem.
   was on, and only those. It is built after #559 (a companion reads only its own trip's files) is closed. It
   goes through an account-scoped tool on the control plane, never a companion reading another trip's site.
 
-## Decisions for Dror
+## Decisions (approved 2026-12-04)
+
+**Decision 1 as approved: "See everything".** Everything the companion is shown is recorded, organizer-only messages included. An organizer-only row carries its audience and is returned only to an organizer (or the companion answering one), never to a member. Visibility still fails safe: a row whose audience is unknown is treated as organizer-only. Decisions 2–5 as recommended below.
+
+### As proposed
 
 1. **What is recorded from group chats.** Recommendation: everything the companion is shown (addressed and
    overheard), and nothing organizer-only. Alternative: only what was addressed to the companion. That is
