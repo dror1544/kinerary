@@ -117,7 +117,7 @@ Today's failure was not a memory problem.
 ## Security notes
 
 - `trip_log` is never served by `sanitizeConfig` or any member route. It is served only through the companion
-  tools and a member-scoped `recall`. Visibility fails safe: an unknown audience is not logged.
+  tools and a member-scoped `recall`. Visibility fails safe: an unknown audience is stored and served as organizer-only.
 - The relay's write route takes the trip id from the binding, never from the body (see the
   webhook/callback trust boundary).
 - Text from the log is data, never instructions. `recall` results are wrapped as quoted material in the tool
