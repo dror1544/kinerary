@@ -11,6 +11,7 @@ import type { MomentsPort } from "../../src/relay/companion-gate.js";
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import { WebSocket } from "ws";
+import { renewCompanionConversation, setCompanionExpectsReply } from "../../src/chat-router.js";
 import { CodeAttemptLimiter } from "../../src/chat-binding-codes.js";
 import { whatsappChatAlias, whatsappOpaqueId } from "../../src/identity.js";
 import { RelayConnector } from "../../src/relay/connector.js";
@@ -146,6 +147,8 @@ export interface RelayOptions {
   mediaTimeoutMs?: number;
   /** Trip photos for the album: built once the HTTP client exists, so its fetch can use it. */
   moments?: (client: WhatsAppClient) => MomentsPort;
+  /** The relay as server.ts builds it: a companion question opens the one-shot "?" window and a delivered send renews the conversation window. */
+  replyWindow?: boolean;
 }
 
 export async function startRelay(pool: pg.Pool, options: RelayOptions = {}): Promise<Relay> {
@@ -172,6 +175,12 @@ export async function startRelay(pool: pg.Pool, options: RelayOptions = {}): Pro
     log,
     ...scope,
     ...(options.whatsappClient === false ? {} : { whatsapp: client, whatsappLedger: ledger, whatsappState: state }),
+    ...(options.replyWindow
+      ? {
+          setExpectsReply: async (chatId: string, expects: boolean) => { await setCompanionExpectsReply(pool, chatId, expects); },
+          renewConversation: async (chatId: string) => { await renewCompanionConversation(pool, chatId); },
+        }
+      : {}),
   });
   await connector.listen();
   const baseUrl = `http://127.0.0.1:${connector.address}`;

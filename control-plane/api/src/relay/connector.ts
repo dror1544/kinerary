@@ -40,6 +40,7 @@ import {
   type ScopeRoute,
 } from "./outbound-scope.js";
 import { ExplicitTurns, silenceVerdict } from "./stay-silent.js";
+import { GroupExchanges } from "./group-exchange.js";
 import { toWebText } from "./web/text.js";
 import { isHermesResetBanner, PendingResets, resetAcknowledgement, SESSION_RESET_WIRE_TEXT } from "./start-fresh.js";
 import {
@@ -334,12 +335,19 @@ export class RelayConnector {
   /** Buttons the relay put on a message (trip moments' Save), by chat and message id, so an edit does not lose them. Bounded. */
   private readonly keyboards = new Map<string, InlineKeyboard>();
   private readonly path: string;
+  /**
+   * What was asked of the companion in a group and what it answered (group-exchange.ts). The connector is where a reply is known to
+   * have been DELIVERED, so it writes the answers; the pollers' gate writes the asks and reads both, through this same object
+   * (both pollers hold the connector, so there is one store and no wiring in server.ts to forget).
+   */
+  readonly groupExchanges: GroupExchanges;
   /** The WhatsApp transport, when a client is configured. */
   private readonly whatsapp: WhatsAppOutbound | null;
   /** Trips whose missing site address has been logged: once each, so a trip with none does not flood the log. */
   private readonly tokenSiteWarned = new Set<string>();
 
   constructor(private readonly options: ConnectorOptions) {
+    this.groupExchanges = new GroupExchanges(options.now);
     // A connector in `both`/`derived` with no usable derivation master, or one
     // that equals a shared secret, would authenticate nothing it should: refuse
     // to be built (field names only, never a value).
@@ -710,6 +718,7 @@ export class RelayConnector {
         // on the raw text and appear clean in the room. Check what the room will show too (boundary review of S6, Low 1).
         const webVerdict = web ? silenceVerdict(toWebText(action.content)) : null;
         if (verdict.kind === "silent" || webVerdict?.kind === "silent") {
+          if (route.kind === "companion" && !web) this.groupExchanges.closed(action.chat_id, tripId, action.reply_to);
           this.log(structuredLog("info", "trip_bot.companion_stayed_silent", { silent: true }));
           // WhatsApp keeps "typing..." up until it is switched off or expires (~25 s), unlike
           // Telegram's 5 s: the companion's own typing would hang over a reply that never comes.
@@ -729,6 +738,9 @@ export class RelayConnector {
         }
         let content = verdict.content;
         let expectsReply = action.expectsReply;
+        // Whether this send is the companion's answer to a member, for the group's recent-exchange memory. The relay's own
+        // replacement for a `/new` banner is not.
+        let isAnswer = true;
 
         // Hermes's reply to a `/new` this relay forwarded: its banner names the model and the provider, in English, and the leak
         // check does not catch it. It is DROPPED and the relay's own short reply goes out in its place (start-fresh.ts). Only a
@@ -742,6 +754,7 @@ export class RelayConnector {
             const language = await this.options.languageOf?.(route.tripId).catch(() => "en" as const) ?? "en";
             content = resetAcknowledgement(language);
             expectsReply = false;
+            isAnswer = false;
             this.log(structuredLog("info", "trip_bot.session_reset_banner_replaced", { language }));
           }
         }
@@ -750,6 +763,7 @@ export class RelayConnector {
         // the suppressions around it: the gateway's per-request future has to resolve and there is nothing it could retry.
         const guarded = this.options.outboundGuard?.(action.chat_id, action.reply_to, this.explicitTurns.latestMessageId(action.chat_id), content);
         if (guarded?.kind === "suppress") {
+          if (route.kind === "companion" && !web) this.groupExchanges.closed(action.chat_id, tripId, action.reply_to);
           this.log(structuredLog("warn", "relay.moment_reply_held_back", { reason: guarded.reason }));
           if (whatsapp) await this.whatsapp!.typing(action.chat_id, tripId, "paused").catch(() => undefined);
           if (web) webPort!.replied(action.chat_id, "silent");
@@ -761,6 +775,7 @@ export class RelayConnector {
         // As above: on the web path also check the text the room will show (boundary review of S6, Low 1).
         const leak = web && !rawLeak.leaks ? detectInternalLeak(toWebText(content)) : rawLeak;
         if (leak.leaks) {
+          if (route.kind === "companion" && !web) this.groupExchanges.closed(action.chat_id, tripId, action.reply_to);
           this.log(structuredLog("warn", "relay.internal_leak_suppressed", {
             matched: leak.term ?? "",
           }));
@@ -831,6 +846,14 @@ export class RelayConnector {
         );
         // The companion's answer reached the room: the turn in flight is done and the next addressed message may be forwarded.
         if (web && sent.ok) webPort!.replied(action.chat_id, "sent");
+        // The words the group actually received, remembered for the next member who talks to the companion (group-exchange.ts).
+        // Here and not earlier: after the silence verdict, the moment guard, the leak guard and the link rewrite, and only for a
+        // send that was delivered. Never the web room (one shared session there), and never an interview chat (returned above).
+        if (sent.ok && isAnswer && route.kind === "companion" && !web) {
+          const paired = this.groupExchanges.answered(action.chat_id, tripId, action.reply_to, content, sent.messageId);
+          // Booleans only. A group whose replies stop pairing carries nothing, and nothing else would say so.
+          if (paired === "unpaired") this.log(structuredLog("warn", "relay.group_exchange_unpaired", { reply_to_present: action.reply_to !== undefined }));
+        }
         // Only a message that actually reached Telegram may open (or clear) a
         // capture window — a failed send asked nothing, so nothing here
         // should change. A write failure is logged and swallowed: the send
@@ -902,6 +925,7 @@ export class RelayConnector {
         }
         if (whatsapp) {
           const done = await this.whatsapp!.edit(action.chat_id, tripId, action.message_id, editContent);
+          if (done.ok) this.noteEditedReply(action.chat_id, tripId, action.message_id, editContent);
           return done.ok ? { success: true } : { success: false, error: done.error };
         }
         const edited = await telegram.editMessageText({
@@ -916,6 +940,7 @@ export class RelayConnector {
             ? { replyMarkup: this.keyboards.get(`${action.chat_id}:${action.message_id}`)! }
             : {}),
         });
+        if (edited.ok) this.noteEditedReply(action.chat_id, tripId, action.message_id, editContent);
         return edited.ok ? { success: true } : { success: false, error: gatewayError(edited.error, "EDIT_FAILED") };
       }
       case "typing":
@@ -944,6 +969,16 @@ export class RelayConnector {
           : { success: false, error: "CHAT_NOT_FOUND" };
       }
     }
+  }
+
+  /**
+   * A streamed reply finishing through `edit`: what the group now reads replaces what the exchange memory holds for that message
+   * (group-exchange.ts). An edit is not leak-checked on its way out, so it is checked here before it is remembered: text the
+   * leak filter would have suppressed is not carried into another member's turn either.
+   */
+  private noteEditedReply(chatId: string, tripId: string, messageId: string, content: string): void {
+    if (!tripId || detectInternalLeak(content).leaks) return;
+    this.groupExchanges.edited(chatId, tripId, messageId, content);
   }
 
   /**

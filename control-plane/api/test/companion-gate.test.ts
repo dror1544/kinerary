@@ -35,7 +35,7 @@ import { GroupContext } from "../src/relay/group-context.js";
 import type { GroupJudge, JudgeOutcome } from "../src/relay/group-judge.js";
 import { PendingAttachments } from "../src/relay/pending-attachments.js";
 import type { WireMessageEvent } from "../src/relay/protocol.js";
-import { addressedMark, conversationMark, reactionAnswerMark } from "../src/relay/stay-silent.js";
+import { addressedMark, conversationMark, reactionAnswerMark, windowAnswerMark } from "../src/relay/stay-silent.js";
 import { testDatabaseUrl, testPool } from "./support/test-database.js";
 
 const databaseUrl = testDatabaseUrl();
@@ -333,7 +333,7 @@ const CASES: Case[] = [
     },
   },
   {
-    name: "the one-shot reply window: the next message is addressed, unmarked, and the window is consumed",
+    name: "the one-shot reply window: the next message is not addressed by name but is forwarded, marked so the companion may stay silent, and the window is consumed",
     async run(platform, fix) {
       await setCompanionExpectsReply(fix.pool, GROUP_ID[platform], true);
       const turn = turnFor(platform, { text: "yes please" });
@@ -346,7 +346,7 @@ const CASES: Case[] = [
       const [first, second] = d as unknown as Array<{ kind: string; explicit?: boolean; event?: WireMessageEvent; reason?: string }>;
       assert.equal(first!.kind, "to_gateway");
       assert.equal(first!.explicit, undefined);
-      assert.equal(first!.event!.text, "yes please");
+      assert.equal(first!.event!.text, `${windowAnswerMark()}\n\nyes please`);
       assert.deepEqual(second, { kind: "drop", reason: "NOT_ADDRESSED" });
     },
   },

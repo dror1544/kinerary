@@ -472,6 +472,38 @@ describe("parseOutboundAction", () => {
     assert.equal(ask("Done.", { expects_reply: true }), true);
   });
 
+  test("a question that is not the last character still opens the window (the 2026-12-04 cafe incident)", () => {
+    // Invented text. The companion asked a question in the middle of its reply, or ended with a question mark and an emoji,
+    // and nobody was listening for the answer: the next member's bare "yes, still here" was judged alone and dropped.
+    const ask = (content: string) =>
+      (parseOutboundAction({ op: "send", chat_id: "1", content }) as { expectsReply: boolean }).expectsReply;
+
+    // (a) a trailing "?" followed only by emoji, symbols, whitespace or direction marks
+    assert.equal(ask("Are you at the market now? 🙂"), true);
+    assert.equal(ask("Are you at the market now?🙂"), true);
+    assert.equal(ask("Want me to look for a cafe place? 🥣🍲 "), true);
+    assert.equal(ask("Which stop is closer? 👍🏽"), true, "a skin-tone modifier is part of the emoji");
+    assert.equal(ask("Which stop is closer? \u2764\ufe0f"), true, "a variation selector too");
+    assert.equal(ask("Which stop is closer? 🇫🇷"), true, "and a flag");
+    assert.equal(ask("שאלה? 🙂\u200f"), true, "a direction mark after the emoji");
+
+    // (b) a "?" that ends a sentence anywhere in the LAST paragraph
+    assert.equal(
+      ask("Happy to help ☕ Are you still near the market square, or have you moved on? I will suggest something close to where you are."),
+      true,
+      "the incident's reply: the question is in the middle",
+    );
+    assert.equal(ask("First part.\n\nAre you in the old town? Then turn left at the bridge."), true, "only the last paragraph is read, and it has one");
+    assert.equal(ask('She asked "is it open?" and I do not know.'), true, "a closing quote after the mark still ends the sentence");
+
+    // ...and not a question
+    assert.equal(ask("Is it open today?\n\nI have not checked the opening hours yet."), false, "a question in an EARLIER paragraph is not the last thing said");
+    assert.equal(ask("The menu is at https://example.test/menu?day=1 and it is open."), false, "a ? inside a URL is not a question");
+    assert.equal(ask("See https://example.test/a?b=1&c=2 for the list"), false);
+    assert.equal(ask("Check what?why is not a question"), false, "a ? with a letter right after it ends nothing");
+    assert.equal(ask("The market opens at 9 🙂"), false, "an emoji after a statement");
+  });
+
   test("rejects actions missing required fields", () => {
     for (const bad of [
       null,

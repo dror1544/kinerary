@@ -203,6 +203,7 @@ import { processApprovalCallback, type SignupConfig } from "../signup.js";
 import type { MediaDeps } from "./normalize.js";
 import { PendingAttachments } from "./pending-attachments.js";
 import { GroupContext } from "./group-context.js";
+import type { GroupExchanges } from "./group-exchange.js";
 import { photoText } from "./photo-copy.js";
 import type { TripMoments } from "./trip-moments.js";
 import {
@@ -226,6 +227,8 @@ import { isPermanentRefusal, type SendResult, type TelegramClient } from "./tele
 /** Just the part of RelayConnector this needs, so tests need no socket. */
 export interface InboundSink {
   pushInbound(event: WireMessageEvent, turn?: { explicit?: boolean }): boolean;
+  /** The connector's memory of what was asked of the companion in a group and what it answered (group-exchange.ts). A test double leaves it off: nothing is carried. */
+  readonly groupExchanges?: GroupExchanges;
   /**
    * Whether a turn for this trip would reach a running companion.
    *
@@ -6063,6 +6066,8 @@ export function startTripBotPoller(
         media: deps.media,
         pendingAttachments,
         groupContext,
+        // The connector's own store, so the answers it records are the ones this gate reads.
+        ...(deps.connector.groupExchanges ? { groupExchanges: deps.connector.groupExchanges } : {}),
         ...(deps.moments ? { moments: deps.moments } : {}),
         ...(deps.superAdminSubjectDigest ? { superAdminSubjectDigest: deps.superAdminSubjectDigest } : {}),
         ...(deps.opsChatId ? { opsChatId: deps.opsChatId } : {}),
