@@ -219,8 +219,9 @@ describe("a pending question in a family group, through the gate", { skip: SKIP 
         const c2 = await gate(platform, fix, { by: DANA, text: "tell Maya" });
         assert.equal(c2.decision.kind, "to_gateway", "C is in conversation with the companion now");
         const c2Text = textOf(c2.decision);
-        // The companion's last line ended in a question, so the "?" window caught this too; either way it is marked, not addressed.
-        assert.ok(c2Text.includes(windowAnswerMark()) || c2Text.includes(conversationMark()), c2Text);
+        // The companion's last line asked C a question, so the "?" window caught C's answer: the expected answer, NOT marked.
+        assert.ok(!c2Text.includes(windowAnswerMark()), c2Text);
+        assert.ok(!c2Text.includes("[addressed to you directly"), "and not addressed by name either");
         assert.ok(c2Text.includes(`Maya asked you: "${CAFE_QUESTION}"`), c2Text);
         assert.ok(!c2Text.includes('Dana asked you'), "C's own exchange is not handed back to C");
       });
@@ -322,6 +323,19 @@ describe("a pending question in a family group, through the gate", { skip: SKIP 
         assert.ok(line.endsWith('…"]'));
         const plain = await gate(platform, fix, { by: OMER, text: "Liv, hello" });
         assert.ok(!textOf(plain.decision).includes("[replying to"));
+      });
+    });
+
+    test(`${platform}: the asker's own answer to the companion's question is not marked (it is the expected answer); another member's is`, async () => {
+      await withFixture(platform, async (fix) => {
+        const a = await gate(platform, fix, { by: MAYA, text: CAFE_QUESTION });
+        await companionSays(fix, GROUP[platform], a.turn, CAFE_REPLY);
+        const own = await gate(platform, fix, { by: MAYA, text: "yes, still here" });
+        assert.equal(own.decision.kind, "to_gateway");
+        assert.ok(!textOf(own.decision).includes(windowAnswerMark()), textOf(own.decision));
+        await companionSays(fix, GROUP[platform], own.turn, CAFE_REPLY);
+        const other = await gate(platform, fix, { by: OMER, text: "yes, still here" });
+        assert.ok(textOf(other.decision).includes(windowAnswerMark()), textOf(other.decision));
       });
     });
 

@@ -592,9 +592,11 @@ async function eventTurn<Extra>(
     // A reaction that took the "?" window: not addressed by name, so a silence
     // is allowed, but it is told what the bare emoji answers.
     outcome.event.text = `${reactionAnswerMark()}\n\n${outcome.event.text}`.trimEnd();
-  } else if (inGroup && capturedAsReply) {
+  } else if (inGroup && capturedAsReply && !(turn.senderId !== null && deps.groupExchanges?.lastAnswered(turn.chatId, outcome.route.tripId) === turn.senderId)) {
     // Any other message that took the "?" window: it may be the answer, or the family talking among themselves (the window
     // opens on a question anywhere in the assistant's last paragraph). Marked, so a wrong capture costs a silent sentinel.
+    // The member the companion just answered is NOT marked: their next message is the expected answer to its question, and a
+    // mark leaning towards silence there would risk an unseen wrong silence (regression plan for #791).
     outcome.event.text = `${windowAnswerMark()}\n\n${outcome.event.text}`.trimEnd();
   }
 

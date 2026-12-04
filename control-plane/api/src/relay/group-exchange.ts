@@ -196,6 +196,16 @@ export class GroupExchanges {
     return hit?.reply ?? null;
   }
 
+  /**
+   * Who the companion answered last in THIS chat and THIS trip, while fresh: the one member whose next message is the expected
+   * answer to a question the companion just asked them. Null when unknown.
+   */
+  lastAnswered(chatId: string, tripId: string): string | null {
+    const cutoff = this.now() - GROUP_EXCHANGE_TTL_MS;
+    const last = [...(this.chats.get(chatId) ?? [])].reverse().find((r) => r.tripId === tripId && r.at >= cutoff && r.reply !== undefined);
+    return last?.senderId ?? null;
+  }
+
   /** Forget everything held for this chat (the group was bound to another trip). */
   clear(chatId: string): void {
     this.chats.delete(chatId);
