@@ -286,15 +286,15 @@ export interface TripBotPollerDeps {
    */
   modelRunner?: StructuredModelRunner;
   /**
-   * Where uploaded documents' original bytes are kept (`DOCUMENT_STORE_DIR`).
-   * Absent, documents are still registered, read and extracted — their bytes
-   * are just not kept, and their registry rows say so.
-   */
-  /**
    * Open work is recorded here while an update is handled and while a parked judge call is out, so the relay can wait for a gap before it
    * restarts itself (activity.ts, #753). Absent: nothing is recorded.
    */
   activity?: RelayActivity;
+  /**
+   * Where uploaded documents' original bytes are kept (`DOCUMENT_STORE_DIR`).
+   * Absent, documents are still registered, read and extracted — their bytes
+   * are just not kept, and their registry rows say so.
+   */
   documentStore?: DocumentBlobStore;
   /**
    * The day-by-day extractor, injectable for tests.

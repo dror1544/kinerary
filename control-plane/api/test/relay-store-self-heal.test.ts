@@ -6,7 +6,7 @@
  * successive lifetimes do: an in-memory back-off would pass a single-process test and fail in production.
  */
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
@@ -202,8 +202,7 @@ describe("a store that stays missing (#753)", () => {
 
   test("fail closed: an unreadable or unwritable back-off record means no exit, said at error level", async () => {
     const c = clock();
-    const bad = path.join(dir, "bad.json");
-    await writeFile(bad, "not json");
+    const bad = dir; // a directory where the record should be: reading it fails with something other than "not there"
     const lines: string[] = [];
     const exits: number[] = [];
     const heal = createStoreSelfHeal({ config: config({ statePath: bad }), check: async () => noMarker, activity: quiet, state: fileSelfHealState(bad), exit: (code) => exits.push(code), log: (l) => lines.push(l), now: c.now });
@@ -219,6 +218,48 @@ describe("a store that stays missing (#753)", () => {
     c.advance(11 * MIN);
     assert.equal(await heal2.tick(), "state_error");
     assert.deepEqual(exits, []);
+  });
+});
+
+describe("the back-off record (#753 review)", () => {
+  test("an unparseable record counts as a recent exit, by the file's own time, instead of blocking for ever", async () => {
+    const statePath = path.join(dir, "torn.json");
+    await writeFile(statePath, '{"lastExitAt": 12'); // a write that was cut short
+    const c = clock(Date.now());
+    const exits: number[] = [];
+    const heal = createStoreSelfHeal({ config: config({ statePath }), check: async () => noMarker, activity: quiet, state: fileSelfHealState(statePath), exit: (code) => exits.push(code), log: () => {}, now: c.now });
+    c.advance(11 * MIN);
+    assert.equal(await heal.tick(), "backoff", "written a moment ago: the back-off holds");
+    // Hours later the same file no longer blocks, and the exit rewrites it whole.
+    const old = new Date(Date.now() - 3 * 60 * MIN);
+    await utimes(statePath, old, old);
+    assert.equal(await heal.tick(), "exit");
+    assert.deepEqual(exits, [STORE_SELF_RESTART_EXIT_CODE]);
+    assert.equal((JSON.parse(await readFile(statePath, "utf8")) as { count: number }).count, 2);
+  });
+
+  test("it is written whole: no temporary file is left beside it", async () => {
+    const statePath = path.join(dir, "whole.json");
+    await fileSelfHealState(statePath).write({ lastExitAt: 5, count: 1 });
+    await fileSelfHealState(statePath).write({ lastExitAt: 6, count: 2 });
+    assert.deepEqual((await readdir(dir)).filter((n) => n.startsWith("whole")), ["whole.json"]);
+  });
+});
+
+describe("work that begins while the restart is being prepared (#753 review)", () => {
+  test("is not killed: the exit is looked at again right before it, and the record is put back", async () => {
+    const c = clock();
+    const activity = new RelayActivity(c.now);
+    const file = fileSelfHealState(config().statePath);
+    await file.write({ lastExitAt: c.now() - 500 * MIN, count: 1 });
+    // A turn arrives while the record is being written.
+    const racing: SelfHealStateStore = { ...file, write: async (st) => { await file.write(st); activity.hold("chat", 10 * MIN); } };
+    const exits: number[] = [];
+    const heal = createStoreSelfHeal({ config: config(), check: async () => noMarker, activity, state: racing, exit: (code) => exits.push(code), log: () => {}, now: c.now });
+    c.advance(11 * MIN);
+    assert.equal(await heal.tick(), "busy");
+    assert.deepEqual(exits, [], "no exit with a turn open");
+    assert.equal((await file.read())?.count, 1, "the attempt did not count against the back-off");
   });
 });
 
@@ -238,6 +279,9 @@ describe("arming (#753)", () => {
       startStoreSelfHeal({ readiness, activity: new RelayActivity(), exit: () => {}, log: (l) => lines.push(l), env: e });
     assert.equal(await call(noMarker, { RELAY_STORE_SELF_HEAL_STATE: path.join(dir, "s.json") } as NodeJS.ProcessEnv), null, "a Mac relay has no supervisor to restart it");
     assert.equal(await call({ ok: false, reason: "NOT_CONFIGURED", detail: "x" }, env()), null);
+    for (const reason of ["NOT_WRITABLE", "NOT_A_MOUNT", "NOT_A_DIRECTORY"] as const) {
+      assert.equal(await call({ ok: false, reason, detail: "x" }, env()), null, `${reason}: a restart cannot cure it, so nothing is watched`);
+    }
     assert.deepEqual(lines, []);
     assert.equal(await call(noMarker, env({ RELAY_STORE_SELF_RESTART_AFTER_MINUTES: "0" })), null);
     assert.ok(lines.some((l) => l.includes("relay.document_store_self_heal_off")), "switched off says so");
@@ -285,6 +329,21 @@ describe("RelayActivity", () => {
     c.advance(MIN);
     a.addProbe(() => { throw new Error("x"); });
     assert.equal(a.idle(MIN), false, "a probe that throws is busy: unknown is not idle");
+  });
+
+  test("a turn handed to a companion stays open until its reply, however long it thinks, and lapses after its ttl", () => {
+    const c = clock();
+    const a = new RelayActivity(c.now);
+    c.advance(MIN);
+    a.hold("chat-1", 10 * MIN);
+    c.advance(5 * MIN);
+    assert.equal(a.idle(MIN), false, "five minutes of silence from the companion is not quiet");
+    a.release("chat-1");
+    assert.equal(a.busy(), false);
+    a.hold("chat-2", 10 * MIN);
+    c.advance(10 * MIN + 1);
+    assert.equal(a.busy(), false, "a reply that never comes stops counting");
+    assert.equal(a.idle(MIN), true);
   });
 });
 

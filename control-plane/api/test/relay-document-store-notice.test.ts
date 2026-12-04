@@ -43,6 +43,7 @@ describe("the relay's start-up line about keeping originals (#544)", () => {
     const env = { DOCUMENT_STORE_DIR: "/x", DOCUMENT_STORE_REQUIRED: "1" } as NodeJS.ProcessEnv;
     const cured = documentStoreNotice({ ok: false, reason: "NO_MARKER", detail: "d" }, env);
     assert.match(String(cured.fields.hint), /restarts itself once/);
+    assert.match(String(cured.fields.hint), /back-off/, "and that later restarts are spaced out (#753 review)");
     const notCured = documentStoreNotice({ ok: false, reason: "NOT_WRITABLE", detail: "d" }, env);
     assert.doesNotMatch(String(notCured.fields.hint), /restarts itself/);
     assert.match(String(notCured.fields.hint), /does not cure/);

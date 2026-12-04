@@ -52,7 +52,7 @@ export function documentStoreNotice(readiness: DocumentStoreReadiness, env: Node
             !restartCanCure(readiness)
               ? "A restart does not cure this reason: fix the store, then restart the relay"
               : heal
-              ? `Mount the share: if it is still missing in ${heal.afterMs / 60_000} minutes and the chats are quiet the relay restarts itself once to pick it up (and again, less often, while it stays missing)`
+              ? `Mount the share: if it is still missing after ${heal.afterMs / 60_000} minutes and the chats are quiet the relay restarts itself once to pick it up; while it stays missing later restarts follow a back-off (at least ${heal.backoffMs / 60_000} minutes apart, then longer)`
               : "Mount the share and restart the relay (the self-restart is switched off)"
           }`
         : "running without keeping originals: documents are read, their files are dropped and no reservation will carry one",

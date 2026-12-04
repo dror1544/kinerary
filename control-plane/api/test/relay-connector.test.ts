@@ -395,6 +395,26 @@ describe("RelayConnector — outbound actions", () => {
     }, { activity });
   });
 
+  test("a turn handed to a companion is open work until the companion answers in that chat, however long it thinks (#753)", async () => {
+    let now = 1_000_000;
+    const activity = new RelayActivity(() => now);
+    await withConnector(async (h) => {
+      const { ws, frames } = await dial(h.port, makeUpgradeToken("gw_1", SECRET, 300));
+      await waitFor(() => (h.connector.connectedGateways === 1 ? true : undefined));
+      const event = { type: "message", message_id: "m1", text: "hi", source: { platform: "telegram", chat_id: "900", chat_type: "dm", chat_name: null, user_id: "7", user_name: "D", thread_id: null, chat_topic: null, profile: "gw_1" } } as unknown as WireMessageEvent;
+      assert.equal(h.connector.pushInbound(event), true);
+      now += 5 * 60_000;
+      assert.equal(activity.idle(60_000), false, "five minutes with no reply is a companion still working, not a quiet relay");
+      sendFrame(ws, { type: "outbound", requestId: "t1", action: { op: "typing", chat_id: "900" } });
+      await waitFor(() => frames.find((f) => f.requestId === "t1"));
+      assert.equal(activity.busy(), true, "a typing indicator does not answer the turn");
+      sendFrame(ws, { type: "outbound", requestId: "s1", action: { op: "send", chat_id: "900", content: "hello" } });
+      await waitFor(() => frames.find((f) => f.requestId === "s1"));
+      assert.equal(activity.busy(), false, "the reply closes it");
+      ws.close();
+    }, { activity });
+  });
+
   test("send reaches Telegram and returns the message id", async () => {
     await withConnector(async (h) => {
       const result = await roundTrip(h, { op: "send", chat_id: "900", content: "hello" });

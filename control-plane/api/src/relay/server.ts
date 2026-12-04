@@ -77,6 +77,8 @@ const log = (line: string) => process.stderr.write(`${line}\n`);
 
 /** How long an orderly shutdown may take before the process exits anyway. */
 const SHUTDOWN_DEADLINE_MS = 15_000;
+/** The relay's own restart first lets work that began after its last look at the chats finish, for at most this long. */
+const SELF_RESTART_DRAIN_MS = 10_000;
 
 const profilePath = process.env.CONTROL_PLANE_ARCHITECTURE_PROFILE;
 const envSecret = process.env.RELAY_GATEWAY_SECRET ?? "";
@@ -809,6 +811,8 @@ async function main(): Promise<void> {
   const shutdown = (code: number, why: Record<string, unknown>): void => {
     if (shuttingDown) return;
     shuttingDown = true;
+    // If the loops drain and nothing calls exit, the process still ends with the code that was asked for.
+    process.exitCode = code;
     log(structuredLog("info", "relay.shutting_down", why));
     stopStoreSelfHeal?.();
     stopPolling?.();
@@ -820,9 +824,17 @@ async function main(): Promise<void> {
     stopEventsPurge?.();
     // A signal's shutdown is bounded by the container runtime's stop timeout; one the relay starts itself is not. If a close stalls the
     // relay would sit with every loop stopped and no exit, which is worse than the state the self-restart cures, so there is a deadline.
-    setTimeout(() => process.exit(code === 0 ? 1 : code), SHUTDOWN_DEADLINE_MS).unref();
+    setTimeout(() => process.exit(code === 0 ? 1 : code), SHUTDOWN_DEADLINE_MS + (code === 0 ? 0 : SELF_RESTART_DRAIN_MS)).unref();
+    // Nothing new is taken from here on (the loops above are stopped); a self-restart waits for what is still open, within the deadline.
+    const drained = code === 0
+      ? Promise.resolve()
+      : (async () => {
+          const until = Date.now() + SELF_RESTART_DRAIN_MS;
+          while (activity.busy() && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 200));
+        })();
     // One last bounded write of what is queued; a failure only drops events.
-    void (assistantEvents?.stop() ?? Promise.resolve())
+    void drained
+      .then(() => assistantEvents?.stop() ?? Promise.resolve())
       .catch(() => {})
       .then(() => connector.close())
       .then(() => runtime.db?.end())

@@ -13,6 +13,10 @@
  *  - `begin()` / the function it returns: a piece of work is open. The Telegram
  *    poller wraps each update and each parked judge call; the connector wraps
  *    each gateway op it is performing.
+ *  - `hold(key, ttl)` / `release(key)`: a turn handed to a companion is open until the
+ *    companion's reply for that chat comes back (or `ttl` passes). A companion can think
+ *    for minutes with nothing in this process open and nothing sent, so a turn that is
+ *    only "recent" for a minute would let the relay exit in the middle of it (#753 review).
  *  - `note()`: something just happened (a turn reached a gateway). The relay is
  *    "quiet" only after `quietMs` without one, which covers the seconds in which
  *    a companion is thinking and nothing in this process is open.
@@ -25,6 +29,8 @@
  */
 export class RelayActivity {
   private open = 0;
+  /** Turns forwarded to a companion and not yet answered: key -> when the hold lapses. */
+  private readonly held = new Map<string, number>();
   private lastAt: number;
   private readonly probes: Array<() => boolean> = [];
 
@@ -46,6 +52,21 @@ export class RelayActivity {
     };
   }
 
+  /**
+   * A turn reached a companion for `key` (the chat): open until `release(key)`, or `ttlMs` at most. Holding the same key again
+   * restarts its time, because a newer turn for the chat is a newer wait.
+   */
+  hold(key: string, ttlMs: number): void {
+    this.held.set(key, this.now() + ttlMs);
+    this.lastAt = this.now();
+  }
+
+  /** The companion answered for `key`. */
+  release(key: string): void {
+    this.held.delete(key);
+    this.lastAt = this.now();
+  }
+
   /** Something happened just now. */
   note(): void {
     this.lastAt = this.now();
@@ -59,6 +80,10 @@ export class RelayActivity {
   /** Open work right now, from `begin()` and from the probes. */
   busy(): boolean {
     if (this.open > 0) return true;
+    for (const [key, until] of this.held) {
+      if (until > this.now()) return true;
+      this.held.delete(key);
+    }
     for (const probe of this.probes) {
       try {
         if (probe()) return true;

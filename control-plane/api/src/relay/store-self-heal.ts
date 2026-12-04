@@ -53,7 +53,7 @@
  * why, and the armed line records the resolved settings (an unparseable value falls
  * back to the default and says so, never silently).
  */
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { structuredLog } from "../redaction.js";
@@ -148,15 +148,25 @@ export function fileSelfHealState(file: string): SelfHealStateStore {
         if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
         throw e;
       }
-      const parsed = JSON.parse(text) as Partial<SelfHealState>;
-      if (!Number.isFinite(parsed.lastExitAt) || !Number.isInteger(parsed.count) || (parsed.count as number) < 1) {
-        throw new Error("self-heal state is not {lastExitAt, count}");
+      let parsed: Partial<SelfHealState> | null = null;
+      try {
+        parsed = JSON.parse(text) as Partial<SelfHealState>;
+      } catch {
+        parsed = null;
+      }
+      if (!parsed || !Number.isFinite(parsed.lastExitAt) || !Number.isInteger(parsed.count) || (parsed.count as number) < 1) {
+        // A record that exists but cannot be read (a crash mid-write, a hand edit) still says the relay exited for this at about the
+        // time the file was last written. Treating it as a recent exit keeps the back-off; throwing would block every restart for good.
+        return { lastExitAt: (await stat(file)).mtimeMs, count: 1 };
       }
       return { lastExitAt: parsed.lastExitAt as number, count: parsed.count as number };
     },
     async write(state) {
       await mkdir(path.dirname(file), { recursive: true });
-      await writeFile(file, JSON.stringify(state), "utf8");
+      // Written whole or not at all: a half-written record is the one thing the next lifetime could misread.
+      const temp = `${file}.${process.pid}.tmp`;
+      await writeFile(temp, JSON.stringify(state), "utf8");
+      await rename(temp, file);
     },
     async clear() {
       await unlink(file).catch((e: NodeJS.ErrnoException) => {
@@ -329,6 +339,16 @@ export function createStoreSelfHeal(deps: SelfHealDeps): StoreSelfHeal {
         }));
         return "state_error";
       }
+      // The read and the write above were awaited: work that began in the gap must not be killed. Looked at again right before the exit,
+      // and the record this attempt wrote is put back so a refused exit does not count against the back-off.
+      if (!deps.activity.idle(config.quietMs)) {
+        await (previous ? deps.state.write(previous) : deps.state.clear()).catch(() => {});
+        sayOnce("busy", () => structuredLog("info", "relay.document_store_self_restart_deferred", {
+          why: "a chat began while the restart was being prepared",
+          not_ready_ms: notReadyMs,
+        }));
+        return "busy";
+      }
       done = true;
       log(structuredLog("error", "relay.document_store_self_restart", {
         reason: result.reason,
@@ -370,7 +390,8 @@ export async function startStoreSelfHeal(options: StartSelfHealOptions): Promise
     await state?.clear().catch(() => {});
     return null;
   }
-  if (env.DOCUMENT_STORE_REQUIRED !== "1" || options.readiness.reason === "NOT_CONFIGURED") return null;
+  // Armed only where a new container start can help: another reason (not writable, not a mount, not configured) is not the stale bind.
+  if (env.DOCUMENT_STORE_REQUIRED !== "1" || !restartCanCure(options.readiness)) return null;
   for (const problem of problems) {
     options.log(structuredLog("warn", "relay.document_store_self_heal_setting", { problem }));
   }
