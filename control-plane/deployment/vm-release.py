@@ -29,6 +29,9 @@ THREE WAYS BACK, CHEAPEST FIRST (docs/control-plane-vm-deployment.md):
 Every upgrade takes a pg_dump and a Proxmox snapshot of this VM first. The
 snapshot is taken by proxmox-snapshot-runner.sh ON the Proxmox host, which
 also undoes a snapshot that stalls — the guest cannot thaw itself while frozen.
+KINERARY_RELEASE_SNAPSHOT=off in vm.env turns the snapshot (and the host's
+preflight with its disk worst-case check) off; unset or `on` keeps it, and any
+other value is refused. The pg_dump is taken either way.
 
 --dry-run runs every guard and preflight for real, prints each step with its
 command and what it costs, and changes nothing (it may `git fetch`).
@@ -447,6 +450,30 @@ def truthy(value: str) -> bool:
     # as "not on" would silently leave the overlay out.
     value = re.sub(r"\s+#.*$", "", value.strip())
     return value.strip().strip("\"'").strip().lower() in ("1", "true", "yes", "on")
+
+
+#: The deployment's switch for the pre-upgrade Proxmox snapshot (vm.env). Unset or empty means ON, the behaviour
+#: before the switch existed. Only the two words below are understood: a typo is a refusal, never "off".
+SNAPSHOT_SETTING = "KINERARY_RELEASE_SNAPSHOT"
+SNAPSHOT_OFF_TEXT = f"snapshot: off ({SNAPSHOT_SETTING})"
+#: What history records in the snapshot column of an upgrade made with the snapshot off.
+SNAPSHOT_OFF_RECORD = "off"
+
+
+def release_snapshot_enabled(value: Optional[str]) -> bool:
+    """KINERARY_RELEASE_SNAPSHOT as written in vm.env: True = take the snapshot (the default), False = skip it.
+
+    Fails CLOSED: anything but `on` / `off` (any case, quotes and a trailing comment allowed) is refused, so a
+    misspelling ("of", "0", "false", "no") can never switch the snapshot off by accident. Off is the one
+    setting that removes a safety net, and it has to be spelled out."""
+    cleaned = re.sub(r"\s+#.*$", "", (value or "").strip()).strip().strip("\"'").strip().lower()
+    if cleaned in ("", "on"):
+        return True
+    if cleaned == "off":
+        return False
+    raise Refused(f"{SNAPSHOT_SETTING}={value!r} in vm.env is not 'on' or 'off' - refusing rather than guess "
+                  f"(an unrecognised value is never read as off). Set it to on or off, or remove the line to keep "
+                  f"taking the snapshot. Nothing was changed.")
 
 
 def whatsapp_flag(*env_texts: str) -> bool:
@@ -1559,6 +1586,10 @@ class ControlPlane:
 
     def vm_env(self) -> Dict[str, str]:
         return read_env_text(VM_ENV.read_text())
+
+    def release_snapshot_enabled(self) -> bool:
+        """Whether this upgrade takes the pre-upgrade VM snapshot (KINERARY_RELEASE_SNAPSHOT in vm.env; default on)."""
+        return release_snapshot_enabled(self.vm_env().get(SNAPSHOT_SETTING))
 
     def set_vm_env(self, updates: Dict[str, str]) -> None:
         described = " ".join(f"{k}={v}" for k, v in updates.items())
@@ -3218,6 +3249,10 @@ def cmd_plan(cp: ControlPlane, rev: str) -> int:
         (r.ok if cp.image_exists(tag) else r.note)(f"{tag} {'present' if cp.image_exists(tag) else 'will be built'}")
     cp.guard_web(full)
     cp.guard_whatsapp(full)
+    if cp.release_snapshot_enabled():
+        r.ok("snapshot: on")
+    else:
+        r.note(SNAPSHOT_OFF_TEXT)
     return 1 if r.failures else 0
 
 
@@ -3225,6 +3260,15 @@ def cmd_plan(cp: ControlPlane, rev: str) -> int:
 def cmd_upgrade(cp: ControlPlane, rev: str, hermes_rev: Optional[str], force_live: bool) -> int:
     r = cp.r
     r.head("1/5 Prepare" + ("  [DRY RUN — nothing will change]" if cp.dry_run else ""))
+    # Read first: an unrecognised value refuses before anything is fetched, built or changed.
+    snapshot_on = cp.release_snapshot_enabled()
+    if snapshot_on:
+        r.fact("snapshot", "on")
+    else:
+        r.note(f"{SNAPSHOT_OFF_TEXT} - no Proxmox snapshot of VM {cp.vmid} will be taken, and the disk worst-case "
+               "check is skipped. The way back is rollback (--keep-db, or --restore-db from the pre-upgrade dump), "
+               "not a whole-VM restore.")
+        r.fact("snapshot", f"off ({SNAPSHOT_SETTING})")
     cp.fetch()
     full, short = cp.resolve(rev)
     versions = current_versions(cp)
@@ -3260,21 +3304,29 @@ def cmd_upgrade(cp: ControlPlane, rev: str, hermes_rev: Optional[str], force_liv
     # The same checks verify will run after the switch, taken now: whatever already fails is
     # then told apart from what this upgrade breaks. Read-only, and it cannot fail the guards.
     baseline_path = cp.take_baseline("upgrade")
-    doomed_snapshots = snapshots_to_prune(cp.snapshot_list(), time.time(), keep_newest=1, max_age_days=None)
-    if doomed_snapshots:
-        r.ok(f"will delete older release snapshot(s) before taking a new one: {', '.join(doomed_snapshots)}")
-    code, output = cp.proxmox("preflight", ignore_snapshots=doomed_snapshots)
-    cp.show_runner(output)
-    if code != 0 and not parse_runner_output(output)[1]:
-        r.fail(f"could not run the snapshot preflight on the Proxmox host: {output.strip()[-200:]}")
+    doomed_snapshots: List[str] = []
+    if snapshot_on:
+        doomed_snapshots = snapshots_to_prune(cp.snapshot_list(), time.time(), keep_newest=1, max_age_days=None)
+        if doomed_snapshots:
+            r.ok(f"will delete older release snapshot(s) before taking a new one: {', '.join(doomed_snapshots)}")
+        code, output = cp.proxmox("preflight", ignore_snapshots=doomed_snapshots)
+        cp.show_runner(output)
+        if code != 0 and not parse_runner_output(output)[1]:
+            r.fail(f"could not run the snapshot preflight on the Proxmox host: {output.strip()[-200:]}")
+    else:
+        # Not a pass: the host's preflight (VM state, tasks, freeze, pool and the worst case a snapshot could
+        # grow to) is not run at all, so nothing below can read as if it had been checked.
+        r.note(f"{SNAPSHOT_OFF_TEXT}: the Proxmox preflight and its disk worst-case check are skipped")
     cp.refuse_if_failed("nothing was changed")
 
     r.head("3/5 Safety point (no downtime)")
     for name in doomed_snapshots:
         cp.delete_snapshot(name)
     backup = cp.take_backup(f"{versions['KINERARY_REV']}-to-{short}", include_hermes=hermes_changes)
-    snapshot = f"pre-{short}-{utcnow().strftime('%Y%m%d%H%M')}"
-    if cp.dry_run:
+    snapshot = f"pre-{short}-{utcnow().strftime('%Y%m%d%H%M')}" if snapshot_on else SNAPSHOT_OFF_RECORD
+    if not snapshot_on:
+        r.step(f"{SNAPSHOT_OFF_TEXT}: no snapshot taken. The pre-upgrade dump above is the way back for the database.")
+    elif cp.dry_run:
         r.step(f"would snapshot VM {cp.vmid} as {snapshot} on the Proxmox host: --vmstate 0, 120 s limit, "
                f"host-side thaw/unlock/cleanup if it stalls; a thin volume in the VM's own pool, nothing on NFS")
     else:
@@ -3375,6 +3427,10 @@ def cmd_rollback(cp: ControlPlane, to: Optional[str], restore_db: bool, keep_db:
     if hermes_changes:
         (r.ok if cp.image_exists(f"kinerary-cp/hermes:{hermes_target}") else r.fail)(f"kinerary-cp/hermes:{hermes_target}")
 
+    if upgrade and upgrade.get("snapshot") == SNAPSHOT_OFF_RECORD:
+        r.note(f"the upgrade being undone was made with {SNAPSHOT_OFF_TEXT}: there is no whole-VM snapshot for it "
+               "(vm-restore-snapshot.sh has nothing to restore). This rollback is unaffected: --keep-db keeps the "
+               "database as it is, and --restore-db uses the pre-upgrade dump, not a snapshot.")
     r.head("2/5 What happens to the database")
     applied = set(cp.applied_migrations())
     files = set(cp.migration_files(full))
