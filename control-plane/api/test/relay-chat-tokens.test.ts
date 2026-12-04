@@ -267,7 +267,9 @@ describe("the connector (AC-32)", () => {
       assert.equal(telegram.sent[0]!.text, `Here is the route:\n\n1. Petite Venise\n[Open in the plan](${SITE}/#/plan/item/itm_8f2c)`);
       assert.equal((await send(`[[map:map\\_${"cd".repeat(12)}]]`)).success, true);
       assert.equal(telegram.sent.length, 1);
-      assert.ok(!telegram.sent.some((m) => m.text.includes("map_")));
+      assert.equal((await send(`Route: \\[\\[map:map\\_${"ef".repeat(12)}\\]\\]`)).success, true);
+      assert.equal(telegram.sent[1]!.text, "Route:");
+      assert.ok(!telegram.sent.some((m) => m.text.includes("map_") || m.text.includes("map:")));
     });
   });
 

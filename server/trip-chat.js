@@ -873,6 +873,7 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
     const fileId = crypto.randomBytes(16).toString('hex');
     const file = path.join(attachmentsDir, fileId);
     try { fs.writeFileSync(file, bytes, { flag: 'wx', mode: 0o600 }); } catch (err) {
+      try { fs.unlinkSync(file); } catch { /* nothing was written */ }
       console.error(`trip-chat: companion image not stored: ${err.code || err.name}`);
       return res.status(500).json({ error: 'save_failed' });
     }

@@ -29,7 +29,7 @@ import { REQUEST_ID, type WebCall, type WebRoomClient } from "./client.js";
 import type { WebRooms } from "./rooms.js";
 import { LOCATION_HIDDEN_EN, LOCATION_HIDDEN_HE, scrubLocation } from "./location-scrub.js";
 import { splitForWeb, toWebText } from "./text.js";
-import { extractMapTokens } from "../map-tokens.js";
+import { extractMapTokens, MAP_PICTURES_PER_MESSAGE } from "../map-tokens.js";
 
 /** No web transport on this relay (no `relay.web_chat` block, or one that cannot work), and the chat's binding is a web room. */
 export const WEB_PLATFORM_UNAVAILABLE = "PLATFORM_UNAVAILABLE";
@@ -78,6 +78,8 @@ function requestIdFor(chatId: string, replySeq: number | undefined, index: numbe
 
 export class WebOutbound implements WebRoomPort {
   private readonly lastTyping = new Map<string, number>();
+  /** (room, map) pairs already posted: a streamed answer repeats the token in every edit, and the picture is read and sent once. */
+  private readonly postedMaps = new Set<string>();
   private readonly log: (line: string) => void;
   private readonly now: () => number;
 
@@ -126,9 +128,25 @@ export class WebOutbound implements WebRoomPort {
     return { ok: false, error: WEB_REFUSED };
   }
 
+  /**
+   * The room's text with no map token, and the maps it named. Read AFTER the Markdown is converted, so an escaped token (`\\[\\[map:…`) or
+   * one inside bold or code is found too, and nothing around it is left behind (boundary review of #788, Low 2).
+   */
+  private mapsIn(content: string): { text: string; ids: string[] } {
+    const raw = extractMapTokens(content);
+    const web = extractMapTokens(toWebText(content));
+    const ids = [...web.ids];
+    for (const id of raw.ids) if (!ids.includes(id) && ids.length < MAP_PICTURES_PER_MESSAGE) ids.push(id);
+    // A token toWebText changed past recognition was still found in the raw words: the text then comes from them, converted.
+    const text = raw.ids.some((id) => !web.ids.includes(id)) ? extractMapTokens(toWebText(raw.text)).text : web.text;
+    return { text, ids };
+  }
+
   /** Posts each stored map picture the words named, once per (room, map). Never fails the delivery the words already made. */
   private async pictures(chatId: string, tripId: string, ids: readonly string[], replySeq: number | undefined): Promise<void> {
     for (const id of ids) {
+      const key = `${chatId}\n${id}`;
+      if (this.postedMaps.has(key)) continue;
       if (!this.deps.client.image || !this.deps.mapImage) {
         this.log(structuredLog("warn", "relay.web_chat_map_dropped", { reason: "no_picture_route" }));
         return;
@@ -139,14 +157,16 @@ export class WebOutbound implements WebRoomPort {
       const requestId = `m-${createHash("sha256").update(`${chatId}\n${id}`).digest("hex").slice(0, 40)}`;
       let call = await this.deps.client.image(tripId, { png, requestId, ...(replySeq ? { replyToSeq: replySeq } : {}) });
       if (call.kind === "refused" && call.error === "reply_to_not_found" && replySeq) call = await this.deps.client.image(tripId, { png, requestId });
-      if (call.kind !== "ok") this.failure("image", call);
-      else this.log(structuredLog("info", "relay.web_chat_map_posted", { bytes: png.length }));
+      if (call.kind !== "ok") { this.failure("image", call); continue; }
+      this.postedMaps.add(key);
+      if (this.postedMaps.size > 1000) this.postedMaps.delete(this.postedMaps.values().next().value as string);
+      this.log(structuredLog("info", "relay.web_chat_map_posted", { bytes: png.length }));
     }
   }
 
   async send(chatId: string, tripId: string, content: string, replyTo?: string): Promise<WebDelivery> {
-    const maps = extractMapTokens(content);
-    const parts = splitForWeb(await this.scrubbed("send", tripId, toWebText(maps.text)));
+    const maps = this.mapsIn(content);
+    const parts = splitForWeb(await this.scrubbed("send", tripId, maps.text));
     const room = this.deps.rooms.get(chatId);
     // The row this answers: the id the gateway named when it is one of ours, else the turn in flight, else the last one forwarded.
     const replySeq = replyTo !== undefined && SEQ.test(replyTo) ? Number(replyTo) : room?.replyTarget;
@@ -175,8 +195,8 @@ export class WebOutbound implements WebRoomPort {
       this.log(structuredLog("warn", "relay.web_chat_edit_refused", { reason: "not_a_message_of_this_room" }));
       return { ok: false, error: WEB_REFUSED };
     }
-    const maps = extractMapTokens(content);
-    const parts = splitForWeb(await this.scrubbed("edit", tripId, toWebText(maps.text)));
+    const maps = this.mapsIn(content);
+    const parts = splitForWeb(await this.scrubbed("edit", tripId, maps.text));
     if (parts.length === 0) {
       await this.pictures(chatId, tripId, maps.ids, undefined);
       return { ok: true };

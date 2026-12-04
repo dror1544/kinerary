@@ -130,10 +130,12 @@ describe('web_chat OFF', () => {
       const authed = [
         await t.pending(), await t.ack(1), await t.state(1, 'answered'), await t.say({ text: 'hi', request_id: 'r1' }),
         await t.edit(1, { text: 'x' }), await t.typing(3),
+        await t.send('POST', '/images', { request_id: 'off-1', png_base64: 'iVBORw0KGgo=' }),
       ];
       for (const res of authed) { assert.equal(res.status, 409); assert.deepEqual(res.body, { error: 'feature_off' }); }
       const refused = [
         await t.pending('', { key: null }), await t.ack(1, { key: 'nope' }), await t.say({ text: 'hi', request_id: 'r1' }, { key: AGENT_KEY }),
+        await t.send('POST', '/images', { request_id: 'off-2', png_base64: 'iVBORw0KGgo=' }, { key: AGENT_KEY }),
       ];
       for (const res of refused) { assert.equal(res.status, 401); assert.equal(res.text, ''); }
       const d = t.db();
@@ -158,6 +160,7 @@ describe('web_chat ON', () => {
     ['messages', (o) => t.say({ text: 'should never be stored', request_id: 'auth-probe' }, o)],
     ['messages/1', (o) => t.edit(1, { text: 'should never be stored' }, o)],
     ['typing', (o) => t.typing(5, o)],
+    ['images', (o) => t.send('POST', '/images', { request_id: 'auth-probe-img', png_base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' }, o)],
   ];
 
   test('AC-16: no exchange key, a wrong key, the agent key, a member session: 401 with no body, and nothing is stored', async () => {

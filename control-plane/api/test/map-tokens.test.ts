@@ -89,7 +89,7 @@ describe("WebOutbound: a map token becomes a picture row, once per room and map"
     const h = harness();
     const result = await h.out.send("web_x@r", "trip-1", `The walk:\n[[map:${A}]]\n1. Petite Venise`, "41");
     assert.deepEqual(result, { ok: true, messageId: "7" });
-    assert.deepEqual(h.sent, ["The walk:\n1. Petite Venise"]);
+    assert.deepEqual(h.sent, ["The walk:\n\n1. Petite Venise"]);
     assert.equal(h.images.length, 1);
     assert.equal(h.images[0]!.bytes, 10);
     assert.equal(h.images[0]!.replyToSeq, 41);
@@ -104,9 +104,27 @@ describe("WebOutbound: a map token becomes a picture row, once per room and map"
     await h.out.edit("web_x@r", "trip-1", "7", `The walk:\n[[map:${A}]]`);
     await h.out.edit("web_x@r", "trip-1", "7", `The walk:\n[[map:${A}]]\n1. Petite Venise`);
     assert.deepEqual(h.sent, ["The walk:"]);
-    assert.deepEqual(h.edited, ["The walk:", "The walk:\n1. Petite Venise"]);
-    assert.equal(new Set(h.images.map((i) => i.requestId)).size, 1);
+    assert.deepEqual(h.edited, ["The walk:", "The walk:\n\n1. Petite Venise"]);
+    assert.equal(h.images.length, 1, "the picture is read and sent once, not on every edit");
+    assert.equal(h.looked.length, 1);
     assert.ok(!h.sent.concat(h.edited).some((t) => t.includes("[[")), "no token, whole or partial, reached the room");
+  });
+
+  test("an escaped token, or one in bold or code, is still a picture and leaves nothing of itself in the room", async () => {
+    const hex = "a1".repeat(12);
+    for (const raw of [`Route:\n\\[\\[map:map\\_${hex}\\]\\]`, `Route: [\\[map:map_${hex}]]`, `Route: **[[map:${A}]]**`, `Route: \`[[map:${A}]]\``]) {
+      const h = harness();
+      assert.equal((await h.out.send("web_x@r", "trip-1", raw)).ok, true);
+      assert.equal(h.images.length, 1, raw);
+      assert.deepEqual(h.sent, ["Route:"], raw);
+    }
+  });
+
+  test("a picture the site refused is tried again on the next edit; one it took is not", async () => {
+    const h = harness({ imageAnswer: { kind: "unreachable", reason: "TIMEOUT" } });
+    await h.out.send("web_x@r", "trip-1", `Here [[map:${A}]]`);
+    await h.out.edit("web_x@r", "trip-1", "7", `Here [[map:${A}]] and more`);
+    assert.equal(h.images.length, 2);
   });
 
   test("the same map in another room is another row; a reply of nothing but the token posts only the picture", async () => {

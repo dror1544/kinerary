@@ -326,7 +326,7 @@ export async function renderMapForCompanion(
     return { ok: false, error: "STORE_FAILED" };
   }
   // Counts and the id only: the place names are what a traveller asked about, the position is theirs.
-  log(structuredLog("info", "companion_mcp.map_rendered", { profile, id, stops: result.order.length, missing: result.missing.length, bytes: result.png.length, tilesFailed: result.tilesFailed }));
+  log(structuredLog("info", "companion_mcp.map_rendered", { profile, stops: result.order.length, missing: result.missing.length, bytes: result.png.length, tilesFailed: result.tilesFailed }));
   return {
     ok: true,
     mapId: id,

@@ -1080,7 +1080,7 @@ export class RelayConnector {
    * site address to link them to: there is nothing left to send.
    */
   private async withSiteLinks(content: string, tripId: string): Promise<string | null> {
-    if (!content.includes("[[")) return content;
+    if (!content.includes("[[") && !content.includes("\\[")) return content;
     // A map picture (`[[map:<id>]]`) is for the web room only, for now: here the token goes, and the words carry the order and links.
     const withoutMaps = extractMapTokens(content);
     if (withoutMaps.ids.length || withoutMaps.text !== content) {

@@ -7,8 +7,8 @@
  * and a made-up id all read as no picture. Nothing about a map ever comes from the text but its id.
  */
 
-/** The ids `render_map` makes. A Markdown-escaped underscore (`map\_`) is the same token. */
-const MAP_TOKEN = /\[\[map:map\\?_([0-9a-f]{24})\]\]/g;
+/** The ids `render_map` makes. Markdown-escaped brackets or underscore (`\[\[map:map\_…\]\]`) are the same token: escaped, it must still never reach a chat as text. */
+const MAP_TOKEN = /\\?\[\\?\[map:map\\?_([0-9a-f]{24})\\?\]\\?\]/g;
 /** A token still being written at the end of a streamed message: it is removed until it is whole. */
 const PARTIAL_AT_END = /\[(?:\[(?:m(?:a(?:p(?::(?:m(?:a(?:p(?:\\?(?:_[0-9a-f]{0,23})?)?)?)?)?)?)?)?)?)?$/;
 /** At most this many pictures for one message: a reply that names more is a mistake, not a gallery. */
