@@ -1,0 +1,50 @@
+/**
+ * The companion's map token, `[[map:map_<24 hex>]]`: the id `render_map` (companion-mcp.ts) returned for a picture it stored. The token
+ * is never shown to anyone. On the trip's web chat the relay takes it out of the text and posts the stored picture as its own message
+ * (web/outbound.ts); on Telegram and WhatsApp it is removed (connector.ts `withSiteLinks`) until those channels can carry the picture.
+ *
+ * The picture is looked up by (id, trip) and nothing else: a token naming another trip's map, a map that failed or is past its days,
+ * and a made-up id all read as no picture. Nothing about a map ever comes from the text but its id.
+ */
+
+/** The ids `render_map` makes. Markdown-escaped brackets or underscore (`\[\[map:map\_…\]\]`) are the same token: escaped, it must still never reach a chat as text. */
+const MAP_TOKEN = /\\?\[\\?\[map:map\\?_([0-9a-f]{24})\\?\]\\?\]/g;
+/** A token still being written at the end of a streamed message: it is removed until it is whole. */
+const PARTIAL_AT_END = /\[(?:\[(?:m(?:a(?:p(?::(?:m(?:a(?:p(?:\\?(?:_[0-9a-f]{0,23})?)?)?)?)?)?)?)?)?)?$/;
+/** At most this many pictures for one message: a reply that names more is a mistake, not a gallery. */
+export const MAP_PICTURES_PER_MESSAGE = 2;
+
+export type MapTokens = { text: string; ids: string[] };
+
+/** `text` without its map tokens (and the blank lines they leave), and the ids it named, first seen first, at most two. */
+export function extractMapTokens(text: string): MapTokens {
+  if (!text.includes("[")) return { text, ids: [] };
+  const ids: string[] = [];
+  let out = text.replace(MAP_TOKEN, (_whole, hex: string) => {
+    const id = `map_${hex}`;
+    if (!ids.includes(id) && ids.length < MAP_PICTURES_PER_MESSAGE) ids.push(id);
+    return "";
+  });
+  out = out.replace(PARTIAL_AT_END, (partial) => (partial.length >= 2 ? "" : partial));
+  if (out === text) return { text, ids };
+  return { text: out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim(), ids };
+}
+
+export interface MapStore {
+  query<R = unknown>(sql: string, values: unknown[]): Promise<{ rows: R[] }>;
+}
+
+/** The stored picture of map `id`, only when it is this trip's, rendered, and not past its days. Anything else, or an error, is null. */
+export async function storedMapPng(db: MapStore, tripId: string, id: string): Promise<Buffer | null> {
+  if (!/^map_[0-9a-f]{24}$/.test(id)) return null;
+  try {
+    const result = await db.query<{ png: Buffer | null }>(
+      "SELECT png FROM control_plane.map_snapshots WHERE id = $1 AND trip_id = $2 AND status = 'ok' AND png IS NOT NULL AND expires_at > now()",
+      [id, tripId],
+    );
+    const png = result.rows[0]?.png;
+    return Buffer.isBuffer(png) && png.length > 0 ? png : null;
+  } catch {
+    return null;
+  }
+}

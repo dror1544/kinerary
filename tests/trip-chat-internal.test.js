@@ -130,10 +130,12 @@ describe('web_chat OFF', () => {
       const authed = [
         await t.pending(), await t.ack(1), await t.state(1, 'answered'), await t.say({ text: 'hi', request_id: 'r1' }),
         await t.edit(1, { text: 'x' }), await t.typing(3),
+        await t.send('POST', '/images', { request_id: 'off-1', png_base64: 'iVBORw0KGgo=' }),
       ];
       for (const res of authed) { assert.equal(res.status, 409); assert.deepEqual(res.body, { error: 'feature_off' }); }
       const refused = [
         await t.pending('', { key: null }), await t.ack(1, { key: 'nope' }), await t.say({ text: 'hi', request_id: 'r1' }, { key: AGENT_KEY }),
+        await t.send('POST', '/images', { request_id: 'off-2', png_base64: 'iVBORw0KGgo=' }, { key: AGENT_KEY }),
       ];
       for (const res of refused) { assert.equal(res.status, 401); assert.equal(res.text, ''); }
       const d = t.db();
@@ -158,6 +160,7 @@ describe('web_chat ON', () => {
     ['messages', (o) => t.say({ text: 'should never be stored', request_id: 'auth-probe' }, o)],
     ['messages/1', (o) => t.edit(1, { text: 'should never be stored' }, o)],
     ['typing', (o) => t.typing(5, o)],
+    ['images', (o) => t.send('POST', '/images', { request_id: 'auth-probe-img', png_base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' }, o)],
   ];
 
   test('AC-16: no exchange key, a wrong key, the agent key, a member session: 401 with no body, and nothing is stored', async () => {
@@ -694,6 +697,73 @@ describe('web_chat ON', () => {
     });
   });
 
+  describe('images (the companion\'s map picture)', () => {
+    const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+    const picture = (fields, opts) => t.send('POST', '/images', fields, opts);
+
+    test('a PNG becomes a companion row for everyone with no text and one inline attachment a member can fetch; a retry stores nothing more', async () => {
+      const first = await picture({ request_id: 'map-req-1', png_base64: PNG });
+      assert.equal(first.status, 201);
+      const again = await picture({ request_id: 'map-req-1', png_base64: PNG });
+      assert.equal(again.status, 200);
+      assert.equal(again.body.seq, first.body.seq);
+      const d = t.db();
+      try {
+        const row = d.prepare('SELECT author_kind, author, audience, relay_state, text FROM chat_messages WHERE seq = ?').get(first.body.seq);
+        assert.deepEqual({ ...row }, { author_kind: 'companion', author: null, audience: 'all', relay_state: 'local', text: '' });
+        assert.equal(d.prepare('SELECT count(*) n FROM chat_attachments WHERE message_seq = ?').get(first.body.seq).n, 1, 'one file, even after the retry');
+      } finally { d.close(); }
+      const seen = (await t.memberRead('eve')).messages.find((m) => m.seq === first.body.seq);
+      assert.equal(seen.attachments.length, 1);
+      assert.deepEqual({ filename: seen.attachments[0].filename, mime: seen.attachments[0].mime }, { filename: 'map.png', mime: 'image/png' });
+      const file = await fetch(`${t.base}/api/chat/attachments/${seen.attachments[0].id}`, { headers: t.asMember('eve') });
+      assert.equal(file.status, 200);
+      assert.equal(file.headers.get('content-type'), 'image/png');
+      assert.deepEqual(Buffer.from(await file.arrayBuffer()), Buffer.from(PNG, 'base64'));
+      const pulled = await t.pending('?after=0');
+      assert.ok(!pulled.body.messages.some((m) => m.seq === first.body.seq), 'a companion picture is never pulled back to the relay');
+    });
+
+    test('only a PNG by its own bytes, only base64, at most 2 MB, no unknown field, a real reply target: else nothing is stored', async () => {
+      const d = t.db();
+      try {
+        const before = count(d);
+        const files = d.prepare('SELECT count(*) n FROM chat_attachments').get().n;
+        const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10]).toString('base64');
+        const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>').toString('base64');
+        const big = Buffer.concat([Buffer.from(PNG, 'base64'), Buffer.alloc(2 * 1024 * 1024)]).toString('base64');
+        for (const [fields, status] of [
+          [{ request_id: 'bad-1', png_base64: jpeg }, 400],
+          [{ request_id: 'bad-2', png_base64: svg }, 400],
+          [{ request_id: 'bad-3', png_base64: 'not base64!' }, 400],
+          [{ request_id: 'bad-4', png_base64: big }, 400],
+          [{ request_id: 'bad-5' }, 400],
+          [{ request_id: 'bad 6', png_base64: PNG }, 400],
+          [{ request_id: 'bad-7', png_base64: PNG, filename: 'x.html' }, 400],
+          [{ request_id: 'bad-8', png_base64: PNG, reply_to_seq: 999999 }, 404],
+        ]) {
+          const r = await picture(fields);
+          assert.equal(r.status, status, JSON.stringify(Object.keys(fields)));
+        }
+        assert.equal(count(d), before);
+        assert.equal(d.prepare('SELECT count(*) n FROM chat_attachments').get().n, files);
+      } finally { d.close(); }
+    });
+
+    test('the boundary: no key, a member session or another trip id is refused and stores nothing', async () => {
+      const d = t.db();
+      try {
+        const before = count(d);
+        assert.equal((await picture({ request_id: 'probe-1', png_base64: PNG }, { key: null })).status, 401);
+        assert.equal((await picture({ request_id: 'probe-2', png_base64: PNG }, { key: 'wrong' })).status, 401);
+        assert.equal((await picture({ request_id: 'probe-3', png_base64: PNG }, { trip: 'trip_anothertrip001' })).status, 403);
+        const member = await t.call(t.asMember('bob'), `${BASE}/images`, { method: 'POST', body: JSON.stringify({ tripId: TRIP_ID, request_id: 'probe-4', png_base64: PNG }) });
+        assert.equal(member.status, 401);
+        assert.equal(count(d), before);
+      } finally { d.close(); }
+    });
+  });
+
   describe('typing', () => {
     test('typing sets the room\'s typing_until up to ten seconds ahead, wakes the chat resource, and 0 clears it', async () => {
       const d = t.db();
@@ -807,6 +877,21 @@ describe('through the runtime gateway', () => {
       const woke = await waiting;
       assert.deepEqual(woke.body.messages.map((m) => m.text), ['And after?']);
       assert.ok(Date.now() - started < 1500, "woken by the insert, not by the fallback poll");
+    });
+  });
+
+  test('a companion picture through the gateway: stored as one row with its PNG; an unknown field is refused at the gateway', async () => {
+    await withGateway({ web_chat: true }, async (t) => {
+      const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+      const posted = await t.via('POST', TRIP_ID, 'images', { body: { request_id: 'gw-map-1', png_base64: PNG } });
+      assert.equal(posted.status, 201);
+      assert.equal((await t.via('POST', TRIP_ID, 'images', { body: { request_id: 'gw-map-2', png_base64: PNG, mime: 'text/html' } })).status, 400);
+      assert.equal((await t.via('POST', TRIP_ID, 'images', { body: { request_id: 'gw-map-3', png_base64: PNG }, headers: {} })).status, 401);
+      const d = t.db();
+      try {
+        assert.equal(d.prepare('SELECT count(*) n FROM chat_attachments WHERE message_seq = ?').get(posted.body.seq).n, 1);
+        assert.equal(d.prepare("SELECT count(*) n FROM chat_messages WHERE client_nonce LIKE 'gw-map-%'").get().n, 1);
+      } finally { d.close(); }
     });
   });
 

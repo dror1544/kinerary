@@ -177,6 +177,8 @@ function createVersionOne(db) {
 // ── S7/S11: attachments and the phone's location ──────────────────────────────────────────────────────────────────────────────
 const ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024; // AC-25, and the relay's MEDIA_MAX_BYTES
 const ATTACHMENTS_PER_MESSAGE = 10;
+// A picture the companion posts (POST /api/internal/control-plane/chat/images): the relay's map snapshot is a 600x400 PNG, well under this.
+const COMPANION_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 const ATTACHMENT_ID = /^[0-9a-f]{32}$/;
 const UPLOAD_LIMIT = 20; // per member per minute
 const UPLOAD_UNCLAIMED_MAX = 20; // uploads one member holds that no message has claimed yet
@@ -849,6 +851,51 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
       .run(parsed.text, parsed.blocks.length ? JSON.stringify(parsed.blocks) : null, seq).changes;
     if (!changed) return res.status(404).json({ error: 'not_found' });
     res.json({ seq });
+  });
+
+  // POST /images {request_id, png_base64, reply_to_seq?}   a picture the companion made (the relay's map snapshot): a companion row with
+  //                    no text and one PNG attachment, for the whole room. Only a PNG, by its own bytes, at most COMPANION_IMAGE_MAX_BYTES.
+  //                    request_id is idempotent like /messages: a re-send of the same picture returns the row it made, and writes nothing.
+  router.post('/images', (req, res) => {
+    if (!attachmentsReady()) return res.status(503).json({ error: 'attachments_unavailable' });
+    const body = exactBody(req.body, ['request_id', 'png_base64', 'reply_to_seq']);
+    const id = body?.request_id;
+    if (!body || typeof id !== 'string' || id.length < 1 || id.length > REQUEST_ID_MAX || !NONCE_PATTERN.test(id)) return bad(res);
+    const encoded = body.png_base64;
+    if (typeof encoded !== 'string' || encoded.length > Math.ceil(COMPANION_IMAGE_MAX_BYTES / 3) * 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) return bad(res);
+    let replyTo = null;
+    if (body.reply_to_seq !== undefined) { replyTo = positiveInt(body.reply_to_seq); if (!replyTo) return bad(res); }
+    const stored = () => db.prepare("SELECT seq FROM chat_messages WHERE author_kind = 'companion' AND client_nonce = ?").get(id);
+    const again = stored();
+    if (again) return res.status(200).json({ seq: again.seq });
+    const bytes = Buffer.from(encoded, 'base64');
+    if (!bytes.length || bytes.length > COMPANION_IMAGE_MAX_BYTES || sniffAttachment(bytes, '.png') !== 'image/png') return bad(res, 'invalid_image');
+    const fileId = crypto.randomBytes(16).toString('hex');
+    const file = path.join(attachmentsDir, fileId);
+    try { fs.writeFileSync(file, bytes, { flag: 'wx', mode: 0o600 }); } catch (err) {
+      try { fs.unlinkSync(file); } catch { /* nothing was written */ }
+      console.error(`trip-chat: companion image not stored: ${err.code || err.name}`);
+      return res.status(500).json({ error: 'save_failed' });
+    }
+    let result;
+    try {
+      result = db.transaction(() => {
+        const target = replyTo === null ? null : memberRow(replyTo);
+        if (replyTo !== null && !target) return null;
+        const now = new Date().toISOString();
+        const seq = Number(db.prepare(`INSERT INTO chat_messages (author_kind, author, text, blocks, addressed, audience, client_nonce, relay_state, created_at)
+          VALUES ('companion', NULL, '', NULL, 1, 'all', ?, 'local', ?)`).run(id, now).lastInsertRowid);
+        db.prepare('INSERT INTO chat_attachments (id, message_seq, filename, mime, size, read_at, created_at, owner) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL)')
+          .run(fileId, seq, 'map.png', 'image/png', bytes.length, now);
+        return { seq };
+      })();
+    } catch (err) {
+      try { fs.unlinkSync(file); } catch { /* already gone */ }
+      if (err && String(err.code).startsWith('SQLITE_CONSTRAINT')) { const raced = stored(); if (raced) return res.status(200).json({ seq: raced.seq }); }
+      throw err;
+    }
+    if (!result) { try { fs.unlinkSync(file); } catch { /* already gone */ } return res.status(404).json({ error: 'reply_to_not_found' }); }
+    res.status(201).json(result);
   });
 
   router.post('/typing', (req, res) => {

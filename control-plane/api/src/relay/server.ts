@@ -67,6 +67,7 @@ import { TripMoments } from "./trip-moments.js";
 import { findSwitch } from "../../../../shared/feature-switches.js";
 import { HttpWebRoomClient } from "./web/client.js";
 import { WebOutbound } from "./web/outbound.js";
+import { storedMapPng } from "./map-tokens.js";
 import { startWebLoop, webChatSwitchOn, WEB_CHAT_SWITCH } from "./web/poller.js";
 import { WebRooms } from "./web/rooms.js";
 import { WebChatConfigError, webChatRuntimeConfig, type WebChatRuntimeConfig } from "./web/runtime.js";
@@ -557,6 +558,8 @@ async function main(): Promise<void> {
       client: webClient, rooms: webRooms, switchOn: webChatSwitchOn(runtime.db, log), log,
       // The phrase that replaces a scrubbed location, in the trip's language (S7/S11 review, M1).
       language: async (tripId) => (runtime.db ? tripLanguage(runtime.db, tripId) : "en"),
+      // A map picture the companion stored (render_map), only when it is this trip's.
+      mapImage: async (tripId, id) => (runtime.db ? storedMapPng(runtime.db, tripId, id) : null),
     });
   }
 
