@@ -9,6 +9,7 @@
  *   POST  /api/internal/control-plane/chat/messages             the companion writes into the room
  *   PATCH /api/internal/control-plane/chat/messages/<seq>       the companion edits its own message
  *   POST  /api/internal/control-plane/chat/typing               "the companion is writing"
+ *   POST  /api/internal/control-plane/chat/status               the room's status line ("the companion is checking": a closed key, never words)
  *
  * Criteria pinned here: AC-16 (the site half: the exchange key and a matching trip id, else refused with no body), AC-21 (a
  * pending row older than ten minutes expires and is never delivered), AC-22 (an unaddressed row is still served, as context),
@@ -129,7 +130,7 @@ describe('web_chat OFF', () => {
     await withServer(undefined, async (t) => {
       const authed = [
         await t.pending(), await t.ack(1), await t.state(1, 'answered'), await t.say({ text: 'hi', request_id: 'r1' }),
-        await t.edit(1, { text: 'x' }), await t.typing(3),
+        await t.edit(1, { text: 'x' }), await t.typing(3), await t.send('POST', '/status', { key: 'checking', seconds: 5 }),
         await t.send('POST', '/images', { request_id: 'off-1', png_base64: 'iVBORw0KGgo=' }),
       ];
       for (const res of authed) { assert.equal(res.status, 409); assert.deepEqual(res.body, { error: 'feature_off' }); }
@@ -160,6 +161,7 @@ describe('web_chat ON', () => {
     ['messages', (o) => t.say({ text: 'should never be stored', request_id: 'auth-probe' }, o)],
     ['messages/1', (o) => t.edit(1, { text: 'should never be stored' }, o)],
     ['typing', (o) => t.typing(5, o)],
+    ['status', (o) => t.send('POST', '/status', { key: 'checking', seconds: 5 }, o)],
     ['images', (o) => t.send('POST', '/images', { request_id: 'auth-probe-img', png_base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' }, o)],
   ];
 
@@ -198,7 +200,7 @@ describe('web_chat ON', () => {
         const got = [
           await t.pending('?after=0', { trip }),
           await t.ack(1, { trip }), await t.state(1, 'answered', { trip }), await t.say({ text: 'x', request_id: 'r' }, { trip }),
-          await t.edit(1, { text: 'x' }, { trip }), await t.typing(2, { trip }),
+          await t.edit(1, { text: 'x' }, { trip }), await t.typing(2, { trip }), await t.send('POST', '/status', { key: 'checking', seconds: 2 }, { trip }),
         ];
         for (const res of got) { assert.equal(res.status, 403, `trip ${JSON.stringify(trip)}`); assert.equal(res.text, ''); }
       }
@@ -792,6 +794,119 @@ describe('web_chat ON', () => {
         assert.equal((await t.send('POST', '/typing', {})).status, 400);
         assert.equal((await t.send('POST', '/typing', { seconds: 3, who: 'bob' })).status, 400);
         assert.equal(d.prepare('SELECT typing_until FROM chat_room_state WHERE id = 1').get().typing_until, null);
+      } finally { d.close(); }
+    });
+  });
+
+  describe('status', () => {
+    const roomStatus = (d) => d.prepare('SELECT status, status_until FROM chat_room_state WHERE id = 1').get();
+    const rev = (d) => d.prepare("SELECT revision FROM trip_resource_revisions WHERE resource = 'chat'").get().revision;
+    const asAgent = { 'x-api-key': AGENT_KEY };
+
+    test('a set stores a KEY and its end, moves the chat revision once, writes no message, and members read it from changes and messages', async () => {
+      const d = t.db();
+      try {
+        await t.send('POST', '/status', { key: null });
+        const rows = count(d);
+        const before = rev(d);
+        const res = await t.send('POST', '/status', { key: 'checking', seconds: 60 });
+        assert.equal(res.status, 200); assert.deepEqual(res.body, { ok: true });
+        assert.equal(roomStatus(d).status, 'checking');
+        const until = Date.parse(roomStatus(d).status_until);
+        assert.ok(until > Date.now() + 55_000 && until <= Date.now() + 61_000, 'it ends sixty seconds from now');
+        assert.ok(rev(d) > before, 'the chat revision moved, so open browsers refetch');
+        assert.equal(count(d), rows, 'a status line is never a chat row');
+        for (const name of ['bob', 'alice']) {
+          const changes = await t.call(t.asMember(name), '/api/chat/changes?after=999999');
+          assert.equal(changes.status, 200, name);
+          assert.deepEqual(Object.keys(changes.body.status).sort(), ['key', 'seconds_left']);
+          assert.equal(changes.body.status.key, 'checking');
+          assert.ok(changes.body.status.seconds_left > 50 && changes.body.status.seconds_left <= 60, String(changes.body.status.seconds_left));
+          assert.equal(changes.body.changes.length, 0, 'served even when no message changed');
+          const page = await t.call(t.asMember(name), '/api/chat/messages');
+          assert.equal(page.body.status.key, 'checking', `${name}: the first page carries it too`);
+        }
+        const again = rev(d);
+        await t.call(t.asMember('bob'), '/api/chat/changes?after=0');
+        assert.equal(rev(d), again, 'a read writes nothing');
+      } finally { d.close(); }
+    });
+
+    test('a clear removes it, and a clear of nothing writes nothing (the revision does not move)', async () => {
+      const d = t.db();
+      try {
+        await t.send('POST', '/status', { key: 'checking', seconds: 30 });
+        assert.equal((await t.send('POST', '/status', { key: null })).status, 200);
+        assert.deepEqual(roomStatus(d), { status: null, status_until: null });
+        assert.equal((await t.call(t.asMember('bob'), '/api/chat/changes?after=0')).body.status, null);
+        const before = rev(d);
+        assert.equal((await t.send('POST', '/status', { key: null })).status, 200);
+        assert.equal(rev(d), before, 'nothing changed, so nobody is woken');
+      } finally { d.close(); }
+    });
+
+    test('it expires by itself: after its seconds the page says null, and the read wrote nothing', async () => {
+      const d = t.db();
+      try {
+        await t.send('POST', '/status', { key: 'checking', seconds: 1 });
+        await sleep(1300);
+        const before = rev(d);
+        assert.equal((await t.call(t.asMember('bob'), '/api/chat/changes?after=0')).body.status, null);
+        assert.equal((await t.call(t.asMember('bob'), '/api/chat/messages')).body.status, null);
+        assert.equal(rev(d), before);
+        // and an unknown key already in the row (a later version, then a rollback) is no status either
+        d.prepare("UPDATE chat_room_state SET status = 'writing-a-novel', status_until = ? WHERE id = 1").run(new Date(Date.now() + 60_000).toISOString());
+        assert.equal((await t.call(t.asMember('bob'), '/api/chat/changes?after=0')).body.status, null);
+        await t.send('POST', '/status', { key: null });
+      } finally { d.close(); }
+    });
+
+    test('the companion\'s own row clears it in the same write (a message, and a picture)', async () => {
+      const d = t.db();
+      try {
+        await t.send('POST', '/status', { key: 'checking', seconds: 60 });
+        assert.equal((await t.say({ text: 'Dinner is at eight.', request_id: 'status-clear-1' })).status, 201);
+        assert.equal(roomStatus(d).status, null);
+        await t.send('POST', '/status', { key: 'checking', seconds: 60 });
+        const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+        assert.equal((await t.send('POST', '/images', { request_id: 'status-clear-img', png_base64: png })).status, 201);
+        assert.equal(roomStatus(d).status, null);
+      } finally { d.close(); }
+    });
+
+    test('only a key from the closed set and 1..180 whole seconds are accepted; anything else is 400 and changes nothing', async () => {
+      const d = t.db();
+      try {
+        await t.send('POST', '/status', { key: null });
+        const before = rev(d);
+        const bad = [
+          { key: 'writing', seconds: 5 }, { key: 'Checking', seconds: 5 }, { key: 'checking' }, { key: 'checking', seconds: 0 },
+          { key: 'checking', seconds: 181 }, { key: 'checking', seconds: 1.5 }, { key: 'checking', seconds: '5' }, { key: 'checking', seconds: null },
+          { key: null, seconds: 5 }, { seconds: 5 }, {}, { key: 'checking', seconds: 5, text: 'The companion is checking the Eiffel Tower' },
+          { key: ['checking'], seconds: 5 }, { key: { x: 1 }, seconds: 5 },
+        ];
+        for (const body of bad) assert.equal((await t.send('POST', '/status', body)).status, 400, JSON.stringify(body));
+        assert.deepEqual(roomStatus(d), { status: null, status_until: null });
+        assert.equal(rev(d), before);
+      } finally { d.close(); }
+    });
+
+    test('the route is the relay\'s alone: the agent key, a member and an organizer cannot set it; the member routes refuse the exchange key and the agent', async () => {
+      const d = t.db();
+      try {
+        await t.send('POST', '/status', { key: null });
+        for (const headers of [asAgent, t.asMember('bob'), t.asMember('alice'), { 'x-api-key': t.tokens.bob }, {}]) {
+          const res = await t.call({ ...headers, 'x-control-plane-trip-id': TRIP_ID }, `${BASE}/status`, { method: 'POST', body: JSON.stringify({ tripId: TRIP_ID, key: 'checking', seconds: 30 }) });
+          assert.equal(res.status, 401, JSON.stringify(Object.keys(headers)));
+          assert.equal(res.text, '');
+        }
+        assert.deepEqual(roomStatus(d), { status: null, status_until: null }, 'nothing was stored');
+        await t.send('POST', '/status', { key: 'checking', seconds: 30 });
+        // the line is served to a signed-in member and to nobody else: the agent key is a service account, the exchange key is not a member
+        assert.equal((await t.call(asAgent, '/api/chat/changes?after=0')).status, 403);
+        assert.equal((await t.call({ 'x-api-key': EXCHANGE_KEY }, '/api/chat/changes?after=0')).status, 401);
+        assert.equal((await t.call({}, '/api/chat/changes?after=0')).status, 401);
+        await t.send('POST', '/status', { key: null });
       } finally { d.close(); }
     });
   });

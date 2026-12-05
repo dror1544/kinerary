@@ -11,6 +11,7 @@
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/images               {request_id, png_base64, reply_to_seq?}  a companion picture
  *   PATCH <runtimeOrigin>/internal/t/<trip>/chat/messages/<seq>       {text}
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/typing               {seconds}
+ *   POST  <runtimeOrigin>/internal/t/<trip>/chat/status               {key: "checking", seconds} | {key: null}  the room's status line
  *   GET   <runtimeOrigin>/internal/t/<trip>/chat/media/<id>           one attachment's bytes (S7), binary, at most 25 MB
  *
  * The routes are the site's (`server/trip-chat.js`, `registerInternalRoutes`) behind the gateway's `tripChatRoute`; this file
@@ -60,6 +61,11 @@ export interface WebRoomClient {
   image?(tripId: string, picture: { png: Buffer; requestId: string; replyToSeq?: number }): Promise<WebCall>;
   edit(tripId: string, seq: number, text: string): Promise<WebCall>;
   typing(tripId: string, seconds: number): Promise<WebCall>;
+  /**
+   * The room's status line ("the companion is checking"): `key` null clears it. Optional: a test fake from before it may leave it out,
+   * and a site from before it answers `absent`, which the relay treats as "no status line here", never as a failed turn.
+   */
+  status?(tripId: string, key: "checking" | null, seconds?: number): Promise<WebCall>;
 }
 
 /** The gateway holds a long-poll for the wait plus its own grace (10 s); this outlives both, so the gateway's answer is what ends it. */
@@ -261,5 +267,10 @@ export class HttpWebRoomClient implements WebRoomClient {
 
   typing(tripId: string, seconds: number): Promise<WebCall> {
     return this.call(tripId, "typing", { method: "POST", body: { seconds: Math.max(0, Math.min(10, Math.trunc(seconds))) }, timeoutMs: SMALL_TIMEOUT_MS, answerMax: SMALL_ANSWER_MAX_BYTES });
+  }
+
+  status(tripId: string, key: "checking" | null, seconds?: number): Promise<WebCall> {
+    const body = key === null ? { key: null } : { key, seconds: Math.max(1, Math.min(180, Math.trunc(seconds ?? 60))) };
+    return this.call(tripId, "status", { method: "POST", body, timeoutMs: SMALL_TIMEOUT_MS, answerMax: SMALL_ANSWER_MAX_BYTES });
   }
 }

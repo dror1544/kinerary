@@ -308,4 +308,29 @@ describe("internal leak detection", () => {
       assert.ok(seen.length >= 15, `the fixture lost its strings (${seen.length} left)`);
     });
   });
+
+  test("Hermes' 'still working' heartbeat is caught (its English rendering, which is the gateway's default UI language), and a message that merely starts with an hourglass is not", () => {
+    // gateway.progress.working_heartbeat, locales/en.yaml: "⏳ Working — {minutes} min{detail}"
+    for (const text of ["⏳ Working — 3 min — web_search", "⏳ Working — 3 min", "⏳ working — 12 min — read_file"]) {
+      assert.equal(detectInternalLeak(text).leaks, true, text);
+      assert.equal(kindOf(text), "gateway_notice", text);
+    }
+    for (const text of [
+      "⏳ Check-in — 15:00",
+      "⏳ טיסה — 3 שעות",
+      "⏳ Check-in opens in 15 min at the lobby desk, so there is time for a coffee first.",
+      "⏳ עוד רגע, בודק",
+      "Dinner is at 8, so we have 15 min — plenty of time.",
+    ]) {
+      assert.equal(detectInternalLeak(text).leaks, false, text);
+    }
+  });
+
+  test("the relay's own 'one moment' words are never a leak and name no tool", async () => {
+    const { INTERIM_WORDS } = await import("../src/relay/interim.js");
+    for (const text of [...INTERIM_WORDS.he, ...INTERIM_WORDS.en]) {
+      assert.equal(detectInternalLeak(text).leaks, false, text);
+      assert.ok(!/[_`]|\d/.test(text), `no identifier or number in: ${text}`);
+    }
+  });
 });

@@ -122,7 +122,7 @@ describe('web_chat OFF (AC-6, AC-10)', () => {
     } finally { db.close(); }
   });
 
-  test('the shipped migrations: a database created at version 1 gains the companion request index as version 2 (and the attachment and location tables as version 3)', () => {
+  test('the shipped migrations: a database created at version 1 gains the companion request index as version 2 (the attachment and location tables as version 3, the status line of the room as version 4)', () => {
     const { createSchema } = require('../server/trip-chat.js');
     const db = new Database(':memory:');
     try {
@@ -130,7 +130,8 @@ describe('web_chat OFF (AC-6, AC-10)', () => {
       assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name = 'chat_messages_companion_request'").get().n, 0);
       createSchema(db); // this release
       assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name = 'chat_messages_companion_request'").get().n, 1);
-      assert.deepEqual(db.prepare('SELECT version FROM chat_schema_version').all(), [{ version: 3 }]);
+      assert.deepEqual(db.prepare('SELECT version FROM chat_schema_version').all(), [{ version: 4 }]);
+      assert.deepEqual(db.prepare('PRAGMA table_info(chat_room_state)').all().map((c) => c.name).filter((n) => n.startsWith('status')), ['status', 'status_until']);
     } finally { db.close(); }
   });
 

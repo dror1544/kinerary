@@ -10,6 +10,7 @@
  *   - `ack` moves an addressed pending row to delivered (or reports its state), `state` makes only the moves the site allows
  *   - `messages` is idempotent on `request_id`, marks the replied-to delivered row answered; `PATCH messages/<seq>` edits companion rows only
  *   - `typing` takes 0..10
+ *   - `status` takes {key: "checking", seconds 1..180} or {key: null}; `noStatusRoute` makes it a bodiless 404 (a site from before it)
  *   - S7: a row may carry `attachments` (descriptors, in `pending`) whose bytes are in `files`; `GET chat/media/<id>` serves a file of an
  *     ADDRESSED, still-PENDING member row and 404s anything else (as the site does); `ack` records the `read_attachments` it was told
  *   - S11: a row may carry a `location`, served by `pending` for an addressed pending row only
@@ -49,6 +50,12 @@ export class FakeWebChatSite {
   readonly trips = new Set<string>();
   featureOn = true;
   typingSeconds: number | null = null;
+  /** The room's status line as the site would hold it (null: none). */
+  status: { key: string; seconds: number } | null = null;
+  /** Every status set or clear in order: a key, or null for a clear. */
+  readonly statusLog: Array<string | null> = [];
+  /** The site predates the status line: the route is a bodiless 404, as an older release's is. */
+  noStatusRoute = false;
   /** Make the next pending answers misbehave (cut short, not JSON, 5xx), to see what the relay does with a bad site. */
   pendingMisbehaviour: null | "truncated" | "not_json" | "server_error" | "no_routes" = null;
   /** Make `ack` answer `expired` for these seqs (the site's own sweep won the race). */
@@ -193,6 +200,7 @@ export class FakeWebChatSite {
       if (target?.relay_state === "delivered") target.relay_state = "answered";
       const row: SiteRow = { seq: this.nextSeq++, author_kind: "companion", author: null, display_name: "", text: body.text, addressed: 1, relay_state: "local", created_at: new Date().toISOString(), request_id: id, reply_to: replyTo };
       this.rows.push(row);
+      this.status = null; // a companion row clears the status line, as the real site does in the same write
       return finish(201, { seq: row.seq });
     }
     const edit = req.method === "PATCH" && /^messages\/([1-9]\d{0,14})$/.exec(rest);
@@ -206,6 +214,15 @@ export class FakeWebChatSite {
       const seconds = body?.seconds;
       if (!Number.isInteger(seconds) || (seconds as number) < 0 || (seconds as number) > 10) return finish(400, { error: "invalid_request" });
       this.typingSeconds = seconds as number;
+      return finish(200, { ok: true });
+    }
+    if (req.method === "POST" && rest === "status") {
+      if (this.noStatusRoute) return finish(404);
+      if (body?.key === null) { this.status = null; this.statusLog.push(null); return finish(200, { ok: true }); }
+      const seconds = body?.seconds;
+      if (body?.key !== "checking" || !Number.isInteger(seconds) || (seconds as number) < 1 || (seconds as number) > 180) return finish(400, { error: "invalid_request" });
+      this.status = { key: "checking", seconds: seconds as number };
+      this.statusLog.push("checking");
       return finish(200, { ok: true });
     }
     return finish(404);

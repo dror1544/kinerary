@@ -87,6 +87,19 @@ mcp_servers:
       Authorization: "Bearer $${COMPANION_CONTROL_TOKEN}"
 agent:
   max_turns: 30
+  # Hermes's periodic "still working" heartbeat OFF (0 = off). Every `gateway_notify_interval`
+  # seconds (default 180) a running turn posts "⏳ Working — 3 min — web_search"
+  # (gateway/run_turn.py `_run_agent_notify_long_running`, text from the locale key
+  # gateway.progress.working_heartbeat). It names a TOOL and is sent through the relay's `send`
+  # like an answer, so a slow turn would have shown it to the family AS the reply and closed the
+  # turn on it. The family's own "one moment, checking" is the relay's (relay/interim.ts, after
+  # 12 s) and does not depend on this. `display.long_running_notifications: false` switches the
+  # same heartbeat off and Hermes reads it, but it is not in Hermes's config defaults, so the
+  # overlay guard (hermes-mirror.test.ts AC-5, #493) refuses it; this key is, and the gateway
+  # bridges it to HERMES_AGENT_NOTIFY_INTERVAL (gateway/run.py `_AGENT_ENV_BRIDGE`).
+  # Fail-safe for profiles rendered before it (merge_overlay never fills a block a profile already
+  # has): the "⏳ working —" stem in control-plane/api/src/relay/internal-leak.ts.
+  gateway_notify_interval: 0
   # No shell, ever. A trip companion answers about a trip; it has never had a
   # reason to run a command, and on 2026-09-12 the reason it tried was that its
   # trip-mcp tools had not connected — so it improvised
