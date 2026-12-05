@@ -415,7 +415,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
   // microphone to continue") it stays for the note to point at.
   const [typed, setTyped] = useState(false);
   useEffect(() => { if (!draft) setTyped(false); }, [draft]);
-  const micShown = dictation.supported && (dictation.listening || dictation.paused || !typed);
+  const micShown = dictation.supported && (dictation.phase !== "idle" || dictation.paused || !typed);
   // The microphone never outlives the composer: closing the dock or folding it to the bar stops it (what was heard stays in the box).
   const stopDictation = dictation.stop;
   const prefetchLayout = voiceLang.prefetch;
@@ -607,17 +607,17 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
                     aria-label={copy(lang, "Message", "הודעה")} placeholder={copy(lang, "Message the family…", "הודעה למשפחה…")}
                     onChange={onInput} onKeyDown={onKeyDown} onFocus={prefetchLayout} />
                   {micShown
-                    ? <MicButton lang={lang} listening={dictation.listening} silenceSec={dictation.silenceSec} unavailable={dictation.blocked}
-                      onMic={() => { if (dictation.listening) dictation.stop(); else dictation.start(); }} />
+                    ? <MicButton lang={lang} phase={dictation.phase} silenceSec={dictation.silenceSec} unavailable={dictation.blocked}
+                      onMic={() => { if (dictation.phase !== "idle") dictation.stop(); else dictation.start(); }} />
                     : null}
                 </div>
                 <button type="submit" className="chat-send" aria-label={copy(lang, "Send", "שליחה")}
-                  title={dictation.listening ? copy(lang, "Stop dictating and send", "עצירת ההכתבה ושליחה") : undefined}
+                  title={dictation.phase !== "idle" ? copy(lang, "Stop dictating and send", "עצירת ההכתבה ושליחה") : undefined}
                   disabled={!draft.trim() && !files.sendable.length}><ArrowUp size={18} aria-hidden="true" /></button>
               </div>
               {dictation.error ? <p className="chat-notice" role="alert">{dictation.error}</p> : null}
               {dictation.notice ? <p className="chat-voice-note" role="status">{dictation.notice}</p> : null}
-              {dictation.listening ? <p className={dictation.hint ? "chat-voice-note" : "chat-sr"} role="status">{voiceStatus(lang, voiceLang.lang, dictation.hint, dictation.silenceSec)}</p> : null}
+              {dictation.phase !== "idle" ? <p className={dictation.hint || !dictation.listening ? "chat-voice-note" : "chat-sr"} role="status">{voiceStatus(lang, voiceLang.lang, dictation.hint, dictation.silenceSec, dictation.phase)}</p> : null}
               {where.notice ? <p className={`chat-loc-note${where.noticeSoft ? " is-soft" : ""}`} role="status">{where.notice}</p> : null}
             </form>
           </section>

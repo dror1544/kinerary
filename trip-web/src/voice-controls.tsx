@@ -6,7 +6,7 @@
 //    browser cannot recognise speech, except a sentence in the panel that says so and what to use instead.
 import { useState } from "react";
 import { Mic, Square } from "lucide-react";
-import { MAX_LISTEN_MS, SILENCE_OPTIONS, dictationUnavailableText, speechServiceNote, type LangChoice, type Lang, type Unavailable, type VoiceLang } from "./voice";
+import { MAX_LISTEN_MS, SILENCE_OPTIONS, dictationUnavailableText, speechServiceNote, type LangChoice, type Lang, type Phase, type Unavailable, type VoiceLang } from "./voice";
 import { describeEnvironment, formatLine, useVoiceLog } from "./voice-log";
 
 const copy = (lang: Lang, en: string, he: string) => (lang === "he" ? he : en);
@@ -27,24 +27,31 @@ const optionLabel = (lang: Lang, seconds: number) => seconds > 0
 
 export type MicButtonProps = {
   lang: Lang; // the site's language, for the labels
-  listening: boolean;
+  /** Where the dictation is. Lit (red) only when the browser's session has shown life; "starting" and "stopping" are said, not lit. */
+  phase: Phase;
   silenceSec: number;
   /** Dictation cannot work here (an installed iPhone app): the button stays, says why when tapped, and does nothing else. */
   unavailable?: Unavailable | null;
   onMic: () => void;
 };
 
-export function MicButton({ lang, listening, silenceSec, unavailable, onMic }: MicButtonProps) {
-  const mic = listening ? copy(lang, "Stop dictating", "עצירת ההכתבה") : copy(lang, "Dictate a message", "הכתבת הודעה");
-  const title = unavailable && !listening
+export function MicButton({ lang, phase, silenceSec, unavailable, onMic }: MicButtonProps) {
+  const listening = phase === "listening";
+  const idle = phase === "idle";
+  const mic = phase === "starting" ? copy(lang, "Starting the microphone…", "מפעיל את המיקרופון…")
+    : phase === "stopping" ? copy(lang, "Stopping dictation…", "עוצר את ההכתבה…")
+    : listening ? copy(lang, "Stop dictating", "עצירת ההכתבה") : copy(lang, "Dictate a message", "הכתבת הודעה");
+  const title = unavailable && idle
     ? dictationUnavailableText(lang, unavailable)
     : listening
     ? `${copy(lang, "Listening.", "מקשיב.")} ${stopRule(lang, silenceSec)}`
+    : !idle
+    ? copy(lang, "Tap to cancel.", "לחצו כדי לבטל.")
     : `${copy(lang, "Tap to speak, tap again to stop.", "לחצו כדי לדבר, ולחצו שוב כדי לעצור.")} ${speechServiceNote(lang)}`;
   return (
-    <button type="button" className={`chat-mic${listening ? " is-listening" : ""}${unavailable && !listening ? " is-unavailable" : ""}`}
-      aria-label={mic} aria-pressed={listening} aria-disabled={unavailable && !listening ? true : undefined} title={title} onClick={onMic}>
-      {listening ? <Square size={16} fill="currentColor" aria-hidden="true" /> : <Mic size={20} aria-hidden="true" />}
+    <button type="button" className={`chat-mic${listening ? " is-listening" : ""}${!idle && !listening ? " is-waiting" : ""}${unavailable && idle ? " is-unavailable" : ""}`}
+      aria-label={mic} aria-pressed={!idle} aria-busy={!idle && !listening ? true : undefined} aria-disabled={unavailable && idle ? true : undefined} title={title} onClick={onMic}>
+      {!idle ? <Square size={16} fill="currentColor" aria-hidden="true" /> : <Mic size={20} aria-hidden="true" />}
     </button>
   );
 }
@@ -119,7 +126,9 @@ export function DictationLog({ lang }: { lang: Lang }) {
 }
 
 /** The line under the box while listening: the language, which stop applies, and on first use the note about the speech service. */
-export function voiceStatus(lang: Lang, voice: VoiceLang, hint: boolean, silenceSec: number) {
+export function voiceStatus(lang: Lang, voice: VoiceLang, hint: boolean, silenceSec: number, phase: Phase = "listening") {
+  if (phase === "starting") return copy(lang, "Starting the microphone…", "מפעיל את המיקרופון…");
+  if (phase === "stopping") return copy(lang, "Stopping…", "עוצר…");
   const listening = copy(lang, `Listening in ${NAME[voice].en}.`, `מקשיב ב${NAME[voice].he}.`);
   const base = `${listening} ${stopRule(lang, silenceSec)}`;
   return hint ? `${base} ${speechServiceNote(lang)}` : base;

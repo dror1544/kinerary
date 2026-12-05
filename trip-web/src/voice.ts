@@ -59,6 +59,16 @@ export const HINT_KEY = "kinerary.voice.hint";
 /** A reconnect that throws is tried again this many times in all, this long apart, before the dictation ends quietly. */
 export const RESTART_TRIES = 3;
 export const RESTART_DELAY_MS = 250;
+/**
+ * A session that shows no sign of life (no `start`, `audiostart`, `speechstart` or result) this long after `start()` is not listening, whatever
+ * the button says: it is aborted and tried once more with a fresh instance, and if that is silent too the dictation ends with a note.
+ */
+export const START_WATCHDOG_MS = 3000;
+/** A new session waits for the previous one's `end` (Chrome runs one recognition at a time) at most this long (Chrome has been seen to take a second or more to say `end`), then goes ahead. */
+export const DEFER_MS = 1000;
+
+/** Where a dictation is: nothing; asked for but not yet alive; capturing; or told to stop and waiting for the browser's `end`. */
+export type Phase = "idle" | "starting" | "listening" | "stopping";
 
 // ── what was typed ──────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -228,6 +238,8 @@ export function recognitionErrorText(code: string, lang: Lang): string {
 const startFailed = (lang: Lang) => copy(lang, "Dictation could not start. Try again.", "לא הצלחנו להתחיל להקליט. אפשר לנסות שוב.");
 /** A reconnect the phone refused or could not make: what was heard is kept, and the way on is one tap. Not an error. */
 const pausedText = (lang: Lang) => copy(lang, "Dictation paused. What you said is in the box; tap the microphone to continue.", "ההכתבה הושהתה. מה שאמרתם נשאר בתיבה; לחצו על המיקרופון כדי להמשיך.");
+/** The phone never opened the microphone (twice): not a lit button that does nothing. */
+const notStarted = (lang: Lang) => copy(lang, "The microphone didn't start. Tap the microphone to try again.", "המיקרופון לא הופעל. לחצו על המיקרופון כדי לנסות שוב.");
 const nothingHeard = (lang: Lang) => copy(lang, "Nothing was heard. Check that the microphone is on and close to you, or type instead.", "לא נשמע כלום. בודקים שהמיקרופון פועל וקרוב אליכם, או מקלידים.");
 
 /** The sentence about where the audio goes: shown on first use and in the microphone's title. Not Google by name: it depends on the browser. */
@@ -288,13 +300,22 @@ const errorName = (problem: unknown) => (problem && typeof problem === "object" 
  * listening it reconnects at once, so long dictation works, but a run of sessions that end instantly with nothing heard stops it.
  * Everything is read from refs, so a late `end` after `stop()` (one more final result can arrive first) still sends what was heard.
  *
+ * The button is truthful (`phase`): "starting" from the tap until the session itself shows life (`start`, `audiostart`, `speechstart` or a
+ * result), "listening" only then, "stopping" from a stop until the browser's `end`. A session that shows no life within
+ * `START_WATCHDOG_MS` is aborted and tried once with a fresh instance; if that is silent too the dictation ends with a note, not a lit
+ * button that does nothing. Chrome runs one recognition at a time, so an instance that was told to stop or abort is remembered
+ * (`lingering`) until its own `end` arrives, and a new session waits for it (at most `DEFER_MS`) instead of starting beside it.
+ * A new instance is made for every session, not one reused: a reused instance must still wait for its `end` before `start()`, and its
+ * handlers would have to tell sessions apart by something other than identity; nothing in the model of Chrome in the tests says reuse
+ * is more reliable, so what worked is left as it was.
+ *
  * A reconnect is not a tap: a phone may refuse it (`not-allowed` without a gesture) or throw on it. Then the dictation ends quietly
  * (`notice`, not `error`), keeps what was heard and says to tap the microphone again. A page that goes to the background stops it.
  */
 export function useDictation(options: DictationOptions) {
   const [supported] = useState(() => recognitionCtor() !== null);
   const [blocked] = useState<Unavailable | null>(() => (recognitionCtor() !== null && isIosStandalone() ? "ios-standalone" : null));
-  const [listening, setListening] = useState(false);
+  const [phase, setPhase] = useState<Phase>("idle");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [paused, setPaused] = useState(false); // ended by the phone refusing a reconnect: the microphone must stay, the note points at it
@@ -303,7 +324,10 @@ export function useDictation(options: DictationOptions) {
   const latest = useRef(options);
   latest.current = options;
   const rec = useRef<any>(null);
+  const lingering = useRef<any>(null); // an instance told to stop or abort whose `end` has not arrived: the next session waits for it
+  const deferred = useRef<(() => void) | null>(null); // the session waiting for `lingering` to end
   const active = useRef(false);   // a dictation is in progress (from the tap to `done`)
+  const stopping = useRef(false); // a stop was asked for and the browser has not ended the session yet
   const want = useRef(false);     // the person still means to be listening: reconnect when the browser ends a session
   const base = useRef("");        // what was in the box before this dictation, plus the sessions already finished
   const finals = useRef("");      // final words of the current session
@@ -312,6 +336,7 @@ export function useDictation(options: DictationOptions) {
   const sendAfter = useRef(false);
   const dead = useRef(false);
   const instant = useRef(0);
+  const dogTries = useRef(0);     // watchdog retries since a session last showed life
   const heard = useRef(false);    // words arrived in the current session
   const everHeard = useRef(false); // words arrived at any time in this dictation
   const failed = useRef(false);   // an error was shown for this dictation
@@ -321,9 +346,12 @@ export function useDictation(options: DictationOptions) {
   const safety = useRef<ReturnType<typeof setTimeout> | null>(null);
   const grace = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retry = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dog = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const defer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const clearTimers = () => {
-    for (const timer of [silence, safety, grace, retry]) { if (timer.current) clearTimeout(timer.current); timer.current = null; }
+    for (const timer of [silence, safety, grace, retry, dog, defer]) { if (timer.current) clearTimeout(timer.current); timer.current = null; }
+    deferred.current = null;
   };
   const put = (text: string) => latest.current.setText(text.slice(0, MAX_TEXT));
   const settle = () => { base.current = join(base.current, join(finals.current, interim.current)); finals.current = ""; interim.current = ""; };
@@ -333,12 +361,14 @@ export function useDictation(options: DictationOptions) {
     if (!active.current) return;
     active.current = false;
     want.current = false;
+    stopping.current = false;
     clearTimers();
+    if (rec.current) lingering.current = rec.current; // closed by hand: the browser has not said `end`, so the next session waits for it
     rec.current = null;
     settle();
     logVoice(`dictation over (${why.current})`);
     if (dead.current) return;
-    setListening(false);
+    setPhase("idle");
     setHint(false);
     const text = base.current.trim().slice(0, MAX_TEXT); // the box and the send get the same, clamped, text
     put(text);
@@ -351,34 +381,45 @@ export function useDictation(options: DictationOptions) {
 
   const fail = (message: string) => { want.current = false; failed.current = true; setError(message); };
 
-  /** A reconnect the phone refused or could not make: end quietly, keep what was heard, say to tap again. `r` is the live session, if any. */
-  const pause = (r?: any) => {
+  /** The dictation ends quietly, with what was heard kept, a note and the microphone still drawn: a reconnect the phone refused, or a microphone that never opened. `r` is the live session, if any. */
+  const pause = (r?: any, text: (lang: Lang) => string = pausedText) => {
     want.current = false;
     why.current = "paused";
     logVoice("paused: waiting for a tap on the microphone");
-    setNotice(pausedText(latest.current.uiLang));
+    setNotice(text(latest.current.uiLang));
     if (!dead.current) setPaused(true);
     if (!r) { done(); return; }
     if (!grace.current) grace.current = setTimeout(() => { try { r.abort(); } catch { /* over */ } done(); }, STOP_GRACE_MS);
   };
 
-  /** Stop listening (the microphone pressed again, the silence timer, a send, the dock closing): what was heard is kept. */
+  /**
+   * Stop listening (the microphone pressed again, the silence timer, a send, the dock closing): what was heard is kept. The browser
+   * ends the session in its own time (`end` can take seconds): the button says "stopping" until then, and a second press of the
+   * microphone closes it by hand at once.
+   */
   const finish = (reason = "microphone") => {
     if (!active.current) return;
+    if (stopping.current) {
+      if (reason !== "microphone") return; // already stopping
+      logVoice("stop pressed again: closed by hand");
+      try { rec.current?.abort(); } catch { /* over */ }
+      done();
+      return;
+    }
     why.current = reason;
     logVoice(`stop requested: ${reason}`);
     want.current = false;
     clearTimers();
     const r = rec.current;
     if (!r) { done(); return; }
+    stopping.current = true;
+    setPhase("stopping");
     try { r.stop(); } catch { done(); return; } // a normal stop ends with `end`, which calls done()
     if (active.current) {
       grace.current = setTimeout(() => {
-        const stuck = rec.current;
-        rec.current = null;
         logVoice("stop: the browser never ended the session, closed by hand");
-        try { stuck?.abort(); } catch { /* already over */ }
-        done();
+        try { rec.current?.abort(); } catch { /* already over */ }
+        done(); // remembers the instance that never ended
       }, STOP_GRACE_MS);
     }
   };
@@ -398,6 +439,29 @@ export function useDictation(options: DictationOptions) {
     if (active.current && want.current) armSilence(); // a dictation in progress counts from now by the new rule
   };
 
+  /**
+   * Run `open` now if no earlier session is still ending; otherwise abort that one and run it when its `end` arrives, or after
+   * `DEFER_MS`, whichever is first. (Only a tap needs to start inside the gesture, and a tap starts at once whenever it can.)
+   */
+  const openWhenFree = (open: () => void) => {
+    const old = lingering.current;
+    if (!old) { open(); return; }
+    logVoice("the previous session has not ended: aborted it, waiting for its end");
+    try { old.abort(); } catch { /* over */ }
+    const go = () => {
+      if (defer.current) clearTimeout(defer.current);
+      defer.current = null;
+      deferred.current = null;
+      if (active.current && !dead.current) open();
+    };
+    deferred.current = go;
+    defer.current = setTimeout(() => {
+      logVoice(`the previous session never ended: going ahead after ${DEFER_MS} ms`);
+      lingering.current = null;
+      go();
+    }, DEFER_MS);
+  };
+
   /** Open a recognition session. `reconnect` = the browser ended the last one and the person still means to be listening (not a tap). */
   const session = (reconnect: boolean) => {
     const Ctor = recognitionCtor();
@@ -405,6 +469,7 @@ export function useDictation(options: DictationOptions) {
     const r = new Ctor();
     const tag = `#${(sessions.current += 1)}`;
     const began = Date.now();
+    let live = false; // this session has shown life: it is capturing
     r.lang = RECOGNITION_LANG[lang.current];
     r.continuous = true; // keep listening through pauses
     r.interimResults = true;
@@ -412,11 +477,24 @@ export function useDictation(options: DictationOptions) {
     finals.current = "";
     interim.current = "";
     heard.current = false;
+    /** `start`, `audiostart`, `speechstart` or a result: the browser is really listening. Only now does the button say so. */
+    const alive = () => {
+      if (live || rec.current !== r) return;
+      live = true;
+      if (dog.current) { clearTimeout(dog.current); dog.current = null; }
+      dogTries.current = 0;
+      setPhase((current) => (current === "starting" ? "listening" : current));
+    };
     for (const name of ["start", "audiostart", "speechstart", "speechend", "audioend", "nomatch"]) {
-      r[`on${name}`] = () => { if (rec.current === r) logVoice(`${tag} ${name}`); };
+      r[`on${name}`] = () => {
+        if (rec.current !== r) return;
+        logVoice(`${tag} ${name}`);
+        if (name === "start" || name === "audiostart" || name === "speechstart") alive();
+      };
     }
     r.onresult = (event: any) => {
       if (rec.current !== r) return;
+      alive();
       const finalParts: string[] = [];
       const liveParts: string[] = [];
       for (let i = 0; i < event.results.length; i++) {
@@ -428,15 +506,15 @@ export function useDictation(options: DictationOptions) {
       const finalKept = collapseResults(finalParts);
       const liveKept = collapseResults(liveParts);
       const fin = finalKept.reduce(join, "");
-      const live = liveKept.reduce(join, "");
+      const liveText = liveKept.reduce(join, "");
       const repeated = finalParts.length - finalKept.length + (liveParts.length - liveKept.length);
       logVoice(`${tag} result: ${finalParts.length} final, ${liveParts.length} interim${repeated ? `, ${repeated} repeated collapsed` : ""}`, `result${tag}`);
       finals.current = fin;
-      interim.current = live;
+      interim.current = liveText;
       heard.current = true;
       everHeard.current = true;
       instant.current = 0;
-      put(join(join(base.current, fin), live));
+      put(join(join(base.current, fin), liveText));
       armSilence(); // the silence counts from the last word heard
     };
     r.onerror = (event: any) => {
@@ -451,6 +529,12 @@ export function useDictation(options: DictationOptions) {
       if (!grace.current) grace.current = setTimeout(() => { try { r.abort(); } catch { /* over */ } done(); }, STOP_GRACE_MS);
     };
     r.onend = () => {
+      if (lingering.current === r) { // an instance we had already given up on says it is over: the next session may go
+        lingering.current = null;
+        logVoice(`${tag} ended (it had been aborted)`);
+        deferred.current?.();
+        return;
+      }
       if (rec.current !== r) return; // an old session finishing after a new one began
       rec.current = null;
       settle();
@@ -472,10 +556,30 @@ export function useDictation(options: DictationOptions) {
     rec.current = r;
     logVoice(`${tag} ${reconnect ? "reconnect" : "open"} ${r.lang}`);
     try { r.start(); } catch (problem) { rec.current = null; throw problem; }
+    if (live) return;
+    // The watchdog: a session that never shows life is not listening, whatever the button says.
+    dog.current = setTimeout(() => {
+      dog.current = null;
+      if (rec.current !== r || live || !active.current) return;
+      logVoice(`${tag} watchdog: no start or audiostart in ${START_WATCHDOG_MS / 1000}s, aborted it`);
+      rec.current = null;
+      lingering.current = r;
+      try { r.abort(); } catch { /* over */ }
+      if (dogTries.current < 1 && want.current && !dead.current) {
+        dogTries.current += 1;
+        logVoice("trying once more with a fresh instance");
+        openWhenFree(() => {
+          try { session(reconnect); } catch (problem) { logVoice(`retry failed: ${errorName(problem)}`); pause(undefined, notStarted); }
+        });
+        return;
+      }
+      logVoice("gave up: the microphone did not start");
+      pause(undefined, notStarted);
+    }, START_WATCHDOG_MS);
   };
 
   /** Reconnect after the browser ended a session. A phone that throws on it is tried again, a few times, before the dictation pauses. */
-  const restart = (attempt: number) => {
+  const restart = (attempt: number) => openWhenFree(() => {
     try {
       session(true);
     } catch (problem) {
@@ -484,9 +588,9 @@ export function useDictation(options: DictationOptions) {
       if (again) { retry.current = setTimeout(() => restart(attempt + 1), RESTART_DELAY_MS); return; }
       pause();
     }
-  };
+  });
 
-  /** Called from the tap itself (iOS wants the start inside the gesture): nothing is awaited before `r.start()`. */
+  /** Called from the tap itself (iOS wants the start inside the gesture): nothing is awaited before `r.start()` unless an earlier session is still ending. */
   const start = () => {
     if (!supported || active.current || dead.current) return;
     setError("");
@@ -501,25 +605,39 @@ export function useDictation(options: DictationOptions) {
     lang.current = latest.current.getLang(); // latched for the whole dictation
     want.current = true;
     active.current = true;
+    stopping.current = false;
     sendAfter.current = false;
     instant.current = 0;
+    dogTries.current = 0;
     everHeard.current = false;
     failed.current = false;
     why.current = "browser";
     logVoice(`tap: start, language ${lang.current}`);
+    setPhase("starting"); // asked for; "listening" only when the session shows life
+    const armTimers = () => {
+      armSilence();
+      safety.current = setTimeout(() => finish("safety"), MAX_LISTEN_MS);
+      if (!hintSeen()) { setHint(true); markHintSeen(); }
+    };
+    const couldNotStart = (problem: unknown) => {
+      logVoice(`start failed: ${errorName(problem)}`);
+      failed.current = true;
+      setError(startFailed(latest.current.uiLang));
+      done();
+    };
+    if (lingering.current) {
+      // The last session has not said `end` yet (Chrome runs one at a time): abort it and start when it has, or in a moment.
+      armTimers();
+      openWhenFree(() => { try { session(false); } catch (problem) { couldNotStart(problem); } });
+      return;
+    }
     try {
       session(false);
     } catch (problem) {
-      logVoice(`start failed: ${errorName(problem)}`);
-      want.current = false;
-      active.current = false;
-      setError(startFailed(latest.current.uiLang));
+      couldNotStart(problem);
       return;
     }
-    setListening(true);
-    armSilence();
-    safety.current = setTimeout(() => finish("safety"), MAX_LISTEN_MS);
-    if (!hintSeen()) { setHint(true); markHintSeen(); }
+    armTimers();
   };
 
   /** Send pressed while listening: stop, then send what was heard. false = not listening, so the caller sends as usual. */
@@ -536,12 +654,13 @@ export function useDictation(options: DictationOptions) {
     logVoice("stop: the person typed");
     active.current = false;
     want.current = false;
+    stopping.current = false;
     sendAfter.current = false;
     clearTimers();
     const r = rec.current;
     rec.current = null;
-    try { r?.abort(); } catch { /* over */ }
-    setListening(false);
+    if (r) { lingering.current = r; try { r.abort(); } catch { /* over */ } } // aborted, not yet ended: the next start waits for its `end`
+    setPhase("idle");
     setHint(false);
   };
 
@@ -567,7 +686,7 @@ export function useDictation(options: DictationOptions) {
   }, []); // eslint-disable-line react-hooks/exhaustive-deps -- `finish` reads refs and stable setters only
 
   return {
-    supported, blocked, listening, paused, error, notice, hint, silenceSec, chooseSilence, start,
+    supported, blocked, phase, listening: phase === "listening", paused, error, notice, hint, silenceSec, chooseSilence, start,
     /** `reason` is for the log; a click event passed straight through is ignored. */
     stop: (reason?: unknown) => finish(typeof reason === "string" ? reason : "microphone"),
     stopAndSend, interrupt, clearError: () => { setError(""); setNotice(""); setPaused(false); },

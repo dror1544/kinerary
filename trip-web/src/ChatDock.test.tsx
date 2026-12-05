@@ -750,9 +750,11 @@ describe("dictation in the composer (voice.ts): the microphone inside the messag
     lang = ""; interimResults = false; continuous = false; maxAlternatives = 0;
     onresult: ((event: any) => void) | null = null;
     onerror: ((event: any) => void) | null = null;
+    onstart: (() => void) | null = null; onaudiostart: (() => void) | null = null;
     onend: (() => void) | null = null;
     results: any[] = [];
-    start = vi.fn(() => { FakeRecognition.sessions.push(this); });
+    static announce = true;
+    start = vi.fn(() => { FakeRecognition.sessions.push(this); if (FakeRecognition.announce) { this.onstart?.(); this.onaudiostart?.(); } });
     abort = vi.fn();
     stop = vi.fn(() => { this.onend?.(); });
     hear(text: string, final: boolean) {
@@ -767,7 +769,7 @@ describe("dictation in the composer (voice.ts): the microphone inside the messag
   const dock = () => screen.getByRole("dialog", { name: /^(Trip chat|צ'אט הטיול)$/ });
   const openDock = async () => { fireEvent.click(await screen.findByRole("button", { name: /^(Trip chat|צ'אט הטיול)/ })); return dock(); };
   const field = () => within(dock()).getByRole("textbox", { name: /^(Message|הודעה)$/ });
-  const MIC_NAME = /^(Dictate a message|הכתבת הודעה|Stop dictating|עצירת ההכתבה)$/;
+  const MIC_NAME = /^(Dictate a message|הכתבת הודעה|Stop dictating|עצירת ההכתבה|Starting the microphone…|מפעיל את המיקרופון…|Stopping dictation…|עוצר את ההכתבה…)$/;
   const mic = () => within(dock()).getByRole("button", { name: MIC_NAME });
   const noMic = () => within(dock()).queryByRole("button", { name: MIC_NAME });
   const gear = () => within(dock()).getByRole("button", { name: /^(Chat settings|הגדרות הצ'אט)$/ });
@@ -778,7 +780,7 @@ describe("dictation in the composer (voice.ts): the microphone inside the messag
   /** The language a dictation started now would listen in: tap, read, tap again. Needs an empty box. */
   const langNow = () => { fireEvent.click(mic()); const lang = session().lang; fireEvent.click(mic()); return lang; };
 
-  beforeEach(() => { FakeRecognition.sessions = []; (window as any).SpeechRecognition = FakeRecognition; clearVoiceLog(); });
+  beforeEach(() => { FakeRecognition.sessions = []; FakeRecognition.announce = true; (window as any).SpeechRecognition = FakeRecognition; clearVoiceLog(); });
   afterEach(() => {
     delete (window as any).SpeechRecognition; delete (navigator as any).keyboard;
     vi.unstubAllGlobals(); Reflect.deleteProperty(navigator, "standalone");
@@ -1162,6 +1164,30 @@ describe("dictation in the composer (voice.ts): the microphone inside the messag
     expect(mic()).toHaveAccessibleName("Dictate a message");
     expect(field()).not.toHaveFocus();
     expect(within(dock()).queryByText(/Nothing was heard/)).toBeNull();
+  });
+
+  it("the microphone is lit only when the browser's session is alive: 'starting' (not red, said in the status line) until start/audiostart; a silent phone ends with a note and the microphone back", async () => {
+    FakeRecognition.announce = false;
+    chatServer({ rows: [] });
+    renderTrip();
+    await openDock();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(mic());
+    expect(mic()).toHaveAccessibleName("Starting the microphone…");
+    expect(mic()).not.toHaveClass("is-listening");
+    expect(mic()).toHaveClass("is-waiting");
+    expect(within(dock()).getByRole("status")).toHaveTextContent("Starting the microphone…");
+    act(() => { session().onaudiostart?.(); });
+    expect(mic()).toHaveAccessibleName("Stop dictating");
+    expect(mic()).toHaveClass("is-listening");
+    fireEvent.click(mic());
+    expect(mic()).toHaveAccessibleName("Dictate a message");
+    // the second dictation: the phone says nothing at all
+    fireEvent.click(mic());
+    act(() => { vi.advanceTimersByTime(3_100 + 1_100 + 3_100); });
+    expect(mic()).toHaveAccessibleName("Dictate a message");
+    expect(within(dock()).getByRole("status")).toHaveTextContent("The microphone didn't start. Tap the microphone to try again.");
+    expect(within(dock()).queryByRole("alert")).toBeNull();
   });
 
   it("Escape closes the settings panel first, and the chat on the next press", async () => {

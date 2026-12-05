@@ -1768,6 +1768,8 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 /* Dictation (voice.ts): the microphone sits inside the message box at its end; red while listening, dimmed where dictation cannot work. */
 .video-layout .chat-mic { position: absolute; inset-block-end: 5px; inset-inline-end: 5px; display: grid; place-items: center; width: 38px; height: 38px; border: 0; border-radius: 50%; color: var(--chat-deep); background: rgba(14, 143, 134, .1); cursor: pointer; }
 .video-layout .chat-mic.is-unavailable { opacity: .5; cursor: help; }
+/* Asked for but not yet alive (or told to stop and waiting for the browser): neither lit nor pulsing, so it never claims to be listening. */
+.video-layout .chat-mic.is-waiting { color: var(--kit-ink-soft); background: rgba(16, 38, 58, .08); }
 /* The box's direction follows its text (dir="auto"), so the microphone goes to where THAT text ends: English typed on a Hebrew page ends at
    the right, Hebrew on an English page ends at the left. Without :has/:dir support it stays at the end of the page's direction. */
 .video-layout .chat-input-wrap:has(.chat-input:dir(ltr)) { direction: ltr; }

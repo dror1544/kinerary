@@ -10,7 +10,7 @@ import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ComponentProps } from "react";
 import {
-  DEFAULT_SILENCE_SEC, HINT_KEY, INSTANT_MS, LANG_CHOICE_KEY, LANG_KEY, MAX_LISTEN_MS, MAX_TEXT, RESTART_DELAY_MS, RESTART_TRIES, SILENCE_KEY, SILENCE_OPTIONS,
+  DEFAULT_SILENCE_SEC, DEFER_MS, HINT_KEY, INSTANT_MS, START_WATCHDOG_MS, LANG_CHOICE_KEY, LANG_KEY, MAX_LISTEN_MS, MAX_TEXT, RESTART_DELAY_MS, RESTART_TRIES, SILENCE_KEY, SILENCE_OPTIONS,
   STOP_GRACE_MS, collapseResults, dictationUnavailableText, isIosStandalone, layoutLang, readSilence, recognitionErrorText, scriptOf, useDictation, useVoiceLang,
   type Lang,
 } from "./voice";
@@ -31,7 +31,7 @@ class FakeRecognition {
   onstart: (() => void) | null = null; onaudiostart: (() => void) | null = null; onspeechstart: (() => void) | null = null;
   onend: (() => void) | null = null;
   results: any[] = [];
-  start = vi.fn(() => { FakeRecognition.sessions.push(this); });
+  start = vi.fn(() => { FakeRecognition.sessions.push(this); this.opened(); });
   abort = vi.fn();
   stop = vi.fn(() => {
     if (FakeRecognition.stopMode === "sync") this.onend?.();
@@ -45,6 +45,9 @@ class FakeRecognition {
     this.onresult?.({ results: this.results, resultIndex: this.results.length - 1 });
   }
   endByBrowser() { this.onend?.(); }
+  /** What Chrome does a moment after `start()`: the session begins and the microphone opens. A model of a phone that stays silent turns this off. */
+  static announce = true;
+  opened() { if (FakeRecognition.announce) { this.onstart?.(); this.onaudiostart?.(); } }
 }
 const current = () => FakeRecognition.sessions[FakeRecognition.sessions.length - 1]!;
 
@@ -58,6 +61,7 @@ beforeEach(() => {
   FakeRecognition.sessions = [];
   FakeRecognition.stopMode = "sync";
   FakeRecognition.lateFinal = null;
+  FakeRecognition.announce = true;
   clearVoiceLog();
   (window as any).SpeechRecognition = FakeRecognition;
   localStorage.clear();
@@ -228,7 +232,7 @@ describe("the language chosen for the next dictation", () => {
 });
 
 describe("the labels", () => {
-  const draw = (lang: Lang, listening = false) => render(<MicButton lang={lang} listening={listening} silenceSec={10} onMic={() => {}} />);
+  const draw = (lang: Lang, listening = false) => render(<MicButton lang={lang} phase={listening ? "listening" : "idle"} silenceSec={10} onMic={() => {}} />);
   const settings = (lang: Lang, props: Partial<ComponentProps<typeof VoiceSettings>> = {}) => render(
     <VoiceSettings lang={lang} silenceSec={10} onChangeSilence={() => {}} choice="auto" detected="he" onChooseLang={() => {}} unavailable={null} {...props} />);
 
@@ -287,7 +291,7 @@ describe("the labels", () => {
   });
 
   it("a microphone that cannot work here stays on the line, says why on a tap (not by being silent), and is marked unavailable", () => {
-    render(<MicButton lang="en" listening={false} silenceSec={10} unavailable="ios-standalone" onMic={() => {}} />);
+    render(<MicButton lang="en" phase="idle" silenceSec={10} unavailable="ios-standalone" onMic={() => {}} />);
     const mic = screen.getByRole("button", { name: "Dictate a message" });
     expect(mic).toHaveAttribute("aria-disabled", "true");
     expect(mic).toHaveClass("is-unavailable");
@@ -337,8 +341,8 @@ function Box({ onSend = vi.fn(), initial = "", ui = "en", site = ui }: { onSend?
       <textarea aria-label="Message" value={value}
         onChange={(event) => { dictation.interrupt(); voice.noteTyped((event.nativeEvent as InputEvent).data); setValue(event.target.value); }} />
       {dictation.supported
-        ? <MicButton lang={ui} listening={dictation.listening} silenceSec={dictation.silenceSec} unavailable={dictation.blocked}
-          onMic={dictation.listening ? dictation.stop : dictation.start} />
+        ? <MicButton lang={ui} phase={dictation.phase} silenceSec={dictation.silenceSec} unavailable={dictation.blocked}
+          onMic={dictation.phase !== "idle" ? dictation.stop : dictation.start} />
         : null}
       {/* stands in for the gear in the dock's header (chat-settings.tsx) */}
       <button type="button" aria-label="Dictation settings" aria-expanded={settings} onClick={() => setSettings(!settings)} />
@@ -351,7 +355,7 @@ function Box({ onSend = vi.fn(), initial = "", ui = "en", site = ui }: { onSend?
       <p data-testid="voice-lang">{voice.lang}</p>
       {dictation.error ? <p role="alert">{dictation.error}</p> : null}
       {dictation.notice ? <p data-testid="notice">{dictation.notice}</p> : null}
-      {dictation.listening ? <p role="status">{voiceStatus(ui, voice.lang, dictation.hint, dictation.silenceSec)}</p> : null}
+      {dictation.phase !== "idle" ? <p role="status">{voiceStatus(ui, voice.lang, dictation.hint, dictation.silenceSec, dictation.phase)}</p> : null}
     </>
   );
 }
@@ -858,7 +862,7 @@ describe("a reconnect is not a tap", () => {
     vi.useFakeTimers();
     let starts = 0;
     class FlakyRestart extends FakeRecognition {
-      start = vi.fn(() => { starts += 1; if (starts > 1) throw new DOMException("not ready", "InvalidStateError"); FakeRecognition.sessions.push(this); });
+      start = vi.fn(() => { starts += 1; if (starts > 1) throw new DOMException("not ready", "InvalidStateError"); FakeRecognition.sessions.push(this); this.opened(); });
     }
     (window as any).SpeechRecognition = FlakyRestart;
     render(<Box />);
@@ -883,7 +887,7 @@ describe("a reconnect is not a tap", () => {
     vi.useFakeTimers();
     let starts = 0;
     class OnceFlaky extends FakeRecognition {
-      start = vi.fn(() => { starts += 1; if (starts === 2) throw new DOMException("not ready", "InvalidStateError"); FakeRecognition.sessions.push(this); });
+      start = vi.fn(() => { starts += 1; if (starts === 2) throw new DOMException("not ready", "InvalidStateError"); FakeRecognition.sessions.push(this); this.opened(); });
     }
     (window as any).SpeechRecognition = OnceFlaky;
     render(<Box />);
@@ -902,7 +906,7 @@ describe("a reconnect is not a tap", () => {
     vi.useFakeTimers();
     let starts = 0;
     class AlwaysFlaky extends FakeRecognition {
-      start = vi.fn(() => { starts += 1; if (starts > 1) throw new DOMException("not ready", "InvalidStateError"); FakeRecognition.sessions.push(this); });
+      start = vi.fn(() => { starts += 1; if (starts > 1) throw new DOMException("not ready", "InvalidStateError"); FakeRecognition.sessions.push(this); this.opened(); });
     }
     (window as any).SpeechRecognition = AlwaysFlaky;
     render(<Box />);
@@ -1063,5 +1067,262 @@ describe("error texts for the codes a phone sends", () => {
       expect(recognitionErrorText(code, "he")).toMatch(/[\u0590-\u05FF]/);
     }
     for (const code of ["no-speech", "aborted"]) expect(recognitionErrorText(code, "en")).toBe("");
+  });
+});
+
+// ── the second dictation (owner, 2026-12-05: "it dictated once, and the second time it didn't work although the microphone looked active") ──
+
+describe("the second dictation: a button that tells the truth, and a browser that runs one recognition at a time", () => {
+  /**
+   * Chrome as the owner's phone seems to behave: one recognition at a time, and a session that is told to stop or abort ends LATER
+   * (`endDelay`). An instance started while another is still running gets no `start`, no results and no `end`: it is silent.
+   */
+  class ChromeLike extends FakeRecognition {
+    static running: ChromeLike | null = null;
+    static endDelay = 2000;
+    silent = false;
+    start = vi.fn(() => {
+      FakeRecognition.sessions.push(this);
+      if (ChromeLike.running && ChromeLike.running !== this) { this.silent = true; return; }
+      ChromeLike.running = this;
+      this.opened();
+    });
+    closeLater = () => setTimeout(() => { if (ChromeLike.running === this) ChromeLike.running = null; this.onend?.(); }, ChromeLike.endDelay);
+    stop = vi.fn(() => { this.closeLater(); });
+    abort = vi.fn(() => { this.closeLater(); });
+  }
+  beforeEach(() => { ChromeLike.running = null; ChromeLike.endDelay = 2000; vi.useFakeTimers(); });
+  const micBtn = () => screen.getAllByRole("button").find((button) => button.hasAttribute("aria-pressed"))!;
+  const label = () => micBtn().getAttribute("aria-label");
+  const tick = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
+  const logText = () => voiceLog().map((line) => line.text).join("\n");
+
+  it("normal path: dictate, stop, dictate again; the button is lit only once the session has shown life", () => {
+    FakeRecognition.announce = false; // the browser has not said `start` yet
+    render(<Box />);
+    fireEvent.click(micBtn());
+    expect(label()).toBe("Starting the microphone…");
+    expect(micBtn()).not.toHaveClass("is-listening"); // not lit
+    expect(screen.getByRole("status")).toHaveTextContent("Starting the microphone…");
+    act(() => { current().onstart?.(); }); // the browser's own `start`
+    expect(label()).toBe("Stop dictating");
+    expect(micBtn()).toHaveClass("is-listening");
+    act(() => current().hear("one", true));
+    fireEvent.click(micBtn()); // sync stop in this fake
+    expect(label()).toBe("Dictate a message");
+    expect(value()).toBe("one");
+    fireEvent.click(micBtn());
+    expect(label()).toBe("Starting the microphone…");
+    act(() => { current().onaudiostart?.(); });
+    act(() => current().hear("two", true));
+    expect(value()).toBe("one two");
+    expect(FakeRecognition.sessions).toHaveLength(2);
+  });
+
+  it("a first word (a result) also proves the session is alive, and so does speechstart", () => {
+    FakeRecognition.announce = false;
+    render(<Box />);
+    fireEvent.click(micBtn());
+    expect(label()).toBe("Starting the microphone…");
+    act(() => current().hear("hi", false));
+    expect(label()).toBe("Stop dictating");
+    fireEvent.click(micBtn());
+    fireEvent.click(micBtn());
+    expect(label()).toBe("Starting the microphone…");
+    act(() => { current().onspeechstart?.(); });
+    expect(label()).toBe("Stop dictating");
+  });
+
+  it("(a) a session that ends 2 seconds after stop(): the button says 'stopping' until then, and the second dictation then works", () => {
+    (window as any).SpeechRecognition = ChromeLike;
+    render(<Box />);
+    fireEvent.click(micBtn());
+    act(() => current().hear("one", true));
+    fireEvent.click(micBtn());
+    expect(label()).toBe("Stopping dictation…"); // not lit, not "listening": the browser has not ended it
+    expect(micBtn()).not.toHaveClass("is-listening");
+    tick(2100);
+    expect(label()).toBe("Dictate a message");
+    expect(value()).toBe("one");
+    fireEvent.click(micBtn());
+    expect(label()).toBe("Stop dictating");
+    act(() => current().hear("two", true));
+    expect(value()).toBe("one two");
+    expect(logText()).not.toMatch(/watchdog/);
+  });
+
+  it("(a) the same through the silence stop (the way the owner's first dictation ended)", () => {
+    (window as any).SpeechRecognition = ChromeLike;
+    render(<Box />);
+    fireEvent.click(micBtn());
+    act(() => current().hear("one", true));
+    tick(SILENCE_MS + 100); // the silence stop: stop() and the browser takes its time
+    expect(label()).toBe("Stopping dictation…");
+    tick(2100);
+    expect(label()).toBe("Dictate a message");
+    fireEvent.click(micBtn());
+    act(() => current().hear("two", true));
+    expect(value()).toBe("one two");
+  });
+
+  it("(b) pressing the microphone again while it is stopping closes it by hand; the next start waits for the old session, and a silent new instance is caught by the watchdog and replaced", () => {
+    (window as any).SpeechRecognition = ChromeLike;
+    render(<Box />);
+    fireEvent.click(micBtn());
+    act(() => current().hear("one", true));
+    fireEvent.click(micBtn()); // stopping...
+    expect(label()).toBe("Stopping dictation…");
+    fireEvent.click(micBtn()); // ...and pressed again: closed by hand
+    expect(label()).toBe("Dictate a message");
+    expect(value()).toBe("one");
+    expect(logText()).toMatch(/stop pressed again: closed by hand/);
+    fireEvent.click(micBtn()); // the old session has not ended in the browser: this is the second dictation
+    expect(label()).toBe("Starting the microphone…");
+    expect(FakeRecognition.sessions).toHaveLength(1); // nothing new is opened beside the old one yet
+    expect(logText()).toMatch(/the previous session has not ended: aborted it, waiting for its end/);
+    tick(DEFER_MS + 50);
+    // it went ahead while Chrome was still busy: the new instance is silent, and the button must not claim otherwise
+    expect(FakeRecognition.sessions).toHaveLength(2);
+    expect((current() as ChromeLike).silent).toBe(true);
+    expect(label()).toBe("Starting the microphone…");
+    tick(START_WATCHDOG_MS + 100);
+    expect(logText()).toMatch(/#2 watchdog: no start or audiostart in 3s, aborted it/);
+    expect(logText()).toMatch(/trying once more with a fresh instance/);
+    tick(ChromeLike.endDelay + 200);
+    expect(FakeRecognition.sessions.length).toBeGreaterThanOrEqual(3);
+    expect((current() as ChromeLike).silent).toBe(false);
+    expect(label()).toBe("Stop dictating"); // the fresh instance is alive
+    act(() => current().hear("two", true));
+    expect(value()).toBe("one two");
+  });
+
+  it("(b) typing while listening (interrupt) aborts the session; a dictation started right after waits for its end instead of starting beside it", () => {
+    (window as any).SpeechRecognition = ChromeLike;
+    ChromeLike.endDelay = 600;
+    render(<Box />);
+    fireEvent.click(micBtn());
+    act(() => current().hear("one", true));
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "x" } }); // the person types: interrupt()
+    expect(label()).toBe("Dictate a message");
+    fireEvent.click(micBtn());
+    expect(label()).toBe("Starting the microphone…");
+    expect(FakeRecognition.sessions).toHaveLength(1);
+    tick(700); // the old session's `end` arrives: the new one starts at once
+    expect(FakeRecognition.sessions).toHaveLength(2);
+    expect((current() as ChromeLike).silent).toBe(false);
+    expect(label()).toBe("Stop dictating");
+    act(() => current().hear("two", true));
+    expect(value()).toBe("x two");
+    expect(logText()).toMatch(/#1 ended \(it had been aborted\)/);
+  });
+
+  it("(c) a session that never fires start or audiostart: not lit; after 3 s it is aborted and retried once with a fresh instance; if that is silent too the dictation ends with a note and the microphone is back", () => {
+    FakeRecognition.announce = false;
+    render(<Box initial="typed " />);
+    fireEvent.click(micBtn());
+    expect(label()).toBe("Starting the microphone…");
+    tick(START_WATCHDOG_MS - 100);
+    expect(FakeRecognition.sessions).toHaveLength(1);
+    expect(label()).toBe("Starting the microphone…");
+    tick(200);
+    expect(FakeRecognition.sessions[0]!.abort).toHaveBeenCalled();
+    expect(label()).toBe("Starting the microphone…"); // still not lit while the retry waits for the aborted one
+    tick(DEFER_MS + 50);
+    expect(FakeRecognition.sessions).toHaveLength(2); // a fresh instance
+    expect(label()).toBe("Starting the microphone…");
+    tick(START_WATCHDOG_MS + 100);
+    expect(FakeRecognition.sessions).toHaveLength(2); // once, not forever
+    expect(label()).toBe("Dictate a message");
+    expect(screen.getByTestId("notice")).toHaveTextContent("The microphone didn't start. Tap the microphone to try again.");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(value()).toBe("typed");
+    const lines = logText();
+    expect(lines).toMatch(/#1 open en-US/);
+    expect(lines).toMatch(/#1 watchdog: no start or audiostart in 3s, aborted it/);
+    expect(lines).toMatch(/trying once more with a fresh instance/);
+    expect(lines).toMatch(/#2 open en-US/);
+    expect(lines).toMatch(/#2 watchdog/);
+    expect(lines).toMatch(/gave up: the microphone did not start/);
+    // and the next tap, with a phone that now answers, is a clean start
+    FakeRecognition.announce = true;
+    fireEvent.click(micBtn()); // (the aborted second instance has not said `end`: the start waits a moment for it, and says so)
+    expect(label()).toBe("Starting the microphone…");
+    tick(DEFER_MS + 50);
+    expect(label()).toBe("Stop dictating");
+    act(() => current().hear("fine", true));
+    expect(value()).toBe("typed fine");
+  });
+
+  it("(c) the retry that works: the first instance is silent, the fresh one is alive; no note", () => {
+    FakeRecognition.announce = false;
+    render(<Box />);
+    fireEvent.click(micBtn());
+    tick(START_WATCHDOG_MS + 100);
+    FakeRecognition.announce = true; // the phone has let go of the microphone by now
+    tick(DEFER_MS + 100);
+    expect(FakeRecognition.sessions.length).toBeGreaterThanOrEqual(2);
+    expect(label()).toBe("Stop dictating");
+    act(() => current().hear("made it", true));
+    expect(value()).toBe("made it");
+    expect(screen.queryByTestId("notice")).toBeNull();
+  });
+
+  it("(c) Hebrew: the 'did not start' note and the starting label are Hebrew", () => {
+    FakeRecognition.announce = false;
+    render(<Box ui="he" site="he" />);
+    fireEvent.click(micBtn());
+    expect(label()).toBe("מפעיל את המיקרופון…");
+    tick(2 * START_WATCHDOG_MS + DEFER_MS + 400);
+    expect(screen.getByTestId("notice")).toHaveTextContent("המיקרופון לא הופעל. לחצו על המיקרופון כדי לנסות שוב.");
+  });
+
+  it("a browser that never answers stop() does not leave the dictation stuck: after the grace period the next tap starts (once the old session ends, or a moment later)", () => {
+    FakeRecognition.stopMode = "never";
+    render(<Box />);
+    fireEvent.click(micBtn());
+    act(() => current().hear("one", true));
+    fireEvent.click(micBtn());
+    expect(label()).toBe("Stopping dictation…");
+    tick(STOP_GRACE_MS + 100);
+    expect(label()).toBe("Dictate a message"); // `active` did not stay true
+    expect(value()).toBe("one");
+    fireEvent.click(micBtn());
+    expect(label()).toBe("Starting the microphone…");
+    tick(DEFER_MS + 100);
+    expect(FakeRecognition.sessions).toHaveLength(2);
+    expect(label()).toBe("Stop dictating");
+    act(() => current().hear("two", true));
+    expect(value()).toBe("one two");
+    expect(logText()).toMatch(/the browser never ended the session, closed by hand/);
+    expect(logText()).toMatch(/the previous session never ended: going ahead after \d+ ms|ended \(it had been aborted\)/);
+  });
+
+  it("a stop while it is still starting (never alive) ends cleanly, and the next start is clean", () => {
+    FakeRecognition.announce = false;
+    render(<Box />);
+    fireEvent.click(micBtn());
+    fireEvent.click(micBtn()); // the person cancels
+    expect(label()).toBe("Dictate a message");
+    expect(screen.queryByTestId("notice")).toBeNull(); // a cancel is not "nothing was heard"
+    FakeRecognition.announce = true;
+    fireEvent.click(micBtn());
+    expect(label()).toBe("Stop dictating");
+    tick(START_WATCHDOG_MS + 100);
+    expect(label()).toBe("Stop dictating"); // the first attempt's watchdog does not touch the second
+    expect(logText()).not.toMatch(/watchdog/);
+  });
+
+  it("the log of a failing second attempt says what the phone did: tap, open, the watchdog, the retry", () => {
+    FakeRecognition.announce = false;
+    render(<Box />);
+    fireEvent.click(micBtn());
+    tick(START_WATCHDOG_MS + DEFER_MS + 100);
+    const order = voiceLog().map((line) => line.text);
+    const at = (pattern: RegExp) => order.findIndex((line) => pattern.test(line));
+    expect(at(/^tap: start/)).toBeGreaterThanOrEqual(0);
+    expect(at(/#1 open/)).toBeGreaterThan(at(/^tap: start/));
+    expect(at(/#1 watchdog/)).toBeGreaterThan(at(/#1 open/));
+    expect(at(/trying once more/)).toBeGreaterThan(at(/#1 watchdog/));
+    expect(at(/#2 open/)).toBeGreaterThan(at(/trying once more/));
   });
 });
