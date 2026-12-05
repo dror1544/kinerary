@@ -8,6 +8,11 @@
 //   npm run owner -- set-password --username <name>   the new password is read from STDIN, never from an argument; ends its sessions and keys
 //   npm run owner -- unlock --username <name>    ends a lockout now (five wrong attempts lock an account for 15 minutes)
 //   npm run owner -- reset-2fa --username <name>  lost the authenticator AND every recovery code: enrol again at the next sign-in
+//   npm run owner -- price-set --provider <runner> --model <id> --input <usd> --output <usd> [--from <YYYY-MM-DD>]
+//        dollars per MILLION tokens. A change adds a dated row (default: from now) and never edits an earlier one, so past cost does
+//        not move; a model with no price shows its cost as unknown, not zero. `provider` is the runner kind the ledger records
+//        (claude, codex, openrouter, hermes).
+//   npm run owner -- price-list                   every price row, newest first per model
 //
 // THE PASSWORD NEVER APPEARS in an argument (a process list and a shell history show those), in the output, or in the audit row. Pipe it
 // in, or type it at the prompt (not echoed):
@@ -31,6 +36,7 @@ import { pathToFileURL } from "node:url";
 import { loadArchitectureProfile } from "./config.js";
 import { createDatabasePool } from "./database.js";
 import { resolveSecretRef } from "./secrets.js";
+import { insertPrice, listPrices, parsePriceInput } from "./usage-ledger.js";
 import {
   createOwnerAccount, listOwners, normaliseUsername, OWNER_PASSWORD_MIN_LENGTH, recordOwnerAudit, resetSecondFactor, setOwnerDisabled, setOwnerPassword, unlockOwner,
 } from "./owner-auth.js";
@@ -42,6 +48,8 @@ const USAGE = [
   "       owner disable|enable --username <name>",
   "       owner reset-2fa --username <name>",
   "       owner unlock --username <name>",
+  "       owner price-set --provider <runner> --model <id> --input <usd per million> --output <usd per million> [--from <YYYY-MM-DD>]",
+  "       owner price-list",
 ].join("\n");
 
 function parseFlags(argv: string[]): Map<string, string> {
@@ -94,9 +102,34 @@ export async function runOwnerCli(argv: string[], io: { out: (text: string) => v
 }): Promise<number> {
   const [command, ...rest] = argv;
   const flags = parseFlags(rest);
-  if (!command || !["create", "set-password", "list", "disable", "enable", "reset-2fa", "unlock"].includes(command)) { io.err(`${USAGE}\n`); return 2; }
+  if (!command || !["create", "set-password", "list", "disable", "enable", "reset-2fa", "unlock", "price-set", "price-list"].includes(command)) { io.err(`${USAGE}\n`); return 2; }
   const username = flags.get("username") ?? "";
-  if (command !== "list" && !normaliseUsername(username)) {
+  const isPriceCommand = command === "price-set" || command === "price-list";
+  if (command === "price-set") {
+    const parsed = parsePriceInput({ provider: flags.get("provider"), model: flags.get("model"), input: flags.get("input"), output: flags.get("output"), from: flags.get("from") }, new Date());
+    if (!parsed.ok) { io.err(`refused (${parsed.error}); nothing was changed. Prices are plain decimals (at most six places), dollars per million tokens.\n`); return 2; }
+    const pool = createDatabasePool(await resolveDatabaseUrl(flags));
+    try {
+      if (!(await insertPrice(pool, parsed, "operator:cli"))) { io.err("a price for that provider and model already starts at that instant; nothing was changed. Use a later --from.\n"); return 1; }
+      await recordOwnerAudit(pool, "owner.price_set", { ownerId: null, operator: true }, `${parsed.provider}/${parsed.model}`, { effectiveFrom: parsed.effectiveFrom.toISOString() });
+      io.out(`price set: ${parsed.provider}/${parsed.model} input ${parsed.input} output ${parsed.output} USD per million tokens, from ${parsed.effectiveFrom.toISOString()}.\n`);
+      return 0;
+    } finally {
+      await pool.end();
+    }
+  }
+  if (command === "price-list") {
+    const pool = createDatabasePool(await resolveDatabaseUrl(flags));
+    try {
+      const prices = await listPrices(pool);
+      if (prices.length === 0) io.out("no prices set: every model's cost shows as unknown. Set one: owner price-set --provider <runner> --model <id> --input <usd> --output <usd>\n");
+      for (const p of prices) io.out(`${p.provider}/${p.model}  input ${p.inputUsdPerMillion}  output ${p.outputUsdPerMillion}  from ${p.effectiveFrom}  by ${p.setBy}\n`);
+      return 0;
+    } finally {
+      await pool.end();
+    }
+  }
+  if (command !== "list" && !isPriceCommand && !normaliseUsername(username)) {
     io.err("--username must be 3-64 characters: lower-case letters, digits, dot, dash or underscore, starting with a letter or digit.\n");
     return 2;
   }

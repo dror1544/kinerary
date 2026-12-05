@@ -39,6 +39,23 @@ export interface OwnerTripSummary {
 }
 export interface OwnerKey { id: string; name: string; scope: "read" | "act"; prefix: string; createdAt: string; lastUsedAt: string | null; revokedAt: string | null }
 
+export type OwnerUsageGroup = "trip" | "service" | "user" | "model" | "day";
+export interface OwnerUsageMeasures {
+  calls: number; okCalls: number; fallbackCalls: number; inputTokens: number; outputTokens: number; totalTokens: number;
+  noTokenCalls: number;
+  /** An exact decimal string in dollars, or null when no call of the group could be priced: the page says "unknown", never 0. */
+  costUsd: string | null;
+  unpricedCalls: number;
+}
+export interface OwnerUsageRow extends OwnerUsageMeasures { key: string | null; label: string | null }
+export interface OwnerUsageReport {
+  by: OwnerUsageGroup; range: { from: string; to: string }; filters: { trip: string | null; user: string | null; service: string | null };
+  totals: OwnerUsageMeasures; rows: OwnerUsageRow[]; truncated: boolean;
+  unpricedModels: Array<{ provider: string | null; model: string | null; calls: number }>;
+  firstRecordedAt: string | null;
+}
+export interface OwnerPrice { provider: string; model: string; effectiveFrom: string; inputUsdPerMillion: string; outputUsdPerMillion: string; setBy: string }
+
 export const ownerApi = {
   session: () => call<{ owner: OwnerIdentity; via: string }>("GET", "/v1/owner/session"),
   login: (input: { username: string; password: string; code?: string; recoveryCode?: string }) => call<{ owner: OwnerIdentity }>("POST", "/v1/owner/auth/login", input),
@@ -48,6 +65,13 @@ export const ownerApi = {
   accounts: () => call<{ accounts: OwnerAccountSummary[] }>("GET", "/v1/owner/accounts?limit=500"),
   account: (id: string) => call<OwnerAccountSummary & { trips: OwnerAccountTrip[] }>("GET", `/v1/owner/accounts/${encodeURIComponent(id)}`),
   trips: () => call<{ trips: OwnerTripSummary[] }>("GET", "/v1/owner/trips?limit=500"),
+  usage: (input: { by: OwnerUsageGroup; from: string; to: string; trip?: string | null; user?: string | null }) => {
+    const query = new URLSearchParams({ by: input.by, from: input.from, to: input.to });
+    if (input.trip) query.set("trip", input.trip);
+    if (input.user) query.set("user", input.user);
+    return call<OwnerUsageReport>("GET", `/v1/owner/usage?${query.toString()}`);
+  },
+  prices: () => call<{ prices: OwnerPrice[] }>("GET", "/v1/owner/prices"),
   keys: () => call<{ keys: OwnerKey[] }>("GET", "/v1/owner/keys"),
   createKey: (input: { name: string; scope: "read" | "act" }) => call<{ key: OwnerKey; secret: string }>("POST", "/v1/owner/keys", input),
   revokeKey: (id: string) => call<{ ok: true }>("DELETE", `/v1/owner/keys/${encodeURIComponent(id)}`),
@@ -60,6 +84,7 @@ export function describeOwnerError(error: unknown): string {
     case "OWNER_LOCKED": return "Too many attempts. This account is locked for 15 minutes.";
     case "RATE_LIMITED": return "Too many attempts from this address. Wait a minute and try again.";
     case "ENROLMENT_NOT_STARTED": return "Start again from the first step.";
+    case "INVALID_DATE": case "INVALID_RANGE": return "Pick a valid period (at most 400 days, the first day not after the last).";
     case "ORIGIN_INVALID": case "CSRF_INVALID": return "The page was out of date. Reload it and try again.";
     default: return "The request could not be completed.";
   }

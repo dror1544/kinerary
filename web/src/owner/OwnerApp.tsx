@@ -5,7 +5,7 @@ import kineraryLogo from "../assets/brand/logo.svg";
 import NotFoundPage from "../pages/NotFoundPage";
 import {
   describeOwnerError, OwnerApiError, ownerApi,
-  type OwnerAccountSummary, type OwnerKey, type OwnerTripSummary,
+  type OwnerAccountSummary, type OwnerKey, type OwnerTripSummary, type OwnerUsageGroup, type OwnerUsageMeasures,
 } from "./owner-api";
 import { QrCode } from "./QrCode";
 
@@ -38,6 +38,7 @@ export default function OwnerApp() {
         <Route path="accounts" element={<Protected owner={owner}><AccountsPage /></Protected>} />
         <Route path="accounts/:id" element={<Protected owner={owner}><AccountPage /></Protected>} />
         <Route path="trips" element={<Protected owner={owner}><TripsPage /></Protected>} />
+        <Route path="cost" element={<Protected owner={owner}><CostPage /></Protected>} />
         <Route path="keys" element={<Protected owner={owner}><KeysPage /></Protected>} />
         <Route path="*" element={<Navigate to={owner ? "/owner/accounts" : "/owner/login"} replace />} />
       </Routes>
@@ -63,6 +64,7 @@ function Protected({ owner, children }: { owner: { id: string; username: string 
         <nav className="dashboard-nav" aria-label="Owner">
           <NavLink to="/owner/accounts">Accounts</NavLink>
           <NavLink to="/owner/trips">Trips</NavLink>
+          <NavLink to="/owner/cost">Cost</NavLink>
           <NavLink to="/owner/keys">API keys</NavLink>
           <span>{owner.username}</span>
           <button className="text-button" onClick={() => void signOut()}>Sign out</button>
@@ -301,6 +303,122 @@ function TripsPage() {
                 <td>{trip.slug}</td><td>{trip.state}{trip.active ? " (active)" : ""}</td>
                 <td>{trip.owner ? <Link to={`/owner/accounts/${trip.owner.id}`}>{trip.owner.displayName}</Link> : "—"}</td>
                 <td>{trip.memberCount}</td><td>{trip.channels.length ? trip.channels.join(", ") : "none"}</td><td>{stamp(trip.lastActivityAt)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ))}
+    </>
+  );
+}
+
+// ── Cost ───────────────────────────────────────────────────────────────────────
+
+const GROUP_TABS: Array<{ by: OwnerUsageGroup; label: string }> = [
+  { by: "trip", label: "By trip" }, { by: "service", label: "By service" }, { by: "user", label: "By user" },
+  { by: "model", label: "By model" }, { by: "day", label: "Over time" },
+];
+const day = (date: Date) => date.toISOString().slice(0, 10);
+const count = (value: number) => value.toLocaleString("en-US");
+
+/** Dollars, or the word "unknown". A null cost is never shown as $0: nothing could be priced, which is not the same as free. */
+function money(cost: string | null): string {
+  if (cost === null) return "unknown";
+  const value = Number(cost);
+  return `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: value < 1 ? 4 : 2 })}`;
+}
+
+function costCell(measures: Pick<OwnerUsageMeasures, "costUsd" | "unpricedCalls">) {
+  if (measures.costUsd === null) return <>unknown</>;
+  return <>{money(measures.costUsd)}{measures.unpricedCalls > 0 ? <span className="subtle"> + {measures.unpricedCalls} not priced</span> : null}</>;
+}
+
+function CostPage() {
+  const [by, setBy] = useState<OwnerUsageGroup>("service");
+  const [from, setFrom] = useState(() => day(new Date(Date.now() - 29 * 86_400_000)));
+  const [to, setTo] = useState(() => day(new Date()));
+  const [trip, setTrip] = useState<{ id: string; label: string } | null>(null);
+  const [user, setUser] = useState<{ id: string; label: string } | null>(null);
+  const report = useQuery({
+    queryKey: ["owner-usage", by, from, to, trip?.id ?? null, user?.id ?? null],
+    queryFn: () => ownerApi.usage({ by, from, to, trip: trip?.id ?? null, user: user?.id ?? null }),
+    retry: false,
+  });
+  const prices = useQuery({ queryKey: ["owner-prices"], queryFn: ownerApi.prices });
+  const data = report.data;
+  const heading = { trip: "Trip", service: "Service", user: "User", model: "Model", day: "Day" }[by];
+
+  return (
+    <>
+      <div className="page-title"><div><p className="eyebrow">Tokens and dollars, read-only</p><h1>Cost</h1></div></div>
+      <div className="dashboard-nav" role="tablist" aria-label="Group by">
+        {GROUP_TABS.map((tab) => (
+          <button key={tab.by} role="tab" aria-selected={by === tab.by} className="text-button" onClick={() => setBy(tab.by)}>{tab.label}</button>
+        ))}
+      </div>
+      <form className="compact-form" onSubmit={(event) => event.preventDefault()}>
+        <label>From<input type="date" value={from} max={to} onChange={(event) => setFrom(event.target.value)} /></label>
+        <label>To<input type="date" value={to} min={from} onChange={(event) => setTo(event.target.value)} /></label>
+      </form>
+      {(trip || user) && (
+        <p>
+          Inside {trip ? <>trip <strong>{trip.label}</strong> <button className="text-button" onClick={() => setTrip(null)}>clear</button></> : null}
+          {trip && user ? " and " : null}
+          {user ? <>user <strong>{user.label}</strong> <button className="text-button" onClick={() => setUser(null)}>clear</button></> : null}
+        </p>
+      )}
+      {report.error ? <Notice>{describeOwnerError(report.error)}</Notice> : <Loading query={report} label="cost" />}
+      {data && (
+        <>
+          {data.firstRecordedAt === null && (
+            <Notice>Nothing has been recorded yet. The ledger fills only where <code>USAGE_LEDGER_ENABLED=1</code> is set on the relay and the api; until then every total here is zero calls.</Notice>
+          )}
+          <dl aria-label="Totals" style={{ display: "flex", gap: 24, flexWrap: "wrap" }}>
+            <div><dt>Calls</dt><dd>{count(data.totals.calls)}</dd></div>
+            <div><dt>Tokens in</dt><dd>{count(data.totals.inputTokens)}</dd></div>
+            <div><dt>Tokens out</dt><dd>{count(data.totals.outputTokens)}</dd></div>
+            <div><dt>Cost</dt><dd>{costCell(data.totals)}</dd></div>
+          </dl>
+          {data.totals.unpricedCalls > 0 && (
+            <p className="subtle">
+              {data.totals.unpricedCalls} calls could not be priced (no price for their model at that time, or no token counts)
+              {data.unpricedModels.length > 0 && <>: {data.unpricedModels.map((m) => `${m.provider ?? "?"}/${m.model ?? "?"} (${m.calls})`).join(", ")}</>}.
+              Set a price with <code>owner price-set</code>.
+            </p>
+          )}
+          {data.rows.length === 0 ? <p>No calls in this period.</p> : (
+            <table>
+              <thead><tr><th>{heading}</th><th>Calls</th><th>Tokens in</th><th>Tokens out</th><th>Cost</th></tr></thead>
+              <tbody>
+                {data.rows.map((row) => {
+                  const name = row.label ?? row.key ?? `unattributed ${by === "model" ? "(no model)" : by}`;
+                  return (
+                    <tr key={row.key ?? "unattributed"}>
+                      <td>
+                        {row.key !== null && by === "trip" ? <button className="text-button" onClick={() => { setTrip({ id: row.key!, label: name }); setBy("service"); }}>{name}</button>
+                          : row.key !== null && by === "user" ? <button className="text-button" onClick={() => { setUser({ id: row.key!, label: name }); setBy("service"); }}>{name}</button>
+                          : name}
+                      </td>
+                      <td>{count(row.calls)}</td><td>{count(row.inputTokens)}</td><td>{count(row.outputTokens)}</td><td>{costCell(row)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+          {data.truncated && <p className="subtle">Only the first rows are shown; the totals above cover every group.</p>}
+        </>
+      )}
+      <h2>Prices</h2>
+      <p className="subtle">Dollars per million tokens, dated: a change adds a row and never rewrites an earlier call. Set with <code>owner price-set</code>.</p>
+      <Loading query={prices} label="prices" />
+      {prices.data && (prices.data.prices.length === 0 ? <p>No prices set: every cost above is unknown.</p> : (
+        <table>
+          <thead><tr><th>Model</th><th>In</th><th>Out</th><th>From</th></tr></thead>
+          <tbody>
+            {prices.data.prices.map((price) => (
+              <tr key={`${price.provider}/${price.model}/${price.effectiveFrom}`}>
+                <td>{price.provider}/{price.model}</td><td>{Number(price.inputUsdPerMillion)}</td><td>{Number(price.outputUsdPerMillion)}</td><td>{stamp(price.effectiveFrom)}</td>
               </tr>
             ))}
           </tbody>

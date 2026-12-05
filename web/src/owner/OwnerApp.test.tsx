@@ -127,6 +127,69 @@ describe("the owner dashboard pages", () => {
     expect(screen.getByRole("cell", { name: "4" })).toBeInTheDocument();
   });
 
+  it("cost: totals and rows for a group, an unpriced group is `unknown` and never $0, and a trip row narrows the report to that trip", async () => {
+    const measures = { okCalls: 0, fallbackCalls: 0, totalTokens: 0, noTokenCalls: 0 };
+    const usage = {
+      by: "service", range: { from: "2026-12-01", to: "2026-12-04" }, filters: { trip: null, user: null, service: null }, truncated: false,
+      unpricedModels: [{ provider: "claude", model: "model-b", calls: 3 }], firstRecordedAt: "2026-12-01T10:00:00Z",
+      totals: { ...measures, calls: 12, inputTokens: 4500, outputTokens: 900, costUsd: "1.250000", unpricedCalls: 3 },
+      rows: [
+        { ...measures, key: "relay.interpret", label: null, calls: 9, inputTokens: 4000, outputTokens: 800, costUsd: "1.250000", unpricedCalls: 0 },
+        { ...measures, key: "relay.vision", label: null, calls: 3, inputTokens: 500, outputTokens: 100, costUsd: null, unpricedCalls: 3 },
+      ],
+    };
+    const tripReport = {
+      ...usage, by: "trip",
+      rows: [
+        { ...measures, key: "trip_abcdefgh1", label: "alsace-2026", calls: 12, inputTokens: 4500, outputTokens: 900, costUsd: "1.250000", unpricedCalls: 3 },
+        { ...measures, key: null, label: null, calls: 2, inputTokens: 0, outputTokens: 0, costUsd: null, unpricedCalls: 2 },
+      ],
+    };
+    const calls = stub((_m, url) => {
+      if (url === "/v1/owner/session") return json(SESSION);
+      if (url.startsWith("/v1/owner/usage?")) return json(new URL(url, "https://x.test").searchParams.get("by") === "trip" ? tripReport : usage);
+      if (url === "/v1/owner/prices") return json({ prices: [{ provider: "claude", model: "model-a", effectiveFrom: "2026-12-01T00:00:00Z", inputUsdPerMillion: "3.000000", outputUsdPerMillion: "15.000000", setBy: "operator:cli" }] });
+      return json({}, 404);
+    });
+    renderAt("/owner/cost");
+    const dl = await screen.findByLabelText("Totals");
+    expect(within(dl).getByText("12")).toBeInTheDocument();
+    expect(within(dl).getByText(/\$1\.25/)).toBeInTheDocument();
+    expect(within(dl).getByText(/\+ 3 not priced/)).toBeInTheDocument();
+    expect(screen.getByText(/claude\/model-b \(3\)/)).toBeInTheDocument();
+    // The group whose calls could not be priced reads "unknown", and no cell says $0.
+    const visionRow = screen.getByText("relay.vision").closest("tr")!;
+    expect(within(visionRow).getAllByRole("cell").at(-1)).toHaveTextContent("unknown");
+    expect(screen.queryByText(/\$0\.00/)).not.toBeInTheDocument();
+    expect(await screen.findByText("claude/model-a")).toBeInTheDocument();
+    // Narrow to a trip: tab, click the trip's name, and the next request carries it.
+    fireEvent.click(screen.getByRole("tab", { name: "By trip" }));
+    expect(await screen.findByText("unattributed trip")).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "alsace-2026" }));
+    await waitFor(() => expect(calls.some((call) => call.url.includes("trip=trip_abcdefgh1"))).toBe(true));
+    expect(await screen.findByText(/Inside/)).toBeInTheDocument();
+    // Every request on this page is a read.
+    expect(calls.every((call) => call.method === "GET")).toBe(true);
+  });
+
+  it("cost: an empty ledger says nothing has been recorded and how it is switched on, instead of showing a quiet zero", async () => {
+    stub((_m, url) => {
+      if (url === "/v1/owner/session") return json(SESSION);
+      if (url.startsWith("/v1/owner/usage?")) {
+        return json({
+          by: "service", range: { from: "2026-12-01", to: "2026-12-04" }, filters: { trip: null, user: null, service: null }, truncated: false, unpricedModels: [], firstRecordedAt: null,
+          totals: { calls: 0, okCalls: 0, fallbackCalls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, noTokenCalls: 0, costUsd: null, unpricedCalls: 0 }, rows: [],
+        });
+      }
+      if (url === "/v1/owner/prices") return json({ prices: [] });
+      return json({}, 404);
+    });
+    renderAt("/owner/cost");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Nothing has been recorded yet/);
+    expect(screen.getByLabelText("Totals")).toHaveTextContent("unknown");
+    expect(await screen.findByText(/No prices set/)).toBeInTheDocument();
+  });
+
   it("API keys: a new key is shown once with a warning, is not in the list afterwards, and revoking sends the CSRF header", async () => {
     document.cookie = "kit_owner_csrf=csrf-token-value; Path=/";
     let keys: Array<Record<string, unknown>> = [];

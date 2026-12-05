@@ -30,6 +30,8 @@ import {
   type KeyScope, type OwnerAccount, type OwnerAuditAction, type OwnerSession,
 } from "./owner-auth.js";
 import { getAccount, listAccounts, listTrips, pageOf } from "./owner-queries.js";
+import { parseUsageQuery, usageReport } from "./owner-usage-queries.js";
+import { listPrices } from "./usage-ledger.js";
 import { timingSafeKeyMatch } from "./secure-compare.js";
 
 export const OWNER_SESSION_COOKIE = "kit_owner_session";
@@ -270,6 +272,27 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
       if (!who) return reply;
       await auditRead(who, "owner.read.trips", "all_trips");
       return listTrips(deps.db, pageOf((request.query ?? {}) as Record<string, unknown>));
+    });
+
+    // ── Cost (slice S2) ────────────────────────────────────────────────────────
+    // READ-ONLY. Prices are set from the operator command (owner-cli.ts), so there is no owner route that writes one: the page and a
+    // script see the same two reads. The query string is checked against closed lists and strict shapes (owner-usage-queries.ts), and
+    // a bad one is a 400 with a code, never the driver's message.
+
+    scope.get("/v1/owner/usage", async (request, reply) => {
+      const who = await guard(request, reply, "read", false);
+      if (!who) return reply;
+      const parsed = parseUsageQuery((request.query ?? {}) as Record<string, unknown>, new Date(now()));
+      if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+      await auditRead(who, "owner.read.usage", `usage_by_${parsed.query.by}`);
+      return usageReport(deps.db, parsed.query);
+    });
+
+    scope.get("/v1/owner/prices", async (request, reply) => {
+      const who = await guard(request, reply, "read", false);
+      if (!who) return reply;
+      await auditRead(who, "owner.read.prices", "model_prices");
+      return { prices: await listPrices(deps.db) };
     });
 
     // ── API keys ───────────────────────────────────────────────────────────────
