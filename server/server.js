@@ -577,6 +577,10 @@ try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_id ON users(
 try { db.exec('ALTER TABLE users ADD COLUMN removed_at TEXT'); } catch {}
 // A person's choice about the place their photos carry: NULL or 1 shares it (the default), 0 keeps every photo of theirs without one.
 try { db.exec('ALTER TABLE users ADD COLUMN share_photo_location INTEGER'); } catch {}
+// When the person last signed in on this site (an ISO time), for the organizer dashboard's People list
+// (docs/specs/sprint-9/x-dashboard-people-and-status.md, P2). Additive: NULL until their next login after this release. Written by
+// controlPlaneAuth.recordLogin only, at most once an hour per person; never served to a user (getUser and the login responses drop it).
+try { db.exec('ALTER TABLE users ADD COLUMN last_login_at TEXT'); } catch {}
 try { db.exec(`CREATE TABLE IF NOT EXISTS phase_plan_items (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   phase_id     TEXT NOT NULL,
@@ -915,7 +919,7 @@ const controlPlaneAuth = createControlPlaneAuth({ app, db, tripDir: TRIP_DIR, co
 function getUser(username) {
   const u = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
   if (!u) return null;
-  const { password: _p, ...safe } = u;
+  const { password: _p, last_login_at: _l, ...safe } = u;
   return safe;
 }
 
@@ -1860,7 +1864,8 @@ app.post('/api/auth/login', async (req, res) => {
   if (!ok) return res.status(401).json({ error: 'wrong_credentials' });
 
   const token = jwt.sign({ username: user.username }, JWT_SECRET, { expiresIn: '30d' });
-  const { password: _p, ...safeUser } = user;
+  controlPlaneAuth.recordLogin(user.username);
+  const { password: _p, last_login_at: _l, ...safeUser } = user;
   res.json({ token, user: safeUser });
 });
 
@@ -1875,7 +1880,8 @@ app.post('/api/auth/telegram-login', async (req, res) => {
   const user = db.prepare('SELECT * FROM users WHERE telegram_id = ?').get(String(req.body.id));
   if (!user) return res.status(403).json({ error: 'telegram_account_not_linked' });
   const token = jwt.sign({ username: user.username }, JWT_SECRET, { expiresIn: '30d' });
-  const { password: _p, telegram_id: _tid, ...safeUser } = user;
+  controlPlaneAuth.recordLogin(user.username);
+  const { password: _p, telegram_id: _tid, last_login_at: _l, ...safeUser } = user;
   res.json({ token, user: safeUser });
 });
 
@@ -2003,7 +2009,8 @@ app.post('/api/auth/google-login', async (req, res) => {
   }
 
   const token = jwt.sign({ username: user.username }, JWT_SECRET, { expiresIn: '30d' });
-  const { password: _p, ...safeUser } = user;
+  controlPlaneAuth.recordLogin(user.username);
+  const { password: _p, last_login_at: _l, ...safeUser } = user;
   res.json({ token, user: safeUser });
 });
 

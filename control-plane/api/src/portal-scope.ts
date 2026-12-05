@@ -143,6 +143,9 @@ export const PORTAL_SCOPE_POLICY: Readonly<Record<string, RouteScope>> = Object.
   "GET /v1/trips/:id/companion": "trip",
   // Changing it changes how a live companion answers a whole family group, and only the owner may: a password or Google sign-in only.
   "PUT /v1/trips/:id/companion": "account",
+  // The People tile (x-dashboard-people-and-status P3): who is on the trip and who is in which chat. It joins people to chat identities, so a
+  // Telegram-minted session (a forwardee's phone) may not read it: a password or Google sign-in only (spec Q2, recommended "no").
+  "GET /v1/trips/:id/people": "account",
   "GET /v1/trips/:id/interview-link": "trip",
   // These three MINT a way into the account: an interview link or a Telegram link redeemed by
   // another Telegram account becomes a link of its own, one that outlives the Unlink of the

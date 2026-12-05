@@ -732,6 +732,63 @@ async function tripHeroSourceRoute(req, res, tripId) {
   return json(res, 200, { url });
 }
 
+// The trip's own traveller list for the organizer dashboard's People tile (docs/specs/sprint-9/x-dashboard-people-and-status.md, P2).
+//   GET /internal/t/<trip>/participants   { participants: [ { username, name, role, family, telegramLinked, lastLoginAt } ] } or 404
+// Shaped like hero-source (exchange key in, the trip's OWN key out, no redirect followed, a body cap) and, like it, never a pass-through:
+// the answer is parsed and rebuilt here from a CLOSED list of six fields, each checked on its own, so a field the trip adds (age, a
+// Telegram id, a pin) cannot ride along and a malformed row makes the whole answer a 502 rather than a quietly smaller headcount. A site
+// that has no such route yet answers 404, passed on as 404 (the dashboard then shows the account-based list). The same path with POST is
+// the binding route above and is unchanged.
+const PARTICIPANTS_MAX_BYTES = 256 * 1024;
+const PARTICIPANTS_MAX_ROWS = 500;
+const PARTICIPANT_USERNAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+function cleanParticipant(row) {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+  const { username, name, role, family, telegramLinked, lastLoginAt } = row;
+  if (typeof username !== "string" || !PARTICIPANT_USERNAME.test(username)) return null;
+  if (typeof name !== "string" || name.trim() === "" || name.length > 120 || /[\u0000-\u001f\u007f]/.test(name)) return null;
+  if (role !== "organizer" && role !== "member") return null;
+  if (family !== null && (typeof family !== "string" || family.length > 120 || /[\u0000-\u001f\u007f]/.test(family))) return null;
+  if (typeof telegramLinked !== "boolean") return null;
+  if (lastLoginAt !== null && (typeof lastLoginAt !== "string" || !ISO_INSTANT.test(lastLoginAt) || Number.isNaN(Date.parse(lastLoginAt)))) return null;
+  return { username, name, role, family, telegramLinked, lastLoginAt };
+}
+async function tripParticipantsRoute(req, res, tripId) {
+  if (!sameKey(req.headers["x-api-key"])) return json(res, 401, { error: "AUTHENTICATION_REQUIRED" });
+  if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return json(res, 404, { error: "NOT_FOUND" });
+  const route = await routeFor(tripId);
+  const key = tripKeyFor(tripId, route); // throws 503 before any request to the trip
+  const response = await fetch(`${route.upstreamOrigin}${route.upstreamBasePath}/api/internal/control-plane/participants`, {
+    method: "GET", redirect: "manual", signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    headers: { "x-api-key": key, "x-control-plane-trip-id": tripId, accept: "application/json" },
+  });
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.trip_participants_redirect: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+  }
+  // A site that has no such route yet (an older release) answers 404.
+  if (response.status === 404) { await response.body?.cancel().catch(() => {}); return json(res, 404, { error: "NOT_FOUND" }); }
+  const type = String(response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  let small = null;
+  if (response.status === 200 && type === "application/json") small = await readCapped(response, PARTICIPANTS_MAX_BYTES);
+  else await response.body?.cancel().catch(() => {});
+  let participants = null;
+  try {
+    const rows = JSON.parse(small ?? "")?.participants;
+    if (Array.isArray(rows) && rows.length <= PARTICIPANTS_MAX_ROWS) {
+      const clean = rows.map(cleanParticipant);
+      if (clean.every(Boolean) && new Set(clean.map((row) => row.username)).size === clean.length) participants = clean;
+    }
+  } catch { participants = null; }
+  if (!participants) {
+    console.error(`runtime_gateway.trip_participants_unusable: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_ERROR" });
+  }
+  return json(res, 200, { participants });
+}
+
 async function tripChatMedia(req, res, tripId, mediaId) {
   req.resume();
   const abort = new AbortController();
@@ -1184,6 +1241,7 @@ export function createRuntimeGateway() {
       if (internalHero && req.method === "GET") return await tripHeroRoute(req, res, decodeURIComponent(internalHero[1]));
       const internalHeroSource = url.pathname.match(/^\/internal\/t\/([^/]+)\/hero-source$/);
       if (internalHeroSource && req.method === "GET") return await tripHeroSourceRoute(req, res, decodeURIComponent(internalHeroSource[1]));
+      if (internal && req.method === "GET") return await tripParticipantsRoute(req, res, decodeURIComponent(internal[1]));
       const internalParticipant = url.pathname.match(/^\/internal\/t\/([^/]+)\/participants\/([^/]+)$/);
       if (internalParticipant && req.method === "GET") return await participantExists(req, res, decodeURIComponent(internalParticipant[1]), decodeURIComponent(internalParticipant[2]));
       const match = url.pathname.match(/^\/t\/([^/]+)(\/.*)?$/);

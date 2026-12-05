@@ -197,8 +197,58 @@ function createControlPlaneAuth({ app, db, tripDir, config, ready, jwtSecret }) 
     }
     const controlPlane = { userId, tripId: identity.tripId, role, ...(dashboard ? { dashboardUrl: dashboard } : {}) };
     const token = jwt.sign({ username: row.username, controlPlane }, jwtSecret, { expiresIn: '12h' });
+    // The owner and the organizers enter through here (the dashboard's "Open trip", the Telegram Mini App), never through a login form,
+    // so this is where their time is recorded for the People tile. The same once-an-hour write as a login, after every check above passed.
+    recordLogin(row.username);
     return res.json({ token });
   });
+
+  // The trip's own traveller list, for the organizer dashboard's People tile (docs/specs/sprint-9/x-dashboard-people-and-status.md, P2).
+  // The same gate as every internal read (exchange key + this trip's id, 401 / 403 before anything is read). The roster is the CONFIGURED
+  // participants who are not removed, read now: a secondary organizer's hidden `users` row is not a traveller, and a removed one is not
+  // listed. The row is built from a CLOSED list of six fields, one by one, never by spreading a users row, so a column added to `users`
+  // later (age, needs, pin, telegram_id, google_*) cannot ride along. `telegramLinked` is whether a Telegram account is linked: the id
+  // itself is never sent. `lastLoginAt` is when the person last signed in on this site, or null (existing users, until their next login).
+  app.get('/api/internal/control-plane/participants', internal, (_req, res) => {
+    const users = db.prepare('SELECT username, name, family, telegram_id, last_login_at FROM users WHERE removed_at IS NULL').all();
+    const byName = new Map(users.map(user => [user.username, user]));
+    const organizerNames = organizers();
+    const seen = new Set();
+    const participants = [];
+    for (const configured of config().participants || []) {
+      const user = byName.get(configured?.username);
+      if (!user || seen.has(user.username)) continue;
+      seen.add(user.username);
+      participants.push({
+        username: user.username,
+        name: String(user.name ?? user.username),
+        role: organizerNames.includes(user.username) ? 'organizer' : 'member',
+        family: typeof user.family === 'string' && user.family ? user.family : null,
+        telegramLinked: Boolean(user.telegram_id),
+        lastLoginAt: typeof user.last_login_at === 'string' && user.last_login_at ? user.last_login_at : null,
+      });
+    }
+    return res.json({ participants });
+  });
+
+  // One signed-in person's time, written at most once an hour. ONE conditional statement (no read-then-write), run only after a login
+  // has succeeded, and wrapped so that a failed write (a locked database, a column that is not there) is logged and never fails the login.
+  // This is the only thing the trip site writes on a login.
+  const LOGIN_STAMP_THROTTLE_MS = 60 * 60 * 1000;
+  let stampLogin;
+  let stampFailureLogged = false; // said once per process: a column that is not there would otherwise be one line per login
+  function recordLogin(username) {
+    try {
+      stampLogin = stampLogin || db.prepare('UPDATE users SET last_login_at = ? WHERE username = ? AND (last_login_at IS NULL OR last_login_at < ?)');
+      const now = Date.now();
+      stampLogin.run(new Date(now).toISOString(), username, new Date(now - LOGIN_STAMP_THROTTLE_MS).toISOString());
+    } catch (error) {
+      if (!stampFailureLogged) {
+        stampFailureLogged = true;
+        console.warn(`control_plane.login_stamp_failed: ${error?.code || error?.name || 'error'} (logins still work; the People tile will show no login times)`);
+      }
+    }
+  }
 
   app.get('/api/internal/control-plane/participants/:username', internal, (req, res) => {
     const username = req.params.username;
@@ -262,6 +312,6 @@ function createControlPlaneAuth({ app, db, tripDir, config, ready, jwtSecret }) 
     return Boolean(row && row.username === payload.username);
   }
   // `internal` is exported so a second module can mount a route behind the same gate (the plan-changes read, video Release 1C).
-  return { internal, validManagedPayload, dashboardUrlFor, dashboardUrlForOrganizer, isSecondaryOrganizerPayload, isSecondaryUsername };
+  return { internal, recordLogin, validManagedPayload, dashboardUrlFor, dashboardUrlForOrganizer, isSecondaryOrganizerPayload, isSecondaryUsername };
 }
 module.exports = { createControlPlaneAuth, safeDashboardUrl, safePortalOrigin };
