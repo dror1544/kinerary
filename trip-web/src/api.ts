@@ -457,7 +457,9 @@ export type PhotoSender = {
   photoIds: string[];
   suggested: string | null;
 };
-export type PhotoSendersAnswer = { senders: PhotoSender[]; members: { username: string; name: string | null; name_en: string | null }[] };
+/** Not more than one WhatsApp number per person: `taken` marks a member who already has one; `duplicates` lists any member who has several (made before the rule). */
+export type PhotoSenderDuplicate = { username: string; senders: { id: string; lastSeen: string; photoCount: number; photoIds: string[] }[] };
+export type PhotoSendersAnswer = { senders: PhotoSender[]; duplicates?: PhotoSenderDuplicate[]; members: { username: string; name: string | null; name_en: string | null; taken?: boolean }[] };
 export const getPhotoSenders = () => api<PhotoSendersAnswer>("/api/photo-senders");
 export const assignPhotoSender = (id: string, username: string) =>
   api<{ ok: true; recredited: number }>(`/api/photo-senders/${encodeURIComponent(id)}/assign`, { method: "POST", body: JSON.stringify({ username }) });

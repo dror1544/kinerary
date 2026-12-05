@@ -362,6 +362,50 @@ describe("Modern trip SPA", () => {
       await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(`/api/photo-senders/${SENDER.id}/ignore`, expect.objectContaining({ method: "POST" })));
     });
 
+    it("disables a member who already has a WhatsApp number in the picker (not more than one per person)", async () => {
+      localStorage.clear(); tokenStore.set("organizer-token");
+      serve({ senders: [{ ...SENDER, suggested: null }], duplicates: [], members: [{ username: "dana", name: "דנה", name_en: "Dana Levi", taken: true }, { username: "ben", name: "בן", name_en: "Ben", taken: false }] });
+      view({ is_organizer: true });
+      await screen.findByText("Dana L");
+      expect(screen.getByRole("option", { name: /dana levi \(already has a number\)/i })).toBeDisabled();
+      expect(screen.getByRole("option", { name: "Ben" })).not.toBeDisabled();
+    });
+
+    it("shows the refusal as a clear message in English, and in Hebrew, when the server says already_assigned", async () => {
+      for (const [lang, message] of [["en", /already has a whatsapp number/i], ["he", /לחבר הזה כבר יש מספר וואטסאפ/]] as const) {
+        cleanup();
+        localStorage.clear(); tokenStore.set("organizer-token");
+        const fetchMock = serve(senders);
+        fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+          if (url === "/api/photos") return { ok: true, status: 200, json: async () => [] };
+          if (url === "/api/reactions" || url === "/api/comments/photo") return { ok: true, status: 200, json: async () => ({}) };
+          if (url === "/api/photo-senders") return { ok: true, status: 200, json: async () => senders };
+          if (String(url).startsWith("/api/photo-senders/") && init?.method === "POST") return { ok: false, status: 409, json: async () => ({ error: "already_assigned" }) };
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        });
+        view({ is_organizer: true }, lang);
+        await screen.findByText("Dana L");
+        fireEvent.click(screen.getByRole("button", { name: lang === "en" ? /credit to dana levi/i : /רישום על שם דנה/ }));
+        expect(await screen.findByText(message)).toBeInTheDocument();
+        expect(screen.queryByText("already_assigned")).not.toBeInTheDocument();
+      }
+    });
+
+    it("flags a member who has more than one number and moves one of them to another member", async () => {
+      localStorage.clear(); tokenStore.set("organizer-token");
+      const second = `wa_${"c".repeat(32)}`;
+      const fetchMock = serve({
+        senders: [],
+        duplicates: [{ username: "dana", senders: [{ id: SENDER.id, lastSeen: "2026-12-03", photoCount: 5, photoIds: ["photo-1"] }, { id: second, lastSeen: "2026-12-04", photoCount: 3, photoIds: [] }] }],
+        members: [{ username: "dana", name: "דנה", name_en: "Dana Levi", taken: true }, { username: "ben", name: "בן", name_en: "Ben", taken: false }],
+      });
+      view({ is_organizer: true });
+      expect(await screen.findByText(/more than one whatsapp number/i)).toBeInTheDocument();
+      fireEvent.change(screen.getByLabelText(/move this number of dana levi \(3\)/i), { target: { value: "ben" } });
+      fireEvent.click(screen.getByRole("button", { name: /move to ben/i }));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(`/api/photo-senders/${second}/assign`, expect.objectContaining({ method: "POST", body: JSON.stringify({ username: "ben" }) })));
+    });
+
     it("says nothing and asks nothing of a member, and shows nothing when no sender is waiting", async () => {
       localStorage.clear(); tokenStore.set("member-token");
       const fetchMock = serve(senders);
