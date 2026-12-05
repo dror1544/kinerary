@@ -104,6 +104,19 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
   const present = Boolean(state);
   useEffect(() => { onPresent?.(present); return () => onPresent?.(false); }, [present, onPresent]);
 
+  // The room's status line ("the companion is checking", from the relay after a slow start): it expires by itself, and nothing moves the
+  // revision when it does, so the dock counts it down and draws again at that moment.
+  const [, redraw] = useState(0);
+  const statusUntil = state?.status?.until ?? 0;
+  useEffect(() => {
+    if (!statusUntil) return;
+    const left = statusUntil - Date.now();
+    if (left <= 0) return;
+    const timer = setTimeout(() => redraw((n) => n + 1), left + 25);
+    return () => clearTimeout(timer);
+  }, [statusUntil]);
+  const checking = state?.status?.key === "checking" && statusUntil > Date.now();
+
   const people = useMemo(() => new Map(participants.map((person) => [person.username, person])), [participants]);
   const nameOf = useCallback((username: string | null) => (username ? personName(people.get(username), username, lang) : ""), [people, lang]);
 
@@ -398,7 +411,9 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     if (!row.addressed) return <span className="chat-state">{copy(lang, "Family only · the companion does not answer", "למשפחה בלבד · העוזר לא עונה")}</span>;
     switch (row.relay_state) {
       case "pending": return <span className="chat-state">{copy(lang, "Waiting for the companion…", "ממתין לעוזר…")}</span>;
-      case "delivered": return <span className="chat-state">{copy(lang, "The companion is writing…", "העוזר כותב…")}</span>;
+      case "delivered": return <span className="chat-state">{checking
+        ? copy(lang, `${companionName || "The companion"} is checking…`, "העוזר בודק…")
+        : copy(lang, "The companion is writing…", "העוזר כותב…")}</span>;
       case "expired": return <span className="chat-state">{copy(lang, "The companion did not get this message", "העוזר לא קיבל את ההודעה")}</span>;
       case "unanswered": return row.attachments.length
         ? <span className="chat-state">{copy(lang, "No answer yet · attach the files again to ask again", "עדיין אין תשובה · צרפו את הקבצים שוב כדי לשאול שוב")}</span>

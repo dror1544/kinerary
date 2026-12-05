@@ -18,7 +18,7 @@ import { CLAIM_REFRESH_MS, UploadQueue } from "./chat-outbox";
 import { rememberPreview } from "./chat-previews";
 import {
   getChatChanges, getEarlierMessages, getNewestMessages, newNonce, postChatMessage, postChatRead,
-  type ChatFix, type ChatPage, type ChatRow, type UploadedFile,
+  type ChatFix, type ChatPage, type ChatRow, type ChatStatus, type RoomStatusKey, type UploadedFile,
 } from "./chat-api";
 
 /** A message this browser has written and the server has not yet answered for. */
@@ -39,6 +39,14 @@ export type Outgoing = {
   created_at: string;
 };
 
+/** The room's status line as the browser holds it: the key, and the moment (browser clock) it stops being true. */
+export type RoomStatus = { key: RoomStatusKey; until: number } | null;
+
+/** Adopts the server's status, which says how long is left: the browser counts it down itself, because a read never moves the revision. */
+export function statusFrom(page: ChatStatus, now: number = Date.now()): RoomStatus {
+  return page ? { key: page.key, until: now + page.secondsLeft * 1000 } : null;
+}
+
 export type RoomState = {
   rows: ChatRow[]; // oldest first
   cursor: number;
@@ -47,6 +55,8 @@ export type RoomState = {
   outgoing: Outgoing[];
   /** The newest row somebody else wrote that arrived after the first load: the new-message card shows it. */
   incoming: ChatRow | null;
+  /** The room's status line, or null: "the companion is checking" is drawn from this on the asker's own row. */
+  status: RoomStatus;
 };
 
 export const ROOM_KEY = ["chat", "room"] as const;
@@ -78,7 +88,7 @@ function settleOutgoing(outgoing: Outgoing[], rows: ChatRow[], me: string | unde
   return left;
 }
 
-export function applyChanges(state: RoomState, changed: ChatRow[], cursor: number, unread: number, me: string | undefined): RoomState {
+export function applyChanges(state: RoomState, changed: ChatRow[], cursor: number, unread: number, me: string | undefined, status: RoomStatus = null): RoomState {
   const known = new Set(state.rows.map((row) => row.seq));
   const fresh = changed.filter((row) => !known.has(row.seq) && row.author_kind !== "system" && !(row.author_kind === "member" && row.author === me));
   return {
@@ -88,11 +98,13 @@ export function applyChanges(state: RoomState, changed: ChatRow[], cursor: numbe
     unread,
     outgoing: settleOutgoing(state.outgoing, changed, me),
     incoming: fresh.length ? fresh[fresh.length - 1]! : state.incoming,
+    // The newest answer of the server wins, including "none": that is how a cleared line goes.
+    status,
   };
 }
 
 function firstState(page: ChatPage): RoomState {
-  return { rows: upsertRows([], page.rows, true), cursor: page.cursor, hasEarlier: page.hasMore, unread: page.unread, outgoing: [], incoming: null };
+  return { rows: upsertRows([], page.rows, true), cursor: page.cursor, hasEarlier: page.hasMore, unread: page.unread, outgoing: [], incoming: null, status: statusFrom(page.status) };
 }
 
 const permanent = (error: unknown) => error instanceof ApiError && [401, 403, 404, 409].includes(error.status);
@@ -121,14 +133,16 @@ export function useChatRoom({ enabled, me }: { enabled: boolean; me?: string }) 
         if (!before) return firstState(await getNewestMessages());
         let cursor = before.cursor;
         let unread = before.unread;
+        let status: RoomStatus = before.status ?? null;
         const collected: ChatRow[] = [];
         for (let page = 0; page < CHANGE_PAGES; page += 1) {
           const batch = await getChatChanges(cursor);
           collected.push(...batch.rows);
           cursor = batch.cursor;
           unread = batch.unread;
+          status = statusFrom(batch.status);
           if (!batch.hasMore) {
-            return applyChanges(client.getQueryData<RoomState>(ROOM_KEY) ?? before, collected, cursor, unread, me);
+            return applyChanges(client.getQueryData<RoomState>(ROOM_KEY) ?? before, collected, cursor, unread, me, status);
           }
         }
         // Far behind (a long sleep): start again from the newest page, keeping what is still being sent.

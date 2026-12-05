@@ -64,6 +64,11 @@ const PENDING_POLL_MS = 2000; // the fallback re-check while a long-poll is held
 // minutes ago would read as the companion ignoring what was said since.
 const PENDING_EXPIRES_MS = 10 * 60_000;
 const TYPING_MAX_SECONDS = 10;
+// The room's status line (the relay's "one moment, checking", control-plane/api/src/relay/interim.ts): a KEY from a closed set, never words, so
+// the site holds nothing the relay or a model wrote and the browser chooses the wording. It expires by itself, the longest being a little
+// over the relay's own two-minute hold on a turn; the relay clears it when the turn settles, and a companion row stored here clears it too.
+const STATUS_KEYS = Object.freeze(['checking']);
+const STATUS_MAX_SECONDS = 180;
 const REQUEST_ID_MAX = 64;
 // relay_state moves the relay may make. Anything else is refused, in particular unanswered -> pending: that row sits below the
 // relay's cursor (it would never be pulled again) and its age would expire it at the next sweep.
@@ -98,6 +103,12 @@ const CHAT_MIGRATIONS = Object.freeze([
       received_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS chat_locations_taken_at ON chat_locations (taken_at);`) }),
+  // v4: the room's status line. One key and the moment it stops being true, on the room's single state row. Writing it moves the `chat`
+  // revision (chat_room_state is on the live-update map), which is what makes open browsers refetch and see it; it is written twice a
+  // turn, set and cleared, and never on a tick.
+  Object.freeze({ version: 4, up: (db) => db.exec(`
+    ALTER TABLE chat_room_state ADD COLUMN status TEXT;
+    ALTER TABLE chat_room_state ADD COLUMN status_until TEXT;`) }),
 ]);
 
 function createSchema(db, { migrations = CHAT_MIGRATIONS } = {}) {
@@ -468,6 +479,17 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
       AND ${VISIBLE} AND NOT (author_kind = 'member' AND author = @username)`);
   const unread = (username, organizer) => unreadStmt.get({ username, organizer }).n;
 
+  // The room's status line, as a member reads it: the key and the whole seconds it has left, or null. A GET never writes, so expiry is
+  // judged here by the clock and the page says how long is left; the browser drops it at that moment without asking again. A key this
+  // code does not know (a row written by a later version, then a rollback) is no status: the allow-list is the only way in.
+  const statusStmt = db.prepare('SELECT status, status_until FROM chat_room_state WHERE id = 1');
+  function roomStatus() {
+    const row = statusStmt.get();
+    if (!row || !STATUS_KEYS.includes(row.status)) return null;
+    const left = Math.ceil((Date.parse(row.status_until) - Date.now()) / 1000);
+    return Number.isFinite(left) && left > 0 ? { key: row.status, seconds_left: Math.min(left, STATUS_MAX_SECONDS) } : null;
+  }
+
   const router = express.Router();
   router.use((req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -488,6 +510,7 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
       changes: page.map((r) => toRow(r, organizer)), has_more: hasMore,
       cursor: page.length ? page[page.length - 1].change_seq : after,
       unread: unread(req.user.username, organizer),
+      status: roomStatus(),
     });
   });
 
@@ -502,7 +525,7 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     const hasMore = rows.length > limit;
     const page = (hasMore ? rows.slice(0, limit) : rows).reverse(); // oldest first, for drawing
     const cursor = db.prepare(`SELECT COALESCE(MAX(change_seq), 0) AS c FROM chat_messages WHERE ${VISIBLE}`).get({ organizer }).c;
-    res.json({ messages: page.map((r) => toRow(r, organizer)), has_more: hasMore, cursor, unread: unread(req.user.username, organizer) });
+    res.json({ messages: page.map((r) => toRow(r, organizer)), has_more: hasMore, cursor, unread: unread(req.user.username, organizer), status: roomStatus() });
   });
 
   router.post('/messages', (req, res) => {
@@ -682,6 +705,8 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
 //                               Recognised tokens ([[item:<uid>]] ...) are lifted into `blocks` and leave the stored text (S8).
 //   PATCH /messages/<seq> {text}   edit a companion row (its blocks are re-read from the new text); any other row is 404.
 //   POST  /typing {seconds}     0..10; the room's typing_until moves (the `chat` live resource wakes); 0 clears.
+//   POST  /status {key, seconds} | {key: null}   the room's status line (a closed set of keys, 1..180 s, or cleared); served to members in
+//                               `changes` and `messages` as `status: {key, seconds_left} | null`. A companion row stored here clears it.
 function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir, attachmentsReady }) {
   const router = express.Router();
   router.use((req, res, next) => {
@@ -696,6 +721,9 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
   // (boundary review of S5, F2: ack, state and reply_to_seq must not touch it or confirm that it exists).
   const memberRow = (seq) => db.prepare("SELECT * FROM chat_messages WHERE seq = ? AND author_kind = 'member' AND audience = 'all'").get(seq);
   const bad = (res, error = 'invalid_request') => res.status(400).json({ error });
+  // The companion has put a row in the room, so what it said it was checking has been said: the status line goes with it, in the same
+  // transaction as the row (the row's own writes already move the `chat` revision, so this adds no second wake-up).
+  const clearStatus = db.prepare('UPDATE chat_room_state SET status = NULL, status_until = NULL WHERE id = 1 AND status IS NOT NULL');
 
   // S7/S11: what a pending row carries beyond its text. The files are descriptors (the bytes come from /media/<id>). The location is
   // served for ONE kind of row only: the sender's own addressed row that is still waiting to be delivered, and only while it is under a
@@ -828,6 +856,7 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
         const seq = db.prepare(`INSERT INTO chat_messages (author_kind, author, text, blocks, addressed, audience, client_nonce, relay_state, created_at)
           VALUES ('companion', NULL, @text, @blocks, 1, 'all', @id, 'local', @createdAt)`)
           .run({ text: parsed.text, blocks: blocksJson, id, createdAt: new Date().toISOString() }).lastInsertRowid;
+        clearStatus.run();
         if (target && (target.relay_state === 'delivered' || target.relay_state === 'unanswered')) {
           db.prepare("UPDATE chat_messages SET relay_state = 'answered' WHERE seq = ? AND relay_state IN ('delivered', 'unanswered')").run(replyTo);
         }
@@ -888,6 +917,7 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
           VALUES ('companion', NULL, '', NULL, 1, 'all', ?, 'local', ?)`).run(id, now).lastInsertRowid);
         db.prepare('INSERT INTO chat_attachments (id, message_seq, filename, mime, size, read_at, created_at, owner) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL)')
           .run(fileId, seq, 'map.png', 'image/png', bytes.length, now);
+        clearStatus.run();
         return { seq };
       })();
     } catch (err) {
@@ -897,6 +927,27 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
     }
     if (!result) { try { fs.unlinkSync(file); } catch { /* already gone */ } return res.status(404).json({ error: 'reply_to_not_found' }); }
     res.status(201).json(result);
+  });
+
+  // POST /status {key, seconds} | {key: null}   the room's status line: `key` from STATUS_KEYS (the browser owns the wording), live for
+  //                    1..STATUS_MAX_SECONDS seconds from now, or cleared with null. It is a line, never a row: nothing in chat_messages, no seq,
+  //                    no change_seq. A clear that changes nothing writes nothing, so a repeat does not wake every browser again.
+  router.post('/status', (req, res) => {
+    const body = exactBody(req.body, ['key', 'seconds']);
+    if (!body || !Object.prototype.hasOwnProperty.call(body, 'key')) return bad(res);
+    const now = Date.now();
+    if (body.key === null) {
+      if (body.seconds !== undefined) return bad(res);
+      db.prepare('UPDATE chat_room_state SET status = NULL, status_until = NULL, updated_at = ? WHERE id = 1 AND status IS NOT NULL')
+        .run(new Date(now).toISOString());
+      return res.json({ ok: true });
+    }
+    const seconds = body.seconds;
+    if (typeof body.key !== 'string' || !STATUS_KEYS.includes(body.key)) return bad(res);
+    if (!Number.isInteger(seconds) || seconds < 1 || seconds > STATUS_MAX_SECONDS) return bad(res);
+    db.prepare('UPDATE chat_room_state SET status = ?, status_until = ?, updated_at = ? WHERE id = 1')
+      .run(body.key, new Date(now + seconds * 1000).toISOString(), new Date(now).toISOString());
+    res.json({ ok: true });
   });
 
   router.post('/typing', (req, res) => {

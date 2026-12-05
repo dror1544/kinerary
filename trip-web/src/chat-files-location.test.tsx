@@ -607,7 +607,7 @@ describe("a pending message and the room's own feed", () => {
     attachments: Array.from({ length: attachments }, () => ({ id: "a".repeat(32), filename: "p.png", mime: "image/png", size: 1, read: false })),
   })!;
   const entry = (patch: Partial<Outgoing>): Outgoing => ({ nonce: "w-1", text: "hello", addressed: true, files: [], jobs: [], status: "sending", afterSeq: 0, created_at: "2026-12-03T09:00:00.000Z", ...patch });
-  const state = (outgoing: Outgoing[]): RoomState => ({ rows: [], cursor: 0, hasEarlier: false, unread: 0, outgoing, incoming: null });
+  const state = (outgoing: Outgoing[]): RoomState => ({ rows: [], cursor: 0, hasEarlier: false, unread: 0, outgoing, incoming: null, status: null });
 
   it("a row with the same words does not settle a message that has not been posted yet (its files are still going up, or it failed to upload)", () => {
     for (const waiting of [entry({ status: "uploading", jobs: ["u1"] }), entry({ status: "failed", why: "upload", jobs: ["u1"] })]) {

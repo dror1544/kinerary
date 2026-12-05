@@ -20,6 +20,8 @@
  *   every send and edit that names it, so a streamed answer that is edited many times posts the picture once. A picture that cannot be
  *   found or posted is logged by a fixed word and dropped; the words have already gone, and they carry the order and the links.
  * - `typing`: eight seconds of "the companion is writing", at most once every TYPING_GAP_MS per room.
+ * - `status`: the room's status line ("the companion is checking", interim.ts): a key from a closed set, never words. Set once and cleared
+ *   once per turn, so the room's `chat` revision moves twice and not on every tick.
  * - The error words are fixed, never the site's detail: Hermes reads the string with its own classifier, and a timed-out send may
  *   have been stored, so a timeout is reported as one ("timed out", as `GATEWAY_TIMEOUT_ERROR` is), never as a failure it would retry.
  */
@@ -52,6 +54,11 @@ export interface WebRoomPort {
   chatInfo(chatId: string, tripId: string): { name: string; type: "group" };
   /** The companion answered (or chose silence) in this room: the turn in flight is done. */
   replied(chatId: string, kind: "sent" | "silent"): void;
+  /**
+   * The room's status line: "the companion is checking" for `seconds`, or cleared (`key` null). Never a message row. Optional: a transport
+   * without it simply shows no status line (interim.ts).
+   */
+  status?(chatId: string, tripId: string, key: "checking" | null, seconds?: number): Promise<WebDelivery>;
 }
 
 export interface WebOutboundDeps {
@@ -78,6 +85,8 @@ function requestIdFor(chatId: string, replySeq: number | undefined, index: numbe
 
 export class WebOutbound implements WebRoomPort {
   private readonly lastTyping = new Map<string, number>();
+  /** Trips whose site has no status route: said once each, so a trip on an older site does not fill the log. */
+  private readonly statusAbsentSaid = new Set<string>();
   /** (room, map) pairs already posted: a streamed answer repeats the token in every edit, and the picture is read and sent once. */
   private readonly postedMaps = new Set<string>();
   private readonly log: (line: string) => void;
@@ -210,6 +219,24 @@ export class WebOutbound implements WebRoomPort {
     }
     await this.pictures(chatId, tripId, maps.ids, undefined);
     return { ok: true };
+  }
+
+  /**
+   * The status line. A site from before the route answers `absent`: said ONCE per trip (a fixed word), and it never fails anything.
+   * No `rooms.replied` here: a status is not an answer, and the turn in flight stays in flight.
+   */
+  async status(_chatId: string, tripId: string, key: "checking" | null, seconds?: number): Promise<WebDelivery> {
+    if (!this.deps.client.status) return { ok: false, error: WEB_CHAT_UNAVAILABLE };
+    const call = await this.deps.client.status(tripId, key, seconds);
+    if (call.kind === "ok") return { ok: true };
+    if (call.kind === "absent" || (call.kind === "refused" && call.status === 404)) {
+      if (!this.statusAbsentSaid.has(tripId)) {
+        this.statusAbsentSaid.add(tripId);
+        this.log(structuredLog("info", "relay.web_chat_status_unsupported", {}));
+      }
+      return { ok: false, error: WEB_CHAT_UNAVAILABLE };
+    }
+    return this.failure("status", call);
   }
 
   async typing(chatId: string, tripId: string): Promise<WebDelivery> {
