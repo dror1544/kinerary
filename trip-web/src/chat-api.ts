@@ -265,6 +265,12 @@ export function uploadChatAttachment(file: File, onProgress: (fraction: number) 
   });
 }
 
+/** The uploader lets go of an upload no message holds (a photo taken off a pending message). Best effort: the server's sweep takes it in any case. */
+export async function deleteChatAttachment(id: string): Promise<void> {
+  if (!ATTACHMENT_ID.test(id)) return;
+  await api<unknown>(`/api/chat/attachments/${id}`, { method: "DELETE" });
+}
+
 /** A file's bytes, through the member route (the Authorization header cannot ride an <img src>, so the page fetches and shows a blob). */
 export async function fetchChatAttachment(id: string): Promise<Blob> {
   if (!ATTACHMENT_ID.test(id)) throw new ApiError("not_found", 404, {});

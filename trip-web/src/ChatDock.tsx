@@ -13,6 +13,7 @@ import { ArrowDown, ArrowUp, MessageCircle, Sparkles, X } from "lucide-react";
 import type { ChatRow } from "./chat-api";
 import { AttachButton, ComposerFiles, MessageFiles, PendingFiles, useComposerFiles, useQueueVersion } from "./chat-attachments";
 import { ChatBlocks } from "./chat-blocks";
+import { outboxTrip } from "./chat-outbox-store";
 import { ChatText } from "./chat-text";
 import { LocationSwitch, useLocationSwitch } from "./chat-location-switch";
 import ChatOrganizerStrip from "./ChatOrganizerStrip";
@@ -110,7 +111,7 @@ type Shown =
   | { key: string; kind: "outgoing"; entry: Outgoing };
 
 export default function ChatDock({ lang, me, participants = [], companionName, open, onOpenChange, focusSeq, onPresent, onOpenPlace }: ChatDockProps) {
-  const room = useChatRoom({ enabled: true, me });
+  const room = useChatRoom({ enabled: true, me, tripKey: outboxTrip() });
   const state = room.state;
   const present = Boolean(state);
   useEffect(() => { onPresent?.(present); return () => onPresent?.(false); }, [present, onPresent]);
@@ -405,8 +406,9 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     if (!text && !files.sendable.length) return;
     stick.current = true;
     // S11: a location is taken only for an addressed message, and only when the switch is on; a family-only message never asks. The
-    // fix is taken when the message is posted (after its files are up), because a fix is only good for two minutes.
-    // The message does not wait for its files: it shows now, the files go on uploading, and the composer is free.
+    // fix is taken when the first message of the send is posted (after its file is up), because a fix is only good for two minutes.
+    // The messages do not wait for their files: they show now (one per file, the words on the first), the files go on uploading, each
+    // message is posted when its own file is up, and the composer is free.
     room.send(text, ask, { jobs: files.sendable, ...(ask && where.on ? { fix: () => where.fixForSend() } : {}) });
     setDraft("");
     files.clear();
@@ -509,12 +511,14 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     );
   };
 
-  /** "Uploading 1 of 3" while its files go up; "Sending…" once they are all up (or it has none). */
+  /** Photos that came back from the browser's storage and have not been posted: "Resuming 5 photos…" on each of their rows. */
+  const resuming = outgoing.filter((entry) => entry.resumed && entry.status !== "failed").length;
+  /** "Uploading…" while its file goes up (the bar says how far); "Sending…" once it is up (or it has none). */
   const uploadingLine = (entry: Outgoing) => {
     const jobs = entry.jobs.flatMap((key) => { const job = room.uploads.get(key); return job ? [job] : []; });
-    const done = jobs.filter((job) => job.status === "done").length;
-    return entry.status === "uploading" && jobs.length && done < jobs.length
-      ? copy(lang, `Uploading ${done} of ${jobs.length}…`, `מעלה ${done} מתוך ${jobs.length}…`)
+    if (entry.resumed && resuming) return resuming === 1 ? copy(lang, "Resuming 1 photo…", "ממשיך תמונה אחת…") : copy(lang, `Resuming ${resuming} photos…`, `ממשיך ${resuming} תמונות…`);
+    return entry.status === "uploading" && jobs.length && jobs.some((job) => job.status !== "done")
+      ? copy(lang, "Uploading…", "מעלה…")
       : copy(lang, "Sending…", "שולח…");
   };
 
@@ -530,7 +534,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
             {entry.jobs.length
               ? <PendingFiles lang={lang} queue={room.uploads} jobs={entry.jobs}
                 onRetry={(key) => room.uploads.retry(key)} onRemove={(key) => room.removeFile(entry.nonce, key)} />
-              : entry.files.length ? <ul className="chat-files">{entry.files.map((file) => <li key={file.id} className="chat-file-item"><span className="chat-file"><span className="chat-file-name" dir="auto">{file.filename}</span></span></li>)}</ul> : null}
+              : entry.files.length ? <MessageFiles lang={lang} files={entry.files.map((file) => ({ ...file, read: false }))} /> : null}
             {stamp.time ? <span className="chat-time"><bdi dir="ltr">{stamp.time}</bdi></span> : null}
           </div>
         </div>
@@ -614,6 +618,12 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
             ) : null}
             <ChatOrganizerStrip lang={lang} nameOf={nameOf} companionName={companionName} />
             <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); submit(); }}>
+              {room.lost ? (
+                <p className="chat-notice" role="status">
+                  {room.lost === 1 ? copy(lang, "1 photo could not be sent, please attach it again.", "תמונה אחת לא נשלחה, צרפו אותה שוב.") : copy(lang, `${room.lost} photos could not be sent, please attach them again.`, `${room.lost} תמונות לא נשלחו, צרפו אותן שוב.`)}
+                  {" "}<button type="button" className="chat-link" onClick={room.dismissLost}>{copy(lang, "Dismiss", "סגירה")}</button>
+                </p>
+              ) : null}
               {slow ? <p className="chat-notice" role="status">{copy(lang, "Too many messages. Wait a moment and try again.", "יותר מדי הודעות. המתינו רגע ונסו שוב.")}</p> : null}
               <ComposerFiles lang={lang} items={files.items} onRemove={files.remove} />
               <div className="chat-compose-row">

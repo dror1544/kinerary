@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { newNonce, readRow, readStatus } from "./chat-api";
+import { ApiError } from "./api";
+import { deleteChatAttachment, newNonce, postChatMessage, readRow, readStatus } from "./chat-api";
 import { statusFrom } from "./chat-room";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -105,5 +106,26 @@ describe("readStatus: the room's status line is a key from a closed set and a ti
   it("is counted down by the browser's own clock from the moment it was read", () => {
     expect(statusFrom({ key: "checking", secondsLeft: 30 }, 1_000)).toEqual({ key: "checking", until: 31_000 });
     expect(statusFrom(null, 1_000)).toBeNull();
+  });
+});
+
+describe("the chat's own routes for photos that wait", () => {
+  it("a 429 on a message carries the server's Retry-After, so a photo's message waits as long as it was told", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "rate_limited" }), { status: 429, headers: { "content-type": "application/json", "Retry-After": "12" } })));
+    const error = await postChatMessage({ text: "", addressed: true, client_nonce: "w-1", attachments: ["a".repeat(32)] }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ status: 429, message: "rate_limited", payload: { retry_after: 12 } });
+  });
+
+  it("an upload is let go with DELETE, and only a well-formed id ever becomes a request", async () => {
+    const fetchMock = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    await deleteChatAttachment("../etc/passwd");
+    expect(fetchMock).not.toHaveBeenCalled();
+    await deleteChatAttachment("b".repeat(32));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(`/api/chat/attachments/${"b".repeat(32)}`);
+    expect(init.method).toBe("DELETE");
   });
 });

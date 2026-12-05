@@ -203,6 +203,8 @@ The portal also keeps short-lived items in your browser tab's session storage (a
 Mini App marker); they are gone when you close the tab. A trip website keeps your sign-in token (30 days) and
 your packing-list ticks, and the language (Hebrew or English) you last typed in the trip chat or chose for dictation, and your dictation settings, in your browser's local storage.
 
+A photo or file you send in the trip chat is kept in your browser's storage, on your own device, until it is uploaded, and the reference number of an uploaded one until its message is posted; it leaves your device only as the upload and the message you sent.
+
 Third-party content: the Google sign-in button and Google Fonts (Google), and inside Telegram the Telegram
 Mini App script. These providers can see your IP address.
 

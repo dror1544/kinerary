@@ -60,7 +60,8 @@ const chip = (job: UploadJob): ComposerFile => ({
 
 /**
  * The files being attached to the message being written. They go up in the background as soon as they are picked (the queue, two at a
- * time), and a message does not wait for them: pressing send hands them to the message, which shows at once and posts when they are up.
+ * time). Pressing send hands them to the room: each file is a message of its own (the words on the first), shown at once and posted as
+ * soon as its own upload is done (chat-room.ts).
  */
 export function useComposerFiles(queue: UploadQueue) {
   useQueueVersion(queue);

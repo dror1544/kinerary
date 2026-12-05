@@ -97,7 +97,7 @@ describe("UploadQueue", () => {
     const first = queue.add(file("a.png"));
     const second = queue.add(file("b.png"));
     await settle();
-    started[0]!.fail(new ApiError("network", 0, {}));
+    started[0]!.fail(new ApiError("save_failed", 500, {}));
     await settle();
     expect(first.status).toBe("failed");
     started[1]!.finish();
@@ -155,5 +155,85 @@ describe("UploadQueue", () => {
     queue.reopen();
     await settle();
     expect(started.length).toBeGreaterThan(1);
+  });
+
+  it("a request that dies with the network (status 0) is tried again by itself a few times before it is a failure the member sees", async () => {
+    const { started, queue } = harness();
+    const job = queue.add(file("a.png"));
+    await settle();
+    started[0]!.fail(new ApiError("network", 0, {}));
+    await settle();
+    expect(job.status).toBe("queued");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(started).toHaveLength(2);
+    started[1]!.fail(new ApiError("network", 0, {}));
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(started).toHaveLength(3);
+    started[2]!.fail(new ApiError("network", 0, {}));
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(started).toHaveLength(4);
+    started[3]!.fail(new ApiError("network", 0, {}));
+    await settle();
+    expect(job).toMatchObject({ status: "failed", error: "network" });
+    // A refusal is not the road: it fails at once, whatever is left of the tries.
+    const refused = queue.add(file("b.png"));
+    await settle();
+    started[4]!.fail(new ApiError("unsupported_file_type", 415, {}));
+    await settle();
+    expect(refused).toMatchObject({ status: "failed", error: "unsupported_file_type" });
+  });
+
+  it("recover: an upload that has done nothing for 15 seconds is taken for one the system froze and goes again from its first byte, without being a failure", async () => {
+    const { started, queue } = harness();
+    const job = queue.add(file("a.png"));
+    await settle();
+    expect(queue.recover(Date.now() + 5_000), "a request that is making progress is left alone").toBe(0);
+    expect(queue.recover(Date.now() + 16_000)).toBe(1);
+    await settle();
+    expect(started[0]!.signal.aborted).toBe(true);
+    expect(started).toHaveLength(2);
+    expect(job.status).toBe("uploading");
+    started[1]!.finish();
+    await settle();
+    expect(job.status).toBe("done");
+  });
+
+  it("recover: a job that failed because of the road goes again; one the server refused does not", async () => {
+    const { started, queue } = harness();
+    const down = queue.add(file("a.png"));
+    const refused = queue.add(file("b.png"));
+    await settle();
+    started[0]!.fail(new ApiError("HTTP_503", 503, {}));
+    started[1]!.fail(new ApiError("file_too_large", 413, {}));
+    await settle();
+    expect(down.status).toBe("failed");
+    expect(refused.status).toBe("failed");
+    expect(queue.recover()).toBe(1);
+    await settle();
+    expect(down.status).toBe("uploading");
+    expect(refused.status).toBe("failed");
+  });
+
+  it("a file that was up and is let go of, or uploaded again, is told to the room (the server is asked to let it go); one a message claimed is not", async () => {
+    const { started, queue } = harness();
+    const forgotten: string[] = [];
+    queue.onForget = (uploaded) => forgotten.push(uploaded.id);
+    const a = queue.add(file("a.png"));
+    const b = queue.add(file("b.png"));
+    await settle();
+    started[0]!.finish(); started[1]!.finish();
+    await settle();
+    const idA = a.uploaded!.id; const idB = b.uploaded!.id;
+    queue.release(a.key); // taken off
+    queue.release(b.key, true); // claimed by a message that was posted
+    expect(forgotten).toEqual([idA]);
+    const c = queue.add(file("c.png"));
+    await settle();
+    started[2]!.finish();
+    await settle();
+    const idC = c.uploaded!.id;
+    queue.refresh(c.key);
+    expect(forgotten).toEqual([idA, idC]);
+    expect(forgotten).not.toContain(idB);
   });
 });
