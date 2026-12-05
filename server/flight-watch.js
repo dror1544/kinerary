@@ -13,6 +13,39 @@
 // terminal or baggage value appearing or changing, the effective departure or arrival moving 15 minutes or more, the flight
 // becoming cancelled or diverted. The first observation is a baseline, except that it is compared with the schedule.
 const FLIGHTAWARE_API_BASE = () => (process.env.FLIGHTAWARE_API_BASE_URL || 'https://aeroapi.flightaware.com/aeroapi').replace(/\/$/, '');
+const AERODATABOX_API_BASE = () => (process.env.AERODATABOX_API_BASE_URL || 'https://api.aerodatabox.com').replace(/\/$/, '');
+
+// WHICH PROVIDER. One is in use, chosen by which key the deployment gave the site: AERODATABOX_API_KEY first, else
+// FLIGHTAWARE_API_KEY, else none (nothing is fetched). The rest of this module sees one shape, the FlightAware-style instance
+// below; an adapter maps AeroDataBox's answer to it, so `normalize` and `diff` do not know which provider spoke.
+// AeroDataBox bills a flight-status call as 2 units and its free plan is 400 units a month, so its cadence is coarser.
+function flightProvider() {
+  if (process.env.AERODATABOX_API_KEY) return 'aerodatabox';
+  if (process.env.FLIGHTAWARE_API_KEY) return 'flightaware';
+  return null;
+}
+
+const adbTime = (t) => (t && typeof t.utc === 'string' ? t.utc : null);
+const adbAirport = (m) => ({ code_iata: m?.airport?.iata, timezone: m?.airport?.timeZone });
+
+/** One AeroDataBox FlightContract as the FlightAware-style instance the rest of this module reads. Pure. */
+function fromAeroDataBox(f) {
+  const dep = f?.departure || {}; const arr = f?.arrival || {};
+  const status = typeof f?.status === 'string' ? f.status : null;
+  return {
+    status,
+    cancelled: status === 'Canceled', // 'CanceledUncertain' is a guess, not a cancellation
+    diverted: status === 'Diverted',
+    scheduled_out: adbTime(dep.scheduledTime),
+    estimated_out: adbTime(dep.revisedTime) || adbTime(dep.predictedTime),
+    scheduled_in: adbTime(arr.scheduledTime),
+    estimated_in: adbTime(arr.revisedTime) || adbTime(arr.predictedTime),
+    origin: adbAirport(dep), destination: adbAirport(arr),
+    gate_origin: dep.gate, terminal_origin: dep.terminal,
+    gate_destination: arr.gate, terminal_destination: arr.terminal,
+    baggage_claim: arr.baggageBelt,
+  };
+}
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 const MOVE_MS = 15 * MIN;
@@ -126,7 +159,7 @@ function diff(previous, next) {
 
 function createFlightWatch({ db, fetchImpl, featureOn, now = () => Date.now() }) {
   const inflight = new Map();
-  const apiKey = () => process.env.FLIGHTAWARE_API_KEY || '';
+  const apiKey = () => (flightProvider() === 'aerodatabox' ? process.env.AERODATABOX_API_KEY : process.env.FLIGHTAWARE_API_KEY) || '';
   const readFlag = (column) => {
     try {
       const v = db.prepare(`SELECT ${column} AS v FROM trip_settings WHERE id = 1`).get()?.v;
@@ -154,18 +187,33 @@ function createFlightWatch({ db, fetchImpl, featureOn, now = () => Date.now() })
     // A test hook, never set in a deployment: the tests cannot wait ten minutes between two looks.
     const forced = Number(process.env.FLIGHT_WATCH_CADENCE_MS);
     if (process.env.FLIGHT_WATCH_CADENCE_MS !== undefined && Number.isFinite(forced) && forced >= 0) return forced;
+    // [far away, in the last 6 hours, from 1 hour before departure]: AeroDataBox's free plan is about 200 calls a month.
+    const [far, near, close] = flightProvider() === 'aerodatabox' ? [60 * MIN, 30 * MIN, 15 * MIN] : [30 * MIN, 10 * MIN, 5 * MIN];
     const dep = Date.parse(effectiveOut(obs) || '') || null;
     const arr = Date.parse(effectiveIn(obs) || '') || (dep ? dep + 3 * HOUR : null);
-    if (arr && at > arr + HOUR) return 30 * MIN;
-    if (dep && at >= dep - HOUR) return 5 * MIN;
-    if (dep && at >= dep - 6 * HOUR) return 10 * MIN;
-    return 30 * MIN;
+    if (arr && at > arr + HOUR) return far;
+    if (dep && at >= dep - HOUR) return close;
+    if (dep && at >= dep - 6 * HOUR) return near;
+    return far;
   }
 
   function inWindow(group, obs, at) {
     const start = obs?.scheduled_out ? Date.parse(obs.scheduled_out) - 24 * HOUR : Date.parse(`${group.date_from}T00:00:00Z`) - 24 * HOUR;
     const end = (obs && Date.parse(effectiveIn(obs) || '')) ? Date.parse(effectiveIn(obs)) + 2 * HOUR : Date.parse(`${addDays(group.date_from, 1)}T00:00:00Z`) + 2 * HOUR;
     return at >= start && at <= end;
+  }
+
+  async function askAeroDataBox(group) {
+    // Number/<flight>/<local date>: the date is a departure OR arrival day (dateLocalRole defaults to Both); `pick` keeps the departure day.
+    const header = /^[A-Za-z0-9-]{1,40}$/.test(process.env.AERODATABOX_AUTH_HEADER || '') ? process.env.AERODATABOX_AUTH_HEADER : 'X-Api-Key';
+    const response = await fetchImpl(`${AERODATABOX_API_BASE()}/flights/Number/${encodeURIComponent(group.ident)}/${group.date_from}`, {
+      headers: { [header]: apiKey(), accept: 'application/json' },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (response.status === 204) return [];
+    if (!response.ok) throw new Error(`AeroDataBox ${response.status}`);
+    const raw = await response.json();
+    return (Array.isArray(raw) ? raw : []).map(fromAeroDataBox);
   }
 
   async function ask(path) {
@@ -190,6 +238,7 @@ function createFlightWatch({ db, fetchImpl, featureOn, now = () => Date.now() })
   }
 
   async function fetchInstance(group, watch) {
+    if (flightProvider() === 'aerodatabox') return pick(await askAeroDataBox(group), group); // no instance id to pin: asked by number and day each time
     if (watch?.fa_flight_id) {
       const raw = await ask(`/flights/${encodeURIComponent(watch.fa_flight_id)}?ident_type=fa_flight_id`);
       const hit = (Array.isArray(raw.flights) ? raw.flights : []).find((f) => f?.fa_flight_id === watch.fa_flight_id);
@@ -306,4 +355,4 @@ function createFlightWatch({ db, fetchImpl, featureOn, now = () => Date.now() })
   return { schema, observe, tick, served, groups, changesSince, approvedFlights, on, checkOn, readFlag };
 }
 
-module.exports = { createFlightWatch, flightIdentifier, routeCodes, normalize, diff, cleanName, KINDS };
+module.exports = { createFlightWatch, flightProvider, fromAeroDataBox, flightIdentifier, routeCodes, normalize, diff, cleanName, KINDS };

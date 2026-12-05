@@ -6,7 +6,7 @@ const { projectAgent } = require('../shared/agent-schema');
 const seedReconcile = require('./seed-reconcile');
 const documentGuard = require('./document-guard');
 const planConflicts = require('./plan-conflicts');
-const { createFlightWatch, flightIdentifier: watchFlightIdentifier } = require('./flight-watch');
+const { createFlightWatch, flightProvider, flightIdentifier: watchFlightIdentifier } = require('./flight-watch');
 const { recentChanges, diffPlanVersions, revisionCreatedAt, withRecentChange } = require('./recent-changes');
 // Every plan date a route below is SENT must be a day on the calendar, not
 // only the shape (second boundary re-check of PR #373); reads keep ISO_DATE_RE.
@@ -1166,7 +1166,7 @@ function tripSettings(db) {
     flight_status_check: flightFlag(row, 'flight_status_check'),
     flight_group_report: flightFlag(row, 'flight_group_report'),
     flight_gate_report: flightFlag(row, 'flight_gate_report'),
-    flight_status_provider: process.env.FLIGHTAWARE_API_KEY ? 'flightaware' : null,
+    flight_status_provider: flightProvider(),
     updated_by: row?.updated_by || null,
     updated_at: row?.updated_at || null,
   };
@@ -2083,7 +2083,7 @@ function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImp
     const statuses = [];
     if (!flightWatch.on()) {
       for (const booking of flights) statuses.push(await flightStatus(db, fetchImpl, booking));
-      return res.json({ provider: 'flightaware', statuses });
+      return res.json({ provider: flightProvider() || 'flightaware', statuses });
     }
     const groups = flightWatch.groups(flights);
     await Promise.all([...groups.values()].map((g) => flightWatch.observe(g)));
@@ -2094,7 +2094,7 @@ function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImp
       if (!hit) { statuses.push({ facts, source: 'stored_booking', status: null, stale: false, changes: [] }); continue; }
       statuses.push({ facts: { ...facts, identifier: hit.group.ident }, ...hit.entry });
     }
-    res.json({ provider: 'flightaware', statuses });
+    res.json({ provider: flightProvider() || 'flightaware', statuses });
   });
 
   // What the control plane reads, once a minute, to decide whether the group has flight news (behind internal(), like plan-changes).
