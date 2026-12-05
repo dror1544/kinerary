@@ -180,7 +180,7 @@ const PNG_KEEP = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'gAMA', 'cHRM'
 // What a chunk's length may be (a chunk that carries more than its fields is carrying something else). Critical chunks that fail make the
 // file "cannot"; ancillary ones are dropped.
 const PNG_LENGTH = {
-  IHDR: (n) => n === 13, PLTE: (n) => n % 3 === 0 && n >= 3 && n <= 768, tRNS: (n) => n >= 1 && n <= 256, gAMA: (n) => n === 4, cHRM: (n) => n === 32, sRGB: (n) => n === 1,
+  IHDR: (n) => n === 13, IEND: (n) => n === 0, PLTE: (n) => n % 3 === 0 && n >= 3 && n <= 768, tRNS: (n) => n >= 1 && n <= 256, gAMA: (n) => n === 4, cHRM: (n) => n === 32, sRGB: (n) => n === 1,
   sBIT: (n) => n >= 1 && n <= 4, pHYs: (n) => n === 9, bKGD: (n) => n === 1 || n === 2 || n === 6, hIST: (n) => n % 2 === 0 && n <= 512, acTL: (n) => n === 8,
   fcTL: (n) => n === 26, cICP: (n) => n === 4, mDCV: (n) => n === 24, cLLI: (n) => n === 8,
 };

@@ -1977,7 +1977,7 @@ app.put('/api/auth/photo-location', authRequired, (req, res) => {
   if (typeof share !== 'boolean') return res.status(400).json({ error: 'invalid_share' });
   db.prepare('UPDATE users SET share_photo_location = ? WHERE username = ?').run(share ? 1 : 0, req.user.username);
   if (!share) {
-    db.prepare("UPDATE photos SET lat = NULL, lng = NULL, place = NULL, place_source = NULL, exif_checked_at = COALESCE(exif_checked_at, datetime('now')) WHERE username = ?").run(req.user.username);
+    db.prepare("UPDATE photos SET lat = NULL, lng = NULL, place = NULL, place_source = NULL, exif_checked_at = COALESCE(exif_checked_at, datetime('now')) WHERE username = ? OR privacy_owner = ?").run(req.user.username, req.user.username); // also the photos the agent key saved FOR this member (their row is the agent's)
   }
   res.json({ ok: true, share });
 });
@@ -2365,7 +2365,13 @@ function stopForPhoto({ lat, lng, takenDay, fallbackMs }) {
 }
 function notePhotoPlace(id, lat, lng) {
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
-  placeLookup(lat, lng).then((name) => { if (name) db.prepare('UPDATE photos SET place = ? WHERE id = ? AND place IS NULL').run(name, id); }).catch(() => {});
+  placeLookup(lat, lng).then((name) => {
+    if (!name) return;
+    // The lookup is slow: the member may have turned places off since it was asked. Their choice, read now, wins.
+    const row = db.prepare('SELECT username, privacy_owner FROM photos WHERE id = ?').get(id);
+    if (!row || !sharesPhotoLocation(row.privacy_owner || row.username)) return;
+    db.prepare('UPDATE photos SET place = ? WHERE id = ? AND place IS NULL').run(name, id);
+  }).catch(() => {});
 }
 // For a person who keeps their photos' place to themselves: the photo row keeps no position, no place name and no use of the point shared
 // with its message. Its day stays. (The FILE is not touched: what a viewer receives is decided when it is sent, by `photoGate`.)
@@ -2382,9 +2388,9 @@ const photoWithSameBytes = (sha, username) => (username
 // and name the places a second apart. A photo whose file is gone or unreadable is marked checked and left as it is.
 async function backfillPhotoMeta() {
   try {
-    const rows = db.prepare('SELECT id, filename, username FROM photos WHERE exif_checked_at IS NULL ORDER BY uploaded_at DESC LIMIT 500').all();
+    const rows = db.prepare('SELECT id, filename, username, privacy_owner FROM photos WHERE exif_checked_at IS NULL ORDER BY uploaded_at DESC LIMIT 500').all();
     for (const row of rows) {
-      if (!sharesPhotoLocation(row.username)) { db.prepare("UPDATE photos SET exif_checked_at = datetime('now') WHERE id = ?").run(row.id); continue; }
+      if (!sharesPhotoLocation(row.privacy_owner || row.username)) { db.prepare("UPDATE photos SET exif_checked_at = datetime('now') WHERE id = ?").run(row.id); continue; }
       let meta = null;
       try { meta = readPhotoMeta(fs.readFileSync(path.join(UPLOADS_DIR, row.filename))); } catch { meta = null; }
       db.prepare(`UPDATE photos SET exif_checked_at = datetime('now'),

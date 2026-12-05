@@ -321,3 +321,17 @@ describe('regions the cut keeps verbatim cannot carry a position (a crafted file
     assert.ok(cleaned && !cleaned.includes(Buffer.from('KIN-SENTINEL')));
   });
 });
+
+describe('a PNG end chunk is empty', () => {
+  test('an IEND that carries bytes is "cannot" from the lossless cut (a covert channel with no rule), and what the last resort makes of it is clean; an ordinary PNG is untouched', async () => {
+    const png = stripLossless(await pngWithGps({ ...AT }));
+    assert.ok(png && png.subarray(-12).equals(Buffer.from('0000000049454e44ae426082', 'hex')), 'an ordinary PNG ends in the empty IEND');
+    const body = Buffer.from('KIN-SENTINEL-TRAIL');
+    const chunk = Buffer.alloc(12 + body.length); chunk.writeUInt32BE(body.length, 0); chunk.write('IEND', 4, 'latin1'); body.copy(chunk, 8);
+    const hostile = Buffer.concat([png.subarray(0, png.length - 12), chunk]);
+    assert.equal(stripLossless(hostile), null);
+    const out = await strip(hostile);
+    assert.equal(out === null || carriesPosition(out, AT) === false, true);
+    if (out) assert.equal((await sharp(out).metadata()).width, 12, 'a real picture with an odd end chunk is still shown');
+  });
+});

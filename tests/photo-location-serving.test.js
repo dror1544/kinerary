@@ -441,6 +441,35 @@ describe('whose choice applies when somebody else saved the photo', () => {
   });
 });
 
+describe('a later choice reaches the photos the companion saved FOR a member (the row is the agent\'s)', () => {
+  test('the album switch is off, bob shares, the town is filed; bob turns places off: the row, the listing and the place filter show nothing; turning them on again restores nothing', async () => {
+    const service = http.createServer((_req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ address: { town: 'Sntltown' } })); });
+    await new Promise((resolve) => service.listen(0, '127.0.0.1', resolve));
+    try {
+      await withServer({ web_chat: true }, async (t) => {
+        const bytes = await FORMATS.jpeg.make(point());
+        const f = new FormData(); f.append('photo', new Blob([bytes], { type: 'image/jpeg' }), 'a.jpg'); f.append('uploaded_for', 'bob');
+        assert.equal((await t.raw(t.agent, '/api/photos/upload', { method: 'POST', body: f })).status, 200);
+        const d0 = t.db();
+        try { assert.equal(d0.prepare('SELECT username, privacy_owner FROM photos').get().privacy_owner, 'bob'); } finally { d0.close(); }
+        for (let i = 0; i < 40; i += 1) { const d = t.db(); try { if (d.prepare('SELECT place FROM photos').get().place) break; } finally { d.close(); } await sleep(100); }
+        assert.equal((await t.photos())[0].place, 'Sntltown', 'while he shares, the photo is named by its town');
+        assert.equal((await t.raw(t.as('eve'), '/api/photos?place=Sntl')).body.length, 1);
+
+        assert.equal((await t.choose('bob', false)).status, 200);
+        const d = t.db();
+        try { assert.deepEqual(d.prepare('SELECT username, lat, lng, place, place_source FROM photos').get(), { username: 'hermes', lat: null, lng: null, place: null, place_source: null }); } finally { d.close(); }
+        assert.equal((await t.photos())[0].place, null);
+        assert.equal((await t.raw(t.as('eve'), '/api/photos?place=Sntl')).body.length, 0, 'the place filter finds nothing');
+        assert.equal((await t.raw(t.as('eve'), '/api/photos?fields=slim')).body[0].place, null);
+
+        assert.equal((await t.choose('bob', true)).status, 200);
+        assert.equal((await t.photos())[0].place, null, 'turning places back on brings nothing back');
+      }, { env: { PLACE_LOOKUP: 'on', PLACE_LOOKUP_URL: `http://127.0.0.1:${service.address().port}`, PLACE_LOOKUP_GAP_MS: '0' } });
+    } finally { service.close(); }
+  });
+});
+
 describe('the relay\'s media route', () => {
   test('a private member\'s picture reaches the companion without its position; a sharer\'s as stored', async () => {
     await withServer(ON, async (t) => {
