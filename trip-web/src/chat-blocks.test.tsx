@@ -206,6 +206,30 @@ describe("the dock folds to a small bar on a phone, and stays open on desktop", 
     expect(window.location.hash).toBe("#/plan/item/walk");
   });
 
+  it("a phone: folding the sheet to the bar stops a dictation in progress and keeps what was heard (the microphone never runs under a hidden composer)", async () => {
+    /* eslint-disable @typescript-eslint/no-explicit-any */
+    const sessions: any[] = [];
+    class Recognition {
+      onresult: ((event: any) => void) | null = null; onend: (() => void) | null = null; onerror: ((event: any) => void) | null = null;
+      start = vi.fn(() => { sessions.push(this); }); abort = vi.fn(); stop = vi.fn(() => { this.onend?.(); });
+    }
+    (window as any).SpeechRecognition = Recognition;
+    try {
+      phone(false);
+      serve([row(1, "bat", "What is happening today?"), COMPANION]);
+      renderTrip();
+      await openDock();
+      await waitFor(() => expect(companionMsg().querySelector('[data-block="item"]')).not.toBeNull());
+      fireEvent.click(within(dock()).getByRole("button", { name: "Dictate a message" }));
+      act(() => sessions[0].onresult?.({ results: [Object.assign([{ transcript: "running late" }], { isFinal: true })], resultIndex: 0 }));
+      fireEvent.click(within(companionMsg().querySelector('[data-block="item"]') as HTMLElement).getByRole("link", { name: "Open in the plan ›" }));
+      await waitFor(() => expect(document.querySelector(".chat-panel")).toHaveClass("is-folded"));
+      expect(sessions[0].stop).toHaveBeenCalled();
+      expect(sessions).toHaveLength(1);
+      expect(document.querySelector<HTMLTextAreaElement>("textarea.chat-input")).toHaveValue("running late");
+    } finally { delete (window as any).SpeechRecognition; }
+  });
+
   it("a phone: a place action (Show the day) folds it too, and the bar's × closes the chat", async () => {
     phone(false);
     serve([COMPANION].map((r) => ({ ...r, seq: 2 })));
