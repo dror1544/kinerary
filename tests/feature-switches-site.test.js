@@ -113,6 +113,22 @@ describe('the features node (shared/config-visibility.js)', () => {
     assert.deepEqual(publicConfig(withFeatures({ web_chat: true })).features, { web_chat: true });
   });
 
+  // The chat dictation switch (owner, 2026-12-05): registered, member-visible (the dock reads it), off unless the literal true.
+  test('web_chat_dictation is registered for the site, member-visible, and served only when it is the literal true', () => {
+    const entry = FEATURE_SWITCHES.find((s) => s.name === 'web_chat_dictation');
+    assert.ok(entry, 'web_chat_dictation must be in shared/feature-switches.js');
+    assert.equal(entry.memberVisible, true);
+    assert.deepEqual([...entry.surfaces], ['site']);
+    assert.ok(!('features' in publicConfig(withFeatures({}))));
+    assert.deepEqual(publicConfig(withFeatures({ web_chat_dictation: true })).features, { web_chat_dictation: true });
+    for (const value of [false, 'true', 1, null, {}]) {
+      assert.ok(!('features' in publicConfig(withFeatures({ web_chat_dictation: value }))), JSON.stringify(value));
+    }
+    for (const name of ['web_chat_dictations', 'Web_Chat_Dictation', 'dictation']) {
+      assert.ok(!('features' in publicConfig(withFeatures({ [name]: true }))), name);
+    }
+  });
+
   test('absent, empty and all-off blocks serve no features key at all', () => {
     for (const features of [undefined, {}]) {
       const served = publicConfig(withFeatures(features));
