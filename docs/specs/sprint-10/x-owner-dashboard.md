@@ -94,7 +94,7 @@ by role only (organizer, participant, the companion), never by name, phone or ch
 | S5 | Helpfulness scorecard per trip and per day; optional sampled review | S4 |
 | S6 | Announcements: email and bot messages to active users about new features (proposed 2026-12-04) | S1 |
 
-## S6. Announcements to active users (asked by Dror 2026-12-04; decisions proposed, not yet approved)
+## S6. Announcements to active users (asked and approved by Dror 2026-12-04)
 
 Dror: *"Allow also interacting with active users, so we can email them, send them messages through the bots on new
 coming features."*
@@ -119,7 +119,14 @@ many people at once, and nothing records who agreed to hear from us.
   to stop product news"; the relay treats STOP in a DM as the opt-out. An opted-out person is never sent product news
   again on that channel, and the page shows them as excluded.
 
-**Decisions to approve (recommendations first).**
+**Decisions (Dror, 2026-12-04):**
+1. Organizers by default with the opt-out; members only after they say yes; children never.
+2. Email and Telegram DM, plus an optional per-announcement tick to post into an organizer's **Telegram** trip group.
+   Never WhatsApp (ban risk on the unofficial client), DM or group.
+3. Members of a running trip get nothing until it ends, and its group gets no post; organizers still get theirs.
+4. Built right after S2, before S3.
+
+**As proposed (kept for the record):**
 1. **Who may receive by default.** Recommended: organizers yes, with the opt-out. Trip members only after they say yes
    (a prompt in the bot DM or on the site). Children are never addressed. *Alternative:* everyone with an account.
 2. **Channels.** Recommended: email and Telegram DM. **Not WhatsApp**: the bridge is an unofficial client, and bulk
@@ -132,7 +139,8 @@ many people at once, and nothing records who agreed to hear from us.
 **Acceptance (draft).**
 - AC-11 An announcement reaches only the chosen audience; the recipient count shown before sending equals the rows sent.
 - AC-12 An opted-out person (unsubscribe link or STOP) gets nothing on that channel, and the opt-out needs no login.
-- AC-13 No send goes to WhatsApp or into a trip group, and none goes to a member who has not agreed.
+- AC-13 No send goes to WhatsApp, none goes to a member who has not agreed, and a trip group gets a post only when the
+  announcement ticks it, the group is Telegram, and its trip is not running.
 - AC-14 The audit log holds ids and results only, never an address, chat id or the text.
 - AC-15 A test send reaches only the owner.
 
