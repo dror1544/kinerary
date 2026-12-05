@@ -877,7 +877,7 @@ describe('a photo says where it was taken, and the same image is saved once', ()
     });
   });
 
-  test('a member who keeps their photo places private: no point, no town, no lookup, the file loses its position, and photos already there are cleaned', async () => {
+  test('a member who keeps their photo places private: no point, no town, no lookup, and no position in what anyone else is served; photos already there are cleaned the same way', async () => {
     await withPlaceService(() => ({ address: { city: 'Strasbourg' } }), async (service) => {
       await withServer({ web_chat: true, chat_photos_to_album: true }, async (t) => {
         const choose = (who, share) => t.raw(t.as(who), '/api/auth/photo-location', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ share }) });
@@ -896,7 +896,9 @@ describe('a photo says where it was taken, and the same image is saved once', ()
         try {
           for (const row of d.prepare('SELECT filename, lat, lng, place FROM photos').all()) {
             assert.equal(row.lat, null); assert.equal(row.lng, null); assert.equal(row.place, null);
-            assert.equal(photoMetaOf(readFileSync(join(t.dataDir, 'uploads', row.filename))).lat, undefined, 'no position left in the file');
+            // The file is kept as sent (nothing is rewritten); what ANOTHER member is served is the copy without the position.
+            const served = await t.raw(t.as('eve'), `/api/photos/file/${row.filename}`);
+            assert.equal(photoMetaOf(served.bytes).lat, undefined, 'no position in what another member is served');
           }
         } finally { d.close(); }
         assert.equal(service.asked.length, 1, 'no lookup after he opted out (only the first photo asked)');
@@ -1132,40 +1134,45 @@ describe('a web chat photo is stored once: the chat and the album are two names 
     });
   });
 
-  test('a member who keeps photo places private: the one shared file has no position, whether they chose before the upload or between the upload and the send', async () => {
+  test('a member who keeps photo places private: whether they chose before the upload or between the upload and the send, others are served no position and the file is stored as sent', async () => {
     await withServer(ON, async (t) => {
       assert.equal((await optOut(t, 'bob')).status, 200);
-      const before = await sendPhoto(t, 'bob', jpegWith({ ...AT, lat: 48.5, lng: 7.5 }));
-      // Chose after uploading, before sending: the link-time check strips the file in place.
+      const sentBytes = [jpegWith({ ...AT, lat: 48.5, lng: 7.5 }), jpegWith({ ...AT, lat: 48.6, lng: 7.6 })];
+      const before = await sendPhoto(t, 'bob', sentBytes[0]);
+      // Chose after uploading, before sending.
       assert.equal((await optOut(t, 'bob', true)).status, 200);
-      const up = await t.upload('bob', jpegWith({ ...AT, lat: 48.6, lng: 7.6 }), 'late.jpg', 'image/jpeg');
+      const up = await t.upload('bob', sentBytes[1], 'late.jpg', 'image/jpeg');
       assert.equal((await optOut(t, 'bob', false)).status, 200);
       assert.equal((await t.say('bob', { text: 'Late', attachments: [up.body.id], addressed: false })).status, 201);
       const rows = photoRows(t);
       assert.equal(rows.length, 2);
-      for (const [row, id] of [[rows[0], before], [rows[1], up.body.id]]) {
+      for (const [row, id, sent] of [[rows[0], before, sentBytes[0]], [rows[1], up.body.id, sentBytes[1]]]) {
         assert.equal(statSync(uploadsPath(t, row.filename)).ino, statSync(chatPath(t, id)).ino, 'still one file');
         assert.equal(statSync(chatPath(t, id)).nlink, 2);
         assert.equal(row.lat, null);
         const viaChat = await t.raw(t.as('eve'), `/api/chat/attachments/${id}`);
         assert.equal(photoMetaOf(viaChat.bytes).lat, undefined, 'no position in the bytes the chat serves');
-        assert.equal(photoMetaOf(readFileSync(uploadsPath(t, row.filename))).lat, undefined, 'nor in the album file');
+        const viaAlbum = await t.raw(t.as('eve'), `/api/photos/file/${row.filename}`);
+        assert.equal(photoMetaOf(viaAlbum.bytes).lat, undefined, 'nor in the album file');
+        assert.ok(readFileSync(chatPath(t, id)).equals(sent) && readFileSync(uploadsPath(t, row.filename)).equals(sent), 'what is stored is what was sent');
         const d = t.db();
-        try { assert.equal(d.prepare('SELECT size FROM chat_attachments WHERE id = ?').get(id).size, viaChat.bytes.length, 'the stored size follows the bytes'); } finally { d.close(); }
+        try { assert.equal(d.prepare('SELECT size FROM chat_attachments WHERE id = ?').get(id).size, statSync(chatPath(t, id)).size, 'the row\'s size is the stored file\'s size'); } finally { d.close(); }
       }
     });
   });
 
-  test('choosing to keep places private later cleans the one file for both names; the files stay one and the stored size follows', async () => {
+  test('choosing to keep places private later: the files are not touched, they stay one file with two names, and every other member is served without the position at once', async () => {
     await withServer(ON, async (t) => {
-      const id = await sendPhoto(t, 'bob', jpegWith(AT));
+      const bytes = jpegWith(AT);
+      const id = await sendPhoto(t, 'bob', bytes);
       assert.equal((await optOut(t, 'bob')).status, 200);
       const [photo] = photoRows(t);
-      assert.equal(statSync(uploadsPath(t, photo.filename)).nlink, 2, 'rewritten in place, not replaced');
+      assert.equal(statSync(uploadsPath(t, photo.filename)).nlink, 2, 'one file, two names: nothing was replaced');
+      assert.ok(readFileSync(chatPath(t, id)).equals(bytes), 'nothing was rewritten');
       const viaChat = await t.raw(t.as('eve'), `/api/chat/attachments/${id}`);
       assert.equal(photoMetaOf(viaChat.bytes).lat, undefined);
       const d = t.db();
-      try { assert.equal(d.prepare('SELECT size FROM chat_attachments WHERE id = ?').get(id).size, viaChat.bytes.length); } finally { d.close(); }
+      try { assert.equal(d.prepare('SELECT size FROM chat_attachments WHERE id = ?').get(id).size, statSync(chatPath(t, id)).size); } finally { d.close(); }
     });
   });
 
