@@ -9,6 +9,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { detectInternalLeak } from "../src/relay/internal-leak.js";
+import { hermesMirror, renderTemplate } from "./support/hermes-mirror.js";
 
 describe("internal leak detection", () => {
   test("suppresses the message that prompted this, verbatim", () => {
@@ -208,5 +209,97 @@ describe("internal leak detection", () => {
     ]) {
       assert.equal(detectInternalLeak(text).leaks, false, text);
     }
+  });
+
+  // ── The kind of leak (2026-12-05) ────────────────────────────────────────────────────────────────────────────
+  //
+  // A suppressed message is not always the end of the companion's turn. Hermes sends its OWN notices through the same door
+  // while a turn is still running ("sethome" on a session's first message, "Redirected current run", a model fallback). The
+  // verdict says which kind it was so the relay can drop a notice and carry on, instead of treating it as the companion's answer.
+  describe("the kind of leak", () => {
+    test("a gateway notice is a notice: the turn it arrives in carries on", () => {
+      for (const text of [
+        "↪ Redirected current run. I'll adjust using your correction.",
+        "⏩ Steered into current run (2 min elapsed). Your message arrives after the next tool call.",
+        "⏳ Queued for the next turn. I'll respond once the current task finishes.",
+        "⏳ Subagent working — your message is queued for when it finishes.",
+        "⏳ Compressing context — your message is queued for when it finishes.",
+        "⚡ Interrupting current task. I'll respond to your message shortly.",
+        "\u{1F4EC} No home channel is set for whatsapp. Type /sethome to make this chat your home channel, or ignore to skip.",
+        "✅ Home channel set to **Trip** (ID: 12).",
+        "\u{1F504} Switched to fallback model: model-a via vendor-a → model-b via vendor-b",
+        "⚠️ Model fallback: model-a via vendor-a unavailable (rate limit); using model-b via vendor-b.",
+        "ℹ Codex model-a caps context at 272K, so auto-compaction was raised to 85% (from 50%). Opt back out: hermes config set compression.codex_gpt55_autoraise false",
+        "⚠️  Context file SOUL.md TRUNCATED: 51390 chars exceeds limit of 48000 — trim the file.",
+        "⌛ Approval timed out after 5 minutes — the command was not run. Ask me to try again if you still want it.",
+      ]) {
+        const verdict = detectInternalLeak(text);
+        assert.equal(verdict.leaks, true, text);
+        assert.equal(verdict.kind, "gateway_notice", text);
+      }
+    });
+
+    test("an approval prompt ends the turn: nobody in the room can answer it, so it is NOT a notice (kept as before)", () => {
+      for (const text of [
+        "⚠️ Dangerous command requires approval:\nrm -rf x\nReply /approve to execute this one operation, /approve session to approve this pattern",
+        "⚠️ **Hermes wants to run a command that needs your OK**\n```ls```\nReply `/approve` to run it once, or `/deny` to cancel.\nIf you don't answer within 5 minutes it will NOT run.",
+        "Smart deny: owner override applies to this one operation only. Reply `/approve` to run it once.",
+      ]) {
+        const verdict = detectInternalLeak(text);
+        assert.equal(verdict.leaks, true, text);
+        assert.equal(verdict.kind, "approval_prompt", text);
+      }
+    });
+
+    test("what the model wrote is content: tool names, field ids, the router by name", () => {
+      for (const text of [
+        "I'll call submit_answer_for_chat with that.",
+        "It is still listed in optionalRemaining.",
+        "אשאל את `dietary` עכשיו",
+        "הראוטר ישאל את השאלה הבאה",
+      ]) {
+        const verdict = detectInternalLeak(text);
+        assert.equal(verdict.leaks, true, text);
+        assert.equal(verdict.kind, "content", text);
+      }
+    });
+
+    test("precedence: content outranks an approval prompt outranks a notice, whatever order the stems sit in", () => {
+      // A notice stem inside something the model wrote is the model's message: it is the turn's answer, handled as today.
+      assert.equal(detectInternalLeak("Run /sethome, then call submit_answer_for_chat").kind, "content");
+      assert.equal(detectInternalLeak("Run `hermes config set x` and then `dietary` is next").kind, "content");
+      // An approval prompt quotes the command it wants to run, and the command can name a notice stem.
+      assert.equal(
+        detectInternalLeak("⚠️ Dangerous command requires approval:\nhermes config set compression.x false\nReply /approve to execute").kind,
+        "approval_prompt",
+      );
+      assert.equal(detectInternalLeak("Dangerous command requires approval: /sethome here").kind, "approval_prompt");
+    });
+
+    test("not a leak: no kind", () => {
+      assert.deepEqual(detectInternalLeak("Try the bakery on the square."), { leaks: false });
+      assert.deepEqual(detectInternalLeak(""), { leaks: false });
+    });
+
+    test("every string in the Hermes fixture has the kind this table says; none is left unclassified", () => {
+      // Drives the per-stem decision from the captured wording, not from recall. A prompt waits for a person; everything else
+      // Hermes says about itself is said while the turn is still running. The one prompt-section string that is not a prompt is
+      // the timeout notice: the command was NOT run, and the turn goes on without it.
+      const NOTICE_IN_PROMPT_SECTION = new Set(["gateway.exec_approval.timed_out_notice"]);
+      // Written to Hermes's log, never to a chat (the same exemption as hermes-mirror.test.ts AC-2).
+      const NOT_CHAT_FACING = new Set(["agent/prompt_builder.py:_truncate_content:remedy#1"]);
+      const seen: string[] = [];
+      for (const [key, template] of Object.entries(hermesMirror.approval_prompt_strings)) {
+        seen.push(key);
+        const expected = NOTICE_IN_PROMPT_SECTION.has(key) ? "gateway_notice" : "approval_prompt";
+        assert.equal(detectInternalLeak(renderTemplate(template)).kind, expected, key);
+      }
+      for (const [key, template] of Object.entries(hermesMirror.status_strings)) {
+        seen.push(key);
+        if (NOT_CHAT_FACING.has(key)) continue;
+        assert.equal(detectInternalLeak(renderTemplate(template)).kind, "gateway_notice", key);
+      }
+      assert.ok(seen.length >= 15, `the fixture lost its strings (${seen.length} left)`);
+    });
   });
 });

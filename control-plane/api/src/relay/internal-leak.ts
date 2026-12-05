@@ -30,10 +30,12 @@
  * transliteration is, because "הראוטר" in a trip interview is only ever this
  * system talking about itself.
  *
- * Two lists, two leak classes: the agent describing its own plumbing
- * (INTERNAL_TERMS, below) and the harness describing its own scheduling
- * (GATEWAY_STATUS_PHRASES). Both reach the organizer through the same door,
- * so both are stopped at it.
+ * Three lists, three leak kinds: the agent describing its own plumbing
+ * (INTERNAL_TERMS, below), the harness describing its own scheduling
+ * (GATEWAY_STATUS_PHRASES) and the harness asking for approval
+ * (APPROVAL_PROMPT_PHRASES). All reach the organizer through the same door,
+ * so all are stopped at it; the verdict's `kind` says which, because only a
+ * gateway notice leaves the companion's turn still running (see LeakKind).
  */
 import { INTAKE_QUESTIONS } from "../interview.js";
 
@@ -106,26 +108,8 @@ const GATEWAY_STATUS_PHRASES: readonly string[] = [
   "/sethome",
   "home channel set",
   "set as home channel",
-  // The harness asking a FAMILY for permission to run a shell command.
-  // Live 2026-09-12, in the family group, in answer to a question about the
-  // trip:
-  //
-  //     ⚠️ Dangerous command requires approval:
-  //     cd /opt/data/profiles/japan2026 && python3 -c "…mcp call trip-mcp…"
-  //     Reply /approve to execute this one operation, /approve session …
-  //
-  // Two failures in one message, and the leak is the smaller of them: the
-  // companion had no trip-mcp tools (its gateway parked the server at
-  // startup) and was improvising a shell command to reach them. The source
-  // fixes are elsewhere — the bridge restart in companion-install-host.sh,
-  // and `agent.disabled_toolsets` in the companion overlay. This is the
-  // fail-safe, because an approval prompt is never something a family can
-  // usefully answer and the words are the harness's own.
-  "requires approval",
-  "reply /approve",
-  "/approve session",
-  "/approve always",
-  "security scan —",
+  // (The harness asking a FAMILY for permission to run a command is not in
+  // this list: it ends the turn, so it is APPROVAL_PROMPT_PHRASES, below.)
   // Hermes's own housekeeping notice after it raises a Codex compaction
   // threshold (#65), seen in the FIRST group reply of every new companion:
   //
@@ -163,22 +147,11 @@ const GATEWAY_STATUS_PHRASES: readonly string[] = [
   // string in the fixture and fails, by name, on one this list misses;
   // recapture with scripts/capture-hermes-mirror.py after a Hermes bump.
   //
-  // The approval prompt is now built from catalog keys, no longer the one
-  // sentence "Dangerous command requires approval":
+  // (The approval prompt's new wording is in APPROVAL_PROMPT_PHRASES.) What
+  // follows an approval that nobody answered is a notice, not a prompt: the
+  // command was NOT run and the turn goes on without it:
   //
-  //     ⚠️ **Hermes wants to run a command that needs your OK**
-  //     ```…```  Why it was flagged: …
-  //     Reply `/approve` to run it once, `/approve session` to allow this
-  //     pattern …, or `/deny` to cancel.
-  //     If you don't answer within 5 minutes it will NOT run.
-  //
-  // and a smart-deny prompt offers only once/deny, so "/approve session" is
-  // not guaranteed to appear — each part is a stem of its own.
-  "wants to run a command that needs your ok",
-  "reply `/approve`",
-  "`/deny` to cancel",
-  "if you don't answer within",
-  "smart deny",
+  //     ⌛ Approval timed out after 5 minutes — the command was not run. …
   "approval timed out after",
   // The provider-failover notice is reworded too:
   //     ⚠️ Model fallback: <model> via <provider> unavailable (<reason>);
@@ -187,6 +160,51 @@ const GATEWAY_STATUS_PHRASES: readonly string[] = [
   // The truncation warning names the file it cut; SOUL.md is the one that
   // matters here, but the sentence is the same for any context file.
   "chars exceeds limit of",
+];
+
+/**
+ * The harness asking a FAMILY for permission to run a shell command: a leak whose message ENDS the turn (it waits for a person).
+ *
+ * Its own list, apart from GATEWAY_STATUS_PHRASES, because the relay treats the two differently. A status line is said while the
+ * companion's turn is still running, and dropping it must change nothing (connector.ts: the turn's slot, the group's pending
+ * question and the reply count are all left alone). An approval prompt is where the turn stops: nobody in a room can usefully
+ * answer it, so it is dropped and the turn is settled as silent, as it was before the lists were split. A prompt that is never
+ * answered would otherwise hold a web room's slot until HOLD_MS.
+ *
+ * Live 2026-09-12, in the family group, in answer to a question about the trip:
+ *
+ *     ⚠️ Dangerous command requires approval:
+ *     cd /opt/data/profiles/japan2026 && python3 -c "…mcp call trip-mcp…"
+ *     Reply /approve to execute this one operation, /approve session …
+ *
+ * Two failures in one message, and the leak is the smaller of them: the companion had no trip-mcp tools (its gateway parked the
+ * server at startup) and was improvising a shell command to reach them. The source fixes are elsewhere — the bridge restart in
+ * companion-install-host.sh, and `agent.disabled_toolsets` in the companion overlay. This is the fail-safe, because an approval
+ * prompt is never something a family can usefully answer and the words are the harness's own.
+ */
+const APPROVAL_PROMPT_PHRASES: readonly string[] = [
+  "requires approval",
+  "reply /approve",
+  "/approve session",
+  "/approve always",
+  "security scan —",
+  // What Hermes 4097709b0c (the revision test/fixtures/hermes-mirror.json pins) says in place of the wording above; the old stems
+  // are KEPT for one release (a rollback may run an older gateway). The prompt is now built from catalog keys, no longer the one
+  // sentence "Dangerous command requires approval":
+  //
+  //     ⚠️ **Hermes wants to run a command that needs your OK**
+  //     ```…```  Why it was flagged: …
+  //     Reply `/approve` to run it once, `/approve session` to allow this
+  //     pattern …, or `/deny` to cancel.
+  //     If you don't answer within 5 minutes it will NOT run.
+  //
+  // and a smart-deny prompt offers only once/deny, so "/approve session" is not guaranteed to appear — each part is a stem of its
+  // own. `test/hermes-mirror.test.ts` (AC-2) fails, by name, on a fixture string no list catches.
+  "wants to run a command that needs your ok",
+  "reply `/approve`",
+  "`/deny` to cancel",
+  "if you don't answer within",
+  "smart deny",
 ];
 
 /**
@@ -199,23 +217,47 @@ const QUESTION_ID_PATTERN = new RegExp(
   "u",
 );
 
+/**
+ * WHICH KIND of leak a suppressed message was. The relay drops all three, and for the first two settles the turn as before; only
+ * a gateway notice leaves the turn alone.
+ *
+ *   content          what the model wrote: a tool name, a field id, the router by name. The message was the turn's answer, wrongly
+ *                    worded; suppressing it ends the turn (silence).
+ *   approval_prompt  the harness waiting for a person to approve a command. The turn has stopped there and nobody in a room can
+ *                    answer, so it is settled as silent too (unchanged: decided 2026-12-05, see APPROVAL_PROMPT_PHRASES).
+ *   gateway_notice   the harness reporting on itself while the turn is STILL RUNNING: a busy acknowledgement, a model fallback, a
+ *                    home-channel hint, a compaction or truncation notice. It is not the companion's answer in any sense, so
+ *                    suppressing it must change nothing about the turn (connector.ts). Seen live 2026-12-05: a "sethome" notice
+ *                    ahead of a real answer that came 66 s later marked the member's message "did not answer".
+ *
+ * Precedence is content > approval_prompt > gateway_notice: a message that matches several is the most consequential kind. An
+ * approval prompt quotes the command it wants to run, which can contain a notice stem; a notice stem inside text the model wrote
+ * is the model's message. A message that ONLY matches notice stems is a notice.
+ */
+export type LeakKind = "content" | "approval_prompt" | "gateway_notice";
+
 export interface LeakVerdict {
   leaks: boolean;
   /** What matched, for the log. Never the message itself — that is the organizer's. */
   term?: string;
+  /** Present exactly when `leaks`. */
+  kind?: LeakKind;
 }
 
 export function detectInternalLeak(text: string): LeakVerdict {
   if (!text) return { leaks: false };
   const lowered = text.toLowerCase();
   for (const term of INTERNAL_TERMS) {
-    if (lowered.includes(term.toLowerCase())) return { leaks: true, term };
-  }
-  for (const phrase of GATEWAY_STATUS_PHRASES) {
-    if (lowered.includes(phrase)) return { leaks: true, term: phrase };
+    if (lowered.includes(term.toLowerCase())) return { leaks: true, term, kind: "content" };
   }
   const idMatch = QUESTION_ID_PATTERN.exec(text);
-  if (idMatch) return { leaks: true, term: `\`${idMatch[1]}\`` };
+  if (idMatch) return { leaks: true, term: `\`${idMatch[1]}\``, kind: "content" };
+  for (const phrase of APPROVAL_PROMPT_PHRASES) {
+    if (lowered.includes(phrase)) return { leaks: true, term: phrase, kind: "approval_prompt" };
+  }
+  for (const phrase of GATEWAY_STATUS_PHRASES) {
+    if (lowered.includes(phrase)) return { leaks: true, term: phrase, kind: "gateway_notice" };
+  }
   return { leaks: false };
 }
 

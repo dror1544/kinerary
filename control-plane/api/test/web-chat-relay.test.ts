@@ -497,6 +497,91 @@ describe("the relay's web loop and web transport", { skip: SKIP }, () => {
     assert.equal(s.site.row(a.seq)!.relay_state, "unanswered");
   });
 
+  // 2026-12-05 (live, Alsace trip): Hermes's "/sethome" notice reached `send` the second a member's turn arrived, the relay
+  // suppressed it (right) and ALSO settled the turn as silence (wrong): the organizer strip said "did not answer" while the
+  // companion was still working, and the freed slot let the next message interrupt the running turn. The real answer came 66 s later.
+  const SETHOME_NOTICE = "\u{1F4EC} No home channel is set for whatsapp. Type /sethome to make this chat your home channel, or ignore to skip.";
+  const stateMoves = (s: Stack, seq: number) =>
+    s.site.ofRoute("state").filter((r) => r.body?.seq === seq).map((r) => String(r.body?.relay_state));
+
+  test("a gateway notice ahead of the real answer: nothing is posted, the slot is NOT released, the row is never marked unanswered, and the real answer settles it as answered", async () => {
+    const s = await stack({ holdMs: 60_000 });
+    const gw = await s.gateway();
+    const a = s.site.post("maya", "q");
+    s.site.post("dana", "q2");
+    await until(() => gw.inbound.length === 1, "turn");
+    const result = await gw.ask(sendAction(s.chatId, SETHOME_NOTICE, String(a.seq)));
+    assert.deepEqual(result, { success: true });
+    assert.equal(s.site.companionRows().length, 0, "the notice is not posted");
+    const dropped = s.logs.filter((l) => l.includes("relay.internal_leak_suppressed"));
+    assert.equal(dropped.length, 1);
+    assert.ok(dropped[0]!.includes('"notice":true'), dropped[0]);
+    await wait(250);
+    assert.equal(gw.inbound.length, 1, "the next queued message is NOT pushed mid-turn: that would interrupt the running one");
+    assert.equal(s.site.row(a.seq)!.relay_state, "delivered", "still in progress at the site");
+    assert.deepEqual(stateMoves(s, a.seq), [], "the relay moved it nowhere");
+    // The companion's real answer, a minute later.
+    assert.equal((await gw.ask(sendAction(s.chatId, "Here is the plan for tomorrow.", String(a.seq)))).success, true);
+    await until(() => gw.inbound.length === 2, "next turn after the real answer");
+    assert.equal(s.site.row(a.seq)!.relay_state, "answered");
+    assert.ok(!stateMoves(s, a.seq).includes("unanswered"), "never unanswered, not even briefly");
+    assert.equal(s.site.companionRows().length, 1);
+  });
+
+  test("a gateway notice with no reply_to, and one that arrives twice, change nothing either", async () => {
+    const s = await stack({ holdMs: 60_000 });
+    const gw = await s.gateway();
+    const a = s.site.post("maya", "q");
+    s.site.post("dana", "q2");
+    await until(() => gw.inbound.length === 1, "turn");
+    assert.equal((await gw.ask(sendAction(s.chatId, SETHOME_NOTICE))).success, true);
+    assert.equal((await gw.ask(sendAction(s.chatId, "↪ Redirected current run. I'll adjust using your correction."))).success, true);
+    await wait(250);
+    assert.equal(gw.inbound.length, 1, "still one turn in flight");
+    assert.deepEqual(stateMoves(s, a.seq), []);
+  });
+
+  test("a notice with no real answer behind it still lets go: the hold (120 s in production) marks the turn unanswered and the next one goes", async () => {
+    const s = await stack({ holdMs: 300 });
+    const gw = await s.gateway();
+    const a = s.site.post("maya", "q");
+    s.site.post("dana", "q2");
+    await until(() => gw.inbound.length === 1, "turn");
+    assert.equal((await gw.ask(sendAction(s.chatId, SETHOME_NOTICE, String(a.seq)))).success, true);
+    assert.equal(gw.inbound.length, 1, "the notice itself released nothing");
+    await until(() => gw.inbound.length === 2, "second turn after the hold", 5000);
+    assert.equal(s.site.row(a.seq)!.relay_state, "unanswered");
+    assert.ok(s.logs.some((l) => l.includes("relay.web_chat_turn_unanswered")));
+  });
+
+  test("a notice on the raw text that hides a worse kind behind an escape is judged on what the room would show: it settles the turn as silence, as a content leak always did", async () => {
+    const s = await stack({ holdMs: 60_000 });
+    const gw = await s.gateway();
+    const a = s.site.post("maya", "q");
+    s.site.post("dana", "q2");
+    await until(() => gw.inbound.length === 1, "turn");
+    assert.equal((await gw.ask(sendAction(s.chatId, "Run /sethome, then I will call ask\\_question\\_for\\_chat", String(a.seq)))).success, true);
+    assert.equal(s.site.companionRows().length, 0);
+    await until(() => gw.inbound.length === 2, "next turn");
+    assert.equal(s.site.row(a.seq)!.relay_state, "unanswered");
+    const dropped = s.logs.filter((l) => l.includes("relay.internal_leak_suppressed"));
+    assert.ok(dropped.length === 1 && !dropped[0]!.includes('"notice"'), dropped.join("\n"));
+  });
+
+  test("an approval prompt on the web path still settles the turn as silence and frees the slot (unchanged: a room cannot answer it)", async () => {
+    const s = await stack({ holdMs: 60_000 });
+    const gw = await s.gateway();
+    const a = s.site.post("maya", "q");
+    s.site.post("dana", "q2");
+    await until(() => gw.inbound.length === 1, "turn");
+    const prompt = "⚠️ Dangerous command requires approval:\nls\nReply /approve to execute this one operation";
+    assert.equal((await gw.ask(sendAction(s.chatId, prompt, String(a.seq)))).success, true);
+    await until(() => gw.inbound.length === 2, "next turn");
+    assert.equal(s.site.row(a.seq)!.relay_state, "unanswered");
+    const dropped = s.logs.filter((l) => l.includes("relay.internal_leak_suppressed"));
+    assert.ok(dropped.length === 1 && !dropped[0]!.includes('"notice"'), dropped.join("\n"));
+  });
+
   test("AC-23: an unreachable site is a failed send in fixed words (never the site's detail), and the turn's slot is NOT released by a failure", async () => {
     const s = await stack({ holdMs: 60_000 });
     const gw = await s.gateway();
