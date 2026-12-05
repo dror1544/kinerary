@@ -255,6 +255,9 @@ export function uploadChatAttachment(file: File, onProgress: (fraction: number) 
         });
         return;
       }
+      // A limit says how long to wait (Retry-After, in seconds): the queue (chat-outbox.ts) goes again after it.
+      const wait = typeof request.getResponseHeader === "function" ? Number(request.getResponseHeader("Retry-After")) : NaN;
+      if (request.status === 429 && Number.isFinite(wait) && wait > 0) body = { ...body, retry_after: wait };
       reject(new ApiError(typeof body.error === "string" ? body.error : `HTTP_${request.status}`, request.status, body));
     };
     signal?.addEventListener("abort", () => request.abort(), { once: true });
