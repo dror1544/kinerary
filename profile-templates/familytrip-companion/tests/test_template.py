@@ -179,6 +179,19 @@ class Tests(unittest.TestCase):
   td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
   overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
   self.assertEqual(overlay['compression'],{'codex_gpt55_autoraise_notice':False})
+ def test_rendered_overlay_switches_off_the_hermes_still_working_heartbeat(self):
+  # Hermes sends "⏳ Working — 3 min — <tool>" every `agent.gateway_notify_interval` seconds
+  # (default 180; gateway/run_turn.py `_run_agent_notify_long_running`) through the relay's
+  # `send`, where it was taken for the companion's ANSWER. 0 is "off" (hermes_cli/config_defaults.py).
+  # The family's "one moment" is the relay's own (relay/interim.ts). It must be the integer 0:
+  # a string would be bridged to the environment as text and read as a number only by luck.
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
+  self.assertIs(type(overlay['agent']['gateway_notify_interval']),int)
+  self.assertEqual(overlay['agent']['gateway_notify_interval'],0)
+  # the agent block's other keys are untouched
+  self.assertEqual(overlay['agent']['max_turns'],30)
+  self.assertIn('terminal',overlay['agent']['disabled_toolsets'])
  def test_rendered_overlay_sends_final_answers_and_the_whole_soul(self):
   # 2026-10-29, staging: a new companion on Claude Haiku (200K window, so a
   # 48K default cap) had SOUL.md's middle dropped, told the chat so in a

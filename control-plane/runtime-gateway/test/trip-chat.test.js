@@ -378,3 +378,28 @@ test("ack: read_attachments goes through to the site beside seq, and nothing els
   const big = await call(gw, "POST", TRIP_D, "ack", { seq: 4, read_attachments: ["x".repeat(3000)] });
   assert.equal(big.status, 413);
 });
+
+test("the status route (the relay's 'one moment'): reaches the trip's site with ONLY {key, seconds} and the path's trip id; a null key clears; any other field is a 400; no key is a 401 with no body", async () => {
+  const gw = await startGateway(); reset();
+  const set = await call(gw, "POST", TRIP_D, "status", { key: "checking", seconds: 120 });
+  assert.equal(set.status, 200);
+  const clear = await call(gw, "POST", TRIP_D, "status", { key: null });
+  assert.equal(clear.status, 200);
+  const seen = trips[TRIP_D].seen;
+  assert.deepEqual(seen.map((s) => [s.method, s.url, s.key]), [
+    ["POST", "/api/internal/control-plane/chat/status", derive(TRIP_D)],
+    ["POST", "/api/internal/control-plane/chat/status", derive(TRIP_D)],
+  ], "the trip's own derived key, never the control-plane's");
+  assert.deepEqual(JSON.parse(seen[0].body), { tripId: TRIP_D, key: "checking", seconds: 120 });
+  assert.deepEqual(JSON.parse(seen[1].body), { tripId: TRIP_D, key: null });
+  reset();
+  for (const body of [{ key: "checking", seconds: 1, text: "x" }, { key: "checking", seconds: 1, audience: "organizers" }, []]) {
+    assert.equal((await call(gw, "POST", TRIP_D, "status", body)).status, 400, JSON.stringify(body));
+  }
+  assert.equal((await call(gw, "POST", TRIP_D, "status", { key: "checking", seconds: 1, pad: "a".repeat(2000) })).status, 413);
+  const unauth = await call(gw, "POST", TRIP_D, "status", { key: "checking", seconds: 1 }, { key: null });
+  assert.equal(unauth.status, 401);
+  assert.equal(await unauth.text(), "", "no body says which check failed");
+  assert.equal((await call(gw, "GET", TRIP_D, "status")).status, 404, "a GET is not a route");
+  assert.equal(trips[TRIP_D].seen.length, 0, "nothing refused reached the trip");
+});

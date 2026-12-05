@@ -160,6 +160,20 @@ const GATEWAY_STATUS_PHRASES: readonly string[] = [
   // The truncation warning names the file it cut; SOUL.md is the one that
   // matters here, but the sentence is the same for any context file.
   "chars exceeds limit of",
+  // Hermes's periodic "still working" heartbeat (gateway/run_turn.py,
+  // `_run_agent_notify_long_running`, locale key gateway.progress.working_heartbeat,
+  // every `agent.gateway_notify_interval` = 180 s by default):
+  //
+  //     ⏳ Working — 3 min — web_search
+  //
+  // It names a TOOL, and it arrived through `send` like an answer, so a turn a minute
+  // past its third minute would have had it delivered as the reply (and the room's turn
+  // closed on it). Source fix: `agent.gateway_notify_interval: 0` in the
+  // companion overlay; this covers companions rendered before it (`merge_overlay` never
+  // fills a block a profile already has). The English stem only: Hermes's UI language
+  // (`display.language`) defaults to "en" and the overlay does not change it; a shape rule
+  // for the other locales would also swallow a real answer that starts with an hourglass.
+  "⏳ working —",
 ];
 
 /**

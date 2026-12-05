@@ -38,6 +38,8 @@ function row(seq: number, author: string | null, text: string, extra: Partial<Ro
 function chatServer(opts: { rows?: Row[]; unread?: number; off?: boolean; switchOff?: boolean; post?: (body: Record<string, unknown>) => Response | Promise<Response> } = {}) {
   const server = {
     rows: opts.rows ?? [], unread: opts.unread ?? 0, off: Boolean(opts.off),
+    /** The room's status line as the server serves it (server/trip-chat.js `status`); null is none. */
+    status: null as unknown,
     calls: [] as Array<{ method: string; path: string; search: string; body?: Record<string, unknown> }>,
     nextSeq: 1000,
   };
@@ -58,12 +60,12 @@ function chatServer(opts: { rows?: Row[]; unread?: number; off?: boolean; switch
       const before = Number(url.searchParams.get("before") || Infinity);
       const limit = Math.min(Number(url.searchParams.get("limit") || 50), 50);
       const older = server.rows.filter((r) => r.seq < before).sort((a, b) => b.seq - a.seq);
-      return json({ messages: older.slice(0, limit).reverse(), has_more: older.length > limit, cursor: newest, unread: server.unread });
+      return json({ messages: older.slice(0, limit).reverse(), has_more: older.length > limit, cursor: newest, unread: server.unread, status: server.status });
     }
     if (url.pathname === "/api/chat/changes") {
       const after = Number(url.searchParams.get("after") || 0);
       const changed = server.rows.filter((r) => r.change_seq > after).sort((a, b) => a.change_seq - b.change_seq);
-      return json({ changes: changed, has_more: false, cursor: changed.length ? changed[changed.length - 1]!.change_seq : after, unread: server.unread });
+      return json({ changes: changed, has_more: false, cursor: changed.length ? changed[changed.length - 1]!.change_seq : after, unread: server.unread, status: server.status });
     }
     if (url.pathname === "/api/chat/read") { server.unread = 0; return json({ ok: true, unread: 0 }); }
     if (url.pathname === "/api/chat/messages" && method === "POST") {
@@ -529,6 +531,63 @@ describe("the state line under my own addressed message", () => {
       expect(await within(dock()).findByText(new RegExp(text))).toBeInTheDocument();
     });
   }
+
+  it("delivered while the relay says the companion is checking: 'Victor is checking…' replaces the generic writing label, on my own row only", async () => {
+    const server = chatServer({ rows: [row(1, "avi", "my question", { relay_state: "delivered" }), row(2, "bat", "theirs", { relay_state: "delivered" })] });
+    server.status = { key: "checking", seconds_left: 90 };
+    renderTrip();
+    await openDock();
+    expect(await within(dock()).findByText("Victor is checking…")).toBeInTheDocument();
+    expect(within(dock()).queryByText("The companion is writing…")).toBeNull();
+    expect(dock().querySelectorAll(".chat-state")).toHaveLength(1);
+    expect(dock().querySelector(".chat-msg:last-of-type .chat-state")).toBeNull();
+  });
+
+  it("the status line arrives and goes with the chat revision, with no reload: writing, then checking, then writing again", async () => {
+    const server = chatServer({ rows: [row(1, "avi", "my question", { relay_state: "delivered" })] });
+    renderTrip();
+    await openDock();
+    expect(await within(dock()).findByText("The companion is writing…")).toBeInTheDocument();
+    server.status = { key: "checking", seconds_left: 60 };
+    await server.emit(2);
+    expect(await within(dock()).findByText("Victor is checking…")).toBeInTheDocument();
+    server.status = null;
+    await server.emit(3);
+    expect(await within(dock()).findByText("The companion is writing…")).toBeInTheDocument();
+  });
+
+  it("it expires in the browser at the moment the server said, with no request: nothing moves the revision when a status runs out", async () => {
+    const server = chatServer({ rows: [row(1, "avi", "my question", { relay_state: "delivered" })] });
+    server.status = { key: "checking", seconds_left: 1 };
+    renderTrip();
+    await openDock();
+    expect(await within(dock()).findByText("Victor is checking…")).toBeInTheDocument();
+    const before = server.calls.length;
+    expect(await within(dock()).findByText("The companion is writing…", {}, { timeout: 3000 })).toBeInTheDocument();
+    expect(server.calls.length).toBe(before);
+  });
+
+  it("a key this build does not know, a malformed line or none at all is no status: the page promises nothing it cannot draw", async () => {
+    for (const status of [{ key: "composing-an-epic", seconds_left: 30 }, { key: "checking" }, { key: "checking", seconds_left: -5 }, "checking", [], undefined]) {
+      const server = chatServer({ rows: [row(1, "avi", "my question", { relay_state: "delivered" })] });
+      server.status = status;
+      renderTrip();
+      await openDock();
+      expect(await within(dock()).findByText("The companion is writing…")).toBeInTheDocument();
+      expect(within(dock()).queryByText(/is checking/)).toBeNull();
+      cleanup();
+    }
+  });
+
+  it("in Hebrew the line keeps the page's own role noun, as the other states do", async () => {
+    localStorage.setItem("tripLang", "he");
+    const server = chatServer({ rows: [row(1, "avi", "שאלה", { relay_state: "delivered" })] });
+    server.status = { key: "checking", seconds_left: 60 };
+    renderTrip();
+    fireEvent.click(await screen.findByRole("button", { name: /^צ'אט הטיול/ }));
+    expect(await screen.findByText("העוזר בודק…")).toBeInTheDocument();
+    expect(screen.queryByText("העוזר כותב…")).toBeNull();
+  });
 
   it("answered and local say nothing extra; another member's message never carries a state line", async () => {
     chatServer({ rows: [
