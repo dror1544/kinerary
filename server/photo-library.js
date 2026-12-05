@@ -105,6 +105,7 @@ function dateText(day) {
  * @param {import('better-sqlite3').Database} o.db
  * @param {(name: string) => boolean} o.featureOn  server.js's `featureOn`
  * @param {string} o.uploadsDir                    where the stored originals are
+ * @param {Function} [o.photoBytes]                ({ owner, bytes }) -> the bytes to send, or null when they cannot be sent safely
  * @param {() => object} o.getConfig               the trip as it is now (phases, for the place name and the order)
  * @param {(phaseId: string) => string|null} o.albumName   the site's own phase album name (`sectionName`)
  * @param {() => string} o.tripName
@@ -112,7 +113,7 @@ function dateText(day) {
  * @param {(username: string) => string|null} o.authorName
  * @param {string[]} [o.secrets]                   values that must never reach a description
  */
-function create({ db, featureOn, uploadsDir, getConfig, albumName, tripName, dayAt, authorName, secrets = [] }) {
+function create({ db, featureOn, uploadsDir, getConfig, albumName, tripName, dayAt, authorName, secrets = [], photoBytes = ({ bytes }) => bytes }) {
   schema(db);
   const clean = cleaner(secrets);
   const on = () => featureOn(SWITCH) === true;
@@ -291,6 +292,9 @@ function create({ db, featureOn, uploadsDir, getConfig, albumName, tripName, day
     if (size > MAX_PHOTO_BYTES) return { end: ['failed', 'too_large'] };
     let bytes;
     try { bytes = fs.readFileSync(file); } catch { return { end: ['failed', 'file_missing'] }; }
+    // AC-22 sends the file as stored; the one exception is a member who keeps photo places private, whose position is cut out first.
+    bytes = photoBytes({ owner: photo.username, bytes });
+    if (!bytes) return { end: ['failed', 'location_not_removable'] };
     return { job, photo: { content_type: CONTENT_TYPES[path.extname(stored).toLowerCase()] || 'application/octet-stream', base64: bytes.toString('base64') } };
   }
 
