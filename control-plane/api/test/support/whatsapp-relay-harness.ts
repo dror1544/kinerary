@@ -150,7 +150,7 @@ export interface RelayOptions {
   /** The relay as server.ts builds it: a companion question opens the one-shot "?" window and a delivered send renews the conversation window. */
   replyWindow?: boolean;
   /** The "one moment, checking" notice's clock: tests give it a short delay (interim.ts). */
-  interim?: { delayMs: number; retireMs: number };
+  interim?: { delayMs: number; retireMs: number; capMs?: number; renewMs?: { whatsapp?: number } };
 }
 
 export async function startRelay(pool: pg.Pool, options: RelayOptions = {}): Promise<Relay> {

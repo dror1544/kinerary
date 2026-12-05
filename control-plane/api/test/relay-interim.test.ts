@@ -10,7 +10,7 @@ import { describe, test } from "node:test";
 import { WebSocket } from "ws";
 import type { ReplyObserver } from "../src/analytics/emitter.js";
 import { RelayConnector } from "../src/relay/connector.js";
-import { INTERIM_DELAY_MS, INTERIM_RETIRE_MS, INTERIM_WORDS, InterimNotices, interimText, type InterimScheduler } from "../src/relay/interim.js";
+import { INTERIM_DELAY_MS, INTERIM_RETIRE_MS, INTERIM_WORDS, InterimNotices, interimText, WORKING_CAP_MS, WORKING_FAILURES_MAX, WORKING_RENEW_MS, type InterimScheduler } from "../src/relay/interim.js";
 import type { ScopeRoute } from "../src/relay/outbound-scope.js";
 import { makeUpgradeToken, type WireMessageEvent } from "../src/relay/protocol.js";
 import { SILENCE_SENTINEL } from "../src/relay/stay-silent.js";
@@ -26,6 +26,8 @@ class ManualScheduler implements InterimScheduler {
   set(fn: () => void, ms: number): unknown { const id = this.next++; this.timers.set(id, { fn, ms }); return id; }
   clear(handle: unknown): void { this.timers.delete(handle as number); }
   get live(): number { return this.timers.size; }
+  /** The notice's own two timers (the 12 s delay and the 120 s ceiling): what these older tests counted before the working indicator added a cap and a ticker. */
+  get noticeLive(): number { return [...this.timers.values()].filter((t) => t.ms === INTERIM_DELAY_MS || t.ms === INTERIM_RETIRE_MS).length; }
   delays(): number[] { return [...this.timers.values()].map((t) => t.ms); }
   /** Runs the timer set for `ms` that is still live; false when there is none (it was cleared). */
   fire(ms: number): boolean {
@@ -56,7 +58,18 @@ class FakeTelegram implements TelegramClient {
     return true;
   }
   async editMessageText(): Promise<SendResult> { return { ok: true }; }
-  async sendChatAction(): Promise<void> {}
+  /** Every typing action that reached Telegram, whichever call made it. */
+  readonly actions: string[] = [];
+  actionFails = false;
+  /** Holds every action until released, to put a tick "in the air". */
+  actionHold: Promise<void> | null = null;
+  async sendChatAction(p: { chatId: string }): Promise<void> { this.actions.push(p.chatId); }
+  async sendChatActionChecked(p: { chatId: string }): Promise<boolean> {
+    if (this.actionHold) await this.actionHold;
+    if (this.actionFails) return false;
+    this.actions.push(p.chatId);
+    return true;
+  }
   async answerCallbackQuery(): Promise<void> {}
   async getChatInfo(): Promise<ChatInfo | null> { return { name: "Trip", type: "group" }; }
   async getUpdates(): Promise<unknown[]> { return []; }
@@ -64,6 +77,11 @@ class FakeTelegram implements TelegramClient {
 }
 
 /** The same client with no delete route: an older fake, or a client that predates it. */
+/** A client that predates the checked action: the keep-alive falls back to `sendChatAction`, and only a throw counts as a failure. */
+class UncheckedTelegram extends FakeTelegram {
+  override sendChatActionChecked = undefined as unknown as FakeTelegram["sendChatActionChecked"];
+}
+
 class NoDeleteTelegram extends FakeTelegram {
   override deleteMessage = undefined as unknown as FakeTelegram["deleteMessage"];
 }
@@ -94,6 +112,8 @@ interface Rig {
   push(event: WireMessageEvent, turn?: { explicit?: boolean }): boolean;
   /** The companion's `send`, as the gateway makes it; resolves with the connector's answer. */
   reply(chatId: string, content: string, replyTo?: string): Promise<Record<string, unknown>>;
+  /** Any outbound action, as the gateway makes it (Hermes' own `typing` ping, for one). */
+  act(action: Record<string, unknown>): Promise<Record<string, unknown>>;
   calls: { expects: boolean[]; renewed: string[]; events: string[] };
 }
 
@@ -132,8 +152,11 @@ async function withRig(
     connector, telegram, scheduler, lines, calls,
     push: (event, turn) => connector.pushInbound(event, turn),
     async reply(chatId, content, replyTo) {
+      return rig.act({ op: "send", chat_id: chatId, content, ...(replyTo ? { reply_to: replyTo } : {}) });
+    },
+    async act(action) {
       const requestId = `r${n++}`;
-      ws.send(JSON.stringify({ type: "outbound", requestId, action: { op: "send", chat_id: chatId, content, ...(replyTo ? { reply_to: replyTo } : {}) } }) + "\n");
+      ws.send(JSON.stringify({ type: "outbound", requestId, action }) + "\n");
       await until(() => frames.some((f) => f.type === "outbound_result" && f.requestId === requestId), "outbound_result");
       return frames.find((f) => f.type === "outbound_result" && f.requestId === requestId)!.result as Record<string, unknown>;
     },
@@ -183,7 +206,7 @@ describe("which turns arm a notice", () => {
   test("a private turn arms it: one notice after 12 s, a plain line with no reply target, in the trip's language", async () => {
     await withRig(async (rig) => {
       assert.equal(rig.push(dm("4141"), { explicit: false }), true);
-      assert.deepEqual(rig.scheduler.delays().sort((a, b) => a - b), [INTERIM_DELAY_MS, INTERIM_RETIRE_MS]);
+      assert.deepEqual(rig.scheduler.delays().sort((a, b) => a - b).filter((ms) => ms !== WORKING_RENEW_MS.telegram), [INTERIM_DELAY_MS, INTERIM_RETIRE_MS, WORKING_CAP_MS], "the notice's two timers and the working indicator's cap (its ticker is a third, once the chat is read)");
       assert.equal(rig.telegram.sent.length, 0, "nothing before the delay");
       assert.equal(rig.scheduler.fire(INTERIM_DELAY_MS), true);
       await settled(rig, 1);
@@ -231,7 +254,7 @@ describe("which turns arm a notice", () => {
       rig.push(dm("4144", SESSION_RESET_WIRE_TEXT), { explicit: false });
       assert.equal(rig.scheduler.live, 0, "no timer was started for any of them");
       assert.equal(rig.connector.pushInbound(dm("4145"), { explicit: false }), true, "and a real one still is");
-      assert.equal(rig.scheduler.live, 2);
+      assert.equal(rig.scheduler.noticeLive, 2);
     });
   });
 
@@ -263,7 +286,7 @@ describe("which turns arm a notice", () => {
 });
 
 describe("what ends it: the first send for the turn, whatever became of that send", () => {
-  const turnArmed = (rig: Rig) => { rig.push(dm("4141"), { explicit: false }); assert.equal(rig.scheduler.live, 2); };
+  const turnArmed = (rig: Rig) => { rig.push(dm("4141"), { explicit: false }); assert.equal(rig.scheduler.noticeLive, 2); };
 
   test("a delivered answer, before the delay: both timers go, nothing was ever sent, nothing deleted", async () => {
     await withRig(async (rig) => {
@@ -304,7 +327,7 @@ describe("what ends it: the first send for the turn, whatever became of that sen
         "⏳ Working — 3 min — web_search",
       ]) {
         await rig.reply("900", notice, "4141");
-        assert.equal(rig.scheduler.live, 2, notice);
+        assert.equal(rig.scheduler.noticeLive, 2, notice);
       }
       rig.scheduler.fire(INTERIM_DELAY_MS);
       await settled(rig, 1);
@@ -337,9 +360,9 @@ describe("what ends it: the first send for the turn, whatever became of that sen
       rig.push(group("5151"), { explicit: true });
       rig.push(group("5152"), { explicit: true });
       rig.push(group("5153", "902"), { explicit: true });
-      assert.equal(rig.scheduler.live, 6);
+      assert.equal(rig.scheduler.noticeLive, 6);
       await rig.reply("901", "Here you go.");
-      assert.equal(rig.scheduler.live, 2, "the other chat's turn is still waiting");
+      assert.equal(rig.scheduler.noticeLive, 2, "the other chat's turn is still waiting");
       await rig.reply("902", "Here you go.", "no-such-turn");
       assert.equal(rig.scheduler.live, 0);
     });
@@ -350,7 +373,7 @@ describe("what ends it: the first send for the turn, whatever became of that sen
       rig.push(group("5151"), { explicit: true });
       rig.push(group("5152"), { explicit: true });
       await rig.reply("901", "For Maya.", "5151");
-      assert.equal(rig.scheduler.live, 2, "5152 is still being waited on");
+      assert.equal(rig.scheduler.noticeLive, 2, "5152 is still being waited on");
       rig.scheduler.fire(INTERIM_DELAY_MS);
       await settled(rig, 2);
       assert.equal(rig.telegram.sent.at(-1)!.replyTo, "5152");
@@ -363,7 +386,7 @@ describe("what ends it: the first send for the turn, whatever became of that sen
       rig.scheduler.fire(INTERIM_DELAY_MS);
       await settled(rig, 1);
       const noticeId = rig.telegram.sent[0]!.id;
-      assert.equal(rig.scheduler.live, 1, "only the ceiling is left");
+      assert.equal(rig.scheduler.noticeLive, 1, "only the ceiling is left");
       const result = await rig.reply("900", "Landing at 5.", "4141");
       assert.equal(result.success, true);
       await until(() => rig.telegram.deleted.length === 1, "the notice deleted");
@@ -394,14 +417,18 @@ describe("what ends it: the first send for the turn, whatever became of that sen
     });
   });
 
-  test("a turn that never gets a send is retired at the ceiling: the notice is taken back and nothing is left", async () => {
+  test("a turn that never gets a send: the NOTICE is taken back at the ceiling, the turn itself (and its indicator) lives to the cap, and then nothing is left", async () => {
     await withRig(async (rig) => {
       turnArmed(rig);
       rig.scheduler.fire(INTERIM_DELAY_MS);
       await settled(rig, 1);
       assert.equal(rig.scheduler.fire(INTERIM_RETIRE_MS), true);
       await until(() => rig.telegram.deleted.length === 1, "retired notice deleted");
-      assert.equal(rig.scheduler.live, 0);
+      assert.equal(rig.scheduler.noticeLive, 0);
+      assert.equal(rig.connector.pendingInterims, 1, "the turn is still held: a late answer must still find it");
+      assert.equal(rig.scheduler.fire(WORKING_CAP_MS), true);
+      await until(() => rig.scheduler.live === 0, "everything is gone at the cap");
+      assert.equal(rig.connector.pendingInterims, 0);
     });
   });
 
@@ -499,5 +526,355 @@ describe("InterimNotices on its own", () => {
     notices.arm({ chatId: "c", messageId: "2", group: false });
     assert.equal(notices.pending, 0, "a stopped registry arms nothing");
     assert.equal(scheduler.live, 0);
+  });
+});
+
+// ── the working indicator: the relay keeps "typing..." up itself ────────────────────────────────────────────
+
+describe("the working indicator (Telegram): typing is kept alive from the turn's start until its first send", () => {
+  const TICK = WORKING_RENEW_MS.telegram!;
+  /** The turn has been handed over and the first tick has gone out and the next is waiting. */
+  const ticking = async (rig: Rig, count = 1) => {
+    await until(() => rig.telegram.actions.length >= count && rig.scheduler.delays().includes(TICK), `${count} typing action(s) and the next tick scheduled`);
+  };
+
+  test("the constants: five minutes, one constant; renewed inside Telegram's five seconds and inside WhatsApp's twenty-five", () => {
+    assert.equal(WORKING_CAP_MS, 5 * 60_000);
+    assert.equal(WORKING_RENEW_MS.telegram, 3_000);
+    assert.equal(WORKING_RENEW_MS.whatsapp, 8_000);
+    assert.equal(WORKING_RENEW_MS.web, undefined, "the web room has no ticker: the browser draws its own from the rows' state");
+    assert.equal(WORKING_FAILURES_MAX, 3);
+  });
+
+  test("it starts at once, renews every few seconds, one tick at a time, and a private turn is the same as an addressed group turn", async () => {
+    await withRig(async (rig) => {
+      rig.push(dm("4141"), { explicit: false });
+      await ticking(rig, 1);
+      assert.deepEqual(rig.telegram.actions, ["900"], "first tick straight after the turn is handed over, before any notice");
+      assert.equal(rig.telegram.sent.length, 0);
+      for (let n = 2; n <= 4; n += 1) {
+        assert.equal(rig.scheduler.fire(TICK), true);
+        await ticking(rig, n);
+        assert.equal(rig.scheduler.delays().filter((ms) => ms === TICK).length, 1, "chained: never two ticks waiting");
+      }
+      assert.deepEqual(rig.telegram.actions, ["900", "900", "900", "900"]);
+      rig.push(group("5151"), { explicit: true });
+      await until(() => rig.telegram.actions.includes("901"), "the group's own ticker");
+    });
+  });
+
+  test("it ends with the turn's first send, however the send ends: delivered, silence, a leak; and nothing is left behind", async () => {
+    for (const content of ["Landing at 5.", SILENCE_SENTINEL, "I'll call submit_answer_for_chat with that."]) {
+      await withRig(async (rig) => {
+        rig.push(dm("4141"), { explicit: false });
+        await ticking(rig);
+        assert.equal((await rig.reply("900", content, "4141")).success, true);
+        assert.equal(rig.scheduler.live, 0, content);
+        assert.equal(rig.scheduler.fire(TICK), false);
+        await wait(20);
+        assert.equal(rig.telegram.actions.length, 1, "not one more after the send");
+      });
+    }
+  });
+
+  test("a Hermes gateway notice does not end it: the turn is still running", async () => {
+    await withRig(async (rig) => {
+      rig.push(dm("4141"), { explicit: false });
+      await ticking(rig);
+      await rig.reply("900", "Redirected current run", "4141");
+      assert.equal(rig.scheduler.delays().includes(TICK), true, "still ticking");
+      await rig.reply("900", "Landing at 5.", "4141");
+      assert.equal(rig.scheduler.live, 0);
+    });
+  });
+
+  test("one ticker per chat: two turns of one group share it (one timer, not two)", async () => {
+    await withRig(async (rig) => {
+      rig.push(group("5151"), { explicit: true });
+      rig.push(group("5152"), { explicit: true });
+      await ticking(rig);
+      await wait(30);
+      assert.equal(rig.scheduler.delays().filter((ms) => ms === TICK).length, 1);
+      assert.deepEqual(rig.telegram.actions, ["901"], "one tick for the chat, not one per turn");
+    });
+  });
+
+  test("ANY real send takes the chat's ticker down, even with another turn unanswered by name (an interrupted or folded-in message): and Hermes' pings carry on from there", async () => {
+    await withRig(async (rig) => {
+      rig.push(dm("4141"), { explicit: false });
+      rig.push(dm("4142", "and what about the hotel?"), { explicit: false });
+      await ticking(rig);
+      await rig.reply("900", "Landing at 5, and the hotel is on Rue de la Paix.", "4142");
+      assert.equal(rig.scheduler.delays().includes(TICK), false, "no ticker left for the message that was folded into the answer");
+      assert.equal(rig.connector.pendingInterims, 1, "its notice and cap are still held: only the ticker went");
+      assert.equal(rig.scheduler.noticeLive, 2);
+      const seen = rig.telegram.actions.length;
+      assert.deepEqual(await rig.act({ op: "typing", chat_id: "900" }), { success: true });
+      assert.equal(rig.telegram.actions.length, seen + 1, "Hermes' own ping is forwarded again");
+      assert.equal(rig.lines.filter((l) => l.includes('"phase":"stopped"')).length, 1);
+      // the leftover is bounded by the cap, quietly
+      assert.equal(rig.scheduler.fire(WORKING_CAP_MS), true);
+      await until(() => rig.connector.pendingInterims === 0, "the folded-in turn's entry goes at the cap");
+    });
+  });
+
+  test("the cap: everything stops quietly (no message, no delete beyond the notice), and a LATE answer is still delivered normally", async () => {
+    await withRig(async (rig) => {
+      rig.push(dm("4141"), { explicit: false });
+      await ticking(rig);
+      assert.equal(rig.scheduler.fire(WORKING_CAP_MS), true);
+      await until(() => rig.scheduler.live === 0, "every timer gone at the cap");
+      const before = rig.telegram.actions.length;
+      assert.deepEqual(rig.telegram.sent, [], "quietly: nothing said at the cap");
+      await rig.reply("900", "Sorry for the wait: landing at 5.", "4141");
+      assert.equal(rig.telegram.sent.at(-1)!.text, "Sorry for the wait: landing at 5.");
+      assert.deepEqual(rig.calls.events, ["delivered"], "the late answer is bookkept as the answer it is");
+      assert.equal(rig.telegram.actions.length, before, "and starts no indicator of its own");
+      assert.ok(rig.lines.some((l) => l.includes("relay.working_indicator") && l.includes('"reason":"cap"')));
+    });
+  });
+
+  test("the notice's own ceiling does not stop it: the indicator goes on to the cap", async () => {
+    await withRig(async (rig) => {
+      rig.push(dm("4141"), { explicit: false });
+      await ticking(rig);
+      rig.scheduler.fire(INTERIM_RETIRE_MS);
+      await wait(10);
+      assert.equal(rig.scheduler.fire(TICK), true);
+      await ticking(rig, 2);
+    });
+  });
+
+  test("failures: a refused tick counts, three in a row stop it with ONE warning, and the turn is untouched (the answer still goes)", async () => {
+    const telegram = new FakeTelegram();
+    telegram.actionFails = true;
+    await withRig(async (rig) => {
+      rig.push(dm("4141"), { explicit: false });
+      await until(() => rig.scheduler.delays().includes(TICK), "first failed tick, next scheduled");
+      rig.scheduler.fire(TICK);
+      await until(() => rig.scheduler.delays().includes(TICK), "second failed tick, next scheduled");
+      rig.scheduler.fire(TICK);
+      await until(() => rig.lines.some((l) => l.includes("relay.working_indicator") && l.includes('"reason":"failures"')), "stopped for its failures");
+      assert.equal(rig.scheduler.delays().includes(TICK), false, "no further tick");
+      const stops = rig.lines.filter((l) => l.includes("relay.working_indicator") && l.includes('"phase":"stopped"'));
+      assert.equal(stops.length, 1);
+      assert.equal(JSON.parse(stops[0]!).level, "warn");
+      assert.equal((await rig.reply("900", "Landing at 5.", "4141")).success, true);
+      assert.equal(rig.lines.filter((l) => l.includes("relay.working_indicator") && l.includes('"phase":"stopped"')).length, 1, "and the settle does not say it again");
+    }, { telegram });
+  });
+
+  test("a success resets the count: failures that are not in a row never stop it", async () => {
+    const telegram = new FakeTelegram();
+    await withRig(async (rig) => {
+      rig.push(dm("4141"), { explicit: false });
+      await ticking(rig, 1);
+      for (let round = 0; round < 3; round += 1) {
+        telegram.actionFails = true;
+        rig.scheduler.fire(TICK); await until(() => rig.scheduler.delays().includes(TICK), "failed tick");
+        rig.scheduler.fire(TICK); await until(() => rig.scheduler.delays().includes(TICK), "failed tick");
+        telegram.actionFails = false;
+        const seen = telegram.actions.length;
+        rig.scheduler.fire(TICK); await until(() => telegram.actions.length > seen && rig.scheduler.delays().includes(TICK), "a good tick");
+      }
+      assert.ok(!rig.lines.some((l) => l.includes('"phase":"stopped"')));
+    }, { telegram });
+  });
+
+  test("a client that predates the checked call is still kept alive, and a throw counts as a failure", async () => {
+    const telegram = new UncheckedTelegram();
+    await withRig(async (rig) => {
+      rig.push(dm("4141"), { explicit: false });
+      await ticking(rig, 1);
+      telegram.sendChatAction = async () => { throw new Error("blocked"); };
+      for (let n = 0; n < 3; n += 1) { rig.scheduler.fire(TICK); await wait(15); }
+      await until(() => rig.lines.some((l) => l.includes('"reason":"failures"')), "three throws stop it");
+    }, { telegram });
+  });
+
+  test("never for what the companion is not bound to answer: an overheard or judge-let-in group turn, no turn, no id, a trip-moment turn, a /new, a chat that is not a companion chat", async () => {
+    await withRig(async (rig) => {
+      rig.push(group("5151"), { explicit: false });
+      rig.push(group("5152"));
+      rig.push(dm("4143"));
+      rig.push(dm(undefined), { explicit: false });
+      rig.push(group("kmoment-abc"), { explicit: true });
+      rig.push(dm("4144", SESSION_RESET_WIRE_TEXT), { explicit: false });
+      await wait(60);
+      assert.deepEqual(rig.telegram.actions, []);
+      assert.equal(rig.scheduler.live, 0);
+    });
+    for (const route of [async () => ({ kind: "unbound" }) as ScopeRoute, async (): Promise<ScopeRoute> => { throw new Error("db down"); }]) {
+      await withRig(async (rig) => {
+        rig.push(dm("4147"), { explicit: false });
+        await wait(60);
+        assert.deepEqual(rig.telegram.actions, []);
+        assert.ok(!rig.scheduler.delays().includes(TICK));
+        assert.ok(!rig.lines.some((l) => l.includes("relay.working_indicator")));
+      }, { route });
+    }
+  });
+
+  test("it is not an answer: no '?' window, no conversation renewal, no assistant event, and the room's `replied` is never touched", async () => {
+    await withRig(async (rig) => {
+      rig.push(group("5151"), { explicit: true });
+      await ticking(rig);
+      rig.scheduler.fire(TICK);
+      await ticking(rig, 2);
+      assert.deepEqual(rig.calls.expects, []);
+      assert.deepEqual(rig.calls.renewed, []);
+      assert.deepEqual(rig.calls.events, []);
+      assert.equal(rig.telegram.sent.length, 0);
+      assert.equal(rig.connector.groupExchanges.recent("901", "trip-1", "someone-else").length, 0);
+    });
+  });
+
+  test("Hermes' own typing ping is acknowledged and NOT forwarded while the relay's ticker is live, and forwarded again once it is not", async () => {
+    await withRig(async (rig) => {
+      rig.push(dm("4141"), { explicit: false });
+      await ticking(rig, 1);
+      assert.deepEqual(await rig.act({ op: "typing", chat_id: "900" }), { success: true });
+      assert.equal(rig.telegram.actions.length, 1, "not forwarded");
+      await rig.reply("900", "Landing at 5.", "4141");
+      assert.deepEqual(await rig.act({ op: "typing", chat_id: "900" }), { success: true });
+      assert.equal(rig.telegram.actions.length, 2, "forwarded once the turn is over, as before");
+    });
+  });
+
+  test("if the relay's ticker gave up, Hermes' pings go through again", async () => {
+    const telegram = new FakeTelegram();
+    telegram.actionFails = true;
+    await withRig(async (rig) => {
+      rig.push(dm("4141"), { explicit: false });
+      await until(() => rig.scheduler.delays().includes(TICK), "first");
+      rig.scheduler.fire(TICK); await until(() => rig.scheduler.delays().includes(TICK), "second");
+      rig.scheduler.fire(TICK);
+      await until(() => rig.lines.some((l) => l.includes('"reason":"failures"')), "gave up");
+      telegram.actionFails = false;
+      const seen = telegram.actions.length;
+      await rig.act({ op: "typing", chat_id: "900" });
+      assert.equal(telegram.actions.length, seen + 1);
+    }, { telegram });
+  });
+
+  test("a tick in the air when the answer arrives never leaves a timer behind", async () => {
+    await withRig(async (rig) => {
+      let release!: () => void;
+      rig.telegram.actionHold = new Promise<void>((resolve) => { release = resolve; });
+      rig.push(dm("4141"), { explicit: false });
+      await wait(30);
+      await rig.reply("900", "Landing at 5.", "4141");
+      release();
+      await wait(30);
+      assert.equal(rig.scheduler.live, 0);
+    });
+  });
+
+  test("shutdown: no timer is left and nothing is sent afterwards", async () => {
+    const rigs: { scheduler?: ManualScheduler; telegram?: FakeTelegram } = {};
+    await withRig(async (rig) => {
+      rig.push(dm("4141"), { explicit: false });
+      rig.push(group("5151"), { explicit: true });
+      await ticking(rig);
+      rigs.scheduler = rig.scheduler;
+      rigs.telegram = rig.telegram;
+    });
+    const seen = rigs.telegram!.actions.length;
+    assert.equal(rigs.scheduler!.live, 0, "close() cleared every timer");
+    await wait(20);
+    assert.equal(rigs.telegram!.actions.length, seen);
+  });
+
+  test("the logs carry the platform and the trip id, and nothing else a person could be found by (no chat id, no text, no name)", async () => {
+    await withRig(async (rig) => {
+      rig.push(dm("4141", "when do we land? it is Maya's birthday"), { explicit: false });
+      await ticking(rig);
+      rig.scheduler.fire(INTERIM_DELAY_MS);
+      await settled(rig, 1);
+      await rig.reply("900", "Landing at 5.", "4141");
+      await until(() => rig.telegram.deleted.length === 1, "retracted");
+      await until(() => rig.lines.some((l) => l.includes('"outcome":"retracted"')), "retracted is logged");
+      const notice = rig.lines.filter((l) => l.includes("relay.interim_notice")).map((l) => JSON.parse(l));
+      assert.deepEqual(notice.map((l) => l.outcome), ["shown", "retracted"]);
+      for (const line of notice) { assert.equal(line.platform, "telegram"); assert.equal(line.trip_id, "trip-1"); }
+      const working = rig.lines.filter((l) => l.includes("relay.working_indicator")).map((l) => JSON.parse(l));
+      assert.deepEqual(working.map((l) => [l.phase, l.reason ?? null]), [["started", null], ["stopped", "settled"]]);
+      for (const line of working) { assert.equal(line.platform, "telegram"); assert.equal(line.trip_id, "trip-1"); assert.equal(typeof line.pulses, "number"); }
+      assert.equal(working[1].pulses, 1);
+      const all = rig.lines.filter((l) => l.includes("relay.interim_notice") || l.includes("relay.working_indicator")).join("\n");
+      assert.ok(!/900|4141|Maya|birthday|land/i.test(all), all);
+    });
+  });
+});
+
+describe("the indicator on its own (InterimNotices)", () => {
+  const ctx = { platform: "whatsapp" as const, tripId: "trip-9" };
+
+  test("a tick in the air at settle is followed by ONE more stop, after it lands; ticks never overlap", async () => {
+    const scheduler = new ManualScheduler();
+    const events: string[] = [];
+    let release!: () => void;
+    let inFlight = 0;
+    let peak = 0;
+    const notices = new InterimNotices({
+      scheduler, deliver: async () => null, resolve: async () => ctx,
+      pulse: async () => {
+        inFlight += 1; peak = Math.max(peak, inFlight); events.push("pulse");
+        await new Promise<void>((resolve) => { release = resolve; });
+        inFlight -= 1;
+        return "ok";
+      },
+      stopPulse: async () => { events.push("stop"); },
+    });
+    notices.arm({ chatId: "c", messageId: "1", group: false });
+    await wait(10);
+    assert.deepEqual(events, ["pulse"]);
+    await notices.settle("c", "1");
+    assert.deepEqual(events, ["pulse", "stop"], "stopped at once");
+    release();
+    await wait(10);
+    assert.deepEqual(events, ["pulse", "stop", "stop"], "and again after the tick that was in the air");
+    assert.equal(peak, 1);
+    assert.equal(scheduler.live, 0);
+  });
+
+  test("a pulse that throws counts as a failure and never escapes", async () => {
+    const scheduler = new ManualScheduler();
+    const log: string[] = [];
+    const notices = new InterimNotices({
+      scheduler, deliver: async () => null, resolve: async () => ctx,
+      pulse: async () => { throw new Error("bridge down"); },
+      logWorking: (event, info) => log.push(`${event}:${info.reason ?? ""}`),
+    });
+    notices.arm({ chatId: "c", messageId: "1", group: false });
+    await wait(10);
+    scheduler.fire(WORKING_RENEW_MS.whatsapp!); await wait(10);
+    scheduler.fire(WORKING_RENEW_MS.whatsapp!); await wait(10);
+    assert.deepEqual(log, ["started:", "stopped:failures"]);
+    await notices.shutdown();
+    assert.equal(scheduler.live, 0);
+  });
+
+  test("a platform with no renewal (the web room) is never ticked, and a turn settled before its chat was read joins nothing", async () => {
+    const scheduler = new ManualScheduler();
+    let pulses = 0;
+    const web = new InterimNotices({
+      scheduler, deliver: async () => null, resolve: async () => ({ platform: "web", tripId: "t" }), pulse: async () => { pulses += 1; return "ok"; },
+    });
+    web.arm({ chatId: "w", messageId: "1", group: true });
+    await wait(10);
+    assert.equal(pulses, 0);
+    assert.equal(web.workingFor("w"), false);
+    let release!: (value: typeof ctx) => void;
+    const slow = new InterimNotices({
+      scheduler, deliver: async () => null, resolve: () => new Promise((resolve) => { release = resolve; }), pulse: async () => { pulses += 1; return "ok"; },
+    });
+    slow.arm({ chatId: "s", messageId: "1", group: false });
+    await slow.settle("s");
+    release(ctx);
+    await wait(10);
+    assert.equal(pulses, 0);
+    assert.equal(slow.workingFor("s"), false);
+    await web.shutdown();
   });
 });

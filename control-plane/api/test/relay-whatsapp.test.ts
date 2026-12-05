@@ -230,9 +230,63 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
       // the answer arrives; the notice stays (WhatsApp has no delete) and no delete or edit call was made
       const answered = await gateway.act({ op: "send", chat_id: alias.group(NEW_GROUP), content: "Sunny, 24 degrees.", reply_to: "WAG7" });
       assert.equal(answered.success, true);
-      assert.deepEqual(relay.fake.control.sent().map((c) => c.kind), ["send", "send"]);
+      assert.deepEqual(relay.fake.control.sent().filter((c) => c.kind !== "typing").map((c) => c.kind), ["send", "send"], "no edit; the only other calls are the working indicator's presence");
       assert.equal(sends(relay)[1]!.text, "Sunny, 24 degrees.");
       assert.equal(relay.telegram.calls.length, 0);
+    } finally { await done(); }
+  });
+
+  test("working indicator: an addressed WhatsApp turn is kept 'composing' by the relay from the start, Hermes' own pings are not forwarded meanwhile, and 'paused' follows the answer", async () => {
+    // A renewal far longer than the test: exactly ONE composing is the relay's own first tick, so a second one could only be Hermes' ping.
+    const { relay, trip, gateway, done } = await scene({ interim: { delayMs: 5000, retireMs: 9000, capMs: 20_000, renewMs: { whatsapp: 60_000 } } });
+    try {
+      await bindGroup(pool, trip, NEW_GROUP);
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: ALICE, senderName: "Alice", text: "Liv, what is the weather like on Saturday?", messageId: "WAG17" });
+      await waitFor(() => gateway.inbound().length >= 1, 6000, "addressed frame");
+      const typing = () => relay.fake.control.sent().filter((c) => c.kind === "typing" && c.chatId === NEW_GROUP);
+      await waitFor(() => typing().length >= 1, 4000, "composing from the start");
+      assert.deepEqual(typing().map((c) => c.state), ["composing"]);
+      assert.deepEqual(await gateway.act({ op: "typing", chat_id: alias.group(NEW_GROUP) }), { success: true });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      assert.deepEqual(typing().map((c) => c.state), ["composing"], "Hermes' ping was acknowledged and not sent to the bridge");
+      const answered = await gateway.act({ op: "send", chat_id: alias.group(NEW_GROUP), content: "Sunny, 24 degrees.", reply_to: "WAG17" });
+      assert.equal(answered.success, true);
+      await waitFor(() => typing().at(-1)?.state === "paused", 3000, "paused after the answer");
+      assert.deepEqual(typing().map((c) => c.state), ["composing", "paused"]);
+      assert.deepEqual(await gateway.act({ op: "typing", chat_id: alias.group(NEW_GROUP) }), { success: true });
+      assert.equal(typing().length, 3, "and Hermes' own pings go through again once the turn is over");
+      assert.equal(sends(relay).length, 1, "the indicator sent no message: only the answer");
+      assert.ok(relay.events("relay.working_indicator").some((e) => e.phase === "started" && e.platform === "whatsapp" && typeof e.trip_id === "string"));
+      assert.ok(relay.events("relay.working_indicator").some((e) => e.phase === "stopped" && e.reason === "settled"));
+    } finally { await done(); }
+  });
+
+  test("working indicator: it is renewed while the turn is open", async () => {
+    const { relay, trip, gateway, done } = await scene({ interim: { delayMs: 5000, retireMs: 9000, capMs: 20_000, renewMs: { whatsapp: 80 } } });
+    try {
+      await bindGroup(pool, trip, NEW_GROUP);
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: ALICE, senderName: "Alice", text: "Liv, what is the weather like on Saturday?", messageId: "WAG19" });
+      await waitFor(() => gateway.inbound().length >= 1, 6000, "addressed frame");
+      const typing = () => relay.fake.control.sent().filter((c) => c.kind === "typing" && c.chatId === NEW_GROUP);
+      await waitFor(() => typing().length >= 3, 4000, "composing, renewed");
+      assert.ok(typing().every((c) => c.state === "composing"));
+      await gateway.act({ op: "send", chat_id: alias.group(NEW_GROUP), content: "Sunny.", reply_to: "WAG19" });
+      await waitFor(() => typing().at(-1)?.state === "paused", 3000, "paused");
+      const count = typing().length;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.equal(typing().length, count, "nothing more once the turn is over");
+    } finally { await done(); }
+  });
+
+  test("working indicator: an overheard group message never starts one", async () => {
+    const { relay, trip, done } = await scene({ interim: { delayMs: 5000, retireMs: 9000, capMs: 20_000, renewMs: { whatsapp: 50 } } });
+    try {
+      await bindGroup(pool, trip, NEW_GROUP);
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: BOB, senderName: "Bob", text: "I am so tired after the drive", messageId: "WAG18" });
+      await relay.until("whatsapp.inbound_dropped", { reason: "NOT_ADDRESSED" });
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      assert.deepEqual(relay.fake.control.sent(), []);
+      assert.equal(relay.events("relay.working_indicator").length, 0);
     } finally { await done(); }
   });
 
