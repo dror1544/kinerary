@@ -86,6 +86,22 @@ describe("deleteMessage", () => {
   });
 });
 
+describe("sendChatActionChecked", () => {
+  test("sends one typing action, says whether Telegram took it, and never throws (the relay's keep-alive counts failures with it)", async () => {
+    let t = stub({ status: 200, body: { ok: true, result: true } });
+    try {
+      assert.equal(await client().sendChatActionChecked({ chatId: "-100" }), true);
+      assert.match(t.calls[0]!.url, /\/sendChatAction$/);
+      assert.deepEqual(t.calls[0]!.body, { chat_id: "-100", action: "typing" });
+    } finally { t.restore(); }
+    t = stub({ status: 403, body: { ok: false, error_code: 403, description: "Forbidden: bot was blocked by the user" } });
+    try { assert.equal(await client().sendChatActionChecked({ chatId: "900" }), false); } finally { t.restore(); }
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => { throw new TypeError("network down"); }) as typeof fetch;
+    try { assert.equal(await client().sendChatActionChecked({ chatId: "900" }), false); } finally { globalThis.fetch = realFetch; }
+  });
+});
+
 describe("sending the Open trip message", () => {
   test("a URL button goes out as {text, url} - and the pin does not notify the group", async () => {
     const t = stub({ status: 200, body: { ok: true, result: { message_id: 7 } } });

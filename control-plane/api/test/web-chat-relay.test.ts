@@ -619,6 +619,24 @@ describe("the relay's web loop and web transport", { skip: SKIP }, () => {
     assert.equal(s.telegram.calls.length, 0, "no Telegram call");
   });
 
+  test("working indicator: the web room has NO relay ticker (the browser draws its dots from the rows' own state), and its interim logs name the platform and the trip", async () => {
+    const s = await stack({ interim: { delayMs: 60, retireMs: 5000 } });
+    const gw = await s.gateway();
+    const row = s.site.post("maya", "what is the plan for tomorrow?");
+    await until(() => gw.inbound.length === 1, "the turn reaches the companion");
+    await until(() => s.site.status !== null, "the status line is up");
+    await wait(150);
+    assert.equal(s.site.count("POST", "typing"), 0, "the relay sent the site no typing request of its own");
+    assert.deepEqual(s.site.statusLog, ["checking"], "and no status write but the notice's");
+    assert.equal(s.rooms.get(s.chatId)?.inFlightSeq, row.seq, "the turn is untouched");
+    await gw.ask(sendAction(s.chatId, "Breakfast at nine.", String(row.seq)));
+    await until(() => s.site.statusLog.length === 2, "cleared");
+    const notices = s.logs.filter((l) => l.includes("relay.interim_notice")).map((l) => JSON.parse(l));
+    assert.deepEqual(notices.map((l) => l.outcome), ["shown", "retracted"]);
+    for (const line of notices) { assert.equal(line.platform, "web"); assert.equal(typeof line.trip_id, "string"); assert.ok(String(line.trip_id).length > 0); }
+    assert.equal(s.logs.filter((l) => l.includes("relay.working_indicator")).length, 0, "no indicator lines for a room that has no ticker");
+  });
+
   test("status: an answer inside the delay costs the site nothing: no status request at all", async () => {
     const s = await stack({ interim: { delayMs: 400, retireMs: 5000 } });
     const gw = await s.gateway();

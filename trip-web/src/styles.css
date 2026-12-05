@@ -1620,6 +1620,18 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .chat-state { align-self: flex-end; color: var(--kit-ink-soft); font-size: 11px; font-weight: 700; text-align: end; }
 .video-layout .chat-msg:not(.is-me) .chat-state { align-self: flex-start; }
 .video-layout .chat-state.is-error { color: #b42318; }
+/* The companion is working: three dots rising in turn, never a row. Under prefers-reduced-motion they stand still (chat-working.ts). */
+.video-layout .chat-dots { display: inline-flex; align-items: center; gap: 3px; margin-inline-start: 5px; vertical-align: middle; }
+.video-layout .chat-dots i { display: block; inline-size: 5px; block-size: 5px; border-radius: 50%; background: currentColor; opacity: .3; animation: chat-dot 1.2s ease-in-out infinite; }
+.video-layout .chat-dots i:nth-child(2) { animation-delay: .2s; }
+.video-layout .chat-dots i:nth-child(3) { animation-delay: .4s; }
+@keyframes chat-dot { 0%, 60%, 100% { opacity: .3; transform: translateY(0); } 30% { opacity: 1; transform: translateY(-3px); } }
+@media (prefers-reduced-motion: reduce) { .video-layout .chat-dots i { animation: none; opacity: .6; } }
+.video-layout .chat-typing { display: flex; align-items: flex-end; gap: 8px; margin-top: 8px; }
+.video-layout .chat-typing .chat-bubble { padding-block: 13px; color: var(--kit-ink-soft); }
+.video-layout .chat-typing .chat-dots { margin: 0; }
+.video-layout .chat-typing .chat-dots i { inline-size: 7px; block-size: 7px; }
+.video-layout .chat-sr { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .video-layout .chat-link { padding: 4px 0; border: 0; color: var(--chat-deep); background: none; font: inherit; font-weight: 800; text-decoration: underline; cursor: pointer; }
 .video-layout .chat-msg.is-linked .chat-bubble { outline: 3px solid var(--chat-deep); outline-offset: 2px; animation: plan-item-focus 1.4s ease-out 1; }
 .video-layout .chat-jump {

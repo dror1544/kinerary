@@ -18,6 +18,7 @@ import { LocationSwitch, useLocationSwitch } from "./chat-location-switch";
 import ChatOrganizerStrip from "./ChatOrganizerStrip";
 import type { DeepLink } from "./deep-link";
 import { useChatRoom, type Outgoing } from "./chat-room";
+import { useWorking } from "./chat-working";
 import { MAX_TEXT, useDictation, useVoiceLang } from "./voice";
 import { VoiceControls, VoiceSettings, voiceStatus } from "./voice-controls";
 
@@ -96,6 +97,11 @@ function dayLabel(value: string, lang: Lang) {
   return new Date(value).toLocaleDateString(lang === "he" ? "he-IL" : "en-GB", { weekday: "long", day: "numeric", month: "long" });
 }
 
+/** Three dots that rise in turn: the companion is on it. Still (all three, dimmed) under prefers-reduced-motion; invisible to a screen reader, which is told in words. */
+function WorkingDots() {
+  return <span className="chat-dots" aria-hidden="true"><i /><i /><i /></span>;
+}
+
 type Shown =
   | { key: string; kind: "row"; row: ChatRow }
   | { key: string; kind: "outgoing"; entry: Outgoing };
@@ -118,6 +124,9 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     return () => clearTimeout(timer);
   }, [statusUntil]);
   const checking = state?.status?.key === "checking" && statusUntil > Date.now();
+  // The three animated dots (chat-working.ts): on the asker's own state line, and as a typing bubble at the foot of the thread for
+  // everyone else, for as long as the companion has a member's question and has not answered, to the cap.
+  const working = useWorking(state?.rows ?? []);
 
   const people = useMemo(() => new Map(participants.map((person) => [person.username, person])), [participants]);
   const nameOf = useCallback((username: string | null) => (username ? personName(people.get(username), username, lang) : ""), [people, lang]);
@@ -204,6 +213,8 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
   const outgoing = state?.outgoing ?? [];
   const newest = rows.length ? rows[rows.length - 1]!.seq : 0;
   const oldest = rows.length ? rows[0]!.seq : 0;
+  // Somebody else's question is being worked on: they see their own on their state line, so this is for the rest of the room.
+  const othersWorking = working.working.some((row) => row.author !== me);
 
   // The end of the thread follows new messages while the member is at it; reading older ones is left alone.
   useLayoutEffect(() => {
@@ -218,7 +229,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
       setBehind(true);
     }
     lastNewest.current = newest;
-  }, [open, newest, oldest, outgoing.length, Boolean(state)]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open, newest, oldest, outgoing.length, Boolean(state), othersWorking]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Read when the end is on screen.
   const { markRead } = room;
@@ -439,7 +450,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
       case "pending": return <span className="chat-state">{copy(lang, "Waiting for the companion…", "ממתין לעוזר…")}</span>;
       case "delivered": return <span className="chat-state">{checking
         ? copy(lang, `${companionName || "The companion"} is checking…`, "העוזר בודק…")
-        : copy(lang, "The companion is writing…", "העוזר כותב…")}</span>;
+        : copy(lang, "The companion is writing…", "העוזר כותב…")}{working.dotsFor(row.seq) ? <WorkingDots /> : null}</span>;
       case "expired": return <span className="chat-state">{copy(lang, "The companion did not get this message", "העוזר לא קיבל את ההודעה")}</span>;
       case "unanswered": return row.attachments.length
         ? <span className="chat-state">{copy(lang, "No answer yet · attach the files again to ask again", "עדיין אין תשובה · צרפו את הקבצים שוב כדי לשאול שוב")}</span>
@@ -564,6 +575,12 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
                   ? bubble(entry.row, entry.row.author_kind === "member" && entry.row.author === me, shown[index - 1])
                   : pending(entry.entry, shown[index - 1]))}
               </ol>
+              {othersWorking ? (
+                <div className="chat-typing" role="status">
+                  <span className="chat-av bot" aria-hidden="true">{initials(companionName || "?")}</span>
+                  <div className="chat-bubble"><WorkingDots /><span className="chat-sr">{copy(lang, `${companionName || "The companion"} is writing…`, "העוזר כותב…")}</span></div>
+                </div>
+              ) : null}
             </div>
             {behind && !atBottom ? (
               <button type="button" className="chat-jump" onClick={toEnd}><ArrowDown size={14} aria-hidden="true" />{copy(lang, "New messages", "הודעות חדשות")}</button>

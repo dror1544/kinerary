@@ -45,7 +45,9 @@ import {
   InterimNotices,
   interimText,
   WEB_STATUS_SECONDS,
+  type InterimContext,
   type InterimDelivery,
+  type InterimPlatform,
   type InterimScheduler,
   type InterimTurn,
 } from "./interim.js";
@@ -317,7 +319,7 @@ export interface ConnectorOptions {
    * The "one moment, checking" notice's clock (interim.ts). Tests only: the production values are the constants in interim.ts, and a
    * scheduler is how a test moves time without touching the global `setTimeout` the rest of the harness waits on.
    */
-  interim?: { scheduler?: InterimScheduler; delayMs?: number; retireMs?: number };
+  interim?: { scheduler?: InterimScheduler; delayMs?: number; retireMs?: number; capMs?: number; renewMs?: Partial<Record<InterimPlatform, number>> };
 }
 
 /** Ids the relay gives its own turns (trip-moments.ts): never a Telegram message id. */
@@ -395,8 +397,18 @@ export class RelayConnector {
       ...(options.interim?.scheduler ? { scheduler: options.interim.scheduler } : {}),
       ...(options.interim?.delayMs !== undefined ? { delayMs: options.interim.delayMs } : {}),
       ...(options.interim?.retireMs !== undefined ? { retireMs: options.interim.retireMs } : {}),
-      // One fixed-word line per outcome, never an id or a word of the notice.
-      log: (outcome) => this.log(structuredLog(outcome === "failed" ? "warn" : "info", "relay.interim_notice", { outcome })),
+      ...(options.interim?.capMs !== undefined ? { capMs: options.interim.capMs } : {}),
+      ...(options.interim?.renewMs ? { renewMs: options.interim.renewMs } : {}),
+      resolve: (turn) => this.interimContext(turn.chatId),
+      pulse: (chatId, ctx) => this.pulseWorking(chatId, ctx),
+      stopPulse: (chatId, ctx) => this.stopWorking(chatId, ctx),
+      // One fixed-word line per outcome, never an id or a word of the notice. The platform and the trip id say where it went: ids, no text.
+      log: (outcome, ctx) => this.log(structuredLog(outcome === "failed" ? "warn" : "info", "relay.interim_notice", {
+        outcome, ...(ctx ? { platform: ctx.platform, trip_id: ctx.tripId } : {}),
+      })),
+      logWorking: (event, info) => this.log(structuredLog(info.reason === "failures" ? "warn" : "info", "relay.working_indicator", {
+        phase: event, platform: info.ctx.platform, trip_id: info.ctx.tripId, ...(info.reason ? { reason: info.reason } : {}), pulses: info.pulses,
+      })),
     });
     this.pendingResets = new PendingResets(options.now);
     this.path = options.path ?? "/relay";
@@ -1021,6 +1033,10 @@ export class RelayConnector {
         return edited.ok ? { success: true } : { success: false, error: gatewayError(edited.error, "EDIT_FAILED") };
       }
       case "typing":
+        // The relay is keeping this chat's "typing..." up itself for a turn in flight (interim.ts): Hermes' own ping, every two seconds,
+        // would be the same call again. Acknowledged, not forwarded. When the relay's ticker is not live (it stopped for its failures, or
+        // there is no turn it armed for) the ping goes through as ever.
+        if (this.interim.workingFor(action.chat_id)) return { success: true };
         if (web) {
           const typed = await webPort!.typing(action.chat_id, tripId);
           return typed.ok ? { success: true } : { success: false, error: typed.error };
@@ -1195,6 +1211,59 @@ export class RelayConnector {
     return event.source.chat_type === "dm" || turn.explicit === true;
   }
 
+  /** The chat's binding row, bounded by the scope lookup's own timeout; null for anything that is not a companion chat, or cannot be read. */
+  /** Turns the relay is holding a notice or an indicator for. Tests read it to prove nothing outlives its turn. */
+  get pendingInterims(): number { return this.interim.pending; }
+
+  private async companionRoute(chatId: string): Promise<Extract<ScopeRoute, { kind: "companion" }> | null> {
+    const resolveRoute = this.options.resolveRoute;
+    if (!resolveRoute) return null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timedOut = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new ScopeLookupTimeout()), this.options.scopeLookupTimeoutMs ?? SCOPE_LOOKUP_TIMEOUT_MS);
+        timer.unref?.();
+      });
+      const route = await Promise.race([resolveRoute(chatId), timedOut]);
+      return route.kind === "companion" ? route : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** What a turn's chat is, read once when the turn is armed (interim.ts): the transport and the trip, for the indicator and the logs. */
+  private async interimContext(chatId: string): Promise<InterimContext | null> {
+    const route = await this.companionRoute(chatId);
+    return route ? { platform: route.platform, tripId: route.tripId } : null;
+  }
+
+  /**
+   * One "typing..." for a chat the relay is keeping alive (interim.ts), straight on the transport the binding row names. Never throws, and
+   * never touches `send`: no answer, no window, no exchange record, no assistant event, no `replied` on the web room (which has no ticker).
+   */
+  private async pulseWorking(chatId: string, ctx: InterimContext): Promise<"ok" | "failed"> {
+    try {
+      if (ctx.platform === "whatsapp") {
+        if (!this.whatsapp) return "failed";
+        return (await this.whatsapp.typing(chatId, ctx.tripId)).ok ? "ok" : "failed";
+      }
+      if (ctx.platform === "telegram") {
+        const telegram = this.options.telegram;
+        if (telegram.sendChatActionChecked) return (await telegram.sendChatActionChecked({ chatId })) ? "ok" : "failed";
+        await telegram.sendChatAction({ chatId });
+        return "ok";
+      }
+    } catch { /* cosmetic */ }
+    return "failed";
+  }
+
+  /** The chat's last turn is over: WhatsApp's presence is switched off (it would otherwise run on to its own expiry); Telegram's lapses alone. */
+  private async stopWorking(chatId: string, ctx: InterimContext): Promise<void> {
+    if (ctx.platform === "whatsapp") await this.whatsapp?.typing(chatId, ctx.tripId, "paused").catch(() => undefined);
+  }
+
   /**
    * Puts the notice up, straight on the transport the chat's BINDING ROW names (never the frame), and returns how to take it back.
    * Resolved afresh when the delay is over: a chat that is no longer a companion chat, or whose route cannot be read, gets nothing.
@@ -1202,22 +1271,8 @@ export class RelayConnector {
    * `replied` on the web room.
    */
   private async deliverInterim(turn: InterimTurn): Promise<InterimDelivery> {
-    const resolveRoute = this.options.resolveRoute;
-    if (!resolveRoute) return null;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let route: ScopeRoute;
-    try {
-      const timedOut = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new ScopeLookupTimeout()), this.options.scopeLookupTimeoutMs ?? SCOPE_LOOKUP_TIMEOUT_MS);
-        timer.unref?.();
-      });
-      route = await Promise.race([resolveRoute(turn.chatId), timedOut]);
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timer);
-    }
-    if (route.kind !== "companion") return null;
+    const route = await this.companionRoute(turn.chatId);
+    if (!route) return null;
     const tripId = route.tripId;
     const language = await this.options.languageOf?.(tripId).catch(() => "en" as const) ?? "en";
     const text = interimText(language === "he" ? "he" : "en", turn.messageId);
