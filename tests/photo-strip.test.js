@@ -6,7 +6,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { jpegWithGps, pngWithGps, webpWithGps, gifWithGps, heicWithGps, carriesPosition, exifTiff } from './helpers/image-fixtures.js';
+import { jpegWithGps, pngWithGps, webpWithGps, gifWithGps, heicWithGps, craftedWithGps, carriesPosition, exifTiff } from './helpers/image-fixtures.js';
 
 const require = createRequire(import.meta.url);
 const sharp = createRequire(new URL('../server/x.js', import.meta.url))('sharp');
@@ -202,6 +202,15 @@ describe('the gate: who may be served exact coordinates', () => {
     assert.equal(gate.decide({ owner: 'private', viewer: null, audience: 'member' }), 'strip');
     assert.equal(gate.decide({ owner: 'sharer', viewer: null, audience: 'member' }), 'original');
   });
+  test('a name with no member behind it (the agent key, the guest, a typo) is private the same way: stripped for another viewer, the original only for itself', () => {
+    const strict = createPhotoGate({ sharesLocation: (user) => user === 'sharer' });
+    for (const owner of ['hermes', '_guest', 'no-such-user']) {
+      assert.equal(strict.decide({ owner, viewer: 'eve', audience: 'member' }), 'strip', owner);
+      assert.equal(strict.decide({ owner, viewer: null, audience: 'member' }), 'strip', owner);
+      assert.equal(strict.decide({ owner, viewer: owner, audience: 'member' }), 'original', `${owner} sees its own`);
+      assert.equal(strict.decide({ owner, viewer: owner, audience: 'public' }), 'strip', owner);
+    }
+  });
   test('an owner nobody can name is private: unknown fails safe', () => {
     for (const owner of [null, undefined, '', 5]) assert.equal(gate.decide({ owner, viewer: 'eve', audience: 'member' }), 'strip');
     assert.equal(gate.decide(), 'strip');
@@ -267,5 +276,48 @@ describe('allow-lists: an unnamed marker, box or item is never carried through',
     assert.ok(out);
     assert.equal(carriesPosition(out, AT), false);
     assert.ok(Buffer.compare(out.subarray(0, 40), expected.subarray(0, 40)) === 0);
+  });
+});
+
+describe('regions the cut keeps verbatim cannot carry a position (a crafted file; the first directory is NOT at offset 8)', () => {
+  test('the fixture is what it says: a TIFF with its first directory at offset 16', () => {
+    const tiff = exifTiff({ ...AT, ifd0At: 16 });
+    assert.equal(tiff.readUInt32LE(4), 16);
+    assert.ok(carriesPosition(tiff, AT));
+  });
+
+  test('colour profile, Adobe and JFIF tails, PNG iCCP and pHYs, an extra GIF looping block, a WebP ICCP, a HEIC free box and a second meta: nothing comes out carrying it', async () => {
+    const files = await craftedWithGps(AT);
+    assert.deepEqual(Object.keys(files).sort(), ['gif_netscape_extra', 'heic_free_box', 'heic_second_meta', 'jpeg_adobe', 'jpeg_icc', 'jpeg_jfif_tail', 'png_iccp', 'png_phys_long', 'webp_iccp']);
+    for (const [name, bytes] of Object.entries(files)) {
+      assert.ok(carriesPosition(bytes, AT), `${name}: the crafted file does carry the position`);
+      for (const [how, out] of [['lossless', stripLossless(bytes)], ['strip()', await strip(bytes)]]) {
+        assert.equal(out === null || carriesPosition(out, AT) === false, true, `${name} (${how}) came out still carrying the position`);
+      }
+      // and where the file is a picture the library can read, the answer is still a picture (the bad region dropped, not the whole file)
+      if (!name.startsWith('heic')) { const out = stripLossless(bytes); if (out) assert.ok((await sharp(out).metadata()).width > 0, `${name} still decodes`); }
+    }
+  });
+
+  test('a real colour profile in a JPEG, a PNG and a WebP is kept (the cut does not shift colours)', async () => {
+    const jpeg = await sharp({ create: { width: 12, height: 8, channels: 3, background: '#c83c14' } }).jpeg().withIccProfile('p3').toBuffer();
+    const png = await sharp({ create: { width: 12, height: 8, channels: 3, background: '#c83c14' } }).png().withIccProfile('p3').toBuffer();
+    for (const [name, bytes] of [['jpeg', jpeg], ['png', png]]) {
+      const out = stripLossless(bytes);
+      assert.ok(out, name);
+      assert.ok((await sharp(out).metadata()).icc, `${name}: the profile survived`);
+    }
+  });
+
+  test('a kept chunk or block of the wrong length is dropped (PNG pHYs of 9 only; a GIF graphic-control block of 4 only; a JPEG restart interval of 4 only)', async () => {
+    const png = await pngWithGps({ ...AT });
+    assert.ok(stripLossless(png));
+    const odd = Buffer.from(stripLossless(png));
+    // a pHYs chunk of 12 bytes (a 3-byte tail) spliced after IHDR is not kept
+    const ihdrEnd = 8 + 12 + odd.readUInt32BE(8);
+    const chunk = Buffer.alloc(12 + 12); chunk.writeUInt32BE(12, 0); chunk.write('pHYs', 4, 'latin1'); chunk.write('KIN-SENTINEL', 8, 'latin1');
+    const spliced = Buffer.concat([odd.subarray(0, ihdrEnd), chunk, odd.subarray(ihdrEnd)]);
+    const cleaned = stripLossless(spliced);
+    assert.ok(cleaned && !cleaned.includes(Buffer.from('KIN-SENTINEL')));
   });
 });

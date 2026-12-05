@@ -364,6 +364,83 @@ describe('what cannot be cleaned is not served', () => {
   });
 });
 
+describe('whose choice applies when somebody else saved the photo', () => {
+  const agentUpload = (t, bytes, fields = {}) => {
+    const f = new FormData(); f.append('photo', new Blob([bytes], { type: 'image/jpeg' }), 'a.jpg');
+    for (const [k, v] of Object.entries(fields)) f.append(k, v);
+    return t.raw(t.agent, '/api/photos/upload', { method: 'POST', body: f });
+  };
+  const standIn = () => {
+    const bodies = [];
+    const server = http.createServer((req, res) => {
+      const chunks = []; req.on('data', (c) => chunks.push(c));
+      req.on('end', () => { res.setHeader('content-type', 'application/json'); if (req.method === 'POST' && req.url === '/api/assets') { bodies.push(Buffer.concat(chunks)); return res.end(JSON.stringify({ id: `a${bodies.length}` })); } return res.end(req.method === 'GET' ? '[]' : '{}'); });
+    });
+    return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, bodies, url: `http://127.0.0.1:${server.address().port}` })));
+  };
+
+  test('the companion saves a private member\'s photo with the album switch OFF (the row is the agent\'s): other members, signed links and Immich still get no position', async () => {
+    const immich = await standIn();
+    try {
+      await withServer({ web_chat: true }, async (t) => {
+        assert.equal((await t.choose('bob', false)).status, 200);
+        const bytes = await FORMATS.jpeg.make(point(), 6);
+        const up = await agentUpload(t, bytes, { uploaded_for: 'bob' });
+        assert.equal(up.status, 200, up.text);
+        const row = (await t.photos())[0];
+        assert.equal(row.username, 'hermes', 'with the switch off the row is the agent\'s');
+        const p = { album: row };
+        noPosition(await t.albumFile(p, 'eve'), 'another member');
+        noPosition(await t.albumFile(p, null, { signed: true }), 'a signed link');
+        noPosition(await t.albumFile(p, 'agent'), 'the agent key (it is not the person the photo is for)');
+        noPosition((await t.publicImage(p)).image, 'the public picture');
+        isOriginal(await t.albumFile(p, 'bob'), bytes, 'bob, signed in, is the person the photo is for: the original');
+        await sleep(1200);
+        assert.equal(immich.bodies.length, 1);
+        assert.equal(carriesPosition(immich.bodies[0], undefined), false, 'the Immich push');
+        const d = t.db();
+        try { assert.equal(d.prepare('SELECT privacy_owner AS o FROM photos').get().o, 'bob'); } finally { d.close(); }
+      }, { env: { IMMICH_URL: immich.url, IMMICH_API_KEY: 'stand-in' } });
+    } finally { immich.server.close(); }
+  });
+
+  test('a photo the agent key saves for nobody in particular has no member who chose to share: others and the public get it without the position, the agent key keeps what it saved', async () => {
+    await withServer(ON, async (t) => {
+      const bytes = await FORMATS.png.make(point());
+      const f = new FormData(); f.append('photo', new Blob([bytes], { type: 'image/png' }), 'a.png');
+      assert.equal((await t.raw(t.agent, '/api/photos/upload', { method: 'POST', body: f })).status, 200);
+      const p = { album: (await t.photos())[0] };
+      assert.equal(p.album.username, 'hermes');
+      noPosition(await t.albumFile(p, 'eve'), 'another member');
+      noPosition((await t.publicImage(p)).image, 'public');
+      isOriginal(await t.albumFile(p, 'agent'), bytes, 'the agent key, its own photo');
+    });
+  });
+
+  test('an unlinked WhatsApp sender\'s photo: stripped for members while it is the guest\'s; assigned to a member who keeps places private, the row loses its point and town at once and the file is served without the position', async () => {
+    await withServer(ON, async (t) => {
+      assert.equal((await t.choose('bob', false)).status, 200);
+      const REF = `wa_${'b'.repeat(32)}`;
+      const bytes = await FORMATS.jpeg.make(point());
+      const sent = await t.raw({ 'x-api-key': EXCHANGE_KEY }, `${BASE}/photos`, { method: 'POST', body: JSON.stringify({ tripId: TRIP_ID, sender: null, senderRef: REF, senderName: 'Dana L', senderPhone: '972501234567', messageKey: 'wa:guest1', mode: 'auto', sentAt: new Date().toISOString(), mime: 'image/jpeg', data: bytes.toString('base64') }) });
+      assert.equal(sent.status, 200, sent.text);
+      const p = { album: (await t.photos())[0] };
+      assert.equal(p.album.username, '_guest');
+      noPosition(await t.albumFile(p, 'eve'), 'the guest\'s photo, another member');
+      let d = t.db();
+      try { assert.ok(Number.isFinite(d.prepare('SELECT lat FROM photos').get().lat), 'a guest\'s photo still has its point for filing'); } finally { d.close(); }
+      d = t.db();
+      try { d.prepare("UPDATE photos SET place = 'Strasbourg', place_source = 'photo'").run(); } finally { d.close(); }
+      const assigned = await t.raw(t.as('alice'), `/api/photo-senders/${REF}/assign`, { method: 'POST', body: JSON.stringify({ username: 'bob' }) });
+      assert.equal(assigned.status, 200, assigned.text);
+      d = t.db();
+      try { assert.deepEqual(d.prepare('SELECT username, lat, lng, place FROM photos').get(), { username: 'bob', lat: null, lng: null, place: null }); } finally { d.close(); }
+      noPosition(await t.albumFile(p, 'eve'), 'assigned to bob (private)');
+      isOriginal(await t.albumFile(p, 'bob'), bytes, 'bob sees what he sent');
+    });
+  });
+});
+
 describe('the relay\'s media route', () => {
   test('a private member\'s picture reaches the companion without its position; a sharer\'s as stored', async () => {
     await withServer(ON, async (t) => {

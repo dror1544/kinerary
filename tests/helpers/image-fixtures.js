@@ -13,7 +13,7 @@ export const SENTINELS = ['KIN-SENTINEL-GPS', 'KIN-SENTINEL-DESC', 'KIN-SENTINEL
 const xmp = (lat, lng) => `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description exif:GPSLatitude="${lat}" exif:GPSLongitude="${lng}" note="KIN-SENTINEL-XMP"/></rdf:RDF></x:xmpmeta>`;
 
 /** A TIFF block: description (sentinel), orientation (when given), and a GPS IFD with the point and a sentinel area name. Little-endian. */
-export function exifTiff({ lat, lng, orientation = null }) {
+export function exifTiff({ lat, lng, orientation = null, ifd0At = 8 }) {
   const w16 = (v) => { const b = Buffer.alloc(2); b.writeUInt16LE(v); return b; };
   const w32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v); return b; };
   const entry = (tag, type, count, value) => Buffer.concat([w16(tag), w16(type), w32(count), value]);
@@ -24,7 +24,7 @@ export function exifTiff({ lat, lng, orientation = null }) {
   const desc = Buffer.from('KIN-SENTINEL-DESC\0', 'latin1');
   const area = Buffer.from('ASCII\0\0\0KIN-SENTINEL-GPS', 'latin1');
   const count0 = orientation ? 3 : 2;
-  const ifd0At = 8; const ifd0Size = 2 + count0 * 12 + 4;
+  const ifd0Size = 2 + count0 * 12 + 4;
   const gpsAt = ifd0At + ifd0Size; const gpsSize = 2 + 5 * 12 + 4;
   const descAt = gpsAt + gpsSize; const latAt = descAt + desc.length; const lngAt = latAt + 24; const areaAt = lngAt + 24;
   const ifd0 = [w16(count0), entry(0x010e, 2, desc.length, w32(descAt))];
@@ -34,7 +34,7 @@ export function exifTiff({ lat, lng, orientation = null }) {
     entry(1, 2, 2, Buffer.concat([Buffer.from(`${lat < 0 ? 'S' : 'N'}\0`), Buffer.alloc(2)])), entry(2, 5, 3, w32(latAt)),
     entry(3, 2, 2, Buffer.concat([Buffer.from(`${lng < 0 ? 'W' : 'E'}\0`), Buffer.alloc(2)])), entry(4, 5, 3, w32(lngAt)),
     entry(0x1c, 7, area.length, w32(areaAt)), w32(0)];
-  return Buffer.concat([Buffer.from('II'), w16(42), w32(8), ...ifd0, ...gps, desc, rational(lat), rational(lng), area]);
+  return Buffer.concat([Buffer.from('II'), w16(42), w32(ifd0At), Buffer.alloc(ifd0At - 8), ...ifd0, ...gps, desc, rational(lat), rational(lng), area]);
 }
 
 // `noisy`: a picture full of random pixels (so the scan data has stuffed 0xFF bytes and, for a PNG, many IDAT chunks), `progressive`: a JPEG with several scans.
@@ -141,3 +141,36 @@ export const carriesPosition = (bytes, { lat, lng } = {}) => {
   }
   return false;
 };
+
+/**
+ * Files an owner could craft to carry a position through a region the stripper KEEPS (a colour profile, a looping extension, a free box):
+ * a GPS TIFF whose first directory is NOT at offset 8, so it is not the usual EXIF signature. Each one is a real, decodable picture
+ * (the heic one is the hand-built container) with the TIFF added where that format keeps bytes verbatim.
+ */
+export async function craftedWithGps({ lat, lng }) {
+  const tiff = () => exifTiff({ lat, lng, ifd0At: 16 });
+  const out = {};
+  const seg = (m, d) => { const h = Buffer.from([0xff, m, 0, 0]); h.writeUInt16BE(d.length + 2, 2); return Buffer.concat([h, d]); };
+  const j = await base('jpeg'); const app0End = 4 + j.readUInt16BE(4);
+  out.jpeg_jfif_tail = Buffer.concat([j.subarray(0, 2), seg(0xe0, Buffer.concat([j.subarray(6, app0End), tiff()])), j.subarray(app0End)]);
+  out.jpeg_icc = Buffer.concat([j.subarray(0, app0End), seg(0xe2, Buffer.concat([Buffer.from('ICC_PROFILE\0\x01\x01', 'latin1'), tiff()])), j.subarray(app0End)]);
+  out.jpeg_adobe = Buffer.concat([j.subarray(0, app0End), seg(0xee, Buffer.concat([Buffer.from('Adobe', 'latin1'), tiff()])), j.subarray(app0End)]);
+  const p = await base('png'); const ihdrEnd = 8 + 12 + p.readUInt32BE(8);
+  const zlib = createRequire(import.meta.url)('zlib');
+  out.png_iccp = Buffer.concat([p.subarray(0, ihdrEnd), pngChunk('iCCP', Buffer.concat([Buffer.from('x\0\0'), zlib.deflateSync(tiff(), { level: 0 })])), p.subarray(ihdrEnd)]);
+  out.png_phys_long = Buffer.concat([p.subarray(0, ihdrEnd), pngChunk('pHYs', Buffer.concat([Buffer.alloc(9), tiff()])), p.subarray(ihdrEnd)]);
+  const g = await base('gif'); let ga = 13; if (g[10] & 0x80) ga += 3 * (1 << ((g[10] & 7) + 1));
+  const sub = (d) => { const o = []; for (let i = 0; i < d.length; i += 255) { const c = d.subarray(i, i + 255); o.push(Buffer.from([c.length]), c); } o.push(Buffer.from([0])); return Buffer.concat(o); };
+  out.gif_netscape_extra = Buffer.concat([g.subarray(0, ga), Buffer.from([0x21, 0xff, 11]), Buffer.from('NETSCAPE2.0'), Buffer.from([3, 1, 0, 0]), sub(tiff()), g.subarray(ga)]);
+  const w = await webpWithGps({ lat, lng }); // VP8X + picture + EXIF + XMP; put the TIFF in an ICCP chunk after the VP8X
+  const riff = (t, d) => { const h = Buffer.alloc(8); h.write(t, 0, 'latin1'); h.writeUInt32LE(d.length, 4); return Buffer.concat([h, d, d.length & 1 ? Buffer.from([0]) : Buffer.alloc(0)]); };
+  const vp8xEnd = 12 + 8 + 10;
+  const wb = Buffer.concat([w.subarray(12, vp8xEnd), riff('ICCP', tiff()), w.subarray(vp8xEnd)]);
+  const wh = Buffer.alloc(12); wh.write('RIFF', 0, 'latin1'); wh.writeUInt32LE(4 + wb.length - 0, 4); wh.write('WEBP', 8, 'latin1');
+  out.webp_iccp = Buffer.concat([wh, wb]);
+  const box = (type, body) => { const h = Buffer.alloc(8); h.writeUInt32BE(8 + body.length); h.write(type, 4, 'latin1'); return Buffer.concat([h, body]); };
+  const heic = heicWithGps({ lat: 1, lng: 1 }).bytes; // its own metadata is fine: the point is the extra box
+  out.heic_free_box = Buffer.concat([heic, box('free', tiff())]);
+  out.heic_second_meta = Buffer.concat([heic, box('meta', Buffer.concat([Buffer.alloc(4), tiff()]))]);
+  return out;
+}

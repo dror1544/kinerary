@@ -38,9 +38,42 @@ const mimeOf = (bytes, fallback = 'application/octet-stream') => MIME[sniffImage
 // A second look at what is about to be served: a recognisable metadata signature anywhere in it means the structure was not what the
 // parser took it for (a damaged or hostile file), and the answer is "cannot", never the bytes. The patterns are long enough not to
 // occur by chance in pixel data.
-const RESIDUE = [Buffer.from('Exif\0\0', 'latin1'), Buffer.from('II*\0\x08\0\0\0', 'latin1'), Buffer.from('MM\0*\0\0\0\x08', 'latin1'), Buffer.from('<x:xmpmeta', 'latin1'), Buffer.from('<?xpacket', 'latin1'), Buffer.from('http://ns.adobe.com/xap/', 'latin1')];
+const RESIDUE = [Buffer.from('Exif\0\0', 'latin1'), Buffer.from('<x:xmpmeta', 'latin1'), Buffer.from('<?xpacket', 'latin1'), Buffer.from('http://ns.adobe.com/xap/', 'latin1')];
+const TIFF_LE = Buffer.from('II*\0', 'latin1');
+const TIFF_BE = Buffer.from('MM\0*', 'latin1');
+/** Whether a TIFF header sits at `at` with a first directory, at ANY offset, that reads like one (entry count and every entry's type in range). */
+function tiffAt(buf, at, little) {
+  if (at + 8 > buf.length) return false;
+  const u16 = (o) => (little ? buf.readUInt16LE(o) : buf.readUInt16BE(o));
+  const offset = little ? buf.readUInt32LE(at + 4) : buf.readUInt32BE(at + 4);
+  if (offset < 8 || offset > 0x100000) return false;
+  const dir = at + offset;
+  if (dir + 2 > buf.length) return false;
+  const count = u16(dir);
+  if (count < 1 || count > 512 || dir + 2 + count * 12 > buf.length) return false;
+  for (let i = 0; i < count; i += 1) { const type = u16(dir + 2 + i * 12 + 2); if (type < 1 || type > 12) return false; }
+  return true;
+}
+function carriesTiff(buf) {
+  for (const [needle, little] of [[TIFF_LE, true], [TIFF_BE, false]]) {
+    for (let at = buf.indexOf(needle); at >= 0; at = buf.indexOf(needle, at + 1)) if (tiffAt(buf, at, little)) return true;
+  }
+  return false;
+}
 // (A HEIC's item table spells the item type `Exif` followed by zeros, so for that container the first pattern is left out.)
-const clean = (buf, { exifMarker = true } = {}) => !RESIDUE.slice(exifMarker ? 0 : 1).some((needle) => buf.includes(needle));
+const clean = (buf, { exifMarker = true } = {}) => !RESIDUE.slice(exifMarker ? 0 : 1).some((needle) => buf.includes(needle)) && !carriesTiff(buf);
+
+// A colour profile that is what it says: the header's own size is the profile's size, the signature is there, and every tag lies inside it.
+function validIcc(p) {
+  if (!Buffer.isBuffer(p) || p.length < 132 || p.length > 4 * 1024 * 1024 || p.readUInt32BE(0) !== p.length || p.toString('latin1', 36, 40) !== 'acsp') return false;
+  const tags = p.readUInt32BE(128);
+  if (tags > 256 || 132 + tags * 12 > p.length) return false;
+  for (let i = 0; i < tags; i += 1) {
+    const offset = p.readUInt32BE(132 + i * 12 + 4); const size = p.readUInt32BE(132 + i * 12 + 8);
+    if (offset + size > p.length) return false;
+  }
+  return true;
+}
 
 // ── Orientation: the one tag kept ────────────────────────────────────────────────────────────────────────────────────────────────
 /** The EXIF orientation (2..8) of a TIFF block, or null (absent, upright, or unreadable). */
@@ -91,11 +124,13 @@ function stripJpeg(b) {
     if (marker === 0xe1) {
       if (data.toString('latin1', 0, 5) === 'Exif\0' && orientation === null) orientation = orientationOfTiff(data.subarray(6));
     } else if (marker === 0xe0) {
-      if (data.toString('latin1', 0, 5) === 'JFIF\0') kept.push({ buf: segment, head: true });
+      // JFIF: 14 bytes and a thumbnail of exactly 3 bytes a pixel, nothing more.
+      if (data.toString('latin1', 0, 5) === 'JFIF\0' && data.length === 14 + 3 * data[12] * data[13]) kept.push({ buf: segment, head: true });
     } else if (marker === 0xe2) {
-      if (data.toString('latin1', 0, 12) === 'ICC_PROFILE\0') kept.push({ buf: segment });
+      // A colour profile in one piece that is a real profile; a profile in several pieces, or one that is not what it says, is dropped.
+      if (data.toString('latin1', 0, 12) === 'ICC_PROFILE\0' && data[12] === 1 && data[13] === 1 && validIcc(data.subarray(14))) kept.push({ buf: segment });
     } else if (marker === 0xee) {
-      if (data.toString('latin1', 0, 5) === 'Adobe') kept.push({ buf: segment });
+      if (data.toString('latin1', 0, 5) === 'Adobe' && data.length === 12) kept.push({ buf: segment });
     } else if (marker >= 0xe3 && marker <= 0xef) {
       // every other application segment: dropped
     } else if (marker === 0xfe) {
@@ -117,6 +152,7 @@ function stripJpeg(b) {
       if (j >= b.length) ended = true; // a file that stops without its end marker: the image as far as it goes, closed properly
       continue;
     } else if (JPEG_CODING.has(marker)) {
+      if (marker === 0xdd && length !== 4) return null; // the restart interval is one number
       kept.push({ buf: segment }); // frame headers, tables, the restart interval: what a decoder needs
     } else {
       return null; // a reserved or extension marker nobody here has named: not served as it is
@@ -141,6 +177,14 @@ function stripJpeg(b) {
 // Kept: the chunks a picture needs and its colour and animation chunks. Dropped: eXIf (rebuilt as the orientation alone), every text
 // chunk (tEXt, zTXt, iTXt: a "Raw profile type exif" or an XMP packet lives there), tIME, and anything this list does not name.
 const PNG_KEEP = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'gAMA', 'cHRM', 'sRGB', 'iCCP', 'sBIT', 'pHYs', 'bKGD', 'hIST', 'acTL', 'fcTL', 'fdAT', 'cICP', 'mDCV', 'cLLI']);
+// What a chunk's length may be (a chunk that carries more than its fields is carrying something else). Critical chunks that fail make the
+// file "cannot"; ancillary ones are dropped.
+const PNG_LENGTH = {
+  IHDR: (n) => n === 13, PLTE: (n) => n % 3 === 0 && n >= 3 && n <= 768, tRNS: (n) => n >= 1 && n <= 256, gAMA: (n) => n === 4, cHRM: (n) => n === 32, sRGB: (n) => n === 1,
+  sBIT: (n) => n >= 1 && n <= 4, pHYs: (n) => n === 9, bKGD: (n) => n === 1 || n === 2 || n === 6, hIST: (n) => n % 2 === 0 && n <= 512, acTL: (n) => n === 8,
+  fcTL: (n) => n === 26, cICP: (n) => n === 4, mDCV: (n) => n === 24, cLLI: (n) => n === 8,
+};
+const PNG_CRITICAL = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND']);
 const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n += 1) { let c = n; for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
 function crc32(buf) { let c = 0xffffffff; for (const byte of buf) c = CRC_TABLE[(c ^ byte) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; }
 function pngChunk(type, data) {
@@ -161,7 +205,19 @@ function stripPng(b) {
     if (length > 0x7fffffff || end > b.length) return null;
     const type = b.toString('latin1', at + 4, at + 8);
     if (type === 'eXIf') orientation = orientation || orientationOfTiff(b.subarray(at + 8, at + 8 + length));
-    else if (PNG_KEEP.has(type)) { parts.push(b.subarray(at, end)); if (type === 'IHDR') afterHeader = parts.length; }
+    else if (PNG_KEEP.has(type)) {
+      let ok = PNG_LENGTH[type] ? PNG_LENGTH[type](length) : true;
+      if (type === 'iCCP') { // a name, a method byte, then a deflated profile that must be a real one
+        const name = b.indexOf(0, at + 8);
+        try {
+          const zlib = require('zlib');
+          ok = name > at + 8 && name - (at + 8) <= 79 && name + 2 <= at + 8 + length && b[name + 1] === 0
+            && validIcc(zlib.inflateSync(b.subarray(name + 2, at + 8 + length), { maxOutputLength: 4 * 1024 * 1024 }));
+        } catch { ok = false; }
+      }
+      if (ok) { parts.push(b.subarray(at, end)); if (type === 'IHDR') afterHeader = parts.length; }
+      else if (PNG_CRITICAL.has(type)) return null;
+    }
     at = end;
     if (type === 'IEND') { sawEnd = true; break; }
   }
@@ -180,6 +236,7 @@ function stripWebp(b) {
   const limit = riffSize + 8;
   const chunks = [];
   let orientation = null;
+  let droppedIcc = false;
   let at = 12;
   while (at + 8 <= limit) {
     const type = b.toString('latin1', at, at + 4);
@@ -191,6 +248,8 @@ function stripWebp(b) {
       const tiff = data.toString('latin1', 0, 6) === 'Exif\0\0' ? data.subarray(6) : data;
       orientation = orientation || orientationOfTiff(tiff);
     } else if (WEBP_KEEP.has(type)) {
+      if ((type === 'VP8X' && size !== 10) || (type === 'ANIM' && size !== 6)) return null;
+      if (type === 'ICCP' && !validIcc(data)) { droppedIcc = true; at = Math.min(end, limit); continue; }
       chunks.push({ type, data: Buffer.from(data) });
     }
     at = Math.min(end, limit);
@@ -199,7 +258,7 @@ function stripWebp(b) {
   const x = chunks.find((c) => c.type === 'VP8X');
   if (x) {
     if (x.data.length < 10) return null;
-    x.data[0] &= ~(0x08 | 0x04); // no EXIF, no XMP...
+    x.data[0] &= ~(0x08 | 0x04 | (droppedIcc ? 0x20 : 0)); // no EXIF, no XMP (and no colour profile when it was not a real one)...
     if (orientation) x.data[0] |= 0x08; // ...except the orientation
   } else if (orientation) {
     return null; // an EXIF chunk with no extended header is not a file this can rebuild with certainty
@@ -241,10 +300,11 @@ function stripGif(b) {
       const label = b[at + 1];
       const end = subBlocks(at + 2);
       if (end < 0) return null;
-      let keep = label === 0xf9;
+      // A graphic-control block is exactly 8 bytes; the looping extension is exactly its 11-byte name and one 3-byte block: 19 bytes.
+      let keep = label === 0xf9 && end - at === 8 && b[at + 2] === 4;
       if (label === 0xff && b[at + 2] === 11) {
         const id = b.toString('latin1', at + 3, at + 14);
-        keep = id === 'NETSCAPE2.0' || id === 'ANIMEXTS1.0';
+        keep = (id === 'NETSCAPE2.0' || id === 'ANIMEXTS1.0') && end - at === 19 && b[at + 14] === 3;
       }
       if (keep) parts.push(b.subarray(at, end));
       at = end;
@@ -273,7 +333,7 @@ function stripGif(b) {
 // and are overwritten; any other box (a motion photo's embedded video, a movie box, something nobody here has named) is not served as it is.
 const HEIF_TOP = new Set(['ftyp', 'meta', 'mdat', 'free', 'skip']);
 const HEIF_META = new Set(['hdlr', 'dinf', 'pitm', 'iinf', 'iloc', 'iref', 'iprp', 'idat', 'grpl', 'free']);
-const HEIF_BLANK = new Set(['uuid', 'xml ', 'bxml']);
+const HEIF_BLANK = new Set(['uuid', 'xml ', 'bxml', 'free', 'skip']); // free space is blanked too: nothing may ride in it
 // The item types that ARE a picture (or built from pictures). Every other item (Exif, XMP, anything unnamed) has its payload overwritten.
 const HEIF_PICTURE_ITEMS = new Set(['hvc1', 'hev1', 'av01', 'avc1', 'avc3', 'vvc1', 'jpeg', 'j2k1', 'grid', 'iovl', 'iden', 'tmap', 'mski', 'unci']);
 function stripIsobmff(b) {
@@ -295,7 +355,7 @@ function stripIsobmff(b) {
   const top = boxes(0, b.length);
   if (!top) return null;
   const meta = top.find((x) => x.type === 'meta');
-  if (!meta) return null;
+  if (!meta || top.filter((x) => x.type === 'meta').length !== 1) return null;
   const children = boxes(meta.body + 4, meta.end);
   if (!children) return null;
   const blank = (from, to) => { if (!(Number.isInteger(from) && Number.isInteger(to) && from >= 0 && to <= out.length && from <= to)) return false; out.fill(0, from, to); return true; };

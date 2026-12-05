@@ -293,7 +293,7 @@ function create({ db, featureOn, uploadsDir, getConfig, albumName, tripName, day
     let bytes;
     try { bytes = fs.readFileSync(file); } catch { return { end: ['failed', 'file_missing'] }; }
     // AC-22 sends the file as stored; the one exception is a member who keeps photo places private, whose position is cut out first.
-    bytes = photoBytes({ owner: photo.username, bytes });
+    bytes = photoBytes({ owner: photo.privacy_owner || photo.username, bytes });
     if (!bytes) return { end: ['failed', 'location_not_removable'] };
     return { job, photo: { content_type: CONTENT_TYPES[path.extname(stored).toLowerCase()] || 'application/octet-stream', base64: bytes.toString('base64') } };
   }
