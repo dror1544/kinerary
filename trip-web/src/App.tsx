@@ -2670,7 +2670,10 @@ export function PhotosView({ config, currentUser, lang }: { config?: TripConfig;
           const alt = photo.caption || copy(lang, `Photo by ${authorName}`, `תמונה מאת ${authorName}`);
           return (
             <article className="photo-card" key={photo.id}>
-              <img className="photo-image" src={photo.url ? runtimeUrl(photo.url) : safeFileUrl("/api/photos/file", photo.filename)} alt={alt} loading="lazy" />
+              {/* The picture opens at full size in its own tab, as a chat picture does. Only a signed link can be opened that way. */}
+              {photo.url
+                ? <a className="photo-open" href={runtimeUrl(photo.url)} target="_blank" rel="noopener noreferrer"><img className="photo-image" src={runtimeUrl(photo.url)} alt={alt} loading="lazy" /></a>
+                : <img className="photo-image" src={safeFileUrl("/api/photos/file", photo.filename)} alt={alt} loading="lazy" />}
               <div className="photo-card-body">
                 <div className="photo-author"><PersonAvatar username={photo.username} name={authorName} color={photo.user.color} size="small" /><div><strong>{authorName}</strong><small>{new Date(photo.uploadedAt).toLocaleDateString(lang === "he" ? "he-IL" : "en-US", { month: "short", day: "numeric", year: "numeric" })} · {budgetPhaseName(photo.phase, config, lang)}</small></div></div>
                 {photo.place ? <p className="photo-place"><MapPin size={13} aria-hidden="true" /> <span>{photo.place}</span></p> : null}

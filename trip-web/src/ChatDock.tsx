@@ -11,7 +11,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { ArrowDown, ArrowUp, MessageCircle, Sparkles, X } from "lucide-react";
 import type { ChatRow } from "./chat-api";
-import { AttachButton, ComposerFiles, MessageFiles, useComposerFiles } from "./chat-attachments";
+import { AttachButton, ComposerFiles, MessageFiles, PendingFiles, useComposerFiles, useQueueVersion } from "./chat-attachments";
 import { ChatBlocks } from "./chat-blocks";
 import { ChatText } from "./chat-text";
 import { LocationSwitch, useLocationSwitch } from "./chat-location-switch";
@@ -350,7 +350,8 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
   const [draft, setDraft] = useState("");
   const [ask, setAsk] = useState(true); // D3: starts on; off means the family only
   const [resent, setResent] = useState<Set<number>>(new Set());
-  const files = useComposerFiles(); // S7: the files being attached to the message being written
+  const files = useComposerFiles(room.uploads); // S7: the files being attached to the message being written; they go up in the background
+  useQueueVersion(room.uploads); // the pending rows say how far their files have gone
   const where = useLocationSwitch(lang); // S11: off until the member turns it on, per device
   useEffect(() => {
     const el = field.current;
@@ -360,10 +361,12 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
   }, [draft, open]);
   const submit = () => {
     const text = draft.trim();
-    if ((!text && !files.uploaded.length) || files.busy) return;
+    if (!text && !files.sendable.length) return;
     stick.current = true;
-    // S11: a location is taken only for an addressed message, and only when the switch is on; a family-only message never asks.
-    room.send(text, ask, { files: files.uploaded, ...(ask && where.on ? { fix: where.fixForSend() } : {}) });
+    // S11: a location is taken only for an addressed message, and only when the switch is on; a family-only message never asks. The
+    // fix is taken when the message is posted (after its files are up), because a fix is only good for two minutes.
+    // The message does not wait for its files: it shows now, the files go on uploading, and the composer is free.
+    room.send(text, ask, { jobs: files.sendable, ...(ask && where.on ? { fix: () => where.fixForSend() } : {}) });
     setDraft("");
     files.clear();
   };
@@ -432,6 +435,15 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     );
   };
 
+  /** "Uploading 1 of 3" while its files go up; "Sending…" once they are all up (or it has none). */
+  const uploadingLine = (entry: Outgoing) => {
+    const jobs = entry.jobs.flatMap((key) => { const job = room.uploads.get(key); return job ? [job] : []; });
+    const done = jobs.filter((job) => job.status === "done").length;
+    return entry.status === "uploading" && jobs.length && done < jobs.length
+      ? copy(lang, `Uploading ${done} of ${jobs.length}…`, `מעלה ${done} מתוך ${jobs.length}…`)
+      : copy(lang, "Sending…", "שולח…");
+  };
+
   const pending = (entry: Outgoing, previous: Shown | undefined) => {
     const stamp = when(entry.created_at, lang);
     const prevDay = previous?.kind === "row" ? when(previous.row.created_at, lang).day : previous?.kind === "outgoing" ? when(previous.entry.created_at, lang).day : null;
@@ -441,14 +453,19 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
         <div className="chat-row">
           <div className="chat-bubble">
             {entry.text ? <ChatText text={entry.text} lang={lang} /> : null}
-            {entry.files.length ? <ul className="chat-files">{entry.files.map((file) => <li key={file.id} className="chat-file-item"><span className="chat-file"><span className="chat-file-name" dir="auto">{file.filename}</span></span></li>)}</ul> : null}
+            {entry.jobs.length
+              ? <PendingFiles lang={lang} queue={room.uploads} jobs={entry.jobs}
+                onRetry={(key) => room.uploads.retry(key)} onRemove={(key) => room.removeFile(entry.nonce, key)} />
+              : entry.files.length ? <ul className="chat-files">{entry.files.map((file) => <li key={file.id} className="chat-file-item"><span className="chat-file"><span className="chat-file-name" dir="auto">{file.filename}</span></span></li>)}</ul> : null}
             {stamp.time ? <span className="chat-time"><bdi dir="ltr">{stamp.time}</bdi></span> : null}
           </div>
         </div>
-        {entry.status === "sending"
-          ? <span className="chat-state">{copy(lang, "Sending…", "שולח…")}</span>
+        {entry.status === "uploading" || entry.status === "sending"
+          ? <span className="chat-state" role="status">{uploadingLine(entry)}</span>
           : <span className="chat-state is-error">
-            {entry.why === "rate" ? copy(lang, "Too many messages. Wait a moment and try again.", "יותר מדי הודעות. המתינו רגע ונסו שוב.") : copy(lang, "Not sent", "לא נשלחה")}
+            {entry.why === "rate" ? copy(lang, "Too many messages. Wait a moment and try again.", "יותר מדי הודעות. המתינו רגע ונסו שוב.")
+              : entry.why === "upload" ? copy(lang, "Not sent: a file did not go up", "לא נשלחה: קובץ לא עלה")
+              : copy(lang, "Not sent", "לא נשלחה")}
             {" · "}
             <button type="button" className="chat-link" onClick={() => room.retry(entry.nonce)}>{copy(lang, "Try again", "ניסיון חוזר")}</button>
             {" · "}
@@ -519,7 +536,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
                 <textarea ref={field} rows={1} maxLength={4000} value={draft} dir="auto" className="chat-input"
                   aria-label={copy(lang, "Message", "הודעה")} placeholder={copy(lang, "Message the family…", "הודעה למשפחה…")}
                   onChange={(event) => setDraft(event.target.value)} onKeyDown={onKeyDown} />
-                <button type="submit" className="chat-send" aria-label={copy(lang, "Send", "שליחה")} disabled={(!draft.trim() && !files.uploaded.length) || files.busy}><ArrowUp size={18} aria-hidden="true" /></button>
+                <button type="submit" className="chat-send" aria-label={copy(lang, "Send", "שליחה")} disabled={!draft.trim() && !files.sendable.length}><ArrowUp size={18} aria-hidden="true" /></button>
               </div>
               {where.notice ? <p className="chat-loc-note" role="status">{where.notice}</p> : null}
             </form>

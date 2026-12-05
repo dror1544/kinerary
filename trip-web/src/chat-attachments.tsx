@@ -5,10 +5,11 @@
 // The browser refuses what the server would refuse, for the reason (a file over 25 MB never starts an upload), and the server refuses
 // it again: the page is a courtesy, never the check. A file is shown only through the member route, fetched with the session's own
 // header and drawn from a blob, so no token is ever put in an address.
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, FileText, Plus, X } from "lucide-react";
-import { ApiError } from "./api";
-import { ATTACHMENT_MAX_BYTES, fetchChatAttachment, uploadChatAttachment, type ChatAttachment, type UploadedFile } from "./chat-api";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Check, FileText, Plus, RotateCcw, X } from "lucide-react";
+import { fetchChatAttachment, type ChatAttachment } from "./chat-api";
+import type { UploadJob, UploadQueue } from "./chat-outbox";
+import { previewFor } from "./chat-previews";
 
 type Lang = "he" | "en";
 const copy = (lang: Lang, en: string, he: string) => (lang === "he" ? he : en);
@@ -43,60 +44,58 @@ export type ComposerFile = {
   size: number;
   progress: number;
   status: "uploading" | "done" | "failed";
-  uploaded?: UploadedFile;
   /** The server's or the browser's code for a failure; `refusalText` says it. */
   error?: string;
 };
 
-/** The files being attached to the message being written. */
-export function useComposerFiles() {
-  const [items, setItems] = useState<ComposerFile[]>([]);
-  const controllers = useRef(new Map<string, AbortController>());
-  const counter = useRef(0);
-  const live = useRef(items);
-  live.current = items;
+/** Draws again whenever an upload of the queue changes. */
+export function useQueueVersion(queue: UploadQueue) {
+  return useSyncExternalStore(queue.subscribe, () => queue.version);
+}
 
-  const patch = useCallback((key: string, change: Partial<ComposerFile>) => {
-    setItems((current) => current.map((item) => (item.key === key ? { ...item, ...change } : item)));
-  }, []);
+const chip = (job: UploadJob): ComposerFile => ({
+  key: job.key, name: job.name, size: job.size, progress: job.progress, error: job.error,
+  status: job.status === "failed" ? "failed" : job.status === "done" ? "done" : "uploading",
+});
+
+/**
+ * The files being attached to the message being written. They go up in the background as soon as they are picked (the queue, two at a
+ * time), and a message does not wait for them: pressing send hands them to the message, which shows at once and posts when they are up.
+ */
+export function useComposerFiles(queue: UploadQueue) {
+  useQueueVersion(queue);
+  const [keys, setKeys] = useState<string[]>([]);
+  const live = useRef(keys);
+  live.current = keys;
 
   const add = useCallback((files: File[]) => {
+    const added: string[] = [];
     for (const file of files) {
-      counter.current += 1;
-      const key = `f${counter.current}`;
-      const held = live.current.filter((item) => item.status !== "failed").length;
-      const base: ComposerFile = { key, name: file.name || "file", size: file.size, progress: 0, status: "uploading" };
-      if (file.size > ATTACHMENT_MAX_BYTES) { setItems((current) => [...current, { ...base, status: "failed", error: "file_too_large" }]); continue; }
-      if (file.size === 0) { setItems((current) => [...current, { ...base, status: "failed", error: "no_file" }]); continue; }
-      if (held + 1 > FILES_PER_MESSAGE) { setItems((current) => [...current, { ...base, status: "failed", error: "too_many_files" }]); continue; }
-      const controller = new AbortController();
-      controllers.current.set(key, controller);
-      live.current = [...live.current, base]; // so a burst of files in one pick counts itself
-      setItems((current) => [...current, base]);
-      uploadChatAttachment(file, (fraction) => patch(key, { progress: fraction }), controller.signal)
-        .then((uploaded) => patch(key, { status: "done", progress: 1, uploaded }))
-        .catch((error: unknown) => {
-          if (error instanceof ApiError && error.message === "aborted") return;
-          patch(key, { status: "failed", error: error instanceof ApiError ? error.message : "failed" });
-        })
-        .finally(() => { controllers.current.delete(key); });
+      const held = [...live.current, ...added].filter((key) => queue.get(key) && queue.get(key)!.status !== "failed").length;
+      added.push(queue.add(file, held + 1 > FILES_PER_MESSAGE ? "too_many_files" : undefined).key);
     }
-  }, [patch]);
+    live.current = [...live.current, ...added];
+    setKeys(live.current);
+  }, [queue]);
 
   const remove = useCallback((key: string) => {
-    controllers.current.get(key)?.abort();
-    controllers.current.delete(key);
-    setItems((current) => current.filter((item) => item.key !== key));
-  }, []);
+    queue.release(key);
+    live.current = live.current.filter((item) => item !== key);
+    setKeys(live.current);
+  }, [queue]);
 
-  /** After the message is sent: the files belong to it now. */
-  const clear = useCallback(() => { setItems([]); }, []);
-  useEffect(() => () => { for (const controller of controllers.current.values()) controller.abort(); }, []);
+  /** After the message is sent: the files belong to it now (a refused one stays behind and is let go). */
+  const clear = useCallback(() => {
+    for (const key of live.current) if (queue.get(key)?.status === "failed") queue.release(key);
+    live.current = [];
+    setKeys([]);
+  }, [queue]);
 
+  const jobs = keys.flatMap((key) => { const job = queue.get(key); return job ? [job] : []; });
   return {
-    items, add, remove, clear,
-    uploaded: items.flatMap((item) => (item.status === "done" && item.uploaded ? [item.uploaded] : [])),
-    busy: items.some((item) => item.status === "uploading"),
+    items: jobs.map(chip), add, remove, clear,
+    /** The files the message would take: everything that did not fail. */
+    sendable: jobs.filter((job) => job.status !== "failed").map((job) => job.key),
   };
 }
 
@@ -145,10 +144,11 @@ export function ComposerFiles({ lang, items, onRemove }: { lang: Lang; items: Co
 /** One file on a message. An image shows as a thumbnail; anything else as a chip that downloads. */
 function MessageFile({ file, lang }: { file: ChatAttachment; lang: Lang }) {
   const image = INLINE_IMAGES.has(file.mime) && typeof URL.createObjectURL === "function";
-  const [thumb, setThumb] = useState<string | null>(null);
+  // A picture this browser sent shows from its own copy (chat-previews.ts); any other is fetched through the member route.
+  const [thumb, setThumb] = useState<string | null>(() => (image ? previewFor(file.id) : null));
   const [failed, setFailed] = useState(false);
   useEffect(() => {
-    if (!image) return;
+    if (!image || previewFor(file.id)) return;
     let url: string | null = null;
     let gone = false;
     fetchChatAttachment(file.id)
@@ -193,4 +193,39 @@ function MessageFile({ file, lang }: { file: ChatAttachment; lang: Lang }) {
 export function MessageFiles({ files, lang }: { files: ChatAttachment[]; lang: Lang }) {
   if (!files.length) return null;
   return <ul className="chat-files">{files.map((file) => <MessageFile key={file.id} file={file} lang={lang} />)}</ul>;
+}
+
+/**
+ * The files of a message that has not been posted yet, from the member's own files: a picture as a thumbnail with its progress, any
+ * other file as a chip. A file that did not go up says why and can be tried again or taken off; the message's words are kept either way.
+ */
+export function PendingFiles({ lang, queue, jobs, onRetry, onRemove }: { lang: Lang; queue: UploadQueue; jobs: string[]; onRetry: (key: string) => void; onRemove: (key: string) => void }) {
+  useQueueVersion(queue);
+  const items = jobs.flatMap((key) => { const job = queue.get(key); return job ? [job] : []; });
+  if (!items.length) return null;
+  return (
+    <ul className="chat-files">
+      {items.map((job) => (
+        <li key={job.key} className={`chat-file-item is-${job.status}`}>
+          <span className={`chat-file${job.preview ? " is-image" : ""}`}>
+            {job.preview
+              ? <img className="chat-file-thumb" src={job.preview} alt={job.name} />
+              : <><FileText size={16} aria-hidden="true" /><span className="chat-file-name" dir="auto">{job.name}</span><small><bdi dir="ltr">{readableSize(job.size)}</bdi></small></>}
+          </span>
+          {job.status === "uploading" || job.status === "queued"
+            ? <progress className="chat-chip-progress" max={1} value={job.progress} aria-label={copy(lang, `Uploading ${job.name}`, `מעלה ${job.name}`)} />
+            : null}
+          {job.status === "failed" ? (
+            <small className="chat-file-note is-error" role="status">
+              {refusalText(job.error ?? "failed", lang)}
+              {job.error !== "file_too_large" && job.error !== "no_file" && job.error !== "unsupported_file_type" ? <>
+                {" · "}<button type="button" className="chat-link" aria-label={copy(lang, `Try ${job.name} again`, `ניסיון חוזר ל-${job.name}`)} onClick={() => onRetry(job.key)}><RotateCcw size={11} aria-hidden="true" /> {copy(lang, "Try again", "ניסיון חוזר")}</button>
+              </> : null}
+              {" · "}<button type="button" className="chat-link" aria-label={copy(lang, `Remove ${job.name}`, `הסרת ${job.name}`)} onClick={() => onRemove(job.key)}>{copy(lang, "Remove", "הסרה")}</button>
+            </small>
+          ) : null}
+        </li>
+      ))}
+    </ul>
+  );
 }

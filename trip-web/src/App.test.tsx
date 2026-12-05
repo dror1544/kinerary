@@ -311,6 +311,11 @@ describe("Modern trip SPA", () => {
     expect(screen.getByText("Strasbourg")).toBeInTheDocument(); // where it was taken, from the photo's own GPS
     expect(screen.getByText("Great photo")).toBeInTheDocument();
     expect(screen.getByRole("img", { name: "First night" })).toHaveAttribute("src", "/api/photos/file/memory.jpg?exp=4102444800&sig=abc");
+    // The picture opens at full size in its own tab (the signed link), as a chat picture does.
+    const open = screen.getByRole("img", { name: "First night" }).closest("a");
+    expect(open).toHaveAttribute("href", "/api/photos/file/memory.jpg?exp=4102444800&sig=abc");
+    expect(open).toHaveAttribute("target", "_blank");
+    expect(open).toHaveAttribute("rel", expect.stringContaining("noopener"));
     fireEvent.click(screen.getByRole("button", { name: /react with ❤️/i }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/reactions/photo-1", expect.objectContaining({ method: "POST" })));
     vi.unstubAllGlobals();

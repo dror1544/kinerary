@@ -1840,3 +1840,8 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .photo-place-edit { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0 0; font-size: 0.82rem; }
 .video-layout .photo-place-edit input { min-height: 34px; border: 1px solid var(--kit-line); border-radius: 8px; padding: 0 8px; }
 .video-layout .photo-place-edit button { min-height: 34px; border: 1px solid var(--kit-line); border-radius: 8px; padding: 0 10px; background: white; font-weight: 700; cursor: pointer; }
+
+/* One stored copy / async sending: the album picture is a link to its full size; a pending message shows its files from the member's own copies. */
+.video-layout .photo-open { display: block; }
+.video-layout .chat-file-item .chat-chip-progress { display: block; inline-size: 100%; max-inline-size: 220px; block-size: 6px; margin-block-start: 4px; }
+.video-layout .chat-file-item.is-failed .chat-file-thumb { opacity: 0.55; }

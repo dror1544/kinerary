@@ -25,7 +25,8 @@
 // Attachments (S7) and the phone's location (S11) are in the section marked S7/S11 at the end of this file and in the routes
 // marked the same way. A file is stored under DATA_DIR/chat-attachments/<id> and is served only through a route that applies the
 // message's audience; it stays as long as its message does (D7: no job removes it by age; only an upload no message ever claimed is
-// swept). A location lives in its own table, `chat_locations`, which no member query selects: the only reader is the relay's
+// swept). A photo that reaches the trip album is NOT copied there: the album gets a second name (a hard link) for this same file
+// (server.js, savePhotosFromWebChat), so deleting either name leaves the other, and a change to the bytes is made in place. A location lives in its own table, `chat_locations`, which no member query selects: the only reader is the relay's
 // `pending`, for the sender's own addressed row, and a sweep removes it 24 hours after it was taken (D9).
 //
 // The author of a message is `req.user.username`. Nothing else in a request body is trusted: not the author, the kind,
