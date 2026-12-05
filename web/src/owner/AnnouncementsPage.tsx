@@ -190,7 +190,7 @@ export default function AnnouncementsPage() {
                 <td>{row.state}</td>
                 <td>{total(row, "sent")}</td>
                 <td>{total(row, "queued") + total(row, "sending")}</td>
-                <td>{total(row, "failed") + total(row, "opted_out") + total(row, "no_address") + total(row, "no_chat") + total(row, "trip_running") + total(row, "not_configured") + total(row, "expired")}</td>
+                <td>{total(row, "failed") + total(row, "opted_out") + total(row, "no_address") + total(row, "no_chat") + total(row, "trip_running") + total(row, "not_configured") + total(row, "expired") + total(row, "skipped")}</td>
                 <td><button className="text-button" onClick={() => open(row)}>{row.state === "draft" ? "Edit" : "View"}</button></td>
               </tr>
             ))}

@@ -18,8 +18,8 @@ import { structuredLog } from "./redaction.js";
 import { resolveTripAudience } from "./trip-audience.js";
 import { NOT_RETIRED_SQL } from "./trip-retirement.js";
 import {
-  inDaytime, ownerAllowsGroupPost, phaseOf, resolveDmChats, unsubscribeUrl,
-  type DeliveryChannel, type DeliveryResult, type PersonChannel,
+  consentAllows, inDaytime, loadConsentFacts, loadMemberships, ownerAllowsGroupPost, phaseOf, reachPerson, resolveDmChats, unsubscribeUrl,
+  type AudienceKind, type DeliveryChannel, type DeliveryResult, type PersonChannel,
 } from "./announcements.js";
 
 export const RATE_PER_TICK: Record<DeliveryChannel, number> = { email: 5, telegram_dm: 10, telegram_group: 3 };
@@ -45,6 +45,7 @@ export interface AnnouncementWorkerDeps {
 interface Pending {
   id: string; announcement_id: string; user_id: string | null; trip_id: string; channel: DeliveryChannel; created_at: Date;
   subject_en: string; subject_he: string; text_en: string; text_he: string;
+  audience_kind: AudienceKind; audience_trip_id: string | null;
 }
 
 export interface TickSummary { sent: number; failed: number; closed: number; held: number }
@@ -101,25 +102,27 @@ async function tripLanguageOf(db: pg.Pool, tripId: string): Promise<"he" | "en">
   return r.rows[0]?.language === "he" ? "he" : "en";
 }
 
-/** Whether a person may still be addressed as of now: their consent, and the running-trip rule for people who only belong to trips. */
-async function personVerdict(db: pg.Pool, userId: string, channel: PersonChannel, now: Date): Promise<"ok" | "opted_out" | "trip_running"> {
-  const rows = await db.query<{ role: string; dashboard_access: boolean; lifecycle_state: string; start_date: string | null; end_date: string | null }>(
-    `SELECT m.role, m.dashboard_access, t.lifecycle_state, t.start_date::text AS start_date, t.end_date::text AS end_date
-       FROM control_plane.trip_memberships m JOIN control_plane.trips t ON t.id = m.trip_id
-      WHERE m.user_id = $1 AND m.status = 'active' AND ${NOT_RETIRED_SQL}`, [userId]);
-  const organizer = rows.rows.some((r) => (r.role === "owner" || r.role === "organizer") && r.dashboard_access);
-  const consent = await db.query<{ status: string }>("SELECT status FROM control_plane.product_news_consent WHERE user_id = $1 AND channel = $2", [userId, channel]);
-  const status = consent.rows[0]?.status ?? (organizer ? "in" : "out");
-  if (status !== "in") return "opted_out";
-  const running = rows.rows.some((r) => phaseOf({ lifecycle: r.lifecycle_state, startDate: r.start_date, endDate: r.end_date }, now) === "active");
-  return !organizer && running ? "trip_running" : "ok";
+/**
+ * Whether a person may still be addressed, as of now and through the trip the row was queued for: the SAME `reachPerson` and
+ * `consentAllows` the preview uses, so the two cannot disagree. `skipped` is a person who can no longer be addressed at all (the account
+ * is not active, the membership was revoked, or they no longer organize that trip), before any question of consent arises.
+ */
+async function personVerdict(db: pg.Pool, row: Pending, now: Date): Promise<"ok" | "opted_out" | "trip_running" | "skipped"> {
+  const userId = row.user_id!;
+  const rows = (await loadMemberships(db, [userId])).get(userId) ?? []; // active accounts, active memberships, trips not retired
+  const audience = { kind: row.audience_kind, state: null, tripId: row.audience_trip_id };
+  const reach = reachPerson(audience, rows, now, row.trip_id);
+  if (!reach.ok) return reach.why === "trip_running" ? "trip_running" : "skipped";
+  const channel = row.channel as PersonChannel;
+  const facts = (await loadConsentFacts(db, [userId])).get(userId)![channel];
+  return consentAllows(reach.path, facts) ? "ok" : "opted_out";
 }
 
 async function tripIsRunning(db: pg.Pool, tripId: string, now: Date): Promise<boolean> {
   const r = await db.query<{ lifecycle_state: string; start_date: string | null; end_date: string | null }>(
-    "SELECT lifecycle_state, start_date::text AS start_date, end_date::text AS end_date FROM control_plane.trips WHERE id = $1", [tripId]);
+    `SELECT t.lifecycle_state, t.start_date::text AS start_date, t.end_date::text AS end_date FROM control_plane.trips t WHERE t.id = $1 AND ${NOT_RETIRED_SQL}`, [tripId]);
   const t = r.rows[0];
-  // A trip we cannot find is treated as running: nothing is sent to it.
+  // A trip we cannot find (or that was torn down) is treated as running: nothing is sent to it.
   return !t || phaseOf({ lifecycle: t.lifecycle_state, startDate: t.start_date, endDate: t.end_date }, now) === "active";
 }
 
@@ -134,7 +137,8 @@ export async function runAnnouncementTick(deps: AnnouncementWorkerDeps): Promise
       WHERE result = 'sending' AND updated_at < now() - make_interval(mins => $1)`, [CLAIM_STALE_MINUTES]);
 
   const rows = (await db.query<Pending>(
-    `SELECT d.id, d.announcement_id, d.user_id, d.trip_id, d.channel, d.created_at, a.subject_en, a.subject_he, a.text_en, a.text_he
+    `SELECT d.id, d.announcement_id, d.user_id, d.trip_id, d.channel, d.created_at, a.subject_en, a.subject_he, a.text_en, a.text_he,
+            a.audience_kind, a.audience_trip_id
        FROM control_plane.announcement_deliveries d JOIN control_plane.announcements a ON a.id = d.announcement_id
       WHERE d.result = 'queued' AND a.state = 'sending' ORDER BY d.created_at, d.id LIMIT ${BATCH}`)).rows;
 
@@ -151,7 +155,7 @@ export async function runAnnouncementTick(deps: AnnouncementWorkerDeps): Promise
       if (await tripIsRunning(db, row.trip_id, now)) { await close(row.id, "trip_running"); summary.closed++; continue; }
       if (!(await ownerAllowsGroupPost(db, row.trip_id))) { await close(row.id, "opted_out"); summary.closed++; continue; }
     } else {
-      const verdict = await personVerdict(db, row.user_id!, row.channel, now);
+      const verdict = await personVerdict(db, row, now);
       if (verdict !== "ok") { await close(row.id, verdict); summary.closed++; continue; }
     }
     // Nothing can be sent without its sender: said so on the row, not silently left queued.

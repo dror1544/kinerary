@@ -132,6 +132,7 @@ async function resetData(): Promise<void> {
   await pool.query("DELETE FROM control_plane.announcement_deliveries");
   await pool.query("DELETE FROM control_plane.announcements");
   await pool.query("DELETE FROM control_plane.product_news_consent");
+  await pool.query("DELETE FROM control_plane.organizer_addresses");
   await pool.query("DELETE FROM control_plane.telegram_chat_bindings");
   await pool.query("DELETE FROM control_plane.telegram_member_links");
   await pool.query("DELETE FROM control_plane.telegram_organizer_links");
@@ -167,7 +168,8 @@ describe("announcement rules without a database", () => {
     assert.equal(phaseOf(built, at("2026-12-06T12:00:00Z")), "upcoming");
     assert.equal(phaseOf(built, at("2026-12-16T12:00:00Z")), "past");
     assert.equal(phaseOf({ lifecycle: "active", startDate: null, endDate: null }, at("2026-12-10T12:00:00Z")), "active", "unknown dates fail safe: running");
-    assert.equal(phaseOf({ lifecycle: "completed", startDate: "2026-12-08", endDate: "2026-12-14" }, at("2026-12-10T12:00:00Z")), "past");
+    assert.equal(phaseOf({ lifecycle: "completed", startDate: "2026-06-08", endDate: "2026-06-14" }, at("2026-12-10T12:00:00Z")), "past");
+    assert.equal(phaseOf({ lifecycle: "completed", startDate: null, endDate: null }, at("2026-12-10T12:00:00Z")), "past");
     assert.equal(phaseOf({ lifecycle: "intake_in_progress", startDate: null, endDate: null }, at("2026-12-10T12:00:00Z")), "upcoming");
   });
   test("daytime is the trip's local 09:00-20:00, and an unknown or invalid zone is never daytime", () => {
@@ -557,6 +559,137 @@ describe("owner dashboard S6: announcements", { skip: skip ? "no CONTROL_PLANE_T
       assert.equal(p.email.recipients, 1, "the unsubscribed organizer is not counted");
       assert.equal(p.email.excluded.optedOut, 1);
       assert.equal((await pool.query("SELECT status FROM control_plane.product_news_consent WHERE user_id = $1 AND channel = 'telegram_dm'", [w.pastOwner])).rowCount, 0, "email unsubscribe leaves the other channel alone");
+    });
+  });
+
+  describe("boundary review of #804: who is reached, and through which trip", () => {
+    const orgBody = { ...body, audience: { kind: "organizers", state: null, tripId: null } };
+    const tripBody = (tripId: string) => ({ ...body, audience: { kind: "trip", state: null, tripId } });
+    const membersBody = { ...body, audience: { kind: "members", state: null, tripId: null } };
+
+    test("F1: every sign-up owns a draft trip, and that does not make a plain member of a running trip an organizer", async () => {
+      const w = await world();
+      const owner = await makeOwner("alice"); const app = appWith();
+      const draft = await trip("signup", "draft", null, null);
+      const plain = await user("Plain"); await member(draft, plain, "owner"); // the draft every signed-up account owns
+      await member(w.runningTrip, plain, "member"); await dmChat(plain, w.runningTrip, "member");
+      let p = await preview(app, owner, await create(app, owner, orgBody));
+      assert.equal(p.telegramDm.recipients, 3, "the three real organizers; the draft's owner is not one");
+      p = await preview(app, owner, await create(app, owner, tripBody(w.runningTrip)));
+      assert.equal(p.telegramDm.recipients, 1, "the running trip's organizer only: a member of a running trip is never reached through it");
+      assert.equal(p.audience.excludedTripRunning, 2, "the plain member without opt-in, and the member who did opt in");
+      await setConsent(pool, plain, "telegram_dm", "in", "news_command");
+      p = await preview(app, owner, await create(app, owner, tripBody(w.runningTrip)));
+      assert.equal(p.telegramDm.recipients, 1, "even an opt-in does not reach a member of a running trip");
+      const id = await create(app, owner, orgBody); await send(app, owner, id); await worker();
+      assert.ok(!(await pool.query("SELECT 1 FROM control_plane.announcement_deliveries WHERE announcement_id = $1 AND user_id = $2", [id, plain])).rowCount, "no row was queued for the plain member");
+    });
+
+    test("F1: an organizer reached as a MEMBER of someone else's trip needs their own opt-in; the organizer default applies only on the organizer path", async () => {
+      const w = await world();
+      const owner = await makeOwner("alice"); const app = appWith();
+      await member(w.soonTrip, w.pastOwner, "member"); // the past trip's organizer is a plain member of the upcoming trip
+      let p = await preview(app, owner, await create(app, owner, tripBody(w.soonTrip)));
+      assert.equal(p.telegramDm.recipients, 1, "the upcoming trip's own organizer; the guest organizer has not said yes");
+      assert.equal(p.telegramDm.excluded.optedOut, 1);
+      p = await preview(app, owner, await create(app, owner, tripBody(w.pastTrip)));
+      assert.equal(p.telegramDm.recipients, 2, "through their OWN trip the default applies: the owner, and the member who said yes");
+      p = await preview(app, owner, await create(app, owner, { ...membersBody, audience: { kind: "members", state: "upcoming", tripId: null } }));
+      assert.equal(p.telegramDm.recipients, 0, "as a member of the upcoming trip: no opt-in, no news");
+      await setConsent(pool, w.pastOwner, "telegram_dm", "in", "news_command");
+      p = await preview(app, owner, await create(app, owner, { ...membersBody, audience: { kind: "members", state: "upcoming", tripId: null } }));
+      assert.equal(p.telegramDm.recipients, 1, "after their own yes they are reached as a member");
+    });
+
+    test("F2: an opt-out under one account covers every account of the same Telegram, in the preview and at send time (for either account)", async () => {
+      const w = await world();
+      const owner = await makeOwner("alice"); const app = appWith();
+      const twin = await user("Twin"); await member(w.pastTrip, twin, "owner");
+      const digest = (await pool.query("SELECT telegram_subject_digest FROM control_plane.telegram_organizer_links WHERE user_id = $1", [w.pastOwner])).rows[0].telegram_subject_digest;
+      await pool.query("INSERT INTO control_plane.telegram_organizer_links(id,user_id,telegram_subject_digest,verified_via) VALUES ($1,$2,$3,'enrollment_redemption')", [`tol_${hex(10)}`, twin, digest]);
+      assert.equal((await preview(app, owner, await create(app, owner, orgBody))).telegramDm.recipients, 3, "one message to the shared Telegram");
+      // The owner switches the TWIN off (it is a different user id from the one the chat is found through).
+      const off = await app.inject({ method: "PUT", url: `/v1/owner/announcements/consent/${twin}`, headers: bearer(owner.act), payload: { channel: "telegram_dm", status: "out" } });
+      assert.equal(off.statusCode, 200);
+      const p = await preview(app, owner, await create(app, owner, orgBody));
+      assert.equal(p.telegramDm.recipients, 2, "neither account's Telegram is written to");
+      assert.equal(p.telegramDm.excluded.optedOut, 2);
+      // And the other way round, after the send was queued.
+      await pool.query("DELETE FROM control_plane.product_news_consent WHERE user_id = $1", [twin]);
+      const id = await create(app, owner, orgBody); await send(app, owner, id);
+      await setConsent(pool, w.pastOwner, "telegram_dm", "out", "stop_reply");
+      await worker();
+      const sentTo = telegramSent.map((m) => m.chatId);
+      const pastChat = (await pool.query("SELECT chat_id FROM control_plane.telegram_chat_bindings WHERE trip_id = $1 AND chat_id ~ '^[0-9]+$' ORDER BY created_at LIMIT 1", [w.pastTrip])).rows[0].chat_id;
+      assert.ok(!sentTo.includes(pastChat), "the shared chat got nothing, whichever account was queued");
+      assert.equal(sentTo.length, 2);
+    });
+
+    test("F2: an email opt-out (the unsubscribe link) covers every account that holds the same address", async () => {
+      const w = await world();
+      const owner = await makeOwner("alice"); const app = appWith();
+      const two = [await user("Mail A"), await user("Mail B")];
+      for (const u of two) { await member(w.pastTrip, u, "organizer"); addresses.set(u, "shared@example.test"); }
+      for (const u of two) await pool.query("INSERT INTO control_plane.organizer_addresses(user_id,email_digest,ciphertext,key_id) VALUES ($1,$2,$3,'k_0123456789abcdef')", [u, `sha256:${"a".repeat(64)}`, "x".repeat(60)]);
+      const id = await create(app, owner, { ...orgBody, channels: ["email"] });
+      assert.equal((await preview(app, owner, id)).email.recipients, 1, "one mail to the shared address");
+      const click = await app.inject({ method: "POST", url: `/v1/news/unsubscribe?t=${encodeURIComponent(unsubscribeToken(SECRET, two[1]!))}`, headers: { host: "organizer.example.test" } });
+      assert.equal(click.statusCode, 200);
+      assert.equal((await preview(app, owner, id)).email.recipients, 0, "the address is opted out under any account");
+      assert.equal((await send(app, owner, id)).statusCode, 202);
+      await worker();
+      assert.equal(mailSent.length, 0);
+    });
+
+    test("F3: at send time a suspended or deleted account, a revoked membership and a role that is no longer an organizer's end the row as skipped, and nothing is sent", async () => {
+      const w = await world();
+      const owner = await makeOwner("alice"); const app = appWith();
+      const id = await create(app, owner, orgBody); await send(app, owner, id);
+      await pool.query("UPDATE control_plane.users SET status = 'suspended' WHERE id = $1", [w.runOwner]);
+      await pool.query("UPDATE control_plane.trip_memberships SET status = 'revoked' WHERE user_id = $1", [w.pastOwner]);
+      await pool.query("UPDATE control_plane.trip_memberships SET role = 'member', dashboard_access = false WHERE user_id = $1", [w.soonOwner]);
+      await worker();
+      assert.equal(telegramSent.length, 0);
+      assert.deepEqual((await pool.query("SELECT result, count(*)::int AS n FROM control_plane.announcement_deliveries WHERE announcement_id = $1 GROUP BY result", [id])).rows, [{ result: "skipped", n: 3 }]);
+      const id2 = await create(app, owner, orgBody);
+      await pool.query("UPDATE control_plane.users SET status = 'active' WHERE id = $1", [w.runOwner]);
+      await send(app, owner, id2);
+      await pool.query("UPDATE control_plane.users SET status = 'deleted' WHERE id = $1", [w.runOwner]);
+      await worker();
+      assert.equal((await pool.query("SELECT result FROM control_plane.announcement_deliveries WHERE announcement_id = $1 AND user_id = $2", [id2, w.runOwner])).rows[0].result, "skipped", "a deleted account");
+    });
+
+    test("F4: known dates decide whether a trip is running, whatever its lifecycle; no group post goes to such a trip", async () => {
+      const at = (iso: string) => new Date(iso);
+      const now = at("2026-12-10T12:00:00Z");
+      assert.equal(phaseOf({ lifecycle: "intake_confirmed", startDate: "2026-12-08", endDate: "2026-12-14" }, now), "active", "unbuilt but its dates cover today");
+      assert.equal(phaseOf({ lifecycle: "completed", startDate: "2026-12-08", endDate: "2026-12-14" }, now), "active", "marked finished early, dates still cover today: do not write to it");
+      assert.equal(phaseOf({ lifecycle: "draft", startDate: "2027-03-01", endDate: "2027-03-09" }, now), "upcoming");
+      assert.equal(phaseOf({ lifecycle: "active", startDate: "2026-06-01", endDate: "2026-06-09" }, now), "past");
+      assert.equal(phaseOf({ lifecycle: "intake_confirmed", startDate: null, endDate: null }, now), "upcoming", "unknown dates keep the lifecycle's answer");
+      assert.equal(phaseOf({ lifecycle: "sealed", startDate: null, endDate: null }, now), "past");
+      const w = await world();
+      const owner = await makeOwner("alice"); const app = appWith();
+      const planned = await trip("planned", "intake_confirmed", "2026-12-08", "2026-12-14");
+      const planner = await user("Planner"); await member(planned, planner, "owner"); await group(planned);
+      const p = await preview(app, owner, await create(app, owner, { ...body, channels: [], groupPost: true, audience: { kind: "trip", state: null, tripId: planned } }));
+      assert.deepEqual(p.group, { groups: 0, excluded: { tripRunning: 1, optedOut: 0, noGroup: 0 } });
+      void w;
+    });
+
+    test("the owner dashboard shows no name for an account whose name was never chosen, instead of the address's local part", async () => {
+      const w = await world();
+      const owner = await makeOwner("alice"); const app = appWith();
+      await pool.query("UPDATE control_plane.users SET display_name = 'someone.private+tag', given_name = NULL WHERE id = $1", [w.pastOwner]);
+      await pool.query("UPDATE control_plane.users SET display_name = 'someone.private+tag', given_name = 'Dana' WHERE id = $1", [w.soonOwner]);
+      const accounts = (await app.inject({ method: "GET", url: "/v1/owner/accounts?limit=500", headers: bearer(owner.read) })).json() as { accounts: Array<{ id: string; displayName: string }> };
+      const byId = Object.fromEntries(accounts.accounts.map((a) => [a.id, a.displayName]));
+      assert.equal(byId[w.pastOwner], "(no name)");
+      assert.equal(byId[w.soonOwner], "Dana");
+      const detail = (await app.inject({ method: "GET", url: `/v1/owner/accounts/${w.pastOwner}`, headers: bearer(owner.read) })).json() as { displayName: string };
+      assert.equal(detail.displayName, "(no name)");
+      const trips = (await app.inject({ method: "GET", url: "/v1/owner/trips?limit=500", headers: bearer(owner.read) })).body;
+      assert.ok(!trips.includes("someone.private"));
     });
   });
 

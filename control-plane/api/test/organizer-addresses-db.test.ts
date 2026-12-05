@@ -142,6 +142,18 @@ describe("organizer addresses: storage and use", { skip: skip ? "no CONTROL_PLAN
     assert.equal(await s.addressFor(nobody.userId), null);
   });
 
+  test("every sign-up owns a draft trip, and a draft does not make an account an organizer: nothing is stored for it, and a stored address stops being readable", async () => {
+    const draftOnly = await account(`draft.${MARKER}`, "owner", { trip: "draft" });
+    const s = store();
+    await s.capture(draftOnly.userId, `draft.${MARKER}`);
+    assert.equal(await rowOf(draftOnly.userId), undefined);
+    const real = await account(MARKER, "owner");
+    await s.capture(real.userId, MARKER);
+    assert.equal(await s.addressFor(real.userId), MARKER);
+    await pool.query("UPDATE control_plane.trips SET lifecycle_state = 'draft' WHERE id = $1", [real.tripId]);
+    assert.equal(await s.addressFor(real.userId), null, "its only trip went back to being a draft");
+  });
+
   test("an address that is not the account's own (by its identity digest) is not stored, however the call was made", async () => {
     const organizer = await account(MARKER, "owner");
     await store().capture(organizer.userId, `someone.else.${MARKER}`);

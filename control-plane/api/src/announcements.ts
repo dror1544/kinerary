@@ -3,13 +3,16 @@
  * the unsubscribe link. The queue's worker is announcement-worker.ts; the owner's routes are announcement-routes.ts.
  *
  * THE RULES THIS FILE HOLDS (announcements-db.test.ts pins each; Dror's decisions of 2026-12-04):
- *   1. WHO. Organizers (account holders) are in by default and may opt out. A member is addressed ONLY after they said yes. Nothing in the
+ *   1. WHO, PER PATH. Eligibility belongs to a (person, trip) path, never to the person (`reachPerson`, `consentAllows`): on the ORGANIZER
+ *      path (a trip past draft they own or organize) they are in by default and may opt out; on the MEMBER path (any other membership) they
+ *      are addressed ONLY after their own yes, whatever they are elsewhere. An opt-out under any account of the same person (same email
+ *      identity, same Telegram) covers all of them. Nothing in the
  *      data model marks a child, so "members opt in" is the whole of the children rule: a member is a person with an account who agreed.
  *   2. HOW. Email and a Telegram direct message, and, only when the announcement ticks it, a post into a trip's Telegram group. There is no
  *      WhatsApp channel word anywhere: the channel lists below are closed, and a database CHECK repeats them.
  *   3. WHEN. A member of a trip that is RUNNING gets nothing until it ends, and its group gets no post; an organizer still does. A trip is
- *      running when it is built and today falls within a day of its dates, OR when its dates are unknown (fail safe: we cannot tell, so we
- *      do not send). One function (`phaseOf`) decides it for the preview, the snapshot and the worker.
+ *      running when its known dates cover today (a day either side), whatever its lifecycle, OR when it is built and its dates are unknown
+ *      (fail safe: we cannot tell, so we do not send). One function (`phaseOf`) decides it for the preview, the snapshot and the worker.
  *   4. THE COUNT IS THE SEND. The preview and the send call the same `planAnnouncement`; the send writes one queued row per planned
  *      recipient and channel, and the worker's rows are exactly those.
  *   5. NOTHING IDENTIFYING IS KEPT. A delivery row holds ids and a closed result word. The address and the chat are looked up again at
@@ -30,9 +33,9 @@ export const PERSON_CHANNELS = ["email", "telegram_dm"] as const;
 export type PersonChannel = (typeof PERSON_CHANNELS)[number];
 export type DeliveryChannel = PersonChannel | "telegram_group";
 export type DeliveryResult =
-  | "queued" | "sending" | "sent" | "failed" | "opted_out" | "no_address" | "no_chat" | "trip_running" | "not_configured" | "expired";
+  | "queued" | "sending" | "sent" | "failed" | "opted_out" | "no_address" | "no_chat" | "trip_running" | "not_configured" | "expired" | "skipped";
 export const DELIVERY_RESULTS: readonly DeliveryResult[] = [
-  "queued", "sending", "sent", "failed", "opted_out", "no_address", "no_chat", "trip_running", "not_configured", "expired",
+  "queued", "sending", "sent", "failed", "opted_out", "no_address", "no_chat", "trip_running", "not_configured", "expired", "skipped",
 ];
 
 export const SUBJECT_MAX = 200;
@@ -59,14 +62,19 @@ export interface TripFacts { lifecycle: string; startDate: string | null; endDat
  * "Running" for the rules above is exactly `active`.
  */
 export function phaseOf(trip: TripFacts, now: Date): TripPhase {
-  if (FINISHED_STATES.has(trip.lifecycle)) return "past";
-  if (!BUILT_STATES.has(trip.lifecycle)) return "upcoming";
   const start = trip.startDate ? Date.parse(`${trip.startDate}T00:00:00Z`) : NaN;
   const end = trip.endDate ? Date.parse(`${trip.endDate}T00:00:00Z`) : NaN;
-  if (Number.isNaN(start) || Number.isNaN(end)) return "active";
-  const today = Math.floor(now.getTime() / DAY_MS) * DAY_MS;
-  if (today < start - DAY_MS) return "upcoming";
-  if (today > end + DAY_MS) return "past";
+  // KNOWN DATES DECIDE, whatever the lifecycle says: a trip whose dates cover today (a day either side) is running, even one marked
+  // finished early or not yet built, because the family is travelling and this is no time for product news.
+  if (!Number.isNaN(start) && !Number.isNaN(end)) {
+    const today = Math.floor(now.getTime() / DAY_MS) * DAY_MS;
+    if (today < start - DAY_MS) return "upcoming";
+    if (today > end + DAY_MS) return "past";
+    return "active";
+  }
+  // Without dates the lifecycle is all there is: finished is past, still being planned is upcoming, and a BUILT trip fails safe to running.
+  if (FINISHED_STATES.has(trip.lifecycle)) return "past";
+  if (!BUILT_STATES.has(trip.lifecycle)) return "upcoming";
   return "active";
 }
 
@@ -287,56 +295,139 @@ export interface AnnouncementPlan {
   group: { trips: string[]; excluded: { tripRunning: number; optedOut: number; noGroup: number } } | null;
 }
 
-interface MembershipRow {
+export interface MembershipRow {
   user_id: string; trip_id: string; role: string; dashboard_access: boolean;
   lifecycle_state: string; start_date: string | null; end_date: string | null; updated_at: Date;
 }
 
-/** A trip's group is posted to by the one bot, so the DM consent of the trip's owner decides whether the family's group is written to. */
-export async function planAnnouncement(db: pg.Pool, fields: AnnouncementFields, env: AnnouncementEnv): Promise<AnnouncementPlan> {
-  const memberships = await db.query<MembershipRow>(
-    `SELECT m.user_id, m.trip_id, m.role, m.dashboard_access, t.lifecycle_state, t.start_date::text AS start_date, t.end_date::text AS end_date, t.updated_at
+/**
+ * An ORGANIZER, for announcements, is an active owner or organizer of a trip with dashboard access that is PAST DRAFT. Every signed-up
+ * account owns a `draft` trip from the moment it exists (signup.ts), so a draft proves nothing: counting it made a plain member of
+ * somebody else's trip an "organizer", in by default. The same definition is `ORGANIZER_MEMBERSHIP_SQL` for the address store.
+ */
+export const isOrganizerMembership = (r: Pick<MembershipRow, "role" | "dashboard_access" | "lifecycle_state">): boolean =>
+  (r.role === "owner" || r.role === "organizer") && r.dashboard_access && r.lifecycle_state !== "draft";
+export const ORGANIZER_MEMBERSHIP_SQL = `m.status = 'active' AND m.role IN ('owner', 'organizer') AND m.dashboard_access AND t.lifecycle_state <> 'draft' AND ${NOT_RETIRED_SQL}`;
+
+const MEMBERSHIP_COLUMNS = `m.user_id, m.trip_id, m.role, m.dashboard_access, t.lifecycle_state, t.start_date::text AS start_date, t.end_date::text AS end_date, t.updated_at`;
+
+/** Active memberships of non-retired trips, for active accounts, for the given people (all of them when `userIds` is null). */
+export async function loadMemberships(db: pg.Pool, userIds: string[] | null): Promise<Map<string, MembershipRow[]>> {
+  const r = await db.query<MembershipRow>(
+    `SELECT ${MEMBERSHIP_COLUMNS}
        FROM control_plane.trip_memberships m
        JOIN control_plane.trips t ON t.id = m.trip_id
        JOIN control_plane.users u ON u.id = m.user_id AND u.status = 'active'
-      WHERE m.status = 'active' AND ${NOT_RETIRED_SQL}`,
+      WHERE m.status = 'active' AND ${NOT_RETIRED_SQL} AND ($1::text[] IS NULL OR m.user_id = ANY($1))`, [userIds],
   );
-  const isOrganizerRow = (r: MembershipRow) => (r.role === "owner" || r.role === "organizer") && r.dashboard_access;
+  const byUser = new Map<string, MembershipRow[]>();
+  for (const row of r.rows) byUser.set(row.user_id, [...(byUser.get(row.user_id) ?? []), row]);
+  return byUser;
+}
+
+export type ReachPath = "organizer" | "member";
+export type Reach =
+  | { ok: true; path: ReachPath; tripId: string; chosenTrips: string[] }
+  | { ok: false; why: "no_path" | "trip_running" | "no_site"; chosenTrips: string[] };
+
+/**
+ * THE ONE FUNCTION that says whether and THROUGH WHICH TRIP a person is reached, for the preview, the snapshot and the worker alike
+ * (a person's eligibility is a property of a (person, trip) PATH, never of the person):
+ *   - ORGANIZER PATH: audience `organizers`, or the audience's trip where the person is an organizer (isOrganizerMembership). The organizer
+ *     default (in unless they said out) and the running-trip exemption belong to this path alone.
+ *   - MEMBER PATH: audience `members`, or the audience's trip where the person is anything else. It needs the person's OWN yes, whatever
+ *     they are elsewhere, and a person who is a member of a running trip is not reached on it, through that trip or any other.
+ * `restrictTripId` pins the path to one trip (the worker re-judges the trip a row was queued through); `now` decides running.
+ * `allRows` is everything the person belongs to, `rows` is the same unless a caller narrows it.
+ */
+export function reachPerson(audience: AnnouncementFields["audience"], allRows: MembershipRow[], now: Date, restrictTripId: string | null = null): Reach {
+  const phase = (r: MembershipRow) => phaseOf({ lifecycle: r.lifecycle_state, startDate: r.start_date, endDate: r.end_date }, now);
+  const { kind, state, tripId } = audience;
+  const chosen = allRows.filter((r) => {
+    if (restrictTripId !== null && r.trip_id !== restrictTripId) return false;
+    if (kind === "trip") return r.trip_id === tripId;
+    const organizerRow = isOrganizerMembership(r);
+    // A worker re-judging a queued row does not re-apply the phase filter: the audience was fixed at the click, and a trip that has since
+    // started is caught by the running rule below.
+    const phaseOk = restrictTripId !== null || state === null || phase(r) === state;
+    return (kind === "organizers" ? organizerRow : !organizerRow) && phaseOk;
+  });
+  const chosenTrips = chosen.map((r) => r.trip_id);
+  if (chosen.length === 0) return { ok: false, why: "no_path", chosenTrips };
+  const path: ReachPath = kind === "organizers" ? "organizer" : kind === "members" ? "member" : (isOrganizerMembership(chosen[0]!) ? "organizer" : "member");
+  if (path === "member" && allRows.some((r) => !isOrganizerMembership(r) && phase(r) === "active")) return { ok: false, why: "trip_running", chosenTrips };
+  // The trip a person is reached THROUGH decides their local daytime, and only a trip with a site has a time we can read: a built (or
+  // finished) trip is preferred over one still being planned, then an organizer's own over a membership, then the most recent.
+  const best = [...chosen].sort((a, b) => Number(hasSite(b.lifecycle_state)) - Number(hasSite(a.lifecycle_state))
+    || Number(isOrganizerMembership(b)) - Number(isOrganizerMembership(a)) || b.updated_at.getTime() - a.updated_at.getTime())[0]!;
+  if (restrictTripId === null && !hasSite(best.lifecycle_state)) return { ok: false, why: "no_site", chosenTrips };
+  return { ok: true, path, tripId: best.trip_id, chosenTrips };
+}
+
+/** What the person (and every account that is the same person) has said for one channel. */
+export interface ConsentFacts { explicit: "in" | "out" | null; siblingOut: boolean }
+
+/** The one place consent is decided: an opt-out anywhere in the family of accounts wins; the organizer path defaults in, the member path needs a yes. */
+export function consentAllows(path: ReachPath, facts: ConsentFacts): boolean {
+  if (facts.siblingOut || facts.explicit === "out") return false;
+  return path === "organizer" || facts.explicit === "in";
+}
+
+/**
+ * Consent for each person and channel, with "the same person" taken across accounts: users who share an EMAIL identity (the same address
+ * digest, in a password identity or a stored organizer address) are one person for email, and users who share a TELEGRAM identity are one
+ * for Telegram. An opt-out under any of them is an opt-out for all (the unsubscribe link and the owner's switch name one user id, but the
+ * address and the chat they reach are shared). Read at each use, so a sibling made later is covered too.
+ */
+export async function loadConsentFacts(db: pg.Pool, userIds: string[]): Promise<Map<string, Record<PersonChannel, ConsentFacts>>> {
+  const out = new Map<string, Record<PersonChannel, ConsentFacts>>();
+  if (userIds.length === 0) return out;
+  const siblings = await db.query<{ me: string; sibling: string; kind: string }>(
+    `WITH keys AS (
+       SELECT user_id, 'telegram_dm' AS kind, telegram_subject_digest AS k FROM control_plane.telegram_organizer_links
+       UNION SELECT user_id, 'telegram_dm', telegram_subject_digest FROM control_plane.telegram_member_links WHERE revoked_at IS NULL
+       UNION SELECT user_id, 'telegram_dm', telegram_subject_digest FROM control_plane.trip_secondary_organizers WHERE revoked_at IS NULL
+       UNION SELECT user_id, 'email', provider_subject_digest FROM control_plane.user_identities WHERE provider = 'password'
+       UNION SELECT user_id, 'email', email_digest FROM control_plane.organizer_addresses)
+     SELECT a.user_id AS me, b.user_id AS sibling, a.kind FROM keys a JOIN keys b ON b.kind = a.kind AND b.k = a.k AND b.user_id <> a.user_id
+      WHERE a.user_id = ANY($1)`, [userIds]);
+  const family = (u: string, kind: string) => [u, ...siblings.rows.filter((s) => s.me === u && s.kind === kind).map((s) => s.sibling)];
+  const everyone = [...new Set([...userIds, ...siblings.rows.map((s) => s.sibling)])];
+  const rows = (await db.query<{ user_id: string; channel: PersonChannel; status: "in" | "out" }>(
+    "SELECT user_id, channel, status FROM control_plane.product_news_consent WHERE user_id = ANY($1)", [everyone])).rows;
+  const said = new Map(rows.map((r) => [`${r.user_id}:${r.channel}`, r.status]));
+  for (const u of userIds) {
+    const per = {} as Record<PersonChannel, ConsentFacts>;
+    for (const channel of PERSON_CHANNELS) {
+      per[channel] = { explicit: said.get(`${u}:${channel}`) ?? null, siblingOut: family(u, channel).some((x) => x !== u && said.get(`${x}:${channel}`) === "out") };
+    }
+    out.set(u, per);
+  }
+  return out;
+}
+
+/** A trip's group is posted to by the one bot, so the DM consent of the trip's owner decides whether the family's group is written to. */
+export async function planAnnouncement(db: pg.Pool, fields: AnnouncementFields, env: AnnouncementEnv): Promise<AnnouncementPlan> {
+  const byUser = await loadMemberships(db, null);
   const phase = (r: MembershipRow) => phaseOf({ lifecycle: r.lifecycle_state, startDate: r.start_date, endDate: r.end_date }, env.now);
 
-  const byUser = new Map<string, MembershipRow[]>();
-  for (const row of memberships.rows) byUser.set(row.user_id, [...(byUser.get(row.user_id) ?? []), row]);
-
-  const { kind, state, tripId } = fields.audience;
   const chosenTrips = new Set<string>();
-  const candidates: Array<{ recipient: Recipient; organizer: boolean }> = [];
+  const candidates: Array<{ recipient: Recipient; path: ReachPath }> = [];
   let excludedTripRunning = 0;
   let excludedNoSite = 0;
   for (const [userId, rows] of byUser) {
-    const organizer = rows.some(isOrganizerRow);
-    const chosen = rows.filter((r) => {
-      if (kind === "trip") return r.trip_id === tripId;
-      if (kind === "organizers") return isOrganizerRow(r) && (state === null || phase(r) === state);
-      return !isOrganizerRow(r) && (state === null || phase(r) === state);
-    });
-    if (chosen.length === 0) continue;
-    for (const r of chosen) chosenTrips.add(r.trip_id);
-    // A member of a running trip gets nothing until it ends; a person who organizes anything is not "only a member".
-    if (!organizer && rows.some((r) => phase(r) === "active")) { excludedTripRunning++; continue; }
-    // The trip a person is reached THROUGH decides their local daytime, and only a trip with a site has a time we can read: a built (or
-    // finished) trip is preferred over one still being planned, then an organizer's own over a membership, then the most recent.
-    const best = [...chosen].sort((a, b) => Number(hasSite(b.lifecycle_state)) - Number(hasSite(a.lifecycle_state))
-      || Number(isOrganizerRow(b)) - Number(isOrganizerRow(a)) || b.updated_at.getTime() - a.updated_at.getTime())[0]!;
-    if (!hasSite(best.lifecycle_state)) { excludedNoSite++; continue; }
-    candidates.push({ recipient: { userId, tripId: best.trip_id }, organizer });
+    const reach = reachPerson(fields.audience, rows, env.now);
+    for (const t of reach.chosenTrips) chosenTrips.add(t);
+    if (!reach.ok) {
+      if (reach.why === "trip_running") excludedTripRunning++;
+      else if (reach.why === "no_site") excludedNoSite++;
+      continue;
+    }
+    candidates.push({ recipient: { userId, tripId: reach.tripId }, path: reach.path });
   }
 
-  const ids = candidates.map((c) => c.recipient.userId);
-  const consentRows = ids.length === 0 ? [] : (await db.query<{ user_id: string; channel: PersonChannel; status: "in" | "out" }>(
-    "SELECT user_id, channel, status FROM control_plane.product_news_consent WHERE user_id = ANY($1)", [ids])).rows;
-  const explicit = new Map(consentRows.map((r) => [`${r.user_id}:${r.channel}`, r.status]));
-  const consents = (c: { recipient: Recipient; organizer: boolean }, channel: PersonChannel) =>
-    (explicit.get(`${c.recipient.userId}:${channel}`) ?? (c.organizer ? "in" : "out")) === "in";
+  const consentOf = await loadConsentFacts(db, candidates.map((c) => c.recipient.userId));
+  const consents = (c: { recipient: Recipient; path: ReachPath }, channel: PersonChannel) => consentAllows(c.path, consentOf.get(c.recipient.userId)![channel]);
 
   const plan: AnnouncementPlan = { candidates: candidates.length, excludedTripRunning, excludedNoSite, email: null, telegramDm: null, group: null };
 
@@ -395,11 +486,13 @@ export async function planAnnouncement(db: pg.Pool, fields: AnnouncementFields, 
 
 /** The trip's owner has not turned Telegram product news off. No owner on record: no post (fail safe). */
 export async function ownerAllowsGroupPost(db: pg.Pool, tripId: string): Promise<boolean> {
-  const r = await db.query<{ status: string | null }>(
-    `SELECT c.status FROM control_plane.trip_memberships m
-       LEFT JOIN control_plane.product_news_consent c ON c.user_id = m.user_id AND c.channel = 'telegram_dm'
+  const r = await db.query<{ user_id: string }>(
+    `SELECT m.user_id FROM control_plane.trip_memberships m JOIN control_plane.users u ON u.id = m.user_id AND u.status = 'active'
       WHERE m.trip_id = $1 AND m.role = 'owner' AND m.status = 'active' ORDER BY m.created_at LIMIT 1`, [tripId]);
-  return r.rows.length === 1 && r.rows[0]!.status !== "out";
+  const owner = r.rows[0]?.user_id;
+  if (!owner) return false;
+  const facts = (await loadConsentFacts(db, [owner])).get(owner)!.telegram_dm;
+  return facts.explicit !== "out" && !facts.siblingOut;
 }
 
 /**

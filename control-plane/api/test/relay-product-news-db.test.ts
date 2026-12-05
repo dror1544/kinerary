@@ -29,11 +29,12 @@ const dm = (from: string, text: string, chatType = "private", chatId = from): Te
 });
 
 /** A person with a linked Telegram (the digest) and, optionally, a product-news DM that was sent `daysAgo` days ago. */
-async function person(telegramId: string, sentDaysAgo: number | null): Promise<{ userId: string; tripId: string }> {
+async function person(telegramId: string, sentDaysAgo: number | null, opts: { role?: "owner" | "member"; lifecycle?: string } = {}): Promise<{ userId: string; tripId: string }> {
   const userId = `user_${hex(8)}`; const tripId = `trip_${hex(8)}`;
   await pool.query("INSERT INTO control_plane.users(id,status,display_name) VALUES ($1,'active','P')", [userId]);
-  await pool.query("INSERT INTO control_plane.trips(id,slug,lifecycle_state) VALUES ($1,$2,'draft')", [tripId, `t-${hex(6)}`]);
-  await pool.query("INSERT INTO control_plane.trip_memberships(id,trip_id,user_id,role,status) VALUES ($1,$2,$3,'owner','active')", [`mbr_${hex(8)}`, tripId, userId]);
+  // An organizer past draft by default (so "in" without having said anything); a draft or a plain member is not one.
+  await pool.query("INSERT INTO control_plane.trips(id,slug,lifecycle_state) VALUES ($1,$2,$3)", [tripId, `t-${hex(6)}`, opts.lifecycle ?? "active"]);
+  await pool.query("INSERT INTO control_plane.trip_memberships(id,trip_id,user_id,role,status,dashboard_access) VALUES ($1,$2,$3,$4,'active',$5)", [`mbr_${hex(8)}`, tripId, userId, opts.role ?? "owner", (opts.role ?? "owner") === "owner"]);
   await pool.query("INSERT INTO control_plane.telegram_organizer_links(id,user_id,telegram_subject_digest,verified_via) VALUES ($1,$2,$3,'enrollment_redemption')", [`tol_${hex(8)}`, userId, digestTelegramId(telegramId)]);
   if (sentDaysAgo !== null) {
     const ann = `ann_${hex(16)}`;
@@ -75,6 +76,26 @@ describe("relay: product news (STOP, /news)", { skip: skip ? "no CONTROL_PLANE_T
       assert.match(replyText(d)!, /product news/i);
       assert.deepEqual(await consent(p.userId), [{ channel: "telegram_dm", status: "out", source: "stop_reply" }]);
     }
+  });
+
+  test("F5: STOP is taken only while the sender is currently in for Telegram product news AND was messaged within the last 7 days; otherwise it is the companion's", async () => {
+    assert.equal(STOP_WINDOW_DAYS, 7);
+    const optedOut = await person("700002021", 3);
+    await pool.query("INSERT INTO control_plane.product_news_consent(user_id,channel,status,source) VALUES ($1,'telegram_dm','out','stop_reply')", [optedOut.userId]);
+    const stale = await person("700002022", 8);
+    const draftOnly = await person("700002023", 3, { role: "owner", lifecycle: "draft" }); // owns only a sign-up draft: not an organizer, never said yes
+    const memberYes = await person("700002024", 3, { role: "member" });
+    await pool.query("INSERT INTO control_plane.product_news_consent(user_id,channel,status,source) VALUES ($1,'telegram_dm','in','news_command')", [memberYes.userId]);
+    const organizer = await person("700002025", 3);
+    for (const who of [["700002021", optedOut], ["700002022", stale], ["700002023", draftOnly]] as const) {
+      const d = await dispatchUpdate(pool, dm(who[0], "STOP"));
+      assert.ok(!/product news/i.test(replyText(d) ?? ""), `${who[0]}: passes through to the companion (${d.kind})`);
+    }
+    assert.deepEqual(await consent(optedOut.userId), [{ channel: "telegram_dm", status: "out", source: "stop_reply" }], "untouched");
+    assert.deepEqual(await consent(draftOnly.userId), [], "untouched");
+    assert.match(replyText(await dispatchUpdate(pool, dm("700002024", "STOP")))!, /Done/, "a member who said yes, messaged 3 days ago");
+    assert.match(replyText(await dispatchUpdate(pool, dm("700002025", "stop")))!, /Done/, "an organizer in by default, messaged 3 days ago");
+    assert.ok(!/product news/i.test(replyText(await dispatchUpdate(pool, dm("700002025", "STOP"))) ?? ""), "and a second STOP, now that they are out, is not ours");
   });
 
   test("a Hebrew-language chat is answered in Hebrew", async () => {

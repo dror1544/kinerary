@@ -22,7 +22,7 @@ import type pg from "pg";
 import { loadCredentialKey, type CredentialKey } from "./photo-credentials.js";
 import { digestEmail } from "./password-identity.js";
 import { structuredLog } from "./redaction.js";
-import { NOT_RETIRED_SQL } from "./trip-retirement.js";
+import { ORGANIZER_MEMBERSHIP_SQL } from "./announcements.js";
 
 const NONCE_BYTES = 12;
 const TAG_BYTES = 16;
@@ -62,9 +62,10 @@ export function cleanAddress(value: unknown): string | null {
   return address.length <= 254 && /^[^\s@<>(),;:"\\\u0000-\u001f\u007f]+@[^\s@<>(),;:"\\\u0000-\u001f\u007f]+\.[^\s@<>(),;:"\\\u0000-\u001f\u007f]+$/.test(address) ? address : null;
 }
 
+/** The same definition of "organizes a trip" as announcements.ts: past draft (every sign-up owns a draft), active, with dashboard access. */
 const ORGANIZES_SQL = `EXISTS (
   SELECT 1 FROM control_plane.trip_memberships m JOIN control_plane.trips t ON t.id = m.trip_id
-   WHERE m.user_id = u.id AND m.status = 'active' AND m.role IN ('owner', 'organizer') AND m.dashboard_access AND ${NOT_RETIRED_SQL})`;
+   WHERE m.user_id = u.id AND ${ORGANIZER_MEMBERSHIP_SQL})`;
 
 export interface OrganizerAddressStore {
   /** Stores the address of an organizer who has just signed in with it. Resolves always; a failure is a log line with a code. */

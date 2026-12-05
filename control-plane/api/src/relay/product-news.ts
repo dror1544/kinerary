@@ -9,14 +9,15 @@
  *   - the whole message, trimmed and case-folded, is exactly `stop`; "stop the car", "please stop" and `/stop` are not;
  *   - in a PRIVATE chat, from a verified sender;
  *   - the chat is not in an interview (the caller checks the route first: an interview's own "stop" belongs to the interviewer);
- *   - and the sender was SENT a product-news direct message in the last 30 days. Anyone else's "STOP" passes through untouched, so the
- *     word keeps every other meaning it has.
+ *   - and the sender was SENT a product-news direct message in the last 7 days AND is currently in for Telegram product news (their own
+ *     yes, or an organizer who has not said out). Anyone else's "STOP" (someone who already opted out, or who only owns a sign-up draft)
+ *     passes through untouched, so the word keeps every other meaning it has.
  * relay-product-news-db.test.ts pins both directions.
  */
 import type pg from "pg";
-import { setConsent, userIdsForTelegramSender } from "../announcements.js";
+import { isOrganizerMembership, loadConsentFacts, loadMemberships, setConsent, userIdsForTelegramSender } from "../announcements.js";
 
-export const STOP_WINDOW_DAYS = 30;
+export const STOP_WINDOW_DAYS = 7;
 
 export const isStopWord = (text: string): boolean => text.trim().toLowerCase() === "stop";
 
@@ -37,11 +38,22 @@ export async function answerProductNews(
   const users = await userIdsForTelegramSender(db, input.senderId);
   if (input.kind === "stop") {
     if (users.length === 0) return null;
+    // STOP is ours only as the reply to product news: the sender was messaged within the window AND is, right now, in for Telegram
+    // product news (by their own yes, or as an organizer who has not said out). Anyone else's STOP, including that of someone who
+    // already opted out or only owns a sign-up draft, is an ordinary word for the companion.
     const recent = await db.query(
       `SELECT 1 FROM control_plane.announcement_deliveries
         WHERE user_id = ANY($1) AND channel = 'telegram_dm' AND result = 'sent' AND sent_at > now() - make_interval(days => $2) LIMIT 1`,
       [users, STOP_WINDOW_DAYS]);
     if (recent.rowCount !== 1) return null;
+    const facts = await loadConsentFacts(db, users);
+    const memberships = await loadMemberships(db, users);
+    const currentlyIn = users.some((userId) => {
+      const f = facts.get(userId)?.telegram_dm;
+      if (!f || f.explicit === "out" || f.siblingOut) return false;
+      return f.explicit === "in" || (memberships.get(userId) ?? []).some(isOrganizerMembership);
+    });
+    if (!currentlyIn) return null;
     for (const userId of users) await setConsent(db, userId, "telegram_dm", "out", "stop_reply");
     return say("stopped");
   }
