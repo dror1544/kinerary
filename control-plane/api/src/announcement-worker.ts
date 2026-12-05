@@ -64,8 +64,8 @@ async function zoneOf(deps: AnnouncementWorkerDeps, tripId: string, nowMs: numbe
 }
 
 const FOOTER = {
-  en: "Reply STOP to stop product news.",
-  he: "כדי להפסיק לקבל עדכוני מוצר, השיבו STOP.",
+  en: "To stop product news, reply STOP this week, or send /news off any time.",
+  he: "כדי להפסיק לקבל עדכוני מוצר, השיבו STOP השבוע, או שלחו /news off בכל עת.",
 };
 const EMAIL_UNSUBSCRIBE = { en: "Unsubscribe from product news", he: "הסרה מעדכוני מוצר" };
 

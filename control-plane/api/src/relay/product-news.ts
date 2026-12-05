@@ -23,7 +23,7 @@ export const isStopWord = (text: string): boolean => text.trim().toLowerCase() =
 
 const T = {
   stopped: { en: "Done. You will not get product news here any more. Send /news on if you change your mind.", he: "בוצע. לא תקבלו כאן עוד עדכוני מוצר. אם תשנו את דעתכם, שלחו /news on." },
-  on: { en: "Done. You will get Kinerary product news here, a few times a year at most. Send /news off or reply STOP to stop it.", he: "בוצע. תקבלו כאן עדכוני מוצר של Kinerary, לכל היותר כמה פעמים בשנה. כדי להפסיק שלחו /news off או השיבו STOP." },
+  on: { en: "Done. You will get Kinerary product news here, a few times a year at most. Send /news off to stop it.", he: "בוצע. תקבלו כאן עדכוני מוצר של Kinerary, לכל היותר כמה פעמים בשנה. כדי להפסיק שלחו /news off." },
   off: { en: "Done. You will not get product news here.", he: "בוצע. לא תקבלו כאן עדכוני מוצר." },
   unknown: { en: "I cannot tell which Kinerary account this chat belongs to yet, so I have not changed anything.", he: "עדיין לא ברור לי לאיזה חשבון Kinerary הצ'אט הזה שייך, לכן לא שיניתי דבר." },
   help: { en: "Product news: send /news on to get it here, or /news off to stop it.", he: "עדכוני מוצר: שלחו /news on כדי לקבל אותם כאן, או /news off כדי להפסיק." },
