@@ -8,6 +8,7 @@ import {
   type OwnerAccountSummary, type OwnerKey, type OwnerTripSummary,
 } from "./owner-api";
 import { QrCode } from "./QrCode";
+import AnnouncementsPage from "./AnnouncementsPage";
 
 /**
  * The owner dashboard's route tree (slice S1), mounted at `/owner/*`. It exists only on the owner host: the first thing it does is ask
@@ -38,6 +39,7 @@ export default function OwnerApp() {
         <Route path="accounts" element={<Protected owner={owner}><AccountsPage /></Protected>} />
         <Route path="accounts/:id" element={<Protected owner={owner}><AccountPage /></Protected>} />
         <Route path="trips" element={<Protected owner={owner}><TripsPage /></Protected>} />
+        <Route path="announcements" element={<Protected owner={owner}><AnnouncementsPage /></Protected>} />
         <Route path="keys" element={<Protected owner={owner}><KeysPage /></Protected>} />
         <Route path="*" element={<Navigate to={owner ? "/owner/accounts" : "/owner/login"} replace />} />
       </Routes>
@@ -63,6 +65,7 @@ function Protected({ owner, children }: { owner: { id: string; username: string 
         <nav className="dashboard-nav" aria-label="Owner">
           <NavLink to="/owner/accounts">Accounts</NavLink>
           <NavLink to="/owner/trips">Trips</NavLink>
+          <NavLink to="/owner/announcements">Announcements</NavLink>
           <NavLink to="/owner/keys">API keys</NavLink>
           <span>{owner.username}</span>
           <button className="text-button" onClick={() => void signOut()}>Sign out</button>

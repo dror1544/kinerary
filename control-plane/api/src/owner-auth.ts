@@ -63,7 +63,10 @@ export type OwnerAuditAction =
   // The operator's bootstrap command (owner-cli.ts): actor is `operator:cli`, target is the owner's id.
   | "owner.read.accounts" | "owner.read.account" | "owner.read.trips"
   | "owner.created" | "owner.unlocked" | "owner.disabled" | "owner.enabled" | "owner.second_factor_reset"
-  | "owner.password_set";
+  | "owner.password_set"
+  // Announcements (slice S6): ids and counts only.
+  | "owner.read.announcements" | "owner.announcement.created" | "owner.announcement.updated" | "owner.announcement.test_sent"
+  | "owner.announcement.sent" | "owner.announcement.consent_out";
 
 /**
  * One row in `audit_events`, the table `/v1/admin/audit` reads. `actorRef` is `owner:<id>` or `owner:anonymous`; `targetRef` is an id.

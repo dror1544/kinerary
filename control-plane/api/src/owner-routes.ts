@@ -19,7 +19,8 @@
  *   4. CSRF. A state-changing request from a session carries its CSRF header and, when the browser says where it came from, our own
  *      origin. A key is not a cookie and needs neither.
  *
- * NOTHING HERE SERVES MESSAGE TEXT. Responses carry ids, counts, states and timestamps (owner-queries.ts), and `Cache-Control: no-store`.
+ * NOTHING HERE SERVES A TRAVELLER'S MESSAGE TEXT. Responses carry ids, counts, states and timestamps (owner-queries.ts), and `Cache-Control: no-store`.
+ * The one text served is the owner's own announcement draft (announcement-routes.ts).
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type pg from "pg";
@@ -30,6 +31,8 @@ import {
   type KeyScope, type OwnerAccount, type OwnerAuditAction, type OwnerSession,
 } from "./owner-auth.js";
 import { getAccount, listAccounts, listTrips, pageOf } from "./owner-queries.js";
+import { registerAnnouncementRoutes, type AnnouncementDeps } from "./announcement-routes.js";
+import { registerNewsUnsubscribeRoutes } from "./news-unsubscribe-routes.js";
 import { timingSafeKeyMatch } from "./secure-compare.js";
 
 export const OWNER_SESSION_COOKIE = "kit_owner_session";
@@ -52,6 +55,8 @@ export interface OwnerDependencies {
   sessionTtlSeconds: number;
   log?: (line: string) => void;
   now?: () => number;
+  /** Announcements to users (slice S6). Absent: the routes exist, but nothing can be sent and the preview says every channel is unavailable. */
+  announcements?: AnnouncementDeps;
 }
 
 interface OwnerContext {
@@ -272,6 +277,9 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
       return listTrips(deps.db, pageOf((request.query ?? {}) as Record<string, unknown>));
     });
 
+    // ── Announcements (slice S6): its own file, on this plugin's guard ─────────────
+    registerAnnouncementRoutes({ scope, db: deps.db, deps: deps.announcements ?? {}, guard, audit, now });
+
     // ── API keys ───────────────────────────────────────────────────────────────
     // Listing which keys exist is an `act` matter (a read key does not learn what other keys there are); making and revoking one is
     // for a person at the page only, so a leaked key cannot mint itself a successor.
@@ -303,6 +311,9 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
       return { ok: true };
     });
   });
+
+  // The unsubscribe link in an announcement email answers on the organizer portal's host, so it is NOT inside the plugin above.
+  if (deps.announcements?.unsubscribe) registerNewsUnsubscribeRoutes(app, { db: deps.db, secret: deps.announcements.unsubscribe.secret, log });
 
   log(structuredLog("info", "owner.enabled", { effect: "/v1/owner/* answers on the configured owner host only" }));
 }
