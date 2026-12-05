@@ -610,7 +610,7 @@ describe("owner dashboard S1", { skip: skip ? "no CONTROL_PLANE_TEST_DATABASE_UR
       const app = appWith();
       const alice = await freshOwner(app, "alice");
       const asOwner = onHost({ cookie: alice.cookies });
-      const mk = async (name: string) => { const userId = id("user"); await pool.query("INSERT INTO control_plane.users(id,status,display_name) VALUES ($1,'active',$2)", [userId, name]); return userId; };
+      const mk = async (name: string) => { const userId = id("user"); await pool.query("INSERT INTO control_plane.users(id,status,display_name,given_name) VALUES ($1,'active',$2,$2)", [userId, name]); return userId; };
       const trip = async (slug: string, state: string, extra = "") => {
         const tripId = id("trip");
         await pool.query(`INSERT INTO control_plane.trips(id,slug,lifecycle_state,title) VALUES ($1,$2,$3,'t')`, [tripId, `${slug}-${suffix}`, state]);
