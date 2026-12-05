@@ -649,6 +649,8 @@ export class RelayConnector {
     // has already run, so only the room's own gateway gets this far; the trip is the one the scope check approved.
     const web = route.kind === "companion" && route.platform === "web";
     const webPort = this.options.web;
+    // Which transport this action reaches, for a log line that must say so without carrying text.
+    const platform = web ? "web" : whatsapp ? "whatsapp" : "telegram";
     if (web) {
       if (!webPort) {
         this.log(structuredLog("warn", "relay.outbound_platform_unavailable", { op: action.op, platform: "web" }));
@@ -689,7 +691,9 @@ export class RelayConnector {
           const interviewLeak = detectInternalLeak(action.content);
           if (interviewLeak.leaks) {
             this.log(structuredLog("warn", "relay.internal_leak_suppressed", {
-              matched: interviewLeak.term ?? "",
+              matched: interviewLeak.term,
+              op: action.op,
+              platform,
             }));
             return { success: true };
           }
@@ -759,6 +763,37 @@ export class RelayConnector {
           }
         }
 
+        const rawLeak = detectInternalLeak(content);
+        // As above: on the web path also check the text the room will show (boundary review of S6, Low 1).
+        // A notice on the raw text can hide a worse kind behind an escape, so it is checked on the room's text as well.
+        let leak = rawLeak;
+        if (web && (!rawLeak.leaks || rawLeak.kind === "gateway_notice")) {
+          const shown = detectInternalLeak(toWebText(content));
+          if (shown.leaks && (!rawLeak.leaks || shown.kind !== "gateway_notice")) leak = shown;
+        }
+
+        // A gateway NOTICE (internal-leak.ts, `gateway_notice`): Hermes reporting on itself - "/sethome" on a session's first
+        // message, "Redirected current run", a model fallback - while the companion's turn is STILL RUNNING. It is not an answer
+        // and is not the end of anything, so it is dropped and nothing about the turn changes: the web room's slot stays taken and the
+        // member's row stays in progress, the group's pending question stays open, no reply is counted, and the typing indicator is
+        // left alone (the turn is still running). Live 2026-12-05 (Alsace): the notice settled the member's message as
+        // "did not answer" and freed the slot, so the next message interrupted the running turn; the real answer came 66 s later.
+        // BEFORE the moments guard below, which would take a notice for the turn's one draft (ask_in_chat) or count it as a held-back
+        // reply. If the real answer never comes, HOLD_MS (web/rooms.ts) still releases a web room; a group has no slot to hold.
+        // Reported as delivered, like every suppression here: the gateway's per-request future has to resolve.
+        // The one thing it does touch is a guard on the group's exchange memory: a notice that NAMES the turn makes that turn's
+        // answer name it too (`noticed`), so a later send that names nothing is not filed as the member's answer. The turn stays open.
+        if (leak.leaks && leak.kind === "gateway_notice") {
+          if (route.kind === "companion" && !web) this.groupExchanges.noticed(action.chat_id, tripId, action.reply_to);
+          this.log(structuredLog("warn", "relay.internal_leak_suppressed", {
+            matched: leak.term,
+            notice: true,
+            op: action.op,
+            platform,
+          }));
+          return { success: true };
+        }
+
         // A reply to a trip-moment turn (trip-moments.ts): held back, or sent with its Save button. Reported as delivered, like
         // the suppressions around it: the gateway's per-request future has to resolve and there is nothing it could retry.
         const guarded = this.options.outboundGuard?.(action.chat_id, action.reply_to, this.explicitTurns.latestMessageId(action.chat_id), content);
@@ -771,13 +806,14 @@ export class RelayConnector {
           return { success: true };
         }
 
-        const rawLeak = detectInternalLeak(content);
-        // As above: on the web path also check the text the room will show (boundary review of S6, Low 1).
-        const leak = web && !rawLeak.leaks ? detectInternalLeak(toWebText(content)) : rawLeak;
+        // `leak` was read above, before the guard (a notice never reaches the guard). What is left here is what the model wrote, or
+        // an approval prompt: both end the turn, as before.
         if (leak.leaks) {
           if (route.kind === "companion" && !web) this.groupExchanges.closed(action.chat_id, tripId, action.reply_to);
           this.log(structuredLog("warn", "relay.internal_leak_suppressed", {
-            matched: leak.term ?? "",
+            matched: leak.term,
+            op: action.op,
+            platform,
           }));
           if (web) webPort!.replied(action.chat_id, "silent");
           this.options.assistantEvents?.replySent(action.chat_id, "suppressed", content.length, action.reply_to);

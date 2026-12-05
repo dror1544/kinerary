@@ -285,6 +285,30 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
     } finally { await done(); }
   });
 
+  test("a Hermes system notice in a WhatsApp group (2026-12-05) is dropped and the pending question stays open: the real answer, a minute later, still pairs and is carried to the next member", async () => {
+    const { relay, trip, gateway, done } = await scene();
+    try {
+      await bindGroup(pool, trip, NEW_GROUP);
+      const ASK = "Liv, can you suggest a quiet cafe for lunch?";
+      const REAL = "Try the bakery on the square, it is quiet before noon.";
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: ALICE, senderName: "Alice", text: ASK, messageId: "WAN1" });
+      await waitFor(() => gateway.inbound().length >= 1 && gateway.inbound(), 6000, "Alice's turn");
+      const notice = await gateway.act({ op: "send", chat_id: alias.group(NEW_GROUP), content: "\u{1F4EC} No home channel is set for whatsapp. Type /sethome to make this chat your home channel, or ignore to skip.", reply_to: "WAN1" });
+      assert.equal(notice.success, true, "reported as delivered: the gateway's future resolves");
+      assert.deepEqual(sends(relay), [], "the notice never reaches the group");
+      assert.ok(relay.lines.some((l) => l.includes("relay.internal_leak_suppressed") && l.includes('"notice":true')));
+      const real = await gateway.act({ op: "send", chat_id: alias.group(NEW_GROUP), content: REAL, reply_to: "WAN1" });
+      assert.equal(real.success, true);
+      assert.equal(sends(relay).length, 1, "only the real answer is sent");
+      assert.ok(!relay.lines.some((l) => l.includes("relay.group_exchange_unpaired")), "the answer paired with Alice's question");
+
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: BOB, senderName: "Bob", text: "Liv, and for dinner?", messageId: "WAN2" });
+      const [, b] = await waitFor(() => gateway.inbound().length >= 2 && gateway.inbound(), 6000, "Bob's turn");
+      const bText = (b!.event as { text: string }).text;
+      assert.ok(bText.includes(`Alice asked you: "${ASK}" — you answered: "${REAL}"`), bText);
+    } finally { await done(); }
+  });
+
   test("AC-21: a message in a chat with no binding gets nothing: no reply, no gateway, no model", async () => {
     const { relay, gateway, done } = await scene();
     try {

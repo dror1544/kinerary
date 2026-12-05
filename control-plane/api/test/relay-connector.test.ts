@@ -105,6 +105,7 @@ async function withConnector(
     renewConversation?: (chatId: string) => Promise<void>;
     log?: (line: string) => void;
     assistantEvents?: ReplyObserver;
+    outboundGuard?: ConstructorParameters<typeof RelayConnector>[0]["outboundGuard"];
   } = {},
 ): Promise<void> {
   const telegram = new FakeTelegram();
@@ -122,6 +123,7 @@ async function withConnector(
     ...(options.renewConversation ? { renewConversation: options.renewConversation } : {}),
     ...(options.log ? { log: options.log } : {}),
     ...(options.assistantEvents ? { assistantEvents: options.assistantEvents } : {}),
+    ...(options.outboundGuard ? { outboundGuard: options.outboundGuard } : {}),
   });
   await connector.listen();
   const port = connector.address;
@@ -1765,6 +1767,106 @@ describe("RelayConnector - recent exchanges (group-exchange.ts)", () => {
       assert.ok(unpaired[0]!.includes('"reply_to_present":false'));
       assert.ok(!unpaired[0]!.includes("proactive") && !unpaired[0]!.includes("soup"), "booleans only: no text in the line");
     }, { log: (line) => { lines.push(line); } });
+  });
+
+  // 2026-12-05: Hermes sends its OWN notices through `send` while a turn is still running ("sethome" on a session's first message,
+  // "Redirected current run", a model fallback). The relay drops them, and a drop of that kind must change NOTHING about the turn:
+  // the group's pending question stays open for the companion's real answer.
+  const NOTICES = [
+    "\u{1F4EC} No home channel is set for telegram. Type /sethome to make this chat your home channel, or ignore to skip.",
+    "↪ Redirected current run. I'll adjust using your correction.",
+    "\u{1F504} Switched to fallback model: model-a via vendor-a → model-b via vendor-b",
+  ];
+
+  test("a gateway notice is dropped with no side effects: the pending question stays open and the real answer still pairs, whether the notice names the turn or not", async () => {
+    for (const noticeReplyTo of ["41", undefined]) {
+      const lines: string[] = [];
+      const effects: string[] = [];
+      let guardCalls = 0;
+      await withConnector(async (h) => {
+        asked(h);
+        for (const notice of NOTICES) {
+          const result = await roundTrip(h, { op: "send", chat_id: "901", content: notice, ...(noticeReplyTo ? { reply_to: noticeReplyTo } : {}) });
+          assert.deepEqual(result, { success: true }, "reported as delivered: the gateway's future resolves");
+        }
+        assert.deepEqual(h.telegram.sent, [], "a notice never reaches the chat");
+        assert.deepEqual(effects, [], "no reply event: it was never the reply");
+        assert.equal(guardCalls, 0, "the moments guard is not consulted: it would take a notice for the turn's draft");
+        const dropped = lines.filter((l) => l.includes("relay.internal_leak_suppressed"));
+        assert.equal(dropped.length, NOTICES.length, "still logged");
+        assert.ok(dropped.every((l) => l.includes('"notice":true')), dropped.join("\n"));
+        assert.ok(!dropped.some((l) => l.includes("model-a") || l.includes("ignore to skip") || l.includes("correction")), "the matched stem, never the message");
+        // The turn was not closed, and the real answer, a minute later, is the one that pairs.
+        await roundTrip(h, { op: "send", chat_id: "901", content: "Try the bakery on the square.", reply_to: "41" });
+        assert.deepEqual(carried(h), [{ sender: "Maya", ask: "is there a soup place nearby", reply: "Try the bakery on the square." }]);
+        assert.deepEqual(effects, ["delivered"], "only the real answer is a reply");
+      }, {
+        log: (line) => { lines.push(line); },
+        assistantEvents: { replySent: (_chat, delivery) => { effects.push(delivery); } },
+        outboundGuard: () => { guardCalls += 1; return { kind: "deliver" }; },
+      });
+    }
+  });
+
+  test("a notice that names the turn means the answer must name it too: a later send with NO reply_to is not filed as that member's answer, and the real answer with reply_to still is", async () => {
+    const lines: string[] = [];
+    await withConnector(async (h) => {
+      asked(h);
+      await roundTrip(h, { op: "send", chat_id: "901", content: NOTICES[0], reply_to: "41" });
+      // A proactive post (or any send that names nothing) while the turn is still running must not take the turn's place.
+      await roundTrip(h, { op: "send", chat_id: "901", content: "A proactive post: the bakery on the square opens at 8." });
+      assert.deepEqual(carried(h), [], "not carried to another member as Maya's answer");
+      assert.equal(lines.filter((l) => l.includes("relay.group_exchange_unpaired")).length, 1, "and counted, as any reply that fits no live turn is");
+      // The real answer names its turn and pairs.
+      await roundTrip(h, { op: "send", chat_id: "901", content: "Try the bakery on the square.", reply_to: "41" });
+      assert.deepEqual(carried(h), [{ sender: "Maya", ask: "is there a soup place nearby", reply: "Try the bakery on the square." }]);
+    }, { log: (line) => { lines.push(line); } });
+  });
+
+  test("a notice that names no turn changes nothing about pairing (it cannot say which turn it belongs to)", async () => {
+    await withConnector(async (h) => {
+      asked(h);
+      await roundTrip(h, { op: "send", chat_id: "901", content: NOTICES[0] });
+      await roundTrip(h, { op: "send", chat_id: "901", content: "Try the bakery on the square." });
+      assert.equal(carried(h)[0]?.reply, "Try the bakery on the square.");
+    });
+  });
+
+  test("the suppression log says which op and which platform, never the text", async () => {
+    const lines: string[] = [];
+    await withConnector(async (h) => {
+      await roundTrip(h, { op: "send", chat_id: "901", content: NOTICES[1] });
+      await roundTrip(h, { op: "send", chat_id: "901", content: "`bot_gender` is optionalRemaining" });
+      const dropped = lines.filter((l) => l.includes("relay.internal_leak_suppressed"));
+      assert.equal(dropped.length, 2);
+      for (const line of dropped) assert.ok(line.includes('"op":"send"') && line.includes('"platform":"telegram"'), line);
+    }, { log: (line) => { lines.push(line); } });
+  });
+
+  test("a content leak, a notice stem inside one, and an approval prompt (even one quoting a notice stem) still close the turn and count as a suppressed reply, exactly as before", async () => {
+    for (const content of [
+      "`bot_gender` is optionalRemaining",
+      "Run /sethome, then call submit_answer_for_chat",
+      "⚠️ Dangerous command requires approval:\nhermes config set compression.x false\nReply /approve to execute this one operation",
+      "⚠️ **Hermes wants to run a command that needs your OK**\nReply `/approve` to run it once, or `/deny` to cancel.",
+    ]) {
+      const lines: string[] = [];
+      const effects: string[] = [];
+      await withConnector(async (h) => {
+        asked(h);
+        await roundTrip(h, { op: "send", chat_id: "901", content, reply_to: "41" });
+        const dropped = lines.filter((l) => l.includes("relay.internal_leak_suppressed"));
+        assert.equal(dropped.length, 1, content);
+        assert.ok(!dropped[0]!.includes('"notice"'), `not marked a notice: ${content.slice(0, 20)}`);
+        assert.deepEqual(effects, ["suppressed"], "counted as a suppressed reply, as before");
+        // Closed: a later send with no reply_to is not filed as the answer to that turn.
+        await roundTrip(h, { op: "send", chat_id: "901", content: "A proactive post, sent later." });
+        assert.deepEqual(carried(h), [], content);
+      }, {
+        log: (line) => { lines.push(line); },
+        assistantEvents: { replySent: (_chat, delivery) => { effects.push(delivery); } },
+      });
+    }
   });
 
   test("a reply in a chat now bound to another trip is not filed under the old trip's turn", async () => {
