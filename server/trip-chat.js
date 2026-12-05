@@ -359,23 +359,44 @@ class AttachmentRefused extends Error {}
 // Streams a stored file. The path is the directory plus an id that came out of the table and matched ATTACHMENT_ID: no part of a
 // request is ever a path. The type is the one the bytes were sniffed as at upload; `nosniff` and a sandboxing CSP stop a browser from
 // reading it as anything else, and only a raster image is ever shown inline.
-function sendAttachment(res, dir, row) {
-  fs.stat(path.join(dir, row.id), (statError, stats) => {
+//
+// `servedImage(row, read)` is the site's one gate on a photo's position (server/photo-strip.js, wired in server.js). It is asked for every
+// picture, from every road that uses this function, and for nothing else. It answers `null` (send the stored file as it is, streamed),
+// `{ bytes }` (send this copy, which has no position; `read()` gives it the stored bytes) or `{ withheld: true }` (the position cannot be
+// removed, so nothing is sent). A gate that throws sends nothing either.
+function sendAttachment(res, dir, row, servedImage) {
+  const stored = path.join(dir, row.id);
+  fs.stat(stored, (statError, stats) => {
     if (statError || !stats.isFile()) return res.status(404).json({ error: 'not_found' });
     const fallback = String(row.filename || 'file').replace(/[^\x20-\x7e]|["\\;]/g, '_');
     // A name the table holds is encoded before anything is sent: a value that cannot be (a row written some other way) is a plain 'file'.
     let encoded;
     try { encoded = encodeURIComponent(String(row.filename || 'file')); } catch { encoded = 'file'; }
-    res.status(200);
-    res.setHeader('Content-Type', row.mime === 'text/plain' ? 'text/plain; charset=utf-8' : row.mime);
-    res.setHeader('Content-Length', String(stats.size));
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
-    res.setHeader('Content-Disposition', `${INLINE_MIMES.has(row.mime) ? 'inline' : 'attachment'}; filename="${fallback}"; filename*=UTF-8''${encoded}`);
-    const stream = fs.createReadStream(path.join(dir, row.id));
-    stream.on('error', () => res.destroy());
-    stream.pipe(res);
+    const headers = (length) => {
+      res.status(200);
+      res.setHeader('Content-Type', row.mime === 'text/plain' ? 'text/plain; charset=utf-8' : row.mime);
+      res.setHeader('Content-Length', String(length));
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+      res.setHeader('Content-Disposition', `${INLINE_MIMES.has(row.mime) ? 'inline' : 'attachment'}; filename="${fallback}"; filename*=UTF-8''${encoded}`);
+    };
+    const stream = () => {
+      headers(stats.size);
+      const body = fs.createReadStream(stored);
+      body.on('error', () => res.destroy());
+      body.pipe(res);
+    };
+    if (!servedImage || typeof row.mime !== 'string' || !row.mime.startsWith('image/')) return stream();
+    Promise.resolve()
+      .then(() => servedImage(row, () => fs.readFileSync(stored)))
+      .then((verdict) => {
+        if (!verdict) return stream();
+        if (verdict.withheld || !Buffer.isBuffer(verdict.bytes)) return res.status(404).json({ error: 'not_found' });
+        headers(verdict.bytes.length);
+        return res.end(verdict.bytes);
+      })
+      .catch(() => (res.headersSent ? res.destroy() : res.status(404).json({ error: 'not_found' })));
   });
 }
 
@@ -409,7 +430,7 @@ function refusingWithoutBody(internal) {
 
 // deps: db, authRequired, internal (controlPlaneAuth.internal), featureOn, isOrganizer(req) -> boolean (server.js builds it from
 // the logic organizerSession uses).
-function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganizer, attachmentsDir, onMessageFiles }) {
+function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganizer, attachmentsDir, onMessageFiles, servedImage }) {
   if (typeof internal !== 'function') throw new Error('trip-chat: the relay routes need controlPlaneAuth.internal');
   // S7: where uploaded files live. Not optional: without it a member could post a file nothing could store.
   if (typeof attachmentsDir !== 'string' || !path.isAbsolute(attachmentsDir)) throw new Error('trip-chat: attachments need an absolute attachmentsDir');
@@ -670,7 +691,8 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
       FROM chat_attachments a LEFT JOIN chat_messages m ON m.seq = a.message_seq WHERE a.id = ?`).get(id);
     const allowed = row && (row.message_seq === null ? row.owner === req.user.username : (isOrganizer(req) || row.audience === 'all'));
     if (!allowed) return res.status(404).json({ error: 'not_found' });
-    sendAttachment(res, attachmentsDir, row);
+    // The viewer is the signed-in member; the gate keeps another person from a private member's coordinates.
+    sendAttachment(res, attachmentsDir, row, servedImage && ((r, read) => servedImage({ row: r, viewer: req.user.username, read })));
   });
 
   router.post('/read', (req, res) => {
@@ -688,7 +710,7 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
 
   registerOrganizerRoute(router, { db, isOrganizer });
   app.use('/api/chat', authRequired, router);
-  registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir, attachmentsReady });
+  registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir, attachmentsReady, servedImage });
 }
 
 // The relay's routes (S5). `req.user` does not exist here: the caller is the control plane, proved by the exchange key.
@@ -707,7 +729,7 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
 //   POST  /typing {seconds}     0..10; the room's typing_until moves (the `chat` live resource wakes); 0 clears.
 //   POST  /status {key, seconds} | {key: null}   the room's status line (a closed set of keys, 1..180 s, or cleared); served to members in
 //                               `changes` and `messages` as `status: {key, seconds_left} | null`. A companion row stored here clears it.
-function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir, attachmentsReady }) {
+function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir, attachmentsReady, servedImage }) {
   const router = express.Router();
   router.use((req, res, next) => {
     if (!featureOn('web_chat')) return res.status(409).json({ error: 'feature_off' });
@@ -967,10 +989,11 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
     if (!attachmentsReady()) return res.status(503).json({ error: 'attachments_unavailable' });
     if (!ATTACHMENT_ID.test(req.params.id)) return res.status(404).json({ error: 'not_found' });
     sweepExpired();
-    const row = db.prepare(`SELECT a.id, a.filename, a.mime FROM chat_attachments a JOIN chat_messages m ON m.seq = a.message_seq
+    const row = db.prepare(`SELECT a.id, a.filename, a.mime, a.owner FROM chat_attachments a JOIN chat_messages m ON m.seq = a.message_seq
       WHERE a.id = ? AND m.author_kind = 'member' AND m.audience = 'all' AND m.addressed = 1 AND m.relay_state = 'pending'`).get(req.params.id);
     if (!row) return res.status(404).json({ error: 'not_found' });
-    sendAttachment(res, attachmentsDir, row);
+    // The relay carries it on to the companion: nobody is identified, so a private member's photo goes without its position.
+    sendAttachment(res, attachmentsDir, row, servedImage && ((r, read) => servedImage({ row: r, viewer: null, read })));
   });
 
   router.use((_req, res) => res.status(404).json({ error: 'not_found' }));

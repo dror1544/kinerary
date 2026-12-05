@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import { jpegWith } from './helpers/exif-jpeg.js';
 
 const require = createRequire(import.meta.url);
-const { readPhotoMeta, createPlaceLookup, stripJpegLocation } = require('../server/photo-meta.js');
+const { readPhotoMeta, createPlaceLookup } = require('../server/photo-meta.js');
 
 describe('readPhotoMeta', () => {
   test("a phone photo's own GPS point and day are read (Strasbourg, 3 December)", () => {
@@ -97,19 +97,5 @@ describe('createPlaceLookup', () => {
     const dirty = createPlaceLookup({ fetchImpl: answer({ city: '<b>Strasbourg</b>‮' }), minGapMs: 0 });
     assert.equal(await dirty(48.6, 7.8), 'bStrasbourg/b');
     for (const bad of [[NaN, 1], [91, 0], [0, 181], ['a', 'b']]) assert.equal(await createPlaceLookup({ fetchImpl: answer({ city: 'X' }), minGapMs: 0 })(...bad), null);
-  });
-});
-
-describe('stripJpegLocation', () => {
-  test('a JPEG loses its EXIF block and with it the position; a file that is not a JPEG comes back as it was', () => {
-    const image = jpegWith({ lat: 48.58392, lng: 7.74554, taken: '2026:12:02 10:00:00' });
-    assert.ok(Number.isFinite(readPhotoMeta(image).lat));
-    const { bytes, stripped } = stripJpegLocation(image);
-    assert.equal(stripped, true);
-    assert.equal(readPhotoMeta(bytes).lat, undefined);
-    assert.equal(bytes[0], 0xff); assert.equal(bytes[1], 0xd8);
-    const png = Buffer.from('89504e470d0a1a0a0000', 'hex');
-    assert.deepEqual(stripJpegLocation(png), { bytes: png, stripped: false });
-    assert.equal(stripJpegLocation(image.subarray(0, 12)).stripped, false);
   });
 });
