@@ -1,7 +1,8 @@
 import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bot } from "lucide-react";
-import { ApiError, getCompanion, setCompanion, type Companion, type CompanionLevel, type RenamePolicy } from "../../api";
+import { Bot, CircleCheck, Minus, TriangleAlert } from "lucide-react";
+import { ApiError, getCompanion, setCompanion, type Companion, type CompanionLevel, type CompanionStatus, type CompanionStatusRow, type RenamePolicy } from "../../api";
+import type { TileState } from "../../components/ServiceTile";
 
 /**
  * The Companion tile and its panel (docs/specs/sprint-9/x-dashboard-user-pages.md, S5a): the companion's name, and how it behaves in
@@ -22,6 +23,61 @@ export function companionState(companion: Companion): string {
   if (companion.groups === 0 || companion.effectiveLevel === null) return "Not in a group yet";
   if (companion.effectiveLevel === "mixed") return `${companion.groups} groups, mixed`;
   return levelLabel(companion.effectiveLevel);
+}
+
+/**
+ * The tile's pill for a status: the tile's own state (its tint) AND a word, so the state is never carried by colour alone. Resting, starting
+ * and unknown are neutral on purpose: a companion that sleeps until someone writes is not an alert, and one we cannot read is not a fault.
+ */
+export function companionStatusPill(status: CompanionStatus): { state: TileState; label: string } {
+  switch (status.state) {
+    case "online": return { state: "on", label: "Online" };
+    case "resting": return { state: "plain", label: "Resting" };
+    case "starting": return { state: "plain", label: "Starting" };
+    case "chat": return { state: "attention", label: "Needs a chat" };
+    case "trip": return { state: "attention", label: "Can't read trip" };
+    case "offline": return { state: "attention", label: "Not answering" };
+    case "unknown": return { state: "plain", label: "Unknown" };
+  }
+}
+
+const MARK_WORD: Record<CompanionStatusRow["mark"], string> = { ok: "OK", warn: "Needs attention", unknown: "Unknown" };
+const MARK_ICON = { ok: CircleCheck, warn: TriangleAlert, unknown: Minus } as const;
+
+/** "As of 14:05": the time of the last check the control plane made, in the viewer's own clock. Nothing here claims to be live. */
+function asOfSentence(asOf: string | null): string {
+  if (!asOf || Number.isNaN(Date.parse(asOf))) return "Not checked recently.";
+  return `As of ${new Date(asOf).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}. Updated every few minutes, not live.`;
+}
+
+/** The top of the panel: the state in words with its pill, then Awake, In your chats, Connected to the trip: a mark, a line, and what to do when it is wrong. */
+export function CompanionStatusBlock({ tripId, status }: { tripId: string; status: CompanionStatus }) {
+  const pill = companionStatusPill(status);
+  const headingId = `companion-status-${tripId}`;
+  return (
+    <section className="v2-companion-status" aria-labelledby={headingId}>
+      <div className="v2-companion-status-head">
+        <strong id={headingId}>{status.line}</strong>
+        <span className={`state-pill state-pill-${pill.state}`}>{pill.label}</span>
+      </div>
+      <ul className="v2-companion-status-rows">
+        {status.rows.map((row) => {
+          const Icon = MARK_ICON[row.mark];
+          return (
+            <li key={row.key} className={`v2-companion-status-row v2-companion-status-row-${row.mark}`}>
+              <Icon size={20} aria-hidden="true" />
+              <span className="v2-companion-status-text">
+                <strong>{row.title}<span className="v2-visually-hidden">: {MARK_WORD[row.mark]}</span></strong>
+                <span>{row.line}</span>
+                {row.todo && <span className="v2-companion-status-todo">{row.todo}</span>}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+      <p className="subtle">{asOfSentence(status.asOf)}</p>
+    </section>
+  );
 }
 
 /** "1 Telegram, 2 WhatsApp": the groups by app, an app with none left out. */
@@ -85,6 +141,7 @@ export function CompanionPanel({ tripId, owner }: { tripId: string; owner: boole
 
   return (
     <div className="v2-companion">
+      {companion.status && <CompanionStatusBlock tripId={tripId} status={companion.status} />}
       <div className="v2-companion-avatar">
         <span className="v2-companion-avatar-mark" aria-hidden="true"><Bot size={26} /></span>
         <span className="v2-companion-avatar-text"><strong>Picture</strong><span>Coming later</span></span>

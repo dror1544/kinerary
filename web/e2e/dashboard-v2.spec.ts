@@ -49,11 +49,30 @@ function solidPng(width: number, height: number, [r, g, b]: [number, number, num
 type Cover = "none" | "photo" | "white" | "external" | "external-broken";
 const EXTERNAL_PHOTO = "https://images.example.test/alsace.jpg?w=2400&q=80";
 const externalRequests: Array<{ url: string; referer: string | undefined }> = [];
-async function mockApi(page: Page, scope: "full" | "telegram" = "full", cover: Cover = "photo") {
+// x-dashboard-people-and-status P1: the companion's status as the control plane answers it (its sentences are literals there). Healthy by
+// default; `trip` is the wrong one, with its what-to-do sentence, so the 375 px layout is tested with the longest status text there is.
+type CompanionStatusMock = { state: string; line: string; asOf: string | null; rows: Array<{ key: string; title: string; mark: string; line: string; todo: string | null }> };
+const STATUS_ONLINE: CompanionStatusMock = {
+  state: "online", line: "Online · answered 12 min ago", asOf: "2026-12-04T10:51:00.000Z",
+  rows: [
+    { key: "awake", title: "Awake", mark: "ok", line: "Awake and ready", todo: null },
+    { key: "chats", title: "In your chats", mark: "ok", line: "Telegram linked · WhatsApp: unknown", todo: null },
+    { key: "trip", title: "Connected to the trip", mark: "ok", line: "Can read the trip", todo: null },
+  ],
+};
+const STATUS_TRIP: CompanionStatusMock = {
+  state: "trip", line: "Can't read the trip site", asOf: "2026-12-04T10:51:00.000Z",
+  rows: [
+    { key: "awake", title: "Awake", mark: "ok", line: "Awake and ready", todo: null },
+    { key: "chats", title: "In your chats", mark: "unknown", line: "WhatsApp set up · connection unknown", todo: null },
+    { key: "trip", title: "Connected to the trip", mark: "warn", line: "Can't read the trip site", todo: "This usually clears up on its own. If it is still like this in an hour, let us know." },
+  ],
+};
+async function mockApi(page: Page, scope: "full" | "telegram" = "full", cover: Cover = "photo", status: CompanionStatusMock = STATUS_ONLINE) {
   externalRequests.length = 0;
   // S5a: the companion, with a long name so the 375 px panel is tested at its worst; a PUT moves it the way the server would.
-  const companion: { name: string; names: string[]; level: 1 | 2 | 3; effectiveLevel: 1 | 2 | 3; groups: number; platforms: { telegram: number; whatsapp: number }; renamePolicy: "organizers" | "everyone" } = {
-    name: "Lumi the very friendly travel companion", names: ["Lumi the very friendly travel companion", "לומי"], level: 3, effectiveLevel: 3, groups: 3, platforms: { telegram: 1, whatsapp: 2 }, renamePolicy: "organizers",
+  const companion: { name: string; names: string[]; level: 1 | 2 | 3; effectiveLevel: 1 | 2 | 3; groups: number; platforms: { telegram: number; whatsapp: number }; renamePolicy: "organizers" | "everyone"; status: CompanionStatusMock } = {
+    name: "Lumi the very friendly travel companion", names: ["Lumi the very friendly travel companion", "לומי"], level: 3, effectiveLevel: 3, groups: 3, platforms: { telegram: 1, whatsapp: 2 }, renamePolicy: "organizers", status,
   };
   await page.route("https://images.example.test/**", async (route) => {
     externalRequests.push({ url: route.request().url(), referer: route.request().headers().referer });
@@ -171,12 +190,23 @@ test("the Companion panel at 375 px: the tile, the name field, the three levels 
   await mockApi(page);
   await page.goto(`/trips/${live.id}/setup`);
   const tile = page.getByRole("button", { name: /^Companion/ });
-  await expect(tile).toContainText("Joins in");
+  // P1: the tile says whether the companion is working, and its pill carries a WORD (the state is not the tint alone)
+  await expect(tile).toContainText("Online · answered 12 min ago");
+  await expect(tile.locator(".state-pill")).toHaveText("Online");
   await expectFits(page, "trip page with the Companion tile");
   await tile.click();
   const dialog = page.getByRole("dialog", { name: "Companion" });
   await expect(dialog).toBeVisible();
   await expect(dialog).toBeFocused();
+  // P1: the three rows, each with its mark as a word and a line; nothing wrong, so no what-to-do sentence
+  const statusRows = dialog.locator(".v2-companion-status-row");
+  await expect(statusRows).toHaveCount(3);
+  await expect(statusRows.nth(0)).toContainText("Awake: OK");
+  await expect(statusRows.nth(1)).toContainText("Telegram linked · WhatsApp: unknown");
+  await expect(statusRows.nth(2)).toContainText("Connected to the trip: OK");
+  await expect(dialog.locator(".v2-companion-status-todo")).toHaveCount(0);
+  await expect(dialog.getByText(/^As of /)).toBeVisible();
+  await expectFits(page, "Companion panel with the status rows");
   await expect(dialog.getByText("Coming later")).toBeVisible();
   await expect(dialog.getByRole("textbox", { name: "Name" })).toHaveValue("Lumi the very friendly travel companion / לומי");
   // S5a2: the count by app and the Telegram-only /proactive line wrap inside the panel
@@ -215,7 +245,24 @@ test("the Companion panel at 375 px: the tile, the name field, the three levels 
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
   await expect(tile).toBeFocused();
-  await expect(tile).toContainText("Waits to be called");
+  await expect(tile).toContainText("Online · answered 12 min ago");
+});
+
+test("the Companion status when something is wrong at 375 px: the tile and the panel say so in words, with what to do, and nothing overflows", async ({ page }) => {
+  await mockApi(page, "full", "photo", STATUS_TRIP);
+  await page.goto(`/trips/${live.id}/setup`);
+  const tile = page.getByRole("button", { name: /^Companion/ });
+  await expect(tile).toContainText("Can't read the trip site");
+  await expect(tile.locator(".state-pill")).toHaveText("Can't read trip");
+  await expectFits(page, "trip page with a Companion tile that needs attention");
+  await tile.click();
+  const dialog = page.getByRole("dialog", { name: "Companion" });
+  const wrong = dialog.locator(".v2-companion-status-row").nth(2);
+  await expect(wrong).toContainText("Connected to the trip: Needs attention");
+  await expect(wrong).toContainText("If it is still like this in an hour, let us know.");
+  await expect(dialog.locator(".v2-companion-status-row").nth(1)).toContainText("In your chats: Unknown");
+  await expectFits(page, "Companion panel with a status that needs attention");
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), "Companion panel scrolls sideways with a wrong status").toBe(true);
 });
 
 test("a Telegram-scoped session at 375 px: one banner, Locked tiles, and still nothing overflows", async ({ page }) => {
