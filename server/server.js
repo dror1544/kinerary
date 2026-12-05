@@ -1937,12 +1937,16 @@ app.put('/api/auth/photo-location', authRequired, (req, res) => {
   if (typeof share !== 'boolean') return res.status(400).json({ error: 'invalid_share' });
   db.prepare('UPDATE users SET share_photo_location = ? WHERE username = ?').run(share ? 1 : 0, req.user.username);
   if (!share) {
-    for (const row of db.prepare('SELECT id, filename FROM photos WHERE username = ?').all(req.user.username)) {
+    for (const row of db.prepare('SELECT id, filename, source_ref FROM photos WHERE username = ?').all(req.user.username)) {
       try {
         const file = path.join(UPLOADS_DIR, row.filename);
         const original = fs.readFileSync(file);
         const kept = stripJpegLocation(original);
-        if (kept.stripped && kept.bytes.length !== original.length) fs.writeFileSync(file, kept.bytes);
+        if (kept.stripped && kept.bytes.length !== original.length) {
+          fs.writeFileSync(file, kept.bytes); // in place: a web-chat photo's file is also the chat's, and the chat's copy loses its position with it
+          const chatId = typeof row.source_ref === 'string' && row.source_ref.startsWith('web:') ? row.source_ref.slice(4) : null;
+          if (chatId) db.prepare('UPDATE chat_attachments SET size = ? WHERE id = ?').run(kept.bytes.length, chatId);
+        }
       } catch { /* a file that is gone or unreadable is left */ }
     }
     db.prepare("UPDATE photos SET lat = NULL, lng = NULL, place = NULL, place_source = NULL, exif_checked_at = COALESCE(exif_checked_at, datetime('now')) WHERE username = ?").run(req.user.username);
@@ -2377,10 +2381,31 @@ function nearestStopTo(point) {
   }
   return best && best.km <= WEB_PHOTO_NEAREST_STOP_KM ? best.id : null;
 }
+// ONE copy of a photo attached in the web chat (owner's request, 2026-12-05). The chat keeps the file at DATA_DIR/chat-attachments/<id>;
+// the album's entry is a second NAME for that same file (a hard link in UPLOADS_DIR), so the bytes are on disk once and both routes
+// keep their own rules: the album serves `uploads/<name>` with its signed links, the chat serves `chat-attachments/<id>` by the message's
+// audience. Because they are two names for one file, deleting one never touches the other, and the disk gives the bytes back when the
+// last name goes: the album's delete unlinks its name, the chat sweep unlinks the other. Nothing here may REPLACE either name with a new
+// file (a rename or a rewrite through a temporary file would quietly make two copies again): a change to the bytes is made in place.
+// A volume that cannot link (another device, a share that forbids it) gets a copy instead, and says so in the log.
+function linkOrCopyPhoto(source, destination, bytes) {
+  try {
+    fs.linkSync(source, destination);
+    return 'linked';
+  } catch (error) {
+    if (error && error.code === 'EEXIST') throw error;
+    console.error(`chat_photo.link_failed: ${error && error.code ? error.code : 'unknown'}; a separate copy was written`);
+    fs.writeFileSync(destination, bytes, { flag: 'wx' });
+    return 'copied';
+  }
+}
+// Whether a photo of this member's will reach the album when its message is sent: the same gate savePhotosFromWebChat applies first.
+// The file leaves the chat alone only when its message is sent, and its position is cut then, from the ORIGINAL bytes (the day and the
+// hash are read before the cut, as the album's own upload does, so the same image is one photo whichever door it came through).
+const webChatPhotosReachAlbum = (username) => featureOn('chat_photos_to_album') && journey.tripSettings().group_photo_autosave === true
+  && Boolean(db.prepare('SELECT 1 FROM users WHERE username = ? AND removed_at IS NULL').get(username));
 function savePhotosFromWebChat({ username, text, addressed, createdAt, files, location }) {
-  if (!featureOn('chat_photos_to_album')) return;
-  if (journey.tripSettings().group_photo_autosave !== true) return;
-  if (!db.prepare('SELECT 1 FROM users WHERE username = ? AND removed_at IS NULL').get(username)) return;
+  if (!webChatPhotosReachAlbum(username)) return;
   const caption = !addressed && text ? (textRules.cleanText(text, { kind: 'multiline', max: 500 }) || '') : '';
   const sentMs = Number.isFinite(Date.parse(createdAt)) ? Date.parse(createdAt) : Date.now();
   const sentAt = new Date(sentMs).toISOString();
@@ -2395,18 +2420,25 @@ function savePhotosFromWebChat({ username, text, addressed, createdAt, files, lo
       if (!extension) continue;
       let meta = readPhotoMeta(bytes);
       const shares = sharesPhotoLocation(username);
-      if (!shares) { const kept = withoutPhotoLocation(bytes, meta); bytes = kept.bytes; meta = kept.meta; }
+      let rewrite = false;
+      if (!shares) { const kept = withoutPhotoLocation(bytes, meta); rewrite = kept.bytes !== bytes; bytes = kept.bytes; meta = kept.meta; }
       if (photoWithSameBytes(meta.sha256, username)) continue; // the companion, a retry or another chat already put this very image in the album
       // The photo's own GPS beats the point the member shared with the message, which beats the day.
       // The photo's own point (its EXIF data) is its location. Only when it has none, the member's current location sent with the message stands in for it (owner's decision, 2026-12-03). Never served as coordinates, only as a town name.
       const where = location && Number.isFinite(location.lat) && Number.isFinite(location.lng) ? { lat: location.lat, lng: location.lng } : null;
-  const own = Number.isFinite(meta.lat) ? { lat: meta.lat, lng: meta.lng } : (shares ? where : null);
+      const own = Number.isFinite(meta.lat) ? { lat: meta.lat, lng: meta.lng } : (shares ? where : null);
       const phase = stopForPhoto({ ...(own || {}), takenDay: plausibleDay(meta.takenDay), fallbackMs: sentMs });
       const filename = `${Date.now()}-${Math.random().toString(36).slice(2)}${extension}`;
       const filePath = path.join(UPLOADS_DIR, filename);
       const originalName = `chat-photo${extension}`;
       const id = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-      fs.writeFileSync(filePath, bytes, { flag: 'wx' });
+      // The member chose, after uploading and before sending, to keep photo places private: the shared file loses its position IN PLACE
+      // (the chat's own bytes change with it, which is the point) before the album gets a name for it.
+      if (rewrite) {
+        fs.writeFileSync(file.path, bytes);
+        db.prepare('UPDATE chat_attachments SET size = ? WHERE id = ?').run(bytes.length, file.id);
+      }
+      linkOrCopyPhoto(file.path, filePath, bytes);
       try {
         db.transaction(() => {
           db.prepare('INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source, source_ref, lat, lng, taken_at, content_sha256, exif_checked_at, place_source) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
@@ -2414,7 +2446,7 @@ function savePhotosFromWebChat({ username, text, addressed, createdAt, files, lo
           photoLibrary.enqueueUpload(id, phase);
         })();
       } catch (error) {
-        try { fs.unlinkSync(filePath); } catch {}
+        try { fs.unlinkSync(filePath); } catch {} // the album's name only: the chat's own file is never removed here
         throw error;
       }
       first = false;
