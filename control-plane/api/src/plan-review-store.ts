@@ -332,6 +332,7 @@ export async function runPendingPlanReviews(
         destination: trip.destination,
         documentText: trip.documentText,
         runner: deps.runner,
+        tripId: trip.tripId,
       });
       const written = await savePlanReview(db, trip.tripId, review, trip.config);
       reviewed += 1;

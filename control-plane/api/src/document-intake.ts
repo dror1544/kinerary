@@ -154,6 +154,7 @@ async function lookAt(
     bytes: input.bytes,
     mime: input.mime,
     ...(input.filename ? { filename: input.filename } : {}),
+    tripId: ctx.tripId,
   });
   // Reason only: a failure's detail can quote what the model saw.
   ctx.log?.(structuredLog(result.ok ? "info" : "warn", "document.vision_read", {
@@ -415,6 +416,7 @@ export async function extractRegisteredDocument(
     documentText: doc.text,
     outstanding: DOCUMENT_ANSWERABLE_QUESTION_IDS,
     language: ctx.language,
+    tripId: ctx.tripId,
     ...(ctx.timeoutMs ? { timeoutMs: ctx.timeoutMs } : {}),
   });
   if (!result.ok) {

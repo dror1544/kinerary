@@ -127,6 +127,151 @@ describe("the owner dashboard pages", () => {
     expect(screen.getByRole("cell", { name: "4" })).toBeInTheDocument();
   });
 
+  it("cost: totals and rows for a group, an unpriced group is `unknown` and never $0, and a trip row narrows the report to that trip", async () => {
+    const measures = { okCalls: 0, fallbackCalls: 0, totalTokens: 0, noTokenCalls: 0 };
+    const usage = {
+      by: "service", range: { from: "2026-12-01", to: "2026-12-04" }, filters: { trip: null, user: null, service: null }, truncated: false,
+      unpricedModels: [{ provider: "claude", model: "model-b", calls: 3 }], firstRecordedAt: "2026-12-01T10:00:00Z",
+      totals: { ...measures, calls: 12, inputTokens: 4500, outputTokens: 900, costUsd: "1.250000", unpricedCalls: 3 },
+      rows: [
+        { ...measures, key: "relay.interpret", label: null, calls: 9, inputTokens: 4000, outputTokens: 800, costUsd: "1.250000", unpricedCalls: 0 },
+        { ...measures, key: "relay.vision", label: null, calls: 3, inputTokens: 500, outputTokens: 100, costUsd: null, unpricedCalls: 3 },
+      ],
+    };
+    const tripReport = {
+      ...usage, by: "trip",
+      rows: [
+        { ...measures, key: "trip_abcdefgh1", label: "alsace-2026", calls: 12, inputTokens: 4500, outputTokens: 900, costUsd: "1.250000", unpricedCalls: 3 },
+        { ...measures, key: null, label: null, calls: 2, inputTokens: 0, outputTokens: 0, costUsd: null, unpricedCalls: 2 },
+      ],
+    };
+    const calls = stub((_m, url) => {
+      if (url === "/v1/owner/session") return json(SESSION);
+      if (url.startsWith("/v1/owner/usage?")) return json(new URL(url, "https://x.test").searchParams.get("by") === "trip" ? tripReport : usage);
+      if (url === "/v1/owner/prices") return json({ prices: [{ provider: "claude", model: "model-a", effectiveFrom: "2026-12-01T00:00:00Z", inputUsdPerMillion: "3.000000", outputUsdPerMillion: "15.000000", setBy: "operator:cli" }] });
+      return json({}, 404);
+    });
+    renderAt("/owner/cost");
+    const dl = await screen.findByLabelText("Totals");
+    expect(within(dl).getByText("12")).toBeInTheDocument();
+    expect(within(dl).getByText(/\$1\.25/)).toBeInTheDocument();
+    expect(within(dl).getByText(/\+ 3 not priced/)).toBeInTheDocument();
+    expect(screen.getByText(/claude\/model-b \(3\)/)).toBeInTheDocument();
+    // The group whose calls could not be priced reads "unknown", and no cell says $0.
+    const visionRow = screen.getByText("relay.vision").closest("tr")!;
+    expect(within(visionRow).getAllByRole("cell").at(-1)).toHaveTextContent("unknown");
+    expect(screen.queryByText(/\$0\.00/)).not.toBeInTheDocument();
+    expect(await screen.findByText("claude/model-a")).toBeInTheDocument();
+    // Narrow to a trip: tab, click the trip's name, and the next request carries it.
+    fireEvent.click(screen.getByRole("tab", { name: "By trip" }));
+    expect(await screen.findByText("unattributed trip")).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "alsace-2026" }));
+    await waitFor(() => expect(calls.some((call) => call.url.includes("trip=trip_abcdefgh1"))).toBe(true));
+    expect(await screen.findByText(/Inside/)).toBeInTheDocument();
+    // Every request on this page is a read.
+    expect(calls.every((call) => call.method === "GET")).toBe(true);
+  });
+
+  it("cost: the price form posts a dated price with the CSRF header, then reloads the list and the report; a refusal is shown in words", async () => {
+    document.cookie = "kit_owner_csrf=csrf-price; Path=/";
+    let prices: Array<Record<string, unknown>> = [];
+    let usageCalls = 0;
+    const calls = stub((method, url, requestBody) => {
+      if (url === "/v1/owner/session") return json(SESSION);
+      if (url.startsWith("/v1/owner/usage?")) {
+        usageCalls += 1;
+        return json({
+          by: "service", range: { from: "2026-12-01", to: "2026-12-04" }, filters: { trip: null, user: null, service: null }, truncated: false, unpricedModels: [], firstRecordedAt: "2026-12-01T10:00:00Z",
+          totals: { calls: 0, okCalls: 0, fallbackCalls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, noTokenCalls: 0, costUsd: null, unpricedCalls: 0 }, rows: [],
+        });
+      }
+      if (url === "/v1/owner/prices" && method === "GET") return json({ prices });
+      if (url === "/v1/owner/prices" && method === "POST") {
+        const body = requestBody ?? {};
+        if (body.model === "taken") return json({ error: "PRICE_EXISTS" }, 409);
+        prices = [{ provider: body.provider, model: body.model, effectiveFrom: "2026-12-05T00:00:00Z", inputUsdPerMillion: "3.000000", outputUsdPerMillion: "15.000000", setBy: "owner:ownr_1" }];
+        return json({ price: prices[0] }, 201);
+      }
+      return json({}, 404);
+    });
+    renderAt("/owner/cost");
+    await screen.findByLabelText("Totals");
+    const form = screen.getByRole("form", { name: "Set a price" });
+    const fill = (label: RegExp, value: string) => fireEvent.change(within(form).getByLabelText(label), { target: { value } });
+    fill(/provider/i, "claude"); fill(/^model/i, "model-z"); fill(/^input/i, "3"); fill(/^output/i, "15"); fill(/starts on/i, "2099-06-01");
+    const usageBefore = usageCalls;
+    fireEvent.click(within(form).getByRole("button", { name: "Add price" }));
+    expect(await screen.findByText(/Price added: claude\/model-z/)).toBeInTheDocument();
+    const post = calls.find((call) => call.method === "POST")!;
+    expect(post.url).toBe("/v1/owner/prices");
+    expect(post.body).toEqual({ provider: "claude", model: "model-z", input: "3", output: "15", from: "2099-06-01" });
+    expect(post.headers.get("x-csrf-token")).toBe("csrf-price");
+    expect(await screen.findByText("claude/model-z")).toBeInTheDocument();
+    await waitFor(() => expect(usageCalls).toBeGreaterThan(usageBefore));
+    fill(/^model/i, "taken"); fill(/^input/i, "1"); fill(/^output/i, "1");
+    fireEvent.click(within(form).getByRole("button", { name: "Add price" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/already starts at that instant/i);
+    // A price cannot start in the past: the picker's minimum is today, and today (or earlier) sends NO date, which the API reads as now.
+    const today = new Date().toISOString().slice(0, 10);
+    expect(within(form).getByLabelText(/starts on/i)).toHaveAttribute("min", today);
+    fill(/^model/i, "model-y"); fill(/starts on/i, today);
+    fireEvent.click(within(form).getByRole("button", { name: "Add price" }));
+    await waitFor(() => expect(calls.filter((call) => call.method === "POST")).toHaveLength(3));
+    expect(calls.filter((call) => call.method === "POST")[2]!.body).toEqual({ provider: "claude", model: "model-y", input: "1", output: "1" });
+    fill(/^model/i, "model-x"); fill(/^input/i, "1"); fill(/^output/i, "1"); fill(/starts on/i, "2020-01-01");
+    fireEvent.click(within(form).getByRole("button", { name: "Add price" }));
+    // An earlier day is refused by the form itself: nothing is sent.
+    expect((within(form).getByLabelText(/starts on/i) as HTMLInputElement).validity.rangeUnderflow).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(calls.filter((call) => call.method === "POST")).toHaveLength(3);
+  });
+
+  it("cost: dollars come from the exact decimal string, not a float, so a huge or tiny total is not rounded wrongly", async () => {
+    const measures = { okCalls: 0, fallbackCalls: 0, totalTokens: 0, noTokenCalls: 0, calls: 1, inputTokens: 1, outputTokens: 1, unpricedCalls: 0 };
+    stub((_m, url) => {
+      if (url === "/v1/owner/session") return json(SESSION);
+      if (url.startsWith("/v1/owner/usage?")) {
+        return json({
+          by: "service", range: { from: "2026-12-01", to: "2026-12-04" }, filters: { trip: null, user: null, service: null }, truncated: false, unpricedModels: [], firstRecordedAt: "2026-12-01T10:00:00Z",
+          totals: { ...measures, calls: 4, costUsd: "123456789012345678.129999" },
+          rows: [
+            { ...measures, key: "a", label: null, costUsd: "0.016000000000000000" },
+            { ...measures, key: "b", label: null, costUsd: "162.664999" },
+            { ...measures, key: "c", label: null, costUsd: "0.000040" },
+            { ...measures, key: "d", label: null, costUsd: "1234.505" },
+          ],
+        });
+      }
+      if (url === "/v1/owner/prices") return json({ prices: [] });
+      return json({}, 404);
+    });
+    renderAt("/owner/cost");
+    expect(await screen.findByLabelText("Totals")).toHaveTextContent("$123,456,789,012,345,678.13");
+    const cellOf = (key: string) => within(screen.getByText(key).closest("tr")!).getAllByRole("cell").at(-1)!;
+    expect(cellOf("a")).toHaveTextContent(/^\$0\.016$/);
+    expect(cellOf("b")).toHaveTextContent(/^\$162\.66$/);
+    expect(cellOf("c")).toHaveTextContent(/^<\$0\.0001$/); // a real cost too small for four places is never shown as $0.00
+    expect(cellOf("d")).toHaveTextContent(/^\$1,234\.51$/);
+  });
+
+  it("cost: an empty ledger says nothing has been recorded and how it is switched on, instead of showing a quiet zero", async () => {
+    stub((_m, url) => {
+      if (url === "/v1/owner/session") return json(SESSION);
+      if (url.startsWith("/v1/owner/usage?")) {
+        return json({
+          by: "service", range: { from: "2026-12-01", to: "2026-12-04" }, filters: { trip: null, user: null, service: null }, truncated: false, unpricedModels: [], firstRecordedAt: null,
+          totals: { calls: 0, okCalls: 0, fallbackCalls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, noTokenCalls: 0, costUsd: null, unpricedCalls: 0 }, rows: [],
+        });
+      }
+      if (url === "/v1/owner/prices") return json({ prices: [] });
+      return json({}, 404);
+    });
+    renderAt("/owner/cost");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Nothing has been recorded yet/);
+    expect(screen.getByLabelText("Totals")).toHaveTextContent("unknown");
+    expect(await screen.findByText(/No prices set/)).toBeInTheDocument();
+  });
+
   it("API keys: a new key is shown once with a warning, is not in the list afterwards, and revoking sends the CSRF header", async () => {
     document.cookie = "kit_owner_csrf=csrf-token-value; Path=/";
     let keys: Array<Record<string, unknown>> = [];

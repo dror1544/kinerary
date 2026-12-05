@@ -681,6 +681,7 @@ export async function applyDecision(
           outstanding: [question.id],
           language: session.view.language,
           onScreen: question.id,
+          tripId: session.view.tripId,
         });
         if (!reviewed.ok) {
           await deps.telegram.sendMessage({
@@ -3736,6 +3737,8 @@ async function runInterpretPath(
       language,
       onScreen,
       messageIds,
+      // For the owner's cost ledger only: which trip this reading is for.
+      ...(session.ok ? { tripId: session.view.tripId } : {}),
       heldLists: held,
       // A change waits for their yes or no: the reader is told what it would do, so "no, it stays 17 May" - which
       // restates the HELD value and so changes nothing against it - comes back as the operation that cancels it (#666).
@@ -5132,6 +5135,7 @@ async function settleBoundary(
     language: view.language,
     captured: args.captured,
     pendingConfirmation: screen.pendingConfirmation,
+    tripId: view.tripId,
   });
   if (!read.ok) {
     log(structuredLog("warn", "interview.boundary_read_failed", {

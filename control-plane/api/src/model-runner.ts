@@ -165,6 +165,11 @@ export interface StructuredModelRequest<T> {
    * indistinguishable from a real one.
    */
   attachments?: readonly ModelAttachment[];
+  /**
+   * Who the call is for, for the owner's cost ledger (usage-ledger.ts) and nothing else: no runner reads it, and it is never part
+   * of a prompt. Ids only. Absent means the call site did not have one at hand, and the ledger shows the call as unattributed.
+   */
+  attribution?: { tripId?: string; userId?: string };
 }
 
 export interface StructuredModelRunner {
