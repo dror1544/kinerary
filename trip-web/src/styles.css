@@ -1772,6 +1772,23 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .chat-attach { display: grid; place-items: center; flex: none; width: 40px; height: 40px; border: 1.5px solid var(--kit-line); border-radius: 50%; color: var(--chat-deep); background: transparent; cursor: pointer; }
 .video-layout .chat-attach:disabled { opacity: .45; cursor: default; }
 .video-layout .chat-attach:focus-visible, .video-layout .chat-chip-x:focus-visible, .video-layout .chat-file:focus-visible, .video-layout .chat-loc-switch:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
+/* Dictation (voice.ts): the language tag (עב / EN) and the microphone beside the text; red while listening. */
+.video-layout .chat-voice { display: inline-flex; align-items: center; flex: none; gap: 4px; }
+.video-layout .chat-voice-lang { flex: none; min-inline-size: 32px; min-block-size: 28px; padding: 0 6px; border: 1px solid var(--kit-line); border-radius: 999px; color: var(--chat-deep); background: transparent; font-size: 11px; font-weight: 800; letter-spacing: .04em; cursor: pointer; }
+.video-layout .chat-voice-gear { display: grid; place-items: center; flex: none; inline-size: 28px; block-size: 28px; padding: 0; border: 0; border-radius: 50%; color: var(--kit-ink-soft); background: transparent; cursor: pointer; }
+.video-layout .chat-voice-gear[aria-expanded="true"] { color: var(--chat-deep); background: rgba(14, 143, 134, .12); }
+.video-layout .chat-voice-settings { display: flex; flex-direction: column; gap: 4px; margin-block-start: 8px; padding: 8px 10px; border: 1px solid var(--kit-line); border-radius: 12px; font-size: 12px; font-weight: 700; color: var(--kit-ink); }
+.video-layout .chat-voice-settings label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.video-layout .chat-voice-settings select { min-block-size: 32px; max-inline-size: 100%; padding: 0 8px; border: 1px solid var(--kit-line); border-radius: 8px; color: var(--kit-ink); background: var(--kit-paper); font-size: 14px; }
+.video-layout .chat-voice-settings small { color: var(--kit-ink-soft); font-size: 11px; font-weight: 600; }
+.video-layout .chat-mic { display: grid; place-items: center; flex: none; width: 40px; height: 40px; border: 1.5px solid var(--kit-line); border-radius: 50%; color: var(--chat-deep); background: transparent; cursor: pointer; }
+.video-layout .chat-mic:disabled { opacity: .45; cursor: default; }
+.video-layout .chat-mic.is-listening { border-color: transparent; color: #fff; background: #d6451b; animation: chat-mic-pulse 1.4s ease-in-out infinite; }
+@keyframes chat-mic-pulse { 50% { box-shadow: 0 0 0 6px rgba(214, 69, 27, .22); } }
+@media (prefers-reduced-motion: reduce) { .video-layout .chat-mic.is-listening { animation: none; } }
+.video-layout .chat-mic:focus-visible, .video-layout .chat-voice-lang:focus-visible, .video-layout .chat-voice-gear:focus-visible, .video-layout .chat-voice-settings select:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
+.video-layout .chat-voice-note { margin: 6px 0 0; color: var(--kit-ink-soft); font-size: 12px; font-weight: 700; }
+.video-layout .chat-sr { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .video-layout .chat-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; padding: 0; list-style: none; }
 .video-layout .chat-chip { display: inline-flex; align-items: center; gap: 6px; max-inline-size: 100%; min-block-size: 30px; padding-block: 3px; padding-inline: 10px 4px; border-radius: 999px; color: var(--kit-ink); background: rgba(14, 143, 134, .1); font-size: 12px; font-weight: 700; }
 .video-layout .chat-chip.is-failed { color: #b42318; background: rgba(180, 35, 24, .08); }
