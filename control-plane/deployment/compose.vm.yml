@@ -74,6 +74,8 @@ services:
   api:
     <<: *api-image
     environment:
+      # Owner dashboard S2 (docs/specs/sprint-10/x-owner-dashboard.md): "1" records each model call in model_usage_events.
+      USAGE_LEDGER_ENABLED: ${USAGE_LEDGER_ENABLED:-}
       CONTROL_PLANE_ARCHITECTURE_PROFILE: /run/config/architecture.json
       # Optional: the operator-notices chat (a group the bot sits in). Read only when the
       # architecture profile's signup.operator_notices_chat_id_secret_ref names it, e.g.
@@ -371,6 +373,8 @@ services:
     command: ["node", "dist/relay/server.js"]
     network_mode: host
     environment:
+      # Owner dashboard S2 (docs/specs/sprint-10/x-owner-dashboard.md): "1" records each model call in model_usage_events.
+      USAGE_LEDGER_ENABLED: ${USAGE_LEDGER_ENABLED:-}
       CONTROL_PLANE_ARCHITECTURE_PROFILE: /run/config/architecture.json
       # Optional: the operator-notices chat the relay stays SILENT in (a group the bot sits in). Read only when the
       # architecture profile's signup.operator_notices_chat_id_secret_ref names it, e.g.
