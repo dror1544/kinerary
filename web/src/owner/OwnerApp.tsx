@@ -324,8 +324,19 @@ const count = (value: number) => value.toLocaleString("en-US");
 /** Dollars, or the word "unknown". A null cost is never shown as $0: nothing could be priced, which is not the same as free. */
 function money(cost: string | null): string {
   if (cost === null) return "unknown";
-  const value = Number(cost);
-  return `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: value < 1 ? 4 : 2 })}`;
+  // Formatted from the exact decimal string the API sends, never through a float: a total past 2^53 cents would otherwise read as a
+  // different number. Two decimals (four under a dollar), rounded half up on the digits themselves.
+  const match = /^(-?)(\d+)(?:\.(\d*))?$/.exec(cost);
+  if (!match) return "unknown";
+  const [, sign = "", whole = "0", fraction = ""] = match;
+  const places = BigInt(whole) === 0n ? 4 : 2;
+  const scaled = BigInt(whole + fraction.slice(0, places).padEnd(places, "0")) + ((fraction[places] ?? "0") >= "5" ? 1n : 0n);
+  if (scaled === 0n && /[1-9]/.test(whole + fraction)) return "<$0.0001";
+  const digits = scaled.toString().padStart(places + 1, "0");
+  const integer = digits.slice(0, -places).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  // Under a dollar the trailing zeros of the four places go, but never below two: $0.016, $0.50.
+  const decimals = digits.slice(-places).replace(/0+$/, "").padEnd(2, "0");
+  return `${sign === "-" && scaled !== 0n ? "-" : ""}$${integer}.${decimals}`;
 }
 
 function costCell(measures: Pick<OwnerUsageMeasures, "costUsd" | "unpricedCalls">) {
@@ -439,8 +450,14 @@ function PriceForm() {
   const [from, setFrom] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState<string | null>(null);
+  const today = day(new Date());
   const save = useMutation({
-    mutationFn: () => ownerApi.setPrice({ provider: provider.trim(), model: model.trim(), input: input.trim(), output: output.trim(), ...(from ? { from } : {}) }),
+    // A price starts now unless the day picked is a LATER day (00:00 UTC of it): a price may not start in the past, because it would
+    // reprice calls already recorded, so today or an earlier day (which the picker's `min` already prevents) sends no date at all.
+    mutationFn: () => ownerApi.setPrice({
+      provider: provider.trim(), model: model.trim(), input: input.trim(), output: output.trim(),
+      ...(from && from > today ? { from } : {}),
+    }),
     onSuccess: (result) => {
       setSaved(`${result.price.provider}/${result.price.model} from ${stamp(result.price.effectiveFrom)}`);
       setError(null); setModel(""); setInput(""); setOutput(""); setFrom("");
@@ -456,7 +473,7 @@ function PriceForm() {
       <label>Model<input required maxLength={100} value={model} onChange={(event) => setModel(event.target.value)} /></label>
       <label>Input, $ per million tokens<input required inputMode="decimal" value={input} onChange={(event) => setInput(event.target.value)} /></label>
       <label>Output, $ per million tokens<input required inputMode="decimal" value={output} onChange={(event) => setOutput(event.target.value)} /></label>
-      <label>Starts on (empty means now)<input type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label>
+      <label>Starts on (empty or today means now; not earlier)<input type="date" min={today} value={from} onChange={(event) => setFrom(event.target.value)} /></label>
       {error && <Notice>{error}</Notice>}
       {saved && <p role="status">Price added: {saved}.</p>}
       <button className="button wide" disabled={save.isPending}>Add price</button>

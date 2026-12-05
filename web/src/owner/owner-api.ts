@@ -93,6 +93,7 @@ export function describeOwnerError(error: unknown): string {
     case "INVALID_MODEL": return "The model id has a character that is not allowed (no spaces).";
     case "INVALID_PRICE": return "Prices are plain non-negative decimals with at most six places, in dollars per million tokens.";
     case "PRICE_EXISTS": return "A price for that model already starts at that instant. Pick a later start date.";
+    case "PRICE_IN_PAST": return "A price cannot start in the past: it would change what calls already recorded cost. Pick today or a later day.";
     case "INSUFFICIENT_SCOPE": return "This session cannot change prices.";
     case "ORIGIN_INVALID": case "CSRF_INVALID": return "The page was out of date. Reload it and try again.";
     default: return "The request could not be completed.";

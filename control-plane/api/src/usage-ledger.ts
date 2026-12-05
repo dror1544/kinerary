@@ -89,21 +89,48 @@ const matching = (re: RegExp, value: unknown): string | null => (typeof value ==
  * Writes one row. A value that does not fit the column's shape becomes NULL rather than failing the row (a trip id typed wrongly
  * must not lose the call's cost); `sourceKey` makes a repeat a no-op. Returns whether a row was written.
  */
-export async function recordUsageEvent(db: Pick<pg.Pool, "query">, event: UsageEvent): Promise<boolean> {
-  const result = await db.query(
-    `INSERT INTO control_plane.model_usage_events
+/** A ledger write waits at most this long for a lock on the table and runs at most this long. */
+export const USAGE_WRITE_TIMEOUT_MS = 2000;
+/** Writes in flight at once, and writes waiting for their turn. Beyond both, a write is dropped and counted. */
+export const USAGE_WRITE_CONCURRENCY = 2;
+export const USAGE_WRITE_MAX_PENDING = 100;
+
+type LedgerDb = Pick<pg.Pool, "query"> & Partial<Pick<pg.Pool, "connect">>;
+
+export async function recordUsageEvent(db: LedgerDb, event: UsageEvent, options: { timeoutMs?: number } = {}): Promise<boolean> {
+  const sql = `INSERT INTO control_plane.model_usage_events
        (id, occurred_at, trip_id, user_id, service, provider, model, input_tokens, output_tokens, cached_tokens, total_tokens,
         latency_ms, outcome, used_fallback, source_key)
      VALUES ($1, COALESCE($2, now()), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-     ON CONFLICT (source_key) DO NOTHING`,
-    [
-      `usg_${randomBytes(12).toString("hex")}`, event.occurredAt ?? null,
-      matching(TRIP_ID, event.tripId), matching(USER_ID, event.userId), event.service,
-      matching(PROVIDER, event.provider), matching(MODEL, event.model),
-      count(event.inputTokens), count(event.outputTokens), count(event.cachedTokens), count(event.totalTokens),
-      count(event.latencyMs), event.outcome, event.usedFallback === true, event.sourceKey ?? null,
-    ],
-  );
+     ON CONFLICT (source_key) DO NOTHING`;
+  const values = [
+    `usg_${randomBytes(12).toString("hex")}`, event.occurredAt ?? null,
+    matching(TRIP_ID, event.tripId), matching(USER_ID, event.userId), event.service,
+    matching(PROVIDER, event.provider), matching(MODEL, event.model),
+    count(event.inputTokens), count(event.outputTokens), count(event.cachedTokens), count(event.totalTokens),
+    count(event.latencyMs), event.outcome, event.usedFallback === true, event.sourceKey ?? null,
+  ];
+  // On a pool, in a transaction of its own with a lock and a statement timeout: a lock someone else holds on the ledger (a migration,
+  // a manual LOCK) ends this write after `timeoutMs` and returns its connection instead of holding it, so the relay's own queries,
+  // which share this pool, are not starved behind a table nobody can write.
+  if (db.connect) {
+    const ms = Math.max(50, Math.floor(options.timeoutMs ?? USAGE_WRITE_TIMEOUT_MS));
+    const client = await db.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`SET LOCAL lock_timeout = '${ms}ms'`);
+      await client.query(`SET LOCAL statement_timeout = '${ms}ms'`);
+      const result = await client.query(sql, values);
+      await client.query("COMMIT");
+      return (result.rowCount ?? 0) > 0;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+  const result = await db.query(sql, values);
   return (result.rowCount ?? 0) > 0;
 }
 
@@ -125,20 +152,46 @@ function sqlstateOf(error: unknown): string | undefined {
   return typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? code : undefined;
 }
 
-export function databaseUsageLedger(db: Pick<pg.Pool, "query">, log: (line: string) => void = () => {}): UsageLedger {
-  const pending = new Set<Promise<void>>();
+/**
+ * The ledger over a database. A call's answer never waits for it, and it never holds more than USAGE_WRITE_CONCURRENCY connections of
+ * the pool it shares with the relay: writes beyond that queue (at most USAGE_WRITE_MAX_PENDING in all), and a write that does not fit
+ * is DROPPED and counted, with one `usage_ledger.dropped` line carrying the count when the queue next empties. A cost row lost in a
+ * database that cannot take it is the lesser harm; the relay's other queries starved behind it is the greater.
+ */
+export function databaseUsageLedger(db: LedgerDb, log: (line: string) => void = () => {}, options: { timeoutMs?: number } = {}): UsageLedger {
+  const queue: UsageEvent[] = [];
+  let running = 0;
+  let dropped = 0;
+  let idle: Array<() => void> = [];
+  const say = (event: string, fields: Record<string, unknown>) => {
+    try { log(structuredLog("warn", event, fields)); } catch { /* logging is never the reason a call fails */ }
+  };
+  const pump = (): void => {
+    while (running < USAGE_WRITE_CONCURRENCY && queue.length > 0) {
+      const event = queue.shift()!;
+      running += 1;
+      void recordUsageEvent(db, event, options).then(() => undefined, (error: unknown) => {
+        say("usage_ledger.write_failed", { ...(sqlstateOf(error) ? { sqlstate: sqlstateOf(error) } : {}) });
+      }).finally(() => {
+        running -= 1;
+        pump();
+        if (running === 0 && queue.length === 0) {
+          if (dropped > 0) { say("usage_ledger.dropped", { count: dropped, effect: "those calls have no ledger row" }); dropped = 0; }
+          const waiting = idle;
+          idle = [];
+          for (const resolve of waiting) resolve();
+        }
+      });
+    }
+  };
   return {
     record(event) {
-      const write = recordUsageEvent(db, event).then(() => undefined, (error: unknown) => {
-        try {
-          log(structuredLog("warn", "usage_ledger.write_failed", { ...(sqlstateOf(error) ? { sqlstate: sqlstateOf(error) } : {}) }));
-        } catch { /* logging is never the reason a call fails */ }
-      });
-      pending.add(write);
-      void write.finally(() => pending.delete(write));
+      if (running + queue.length >= USAGE_WRITE_MAX_PENDING) { dropped += 1; return; }
+      queue.push(event);
+      pump();
     },
-    async flush() {
-      while (pending.size > 0) await Promise.all([...pending]);
+    flush() {
+      return running === 0 && queue.length === 0 ? Promise.resolve() : new Promise<void>((resolve) => { idle.push(resolve); });
     },
   };
 }
@@ -148,7 +201,7 @@ export function databaseUsageLedger(db: Pick<pg.Pool, "query">, log: (line: stri
  * that forgot the variable gets a line saying recording is off, not a silent empty page.
  */
 export function usageLedgerFromEnv(
-  env: NodeJS.ProcessEnv, db: Pick<pg.Pool, "query"> | undefined, log: (line: string) => void, process_: string,
+  env: NodeJS.ProcessEnv, db: LedgerDb | undefined, log: (line: string) => void, process_: string,
 ): UsageLedger | undefined {
   const setting = usageLedgerSetting(env);
   if (setting.unrecognized) {
@@ -216,12 +269,40 @@ export interface PriceRow {
 
 export type PriceInput =
   | { ok: true; provider: string; model: string; input: string; output: string; effectiveFrom: Date }
-  | { ok: false; error: "INVALID_PROVIDER" | "INVALID_MODEL" | "INVALID_PRICE" | "INVALID_DATE" };
+  | { ok: false; error: "INVALID_PROVIDER" | "INVALID_MODEL" | "INVALID_PRICE" | "INVALID_DATE" | "PRICE_IN_PAST" };
 
 /** A price is a plain non-negative decimal with at most six places and at most eight before the point (what the column holds). */
 const PRICE = /^[0-9]{1,8}(\.[0-9]{1,6})?$/;
 
-export function parsePriceInput(raw: { provider?: unknown; model?: unknown; input?: unknown; output?: unknown; from?: unknown }, now: Date): PriceInput {
+/** A price may start this long before "now" (clock difference between a caller and this server) and still count as now. */
+export const PRICE_PAST_SLACK_MS = 60_000;
+const PRICE_YEARS = { min: 2000, max: 2100 } as const;
+
+/**
+ * A strict UTC day or instant (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM[:SS]Z`) that is real: a day or hour that does not exist is refused, not
+ * rolled over (2026-02-30), and only years 2000 to 2100 are accepted, so no year the database driver would store in local time (a year
+ * before 1900 comes back minutes off) can reach a row.
+ */
+function parsePriceDate(value: unknown): Date | null {
+  if (typeof value !== "string") return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2}))?Z)?$/.exec(value);
+  if (!m) return null;
+  const [year, month, day, hour, minute, second] = [m[1], m[2], m[3], m[4] ?? "0", m[5] ?? "0", m[6] ?? "0"].map(Number) as [number, number, number, number, number, number];
+  if (year < PRICE_YEARS.min || year > PRICE_YEARS.max) return null;
+  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  const same = date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+    && date.getUTCHours() === hour && date.getUTCMinutes() === minute && date.getUTCSeconds() === second;
+  return same ? date : null;
+}
+
+/**
+ * A price starts NOW unless a later `from` is given. A start in the past is refused (PRICE_IN_PAST) unless `allowPast` is set, because
+ * cost is computed at read time from the price in force at each call's own time: a price dated before calls already recorded reprices
+ * them. Only the operator's `--backdate` sets `allowPast`.
+ */
+export function parsePriceInput(
+  raw: { provider?: unknown; model?: unknown; input?: unknown; output?: unknown; from?: unknown }, now: Date, options: { allowPast?: boolean } = {},
+): PriceInput {
   const provider = matching(PROVIDER, raw.provider);
   if (!provider) return { ok: false, error: "INVALID_PROVIDER" };
   const model = matching(MODEL, raw.model);
@@ -229,8 +310,9 @@ export function parsePriceInput(raw: { provider?: unknown; model?: unknown; inpu
   if (typeof raw.input !== "string" || !PRICE.test(raw.input) || typeof raw.output !== "string" || !PRICE.test(raw.output)) return { ok: false, error: "INVALID_PRICE" };
   let effectiveFrom = now;
   if (raw.from !== undefined && raw.from !== "") {
-    const parsed = typeof raw.from === "string" && /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2})?Z)?$/.test(raw.from) ? new Date(raw.from.length === 10 ? `${raw.from}T00:00:00Z` : raw.from) : null;
-    if (!parsed || Number.isNaN(parsed.getTime())) return { ok: false, error: "INVALID_DATE" };
+    const parsed = parsePriceDate(raw.from);
+    if (!parsed) return { ok: false, error: "INVALID_DATE" };
+    if (!options.allowPast && parsed.getTime() < now.getTime() - PRICE_PAST_SLACK_MS) return { ok: false, error: "PRICE_IN_PAST" };
     effectiveFrom = parsed;
   }
   return { ok: true, provider, model, input: raw.input, output: raw.output, effectiveFrom };

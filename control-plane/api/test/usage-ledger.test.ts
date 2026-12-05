@@ -9,7 +9,7 @@ import type { RunnerResult, StructuredModelRequest, StructuredModelRunner } from
 import { isSwitchableRunner, switchableRunner } from "../src/model-task-settings.js";
 import { parseUsageQuery } from "../src/owner-usage-queries.js";
 import {
-  parsePriceInput, serviceForTask, usageLedgerFromEnv, usageLedgerSetting, withUsageLedger, type UsageEvent, type UsageLedger,
+  databaseUsageLedger, parsePriceInput, recordUsageEvent, serviceForTask, usageLedgerFromEnv, usageLedgerSetting, withUsageLedger, type UsageEvent, type UsageLedger,
 } from "../src/usage-ledger.js";
 
 function memoryLedger(): UsageLedger & { events: UsageEvent[] } {
@@ -162,11 +162,12 @@ describe("mapping and parsing", () => {
 
   test("a price: a plain decimal in dollars per million, a provider and model of the ledger's own shape, an optional strict date", () => {
     const now = new Date("2026-12-10T00:00:00Z");
-    const good = parsePriceInput({ provider: "claude", model: "model-1", input: "3", output: "15.5", from: "2026-12-01" }, now);
+    const good = parsePriceInput({ provider: "claude", model: "model-1", input: "3", output: "15.5", from: "2026-12-11" }, now);
     assert.ok(good.ok);
-    if (good.ok) assert.equal(good.effectiveFrom.toISOString(), "2026-12-01T00:00:00.000Z");
+    if (good.ok) assert.equal(good.effectiveFrom.toISOString(), "2026-12-11T00:00:00.000Z");
     const free = parsePriceInput({ provider: "openrouter", model: "vendor/free:free", input: "0", output: "0" }, now);
     assert.ok(free.ok, "zero is a real price");
+    if (free.ok) assert.equal(free.effectiveFrom.toISOString(), now.toISOString(), "no date means now");
     const code = (raw: Parameters<typeof parsePriceInput>[0]) => { const r = parsePriceInput(raw, now); return r.ok ? "ok" : r.error; };
     assert.equal(code({ provider: "Claude", model: "m", input: "1", output: "1" }), "INVALID_PROVIDER");
     assert.equal(code({ provider: "claude", model: "has space", input: "1", output: "1" }), "INVALID_MODEL");
@@ -174,5 +175,71 @@ describe("mapping and parsing", () => {
     assert.equal(code({ provider: "claude", model: "m", input: "1e3", output: "1" }), "INVALID_PRICE");
     assert.equal(code({ provider: "claude", model: "m", input: "1", output: "" }), "INVALID_PRICE");
     assert.equal(code({ provider: "claude", model: "m", input: "1", output: "1", from: "yesterday" }), "INVALID_DATE");
+  });
+
+  test("a price date is a real calendar day or instant in 2000-2100: 2026-02-30 and an hour 25 are refused, not rolled over, and a year the driver would store in local-time drift is refused", () => {
+    const now = new Date("2026-12-10T00:00:00Z");
+    const code = (from: unknown) => { const r = parsePriceInput({ provider: "claude", model: "m", input: "1", output: "1", from }, now); return r.ok ? "ok" : r.error; };
+    for (const from of ["2026-02-30", "2027-13-01", "2027-00-10", "2027-01-01T25:00Z", "2027-01-01T10:61Z", "0000-01-01", "0050-06-01", "1999-12-31", "2101-01-01", "9999-12-31", 20261211]) {
+      assert.equal(code(from), "INVALID_DATE", String(from));
+    }
+    assert.equal(code("2027-02-28"), "ok");
+    assert.equal(code("2028-02-29"), "ok", "a real leap day");
+    assert.equal(code("2027-02-29"), "INVALID_DATE", "not a leap year");
+    assert.equal(code("2027-06-01T10:30:15Z"), "ok");
+  });
+
+  test("a price may not start in the past (it would rewrite what calls already recorded cost): PRICE_IN_PAST, a minute of clock slack, and an explicit allowPast for the operator's --backdate", () => {
+    const now = new Date("2026-12-10T12:00:00Z");
+    const code = (from: string | undefined, options?: { allowPast?: boolean }) => {
+      const r = parsePriceInput({ provider: "claude", model: "m", input: "1", output: "1", ...(from ? { from } : {}) }, now, options);
+      return r.ok ? "ok" : r.error;
+    };
+    assert.equal(code("2026-12-09"), "PRICE_IN_PAST");
+    assert.equal(code("2026-12-10"), "PRICE_IN_PAST", "00:00 today is already past");
+    assert.equal(code("2026-12-10T11:58:00Z"), "PRICE_IN_PAST");
+    assert.equal(code("2026-12-10T11:59:30Z"), "ok", "within the minute of slack");
+    assert.equal(code("2026-12-11"), "ok");
+    assert.equal(code(undefined), "ok", "absent means now");
+    assert.equal(code("2026-12-09", { allowPast: true }), "ok");
+    assert.equal(code("1999-01-01", { allowPast: true }), "INVALID_DATE", "allowPast does not widen the year range");
+  });
+
+  test("recording runs in a short transaction with its own lock and statement timeouts, on a client of its own", async () => {
+    const statements: string[] = [];
+    const client = { query: async (text: string) => { statements.push(text.replace(/\s+/g, " ").trim().slice(0, 40)); return { rowCount: 1, rows: [] }; }, release: () => { statements.push("release"); } };
+    const db = { query: async () => { throw new Error("must not use the pool directly"); }, connect: async () => client } as never;
+    assert.equal(await recordUsageEvent(db, { service: "relay.interpret", outcome: "ok" }, { timeoutMs: 1500 }), true);
+    assert.deepEqual(statements.slice(0, 3), ["BEGIN", "SET LOCAL lock_timeout = '1500ms'", "SET LOCAL statement_timeout = '1500ms'"]);
+    assert.match(statements[3]!, /^INSERT INTO control_plane\.model_usage_ev/);
+    assert.deepEqual(statements.slice(4), ["COMMIT", "release"]);
+  });
+
+  test("the ledger runs at most two writes at once, queues up to 100, drops the rest and says how many in ONE line when it drains", async () => {
+    let inFlight = 0; let peak = 0; let started = 0;
+    const waiting: Array<() => void> = [];
+    const client = {
+      query: async (text: string) => {
+        if (text.startsWith("INSERT")) {
+          started += 1; inFlight += 1; peak = Math.max(peak, inFlight);
+          await new Promise<void>((resolve) => waiting.push(resolve));
+          inFlight -= 1;
+        }
+        return { rowCount: 1, rows: [] };
+      },
+      release: () => {},
+    };
+    const lines: string[] = [];
+    const ledger = databaseUsageLedger({ query: async () => ({ rowCount: 1, rows: [] }), connect: async () => client } as never, (line) => lines.push(line));
+    for (let i = 0; i < 150; i += 1) ledger.record({ service: "relay.interpret", outcome: "ok" });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(peak, 2, "two connections at most");
+    assert.deepEqual(lines, [], "nothing is said until the burst is over");
+    while (waiting.length || inFlight) { waiting.splice(0).forEach((resolve) => resolve()); await new Promise((resolve) => setImmediate(resolve)); }
+    await ledger.flush();
+    assert.equal(started, 100, "the 100 that fit were written; the other 50 were dropped");
+    const dropped = lines.filter((line) => line.includes("usage_ledger.dropped"));
+    assert.equal(dropped.length, 1);
+    assert.match(dropped[0]!, /"count":50/);
   });
 });

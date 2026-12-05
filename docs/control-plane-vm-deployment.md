@@ -1464,6 +1464,14 @@ never message text.
    The same is available as `POST /v1/owner/prices` (an `act` key, or the owner's session with its CSRF token; a `read` key
    is refused 403) with a body of `provider`, `model`, `input`, `output` (decimal strings) and an optional `from` date. It only
    ever adds a row: the same instant twice is a 409 and changes nothing. The Cost page has a form for it.
+   **A price cannot start in the past** (the route answers 400 `PRICE_IN_PAST` for a `from` earlier than now, with a minute of
+   clock slack; no `from` means now): cost is computed from the price in force at each call's own time, so a backdated price would
+   reprice calls already recorded. The operator command refuses the same, and only `price-set ... --backdate` does it on purpose
+   (it prints `BACKDATED` and the audit row says so). Dates are real days in 2000 to 2100.
+   **The ledger cannot starve the relay.** Its writes share the relay's database pool, so they run at most two at a time, each in
+   a transaction with a 2-second lock and statement timeout, queue up to 100, and drop what does not fit; one
+   `usage_ledger.dropped` line with the count is logged when the queue empties, and `usage_ledger.write_failed` carries the
+   SQLSTATE of a write that timed out. A dropped call has no ledger row, so a total can be low after such a line.
 
 A successful sign-in ends that owner's other sessions. Five wrong attempts lock an account for 15 minutes, and each client address has its own budget of 20 sign-in requests a minute
 (without `public_api.trust_proxy`, every client behind the portal shares the proxy's address, and so one budget; the api therefore

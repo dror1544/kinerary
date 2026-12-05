@@ -51,6 +51,12 @@ const U1 = id("user");
 const U2 = id("user");
 const SLUG1 = `usage-one-${suffix}`;
 
+function parseOk(raw: Record<string, unknown>) {
+  const parsed = parseUsageQuery({ by: "service", ...raw }, new Date());
+  assert.ok(parsed.ok);
+  return parsed.ok ? parsed.query : (undefined as never);
+}
+
 function app() {
   const deps: OwnerDependencies = { db: pool, origin: ORIGIN, host: HOST, secureCookies: true, sessionTtlSeconds: 3600, log: () => {} };
   const built = buildApp(profile, { owner: deps });
@@ -71,6 +77,10 @@ function run(args: string[]): Promise<{ code: number | null; out: string; err: s
 }
 
 const at = (iso: string) => new Date(iso);
+const inDays = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
+const FUTURE_1 = inDays(2);
+const FUTURE_2 = inDays(5);
+const PAST = inDays(-3);
 const D = (day: string) => new Date(`${day}T12:00:00Z`);
 
 /** The fixture the AC-4 test reads: a mid-range price change, an unpriced model, a priced-zero model, no trip, no user, no model. */
@@ -78,7 +88,7 @@ async function seedLedger(): Promise<void> {
   await pool.query("DELETE FROM control_plane.model_usage_events");
   await pool.query("DELETE FROM control_plane.model_prices");
   const price = async (provider: string, model: string, from: string, input: string, output: string) => {
-    const parsed = parsePriceInput({ provider, model, input, output, from }, new Date());
+    const parsed = parsePriceInput({ provider, model, input, output, from }, new Date(), { allowPast: true });
     assert.ok(parsed.ok);
     if (parsed.ok) assert.equal(await insertPrice(pool, parsed, "test"), true);
   };
@@ -152,6 +162,34 @@ describe("owner dashboard S2: usage ledger", { skip: skip ? "no CONTROL_PLANE_TE
       assert.equal(lines.length, 1);
       assert.match(lines[0]!, /42P01/);
       assert.doesNotMatch(lines[0]!, /hunter2|db\.internal/);
+    });
+
+    test("a lock on the ledger does not starve the pool it shares: an unrelated query still answers at once, the writes time out with their SQLSTATE, and the overflow is dropped and counted once", async () => {
+      await pool.query("DELETE FROM control_plane.model_usage_events");
+      const lines: string[] = [];
+      const ledger = databaseUsageLedger(pool, (line) => lines.push(line), { timeoutMs: 400 });
+      const locker = await pool.connect();
+      try {
+        await locker.query("BEGIN");
+        await locker.query("LOCK TABLE control_plane.model_usage_events IN ACCESS EXCLUSIVE MODE");
+        for (let i = 0; i < 150; i += 1) ledger.record({ service: "relay.interpret", outcome: "ok", provider: "claude", model: "m" });
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const started = Date.now();
+        const unrelated = await pool.query("SELECT 1 AS one");
+        assert.equal(unrelated.rows[0].one, 1);
+        assert.ok(Date.now() - started < 500, `an unrelated query answered in ${Date.now() - started} ms`);
+        // Only the ledger's two connections and the locker's are in use: there are free ones in the pool.
+        assert.ok(pool.totalCount - pool.idleCount <= 3, `${pool.totalCount - pool.idleCount} connections busy`);
+        await new Promise((resolve) => setTimeout(resolve, 700));
+        assert.ok(lines.some((line) => line.includes("usage_ledger.write_failed") && (line.includes("55P03") || line.includes("57014"))), "a write that waited out its lock timeout is logged with its timeout SQLSTATE (lock_not_available or query_canceled)");
+      } finally {
+        await locker.query("ROLLBACK").catch(() => {});
+        locker.release();
+      }
+      await ledger.flush();
+      const dropped = lines.filter((line) => line.includes("usage_ledger.dropped"));
+      assert.equal(dropped.length, 1, "one line for the whole burst");
+      assert.match(dropped[0]!, /"count":50/);
     });
 
     test("the database refuses what is not a row of the ledger's shape: free-text service, unknown outcome, a bad trip id", async () => {
@@ -330,7 +368,7 @@ describe("owner dashboard S2: usage ledger", { skip: skip ? "no CONTROL_PLANE_TE
 
     describe("POST /v1/owner/prices", () => {
       const jsonType = { "content-type": "application/json" };
-      const body = (model: string, extra: Record<string, unknown> = {}) => ({ provider: "claude", model, input: "3", output: "15", from: "2026-12-01", ...extra });
+      const body = (model: string, extra: Record<string, unknown> = {}) => ({ provider: "claude", model, input: "3", output: "15", from: FUTURE_1, ...extra });
       const post = (payload: unknown, headers: Record<string, string> = {}, host: Record<string, string> = onHost()) =>
         app().inject({ method: "POST", url: "/v1/owner/prices", headers: { ...host, ...jsonType, ...headers }, payload: payload as never });
       const count = async (model: string) => (await pool.query("SELECT count(*)::int AS n FROM control_plane.model_prices WHERE model = $1", [model])).rows[0].n as number;
@@ -350,7 +388,7 @@ describe("owner dashboard S2: usage ledger", { skip: skip ? "no CONTROL_PLANE_TE
         const row = (response.json() as { price: { provider: string; model: string; effectiveFrom: string; inputUsdPerMillion: string; outputUsdPerMillion: string; setBy: string } }).price;
         assert.equal(row.provider, "claude");
         assert.equal(row.model, "post-act");
-        assert.equal(row.effectiveFrom, "2026-12-01T00:00:00.000Z");
+        assert.equal(row.effectiveFrom, `${FUTURE_1}T00:00:00.000Z`);
         assert.equal(Number(row.inputUsdPerMillion), 3);
         assert.equal(Number(row.outputUsdPerMillion), 15);
         assert.equal(row.setBy, `owner:${ownerId}`);
@@ -358,7 +396,9 @@ describe("owner dashboard S2: usage ledger", { skip: skip ? "no CONTROL_PLANE_TE
         const audit = await pool.query("SELECT evidence FROM control_plane.audit_events WHERE action = 'owner.price_set' AND actor_ref = $1 AND target_ref = 'claude/post-act'", [`owner:${ownerId}`]);
         assert.equal(audit.rowCount, 1);
         assert.equal(audit.rows[0].evidence.via, "key");
-        assert.equal(audit.rows[0].evidence.effectiveFrom, "2026-12-01T00:00:00.000Z");
+        assert.equal(audit.rows[0].evidence.effectiveFrom, `${FUTURE_1}T00:00:00.000Z`);
+        assert.equal(audit.rows[0].evidence.inputUsdPerMillion, "3", "the audit row records the prices, not only the date");
+        assert.equal(audit.rows[0].evidence.outputUsdPerMillion, "15");
         assert.equal(JSON.stringify(audit.rows[0].evidence).includes(actKey), false);
       });
 
@@ -423,13 +463,42 @@ describe("owner dashboard S2: usage ledger", { skip: skip ? "no CONTROL_PLANE_TE
         assert.equal(await count("post-bad"), 0);
       });
 
+      test("a price may not start in the past: 400 PRICE_IN_PAST, nothing is written, and calls already recorded keep their cost (live total unchanged)", async () => {
+        await seedLedger();
+        const before = (await usageReport(pool, parseOk({ from: "2026-11-30", to: "2026-12-10" }))).totals;
+        for (const from of [PAST, inDays(-1), inDays(-30), new Date(Date.now() - 3_600_000).toISOString().slice(0, 19) + "Z"]) {
+          const response = await post(body("model-a", { from, input: "9999", output: "9999" }), bearer(actKey));
+          assert.equal(response.statusCode, 400, from);
+          assert.deepEqual(response.json(), { error: "PRICE_IN_PAST" });
+        }
+        assert.equal(await count("post-backdate"), 0);
+        assert.equal((await pool.query("SELECT count(*)::int AS n FROM control_plane.model_prices WHERE input_usd_per_million = 9999")).rows[0].n, 0);
+        const after = (await usageReport(pool, parseOk({ from: "2026-11-30", to: "2026-12-10" }))).totals;
+        assert.deepEqual(after, before, "the report is exactly what it was");
+        // The session path has no way round it either.
+        assert.equal((await post(body("post-backdate", { from: PAST }), { cookie: sessionCookie, "x-csrf-token": csrf })).statusCode, 400);
+        // And the moment now is allowed: an absent date and today's own date as an instant a few seconds ago.
+        assert.equal((await post(body("post-now", { from: undefined }), bearer(actKey))).statusCode, 201);
+        const seconds = new Date(Date.now() - 20_000).toISOString().slice(0, 19) + "Z";
+        assert.equal((await post(body("post-slack", { from: seconds }), bearer(actKey))).statusCode, 201, "inside the clock slack");
+      });
+
+      test("a date that does not exist or is out of range is 400 INVALID_DATE (2026-02-30, 0000-01-01 is not stored 54 seconds off), even though they parse", async () => {
+        for (const from of ["2026-02-30", "2027-13-01", "0000-01-01", "1999-12-31", "2101-01-01", "9999-12-31", "2027-01-01T25:00Z"]) {
+          const response = await post(body("post-baddate", { from }), bearer(actKey));
+          assert.equal(response.statusCode, 400, from);
+          assert.deepEqual(response.json(), { error: "INVALID_DATE" }, from);
+        }
+        assert.equal(await count("post-baddate"), 0);
+      });
+
       test("insert-only: a second price at the same instant is 409 and leaves the first unchanged; a later one adds a row, and the earlier row keeps its price", async () => {
         assert.equal((await post(body("post-twice"), bearer(actKey))).statusCode, 201);
         const again = await post(body("post-twice", { input: "99", output: "99" }), bearer(actKey));
         assert.equal(again.statusCode, 409);
         assert.deepEqual(again.json(), { error: "PRICE_EXISTS" });
         assert.equal((await pool.query("SELECT input_usd_per_million::text AS i FROM control_plane.model_prices WHERE model='post-twice'")).rows[0].i, "3.000000");
-        assert.equal((await post(body("post-twice", { input: "4", output: "20", from: "2026-12-05" }), bearer(actKey))).statusCode, 201);
+        assert.equal((await post(body("post-twice", { input: "4", output: "20", from: FUTURE_2 }), bearer(actKey))).statusCode, 201);
         const rows = (await pool.query("SELECT input_usd_per_million::text AS i FROM control_plane.model_prices WHERE model='post-twice' ORDER BY effective_from")).rows.map((r) => r.i);
         assert.deepEqual(rows, ["3.000000", "4.000000"]);
       });
@@ -450,17 +519,39 @@ describe("owner dashboard S2: usage ledger", { skip: skip ? "no CONTROL_PLANE_TE
     beforeEach(async () => { await pool.query("DELETE FROM control_plane.model_prices"); });
 
     test("price-set adds a dated row, price-list shows it, a second at the same instant is refused, and the change is audited", async () => {
-      const first = await run(["price-set", "--provider", "claude", "--model", "model-z", "--input", "3", "--output", "15", "--from", "2026-12-01"]);
+      const first = await run(["price-set", "--provider", "claude", "--model", "model-z", "--input", "3", "--output", "15", "--from", FUTURE_1]);
       assert.equal(first.code, 0, first.err);
       const listed = await run(["price-list"]);
-      assert.match(listed.out, /claude\/model-z\s+input 3\.000000\s+output 15\.000000\s+from 2026-12-01T00:00:00\.000Z\s+by operator:cli/);
-      const again = await run(["price-set", "--provider", "claude", "--model", "model-z", "--input", "9", "--output", "9", "--from", "2026-12-01"]);
+      assert.match(listed.out, new RegExp(`claude/model-z\\s+input 3\\.000000\\s+output 15\\.000000\\s+from ${FUTURE_1}T00:00:00\\.000Z\\s+by operator:cli`));
+      const again = await run(["price-set", "--provider", "claude", "--model", "model-z", "--input", "9", "--output", "9", "--from", FUTURE_1]);
       assert.equal(again.code, 1);
       assert.equal((await pool.query("SELECT input_usd_per_million::text AS i FROM control_plane.model_prices WHERE model='model-z'")).rows[0].i, "3.000000", "an existing price is never changed");
-      const later = await run(["price-set", "--provider", "claude", "--model", "model-z", "--input", "4", "--output", "20", "--from", "2026-12-05"]);
+      const later = await run(["price-set", "--provider", "claude", "--model", "model-z", "--input", "4", "--output", "20", "--from", FUTURE_2]);
       assert.equal(later.code, 0, later.err);
       assert.equal((await pool.query("SELECT count(*)::int AS n FROM control_plane.model_prices WHERE model='model-z'")).rows[0].n, 2);
       assert.ok((await pool.query("SELECT 1 FROM control_plane.audit_events WHERE action='owner.price_set' AND actor_ref='operator:cli' AND target_ref='claude/model-z'")).rowCount);
+    });
+
+    test("price-set refuses a start in the past unless --backdate is given; with it, it says BACKDATED and the audit row records the prices and the flag", async () => {
+      const args = ["price-set", "--provider", "claude", "--model", "model-back", "--input", "3", "--output", "15", "--from", PAST];
+      const refused = await run(args);
+      assert.equal(refused.code, 2);
+      assert.match(refused.err, /PRICE_IN_PAST/);
+      assert.match(refused.err, /--backdate/);
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM control_plane.model_prices WHERE model='model-back'")).rows[0].n, 0);
+      const allowed = await run([...args, "--backdate"]);
+      assert.equal(allowed.code, 0, allowed.err);
+      assert.match(allowed.out, /BACKDATED/);
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM control_plane.model_prices WHERE model='model-back'")).rows[0].n, 1);
+      const evidence = (await pool.query("SELECT evidence FROM control_plane.audit_events WHERE action='owner.price_set' AND target_ref='claude/model-back'")).rows[0].evidence;
+      assert.deepEqual(evidence, { effectiveFrom: `${PAST}T00:00:00.000Z`, inputUsdPerMillion: "3", outputUsdPerMillion: "15", backdated: true });
+      // --backdate between other flags does not swallow the next argument.
+      const middle = await run(["price-set", "--provider", "claude", "--backdate", "--model", "model-back2", "--input", "1", "--output", "2", "--from", PAST]);
+      assert.equal(middle.code, 0, middle.err);
+      // Not past: no notice, and the flag changes nothing.
+      const future = await run(["price-set", "--provider", "claude", "--model", "model-fwd", "--input", "1", "--output", "1", "--from", FUTURE_1, "--backdate"]);
+      assert.equal(future.code, 0, future.err);
+      assert.doesNotMatch(future.out, /BACKDATED/);
     });
 
     test("what is not a price is refused before the database is touched; with none set the list says cost is unknown", async () => {

@@ -198,19 +198,60 @@ describe("the owner dashboard pages", () => {
     await screen.findByLabelText("Totals");
     const form = screen.getByRole("form", { name: "Set a price" });
     const fill = (label: RegExp, value: string) => fireEvent.change(within(form).getByLabelText(label), { target: { value } });
-    fill(/provider/i, "claude"); fill(/^model/i, "model-z"); fill(/^input/i, "3"); fill(/^output/i, "15"); fill(/starts on/i, "2026-12-05");
+    fill(/provider/i, "claude"); fill(/^model/i, "model-z"); fill(/^input/i, "3"); fill(/^output/i, "15"); fill(/starts on/i, "2099-06-01");
     const usageBefore = usageCalls;
     fireEvent.click(within(form).getByRole("button", { name: "Add price" }));
     expect(await screen.findByText(/Price added: claude\/model-z/)).toBeInTheDocument();
     const post = calls.find((call) => call.method === "POST")!;
     expect(post.url).toBe("/v1/owner/prices");
-    expect(post.body).toEqual({ provider: "claude", model: "model-z", input: "3", output: "15", from: "2026-12-05" });
+    expect(post.body).toEqual({ provider: "claude", model: "model-z", input: "3", output: "15", from: "2099-06-01" });
     expect(post.headers.get("x-csrf-token")).toBe("csrf-price");
     expect(await screen.findByText("claude/model-z")).toBeInTheDocument();
     await waitFor(() => expect(usageCalls).toBeGreaterThan(usageBefore));
     fill(/^model/i, "taken"); fill(/^input/i, "1"); fill(/^output/i, "1");
     fireEvent.click(within(form).getByRole("button", { name: "Add price" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(/already starts at that instant/i);
+    // A price cannot start in the past: the picker's minimum is today, and today (or earlier) sends NO date, which the API reads as now.
+    const today = new Date().toISOString().slice(0, 10);
+    expect(within(form).getByLabelText(/starts on/i)).toHaveAttribute("min", today);
+    fill(/^model/i, "model-y"); fill(/starts on/i, today);
+    fireEvent.click(within(form).getByRole("button", { name: "Add price" }));
+    await waitFor(() => expect(calls.filter((call) => call.method === "POST")).toHaveLength(3));
+    expect(calls.filter((call) => call.method === "POST")[2]!.body).toEqual({ provider: "claude", model: "model-y", input: "1", output: "1" });
+    fill(/^model/i, "model-x"); fill(/^input/i, "1"); fill(/^output/i, "1"); fill(/starts on/i, "2020-01-01");
+    fireEvent.click(within(form).getByRole("button", { name: "Add price" }));
+    // An earlier day is refused by the form itself: nothing is sent.
+    expect((within(form).getByLabelText(/starts on/i) as HTMLInputElement).validity.rangeUnderflow).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(calls.filter((call) => call.method === "POST")).toHaveLength(3);
+  });
+
+  it("cost: dollars come from the exact decimal string, not a float, so a huge or tiny total is not rounded wrongly", async () => {
+    const measures = { okCalls: 0, fallbackCalls: 0, totalTokens: 0, noTokenCalls: 0, calls: 1, inputTokens: 1, outputTokens: 1, unpricedCalls: 0 };
+    stub((_m, url) => {
+      if (url === "/v1/owner/session") return json(SESSION);
+      if (url.startsWith("/v1/owner/usage?")) {
+        return json({
+          by: "service", range: { from: "2026-12-01", to: "2026-12-04" }, filters: { trip: null, user: null, service: null }, truncated: false, unpricedModels: [], firstRecordedAt: "2026-12-01T10:00:00Z",
+          totals: { ...measures, calls: 4, costUsd: "123456789012345678.129999" },
+          rows: [
+            { ...measures, key: "a", label: null, costUsd: "0.016000000000000000" },
+            { ...measures, key: "b", label: null, costUsd: "162.664999" },
+            { ...measures, key: "c", label: null, costUsd: "0.000040" },
+            { ...measures, key: "d", label: null, costUsd: "1234.505" },
+          ],
+        });
+      }
+      if (url === "/v1/owner/prices") return json({ prices: [] });
+      return json({}, 404);
+    });
+    renderAt("/owner/cost");
+    expect(await screen.findByLabelText("Totals")).toHaveTextContent("$123,456,789,012,345,678.13");
+    const cellOf = (key: string) => within(screen.getByText(key).closest("tr")!).getAllByRole("cell").at(-1)!;
+    expect(cellOf("a")).toHaveTextContent(/^\$0\.016$/);
+    expect(cellOf("b")).toHaveTextContent(/^\$162\.66$/);
+    expect(cellOf("c")).toHaveTextContent(/^<\$0\.0001$/); // a real cost too small for four places is never shown as $0.00
+    expect(cellOf("d")).toHaveTextContent(/^\$1,234\.51$/);
   });
 
   it("cost: an empty ledger says nothing has been recorded and how it is switched on, instead of showing a quiet zero", async () => {

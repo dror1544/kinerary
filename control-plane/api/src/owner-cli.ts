@@ -8,9 +8,11 @@
 //   npm run owner -- set-password --username <name>   the new password is read from STDIN, never from an argument; ends its sessions and keys
 //   npm run owner -- unlock --username <name>    ends a lockout now (five wrong attempts lock an account for 15 minutes)
 //   npm run owner -- reset-2fa --username <name>  lost the authenticator AND every recovery code: enrol again at the next sign-in
-//   npm run owner -- price-set --provider <runner> --model <id> --input <usd> --output <usd> [--from <YYYY-MM-DD>]
-//        dollars per MILLION tokens. A change adds a dated row (default: from now) and never edits an earlier one, so past cost does
-//        not move; a model with no price shows its cost as unknown, not zero. `provider` is the runner kind the ledger records
+//   npm run owner -- price-set --provider <runner> --model <id> --input <usd> --output <usd> [--from <YYYY-MM-DD>] [--backdate]
+//        dollars per MILLION tokens. A change adds a dated row (default: from now) and never edits an earlier one. A price is applied
+//        to every call from its start date on, so a start in the PAST reprices calls already recorded and is refused unless you add
+//        --backdate (the command then says BACKDATED and the audit row records it). A model with no price shows its cost as unknown,
+//        not zero. `provider` is the runner kind the ledger records
 //        (claude, codex, openrouter, hermes).
 //   npm run owner -- price-list                   every price row, newest first per model
 //
@@ -36,7 +38,7 @@ import { pathToFileURL } from "node:url";
 import { loadArchitectureProfile } from "./config.js";
 import { createDatabasePool } from "./database.js";
 import { resolveSecretRef } from "./secrets.js";
-import { insertPrice, listPrices, parsePriceInput } from "./usage-ledger.js";
+import { insertPrice, listPrices, parsePriceInput, PRICE_PAST_SLACK_MS } from "./usage-ledger.js";
 import {
   createOwnerAccount, listOwners, normaliseUsername, OWNER_PASSWORD_MIN_LENGTH, recordOwnerAudit, resetSecondFactor, setOwnerDisabled, setOwnerPassword, unlockOwner,
 } from "./owner-auth.js";
@@ -48,9 +50,12 @@ const USAGE = [
   "       owner disable|enable --username <name>",
   "       owner reset-2fa --username <name>",
   "       owner unlock --username <name>",
-  "       owner price-set --provider <runner> --model <id> --input <usd per million> --output <usd per million> [--from <YYYY-MM-DD>]",
+  "       owner price-set --provider <runner> --model <id> --input <usd per million> --output <usd per million> [--from <YYYY-MM-DD>] [--backdate]",
   "       owner price-list",
 ].join("\n");
+
+/** Flags that take no value (every other flag consumes the next argument). */
+const BOOLEAN_FLAGS: ReadonlySet<string> = new Set(["backdate"]);
 
 function parseFlags(argv: string[]): Map<string, string> {
   const flags = new Map<string, string>();
@@ -59,6 +64,7 @@ function parseFlags(argv: string[]): Map<string, string> {
     if (arg?.startsWith("--")) {
       const eq = arg.indexOf("=");
       if (eq >= 0) flags.set(arg.slice(2, eq), arg.slice(eq + 1));
+      else if (BOOLEAN_FLAGS.has(arg.slice(2))) flags.set(arg.slice(2), "true");
       else { flags.set(arg.slice(2), argv[i + 1] ?? ""); i += 1; }
     }
   }
@@ -106,13 +112,24 @@ export async function runOwnerCli(argv: string[], io: { out: (text: string) => v
   const username = flags.get("username") ?? "";
   const isPriceCommand = command === "price-set" || command === "price-list";
   if (command === "price-set") {
-    const parsed = parsePriceInput({ provider: flags.get("provider"), model: flags.get("model"), input: flags.get("input"), output: flags.get("output"), from: flags.get("from") }, new Date());
-    if (!parsed.ok) { io.err(`refused (${parsed.error}); nothing was changed. Prices are plain decimals (at most six places), dollars per million tokens.\n`); return 2; }
+    const now = new Date();
+    const backdate = flags.get("backdate") === "true";
+    const parsed = parsePriceInput({ provider: flags.get("provider"), model: flags.get("model"), input: flags.get("input"), output: flags.get("output"), from: flags.get("from") }, now, { allowPast: backdate });
+    if (!parsed.ok) {
+      io.err(parsed.error === "PRICE_IN_PAST"
+        ? "refused (PRICE_IN_PAST); nothing was changed. A price that starts in the past reprices every call already recorded since then (cost is computed from the price in force at each call's time). Leave --from out to start now, or add --backdate to do it on purpose.\n"
+        : `refused (${parsed.error}); nothing was changed. Prices are plain decimals (at most six places), dollars per million tokens; --from is a real day (YYYY-MM-DD) in 2000-2100.\n`);
+      return 2;
+    }
+    const backdated = parsed.effectiveFrom.getTime() < now.getTime() - PRICE_PAST_SLACK_MS;
     const pool = createDatabasePool(await resolveDatabaseUrl(flags));
     try {
       if (!(await insertPrice(pool, parsed, "operator:cli"))) { io.err("a price for that provider and model already starts at that instant; nothing was changed. Use a later --from.\n"); return 1; }
-      await recordOwnerAudit(pool, "owner.price_set", { ownerId: null, operator: true }, `${parsed.provider}/${parsed.model}`, { effectiveFrom: parsed.effectiveFrom.toISOString() });
+      await recordOwnerAudit(pool, "owner.price_set", { ownerId: null, operator: true }, `${parsed.provider}/${parsed.model}`, {
+        effectiveFrom: parsed.effectiveFrom.toISOString(), inputUsdPerMillion: parsed.input, outputUsdPerMillion: parsed.output, backdated,
+      });
       io.out(`price set: ${parsed.provider}/${parsed.model} input ${parsed.input} output ${parsed.output} USD per million tokens, from ${parsed.effectiveFrom.toISOString()}.\n`);
+      if (backdated) io.out(`BACKDATED: calls already recorded since ${parsed.effectiveFrom.toISOString()} are now priced at this price, so past cost totals have changed.\n`);
       return 0;
     } finally {
       await pool.end();

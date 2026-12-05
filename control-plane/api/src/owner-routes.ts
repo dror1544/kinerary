@@ -295,7 +295,9 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
     });
 
     // A price is a dated fact and this only ever INSERTS one (usage-ledger.ts `insertPrice`): the same provider, model and instant a
-    // second time is a 409 and changes nothing, and a later `from` adds a row without touching an earlier one. `act` scope: a read key
+    // second time is a 409 and changes nothing, and a later `from` adds a row without touching an earlier one. A `from` in the past is
+    // 400 PRICE_IN_PAST: cost is computed at read time from the price in force at each call's time, so a backdated price would reprice
+    // calls already recorded. Only the operator command can do that, with an explicit `--backdate`. `act` scope: a read key
     // is 403, a session needs its CSRF token. Same validation as the operator command (`parsePriceInput`).
     scope.post("/v1/owner/prices", async (request, reply) => {
       const who = await guard(request, reply, "act", true);
@@ -306,6 +308,7 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
       if (!(await insertPrice(deps.db, parsed, `owner:${who.owner.id}`))) return reply.code(409).send({ error: "PRICE_EXISTS" });
       await audit("owner.price_set", who.owner.id, `${parsed.provider}/${parsed.model}`, {
         via: who.via, ...(who.keyId ? { keyRef: who.keyId } : {}), effectiveFrom: parsed.effectiveFrom.toISOString(),
+        inputUsdPerMillion: parsed.input, outputUsdPerMillion: parsed.output,
       });
       return reply.code(201).send({ price: await findPrice(deps.db, parsed.provider, parsed.model, parsed.effectiveFrom) });
     });
