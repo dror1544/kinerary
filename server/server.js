@@ -2600,8 +2600,24 @@ app.get('/api/photo-senders', organizerSessionOnly, (req, res) => {
       suggested: matches.length === 1 ? matches[0].username : null,
     };
   });
+  // The numbers an organizer has already decided: who each is credited to, and the ones marked "not a member". Their name and number were
+  // erased when they were decided, so a row is told apart by the member and the photos. Listed so a mistake can be seen and fixed.
+  const memberNames = new Set(members.map((m) => m.username));
+  const assigned = held.filter((h) => memberNames.has(h.username)).map((h) => ({
+    id: h.sender_ref,
+    username: h.username,
+    lastSeen: h.last_seen,
+    photoCount: db.prepare('SELECT COUNT(*) AS n FROM photos WHERE sender_ref = ? AND username = ?').get(h.sender_ref, h.username).n,
+    photoIds: db.prepare('SELECT id FROM photos WHERE sender_ref = ? AND username = ? ORDER BY uploaded_at DESC LIMIT 4').all(h.sender_ref, h.username).map((p) => p.id),
+  }));
+  const notMembers = db.prepare('SELECT sender_ref, last_seen FROM whatsapp_senders WHERE ignored = 1 ORDER BY last_seen DESC LIMIT 100').all().map((r) => ({
+    id: r.sender_ref,
+    lastSeen: r.last_seen,
+    photoCount: db.prepare('SELECT COUNT(*) AS n FROM photos WHERE sender_ref = ?').get(r.sender_ref).n,
+    photoIds: db.prepare('SELECT id FROM photos WHERE sender_ref = ? ORDER BY uploaded_at DESC LIMIT 4').all(r.sender_ref).map((p) => p.id),
+  })).filter((r) => r.photoCount > 0);
   res.set('Cache-Control', 'no-store');
-  res.json({ senders, duplicates, members: members.map((m) => ({ username: m.username, name: m.name || null, name_en: m.name_en || null, taken: takenBy.has(m.username) })) });
+  res.json({ senders, duplicates, assigned, notMembers, members: members.map((m) => ({ username: m.username, name: m.name || null, name_en: m.name_en || null, taken: takenBy.has(m.username) })) });
 });
 
 app.post('/api/photo-senders/:ref/assign', organizerSessionOnly, (req, res) => {
@@ -2629,6 +2645,26 @@ app.post('/api/photo-senders/:ref/assign', organizerSessionOnly, (req, res) => {
   // Nothing about the other sender is said: its name and number were erased when it was assigned, and its id is not the caller's to learn here.
   if (outcome === 'already_assigned') return res.status(409).json({ error: 'already_assigned' });
   res.json({ ok: true, recredited });
+});
+
+// Undo an assignment: the number waits for an organizer again, and the photos credited through it to that member go back to the guest, so
+// the next assign moves them on. Another member's photos from the same sender (an organizer's own correction) stay. This is what makes a
+// swap possible (unassign one, move the other, assign the first), because a member can hold only one number at a time.
+app.post('/api/photo-senders/:ref/unassign', organizerSessionOnly, (req, res) => {
+  const ref = req.params.ref;
+  if (!SENDER_REF.test(ref)) return res.status(400).json({ error: 'invalid_sender' });
+  const by = req.user.isAgent ? 'agent' : req.user.username;
+  let returned = 0;
+  let found = true;
+  db.transaction(() => {
+    const current = db.prepare('SELECT username FROM whatsapp_senders WHERE sender_ref = ?').get(ref);
+    if (!current) { found = false; return; }
+    if (!current.username) return;
+    returned = db.prepare('UPDATE photos SET username = ? WHERE sender_ref = ? AND username = ?').run(GUEST_USERNAME, ref, current.username).changes;
+    db.prepare("UPDATE whatsapp_senders SET username = NULL, assigned_by = ?, assigned_at = datetime('now') WHERE sender_ref = ?").run(by, ref);
+  })();
+  if (!found) return res.status(404).json({ error: 'sender_not_found' });
+  res.json({ ok: true, returned });
 });
 
 app.post('/api/photo-senders/:ref/ignore', organizerSessionOnly, (req, res) => {
