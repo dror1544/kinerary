@@ -37,7 +37,7 @@ function row(seq: number, author: string | null, text: string, extra: Partial<Ro
 }
 
 /** server/trip-chat.js, as far as the browser can tell. `rows` is the room; the test edits it and emits a revision. */
-function chatServer(opts: { rows?: Row[]; unread?: number; off?: boolean; switchOff?: boolean; post?: (body: Record<string, unknown>) => Response | Promise<Response> } = {}) {
+function chatServer(opts: { rows?: Row[]; unread?: number; off?: boolean; switchOff?: boolean; features?: Record<string, unknown>; post?: (body: Record<string, unknown>) => Response | Promise<Response> } = {}) {
   const server = {
     rows: opts.rows ?? [], unread: opts.unread ?? 0, off: Boolean(opts.off),
     /** The room's status line as the server serves it (server/trip-chat.js `status`); null is none. */
@@ -47,7 +47,8 @@ function chatServer(opts: { rows?: Row[]; unread?: number; off?: boolean; switch
   };
   const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
     new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
-  const all = stubTripFetch(() => ({ config: opts.switchOff ? config() : config({ web_chat: true }), today: todayContext(dayItems()), items: dayItems() }));
+  const all = stubTripFetch(() => ({ // The composer tests run with dictation switched ON (web_chat_dictation); the switch-off tests pass their own `features`.
+    config: opts.switchOff ? config() : config((opts.features ?? { web_chat: true, web_chat_dictation: true }) as Record<string, boolean>), today: todayContext(dayItems()), items: dayItems() }));
   const base = all.getMockImplementation()!;
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), "http://trip.test");
@@ -1398,5 +1399,110 @@ describe("dictation in the composer (voice.ts): the microphone inside the messag
     expect(log).toHaveAttribute("dir", "ltr");
     fireEvent.click(within(dock()).getByRole("button", { name: "Hide the dictation log" }));
     expect(within(dock()).queryByRole("log", { name: "Dictation log" })).toBeNull();
+  });
+});
+
+describe("dictation is behind its own switch, web_chat_dictation: off, the dock has no microphone, no settings and never touches the speech APIs", () => {
+  /* eslint-disable @typescript-eslint/no-explicit-any */
+  const constructed = { speech: 0, webkit: 0 };
+  class Spy { constructor() { constructed.speech += 1; } start = vi.fn(); stop = vi.fn(); abort = vi.fn(); }
+  class WebkitSpy { constructor() { constructed.webkit += 1; } start = vi.fn(); stop = vi.fn(); abort = vi.fn(); }
+  const getUserMedia = vi.fn(async () => ({}));
+  const getLayoutMap = vi.fn(async () => ({ get: () => undefined }));
+  const dock = () => screen.getByRole("dialog", { name: /^(Trip chat|צ'אט הטיול)$/ });
+  const openDock = async () => { fireEvent.click(await screen.findByRole("button", { name: /^(Trip chat|צ'אט הטיול)/ })); return dock(); };
+  const field = () => within(dock()).getByRole("textbox", { name: /^(Message|הודעה)$/ });
+
+  beforeEach(() => {
+    constructed.speech = 0; constructed.webkit = 0; getUserMedia.mockClear(); getLayoutMap.mockClear(); clearVoiceLog(); localStorage.clear();
+    (window as any).SpeechRecognition = Spy; (window as any).webkitSpeechRecognition = WebkitSpy;
+    Object.defineProperty(navigator, "mediaDevices", { value: { getUserMedia }, configurable: true });
+    Object.defineProperty(navigator, "keyboard", { value: { getLayoutMap }, configurable: true });
+    Object.defineProperty(navigator, "geolocation", { configurable: true, value: { getCurrentPosition: () => {} } });
+  });
+  afterEach(() => {
+    delete (window as any).SpeechRecognition; delete (window as any).webkitSpeechRecognition;
+    Reflect.deleteProperty(navigator, "mediaDevices"); Reflect.deleteProperty(navigator, "keyboard"); Reflect.deleteProperty(navigator, "geolocation");
+  });
+
+  /** What a dock must not show with the switch off, and what the browser must not have been asked, after a whole round of use. */
+  const expectNoDictation = () => {
+    const panel = dock();
+    expect(within(panel).queryByRole("button", { name: /Dictate a message|הכתבת הודעה|Stop dictating|עצירת ההכתבה|Starting the microphone|Stopping dictation/ })).toBeNull();
+    expect(within(panel).queryByRole("button", { name: /^(Chat settings|הגדרות הצ'אט)$/ })).toBeNull();
+    expect(within(panel).queryByRole("region", { name: /^(Chat settings|הגדרות הצ'אט)$/ })).toBeNull();
+    expect(within(panel).queryByRole("log", { name: "Dictation log" })).toBeNull();
+    expect(panel.querySelector(".chat-voice-note, .chat-mic, .chat-settings, .chat-settings-btn")).toBeNull();
+    expect(field()).not.toHaveClass("has-mic");
+    expect(constructed).toEqual({ speech: 0, webkit: 0 });
+    expect(getUserMedia).not.toHaveBeenCalled();
+    expect(getLayoutMap).not.toHaveBeenCalled();
+  };
+
+  it("off (the switch missing): the message line is attach, the box and send; no microphone, gear, language tag, log or hint; the location switch stays in the header", async () => {
+    chatServer({ rows: [], features: { web_chat: true } });
+    renderTrip();
+    await openDock();
+    const row = dock().querySelector(".chat-compose-row")!;
+    expect([...row.children].filter((child) => !(child instanceof HTMLInputElement)).map((child) => child.className.split(" ")[0])).toEqual(["chat-attach", "chat-input-wrap", "chat-send"]);
+    expect([...row.querySelector(".chat-input-wrap")!.children]).toEqual([field()]); // the box alone: no microphone inside it
+    const tools = dock().querySelector(".chat-tools")!;
+    expect(within(tools as HTMLElement).getByRole("switch", { name: "Let the companion use my location" })).toBeInTheDocument();
+    expect(within(tools as HTMLElement).getByRole("switch", { name: "Ask the companion" })).toBeInTheDocument();
+    expect(tools.querySelectorAll("button")).toHaveLength(2); // the location switch and "Ask the companion"; no gear
+    expectNoDictation();
+  });
+
+  it("off: opening, focusing, typing (Hebrew too), sending and closing never construct a recognition object, ask for the microphone or read the keyboard layout, and keep no dictation language", async () => {
+    chatServer({ rows: [], features: { web_chat: true } });
+    renderTrip();
+    await openDock();
+    fireEvent.focus(field());
+    fireEvent.keyDown(field(), { key: "a" });
+    fireEvent.input(field(), { target: { value: "שלום" }, data: "ש", inputType: "insertText" });
+    fireEvent.keyDown(field(), { key: "ש" });
+    expect(field()).toHaveValue("שלום");
+    fireEvent.click(within(dock()).getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(field()).toHaveValue(""));
+    expectNoDictation();
+    fireEvent.click(within(dock()).getByRole("button", { name: "Close chat" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /^(Trip chat|צ'אט הטיול)$/ })).toBeNull());
+    expect(constructed).toEqual({ speech: 0, webkit: 0 });
+    expect(getUserMedia).not.toHaveBeenCalled();
+    expect(getLayoutMap).not.toHaveBeenCalled();
+    expect(Object.keys(localStorage).filter((key) => /voice|dictat/i.test(key))).toEqual([]); // nothing of dictation is kept in the browser
+  });
+
+  it("off: Escape closes the chat at once (there is no settings panel to close first)", async () => {
+    chatServer({ rows: [], features: { web_chat: true } });
+    renderTrip();
+    await openDock();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /^(Trip chat|צ'אט הטיול)$/ })).toBeNull());
+  });
+
+  it.each([
+    ["false", false], ["the string true", "true"], ["the number 1", 1], ["null", null], ["an object", { on: true }], ["absent", undefined],
+  ])("a switch that is %s is off", async (_label, value) => {
+    chatServer({ rows: [], features: value === undefined ? { web_chat: true } : { web_chat: true, web_chat_dictation: value } });
+    renderTrip();
+    await openDock();
+    expectNoDictation();
+  });
+
+  it("a name that is not the switch (a typo, another case) does not turn dictation on", async () => {
+    chatServer({ rows: [], features: { web_chat: true, web_chat_dictations: true, Web_Chat_Dictation: true, dictation: true } });
+    renderTrip();
+    await openDock();
+    expectNoDictation();
+  });
+
+  it("on (the literal true): the microphone and the gear are there, as before", async () => {
+    chatServer({ rows: [], features: { web_chat: true, web_chat_dictation: true } });
+    renderTrip();
+    await openDock();
+    expect(within(dock()).getByRole("button", { name: "Dictate a message" })).toBeInTheDocument();
+    expect(within(dock()).getByRole("button", { name: "Chat settings" })).toBeInTheDocument();
+    expect(field()).toHaveClass("has-mic");
   });
 });
