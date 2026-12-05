@@ -616,6 +616,103 @@ describe("the state line under my own addressed message", () => {
   });
 });
 
+describe("the three dots: the companion is working on a question", () => {
+  const fresh = () => new Date().toISOString();
+  const dots = (root: Element) => root.querySelectorAll(".chat-dots");
+
+  it("my own question, delivered: dots next to 'writing' on my state line, and nowhere else in the thread", async () => {
+    chatServer({ rows: [row(1, "avi", "my question", { relay_state: "delivered", created_at: fresh() })] });
+    renderTrip();
+    await openDock();
+    const line = (await within(dock()).findByText("The companion is writing…")).closest(".chat-state")!;
+    expect(dots(line)).toHaveLength(1);
+    expect(line.querySelector(".chat-dots")!.getAttribute("aria-hidden")).toBe("true");
+    expect(line.querySelectorAll(".chat-dots i")).toHaveLength(3);
+    expect(dock().querySelector(".chat-typing")).toBeNull();
+  });
+
+  it("they sit next to 'checking…' too, once the relay says so", async () => {
+    const server = chatServer({ rows: [row(1, "avi", "my question", { relay_state: "delivered", created_at: fresh() })] });
+    server.status = { key: "checking", seconds_left: 90 };
+    renderTrip();
+    await openDock();
+    const line = (await within(dock()).findByText("Victor is checking…")).closest(".chat-state")!;
+    expect(dots(line)).toHaveLength(1);
+  });
+
+  it("not while the message is only waiting for the companion, nor once it is answered, unanswered or expired: the dots promise work, and there is none", async () => {
+    for (const state of ["pending", "answered", "unanswered", "expired"]) {
+      chatServer({ rows: [row(1, "avi", "my question", { relay_state: state, created_at: fresh() })] });
+      renderTrip();
+      await openDock();
+      await within(dock()).findByText("my question");
+      expect(dots(dock()), state).toHaveLength(0);
+      cleanup();
+    }
+  });
+
+  it("somebody else's question: everyone else sees a typing bubble at the foot of the thread, in the companion's name, and never a message row", async () => {
+    chatServer({ rows: [row(1, "avi", "mine, answered", { relay_state: "answered" }), row(2, "bat", "theirs", { relay_state: "delivered", created_at: fresh() })] });
+    renderTrip();
+    await openDock();
+    await within(dock()).findByText("theirs");
+    const bubble = dock().querySelector(".chat-typing")!;
+    expect(bubble).not.toBeNull();
+    expect(dots(bubble)).toHaveLength(1);
+    expect(bubble.querySelector(".chat-sr")!.textContent).toBe("Victor is writing…");
+    expect(bubble.getAttribute("role")).toBe("status");
+    expect(dock().querySelectorAll(".chat-msg")).toHaveLength(2); // the two rows; the bubble is not one
+    expect(dock().querySelectorAll(".chat-state")).toHaveLength(0); // somebody else's question carries no state line
+    expect(bubble.compareDocumentPosition(dock().querySelector(".chat-list")!) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy(); // after the list
+  });
+
+  it("the asker is not shown the bubble as well: one animation for their own question", async () => {
+    chatServer({ rows: [row(1, "avi", "my question", { relay_state: "delivered", created_at: fresh() })] });
+    renderTrip();
+    await openDock();
+    await within(dock()).findByText("The companion is writing…");
+    expect(dock().querySelector(".chat-typing")).toBeNull();
+  });
+
+  it("they come and go with the live revision: the answer takes them away with no reload", async () => {
+    const server = chatServer({ rows: [row(1, "bat", "theirs", { relay_state: "delivered", created_at: fresh() })] });
+    renderTrip();
+    await openDock();
+    await waitFor(() => expect(dock().querySelector(".chat-typing")).not.toBeNull());
+    server.rows = [row(1, "bat", "theirs", { relay_state: "answered", created_at: fresh(), change_seq: 5 }), row(2, "companion", "Here you go.", { relay_state: "local", created_at: fresh(), change_seq: 6 })];
+    await server.emit(6);
+    await within(dock()).findByText("Here you go.");
+    expect(dock().querySelector(".chat-typing")).toBeNull();
+    expect(dots(dock())).toHaveLength(0);
+  });
+
+  it("the cap, as the page opens: a row left 'delivered' for more than five minutes (a relay that restarted under it) gets its words and no dots, for me and for the room", async () => {
+    const old = new Date(Date.now() - 6 * 60_000).toISOString();
+    chatServer({ rows: [row(1, "avi", "my question", { relay_state: "delivered", created_at: old }), row(2, "bat", "theirs", { relay_state: "delivered", created_at: old })] });
+    renderTrip();
+    await openDock();
+    expect(await within(dock()).findByText("The companion is writing…")).toBeInTheDocument();
+    expect(dots(dock())).toHaveLength(0);
+    expect(dock().querySelector(".chat-typing")).toBeNull();
+  });
+
+  it("in Hebrew the bubble is told in the page's own role noun", async () => {
+    localStorage.setItem("tripLang", "he");
+    chatServer({ rows: [row(2, "bat", "שלהם", { relay_state: "delivered", created_at: fresh() })] });
+    renderTrip();
+    fireEvent.click(await screen.findByRole("button", { name: /^צ'אט הטיול/ }));
+    await screen.findByText("שלהם");
+    expect(screen.getByRole("status", { hidden: true }).querySelector(".chat-sr")!.textContent).toBe("העוזר כותב…");
+  });
+
+  it("the stylesheet: the dots rise in turn, and stand still (all three, dimmed) under prefers-reduced-motion", () => {
+    expect(chatCss).toMatch(/\.video-layout \.chat-dots i\s*\{[^}]*animation:\s*chat-dot 1\.2s/);
+    expect(chatCss).toMatch(/@keyframes chat-dot\s*\{/);
+    expect(chatCss).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.video-layout \.chat-dots i\s*\{\s*animation:\s*none;\s*opacity:\s*\.6/);
+    expect(chatCss).toMatch(/\.video-layout \.chat-dots i:nth-child\(2\)\s*\{\s*animation-delay/);
+  });
+});
+
 describe("deep links open the dock", () => {
   it("#/chat opens it, without scrolling to a message; the address is spent when it closes", async () => {
     chatServer({ rows: many(1, 3) });

@@ -170,6 +170,12 @@ export interface TelegramClient {
   }): Promise<SendResult>;
   sendChatAction(params: { chatId: string; action?: string }): Promise<void>;
   /**
+   * The same call, but says whether Telegram took it, and never throws. The relay's own "typing..." keep-alive (interim.ts) needs to
+   * count failures to stop after a few; `sendChatAction` discards the answer. Optional like `deleteMessage`, so a fake that predates it
+   * is still a TelegramClient (the keep-alive then calls `sendChatAction` and counts only a throw).
+   */
+  sendChatActionChecked?(params: { chatId: string; action?: string }): Promise<boolean>;
+  /**
    * Pins a message. Needs the `can_pin_messages` admin right.
    *
    * Returns whether it worked, and never throws: an unpinned introduction is a
@@ -419,6 +425,11 @@ export class HttpTelegramClient implements TelegramClient {
 
   async sendChatAction(params: { chatId: string; action?: string }): Promise<void> {
     await this.post("sendChatAction", { chat_id: params.chatId, action: params.action ?? "typing" });
+  }
+
+  async sendChatActionChecked(params: { chatId: string; action?: string }): Promise<boolean> {
+    const res = await this.post("sendChatAction", { chat_id: params.chatId, action: params.action ?? "typing" });
+    return res.ok;
   }
 
   async pinChatMessage(params: { chatId: string; messageId: string }): Promise<boolean> {
