@@ -1,18 +1,24 @@
 // Dictation for the trip chat: the browser's own speech-to-text (SpeechRecognition / webkitSpeechRecognition), no server and no
 // extra cost. Two halves, both here so the composer stays small:
 //
-//  * which language to listen in (`useVoiceLang`) — browsers do not expose the OS keyboard's language, so it is inferred, in this order:
-//    what the person last typed or chose with the tag, then (Chrome desktop) the keyboard layout, then the last language remembered in this
-//    browser, then the site's display language, then the browser's;
+//  * which language to listen in (`useVoiceLang`) — the person's own choice in the settings panel (Hebrew or English) wins; on "auto" the
+//    browser does not expose the OS keyboard's language, so it is inferred, in this order: what the person last typed, then (Chrome
+//    desktop) the keyboard layout, then the last language remembered in this browser, then the site's display language, then the browser's;
 //  * the dictation itself (`useDictation`) — continuous with a reconnect while the person means to be listening, interim words shown live
 //    and replaced by the final text, words added after what is already typed, a silence stop, a safety stop, and a send that stops first.
+//    Results a phone delivers more than once (a phrase again at a new index, or cumulatively) are collapsed (`collapseResults`); a
+//    reconnect that is refused or cannot start ends quietly with what was heard kept; the microphone stops when the page is hidden; and
+//    every event of the session is written to the dictation log (voice-log.ts), by name and count, never with what was said.
 //
 // Only Hebrew and English. A recognition session's language is fixed when it starts; the language chosen for a dictation is latched for
 // all of it, reconnects included, and a later change applies from the next start.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { logVoice } from "./voice-log";
 
 export type Lang = "he" | "en";
 export type VoiceLang = Lang;
+/** The member's choice for the dictation language: follow the keyboard (auto), or always Hebrew, or always English. */
+export type LangChoice = "auto" | VoiceLang;
 
 const copy = (lang: Lang, en: string, he: string) => (lang === "he" ? he : en);
 
@@ -45,8 +51,14 @@ export const MAX_INSTANT = 3;
 /** The longest message the chat takes; a text set from code does not pass through the textarea's own `maxLength`. */
 export const MAX_TEXT = 4000;
 
+/** The last language the person typed in (a memory for "auto"); it is not their choice, and an old value here means "auto". */
 export const LANG_KEY = "kinerary.voice.lang";
+/** The person's own choice in the settings panel: "he", "en", or absent for "auto". */
+export const LANG_CHOICE_KEY = "kinerary.voice.langchoice";
 export const HINT_KEY = "kinerary.voice.hint";
+/** A reconnect that throws is tried again this many times in all, this long apart, before the dictation ends quietly. */
+export const RESTART_TRIES = 3;
+export const RESTART_DELAY_MS = 250;
 
 // ── what was typed ──────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -87,44 +99,64 @@ function writeStored(lang: VoiceLang) {
   try { window.localStorage.setItem(LANG_KEY, lang); } catch { /* a private window: this visit only */ }
 }
 
+function readChoice(): LangChoice {
+  try {
+    const value = window.localStorage.getItem(LANG_CHOICE_KEY);
+    return value === "he" || value === "en" ? value : "auto";
+  } catch { return "auto"; }
+}
+function writeChoice(choice: LangChoice) {
+  try {
+    if (choice === "auto") window.localStorage.removeItem(LANG_CHOICE_KEY); else window.localStorage.setItem(LANG_CHOICE_KEY, choice);
+  } catch { /* a private window: this visit only */ }
+}
+
 function browserLang(): VoiceLang {
   const languages = navigator.languages?.length ? navigator.languages : [navigator.language];
   return languages.some((language) => /^(he|iw)\b/i.test(language ?? "")) ? "he" : "en";
 }
 
 /**
- * The language to dictate in. `typed` is the latest of what the person typed and what they chose with the tag (a later signal replaces
- * an earlier one, so the tag wins until they type in the other script again); `layout` is the keyboard layout read in the background.
+ * The language to dictate in. The member's `choice` (settings panel) wins when it is Hebrew or English; on "auto", `typed` (what the
+ * person last typed) beats `layout` (the keyboard layout read in the background), which beats what was remembered, the site's language
+ * and the browser's. Typing never changes an explicit choice. `detected` is what "auto" gives now, shown beside the choice.
  * `current()` is synchronous on purpose: a dictation must start inside the tap, and nothing may be awaited there.
  */
 export function useVoiceLang(site: Lang | undefined) {
-  const signals = useRef<{ typed: VoiceLang | null; layout: VoiceLang | null; stored: VoiceLang | null }>({ typed: null, layout: null, stored: readStored() });
+  const signals = useRef<{ typed: VoiceLang | null; layout: VoiceLang | null; stored: VoiceLang | null; choice: LangChoice }>({
+    typed: null, layout: null, stored: readStored(), choice: readChoice(),
+  });
   const siteRef = useRef(site);
   siteRef.current = site;
-  const resolve = (): VoiceLang => signals.current.typed ?? signals.current.layout ?? signals.current.stored ?? siteRef.current ?? browserLang();
-  const [lang, setLang] = useState<VoiceLang>(resolve);
-  const refresh = useCallback(() => setLang(resolve()), []); // eslint-disable-line react-hooks/exhaustive-deps -- reads refs only
+  const detect = (): VoiceLang => signals.current.typed ?? signals.current.layout ?? signals.current.stored ?? siteRef.current ?? browserLang();
+  const resolve = (): VoiceLang => (signals.current.choice === "auto" ? detect() : signals.current.choice);
+  const [state, setState] = useState(() => ({ lang: resolve(), detected: detect(), choice: signals.current.choice }));
+  const refresh = useCallback(() => setState({ lang: resolve(), detected: detect(), choice: signals.current.choice }), []); // eslint-disable-line react-hooks/exhaustive-deps -- reads refs only
   useEffect(() => { refresh(); }, [site, refresh]);
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
-  const set = useCallback((next: VoiceLang) => {
-    signals.current.typed = next;
-    writeStored(next);
-    refresh();
-  }, [refresh]);
-
   return useMemo(() => ({
-    lang,
+    lang: state.lang,
+    detected: state.detected,
+    choice: state.choice,
     /** The language now, read from the refs: for the tap that starts a dictation. */
     current: (): VoiceLang => resolve(),
     /** What the person typed (a key, or the data of an input event). Dictated text never comes through here. */
     noteTyped(text: string | null | undefined) {
       const found = scriptOf(text ?? "");
-      if (found && found !== signals.current.typed) set(found);
+      if (found && found !== signals.current.typed) {
+        signals.current.typed = found;
+        writeStored(found);
+        refresh();
+      }
     },
-    /** The tag tapped: the other language for the next dictation. */
-    toggle() { set(resolve() === "he" ? "en" : "he"); },
+    /** The settings panel: follow the keyboard, or always Hebrew, or always English. Kept in this browser. */
+    choose(next: LangChoice) {
+      signals.current.choice = next;
+      writeChoice(next);
+      refresh();
+    },
     /** Read the keyboard layout in the background (the dock opened, the box focused); the answer is cached for the tap. */
     prefetch() {
       void layoutLang().then((found) => {
@@ -133,7 +165,7 @@ export function useVoiceLang(site: Lang | undefined) {
         refresh();
       });
     },
-  }), [lang, set, refresh]);
+  }), [state, refresh]); // eslint-disable-line react-hooks/exhaustive-deps -- reads refs only
 }
 
 // ── the recognizer ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -147,6 +179,31 @@ export function recognitionCtor(): RecognitionCtor | null {
   return w.SpeechRecognition || w.webkitSpeechRecognition || null;
 }
 
+/**
+ * An iPhone or iPad web page opened from the Home Screen (an installed web app). Speech recognition has not worked there (it is refused,
+ * asks again every time, or stops after a phrase), so dictation is not offered and the keyboard's own microphone is suggested instead.
+ * iOS only: an installed app on Android runs in Chrome and dictates normally, so `display-mode: standalone` alone is NOT the test.
+ * Read from `navigator.standalone` (Safari's own flag) or the display mode, together with an iOS check (an iPad that says "Macintosh"
+ * is told by its touch screen). Cannot be confirmed without a real iPhone: see the carry-forward in the change's handover.
+ */
+export function isIosStandalone(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const nav = navigator as unknown as { standalone?: boolean; platform?: string; maxTouchPoints?: number; userAgent?: string };
+  const ios = /iPad|iPhone|iPod/.test(nav.userAgent ?? "") || (nav.platform === "MacIntel" && (nav.maxTouchPoints ?? 0) > 1);
+  if (!ios) return false;
+  const display = typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(display-mode: standalone)").matches;
+  return nav.standalone === true || display;
+}
+
+export type Unavailable = "unsupported" | "ios-standalone";
+
+/** Why dictation is not on offer, in words that say what to do instead. */
+export function dictationUnavailableText(lang: Lang, why: Unavailable): string {
+  return why === "ios-standalone"
+    ? copy(lang, "Dictation does not work in an app added to the iPhone Home Screen. Use the microphone on your keyboard instead.", "ההכתבה לא עובדת באפליקציה שנוספה למסך הבית באייפון. אפשר להשתמש במיקרופון של המקלדת.")
+    : copy(lang, "This browser cannot dictate here. Use the microphone on your keyboard, or type.", "הדפדפן הזה לא יכול להכתיב כאן. אפשר להשתמש במיקרופון של המקלדת, או להקליד.");
+}
+
 /** What a recognition error means, in words a person can act on. "" = not an error (a pause, or our own stop). */
 export function recognitionErrorText(code: string, lang: Lang): string {
   switch (code) {
@@ -154,8 +211,9 @@ export function recognitionErrorText(code: string, lang: Lang): string {
     case "aborted":
       return "";
     case "not-allowed":
-    case "service-not-allowed":
       return copy(lang, "Microphone access is blocked. Allow the microphone for this site in the browser, then try again.", "הגישה למיקרופון חסומה. מאפשרים מיקרופון לאתר בהגדרות הדפדפן ומנסים שוב.");
+    case "service-not-allowed":
+      return copy(lang, "The browser's speech service is blocked here (it may be switched off in the phone's settings, or not allowed in an app added to the Home Screen). Use the microphone on your keyboard, or type.", "שירות הדיבור של הדפדפן חסום כאן (אולי הוא כבוי בהגדרות הטלפון, או לא מותר באפליקציה שנוספה למסך הבית). אפשר להשתמש במיקרופון של המקלדת, או להקליד.");
     case "audio-capture":
       return copy(lang, "No microphone was found.", "לא נמצא מיקרופון.");
     case "network":
@@ -168,12 +226,41 @@ export function recognitionErrorText(code: string, lang: Lang): string {
 }
 
 const startFailed = (lang: Lang) => copy(lang, "Dictation could not start. Try again.", "לא הצלחנו להתחיל להקליט. אפשר לנסות שוב.");
+/** A reconnect the phone refused or could not make: what was heard is kept, and the way on is one tap. Not an error. */
+const pausedText = (lang: Lang) => copy(lang, "Dictation paused. What you said is in the box; tap the microphone to continue.", "ההכתבה הושהתה. מה שאמרתם נשאר בתיבה; לחצו על המיקרופון כדי להמשיך.");
+const nothingHeard = (lang: Lang) => copy(lang, "Nothing was heard. Check that the microphone is on and close to you, or type instead.", "לא נשמע כלום. בודקים שהמיקרופון פועל וקרוב אליכם, או מקלידים.");
 
 /** The sentence about where the audio goes: shown on first use and in the microphone's title. Not Google by name: it depends on the browser. */
 export const speechServiceNote = (lang: Lang) =>
   copy(lang, "Dictation uses your browser's speech service, which may send the audio to the browser's maker to turn it into text.", "ההכתבה משתמשת בשירות הדיבור של הדפדפן, שעשוי לשלוח את הדיבור ליצרן הדפדפן כדי להפוך אותו לטקסט.");
 
 const join = (a: string, b: string) => (a && b ? `${a.replace(/\s+$/, "")} ${b.replace(/^\s+/, "")}` : a || b);
+
+const squash = (text: string) => text.replace(/\s+/g, " ").trim();
+const wordCount = (text: string) => (text ? text.split(" ").length : 0);
+
+/**
+ * The phrases of one recognition result list, with the ones a phone delivers twice collapsed. Chrome on Android has been seen to hand over
+ * a phrase again at a new index, or cumulatively ("hello", then "hello world" as the next entry): joined as they come, the text doubles.
+ * A phrase that begins with the one before it (at a word boundary) replaces it; a phrase equal to the one before it is dropped (only when
+ * it is two words or more, so a spoken "no, no" survives). Reading from index 0 each time already makes an identical re-delivery of the
+ * whole list harmless; this is for the shapes that are not identical. The cost: two phrases in a row where the second begins with the
+ * whole of the first ("yes", then "yes please") read as one, "yes please".
+ */
+export function collapseResults(parts: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const raw of parts) {
+    const text = squash(raw);
+    if (!text) continue;
+    const previous = out[out.length - 1];
+    if (previous !== undefined) {
+      if (text === previous) { if (wordCount(text) >= 2) continue; }
+      else if (text.startsWith(`${previous} `)) { out[out.length - 1] = text; continue; }
+    }
+    out.push(text);
+  }
+  return out;
+}
 
 function hintSeen(): boolean {
   try { return window.localStorage.getItem(HINT_KEY) === "1"; } catch { return false; }
@@ -194,15 +281,23 @@ type DictationOptions = {
   onSend: (text: string) => void;
 };
 
+const errorName = (problem: unknown) => (problem && typeof problem === "object" && "name" in problem ? String((problem as { name: unknown }).name) : "error");
+
 /**
  * Press to start, press again to stop. The browser ends a session by itself every so often; while the person still means to be
  * listening it reconnects at once, so long dictation works, but a run of sessions that end instantly with nothing heard stops it.
  * Everything is read from refs, so a late `end` after `stop()` (one more final result can arrive first) still sends what was heard.
+ *
+ * A reconnect is not a tap: a phone may refuse it (`not-allowed` without a gesture) or throw on it. Then the dictation ends quietly
+ * (`notice`, not `error`), keeps what was heard and says to tap the microphone again. A page that goes to the background stops it.
  */
 export function useDictation(options: DictationOptions) {
   const [supported] = useState(() => recognitionCtor() !== null);
+  const [blocked] = useState<Unavailable | null>(() => (recognitionCtor() !== null && isIosStandalone() ? "ios-standalone" : null));
   const [listening, setListening] = useState(false);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [paused, setPaused] = useState(false); // ended by the phone refusing a reconnect: the microphone must stay, the note points at it
   const [hint, setHint] = useState(false);
 
   const latest = useRef(options);
@@ -217,14 +312,18 @@ export function useDictation(options: DictationOptions) {
   const sendAfter = useRef(false);
   const dead = useRef(false);
   const instant = useRef(0);
-  const heard = useRef(false);
-  const startedAt = useRef(0);
+  const heard = useRef(false);    // words arrived in the current session
+  const everHeard = useRef(false); // words arrived at any time in this dictation
+  const failed = useRef(false);   // an error was shown for this dictation
+  const why = useRef("browser");  // what ended it (for the log, and to know whether "nothing was heard" is worth saying)
+  const sessions = useRef(0);
   const silence = useRef<ReturnType<typeof setTimeout> | null>(null);
   const safety = useRef<ReturnType<typeof setTimeout> | null>(null);
   const grace = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retry = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const clearTimers = () => {
-    for (const timer of [silence, safety, grace]) { if (timer.current) clearTimeout(timer.current); timer.current = null; }
+    for (const timer of [silence, safety, grace, retry]) { if (timer.current) clearTimeout(timer.current); timer.current = null; }
   };
   const put = (text: string) => latest.current.setText(text.slice(0, MAX_TEXT));
   const settle = () => { base.current = join(base.current, join(finals.current, interim.current)); finals.current = ""; interim.current = ""; };
@@ -237,21 +336,37 @@ export function useDictation(options: DictationOptions) {
     clearTimers();
     rec.current = null;
     settle();
+    logVoice(`dictation over (${why.current})`);
     if (dead.current) return;
     setListening(false);
     setHint(false);
     const text = base.current.trim().slice(0, MAX_TEXT); // the box and the send get the same, clamped, text
     put(text);
+    // A silent end is never silent to the person: nothing heard, by a stop they did not ask for, is said.
+    if (!everHeard.current && !failed.current && (why.current === "silence" || why.current === "safety" || why.current === "browser")) setNotice(nothingHeard(latest.current.uiLang));
     const send = sendAfter.current;
     sendAfter.current = false;
     if (send) latest.current.onSend(text);
   };
 
-  const fail = (message: string) => { want.current = false; setError(message); };
+  const fail = (message: string) => { want.current = false; failed.current = true; setError(message); };
+
+  /** A reconnect the phone refused or could not make: end quietly, keep what was heard, say to tap again. `r` is the live session, if any. */
+  const pause = (r?: any) => {
+    want.current = false;
+    why.current = "paused";
+    logVoice("paused: waiting for a tap on the microphone");
+    setNotice(pausedText(latest.current.uiLang));
+    if (!dead.current) setPaused(true);
+    if (!r) { done(); return; }
+    if (!grace.current) grace.current = setTimeout(() => { try { r.abort(); } catch { /* over */ } done(); }, STOP_GRACE_MS);
+  };
 
   /** Stop listening (the microphone pressed again, the silence timer, a send, the dock closing): what was heard is kept. */
-  const finish = () => {
+  const finish = (reason = "microphone") => {
     if (!active.current) return;
+    why.current = reason;
+    logVoice(`stop requested: ${reason}`);
     want.current = false;
     clearTimers();
     const r = rec.current;
@@ -261,6 +376,7 @@ export function useDictation(options: DictationOptions) {
       grace.current = setTimeout(() => {
         const stuck = rec.current;
         rec.current = null;
+        logVoice("stop: the browser never ended the session, closed by hand");
         try { stuck?.abort(); } catch { /* already over */ }
         done();
       }, STOP_GRACE_MS);
@@ -272,7 +388,7 @@ export function useDictation(options: DictationOptions) {
   const silenceRef = useRef(silenceSec);
   const armSilence = () => {
     if (silence.current) clearTimeout(silence.current);
-    silence.current = silenceRef.current > 0 ? setTimeout(finish, silenceRef.current * 1000) : null;
+    silence.current = silenceRef.current > 0 ? setTimeout(() => finish("silence"), silenceRef.current * 1000) : null;
   };
   const chooseSilence = (seconds: number) => {
     if (!(SILENCE_OPTIONS as readonly number[]).includes(seconds)) return;
@@ -282,10 +398,13 @@ export function useDictation(options: DictationOptions) {
     if (active.current && want.current) armSilence(); // a dictation in progress counts from now by the new rule
   };
 
-  const session = () => {
+  /** Open a recognition session. `reconnect` = the browser ended the last one and the person still means to be listening (not a tap). */
+  const session = (reconnect: boolean) => {
     const Ctor = recognitionCtor();
     if (!Ctor) throw new Error("no speech recognition");
     const r = new Ctor();
+    const tag = `#${(sessions.current += 1)}`;
+    const began = Date.now();
     r.lang = RECOGNITION_LANG[lang.current];
     r.continuous = true; // keep listening through pauses
     r.interimResults = true;
@@ -293,27 +412,40 @@ export function useDictation(options: DictationOptions) {
     finals.current = "";
     interim.current = "";
     heard.current = false;
-    startedAt.current = Date.now();
+    for (const name of ["start", "audiostart", "speechstart", "speechend", "audioend", "nomatch"]) {
+      r[`on${name}`] = () => { if (rec.current === r) logVoice(`${tag} ${name}`); };
+    }
     r.onresult = (event: any) => {
       if (rec.current !== r) return;
-      let fin = "";
-      let live = "";
+      const finalParts: string[] = [];
+      const liveParts: string[] = [];
       for (let i = 0; i < event.results.length; i++) {
         const text = String(event.results[i][0]?.transcript ?? "").trim();
         if (!text) continue;
-        // phrases are joined with a space: browsers do not always begin the next phrase with one
-        if (event.results[i].isFinal) fin = join(fin, text); else live = join(live, text);
+        if (event.results[i].isFinal) finalParts.push(text); else liveParts.push(text);
       }
+      // phrases are joined with a space (browsers do not always begin the next phrase with one), after the repeats are collapsed
+      const finalKept = collapseResults(finalParts);
+      const liveKept = collapseResults(liveParts);
+      const fin = finalKept.reduce(join, "");
+      const live = liveKept.reduce(join, "");
+      const repeated = finalParts.length - finalKept.length + (liveParts.length - liveKept.length);
+      logVoice(`${tag} result: ${finalParts.length} final, ${liveParts.length} interim${repeated ? `, ${repeated} repeated collapsed` : ""}`, `result${tag}`);
       finals.current = fin;
       interim.current = live;
       heard.current = true;
+      everHeard.current = true;
       instant.current = 0;
       put(join(join(base.current, fin), live));
       armSilence(); // the silence counts from the last word heard
     };
     r.onerror = (event: any) => {
       if (rec.current !== r) return;
-      const message = recognitionErrorText(String(event.error ?? ""), latest.current.uiLang);
+      const code = String(event.error ?? "");
+      logVoice(`${tag} error: ${code || "unknown"}`);
+      // A reconnect is not a tap: some phones refuse it. Keep what was heard and ask for a tap rather than call it a blocked microphone.
+      if (reconnect && (code === "not-allowed" || code === "service-not-allowed")) { pause(r); return; }
+      const message = recognitionErrorText(code, latest.current.uiLang);
       if (!message) return; // a pause, or our own stop
       fail(message); // blocked, no microphone, no network: stop, and do not reconnect
       if (!grace.current) grace.current = setTimeout(() => { try { r.abort(); } catch { /* over */ } done(); }, STOP_GRACE_MS);
@@ -322,31 +454,63 @@ export function useDictation(options: DictationOptions) {
       if (rec.current !== r) return; // an old session finishing after a new one began
       rec.current = null;
       settle();
+      const ran = Date.now() - began;
+      logVoice(`${tag} end after ${(ran / 1000).toFixed(1)}s, ${heard.current ? "words heard" : "nothing heard"}`);
       if (want.current && !dead.current) {
-        instant.current = !heard.current && Date.now() - startedAt.current < INSTANT_MS ? instant.current + 1 : 0;
-        if (instant.current >= MAX_INSTANT) { fail(recognitionErrorText("other", latest.current.uiLang)); done(); return; }
-        try { session(); } catch { fail(startFailed(latest.current.uiLang)); done(); }
+        instant.current = !heard.current && ran < INSTANT_MS ? instant.current + 1 : 0;
+        if (instant.current >= MAX_INSTANT) {
+          logVoice("gave up: the sessions keep ending at once");
+          fail(recognitionErrorText("other", latest.current.uiLang));
+          done();
+          return;
+        }
+        restart(0);
         return;
       }
       done();
     };
     rec.current = r;
+    logVoice(`${tag} ${reconnect ? "reconnect" : "open"} ${r.lang}`);
     try { r.start(); } catch (problem) { rec.current = null; throw problem; }
+  };
+
+  /** Reconnect after the browser ended a session. A phone that throws on it is tried again, a few times, before the dictation pauses. */
+  const restart = (attempt: number) => {
+    try {
+      session(true);
+    } catch (problem) {
+      const again = attempt + 1 < RESTART_TRIES && want.current && !dead.current;
+      logVoice(`reconnect failed: ${errorName(problem)}${again ? ", trying again" : ""}`);
+      if (again) { retry.current = setTimeout(() => restart(attempt + 1), RESTART_DELAY_MS); return; }
+      pause();
+    }
   };
 
   /** Called from the tap itself (iOS wants the start inside the gesture): nothing is awaited before `r.start()`. */
   const start = () => {
     if (!supported || active.current || dead.current) return;
     setError("");
+    setNotice("");
+    setPaused(false);
+    if (blocked) {
+      logVoice(`tap: dictation not offered (${blocked})`);
+      setError(dictationUnavailableText(latest.current.uiLang, blocked));
+      return;
+    }
     base.current = latest.current.text;
     lang.current = latest.current.getLang(); // latched for the whole dictation
     want.current = true;
     active.current = true;
     sendAfter.current = false;
     instant.current = 0;
+    everHeard.current = false;
+    failed.current = false;
+    why.current = "browser";
+    logVoice(`tap: start, language ${lang.current}`);
     try {
-      session();
-    } catch {
+      session(false);
+    } catch (problem) {
+      logVoice(`start failed: ${errorName(problem)}`);
       want.current = false;
       active.current = false;
       setError(startFailed(latest.current.uiLang));
@@ -354,7 +518,7 @@ export function useDictation(options: DictationOptions) {
     }
     setListening(true);
     armSilence();
-    safety.current = setTimeout(finish, MAX_LISTEN_MS);
+    safety.current = setTimeout(() => finish("safety"), MAX_LISTEN_MS);
     if (!hintSeen()) { setHint(true); markHintSeen(); }
   };
 
@@ -362,13 +526,14 @@ export function useDictation(options: DictationOptions) {
   const stopAndSend = () => {
     if (!active.current) return false;
     sendAfter.current = true;
-    finish();
+    finish("send");
     return true;
   };
 
   /** The person typed while listening: end the dictation at once and leave the box as it is (the typed text is theirs). */
   const interrupt = () => {
     if (!active.current) return;
+    logVoice("stop: the person typed");
     active.current = false;
     want.current = false;
     sendAfter.current = false;
@@ -394,5 +559,17 @@ export function useDictation(options: DictationOptions) {
     };
   }, []);
 
-  return { supported, listening, error, hint, silenceSec, chooseSilence, start, stop: finish, stopAndSend, interrupt, clearError: () => setError("") };
+  // A page in the background must not keep a microphone session reconnecting (a phone may chime, and the person cannot see it).
+  useEffect(() => {
+    const onVisibility = () => { if (document.hidden && active.current) finish("page hidden"); };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- `finish` reads refs and stable setters only
+
+  return {
+    supported, blocked, listening, paused, error, notice, hint, silenceSec, chooseSilence, start,
+    /** `reason` is for the log; a click event passed straight through is ignored. */
+    stop: (reason?: unknown) => finish(typeof reason === "string" ? reason : "microphone"),
+    stopAndSend, interrupt, clearError: () => { setError(""); setNotice(""); setPaused(false); },
+  };
 }

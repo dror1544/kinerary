@@ -19,7 +19,8 @@ import ChatOrganizerStrip from "./ChatOrganizerStrip";
 import type { DeepLink } from "./deep-link";
 import { useChatRoom, type Outgoing } from "./chat-room";
 import { MAX_TEXT, useDictation, useVoiceLang } from "./voice";
-import { VoiceControls, VoiceSettings, voiceStatus } from "./voice-controls";
+import { MicButton, voiceStatus } from "./voice-controls";
+import { SettingsButton, SettingsPanel } from "./chat-settings";
 
 type Lang = "he" | "en";
 const copy = (lang: Lang, en: string, he: string) => (lang === "he" ? he : en);
@@ -48,6 +49,8 @@ const TOP_SLACK = 60; // px from the top at which the next older page is fetched
 const CLOSE_DRAG = 90; // px a sheet must be pulled down, from its smallest size, to close
 const STEP_DRAG = 40; // px a drag must travel to move the sheet one size
 const SIZE_KEY = "kinerary.chat.size";
+/** How tall the message box may grow, in px, before it scrolls. Keep in step with `.chat-input` in styles.css. */
+export const INPUT_MAX_HEIGHT = 168;
 
 /**
  * How much of a phone's screen the chat takes: the whole screen, three quarters (the default), or only the command line, the page
@@ -193,12 +196,22 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     // The focus belongs to the moment of opening, not to a later change of the linked message.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+  // The settings panel (the gear in the header): Escape closes it first, and the chat on the next press.
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  useEffect(() => { if (!open) setSettingsOpen(false); }, [open]);
   useEffect(() => {
     if (!open) return;
-    const onKey = (event: globalThis.KeyboardEvent) => { if (event.key === "Escape") close(); };
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (settingsOpen) setSettingsOpen(false); else close();
+    };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [open, close]);
+  }, [open, close, settingsOpen]);
+  const toggleSettings = () => {
+    if (!settingsOpen && size === "bar") chooseSize("three"); // the panel is drawn above the thread: not in the command-line-only size
+    setSettingsOpen(!settingsOpen);
+  };
 
   const rows = state?.rows ?? [];
   const outgoing = state?.outgoing ?? [];
@@ -372,7 +385,9 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     const el = field.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+    // scrollHeight leaves out the border, and the box is border-box: without it a full box is two pixels short and scrolls by itself
+    const border = Math.max(0, el.offsetHeight - el.clientHeight);
+    el.style.height = `${Math.min(el.scrollHeight + border, INPUT_MAX_HEIGHT)}px`;
   }, [draft, open]);
   const submitText = (raw: string) => {
     const text = raw.trim();
@@ -393,13 +408,19 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
   const dictation = useDictation({
     uiLang: lang, getLang: voiceLang.current, text: draft, setText: setDraft, onSend: (text) => submitRef.current(text),
   });
-  const [voiceSettings, setVoiceSettings] = useState(false); // the small panel with the silence-stop choice
   const submit = () => { dictation.clearError(); if (!dictation.stopAndSend()) submitText(draft); };
+  // The microphone sits inside the message line. It goes away once the PERSON types (keyboard, paste) into the box, to give the writing
+  // the room, and comes back when the box is cleared or the message sent. Words the dictation itself put there do not hide it: after a
+  // silence stop the person can go on dictating. While listening it is the stop button, and after a pause the phone forced ("tap the
+  // microphone to continue") it stays for the note to point at.
+  const [typed, setTyped] = useState(false);
+  useEffect(() => { if (!draft) setTyped(false); }, [draft]);
+  const micShown = dictation.supported && (dictation.listening || dictation.paused || !typed);
   // The microphone never outlives the composer: closing the dock or folding it to the bar stops it (what was heard stays in the box).
   const stopDictation = dictation.stop;
   const prefetchLayout = voiceLang.prefetch;
   useEffect(() => {
-    if (!open || folded) stopDictation();
+    if (!open || folded) stopDictation("dock closed");
     else prefetchLayout();
   }, [open, folded]); // eslint-disable-line react-hooks/exhaustive-deps
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -412,6 +433,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     dictation.clearError();
     dictation.interrupt(); // typing while listening ends the dictation: the box now holds the person's own text
     voiceLang.noteTyped((event.nativeEvent as InputEvent).data);
+    setTyped(event.target.value !== ""); // this handler is the person's own input (typing, paste); dictation writes the box from code
     setDraft(event.target.value);
   };
   const sendAgain = (row: ChatRow) => {
@@ -549,9 +571,15 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
                   title={ask ? copy(lang, "The companion answers this message", "העוזר יענה להודעה") : copy(lang, "Family only: the companion does not answer", "למשפחה בלבד: העוזר לא יענה")}>
                   <Sparkles size={16} aria-hidden="true" />
                 </button>
+                <SettingsButton lang={lang} open={settingsOpen} onToggle={toggleSettings} />
               </span>
               <button type="button" className="chat-x" aria-label={copy(lang, "Close chat", "סגירת הצ'אט")} onClick={close}><X size={18} aria-hidden="true" /></button>
             </header>
+            {settingsOpen ? (
+              <SettingsPanel lang={lang} silenceSec={dictation.silenceSec} onChangeSilence={dictation.chooseSilence}
+                choice={voiceLang.choice} detected={voiceLang.detected} onChooseLang={voiceLang.choose}
+                unavailable={!dictation.supported ? "unsupported" : dictation.blocked} />
+            ) : null}
             <div ref={thread} className="chat-thread" role="log" aria-label={label} onScroll={onThreadScroll}>
               {state.hasEarlier ? (
                 <button type="button" className="chat-earlier" disabled={room.loadingEarlier} onClick={earlier}>
@@ -574,22 +602,24 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
               <ComposerFiles lang={lang} items={files.items} onRemove={files.remove} />
               <div className="chat-compose-row">
                 <AttachButton lang={lang} onPick={files.add} />
-                <textarea ref={field} rows={1} maxLength={MAX_TEXT} value={draft} dir="auto" className="chat-input"
-                  aria-label={copy(lang, "Message", "הודעה")} placeholder={copy(lang, "Message the family…", "הודעה למשפחה…")}
-                  onChange={onInput} onKeyDown={onKeyDown} onFocus={prefetchLayout} />
-                {dictation.supported
-                  ? <VoiceControls lang={lang} voice={voiceLang.lang} listening={dictation.listening} silenceSec={dictation.silenceSec}
-                    settingsOpen={voiceSettings} onToggleSettings={() => setVoiceSettings(!voiceSettings)}
-                    onMic={dictation.listening ? dictation.stop : dictation.start} onToggleLang={voiceLang.toggle} />
-                  : null}
+                <div className="chat-input-wrap">
+                  {/* Empty, the box takes the page's direction (a Hebrew page starts at the right); with text it follows the text itself. */}
+                  <textarea ref={field} rows={1} maxLength={MAX_TEXT} value={draft} dir={draft ? "auto" : lang === "he" ? "rtl" : "ltr"} className={`chat-input${micShown ? " has-mic" : ""}`}
+                    aria-label={copy(lang, "Message", "הודעה")} placeholder={copy(lang, "Message the family…", "הודעה למשפחה…")}
+                    onChange={onInput} onKeyDown={onKeyDown} onFocus={prefetchLayout} />
+                  {micShown
+                    ? <MicButton lang={lang} listening={dictation.listening} silenceSec={dictation.silenceSec} unavailable={dictation.blocked}
+                      onMic={() => { if (dictation.listening) dictation.stop(); else dictation.start(); }} />
+                    : null}
+                </div>
                 <button type="submit" className="chat-send" aria-label={copy(lang, "Send", "שליחה")}
                   title={dictation.listening ? copy(lang, "Stop dictating and send", "עצירת ההכתבה ושליחה") : undefined}
                   disabled={!draft.trim() && !files.sendable.length}><ArrowUp size={18} aria-hidden="true" /></button>
               </div>
-              {dictation.supported && voiceSettings ? <VoiceSettings lang={lang} silenceSec={dictation.silenceSec} onChange={dictation.chooseSilence} /> : null}
               {dictation.error ? <p className="chat-notice" role="alert">{dictation.error}</p> : null}
+              {dictation.notice ? <p className="chat-voice-note" role="status">{dictation.notice}</p> : null}
               {dictation.listening ? <p className={dictation.hint ? "chat-voice-note" : "chat-sr"} role="status">{voiceStatus(lang, voiceLang.lang, dictation.hint, dictation.silenceSec)}</p> : null}
-              {where.notice ? <p className="chat-loc-note" role="status">{where.notice}</p> : null}
+              {where.notice ? <p className={`chat-loc-note${where.noticeSoft ? " is-soft" : ""}`} role="status">{where.notice}</p> : null}
             </form>
           </section>
           {folded ? (

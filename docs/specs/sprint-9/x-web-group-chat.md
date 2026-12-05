@@ -222,9 +222,14 @@ S11 (after S6 and S8)
 - AC-38 The location switch is off by default on every device; with it off, no message carries
   a location and the browser never asks for permission.
 - AC-39 With it on, an addressed message carries `{lat, lng, accuracy_m, taken_at}` rounded to
-  3 decimals, from a fix at most 2 minutes old; a "family only" message carries none. Refused
-  or failed permission sends the message without a location and turns the switch off with a
-  short reason.
+  3 decimals, from a fix at most 2 minutes old by the position's own timestamp (the server
+  accepts 2 min 30 s on arrival); a "family only" message carries none; nothing is read when
+  the chat opens. A stale, slow or unavailable first look is retried once for a position taken
+  now (`maximumAge: 0`, 12 s). A REFUSED permission (or a browser that cannot share a location)
+  sends the message without a location and turns the switch off with a short reason. A failure
+  that may pass (still stale after the retry, too slow, unavailable) sends that message without
+  a location, keeps the switch ON and shows a short soft note that clears itself (2026-12-05:
+  a phone's cached position, older than 2 minutes, had turned the switch off for good).
 - AC-40 No member route, history page, change feed or SSE event carries a location; shown as a
   live request and response for a second member and for an organizer.
 - AC-41 The relay adds the sender's location to the companion's turn as one context line, and
