@@ -559,7 +559,6 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
             style={liveHeight !== null ? { height: `${liveHeight}px`, transition: "none" } : undefined}>
             <header className="chat-head" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={endPull} onPointerCancel={endPull}>
               <button type="button" className="chat-grab" aria-label={copy(lang, "Resize the chat: drag, or tap to switch between whole screen, three quarters and only the message line", "שינוי גודל הצ'אט: גוררים, או לוחצים כדי לעבור בין מסך מלא, שלושה רבעים ושורת ההודעה בלבד")} />
-              <b className="chat-title">{label}</b>
               <span className="chat-avs" aria-hidden="true">
                 {others.map((person, index) => <span key={person.username} className={`chat-av ${(["", "c2", "c3"] as const)[index % 3]}`}>{initials(personName(person, person.username, lang))}</span>)}
                 {participants.length > others.length ? <span className="chat-av more" dir="ltr">+{participants.length - others.length}</span> : null}

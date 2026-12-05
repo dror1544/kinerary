@@ -1471,7 +1471,6 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
   .video-layout .chat-panel.is-size-bar .chat-org,
   .video-layout .chat-panel.is-size-bar .chat-org-chip,
   .video-layout .chat-panel.is-size-bar .chat-jump,
-  .video-layout .chat-panel.is-size-bar .chat-title,
   .video-layout .chat-panel.is-size-bar .chat-avs { display: none; }
   .video-layout .chat-panel.is-size-bar .chat-head { padding: 14px 12px 6px; background: #fff; }
   .video-layout .chat-panel.is-size-bar .chat-head::before,
@@ -1520,16 +1519,6 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .chat-grab::before { content: ""; position: absolute; inset-block-start: 8px; inset-inline: 28px; height: 4px; border-radius: 4px; background: rgba(16, 38, 58, .34); }
 .video-layout .chat-grab:focus-visible { outline: 0; box-shadow: var(--kit-focus); border-radius: 12px; }
 @media (min-width: 881px) { .video-layout .chat-grab { display: none; } .video-layout .chat-head { padding-block-start: 16px; } }
-.video-layout .chat-title {
-  flex: none;
-  margin-inline-end: auto;
-  padding: 6px 13px;
-  border: 1px solid rgba(255, 255, 255, .78);
-  border-radius: 999px;
-  background: var(--chat-glass);
-  box-shadow: 0 10px 24px rgba(16, 38, 58, .16);
-  font: 800 16px/1.2 var(--kit-font-display);
-}
 .video-layout .chat-avs { display: flex; padding-inline-end: 7px; }
 .video-layout .chat-x {
   display: grid;
@@ -1664,7 +1653,6 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 /* Room for the microphone only while it is drawn, at the end of the line in the writing direction (left in Hebrew). */
 .video-layout .chat-input.has-mic { padding-inline-end: 52px; }
 .video-layout .chat-tools { display: inline-flex; flex: none; gap: 6px; margin-inline-start: auto; }
-.video-layout .chat-head .chat-title { margin-inline-end: 0; }
 /* The two switches are icons in the header, so the message line keeps its whole width for "+", the text and send. */
 .video-layout .chat-tool {
   display: inline-grid;
@@ -1818,7 +1806,6 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 @media (max-width: 400px) {
   .video-layout .chat-head { gap: 6px; padding-inline: 10px; }
   .video-layout .chat-head .chat-avs { display: none; }
-  .video-layout .chat-title { padding: 5px 10px; font-size: 15px; }
   .video-layout .chat-tools { gap: 4px; }
   .video-layout .chat-tool { width: 34px; height: 34px; }
   .video-layout .chat-composer { padding-inline: 8px; }
