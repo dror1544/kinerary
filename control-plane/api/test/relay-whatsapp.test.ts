@@ -9,6 +9,7 @@ import { after, before, describe, test } from "node:test";
 import type pg from "pg";
 import { issueChatBindingCode, resolveWhatsAppPerson } from "../src/chat-binding-codes.js";
 import { GroupContext } from "../src/relay/group-context.js";
+import { INTERIM_WORDS } from "../src/relay/interim.js";
 import { TripMoments } from "../src/relay/trip-moments.js";
 import { fetchWhatsAppPhoto } from "../src/relay/whatsapp/photo-fetch.js";
 import { buildJudgePrompt } from "../src/relay/group-judge.js";
@@ -134,12 +135,12 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
   after(async () => { await pool?.end(); });
 
   /** One relay and one trip's gateway per test. */
-  async function scene(options: { switchOn?: boolean; whatsappClient?: boolean; moments?: RelayOptions["moments"]; replyWindow?: boolean } = {}) {
+  async function scene(options: { switchOn?: boolean; whatsappClient?: boolean; moments?: RelayOptions["moments"]; replyWindow?: boolean; interim?: RelayOptions["interim"] } = {}) {
     // The fixture chats are the same in every test: each test starts with none of them bound.
     await pool.query("UPDATE control_plane.telegram_chat_bindings SET closed_at = now(), closed_reason = 'test_reset', transport_address = NULL, phone_last4 = NULL WHERE closed_at IS NULL");
     await pool.query("DELETE FROM control_plane.trip_person_links WHERE platform = 'whatsapp'");
     await pool.query("DELETE FROM control_plane.chat_binding_codes");
-    const relay = await startRelay(pool, { ...(options.whatsappClient === false ? { whatsappClient: false } : {}), ...(options.moments ? { moments: options.moments } : {}), ...(options.replyWindow ? { replyWindow: true } : {}) });
+    const relay = await startRelay(pool, { ...(options.whatsappClient === false ? { whatsappClient: false } : {}), ...(options.moments ? { moments: options.moments } : {}), ...(options.replyWindow ? { replyWindow: true } : {}), ...(options.interim ? { interim: options.interim } : {}) });
     const trip = await waTrip(pool, options.switchOn === false ? { switchOn: false } : {});
     const gateway = await dialGateway(relay.connector.address!, trip.profile);
     await waitFor(() => relay.connector.canReachProfile(trip.profile), 3000, "gateway connected");
@@ -205,6 +206,48 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
       const result = await gateway.act({ op: "send", chat_id: alias.group(NEW_GROUP), content: "Check-in is at 15:00." });
       assert.equal(result.success, true);
       assert.equal(sends(relay)[0]!.chatId, NEW_GROUP);
+    } finally { await done(); }
+  });
+
+  test("interim: a group turn that named the companion and is still unanswered gets ONE 'one moment' line, as a reply to the member's message; it is not deleted (no route), not an edit target, and the answer follows normally", async () => {
+    const { relay, trip, gateway, done } = await scene({ interim: { delayMs: 60, retireMs: 5000 } });
+    try {
+      await bindGroup(pool, trip, NEW_GROUP);
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: ALICE, senderName: "Alice", text: "Liv, what is the weather like on Saturday?", messageId: "WAG7" });
+      const [frame] = await waitFor(() => gateway.inbound().length >= 1 && gateway.inbound(), 6000, "addressed frame");
+      const event = frame!.event as { source: Record<string, unknown>; message_id: string };
+      assert.equal(event.message_id, "WAG7");
+      const notice = await waitFor(() => sends(relay).find((c) => INTERIM_WORDS.en.includes(c.text ?? "")), 4000, "the notice");
+      assert.equal(notice.chatId, NEW_GROUP, "the address comes from the binding row");
+      assert.equal(notice.replyTo, "WAG7", "a reply to the member's own message");
+      assert.equal(notice.quoted, true);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      assert.equal(sends(relay).length, 1, "one, however long the wait");
+      // it is not the companion's sent message: it cannot be edited into an answer, and nothing about it is an exchange
+      const edit = await gateway.act({ op: "edit", chat_id: alias.group(NEW_GROUP), message_id: notice.messageId, content: "edited by the companion" });
+      assert.deepEqual(edit, { success: false, error: EDIT_REFUSED });
+      assert.equal(relay.connector.groupExchanges.replyBySent(alias.group(NEW_GROUP), trip.tripId, notice.messageId), null);
+      // the answer arrives; the notice stays (WhatsApp has no delete) and no delete or edit call was made
+      const answered = await gateway.act({ op: "send", chat_id: alias.group(NEW_GROUP), content: "Sunny, 24 degrees.", reply_to: "WAG7" });
+      assert.equal(answered.success, true);
+      assert.deepEqual(relay.fake.control.sent().map((c) => c.kind), ["send", "send"]);
+      assert.equal(sends(relay)[1]!.text, "Sunny, 24 degrees.");
+      assert.equal(relay.telegram.calls.length, 0);
+    } finally { await done(); }
+  });
+
+  test("interim: a private WhatsApp turn answered inside the delay never gets one; an overheard group message never does either", async () => {
+    const { relay, trip, gateway, done } = await scene({ interim: { delayMs: 250, retireMs: 5000 } });
+    try {
+      await bindPrivate(pool, trip, ALICE);
+      relay.fake.control.message({ chatId: ALICE, senderId: ALICE, senderName: "Alice", text: "where is the hotel?", messageId: "WAIN9" });
+      const [frame] = await waitFor(() => gateway.inbound().length >= 1 && gateway.inbound(), 6000, "inbound frame");
+      await gateway.act({ op: "send", chat_id: (frame!.event as { source: { chat_id: string } }).source.chat_id, content: "Rue de la Paix.", reply_to: "WAIN9" });
+      await bindGroup(pool, trip, NEW_GROUP);
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: BOB, senderName: "Bob", text: "I am so tired after the drive", messageId: "WAG8" });
+      await relay.until("whatsapp.inbound_dropped", { reason: "NOT_ADDRESSED" });
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      assert.deepEqual(sends(relay).map((c) => c.text), ["Rue de la Paix."], "only the answer: no notice for the answered turn, none for the overheard one");
     } finally { await done(); }
   });
 

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { newNonce, readRow } from "./chat-api";
+import { newNonce, readRow, readStatus } from "./chat-api";
+import { statusFrom } from "./chat-room";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -85,5 +86,24 @@ describe("newNonce: the server's pattern, with or without crypto.randomUUID", ()
     expect(a).toMatch(pattern);
     expect(b).toMatch(pattern);
     expect(a).not.toBe(b);
+  });
+});
+
+describe("readStatus: the room's status line is a key from a closed set and a time left, or nothing", () => {
+  it("reads the one key this build knows, with whole seconds capped at the server's own limit", () => {
+    expect(readStatus({ key: "checking", seconds_left: 42 })).toEqual({ key: "checking", secondsLeft: 42 });
+    expect(readStatus({ key: "checking", seconds_left: 41.9 })).toEqual({ key: "checking", secondsLeft: 41 });
+    expect(readStatus({ key: "checking", seconds_left: 99999 })).toEqual({ key: "checking", secondsLeft: 180 });
+  });
+  it("fails safe: an unknown key, a missing or non-positive time, or a shape that is not a status is none (and words are never taken from it)", () => {
+    for (const bad of [null, undefined, "checking", 3, [], {}, { key: "typing", seconds_left: 5 }, { key: "checking" }, { key: "checking", seconds_left: 0 },
+      { key: "checking", seconds_left: -1 }, { key: "checking", seconds_left: "5" }, { key: "checking", seconds_left: NaN }, { key: ["checking"], seconds_left: 5 }]) {
+      expect(readStatus(bad)).toBeNull();
+    }
+    expect(readStatus({ key: "checking", seconds_left: 5, text: "<script>" })).toEqual({ key: "checking", secondsLeft: 5 });
+  });
+  it("is counted down by the browser's own clock from the moment it was read", () => {
+    expect(statusFrom({ key: "checking", secondsLeft: 30 }, 1_000)).toEqual({ key: "checking", until: 31_000 });
+    expect(statusFrom(null, 1_000)).toBeNull();
   });
 });

@@ -186,6 +186,12 @@ export interface TelegramClient {
   /** Unpins ONE message by id. Needs the pin right; returns whether it worked, never throws. */
   unpinChatMessage?(params: { chatId: string; messageId: string }): Promise<boolean>;
   /**
+   * Deletes ONE message by id: the relay's "one moment, checking" line once the turn it was for has ended (interim.ts). Returns
+   * whether it worked and never throws: a line that stays is a cosmetic loss, never a failed turn. Optional like `unpinChatMessage`,
+   * so a test fake that predates it is still a TelegramClient.
+   */
+  deleteMessage?(params: { chatId: string; messageId: string }): Promise<boolean>;
+  /**
    * The group's own invite link, or null when the bot cannot read one (it needs
    * `can_invite_users`, and the chat must not be a private one).
    */
@@ -438,6 +444,16 @@ export class HttpTelegramClient implements TelegramClient {
       message_id: Number(params.messageId),
     });
     if (!res.ok) this.log(structuredLog("info", "telegram_api.unpin_unavailable", {}));
+    return res.ok;
+  }
+
+  async deleteMessage(params: { chatId: string; messageId: string }): Promise<boolean> {
+    const res = await this.post("deleteMessage", {
+      chat_id: params.chatId,
+      message_id: Number(params.messageId),
+    });
+    // Fixed words only: the method and the outcome, never the chat or the message.
+    if (!res.ok) this.log(structuredLog("info", "telegram_api.delete_unavailable", {}));
     return res.ok;
   }
 

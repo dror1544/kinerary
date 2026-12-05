@@ -91,7 +91,7 @@ describe("the relay's web loop and web transport", { skip: SKIP }, () => {
     senderOf(username: string): string;
   }
 
-  async function stack(options: { holdMs?: number; maxAgeMs?: number; noWeb?: boolean; startLoop?: boolean; switchedOn?: boolean; noMedia?: boolean } = {}): Promise<Stack> {
+  async function stack(options: { holdMs?: number; maxAgeMs?: number; noWeb?: boolean; startLoop?: boolean; switchedOn?: boolean; noMedia?: boolean; interim?: { delayMs: number; retireMs: number } } = {}): Promise<Stack> {
     const profile = `gw-${Math.random().toString(36).slice(2, 8)}`;
     const tripId = await mkTrip(pool, { profile });
     const chatId = webRoomChatId(ROOM_KEY, tripId);
@@ -109,6 +109,7 @@ describe("the relay's web loop and web transport", { skip: SKIP }, () => {
     const connector = new RelayConnector({
       gatewaySecrets: [SECRET], telegram, port: 0, log, ...outboundScopeOptions(pool, "kinerary-interviewer"),
       ...(options.noWeb ? {} : { web: outbound }),
+      ...(options.interim ? { interim: options.interim } : {}),
     });
     await connector.listen();
     cleanups.push(() => connector.close());
@@ -594,6 +595,88 @@ describe("the relay's web loop and web transport", { skip: SKIP }, () => {
     assert.match(String(result.error), /^(WEB_CHAT_UNAVAILABLE|web chat call timed out)$/);
     await wait(150);
     assert.equal(gw.inbound.length, 1, "no release on a failed send");
+  });
+
+  // ── the status line ("one moment, checking": relay/interim.ts) ─────────────────────────────────────────────
+
+  test("status: a turn still unanswered after the delay puts up the room's status LINE (a key, never a row), and the answer clears it", async () => {
+    const s = await stack({ interim: { delayMs: 60, retireMs: 5000 } });
+    const gw = await s.gateway();
+    const row = s.site.post("maya", "what is the plan for tomorrow?");
+    await until(() => gw.inbound.length === 1, "the turn reaches the companion");
+    assert.deepEqual(s.site.statusLog, [], "nothing before the delay");
+    await until(() => s.site.status !== null, "the status line is up");
+    assert.deepEqual(s.site.status, { key: "checking", seconds: 150 });
+    assert.deepEqual(s.site.statusLog, ["checking"], "set once");
+    assert.deepEqual(s.site.companionRows(), [], "a status line is not a chat row");
+    assert.equal(s.rooms.get(s.chatId)?.inFlightSeq, row.seq, "and not an answer: the turn is still in flight, the next member's message still waits");
+    assert.equal(s.logs.filter((l) => l.includes("relay.web_chat_turn_unanswered")).length, 0);
+    assert.deepEqual(await gw.ask(sendAction(s.chatId, "Breakfast at nine, then the old town.", String(row.seq))), { success: true, message_id: "2" });
+    await until(() => s.site.statusLog.length === 2, "the relay cleared it too");
+    assert.deepEqual(s.site.statusLog, ["checking", null]);
+    assert.equal(s.site.status, null);
+    assert.equal(s.site.companionRows().length, 1, "only the answer is a row");
+    assert.equal(s.telegram.calls.length, 0, "no Telegram call");
+  });
+
+  test("status: an answer inside the delay costs the site nothing: no status request at all", async () => {
+    const s = await stack({ interim: { delayMs: 400, retireMs: 5000 } });
+    const gw = await s.gateway();
+    const row = s.site.post("maya", "quick one?");
+    await until(() => gw.inbound.length === 1, "delivered");
+    await gw.ask(sendAction(s.chatId, "Yes.", String(row.seq)));
+    await wait(550);
+    assert.equal(s.site.count("POST", "status"), 0);
+  });
+
+  test("status: silence, a held-back reply and a leak all end it as well (the room's turn ends in each)", async () => {
+    for (const reply of [SILENCE_SENTINEL, "Reply /approve to run it once."]) {
+      const s = await stack({ interim: { delayMs: 40, retireMs: 5000 } });
+      const gw = await s.gateway();
+      const row = s.site.post("maya", "hmm?");
+      await until(() => gw.inbound.length === 1, "delivered");
+      await until(() => s.site.status !== null, "up");
+      await gw.ask(sendAction(s.chatId, reply, String(row.seq)));
+      await until(() => s.site.status === null, "cleared");
+      assert.deepEqual(s.site.statusLog, ["checking", null], reply);
+      assert.deepEqual(s.site.companionRows(), []);
+    }
+  });
+
+  test("status: a turn that is never answered is retired at the ceiling and the line is taken down", async () => {
+    const s = await stack({ interim: { delayMs: 40, retireMs: 300 }, holdMs: 60_000 });
+    const gw = await s.gateway();
+    s.site.post("maya", "anyone?");
+    await until(() => gw.inbound.length === 1, "delivered");
+    await until(() => s.site.status !== null, "up");
+    await until(() => s.site.status === null, "retired");
+    assert.deepEqual(s.site.statusLog, ["checking", null]);
+  });
+
+  test("status: a message with Ask companion off (overheard) never sets one", async () => {
+    const s = await stack({ interim: { delayMs: 30, retireMs: 5000 } });
+    const gw = await s.gateway();
+    s.site.post("dana", "should we leave at nine?", { addressed: false });
+    await until(() => s.site.count("GET", "pending") >= 2, "read");
+    await wait(150);
+    assert.deepEqual(gw.inbound, []);
+    assert.equal(s.site.count("POST", "status"), 0);
+  });
+
+  test("status: a site from before the status line (route is a bodiless 404): the turn is answered as ever, one quiet info line says so once per trip, and nothing is failed", async () => {
+    const s = await stack({ interim: { delayMs: 30, retireMs: 5000 } });
+    s.site.noStatusRoute = true;
+    const gw = await s.gateway();
+    const first = s.site.post("maya", "one?");
+    await until(() => s.site.count("POST", "status") >= 1, "the relay tried");
+    assert.deepEqual(await gw.ask(sendAction(s.chatId, "One.", String(first.seq))), { success: true, message_id: "2" });
+    const second = s.site.post("maya", "two?");
+    await until(() => gw.inbound.length === 2, "the next turn");
+    await until(() => s.site.count("POST", "status") >= 2, "tried again");
+    await gw.ask(sendAction(s.chatId, "Two.", String(second.seq)));
+    assert.equal(s.logs.filter((l) => l.includes("relay.web_chat_status_unsupported")).length, 1, "said once");
+    assert.ok(!s.logs.some((l) => l.includes('"level":"warn"') && l.includes("status")), "never a warning for a site that simply predates it");
+    assert.equal(s.site.companionRows().length, 2);
   });
 
   // ── AC-24 ────────────────────────────────────────────────────────────────────────────────────────────────
