@@ -24,6 +24,8 @@ import { getRenamePolicy, isRenamePolicy, parseAssistantNames, setAssistantNames
 import { groupProactiveLevel, setGroupProactiveLevel, type ProactiveLevel } from "./chat-router.js";
 import { leaveClosedTelegramGroup, listTelegramGroups, ownerHasLiveTelegramLink, removeTelegramGroup } from "./telegram-group-codes.js";
 import { structuredLog } from "./redaction.js";
+import type { ChatMemberInfo } from "./adapters/telegram.js";
+import { buildPeopleView, ChatMembershipChecker } from "./people.js";
 import {
   GOOGLE_NOT_CONFIGURED as PHOTO_GOOGLE_NOT_CONFIGURED, NOT_CONFIGURED as PHOTO_NOT_CONFIGURED, connectImmich, disconnectConnection, getTripPhotoLibrary, listConnections, setDefaultConnection,
   setTripPhotoLibrary, testConnection,
@@ -415,7 +417,7 @@ export interface PortalDependencies {
    * Telegram adapter (server.ts), the bot that is in the trip's bound group; the same credential path as the group photo, no new token.
    * Absent (a deployment whose outbox is not the real adapter): Unlink still closes the binding and logs that the bot stayed.
    */
-  telegramGroups?: { leaveChat(chatId: string): Promise<void> };
+  telegramGroups?: { leaveChat(chatId: string): Promise<void>; getChatMember?(chatId: string, userId: number): Promise<ChatMemberInfo> };
   /**
    * A photo library per user (#699): `photo_library` from the profile (`photoLibraryPortalSettings`, config.ts). ABSENT
    * (no `photo_library.credential_key_secret_ref`) means every `/v1/photo-connections` route answers 503
@@ -2258,6 +2260,34 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       }
       // 4. The answer is read back, never echoed from the request: it is what the companion will act on.
       return readCompanionSettings(deps.db, tripId);
+    });
+  });
+
+  // THE PEOPLE TILE (x-dashboard-people-and-status P3): who is on the trip, whether each person has used the site, and whether they are
+  // in the chats (people.ts says where each fact comes from). A read, but of other people's presence, so policy "account": a Telegram-minted
+  // session is refused (403, before anything is read) and everyone else without the owner's or an organizer's dashboard access, a trip
+  // that is not theirs, and a trip whose switch `dashboard_v2` is off get ONE 404, BEFORE the trip site, the gateway or Telegram is asked.
+  // The body is names and states only: no Telegram id or digest, no phone digit, no chat title, no chat id.
+  const peopleReadAttempts: Attempts = new Map();
+  const chatMembership = new ChatMembershipChecker({
+    // Read at each question: `telegramGroups` is set after the app is built (server.ts). With no adapter every Telegram answer is "unknown".
+    getChatMember: (chatId, userId) => {
+      const api = deps.telegramGroups;
+      if (!api?.getChatMember) return Promise.reject(new Error("no Telegram adapter"));
+      return api.getChatMember(chatId, userId);
+    },
+  });
+  app.get("/v1/trips/:id/people", async (request, reply) => {
+    const user = await requireUser(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    const tripId = (request.params as { id?: string }).id ?? "";
+    return telegramGroupRoute(reply, "GET /v1/trips/:id/people", async () => {
+      const member = await membership(deps, tripId, user.id);
+      if (!member || !isOrganizerRole(member.role) || !member.dashboard_access) return reply.code(404).send({ error: "NOT_FOUND" });
+      if (!(await companionSwitchOn(tripId))) return reply.code(404).send({ error: "NOT_FOUND" });
+      if (!admitLogin(peopleReadAttempts, user.id, 30)) return reply.header("retry-after", "60").code(429).send({ error: "RATE_LIMITED" });
+      return buildPeopleView(deps, chatMembership, tripId);
     });
   });
 
