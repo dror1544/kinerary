@@ -1,7 +1,9 @@
 /**
  * What the owner dashboard reads (slice S1): every account with its trips, and every trip, as COUNTS, IDS, STATES AND TIMESTAMPS.
- * No message text and no traveller content is selected anywhere in this file; the only free text served is an account's display name
- * and a trip's slug, which the owner needs to tell one from another.
+ * No message text and no traveller content is selected anywhere in this file; the only free text served is an account's NAME and a trip's
+ * slug, which the owner needs to tell one from another. The name is the one the person CHOSE or Google verified (`users.given_name`),
+ * else "(no name)": `users.display_name` is whatever an account creator wrote, which for an email account is the address's local part,
+ * and an address must not be served here (docs/specs/sprint-10/x-owner-dashboard.md S6 decision 5).
  *
  * TWO DEFINITIONS, written down because the spec leaves them to the build:
  *   - An ACTIVE trip is one that has been built and is not suspended: `ready_private`, `activation_approved` or `active`, with
@@ -52,7 +54,7 @@ export async function listAccounts(
 ): Promise<{ accounts: OwnerAccountRow[]; limit: number; offset: number }> {
   const result = await db.query<{ id: string; display_name: string; created_at: Date; trip_count: number; active_trip_count: number; last_activity: Date | null }>(
     `WITH facts AS (${TRIP_FACTS_SQL})
-     SELECT u.id, u.display_name, u.created_at,
+     SELECT u.id, COALESCE(u.given_name, '(no name)') AS display_name, u.created_at,
             count(f.id)::int AS trip_count,
             count(f.id) FILTER (WHERE f.is_active)::int AS active_trip_count,
             GREATEST(max(f.last_activity), (SELECT max(s.last_seen_at) FROM control_plane.web_sessions s WHERE s.user_id = u.id)) AS last_activity
@@ -119,7 +121,7 @@ export async function listTrips(db: pg.Pool, page: { limit: number; offset: numb
             ARRAY(SELECT DISTINCT b.platform FROM control_plane.telegram_chat_bindings b WHERE b.trip_id = f.id AND b.closed_at IS NULL ORDER BY 1) AS channels
        FROM facts f
        LEFT JOIN LATERAL (
-         SELECT u.id, u.display_name FROM control_plane.trip_memberships om JOIN control_plane.users u ON u.id = om.user_id
+         SELECT u.id, COALESCE(u.given_name, '(no name)') AS display_name FROM control_plane.trip_memberships om JOIN control_plane.users u ON u.id = om.user_id
           WHERE om.trip_id = f.id AND om.role = 'owner' AND om.status = 'active' ORDER BY om.created_at, om.id LIMIT 1
        ) o ON true
       ORDER BY f.last_activity DESC NULLS LAST, f.created_at DESC, f.id

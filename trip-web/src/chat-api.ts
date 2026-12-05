@@ -38,7 +38,25 @@ export type ChatRow = {
   audience?: string;
 };
 
-export type ChatPage = { rows: ChatRow[]; hasMore: boolean; cursor: number; unread: number };
+/**
+ * The room's status line (the relay's "one moment, checking", server/trip-chat.js `status`): a KEY from a closed set, never words, and
+ * how long it has left. The page chooses the wording. A key this build does not know is no status: it promises nothing to draw.
+ */
+export type RoomStatusKey = "checking";
+export type ChatStatus = { key: RoomStatusKey; secondsLeft: number } | null;
+const STATUS_KEYS: readonly string[] = ["checking"];
+const STATUS_MAX_SECONDS = 180;
+
+export function readStatus(raw: unknown): ChatStatus {
+  if (!raw || typeof raw !== "object") return null;
+  const status = raw as Record<string, unknown>;
+  if (typeof status.key !== "string" || !STATUS_KEYS.includes(status.key)) return null;
+  const left = status.seconds_left;
+  if (typeof left !== "number" || !Number.isFinite(left) || left < 1) return null;
+  return { key: status.key as RoomStatusKey, secondsLeft: Math.min(Math.trunc(left), STATUS_MAX_SECONDS) };
+}
+
+export type ChatPage = { rows: ChatRow[]; hasMore: boolean; cursor: number; unread: number; status: ChatStatus };
 
 const KINDS: readonly string[] = ["member", "companion", "system"];
 const STATES: readonly string[] = ["pending", "delivered", "answered", "unanswered", "expired", "local"];
@@ -94,6 +112,8 @@ function readPage(payload: unknown, key: "changes" | "messages"): ChatPage {
     hasMore: body.has_more === true,
     cursor: wholeNumber(body.cursor) ? body.cursor as number : 0,
     unread: wholeNumber(body.unread) ? body.unread as number : 0,
+    // A site from before the status line sends none: that is no status.
+    status: readStatus(body.status),
   };
 }
 

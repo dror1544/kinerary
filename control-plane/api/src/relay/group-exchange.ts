@@ -88,6 +88,9 @@ interface Entry {
   reply?: string;
   /** The turn was answered with nothing a member reads (a silence, a held-back reply): no later message is its answer. */
   closed?: boolean;
+  /** The harness sent a system notice that NAMED this turn (`noticed`): its answer must name the turn too, so a send that names
+   *  nothing is never filed as it. Not a closure: the answer that names the turn still pairs. */
+  replyToRequired?: boolean;
   /** The ids of the messages the reply went out as (bounded), so a streamed reply's edit can update it and a quote of it can be
    *  read back from the relay's own record instead of the quoting client's claim. */
   sentIds: string[];
@@ -140,7 +143,7 @@ export class GroupExchanges {
     if (records.length === 0) return "none";
     const target = replyTo
       ? records.find((r) => r.turnId === replyTo)
-      : [...records].reverse().find((r) => r.reply === undefined && !r.closed);
+      : [...records].reverse().find((r) => r.reply === undefined && !r.closed && !r.replyToRequired);
     if (!target || target.tripId !== tripId) return "unpaired";
     const reply = carriedText(text, EXCHANGE_REPLY_CHARS);
     if (reply === null) return "unpaired";
@@ -161,6 +164,20 @@ export class GroupExchanges {
       ? records.find((r) => r.turnId === replyTo)
       : [...records].reverse().find((r) => r.reply === undefined && !r.closed);
     if (target && target.tripId === tripId && target.reply === undefined) target.closed = true;
+  }
+
+  /**
+   * The harness sent a system notice (a gateway notice, internal-leak.ts) that names this turn while it is still running. The turn
+   * stays open, but from here on only a send that names it by `reply_to` is its answer: a notice shows the turn is slow or noisy,
+   * and a later send that names nothing is as likely a proactive post as the answer, which would then be carried to the next
+   * member as this one's. The conservative side of that doubt: a real answer that fails to name its turn is not carried (logged as
+   * `unpaired`), which costs a line of context, not a wrong one. A notice that names no turn changes nothing (the caller does not
+   * call this): it cannot say which turn it belongs to.
+   */
+  noticed(chatId: string, tripId: string, replyTo: string | undefined): void {
+    if (!replyTo) return;
+    const target = this.chats.get(chatId)?.find((r) => r.turnId === replyTo);
+    if (target && target.tripId === tripId && target.reply === undefined) target.replyToRequired = true;
   }
 
   /** A streamed reply finishing: the message the companion sent is rewritten, so what is carried is the final text. */

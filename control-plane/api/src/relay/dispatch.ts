@@ -66,6 +66,7 @@ import { companionGate, type GateDecision, type GateDeps, type InboundTurn, type
 import type { GroupJudge, JudgeOutcome } from "./group-judge.js";
 import type { InboundFacts, LevelChangeFacts } from "../analytics/relay-facts.js";
 import { coerceLanguage, uiString, type Language } from "../intake-copy.js";
+import { answerProductNews, isStopWord } from "./product-news.js";
 import {
   companionHelpText,
   groupAddLinkLine,
@@ -1351,6 +1352,24 @@ export async function dispatchUpdate(
       followUp: groupBindingCommand(issued.token),
       pin: false,
     };
+  }
+
+  // Product news (slice S6, relay/product-news.ts): `/news on|off`, and a bare `STOP` from someone we recently sent an announcement to.
+  // Private chat only, never inside an interview (its own words belong to the interviewer), and a STOP from anyone else falls through
+  // exactly as before: `answerProductNews` returns null and nothing here has happened.
+  if (
+    message.chat?.type === "private" && message.from?.id !== undefined && describeAttachment(message) === null &&
+    ((parsed.kind === "command" && parsed.name === "news") || (parsed.kind === "text" && isStopWord(parsed.text)))
+  ) {
+    if ((await resolveChatRoute(db, chatId)).kind !== "interview") {
+      const answer = await answerProductNews(db, {
+        kind: parsed.kind === "command" ? "command" : "stop",
+        argument: parsed.kind === "command" ? parsed.argument : null,
+        senderId: String(message.from.id),
+        language: await resolveChatLanguage(db, chatId, message.from.language_code),
+      });
+      if (answer !== null) return { kind: "reply", reply: { chatId, text: answer } };
+    }
   }
 
   // "Which trips are mine, and which one is this chat on?" — the two questions

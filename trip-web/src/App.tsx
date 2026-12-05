@@ -75,7 +75,7 @@ import {
 } from "lucide-react";
 import brandLogo from "./assets/brand/logo.svg";
 import brandMark from "./assets/brand/mark.svg";
-import { assignPhotoSender, getPhotoSenders, ignorePhotoSender,
+import { ApiError, assignPhotoSender, getPhotoSenders, ignorePhotoSender, unassignPhotoSender,
   ActiveItinerary,
   Booking,
   BudgetItem,
@@ -2732,7 +2732,10 @@ function PhotoSendersPanel({ lang, photos, onChanged }: { lang: Lang; photos: { 
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState("");
   const waiting = senders.data?.senders ?? [];
-  if (!senders.data || waiting.length === 0) return null;
+  const duplicates = senders.data?.duplicates ?? [];
+  const assigned = senders.data?.assigned ?? [];
+  const notMembers = senders.data?.notMembers ?? [];
+  if (!senders.data || (waiting.length === 0 && duplicates.length === 0 && assigned.length === 0 && notMembers.length === 0)) return null;
 
   async function act(id: string, run: () => Promise<unknown>) {
     setBusy(id);
@@ -2742,16 +2745,72 @@ function PhotoSendersPanel({ lang, photos, onChanged }: { lang: Lang; photos: { 
       await queryClient.invalidateQueries({ queryKey: ["photo-senders"] });
       await onChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : copy(lang, "Could not save.", "לא ניתן לשמור."));
+      // Not more than one WhatsApp number per person: the list was out of date (someone else just gave this member a number).
+      setError(err instanceof ApiError && err.message === "already_assigned"
+        ? copy(lang, "That member already has a WhatsApp number. Not more than one number per person.", "לחבר הזה כבר יש מספר וואטסאפ. לא יותר ממספר אחד לאדם.")
+        : err instanceof Error ? err.message : copy(lang, "Could not save.", "לא ניתן לשמור."));
+      await queryClient.invalidateQueries({ queryKey: ["photo-senders"] });
     } finally {
       setBusy(null);
     }
   }
 
+  // A member who already has a number cannot be given another; a row's own member stays choosable (it changes nothing).
+  const optionsFor = (ownUsername?: string) => senders.data!.members.map((member) => {
+    const blocked = member.taken && member.username !== ownUsername;
+    return (
+      <option key={member.username} value={member.username} disabled={blocked}>
+        {personName(member, lang)}{blocked ? ` (${copy(lang, "already has a number", "כבר יש מספר")})` : ""}
+      </option>
+    );
+  });
+  const memberOptions = optionsFor();
+  const thumbs = (ids: string[]) => ids.map((photoId) => {
+    const photo = photos.find((item) => item.id === photoId);
+    return photo ? <img key={photoId} src={photo.url ? runtimeUrl(photo.url) : safeFileUrl("/api/photos/file", photo.filename)} alt="" loading="lazy" /> : null;
+  });
+
   return (
     <section className="photo-senders-panel" aria-label={copy(lang, "Photo senders", "שולחי תמונות")}>
+      {duplicates.length ? (
+        <div className="photo-sender-duplicates" role="alert">
+          <strong>{copy(lang, "One member has more than one WhatsApp number", "לחבר אחד יש יותר ממספר וואטסאפ אחד")}</strong>
+          <p>{copy(lang, "Only one number per person is allowed. If one of these is not theirs, move it to the right member and its photos move with it.", "מותר מספר אחד לאדם. אם אחד מהם אינו שלו, מעבירים אותו לחבר הנכון והתמונות עוברות איתו.")}</p>
+          <ul>
+            {duplicates.flatMap((group) => {
+              const owner = senders.data!.members.find((member) => member.username === group.username);
+              const ownerName = owner ? personName(owner, lang) : group.username;
+              return group.senders.map((sender) => {
+                const choice = picked[sender.id] ?? "";
+                const chosenMember = senders.data!.members.find((member) => member.username === choice);
+                return (
+                  <li key={sender.id} className="photo-sender-row">
+                    <div className="photo-sender-who"><strong>{ownerName}</strong><small> · {copy(lang, `${sender.photoCount} photo(s)`, `${sender.photoCount} תמונות`)}</small></div>
+                    <div className="photo-sender-thumbs">
+                      {sender.photoIds.map((photoId) => {
+                        const photo = photos.find((item) => item.id === photoId);
+                        return photo ? <img key={photoId} src={photo.url ? runtimeUrl(photo.url) : safeFileUrl("/api/photos/file", photo.filename)} alt="" loading="lazy" /> : null;
+                      })}
+                    </div>
+                    <div className="photo-sender-actions">
+                      <label>{copy(lang, "Move to", "העברה אל")}
+                        <MobileSelect aria-label={`${copy(lang, "Move this number of", "העברת מספר של")} ${ownerName} (${sender.photoCount})`} value={choice} onChange={(event) => setPicked((current) => ({ ...current, [sender.id]: event.target.value }))}>
+                          <option value="">{copy(lang, "Choose…", "בחירה…")}</option>
+                          {memberOptions}
+                        </MobileSelect>
+                      </label>
+                      <button className="primary-action" type="button" disabled={!choice || busy === sender.id} onClick={() => act(sender.id, () => assignPhotoSender(sender.id, choice))}>{chosenMember ? copy(lang, `Move to ${personName(chosenMember, lang)}`, `העברה אל ${personName(chosenMember, lang)}`) : copy(lang, "Move to this member", "העברה לחבר")}</button>
+                    </div>
+                  </li>
+                );
+              });
+            })}
+          </ul>
+        </div>
+      ) : null}
+      {waiting.length ? <>
       <span className="panel-label"><Camera size={16} /> {copy(lang, "Who sent these photos?", "מי שלח את התמונות האלה?")}</span>
-      <p>{copy(lang, "These WhatsApp photos came from people the trip does not know yet. Pick the member once, and their earlier and later photos are credited to them.", "התמונות האלה מהווטסאפ הגיעו מאנשים שהטיול עדיין לא מכיר. בוחרים את החבר פעם אחת, והתמונות שלו, מאז ובהמשך, יירשמו על שמו.")}</p>
+      <p>{copy(lang, "These WhatsApp photos came from people the trip does not know yet. Pick the member once, and their earlier and later photos are credited to them. Each member can have one WhatsApp number.", "התמונות האלה מהווטסאפ הגיעו מאנשים שהטיול עדיין לא מכיר. בוחרים את החבר פעם אחת, והתמונות שלו, מאז ובהמשך, יירשמו על שמו. לכל חבר יכול להיות מספר וואטסאפ אחד.")}</p>
       <ul>
         {waiting.map((sender) => {
           const choice = picked[sender.id] ?? sender.suggested ?? "";
@@ -2771,7 +2830,7 @@ function PhotoSendersPanel({ lang, photos, onChanged }: { lang: Lang; photos: { 
                 <label>{copy(lang, "Member", "חבר")}
                   <MobileSelect aria-label={`${copy(lang, "Member for", "חבר עבור")} ${label}`} value={choice} onChange={(event) => setPicked((current) => ({ ...current, [sender.id]: event.target.value }))}>
                     <option value="">{copy(lang, "Choose…", "בחירה…")}</option>
-                    {senders.data!.members.map((member) => <option key={member.username} value={member.username}>{personName(member, lang)}</option>)}
+                    {memberOptions}
                   </MobileSelect>
                 </label>
                 {sender.suggested && !picked[sender.id] ? <small>{copy(lang, "Suggested: same name", "הצעה: אותו שם")}</small> : null}
@@ -2782,6 +2841,56 @@ function PhotoSendersPanel({ lang, photos, onChanged }: { lang: Lang; photos: { 
           );
         })}
       </ul>
+      </> : null}
+      {assigned.length || notMembers.length ? (
+        <div className="photo-sender-decided">
+          <span className="panel-label"><Camera size={16} /> {copy(lang, "Assigned numbers", "מספרים ששויכו")}</span>
+          <p>{copy(lang, "Wrong member? Change it here and the photos move with the number. To swap two members, unassign one first.", "חבר לא נכון? משנים כאן והתמונות עוברות עם המספר. כדי להחליף בין שני חברים, קודם מבטלים את השיוך של אחד מהם.")}</p>
+          <ul>
+            {assigned.map((sender) => {
+              const owner = senders.data!.members.find((member) => member.username === sender.username);
+              const ownerName = owner ? personName(owner, lang) : sender.username ?? "";
+              const choice = picked[sender.id] ?? "";
+              const chosenMember = senders.data!.members.find((member) => member.username === choice);
+              return (
+                <li key={sender.id} className="photo-sender-row">
+                  <div className="photo-sender-who"><strong>{ownerName}</strong><small> · {copy(lang, `${sender.photoCount} photo(s)`, `${sender.photoCount} תמונות`)}</small></div>
+                  <div className="photo-sender-thumbs">{thumbs(sender.photoIds)}</div>
+                  <div className="photo-sender-actions">
+                    <label>{copy(lang, "Change to", "שינוי אל")}
+                      <MobileSelect aria-label={`${copy(lang, "Change the member of this number, now", "שינוי החבר של מספר זה, כעת")} ${ownerName} (${sender.photoCount})`} value={choice} onChange={(event) => setPicked((current) => ({ ...current, [sender.id]: event.target.value }))}>
+                        <option value="">{copy(lang, "Choose…", "בחירה…")}</option>
+                        {optionsFor(sender.username)}
+                      </MobileSelect>
+                    </label>
+                    <button className="primary-action" type="button" disabled={!choice || choice === sender.username || busy === sender.id} onClick={() => act(sender.id, () => assignPhotoSender(sender.id, choice))}>{chosenMember ? copy(lang, `Change to ${personName(chosenMember, lang)}`, `שינוי אל ${personName(chosenMember, lang)}`) : copy(lang, "Change to this member", "שינוי לחבר")}</button>
+                    <button className="secondary-action" type="button" disabled={busy === sender.id} onClick={() => act(sender.id, () => unassignPhotoSender(sender.id))}>{copy(lang, `Unassign ${ownerName}`, `ביטול השיוך של ${ownerName}`)}</button>
+                  </div>
+                </li>
+              );
+            })}
+            {notMembers.map((sender) => {
+              const choice = picked[sender.id] ?? "";
+              const chosenMember = senders.data!.members.find((member) => member.username === choice);
+              return (
+                <li key={sender.id} className="photo-sender-row">
+                  <div className="photo-sender-who"><strong>{copy(lang, "Marked: not a member", "סומן: לא חבר בטיול")}</strong><small> · {copy(lang, `${sender.photoCount} photo(s)`, `${sender.photoCount} תמונות`)}</small></div>
+                  <div className="photo-sender-thumbs">{thumbs(sender.photoIds)}</div>
+                  <div className="photo-sender-actions">
+                    <label>{copy(lang, "Credit to", "רישום על שם")}
+                      <MobileSelect aria-label={`${copy(lang, "Member for a number marked not a member", "חבר עבור מספר שסומן כלא חבר")} (${sender.photoCount})`} value={choice} onChange={(event) => setPicked((current) => ({ ...current, [sender.id]: event.target.value }))}>
+                        <option value="">{copy(lang, "Choose…", "בחירה…")}</option>
+                        {memberOptions}
+                      </MobileSelect>
+                    </label>
+                    <button className="primary-action" type="button" disabled={!choice || busy === sender.id} onClick={() => act(sender.id, () => assignPhotoSender(sender.id, choice))}>{chosenMember ? copy(lang, `Credit to ${personName(chosenMember, lang)}`, `רישום על שם ${personName(chosenMember, lang)}`) : copy(lang, "Credit to this member", "רישום על שם החבר")}</button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ) : null}
       {error ? <p className="form-error" role="alert">{error}</p> : null}
     </section>
   );
