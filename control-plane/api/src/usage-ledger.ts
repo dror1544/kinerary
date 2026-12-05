@@ -248,6 +248,17 @@ export async function insertPrice(
   return (result.rowCount ?? 0) > 0;
 }
 
+/** One stored price row, as `listPrices` shapes it (the database's own number formatting), or null. */
+export async function findPrice(db: Pick<pg.Pool, "query">, provider: string, model: string, effectiveFrom: Date): Promise<PriceRow | null> {
+  const result = await db.query<{ provider: string; model: string; effective_from: Date; i: string; o: string; set_by: string }>(
+    `SELECT provider, model, effective_from, input_usd_per_million::text AS i, output_usd_per_million::text AS o, set_by
+       FROM control_plane.model_prices WHERE provider = $1 AND model = $2 AND effective_from = $3`,
+    [provider, model, effectiveFrom],
+  );
+  const r = result.rows[0];
+  return r ? { provider: r.provider, model: r.model, effectiveFrom: r.effective_from.toISOString(), inputUsdPerMillion: r.i, outputUsdPerMillion: r.o, setBy: r.set_by } : null;
+}
+
 export async function listPrices(db: Pick<pg.Pool, "query">, limit = 500): Promise<PriceRow[]> {
   const result = await db.query<{ provider: string; model: string; effective_from: Date; i: string; o: string; set_by: string }>(
     `SELECT provider, model, effective_from, input_usd_per_million::text AS i, output_usd_per_million::text AS o, set_by

@@ -72,6 +72,9 @@ export const ownerApi = {
     return call<OwnerUsageReport>("GET", `/v1/owner/usage?${query.toString()}`);
   },
   prices: () => call<{ prices: OwnerPrice[] }>("GET", "/v1/owner/prices"),
+  /** Adds a dated price (dollars per million tokens, as decimal strings). Never changes an earlier one; `from` empty means now. */
+  setPrice: (input: { provider: string; model: string; input: string; output: string; from?: string }) =>
+    call<{ price: OwnerPrice }>("POST", "/v1/owner/prices", input),
   keys: () => call<{ keys: OwnerKey[] }>("GET", "/v1/owner/keys"),
   createKey: (input: { name: string; scope: "read" | "act" }) => call<{ key: OwnerKey; secret: string }>("POST", "/v1/owner/keys", input),
   revokeKey: (id: string) => call<{ ok: true }>("DELETE", `/v1/owner/keys/${encodeURIComponent(id)}`),
@@ -84,7 +87,13 @@ export function describeOwnerError(error: unknown): string {
     case "OWNER_LOCKED": return "Too many attempts. This account is locked for 15 minutes.";
     case "RATE_LIMITED": return "Too many attempts from this address. Wait a minute and try again.";
     case "ENROLMENT_NOT_STARTED": return "Start again from the first step.";
-    case "INVALID_DATE": case "INVALID_RANGE": return "Pick a valid period (at most 400 days, the first day not after the last).";
+    case "INVALID_DATE": return "That date is not valid (use a calendar day).";
+    case "INVALID_RANGE": return "Pick a valid period (at most 400 days, the first day not after the last).";
+    case "INVALID_PROVIDER": return "The provider is the runner kind: lower-case letters, digits, dot, dash or underscore (claude, codex, openrouter, hermes).";
+    case "INVALID_MODEL": return "The model id has a character that is not allowed (no spaces).";
+    case "INVALID_PRICE": return "Prices are plain non-negative decimals with at most six places, in dollars per million tokens.";
+    case "PRICE_EXISTS": return "A price for that model already starts at that instant. Pick a later start date.";
+    case "INSUFFICIENT_SCOPE": return "This session cannot change prices.";
     case "ORIGIN_INVALID": case "CSRF_INVALID": return "The page was out of date. Reload it and try again.";
     default: return "The request could not be completed.";
   }

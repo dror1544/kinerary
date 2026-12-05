@@ -328,9 +328,121 @@ describe("owner dashboard S2: usage ledger", { skip: skip ? "no CONTROL_PLANE_TE
       }
     });
 
-    test("there is no owner route that writes a price: a POST is not a route, so there is nothing for any key to be refused at", async () => {
-      const response = await app().inject({ method: "POST", url: "/v1/owner/prices", headers: onHost({ ...bearer(readKey), "content-type": "application/json" }), payload: { provider: "claude", model: "m", input: "1", output: "1" } });
-      assert.equal(response.statusCode, 404);
+    describe("POST /v1/owner/prices", () => {
+      const jsonType = { "content-type": "application/json" };
+      const body = (model: string, extra: Record<string, unknown> = {}) => ({ provider: "claude", model, input: "3", output: "15", from: "2026-12-01", ...extra });
+      const post = (payload: unknown, headers: Record<string, string> = {}, host: Record<string, string> = onHost()) =>
+        app().inject({ method: "POST", url: "/v1/owner/prices", headers: { ...host, ...jsonType, ...headers }, payload: payload as never });
+      const count = async (model: string) => (await pool.query("SELECT count(*)::int AS n FROM control_plane.model_prices WHERE model = $1", [model])).rows[0].n as number;
+      let actKey = ""; let csrfCookie = ""; let csrf = ""; let sessionCookie = "";
+      before(async () => {
+        actKey = (await createOwnerKey(pool, ownerId, "act key", "act")).secret;
+        const session = await createOwnerSession(pool, ownerId, 3600);
+        csrf = session.csrf;
+        sessionCookie = `kit_owner_session=${encodeURIComponent(session.token)}; kit_owner_csrf=${encodeURIComponent(csrf)}`;
+        csrfCookie = sessionCookie;
+      });
+
+      test("an act key adds a dated price: 201 with the row, a row added, and an audit row naming the key and the price", async () => {
+        const response = await post(body("post-act"), bearer(actKey));
+        assert.equal(response.statusCode, 201, response.body);
+        assert.equal(response.headers["cache-control"], "no-store");
+        const row = (response.json() as { price: { provider: string; model: string; effectiveFrom: string; inputUsdPerMillion: string; outputUsdPerMillion: string; setBy: string } }).price;
+        assert.equal(row.provider, "claude");
+        assert.equal(row.model, "post-act");
+        assert.equal(row.effectiveFrom, "2026-12-01T00:00:00.000Z");
+        assert.equal(Number(row.inputUsdPerMillion), 3);
+        assert.equal(Number(row.outputUsdPerMillion), 15);
+        assert.equal(row.setBy, `owner:${ownerId}`);
+        assert.equal(await count("post-act"), 1);
+        const audit = await pool.query("SELECT evidence FROM control_plane.audit_events WHERE action = 'owner.price_set' AND actor_ref = $1 AND target_ref = 'claude/post-act'", [`owner:${ownerId}`]);
+        assert.equal(audit.rowCount, 1);
+        assert.equal(audit.rows[0].evidence.via, "key");
+        assert.equal(audit.rows[0].evidence.effectiveFrom, "2026-12-01T00:00:00.000Z");
+        assert.equal(JSON.stringify(audit.rows[0].evidence).includes(actKey), false);
+      });
+
+      test("an owner session with its CSRF token may; without the token, or with a foreign Origin, it may not", async () => {
+        const ok = await post(body("post-session"), { cookie: sessionCookie, "x-csrf-token": csrf });
+        assert.equal(ok.statusCode, 201, ok.body);
+        const audit = await pool.query("SELECT evidence FROM control_plane.audit_events WHERE action = 'owner.price_set' AND target_ref = 'claude/post-session'");
+        assert.equal(audit.rows[0].evidence.via, "session");
+        const noToken = await post(body("post-nocsrf"), { cookie: csrfCookie });
+        assert.equal(noToken.statusCode, 403);
+        assert.deepEqual(noToken.json(), { error: "CSRF_INVALID" });
+        const wrongToken = await post(body("post-nocsrf"), { cookie: csrfCookie, "x-csrf-token": "x".repeat(40) });
+        assert.equal(wrongToken.statusCode, 403);
+        const foreign = await post(body("post-nocsrf"), { cookie: csrfCookie, "x-csrf-token": csrf, origin: "https://evil.example.test" });
+        assert.equal(foreign.statusCode, 403);
+        assert.deepEqual(foreign.json(), { error: "ORIGIN_INVALID" });
+        assert.equal(await count("post-nocsrf"), 0, "none of the refused requests wrote anything");
+      });
+
+      test("a read key is refused 403 INSUFFICIENT_SCOPE (AC-8) and writes nothing; the refusal is audited", async () => {
+        const response = await post(body("post-read"), bearer(readKey));
+        assert.equal(response.statusCode, 403);
+        assert.deepEqual(response.json(), { error: "INSUFFICIENT_SCOPE" });
+        assert.equal(await count("post-read"), 0);
+        const denied = await pool.query("SELECT evidence FROM control_plane.audit_events WHERE action = 'owner.key_denied' AND actor_ref = $1 AND evidence->>'reason' = 'scope'", [`owner:${ownerId}`]);
+        assert.ok(denied.rowCount && denied.rowCount > 0, "the refused attempt is audited");
+      });
+
+      test("no credential, an organizer's cookie, an unknown key: 401, and nothing is written", async () => {
+        for (const headers of [{}, { cookie: "kit_session=organizer-session-token" }, bearer("kok_" + "A".repeat(43)), bearer("not-a-key")]) {
+          const response = await post(body("post-anon"), headers);
+          assert.equal(response.statusCode, 401, JSON.stringify(headers));
+        }
+        assert.equal(await count("post-anon"), 0);
+      });
+
+      test("the wrong host, or the owner host without nginx's vhost header: the answer of an unknown path, even with an act key", async () => {
+        for (const host of [{ host: "organizer.example.test" }, { host: HOST }]) {
+          const real = await app().inject({ method: "POST", url: "/v1/owner/prices", headers: { ...host, ...jsonType, ...bearer(actKey) }, payload: body("post-host") });
+          const unknown = await app().inject({ method: "POST", url: "/v1/not-a-route", headers: { ...host, ...jsonType, ...bearer(actKey) }, payload: body("post-host") });
+          assert.equal(real.statusCode, 404);
+          assert.equal(real.body.replace(/Route \S+ not found/, ""), unknown.body.replace(/Route \S+ not found/, ""));
+        }
+        assert.equal(await count("post-host"), 0);
+      });
+
+      test("bad input is a 400 with a code and writes nothing: provider, model, price shapes, a number instead of a string, a bad date, a body that is not an object", async () => {
+        for (const [payload, code] of [
+          [body("m", { provider: "Claude" }), "INVALID_PROVIDER"],
+          [body("has space"), "INVALID_MODEL"],
+          [body("post-bad", { input: "-1" }), "INVALID_PRICE"],
+          [body("post-bad", { output: "1e3" }), "INVALID_PRICE"],
+          [body("post-bad", { input: 3 }), "INVALID_PRICE"],
+          [body("post-bad", { output: undefined }), "INVALID_PRICE"],
+          [body("post-bad", { from: "soon" }), "INVALID_DATE"],
+          [["not", "an", "object"], "INVALID_PROVIDER"],
+        ] as const) {
+          const response = await post(payload, bearer(actKey));
+          assert.equal(response.statusCode, 400, JSON.stringify(payload));
+          assert.deepEqual(response.json(), { error: code });
+        }
+        assert.equal(await count("post-bad"), 0);
+      });
+
+      test("insert-only: a second price at the same instant is 409 and leaves the first unchanged; a later one adds a row, and the earlier row keeps its price", async () => {
+        assert.equal((await post(body("post-twice"), bearer(actKey))).statusCode, 201);
+        const again = await post(body("post-twice", { input: "99", output: "99" }), bearer(actKey));
+        assert.equal(again.statusCode, 409);
+        assert.deepEqual(again.json(), { error: "PRICE_EXISTS" });
+        assert.equal((await pool.query("SELECT input_usd_per_million::text AS i FROM control_plane.model_prices WHERE model='post-twice'")).rows[0].i, "3.000000");
+        assert.equal((await post(body("post-twice", { input: "4", output: "20", from: "2026-12-05" }), bearer(actKey))).statusCode, 201);
+        const rows = (await pool.query("SELECT input_usd_per_million::text AS i FROM control_plane.model_prices WHERE model='post-twice' ORDER BY effective_from")).rows.map((r) => r.i);
+        assert.deepEqual(rows, ["3.000000", "4.000000"]);
+      });
+
+      test("without a date the price starts now, and a price set here is listed by GET /v1/owner/prices", async () => {
+        const before = Date.now();
+        const response = await post({ provider: "openrouter", model: "vendor/post-now", input: "0", output: "0" }, bearer(actKey));
+        assert.equal(response.statusCode, 201, response.body);
+        const from = Date.parse((response.json() as { price: { effectiveFrom: string } }).price.effectiveFrom);
+        assert.ok(from >= before - 1000 && from <= Date.now() + 1000);
+        const list = (await get("/v1/owner/prices", bearer(readKey))).json() as { prices: Array<{ model: string }> };
+        assert.ok(list.prices.some((p) => p.model === "vendor/post-now"));
+      });
     });
   });
 

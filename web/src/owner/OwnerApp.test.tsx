@@ -172,6 +172,47 @@ describe("the owner dashboard pages", () => {
     expect(calls.every((call) => call.method === "GET")).toBe(true);
   });
 
+  it("cost: the price form posts a dated price with the CSRF header, then reloads the list and the report; a refusal is shown in words", async () => {
+    document.cookie = "kit_owner_csrf=csrf-price; Path=/";
+    let prices: Array<Record<string, unknown>> = [];
+    let usageCalls = 0;
+    const calls = stub((method, url, requestBody) => {
+      if (url === "/v1/owner/session") return json(SESSION);
+      if (url.startsWith("/v1/owner/usage?")) {
+        usageCalls += 1;
+        return json({
+          by: "service", range: { from: "2026-12-01", to: "2026-12-04" }, filters: { trip: null, user: null, service: null }, truncated: false, unpricedModels: [], firstRecordedAt: "2026-12-01T10:00:00Z",
+          totals: { calls: 0, okCalls: 0, fallbackCalls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, noTokenCalls: 0, costUsd: null, unpricedCalls: 0 }, rows: [],
+        });
+      }
+      if (url === "/v1/owner/prices" && method === "GET") return json({ prices });
+      if (url === "/v1/owner/prices" && method === "POST") {
+        const body = requestBody ?? {};
+        if (body.model === "taken") return json({ error: "PRICE_EXISTS" }, 409);
+        prices = [{ provider: body.provider, model: body.model, effectiveFrom: "2026-12-05T00:00:00Z", inputUsdPerMillion: "3.000000", outputUsdPerMillion: "15.000000", setBy: "owner:ownr_1" }];
+        return json({ price: prices[0] }, 201);
+      }
+      return json({}, 404);
+    });
+    renderAt("/owner/cost");
+    await screen.findByLabelText("Totals");
+    const form = screen.getByRole("form", { name: "Set a price" });
+    const fill = (label: RegExp, value: string) => fireEvent.change(within(form).getByLabelText(label), { target: { value } });
+    fill(/provider/i, "claude"); fill(/^model/i, "model-z"); fill(/^input/i, "3"); fill(/^output/i, "15"); fill(/starts on/i, "2026-12-05");
+    const usageBefore = usageCalls;
+    fireEvent.click(within(form).getByRole("button", { name: "Add price" }));
+    expect(await screen.findByText(/Price added: claude\/model-z/)).toBeInTheDocument();
+    const post = calls.find((call) => call.method === "POST")!;
+    expect(post.url).toBe("/v1/owner/prices");
+    expect(post.body).toEqual({ provider: "claude", model: "model-z", input: "3", output: "15", from: "2026-12-05" });
+    expect(post.headers.get("x-csrf-token")).toBe("csrf-price");
+    expect(await screen.findByText("claude/model-z")).toBeInTheDocument();
+    await waitFor(() => expect(usageCalls).toBeGreaterThan(usageBefore));
+    fill(/^model/i, "taken"); fill(/^input/i, "1"); fill(/^output/i, "1");
+    fireEvent.click(within(form).getByRole("button", { name: "Add price" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/already starts at that instant/i);
+  });
+
   it("cost: an empty ledger says nothing has been recorded and how it is switched on, instead of showing a quiet zero", async () => {
     stub((_m, url) => {
       if (url === "/v1/owner/session") return json(SESSION);

@@ -31,7 +31,7 @@ import {
 } from "./owner-auth.js";
 import { getAccount, listAccounts, listTrips, pageOf } from "./owner-queries.js";
 import { parseUsageQuery, usageReport } from "./owner-usage-queries.js";
-import { listPrices } from "./usage-ledger.js";
+import { findPrice, insertPrice, listPrices, parsePriceInput } from "./usage-ledger.js";
 import { timingSafeKeyMatch } from "./secure-compare.js";
 
 export const OWNER_SESSION_COOKIE = "kit_owner_session";
@@ -275,8 +275,7 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
     });
 
     // ── Cost (slice S2) ────────────────────────────────────────────────────────
-    // READ-ONLY. Prices are set from the operator command (owner-cli.ts), so there is no owner route that writes one: the page and a
-    // script see the same two reads. The query string is checked against closed lists and strict shapes (owner-usage-queries.ts), and
+    // The two reads are `read` scope; setting a price (POST /v1/owner/prices, below) is `act`. The query string is checked against closed lists and strict shapes (owner-usage-queries.ts), and
     // a bad one is a 400 with a code, never the driver's message.
 
     scope.get("/v1/owner/usage", async (request, reply) => {
@@ -293,6 +292,22 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
       if (!who) return reply;
       await auditRead(who, "owner.read.prices", "model_prices");
       return { prices: await listPrices(deps.db) };
+    });
+
+    // A price is a dated fact and this only ever INSERTS one (usage-ledger.ts `insertPrice`): the same provider, model and instant a
+    // second time is a 409 and changes nothing, and a later `from` adds a row without touching an earlier one. `act` scope: a read key
+    // is 403, a session needs its CSRF token. Same validation as the operator command (`parsePriceInput`).
+    scope.post("/v1/owner/prices", async (request, reply) => {
+      const who = await guard(request, reply, "act", true);
+      if (!who) return reply;
+      const raw = request.body && typeof request.body === "object" && !Array.isArray(request.body) ? request.body as Record<string, unknown> : {};
+      const parsed = parsePriceInput({ provider: raw.provider, model: raw.model, input: raw.input, output: raw.output, from: raw.from }, new Date(now()));
+      if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+      if (!(await insertPrice(deps.db, parsed, `owner:${who.owner.id}`))) return reply.code(409).send({ error: "PRICE_EXISTS" });
+      await audit("owner.price_set", who.owner.id, `${parsed.provider}/${parsed.model}`, {
+        via: who.via, ...(who.keyId ? { keyRef: who.keyId } : {}), effectiveFrom: parsed.effectiveFrom.toISOString(),
+      });
+      return reply.code(201).send({ price: await findPrice(deps.db, parsed.provider, parsed.model, parsed.effectiveFrom) });
     });
 
     // ── API keys ───────────────────────────────────────────────────────────────

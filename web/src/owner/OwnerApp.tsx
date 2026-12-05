@@ -383,7 +383,7 @@ function CostPage() {
             <p className="subtle">
               {data.totals.unpricedCalls} calls could not be priced (no price for their model at that time, or no token counts)
               {data.unpricedModels.length > 0 && <>: {data.unpricedModels.map((m) => `${m.provider ?? "?"}/${m.model ?? "?"} (${m.calls})`).join(", ")}</>}.
-              Set a price with <code>owner price-set</code>.
+              Add a price below.
             </p>
           )}
           {data.rows.length === 0 ? <p>No calls in this period.</p> : (
@@ -410,7 +410,8 @@ function CostPage() {
         </>
       )}
       <h2>Prices</h2>
-      <p className="subtle">Dollars per million tokens, dated: a change adds a row and never rewrites an earlier call. Set with <code>owner price-set</code>.</p>
+      <p className="subtle">Dollars per million tokens, dated: a change adds a row and never rewrites an earlier call.</p>
+      <PriceForm />
       <Loading query={prices} label="prices" />
       {prices.data && (prices.data.prices.length === 0 ? <p>No prices set: every cost above is unknown.</p> : (
         <table>
@@ -425,6 +426,41 @@ function CostPage() {
         </table>
       ))}
     </>
+  );
+}
+
+/** Adds a dated price through `POST /v1/owner/prices`. Never edits one: a new start date adds a row. */
+function PriceForm() {
+  const queryClient = useQueryClient();
+  const [provider, setProvider] = useState("");
+  const [model, setModel] = useState("");
+  const [input, setInput] = useState("");
+  const [output, setOutput] = useState("");
+  const [from, setFrom] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState<string | null>(null);
+  const save = useMutation({
+    mutationFn: () => ownerApi.setPrice({ provider: provider.trim(), model: model.trim(), input: input.trim(), output: output.trim(), ...(from ? { from } : {}) }),
+    onSuccess: (result) => {
+      setSaved(`${result.price.provider}/${result.price.model} from ${stamp(result.price.effectiveFrom)}`);
+      setError(null); setModel(""); setInput(""); setOutput(""); setFrom("");
+      // A new price changes what past calls cost, so every report is stale, not just the list.
+      void queryClient.invalidateQueries({ queryKey: ["owner-prices"] });
+      void queryClient.invalidateQueries({ queryKey: ["owner-usage"] });
+    },
+    onError: (failure) => { setSaved(null); setError(describeOwnerError(failure)); },
+  });
+  return (
+    <form className="compact-form" aria-label="Set a price" onSubmit={(event) => { event.preventDefault(); save.mutate(); }}>
+      <label>Provider (runner)<input required maxLength={40} value={provider} onChange={(event) => setProvider(event.target.value)} placeholder="claude" /></label>
+      <label>Model<input required maxLength={100} value={model} onChange={(event) => setModel(event.target.value)} /></label>
+      <label>Input, $ per million tokens<input required inputMode="decimal" value={input} onChange={(event) => setInput(event.target.value)} /></label>
+      <label>Output, $ per million tokens<input required inputMode="decimal" value={output} onChange={(event) => setOutput(event.target.value)} /></label>
+      <label>Starts on (empty means now)<input type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label>
+      {error && <Notice>{error}</Notice>}
+      {saved && <p role="status">Price added: {saved}.</p>}
+      <button className="button wide" disabled={save.isPending}>Add price</button>
+    </form>
   );
 }
 

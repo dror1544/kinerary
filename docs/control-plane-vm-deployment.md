@@ -1461,7 +1461,9 @@ never message text.
    --output <usd> [--from YYYY-MM-DD]` (dollars per million tokens, provider is the runner kind: claude, codex, openrouter,
    hermes) and `price-list`. A price change adds a dated row and never rewrites what an earlier call cost; a model with no price,
    and a call that reported no token counts, shows its cost as **unknown**, never as 0, and the page names the models to price.
-   There is no route that writes a price.
+   The same is available as `POST /v1/owner/prices` (an `act` key, or the owner's session with its CSRF token; a `read` key
+   is refused 403) with a body of `provider`, `model`, `input`, `output` (decimal strings) and an optional `from` date. It only
+   ever adds a row: the same instant twice is a 409 and changes nothing. The Cost page has a form for it.
 
 A successful sign-in ends that owner's other sessions. Five wrong attempts lock an account for 15 minutes, and each client address has its own budget of 20 sign-in requests a minute
 (without `public_api.trust_proxy`, every client behind the portal shares the proxy's address, and so one budget; the api therefore
