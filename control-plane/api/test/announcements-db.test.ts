@@ -190,9 +190,9 @@ describe("announcement rules without a database", () => {
   });
   test("the profile's announcements block names the owner's own test destinations; a group chat id, an unknown key or a malformed address sets the whole owner block aside", () => {
     const proxied = { ...baseProfile, public_api: { ...baseProfile.public_api, trust_proxy: ["127.0.0.1"] } };
-    const ok = validateArchitectureProfile({ ...proxied, owner: { origin: ORIGIN, announcements: { unsubscribe_secret_ref: "env://NEWS_KEY", test_email: "me@example.test", test_telegram_chat_id: "12345" } } });
-    assert.deepEqual(ownerPortalSettings(ok, () => {})?.announcements, { unsubscribeSecretRef: "env://NEWS_KEY", testEmail: "me@example.test", testTelegramChatId: "12345" });
-    for (const bad of [{ test_telegram_chat_id: "-100123" }, { test_telegram_chat_id: "wa_x@g" }, { test_email: "not an address" }, { destination: "x" }, { unsubscribe_secret_ref: "plain-secret" }]) {
+    const ok = validateArchitectureProfile({ ...proxied, owner: { origin: ORIGIN, announcements: { unsubscribe_secret_ref: "env://NEWS_KEY", address_key_secret_ref: "env://ADDRESS_KEY", test_email: "me@example.test", test_telegram_chat_id: "12345" } } });
+    assert.deepEqual(ownerPortalSettings(ok, () => {})?.announcements, { unsubscribeSecretRef: "env://NEWS_KEY", addressKeySecretRef: "env://ADDRESS_KEY", testEmail: "me@example.test", testTelegramChatId: "12345" });
+    for (const bad of [{ test_telegram_chat_id: "-100123" }, { test_telegram_chat_id: "wa_x@g" }, { test_email: "not an address" }, { destination: "x" }, { unsubscribe_secret_ref: "plain-secret" }, { address_key_secret_ref: "the-key-itself" }]) {
       const lines: string[] = [];
       const profileWithBad = validateArchitectureProfile({ ...proxied, owner: { origin: ORIGIN, announcements: bad } });
       assert.equal(ownerPortalSettings(profileWithBad, (l) => lines.push(l)), undefined, JSON.stringify(bad));

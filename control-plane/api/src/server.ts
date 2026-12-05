@@ -5,6 +5,7 @@ import { createDatabasePool, databaseReadiness } from "./database.js";
 import { dispatchPendingTripNotifications } from "./outbox-dispatcher.js";
 import { readSite, startPlanChangePoller } from "./plan-change-poller.js";
 import { startAnnouncementWorker } from "./announcement-worker.js";
+import { organizerAddressStoreFromRef } from "./organizer-addresses.js";
 import type { AnnouncementDeps } from "./announcement-routes.js";
 import { startFlightChangePoller } from "./flight-change-poller.js";
 import { startGroupPhotoPoller } from "./group-photo-poller.js";
@@ -231,6 +232,13 @@ if (ownerSettings) {
   const a = ownerSettings.announcements ?? {};
   announcements = {};
   if (a.testEmail || a.testTelegramChatId) announcements.testDestination = { ...(a.testEmail ? { email: a.testEmail } : {}), ...(a.testTelegramChatId ? { telegramChatId: a.testTelegramChatId } : {}) };
+  // Organizers' addresses, encrypted, captured at their next sign-in (organizer-addresses.ts). Without a key nothing is stored, and the
+  // boot line says why (there is then no address for anyone: email recipients are all reported as no_address).
+  const addressStore = await organizerAddressStoreFromRef(pool, a.addressKeySecretRef);
+  if (addressStore) {
+    announcements.addressFor = (userId) => addressStore.addressFor(userId);
+    if (portal) portal.captureOrganizerAddress = (userId, email) => addressStore.capture(userId, email);
+  }
   const realMailer = portal?.mailer && (!(portal.mailer instanceof LogMailer) || profile.environment === "development") ? portal.mailer : undefined;
   if (!realMailer) process.stderr.write(`${structuredLog("warn", "announcements.email_off", { reason: "no mailer that delivers (web.email_provider unset or log-only)" })}\n`);
   else if (!a.unsubscribeSecretRef || !portal) process.stderr.write(`${structuredLog("warn", "announcements.email_off", { reason: "owner.announcements.unsubscribe_secret_ref is not set: a bulk mail is never sent without its unsubscribe link" })}\n`);
@@ -238,9 +246,6 @@ if (ownerSettings) {
     try {
       announcements.unsubscribe = { secret: await resolveSecretRef(a.unsubscribeSecretRef), origin: portal.publicOrigin };
       announcements.mailer = realMailer;
-      // The control plane stores no email address (digests only), so no resolver is wired: every email recipient counts as "no address"
-      // until a deployment supplies one. Said once, here, so an empty email count is not a mystery.
-      process.stderr.write(`${structuredLog("warn", "announcements.email_no_addresses", { effect: "email recipients are all reported as no_address until an address source exists" })}\n`);
     } catch (error) {
       process.stderr.write(`${structuredLog("error", "announcements.email_off", { reason: "unsubscribe key unresolved", safe_error_code: error instanceof Error ? error.name : "UNKNOWN" })}\n`);
     }

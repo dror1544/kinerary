@@ -1449,6 +1449,27 @@ never message text.
 5. **Keys for scripts**: on the API keys page, make a key named for its use, scope `read` or `act`. It is shown once. Use it as
    `Authorization: Bearer kok_...`. Making and revoking keys is for a person at the page; a key cannot do it to itself.
 
+6. **Announcements to users** (optional; `docs/specs/sprint-10/x-owner-dashboard.md`, S6). The page and `/v1/owner/announcements/*` exist
+   with the owner block, but a channel sends only when its settings are in the profile, and each one that is missing is said once in the
+   boot log. Add an `announcements` object inside the `owner` block:
+   - `unsubscribe_secret_ref`: a secret reference (`env://`, `file://` or `vault://`) for the key that signs the unsubscribe link in every
+     announcement email. Without it there is **no email channel** (a bulk mail is never sent without its link), and `web.email_provider`
+     must be a real one, not `log`. The link points at `web.public_origin` (`/v1/news/unsubscribe`, which the portal's nginx already
+     proxies under `/v1/`); changing the key retires every link already mailed.
+   - `address_key_secret_ref`: the key organizers' email addresses are **stored under, encrypted** (AES-256-GCM). Make it 32 random bytes
+     written base64 (`openssl rand -base64 32`), the same format as `photo_library.credential_key_secret_ref`. **Without it nothing is
+     stored** (boot log: `organizer_address.off`) and announcement email reaches nobody. Addresses are captured only for accounts that
+     organize a trip, at their next email or Google sign-in, and removed with the account. A changed key makes earlier addresses
+     unreadable until each organizer signs in again; keep the old key until they have.
+   - `test_email` and `test_telegram_chat_id` (digits only, a private chat): the owner's **own** destinations for "send test to me".
+     The request never names where a test goes; unset, the test is refused (409).
+   Telegram messages go out through the same bot as the trip groups, so a Telegram announcement needs no setting beyond the bot. Messages
+   leave only in each trip's local 09:00 to 20:00, which the api reads through the runtime gateway (`web.runtime_exchange_key_secret_ref`);
+   without it announcements queue and expire after seven days.
+   **Way back:** an api from before this release refuses a profile whose `owner` block has an `announcements` key (the block is set
+   aside whole), so remove `owner.announcements` before rolling back to a release without it (migrations `20261205120000` and
+   `20261205130000` are `rollback: compatible`).
+
 A successful sign-in ends that owner's other sessions. Five wrong attempts lock an account for 15 minutes, and each client address has its own budget of 20 sign-in requests a minute
 (without `public_api.trust_proxy`, every client behind the portal shares the proxy's address, and so one budget; the api therefore
 refuses to run the owner routes without it, see step 2). Sign-in, a lockout, a failed sign-in and every key made or revoked are

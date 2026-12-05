@@ -281,6 +281,8 @@ const ownerBlockSchema = z.object({
    */
   announcements: z.object({
     unsubscribe_secret_ref: secretReference.optional(),
+    /** 32 random bytes, written base64 (the photo-library credential key's format): the key organizers' email addresses are sealed under. Unset: none is stored. */
+    address_key_secret_ref: secretReference.optional(),
     test_email: z.string().max(254).regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, "must be an email address").optional(),
     test_telegram_chat_id: z.string().regex(/^\d{1,20}$/, "must be a private chat id (digits only)").optional(),
   }).strict().optional(),
@@ -756,7 +758,7 @@ export function photoLibraryPortalSettings(
 export function ownerPortalSettings(
   profile: ArchitectureProfile,
   log: (line: string) => void = (line) => { process.stderr.write(`${line}\n`); },
-): { origin: string; host: string; secureCookies: boolean; sessionTtlSeconds: number; announcements?: { unsubscribeSecretRef?: string; testEmail?: string; testTelegramChatId?: string } } | undefined {
+): { origin: string; host: string; secureCookies: boolean; sessionTtlSeconds: number; announcements?: { unsubscribeSecretRef?: string; addressKeySecretRef?: string; testEmail?: string; testTelegramChatId?: string } } | undefined {
   if (profile.owner_invalid) {
     log(structuredLog("error", "owner.disabled", {
       field: profile.owner_invalid.field,
@@ -792,6 +794,6 @@ export function ownerPortalSettings(
   return {
     origin: profile.owner.origin, host: url.host, secureCookies: url.protocol === "https:", sessionTtlSeconds: profile.owner.session_ttl_seconds ?? 7200,
     // Only when the block names it, so a profile without one reads exactly as it did before S6.
-    ...(a ? { announcements: { ...(a.unsubscribe_secret_ref ? { unsubscribeSecretRef: a.unsubscribe_secret_ref } : {}), ...(a.test_email ? { testEmail: a.test_email } : {}), ...(a.test_telegram_chat_id ? { testTelegramChatId: a.test_telegram_chat_id } : {}) } } : {}),
+    ...(a ? { announcements: { ...(a.unsubscribe_secret_ref ? { unsubscribeSecretRef: a.unsubscribe_secret_ref } : {}), ...(a.address_key_secret_ref ? { addressKeySecretRef: a.address_key_secret_ref } : {}), ...(a.test_email ? { testEmail: a.test_email } : {}), ...(a.test_telegram_chat_id ? { testTelegramChatId: a.test_telegram_chat_id } : {}) } } : {}),
   };
 }

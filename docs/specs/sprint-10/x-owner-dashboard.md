@@ -125,6 +125,11 @@ many people at once, and nothing records who agreed to hear from us.
    Never WhatsApp (ban risk on the unofficial client), DM or group.
 3. Members of a running trip get nothing until it ends, and its group gets no post; organizers still get theirs.
 4. Built right after S2, before S3.
+5. Email: organizers' addresses stored encrypted, captured at sign-up and next sign-in; members' never (Dror, 2026-12-05).
+   *How it was built:* AES-256-GCM under a key from a profile secret reference (`owner.announcements.address_key_secret_ref`); an
+   address is stored only for an account that organizes a trip, at a successful email or Google sign-in (an address is not in hand at
+   the sign-up request's verification step, so a new account is captured at its first sign-in after it has a trip); no key, nothing is
+   stored; the address is removed with the account and is never in a log, an audit row, a delivery row or an owner-API response.
 
 **As proposed (kept for the record):**
 1. **Who may receive by default.** Recommended: organizers yes, with the opt-out. Trip members only after they say yes
