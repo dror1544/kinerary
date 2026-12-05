@@ -236,13 +236,13 @@ const QUESTION_ID_PATTERN = new RegExp(
  */
 export type LeakKind = "content" | "approval_prompt" | "gateway_notice";
 
-export interface LeakVerdict {
-  leaks: boolean;
-  /** What matched, for the log. Never the message itself — that is the organizer's. */
-  term?: string;
-  /** Present exactly when `leaks`. */
-  kind?: LeakKind;
-}
+/**
+ * A discriminated union, so a leak with no kind (or no term) is a type error, not a message that quietly gets one treatment.
+ * `term` is what matched, for the log; never the message itself — that is the organizer's.
+ */
+export type LeakVerdict =
+  | { leaks: false }
+  | { leaks: true; term: string; kind: LeakKind };
 
 export function detectInternalLeak(text: string): LeakVerdict {
   if (!text) return { leaks: false };

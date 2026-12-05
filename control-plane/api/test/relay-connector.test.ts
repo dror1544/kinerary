@@ -1808,6 +1808,41 @@ describe("RelayConnector - recent exchanges (group-exchange.ts)", () => {
     }
   });
 
+  test("a notice that names the turn means the answer must name it too: a later send with NO reply_to is not filed as that member's answer, and the real answer with reply_to still is", async () => {
+    const lines: string[] = [];
+    await withConnector(async (h) => {
+      asked(h);
+      await roundTrip(h, { op: "send", chat_id: "901", content: NOTICES[0], reply_to: "41" });
+      // A proactive post (or any send that names nothing) while the turn is still running must not take the turn's place.
+      await roundTrip(h, { op: "send", chat_id: "901", content: "A proactive post: the bakery on the square opens at 8." });
+      assert.deepEqual(carried(h), [], "not carried to another member as Maya's answer");
+      assert.equal(lines.filter((l) => l.includes("relay.group_exchange_unpaired")).length, 1, "and counted, as any reply that fits no live turn is");
+      // The real answer names its turn and pairs.
+      await roundTrip(h, { op: "send", chat_id: "901", content: "Try the bakery on the square.", reply_to: "41" });
+      assert.deepEqual(carried(h), [{ sender: "Maya", ask: "is there a soup place nearby", reply: "Try the bakery on the square." }]);
+    }, { log: (line) => { lines.push(line); } });
+  });
+
+  test("a notice that names no turn changes nothing about pairing (it cannot say which turn it belongs to)", async () => {
+    await withConnector(async (h) => {
+      asked(h);
+      await roundTrip(h, { op: "send", chat_id: "901", content: NOTICES[0] });
+      await roundTrip(h, { op: "send", chat_id: "901", content: "Try the bakery on the square." });
+      assert.equal(carried(h)[0]?.reply, "Try the bakery on the square.");
+    });
+  });
+
+  test("the suppression log says which op and which platform, never the text", async () => {
+    const lines: string[] = [];
+    await withConnector(async (h) => {
+      await roundTrip(h, { op: "send", chat_id: "901", content: NOTICES[1] });
+      await roundTrip(h, { op: "send", chat_id: "901", content: "`bot_gender` is optionalRemaining" });
+      const dropped = lines.filter((l) => l.includes("relay.internal_leak_suppressed"));
+      assert.equal(dropped.length, 2);
+      for (const line of dropped) assert.ok(line.includes('"op":"send"') && line.includes('"platform":"telegram"'), line);
+    }, { log: (line) => { lines.push(line); } });
+  });
+
   test("a content leak, a notice stem inside one, and an approval prompt (even one quoting a notice stem) still close the turn and count as a suppressed reply, exactly as before", async () => {
     for (const content of [
       "`bot_gender` is optionalRemaining",

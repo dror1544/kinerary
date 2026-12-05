@@ -8,8 +8,14 @@
  */
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { detectInternalLeak } from "../src/relay/internal-leak.js";
+import { detectInternalLeak, type LeakKind } from "../src/relay/internal-leak.js";
 import { hermesMirror, renderTemplate } from "./support/hermes-mirror.js";
+
+/** The kind of leak a text is, or undefined for text that is not one (the verdict is a union: only a leak has a kind). */
+const kindOf = (text: string): LeakKind | undefined => {
+  const verdict = detectInternalLeak(text);
+  return verdict.leaks ? verdict.kind : undefined;
+};
 
 describe("internal leak detection", () => {
   test("suppresses the message that prompted this, verbatim", () => {
@@ -235,7 +241,7 @@ describe("internal leak detection", () => {
       ]) {
         const verdict = detectInternalLeak(text);
         assert.equal(verdict.leaks, true, text);
-        assert.equal(verdict.kind, "gateway_notice", text);
+        assert.equal(kindOf(text), "gateway_notice", text);
       }
     });
 
@@ -247,7 +253,7 @@ describe("internal leak detection", () => {
       ]) {
         const verdict = detectInternalLeak(text);
         assert.equal(verdict.leaks, true, text);
-        assert.equal(verdict.kind, "approval_prompt", text);
+        assert.equal(kindOf(text), "approval_prompt", text);
       }
     });
 
@@ -260,20 +266,20 @@ describe("internal leak detection", () => {
       ]) {
         const verdict = detectInternalLeak(text);
         assert.equal(verdict.leaks, true, text);
-        assert.equal(verdict.kind, "content", text);
+        assert.equal(kindOf(text), "content", text);
       }
     });
 
     test("precedence: content outranks an approval prompt outranks a notice, whatever order the stems sit in", () => {
       // A notice stem inside something the model wrote is the model's message: it is the turn's answer, handled as today.
-      assert.equal(detectInternalLeak("Run /sethome, then call submit_answer_for_chat").kind, "content");
-      assert.equal(detectInternalLeak("Run `hermes config set x` and then `dietary` is next").kind, "content");
+      assert.equal(kindOf("Run /sethome, then call submit_answer_for_chat"), "content");
+      assert.equal(kindOf("Run `hermes config set x` and then `dietary` is next"), "content");
       // An approval prompt quotes the command it wants to run, and the command can name a notice stem.
       assert.equal(
-        detectInternalLeak("⚠️ Dangerous command requires approval:\nhermes config set compression.x false\nReply /approve to execute").kind,
+        kindOf("⚠️ Dangerous command requires approval:\nhermes config set compression.x false\nReply /approve to execute"),
         "approval_prompt",
       );
-      assert.equal(detectInternalLeak("Dangerous command requires approval: /sethome here").kind, "approval_prompt");
+      assert.equal(kindOf("Dangerous command requires approval: /sethome here"), "approval_prompt");
     });
 
     test("not a leak: no kind", () => {
@@ -292,12 +298,12 @@ describe("internal leak detection", () => {
       for (const [key, template] of Object.entries(hermesMirror.approval_prompt_strings)) {
         seen.push(key);
         const expected = NOTICE_IN_PROMPT_SECTION.has(key) ? "gateway_notice" : "approval_prompt";
-        assert.equal(detectInternalLeak(renderTemplate(template)).kind, expected, key);
+        assert.equal(kindOf(renderTemplate(template)), expected, key);
       }
       for (const [key, template] of Object.entries(hermesMirror.status_strings)) {
         seen.push(key);
         if (NOT_CHAT_FACING.has(key)) continue;
-        assert.equal(detectInternalLeak(renderTemplate(template)).kind, "gateway_notice", key);
+        assert.equal(kindOf(renderTemplate(template)), "gateway_notice", key);
       }
       assert.ok(seen.length >= 15, `the fixture lost its strings (${seen.length} left)`);
     });
