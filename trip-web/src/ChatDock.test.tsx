@@ -740,3 +740,240 @@ describe("the sheet on a phone", () => {
     expect(move(dock().querySelector(".chat-head")!, 300, 200)).toBe(false);
   });
 });
+
+describe("dictation in the composer (voice.ts): the microphone, its language from what was typed, and its end", () => {
+  /* eslint-disable @typescript-eslint/no-explicit-any */
+  class FakeRecognition {
+    static sessions: FakeRecognition[] = [];
+    lang = ""; interimResults = false; continuous = false; maxAlternatives = 0;
+    onresult: ((event: any) => void) | null = null;
+    onerror: ((event: any) => void) | null = null;
+    onend: (() => void) | null = null;
+    results: any[] = [];
+    start = vi.fn(() => { FakeRecognition.sessions.push(this); });
+    abort = vi.fn();
+    stop = vi.fn(() => { this.onend?.(); });
+    hear(text: string, final: boolean) {
+      const result = Object.assign([{ transcript: text }], { isFinal: final });
+      if (this.results.length && !this.results[this.results.length - 1].isFinal) this.results[this.results.length - 1] = result;
+      else this.results.push(result);
+      this.onresult?.({ results: this.results, resultIndex: this.results.length - 1 });
+    }
+  }
+  const session = () => FakeRecognition.sessions[FakeRecognition.sessions.length - 1]!;
+  // The page may be in either language here.
+  const dock = () => screen.getByRole("dialog", { name: /^(Trip chat|צ'אט הטיול)$/ });
+  const openDock = async () => { fireEvent.click(await screen.findByRole("button", { name: /^(Trip chat|צ'אט הטיול)/ })); return dock(); };
+  const field =() => within(dock()).getByRole("textbox", { name: /^(Message|הודעה)$/ });
+  const mic = () => within(dock()).getByRole("button", { name: /^(Dictate a message|הכתבת הודעה|Stop dictating|עצירת ההכתבה)$/ });
+  /** What a person typing does: the value changes and the input event carries the typed character. */
+  const type = (text: string, char: string) => fireEvent.input(field(), { target: { value: text }, data: char, inputType: "insertText" });
+
+  beforeEach(() => { FakeRecognition.sessions = []; (window as any).SpeechRecognition = FakeRecognition; });
+  afterEach(() => { delete (window as any).SpeechRecognition; delete (navigator as any).keyboard; });
+
+  it("with no speech recognition in the browser (Firefox) the composer has no microphone and no language tag", async () => {
+    delete (window as any).SpeechRecognition;
+    chatServer({ rows: [] });
+    renderTrip();
+    await openDock();
+    expect(within(dock()).queryByRole("button", { name: /Dictat/ })).toBeNull();
+    expect(within(dock()).queryByText("EN")).toBeNull();
+    expect(within(dock()).queryByText("עב")).toBeNull();
+    expect(within(dock()).getByRole("button", { name: "Attach files" })).toBeInTheDocument(); // the rest of the composer is whole
+  });
+
+  it("the microphone sits beside the text, between it and send; words are added after what was typed and shown live", async () => {
+    chatServer({ rows: [] });
+    renderTrip();
+    await openDock();
+    const row = dock().querySelector(".chat-compose-row")!;
+    const children = [...row.children];
+    expect(children.indexOf(mic().closest(".chat-voice")!)).toBeGreaterThan(children.indexOf(field()));
+    expect(children.indexOf(mic().closest(".chat-voice")!)).toBeLessThan(children.indexOf(within(dock()).getByRole("button", { name: "Send" })));
+    type("Meet at", "t");
+    fireEvent.click(mic());
+    expect(session().continuous).toBe(true);
+    act(() => session().hear("the harbour", false));
+    expect(field()).toHaveValue("Meet at the harbour");
+    act(() => session().hear("the harbour at nine", true));
+    expect(field()).toHaveValue("Meet at the harbour at nine");
+    fireEvent.click(within(dock()).getByRole("button", { name: "Stop dictating" }));
+    expect(field()).toHaveValue("Meet at the harbour at nine");
+    expect(mic()).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("the language follows the script last typed: Hebrew → he-IL and the tag עב, Latin → en-US and EN, digits change nothing; the choice is remembered", async () => {
+    chatServer({ rows: [] });
+    renderTrip();
+    await openDock();
+    expect(within(dock()).getByText("EN")).toBeInTheDocument(); // the site is in English and nothing was typed
+    type("ש", "ש");
+    expect(within(dock()).getByText("עב")).toBeInTheDocument();
+    expect(localStorage.getItem("kinerary.voice.lang")).toBe("he");
+    type("ש1", "1");
+    expect(within(dock()).getByText("עב")).toBeInTheDocument();
+    fireEvent.click(mic());
+    expect(session().lang).toBe("he-IL");
+    fireEvent.click(mic());
+    type("ש1k", "k");
+    expect(within(dock()).getByText("EN")).toBeInTheDocument();
+    fireEvent.click(mic());
+    expect(session().lang).toBe("en-US");
+  });
+
+  it("a phone's virtual keyboard (keydown says Unidentified, the input event has the data) and a desktop key both count", async () => {
+    chatServer({ rows: [] });
+    renderTrip();
+    await openDock();
+    fireEvent.keyDown(field(), { key: "Unidentified" });
+    expect(within(dock()).getByText("EN")).toBeInTheDocument();
+    fireEvent.keyDown(field(), { key: "ל" });
+    expect(within(dock()).getByText("עב")).toBeInTheDocument();
+    fireEvent.keyDown(field(), { key: "a", ctrlKey: true }); // a shortcut is not typing
+    expect(within(dock()).getByText("עב")).toBeInTheDocument();
+    type("לa", "a");
+    expect(within(dock()).getByText("EN")).toBeInTheDocument();
+  });
+
+  it("with nothing typed, a Hebrew keyboard layout (Chrome desktop) gives he; a layout that cannot be read leaves the site's language", async () => {
+    Object.defineProperty(navigator, "keyboard", { configurable: true, value: { getLayoutMap: async () => ({ get: (code: string) => (code === "KeyA" ? "ש" : undefined) }) } });
+    chatServer({ rows: [] });
+    renderTrip();
+    await openDock();
+    await waitFor(() => expect(within(dock()).getByText("עב")).toBeInTheDocument());
+    fireEvent.click(mic());
+    expect(session().lang).toBe("he-IL");
+  });
+
+  it("a keyboard layout that rejects (blocked in a frame) leaves the site's language, with no error", async () => {
+    Object.defineProperty(navigator, "keyboard", { configurable: true, value: { getLayoutMap: () => Promise.reject(new DOMException("blocked", "SecurityError")) } });
+    chatServer({ rows: [] });
+    renderTrip();
+    await openDock();
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect(within(dock()).getByText("EN")).toBeInTheDocument();
+  });
+
+  it("the tag is a manual choice for the next dictation, and typing in the other script takes it back; the page's language gives the labels", async () => {
+    localStorage.setItem("tripLang", "he");
+    chatServer({ rows: [] });
+    renderTrip();
+    await openDock();
+    const tag = () => within(dock()).getByRole("button", { name: /^שפת ההכתבה/ });
+    expect(tag()).toHaveTextContent("עב"); // Hebrew site, nothing typed
+    fireEvent.click(tag());
+    expect(tag()).toHaveTextContent("EN");
+    expect(tag()).toHaveAccessibleName("שפת ההכתבה: אנגלית. לחצו למעבר לעברית.");
+    fireEvent.click(mic());
+    expect(session().lang).toBe("en-US");
+    expect(mic()).toHaveAccessibleName("עצירת ההכתבה");
+    fireEvent.click(mic());
+    type("ש", "ש");
+    expect(tag()).toHaveTextContent("עב");
+  });
+
+  it("dictated words never decide the language, and the first dictation says where the audio goes (once)", async () => {
+    chatServer({ rows: [] });
+    renderTrip();
+    await openDock();
+    fireEvent.click(mic());
+    expect(within(dock()).getByRole("status")).toHaveTextContent("Dictation uses your browser's speech service");
+    act(() => session().hear("שלום לכולם", true));
+    expect(within(dock()).getByText("EN")).toBeInTheDocument();
+    expect(localStorage.getItem("kinerary.voice.lang")).toBeNull();
+    fireEvent.click(mic());
+    fireEvent.click(mic());
+    expect(within(dock()).getByRole("status")).not.toHaveTextContent("speech service");
+  });
+
+  it("send pressed while listening stops, sends what was heard as one message, and leaves the box empty", async () => {
+    const server = chatServer({ rows: [] });
+    renderTrip();
+    await openDock();
+    type("Hi", "i");
+    fireEvent.click(mic());
+    act(() => session().hear("who has the charger", true));
+    fireEvent.click(within(dock()).getByRole("button", { name: "Send" }));
+    expect(session().stop).toHaveBeenCalled();
+    await waitFor(() => expect(posts(server)).toHaveLength(1));
+    expect(posts(server)[0]!.body).toMatchObject({ text: "Hi who has the charger", addressed: true });
+    expect(field()).toHaveValue("");
+    expect(mic()).toHaveAttribute("aria-pressed", "false");
+    expect(FakeRecognition.sessions).toHaveLength(1);
+  });
+
+  it("Enter while listening does the same as send", async () => {
+    const server = chatServer({ rows: [] });
+    renderTrip();
+    await openDock();
+    fireEvent.click(mic());
+    act(() => session().hear("on my way", true));
+    fireEvent.keyDown(field(), { key: "Enter" });
+    await waitFor(() => expect(posts(server)).toHaveLength(1));
+    expect(posts(server)[0]!.body).toMatchObject({ text: "on my way" });
+  });
+
+  it("the microphone dies with the dock: Escape and the close button stop it, keep what was heard in the box, and nothing reconnects", async () => {
+    chatServer({ rows: [] });
+    renderTrip();
+    await openDock();
+    fireEvent.click(mic());
+    act(() => session().hear("half written", true));
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(session().stop).toHaveBeenCalled();
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Trip chat" })).toBeNull());
+    fireEvent.click(await fab());
+    expect(field()).toHaveValue("half written");
+    expect(mic()).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(mic());
+    act(() => session().hear("more", true));
+    fireEvent.click(within(dock()).getByRole("button", { name: "Close chat" }));
+    expect(FakeRecognition.sessions).toHaveLength(2);
+    expect(session().stop).toHaveBeenCalled();
+  });
+
+  it("the settings button next to the microphone opens the silence-stop choice; it is saved, and the listening line says which stop applies", async () => {
+    chatServer({ rows: [] });
+    renderTrip();
+    await openDock();
+    const gear = within(dock()).getByRole("button", { name: "Dictation settings" });
+    expect(within(dock()).queryByRole("combobox")).toBeNull();
+    fireEvent.click(gear);
+    const select = within(dock()).getByRole("combobox", { name: "Stop listening" });
+    expect(select).toHaveValue("10"); // the default
+    fireEvent.change(select, { target: { value: "0" } });
+    expect(localStorage.getItem("kinerary.voice.silence")).toBe("0");
+    fireEvent.click(mic());
+    expect(within(dock()).getByRole("status")).toHaveTextContent("It stops only when you tap the microphone");
+    fireEvent.click(mic());
+    fireEvent.change(select, { target: { value: "20" } });
+    fireEvent.click(mic());
+    expect(within(dock()).getByRole("status")).toHaveTextContent("It stops after 20 seconds of silence");
+  });
+
+  it("the microphone dies with the page: leaving the site aborts it", async () => {
+    chatServer({ rows: [] });
+    const { unmount } = renderTrip();
+    await openDock();
+    fireEvent.click(mic());
+    const live = session();
+    unmount();
+    expect(live.abort).toHaveBeenCalled();
+  });
+
+  it("a blocked microphone is explained under the box and the box is untouched", async () => {
+    chatServer({ rows: [] });
+    renderTrip();
+    await openDock();
+    type("typed", "d");
+    fireEvent.click(mic());
+    act(() => session().onerror?.({ error: "not-allowed" }));
+    act(() => session().onend?.());
+    expect(await within(dock()).findByRole("alert")).toHaveTextContent("Microphone access is blocked");
+    expect(field()).toHaveValue("typed");
+    expect(FakeRecognition.sessions).toHaveLength(1);
+    type("typed more", "e"); // the person goes on typing: the old complaint goes away
+    expect(within(dock()).queryByRole("alert")).toBeNull();
+  });
+});
