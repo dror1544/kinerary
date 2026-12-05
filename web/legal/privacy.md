@@ -156,6 +156,11 @@ photos you upload carry no place: the position and the town name are not kept, n
 own position is cut out of the file we store. Photos you already have are cleaned the same way. Copies already sent to a
 photo library or shared outside the trip site are not changed by this.
 
+**Dictation in the trip chat**: the microphone button uses your browser's own speech-to-text. Depending on the browser, it may send
+what you say to the browser's maker (for example Google for Chrome, Apple for Safari) to turn it into text. We never receive the
+audio, only the words you choose to send. It listens only after you press the button, and your browser asks for microphone
+permission first.
+
 **AI assistants you connect yourself**: an organizer or traveller can connect their own Claude or ChatGPT to a
 trip. That assistant then reads trip data under your account with that company and its privacy policy. You
 can disconnect it at any time.
@@ -196,7 +201,7 @@ The portal (app.ara-united.store) sets only the cookies it needs to work. No adv
 
 The portal also keeps short-lived items in your browser tab's session storage (a draft trip form, a Telegram
 Mini App marker); they are gone when you close the tab. A trip website keeps your sign-in token (30 days) and
-your packing-list ticks in your browser's local storage.
+your packing-list ticks, and the language (Hebrew or English) you last typed in the trip chat or chose for dictation, and your dictation settings, in your browser's local storage.
 
 Third-party content: the Google sign-in button and Google Fonts (Google), and inside Telegram the Telegram
 Mini App script. These providers can see your IP address.

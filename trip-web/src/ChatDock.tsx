@@ -8,7 +8,7 @@
 //
 // The button never hides the page (D6): the page reserves room under its last content for it (styles.css, `.has-chat`),
 // it shrinks and fades while the page scrolls and returns 600 ms after, and the new-message card goes away on scroll.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { ArrowDown, ArrowUp, MessageCircle, Sparkles, X } from "lucide-react";
 import type { ChatRow } from "./chat-api";
 import { AttachButton, ComposerFiles, MessageFiles, useComposerFiles } from "./chat-attachments";
@@ -18,6 +18,8 @@ import { LocationSwitch, useLocationSwitch } from "./chat-location-switch";
 import ChatOrganizerStrip from "./ChatOrganizerStrip";
 import type { DeepLink } from "./deep-link";
 import { useChatRoom, type Outgoing } from "./chat-room";
+import { MAX_TEXT, useDictation, useVoiceLang } from "./voice";
+import { VoiceControls, VoiceSettings, voiceStatus } from "./voice-controls";
 
 type Lang = "he" | "en";
 const copy = (lang: Lang, en: string, he: string) => (lang === "he" ? he : en);
@@ -358,8 +360,8 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
   }, [draft, open]);
-  const submit = () => {
-    const text = draft.trim();
+  const submitText = (raw: string) => {
+    const text = raw.trim();
     if ((!text && !files.uploaded.length) || files.busy) return;
     stick.current = true;
     // S11: a location is taken only for an addressed message, and only when the switch is on; a family-only message never asks.
@@ -367,10 +369,34 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     setDraft("");
     files.clear();
   };
+  // Dictation: the language comes from what was typed (voice.ts), the words are added after what is in the box, and a send pressed while
+  // listening stops first and sends what was heard. `submitRef` keeps the send current for the stop that arrives a moment later.
+  const submitRef = useRef(submitText);
+  submitRef.current = submitText;
+  const voiceLang = useVoiceLang(lang);
+  const dictation = useDictation({
+    uiLang: lang, getLang: voiceLang.current, text: draft, setText: setDraft, onSend: (text) => submitRef.current(text),
+  });
+  const [voiceSettings, setVoiceSettings] = useState(false); // the small panel with the silence-stop choice
+  const submit = () => { dictation.clearError(); if (!dictation.stopAndSend()) submitText(draft); };
+  // The microphone never outlives the composer: closing the dock or folding it to the bar stops it (what was heard stays in the box).
+  const stopDictation = dictation.stop;
+  const prefetchLayout = voiceLang.prefetch;
+  useEffect(() => {
+    if (!open || folded) stopDictation();
+    else prefetchLayout();
+  }, [open, folded]); // eslint-disable-line react-hooks/exhaustive-deps
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) voiceLang.noteTyped(event.key);
     if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || isDesktop() === false) return;
     event.preventDefault();
     submit();
+  };
+  const onInput = (event: ChangeEvent<HTMLTextAreaElement>) => {
+    dictation.clearError();
+    dictation.interrupt(); // typing while listening ends the dictation: the box now holds the person's own text
+    voiceLang.noteTyped((event.nativeEvent as InputEvent).data);
+    setDraft(event.target.value);
   };
   const sendAgain = (row: ChatRow) => {
     setResent((current) => new Set(current).add(row.seq));
@@ -516,11 +542,21 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
               <ComposerFiles lang={lang} items={files.items} onRemove={files.remove} />
               <div className="chat-compose-row">
                 <AttachButton lang={lang} onPick={files.add} />
-                <textarea ref={field} rows={1} maxLength={4000} value={draft} dir="auto" className="chat-input"
+                <textarea ref={field} rows={1} maxLength={MAX_TEXT} value={draft} dir="auto" className="chat-input"
                   aria-label={copy(lang, "Message", "הודעה")} placeholder={copy(lang, "Message the family…", "הודעה למשפחה…")}
-                  onChange={(event) => setDraft(event.target.value)} onKeyDown={onKeyDown} />
-                <button type="submit" className="chat-send" aria-label={copy(lang, "Send", "שליחה")} disabled={(!draft.trim() && !files.uploaded.length) || files.busy}><ArrowUp size={18} aria-hidden="true" /></button>
+                  onChange={onInput} onKeyDown={onKeyDown} onFocus={prefetchLayout} />
+                {dictation.supported
+                  ? <VoiceControls lang={lang} voice={voiceLang.lang} listening={dictation.listening} silenceSec={dictation.silenceSec}
+                    settingsOpen={voiceSettings} onToggleSettings={() => setVoiceSettings(!voiceSettings)}
+                    onMic={dictation.listening ? dictation.stop : dictation.start} onToggleLang={voiceLang.toggle} />
+                  : null}
+                <button type="submit" className="chat-send" aria-label={copy(lang, "Send", "שליחה")}
+                  title={dictation.listening ? copy(lang, "Stop dictating and send", "עצירת ההכתבה ושליחה") : undefined}
+                  disabled={(!draft.trim() && !files.uploaded.length) || files.busy}><ArrowUp size={18} aria-hidden="true" /></button>
               </div>
+              {dictation.supported && voiceSettings ? <VoiceSettings lang={lang} silenceSec={dictation.silenceSec} onChange={dictation.chooseSilence} /> : null}
+              {dictation.error ? <p className="chat-notice" role="alert">{dictation.error}</p> : null}
+              {dictation.listening ? <p className={dictation.hint ? "chat-voice-note" : "chat-sr"} role="status">{voiceStatus(lang, voiceLang.lang, dictation.hint, dictation.silenceSec)}</p> : null}
               {where.notice ? <p className="chat-loc-note" role="status">{where.notice}</p> : null}
             </form>
           </section>
