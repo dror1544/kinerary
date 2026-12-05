@@ -5,7 +5,8 @@
  */
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { roundFix, takeFix, locationEnabled, LOCATION_KEY, FIX_MAX_AGE_MS, FIX_TIMEOUT_MS } from "./chat-location";
+import { roundFix, takeFix, locationEnabled, LOCATION_KEY, FIX_MAX_AGE_MS, FIX_TIMEOUT_MS, FIX_RETRY_TIMEOUT_MS } from "./chat-location";
+import { SOFT_NOTE_MS } from "./chat-location-switch";
 import { readAttachments, readRow } from "./chat-api";
 import { applyChanges, type Outgoing, type RoomState } from "./chat-room";
 import { config, dayItems, renderTrip, stubTripFetch, todayContext, useJsdomBasics } from "./test/video-fixtures";
@@ -92,7 +93,9 @@ function chatServer(opts: { rows?: Row[]; post?: (body: Record<string, unknown>,
   return server;
 }
 
-type Geo = { calls: Array<{ options: PositionOptions }>; mode: "ok" | "denied" | "timeout" | "stale" | "unavailable"; position: () => { coords: { latitude: number; longitude: number; accuracy: number }; timestamp: number } };
+type GeoMode = "ok" | "denied" | "timeout" | "stale" | "unavailable";
+// `mode` answers the first look (maximumAge > 0); `retryMode` answers a look that asks for a position taken now (maximumAge 0), and is `mode` when unset.
+type Geo = { calls: Array<{ options: PositionOptions }>; mode: GeoMode; retryMode?: GeoMode; position: () => { coords: { latitude: number; longitude: number; accuracy: number }; timestamp: number } };
 function stubGeolocation(): Geo {
   const geo: Geo = {
     calls: [], mode: "ok",
@@ -103,10 +106,11 @@ function stubGeolocation(): Geo {
     value: {
       getCurrentPosition: (ok: (p: unknown) => void, fail: (e: { code: number }) => void, options: PositionOptions) => {
         geo.calls.push({ options });
-        if (geo.mode === "denied") fail({ code: 1 });
-        else if (geo.mode === "unavailable") fail({ code: 2 });
-        else if (geo.mode === "timeout") fail({ code: 3 });
-        else if (geo.mode === "stale") ok({ ...geo.position(), timestamp: Date.now() - 10 * 60_000 });
+        const mode = options.maximumAge === 0 ? geo.retryMode ?? geo.mode : geo.mode;
+        if (mode === "denied") fail({ code: 1 });
+        else if (mode === "unavailable") fail({ code: 2 });
+        else if (mode === "timeout") fail({ code: 3 });
+        else if (mode === "stale") ok({ ...geo.position(), timestamp: Date.now() - 10 * 60_000 });
         else ok(geo.position());
       },
     },
@@ -340,7 +344,7 @@ describe("S11: the phone's location (AC-38, AC-39)", () => {
     expect(locationSwitch()).toHaveAttribute("aria-checked", "true");
   });
 
-  it("AC-39: a failed fix at send time sends the message WITHOUT a location, turns the switch off and says why", async () => {
+  it("AC-39: a REFUSAL at send time sends the message WITHOUT a location, turns the switch off and says why; it is not retried", async () => {
     const geo = stubGeolocation();
     const server = chatServer();
     renderTrip();
@@ -348,6 +352,7 @@ describe("S11: the phone's location (AC-38, AC-39)", () => {
     fireEvent.click(locationSwitch()!);
     await waitFor(() => expect(locationSwitch()).toHaveAttribute("aria-checked", "true"));
     geo.mode = "denied";
+    const asked = geo.calls.length;
     write("where is the station?");
     send();
     await waitFor(() => expect(posts(server)).toHaveLength(1));
@@ -356,21 +361,114 @@ describe("S11: the phone's location (AC-38, AC-39)", () => {
     await waitFor(() => expect(locationSwitch()).toHaveAttribute("aria-checked", "false"));
     expect(within(dock()).getByRole("status")).toHaveTextContent("turned off");
     expect(localStorage.getItem(LOCATION_KEY)).toBeNull();
+    expect(geo.calls.length, "a refusal is not retried").toBe(asked + 1);
   });
 
-  it("AC-39: a fix the browser hands back that is older than two minutes by its own timestamp is not used, however it was asked for", async () => {
+  it("a cached position older than two minutes is retried once for one taken now; the fresh one is sent, and the switch stays on", async () => {
     const geo = stubGeolocation();
     const server = chatServer();
     renderTrip();
     await openDock();
     fireEvent.click(locationSwitch()!);
     await waitFor(() => expect(locationSwitch()).toHaveAttribute("aria-checked", "true"));
-    geo.mode = "stale";
+    geo.mode = "stale"; geo.retryMode = "ok"; // the phone's cached position is old; asked for one taken now, it has a fresh one
+    const asked = geo.calls.length;
+    write("anything open nearby?");
+    send();
+    await waitFor(() => expect(posts(server)).toHaveLength(1));
+    expect(posts(server)[0]!.body).toMatchObject({ location: { lat: 48.079, lng: 7.358, accuracy_m: 96 } });
+    expect(geo.calls).toHaveLength(asked + 2);
+    expect(geo.calls[asked]!.options).toMatchObject({ maximumAge: FIX_MAX_AGE_MS, timeout: FIX_TIMEOUT_MS });
+    expect(geo.calls[asked + 1]!.options).toMatchObject({ maximumAge: 0, timeout: FIX_RETRY_TIMEOUT_MS });
+    expect(locationSwitch()).toHaveAttribute("aria-checked", "true");
+    expect(localStorage.getItem(LOCATION_KEY)).toBe("on");
+    expect(within(dock()).queryByRole("status")).toBeNull();
+  });
+
+  it("a position still older than two minutes after the retry is not used: the message goes without it, the switch STAYS ON, and a soft note says so", async () => {
+    const geo = stubGeolocation();
+    const server = chatServer();
+    renderTrip();
+    await openDock();
+    fireEvent.click(locationSwitch()!);
+    await waitFor(() => expect(locationSwitch()).toHaveAttribute("aria-checked", "true"));
+    geo.mode = "stale"; // however it is asked for
     write("anything open nearby?");
     send();
     await waitFor(() => expect(posts(server)).toHaveLength(1));
     expect(posts(server)[0]!.body).not.toHaveProperty("location");
-    await waitFor(() => expect(locationSwitch()).toHaveAttribute("aria-checked", "false"));
+    expect(posts(server)[0]!.body).toMatchObject({ text: "anything open nearby?", addressed: true });
+    const note = await within(dock()).findByRole("status");
+    expect(note).toHaveTextContent("Couldn't get a fresh location this time, so the message was sent without it.");
+    expect(note).toHaveClass("is-soft");
+    expect(locationSwitch()).toHaveAttribute("aria-checked", "true");
+    expect(localStorage.getItem(LOCATION_KEY)).toBe("on");
+    // The next message tries again, and a good fix clears the note.
+    geo.mode = "ok";
+    write("and now?");
+    send();
+    await waitFor(() => expect(posts(server)).toHaveLength(2));
+    expect(posts(server)[1]!.body).toHaveProperty("location");
+    await waitFor(() => expect(within(dock()).queryByRole("status")).toBeNull());
+  });
+
+  it.each([["timeout" as const], ["unavailable" as const]])("a phone that is %s at send time (after the retry too) sends without a location and keeps the switch on", async (mode) => {
+    const geo = stubGeolocation();
+    const server = chatServer();
+    renderTrip();
+    await openDock();
+    fireEvent.click(locationSwitch()!);
+    await waitFor(() => expect(locationSwitch()).toHaveAttribute("aria-checked", "true"));
+    geo.mode = mode;
+    const asked = geo.calls.length;
+    write("a bakery?");
+    send();
+    await waitFor(() => expect(posts(server)).toHaveLength(1));
+    expect(posts(server)[0]!.body).not.toHaveProperty("location");
+    expect(geo.calls).toHaveLength(asked + 2); // the look, and the one retry
+    expect(await within(dock()).findByRole("status")).toHaveClass("is-soft");
+    expect(locationSwitch()).toHaveAttribute("aria-checked", "true");
+    expect(localStorage.getItem(LOCATION_KEY)).toBe("on");
+  });
+
+  it("the soft note reads in Hebrew and goes away by itself", async () => {
+    const geo = stubGeolocation();
+    geo.mode = "stale";
+    const server = chatServer();
+    localStorage.setItem("tripLang", "he");
+    localStorage.setItem(LOCATION_KEY, "on");
+    renderTrip();
+    fireEvent.click(await screen.findByRole("button", { name: /^צ'אט הטיול/ }));
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.change(within(dock()).getByRole("textbox", { name: "הודעה" }), { target: { value: "יש מאפייה?" } });
+    fireEvent.click(within(dock()).getByRole("button", { name: "שליחה" }));
+    await waitFor(() => expect(posts(server)).toHaveLength(1));
+    expect(await within(dock()).findByRole("status")).toHaveTextContent("לא הצלחנו לקבל מיקום עדכני הפעם, ולכן ההודעה נשלחה בלעדיו.");
+    await act(async () => { await vi.advanceTimersByTimeAsync(SOFT_NOTE_MS + 100); });
+    expect(within(dock()).queryByRole("status")).toBeNull();
+    expect(locationSwitch()).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("turning the switch on when the phone's position is stale (permission not refused) leaves it on, with a soft note", async () => {
+    const geo = stubGeolocation();
+    geo.mode = "stale";
+    chatServer();
+    renderTrip();
+    await openDock();
+    fireEvent.click(locationSwitch()!);
+    await waitFor(() => expect(locationSwitch()).toHaveAttribute("aria-checked", "true"));
+    expect(localStorage.getItem(LOCATION_KEY)).toBe("on");
+    expect(await within(dock()).findByRole("status")).toHaveClass("is-soft");
+  });
+
+  it("opening the dock takes no fix, even with the switch on: a location is only taken when an addressed message is posted", async () => {
+    const geo = stubGeolocation();
+    localStorage.setItem(LOCATION_KEY, "on");
+    chatServer();
+    renderTrip();
+    await openDock();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(geo.calls).toHaveLength(0);
   });
 
   it("a retry never resends a location, and 'Send again' takes a fresh fix of its own", async () => {
@@ -420,15 +518,35 @@ describe("chat-location: the fix itself", () => {
       .toEqual({ lat: 48.079, lng: -7.359, accuracy_m: 97, taken_at: "2026-12-03T09:00:05.000Z" });
   });
 
-  it("takeFix: ok; denied / unavailable / timeout map to their reasons; a browser without geolocation says unsupported; never throws", async () => {
+  it("takeFix: ok; denied maps to its reason and is never retried; a browser without geolocation says unsupported; never throws", async () => {
     const geo = stubGeolocation();
     expect(await takeFix()).toMatchObject({ ok: true, fix: { lat: 48.079 } });
-    geo.mode = "unavailable"; expect(await takeFix()).toEqual({ ok: false, reason: "unavailable" });
-    geo.mode = "timeout"; expect(await takeFix()).toEqual({ ok: false, reason: "timeout" });
-    geo.mode = "denied"; expect(await takeFix()).toEqual({ ok: false, reason: "denied" });
-    geo.mode = "stale"; expect(await takeFix()).toEqual({ ok: false, reason: "stale" });
+    expect(geo.calls).toHaveLength(1);
+    geo.mode = "denied"; geo.calls.length = 0;
+    expect(await takeFix()).toEqual({ ok: false, reason: "denied" });
+    expect(geo.calls).toHaveLength(1);
     Reflect.deleteProperty(navigator, "geolocation");
     expect(await takeFix()).toEqual({ ok: false, reason: "unsupported" });
+  });
+
+  it("takeFix: unavailable, timeout and stale are looked at once more, asking for a position taken now; the second answer is the result", async () => {
+    const geo = stubGeolocation();
+    for (const mode of ["unavailable", "timeout", "stale"] as const) {
+      geo.mode = mode; geo.retryMode = undefined; geo.calls.length = 0;
+      expect(await takeFix()).toEqual({ ok: false, reason: mode });
+      expect(geo.calls.map((call) => call.options.maximumAge)).toEqual([FIX_MAX_AGE_MS, 0]);
+      geo.retryMode = "ok"; geo.calls.length = 0;
+      expect(await takeFix()).toMatchObject({ ok: true });
+      expect(geo.calls).toHaveLength(2);
+    }
+  });
+
+  it("takeFix: a stale position after the retry is still 'stale' (judged by its own timestamp, never relabelled); a getCurrentPosition that throws is 'unavailable'", async () => {
+    const geo = stubGeolocation();
+    geo.mode = "stale";
+    expect(await takeFix()).toEqual({ ok: false, reason: "stale" });
+    Object.defineProperty(navigator, "geolocation", { configurable: true, value: { getCurrentPosition: () => { throw new Error("boom"); } } });
+    expect(await takeFix()).toEqual({ ok: false, reason: "unavailable" });
   });
 });
 

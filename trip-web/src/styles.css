@@ -1471,7 +1471,6 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
   .video-layout .chat-panel.is-size-bar .chat-org,
   .video-layout .chat-panel.is-size-bar .chat-org-chip,
   .video-layout .chat-panel.is-size-bar .chat-jump,
-  .video-layout .chat-panel.is-size-bar .chat-title,
   .video-layout .chat-panel.is-size-bar .chat-avs { display: none; }
   .video-layout .chat-panel.is-size-bar .chat-head { padding: 14px 12px 6px; background: #fff; }
   .video-layout .chat-panel.is-size-bar .chat-head::before,
@@ -1520,16 +1519,6 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .chat-grab::before { content: ""; position: absolute; inset-block-start: 8px; inset-inline: 28px; height: 4px; border-radius: 4px; background: rgba(16, 38, 58, .34); }
 .video-layout .chat-grab:focus-visible { outline: 0; box-shadow: var(--kit-focus); border-radius: 12px; }
 @media (min-width: 881px) { .video-layout .chat-grab { display: none; } .video-layout .chat-head { padding-block-start: 16px; } }
-.video-layout .chat-title {
-  flex: none;
-  margin-inline-end: auto;
-  padding: 6px 13px;
-  border: 1px solid rgba(255, 255, 255, .78);
-  border-radius: 999px;
-  background: var(--chat-glass);
-  box-shadow: 0 10px 24px rgba(16, 38, 58, .16);
-  font: 800 16px/1.2 var(--kit-font-display);
-}
 .video-layout .chat-avs { display: flex; padding-inline-end: 7px; }
 .video-layout .chat-x {
   display: grid;
@@ -1656,22 +1645,26 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 /* The composer: the text, "Ask companion" (starts on), send. Attachments are a later slice (S7), so no "+" yet. */
 .video-layout .chat-composer { flex: none; padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px)); border-block-start: 1px solid var(--kit-line); background: #fff; }
 .video-layout .chat-compose-row { display: flex; align-items: flex-end; gap: 8px; }
+/* The message box gets the room: attach, the box (the microphone sits inside it, at its end), send. Nothing else is on the line. */
+.video-layout .chat-input-wrap { position: relative; display: flex; flex: 1; min-inline-size: 0; }
 .video-layout .chat-input {
+  box-sizing: border-box;
   flex: 1;
   min-width: 0;
-  min-height: 40px;
-  max-height: 120px;
-  padding: 9px 13px;
+  min-height: 48px;
+  max-height: 168px; /* keep in step with INPUT_MAX_HEIGHT in ChatDock.tsx */
+  padding: 12px 15px;
   border: 1px solid var(--kit-line);
-  border-radius: 20px;
+  border-radius: 24px;
   color: var(--kit-ink);
   background: var(--kit-paper);
-  font-size: 16px; /* under 16px, iOS zooms the page when the field is focused */
-  line-height: 1.35;
+  font-size: 17px; /* never under 16px: iOS zooms the page when the field is focused */
+  line-height: 1.4;
   resize: none;
 }
+/* Room for the microphone only while it is drawn, at the end of the line in the writing direction (left in Hebrew). */
+.video-layout .chat-input.has-mic { padding-inline-end: 52px; }
 .video-layout .chat-tools { display: inline-flex; flex: none; gap: 6px; margin-inline-start: auto; }
-.video-layout .chat-head .chat-title { margin-inline-end: 0; }
 /* The two switches are icons in the header, so the message line keeps its whole width for "+", the text and send. */
 .video-layout .chat-tool {
   display: inline-grid;
@@ -1688,7 +1681,7 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 }
 .video-layout .chat-tool.is-on { border-color: transparent; color: #fff; background: var(--chat-deep); }
 .video-layout .chat-tool:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
-.video-layout .chat-send { display: grid; place-items: center; flex: none; width: 40px; height: 40px; border: 0; border-radius: 50%; color: #fff; background: var(--chat-deep); cursor: pointer; }
+.video-layout .chat-send { display: grid; place-items: center; flex: none; width: 46px; height: 46px; margin-block-end: 1px; border: 0; border-radius: 50%; color: #fff; background: var(--chat-deep); cursor: pointer; }
 .video-layout .chat-send:disabled { opacity: .45; cursor: default; }
 .video-layout .chat-notice { margin: 0 0 8px; color: #b42318; font-size: 12px; font-weight: 700; }
 .video-layout .chat-fab:focus-visible, .video-layout .chat-x:focus-visible, .video-layout .chat-send:focus-visible, .video-layout .chat-ask:focus-visible, .video-layout .chat-earlier:focus-visible, .video-layout .chat-link:focus-visible, .video-layout .chat-jump:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
@@ -1769,24 +1762,34 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .chat-pill-x { display: grid; place-items: center; flex: none; width: 36px; height: 36px; border: 0; border-radius: 50%; color: var(--kit-ink-soft); background: none; cursor: pointer; }
 
 /* Files (S7): the "+", the chips above the composer and the chips on a message. */
-.video-layout .chat-attach { display: grid; place-items: center; flex: none; width: 40px; height: 40px; border: 1.5px solid var(--kit-line); border-radius: 50%; color: var(--chat-deep); background: transparent; cursor: pointer; }
+.video-layout .chat-attach { display: grid; place-items: center; flex: none; width: 44px; height: 44px; margin-block-end: 2px; border: 1.5px solid var(--kit-line); border-radius: 50%; color: var(--chat-deep); background: transparent; cursor: pointer; }
 .video-layout .chat-attach:disabled { opacity: .45; cursor: default; }
 .video-layout .chat-attach:focus-visible, .video-layout .chat-chip-x:focus-visible, .video-layout .chat-file:focus-visible, .video-layout .chat-loc-switch:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
-/* Dictation (voice.ts): the language tag (עב / EN) and the microphone beside the text; red while listening. */
-.video-layout .chat-voice { display: inline-flex; align-items: center; flex: none; gap: 4px; }
-.video-layout .chat-voice-lang { flex: none; min-inline-size: 32px; min-block-size: 28px; padding: 0 6px; border: 1px solid var(--kit-line); border-radius: 999px; color: var(--chat-deep); background: transparent; font-size: 11px; font-weight: 800; letter-spacing: .04em; cursor: pointer; }
-.video-layout .chat-voice-gear { display: grid; place-items: center; flex: none; inline-size: 28px; block-size: 28px; padding: 0; border: 0; border-radius: 50%; color: var(--kit-ink-soft); background: transparent; cursor: pointer; }
-.video-layout .chat-voice-gear[aria-expanded="true"] { color: var(--chat-deep); background: rgba(14, 143, 134, .12); }
-.video-layout .chat-voice-settings { display: flex; flex-direction: column; gap: 4px; margin-block-start: 8px; padding: 8px 10px; border: 1px solid var(--kit-line); border-radius: 12px; font-size: 12px; font-weight: 700; color: var(--kit-ink); }
-.video-layout .chat-voice-settings label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.video-layout .chat-voice-settings select { min-block-size: 32px; max-inline-size: 100%; padding: 0 8px; border: 1px solid var(--kit-line); border-radius: 8px; color: var(--kit-ink); background: var(--kit-paper); font-size: 14px; }
-.video-layout .chat-voice-settings small { color: var(--kit-ink-soft); font-size: 11px; font-weight: 600; }
-.video-layout .chat-mic { display: grid; place-items: center; flex: none; width: 40px; height: 40px; border: 1.5px solid var(--kit-line); border-radius: 50%; color: var(--chat-deep); background: transparent; cursor: pointer; }
-.video-layout .chat-mic:disabled { opacity: .45; cursor: default; }
+/* The settings panel under the header (the gear): dictation language and stop, and the dictation log. Scrolls when the screen is short. */
+.video-layout .chat-settings { flex: none; max-block-size: 55%; overflow-y: auto; padding: 10px 14px 12px; border-block-end: 1px solid var(--kit-line); background: var(--kit-paper); }
+.video-layout .chat-settings-group { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 700; color: var(--kit-ink); }
+.video-layout .chat-settings-group h3 { margin: 0; font: 800 14px/1.2 var(--kit-font-display); }
+.video-layout .chat-settings-group label { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.video-layout .chat-settings-group select { min-block-size: 40px; max-inline-size: 100%; padding: 0 10px; border: 1px solid var(--kit-line); border-radius: 10px; color: var(--kit-ink); background: var(--kit-paper); font-size: 16px; }
+.video-layout .chat-settings-group select:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
+.video-layout .chat-settings-group small { color: var(--kit-ink-soft); font-size: 12px; font-weight: 600; }
+.video-layout .chat-settings-note { margin: 0; padding: 8px 10px; border-radius: 10px; color: var(--kit-ink); background: rgba(236, 169, 102, .22); font-size: 13px; font-weight: 700; }
+.video-layout .chat-voice-log-box { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.video-layout .chat-voice-log { box-sizing: border-box; inline-size: 100%; max-block-size: 190px; margin: 0; padding: 8px 10px; overflow: auto; border: 1px solid var(--kit-line); border-radius: 10px; color: var(--kit-ink); background: rgba(16, 38, 58, .04); font: 600 11px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; text-align: start; }
+.video-layout .chat-settings-btn[aria-expanded="true"] { border-color: transparent; color: #fff; background: var(--chat-deep); }
+/* Dictation (voice.ts): the microphone sits inside the message box at its end; red while listening, dimmed where dictation cannot work. */
+.video-layout .chat-mic { position: absolute; inset-block-end: 5px; inset-inline-end: 5px; display: grid; place-items: center; width: 38px; height: 38px; border: 0; border-radius: 50%; color: var(--chat-deep); background: rgba(14, 143, 134, .1); cursor: pointer; }
+.video-layout .chat-mic.is-unavailable { opacity: .5; cursor: help; }
+/* Asked for but not yet alive (or told to stop and waiting for the browser): neither lit nor pulsing, so it never claims to be listening. */
+.video-layout .chat-mic.is-waiting { color: var(--kit-ink-soft); background: rgba(16, 38, 58, .08); }
+/* The box's direction follows its text (dir="auto"), so the microphone goes to where THAT text ends: English typed on a Hebrew page ends at
+   the right, Hebrew on an English page ends at the left. Without :has/:dir support it stays at the end of the page's direction. */
+.video-layout .chat-input-wrap:has(.chat-input:dir(ltr)) { direction: ltr; }
+.video-layout .chat-input-wrap:has(.chat-input:dir(rtl)) { direction: rtl; }
 .video-layout .chat-mic.is-listening { border-color: transparent; color: #fff; background: #d6451b; animation: chat-mic-pulse 1.4s ease-in-out infinite; }
 @keyframes chat-mic-pulse { 50% { box-shadow: 0 0 0 6px rgba(214, 69, 27, .22); } }
 @media (prefers-reduced-motion: reduce) { .video-layout .chat-mic.is-listening { animation: none; } }
-.video-layout .chat-mic:focus-visible, .video-layout .chat-voice-lang:focus-visible, .video-layout .chat-voice-gear:focus-visible, .video-layout .chat-voice-settings select:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
+.video-layout .chat-mic:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
 .video-layout .chat-voice-note { margin: 6px 0 0; color: var(--kit-ink-soft); font-size: 12px; font-weight: 700; }
 .video-layout .chat-sr { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .video-layout .chat-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; padding: 0; list-style: none; }
@@ -1811,6 +1814,17 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 /* The phone's location (S11): one quiet line under the composer. */
 .video-layout .chat-loc { display: flex; flex-direction: column; gap: 4px; margin-block-start: 8px; }
 .video-layout .chat-loc-note { margin: 6px 0 0; color: #b42318; font-size: 12px; font-weight: 700; }
+/* A failure that may pass (the phone could not say where it is just now): a note, not a warning; the switch stays on. */
+.video-layout .chat-loc-note.is-soft { color: var(--kit-ink-soft); }
+/* A narrow phone (320-360 px): the header keeps the title, the three switches and close; the people are only decoration. */
+@media (max-width: 400px) {
+  .video-layout .chat-head { gap: 6px; padding-inline: 10px; }
+  .video-layout .chat-head .chat-avs { display: none; }
+  .video-layout .chat-tools { gap: 4px; }
+  .video-layout .chat-tool { width: 34px; height: 34px; }
+  .video-layout .chat-composer { padding-inline: 8px; }
+  .video-layout .chat-compose-row { gap: 6px; }
+}
 /* The organizer strip (S9, D4): above the composer, for organizers only. Coral and dashed, so it never reads as a message. */
 .video-layout .chat-org { flex: none; margin: 4px 12px 8px; padding: 9px 12px; border: 1.5px dashed rgba(242, 107, 58, .5); border-radius: 16px; background: rgba(242, 107, 58, .12); }
 .video-layout .chat-org-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
