@@ -111,6 +111,10 @@ services:
       # portal that cannot sign anyone in. Google needs no variable: its OAuth client ID is a
       # public string in the profile (`web.google_client_id`) and there is no client secret.
       RUNTIME_EXCHANGE_KEY: ${RUNTIME_EXCHANGE_KEY:-}
+      # Owner dashboard S6: profile env:// refs for the announcement-email keys (owner.announcements.*_secret_ref). Optional:
+      # unset, the api has no email channel for announcements and stores no organizer address.
+      OWNER_UNSUBSCRIBE_KEY: ${OWNER_UNSUBSCRIBE_KEY:-}
+      OWNER_ADDRESS_KEY: ${OWNER_ADDRESS_KEY:-}
       # The email provider's API key for the portal's own sign-up and password reset
       # (profile `web.email_api_key_secret_ref: env://PORTAL_EMAIL_API_KEY`). Optional:
       # with no email block in the profile it is inert, and the sign-up routes answer 503.

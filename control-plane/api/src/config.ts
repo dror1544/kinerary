@@ -273,6 +273,19 @@ const ownerBlockSchema = z.object({
   }).transform((value) => new URL(value).origin),
   /** How long an owner sign-in lasts before it must be done again. Short on purpose: 15 minutes to 12 hours, default 2 hours. */
   session_ttl_seconds: z.number().int().min(900).max(43200).optional(),
+  /**
+   * Announcements to users (slice S6). `unsubscribe_secret_ref` is the key that signs the unsubscribe link in every announcement email (no
+   * key, no email channel: a bulk mail without its unsubscribe link is never sent). `test_email` and `test_telegram_chat_id` are the OWNER'S
+   * OWN destinations for a test send: the request never names where a test goes. The chat id must be a private chat (digits only), so a test
+   * can never be pointed at a group.
+   */
+  announcements: z.object({
+    unsubscribe_secret_ref: secretReference.optional(),
+    /** 32 random bytes, written base64 (the photo-library credential key's format): the key organizers' email addresses are sealed under. Unset: none is stored. */
+    address_key_secret_ref: secretReference.optional(),
+    test_email: z.string().max(254).regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, "must be an email address").optional(),
+    test_telegram_chat_id: z.string().regex(/^\d{1,20}$/, "must be a private chat id (digits only)").optional(),
+  }).strict().optional(),
 }).strict();
 
 /**
@@ -745,7 +758,7 @@ export function photoLibraryPortalSettings(
 export function ownerPortalSettings(
   profile: ArchitectureProfile,
   log: (line: string) => void = (line) => { process.stderr.write(`${line}\n`); },
-): { origin: string; host: string; secureCookies: boolean; sessionTtlSeconds: number } | undefined {
+): { origin: string; host: string; secureCookies: boolean; sessionTtlSeconds: number; announcements?: { unsubscribeSecretRef?: string; addressKeySecretRef?: string; testEmail?: string; testTelegramChatId?: string } } | undefined {
   if (profile.owner_invalid) {
     log(structuredLog("error", "owner.disabled", {
       field: profile.owner_invalid.field,
@@ -777,5 +790,10 @@ export function ownerPortalSettings(
     return undefined;
   }
   const url = new URL(profile.owner.origin);
-  return { origin: profile.owner.origin, host: url.host, secureCookies: url.protocol === "https:", sessionTtlSeconds: profile.owner.session_ttl_seconds ?? 7200 };
+  const a = profile.owner.announcements;
+  return {
+    origin: profile.owner.origin, host: url.host, secureCookies: url.protocol === "https:", sessionTtlSeconds: profile.owner.session_ttl_seconds ?? 7200,
+    // Only when the block names it, so a profile without one reads exactly as it did before S6.
+    ...(a ? { announcements: { ...(a.unsubscribe_secret_ref ? { unsubscribeSecretRef: a.unsubscribe_secret_ref } : {}), ...(a.address_key_secret_ref ? { addressKeySecretRef: a.address_key_secret_ref } : {}), ...(a.test_email ? { testEmail: a.test_email } : {}), ...(a.test_telegram_chat_id ? { testTelegramChatId: a.test_telegram_chat_id } : {}) } } : {}),
+  };
 }
