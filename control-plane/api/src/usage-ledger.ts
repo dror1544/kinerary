@@ -1,0 +1,354 @@
+/**
+ * The usage ledger (docs/specs/sprint-10/x-owner-dashboard.md, slice S2, "A. One usage ledger"): one `model_usage_events` row for each
+ * model call the control plane's own runners make, and the dated price rows that turn a row's token counts into dollars when the owner
+ * reads them (owner-usage-queries.ts).
+ *
+ * WHERE IT HOOKS IN. `withUsageLedger` wraps a `StructuredModelRunner` on the OUTSIDE (outside `switchableRunner`, so `apply`,
+ * `canServe` and `effective` still pass through), which is the one place every task result already passes: relay interpret, extract,
+ * vision and judge in the relay process, plan review in the API process. The wrapper reads `describe(task)` BEFORE the call (what will
+ * serve it now) and `describeFallback(task)` for a call whose result says `usedFallback`, because `describe` always names the primary
+ * and would price every fallback call at the wrong model.
+ *
+ * WHAT IS RECORDED: counts, closed words, ids, a timestamp. NEVER the prompt, the answer, an attachment, or a failure's `detail` (a
+ * BAD_OUTPUT detail is the model's own text). The outcome is the runner's failure REASON, a closed word.
+ *
+ * RECORDING NEVER CHANGES A CALL. The write is started after the result is in hand and is not awaited (the group judge answers inside
+ * a 3-second wall), and a failed write is logged with its SQLSTATE and nothing else.
+ *
+ * THE SWITCH is `USAGE_LEDGER_ENABLED=1` (exactly "1"), default OFF and read per process, in the shape of `ASSISTANT_EVENTS_ENABLED`:
+ * shipping this code never switches recording on. Every process that builds a runner logs `usage_ledger.enabled|disabled` at start.
+ *
+ * WHAT IS NOT RECORDED YET, so nobody reads a missing row as a free call (`UNWIRED_SOURCES`): the companions (Hermes keeps its own
+ * session token counts; a worker job reading them into this table through `recordUsageEvent` with a `sourceKey` is the later slice)
+ * and the Hermes extraction fallback inside `itinerary-extract.ts`, which does not go through a runner.
+ */
+import { randomBytes } from "node:crypto";
+import type pg from "pg";
+import type { RunnerFailure, RunnerResult, StructuredModelRequest, StructuredModelRunner } from "./model-runner.js";
+import { structuredLog } from "./redaction.js";
+
+export const USAGE_LEDGER_SETTING = "USAGE_LEDGER_ENABLED";
+
+/** What the ledger cannot see yet. Printed with the boot line so a deployment knows what the totals leave out. */
+export const UNWIRED_SOURCES = ["companion (Hermes sessions)", "hermes extraction fallback"] as const;
+
+/** The ledger's `service` for a runner task. A task nobody mapped is recorded as `other` (never the free text of its name). */
+const SERVICE_BY_TASK: Readonly<Record<string, string>> = {
+  interpret: "relay.interpret",
+  extract: "relay.extract",
+  extract_intake: "relay.extract",
+  extract_itinerary: "relay.extract",
+  read_image: "relay.vision",
+  group_judge: "relay.judge",
+  plan_review: "plan_review",
+};
+
+export function serviceForTask(task: string): string {
+  return SERVICE_BY_TASK[task] ?? "other";
+}
+
+const TRIP_ID = /^trip_[A-Za-z0-9]{8,64}$/;
+const USER_ID = /^user_[A-Za-z0-9]{8,64}$/;
+const PROVIDER = /^[a-z0-9][a-z0-9_.-]{0,39}$/;
+const MODEL = /^[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,99}$/;
+
+export type UsageOutcome = "ok" | "failed" | "rate_limited" | "timed_out" | "upstream_error" | "unauthorized" | "bad_output";
+
+const OUTCOME_BY_REASON: Readonly<Partial<Record<RunnerFailure, UsageOutcome>>> = {
+  FAILED: "failed",
+  RATE_LIMITED: "rate_limited",
+  TIMED_OUT: "timed_out",
+  UPSTREAM_ERROR: "upstream_error",
+  UNAUTHORIZED: "unauthorized",
+  BAD_OUTPUT: "bad_output",
+};
+
+export interface UsageEvent {
+  occurredAt?: Date;
+  tripId?: string | null;
+  userId?: string | null;
+  service: string;
+  provider?: string | null;
+  model?: string | null;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  cachedTokens?: number | null;
+  totalTokens?: number | null;
+  latencyMs?: number | null;
+  outcome: UsageOutcome;
+  usedFallback?: boolean;
+  /** Idempotency for a source that reads usage after the fact: the same key written twice is one row. */
+  sourceKey?: string | null;
+}
+
+const count = (value: unknown): number | null =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
+const matching = (re: RegExp, value: unknown): string | null => (typeof value === "string" && re.test(value) ? value : null);
+
+/**
+ * Writes one row. A value that does not fit the column's shape becomes NULL rather than failing the row (a trip id typed wrongly
+ * must not lose the call's cost); `sourceKey` makes a repeat a no-op. Returns whether a row was written.
+ */
+/** A ledger write waits at most this long for a lock on the table and runs at most this long. */
+export const USAGE_WRITE_TIMEOUT_MS = 2000;
+/** Writes in flight at once, and writes waiting for their turn. Beyond both, a write is dropped and counted. */
+export const USAGE_WRITE_CONCURRENCY = 2;
+export const USAGE_WRITE_MAX_PENDING = 100;
+
+type LedgerDb = Pick<pg.Pool, "query"> & Partial<Pick<pg.Pool, "connect">>;
+
+export async function recordUsageEvent(db: LedgerDb, event: UsageEvent, options: { timeoutMs?: number } = {}): Promise<boolean> {
+  const sql = `INSERT INTO control_plane.model_usage_events
+       (id, occurred_at, trip_id, user_id, service, provider, model, input_tokens, output_tokens, cached_tokens, total_tokens,
+        latency_ms, outcome, used_fallback, source_key)
+     VALUES ($1, COALESCE($2, now()), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+     ON CONFLICT (source_key) DO NOTHING`;
+  const values = [
+    `usg_${randomBytes(12).toString("hex")}`, event.occurredAt ?? null,
+    matching(TRIP_ID, event.tripId), matching(USER_ID, event.userId), event.service,
+    matching(PROVIDER, event.provider), matching(MODEL, event.model),
+    count(event.inputTokens), count(event.outputTokens), count(event.cachedTokens), count(event.totalTokens),
+    count(event.latencyMs), event.outcome, event.usedFallback === true, event.sourceKey ?? null,
+  ];
+  // On a pool, in a transaction of its own with a lock and a statement timeout: a lock someone else holds on the ledger (a migration,
+  // a manual LOCK) ends this write after `timeoutMs` and returns its connection instead of holding it, so the relay's own queries,
+  // which share this pool, are not starved behind a table nobody can write.
+  if (db.connect) {
+    const ms = Math.max(50, Math.floor(options.timeoutMs ?? USAGE_WRITE_TIMEOUT_MS));
+    const client = await db.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`SET LOCAL lock_timeout = '${ms}ms'`);
+      await client.query(`SET LOCAL statement_timeout = '${ms}ms'`);
+      const result = await client.query(sql, values);
+      await client.query("COMMIT");
+      return (result.rowCount ?? 0) > 0;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+  const result = await db.query(sql, values);
+  return (result.rowCount ?? 0) > 0;
+}
+
+export interface UsageLedger {
+  /** Starts the write and returns at once; a failure is logged, never thrown. */
+  record(event: UsageEvent): void;
+  /** Resolves when every write started so far has finished (tests, and a clean shutdown). */
+  flush(): Promise<void>;
+}
+
+export function usageLedgerSetting(env: NodeJS.ProcessEnv): { enabled: boolean; unrecognized: boolean } {
+  const raw = (env[USAGE_LEDGER_SETTING] ?? "").trim();
+  if (raw === "1") return { enabled: true, unrecognized: false };
+  return { enabled: false, unrecognized: !(raw === "" || raw === "0") };
+}
+
+function sqlstateOf(error: unknown): string | undefined {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? code : undefined;
+}
+
+/**
+ * The ledger over a database. A call's answer never waits for it, and it never holds more than USAGE_WRITE_CONCURRENCY connections of
+ * the pool it shares with the relay: writes beyond that queue (at most USAGE_WRITE_MAX_PENDING in all), and a write that does not fit
+ * is DROPPED and counted, with one `usage_ledger.dropped` line carrying the count when the queue next empties. A cost row lost in a
+ * database that cannot take it is the lesser harm; the relay's other queries starved behind it is the greater.
+ */
+export function databaseUsageLedger(db: LedgerDb, log: (line: string) => void = () => {}, options: { timeoutMs?: number } = {}): UsageLedger {
+  const queue: UsageEvent[] = [];
+  let running = 0;
+  let dropped = 0;
+  let idle: Array<() => void> = [];
+  const say = (event: string, fields: Record<string, unknown>) => {
+    try { log(structuredLog("warn", event, fields)); } catch { /* logging is never the reason a call fails */ }
+  };
+  const pump = (): void => {
+    while (running < USAGE_WRITE_CONCURRENCY && queue.length > 0) {
+      const event = queue.shift()!;
+      running += 1;
+      void recordUsageEvent(db, event, options).then(() => undefined, (error: unknown) => {
+        say("usage_ledger.write_failed", { ...(sqlstateOf(error) ? { sqlstate: sqlstateOf(error) } : {}) });
+      }).finally(() => {
+        running -= 1;
+        pump();
+        if (running === 0 && queue.length === 0) {
+          if (dropped > 0) { say("usage_ledger.dropped", { count: dropped, effect: "those calls have no ledger row" }); dropped = 0; }
+          const waiting = idle;
+          idle = [];
+          for (const resolve of waiting) resolve();
+        }
+      });
+    }
+  };
+  return {
+    record(event) {
+      if (running + queue.length >= USAGE_WRITE_MAX_PENDING) { dropped += 1; return; }
+      queue.push(event);
+      pump();
+    },
+    flush() {
+      return running === 0 && queue.length === 0 ? Promise.resolve() : new Promise<void>((resolve) => { idle.push(resolve); });
+    },
+  };
+}
+
+/**
+ * The ledger for this process, or undefined when the switch is off or there is no database. ALWAYS says which, once: a deployment
+ * that forgot the variable gets a line saying recording is off, not a silent empty page.
+ */
+export function usageLedgerFromEnv(
+  env: NodeJS.ProcessEnv, db: LedgerDb | undefined, log: (line: string) => void, process_: string,
+): UsageLedger | undefined {
+  const setting = usageLedgerSetting(env);
+  if (setting.unrecognized) {
+    log(structuredLog("warn", "usage_ledger.setting_unrecognized", { setting: USAGE_LEDGER_SETTING, hint: "only 1 enables the usage ledger; treating this as off" }));
+  }
+  const on = setting.enabled && db !== undefined;
+  log(structuredLog(on ? "info" : "warn", on ? "usage_ledger.enabled" : "usage_ledger.disabled", {
+    process: process_,
+    ...(setting.enabled && !db ? { reason: "no database in this process" } : {}),
+    ...(on ? { not_recorded: [...UNWIRED_SOURCES] } : {}),
+  }));
+  return on ? databaseUsageLedger(db!, log) : undefined;
+}
+
+/**
+ * Wraps `inner` so each call that reached a model leaves one ledger row. Everything else on the runner (`describe`, `describeFallback`,
+ * and a switchable runner's `apply`, `canServe`, `effective`) is passed through untouched. With no ledger, `inner` itself comes back.
+ * NOT_CONFIGURED is not recorded: no model was contacted.
+ */
+export function withUsageLedger<R extends StructuredModelRunner>(inner: R, ledger: UsageLedger | undefined): R {
+  if (!ledger) return inner;
+  return {
+    ...inner,
+    async run<T>(req: StructuredModelRequest<T>): Promise<RunnerResult<T>> {
+      let primary: { provider: string; model: string } | null = null;
+      let fallback: { provider: string; model: string } | null = null;
+      try {
+        primary = inner.describe ? inner.describe(req.task) : null;
+        fallback = inner.describeFallback ? inner.describeFallback(req.task) : null;
+      } catch { /* a runner that cannot say what it is still gets its call recorded, unnamed */ }
+      const result = await inner.run(req);
+      try {
+        if (!result.ok && result.reason === "NOT_CONFIGURED") return result;
+        const served = result.usedFallback && fallback ? fallback : primary;
+        const usage = result.usage;
+        ledger.record({
+          tripId: req.attribution?.tripId ?? null,
+          userId: req.attribution?.userId ?? null,
+          service: serviceForTask(req.task),
+          provider: served?.provider ?? null,
+          model: served?.model ?? null,
+          inputTokens: usage?.inputTokens ?? null,
+          outputTokens: usage?.outputTokens ?? null,
+          totalTokens: usage?.totalTokens ?? null,
+          latencyMs: result.ms,
+          outcome: result.ok ? "ok" : OUTCOME_BY_REASON[result.reason] ?? "failed",
+          usedFallback: result.usedFallback === true,
+        });
+      } catch { /* recording never changes the answer */ }
+      return result;
+    },
+  } as R;
+}
+
+// ── Prices ─────────────────────────────────────────────────────────────────────
+
+export interface PriceRow {
+  provider: string;
+  model: string;
+  effectiveFrom: string;
+  inputUsdPerMillion: string;
+  outputUsdPerMillion: string;
+  setBy: string;
+}
+
+export type PriceInput =
+  | { ok: true; provider: string; model: string; input: string; output: string; effectiveFrom: Date }
+  | { ok: false; error: "INVALID_PROVIDER" | "INVALID_MODEL" | "INVALID_PRICE" | "INVALID_DATE" | "PRICE_IN_PAST" };
+
+/** A price is a plain non-negative decimal with at most six places and at most eight before the point (what the column holds). */
+const PRICE = /^[0-9]{1,8}(\.[0-9]{1,6})?$/;
+
+/** A price may start this long before "now" (clock difference between a caller and this server) and still count as now. */
+export const PRICE_PAST_SLACK_MS = 60_000;
+const PRICE_YEARS = { min: 2000, max: 2100 } as const;
+
+/**
+ * A strict UTC day or instant (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM[:SS]Z`) that is real: a day or hour that does not exist is refused, not
+ * rolled over (2026-02-30), and only years 2000 to 2100 are accepted, so no year the database driver would store in local time (a year
+ * before 1900 comes back minutes off) can reach a row.
+ */
+function parsePriceDate(value: unknown): Date | null {
+  if (typeof value !== "string") return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2}))?Z)?$/.exec(value);
+  if (!m) return null;
+  const [year, month, day, hour, minute, second] = [m[1], m[2], m[3], m[4] ?? "0", m[5] ?? "0", m[6] ?? "0"].map(Number) as [number, number, number, number, number, number];
+  if (year < PRICE_YEARS.min || year > PRICE_YEARS.max) return null;
+  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  const same = date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+    && date.getUTCHours() === hour && date.getUTCMinutes() === minute && date.getUTCSeconds() === second;
+  return same ? date : null;
+}
+
+/**
+ * A price starts NOW unless a later `from` is given. A start in the past is refused (PRICE_IN_PAST) unless `allowPast` is set, because
+ * cost is computed at read time from the price in force at each call's own time: a price dated before calls already recorded reprices
+ * them. Only the operator's `--backdate` sets `allowPast`.
+ */
+export function parsePriceInput(
+  raw: { provider?: unknown; model?: unknown; input?: unknown; output?: unknown; from?: unknown }, now: Date, options: { allowPast?: boolean } = {},
+): PriceInput {
+  const provider = matching(PROVIDER, raw.provider);
+  if (!provider) return { ok: false, error: "INVALID_PROVIDER" };
+  const model = matching(MODEL, raw.model);
+  if (!model) return { ok: false, error: "INVALID_MODEL" };
+  if (typeof raw.input !== "string" || !PRICE.test(raw.input) || typeof raw.output !== "string" || !PRICE.test(raw.output)) return { ok: false, error: "INVALID_PRICE" };
+  let effectiveFrom = now;
+  if (raw.from !== undefined && raw.from !== "") {
+    const parsed = parsePriceDate(raw.from);
+    if (!parsed) return { ok: false, error: "INVALID_DATE" };
+    if (!options.allowPast && parsed.getTime() < now.getTime() - PRICE_PAST_SLACK_MS) return { ok: false, error: "PRICE_IN_PAST" };
+    effectiveFrom = parsed;
+  }
+  return { ok: true, provider, model, input: raw.input, output: raw.output, effectiveFrom };
+}
+
+/** Inserts a dated price. An existing price is never changed: a second row at the same instant is refused (false). */
+export async function insertPrice(
+  db: Pick<pg.Pool, "query">, price: Extract<PriceInput, { ok: true }>, setBy: string,
+): Promise<boolean> {
+  const result = await db.query(
+    `INSERT INTO control_plane.model_prices (provider, model, effective_from, input_usd_per_million, output_usd_per_million, set_by)
+     VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
+    [price.provider, price.model, price.effectiveFrom, price.input, price.output, setBy],
+  );
+  return (result.rowCount ?? 0) > 0;
+}
+
+/** One stored price row, as `listPrices` shapes it (the database's own number formatting), or null. */
+export async function findPrice(db: Pick<pg.Pool, "query">, provider: string, model: string, effectiveFrom: Date): Promise<PriceRow | null> {
+  const result = await db.query<{ provider: string; model: string; effective_from: Date; i: string; o: string; set_by: string }>(
+    `SELECT provider, model, effective_from, input_usd_per_million::text AS i, output_usd_per_million::text AS o, set_by
+       FROM control_plane.model_prices WHERE provider = $1 AND model = $2 AND effective_from = $3`,
+    [provider, model, effectiveFrom],
+  );
+  const r = result.rows[0];
+  return r ? { provider: r.provider, model: r.model, effectiveFrom: r.effective_from.toISOString(), inputUsdPerMillion: r.i, outputUsdPerMillion: r.o, setBy: r.set_by } : null;
+}
+
+export async function listPrices(db: Pick<pg.Pool, "query">, limit = 500): Promise<PriceRow[]> {
+  const result = await db.query<{ provider: string; model: string; effective_from: Date; i: string; o: string; set_by: string }>(
+    `SELECT provider, model, effective_from, input_usd_per_million::text AS i, output_usd_per_million::text AS o, set_by
+       FROM control_plane.model_prices ORDER BY provider, model, effective_from DESC LIMIT $1`,
+    [limit],
+  );
+  return result.rows.map((r) => ({
+    provider: r.provider, model: r.model, effectiveFrom: r.effective_from.toISOString(),
+    inputUsdPerMillion: r.i, outputUsdPerMillion: r.o, setBy: r.set_by,
+  }));
+}

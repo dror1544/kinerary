@@ -20,6 +20,7 @@ import { destinationInfoSearchConfigured, refreshStaleDestinationInfo } from "./
 import { venueLinkSearchConfigured } from "./itinerary-extract.js";
 import { resolvePendingVenueLinks } from "./venue-links.js";
 import { modelRunnerFromEnv } from "./model-runner.js";
+import { usageLedgerFromEnv, withUsageLedger } from "./usage-ledger.js";
 import { runPendingPlanReviews } from "./plan-review-store.js";
 import { structuredLog } from "./redaction.js";
 import { resolveSecretRef } from "./secrets.js";
@@ -644,12 +645,15 @@ if (destinationInfoSearchConfigured()) {
 {
   let reviewing = false;
   const PLAN_REVIEW_POLL_INTERVAL_MS = 5 * 60_000;
+  // The owner's cost ledger (usage-ledger.ts): plan review is the API process's one model call. Off unless USAGE_LEDGER_ENABLED=1.
   const planReviewRunner = modelRunnerFromEnv();
+  const planReviewLedger = usageLedgerFromEnv(process.env, pool, (line) => process.stderr.write(`${line}\n`), "api");
+  const recordedPlanReviewRunner = planReviewRunner ? withUsageLedger(planReviewRunner, planReviewLedger) : undefined;
   const timer = setInterval(() => {
     if (reviewing) return;
     reviewing = true;
     runPendingPlanReviews(pool, {
-      runner: planReviewRunner,
+      runner: recordedPlanReviewRunner,
       log: (line) => process.stderr.write(`${line}\n`),
     })
       .catch((error) => {

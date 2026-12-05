@@ -1449,7 +1449,31 @@ never message text.
 5. **Keys for scripts**: on the API keys page, make a key named for its use, scope `read` or `act`. It is shown once. Use it as
    `Authorization: Bearer kok_...`. Making and revoking keys is for a person at the page; a key cannot do it to itself.
 
-6. **Announcements to users** (optional; `docs/specs/sprint-10/x-owner-dashboard.md`, S6). The page and `/v1/owner/announcements/*` exist
+6. **Cost (slice S2): switch the ledger on, then price the models.** The **Cost** page and `GET /v1/owner/usage` and
+   `/v1/owner/prices` (read scope) show calls, tokens and dollars by trip, service, user, model and day, over a period. They read
+   the usage ledger (`model_usage_events`), which the **relay and the api each fill only when their environment has
+   `USAGE_LEDGER_ENABLED=1`** (exactly `1`; unset or anything else is off). Each process logs one `usage_ledger.enabled` or
+   `usage_ledger.disabled` line at start; **off is the default**, so shipping this release changes nothing until the variable is
+   set on both. The ledger holds counts, closed words and ids, never a prompt, an answer or a message, and a call that carries no
+   trip is shown as "unattributed". It records only what the control plane's own runners call (interpret, extract, vision, the
+   group judge, plan review); the companions' own model use and the Hermes extraction fallback are **not recorded yet**, and the
+   enabled line says so. Cost needs a price per model: `owner-cli.js price-set --provider <runner> --model <id> --input <usd>
+   --output <usd> [--from YYYY-MM-DD]` (dollars per million tokens, provider is the runner kind: claude, codex, openrouter,
+   hermes) and `price-list`. A price change adds a dated row and never rewrites what an earlier call cost; a model with no price,
+   and a call that reported no token counts, shows its cost as **unknown**, never as 0, and the page names the models to price.
+   The same is available as `POST /v1/owner/prices` (an `act` key, or the owner's session with its CSRF token; a `read` key
+   is refused 403) with a body of `provider`, `model`, `input`, `output` (decimal strings) and an optional `from` date. It only
+   ever adds a row: the same instant twice is a 409 and changes nothing. The Cost page has a form for it.
+   **A price cannot start in the past** (the route answers 400 `PRICE_IN_PAST` for a `from` earlier than now, with a minute of
+   clock slack; no `from` means now): cost is computed from the price in force at each call's own time, so a backdated price would
+   reprice calls already recorded. The operator command refuses the same, and only `price-set ... --backdate` does it on purpose
+   (it prints `BACKDATED` and the audit row says so). Dates are real days in 2000 to 2100.
+   **The ledger cannot starve the relay.** Its writes share the relay's database pool, so they run at most two at a time, each in
+   a transaction with a 2-second lock and statement timeout, queue up to 100, and drop what does not fit; one
+   `usage_ledger.dropped` line with the count is logged when the queue empties, and `usage_ledger.write_failed` carries the
+   SQLSTATE of a write that timed out. A dropped call has no ledger row, so a total can be low after such a line.
+
+7. **Announcements to users** (optional; `docs/specs/sprint-10/x-owner-dashboard.md`, S6). The page and `/v1/owner/announcements/*` exist
    with the owner block, but a channel sends only when its settings are in the profile, and each one that is missing is said once in the
    boot log. Add an `announcements` object inside the `owner` block:
    - `unsubscribe_secret_ref`: a secret reference (`env://`, `file://` or `vault://`) for the key that signs the unsubscribe link in every
@@ -1477,6 +1501,8 @@ written to `audit_events` (action `owner.*`; the actor is an owner id, never a u
 
 **Way back.** A feature switch is not the mechanism here: take the `owner` block out of the profile and restart the api, and the
 routes are gone (404). The four `owner_*` tables stay, harmless (migrations `20261204100000` and `20261204140000` are `rollback: compatible`).
+The ledger is switched off by unsetting `USAGE_LEDGER_ENABLED` and restarting; `model_usage_events` and `model_prices` stay, harmless
+(migration `20261205100000` is `rollback: compatible`).
 **Before rolling the VM back to a release without the owner dashboard, remove the `owner` block first**: the profile's top level
 is strict, so an older api refuses a profile that carries it (the set-aside only protects this release from a bad block).
 
