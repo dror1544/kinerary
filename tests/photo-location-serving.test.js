@@ -442,6 +442,30 @@ describe('whose choice applies when somebody else saved the photo', () => {
   });
 });
 
+describe('the public share picture judges the same owner as every other route (boundary review of #836)', () => {
+  test('a row whose privacy owner keeps places private is stripped for the public, whoever the row\'s username is', async () => {
+    await withServer(ON, async (t) => {
+      assert.equal((await t.choose('bob', false)).status, 200);
+      const bytes = await FORMATS.jpeg.make(point());
+      const sent = await t.sendPhoto('eve', bytes, FORMATS.jpeg);
+      const d = t.db();
+      try { d.prepare('UPDATE photos SET privacy_owner = ? WHERE id = ?').run('bob', sent.album.id); } finally { d.close(); }
+      noPosition((await t.publicImage(sent)).image, 'public, privacy owner bob (private), username eve (sharer)');
+      noPosition(await t.albumFile(sent, 'alice'), 'album route agrees');
+    });
+  });
+
+  test('an active-content leftover (svg) is never sent to the public, even from a member who shares places', async () => {
+    await withServer(ON, async (t) => {
+      const sent = await t.sendPhoto('eve', await FORMATS.jpeg.make(point()), FORMATS.jpeg);
+      writeFileSync(join(t.dataDir, 'uploads', 'legacy-eve.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>');
+      const d = t.db();
+      try { d.prepare('UPDATE photos SET filename = ? WHERE id = ?').run('legacy-eve.svg', sent.album.id); } finally { d.close(); }
+      assert.equal((await t.publicImage(sent)).image.status, 404);
+    });
+  });
+});
+
 describe('a later choice reaches the photos the companion saved FOR a member (the row is the agent\'s)', () => {
   test('the album switch is off, bob shares, the town is filed; bob turns places off: the row, the listing and the place filter show nothing; turning them on again restores nothing', async () => {
     const service = http.createServer((_req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ address: { town: 'Sntltown' } })); });

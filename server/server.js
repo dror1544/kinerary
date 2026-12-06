@@ -2911,6 +2911,8 @@ async function sendStoredPhotoNow(res, { name, filePath, owner, viewer, audience
   if (audience === 'public') headers['Cache-Control'] = 'public, max-age=300';
   const active = ACTIVE_CONTENT_EXTENSIONS.has(path.extname(name).toLowerCase());
   if (active) headers['Content-Type'] = 'application/octet-stream';
+  // An active type (svg, html) is never a photo and never goes to the public, whatever its owner shares.
+  if (active && audience === 'public') return res.status(404).json({ error: 'not_found' });
   if (photoGate.decide({ owner, viewer, audience }) === 'original') return res.sendFile(filePath, { headers, cacheControl: false });
   const stored = fs.readFileSync(filePath);
   // A file no row names that is not a picture by its own bytes (a leftover of the days before uploads were filtered) has no position to
@@ -3583,7 +3585,8 @@ app.get('/photo/:id/image', async (req, res) => {
     ? db.prepare('SELECT * FROM photos WHERE id = ?').get(req.params.id) : null;
   const filePath = photo ? resolveUploadedPhoto(photo.filename) : null;
   if (!filePath) return res.status(404).send('Not found');
-  return sendStoredPhoto(res, { name: photo.filename, filePath, owner: photo.username, viewer: null, audience: 'public' });
+  // The same owner every other route judges by: a photo saved on someone's behalf is theirs to share or not (privacy_owner).
+  return sendStoredPhoto(res, { name: photo.filename, filePath, owner: photo.privacy_owner || photo.username, viewer: null, audience: 'public' });
 });
 app.get('/photo/:id', (req, res) => {
   // Capability link: the signature is the credential. Unknown id, no signature,
