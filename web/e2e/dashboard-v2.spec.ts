@@ -68,7 +68,25 @@ const STATUS_TRIP: CompanionStatusMock = {
     { key: "trip", title: "Connected to the trip", mark: "warn", line: "Can't read the trip site", todo: "This usually clears up on its own. If it is still like this in an hour, let us know." },
   ],
 };
-async function mockApi(page: Page, scope: "full" | "telegram" = "full", cover: Cover = "photo", status: CompanionStatusMock = STATUS_ONLINE) {
+// x-dashboard-people-and-status P3: who is on the trip, as the control plane answers it. "site" is the trip's own list (with a long name, to
+// test the 375 px layout at its worst); "old-site" is a trip site that cannot list its travellers yet, which gives the account-based list.
+type PeopleMock = "site" | "old-site";
+const longName = "Alexandra-Marguerite van der Westhuizen-Papadopoulos the Third";
+const seen = (at: string | null, state: "seen" | "invited" | "none" = at ? "seen" : "none") => ({ state, at });
+const PEOPLE_SITE = {
+  source: "site", count: 3, onSite: 1, inChats: 2, asOf: "2026-12-05T10:00:00.000Z",
+  people: [
+    { username: "dana", name: longName, role: "organizer", family: "a", site: seen("2026-12-04T10:00:00.000Z"), telegram: "in_group", whatsapp: "unknown" },
+    { username: "lee", name: "Lee", role: "member", family: "a", site: seen(null, "invited"), telegram: "unknown", whatsapp: "connected" },
+    { username: "avi", name: "Avi", role: "member", family: null, site: seen(null), telegram: "not_linked", whatsapp: "unknown" },
+  ],
+  accounts: [{ name: "Gil with a rather long account name", role: "member", site: seen(null) }], organizers: [{ name: "Sami" }],
+};
+const PEOPLE_ACCOUNTS = {
+  source: "accounts", count: 2, onSite: 1, inChats: null, asOf: "2026-12-05T10:00:00.000Z", people: [],
+  accounts: [{ name: "Dana", role: "owner", site: seen("2026-12-04T10:00:00.000Z") }, { name: "Noa", role: "member", site: seen(null) }], organizers: [],
+};
+async function mockApi(page: Page, scope: "full" | "telegram" = "full", cover: Cover = "photo", status: CompanionStatusMock = STATUS_ONLINE, people: PeopleMock = "site") {
   externalRequests.length = 0;
   // S5a: the companion, with a long name so the 375 px panel is tested at its worst; a PUT moves it the way the server would.
   const companion: { name: string; names: string[]; level: 1 | 2 | 3; effectiveLevel: 1 | 2 | 3; groups: number; platforms: { telegram: number; whatsapp: number }; renamePolicy: "organizers" | "everyone"; status: CompanionStatusMock } = {
@@ -93,6 +111,7 @@ async function mockApi(page: Page, scope: "full" | "telegram" = "full", cover: C
     if (path === "/v1/me") return ok({ id: "user_1", displayName: "Dana", scope, ui: { dashboardV2: true } });
     if (path === "/v1/trips") return ok({ trips: [live, planning, ended] });
     if (path === `/v1/trips/${live.id}`) return ok(live);
+    if (path === `/v1/trips/${live.id}/people`) return ok(people === "site" ? PEOPLE_SITE : PEOPLE_ACCOUNTS);
     if (path === `/v1/trips/${live.id}/companion`) {
       if (method === "PUT") { const change = JSON.parse(route.request().postData() ?? "{}"); if (change.level) companion.level = companion.effectiveLevel = change.level; if (change.name) { companion.names = change.name.split(" / "); companion.name = companion.names[0]; } if (change.renamePolicy) companion.renamePolicy = change.renamePolicy; }
       return ok(companion);
@@ -263,6 +282,40 @@ test("the Companion status when something is wrong at 375 px: the tile and the p
   await expect(dialog.locator(".v2-companion-status-row").nth(1)).toContainText("In your chats: Unknown");
   await expectFits(page, "Companion panel with a status that needs attention");
   expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), "Companion panel scrolls sideways with a wrong status").toBe(true);
+});
+
+test("the People tile and panel at 375 px: the count line, a long name, every state in words, and nothing overflows", async ({ page }) => {
+  await mockApi(page);
+  await page.goto(`/trips/${live.id}/setup`);
+  const tile = page.getByRole("button", { name: /^People/ });
+  await expect(tile).toContainText("3 people · 1 on the site · 2 in the chats");
+  await expectFits(page, "trip page with the People tile");
+  await tile.click();
+  const dialog = page.getByRole("dialog", { name: "People" });
+  const rows = dialog.getByRole("list", { name: "Travellers" }).locator(".v2-people-row");
+  await expect(rows.first()).toContainText(longName);
+  await expect(rows.first()).toContainText("Telegram: In the group");
+  await expect(rows.nth(1)).toContainText("Invited, not opened yet");
+  await expect(rows.nth(1)).toContainText("Telegram: Couldn't check");
+  await expect(rows.nth(1)).toContainText("WhatsApp: Connected privately");
+  await expect(rows.nth(2)).toContainText("Hasn't logged in yet");
+  await expect(dialog).toContainText("Also organizing, not counted: Sami");
+  await expectFits(page, "People panel");
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), "People panel scrolls sideways").toBe(true);
+});
+
+test("the People tile at 375 px on a trip site that cannot list its travellers yet: 'people with a login', never the headcount, no error text", async ({ page }) => {
+  await mockApi(page, "full", "photo", STATUS_ONLINE, "old-site");
+  await page.goto(`/trips/${live.id}/setup`);
+  const tile = page.getByRole("button", { name: /^People/ });
+  await expect(tile).toContainText("2 people with a login");
+  await expect(tile).not.toContainText("in the chats");
+  await expectFits(page, "trip page with the account-based People tile");
+  await tile.click();
+  const dialog = page.getByRole("dialog", { name: "People" });
+  await expect(dialog).toContainText("not the headcount");
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+  await expectFits(page, "account-based People panel");
 });
 
 test("a Telegram-scoped session at 375 px: one banner, Locked tiles, and still nothing overflows", async ({ page }) => {

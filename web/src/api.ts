@@ -420,6 +420,30 @@ export const getCompanion = (tripId: string) => api<unknown>(companionPath(tripI
 export const setCompanion = (tripId: string, change: { name?: string; level?: CompanionLevel; renamePolicy?: RenamePolicy }) =>
   api<unknown>(companionPath(tripId), { method: "PUT", body: JSON.stringify(change) }).then((value) => companionSchema.parse(value));
 
+/**
+ * Who is on the trip (x-dashboard-people-and-status P3). `source: "site"` is the trip's own traveller list; `"accounts"` is the fallback
+ * for a trip site that cannot list its travellers yet: people who made a login on the dashboard, said to be exactly that and never the
+ * headcount. Names and states only: no Telegram id, phone, chat title or group id is ever in it. `inChats` is null for `"accounts"`.
+ */
+export type PeopleSiteState = "seen" | "invited" | "none";
+export type PeopleTelegram = "in_group" | "not_in_group" | "not_linked" | "unknown" | "no_group";
+export type PeopleWhatsApp = "connected" | "unknown";
+export type PeopleSite = { state: PeopleSiteState; at: string | null };
+export type PersonRow = { username: string; name: string; role: "organizer" | "member"; family: string | null; site: PeopleSite; telegram: PeopleTelegram; whatsapp: PeopleWhatsApp };
+export type AccountRow = { name: string; role: string; site: PeopleSite };
+export type People = { source: "site" | "accounts"; count: number; onSite: number; inChats: number | null; asOf: string; people: PersonRow[]; accounts: AccountRow[]; organizers: Array<{ name: string }> };
+const peopleSiteSchema = z.object({ state: z.enum(["seen", "invited", "none"]), at: z.string().nullable() });
+const peopleSchema: z.ZodType<People> = z.object({
+  source: z.enum(["site", "accounts"]), count: z.number().int().min(0), onSite: z.number().int().min(0), inChats: z.number().int().min(0).nullable(), asOf: z.string(),
+  people: z.array(z.object({
+    username: z.string(), name: z.string(), role: z.enum(["organizer", "member"]), family: z.string().nullable(), site: peopleSiteSchema,
+    telegram: z.enum(["in_group", "not_in_group", "not_linked", "unknown", "no_group"]), whatsapp: z.enum(["connected", "unknown"]),
+  })),
+  accounts: z.array(z.object({ name: z.string(), role: z.string(), site: peopleSiteSchema })),
+  organizers: z.array(z.object({ name: z.string() })),
+});
+export const getPeople = (tripId: string) => api<unknown>(`/v1/trips/${encodeURIComponent(tripId)}/people`).then((value) => peopleSchema.parse(value));
+
 /** Edit trip (S4, first slice): the owner changes the name, destination or type. The server's own sentences come back as the error message. */
 const tripDetailsSchema = z.object({ id: z.string(), title: z.string().nullable(), destination: z.string().nullable(), tripType: z.enum(["family", "couple", "group", "other"]) });
 export const updateTripDetails = (tripId: string, change: { name?: string; destination?: string; type?: string }) =>
