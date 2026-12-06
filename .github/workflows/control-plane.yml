@@ -129,9 +129,10 @@ jobs:
         working-directory: control-plane/api
 
       - name: Test (PostgreSQL + Vault on localhost), this shard's files
-        run: npm test -- --test-shard=${{ matrix.shard }}/4
+        run: npm run test:shard
         working-directory: control-plane/api
         env:
+          TEST_SHARD: ${{ matrix.shard }}/4
           CONTROL_PLANE_TEST_DATABASE_URL: postgresql://kinerary_test@localhost:5432/kinerary_control_plane_test
           VAULT_ADDR: http://127.0.0.1:8200
           VAULT_TOKEN: kinerary-test-root-token
