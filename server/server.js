@@ -478,6 +478,8 @@ const SEED_USERS = (TRIP_CONFIG.participants || []).filter((p) => {
 }).map(p => ({
   username: p.username, name: p.name, name_en: p.name_en,
   telegram_id: p.telegram_id ? String(p.telegram_id) : null,
+  // A Telegram id the person CLAIMED from the group (x-telegram-identity-link): attribution only, never a login key (D9).
+  telegram_claim_id: p.telegram_claim_id ? String(p.telegram_claim_id) : null,
   age: p.age, family: p.family, color: p.color,
 }));
 
@@ -569,6 +571,11 @@ try { db.exec('ALTER TABLE users ADD COLUMN google_email TEXT'); } catch {}
 try { db.exec('ALTER TABLE users ADD COLUMN google_picture TEXT'); } catch {}
 try { db.exec('ALTER TABLE users ADD COLUMN telegram_id TEXT'); } catch {}
 try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_id ON users(telegram_id) WHERE telegram_id IS NOT NULL'); } catch {}
+// A Telegram id a group member CLAIMED themselves (x-telegram-identity-link). A different column from `telegram_id` on purpose: `telegram_id`
+// is a LOGIN key (POST /api/auth/telegram-login), and a self-made claim grants no sign-in (D9). This one is read only for photo attribution,
+// the roster's `telegramLinked` and the relay's list of who is a participant; telegram-login never looks at it.
+try { db.exec('ALTER TABLE users ADD COLUMN telegram_claim_id TEXT'); } catch {}
+try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_claim_id ON users(telegram_claim_id) WHERE telegram_claim_id IS NOT NULL'); } catch {}
 // #279: DELETE /api/agent/participants/:username revokes access (scrambles
 // the password, clears telegram_id) but never deletes the users row —
 // photos/bookings/ratings reference the username by text, so a hard delete
@@ -720,6 +727,14 @@ for (const u of SEED_USERS) {
     db.prepare('UPDATE users SET telegram_id = ? WHERE username = ?').run(u.telegram_id, u.username);
   } catch (e) {
     console.error(`Skipped telegram_id sync for ${u.username}: ${e.message}`);
+  }
+}
+// The claimed id is kept in the config the same way, so a restart does not undo a claim.
+for (const u of SEED_USERS) {
+  try {
+    db.prepare('UPDATE users SET telegram_claim_id = ? WHERE username = ?').run(u.telegram_claim_id, u.username);
+  } catch (e) {
+    console.error(`Skipped telegram_claim_id sync for ${u.username}: ${e.message}`);
   }
 }
 
@@ -924,7 +939,7 @@ const controlPlaneAuth = createControlPlaneAuth({ app, db, tripDir: TRIP_DIR, co
 function getUser(username) {
   const u = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
   if (!u) return null;
-  const { password: _p, last_login_at: _l, ...safe } = u;
+  const { password: _p, last_login_at: _l, telegram_claim_id: _tc, ...safe } = u;
   return safe;
 }
 
@@ -1641,7 +1656,8 @@ app.post('/api/agent/participants', mainOrganizerOrAgentRequired, async (req, re
     return res.status(409).json({ error: 'username_taken' });
   }
   const tgId = telegram_id ? String(telegram_id) : null;
-  if (tgId && db.prepare('SELECT 1 FROM users WHERE telegram_id = ?').get(tgId)) {
+  // An id held as ANOTHER traveller's self-made claim (x-telegram-identity-link) is held too: it must not also become a login id.
+  if (tgId && db.prepare('SELECT 1 FROM users WHERE telegram_id = ? OR telegram_claim_id = ?').get(tgId, tgId)) {
     return res.status(409).json({ error: 'telegram_id_taken' });
   }
 
@@ -1762,7 +1778,8 @@ app.patch('/api/agent/participants/:username/telegram', mainOrganizerOrAgentRequ
   if (agentActingOnOrganizer(req, uname)) {
     return res.status(403).json({ error: 'organizer_credential_not_agent_resettable' });
   }
-  const conflict = db.prepare('SELECT username FROM users WHERE telegram_id = ? AND username != ?').get(tgId, uname);
+  // As above: another traveller's claim counts. This traveller's OWN claim of the same id is no conflict (an organizer confirming it).
+  const conflict = db.prepare('SELECT username FROM users WHERE (telegram_id = ? OR telegram_claim_id = ?) AND username != ?').get(tgId, tgId, uname);
   if (conflict) return res.status(409).json({ error: 'telegram_id_taken' });
 
   participant.telegram_id = tgId;
@@ -1799,7 +1816,7 @@ app.delete('/api/agent/participants/:username', mainOrganizerOrAgentRequired, as
   // #279: removed_at is what makes this revocation survive a later
   // reset-password — see the ALTER TABLE comment above. Set unconditionally;
   // there is no un-remove route, so this never needs to be cleared back.
-  db.prepare("UPDATE users SET telegram_id = NULL, password = ?, removed_at = datetime('now') WHERE username = ?").run(randomPasswordHash, uname);
+  db.prepare("UPDATE users SET telegram_id = NULL, telegram_claim_id = NULL, password = ?, removed_at = datetime('now') WHERE username = ?").run(randomPasswordHash, uname);
 
   res.json({
     ok: true, username: uname,
@@ -1910,7 +1927,7 @@ app.post('/api/auth/login', async (req, res) => {
 
   const token = jwt.sign({ username: user.username }, JWT_SECRET, { expiresIn: '30d' });
   controlPlaneAuth.recordLogin(user.username);
-  const { password: _p, last_login_at: _l, ...safeUser } = user;
+  const { password: _p, last_login_at: _l, telegram_claim_id: _tc, ...safeUser } = user;
   res.json({ token, user: safeUser });
 });
 
@@ -1926,7 +1943,7 @@ app.post('/api/auth/telegram-login', async (req, res) => {
   if (!user) return res.status(403).json({ error: 'telegram_account_not_linked' });
   const token = jwt.sign({ username: user.username }, JWT_SECRET, { expiresIn: '30d' });
   controlPlaneAuth.recordLogin(user.username);
-  const { password: _p, telegram_id: _tid, last_login_at: _l, ...safeUser } = user;
+  const { password: _p, telegram_id: _tid, last_login_at: _l, telegram_claim_id: _tc, ...safeUser } = user;
   res.json({ token, user: safeUser });
 });
 
@@ -2048,7 +2065,7 @@ app.post('/api/auth/google-login', async (req, res) => {
 
   const token = jwt.sign({ username: user.username }, JWT_SECRET, { expiresIn: '30d' });
   controlPlaneAuth.recordLogin(user.username);
-  const { password: _p, last_login_at: _l, ...safeUser } = user;
+  const { password: _p, last_login_at: _l, telegram_claim_id: _tc, ...safeUser } = user;
   res.json({ token, user: safeUser });
 });
 
@@ -2327,10 +2344,117 @@ app.get('/api/internal/control-plane/photo-settings', controlPlaneAuth.internal,
     // save, whose words may be quoted) and the album agree on who is a participant. Only participants whose id is bound and who
     // have not been removed; names are the display names the family already sees. The internal key is the only way here.
     participants: photos || featureOn('trip_moments_capture')
-      ? db.prepare('SELECT username, name, name_en, telegram_id FROM users WHERE telegram_id IS NOT NULL AND removed_at IS NULL ORDER BY username').all()
+      ? db.prepare('SELECT username, name, name_en, COALESCE(telegram_id, telegram_claim_id) AS telegram_id FROM users WHERE (telegram_id IS NOT NULL OR telegram_claim_id IS NOT NULL) AND removed_at IS NULL ORDER BY username').all()
           .map((u) => ({ telegram_id: String(u.telegram_id), username: u.username, name: u.name || null, name_en: u.name_en || null }))
       : [],
   });
+});
+
+// ── A TELEGRAM GROUP MEMBER SAYS WHO THEY ARE (docs/specs/sprint-9/x-telegram-identity-link.md) ──────────────────────────────────────
+// Three internal routes the control plane's relay reaches through the runtime gateway (control-plane-auth.js `internal`: the dedicated
+// key, this trip's id in the body, the owner mapping). Nobody else can: not a member, not the agent key, not the organizer's bearer.
+//   PUT    .../participants/:username/telegram  { tripId, telegramId }  set the id ONLY where it is empty (the claim's first write)
+//   DELETE .../participants/:username/telegram  { tripId, telegramId }  clear it ONLY if it still equals that id (Release, and the undo)
+//   POST   .../photos/credit                    { tripId, username, photoIds }  move guest photos to the person who just claimed
+// The id is stored in its OWN column, `telegram_claim_id`, which POST /api/auth/telegram-login never reads (D9: a claim grants no sign-in),
+// and lands only on a configured, non-removed MEMBER, never an organizer or a secondary organizer.
+// The write is persisted into the config, because the boot sync overwrites `users.telegram_claim_id` from it on every start.
+// PUT and credit answer 409 `feature_off` while `telegram_identity_link` is not exactly true; DELETE never does (an undo must always work).
+const TELEGRAM_ID_PATTERN = /^[0-9]{1,20}$/;
+const PARTICIPANT_NAME_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const identityLinkOn = (_req, res, next) => (featureOn('telegram_identity_link') ? next() : res.status(409).json({ error: 'feature_off' }));
+const claimableMember = (uname) => {
+  if (!PARTICIPANT_NAME_PATTERN.test(uname) || uname === GUEST_USERNAME) return null;
+  const participant = (TRIP_CONFIG.participants || []).find((p) => p.username === uname);
+  const user = db.prepare('SELECT username, telegram_id, telegram_claim_id FROM users WHERE username = ? AND removed_at IS NULL').get(uname);
+  return participant && user ? { participant, user } : null;
+};
+// The claim is written to `telegram_claim_id`, NEVER to `telegram_id` (D9): `telegram_id` is what POST /api/auth/telegram-login finds a user
+// by, and a self-made claim grants no sign-in. The claimed id is read only for photo attribution, the roster's `telegramLinked` and the
+// relay's list of who is a participant. A traveller who already has a login id (an organizer's own binding) is "already linked".
+app.put('/api/internal/control-plane/participants/:username/telegram', controlPlaneAuth.internal, identityLinkOn, (req, res) => {
+  const uname = String(req.params.username);
+  const tgId = req.body && req.body.telegramId;
+  if (typeof tgId !== 'string' || !TELEGRAM_ID_PATTERN.test(tgId)) return res.status(400).json({ error: 'invalid_telegram_id' });
+  const found = claimableMember(uname);
+  if (!found) return res.status(404).json({ error: 'user_not_found' });
+  if (normalizeOrganizers(TRIP_CONFIG.agent).includes(uname) || controlPlaneAuth.isSecondaryUsername(uname)) {
+    return res.status(403).json({ error: 'organizer_not_claimable' });
+  }
+  if (found.user.telegram_claim_id === tgId) return res.json({ ok: true, unchanged: true });
+  // Another traveller holds this id, as a login id or as a claim: nobody is written. (The site is one process and these statements run
+  // without an await between them, so no second request can interleave.)
+  if (db.prepare('SELECT 1 FROM users WHERE username != ? AND removed_at IS NULL AND (telegram_id = ? OR telegram_claim_id = ?)').get(uname, tgId, tgId)) {
+    return res.status(409).json({ error: 'telegram_id_taken' });
+  }
+  let changes = 0;
+  try {
+    // One statement: the claim is written only while the traveller has neither a login id nor a claim.
+    changes = db.prepare('UPDATE users SET telegram_claim_id = ? WHERE username = ? AND telegram_id IS NULL AND telegram_claim_id IS NULL AND removed_at IS NULL').run(tgId, uname).changes;
+  } catch { return res.status(409).json({ error: 'telegram_id_taken' }); }
+  if (changes === 0) return res.status(409).json({ error: 'already_linked' });
+  found.participant.telegram_claim_id = tgId;
+  try { persistConfigChange(); } catch (error) {
+    // Not kept: a claim the config cannot hold would be undone by the next boot, which is worse than no claim.
+    db.prepare('UPDATE users SET telegram_claim_id = NULL WHERE username = ? AND telegram_claim_id = ?').run(uname, tgId);
+    delete found.participant.telegram_claim_id;
+    console.error(`telegram_identity.persist_failed: ${error && error.code ? error.code : 'unknown'}`);
+    return res.status(500).json({ error: 'persist_failed' });
+  }
+  res.json({ ok: true });
+});
+// Clears the CLAIM only, and only if it still equals the id sent, for any traveller (a claimed traveller promoted to organizer since
+// included). A login id (`telegram_id`) is never touched here, so a Release can never undo an organizer's own binding.
+app.delete('/api/internal/control-plane/participants/:username/telegram', controlPlaneAuth.internal, (req, res) => {
+  const uname = String(req.params.username);
+  const tgId = req.body && req.body.telegramId;
+  if (typeof tgId !== 'string' || !TELEGRAM_ID_PATTERN.test(tgId)) return res.status(400).json({ error: 'invalid_telegram_id' });
+  if (!PARTICIPANT_NAME_PATTERN.test(uname)) return res.status(404).json({ error: 'user_not_found' });
+  const participant = (TRIP_CONFIG.participants || []).find((p) => p.username === uname);
+  const user = db.prepare('SELECT username FROM users WHERE username = ?').get(uname);
+  if (!participant && !user) return res.status(404).json({ error: 'user_not_found' });
+  // NO organizer refusal here, unlike PUT: a traveller who was claimed and then made an organizer must still be releasable, or the claim
+  // would be stranded on them. What protects an organizer is that this clears `telegram_claim_id` and nothing else: their login
+  // `telegram_id` is never written by this route, whoever the target is, and the id must still equal the claim.
+  const cleared = db.prepare('UPDATE users SET telegram_claim_id = NULL WHERE username = ? AND telegram_claim_id = ?').run(uname, tgId).changes;
+  const inConfig = Boolean(participant) && String(participant.telegram_claim_id || '') === tgId;
+  if (inConfig) delete participant.telegram_claim_id;
+  if (cleared > 0 || inConfig) {
+    try { persistConfigChange(); } catch (error) {
+      // As PUT: not half done. A Release that the config cannot hold would be undone by the next boot (the boot sync reads the config), so
+      // the row and the in-memory field go back as they were and the caller is told, and the two stores keep agreeing.
+      if (cleared > 0) db.prepare('UPDATE users SET telegram_claim_id = ? WHERE username = ? AND telegram_claim_id IS NULL').run(tgId, uname);
+      if (inConfig) participant.telegram_claim_id = tgId;
+      console.error(`telegram_identity.persist_failed: ${error && error.code ? error.code : 'unknown'}`);
+      return res.status(500).json({ error: 'persist_failed' });
+    }
+  }
+  res.json({ ok: true, cleared: cleared > 0 });
+});
+// Photos a person sent before they said who they are: ONLY photos the guest owns and the chat saved move, and only to an active,
+// non-secondary participant. The relay names the ids it remembers; the site cannot tell whose photo a guest photo is, so what it
+// guarantees is that nothing but a guest chat photo can ever be moved by this route.
+app.post('/api/internal/control-plane/photos/credit', controlPlaneAuth.internal, identityLinkOn, (req, res) => {
+  const body = req.body || {};
+  const uname = body.username;
+  const ids = body.photoIds;
+  if (typeof uname !== 'string' || !PARTICIPANT_NAME_PATTERN.test(uname)) return res.status(400).json({ error: 'invalid_username' });
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > 50 || !ids.every((id) => typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id))) {
+    return res.status(400).json({ error: 'invalid_photo_ids' });
+  }
+  if (!claimableMember(uname) || controlPlaneAuth.isSecondaryUsername(uname)) return res.status(404).json({ error: 'user_not_found' });
+  const move = db.prepare("UPDATE photos SET username = ? WHERE id = ? AND username = ? AND source = 'chat'");
+  const hide = db.prepare('UPDATE photos SET lat = NULL, lng = NULL, place = NULL, place_source = NULL WHERE id = ? AND username = ?');
+  let credited = 0;
+  db.transaction(() => {
+    for (const id of new Set(ids)) {
+      const changed = move.run(uname, id, GUEST_USERNAME).changes;
+      credited += changed;
+      // As for a WhatsApp sender an organizer identifies: a member who keeps places private owns no place from the moment they own the photo.
+      if (changed && !sharesPhotoLocation(uname)) hide.run(id, uname);
+    }
+  })();
+  res.json({ ok: true, credited });
 });
 
 // A caption said AFTER a photo was saved ("here are five photos" ... "Sunset at the market"): put on the chat photos it names, only where
@@ -2574,7 +2698,9 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
   let meta = readPhotoMeta(bytes);
 
   const participant = sender
-    ? db.prepare('SELECT username FROM users WHERE telegram_id = ? AND removed_at IS NULL').get(sender)
+    // A login id first, then an id the person claimed from the group (x-telegram-identity-link): both name the same traveller for a photo.
+    ? (db.prepare('SELECT username FROM users WHERE telegram_id = ? AND removed_at IS NULL').get(sender)
+      || db.prepare('SELECT username FROM users WHERE telegram_claim_id = ? AND removed_at IS NULL').get(sender))
     // A secondary organizer's local name (org-<hash>, derived from an internal id) is never attributable by name: it is a guest here.
     : senderUsername && !controlPlaneAuth.isSecondaryUsername(senderUsername)
       ? db.prepare('SELECT username FROM users WHERE username = ? AND removed_at IS NULL').get(senderUsername)

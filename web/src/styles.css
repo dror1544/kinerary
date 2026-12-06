@@ -792,6 +792,9 @@ button.service-tile:hover { border-color: rgba(16, 38, 58, .3); box-shadow: 0 6p
 .v2-people-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
 .v2-people-row { display: grid; gap: 2px; min-width: 0; padding: 10px 12px; border: 1px solid #d5dbe0; border-radius: 10px; overflow-wrap: anywhere; font-size: 14px; color: #566672; }
 .v2-people-row strong { color: var(--ink); font-size: 15px; }
+/* "Linked by themselves · Release" (x-telegram-identity-link): wraps at 375 px, and its buttons never push the row wider than the panel. */
+.v2-people-selflink { display: block; min-width: 0; overflow-wrap: anywhere; }
+.v2-people-selflink .button { min-height: 36px; max-width: 100%; }
 .v2-companion-field, .v2-companion-level { display: grid; gap: 10px; min-width: 0; }
 .v2-companion-field input { width: 100%; min-height: 44px; padding: 0 12px; border: 1px solid #b8c2c9; border-radius: 10px; font: inherit; color: var(--ink); background: #fff; }
 .v2-companion-field .button { justify-self: start; min-height: 44px; }
