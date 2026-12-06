@@ -27,6 +27,7 @@ import ChatDock from "./ChatDock";
 import { clearOutbox, outboxTrip, reopenOutbox } from "./chat-outbox-store";
 import { hrefFor, isValidDeepLink, parseDeepLink, type DeepLink } from "./deep-link";
 import { GroupPhotoControl } from "./group-photo";
+import { PhotoShareActions } from "./photo-share";
 import { GroupLineToggle } from "./group-line";
 import { ChatPhotosSettings } from "./chat-photos";
 import { ROOM_KEY } from "./chat-room";
@@ -2693,6 +2694,7 @@ export function PhotosView({ config, currentUser, lang }: { config?: TripConfig;
                   )
                 ) : null}
                 {photo.caption ? <p className="photo-caption">{photo.caption}</p> : null}
+                <PhotoShareActions photo={photo} lang={lang} title={alt} />
                 <div className="photo-reactions">
                   {photoReactionEmojis.map((emoji) => {
                     const users = photoReactions[emoji] || [];
