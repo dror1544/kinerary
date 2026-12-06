@@ -141,6 +141,19 @@ describe('the features node (shared/config-visibility.js)', () => {
     }
   });
 
+  // docs/specs/sprint-9/x-whatsapp-identity-link.md (D4): two switches, both withheld from members and off unless the literal true.
+  test('whatsapp_identity_link and whatsapp_identity_prompt are registered, NOT member-visible, and never served in /api/config', () => {
+    for (const [name, surfaces] of [['whatsapp_identity_link', ['control_plane', 'relay', 'site']], ['whatsapp_identity_prompt', ['control_plane', 'relay']]]) {
+      const entry = FEATURE_SWITCHES.find((s) => s.name === name);
+      assert.ok(entry, `${name} must be in shared/feature-switches.js`);
+      assert.equal(entry.memberVisible, false);
+      assert.deepEqual([...entry.surfaces].sort(), surfaces.sort());
+      for (const value of [true, false, 'true', 1]) {
+        assert.ok(!('features' in publicConfig(withFeatures({ [name]: value }))), `${name} ${JSON.stringify(value)}`);
+      }
+    }
+  });
+
   test('absent, empty and all-off blocks serve no features key at all', () => {
     for (const features of [undefined, {}]) {
       const served = publicConfig(withFeatures(features));

@@ -868,6 +868,93 @@ async function tripIdentityRoute(req, res, tripId, kind, username) {
   return json(res, 502, { error: "UPSTREAM_ERROR" });
 }
 
+// A WhatsApp group member is recognised as a traveller (docs/specs/sprint-9/x-whatsapp-identity-link.md, Contracts "Runtime gateway"). Three
+// server-to-server routes on the exchange key, shaped like the Telegram ones above and the participants read: the trip is reached with the
+// key the ROUTE says it holds, a redirect is never followed, the request is rebuilt HERE from the path's trip id and a closed set of
+// validated fields, and the ANSWER is built here from a closed set too. Never a phone number: the list's row is eight fields, `phone` is not
+// one of them, and a row that carries any other shape makes the whole answer a 502.
+//   GET    /internal/t/<trip>/whatsapp-senders        200 { senders: [ { ref, name, firstSeen, lastSeen, lastPhotoAt, photoCount, username, ignored } ] } | 404 | 409
+//   PUT    /internal/t/<trip>/whatsapp-senders/<ref>  { username }   200 { ok, unchanged?, recredited } | 404 | 409 { error }
+//   DELETE /internal/t/<trip>/whatsapp-senders/<ref>  { username }   200 { ok, cleared, returned } | 404
+// The sender's `ref` is the relay's keyed id (`wa_` + 32 hex). It rides a PATH segment here (never a query) and is in no log line.
+const WHATSAPP_SENDERS_MAX_BYTES = 512 * 1024;
+const WHATSAPP_SENDERS_MAX_ROWS = 500;
+const WHATSAPP_SENDER_REF = /^wa_[0-9a-f]{32}$/;
+const WHATSAPP_SENDER_CONFLICTS = new Set(["feature_off", "already_linked", "sender_taken"]);
+function cleanWhatsappSender(row) {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+  const { ref, name, firstSeen, lastSeen, lastPhotoAt, photoCount, username, ignored } = row;
+  if (typeof ref !== "string" || !WHATSAPP_SENDER_REF.test(ref)) return null;
+  if (name !== null && (typeof name !== "string" || name.length === 0 || name.length > 80 || /[\u0000-\u001f\u007f]/.test(name))) return null;
+  for (const at of [firstSeen, lastSeen, lastPhotoAt]) {
+    if (at !== null && (typeof at !== "string" || !ISO_INSTANT.test(at) || Number.isNaN(Date.parse(at)))) return null;
+  }
+  if (!Number.isInteger(photoCount) || photoCount < 0 || photoCount > 1_000_000) return null;
+  if (username !== null && (typeof username !== "string" || !PARTICIPANT_USERNAME.test(username))) return null;
+  if (typeof ignored !== "boolean") return null;
+  return { ref, name, firstSeen, lastSeen, lastPhotoAt, photoCount, username, ignored };
+}
+async function tripWhatsappSendersRoute(req, res, tripId, kind, ref) {
+  if (!sameKey(req.headers["x-api-key"])) return json(res, 401, { error: "AUTHENTICATION_REQUIRED" });
+  if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return json(res, 404, { error: "NOT_FOUND" });
+  let upstreamBody;
+  if (kind !== "list") {
+    if (!WHATSAPP_SENDER_REF.test(ref ?? "")) return json(res, 400, { error: "INVALID_REQUEST" });
+    let body;
+    try { body = await readJson(req, IDENTITY_BODY_MAX_BYTES); }
+    catch (error) { return json(res, error?.message === "BODY_TOO_LARGE" ? 413 : 400, { error: error?.message === "BODY_TOO_LARGE" ? "BODY_TOO_LARGE" : "INVALID_REQUEST" }); }
+    if (!body || typeof body !== "object" || Array.isArray(body)) return json(res, 400, { error: "INVALID_REQUEST" });
+    if (body.tripId !== undefined && body.tripId !== tripId) return json(res, 400, { error: "INVALID_REQUEST" });
+    if (typeof body.username !== "string" || !PARTICIPANT_USERNAME.test(body.username)) return json(res, 400, { error: "INVALID_REQUEST" });
+    upstreamBody = { tripId, username: body.username };
+  } else {
+    req.resume();
+  }
+  const route = await routeFor(tripId);
+  const key = tripKeyFor(tripId, route); // throws 503 before any request to the trip
+  const upstreamPath = kind === "list" ? "/api/internal/control-plane/whatsapp-senders" : `/api/internal/control-plane/whatsapp-senders/${ref}`;
+  let response;
+  try {
+    response = await fetch(`${route.upstreamOrigin}${route.upstreamBasePath}${upstreamPath}`, {
+      method: kind === "list" ? "GET" : kind === "set" ? "PUT" : "DELETE", redirect: "manual", signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      headers: kind === "list"
+        ? { "x-api-key": key, "x-control-plane-trip-id": tripId, accept: "application/json" }
+        : { "content-type": "application/json", "x-api-key": key, accept: "application/json" },
+      ...(kind === "list" ? {} : { body: JSON.stringify(upstreamBody) }),
+    });
+  } catch { return json(res, 502, { error: "UPSTREAM_ERROR" }); }
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.trip_whatsapp_senders_redirect: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+  }
+  // A site that has no such route yet (an older release) answers 404, passed on as 404.
+  if (response.status === 404) { await response.body?.cancel().catch(() => {}); return json(res, 404, { error: "NOT_FOUND" }); }
+  const type = String(response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  let small = null;
+  if (type === "application/json") small = await readCapped(response, kind === "list" ? WHATSAPP_SENDERS_MAX_BYTES : IDENTITY_ANSWER_MAX_BYTES);
+  else await response.body?.cancel().catch(() => {});
+  let answer = null;
+  try { answer = JSON.parse(small ?? ""); } catch { answer = null; }
+  const word = answer && typeof answer === "object" && typeof answer.error === "string" ? answer.error : null;
+  if (kind === "list") {
+    if (response.status === 409 && word === "feature_off") return json(res, 409, { error: "feature_off" });
+    const rows = response.status === 200 && answer && Array.isArray(answer.senders) && answer.senders.length <= WHATSAPP_SENDERS_MAX_ROWS ? answer.senders.map(cleanWhatsappSender) : null;
+    if (rows && rows.every(Boolean) && new Set(rows.map((row) => row.ref)).size === rows.length) return json(res, 200, { senders: rows });
+    console.error(`runtime_gateway.trip_whatsapp_senders_unusable: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_ERROR" });
+  }
+  if (response.status === 200 && answer && answer.ok === true) {
+    const count = (value) => (Number.isInteger(value) && value >= 0 && value <= 1_000_000 ? value : 0);
+    if (kind === "clear") return json(res, 200, { ok: true, cleared: answer.cleared === true, returned: count(answer.returned) });
+    return json(res, 200, answer.unchanged === true ? { ok: true, unchanged: true, recredited: 0 } : { ok: true, recredited: count(answer.recredited) });
+  }
+  if (response.status === 409 && WHATSAPP_SENDER_CONFLICTS.has(word)) return json(res, 409, { error: word });
+  if (response.status === 400) return json(res, 400, { error: "INVALID_REQUEST" });
+  console.error(`runtime_gateway.trip_whatsapp_senders_unusable: trip=${tripId} status=${response.status}`);
+  return json(res, 502, { error: "UPSTREAM_ERROR" });
+}
+
 async function tripChatMedia(req, res, tripId, mediaId) {
   req.resume();
   const abort = new AbortController();
@@ -1324,6 +1411,12 @@ export function createRuntimeGateway() {
       const internalIdentity = url.pathname.match(/^\/internal\/t\/([^/]+)\/participants\/([^/]+)\/telegram$/);
       if (internalIdentity && (req.method === "PUT" || req.method === "DELETE")) {
         return await tripIdentityRoute(req, res, decodeURIComponent(internalIdentity[1]), req.method === "PUT" ? "set" : "clear", decodeURIComponent(internalIdentity[2]));
+      }
+      const internalWhatsappList = url.pathname.match(/^\/internal\/t\/([^/]+)\/whatsapp-senders$/);
+      if (internalWhatsappList && req.method === "GET") return await tripWhatsappSendersRoute(req, res, decodeURIComponent(internalWhatsappList[1]), "list", null);
+      const internalWhatsappSender = url.pathname.match(/^\/internal\/t\/([^/]+)\/whatsapp-senders\/([^/]+)$/);
+      if (internalWhatsappSender && (req.method === "PUT" || req.method === "DELETE")) {
+        return await tripWhatsappSendersRoute(req, res, decodeURIComponent(internalWhatsappSender[1]), req.method === "PUT" ? "set" : "clear", decodeURIComponent(internalWhatsappSender[2]));
       }
       const internalCredit = url.pathname.match(/^\/internal\/t\/([^/]+)\/photos\/credit$/);
       if (internalCredit && req.method === "POST") return await tripIdentityRoute(req, res, decodeURIComponent(internalCredit[1]), "credit", null);

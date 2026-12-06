@@ -10,13 +10,19 @@
  *                    trip") and a Telegram Mini App sign-in. A person with no signal at all is "none", not "never".
  *   in the chats     Telegram: the Bot API's `getChatMember` for a person whose Telegram id this database holds (`trip_person_links`)
  *                    and a group the trip has bound, cached for ten minutes and rate-limited (`ChatMembershipChecker`). WhatsApp: an open
- *                    PRIVATE binding linked to the person, else "unknown": WhatsApp cannot be asked from here.
+ *                    PRIVATE binding linked to the person, else "unknown": WhatsApp cannot be asked from here. With the switch
+ *                    `whatsapp_identity_link` on, `whatsappChat` adds what the relay SAW (x-whatsapp-identity-link): "seen" with the time of
+ *                    the person's last message or photo in the trip's group, "left" when the bridge reported them leaving, else "none".
+ *                    It says a message was seen, never that anyone is or is not in the chat. With the switch off the field is ABSENT, so
+ *                    the response is byte-identical to what it was before the feature.
  *
  * WHAT NEVER LEAVES: a Telegram id or digest, a WhatsApp address or phone digit, a chat title, a chat id. They are read here to answer
  * a question and the answer is a word (a test greps the body for each).
  */
 import type pg from "pg";
 import type { ChatMemberInfo } from "./adapters/telegram.js";
+import { featureEnabled } from "./feature-switches.js";
+import { IDENTITY_LINK_SWITCH } from "./relay/whatsapp/presence.js";
 import { structuredLog } from "./redaction.js";
 
 // ── The Telegram question, asked politely ───────────────────────────────────────────────────────────────────────────────────────
@@ -183,6 +189,9 @@ export type SiteState = "seen" | "invited" | "none";
 export type TelegramPresence = "in_group" | "not_in_group" | "not_linked" | "unknown" | "no_group";
 export type WhatsAppPresence = "connected" | "unknown";
 
+/** What the relay saw of a person in the trip's WhatsApp group (x-whatsapp-identity-link): present only with the switch on. */
+export interface WhatsAppChatView { state: "seen" | "left" | "none"; at: string | null }
+
 export interface PersonView {
   username: string;
   name: string;
@@ -191,6 +200,7 @@ export interface PersonView {
   site: { state: SiteState; at: string | null };
   telegram: TelegramPresence;
   whatsapp: WhatsAppPresence;
+  whatsappChat?: WhatsAppChatView;
 }
 export interface AccountView { name: string; role: string; site: { state: SiteState; at: string | null } }
 export interface PeopleView {
@@ -233,6 +243,8 @@ export async function buildPeopleView(
 ): Promise<PeopleView> {
   const roster = await fetchTripRoster(deps, tripId);
   const db = deps.db;
+  // The switch is read once, and only the answer `true` turns it on (featureEnabled never throws). Off: nothing below reads a new table.
+  const chatOn = await featureEnabled(db, tripId, IDENTITY_LINK_SWITCH, deps.emailAuthLog);
   const [memberships, invites, credentials, launches, miniApp, telegramPeople, whatsappPeople, groups, secondary] = await Promise.all([
     db.query<MembershipRow>(
       `SELECT m.user_id, u.display_name, m.role
@@ -268,6 +280,19 @@ export async function buildPeopleView(
          JOIN control_plane.trip_memberships m ON m.trip_id = s.trip_id AND m.user_id = s.user_id AND m.status = 'active'
         WHERE s.trip_id = $1 AND s.revoked_at IS NULL ORDER BY s.created_at, s.id`, [tripId]),
   ]);
+
+  // A traveller's WhatsApp link, of ANY kind and with or without an open private chat, joined to what the relay saw of that sender.
+  const chatSeen = new Map<string, WhatsAppChatView>();
+  if (chatOn) {
+    const seen = await db.query<{ participant_username: string; state: string; at: Date | null }>(
+      `SELECT l.participant_username, p.state, GREATEST(p.last_seen_at, p.last_photo_at) AS at
+         FROM control_plane.trip_person_links l
+         JOIN control_plane.whatsapp_chat_presence p ON p.trip_id = l.trip_id AND p.sender_id = l.telegram_user_id
+        WHERE l.trip_id = $1 AND l.platform = 'whatsapp' AND l.participant_username IS NOT NULL`, [tripId]);
+    for (const row of seen.rows) {
+      chatSeen.set(row.participant_username, row.state === "left" ? { state: "left", at: row.at ? row.at.toISOString() : null } : row.state === "seen" ? { state: "seen", at: row.at ? row.at.toISOString() : null } : { state: "none", at: null });
+    }
+  }
 
   const portalSeen = new Map<string, string | null>();
   for (const row of [...launches.rows, ...miniApp.rows]) portalSeen.set(row.user_id, later(portalSeen.get(row.user_id), row.at));
@@ -335,7 +360,10 @@ export async function buildPeopleView(
     const at = later(person.lastLoginAt, userId ? portalSeen.get(userId) : null);
     const site: PersonView["site"] = at ? { state: "seen", at } : invited.has(person.username) ? { state: "invited", at: null } : { state: "none", at: null };
     const whatsapp: WhatsAppPresence = whatsappUsers.has(person.username) || (userId !== undefined && whatsappAccounts.has(userId)) ? "connected" : "unknown";
-    return { username: person.username, name: person.name, role: person.role, family: person.family, site, telegram: telegram.get(person.username) ?? "unknown", whatsapp };
+    return {
+      username: person.username, name: person.name, role: person.role, family: person.family, site, telegram: telegram.get(person.username) ?? "unknown", whatsapp,
+      ...(chatOn ? { whatsappChat: chatSeen.get(person.username) ?? { state: "none" as const, at: null } } : {}),
+    };
   });
   const onTrip = new Set(roster.map((person) => userOf.get(person.username)).filter((id): id is string => Boolean(id)));
   const accounts = memberships.rows
@@ -344,7 +372,7 @@ export async function buildPeopleView(
   return {
     source: "site", count: people.length,
     onSite: people.filter((person) => person.site.state === "seen").length,
-    inChats: people.filter((person) => person.telegram === "in_group" || person.whatsapp === "connected").length,
+    inChats: people.filter((person) => person.telegram === "in_group" || person.whatsapp === "connected" || person.whatsappChat?.state === "seen").length,
     asOf, people, accounts, organizers,
   };
 }

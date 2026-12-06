@@ -62,6 +62,9 @@ import { OutageNoticeLimiter } from "./dispatch.js";
 import { resolveWhatsAppPerson } from "../chat-binding-codes.js";
 import { fetchWhatsAppPhoto } from "./whatsapp/photo-fetch.js";
 import { startWhatsAppLoop } from "./whatsapp/poller.js";
+import { httpSenderSite } from "./whatsapp/identity-claim.js";
+import { WhatsAppIdentityPrompt } from "./whatsapp/identity-prompt.js";
+import { WhatsAppPresence } from "./whatsapp/presence.js";
 import { WhatsAppConfigError, createWhatsAppTransport, whatsappRuntimeConfig, type WhatsAppRuntimeConfig, type WhatsAppTransport } from "./whatsapp/runtime.js";
 import { GroupContext } from "./group-context.js";
 import { HttpTripPhotoGateway } from "./trip-photo-gateway.js";
@@ -759,6 +762,17 @@ async function main(): Promise<void> {
     // The WhatsApp loop (#625 S3), beside the Telegram one and independent of it: a
     // bridge that is down pauses WhatsApp and nothing else (AC-32).
     if (whatsapp) {
+      // A group sender is recognised as a traveller (x-whatsapp-identity-link): inert for a trip until `whatsapp_identity_link` is on, and
+      // the bot only speaks when `whatsapp_identity_prompt` is on as well. The prompt needs the trip site (the claim writes there too).
+      const presence = new WhatsAppPresence({ db: runtime.db, log });
+      const identityPrompt = runtime.tripPhotos
+        ? new WhatsAppIdentityPrompt({
+            db: runtime.db, client: whatsapp.client, state: whatsapp.state, ledger: whatsapp.ledger, presence,
+            site: httpSenderSite({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, runtimeExchangeKey: runtime.tripPhotos.exchangeKey, log }),
+            dropTripConfig: (tripId) => moments?.dropTripConfig(tripId),
+            log,
+          })
+        : undefined;
       const loop = startWhatsAppLoop({
         db: runtime.db,
         client: whatsapp.client,
@@ -773,6 +787,7 @@ async function main(): Promise<void> {
         ...(groupJudge ? { groupJudge } : {}),
         ...(assistantEvents ? { assistantEvents } : {}),
         outageNotices: new OutageNoticeLimiter(),
+        identity: { presence, ...(identityPrompt ? { prompt: identityPrompt } : {}) },
       });
       stopWhatsApp = () => loop.stop();
     }

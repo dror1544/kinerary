@@ -417,7 +417,7 @@ export async function eligibleTravellers(db: pg.Pool, tripId: string, roster: Ro
 }
 
 /** Organizers' own private chats for a trip: the owners' (via their Telegram link) and the secondary organizers'. Raw chat ids, never sent on. */
-async function organizerChats(db: pg.Pool, tripId: string): Promise<string[]> {
+export async function organizerChats(db: pg.Pool, tripId: string): Promise<string[]> {
   const { rows } = await db.query<{ chat_id: string }>(
     `SELECT DISTINCT b.chat_id FROM control_plane.telegram_chat_bindings b
       WHERE b.trip_id = $1 AND b.closed_at IS NULL AND b.platform = 'telegram' AND b.chat_id ~ '^[0-9]{1,20}$'

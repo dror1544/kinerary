@@ -135,6 +135,7 @@ test("fresh and upgrade migrations succeed on PostgreSQL", { skip: !databaseUrl 
     "20261205160000_owner_live_view.sql",
     "20261206120000_telegram_identity_link.sql",
     "20261206130000_usage_ledger_reported_cost.sql",
+    "20261206140000_whatsapp_identity_link.sql",
     ]);
     assert.deepEqual(await applyMigrations(client, migrationsDir), []);
     const tables = await client.query("SELECT count(*)::int AS count FROM information_schema.tables WHERE table_schema = 'control_plane'");
@@ -250,6 +251,7 @@ test("fresh and upgrade migrations succeed on PostgreSQL", { skip: !databaseUrl 
       "20261205160000_owner_live_view.sql",
     "20261206120000_telegram_identity_link.sql",
     "20261206130000_usage_ledger_reported_cost.sql",
+    "20261206140000_whatsapp_identity_link.sql",
     ]);
   } finally {
     await reset(client);
