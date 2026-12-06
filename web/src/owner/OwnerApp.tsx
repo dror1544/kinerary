@@ -9,6 +9,7 @@ import {
 } from "./owner-api";
 import { QrCode } from "./QrCode";
 import AnnouncementsPage from "./AnnouncementsPage";
+import LivePage from "./LivePage";
 
 /**
  * The owner dashboard's route tree (slice S1), mounted at `/owner/*`. It exists only on the owner host: the first thing it does is ask
@@ -38,6 +39,7 @@ export default function OwnerApp() {
         <Route path="enrol" element={owner ? <Navigate to="/owner/accounts" replace /> : <EnrolPage />} />
         <Route path="accounts" element={<Protected owner={owner}><AccountsPage /></Protected>} />
         <Route path="accounts/:id" element={<Protected owner={owner}><AccountPage /></Protected>} />
+        <Route path="live" element={<Protected owner={owner}><LivePage /></Protected>} />
         <Route path="trips" element={<Protected owner={owner}><TripsPage /></Protected>} />
         <Route path="cost" element={<Protected owner={owner}><CostPage /></Protected>} />
         <Route path="announcements" element={<Protected owner={owner}><AnnouncementsPage /></Protected>} />
@@ -64,6 +66,7 @@ function Protected({ owner, children }: { owner: { id: string; username: string 
       <header className="product-header">
         <span className="brand"><img className="brand-lockup" src={kineraryLogo} alt="Kinerary" /></span>
         <nav className="dashboard-nav" aria-label="Owner">
+          <NavLink to="/owner/live">Live</NavLink>
           <NavLink to="/owner/accounts">Accounts</NavLink>
           <NavLink to="/owner/trips">Trips</NavLink>
           <NavLink to="/owner/cost">Cost</NavLink>

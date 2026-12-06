@@ -496,6 +496,81 @@ for (const [composeFile, services] of [["compose.vm.yml", ["api", "relay"]], ["c
   });
 }
 
+// Owner dashboard S4: the live view's switch is read by the api (it mounts the routes) and by the relay (it writes its heartbeat), so both
+// must receive it, or setting it on the host does nothing. Optional (`:-`): unset is "off", and the boot lines below say so.
+for (const [composeFile, services] of [["compose.vm.yml", ["api", "relay"]], ["compose.local.yml", ["api"]]] as const) {
+  test(`${composeFile} passes OWNER_LIVE_ENABLED to ${services.join(" and ")}, optionally`, async () => {
+    const composeText = await readFile(fileURLToPath(new URL(`../../deployment/${composeFile}`, import.meta.url)), "utf8");
+    for (const service of services) {
+      assert.match(
+        extractServiceBlock(composeText, service),
+        /OWNER_LIVE_ENABLED: \$\{OWNER_LIVE_ENABLED:-\}/,
+        `${composeFile}'s ${service} service must pass OWNER_LIVE_ENABLED through as an optional var`,
+      );
+    }
+  });
+}
+
+// Owner dashboard S4, through the real entrypoint: with OWNER_LIVE_ENABLED=1 the live routes are mounted (an unauthenticated call is 401, which
+// only a mounted route gives on the owner host); unset, the same call is the 404 of any path that was never there, and the boot line SAYS the view
+// is off. Without the second half the first could pass for a route that is always mounted.
+async function ownerHostGet(port: number, path: string): Promise<{ status: number; body: string }> {
+  const { request } = await import("node:http");
+  return new Promise((resolve, reject) => {
+    const req = request({ host: "127.0.0.1", port, path, method: "GET", headers: { host: "owner.example.test", "x-kinerary-owner-vhost": "1" } }, (res) => {
+      let body = "";
+      res.on("data", (chunk) => { body += String(chunk); });
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+const ownerProfile = (port: number, workerPort: number) => ({
+  ...baseProfile(port, workerPort),
+  public_api: { bind_host: "127.0.0.1", port, trust_proxy: ["127.0.0.1"] },
+  owner: { origin: "https://owner.example.test" },
+});
+
+test("the real server mounts the owner live view only when OWNER_LIVE_ENABLED=1, and says which at boot", async () => {
+  const onPort = await freePort(), onWorker = await freePort();
+  const on = await bootServer(ownerProfile(onPort, onWorker), onPort, { OWNER_LIVE_ENABLED: "1" });
+  try {
+    assert.match(on.stderr(), /"event":"owner_live.enabled"/);
+    for (const path of ["/v1/owner/live", "/v1/owner/live/snapshot"]) {
+      const answer = await ownerHostGet(onPort, path);
+      assert.equal(answer.status, 401, `${path} is mounted: a caller with no credential is refused, not told the path does not exist`);
+      assert.match(answer.body, /AUTHENTICATION_REQUIRED/);
+    }
+  } finally {
+    await on.stop();
+  }
+
+  const offPort = await freePort(), offWorker = await freePort();
+  const off = await bootServer(ownerProfile(offPort, offWorker), offPort);
+  try {
+    assert.match(off.stderr(), /"event":"owner_live.disabled"/);
+    assert.doesNotMatch(off.stderr(), /"event":"owner_live.enabled"/);
+    for (const path of ["/v1/owner/live", "/v1/owner/live/snapshot"]) {
+      assert.equal((await ownerHostGet(offPort, path)).status, 404, `${path} is not mounted with the switch off`);
+    }
+    // The rest of the owner surface is still there: the switch takes away the live view and nothing else.
+    assert.equal((await ownerHostGet(offPort, "/v1/owner/session")).status, 401);
+  } finally {
+    await off.stop();
+  }
+
+  const badPort = await freePort(), badWorker = await freePort();
+  const bad = await bootServer(ownerProfile(badPort, badWorker), badPort, { OWNER_LIVE_ENABLED: "true" });
+  try {
+    assert.match(bad.stderr(), /"event":"owner_live.setting_unrecognized"/, "a value that is not exactly 1 is said to be ignored, not silently off");
+    assert.equal((await ownerHostGet(badPort, "/v1/owner/live")).status, 404);
+  } finally {
+    await bad.stop();
+  }
+});
+
 test("the real portal server boots without Google credentials and advertises email login", async () => {
   const port = await freePort(), workerPort = await freePort();
   const server = await bootServer({ ...baseProfile(port, workerPort), web: {

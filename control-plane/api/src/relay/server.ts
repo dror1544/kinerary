@@ -54,6 +54,7 @@ import { codexIsolationProblem, runnerForBinding, taskTimeoutMs } from "../model
 import { startTaskOverrideRefresh, switchableRunner } from "../model-task-settings.js";
 import { HttpTelegramClient, TELEGRAM_API_ROOT, telegramApiRoot, type TelegramClient } from "./telegram-api.js";
 import { assistantEventsFromEnv, assistantEventsSetting } from "../analytics/emitter.js";
+import { announceOwnerLive, startRelayHealthBeat } from "../owner-live-health.js";
 import { startAssistantEventsPurge } from "../analytics/purge-schedule.js";
 import { organizerDocumentRouteFromEnv } from "../document-correction.js";
 import { groupJudgeFromEnv } from "./group-judge.js";
@@ -664,6 +665,7 @@ async function main(): Promise<void> {
   let stopEventsPurge: (() => void) | undefined;
   let stopWhatsApp: (() => void) | undefined;
   let stopWebChat: (() => void) | undefined;
+  let stopHealthBeat: (() => void) | undefined;
   if (runtime.db) {
     // …and poll only once the companions are back. Every restart (upgrade,
     // rollback, reboot, runner switch) otherwise answers the messages Telegram
@@ -771,6 +773,7 @@ async function main(): Promise<void> {
         switchOn: webChatSwitchOn(runtime.db, log),
         // Files a member attaches reach the companion through the same media plane as WhatsApp and Telegram (S7).
         media: { store: mediaStore, baseUrl: mediaBaseUrl, log },
+        ...(assistantEvents ? { assistantEvents } : {}),
         log,
       });
       stopWebChat = () => loop.stop();
@@ -781,6 +784,15 @@ async function main(): Promise<void> {
     // when recording is on (`ASSISTANT_EVENTS_ENABLED=1`) — otherwise no timer
     // exists. Undefined when off.
     stopEventsPurge = startAssistantEventsPurge(process.env, runtime.db, log);
+    // The owner dashboard's live view (S4): this relay's heartbeat and its WhatsApp bridge's state, for the API to read. OFF unless
+    // OWNER_LIVE_ENABLED=1, and said either way. The view's message feed is the assistant events above, so it is also said here when the
+    // two do not agree: a view switched on over events that are not recorded is empty, and nothing else would say why.
+    if (announceOwnerLive(process.env, log, "relay", { assistant_events: eventsSetting.enabled })) {
+      if (!eventsSetting.enabled) {
+        log(structuredLog("warn", "owner_live.no_events", { effect: "the live view has no messages to show: ASSISTANT_EVENTS_ENABLED is not 1 in this relay" }));
+      }
+      stopHealthBeat = startRelayHealthBeat(runtime.db, { whatsappBridge: () => whatsapp?.state.state ?? null }, log);
+    }
     // Keeps a super admin's `/model` override actually in force. Without this,
     // `/model` writes the override to the database and the switchable runner
     // never reads it back — the command reports success and changes nothing.
@@ -808,6 +820,7 @@ async function main(): Promise<void> {
       stopSweeping?.();
       stopOverrides?.();
       stopEventsPurge?.();
+      stopHealthBeat?.();
       // One last bounded write of what is queued; a failure only drops events.
       void (assistantEvents?.stop() ?? Promise.resolve())
         .catch(() => {})

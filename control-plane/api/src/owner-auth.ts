@@ -65,6 +65,8 @@ export type OwnerAuditAction =
   | "owner.created" | "owner.unlocked" | "owner.disabled" | "owner.enabled" | "owner.second_factor_reset"
   | "owner.password_set"
   // Announcements (slice S6): ids and counts only.
+  // The live view (slice S4): one row per stream opened and per snapshot read.
+  | "owner.read.live" | "owner.read.live_snapshot"
   | "owner.read.announcements" | "owner.announcement.created" | "owner.announcement.updated" | "owner.announcement.test_sent"
   | "owner.announcement.sent" | "owner.announcement.consent_out";
 

@@ -23,6 +23,7 @@ import type { ChatInfo, SendResult, TelegramClient } from "../../src/relay/teleg
 import { createHttpWhatsAppClient, type WhatsAppClient } from "../../src/relay/whatsapp/client.js";
 import type { ScopeRoute } from "../../src/relay/outbound-scope.js";
 import { startWhatsAppLoop, type WhatsAppLoop } from "../../src/relay/whatsapp/poller.js";
+import type { RelayAssistantEvents } from "../../src/analytics/emitter.js";
 import { BridgeStateTracker, WhatsAppMessageLedger } from "../../src/relay/whatsapp/state.js";
 import { startFakeWhatsApp, type FakeWhatsApp } from "../../tools/fake-whatsapp.js";
 import { mkMember, mkUser, mkWhatsappTrip, openBinding, uid } from "./whatsapp-fixture.js";
@@ -151,6 +152,8 @@ export interface RelayOptions {
   replyWindow?: boolean;
   /** The "one moment, checking" notice's clock: tests give it a short delay (interim.ts). */
   interim?: { delayMs: number; retireMs: number; capMs?: number; renewMs?: { whatsapp?: number } };
+  /** The relay's assistant-event emitter (#177), handed to BOTH the loop (inbound) and the connector (replies), as server.ts does. Absent: nothing is recorded. */
+  assistantEvents?: RelayAssistantEvents;
 }
 
 export async function startRelay(pool: pg.Pool, options: RelayOptions = {}): Promise<Relay> {
@@ -176,6 +179,7 @@ export async function startRelay(pool: pg.Pool, options: RelayOptions = {}): Pro
     mediaStore,
     log,
     ...scope,
+    ...(options.assistantEvents ? { assistantEvents: options.assistantEvents } : {}),
     ...(options.interim ? { interim: options.interim } : {}),
     ...(options.whatsappClient === false ? {} : { whatsapp: client, whatsappLedger: ledger, whatsappState: state }),
     ...(options.replyWindow
@@ -197,6 +201,7 @@ export async function startRelay(pool: pg.Pool, options: RelayOptions = {}): Pro
     codeLimiter: new CodeAttemptLimiter({ log, ...(options.codeAttemptsPerHour ? { perChatPerHour: options.codeAttemptsPerHour } : {}) }),
     log,
     groupJudge: judge,
+    ...(options.assistantEvents ? { assistantEvents: options.assistantEvents } : {}),
     media: { store: mediaStore, baseUrl, log },
     ...(options.moments ? { moments: options.moments(client) } : {}),
   }, { waitMs: 150, minBackoffMs: 20, maxBackoffMs: 100 });

@@ -69,7 +69,7 @@ export async function writeAssistantEvents(db: WriterDb, input: readonly unknown
         event_id uuid, trip_id text, occurred_at timestamptz, source_service text,
         event_type text, turn_id uuid, channel_type text, trigger_type text,
         requester_role text, outcome text, response_latency_ms integer,
-        message_length_bucket text, media_kind text, metadata jsonb, tool_name text
+        message_length_bucket text, media_kind text, metadata jsonb, tool_name text, platform text
       )
     ),
     known AS (

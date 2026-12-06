@@ -35,6 +35,7 @@ import { parseUsageQuery, usageReport } from "./owner-usage-queries.js";
 import { findPrice, insertPrice, listPrices, parsePriceInput } from "./usage-ledger.js";
 import { registerAnnouncementRoutes, type AnnouncementDeps } from "./announcement-routes.js";
 import { registerNewsUnsubscribeRoutes } from "./news-unsubscribe-routes.js";
+import { registerLiveRoutes, type LiveDeps } from "./owner-live.js";
 import { timingSafeKeyMatch } from "./secure-compare.js";
 
 export const OWNER_SESSION_COOKIE = "kit_owner_session";
@@ -59,6 +60,8 @@ export interface OwnerDependencies {
   now?: () => number;
   /** Announcements to users (slice S6). Absent: the routes exist, but nothing can be sent and the preview says every channel is unavailable. */
   announcements?: AnnouncementDeps;
+  /** The live view (slice S4). Absent (OWNER_LIVE_ENABLED is not 1): `/v1/owner/live*` is not mounted and answers the same 404 as any unknown path. */
+  live?: LiveDeps;
 }
 
 interface OwnerContext {
@@ -319,6 +322,9 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
     });
     // ── Announcements (slice S6): its own file, on this plugin's guard ─────────────
     registerAnnouncementRoutes({ scope, db: deps.db, deps: deps.announcements ?? {}, guard, audit, now });
+
+    // ── Live view (slice S4): its own file, on this plugin's guard. Read scope only: it has no action. ────────────────
+    if (deps.live) registerLiveRoutes({ scope, db: deps.db, deps: deps.live, guard, audit, now, log, cookieName: OWNER_SESSION_COOKIE });
 
     // ── API keys ───────────────────────────────────────────────────────────────
     // Listing which keys exist is an `act` matter (a read key does not learn what other keys there are); making and revoking one is
