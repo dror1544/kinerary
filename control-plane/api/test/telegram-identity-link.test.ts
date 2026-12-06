@@ -428,7 +428,7 @@ describe("telegram identity link", { skip: SKIP }, () => {
     await dispatchPendingTripNotifications(pool, adapter);
     const mine = adapter.messageCalls.filter((c) => c.chatId === w.ownerChats[0]);
     assert.equal(mine.length, 1);
-    assert.match(mine[0]!.text, /^Leo \(@leo_tg\) קישר\/ה את עצמו\/ה בתור לי מקבוצת הטיול/);
+    assert.match(mine[0]!.text, /^בקבוצת הטיול נוצר קישור בין Leo \(@leo_tg\) לבין לי\./);
     assert.ok(!mine[0]!.text.includes(user));
     const state = (await pool.query("SELECT state FROM control_plane.notification_outbox WHERE trip_id = $1 AND notification_type = 'telegram_identity_claim_notice'", [w.tripId])).rows;
     assert.deepEqual(state, [{ state: "sent" }]);
