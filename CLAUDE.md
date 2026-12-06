@@ -8,19 +8,19 @@ the one place the rules live, not two files kept in sync by hand.
 
 > These override any default behavior. No exceptions.
 
-1. **Never `git commit` without explicit user approval.** Finish the change,
-   summarize what's ready, then wait for "commit", "go ahead", or equivalent.
-   (Two MVP-phase exceptions: docs-only commits, and commits on a feature
-   branch — the approval then comes at the merge. See "MVP phase" below.)
-2. **Never deploy a live trip site without explicit approval** — pushing code
-   to a running container, `docker compose up -d --force-recreate`, restarting
-   `trip-server`, etc. Ask "ready to deploy?" after committing; a commit
-   instruction does not imply a deploy instruction.
-   (Since 2026-11-14 one approval may cover a whole named rollout, and a
-   feature switch on a test trip needs none — see "Faster delivery" below.
-   Since 2026-11-20 the owner's **standing approval** covers routine deploys
-   by the lead session: it acts, verifies and reports afterwards, and asks
-   only for what "Standing deploy approval" below still names.)
+1. **Nothing reaches `main` unchecked, and what cannot be undone is asked
+   about first.** A commit, a push of a branch to its own name and a local
+   merge are yours to make: they reach nobody. A pull request merges when CI
+   is green on its head commit. Before anything on the "ask the owner first"
+   list (in "Delivery rules" below), stop and put one question to the owner,
+   saying why it matters. There are no approval prompts (2026-12-06): the
+   question is asked in the conversation, in words.
+2. **A deploy is reported, and a deploy with no way back is asked about
+   first.** A routine deploy — a trip's wrapper, a site or bridge restart, a
+   rollout, a feature switch on one trip — is done, verified and reported:
+   what changed, what was checked, how to undo it. A commit instruction is
+   still not a deploy instruction: deploy when the task calls for it. The
+   deploys on the "ask the owner first" list wait for his answer.
 3. **Never commit binary files (PDFs, images, audio) into git.** They belong
    outside the repo — NFS, iCloud, wherever the deployment already syncs media
    from — not in the tree.
@@ -74,164 +74,142 @@ rule 6's test, so nothing here does: a second Kinerary sets its own.
 - **Codex and Hermes** do not inherit this session's environment: the variable
   has to be exported in their own.
 
-## MVP phase — lighter rules (owner's decision, 2026-09-25; item 3 and the last paragraph, 2026-09-26)
+## Delivery rules — what runs, what is refused, what is asked first
 
-While the product is an MVP running family-and-friends trips, four kinds of
-friction are removed. They remove a prompt, not a protection: the approval for
-code is the merge, and every hard rule above still holds. The measurements
-behind each item and the hook's exact matching are in
+**No approval prompts (owner's decision, 2026-12-06).** Machines check; the
+owner is asked only about what cannot be undone, as a question in the
+conversation that says why it matters. Why each rule exists, the measurements,
+the hook's exact matching and the earlier wording of this section:
 `docs/delivery-rules-rationale.md`.
 
-**`main` is both the leading branch (where work lands) and the production
-branch (what a release is cut from)** since 2026-11-15. A PR targets `main`, a
-merge onto it always asks, and nothing is committed to it directly: docs-only
-work goes through a `docs/*` branch and a PR like everything else.
-`integration/sprint-8` is kept, not used, and no further `integration/sprint-N`
-is cut.
+**`main` is both the leading branch and the production branch** (2026-11-15).
+Work reaches it through a PR; nothing is committed or pushed to it directly,
+docs included.
 
-1. **Docs-only work needs no per-commit approval.** A commit whose every staged
-   path is documentation (`docs/**/*.md`, `CHANGELOG.md`, `FRAMEWORK.md`,
-   `README.md`), and the push of commits that are only that, on a `docs/*` or
-   `integration/sprint-*` branch, from the lead session.
-2. **Read-only production probes need no per-probe approval.** Health checks,
-   versions, trip dates, dropped-config paths and similar reads against the
-   control-plane VM and the live trips. A probe may read a trip's key inside the
-   command to authenticate; it never prints, logs or writes the key, never puts
-   it on a command line (feed it to `curl --config -` on stdin, as
-   `companion-install-host.sh` does), and reports only the verdict. Anything
-   that writes, restarts, deploys or changes a config still needs approval, and
-   reading what travellers wrote is not a probe: the alpha-tester data policy
-   applies. The harness's own permission classifier can still ask; a Bash
-   permission rule in the *user's* settings, not in this repo, is how to quiet
-   it.
-3. **Feature-branch work needs no per-commit or per-push approval; the merge is
-   the approval.** A commit on a `fix/`, `feat/`, `carry/` or `chore/` branch
-   from the lead session, and the push of that branch to its own name on
-   origin. The merge prompt carries the PR's base branch and its check results
-   (`gh pr view`, best effort).
-4. **Small-tier work may be implemented by the lead session directly**, instead
-   of briefed to a developer (2026-09-30). "Small" is mechanical, not judged:
-   `git diff --name-only <base>...HEAD | scripts/regression-assessment-scope.sh`
-   exits 0. `verifier` is still spawned exactly as for a developer's work. The
-   work happens on a `fix/`/`feat/`/`chore/` branch, in a worktree that is
-   **not** the tree served to staging or production (`docker inspect` says
-   which; the nightly redeploys staging from `~/kinerary-nightly` at 02:00, so
-   check, never assume). The PR body carries `Path: direct` and `size:S`. Full
-   shape: `docs/agent-team-plan.md` §3.1 and §3.6.
+**Runs, no question** (lead session):
 
-**What the hook vouches for under items 1 and 3**
-(`scripts/claude-hooks/pretooluse-bash.sh`): one plain `git commit` with its
-message from `-F <file>`, `-m '<text>'` or a heredoc with a quoted delimiter,
-or one plain `git push [-u] origin <that branch>`, in this repository's own
-worktrees (`cd <dir> &&` and `git -C <dir>` are read). `-q` and a trailing
-`2>&1`, `| tail -N`, `| head -N` or `| grep -v '<text>'` are allowed. It never
-vouches for `git add … && git commit`, `-a`, `--amend`, `--no-verify`, a force,
-a merge commit, another branch, `main`, another repository, any other pipe,
-chain or substitution, or a staged policy path: `CLAUDE.md`, `AGENTS.md`,
-`.claude/`, `.codex/`, `.githooks/`, `.github/`, `scripts/`, `.preflight-allow`.
-Those are policy, not documentation, and always ask. The mechanical checks
-(`scripts/preflight-checks.sh`) run first, from that worktree's own copy.
+- a commit on any branch, once the mechanical checks pass. That includes a
+  commit that stages a policy path (`CLAUDE.md`, `.claude/`, `.github/`,
+  `scripts/`, `.preflight-allow`): it is asked about at the **merge**, where
+  it is risk-class, not at the commit;
+- a push of a branch to its own name on origin;
+- a local merge, rebase, cherry-pick or revert;
+- a pull-request merge that passes "Merge on green";
+- a read-only production probe (health, versions, trip dates, config paths);
+- a routine deploy, and a feature switch on one trip or on a test trip.
 
-A merge, a deploy, and every commit, push or merge by a subagent are unchanged:
-the first two ask (rules 1 and 2), the last is refused.
+**Refused, and nothing overrides it:** a commit that fails
+`scripts/preflight-checks.sh`; a pull-request merge whose head commit is not
+green; and every commit, push, merge or deploy **by a subagent**, which hands
+back the change, the verifier report and a commit message instead.
 
-**What stays a gate:** the integrator, boundary review for security paths, a
-regression plan before a release that carries a risk-class change, and every
-merge to `main` and deploy. What is narrower since 2026-09-26:
+**Ask the owner first.** Each is here because a mistake cannot be taken back,
+and the reason is what you tell him:
 
-- the per-PR regression plan is for PRs that add a migration, touch auth or a
-  boundary path, or change relay behaviour; a site-only, test-only, tooling or
-  docs PR is recorded as "assessment: not needed (why)";
-- green CI on the PR's merge ref stands in for the integrator's local
-  merged-tree verifier when the merge is clean, no file is touched by both
-  sides and no security path is involved (`model-runner.ts`, `server/server.js`,
-  `shared/`, anything spawning a process with an environment). On any overlap
-  or security path the full path applies: a clean merge is not evidence there;
-- the documentation and branch sweeps run once a day and at sprint end, not
-  after every merge;
-- a PR gets at most two review rounds. A finding after the second that is not a
-  correctness or security defect becomes a follow-up issue, named in the PR's
-  carry-forward; a third round is the owner's call.
+| Before you… | Because |
+|---|---|
+| force-push, or delete a branch or tag on origin | It rewrites or removes what others already fetched; origin keeps no copy. |
+| push to `main` directly | `main` is production. A direct push skips CI and the PR that says what changed. |
+| merge a PR that touches a risk-class path, is a draft, comes from a fork, or that the hook could not read | Green CI does not test what a migration, an auth change or relay behaviour breaks for trips in use. |
+| merge while the sprint lock is locked, or commit a change to `.project/sprint.json` | The locks are the owner's own switch for "may this be merged and deployed". |
+| remove, stop or recreate a shared container (hard rule 7) | Other sessions and live trips lose their database or their site at once. |
+| delete a real trip or travellers' data | People wrote it; a backup restores rows, not their trust. |
+| upgrade or roll back the VM (`kinerary-cp-release`) | Only its dry run can see a `breaking` migration, and a rollback past one discards the database. Say what the dry run reported. |
+| switch a feature for **every** trip (`--all`) | It reaches every family's trip in use at the same moment. |
+
+How it works: the hook refuses these with the reason. Ask your one question;
+when the owner has answered, run the same command ending in
+`# owner-confirmed: <his words>`. **Write that marker only after his answer in
+this conversation, and quote it.** A marker he did not give is the one thing in
+this file that is plainly dishonest; every use is logged. A subagent and Codex
+cannot use it.
+
+**An unattended session has nobody to ask** (a scheduled task, a CI job), so
+there the marker is not read at all: everything on this list is refused. Leave
+it undone, finish the rest, and say in the report what is waiting for the
+owner and why. Such a session runs with `KINERARY_UNATTENDED=1`; CI is
+recognised without it.
+
+Something is unclear, or a rule seems wrong for the case in front of you: ask.
+Questions are welcome; silent workarounds are not.
+
+### Merge on green (owner's decision, 2026-12-06)
+
+A pull request merges, with no question, when the hook can see all of this:
+one plain `gh pr merge <n>` (or `gh api -X PUT
+repos/<this repo>/pulls/<n>/merge`); the PR is open, not a draft, into `main`,
+from a branch of this repository; **every check on its head commit is green**;
+the sprint lock is open; and **no changed path is risk-class**. A red or
+missing check is refused outright, with prompts on or off. Anything else is on the "ask first" list.
+Risk-class is a migration, an auth or boundary path (`server/`, `shared/`,
+`mcp/`, `model-runner`), relay behaviour, anything under `control-plane/`
+(it reaches every live trip at the next VM restart), `profile-templates/` or
+`companion-control/` (a prompt is live when a profile is refreshed), a policy path (`CLAUDE.md`,
+`.claude/`, `.github/`, `.githooks/`, `scripts/`), trip data, a compose file
+or Dockerfile. Those also get a regression plan and the boundary review. A
+merge through `gh api` is a merge: the hook classifies it.
+
+### MVP phase — lighter rules (2026-09-25, 2026-09-26)
+
+- **Probes:** a probe may read a trip's key inside the command to authenticate.
+  It never prints, logs or writes the key, never puts it on a command line (feed
+  it to `curl --config -` on stdin), and reports only the verdict. Reading what
+  travellers wrote is not a probe: the alpha-tester data policy applies.
+- **Small-tier work may be done by the lead session directly** (2026-09-30), and
+  since 2026-12-06 that is the default, not the exception: when
+  `git diff --name-only <base>...HEAD | scripts/regression-assessment-scope.sh`
+  exits 0, do not brief a developer or an integrator. `verifier` still runs.
+  Work in a worktree that is not the tree served to staging or production
+  (`docker inspect` says which). The PR body carries `Path: direct` and `size:S`.
+- **The per-PR regression plan** is for PRs that add a migration, touch auth or
+  a boundary path, or change relay behaviour. Any other PR records
+  "assessment: not needed (why)".
+- **Green CI on the PR's merge ref stands in for the integrator's merged-tree
+  verifier** when the merge is clean, no file is touched by both sides and no
+  security path is involved. On any overlap or security path the full path
+  applies: a clean merge is not evidence there.
+- **At most two review rounds per PR.** A later finding that is not a
+  correctness or security defect becomes a follow-up issue.
+- Documentation and branch sweeps run once a day and at sprint end.
+
+**What stays a gate:** boundary review for security paths, a regression plan
+before a release that carries a risk-class change, the integrator on any merge
+that is not clean, green CI on every pull-request merge, and the "ask the
+owner first" list.
 
 ## Faster delivery (owner's decision, 2026-11-14)
 
-Deliver faster, and make "one trip, every trip, or future trips" a choice. The
-method, in build order (each has, or gets, a spec under `docs/specs/` before it
-is briefed):
-
-1. **Per-trip feature switches.** A new feature ships switched off and its code
-   goes to every trip. Switching it on is a data change: for one trip, for
-   every trip, or as the default for trips created from then on. A switch
-   nobody recognises is **off**.
-2. **One rollout command per trip.** Site payload, bridge restart, health check
-   and prompt refresh, in that order, with the version recorded on the trip and
-   the previous one kept as the way back. A rollout goes to a staging trip
-   first, then one trip, then the rest.
-3. **`main` is the leading branch** (in force since 2026-11-15). A feature that
-   is not ready ships switched off instead of waiting on a branch.
-4. **Control-plane images are built in CI and pulled by the VM**
-   (`docs/future/control-plane-ota-upgrades.md`).
-
-**Rules that changed:**
-
-- **A regression plan, and the owner's manual test, before a merge to `main`
-  are for a change set that carries a risk-class change**: a migration, an auth
-  or boundary path, or relay behaviour. For any other change set, green CI on
-  the merge ref and the last green nightly are the evidence, and the PR records
-  "assessment: not needed (why)". The merge to `main` itself still asks.
-- **A deploy is approved per rollout, not per step.** One approval names the
-  commit, the trips and the steps, and covers exactly those. A step that fails
-  stops the rollout; anything outside the named set asks again.
-- **Switching a feature on or off for a test trip needs no approval.** A test
-  trip is one still being built: a lifecycle state before `ready_private`. A
-  trip at `ready_private` or later is treated as in use, whatever
-  `scripts/teardown-trip.py` would accept, and a switch on it is a deploy under
-  hard rule 2. The command enforces it with `--live`. On staging a trip at
-  `ready_private` or later still gets the prompt, because the hook cannot tell
-  which stack a command reaches; approving it there is routine.
-
-**What did not change:** hard rules 3–7; boundary review with live
-request/response evidence for security paths; migration naming and the
-`-- rollback:` header; `kinerary-cp-release` with its snapshot before any VM
-upgrade; and the owner's own approval for a production deploy that carries a
-`breaking` migration, which a rollout approval never implies.
+- **A new feature ships switched off**, and its code goes to every trip.
+  Switching it on is a data change: one trip, every trip, or the default for
+  new trips. A switch nobody recognises is **off**. A feature that is not ready
+  ships switched off instead of waiting on a branch.
+- **One rollout command per trip**: site payload, bridge restart, health check,
+  prompt refresh, in that order, with the previous version kept as the way
+  back. Staging trip first, then one trip, then the rest.
+- **A rollout is one unit, not a string of steps.** It names the commit, the
+  trips and the steps, and does exactly those. A failed step stops it.
+- **A regression plan and the owner's manual test before a merge** are for a
+  change set that carries a risk-class change. For any other, green CI on the
+  merge ref and the last green nightly are the evidence.
+- **A trip at `ready_private` or later is in use**: a switch on it is a deploy
+  (hard rule 2), enforced with `--live`.
+- **Unchanged:** hard rules 3–7; boundary review with live request/response
+  evidence; migration naming and the `-- rollback:` header;
+  `kinerary-cp-release` with its snapshot before any VM upgrade; the owner's
+  own approval for a production deploy that carries a `breaking` migration.
 
 ## Standing deploy approval (owner's decision, 2026-11-20)
 
-Dror: *"Do not hold back anymore, I want fast deployment."* Every VM and trip
-change already has a way back, so a question per step cost more than it guarded.
+Dror: *"Do not hold back anymore, I want fast deployment."* **The lead session
+deploys, then verifies and reports** what changed, what was checked and how to
+undo it: a trip's deploy wrapper, a site or bridge restart, a rollout,
+promoting a release to `available`, a feature switch on one trip or on future
+trips, a bot's settings. Since 2026-12-06 this needs no setting: it is how the
+hook behaves. What still waits for the owner is the "ask the owner first" list
+above. **A subagent deploys nothing, and Codex is not covered.**
 
-**The lead session deploys without asking first, then verifies and reports**:
-a trip's deploy wrapper, a site or bridge restart, a rollout, promoting a
-release to `available`, a feature switch on one trip or on future trips, a VM
-upgrade whose `--dry-run` reports no `breaking` migration, a bot's settings.
-The report names what changed, what was checked and how to undo it.
-
-**It still asks first:**
-
-- deleting a real trip or travellers' data (`teardown-trip.py --execute` on a
-  trip in use, anything that drops rows a person wrote);
-- a VM upgrade that carries a `breaking` migration, and a rollback that would
-  discard the database;
-- removing, stopping or recreating a shared container (hard rule 7);
-- a feature switch for **every** trip (`--all`), which reaches the families'
-  trips in use at once.
-
-**A subagent still deploys nothing**, and Codex is not covered: the approval is
-the owner's to his lead session.
-
-**How the hook knows.** The grant is set in the owner's *user* settings, never
-in this repository: `KINERARY_STANDING_DEPLOY_APPROVAL=1` in the `env` of his
-`~/.claude/settings.json`. Unset, every deploy asks as before. Set,
-`pretooluse-bash.sh` gives **no decision** on a deploy that
-`match-command.py --deploy-class` calls `routine` (an allow-list,
-`ROUTINE_DEPLOY`), so the harness's own permission rules still judge the
-command. A deploy verb not on that list, any verb in `ASKING_DEPLOY`, and any
-command that also commits, merges or pushes still asks.
-`kinerary-cp-release upgrade` stays on the asking side, because only its dry
-run can see a `breaking` migration: one click per VM release, after the dry run
-has said what it carries. Quiet deploys are logged as `standing` in the
-decision log.
+`KINERARY_HOOK_PROMPTS=1` in a person's own settings brings the permission
+prompts back for that person, with the same evidence in them.
 
 ## What this repo is
 
@@ -362,117 +340,43 @@ Procedures, incidents and diagnosis steps for everything in this section:
 - **`--test-timeout` (300000) bounds a hang, not a file.** Raise it rather than
   trim a suite to fit; if a file approaches five minutes, split the file.
 
-### Tearing down a test trip
+### Rules from the runbook that are easy to break
 
-```bash
-scripts/teardown-trip.py --trip <slug|trip_id>            # the plan — read-only
-scripts/teardown-trip.py --trip <slug|trip_id> --execute  # do it
-```
+Each has its section, with the incident behind it, in `docs/testing-runbook.md`.
 
-The inverse of provisioning, with a backup first. It refuses a trip past
-`ready_private` and a profile another trip's open binding still names; there is
-no `--force`. `--keep-container` keeps the site on the LAN as `ref-<slug>`. Two
-orderings inside it are load-bearing and must not be "tidied": the interviewer's
-allowlist entry goes, and the interviewer restarts, **before** the profile is
-deleted; and in `retire_in_db`, live group-binding tokens are revoked **before**
-chat bindings close and the slug is renamed (deadlock otherwise, #175).
-
-### Trip containers start on boot
-
-Created with `--onboot 1 --startup order=3`. Per trip:
-`scripts/trip-autostart.py --trip <slug> --off` (`--on` restores it; no flag
-shows it).
-
-### The control-plane DB suites destroy the database they are given
-
-```bash
-CONTROL_PLANE_TEST_DATABASE_URL="postgres://postgres:test@127.0.0.1:5434/cptest" \
-  npm test --prefix control-plane/api
-```
-
-Every DB-backed suite opens with `DROP SCHEMA IF EXISTS control_plane CASCADE`,
-so the database it is handed is the database it wipes. Never hand it a real
-one: on 2026-09-06 that cost the dev stack every trip, binding and intake
-version. `test/support/test-database.ts` refuses a database whose name does not
-say it is for tests. Unset means "skip the DB suites". In the shared test
-Postgres, create and drop your own `cptest_<name>` database (hard rule 7).
-
-### The interview has no agent — and silently grows one back
-
-The interview is a **deterministic router calling bounded LLM functions**, not
-an agent (`docs/interview-without-an-agent.md`). `INTERPRET_PATH_DEFAULT=1`,
-the `INTERPRET_*` and `EXTRACT_*` runner, model and effort, all from
-`provisioning.env` in `kinerary-deploy`, must reach the **relay process**.
-
-- **Unset is not an error, it is a downgrade**: new sessions go to the agent
-  path and nothing warns. When an interview misbehaves, read
-  `intake_sessions.interpret_path` off the session first; rows in
-  `interview_agent_turns` mean the agent was in the loop.
-- **Set the effort** (`medium`). Unset on the Mac, a nested `claude -p` takes
-  the personal `effortLevel` and document extraction times out.
-- **`*_RUNNER=claude` is the configured path.** Hermes cannot reach Claude on
-  this host, and a per-task Codex binding is a deliberate change, not a repair.
-
-### The containers mount a checkout, so the directory decides the branch
-
-`compose.local.yml` bind-mounts `control-plane/api/dist` and the worker package
-from the host, so `docker compose up` from the wrong directory runs the wrong
-branch with no error. Bring the stack up from the checkout you mean and pass it
-explicitly:
-
-```bash
-cd <the worktree you mean>
-(cd control-plane/api && npm run build)     # the API mount is dist/, not src/
-set -a && . ~/kinerary-deploy/provisioning.env && set +a
-WORKER_REPO_ROOT_HOST=$PWD BUILDX_CONFIG=~/.docker/buildx-local \
-  docker compose -f control-plane/deployment/compose.local.yml up -d --build --wait
-KINERARY_REPO=$PWD ~/kinerary-deploy/bring-up.sh   # sidecar from the same tree
-```
-
-Verify by reading the running containers, never by trusting the directory.
-
-### The control plane on the Proxmox VM
-
-Runbook: `docs/control-plane-vm-deployment.md`.
-
-- **One `getUpdates` loop per bot token.** The VM's relay owns `@Kinerary_bot`
-  and the Mac's runs on `@Tripinterviewer_bot`: swapped, never shared.
-- **Restart the VM's relay with `control-plane/deployment/vm-relay-restart.sh`**,
-  not `scripts/relay-restart.sh` (that one restarts the Mac's).
-- **Change the VM's version only with `sudo kinerary-cp-release upgrade|rollback`**,
-  always `--dry-run` first, never by hand-editing `KINERARY_REV`.
-- **Migrations: `docs/migrations.md`, enforced by preflight check B7.** A new
-  migration is named `YYYYMMDDHHMMSS_description.sql` and starts with
+- **The control-plane DB suites wipe the database they are given.** Every
+  suite opens with `DROP SCHEMA IF EXISTS control_plane CASCADE`. Never hand
+  `CONTROL_PLANE_TEST_DATABASE_URL` a real database; in the shared test
+  Postgres create and drop your own `cptest_<name>` (hard rule 7). Unset means
+  "skip the DB suites".
+- **Tearing down a test trip:** `scripts/teardown-trip.py --trip <slug>` (the
+  plan), `--execute` (do it). It refuses a trip past `ready_private`; there is
+  no `--force`. Two orderings inside it are load-bearing and must not be
+  "tidied": the interviewer's allowlist entry goes, and the interviewer
+  restarts, **before** the profile is deleted; live group-binding tokens are
+  revoked **before** chat bindings close and the slug is renamed (#175).
+- **The interview is a deterministic router, not an agent.** Its `INTERPRET_*`
+  and `EXTRACT_*` settings must reach the relay process. Unset is not an error,
+  it is a silent downgrade to the agent path: when an interview misbehaves,
+  read `intake_sessions.interpret_path` first. `*_RUNNER=claude`, effort
+  `medium`.
+- **The containers mount a checkout, so the directory decides the branch.**
+  Bring the stack up from the worktree you mean, and verify by reading the
+  running containers, never by trusting the directory.
+- **The VM:** one `getUpdates` loop per bot token. Restart its relay with
+  `control-plane/deployment/vm-relay-restart.sh`. Change its version only with
+  `sudo kinerary-cp-release upgrade|rollback`, `--dry-run` first.
+- **Migrations** (`docs/migrations.md`, preflight B7): named
+  `YYYYMMDDHHMMSS_description.sql`, first line
   `-- rollback: compatible|breaking — <why>`. A missing header reads as
-  `breaking`, and a rollback then discards the database. Never rename an
-  applied migration.
-
-### A Mac-provisioned companion that cannot read its own trip
-
-**Staging only.** A companion on the Mac that answers in character but says it
-cannot retrieve the trip has a bridge without macOS Local Network access (it
-was started over SSH). After a trip is built on the Mac, **its companion is not
-wired until a person wires it from their own Terminal**; a lead session
-preparing a staging test checks the bridge, the companion-control MCP (`:4313`)
-and the relay and interview sidecar, and tells the tester before the run
-starts. Commands and the full diagnosis: `docs/testing-runbook.md`. The
-automatic fix is #541; when it lands, remove this paragraph and that section.
-
-### Restarting a live interview for a test run
-
-`scripts/fresh-interview.py --trip <slug|trip_id> [--yes]` clears the session,
-the agent turns and the chat's Hermes gateway conversation, resets the trip to
-`draft`, revokes the previous link and prints a new one. It refuses a trip with
-a confirmed intake version or past `intake_in_progress`; there is no `--force`.
-Credentials are the organizer's own signup login and are not stored in the repo.
-
-### Testing anything that depends on today's date
-
-`scripts/shift-trip-dates.py --slug <slug> --days <n>` moves a trip to where
-the clock is; `--restore` undoes it exactly; `--status` exits non-zero while a
-trip is shifted. **`trips/japan-2025/trip.config.json` is tracked by git**, so
-always `--restore` before committing. The script refuses to shift a trip that
-is running right now.
+  `breaking`. Never rename an applied migration.
+- **`trips/japan-2025/trip.config.json` is tracked**, so always
+  `scripts/shift-trip-dates.py --restore` before committing.
+- **`scripts/fresh-interview.py`** restarts a live interview for a test run;
+  it refuses a trip with a confirmed intake version, and has no `--force`.
+- **Staging on the Mac:** a companion built there is not wired until a person
+  wires it from their own Terminal. Tell the tester before the run (#541).
+- Trip containers start on boot; `scripts/trip-autostart.py --trip <slug>`.
 
 ## The hard rules are enforced, not just written
 
@@ -486,10 +390,9 @@ so no commit path escapes:
 - **`.claude/settings.json` hooks** for Claude Code. `git commit`, `git push`,
   `git merge`, `cherry-pick`, `revert`, `rebase`, `am`, `gh pr merge`, deploy
   verbs, and `docker rm|stop|kill` / `docker compose down|rm|stop|kill|restart`
-  become a **prompt** (bar the MVP-phase exemptions and the standing deploy
-  approval). A tool call from any subagent is **refused** for all of these: it
-  hands back the change, the verifier report and a proposed commit message, and
-  the lead session runs the command. Classification lives in
+  are classified and then run, are refused, or are refused until the owner
+  has been asked ("Delivery rules"). A tool call from any subagent is
+  **refused** for all of these. Classification lives in
   `scripts/claude-hooks/match-command.py`.
 
 ```bash
@@ -528,7 +431,7 @@ scripts/project-state.py check           # consistent with the tree? exit 1 says
   with `--by` and `--reason`). The Write hook refuses a hand edit.
 - **Moving the baseline while it is locked, or changing the sprint while it is
   locked, needs `--override`**, which is recorded in `history`. The change is
-  then a commit, so hard rule 1 makes it a human approval.
+  then a commit, and that commit is on the "ask the owner first" list.
 
 ## Agents and run tooling
 
@@ -562,32 +465,20 @@ issue queue: `docs/agent-team-plan.md`.
   agent file, not the workflow. Locally, `/regression-plan` reads the live
   fleet; plans go to `$KINERARY_NOTES_DIR/regression-plans/`.
 
-**Invariants in this tooling that look incidental and are not** (each is
-explained in `docs/agents-and-run-tooling.md`; read it before touching one):
+**Invariants in this tooling that look incidental and are not.** The full
+list with its reasons is in `docs/agents-and-run-tooling.md`; read it before
+touching any of these:
 
-- **The regression-assessment workflow, because this repo is public:** the
-  model never gets a GitHub token and runs with `Read,Grep,Glob,Write` only (no
-  shell, no MCP); the trigger is `pull_request`, never `pull_request_target`;
-  an issue is assessed automatically only for OWNER/MEMBER/COLLABORATOR. CI has
-  no production access, on purpose.
-- **The fleet monitor reads through a read-only MCP** (`fleet-mcp.mjs`) and
-  files issues through a second server (`issue-mcp.mjs`) that only creates
-  issues, never falls back to the `gh` CLI's login, and requires a
-  `fingerprint` on every call.
-- **A companion reports; the monitor decides.** The companion cannot file an
-  issue itself. No tool takes a trip id; the report has no state column; and
-  any fleet-MCP query that selects a free-text column folds it to one line in
-  SQL (`foldSql`).
-- **Operator invitations** (`.agents/skills/organizer-invites/`) are unmounted
-  unless `CONTROL_PLANE_OPERATOR_KEY` is set. An invitation bypasses the
-  organizer's login, never their identity: every path that answers "which user
-  is this address?" goes through `resolveOrCreateEmailAccount`, one address is
-  one `user_id`, and every email account holds a credential from birth. There
-  is no password reset in the control plane.
-- **`.agents/skills/interview-stack-deploy/`** restarts the four interview
-  services and refuses to restart the relay under a live conversation.
-  `.agents/skills/live-run/` drives the 🤖 steps of `docs/setup-test-plan.md`,
-  stops at every 🧍, and never deploys or tears down.
+- **The regression-assessment workflow** (this repo is public): the model never
+  gets a GitHub token and has no shell or MCP; the trigger is `pull_request`,
+  never `pull_request_target`; CI has no production access.
+- **The fleet monitor** reads through a read-only MCP and files issues through
+  a second server that only creates issues. A companion reports; the monitor
+  decides.
+- **Operator invitations** bypass the organizer's login, never their identity:
+  one address is one `user_id`, through `resolveOrCreateEmailAccount`.
+- **`interview-stack-deploy`** refuses to restart the relay under a live
+  conversation. **`live-run`** stops at every 🧍 and never deploys.
 
 ## Merged work cleans up after itself (owner's decision, 2026-11-09)
 

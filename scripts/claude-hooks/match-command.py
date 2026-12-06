@@ -171,6 +171,16 @@ MERGE = re.compile(
     CMDPOS + r'(?:sudo\s+)?git\b(?:\s+-\S+(?:\s+\S+)?)*\s+(?:merge|cherry-pick|revert|rebase|am)(?![\w-])'
     r'(?![^\n;&|]*--(?:abort|quit)\b)'
     r'|' + CMDPOS + r'gh\s+pr\s+merge\b')
+# The same merge through the REST API, which is the only spelling some sessions have
+# (a cloud session's `gh pr merge` is refused): PUT …/pulls/N/merge, the auto-merge
+# route, and POST …/merges (a branch merged into another). Until 2026-12-06 all three
+# classified as `none`, so the merge prompt could be walked around. Matched with quotes
+# intact, because the path is routinely quoted; a GET of the same path only reads.
+_GH_API = CMDPOS + r'gh\s+api\b(?=[^\n;&|]*'
+MERGE_API = re.compile(
+    _GH_API + r'(?:-X\s*|--method[=\s]+)["\']?PUT\b)[^\n;&|]*/pulls/\d+/(?:ccr/auto_merge|merge)\b'
+    r'|' + _GH_API + r'(?:(?:-X\s*|--method[=\s]+)["\']?POST\b|\s-[fF]\b|--(?:raw-)?field\b|--input\b))'
+    r'[^\n;&|]*\brepos/[^/\s]+/[^/\s]+/merges\b', re.I)
 # Pushing publishes. After it the commits exist for everyone who fetches, and a
 # force push rewrites what they already had.
 PUSH = re.compile(CMDPOS + r'(?:sudo\s+)?git\b(?:\s+-\S+(?:\s+\S+)?)*\s+push(?![\w-])')
@@ -443,6 +453,42 @@ if len(sys.argv) > 1 and sys.argv[1] == "--rollout-args":
         sys.stdout.write("execute\n" + "\n".join(got[o] for o in ("--plan-file", "--plan-digest", "--steps")) + "\n")
     sys.exit(0)
 
+# --confirmed: `yes` when the command ENDS in the owner's-answer marker, as a real shell
+# comment: `<command>  # owner-confirmed: <his words>`, on the last line, outside any
+# quotes and any heredoc. Until 2026-12-06 (the PR's own regression assessment, F3b) the
+# hook looked for the phrase anywhere in the command, so a commit whose MESSAGE merely
+# mentioned the marker unlocked what the marker is for.
+CONFIRMED = re.compile(r'(?:^|[ \t])#[ \t]*owner-confirmed:[ \t]*\S')
+
+def _inside_quotes(prefix):
+    """True when `prefix` ends inside a single- or double-quoted span."""
+    quote, i = None, 0
+    while i < len(prefix):
+        ch = prefix[i]
+        if quote == "'":
+            quote = None if ch == "'" else quote
+        elif quote == '"':
+            if ch == '\\':
+                i += 1
+            elif ch == '"':
+                quote = None
+        elif ch == '\\':
+            i += 1
+        elif ch in ('"', "'"):
+            quote = ch
+        i += 1
+    return quote is not None
+
+if len(sys.argv) > 1 and sys.argv[1] == "--confirmed":
+    text = strip_heredocs(sys.stdin.read()).rstrip()
+    # His words may themselves be quoted, so quotes are not stripped: instead the `#`
+    # must start a comment (not sit inside a quoted span) and nothing but the rest of
+    # that line may follow it.
+    hit = any('\n' not in text[m.end():] and not _inside_quotes(text[:m.start()])
+              for m in CONFIRMED.finditer(text))
+    print("yes" if hit else "no")
+    sys.exit(0)
+
 raw = strip_heredocs(sys.stdin.read())
 
 # Asymmetric on purpose. Deploy verbs are matched with quotes intact, because a
@@ -463,7 +509,8 @@ if len(sys.argv) > 1 and sys.argv[1] == "--deploy-class":
     stripped = strip_quotes(raw)
     routine = ((DEPLOY.search(raw) or rollout_hit(raw))
                and not ASKING.search(raw) and not execute_tool_hit(raw)
-               and not COMMIT.search(stripped) and not MERGE.search(stripped) and not PUSH.search(stripped))
+               and not COMMIT.search(stripped) and not MERGE.search(stripped) and not MERGE_API.search(raw)
+               and not PUSH.search(stripped))
     print("routine" if routine else "asks")
     sys.exit(0)
 
@@ -471,7 +518,7 @@ if DEPLOY.search(raw) or rollout_hit(raw) or execute_tool_hit(raw):
     print("deploy")
 elif COMMIT.search(strip_quotes(raw)):
     print("commit")
-elif MERGE.search(strip_quotes(raw)):
+elif MERGE.search(strip_quotes(raw)) or MERGE_API.search(raw):
     print("merge")
 elif PUSH.search(strip_quotes(raw)):
     print("push")
