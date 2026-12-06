@@ -88,7 +88,10 @@ docs included.
 
 **Runs, no question** (lead session):
 
-- a commit on any branch, once the mechanical checks pass;
+- a commit on any branch, once the mechanical checks pass. That includes a
+  commit that stages a policy path (`CLAUDE.md`, `.claude/`, `.github/`,
+  `scripts/`, `.preflight-allow`): it is asked about at the **merge**, where
+  it is risk-class, not at the commit;
 - a push of a branch to its own name on origin;
 - a local merge, rebase, cherry-pick or revert;
 - a pull-request merge that passes "Merge on green";
@@ -131,7 +134,7 @@ one plain `gh pr merge <n>` (or `gh api -X PUT
 repos/<this repo>/pulls/<n>/merge`); the PR is open, not a draft, into `main`,
 from a branch of this repository; **every check on its head commit is green**;
 the sprint lock is open; and **no changed path is risk-class**. A red or
-missing check is refused outright. Anything else is on the "ask first" list.
+missing check is refused outright, with prompts on or off. Anything else is on the "ask first" list.
 Risk-class is a migration, an auth or boundary path (`server/`, `shared/`,
 `mcp/`, `model-runner`), relay behaviour, a policy path (`CLAUDE.md`,
 `.claude/`, `.github/`, `.githooks/`, `scripts/`), trip data, a compose file

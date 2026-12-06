@@ -23,6 +23,35 @@ def deploy_class(command: str) -> str:
                           text=True).stdout.strip()
 
 
+def confirmed(command: str) -> str:
+    return subprocess.run([sys.executable, str(SCRIPT), "--confirmed"], input=command, capture_output=True,
+                          text=True).stdout.strip()
+
+
+class TheOwnersAnswerMarker(unittest.TestCase):
+    """`# owner-confirmed: <his words>` counts only as a trailing shell comment on the last
+    line. PR #835's own assessment (F3b): matched anywhere, a commit MESSAGE that mentioned
+    the marker unlocked what the marker is for."""
+
+    def test_a_trailing_comment_is_the_marker(self):
+        for command in ("git push origin main  # owner-confirmed: yes, go ahead",
+                        "git push --force origin fix/a # owner-confirmed: yes it's fine, don't wait",
+                        "cd x && docker compose down\t#owner-confirmed: ok",
+                        "git commit -m 'unlock' # owner-confirmed: \"do it\""):
+            self.assertEqual(confirmed(command), "yes", command)
+
+    def test_the_phrase_anywhere_else_is_not(self):
+        for command in ('git commit -m "docs: explain the # owner-confirmed: marker"',
+                        "git commit -m 'note about # owner-confirmed: markers'",
+                        "git commit -F - <<'EOF'\nexplain # owner-confirmed: yes\nEOF",
+                        "echo # owner-confirmed: yes\ngit push origin main",
+                        "git push origin main  # owner-confirmed:",
+                        "git push origin main  # owner-confirmed:   ",
+                        "git push origin main#owner-confirmed: yes",
+                        "git push origin main  # not owner-confirmed: yes"):
+            self.assertEqual(confirmed(command), "no", command)
+
+
 class Classify(unittest.TestCase):
     def test_commits(self):
         self.assertEqual(classify("git commit -m 'x'"), "commit")

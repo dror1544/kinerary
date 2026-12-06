@@ -453,6 +453,42 @@ if len(sys.argv) > 1 and sys.argv[1] == "--rollout-args":
         sys.stdout.write("execute\n" + "\n".join(got[o] for o in ("--plan-file", "--plan-digest", "--steps")) + "\n")
     sys.exit(0)
 
+# --confirmed: `yes` when the command ENDS in the owner's-answer marker, as a real shell
+# comment: `<command>  # owner-confirmed: <his words>`, on the last line, outside any
+# quotes and any heredoc. Until 2026-12-06 (the PR's own regression assessment, F3b) the
+# hook looked for the phrase anywhere in the command, so a commit whose MESSAGE merely
+# mentioned the marker unlocked what the marker is for.
+CONFIRMED = re.compile(r'(?:^|[ \t])#[ \t]*owner-confirmed:[ \t]*\S')
+
+def _inside_quotes(prefix):
+    """True when `prefix` ends inside a single- or double-quoted span."""
+    quote, i = None, 0
+    while i < len(prefix):
+        ch = prefix[i]
+        if quote == "'":
+            quote = None if ch == "'" else quote
+        elif quote == '"':
+            if ch == '\\':
+                i += 1
+            elif ch == '"':
+                quote = None
+        elif ch == '\\':
+            i += 1
+        elif ch in ('"', "'"):
+            quote = ch
+        i += 1
+    return quote is not None
+
+if len(sys.argv) > 1 and sys.argv[1] == "--confirmed":
+    text = strip_heredocs(sys.stdin.read()).rstrip()
+    # His words may themselves be quoted, so quotes are not stripped: instead the `#`
+    # must start a comment (not sit inside a quoted span) and nothing but the rest of
+    # that line may follow it.
+    hit = any('\n' not in text[m.end():] and not _inside_quotes(text[:m.start()])
+              for m in CONFIRMED.finditer(text))
+    print("yes" if hit else "no")
+    sys.exit(0)
+
 raw = strip_heredocs(sys.stdin.read())
 
 # Asymmetric on purpose. Deploy verbs are matched with quotes intact, because a

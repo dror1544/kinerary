@@ -298,6 +298,10 @@ jobs:
           git config --global user.email ci@invalid.example
           git config --global user.name "kinerary ci"
           python -m unittest -v tests.scripts.test_claude_hooks_bash tests.scripts.test_codex_hook_adapter
+      # The classifier the hooks stand on. It is the only test of the `gh api` merge
+      # spellings (a way around the merge check until #835) and of the owner's-answer
+      # marker, and it ran in no workflow: a PR breaking either went green.
+      - run: python -m unittest -v tests.scripts.test_match_command
 
   # The forced command that runs trip sites as containers (vm-container spec, PR3) is a root program. Its production
   # branch (the fixed configuration path, the fixed docker path, the chown to the container uid, the lock under /run,

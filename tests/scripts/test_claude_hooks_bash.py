@@ -790,11 +790,15 @@ class MergeOnGreen(GithubStub):
             self.assertEqual(d.get("permissionDecision"), "allow", command)
             self.assertIn("aaaaaaa", d["permissionDecisionReason"])
 
-    def test_a_check_that_is_red_running_or_missing_asks(self):
+    def test_a_check_that_is_red_running_or_missing_is_refused_never_asked(self):
+        # Even with prompts on (as here) and for Codex: a red merge is not a prompt a person could approve.
         for runs in ((("completed", "success"), ("completed", "failure")), (("in_progress", None),),
                      (("completed", "cancelled"),), (("completed", "timed_out"),), ()):
             self.github(runs=runs)
-            self.assertEqual(self.decision("gh pr merge 7"), "ask", runs)
+            self.assertEqual(self.decision("gh pr merge 7"), "deny", runs)
+            self.env["KINERARY_HOOK_CALLER"] = "codex"
+            self.assertEqual(self.decision("gh pr merge 7"), "deny", runs)
+            del self.env["KINERARY_HOOK_CALLER"]
 
     def test_more_check_runs_than_were_read_asks(self):
         self.github(total=140)
@@ -914,6 +918,26 @@ class NoApprovalPrompts(GithubStub):
         self.assertIn("\tconfirmed", self.log.read_text())
         # An empty marker is not an answer.
         self.assertEqual(self.decision("git push origin main  # owner-confirmed:"), "deny")
+
+    def test_the_marker_counts_only_at_the_end_of_the_command(self):
+        for command in ('git push origin main -o "note # owner-confirmed: yes"',
+                        "echo '# owner-confirmed: yes' && git push origin main",
+                        "true # owner-confirmed: yes\ngit push origin main"):
+            self.assertEqual(self.decision(command), "deny", command)
+
+    def test_a_commit_message_that_mentions_the_marker_does_not_unlock_a_lock_change(self):
+        subprocess.run(["git", "checkout", "-q", "-B", "main"], cwd=self.root, check=True)
+        out = self.hook('git commit -m "docs: explain the # owner-confirmed: marker"')
+        # No lock change is staged here, so it is an ordinary commit; the point is the next line.
+        self.assertNotEqual(out.get("permissionDecision"), "ask")
+        self.assertEqual(self.decision('git push origin main -m "the # owner-confirmed: marker"'), "deny")
+
+    def test_a_push_whose_target_is_a_variable_is_asked_about(self):
+        for command in ("git push origin $BRANCH", 'git push origin "${BRANCH}"', "git push origin `cat b`",
+                        "git push origin $(git branch --show-current)"):
+            d = self.hook(command)
+            self.assertEqual(d.get("permissionDecision"), "deny", command)
+            self.assertIn("could not be read", d["permissionDecisionReason"])
 
     def test_a_green_safe_merge_runs_a_red_one_is_refused_and_nothing_overrides_it(self):
         self.assertEqual(self.decision("gh pr merge 7"), "allow")

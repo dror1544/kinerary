@@ -569,6 +569,11 @@ push_danger() {
   local c="$1" branch
   target_of "$c"
   c="$REST"
+  # A variable or a substitution hides where the push goes (`git push origin $BRANCH`
+  # with BRANCH=main), and what cannot be read cannot be called routine.
+  if [[ "$c" == *'$'* ]] || [[ "$c" == *'`'* ]]; then
+    printf 'its target is a variable or a substitution, so where it writes could not be read: name the branch'; return
+  fi
   if [[ "$c" =~ (^|[[:space:]])(-f|--force|--force-with-lease[^[:space:]]*|--force-if-includes|--mirror)([[:space:]]|$) ]] \
      || [[ "$c" =~ [[:space:]]\+[^[:space:]]+ ]]; then
     printf 'a force push rewrites what everyone who fetched already has, and the old commits cannot be got back from origin'; return
@@ -757,7 +762,9 @@ PROMPTS=""
 case "${KINERARY_HOOK_PROMPTS:-}" in ''|0|false|no|off) ;; *) PROMPTS=1 ;; esac
 [ -z "${KINERARY_HOOK_CALLER:-}" ] || PROMPTS=1
 CONFIRMED=""
-if [[ "$cmd" =~ \#[[:space:]]*owner-confirmed:[[:space:]]*[^[:space:]] ]]; then CONFIRMED=1; fi
+# Only as a trailing shell comment on the last line, outside quotes and heredocs: the
+# phrase inside a commit message or a file being written is not the owner's answer.
+[ "$(printf '%s' "$cmd" | python3 "$MATCH" --confirmed 2>/dev/null)" = "yes" ] && CONFIRMED=1
 
 decide() {  # decide <routine|important> <reason>
   if [ -n "$PROMPTS" ]; then emit ask "$2"; fi
@@ -788,7 +795,9 @@ case "$kind" in
     if [ "$rc" = 0 ] && [ -z "${KINERARY_HOOK_CALLER:-}" ]; then
       emit allow "Merge on green (CLAUDE.md, 2026-12-06): $MERGE_NOTE The sprint lock is open. A red or missing check, a risk-class path, a draft or a fork would not have been let through."
     fi
-    if [ "$rc" = 2 ] && [ -z "$PROMPTS" ]; then
+    # Unconditional: with prompts on (and for Codex) a red merge is refused too, never
+    # turned into a prompt a person could approve.
+    if [ "$rc" = 2 ]; then
       emit deny "Merge refused: $MERGE_WHY. Nothing overrides a red or missing check from here: get CI green on that commit (a later push needs a new run), then merge.$(merge_evidence "$cmd")"
     fi
     severity=important; [ "$rc" = 3 ] && severity=routine
