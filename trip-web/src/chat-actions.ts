@@ -26,9 +26,10 @@ export const MAX_BLOCKS = 8;
 export type TargetType = "day" | "item" | "booking" | "place";
 export type ChatAction = "navigate" | "ride" | "call" | "open_booking" | "open_confirmation" | "show_day";
 
+/** `at`: the offset (UTF-16 units) in the message's text where the token stood. Optional, and only ever a hint for where to draw the block. */
 export type ChatBlock =
-  | { type: TargetType; id: string }
-  | { type: "action"; action: ChatAction; id: string; target: { type: TargetType; id: string } };
+  | { type: TargetType; id: string; at?: number }
+  | { type: "action"; action: ChatAction; id: string; target: { type: TargetType; id: string }; at?: number };
 
 /** The closed registry: each action and the kinds of target it may be aimed at (the same table as shared/chat-blocks.js). */
 export const ACTIONS: Readonly<Record<ChatAction, readonly TargetType[]>> = Object.freeze({
@@ -78,29 +79,79 @@ function readTarget(raw: unknown): { type: TargetType; id: string } | null {
   return linkOf({ type, id }) ? { type: type as TargetType, id } : null;
 }
 
-/** One block as the server sends it, or null: anything outside the closed registry is not drawn. */
+/** A usable `at`: a safe integer, zero or more (the same test as shared/chat-blocks.js). Where it falls in the text is `placeBlocks`'s to check. */
+const validAt = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+
+/** One block as the server sends it, or null: anything outside the closed registry is not drawn. A bad `at` is left off; the block stays. */
 export function readBlock(raw: unknown): ChatBlock | null {
   if (!raw || typeof raw !== "object") return null;
   const block = raw as Record<string, unknown>;
+  const at = validAt(block.at) ? { at: block.at } : {};
   if (block.type === "action") {
     const target = readTarget(block.target);
     if (!target || !own(ACTIONS, block.action) || !ACTIONS[block.action as ChatAction].includes(target.type)) return null;
-    return { type: "action", action: block.action as ChatAction, id: target.id, target };
+    return { type: "action", action: block.action as ChatAction, id: target.id, target, ...at };
   }
   const target = readTarget(block);
-  return target && target.type !== "place" ? { type: target.type, id: target.id } : null; // a place is only ever the target of an action
+  return target && target.type !== "place" ? { type: target.type, id: target.id, ...at } : null; // a place is only ever the target of an action
 }
 
-/** The blocks of a companion row, at most MAX_BLOCKS, each once. A row that is not the companion's has none (a member cannot make a card). */
+/** What makes two blocks the same block: everything but where in the text each stood. */
+const identity = (block: ChatBlock): string => JSON.stringify({ ...block, at: undefined });
+
+/** The blocks of a companion row, at most MAX_BLOCKS, each once (the first position wins). A row that is not the companion's has none (a member cannot make a card). */
 export function readBlocks(raw: unknown, authorKind: string): ChatBlock[] {
   if (authorKind !== "companion" || !Array.isArray(raw)) return [];
   const out: ChatBlock[] = [];
   for (const entry of raw) {
     const block = readBlock(entry);
-    if (block && !out.some((other) => JSON.stringify(other) === JSON.stringify(block))) out.push(block);
+    if (block && !out.some((other) => identity(other) === identity(block))) out.push(block);
     if (out.length >= MAX_BLOCKS) break;
   }
   return out;
+}
+
+// ── where each block is drawn ───────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Where a token stood (`at`, an offset into `text`) as the place a block is drawn: the end of a line, so a button never lands inside
+ * a sentence. A token with text before it on its line belongs to that line; one that began a line belongs to the text above it (the
+ * companion is told to write a place's tokens on the line after the place); one with nothing above it belongs to the first line.
+ */
+function snapOffset(text: string, at: number): number {
+  const lineStart = at === 0 ? 0 : text.lastIndexOf("\n", at - 1) + 1;
+  const endOfLine = (from: number) => { const nl = text.indexOf("\n", from); return nl < 0 ? text.length : nl; };
+  if (/\S/.test(text.slice(lineStart, at))) return endOfLine(at);
+  const above = text.slice(0, lineStart).trimEnd().length;
+  if (above > 0) return above;
+  const first = text.slice(at).search(/\S/);
+  return first < 0 ? text.length : endOfLine(at + first);
+}
+
+/** The blank lines at either end of a stretch of text taken away, so a cut leaves no empty line at the edge of a paragraph. */
+const trimBlankLines = (text: string) => text.replace(/^(?:[ \t]*\n)+/, "").replace(/(?:\n[ \t]*)+$/, "");
+
+export type PlacedSegment = { text: string; blocks: ChatBlock[] };
+
+/**
+ * A message's text cut where its blocks belong, each stretch followed by its own blocks (in the order they arrived), and then the
+ * blocks that have no usable position (an old row, a bad value, one past the text), which are drawn after the text as they always
+ * were. Null when nothing would move: no block has a position, or they all land in one spot (one place, or one line); the message
+ * is then drawn text first and every block after it, exactly as before.
+ */
+export function placeBlocks(text: string, blocks: ChatBlock[]): { segments: PlacedSegment[]; tail: ChatBlock[] } | null {
+  const spots = blocks.map((block) => (block.at !== undefined && validAt(block.at) && block.at <= text.length ? snapOffset(text, block.at) : null));
+  const cuts = [...new Set(spots.filter((spot): spot is number => spot !== null))].sort((a, b) => a - b);
+  if (cuts.length < 2) return null;
+  const segments: PlacedSegment[] = [];
+  let from = 0;
+  for (const cut of cuts) {
+    segments.push({ text: trimBlankLines(text.slice(from, cut)), blocks: blocks.filter((_, i) => spots[i] === cut) });
+    from = cut;
+  }
+  const rest = trimBlankLines(text.slice(from));
+  if (rest.trim()) segments.push({ text: rest, blocks: [] });
+  return { segments, tail: blocks.filter((_, i) => spots[i] === null) };
 }
 
 // ── the viewer's own data ───────────────────────────────────────────────────────────────────────────────────────────────────

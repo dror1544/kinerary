@@ -89,10 +89,20 @@ function CopyLink({ href, lang }: { href: string; lang: Lang }) {
   );
 }
 
-export function ChatText({ text, lang }: { text: string; lang: Lang }) {
+/**
+ * The direction the browser's `dir="auto"` would give a whole text: that of its first letter with a direction. A message drawn in
+ * several paragraphs (blocks between them) resolves it once, so a Hebrew message whose second place has a Latin name does not flip.
+ */
+export function textDirection(text: string): "rtl" | "ltr" | "auto" {
+  const first = /\p{L}/u.exec(text)?.[0];
+  if (!first) return "auto";
+  return /[\p{Script=Hebrew}\p{Script=Arabic}\p{Script=Syriac}\p{Script=Thaana}\p{Script=Nko}]/u.test(first) ? "rtl" : "ltr";
+}
+
+export function ChatText({ text, lang, dir = "auto" }: { text: string; lang: Lang; dir?: "rtl" | "ltr" | "auto" }) {
   const parts = splitLinks(text);
   return (
-    <p className="chat-text" dir="auto">
+    <p className="chat-text" dir={dir}>
       {parts.map((part, i) => part.kind === "text"
         ? part.text
         : (

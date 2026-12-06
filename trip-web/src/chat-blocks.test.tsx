@@ -140,6 +140,123 @@ describe("AC-28/AC-30/AC-31: cards and actions from the viewer's own data", () =
   });
 });
 
+// Each place's links directly under that place's text, in the one bubble (owner's ask, 2026-12-06). The text of the two places is
+// invented; `at` is where the token stood in the cleaned text (shared/chat-blocks.js parseBlocks).
+describe("a message that recommends two places draws each place's links under its own text", () => {
+  const TWO = "Old town walk is lovely at this hour.\n\nBreakfast at the hotel is generous.";
+  const firstEnd = TWO.indexOf("\n\n");
+  const placed = (extra: Row = {}) => row(2, "companion", TWO, {
+    blocks: [
+      { type: "item", id: "walk", at: firstEnd }, { ...act_("navigate", "item", "walk"), at: firstEnd + 1 },
+      { type: "item", id: "breakfast", at: TWO.length }, { ...act_("navigate", "item", "breakfast"), at: TWO.length },
+    ],
+    ...extra,
+  });
+  /** The bubble's own children, as a short outline: a paragraph (its text) or a group of blocks (its card ids, then its buttons). */
+  const outline = (msg: HTMLElement) => [...(msg.querySelector(".chat-bubble") as HTMLElement).children]
+    .filter((el) => el.matches(".chat-text, .chat-blocks"))
+    .map((el) => (el.matches(".chat-text") ? `text:${el.textContent}` : `blocks:${el.querySelectorAll('[data-block="item"]').length}card+${el.querySelectorAll(".chat-acts li").length}button`));
+
+  it("the first place's card and Navigate sit between the two paragraphs; the second's follow the last; one bubble", async () => {
+    serve([row(1, "bat", "Where to?"), placed()]);
+    renderTrip();
+    await openDock();
+    const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelectorAll('[data-block="item"]').length).toBe(2); return m; });
+    expect(outline(msg)).toEqual([
+      "text:Old town walk is lovely at this hour.", "blocks:1card+1button",
+      "text:Breakfast at the hotel is generous.", "blocks:1card+1button",
+    ]);
+    expect(msg.querySelectorAll(".chat-bubble").length).toBe(1);
+    const groups = msg.querySelectorAll(".chat-blocks");
+    expect(within(groups[0] as HTMLElement).getByText("Old town walk")).toBeInTheDocument();
+    expect(within(groups[0] as HTMLElement).getByRole("link", { name: "Navigate" })).toHaveAttribute("href", expect.stringMatching(/^https:\/\/www\.google\.com\/maps\//));
+    expect(within(groups[1] as HTMLElement).getByText("Breakfast at the hotel", { selector: ".day-row *" })).toBeInTheDocument();
+    expect(within(groups[1] as HTMLElement).getByRole("link", { name: "Navigate" })).toBeInTheDocument();
+    // The text is still only text: nothing in a paragraph is an element but the page's own address links.
+    for (const p of msg.querySelectorAll(".chat-text")) expect(p.children.length).toBe(0);
+  });
+
+  it("a card comes before its own buttons, and blocks at one position keep their order", async () => {
+    serve([placed()]);
+    renderTrip();
+    await openDock();
+    const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelectorAll('[data-block="item"]').length).toBe(2); return m; });
+    const first = msg.querySelectorAll(".chat-blocks")[0] as HTMLElement;
+    expect([...first.children].map((el) => el.className)).toEqual(["chat-card", "chat-acts"]);
+  });
+
+  it("one place: the text, then its blocks, as it has always been", async () => {
+    const one = row(2, "companion", "Old town walk is lovely at this hour.", { blocks: [{ type: "item", id: "walk", at: 37 }, { ...act_("navigate", "item", "walk"), at: 37 }] });
+    serve([one]);
+    renderTrip();
+    await openDock();
+    const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelector('[data-block="item"]')).not.toBeNull(); return m; });
+    expect(outline(msg)).toEqual(["text:Old town walk is lovely at this hour.", "blocks:1card+1button"]);
+  });
+
+  it("two blocks, one position in the middle of the text: still drawn after the text, as before", async () => {
+    const text = "A walk, then breakfast, in one line.";
+    serve([row(2, "companion", text, { blocks: [{ type: "item", id: "walk", at: 6 }, { type: "item", id: "breakfast", at: 21 }] })]);
+    renderTrip();
+    await openDock();
+    const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelectorAll('[data-block="item"]').length).toBe(2); return m; });
+    expect(outline(msg)).toEqual([`text:${text}`, "blocks:2card+0button"]);
+  });
+
+  it("an old row (no `at`) and a row whose `at` is bad draw every block after the whole text, exactly as before", async () => {
+    const blocks = [{ type: "item", id: "walk" }, { ...act_("navigate", "item", "walk") }, { type: "item", id: "breakfast" }, { ...act_("navigate", "item", "breakfast") }];
+    for (const variant of [blocks, blocks.map((b) => ({ ...b, at: -4 })), blocks.map((b) => ({ ...b, at: "7" })), blocks.map((b) => ({ ...b, at: TWO.length + 50 }))]) {
+      cleanup();
+      serve([row(2, "companion", TWO, { blocks: variant })]);
+      renderTrip();
+      await openDock();
+      const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelectorAll('[data-block="item"]').length).toBe(2); return m; });
+      expect(outline(msg)).toEqual([`text:${TWO}`, "blocks:2card+2button"]);
+    }
+  });
+
+  it("a block at a bad position among placed ones is drawn last, after the text; none is lost", async () => {
+    serve([row(2, "companion", TWO, { blocks: [{ type: "item", id: "walk", at: firstEnd }, { type: "item", id: "breakfast", at: TWO.length }, { ...act_("navigate", "item", "walk"), at: -1 }] })]);
+    renderTrip();
+    await openDock();
+    const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelectorAll('[data-block="item"]').length).toBe(2); return m; });
+    expect(outline(msg)).toEqual(["text:Old town walk is lovely at this hour.", "blocks:1card+0button", "text:Breakfast at the hotel is generous.", "blocks:1card+0button", "blocks:0card+1button"]);
+  });
+
+  it("a member's row with the same blocks and positions still draws none", async () => {
+    serve([row(2, "bat", TWO, { blocks: placed().blocks })]);
+    renderTrip();
+    await openDock();
+    await screen.findByText(/Old town walk is lovely/);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); });
+    expect(dock().querySelector(".chat-blocks")).toBeNull();
+    expect(dock().querySelectorAll(".chat-text").length).toBeGreaterThan(0);
+  });
+
+  it("Hebrew: every paragraph takes the message's one direction, so a Latin place name does not flip its own paragraph", async () => {
+    localStorage.setItem("tripLang", "he");
+    const he = "מקום ראשון הוא מקסים.\n\nBreakfast at the hotel היא ארוחה טובה.";
+    const cut = he.indexOf("\n\n");
+    serve([row(2, "companion", he, { blocks: [{ type: "item", id: "walk", at: cut }, { type: "item", id: "breakfast", at: he.length }] })]);
+    renderTrip();
+    await openDock();
+    const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelectorAll('[data-block="item"]').length).toBe(2); return m; });
+    const paragraphs = [...msg.querySelectorAll(".chat-text")];
+    expect(paragraphs.length).toBe(2);
+    expect(paragraphs.map((p) => p.getAttribute("dir"))).toEqual(["rtl", "rtl"]);
+    expect(outline(msg).map((o) => o.split(":")[0])).toEqual(["text", "blocks", "text", "blocks"]);
+  });
+
+  it("a Latin message in a Hebrew page keeps its own left-to-right direction on every paragraph", async () => {
+    localStorage.setItem("tripLang", "he");
+    serve([placed()]);
+    renderTrip();
+    await openDock();
+    const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelectorAll('[data-block="item"]').length).toBe(2); return m; });
+    expect([...msg.querySelectorAll(".chat-text")].map((p) => p.getAttribute("dir"))).toEqual(["ltr", "ltr"]);
+  });
+});
+
 describe("AC-29: nothing from a message's text reaches an href or the DOM as markup", () => {
   it("tokens, URLs, phone numbers and HTML written into the text are text; every link in the dock is one the site built", async () => {
     const hostile = "Call +1 555 123 4567 or https://evil.test/x <img src=x onerror=alert(1)> [[item:<script>alert(1)</script>]] [[item:javascript:alert(1)]] [[action:call tel:+15551234567]] <a href=\"javascript:alert(1)\">x</a>";

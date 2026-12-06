@@ -16,6 +16,11 @@
 // CommonJS file, so it re-validates with deep-link.ts; tests/chat-blocks.test.js and trip-web/src/chat-blocks.test.tsx hold
 // the two to the same accept/reject lists.
 //
+// POSITION. A recognised block also carries `at`, the one optional key a block may have: the offset (UTF-16 code units, like a JS
+// string index) in the CLEANED text where its token stood, so the page can draw a block under the place it belongs to. It is a hint
+// for layout and nothing else: a bad `at` (not a safe integer >= 0, or past the text) makes the block drawn without a position, as
+// before; it never drops the block and it is never used for anything but where in the message a button is drawn.
+//
 // CommonJS, like the other shared/ modules: the trip site (`require`) and the control plane's relay (`import`, through
 // chat-blocks.d.ts) read the same registry.
 
@@ -76,8 +81,17 @@ function validTarget(target) {
   return Boolean(target) && typeof target === 'object' && own(TARGET_TYPES, target.type) && TARGET_TYPES[target.type](target.id);
 }
 
+/** A usable `at`: a safe integer, zero or more. Where it falls against the text is checked by whoever holds the text. */
+const validAt = (value) => Number.isSafeInteger(value) && value >= 0;
+
 /** True for a block exactly as `parseBlocks` writes it, and for nothing else (a stored block is read back through this). */
 function isValidBlock(block) {
+  if (!isValidCore(block)) return false;
+  return !Object.prototype.hasOwnProperty.call(block, 'at') || block.at === undefined || validAt(block.at);
+}
+
+/** The block's type, action, target and ids, which is all a block IS; `at` is only where it was drawn. */
+function isValidCore(block) {
   if (!block || typeof block !== 'object') return false;
   if (block.type === 'action') {
     return own(ACTIONS, block.action) && validTarget(block.target) && ACTIONS[block.action].includes(block.target.type)
@@ -132,24 +146,25 @@ function scanTokens(text) {
 }
 
 /**
- * `{ text, blocks }`. `blocks` are the recognised tokens, in order, each once, at most MAX_BLOCKS. `text` is the input with
+ * `{ text, blocks }`. `blocks` are the recognised tokens, in order, each once, at most MAX_BLOCKS, each with `at`: the offset in
+ * `text` (the cleaned text) where its token stood. `text` is the input with
  * those tokens taken out and the spaces they leave tidied; a token that is not recognised (and a recognised one past the cap)
  * stays exactly as written, and when nothing is recognised `text` is the input, unchanged. Never throws.
  */
 function parseBlocks(text) {
   if (typeof text !== 'string') return { text: '', blocks: [] };
   const found = scanTokens(text);
-  const blocks = found.filter((token) => !token.repeat).map((token) => token.block);
-  const removed = found;
-  if (!removed.length) return { text, blocks };
+  if (!found.length) return { text, blocks: [] };
 
   let out = '';
   let last = 0;
-  for (const token of removed) {
+  const stood = []; // where each token stood in `out`, before the final tidy
+  for (const token of found) {
     out += text.slice(last, token.start);
     last = token.end;
     const spaceBefore = /[ \t]$/.test(out);
     out = out.replace(/[ \t]+$/, '');
+    stood.push(out.length);
     const spaceAfter = /^[ \t]*/.exec(text.slice(last))[0].length;
     last += spaceAfter;
     const prev = out[out.length - 1];
@@ -158,7 +173,32 @@ function parseBlocks(text) {
     if (!edge && (spaceBefore || spaceAfter)) out += ' ';
   }
   out += text.slice(last);
-  return { text: out.replace(/\n{3,}/g, '\n\n').trim(), blocks };
+  const tidy = tidyText(out, stood);
+  const blocks = [];
+  found.forEach((token, i) => { if (!token.repeat) blocks.push({ ...token.block, at: tidy.positions[i] }); });
+  return { text: tidy.text, blocks };
+}
+
+/**
+ * `out` with three or more newlines made two and the ends trimmed, and each of `positions` (offsets into `out`) moved to the same
+ * place in the result, so an offset recorded before the tidy still points at the same spot in the text that is stored.
+ */
+function tidyText(out, positions) {
+  const map = new Array(out.length + 1);
+  let collapsed = '';
+  for (let i = 0; i < out.length;) {
+    if (out[i] !== '\n') { map[i] = collapsed.length; collapsed += out[i]; i += 1; continue; }
+    let end = i;
+    while (end < out.length && out[end] === '\n') end += 1;
+    const keep = Math.min(end - i, end - i >= 3 ? 2 : end - i);
+    for (let k = 0; k < end - i; k += 1) map[i + k] = collapsed.length + Math.min(k, keep);
+    collapsed += '\n'.repeat(keep);
+    i = end;
+  }
+  map[out.length] = collapsed.length;
+  const lead = collapsed.length - collapsed.trimStart().length;
+  const text = collapsed.trim();
+  return { text, positions: positions.map((p) => Math.min(Math.max(map[p] - lead, 0), text.length)) };
 }
 
 /**
@@ -180,21 +220,27 @@ function hashFor(block) {
  * rebuilt from these keys, so a value that reached the column some other way cannot carry extra properties out.
  */
 function canonicalBlock(block) {
-  if (!isValidBlock(block)) return null;
-  if (block.type === 'action') {
-    return { type: 'action', action: block.action, id: block.id, target: { type: block.target.type, id: block.target.id } };
-  }
-  return { type: block.type, id: block.id };
+  if (!isValidCore(block)) return null;
+  const out = block.type === 'action'
+    ? { type: 'action', action: block.action, id: block.id, target: { type: block.target.type, id: block.target.id } }
+    : { type: block.type, id: block.id };
+  if (validAt(block.at)) out.at = block.at; // a bad `at` is left off, never a reason to drop the block
+  return out;
 }
 
-/** Stored blocks as served: canonical, each once, at most MAX_BLOCKS. Anything else becomes []. */
-function canonicalBlocks(list) {
+/**
+ * Stored blocks as served: canonical, each once (whatever its `at`), at most MAX_BLOCKS. Anything else becomes []. When the length
+ * of the message's text is given, an `at` past it is left off too.
+ */
+function canonicalBlocks(list, textLength) {
   if (!Array.isArray(list)) return [];
   const out = []; const seen = new Set();
   for (const item of list) {
     const block = canonicalBlock(item);
     if (!block) continue;
-    const key = JSON.stringify(block);
+    if (block.at !== undefined && Number.isSafeInteger(textLength) && block.at > textLength) delete block.at;
+    const { at, ...rest } = block;
+    const key = JSON.stringify(rest);
     if (seen.has(key)) continue;
     seen.add(key); out.push(block);
     if (out.length >= MAX_BLOCKS) break;
