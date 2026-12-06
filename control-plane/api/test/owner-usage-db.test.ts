@@ -3,7 +3,8 @@
  *
  *   - the ledger holds counts, closed words and ids and nothing a person wrote or a model said (a marker put in the prompt, the answer
  *     and a failure's detail appears in no column);
- *   - cost is computed at read time from DATED prices, so a price change does not rewrite history; an unpriced call is unknown cost,
+ *   - where a provider reported no cost, it is computed at read time from DATED prices (a price change does not rewrite history; the
+ *     reported-cost rule is in usage-ledger-reported-cost.test.ts); an unpriced call is unknown cost,
  *     counted, and never summed as zero (AC-4: trip, service, user, model and day slices all give the same grand total);
  *   - the owner routes keep S1's gates: the owner host and its vhost header, an owner credential (an organizer's cookie is nothing),
  *     the read scope, and each read leaves an audit row;
@@ -147,7 +148,7 @@ describe("owner dashboard S2: usage ledger", { skip: skip ? "no CONTROL_PLANE_TE
         assert.doesNotMatch(row, /MARKER|Maya|972500|ABC123/);
       }
       const columns = (await pool.query("SELECT column_name FROM information_schema.columns WHERE table_schema='control_plane' AND table_name='model_usage_events' ORDER BY 1")).rows.map((r) => r.column_name);
-      assert.deepEqual(columns, ["cached_tokens", "calls", "id", "input_tokens", "latency_ms", "model", "occurred_at", "outcome", "output_tokens", "provider", "service", "source_key", "total_tokens", "trip_id", "used_fallback", "user_id"]);
+      assert.deepEqual(columns, ["cached_tokens", "calls", "cost_source", "id", "input_tokens", "latency_ms", "model", "occurred_at", "outcome", "output_tokens", "provider", "reported_cost_usd", "service", "source_key", "total_tokens", "trip_id", "used_fallback", "user_id"]);
       assert.deepEqual((await pool.query("SELECT outcome FROM control_plane.model_usage_events ORDER BY outcome")).rows.map((r) => r.outcome), ["bad_output", "ok"]);
     });
 
@@ -362,7 +363,7 @@ describe("owner dashboard S2: usage ledger", { skip: skip ? "no CONTROL_PLANE_TE
       const response = await get("/v1/owner/usage?by=trip&from=2026-11-30&to=2026-12-10", bearer(readKey));
       assert.doesNotMatch(response.body, /MARKER|prompt|detail|password|secret/i);
       for (const row of (response.json() as { rows: Array<Record<string, unknown>> }).rows) {
-        assert.deepEqual(Object.keys(row).sort(), ["calls", "costUsd", "fallbackCalls", "inputTokens", "key", "label", "noTokenCalls", "okCalls", "outputTokens", "totalTokens", "unpricedCalls"]);
+        assert.deepEqual(Object.keys(row).sort(), ["calls", "computedCalls", "costSource", "costUsd", "estimatedCalls", "fallbackCalls", "inputTokens", "key", "label", "noTokenCalls", "okCalls", "outputTokens", "reportedCalls", "totalTokens", "unpricedCalls"]);
       }
     });
 

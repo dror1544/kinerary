@@ -4,11 +4,19 @@
  * itself holds nothing else (usage-ledger.ts), and the only free text joined in is a trip's slug and an account's display name, as
  * owner-queries.ts already serves them.
  *
- * COST IS COMPUTED HERE, NOT STORED. A call is priced at the latest `model_prices` row for its provider and model whose
- * `effective_from` is at or before the call's own time, so a price change does not rewrite history. A call is UNPRICED, and its cost
- * is NULL, when there is no such row OR the call has no input and output token counts (a provider that reported nothing or only a
- * total). NULL is never summed as 0: a group's cost is the sum of its PRICED calls, `unpricedCalls` says how many it leaves out, and a
- * group that has no priced call at all has `costUsd: null`. The page shows that as "unknown", never "$0.00".
+ * A ROW'S COST COMES FROM ONE OF THREE PLACES, in this order (a cost is only ever what the provider's own report says, or
+ * a plain figure from a price table the owner keeps):
+ *   1. `reported` / `estimated`: `reported_cost_usd`: what the provider said the call cost (OpenRouter's `usage.cost`), or an estimate (a
+ *      companion Hermes's own, or the Claude CLI's `total_cost_usd`, which is what the call would cost at API prices). It is STORED when the call is recorded, so a price entered or changed
+ *      later never rewrites it.
+ *   2. `computed`: where nothing was reported, the call is priced at the latest `model_prices` row for its provider and model whose
+ *      `effective_from` is at or before the call's own time (a price change does not rewrite history), but only when the call has both
+ *      input and output token counts. The price table is the FALLBACK, for providers that report no cost.
+ *   3. unknown: neither. A companion row marked `deferred` is unknown by design and is never priced from the table: its cost is booked
+ *      with the next reading (companion_usage.py), and pricing it here as well would count those calls twice. Its cost is NULL, never 0.
+ * NULL is never summed as 0: a group's cost is the sum of the calls that HAVE a cost, `unpricedCalls` says how many it leaves out (the
+ * UNKNOWN calls), and a group with no costed call at all has `costUsd: null`. The page shows that as "unknown", never "$0.00". Each
+ * group also says how many of its costed calls were reported, estimated or computed, so a total is never read as more certain than it is.
  *
  * A ROW IS `calls` CALLS. A relay call is one row of one call; a companion's row (the worker's sweep of its Hermes session counters)
  * stands for every call made since the last sweep, so every count below is `sum(calls)`, never `count(*)`: a companion's turns are
@@ -77,21 +85,31 @@ export function parseUsageQuery(raw: Record<string, unknown>, now: Date): { ok: 
   return { ok: true, query: { by: by as UsageGroup, from: firstDay, until, tripId, userId, service, limit } };
 }
 
-/** The ledger's rows in range, each with its price at its own time and its cost (NULL when it cannot be priced). */
+/**
+ * The ledger's rows in range, each with its cost and where the cost came from (`cost_kind`: reported, estimated, computed, or NULL for
+ * unknown). A reported cost wins; the price at the call's own time is looked at only for a call that reported none.
+ */
 const PRICED_SQL = `
-  SELECT e.*,
-         p.input_usd_per_million AS in_price,
-         CASE WHEN p.provider IS NOT NULL AND e.input_tokens IS NOT NULL AND e.output_tokens IS NOT NULL
-              THEN (e.input_tokens * p.input_usd_per_million + e.output_tokens * p.output_usd_per_million) / 1000000 END AS cost
-    FROM control_plane.model_usage_events e
-    LEFT JOIN LATERAL (
-      SELECT mp.provider, mp.input_usd_per_million, mp.output_usd_per_million
-        FROM control_plane.model_prices mp
-       WHERE mp.provider = e.provider AND mp.model = e.model AND mp.effective_from <= e.occurred_at
-       ORDER BY mp.effective_from DESC LIMIT 1
-    ) p ON true
-   WHERE e.occurred_at >= $1 AND e.occurred_at < $2
-     AND ($3::text IS NULL OR e.trip_id = $3) AND ($4::text IS NULL OR e.user_id = $4) AND ($5::text IS NULL OR e.service = $5)`;
+  SELECT r.*,
+         coalesce(r.reported_cost_usd, r.computed_cost) AS cost,
+         CASE WHEN r.reported_cost_usd IS NOT NULL THEN coalesce(r.cost_source, 'reported')
+              WHEN r.computed_cost IS NOT NULL THEN 'computed' END AS cost_kind
+    FROM (
+      SELECT e.*,
+             p.input_usd_per_million AS in_price,
+             CASE WHEN p.provider IS NOT NULL AND e.input_tokens IS NOT NULL AND e.output_tokens IS NOT NULL
+                       AND e.cost_source IS DISTINCT FROM 'deferred'
+                  THEN (e.input_tokens * p.input_usd_per_million + e.output_tokens * p.output_usd_per_million) / 1000000 END AS computed_cost
+        FROM control_plane.model_usage_events e
+        LEFT JOIN LATERAL (
+          SELECT mp.provider, mp.input_usd_per_million, mp.output_usd_per_million
+            FROM control_plane.model_prices mp
+           WHERE mp.provider = e.provider AND mp.model = e.model AND mp.effective_from <= e.occurred_at
+           ORDER BY mp.effective_from DESC LIMIT 1
+        ) p ON true
+       WHERE e.occurred_at >= $1 AND e.occurred_at < $2
+         AND ($3::text IS NULL OR e.trip_id = $3) AND ($4::text IS NULL OR e.user_id = $4) AND ($5::text IS NULL OR e.service = $5)
+    ) r`;
 
 /** A fixed expression per slice: the request chooses a name from a closed list, never a column. */
 const GROUP_KEY_SQL: Readonly<Record<UsageGroup, string>> = {
@@ -111,6 +129,9 @@ const MEASURES_SQL = `
   coalesce(sum(total_tokens), 0)::text AS total_tokens,
   coalesce(sum(calls) FILTER (WHERE input_tokens IS NULL AND output_tokens IS NULL AND total_tokens IS NULL), 0)::bigint AS no_token_calls,
   sum(cost)::text AS cost_usd,
+  coalesce(sum(calls) FILTER (WHERE cost_kind = 'reported'), 0)::bigint AS reported_calls,
+  coalesce(sum(calls) FILTER (WHERE cost_kind = 'estimated'), 0)::bigint AS estimated_calls,
+  coalesce(sum(calls) FILTER (WHERE cost_kind = 'computed'), 0)::bigint AS computed_calls,
   coalesce(sum(calls) FILTER (WHERE cost IS NULL), 0)::bigint AS unpriced_calls`;
 
 export interface UsageMeasures {
@@ -123,10 +144,24 @@ export interface UsageMeasures {
   totalTokens: number;
   /** Calls that reported no token count at all. */
   noTokenCalls: number;
-  /** Dollars as an exact decimal string, summed over the PRICED calls only; null when none of the calls could be priced. */
+  /** Dollars as an exact decimal string, summed over the calls that HAVE a cost only; null when none of the calls has one. */
   costUsd: string | null;
-  /** Calls left out of `costUsd`: no price for their model at their time, or no token counts. */
+  /** Where `costUsd` comes from: `reported` (the providers said so), `estimated` (an estimate, not a billed figure), `computed` (the price table), `mixed` (more than one), or null with no cost at all. */
+  costSource: CostSourceLabel | null;
+  /** Calls whose cost the provider reported / a companion estimated / the price table computed. With `unpricedCalls` they add up to `calls`. */
+  reportedCalls: number;
+  estimatedCalls: number;
+  computedCalls: number;
+  /** The UNKNOWN calls, left out of `costUsd`: the provider reported no cost, and there is no price for their model at their time or no token counts. */
   unpricedCalls: number;
+}
+
+export type CostSourceLabel = "reported" | "estimated" | "computed" | "mixed";
+
+/** One word for a group's cost: the single source of every costed call, `mixed` for more than one, null when none is costed. */
+export function costSourceLabel(reported: number, estimated: number, computed: number): CostSourceLabel | null {
+  const present = [reported > 0 ? "reported" : null, estimated > 0 ? "estimated" : null, computed > 0 ? "computed" : null].filter((x): x is Exclude<CostSourceLabel, "mixed"> => x !== null);
+  return present.length === 0 ? null : present.length === 1 ? present[0]! : "mixed";
 }
 
 export interface UsageRow extends UsageMeasures {
@@ -144,7 +179,7 @@ export interface UsageReport {
   rows: UsageRow[];
   /** More groups than `limit`: the rows are the first `limit` by cost; `totals` still covers every group. */
   truncated: boolean;
-  /** Provider/model pairs with calls in range and no price row, so the owner knows what to price. */
+  /** Provider/model pairs with calls in range that have no cost at all (nothing reported, no price row), so the owner knows what to price. */
   unpricedModels: { provider: string | null; model: string | null; calls: number }[];
   /** Earliest call in the whole ledger: when recording began, or null while nothing has been recorded. */
   firstRecordedAt: string | null;
@@ -154,14 +189,18 @@ export interface UsageReport {
 // companion row sets to many, so an int cast would fail the whole page (and a JS number stays exact to 2^53).
 type MeasureRow = {
   calls: string | number; ok_calls: string | number; fallback_calls: string | number; input_tokens: string; output_tokens: string; total_tokens: string;
-  no_token_calls: string | number; cost_usd: string | null; unpriced_calls: string | number;
+  no_token_calls: string | number; cost_usd: string | null; reported_calls: string | number; estimated_calls: string | number;
+  computed_calls: string | number; unpriced_calls: string | number;
 };
 
 function measures(r: MeasureRow): UsageMeasures {
   return {
     calls: Number(r.calls), okCalls: Number(r.ok_calls), fallbackCalls: Number(r.fallback_calls),
     inputTokens: Number(r.input_tokens), outputTokens: Number(r.output_tokens), totalTokens: Number(r.total_tokens),
-    noTokenCalls: Number(r.no_token_calls), costUsd: r.cost_usd, unpricedCalls: Number(r.unpriced_calls),
+    noTokenCalls: Number(r.no_token_calls), costUsd: r.cost_usd,
+    costSource: costSourceLabel(Number(r.reported_calls), Number(r.estimated_calls), Number(r.computed_calls)),
+    reportedCalls: Number(r.reported_calls), estimatedCalls: Number(r.estimated_calls), computedCalls: Number(r.computed_calls),
+    unpricedCalls: Number(r.unpriced_calls),
   };
 }
 
@@ -181,7 +220,7 @@ export async function usageReport(db: pg.Pool, q: UsageQuery): Promise<UsageRepo
   );
   const unpriced = await db.query<{ provider: string | null; model: string | null; calls: string }>(
     `WITH priced AS (${PRICED_SQL})
-     SELECT provider, model, sum(calls)::bigint AS calls FROM priced WHERE in_price IS NULL
+     SELECT provider, model, sum(calls)::bigint AS calls FROM priced WHERE in_price IS NULL AND cost IS NULL
       GROUP BY provider, model ORDER BY calls DESC, provider, model LIMIT 50`,
     params,
   );

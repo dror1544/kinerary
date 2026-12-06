@@ -155,7 +155,7 @@ describe("the owner dashboard pages", () => {
     const dl = await screen.findByLabelText("Totals");
     expect(within(dl).getByText("12")).toBeInTheDocument();
     expect(within(dl).getByText(/\$1\.25/)).toBeInTheDocument();
-    expect(within(dl).getByText(/\+ 3 not priced/)).toBeInTheDocument();
+    expect(within(dl).getByText(/\+ 3 unknown/)).toBeInTheDocument();
     expect(screen.getByText(/claude\/model-b \(3\)/)).toBeInTheDocument();
     // The group whose calls could not be priced reads "unknown", and no cell says $0.
     const visionRow = screen.getByText("relay.vision").closest("tr")!;
@@ -199,7 +199,7 @@ describe("the owner dashboard pages", () => {
     await waitFor(() => expect(params().searchParams.get("trip")).toBe("trip_abcdefgh1"));
     expect(params().searchParams.get("by")).toBe("service");
     expect(link()).toHaveAttribute("download");
-    expect(screen.getByText(/An unpriced cost is left empty, not 0/)).toBeInTheDocument();
+    expect(screen.getByText(/An unknown cost is left empty, not 0/)).toBeInTheDocument();
     // Following a link is the browser's: the page itself never fetched the file, and every request it made is a read.
     expect(calls.some((call) => call.url.includes("usage.csv"))).toBe(false);
     expect(calls.every((call) => call.method === "GET")).toBe(true);
@@ -303,6 +303,41 @@ describe("the owner dashboard pages", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(/Nothing has been recorded yet/);
     expect(screen.getByLabelText("Totals")).toHaveTextContent("unknown");
     expect(await screen.findByText(/No prices set/)).toBeInTheDocument();
+  });
+
+  it("cost: a total says where it comes from (reported, estimated, from the price table or mixed), how many calls are unknown, and that the provider's cost wins over the price table", async () => {
+    const base = { okCalls: 0, fallbackCalls: 0, totalTokens: 0, noTokenCalls: 0, inputTokens: 1, outputTokens: 1 };
+    stub((_m, url) => {
+      if (url === "/v1/owner/session") return json(SESSION);
+      if (url.startsWith("/v1/owner/usage?")) {
+        return json({
+          by: "service", range: { from: "2026-12-01", to: "2026-12-04" }, filters: { trip: null, user: null, service: null }, truncated: false,
+          unpricedModels: [{ provider: "codex", model: "model-x", calls: 2 }], firstRecordedAt: "2026-12-01T10:00:00Z",
+          totals: { ...base, calls: 20, costUsd: "3.500000", costSource: "mixed", reportedCalls: 10, estimatedCalls: 5, computedCalls: 3, unpricedCalls: 2 },
+          rows: [
+            { ...base, key: "relay.interpret", label: null, calls: 10, costUsd: "2.000000", costSource: "reported", reportedCalls: 10, estimatedCalls: 0, computedCalls: 0, unpricedCalls: 0 },
+            { ...base, key: "companion", label: null, calls: 5, costUsd: "1.000000", costSource: "estimated", reportedCalls: 0, estimatedCalls: 5, computedCalls: 0, unpricedCalls: 0 },
+            { ...base, key: "relay.vision", label: null, calls: 5, costUsd: "0.500000", costSource: "mixed", reportedCalls: 0, estimatedCalls: 0, computedCalls: 3, unpricedCalls: 2 },
+            { ...base, key: "relay.judge", label: null, calls: 2, costUsd: "0.100000", costSource: "computed", reportedCalls: 0, estimatedCalls: 0, computedCalls: 2, unpricedCalls: 0 },
+          ],
+        });
+      }
+      if (url === "/v1/owner/prices") return json({ prices: [] });
+      return json({}, 404);
+    });
+    renderAt("/owner/cost");
+    const dl = await screen.findByLabelText("Totals");
+    expect(dl).toHaveTextContent(/\$3\.50\s*mixed\s*\+ 2 unknown/);
+    expect(screen.getByText("Of 20 calls: 10 reported by the provider, 5 estimated, 3 worked out from the price table, 2 unknown.")).toBeInTheDocument();
+    const cell = (key: string) => within(screen.getByText(key).closest("tr")!).getAllByRole("cell").at(-1)!;
+    expect(cell("relay.interpret")).toHaveTextContent(/^\$2\.00\s*reported$/);
+    expect(cell("companion")).toHaveTextContent(/^\$1\.00\s*estimated$/);
+    expect(cell("relay.judge")).toHaveTextContent(/^\$0\.10\s*from prices$/);
+    expect(cell("relay.vision")).toHaveTextContent(/^\$0\.50\s*mixed\s*\+ 2 unknown$/);
+    expect(screen.getByText(/codex\/model-x \(2\)/)).toBeInTheDocument();
+    // The price form's help text says the provider's cost wins and the table is the fallback.
+    expect(screen.getByText(/reports on a call.*is used as it is, and always wins.*only for providers that report none/s)).toBeInTheDocument();
+    expect(screen.queryByText(/\$0\.00/)).not.toBeInTheDocument();
   });
 
   it("API keys: a new key is shown once with a warning, is not in the list afterwards, and revoking sends the CSRF header", async () => {
