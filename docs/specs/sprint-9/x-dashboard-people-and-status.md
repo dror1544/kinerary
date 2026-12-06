@@ -164,3 +164,42 @@ now". Needs a migration and relay code; out of scope until asked.
   today).
 - Q3. Should secondary organizers appear in the People list? Recommended yes, on their own line, not counted.
 - Q4. A relay heartbeat (P4) so the dashboard can say "WhatsApp connected now": wanted before Alsace ends, or later?
+
+## Amendment 2026-12-06: "on the site" is when the person was last seen, not only when they last logged in
+
+Dror, on the live Alsace trip, the day #811 shipped: every traveller read "Hasn't logged in yet" although all had logged in, and so did he
+after opening the trip from the dashboard and using the site. Two causes, both in what the site records (P2), neither in the portal:
+
+- **A login form is only one way in.** A password login mints a 30-day token, a dashboard launch a 12-hour one; a person whose session was
+  already open the day the column arrived never calls login again, however often they use the site. Everyone's time stayed empty.
+- **A dashboard entry stamps the user it maps to, and only that one.** An owner, and a member with a site invite, map to their roster row.
+  An organizer who is not the owner and holds no site invite enters as a hidden `org-…` user (#523) and that row, which is on no roster, is
+  the one stamped; the site is never told which roster person they are and does not guess. (Carry-forward, not changed here.)
+
+What changes (P2 and P3 read as follows where they differ):
+
+- **Last seen.** `users.last_login_at` is the time the person was last **seen** on the site: a login, **or any request that carries their
+  verified session** (a member's or organizer's token, through the ordinary guard and through the organizer guard), or a web chat send. One
+  write per person per hour, by the same conditional statement the login used; the agent key, a token that fails verification and a refused
+  login stamp nothing. The column keeps its name; the participants route still serves it as `lastLoginAt`, and the closed list of six
+  fields is unchanged. It is never in `/api/auth/me` or a login response.
+- **Boot backfill.** When the site starts, a person whose time is empty gets the latest time of something they did on the site themselves:
+  venue and photo comments, RSVPs, trivia scores, photos and moments made on the site (not ones the companion saved for them), and web
+  chat messages they wrote. Only where the time is empty, as an ISO instant, never in the future, never from a row that is not a readable
+  time, idempotent. Ratings and reactions carry no time and count for nothing. A person with no such row still reads "Hasn't logged in yet".
+- **Portal.** No change: the People tile already takes the later of the site's `lastLoginAt` and its own signals.
+- **Wording kept.** "Hasn't logged in yet" stays "what we saw", never "never".
+
+Acceptance (AC-P6 extended; `tests/last-seen-activity.test.js`, `tests/participants-internal-route.test.js`):
+
+- AC-P6a A request with a valid member or organizer token sets the time when it is empty or older than an hour, and does nothing inside the
+  hour; so does the organizer gate, for an admitted organizer only.
+- AC-P6b No token, a garbage, foreign-signed or expired token, a failed login, a wrong exchange key and the agent key set no time for anybody.
+- AC-P6c A web chat send sets its author's time.
+- AC-P6d Boot sets the latest activity time for a person with none, in either of the site's timestamp formats, as an ISO instant the gateway
+  accepts; never overwrites a time; ignores a future or unreadable time and rows the companion wrote; a second boot changes nothing.
+- AC-P6e The owner's dashboard session stamps the roster row of the owner; an organizer who is not the owner enters as a hidden user and
+  the roster row of that name is unchanged (pinned as today's behaviour, so a later change is a decision).
+
+Rollout: trip site only (no migration, no gateway or API change); a site release and a restart of the trip's site (about 12 seconds). Until
+a trip is rolled out nothing changes for it.
