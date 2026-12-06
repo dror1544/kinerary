@@ -420,12 +420,36 @@ unchanged; where it says otherwise, this section is what was built.
   - *Not "taken" unless it was:* only a site answer of `already_linked` / `telegram_id_taken` shows the list again. A trip site that has not
     got the switch yet (it reads its `features` block at boot, so between the relay's switch-on and that trip's rollout every tap meets
     `409 feature_off`) gets "This isn't available right now" and the question stays open; any other refusal gets "That choice isn't
-    available". **Order for a trip: site release, then the rollout that carries the switch to the site, then the switch for the relay.**
+    available".
+    **The true rollout order for a trip:** (1) the trip-site release, so the three routes and `nameEn` exist; (2) the switch row on for the
+    trip (`telegram_identity_link`, one trip, never `--all`): from this moment the relay and the portal read it; (3) **immediately**
+    `trip-rollout --steps switches` for that trip, which writes the `features` block into the site's config and restarts the site so it
+    reads it. **Between (2) and (3) the window is open:** a person already asked who taps a name meets the site's `409 feature_off` and is
+    told "This isn't available right now" (the question stays open, nothing is written, nothing is reported as taken). Keep that window to
+    minutes, and do (3) in the same sitting as (2). The reverse order (the relay before the site release) does nothing: no roster row has
+    `nameEn`, so no one is asked.
   - *The poll loop is never held:* a tap, a start link and a typed name are recognised on cheap database reads and consumed at once; what
     they then ask of Telegram and the trip site runs on its own promise, as the group trigger does.
   - *A lapsed question:* a question not answered in its 15 minutes cannot be asked again for 24 hours (AC-2 wins); a start link from a group
     invitation can be opened again inside those 24 hours, a privately asked one cannot. The fixed line says so honestly ("in a while").
   - *The site routes* answer `409 feature_off` (PUT and credit) while the trip's `telegram_identity_link` is not exactly `true`; DELETE never does.
+- **G7: D9, "a person link grants no sign-in" (regression-planner finding on #831).** The first build wrote a claim into the site's
+  `users.telegram_id`, which `POST /api/auth/telegram-login` finds a user by, so a claimed id plus a valid signature plus group membership
+  minted a 30-day token. Built: the claim lives in its own column, **`users.telegram_claim_id`** (kept in the trip config as
+  `participants[].telegram_claim_id`, withheld by `shared/config-visibility.js`, so a restart does not undo it). `telegram-login` never
+  reads it. It is read for exactly three things: a photo's attribution (after `telegram_id`), the roster's `telegramLinked`, and the
+  relay's `photo-settings.participants`. It is stripped from every login and own-record response. A traveller who already has a login id
+  (an organizer's binding, a hand-bound member) is "already linked" and cannot be claimed; an id held by anyone else, as a login id or a
+  claim, is "taken". Release (`DELETE`) clears **only the claim**, so it can never undo an organizer's own binding. Tests: a claimed id with a
+  valid signature and a live membership is refused (`telegram_account_not_linked`); the organizer's own id and a hand-bound id still log in.
+- **G8: the way back, and what a private text costs (same finding).**
+  - The portal's list and Release no longer require the switch: a trip whose switch was turned off after people linked themselves can still
+    list and Release them (the way back). With the switch off a trip **with** self-made links answers (and does not ask the trip site); a
+    trip with none, a stranger and a member get the one 404.
+  - A private text is checked against open prompts with the switch resolved in the same read, on a partial index
+    (`telegram_identity_prompts_open_user_idx`, `WHERE state = 'open'`) that is empty while the feature is off, so nothing else runs.
+  - The lazy clean-up also purges `expired` and `declined` prompts older than 30 days once their quiet period is over; `used` rows (the
+    organizer's list reads a person's name from them) and `blocked` rows (a Release) are kept.
 - **G6: AC-16's "404 for a Telegram-scoped session".** Built as the portal already does for every `account` route: the scoped session is
   refused **403** `ACCOUNT_SIGN_IN_REQUIRED` before the handler (default deny, `portal-scope.ts`); every other refusal is the one 404.
 

@@ -2,8 +2,8 @@
  * telegram-identity-link-site.test.js — the trip site's half of "a Telegram group member says who they are on the trip"
  * (docs/specs/sprint-9/x-telegram-identity-link.md; Contracts "Trip site"; AC-6, AC-9, AC-13, AC-15 and the 401/403/404 matrix).
  *
- *   PUT    /api/internal/control-plane/participants/:username/telegram   set `telegram_id` ONLY where it is empty, config kept
- *   DELETE /api/internal/control-plane/participants/:username/telegram   clear it ONLY if it still equals the id sent
+ *   PUT    /api/internal/control-plane/participants/:username/telegram   set `telegram_claim_id` ONLY where it is empty, config kept
+ *   DELETE /api/internal/control-plane/participants/:username/telegram   clear the CLAIM ONLY if it still equals the id sent
  *   POST   /api/internal/control-plane/photos/credit                     move GUEST chat photos to the claimer, nothing else
  *
  * Starts the real trip server with a control-plane identity manifest and a dedicated exchange key. Proves: the key and trip id gate
@@ -43,6 +43,9 @@ let env;
 const configure = (config) => {
   config.participants.push({ username: 'carol', name: 'קרול', name_en: 'Carol', age: 40, family: 'family-b', color: '#112233' });
   config.participants.push({ username: 'dave', name: 'דייב', name_en: 'Dave', age: 30, family: 'family-b', color: '#445566' });
+  // A member the ORGANIZER bound by hand (a login id), and the organizer's own interview id: both must keep logging in, and a claim must never touch them.
+  config.participants.push({ username: 'frank', name: 'פרנק', name_en: 'Frank', age: 50, family: 'family-b', color: '#778899', telegram_id: '700002' });
+  config.participants.find((p) => p.username === 'alice').telegram_id = '700001';
 };
 
 async function boot(features, reuseData = false) {
@@ -76,8 +79,11 @@ const del = (user, telegramId, tripId = TRIP_ID) => call('DELETE', `/participant
 const credit = (body) => call('POST', '/photos/credit', { tripId: TRIP_ID, ...body });
 const roster = async () => (await (await fetch(`http://localhost:${port}${BASE}/participants`, { headers: { 'x-api-key': EXCHANGE_KEY, 'x-control-plane-trip-id': TRIP_ID } })).json()).participants;
 const withDb = (fn) => { const db = new Database(join(testDataDir(), 'trip.db')); try { return fn(db); } finally { db.close(); } };
-const idOf = (username) => withDb((db) => db.prepare('SELECT telegram_id FROM users WHERE username = ?').get(username)?.telegram_id ?? null);
-const configIdOf = (username) => JSON.parse(readFileSync(join(testTripDir(), 'trip.config.json'), 'utf8')).participants.find((p) => p.username === username)?.telegram_id ?? null;
+// `idOf` is the CLAIM (telegram_claim_id); `loginIdOf` is the LOGIN id (telegram_id), which a claim must never write (D9).
+const idOf = (username) => withDb((db) => db.prepare('SELECT telegram_claim_id FROM users WHERE username = ?').get(username)?.telegram_claim_id ?? null);
+const loginIdOf = (username) => withDb((db) => db.prepare('SELECT telegram_id FROM users WHERE username = ?').get(username)?.telegram_id ?? null);
+const configIdOf = (username) => JSON.parse(readFileSync(join(testTripDir(), 'trip.config.json'), 'utf8')).participants.find((p) => p.username === username)?.telegram_claim_id ?? null;
+const configLoginIdOf = (username) => JSON.parse(readFileSync(join(testTripDir(), 'trip.config.json'), 'utf8')).participants.find((p) => p.username === username)?.telegram_id ?? null;
 const addPhoto = (id, username, extra = {}) => withDb((db) => db.prepare(
   "INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source, source_ref, lat, lng, place, place_source) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
 ).run(id, `${id}.jpg`, 'x.jpg', 'general', '', username, new Date().toISOString(), extra.source ?? 'chat', `-100:${id}`, 48.1, 7.3, 'Colmar', 'exif'));
@@ -121,7 +127,7 @@ test('the roster carries `nameEn` on every row, the capability marker for these 
 
 test('switched on: set-if-empty writes the database AND the config, and the id is in no body', async () => {
   await stopTestServerKeepData();
-  await boot({ telegram_identity_link: true }, true);
+  await boot({ telegram_identity_link: true, chat_photos_to_album: true }, true);
   assert.equal(configIdOf('dave'), null);
   const res = await put('dave', '700123');
   assert.equal(res.status, 200);
@@ -129,7 +135,9 @@ test('switched on: set-if-empty writes the database AND the config, and the id i
   assert.deepEqual(JSON.parse(text), { ok: true });
   assert.ok(!text.includes('700123'));
   assert.equal(idOf('dave'), '700123');
+  assert.equal(loginIdOf('dave'), null, 'the claim is NOT a login id (D9)');
   assert.equal(configIdOf('dave'), '700123', 'persisted into trip.config.json, which the boot sync reads');
+  assert.equal(configLoginIdOf('dave'), null, 'and not written as the config\'s login id either');
   const row = (await roster()).find((p) => p.username === 'dave');
   assert.equal(row.telegramLinked, true);
   assert.ok(!JSON.stringify(await roster()).includes('700123'), 'the roster says linked, never the id');
@@ -179,12 +187,13 @@ test('bad input is 400: a telegramId that is not digits, a user name with a slas
 
 test('the id survives a restart (the boot sync reads the config, so a persisted claim cannot be undone by it)', async () => {
   await stopTestServerKeepData();
-  await boot({ telegram_identity_link: true }, true);
+  await boot({ telegram_identity_link: true, chat_photos_to_album: true }, true);
   assert.equal(idOf('dave'), '700123');
+  assert.equal(loginIdOf('dave'), null);
   assert.equal((await roster()).find((p) => p.username === 'dave').telegramLinked, true);
 });
 
-test('AC-13: telegram-login is unchanged: the claimed id still needs a valid signature AND a live membership', async () => {
+test('D9 / AC-13: a CLAIMED id is not a login key: valid signature + in the group is still refused; the organizer\'s own id and a hand-bound id log in as before', async () => {
   const signed = (overrides = {}) => {
     const payload = { id: '700123', first_name: 'Dave', username: 'dave_tg', auth_date: String(Math.floor(Date.now() / 1000)), ...overrides };
     const check = Object.keys(payload).sort().map((key) => `${key}=${payload[key]}`).join('\n');
@@ -192,6 +201,7 @@ test('AC-13: telegram-login is unchanged: the claimed id still needs a valid sig
     return payload;
   };
   const login = (payload) => fetch(`http://localhost:${port}/api/auth/telegram-login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+  const show = async (label, res) => { const text = await res.text(); console.log(`EVIDENCE telegram-login ${label}: HTTP ${res.status} body=${text.replace(/"token":"[^"]+"/, '"token":"<jwt>"').slice(0, 80)}...`); return text; };
   // No signature at all, and a forged one: refused, no token.
   for (const payload of [{ id: '700123', first_name: 'Dave', auth_date: String(Math.floor(Date.now() / 1000)) }, { ...signed(), hash: '0'.repeat(64) }]) {
     const res = await login(payload);
@@ -203,15 +213,61 @@ test('AC-13: telegram-login is unchanged: the claimed id still needs a valid sig
   const left = await login(signed());
   assert.notEqual(left.status, 200);
   assert.ok(!(await left.text()).includes('"token"'));
-  // The same signature while a member: the route behaves as it does for any linked traveller, and the body never carries the id.
+  // The CLAIMED id, valid signature, a live member of the group: refused, because a claim grants no sign-in.
   membership = { status: 'member' };
-  const inside = await login(signed());
-  const body = await inside.text();
-  assert.equal(inside.status, 200);
-  assert.ok(!body.includes('700123'), 'no route returns the id');
+  const claimed = await login(signed());
+  const claimedText = await show('claimed id, valid signature, in the group', claimed);
+  assert.equal(claimed.status, 403);
+  assert.ok(claimedText.includes('telegram_account_not_linked'));
+  assert.ok(!claimedText.includes('"token"') && !claimedText.includes('700123'));
+  // The organizer's own interview id, and an id an organizer bound by hand: unchanged, they still log in.
+  for (const [label, id] of [['organizer\'s own id', '700001'], ['hand-bound member id', '700002']]) {
+    const res = await login(signed({ id }));
+    const text = await show(label, res);
+    assert.equal(res.status, 200, label);
+    const body = JSON.parse(text);
+    assert.equal(typeof body.token, 'string', label);
+    assert.ok(!('telegram_claim_id' in body.user), 'the claim column is never in a login response');
+  }
 });
 
-test('release: DELETE clears only if the id still equals, in the database AND the config; a stale id changes nothing', async () => {
+test('D9: a traveller with a login id cannot be claimed (already_linked) and a claim cannot take a login id (taken); Release never touches a login id', async () => {
+  assert.deepEqual(await (await put('frank', '700555')).json(), { error: 'already_linked' });
+  assert.deepEqual(await (await put('carol', '700002')).json(), { error: 'telegram_id_taken' }, 'a hand-bound login id is taken');
+  assert.equal(idOf('frank'), null);
+  const release = await del('frank', '700002');
+  assert.deepEqual(await release.json(), { ok: true, cleared: false });
+  assert.equal(loginIdOf('frank'), '700002', 'a Release can never undo an organizer\'s own binding');
+  assert.equal(configLoginIdOf('frank'), '700002');
+  assert.equal((await roster()).find((p) => p.username === 'frank').telegramLinked, true, 'a login id still counts as linked');
+});
+
+test('the claim is read for what it is for: a photo sent by the claimed id is credited to the traveller, and the relay\'s participant list carries it', async () => {
+  const JPEG = Buffer.from('/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=', 'base64');
+  const bytes = Buffer.concat([JPEG, Buffer.from(`claim-${Date.now()}`)]);
+  const photo = await call('POST', '/photos', { tripId: TRIP_ID, sender: '700123', messageKey: '-100:claimed1', mode: 'auto', sentAt: new Date().toISOString(), mime: 'image/jpeg', data: bytes.toString('base64') });
+  assert.equal(photo.status, 200);
+  const saved = await photo.json();
+  assert.equal(saved.photo.username, 'dave');
+  assert.equal(saved.photo.guest, false);
+  const settings = await (await fetch(`http://localhost:${port}${BASE}/photo-settings`, { headers: { 'x-api-key': EXCHANGE_KEY, 'x-control-plane-trip-id': TRIP_ID } })).json();
+  assert.ok(settings.participants.some((p) => p.username === 'dave' && p.telegram_id === '700123'), 'the relay still knows dave is a participant');
+  assert.ok(settings.participants.some((p) => p.username === 'frank' && p.telegram_id === '700002'));
+});
+
+test('the claim column is in no login response, no /api/auth/me and no served config', async () => {
+  const loginRes = await api('/api/auth/login', { method: 'POST', body: { username: 'dave', password: '1234' } });
+  assert.equal(loginRes.status, 200);
+  const body = await loginRes.json();
+  assert.ok(!JSON.stringify(body).includes('telegram_claim_id') && !JSON.stringify(body).includes('700123'));
+  const me = await api('/api/auth/me', { token: body.token });
+  assert.ok(!(await me.text()).includes('700123'));
+  const cfg = await api('/api/config', { token: body.token });
+  const cfgText = await cfg.text();
+  assert.ok(!cfgText.includes('700123') && !cfgText.includes('telegram_claim_id'));
+});
+
+test('release: DELETE clears the claim only if the id still equals, in the database AND the config; a stale id changes nothing', async () => {
   const stale = await del('dave', '700999');
   assert.deepEqual(await stale.json(), { ok: true, cleared: false });
   assert.equal(idOf('dave'), '700123');

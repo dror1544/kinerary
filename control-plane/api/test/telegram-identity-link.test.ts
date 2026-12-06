@@ -661,6 +661,36 @@ describe("telegram identity link", { skip: SKIP }, () => {
     assert.equal((await pool.query("SELECT 1 FROM control_plane.notification_outbox WHERE trip_id = $1 AND notification_type = 'telegram_identity_claim_notice'", [w2.tripId])).rowCount, 1);
   });
 
+  test("with the switch OFF a typed name is nobody's of ours: nothing is read beyond one lookup, no route lookup, no site call, no Telegram call", async () => {
+    const w = await world();
+    const user = nextId();
+    await asked(w, user);
+    await setFeatureSwitch(pool, { switch: "telegram_identity_link", enabled: false, scope: "trip", trip: w.tripId, live: true, by: "test" });
+    const callsBefore = [w.site.calls.length, w.tg.sent.length, w.tg.memberCalls];
+    const consumed = await act(w, { update_id: ++updateId, message: { message_id: 1, chat: { id: user, type: "private" }, from: { id: user, first_name: "X" }, text: "Lee" } } as unknown as TelegramUpdate);
+    assert.equal(consumed, false);
+    assert.deepEqual([w.site.calls.length, w.tg.sent.length, w.tg.memberCalls], callsBefore);
+    assert.equal((await links(w.tripId)).length, 0);
+  });
+
+  test("the lazy clean-up forgets expired and declined prompts older than 30 days once their quiet period is over, and never a used or blocked one", async () => {
+    const w = await world();
+    const insert = (state: string, ageDays: number, blockedForDays: number | null) => pool.query(
+      `INSERT INTO control_plane.telegram_identity_prompts(id,trip_id,telegram_user_id,token_digest,state,created_at,expires_at,blocked_until)
+       VALUES ($1,$2,$3,$4,$5, now() - ($6 || ' days')::interval, now(), CASE WHEN $7::int IS NULL THEN NULL ELSE now() + ($7 || ' days')::interval END)`,
+      [uid("tip"), w.tripId, nextId(), String(seq++).padStart(64, "a"), state, String(ageDays), blockedForDays]);
+    await insert("expired", 40, null);       // purged
+    await insert("declined", 40, -10);      // purged: its quiet period ended
+    await insert("expired", 5, null);       // kept: recent
+    await insert("declined", 40, 3);        // kept: still quiet
+    await insert("used", 400, null);        // kept: the organizer's list reads it
+    await insert("blocked", 400, 100000);   // kept: a Release
+    assert.equal(await reconcileSelfLinks(pool, w.tripId, null), 0);
+    const left = (await prompts(w.tripId)).map((p) => p.state).sort();
+    assert.deepEqual(left, ["blocked", "declined", "expired", "used"]);
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM control_plane.telegram_identity_prompts WHERE trip_id = $1 AND state = 'declined'", [w.tripId])).rows[0].n, 1);
+  });
+
   test("a typed word is never taken from a chat that is routed to a trip, with no open question, or with a command", async () => {
     const w = await world();
     const user = nextId();
@@ -928,6 +958,8 @@ describe("telegram identity link", { skip: SKIP }, () => {
       [uid("tip"), w.tripId, "a".repeat(63) + String(seq++ % 10), state]);
     await prompt("open");
     await assert.rejects(prompt("open"), /telegram_identity_prompts_open_idx/);
+    const partial = await pool.query("SELECT indexdef FROM pg_indexes WHERE schemaname = 'control_plane' AND indexname = 'telegram_identity_prompts_open_user_idx'");
+    assert.match(partial.rows[0].indexdef, /\(telegram_user_id\) WHERE \(state = 'open'::text\)/, "a private text's lookup is a partial index over open prompts only");
     await prompt("expired");
     await assert.rejects(prompt("nonsense"), /state_check/);
     await assert.rejects(pool.query("INSERT INTO control_plane.telegram_identity_prompts(id,trip_id,telegram_user_id,token_digest,expires_at) VALUES ($1,$2,'abc',$3,now())", [uid("tip"), w.tripId, "b".repeat(64)]), /user_shape/);

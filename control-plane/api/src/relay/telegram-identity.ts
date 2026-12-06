@@ -359,12 +359,31 @@ export async function releaseSelfLink(
  * AC-19, the half the control plane can see (G2): a self-made link whose traveller is no longer on the site's roster (removed there) is
  * deleted the next time the roster is read, so a link never outlives its traveller. Only on a roster that answered and is not empty.
  */
-export async function reconcileSelfLinks(db: pg.Pool, tripId: string, roster: RosterPerson[] | null): Promise<number> {
+export async function reconcileSelfLinks(db: pg.Pool, tripId: string, roster: RosterPerson[] | null, now: Date = new Date()): Promise<number> {
+  // The same lazy path forgets prompts nobody can use again (cheap: one indexed delete), whether or not the roster answered.
+  await purgeStalePrompts(db, tripId, now).catch(() => 0);
   if (!roster || roster.length === 0) return 0;
   const result = await db.query(
     `DELETE FROM control_plane.trip_person_links
       WHERE trip_id = $1 AND platform = 'telegram' AND verified_via = 'group_chat_claim' AND NOT (participant_username = ANY($2::text[]))`,
     [tripId, roster.map((person) => person.username)],
+  );
+  return result.rowCount ?? 0;
+}
+
+/** How long an expired or declined prompt row is kept before the lazy clean-up forgets it. Used and blocked rows are never purged here. */
+export const PROMPT_KEEP_MS = 30 * 24 * 60 * 60_000;
+
+/**
+ * Deletes this trip's prompts that can never matter again: `expired` (asked, never answered) and `declined` ("none of these", or three
+ * typed misses) once they are older than 30 days AND their quiet period is over. A `used` prompt is the record the organizer's list reads
+ * the person's name and handle from, and a `blocked` one is the Release that keeps an account from being asked again: neither is touched.
+ */
+export async function purgeStalePrompts(db: pg.Pool, tripId: string, now: Date = new Date()): Promise<number> {
+  const result = await db.query(
+    `DELETE FROM control_plane.telegram_identity_prompts
+      WHERE trip_id = $1 AND state IN ('expired', 'declined') AND created_at < $2 AND (blocked_until IS NULL OR blocked_until < $3)`,
+    [tripId, new Date(now.getTime() - PROMPT_KEEP_MS), now],
   );
   return result.rowCount ?? 0;
 }
@@ -789,13 +808,16 @@ export class TelegramIdentityLink {
   private async typedPrompt(message: TelegramMessage): Promise<PromptRow | null> {
     const userId = String(message.from!.id);
     if (String(message.chat!.id) !== userId || typeof message.text !== "string" || !message.text.trim()) return null;
+    // The switch is part of this one read, and it is the FIRST thing that can say no: with the switch off for a trip its prompt is not
+    // returned, so the route lookup and everything after it never run. The read itself is on a partial index over open prompts only, which
+    // is empty while the feature is off everywhere, so a private text costs one trivial lookup and nothing else.
     const prompt = await this.prompt(
-      "telegram_user_id = $1 AND state = 'open' AND asked_at IS NOT NULL AND expires_at > $2 ORDER BY asked_at DESC",
+      `telegram_user_id = $1 AND state = 'open' AND asked_at IS NOT NULL AND expires_at > $2
+         AND control_plane.feature_enabled(trip_id, '${IDENTITY_SWITCH}') IS TRUE ORDER BY asked_at DESC`,
       [userId, new Date(this.now())],
     );
     if (!prompt) return null;
     if ((await resolveChatRoute(this.deps.db, userId)).kind !== "unbound") return null;
-    if (!(await this.on(prompt.trip_id))) return null;
     return prompt;
   }
 

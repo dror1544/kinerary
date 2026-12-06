@@ -100,7 +100,7 @@ describe("telegram identity links: the organizer's list and Release", { skip: SK
     console.log(`EVIDENCE ${label}: HTTP ${r.statusCode} cache-control=${String(r.headers["cache-control"])} body=${r.body}`);
 
   const TELEGRAM_ID = "5550001001";
-  const fixture = async (options: { switchOn?: boolean } = {}) => {
+  const fixture = async (options: { switchOn?: boolean; links?: boolean } = {}) => {
     const tripId = await mkTrip(pool, { title: "Alsace" });
     const ownerId = await mkUser(pool, "Dana Owner"); await mkMember(pool, tripId, ownerId, "owner");
     const member = await mkUser(pool, "Noa"); await mkMember(pool, tripId, member, "member");
@@ -113,8 +113,8 @@ describe("telegram identity links: the organizer's list and Release", { skip: SK
     if (options.switchOn !== false) assert.ok((await setFeatureSwitch(pool, { switch: "telegram_identity_link", enabled: true, scope: "trip", trip: tripId, live: true, by: "test" })).ok);
     // One link made by the person themselves (with the prompt that recorded their Telegram name), one made by the interview.
     const selfId = uid("tpl");
-    await pool.query("INSERT INTO control_plane.trip_person_links(id,trip_id,telegram_user_id,participant_username,display_name,role,verified_via) VALUES ($1,$2,$3,'lee','Lee','participant','group_chat_claim')", [selfId, tripId, TELEGRAM_ID]);
-    await pool.query(
+    if (options.links !== false) await pool.query("INSERT INTO control_plane.trip_person_links(id,trip_id,telegram_user_id,participant_username,display_name,role,verified_via) VALUES ($1,$2,$3,'lee','Lee','participant','group_chat_claim')", [selfId, tripId, TELEGRAM_ID]);
+    if (options.links !== false) await pool.query(
       `INSERT INTO control_plane.telegram_identity_prompts(id,trip_id,telegram_user_id,token_digest,state,telegram_first_name,telegram_username,claimed_username,created_at,decided_at,expires_at)
        VALUES ($1,$2,$3,$4,'used','Leo','leo_tg','lee',now(),now(),now())`, [uid("tip"), tripId, TELEGRAM_ID, createHash("sha256").update(hex()).digest("hex")]);
     await pool.query("INSERT INTO control_plane.trip_person_links(id,trip_id,telegram_user_id,participant_username,display_name,role,verified_via) VALUES ($1,$2,$3,'dana','Dana','organizer','interview_chat')", [uid("tpl"), tripId, "5550009999"]);
@@ -150,10 +150,10 @@ describe("telegram identity links: the organizer's list and Release", { skip: SK
     assert.deepEqual(seen, [], "no request reached the gateway");
   });
 
-  test("AC-16: a member, a secondary organizer, a stranger, another trip's owner and a trip with the switch off get ONE 404, before the gateway is asked", async () => {
+  test("AC-16: a member, a secondary organizer, a stranger, another trip's owner and a trip with the switch off AND no links get ONE 404, before the gateway is asked", async () => {
     reset();
     const f = await fixture();
-    const off = await fixture({ switchOn: false });
+    const off = await fixture({ switchOn: false, links: false });
     for (const [label, session] of [["member", f.memberS], ["secondary organizer", f.secondaryS], ["stranger", f.strangerS], ["another trip's owner", f.otherOwnerS]] as const) {
       const list = await call(session, "GET", linksUrl(f.tripId));
       if (label === "stranger") evidence("non-member GET telegram-identity-links", list);
@@ -162,13 +162,34 @@ describe("telegram identity links: the organizer's list and Release", { skip: SK
       assert.equal((await call(session, "DELETE", `${linksUrl(f.tripId)}/${f.selfId}`)).statusCode, 404, `${label} DELETE`);
     }
     const offGet = await call(off.owner, "GET", linksUrl(off.tripId));
-    evidence("owner GET telegram-identity-links with the switch off", offGet);
+    evidence("owner GET telegram-identity-links, switch off and no links", offGet);
     assert.equal(offGet.statusCode, 404);
     assert.equal((await call(off.owner, "DELETE", `${linksUrl(off.tripId)}/${off.selfId}`)).statusCode, 404);
     assert.equal((await call(f.owner, "GET", linksUrl("trip_doesnotexist01"))).statusCode, 404);
     assert.deepEqual(seen, [], "no request reached the gateway");
     assert.equal(await linkCount(f.tripId), 1);
-    assert.equal(await linkCount(off.tripId), 1);
+  });
+
+  test("the way back: with the switch OFF, a trip that HAS self-made links still lists them and can Release one; a stranger, a member and a trip without links still get the 404", async () => {
+    reset();
+    const f = await fixture({ switchOn: false });
+    const list = await call(f.owner, "GET", linksUrl(f.tripId));
+    evidence("owner GET telegram-identity-links, switch OFF but a link exists", list);
+    assert.equal(list.statusCode, 200);
+    assert.equal(list.json().links.length, 1);
+    assert.deepEqual(seen, [], "with the switch off the trip site is not asked to list");
+    for (const session of [f.memberS, f.secondaryS, f.strangerS, f.otherOwnerS]) {
+      assert.equal((await call(session, "GET", linksUrl(f.tripId))).statusCode, 404);
+      assert.equal((await call(session, "DELETE", `${linksUrl(f.tripId)}/${f.selfId}`)).statusCode, 404);
+    }
+    assert.equal(await linkCount(f.tripId), 1);
+    const released = await call(f.owner, "DELETE", `${linksUrl(f.tripId)}/${f.selfId}`);
+    evidence("owner DELETE telegram-identity-links/:linkId, switch OFF", released);
+    assert.equal(released.statusCode, 200);
+    assert.equal(await linkCount(f.tripId), 0);
+    assert.ok(seen.some((s) => s.method === "DELETE"), "the site was told to clear the claim");
+    // and now there is nothing left to show: the same 404 as a trip that never had one
+    assert.equal((await call(f.owner, "GET", linksUrl(f.tripId))).statusCode, 404);
   });
 
   test("AC-16: the owner's list is the self-made links only: traveller, first name, @handle, date; never an id, a digest, a chat id or a group title", async () => {

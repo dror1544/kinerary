@@ -2310,10 +2310,12 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
   // id, a digest, a chat id or a group title. A Release clears the site's id only if it still equals the one the link held, deletes the link,
   // and blocks that Telegram account from being asked again on this trip; nothing is sent to the released person.
   const identityLinkAttempts: Attempts = new Map();
+  // The viewer is the People panel's: the owner or an organizer with dashboard access. The SWITCH is deliberately not part of it: a
+  // trip whose switch was turned off after people linked themselves must still be able to list and Release those links (the way
+  // back). With the switch off a trip WITH links answers; a trip with none is the same single 404 as a stranger.
   const identityLinkViewer = async (tripId: string, userId: string): Promise<boolean> => {
     const member = await membership(deps, tripId, userId);
-    if (!member || !isOrganizerRole(member.role) || !member.dashboard_access) return false;
-    return featureEnabled(deps.db, tripId, IDENTITY_SWITCH, deps.emailAuthLog);
+    return Boolean(member && isOrganizerRole(member.role) && member.dashboard_access);
   };
   app.get("/v1/trips/:id/telegram-identity-links", async (request, reply) => {
     const user = await requireUser(request, reply, deps);
@@ -2323,9 +2325,13 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     return telegramGroupRoute(reply, "GET /v1/trips/:id/telegram-identity-links", async () => {
       if (!(await identityLinkViewer(tripId, user.id))) return reply.code(404).send({ error: "NOT_FOUND" });
       if (!admitLogin(identityLinkAttempts, user.id, 30)) return reply.header("retry-after", "60").code(429).send({ error: "RATE_LIMITED" });
-      // A link whose traveller the site no longer lists does not outlive them (AC-19): cleaned when the roster is next read.
-      await reconcileSelfLinks(deps.db, tripId, await fetchTripRoster(deps, tripId)).catch(() => 0);
-      return { links: await listSelfLinks(deps.db, tripId) };
+      const switchOn = await featureEnabled(deps.db, tripId, IDENTITY_SWITCH, deps.emailAuthLog);
+      // A link whose traveller the site no longer lists does not outlive them (AC-19): cleaned when the roster is next read. With the
+      // switch off the trip site is not asked at all: this is then only the way back to links that already exist.
+      if (switchOn) await reconcileSelfLinks(deps.db, tripId, await fetchTripRoster(deps, tripId)).catch(() => 0);
+      const links = await listSelfLinks(deps.db, tripId);
+      if (!switchOn && links.length === 0) return reply.code(404).send({ error: "NOT_FOUND" });
+      return { links };
     });
   });
   app.delete("/v1/trips/:id/telegram-identity-links/:linkId", async (request, reply) => {

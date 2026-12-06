@@ -102,6 +102,11 @@ CREATE UNIQUE INDEX telegram_identity_prompts_open_idx
   WHERE state = 'open';
 CREATE UNIQUE INDEX telegram_identity_prompts_token_idx
   ON control_plane.telegram_identity_prompts (token_digest);
+-- A private text from a person (is there an open question to answer?) looks only at open prompts: a partial index that is EMPTY while
+-- the feature is off everywhere, so that read costs nothing until someone is actually asked.
+CREATE INDEX telegram_identity_prompts_open_user_idx
+  ON control_plane.telegram_identity_prompts (telegram_user_id)
+  WHERE state = 'open';
 -- The trigger's own read: has this person been asked lately, or blocked, on this trip.
 CREATE INDEX telegram_identity_prompts_person_idx
   ON control_plane.telegram_identity_prompts (trip_id, telegram_user_id, created_at DESC);

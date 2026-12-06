@@ -210,7 +210,7 @@ function createControlPlaneAuth({ app, db, tripDir, config, ready, jwtSecret }) 
   // later (age, needs, pin, telegram_id, google_*) cannot ride along. `telegramLinked` is whether a Telegram account is linked: the id
   // itself is never sent. `lastLoginAt` is when the person last signed in on this site, or null (existing users, until their next login).
   app.get('/api/internal/control-plane/participants', internal, (_req, res) => {
-    const users = db.prepare('SELECT username, name, name_en, family, telegram_id, last_login_at FROM users WHERE removed_at IS NULL').all();
+    const users = db.prepare('SELECT username, name, name_en, family, telegram_id, telegram_claim_id, last_login_at FROM users WHERE removed_at IS NULL').all();
     const byName = new Map(users.map(user => [user.username, user]));
     const organizerNames = organizers();
     const seen = new Set();
@@ -227,7 +227,7 @@ function createControlPlaneAuth({ app, db, tripDir, config, ready, jwtSecret }) 
         nameEn: typeof user.name_en === 'string' && user.name_en ? user.name_en : null,
         role: organizerNames.includes(user.username) ? 'organizer' : 'member',
         family: typeof user.family === 'string' && user.family ? user.family : null,
-        telegramLinked: Boolean(user.telegram_id),
+        telegramLinked: Boolean(user.telegram_id || user.telegram_claim_id),
         lastLoginAt: typeof user.last_login_at === 'string' && user.last_login_at ? user.last_login_at : null,
       });
     }
