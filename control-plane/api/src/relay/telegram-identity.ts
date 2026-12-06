@@ -59,27 +59,27 @@ type Lang = "en" | "he";
 const TEXT = {
   groupLine: {
     en: "To link your name on this trip, tap the button.",
-    he: "כדי לקשר את השם שלך בטיול, לחץ על הכפתור.",
+    he: "כדי לקשר את השם שלך בטיול, אפשר ללחוץ על הכפתור.",
   },
-  groupButton: { en: "Tell me who you are on this trip", he: "ספר לי מי אתה בטיול" },
-  question: { en: "Hi {first}. Who are you on {trip}?", he: "היי {first}. מי אתה ב{trip}?" },
-  suggestion: { en: "Hi {first}. Are you {name}?", he: "היי {first}. האם אתה {name}?" },
+  groupButton: { en: "Tell me who you are on this trip", he: "לבחור את השם שלי בטיול" },
+  question: { en: "Hi {first}. Who are you on {trip}?", he: "היי {first}. איזה שם ברשימת {trip} הוא שלך?" },
+  suggestion: { en: "Hi {first}. Are you {name}?", he: "היי {first}. {name} — זה השם שלך?" },
   thatsMe: { en: "That's me: {name}", he: "זה אני: {name}" },
   noneOfThese: { en: "Someone else, or none of these", he: "מישהו אחר, או אף אחד מאלה" },
   done: {
     en: "Done, you're {name}. Your photos and messages on this trip will carry your name.",
-    he: "מוכן, אתה {name}. התמונות וההודעות שלך בטיול יופיעו בשמך.",
+    he: "בוצע, השם שלך בטיול הוא {name}. התמונות וההודעות שלך בטיול יופיעו בשמך.",
   },
   askOrganizer: {
     en: "I can only link people on this trip's list. Ask the organizer to add you, then write here again.",
-    he: "אני יכול לקשר רק אנשים מרשימת הטיול. בקש מהמארגן להוסיף אותך, ואז כתוב כאן שוב.",
+    he: "אפשר לקשר רק שמות מרשימת הטיול. כדאי לבקש מהמארגן להוסיף את השם, ואז לכתוב כאן שוב.",
   },
   notYours: { en: "This question is for someone else.", he: "השאלה הזאת מיועדת למישהו אחר." },
-  expired: { en: "This question has expired. Write in the trip's group again in a while and I'll ask afresh.", he: "פג תוקף השאלה. כתוב שוב בקבוצת הטיול בעוד זמן מה ואשאל מחדש." },
-  cantCheck: { en: "Can't check right now, try again in a minute.", he: "אי אפשר לבדוק כרגע, נסה שוב בעוד דקה." },
+  expired: { en: "This question has expired. Write in the trip's group again in a while and I'll ask afresh.", he: "פג תוקף השאלה. אפשר לכתוב שוב בקבוצת הטיול בעוד זמן מה, ואשאל מחדש." },
+  cantCheck: { en: "Can't check right now, try again in a minute.", he: "אי אפשר לבדוק כרגע, כדאי לנסות שוב בעוד דקה." },
   notAvailable: { en: "That choice isn't available.", he: "הבחירה הזאת אינה זמינה." },
   taken: { en: "That name was just taken. Here is the updated list.", he: "השם הזה נתפס זה עתה. הנה הרשימה המעודכנת." },
-  noMatch: { en: "I couldn't match that to a name on the list. Pick one below, or tap \"none of these\".", he: "לא מצאתי התאמה לשם ברשימה. בחר מהרשימה, או לחץ על \"אף אחד מאלה\"." },
+  noMatch: { en: "I couldn't match that to a name on the list. Pick one below, or tap \"none of these\".", he: "לא מצאתי התאמה לשם ברשימה. אפשר לבחור מהרשימה, או ללחוץ על \"אף אחד מאלה\"." },
   unavailable: { en: "This isn't available right now.", he: "זה אינו זמין כרגע." },
 } as const;
 
