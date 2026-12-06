@@ -898,7 +898,7 @@ async function prepareGroupJudge(
   return async () => {
     // The platform rides along only for WhatsApp, so a Telegram judge input is what it always was.
     const judged = await judge.judge({
-      chatId, text, assistantNames: route.assistantNames, language,
+      chatId, text, assistantNames: route.assistantNames, language, tripId: route.tripId,
       ...(platformWording === "whatsapp" || platformWording === "web" ? { platform: platformWording } : {}),
     });
     log(structuredLog("info", "trip_bot.group_judged", {

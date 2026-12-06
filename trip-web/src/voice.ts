@@ -291,6 +291,12 @@ type DictationOptions = {
   setText: (text: string) => void;
   /** A send was pressed while listening: called with what was heard, once listening has stopped. */
   onSend: (text: string) => void;
+  /**
+   * The trip's `web_chat_dictation` switch. Only `false` turns dictation off: the browser's recognition is then never looked up, so it
+   * is `supported: false`, no `start` can open a session and no microphone permission can be asked. Left out, it means on (the
+   * hook's own tests); the chat dock always passes it, from the switch, and a missing switch there is `false`.
+   */
+  enabled?: boolean;
 };
 
 const errorName = (problem: unknown) => (problem && typeof problem === "object" && "name" in problem ? String((problem as { name: unknown }).name) : "error");
@@ -313,8 +319,9 @@ const errorName = (problem: unknown) => (problem && typeof problem === "object" 
  * (`notice`, not `error`), keeps what was heard and says to tap the microphone again. A page that goes to the background stops it.
  */
 export function useDictation(options: DictationOptions) {
-  const [supported] = useState(() => recognitionCtor() !== null);
-  const [blocked] = useState<Unavailable | null>(() => (recognitionCtor() !== null && isIosStandalone() ? "ios-standalone" : null));
+  const enabled = options.enabled !== false;
+  const supported = useMemo(() => enabled && recognitionCtor() !== null, [enabled]);
+  const blocked = useMemo<Unavailable | null>(() => (enabled && recognitionCtor() !== null && isIosStandalone() ? "ios-standalone" : null), [enabled]);
   const [phase, setPhase] = useState<Phase>("idle");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");

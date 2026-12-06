@@ -32,6 +32,7 @@ import {
 } from "./owner-auth.js";
 import { getAccount, listAccounts, listTrips, pageOf } from "./owner-queries.js";
 import { parseUsageQuery, usageReport } from "./owner-usage-queries.js";
+import { USAGE_CSV_MAX_GROUPS, usageCsv, usageCsvFilename } from "./owner-usage-csv.js";
 import { findPrice, insertPrice, listPrices, parsePriceInput } from "./usage-ledger.js";
 import { registerAnnouncementRoutes, type AnnouncementDeps } from "./announcement-routes.js";
 import { registerNewsUnsubscribeRoutes } from "./news-unsubscribe-routes.js";
@@ -293,6 +294,26 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
       if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
       await auditRead(who, "owner.read.usage", `usage_by_${parsed.query.by}`);
       return usageReport(deps.db, parsed.query);
+    });
+
+    // The same report as a file (AC-8: what the page's Download button does is an API action too). `read` scope, the same query
+    // checks, the same audit action as the JSON read (its target says `usage_csv_by_<group>`). A `limit` in the query is ignored: a
+    // file is never cut at the page's row limit, and one too long for a file is refused (413), not shortened.
+    scope.get("/v1/owner/usage.csv", async (request, reply) => {
+      const who = await guard(request, reply, "read", false);
+      if (!who) return reply;
+      const raw = { ...((request.query ?? {}) as Record<string, unknown>) };
+      delete raw.limit;
+      const parsed = parseUsageQuery(raw, new Date(now()));
+      if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+      await auditRead(who, "owner.read.usage", `usage_csv_by_${parsed.query.by}`);
+      const report = await usageReport(deps.db, { ...parsed.query, limit: USAGE_CSV_MAX_GROUPS });
+      if (report.truncated) return reply.code(413).send({ error: "TOO_MANY_GROUPS" });
+      return reply
+        .header("content-type", "text/csv; charset=utf-8")
+        .header("content-disposition", `attachment; filename="${usageCsvFilename(report)}"`)
+        .header("x-content-type-options", "nosniff")
+        .send(usageCsv(report));
     });
 
     scope.get("/v1/owner/prices", async (request, reply) => {

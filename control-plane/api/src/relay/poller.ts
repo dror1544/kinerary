@@ -222,6 +222,7 @@ import { toWireEvent, type TelegramUpdate } from "./normalize.js";
 import { isOurOpenTripMessage, type OpenTripMessage } from "./open-trip.js";
 import { agentTextIsInLanguage } from "./internal-leak.js";
 import type { WireMessageEvent } from "./protocol.js";
+import { interviewSessionIdentity } from "../interview-usage.js";
 import { isPermanentRefusal, type SendResult, type TelegramClient } from "./telegram-api.js";
 
 /** Just the part of RelayConnector this needs, so tests need no socket. */
@@ -682,6 +683,7 @@ export async function applyDecision(
           language: session.view.language,
           onScreen: question.id,
           tripId: session.view.tripId,
+          ...(await interviewSessionIdentity(deps.db, session.view.sessionId)),
         });
         if (!reviewed.ok) {
           await deps.telegram.sendMessage({
@@ -3739,6 +3741,8 @@ async function runInterpretPath(
       messageIds,
       // For the owner's cost ledger only: which trip this reading is for.
       ...(session.ok ? { tripId: session.view.tripId } : {}),
+      // The interview session names its own person (intake_sessions.user_id); a failed lookup leaves the call unattributed.
+      ...(await interviewSessionIdentity(deps.db, burst.sessionId)),
       heldLists: held,
       // A change waits for their yes or no: the reader is told what it would do, so "no, it stays 17 May" - which
       // restates the HELD value and so changes nothing against it - comes back as the operation that cancels it (#666).
@@ -4677,6 +4681,8 @@ export async function foldItineraryFromDocument(
       })),
       travelers,
       documentText,
+      // For the owner's cost ledger only: the trip and the person this interview session names (null when the lookup fails).
+      attribution: await interviewSessionIdentity(deps.db, burst.sessionId),
     // The relay's own runner, so a super admin's override for the day-by-day
     // task applies here too. Left to its default this would build a runner
     // from the environment and silently ignore the override.

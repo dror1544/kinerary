@@ -22,7 +22,7 @@ import { destinationInfoSearchConfigured, refreshStaleDestinationInfo } from "./
 import { venueLinkSearchConfigured } from "./itinerary-extract.js";
 import { resolvePendingVenueLinks } from "./venue-links.js";
 import { modelRunnerFromEnv } from "./model-runner.js";
-import { usageLedgerFromEnv, withUsageLedger } from "./usage-ledger.js";
+import { databaseUsageLedger, setProcessUsageLedger, usageLedgerFromEnv, withUsageLedger } from "./usage-ledger.js";
 import { runPendingPlanReviews } from "./plan-review-store.js";
 import { structuredLog } from "./redaction.js";
 import { resolveSecretRef } from "./secrets.js";
@@ -102,12 +102,20 @@ if (profile.signup) {
 // from the signup block; a separate interview block would only be needed if the
 // TTL ever needs independent tuning.
 let interview: InterviewDependencies | undefined;
+// The owner's cost ledger for this process (usage-ledger.ts), built once: plan review and the interview sidecar's reports write to
+// it, and the Hermes one-shots (venue-link, consular, destination-info searches) the API runs itself record through it. Off unless
+// USAGE_LEDGER_ENABLED=1, and it says which, once.
+const usageLedger = usageLedgerFromEnv(process.env, pool, (line) => process.stderr.write(`${line}\n`), "api");
+setProcessUsageLedger(usageLedger);
 if (profile.signup) {
   interview = {
     db: pool,
     config: {
       enrollmentTtlSeconds: profile.signup.enrollment_ttl_seconds ?? 86400,
     },
+    // The sidecar's reports go through a queue of their own, one write at a time and 20 waiting (interview-usage.ts): a token holder
+    // who floods the route can lose their own rows, never plan review's or the relay's.
+    ...(usageLedger ? { usageLedger: databaseUsageLedger(pool, (line) => process.stderr.write(`${line}\n`), { concurrency: 1, maxPending: 20 }) } : {}),
   };
 }
 
@@ -658,8 +666,7 @@ if (destinationInfoSearchConfigured()) {
   const PLAN_REVIEW_POLL_INTERVAL_MS = 5 * 60_000;
   // The owner's cost ledger (usage-ledger.ts): plan review is the API process's one model call. Off unless USAGE_LEDGER_ENABLED=1.
   const planReviewRunner = modelRunnerFromEnv();
-  const planReviewLedger = usageLedgerFromEnv(process.env, pool, (line) => process.stderr.write(`${line}\n`), "api");
-  const recordedPlanReviewRunner = planReviewRunner ? withUsageLedger(planReviewRunner, planReviewLedger) : undefined;
+  const recordedPlanReviewRunner = planReviewRunner ? withUsageLedger(planReviewRunner, usageLedger) : undefined;
   const timer = setInterval(() => {
     if (reviewing) return;
     reviewing = true;

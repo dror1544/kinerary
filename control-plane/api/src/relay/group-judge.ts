@@ -220,7 +220,11 @@ export interface GroupJudge {
    * group_judge ...` can switch it on, or to another model, while the relay runs.
    */
   model(): string | null;
-  judge(input: JudgePromptInput & { chatId: string }): Promise<JudgeOutcome>;
+  /**
+   * `tripId` is for the owner's cost ledger only (never in the prompt): which trip's group message this is. The sender is NOT named:
+   * a group message's author is not a resolved account at this point, and a guess would charge the wrong person.
+   */
+  judge(input: JudgePromptInput & { chatId: string; tripId?: string }): Promise<JudgeOutcome>;
 }
 
 export interface GroupJudgeOptions {
@@ -450,6 +454,7 @@ export function createGroupJudge(options: GroupJudgeOptions): GroupJudge {
           parse: parseJudgeVerdict,
           schema: JUDGE_VERDICT_SCHEMA,
           timeoutMs,
+          ...(input.tripId ? { attribution: { tripId: input.tripId } } : {}),
         });
         const result = await Promise.race([run, hardStop]);
         if (result === "timeout") {

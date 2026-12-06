@@ -147,7 +147,7 @@ describe("owner dashboard S2: usage ledger", { skip: skip ? "no CONTROL_PLANE_TE
         assert.doesNotMatch(row, /MARKER|Maya|972500|ABC123/);
       }
       const columns = (await pool.query("SELECT column_name FROM information_schema.columns WHERE table_schema='control_plane' AND table_name='model_usage_events' ORDER BY 1")).rows.map((r) => r.column_name);
-      assert.deepEqual(columns, ["cached_tokens", "id", "input_tokens", "latency_ms", "model", "occurred_at", "outcome", "output_tokens", "provider", "service", "source_key", "total_tokens", "trip_id", "used_fallback", "user_id"]);
+      assert.deepEqual(columns, ["cached_tokens", "calls", "id", "input_tokens", "latency_ms", "model", "occurred_at", "outcome", "output_tokens", "provider", "service", "source_key", "total_tokens", "trip_id", "used_fallback", "user_id"]);
       assert.deepEqual((await pool.query("SELECT outcome FROM control_plane.model_usage_events ORDER BY outcome")).rows.map((r) => r.outcome), ["bad_output", "ok"]);
     });
 

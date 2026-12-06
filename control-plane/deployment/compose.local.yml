@@ -192,6 +192,10 @@ services:
       # above (not companion PROVISIONING) to see the host at all.
       GATEWAY_RECONCILE_MODE: ${GATEWAY_RECONCILE_MODE:-}
       GATEWAY_RECONCILE_MINUTES: ${GATEWAY_RECONCILE_MINUTES:-}
+      # Owner dashboard S2b: the companions' Hermes token counters, read into the usage ledger every COMPANION_USAGE_MINUTES (default 5).
+      # Needs USAGE_LEDGER_ENABLED=1 (exactly) and the companion SSH settings above; the worker says at startup which one is missing.
+      USAGE_LEDGER_ENABLED: ${USAGE_LEDGER_ENABLED:-}
+      COMPANION_USAGE_MINUTES: ${COMPANION_USAGE_MINUTES:-}
       # ShellDeployAdapter's REPO_ROOT (site/server/shared come from here) —
       # deploy.sh's own default is a host macOS path that doesn't exist
       # inside this container, so this must be set (to /repo) whenever

@@ -27,6 +27,7 @@ import { execFile } from "node:child_process";
 // exactly this salvage. A fourth copy was the alternative.
 export { firstJsonObject } from "./model-runner.js";
 import { hermesChildEnv } from "./model-runner.js";
+import { recordHermesCall } from "./usage-ledger.js";
 
 const HERMES_BIN = process.env.HERMES_BIN || "hermes";
 
@@ -67,7 +68,12 @@ export type HermesSearchArgs = {
  * because a provider throttle notice often arrives as model text on stdout
  * rather than on stderr.
  */
-export function runHermesWebSearch({ profile, prompt, timeoutMs }: HermesSearchArgs): Promise<string> {
+export function runHermesWebSearch(args: HermesSearchArgs): Promise<string> {
+  // A web search is enrichment: recorded as a call (service, latency, outcome), no token counts, so its cost reads as unknown.
+  return recordHermesCall("enrichment", () => runHermesWebSearchUnrecorded(args));
+}
+
+function runHermesWebSearchUnrecorded({ profile, prompt, timeoutMs }: HermesSearchArgs): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
       HERMES_BIN,

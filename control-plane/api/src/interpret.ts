@@ -27,7 +27,7 @@ import {
   type IntakeQuestion,
   type AnswerStore,
 } from "./interview.js";
-import { addUsage, type ModelUsage, type RunnerFailure, type StructuredModelRunner } from "./model-runner.js";
+import { addUsage, attributionFor, type ModelUsage, type RunnerFailure, type StructuredModelRunner } from "./model-runner.js";
 import { resolveTypedOption } from "./choice-aliases.js";
 import { parseOps, type HeldItem, type Op } from "./typed-changes.js";
 import {
@@ -2230,6 +2230,8 @@ export async function extractIntakeFromDocument(
     today?: Date;
     /** For the owner's cost ledger only (never in a prompt). */
     tripId?: string;
+    /** The interview's own person, resolved by the caller from the session; never guessed. For the cost ledger only. */
+    userId?: string;
   },
 ): Promise<InterpretResult> {
   const once = () => runner.run<InterpretPayload>({
@@ -2238,7 +2240,7 @@ export async function extractIntakeFromDocument(
     schema: INTERPRET_OUTPUT_SCHEMA,
     parse: (raw) => parseInterpretPayload(raw, []),
     ...(args.timeoutMs ? { timeoutMs: args.timeoutMs } : {}),
-    ...(args.tripId ? { attribution: { tripId: args.tripId } } : {}),
+    ...attributionFor(args),
   });
 
   let result = await once();
@@ -2275,6 +2277,8 @@ export interface InterpretBurstArgs extends BuildInterpretPromptArgs {
   messageIds?: readonly string[];
   /** For the owner's cost ledger only (never in a prompt). */
   tripId?: string;
+  /** The interview's own person, resolved by the caller from the session; never guessed. For the cost ledger only. */
+  userId?: string;
 }
 
 /** One-shot. Failure is a value; the caller falls back to its own copy. */
@@ -2288,7 +2292,7 @@ export async function interpretBurst(
     prompt: buildInterpretPrompt(args),
     schema: INTERPRET_OUTPUT_SCHEMA,
     parse: (raw) => parseInterpretPayload(raw, messageIds),
-    ...(args.tripId ? { attribution: { tripId: args.tripId } } : {}),
+    ...attributionFor(args),
   });
   if (!result.ok) return { ok: false, reason: result.reason, detail: result.detail, attempts: result.attempts, ms: result.ms };
   return { ok: true, payload: result.value, attempts: result.attempts, ms: result.ms };
@@ -2460,14 +2464,14 @@ export function buildBoundaryPrompt(args: BuildBoundaryPromptArgs): string {
  */
 export async function readBoundaryReply(
   runner: StructuredModelRunner,
-  args: BuildBoundaryPromptArgs & { tripId?: string },
+  args: BuildBoundaryPromptArgs & { tripId?: string; userId?: string },
 ): Promise<BoundaryResult> {
   const result = await runner.run<BoundaryReading>({
     task: INTERPRET_TASK,
     prompt: buildBoundaryPrompt(args),
     schema: BOUNDARY_OUTPUT_SCHEMA,
     parse: parseBoundaryReading,
-    ...(args.tripId ? { attribution: { tripId: args.tripId } } : {}),
+    ...attributionFor(args),
   });
   if (!result.ok) {
     return { ok: false, reason: result.reason, detail: result.detail, attempts: result.attempts, ms: result.ms };

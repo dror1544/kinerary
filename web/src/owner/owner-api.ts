@@ -56,6 +56,14 @@ export interface OwnerUsageReport {
 }
 export interface OwnerPrice { provider: string; model: string; effectiveFrom: string; inputUsdPerMillion: string; outputUsdPerMillion: string; setBy: string }
 
+export interface OwnerUsageQuery { by: OwnerUsageGroup; from: string; to: string; trip?: string | null; user?: string | null }
+function usageQuery(input: OwnerUsageQuery): string {
+  const query = new URLSearchParams({ by: input.by, from: input.from, to: input.to });
+  if (input.trip) query.set("trip", input.trip);
+  if (input.user) query.set("user", input.user);
+  return query.toString();
+}
+
 export const ownerApi = {
   session: () => call<{ owner: OwnerIdentity; via: string }>("GET", "/v1/owner/session"),
   login: (input: { username: string; password: string; code?: string; recoveryCode?: string }) => call<{ owner: OwnerIdentity }>("POST", "/v1/owner/auth/login", input),
@@ -65,12 +73,9 @@ export const ownerApi = {
   accounts: () => call<{ accounts: OwnerAccountSummary[] }>("GET", "/v1/owner/accounts?limit=500"),
   account: (id: string) => call<OwnerAccountSummary & { trips: OwnerAccountTrip[] }>("GET", `/v1/owner/accounts/${encodeURIComponent(id)}`),
   trips: () => call<{ trips: OwnerTripSummary[] }>("GET", "/v1/owner/trips?limit=500"),
-  usage: (input: { by: OwnerUsageGroup; from: string; to: string; trip?: string | null; user?: string | null }) => {
-    const query = new URLSearchParams({ by: input.by, from: input.from, to: input.to });
-    if (input.trip) query.set("trip", input.trip);
-    if (input.user) query.set("user", input.user);
-    return call<OwnerUsageReport>("GET", `/v1/owner/usage?${query.toString()}`);
-  },
+  usage: (input: OwnerUsageQuery) => call<OwnerUsageReport>("GET", `/v1/owner/usage?${usageQuery(input)}`),
+  /** The same slice as a spreadsheet file (`GET /v1/owner/usage.csv`): a link for the browser to follow with its session cookie, not a fetch. */
+  usageCsvUrl: (input: OwnerUsageQuery) => `/v1/owner/usage.csv?${usageQuery(input)}`,
   prices: () => call<{ prices: OwnerPrice[] }>("GET", "/v1/owner/prices"),
   /** Adds a dated price (dollars per million tokens, as decimal strings). Never changes an earlier one; `from` empty means now. */
   setPrice: (input: { provider: string; model: string; input: string; output: string; from?: string }) =>

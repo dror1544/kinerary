@@ -172,6 +172,39 @@ describe("the owner dashboard pages", () => {
     expect(calls.every((call) => call.method === "GET")).toBe(true);
   });
 
+  it("cost: Download CSV is a link to the same slice (AC-8: the page's action is an API action), follows the tab, the dates and a narrowed trip, and is never a fetch", async () => {
+    const measures = { okCalls: 0, fallbackCalls: 0, totalTokens: 0, noTokenCalls: 0 };
+    const report = (by: string) => ({
+      by, range: { from: "2026-12-01", to: "2026-12-04" }, filters: { trip: null, user: null, service: null }, truncated: false, unpricedModels: [], firstRecordedAt: "2026-12-01T10:00:00Z",
+      totals: { ...measures, calls: 1, inputTokens: 1, outputTokens: 1, costUsd: "0.5", unpricedCalls: 0 },
+      rows: [{ ...measures, key: by === "trip" ? "trip_abcdefgh1" : "relay.judge", label: by === "trip" ? "alsace-2026" : null, calls: 1, inputTokens: 1, outputTokens: 1, costUsd: "0.5", unpricedCalls: 0 }],
+    });
+    const calls = stub((_m, url) => {
+      if (url === "/v1/owner/session") return json(SESSION);
+      if (url.startsWith("/v1/owner/usage?")) return json(report(new URL(url, "https://x.test").searchParams.get("by") ?? "service"));
+      if (url === "/v1/owner/prices") return json({ prices: [] });
+      return json({}, 404);
+    });
+    renderAt("/owner/cost");
+    await screen.findByLabelText("Totals");
+    const link = () => screen.getByRole("link", { name: "Download CSV" }) as HTMLAnchorElement;
+    const params = () => new URL(link().getAttribute("href")!, "https://x.test");
+    expect(params().pathname).toBe("/v1/owner/usage.csv");
+    expect(params().searchParams.get("by")).toBe("service");
+    expect(params().searchParams.get("from")).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(params().searchParams.get("trip")).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "By trip" }));
+    await waitFor(() => expect(params().searchParams.get("by")).toBe("trip"));
+    fireEvent.click(await screen.findByRole("button", { name: "alsace-2026" }));
+    await waitFor(() => expect(params().searchParams.get("trip")).toBe("trip_abcdefgh1"));
+    expect(params().searchParams.get("by")).toBe("service");
+    expect(link()).toHaveAttribute("download");
+    expect(screen.getByText(/An unpriced cost is left empty, not 0/)).toBeInTheDocument();
+    // Following a link is the browser's: the page itself never fetched the file, and every request it made is a read.
+    expect(calls.some((call) => call.url.includes("usage.csv"))).toBe(false);
+    expect(calls.every((call) => call.method === "GET")).toBe(true);
+  });
+
   it("cost: the price form posts a dated price with the CSRF header, then reloads the list and the report; a refusal is shown in words", async () => {
     document.cookie = "kit_owner_csrf=csrf-price; Path=/";
     let prices: Array<Record<string, unknown>> = [];
