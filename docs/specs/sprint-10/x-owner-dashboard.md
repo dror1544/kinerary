@@ -13,7 +13,7 @@ one-off queries. This page and its API make the running service legible and stee
    the trip's changes (plan, bookings, members, switches) as a timeline; the companion's helpfulness score.
 2. **Model control.** One settings page that says which model serves which part: companion (per trip, with fallbacks),
    relay tasks (interpret, extract, vision, judge, each with a fallback), interview, enrichment, and anything added
-   later. It replaces editing `vm.env` and Hermes profiles by hand. Modelled on BHMF-CRM's settings:
+   later. It replaces editing `vm.env` and Hermes profiles by hand. Modelled on the owner's other product's settings pages:
    `apps/web/src/components/settings/AiProvidersSettings.tsx` (per task, an ordered list of provider slots, each with
    a model, a "+ fallback" button, and a provider table with capability badges Tools, JSON, Stream, Web, Files and the
    tasks each provider serves) and `UsageSettings.tsx` (group-by tabs, a period picker, totals for calls, tokens in
@@ -183,4 +183,4 @@ many people at once, and nothing records who agreed to hear from us.
 3. Limits come from owner-defined strategy profiles (for example Free and Paid) that are applied to users. Each profile
    says what happens at a limit.
 4. The helpfulness review may read text but shares insights only, with examples described by role, never by person.
-5. The settings and usage pages follow BHMF-CRM's `AiProvidersSettings` and `UsageSettings`.
+5. The settings and usage pages follow the owner's other product's AI providers and usage settings pages. Cost is what the provider reports, with a dated price table only as the fallback (decided 2026-12-06).
