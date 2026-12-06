@@ -51,5 +51,11 @@
         ]
       }
     ]
+  },
+  "permissions": {
+    "deny": [
+      "Skill(anthropic-skills:smart-home-expert)",
+      "Skill(anthropic-skills:micha-investing)"
+    ]
   }
 }
