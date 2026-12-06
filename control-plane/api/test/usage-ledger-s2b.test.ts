@@ -92,6 +92,7 @@ describe("recordHermesCall: the one-shots that print no token counts", () => {
 
   test("the boot line names what a total still leaves out", () => {
     assert.ok(UNWIRED_SOURCES.some((s) => /hermes one-shot/.test(s) && /unknown/.test(s)));
+    assert.ok(UNWIRED_SOURCES.some((s) => /interview/.test(s) && /without the cost/.test(s)), "the interview service's missing cost is said at boot");
   });
 });
 
@@ -230,20 +231,20 @@ describe("the CSV's cells", () => {
   });
 
   test("a whole report: a header, one row per group with an unpriced cost EMPTY, a TOTAL row, CRLF, and a name built from the parsed query", () => {
-    const m = { calls: 2, okCalls: 2, fallbackCalls: 0, inputTokens: 10, outputTokens: 5, totalTokens: 0, noTokenCalls: 0, costUsd: "1.5", unpricedCalls: 0 };
+    const m = { calls: 2, okCalls: 2, fallbackCalls: 0, inputTokens: 10, outputTokens: 5, totalTokens: 0, noTokenCalls: 0, costUsd: "1.5", costSource: "mixed" as const, reportedCalls: 1, estimatedCalls: 0, computedCalls: 1, unpricedCalls: 0 };
     const report: UsageReport = {
       by: "trip", range: { from: "2026-12-01", to: "2026-12-05" }, filters: { trip: null, user: null, service: null },
-      totals: { ...m, calls: 3, unpricedCalls: 1 }, truncated: false, unpricedModels: [], firstRecordedAt: null,
+      totals: { ...m, calls: 3, reportedCalls: 1, computedCalls: 1, unpricedCalls: 1 }, truncated: false, unpricedModels: [], firstRecordedAt: null,
       rows: [
         { key: "trip_abcdefgh1", label: "alsace", ...m },
-        { key: null, label: null, ...m, calls: 1, costUsd: null, unpricedCalls: 1 },
+        { key: null, label: null, ...m, calls: 1, costUsd: null, costSource: null, reportedCalls: 0, computedCalls: 0, unpricedCalls: 1 },
       ],
     };
     assert.equal(usageCsv(report), [
-      "trip,label,calls,ok_calls,fallback_calls,input_tokens,output_tokens,total_tokens,no_token_calls,cost_usd,unpriced_calls",
-      "trip_abcdefgh1,alsace,2,2,0,10,5,0,0,1.5,0",
-      ",(unattributed),1,2,0,10,5,0,0,,1",
-      "TOTAL,,3,2,0,10,5,0,0,1.5,1",
+      "trip,label,calls,ok_calls,fallback_calls,input_tokens,output_tokens,total_tokens,no_token_calls,cost_usd,cost_source,reported_calls,estimated_calls,computed_calls,unpriced_calls",
+      "trip_abcdefgh1,alsace,2,2,0,10,5,0,0,1.5,mixed,1,0,1,0",
+      ",(unattributed),1,2,0,10,5,0,0,,,0,0,0,1",
+      "TOTAL,,3,2,0,10,5,0,0,1.5,mixed,1,0,1,1",
       "",
     ].join("\r\n"));
     assert.equal(usageCsvFilename(report), "kinerary-cost-by-trip-2026-12-01_to_2026-12-05.csv");

@@ -5,7 +5,7 @@ import kineraryLogo from "../assets/brand/logo.svg";
 import NotFoundPage from "../pages/NotFoundPage";
 import {
   describeOwnerError, OwnerApiError, ownerApi,
-  type OwnerAccountSummary, type OwnerKey, type OwnerTripSummary, type OwnerUsageGroup, type OwnerUsageMeasures,
+  type OwnerAccountSummary, type OwnerKey, type OwnerTripSummary, type OwnerCostSource, type OwnerUsageGroup, type OwnerUsageMeasures,
 } from "./owner-api";
 import { QrCode } from "./QrCode";
 import AnnouncementsPage from "./AnnouncementsPage";
@@ -345,9 +345,35 @@ function money(cost: string | null): string {
   return `${sign === "-" && scaled !== 0n ? "-" : ""}$${integer}.${decimals}`;
 }
 
-function costCell(measures: Pick<OwnerUsageMeasures, "costUsd" | "unpricedCalls">) {
+const SOURCE_WORDS: Record<OwnerCostSource, { short: string; long: string }> = {
+  reported: { short: "reported", long: "the providers reported this cost on the calls" },
+  estimated: { short: "estimated", long: "an estimate, not money a provider billed: a companion's own, or what the Claude CLI says the call would cost at API prices" },
+  computed: { short: "from prices", long: "worked out from the price table below, because the provider reported no cost" },
+  mixed: { short: "mixed", long: "some calls reported a cost, and others are estimated or priced from the table below" },
+};
+
+/** The cost, then where it comes from, then how many calls it leaves out. Unknown is the word, never $0. */
+function costCell(measures: Pick<OwnerUsageMeasures, "costUsd" | "unpricedCalls" | "costSource">) {
   if (measures.costUsd === null) return <>unknown</>;
-  return <>{money(measures.costUsd)}{measures.unpricedCalls > 0 ? <span className="subtle"> + {measures.unpricedCalls} not priced</span> : null}</>;
+  const source = measures.costSource ? SOURCE_WORDS[measures.costSource] : null;
+  return (
+    <>
+      {money(measures.costUsd)}
+      {source ? <span className="subtle" title={source.long}> {source.short}</span> : null}
+      {measures.unpricedCalls > 0 ? <span className="subtle"> + {measures.unpricedCalls} unknown</span> : null}
+    </>
+  );
+}
+
+/** One sentence for the totals: how many calls each kind of cost covers, so a total is never read as more certain than it is. */
+function costBreakdown(totals: OwnerUsageMeasures): string | null {
+  const parts = [
+    totals.reportedCalls ? `${totals.reportedCalls} reported by the provider` : null,
+    totals.estimatedCalls ? `${totals.estimatedCalls} estimated` : null,
+    totals.computedCalls ? `${totals.computedCalls} worked out from the price table` : null,
+    totals.unpricedCalls ? `${totals.unpricedCalls} unknown` : null,
+  ].filter((part): part is string => part !== null);
+  return parts.length === 0 ? null : `Of ${totals.calls} calls: ${parts.join(", ")}.`;
 }
 
 function CostPage() {
@@ -379,7 +405,7 @@ function CostPage() {
       </form>
       <p>
         <a className="text-button" href={ownerApi.usageCsvUrl({ by, from, to, trip: trip?.id ?? null, user: user?.id ?? null })} download>Download CSV</a>
-        <span className="subtle"> of this slice: one row per group, then a TOTAL row. An unpriced cost is left empty, not 0.</span>
+        <span className="subtle"> of this slice: one row per group, then a TOTAL row, with where each cost comes from. An unknown cost is left empty, not 0.</span>
       </p>
       {(trip || user) && (
         <p>
@@ -400,11 +426,12 @@ function CostPage() {
             <div><dt>Tokens out</dt><dd>{count(data.totals.outputTokens)}</dd></div>
             <div><dt>Cost</dt><dd>{costCell(data.totals)}</dd></div>
           </dl>
+          {costBreakdown(data.totals) && <p className="subtle">{costBreakdown(data.totals)}</p>}
           {data.totals.unpricedCalls > 0 && (
             <p className="subtle">
-              {data.totals.unpricedCalls} calls could not be priced (no price for their model at that time, or no token counts)
+              {data.totals.unpricedCalls} calls have no cost: the provider reported none, and there is no price for their model at that time (or no token counts)
               {data.unpricedModels.length > 0 && <>: {data.unpricedModels.map((m) => `${m.provider ?? "?"}/${m.model ?? "?"} (${m.calls})`).join(", ")}</>}.
-              Add a price below.
+              Add a price below if one applies.
             </p>
           )}
           {data.rows.length === 0 ? <p>No calls in this period.</p> : (
@@ -431,10 +458,14 @@ function CostPage() {
         </>
       )}
       <h2>Prices</h2>
-      <p className="subtle">Dollars per million tokens, dated: a change adds a row and never rewrites an earlier call.</p>
+      <p className="subtle">
+        The cost a provider reports on a call (OpenRouter and the Claude CLI do) is used as it is, and always wins. This table is only for
+        providers that report none (the Codex CLI, web searches): dollars per million tokens, dated. A change adds a row; it never rewrites an
+        earlier call, and it never changes a cost a provider reported.
+      </p>
       <PriceForm />
       <Loading query={prices} label="prices" />
-      {prices.data && (prices.data.prices.length === 0 ? <p>No prices set: every cost above is unknown.</p> : (
+      {prices.data && (prices.data.prices.length === 0 ? <p>No prices set: a call whose provider reported no cost is unknown.</p> : (
         <table>
           <thead><tr><th>Model</th><th>In</th><th>Out</th><th>From</th></tr></thead>
           <tbody>

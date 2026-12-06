@@ -12,6 +12,7 @@ import hashlib
 import logging
 import secrets
 import unittest
+from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -31,6 +32,11 @@ DB_URL = test_database_url()
 SKIP = not DB_URL
 NOW = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
 ON = {"USAGE_LEDGER_ENABLED": "1"}
+
+
+def fmt(cost: Any) -> str | None:
+    """A booked cost as six places: the column is a numeric, so only its value (not its trailing zeros) is the ledger's."""
+    return None if cost is None else f"{cost:.6f}"
 
 
 def rnd(n: int = 4) -> str:
@@ -65,6 +71,32 @@ class AdapterParsing(unittest.TestCase):
         self.assertIn('"since_epoch": 1763000000', sent)
         self.assertNotIn("/", sent, "the request carries names, never a path")
         self.assertEqual(run.call_args.args[0][-1], "user@host.invalid", "no remote command: the key's forced command decides")
+
+    def test_the_cost_words_are_read_when_the_host_sends_them_and_a_host_that_does_not_is_still_understood(self) -> None:
+        costed = ("USAGE aa-one " + key("a") + " 1764000000 7 1000 200 300 50 openrouter m 500000 700000\n"
+                  "USAGE aa-one " + key("b") + " 1764000001 2 40 5 0 0 - - - 309241\n"
+                  "USAGE aa-one " + key("c") + " 1764000002 2 40 5 0 0 - - - -\n")
+        adapter, run = self.run_with("PROFILE aa-one ok\n" + costed + "USAGE_END 3\n")
+        got = adapter.usage(["aa-one"], 0)
+        self.assertEqual([(s.actual_cost_micros, s.estimated_cost_micros) for s in got.series], [(500000, 700000), (None, 309241), (None, None)])
+        self.assertEqual([s.cost_words for s in got.series], [True, True, True], "a dash is still a word: the host knows about cost")
+        self.assertIn('"schema_version": 2', run.call_args.kwargs["input"], "the worker asks for the cost words")
+        adapter, _ = self.run_with("PROFILE aa-one ok\n" + self.GOOD_SERIES + "USAGE_END 2\n")
+        old = adapter.usage(["aa-one"], 0)
+        self.assertEqual([(s.actual_cost_micros, s.estimated_cost_micros) for s in old.series], [(None, None), (None, None)],
+                         "a host from before S2c answers the old line: no cost, and the sweep still reads its tokens")
+        self.assertEqual([s.cost_words for s in old.series], [False, False])
+
+    def test_a_cost_word_that_is_not_whole_millionths_under_a_million_dollars_is_an_error(self) -> None:
+        base = "PROFILE aa-one ok\nUSAGE aa-one " + key("a") + " 1 1 1 1 1 1 - - "
+        for label, words in {"a decimal": "0.5 -", "negative": "-5 -", "13 digits": "1000000000000 -", "text": "lots -", "one word only": "5",
+                             "three words": "5 6 7", "an exponent": "1e5 -"}.items():
+            with self.subTest(label):
+                adapter, _ = self.run_with(base + words + "\nUSAGE_END 1\n")
+                with self.assertRaises(GatewayHostError):
+                    adapter.usage(["aa-one"], 0)
+        adapter, _ = self.run_with(base + "999999999999 -\nUSAGE_END 1\n")
+        self.assertEqual(adapter.usage(["aa-one"], 0).series[0].actual_cost_micros, 999_999_999_999, "12 digits is the largest the host sends")
 
     def test_what_is_not_an_answer_is_an_error_not_a_shorter_list(self) -> None:
         series = self.GOOD_SERIES
@@ -151,8 +183,11 @@ class Switch(unittest.TestCase):
 # ── the sweep ─────────────────────────────────────────────────────────────────
 
 def series(profile: str, label: str, *, last_seen: datetime = NOW, calls: int = 1, i: int = 0, o: int = 0, cr: int = 0, cw: int = 0,
-           provider: str | None = "openrouter", model: str | None = "vendor/model-a") -> SeriesUsage:
-    return SeriesUsage(profile, key(f"{profile}:{label}"), int(last_seen.timestamp()), calls, i, o, cr, cw, provider, model)
+           provider: str | None = "openrouter", model: str | None = "vendor/model-a",
+           actual: int | None = None, estimated: int | None = None, words: bool | None = None) -> SeriesUsage:
+    """`actual` and `estimated` are the host's cost words: cumulative millionths of a dollar, or None for a dash."""
+    words = actual is not None or estimated is not None if words is None else words
+    return SeriesUsage(profile, key(f"{profile}:{label}"), int(last_seen.timestamp()), calls, i, o, cr, cw, provider, model, actual, estimated, words)
 
 
 @unittest.skipIf(SKIP, "CONTROL_PLANE_TEST_DATABASE_URL not set")
@@ -322,6 +357,216 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(set(by_model), {"vendor/model-a", "vendor/small", None})
         self.assertIsNone(by_model[None]["provider"])
 
+    # ── the cost Hermes keeps (slice S2c) ────────────────────────────────────
+
+    def cursor(self, item: SeriesUsage) -> dict[str, Any]:
+        return self.conn.execute("SELECT estimated_cost_micros, actual_cost_micros FROM control_plane.companion_usage_cursors WHERE series_key = %s",
+                                 (self.sk(item),)).fetchone()
+
+    def booked(self, trip_id: str) -> list[tuple[Any, Any, int]]:
+        return [(r["reported_cost_usd"], r["cost_source"], r["calls"]) for r in self.rows(trip_id)]
+
+    def test_a_new_series_books_its_estimate_whole_and_the_next_sweep_only_the_difference_and_the_rows_add_up_to_the_figure(self) -> None:
+        profile = self.profile()
+        trip_id = self.trip(profile)
+        self.only_this_profile(profile)
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=7, i=1000, o=200, estimated=309_241)))
+        first = self.sweep().run()
+        self.assertEqual((first["written"], first["costed"]), (1, 1))
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=10, i=1500, o=260, estimated=1_000_000, last_seen=NOW + timedelta(minutes=5))))
+        self.sweep(NOW + timedelta(minutes=6)).run()
+        got = self.booked(trip_id)
+        self.assertEqual([(fmt(c), s, n) for c, s, n in got], [("0.309241", "estimated", 7), ("0.690759", "estimated", 3)])
+        self.assertEqual(sum(c for c, _, _ in got), Decimal("1.000000"), "exactly the cumulative figure, no float in between")
+        self.assertEqual(self.cursor(series(profile, "main"))["estimated_cost_micros"], 1_000_000)
+
+    def test_a_billed_cost_is_reported_and_wins_over_the_estimate_for_the_same_stretch(self) -> None:
+        profile = self.profile()
+        trip_id = self.trip(profile)
+        self.only_this_profile(profile)
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=2, i=10, o=1, actual=500_000, estimated=700_000)))
+        self.sweep().run()
+        self.assertEqual([(fmt(c), s) for c, s, _ in self.booked(trip_id)], [("0.500000", "reported")])
+        c = self.cursor(series(profile, "main"))
+        self.assertEqual((c["actual_cost_micros"], c["estimated_cost_micros"]), (500_000, 700_000), "each figure has its own cursor")
+
+    def test_a_series_with_no_cost_words_books_null_never_zero_and_its_tokens_are_unchanged(self) -> None:
+        profile = self.profile()
+        trip_id = self.trip(profile)
+        self.only_this_profile(profile)
+        self.host.answers.append(self.answer(profile, series(profile, "sub", calls=4, i=100, o=10)))
+        self.sweep().run()
+        [row] = self.rows(trip_id)
+        self.assertEqual((row["reported_cost_usd"], row["cost_source"], row["input_tokens"], row["calls"]), (None, None, 100, 4))
+
+    def test_a_cost_that_went_down_is_a_bad_read_that_costs_only_the_cost_the_row_is_still_counted_and_the_cursor_keeps_the_higher_figure(self) -> None:
+        profile = self.profile()
+        trip_id = self.trip(profile)
+        self.only_this_profile(profile)
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=10, i=1000, o=100, estimated=2_000_000)))
+        self.sweep().run()
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=11, i=1100, o=110, estimated=1_000_000, last_seen=NOW + timedelta(minutes=1))))
+        low = self.sweep(NOW + timedelta(minutes=2)).run()
+        self.assertEqual((low["written"], low["stale"]), (1, 0), "Hermes resetting a cost must not stop its calls being counted")
+        self.assertEqual(self.cursor(series(profile, "main"))["estimated_cost_micros"], 2_000_000, "never lowered")
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=12, i=1200, o=120, estimated=2_500_000, last_seen=NOW + timedelta(minutes=3))))
+        self.sweep(NOW + timedelta(minutes=4)).run()
+        self.assertEqual([(fmt(c), n) for c, _, n in self.booked(trip_id)], [("2.000000", 10), (None, 1), ("0.500000", 1)])
+
+    def test_cost_moving_alone_is_not_a_stretch_it_waits_for_the_next_row_with_calls_so_no_row_key_is_reused(self) -> None:
+        profile = self.profile()
+        trip_id = self.trip(profile)
+        self.only_this_profile(profile)
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=5, i=500, o=50, estimated=1_000_000)))
+        self.sweep().run()
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=5, i=500, o=50, estimated=1_400_000)))
+        again = self.sweep().run()
+        self.assertEqual((again["written"], again["unchanged"]), (0, 1))
+        self.assertEqual(self.cursor(series(profile, "main"))["estimated_cost_micros"], 1_000_000, "the cursor did not move, so nothing is lost")
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=6, i=600, o=60, estimated=1_500_000, last_seen=NOW + timedelta(minutes=1))))
+        self.sweep(NOW + timedelta(minutes=2)).run()
+        self.assertEqual([(fmt(c), n) for c, _, n in self.booked(trip_id)], [("1.000000", 5), ("0.500000", 1)])
+
+    def test_a_series_from_before_S2c_gets_its_baseline_from_the_first_reading_and_the_history_is_not_booked_on_one_row(self) -> None:
+        profile = self.profile()
+        trip_id = self.trip(profile)
+        self.only_this_profile(profile)
+        old = series(profile, "main", calls=10, i=1000, o=100)
+        self.host.answers.append(self.answer(profile, old))
+        self.sweep().run()
+        self.assertEqual(self.cursor(old), {"estimated_cost_micros": None, "actual_cost_micros": None}, "written by a host that sent no cost words")
+        # The host is updated. Its first costed reading is 5 dollars for the whole session, and the series has moved by 2 calls.
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=12, i=1200, o=120, estimated=5_000_000, last_seen=NOW + timedelta(minutes=1))))
+        self.sweep(NOW + timedelta(minutes=2)).run()
+        self.assertEqual(self.booked(trip_id), [(None, None, 10), (None, None, 2)], "no cost for the history, and none invented for the stretch")
+        self.assertEqual(self.cursor(old)["estimated_cost_micros"], 5_000_000, "but the baseline is there")
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=13, i=1300, o=130, estimated=5_250_000, last_seen=NOW + timedelta(minutes=3))))
+        self.sweep(NOW + timedelta(minutes=4)).run()
+        self.assertEqual([(fmt(c), s) for c, s, _ in self.booked(trip_id)][-1], ("0.250000", "estimated"))
+
+    def test_a_baseline_fills_only_the_cursor_that_has_none_a_cost_that_moved_without_a_call_is_not_lost(self) -> None:
+        profile = self.profile()
+        trip_id = self.trip(profile)
+        self.only_this_profile(profile)
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=5, i=500, o=50, estimated=1_000_000)))
+        self.sweep().run()
+        self.assertEqual(self.cursor(series(profile, "main")), {"estimated_cost_micros": 1_000_000, "actual_cost_micros": None})
+        # No call moved; the estimate moved by 0.4 and the first billed figure appears.
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=5, i=500, o=50, estimated=1_400_000, actual=300_000)))
+        self.sweep().run()
+        self.assertEqual(self.cursor(series(profile, "main")), {"estimated_cost_micros": 1_000_000, "actual_cost_micros": 300_000},
+                         "the billed figure got its baseline; the estimate stayed, so the 0.4 is still to be booked")
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=6, i=600, o=60, estimated=1_500_000, actual=300_000, last_seen=NOW + timedelta(minutes=1))))
+        self.sweep(NOW + timedelta(minutes=2)).run()
+        self.assertEqual([(fmt(c), s) for c, s, _ in self.booked(trip_id)], [("1.000000", "estimated"), ("0.500000", "estimated")])
+
+    def test_a_host_that_sends_no_cost_words_is_said_once_not_every_sweep_and_the_return_is_said_too(self) -> None:
+        profile = self.profile()
+        self.trip(profile)
+        self.only_this_profile(profile)
+        sweep = self.sweep()
+        with self.assertLogs("control_plane_worker.companion_usage", level="INFO") as logs:
+            self.host.answers.append(self.answer(profile, series(profile, "main", calls=1, i=1, o=1)))
+            first = sweep.run()
+            self.host.answers.append(self.answer(profile, series(profile, "main", calls=2, i=2, o=2, last_seen=NOW + timedelta(minutes=1))))
+            sweep.run()
+            self.host.answers.append(self.answer(profile, series(profile, "main", calls=3, i=3, o=3, estimated=10, last_seen=NOW + timedelta(minutes=2))))
+            third = sweep.run()
+        said = [line for line in logs.output if "companion_usage.host_sends_" in line]
+        self.assertEqual(len(said), 2, said)
+        self.assertIn("WARNING", said[0])
+        self.assertIn("host_sends_no_cost", said[0])
+        self.assertIn("INFO", said[1])
+        self.assertIn("host_sends_cost", said[1])
+        self.assertEqual((first["host_sends_cost"], third["host_sends_cost"]), (False, True))
+
+    def test_a_series_that_has_not_moved_still_gets_its_baseline(self) -> None:
+        profile = self.profile()
+        self.trip(profile)
+        self.only_this_profile(profile)
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=10, i=1000, o=100)))
+        self.sweep().run()
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=10, i=1000, o=100, estimated=4_000_000)))
+        again = self.sweep().run()
+        self.assertEqual((again["written"], again["unchanged"]), (0, 1))
+        self.assertEqual(self.cursor(series(profile, "main"))["estimated_cost_micros"], 4_000_000)
+
+    def test_a_status_that_flips_to_no_reading_and_back_is_not_a_bad_read_and_books_the_gap_once(self) -> None:
+        profile = self.profile()
+        trip_id = self.trip(profile)
+        self.only_this_profile(profile)
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=2, i=20, o=2, estimated=1_000_000)))
+        self.sweep().run()
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=3, i=30, o=3, last_seen=NOW + timedelta(minutes=1))))   # a subscription for a while
+        self.assertEqual(self.sweep(NOW + timedelta(minutes=2)).run()["stale"], 0)
+        self.assertEqual(self.cursor(series(profile, "main"))["estimated_cost_micros"], 1_000_000, "the last true reading is kept")
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=4, i=40, o=4, estimated=1_300_000, last_seen=NOW + timedelta(minutes=3))))
+        self.sweep(NOW + timedelta(minutes=4)).run()
+        self.assertEqual([fmt(c) for c, _, _ in self.booked(trip_id)], ["1.000000", None, "0.300000"])
+
+    def test_a_row_written_while_the_cost_cursor_is_set_and_no_reading_comes_is_deferred_and_the_total_is_hermes_own_growth(self) -> None:
+        """A price row is in force. Sweep 2 has no cost reading; sweep 3 has one and books everything since the cursor, sweep 2's calls
+        included. Sweep 2's row must therefore carry NO cost of its own and say so (`deferred`), or the page would price it from the table
+        as well: Hermes grew by 0.06, the ledger by 0.069."""
+        profile = self.profile()
+        trip_id = self.trip(profile)
+        self.only_this_profile(profile)
+        self.conn.execute(
+            "INSERT INTO control_plane.model_prices (provider, model, effective_from, input_usd_per_million, output_usd_per_million, set_by) "
+            "VALUES ('claude', 'deferred-model', %s, 3, 15, 'test') ON CONFLICT DO NOTHING", (NOW - timedelta(days=30),))
+        try:
+            def sweep_with(minute: int, calls: int, estimated: int | None) -> None:
+                self.host.answers.append(self.answer(profile, series(
+                    profile, "main", calls=calls, i=calls * 1000, o=0, model="deferred-model", provider="claude", estimated=estimated,
+                    last_seen=NOW + timedelta(minutes=minute))))
+                self.sweep(NOW + timedelta(minutes=minute + 1)).run()
+            sweep_with(0, 5, 40_000)         # Hermes: 0.04
+            sweep_with(2, 6, None)           # no cost reading for the 6th call
+            sweep_with(4, 7, 100_000)        # Hermes: 0.10, so it grew by 0.06 since the cursor
+            rows = self.rows(trip_id)
+            self.assertEqual([(r["cost_source"], fmt(r["reported_cost_usd"]), r["calls"]) for r in rows],
+                             [("estimated", "0.040000", 5), ("deferred", None, 1), ("estimated", "0.060000", 1)])
+            self.assertEqual(sum(r["reported_cost_usd"] or 0 for r in rows), Decimal("0.100000"), "the ledger's costs add up to Hermes's own figure")
+            priced_by_table = [r for r in rows if r["reported_cost_usd"] is None and r["cost_source"] != "deferred"]
+            self.assertEqual(priced_by_table, [], "no row is left for the price table to price over a cost the next reading books")
+        finally:
+            self.conn.execute("DELETE FROM control_plane.model_prices WHERE model = 'deferred-model'")
+
+    def test_a_series_that_never_had_a_cost_reading_is_not_deferred_the_table_may_price_it(self) -> None:
+        profile = self.profile()
+        trip_id = self.trip(profile)
+        self.only_this_profile(profile)
+        self.host.answers.append(self.answer(profile, series(profile, "sub", calls=2, i=20, o=2)))
+        self.sweep().run()
+        self.host.answers.append(self.answer(profile, series(profile, "sub", calls=3, i=30, o=3, last_seen=NOW + timedelta(minutes=1))))
+        self.sweep(NOW + timedelta(minutes=2)).run()
+        self.assertEqual([(r["cost_source"], r["reported_cost_usd"]) for r in self.rows(trip_id)], [(None, None), (None, None)])
+
+    def test_a_cost_below_the_cursor_defers_its_row_too(self) -> None:
+        profile = self.profile()
+        trip_id = self.trip(profile)
+        self.only_this_profile(profile)
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=1, i=10, o=1, estimated=2_000_000)))
+        self.sweep().run()
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=2, i=20, o=2, estimated=1_000_000, last_seen=NOW + timedelta(minutes=1))))
+        self.sweep(NOW + timedelta(minutes=2)).run()
+        self.assertEqual([r["cost_source"] for r in self.rows(trip_id)], ["estimated", "deferred"])
+
+    def test_the_cost_in_the_ledger_is_what_the_provider_said_and_a_price_added_later_never_moves_it(self) -> None:
+        profile = self.profile()
+        trip_id = self.trip(profile)
+        self.only_this_profile(profile)
+        self.host.answers.append(self.answer(profile, series(profile, "main", calls=2, i=1_000_000, o=0, model="priced-model", provider="claude", estimated=123_456)))
+        self.sweep().run()
+        self.conn.execute(
+            "INSERT INTO control_plane.model_prices (provider, model, effective_from, input_usd_per_million, output_usd_per_million, set_by) "
+            "VALUES ('claude', 'priced-model', %s, 99, 99, 'test') ON CONFLICT DO NOTHING", (NOW - timedelta(days=30),))
+        try:
+            [row] = self.rows(trip_id)
+            self.assertEqual((fmt(row["reported_cost_usd"]), row["cost_source"]), ("0.123456", "estimated"), "the stored figure is the provider's, whatever a table says")
+        finally:
+            self.conn.execute("DELETE FROM control_plane.model_prices WHERE model = 'priced-model'")
+
     # ── profile to trip ──────────────────────────────────────────────────────
 
     def test_a_profile_naming_two_live_trips_is_booked_to_no_trip_and_a_retired_one_does_not_count(self) -> None:
@@ -383,11 +628,11 @@ class SweepTests(unittest.TestCase):
         real = CompanionUsageSweep._set_cursor
         seen: list[str] = []
 
-        def failing(conn: Any, key: str, item: SeriesUsage, exists: bool) -> None:
+        def failing(conn: Any, key: str, item: SeriesUsage, exists: bool, before: Any = None) -> None:
             seen.append(item.profile)
             if item.series == second.series:
                 raise RuntimeError("DB-MARKER connection string")
-            real(conn, key, item, exists)
+            real(conn, key, item, exists, before)
 
         self.host.answers.append(UsageRead({profile: "ok", other: "ok"}, [first, second, fine]))
         self.keys += [first.series, second.series, fine.series]
@@ -451,7 +696,8 @@ class SweepTests(unittest.TestCase):
         columns = {r["column_name"] for r in self.conn.execute(
             "SELECT column_name FROM information_schema.columns WHERE table_schema='control_plane' AND table_name='model_usage_events'").fetchall()}
         self.assertEqual(columns, {"id", "occurred_at", "trip_id", "user_id", "service", "provider", "model", "input_tokens", "output_tokens",
-                                   "cached_tokens", "total_tokens", "latency_ms", "outcome", "used_fallback", "source_key", "calls"})
+                                   "cached_tokens", "total_tokens", "latency_ms", "outcome", "used_fallback", "source_key", "calls",
+                                   "reported_cost_usd", "cost_source"})
 
     def test_the_interval_holds_and_the_advisory_lock_makes_a_second_sweep_stand_down(self) -> None:
         profile = self.profile()
