@@ -138,9 +138,9 @@ describe('the gallery, share links, uploads and trivia', () => {
       assert.match(page, new RegExp(`/photo/${photoA.id}/image\\?s=[0-9a-f]{64}`));
       assert.doesNotMatch(page, /\/api\/photos\/file\//);
       const picture = await get(`/photo/${photoA.id}/image?s=${new URL(sharePath(photoA), BASE).searchParams.get('s')}`);
-      // This stub is a PNG header and some text, not a picture the site can take the position out of: the public route withholds it
-      // rather than send it as stored (a readable picture is served: tests/photo-location-serving.test.js).
-      assert.equal(picture.status, 404, 'an unreadable picture is never served to the public as it is');
+      // Its uploader shares photo places (the default), so the public picture is served as stored, like it is to members (owner's
+      // decision 2026-12-06). A private member's unreadable picture is withheld: tests/photo-location-serving.test.js.
+      assert.equal(picture.status, 200, 'a sharer\'s picture is served to the public as stored');
       assert.equal((await get(`/photo/${photoA.id}/image?s=${'0'.repeat(64)}`)).status, 404);
       assert.equal((await get(`/photo/${photoA.id}/image`)).status, 404);
     });

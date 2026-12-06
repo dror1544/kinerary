@@ -3037,6 +3037,8 @@ async function sendStoredPhotoNow(res, { name, filePath, owner, viewer, audience
   if (audience === 'public') headers['Cache-Control'] = 'public, max-age=300';
   const active = ACTIVE_CONTENT_EXTENSIONS.has(path.extname(name).toLowerCase());
   if (active) headers['Content-Type'] = 'application/octet-stream';
+  // An active type (svg, html) is never a photo and never goes to the public, whatever its owner shares.
+  if (active && audience === 'public') return res.status(404).json({ error: 'not_found' });
   if (photoGate.decide({ owner, viewer, audience }) === 'original') return res.sendFile(filePath, { headers, cacheControl: false });
   const stored = fs.readFileSync(filePath);
   // A file no row names that is not a picture by its own bytes (a leftover of the days before uploads were filtered) has no position to
@@ -3700,16 +3702,17 @@ app.patch('/api/lost-found/:id', authRequired, (req, res) => {
 });
 
 // ── PER-PHOTO SHARE PAGE (Open Graph tags for Facebook) ──────────────────────
-// The picture on this page is its own route, signed with the same share signature as the page, and it is ALWAYS sent without its
-// position, whoever took the photo and whoever asks (owner's decision: a shared photo shows the place and the season, never the point).
-// It used to be the album's member-grade signed file link, which carries the photo as stored.
+// The picture on this page is its own route, signed with the same share signature as the page. It follows the owner's "share where my
+// photos were taken" setting like every other route (owner's decision 2026-12-06): the original when they share places, without its
+// position (and time and camera) when they keep them private or nobody in particular owns it.
 const photoShareImageUrl = (id) => `/photo/${encodeURIComponent(id)}/image?s=${shareTokens.sign(String(id))}`;
 app.get('/photo/:id/image', async (req, res) => {
   const photo = shareTokens.verify(req.params.id, req.query.s)
     ? db.prepare('SELECT * FROM photos WHERE id = ?').get(req.params.id) : null;
   const filePath = photo ? resolveUploadedPhoto(photo.filename) : null;
   if (!filePath) return res.status(404).send('Not found');
-  return sendStoredPhoto(res, { name: photo.filename, filePath, owner: photo.username, viewer: null, audience: 'public' });
+  // The same owner every other route judges by: a photo saved on someone's behalf is theirs to share or not (privacy_owner).
+  return sendStoredPhoto(res, { name: photo.filename, filePath, owner: photo.privacy_owner || photo.username, viewer: null, audience: 'public' });
 });
 app.get('/photo/:id', (req, res) => {
   // Capability link: the signature is the credential. Unknown id, no signature,

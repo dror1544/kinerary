@@ -1,6 +1,6 @@
 /**
  * photo-location-serving.test.js: a member who keeps photo places private never has exact coordinates reach another person, and nobody's
- * reach an outsider (owner's decisions 2026-12-03/04/05). The REAL trip server over HTTP, real images in every format the site accepts,
+ * reach an outsider unless they share places (owner's decisions 2026-12-03/04/05/06). The REAL trip server over HTTP, real images in every format the site accepts,
  * and every road that carries a stored photo's bytes to somebody: the chat's file route, the album's file route (signed link and
  * signed-in), the public share page's picture, the relay's media route, the Immich push and the photo-library claim.
  *
@@ -11,7 +11,8 @@
  * Decisions pinned here (tests/photo-strip.test.js pins the gate's table):
  *   - the signed-in owner is served the original; anybody else, and a signed link with no identity, gets the stripped copy when the
  *     owner keeps places private; a member who shares places is served as stored to every member (participants may see each other);
- *   - the public share page's picture is ALWAYS stripped;
+ *   - the public share page's picture follows the same setting (2026-12-06): stripped for a private member or an unknown owner, as
+ *     stored for a member who shares places;
  *   - nothing on disk is rewritten: one inode, two names, the row's size is the file's size, the hash is the file's hash.
  */
 import { test, describe } from 'node:test';
@@ -189,9 +190,9 @@ describe('a member who keeps places private: no road gives another person the po
   });
 });
 
-describe('a member who shares places: other members still get the photo as stored; the public never does', () => {
+describe('a member who shares places: other members and the public share page get the photo as stored', () => {
   for (const [name, fmt] of Object.entries(FORMATS)) {
-    test(`${name}: members get the original on both routes (decision 2026-12-04), the public share picture is stripped, and the page links no file route`, async () => {
+    test(`${name}: members get the original on both routes (decision 2026-12-04), so does the public share picture (2026-12-06), and the page links no file route`, async () => {
       await withServer(ON, async (t) => {
         const p = point();
         const bytes = await fmt.make(p, fmt.upright ? 3 : undefined);
@@ -202,7 +203,7 @@ describe('a member who shares places: other members still get the photo as store
         isOriginal(await t.albumFile(sent, 'agent'), bytes, 'the companion (agent key)');
         isOriginal(await t.albumFile(sent, null, { signed: true }), bytes, 'a member\'s signed link');
         const { page, og, image } = await t.publicImage(sent);
-        noPosition(image, 'public share picture');
+        isOriginal(image, bytes, 'public share picture');
         assert.match(og, /\/photo\/[^/]+\/image\?s=[0-9a-f]+$/);
         assert.doesNotMatch(page.text, /\/api\/photos\/file\//, 'the share page never carries the album\'s member-grade file link');
         assert.equal(image.headers.get('cache-control'), 'public, max-age=300');
@@ -333,7 +334,7 @@ describe('a volume that cannot hard-link (the copy fallback)', () => {
 });
 
 describe('what cannot be cleaned is not served', () => {
-  test('a picture whose structure cannot be read is a 404 for another person from a private member, and still the original for its owner and for a sharer\'s viewers', async () => {
+  test('a picture whose structure cannot be read is a 404 for another person from a private member, and still the original for its owner and for a sharer\'s viewers, the public included', async () => {
     await withServer(ON, async (t) => {
       const junk = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(120, 9)]);
       assert.equal((await t.choose('bob', false)).status, 200);
@@ -344,7 +345,7 @@ describe('what cannot be cleaned is not served', () => {
       isOriginal(await t.chatFile(mine, 'bob'), junk, 'the owner still sees what they sent');
       const theirs = await t.sendPhoto('eve', Buffer.concat([junk, Buffer.from([1])]), FORMATS.png);
       isOriginal(await t.chatFile(theirs, 'bob'), Buffer.concat([junk, Buffer.from([1])]), 'a sharer\'s file is served to members as stored, readable or not');
-      assert.equal((await t.publicImage(theirs)).image.status, 404, 'but never to the public');
+      isOriginal((await t.publicImage(theirs)).image, Buffer.concat([junk, Buffer.from([1])]), 'and to the public share page, the same setting (2026-12-06)');
     });
   });
 
@@ -437,6 +438,30 @@ describe('whose choice applies when somebody else saved the photo', () => {
       try { assert.deepEqual(d.prepare('SELECT username, lat, lng, place FROM photos').get(), { username: 'bob', lat: null, lng: null, place: null }); } finally { d.close(); }
       noPosition(await t.albumFile(p, 'eve'), 'assigned to bob (private)');
       isOriginal(await t.albumFile(p, 'bob'), bytes, 'bob sees what he sent');
+    });
+  });
+});
+
+describe('the public share picture judges the same owner as every other route (boundary review of #836)', () => {
+  test('a row whose privacy owner keeps places private is stripped for the public, whoever the row\'s username is', async () => {
+    await withServer(ON, async (t) => {
+      assert.equal((await t.choose('bob', false)).status, 200);
+      const bytes = await FORMATS.jpeg.make(point());
+      const sent = await t.sendPhoto('eve', bytes, FORMATS.jpeg);
+      const d = t.db();
+      try { d.prepare('UPDATE photos SET privacy_owner = ? WHERE id = ?').run('bob', sent.album.id); } finally { d.close(); }
+      noPosition((await t.publicImage(sent)).image, 'public, privacy owner bob (private), username eve (sharer)');
+      noPosition(await t.albumFile(sent, 'alice'), 'album route agrees');
+    });
+  });
+
+  test('an active-content leftover (svg) is never sent to the public, even from a member who shares places', async () => {
+    await withServer(ON, async (t) => {
+      const sent = await t.sendPhoto('eve', await FORMATS.jpeg.make(point()), FORMATS.jpeg);
+      writeFileSync(join(t.dataDir, 'uploads', 'legacy-eve.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>');
+      const d = t.db();
+      try { d.prepare('UPDATE photos SET filename = ? WHERE id = ?').run('legacy-eve.svg', sent.album.id); } finally { d.close(); }
+      assert.equal((await t.publicImage(sent)).image.status, 404);
     });
   });
 });
