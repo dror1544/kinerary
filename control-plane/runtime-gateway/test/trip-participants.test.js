@@ -169,6 +169,22 @@ test("only GET reads the list: no other verb (PUT, DELETE) reaches the trip", as
   assert.deepEqual(seen, []);
 });
 
+// x-telegram-identity-link G3: `nameEn` is kept only when the site sent the key (a string or null), and is how the control plane knows the
+// site has the self-link routes. An old site omits it; a malformed one makes the whole answer a 502, like any other field.
+test("nameEn: a string or null is kept as sent, an absent key stays absent, a malformed one is a 502", async () => {
+  trip({ participants: [{ ...ROW, nameEn: "Dana" }, { ...ROW2, nameEn: null }] });
+  const kept = await (await ask()).json();
+  assert.deepEqual(kept.participants.map((p) => p.nameEn), ["Dana", null]);
+  trip({ participants: [ROW, ROW2] });
+  const absent = await (await ask()).json();
+  assert.ok(absent.participants.every((p) => !("nameEn" in p)), "an older site's rows stay without the key");
+  for (const bad of [7, "", "  ", "n".repeat(121), "a\u0000b", {}, []]) {
+    trip({ participants: [{ ...ROW, nameEn: bad }] });
+    const response = await ask();
+    assert.equal(response.status, 502, JSON.stringify(bad));
+  }
+});
+
 test("the list is not reachable through the browser's path /t/<trip>/…, with or without a cookie, nor on a trip host", async () => {
   trip(GOOD);
   for (const path of [`/t/${TRIP}/api/internal/control-plane/participants`, `/t/${TRIP}/internal/t/${TRIP}/participants`, `/t/${TRIP}/api/%69nternal/control-plane/participants`]) {

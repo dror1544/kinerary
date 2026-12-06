@@ -9,6 +9,11 @@
  *   GET  <runtimeOrigin>/internal/t/<trip>/photo-settings the two organizer settings and whether the group was told
  *   POST <runtimeOrigin>/internal/t/<trip>/photo-notice   the group was told
  *
+ * And, for the Telegram identity link (docs/specs/sprint-9/x-telegram-identity-link.md), the same client reaches three more gateway routes:
+ *   PUT    <runtimeOrigin>/internal/t/<trip>/participants/<username>/telegram   set the traveller's Telegram id, only where it is empty
+ *   DELETE <runtimeOrigin>/internal/t/<trip>/participants/<username>/telegram   clear it, only if it still equals the id sent
+ *   POST   <runtimeOrigin>/internal/t/<trip>/photos/credit                      move guest photos to the person who just claimed
+ *
  * Every answer is classified, never thrown: a photo save is `saved`, `refused` (the site said no; retrying cannot change it) or
  * `unreachable` (a network failure, a timeout or a 5xx; retrying may). That split is what keeps the retry bounded and honest.
  */
@@ -68,8 +73,28 @@ export type SaveOutcome =
 
 export type CaptionOutcome = { kind: "ok"; updated: number } | { kind: "refused"; status: number; error: string } | { kind: "unreachable"; reason: string };
 
+/** What the site said to a write of a traveller's Telegram id (x-telegram-identity-link). Never carries the id. */
+export type SiteIdentityWrite =
+  | { kind: "ok" }
+  /** Someone else holds the id, or the traveller already has one: nobody is written. */
+  | { kind: "taken" }
+  /** The trip's site has not got the switch (it reads it at boot): not a refusal of this person, and nothing to retry until the rollout. */
+  | { kind: "feature_off" }
+  /** The traveller is an organizer, or the site refuses them for another fixed reason. */
+  | { kind: "refused" }
+  /** An older site, or a gateway that has no such route: 404. The feature does nothing there. */
+  | { kind: "unavailable" }
+  /** A network failure, a timeout, a 5xx: the write may or may not have happened; the caller must not assume either. */
+  | { kind: "unreachable"; reason: string };
+
 export interface TripPhotoGateway {
   settings(tripId: string): Promise<SitePhotoSettings | null>;
+  /** Sets the traveller's Telegram id on the site, only where it is empty (the first write of a claim). Optional like `captionPhotos`. */
+  setTelegramId?(tripId: string, username: string, telegramId: string): Promise<SiteIdentityWrite>;
+  /** Clears it, only if the site still holds exactly this id (Release, and the undo of a claim whose second write failed). */
+  clearTelegramId?(tripId: string, username: string, telegramId: string): Promise<SiteIdentityWrite & { cleared?: boolean }>;
+  /** Moves the guest-owned photos among `photoIds` to `username`. The count the site moved, or null when it could not be asked. */
+  creditPhotos?(tripId: string, username: string, photoIds: string[]): Promise<{ kind: "ok"; credited: number } | { kind: "none" }>;
   /**
    * Puts a caption on photos already saved from the chat, by their message keys, only where they have none. Optional: a gateway
    * without it leaves a caption said after the save unsaved (the relay then says so).
@@ -78,6 +103,8 @@ export interface TripPhotoGateway {
   savePhoto(tripId: string, photo: PhotoToSave): Promise<SaveOutcome>;
   ackNotice(tripId: string): Promise<boolean>;
 }
+
+type CallAnswer = { ok: true; status: number; json: unknown } | { ok: false; unreachable: true; reason: string };
 
 const SETTINGS_TIMEOUT_MS = 5_000;
 const SAVE_TIMEOUT_MS = 30_000;
@@ -123,9 +150,7 @@ export class HttpTripPhotoGateway implements TripPhotoGateway {
   }
 
   /** One request, answer read no further than a small cap. A redirect is never followed: the key rides this request. */
-  private async call(tripId: string, route: string, init: { method: "GET" | "POST"; body?: unknown; timeoutMs: number }): Promise<
-    { ok: true; status: number; json: unknown } | { ok: false; unreachable: true; reason: string }
-  > {
+  private async call(tripId: string, route: string, init: { method: "GET" | "POST" | "PUT" | "DELETE"; body?: unknown; timeoutMs: number }): Promise<CallAnswer> {
     let response: Response;
     try {
       response = await this.fetchImpl(this.url(tripId, route), {
@@ -220,6 +245,37 @@ export class HttpTripPhotoGateway implements TripPhotoGateway {
     if (answer.status === 200 && body.ok === true) return { kind: "ok", updated: typeof body.updated === "number" ? body.updated : 0 };
     if (answer.status >= 500 || answer.status === 408 || answer.status === 429) return { kind: "unreachable", reason: `HTTP_${answer.status}` };
     return { kind: "refused", status: answer.status, error: typeof body.error === "string" ? body.error.slice(0, 60) : `HTTP_${answer.status}` };
+  }
+
+  private identityWrite(answer: CallAnswer): SiteIdentityWrite & { cleared?: boolean } {
+    if (!answer.ok) return { kind: "unreachable", reason: answer.reason };
+    const body = (typeof answer.json === "object" && answer.json !== null ? answer.json : {}) as Record<string, unknown>;
+    if (answer.status === 200 && body.ok === true) return { kind: "ok", ...(typeof body.cleared === "boolean" ? { cleared: body.cleared } : {}) };
+    if (answer.status === 404) return { kind: "unavailable" };
+    if (answer.status === 409 && (body.error === "already_linked" || body.error === "telegram_id_taken")) return { kind: "taken" };
+    if (answer.status === 409 && body.error === "feature_off") return { kind: "feature_off" };
+    if (answer.status === 409 || answer.status === 403 || answer.status === 400) return { kind: "refused" };
+    return { kind: "unreachable", reason: `HTTP_${answer.status}` };
+  }
+
+  async setTelegramId(tripId: string, username: string, telegramId: string): Promise<SiteIdentityWrite> {
+    const answer = await this.call(tripId, `participants/${encodeURIComponent(username)}/telegram`, { method: "PUT", timeoutMs: SETTINGS_TIMEOUT_MS, body: { telegramId } });
+    const write = this.identityWrite(answer);
+    return write.kind === "ok" ? { kind: "ok" } : write;
+  }
+
+  async clearTelegramId(tripId: string, username: string, telegramId: string): Promise<SiteIdentityWrite & { cleared?: boolean }> {
+    const answer = await this.call(tripId, `participants/${encodeURIComponent(username)}/telegram`, { method: "DELETE", timeoutMs: SETTINGS_TIMEOUT_MS, body: { telegramId } });
+    return this.identityWrite(answer);
+  }
+
+  async creditPhotos(tripId: string, username: string, photoIds: string[]): Promise<{ kind: "ok"; credited: number } | { kind: "none" }> {
+    const ids = photoIds.filter((id) => /^[A-Za-z0-9_-]{1,64}$/.test(id)).slice(0, 50);
+    if (ids.length === 0) return { kind: "none" };
+    const answer = await this.call(tripId, "photos/credit", { method: "POST", timeoutMs: SETTINGS_TIMEOUT_MS, body: { username, photoIds: ids } });
+    const body = answer.ok && typeof answer.json === "object" && answer.json !== null ? answer.json as Record<string, unknown> : {};
+    if (answer.ok && answer.status === 200 && body.ok === true && typeof body.credited === "number") return { kind: "ok", credited: body.credited };
+    return { kind: "none" };
   }
 
   async ackNotice(tripId: string): Promise<boolean> {

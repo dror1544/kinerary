@@ -369,6 +369,66 @@ Write the tests first, from the ACs.
   rollback (the migration is compatible).
 - **People spec dependency:** its AC-P10 holds as written once rows exist.
 
+## Implementation resolutions (2026-12-06)
+
+Gaps found when the spec met the tree at `81fe3edd`, each resolved with the coordinator's agreement the same day. The text above is
+unchanged; where it says otherwise, this section is what was built.
+
+- **G1: where the organizer's list reads a person's Telegram first name and @handle from.** The spec's `trip_person_links` row holds only
+  `display_name` (the roster name) and its `telegram_identity_prompts` column list had neither. Built: two nullable columns on the prompts
+  table, `telegram_first_name` and `telegram_username`, with the checks migration `20261023130000` gave the same fields on
+  `telegram_organizer_trip_links` (first name 1 to 40 characters and no `@`; handle `^[A-Za-z0-9_]{1,32}$`), written from the update
+  (`telegramDisplayName`) when the prompt is made. The list route joins a link to its **used** prompt for them; the notice carries the same
+  two fields. Also on the prompts table, because the flow needs them: `claimed_username`, `group_line_at`, `asked_at`. No id is ever served.
+- **G2: AC-19, "the link does not outlive its traveller or its membership".** The existing trigger only demotes an organizer's row, and the
+  site's removal clears the site id without telling the control plane, so neither deletes a self-made link. Built, two parts:
+  (a) `removeMember` (`member-removal.ts`) deletes the `group_chat_claim` link of the traveller the removed account redeemed (its site invite
+  or trip password), in the same transaction as the WhatsApp link it already deletes; (b) `reconcileSelfLinks`: whenever the relay (the
+  trigger, the start link, a tap) or the dashboard's list route reads the site's roster and it answers non-empty, a `group_chat_claim` link
+  whose traveller is no longer on it is deleted. An empty or unreadable roster deletes nothing. **Residual:** `removeMember` has no call to
+  the site, so the site's own `telegram_id` stays until an operator clears it on the site (no organizer route clears an id; the agent key's
+  `PATCH .../telegram` only replaces one); the link is gone, so it has no Release row. The same applies to the crash residual of
+  `claimTraveller` (a site id with no link).
+- **G3: AC-14's capability signal.** The roster GET exists since #811, so "the site answers it" proves nothing about the new routes. Built:
+  the site's roster rows always carry `nameEn` (a string, or null), the gateway and `checkedRosterPerson` keep the key **only when the site
+  sent it**, and the relay prompts only when **every** row has the key. An older site (no key) or an older gateway (strips it) does nothing,
+  silently (one info line). `nameEn` is never copied into the People response.
+- **G4: timing.** The group line's start link is an **invitation** valid 24 hours from the prompt; opening it asks the question afresh with a
+  new 15 minutes (the question's own life). AC-2 wins over "3 prompts per 24 hours": at most **one prompt per person per 24 hours**, so the
+  cap of 3 is never reached; `attempts` counts typed misses only (AC-11). A prompt open past its 24 hours is closed (`expired`) before a new
+  one is made, so the one-open-prompt index cannot block it.
+- **G5: smaller forks.**
+  - *Who is already known on the site:* the roster's `telegramLinked` (a traveller who has an id) plus, when it answers,
+    `photo-settings.participants` (which names the sender). That list is empty when both photo switches are off, so it is only ever a reason to
+    skip when it names the sender, never a reason to prompt.
+  - *Whether the bot can message a person privately:* nothing records it, so it tries and falls back to the group line on a refusal.
+  - *Who gets the organizer notice:* the private chat of each owner or organizer with a Telegram link, and of each live secondary organizer,
+    through the outbox (`telegram_identity_claim_notice`, worded in the dispatcher).
+  - *Re-credit and place privacy:* as for a WhatsApp sender an organizer identifies, a member who keeps photo places private owns no place
+    from the moment a photo moves to them (`lat`, `lng`, `place`, `place_source` cleared).
+  - *Where the hooks sit:* `TelegramIdentityLink.handle` is asked by the poller **before** `dispatchUpdate`, not inside `dispatch.ts` (dispatch
+    is documented as free of Telegram I/O, a typed name has no dispatch branch, and the trigger must see every message of a bound group, not
+    only the ones the gate reaches). It consumes only its own `idl:` taps, `/start ident_<token>` and typed names; a group message only starts
+    the trigger on its own promise.
+  - *Typed names:* matched only in a private chat with no trip route (a DM already bound to a companion is never intercepted), from the
+    chat's own person, with an open question.
+  - *Relay client:* `getChatMemberState` (`in` / `out` / `unknown`), every bound group asked; only `in` lets a claim through, only `out` (every
+    group says so) ends it as "none of these", and anything else is the retry line.
+  - *Guest photos:* `SavedPhotoIds` also remembers, in memory and for the media's hour, the guest photos of each Telegram sender, per trip.
+  - *Migration:* `compatible`, with the provisioner's `link_organizer_person` caveat in its header; the duplicate pre-flight is a `DO` block that
+    raises a WARNING and skips the index (it does not choose a row), and `claimTraveller` checks the rule itself under a per-trip lock.
+  - *Not "taken" unless it was:* only a site answer of `already_linked` / `telegram_id_taken` shows the list again. A trip site that has not
+    got the switch yet (it reads its `features` block at boot, so between the relay's switch-on and that trip's rollout every tap meets
+    `409 feature_off`) gets "This isn't available right now" and the question stays open; any other refusal gets "That choice isn't
+    available". **Order for a trip: site release, then the rollout that carries the switch to the site, then the switch for the relay.**
+  - *The poll loop is never held:* a tap, a start link and a typed name are recognised on cheap database reads and consumed at once; what
+    they then ask of Telegram and the trip site runs on its own promise, as the group trigger does.
+  - *A lapsed question:* a question not answered in its 15 minutes cannot be asked again for 24 hours (AC-2 wins); a start link from a group
+    invitation can be opened again inside those 24 hours, a privately asked one cannot. The fixed line says so honestly ("in a while").
+  - *The site routes* answer `409 feature_off` (PUT and credit) while the trip's `telegram_identity_link` is not exactly `true`; DELETE never does.
+- **G6: AC-16's "404 for a Telegram-scoped session".** Built as the portal already does for every `account` route: the scoped session is
+  refused **403** `ACCOUNT_SIGN_IN_REQUIRED` before the handler (default deny, `portal-scope.ts`); every other refusal is the one 404.
+
 ## Open questions
 
 Each with a recommendation; none blocks drafting.

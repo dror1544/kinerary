@@ -2327,6 +2327,92 @@ app.get('/api/internal/control-plane/photo-settings', controlPlaneAuth.internal,
   });
 });
 
+// ── A TELEGRAM GROUP MEMBER SAYS WHO THEY ARE (docs/specs/sprint-9/x-telegram-identity-link.md) ──────────────────────────────────────
+// Three internal routes the control plane's relay reaches through the runtime gateway (control-plane-auth.js `internal`: the dedicated
+// key, this trip's id in the body, the owner mapping). Nobody else can: not a member, not the agent key, not the organizer's bearer.
+//   PUT    .../participants/:username/telegram  { tripId, telegramId }  set the id ONLY where it is empty (the claim's first write)
+//   DELETE .../participants/:username/telegram  { tripId, telegramId }  clear it ONLY if it still equals that id (Release, and the undo)
+//   POST   .../photos/credit                    { tripId, username, photoIds }  move guest photos to the person who just claimed
+// The id is a login key (POST /api/auth/telegram-login finds the user by it, after a Telegram signature and a live membership check):
+// so it lands only on a configured, non-removed MEMBER, never an organizer or a secondary organizer, and that route is untouched here.
+// The write is persisted into the config, because the boot sync overwrites `users.telegram_id` from it on every start.
+// PUT and credit answer 409 `feature_off` while `telegram_identity_link` is not exactly true; DELETE never does (an undo must always work).
+const TELEGRAM_ID_PATTERN = /^[0-9]{1,20}$/;
+const PARTICIPANT_NAME_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const identityLinkOn = (_req, res, next) => (featureOn('telegram_identity_link') ? next() : res.status(409).json({ error: 'feature_off' }));
+const claimableMember = (uname) => {
+  if (!PARTICIPANT_NAME_PATTERN.test(uname) || uname === GUEST_USERNAME) return null;
+  const participant = (TRIP_CONFIG.participants || []).find((p) => p.username === uname);
+  const user = db.prepare('SELECT username, telegram_id FROM users WHERE username = ? AND removed_at IS NULL').get(uname);
+  return participant && user ? { participant, user } : null;
+};
+app.put('/api/internal/control-plane/participants/:username/telegram', controlPlaneAuth.internal, identityLinkOn, (req, res) => {
+  const uname = String(req.params.username);
+  const tgId = req.body && req.body.telegramId;
+  if (typeof tgId !== 'string' || !TELEGRAM_ID_PATTERN.test(tgId)) return res.status(400).json({ error: 'invalid_telegram_id' });
+  const found = claimableMember(uname);
+  if (!found) return res.status(404).json({ error: 'user_not_found' });
+  if (normalizeOrganizers(TRIP_CONFIG.agent).includes(uname) || controlPlaneAuth.isSecondaryUsername(uname)) {
+    return res.status(403).json({ error: 'organizer_not_claimable' });
+  }
+  if (found.user.telegram_id === tgId) return res.json({ ok: true, unchanged: true });
+  let changes = 0;
+  try {
+    // One statement: the id is written only while the traveller has none. Another user holding the id is the unique index's refusal.
+    changes = db.prepare('UPDATE users SET telegram_id = ? WHERE username = ? AND telegram_id IS NULL AND removed_at IS NULL').run(tgId, uname).changes;
+  } catch { return res.status(409).json({ error: 'telegram_id_taken' }); }
+  if (changes === 0) return res.status(409).json({ error: 'already_linked' });
+  found.participant.telegram_id = tgId;
+  try { persistConfigChange(); } catch (error) {
+    // Not kept: a claim the config cannot hold would be undone by the next boot, which is worse than no claim.
+    db.prepare('UPDATE users SET telegram_id = NULL WHERE username = ? AND telegram_id = ?').run(uname, tgId);
+    delete found.participant.telegram_id;
+    console.error(`telegram_identity.persist_failed: ${error && error.code ? error.code : 'unknown'}`);
+    return res.status(500).json({ error: 'persist_failed' });
+  }
+  res.json({ ok: true });
+});
+app.delete('/api/internal/control-plane/participants/:username/telegram', controlPlaneAuth.internal, (req, res) => {
+  const uname = String(req.params.username);
+  const tgId = req.body && req.body.telegramId;
+  if (typeof tgId !== 'string' || !TELEGRAM_ID_PATTERN.test(tgId)) return res.status(400).json({ error: 'invalid_telegram_id' });
+  if (!PARTICIPANT_NAME_PATTERN.test(uname)) return res.status(404).json({ error: 'user_not_found' });
+  const participant = (TRIP_CONFIG.participants || []).find((p) => p.username === uname);
+  const user = db.prepare('SELECT username FROM users WHERE username = ?').get(uname);
+  if (!participant && !user) return res.status(404).json({ error: 'user_not_found' });
+  const cleared = db.prepare('UPDATE users SET telegram_id = NULL WHERE username = ? AND telegram_id = ?').run(uname, tgId).changes;
+  if (participant && String(participant.telegram_id || '') === tgId) {
+    delete participant.telegram_id;
+    try { persistConfigChange(); } catch (error) { console.error(`telegram_identity.persist_failed: ${error && error.code ? error.code : 'unknown'}`); return res.status(500).json({ error: 'persist_failed' }); }
+  }
+  res.json({ ok: true, cleared: cleared > 0 });
+});
+// Photos a person sent before they said who they are: ONLY photos the guest owns and the chat saved move, and only to an active,
+// non-secondary participant. The relay names the ids it remembers; the site cannot tell whose photo a guest photo is, so what it
+// guarantees is that nothing but a guest chat photo can ever be moved by this route.
+app.post('/api/internal/control-plane/photos/credit', controlPlaneAuth.internal, identityLinkOn, (req, res) => {
+  const body = req.body || {};
+  const uname = body.username;
+  const ids = body.photoIds;
+  if (typeof uname !== 'string' || !PARTICIPANT_NAME_PATTERN.test(uname)) return res.status(400).json({ error: 'invalid_username' });
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > 50 || !ids.every((id) => typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id))) {
+    return res.status(400).json({ error: 'invalid_photo_ids' });
+  }
+  if (!claimableMember(uname) || controlPlaneAuth.isSecondaryUsername(uname)) return res.status(404).json({ error: 'user_not_found' });
+  const move = db.prepare("UPDATE photos SET username = ? WHERE id = ? AND username = ? AND source = 'chat'");
+  const hide = db.prepare('UPDATE photos SET lat = NULL, lng = NULL, place = NULL, place_source = NULL WHERE id = ? AND username = ?');
+  let credited = 0;
+  db.transaction(() => {
+    for (const id of new Set(ids)) {
+      const changed = move.run(uname, id, GUEST_USERNAME).changes;
+      credited += changed;
+      // As for a WhatsApp sender an organizer identifies: a member who keeps places private owns no place from the moment they own the photo.
+      if (changed && !sharesPhotoLocation(uname)) hide.run(id, uname);
+    }
+  })();
+  res.json({ ok: true, credited });
+});
+
 // A caption said AFTER a photo was saved ("here are five photos" ... "Sunset at the market"): put on the chat photos it names, only where
 // they have none, so an organizer's or the sender's own caption is never overwritten. Same cleaning as a caption sent with the photo.
 app.post('/api/internal/control-plane/photo-captions', controlPlaneAuth.internal, chatPhotosOn, (req, res) => {

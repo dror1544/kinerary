@@ -206,11 +206,11 @@ function createControlPlaneAuth({ app, db, tripDir, config, ready, jwtSecret }) 
   // The trip's own traveller list, for the organizer dashboard's People tile (docs/specs/sprint-9/x-dashboard-people-and-status.md, P2).
   // The same gate as every internal read (exchange key + this trip's id, 401 / 403 before anything is read). The roster is the CONFIGURED
   // participants who are not removed, read now: a secondary organizer's hidden `users` row is not a traveller, and a removed one is not
-  // listed. The row is built from a CLOSED list of six fields, one by one, never by spreading a users row, so a column added to `users`
+  // listed. The row is built from a CLOSED list of seven fields, one by one, never by spreading a users row, so a column added to `users`
   // later (age, needs, pin, telegram_id, google_*) cannot ride along. `telegramLinked` is whether a Telegram account is linked: the id
   // itself is never sent. `lastLoginAt` is when the person last signed in on this site, or null (existing users, until their next login).
   app.get('/api/internal/control-plane/participants', internal, (_req, res) => {
-    const users = db.prepare('SELECT username, name, family, telegram_id, last_login_at FROM users WHERE removed_at IS NULL').all();
+    const users = db.prepare('SELECT username, name, name_en, family, telegram_id, last_login_at FROM users WHERE removed_at IS NULL').all();
     const byName = new Map(users.map(user => [user.username, user]));
     const organizerNames = organizers();
     const seen = new Set();
@@ -222,6 +222,9 @@ function createControlPlaneAuth({ app, db, tripDir, config, ready, jwtSecret }) 
       participants.push({
         username: user.username,
         name: String(user.name ?? user.username),
+        // The English display name (x-telegram-identity-link, G3): the key is ALWAYS present on this site (a string, or null), so its
+        // presence tells the control plane this site has the self-link routes; an older site omits it and the feature does nothing there.
+        nameEn: typeof user.name_en === 'string' && user.name_en ? user.name_en : null,
         role: organizerNames.includes(user.username) ? 'organizer' : 'member',
         family: typeof user.family === 'string' && user.family ? user.family : null,
         telegramLinked: Boolean(user.telegram_id),

@@ -69,6 +69,28 @@ export async function removeMember(
       return { ok: false, status: 409, error: "LAST_ORGANIZER" };
     }
 
+    // The traveller this account is on the trip (the invite it redeemed, or its trip password), read BEFORE those are revoked below: a
+    // Telegram link the person made themselves from the group (x-telegram-identity-link, AC-19) ends with their membership. Only the
+    // control plane's row goes; this function has no call to the trip site, so the site's own Telegram id for the traveller stays until
+    // an operator clears it on the site (no organizer route clears an id; the agent key's PATCH only replaces one).
+    // Inside a savepoint: a database from before the `platform` column (the WhatsApp schema) has no such link to delete, and the removal
+    // must not fail on it (the same tolerance `closeEndedMembershipBindings` below has).
+    await client.query("SAVEPOINT self_made_links");
+    try {
+      await client.query(
+        `DELETE FROM control_plane.trip_person_links
+          WHERE trip_id = $1 AND platform = 'telegram' AND verified_via = 'group_chat_claim'
+            AND participant_username IN (
+                  SELECT runtime_username FROM control_plane.site_invites WHERE trip_id = $1 AND redeemed_by = $2 AND state = 'redeemed'
+                  UNION
+                  SELECT runtime_username FROM control_plane.web_password_credentials WHERE trip_id = $1 AND user_id = $2)`,
+        [input.tripId, input.targetUserId],
+      );
+      await client.query("RELEASE SAVEPOINT self_made_links");
+    } catch (error) {
+      if ((error as { code?: string } | null)?.code !== "42703") throw error; // undefined_column: the old schema
+      await client.query("ROLLBACK TO SAVEPOINT self_made_links");
+    }
     await client.query(
       "UPDATE control_plane.trip_memberships SET status = 'revoked' WHERE trip_id = $1 AND user_id = $2",
       [input.tripId, input.targetUserId],

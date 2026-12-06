@@ -206,6 +206,7 @@ import { GroupContext } from "./group-context.js";
 import type { GroupExchanges } from "./group-exchange.js";
 import { photoText } from "./photo-copy.js";
 import type { TripMoments } from "./trip-moments.js";
+import type { TelegramIdentityLink } from "./telegram-identity.js";
 import {
   askText, askTextKnownConfirmed, DEFAULT_LANGUAGE, optionLabel, readableDate, recapLabel, UI_STRINGS, uiString, writtenLanguage,
   type Language,
@@ -281,6 +282,13 @@ export interface TripBotPollerDeps {
    * gateway client and the key; the poller hands it to dispatch, runs its burst timer and answers a Save tap.
    */
   moments?: TripMoments;
+  /**
+   * A Telegram group member says who they are on the trip (telegram-identity.ts, docs/specs/sprint-9/x-telegram-identity-link.md).
+   * Absent - the default - the relay does none of it. Asked FIRST on every update: it consumes only what is its own (an `idl:` tap,
+   * `/start ident_<token>`, a typed name from a person with an open question) and, for a group message, starts its trigger on its own
+   * promise and returns false, so the update is dispatched exactly as before. Per-trip switch `telegram_identity_link`, off by default.
+   */
+  identityLink?: TelegramIdentityLink;
   /**
    * The bounded-call runner behind the interpret path
    * (docs/interview-without-an-agent.md). Absent, `interpret_path` sessions
@@ -6071,6 +6079,8 @@ export function startTripBotPoller(
    */
   async function handleUpdate(update: TelegramUpdate, defer: boolean): Promise<void> {
     try {
+      // The identity link first: its own taps, start links and typed names end here; a group message only starts its trigger.
+      if (deps.identityLink && (await deps.identityLink.handle(update))) return;
       const options = {
         interviewerProfile: deps.interviewerProfile,
         media: deps.media,

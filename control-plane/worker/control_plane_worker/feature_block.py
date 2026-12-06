@@ -56,6 +56,7 @@ REGISTERED_SWITCHES: tuple[str, ...] = (
     "dashboard_v2",
     "flight_status_watch",
     "web_chat_dictation",
+    "telegram_identity_link",
 )
 
 # The subset of REGISTERED_SWITCHES whose registry entry says `memberVisible: true`:

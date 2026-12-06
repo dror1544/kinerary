@@ -1,0 +1,829 @@
+/**
+ * A TELEGRAM GROUP MEMBER SAYS WHO THEY ARE ON THE TRIP, WITH ONE TAP
+ * (docs/specs/sprint-9/x-telegram-identity-link.md; the "Implementation resolutions (2026-12-06)" section there records G1 to G6).
+ *
+ * The relay's photos and the companion's names depend on knowing who a Telegram account IS on a trip. The interview records only the
+ * organizer's, so in a real group almost everyone is "a guest" and "someone". This module asks the person, privately, once, and links
+ * them on their own tap. It never links on a photo, a name or a handle (a guess only reorders the buttons), never offers an organizer,
+ * and never grants a sign-in: a person link is attribution and addressing only (D9; migration 0051: "not a credential").
+ *
+ * WHERE IT SITS. `TelegramIdentityLink.handle(update)` is called by the poller BEFORE `dispatchUpdate` (decision of 2026-12-06, G5):
+ * dispatch is documented as free of Telegram I/O, a typed answer has no dispatch branch, and the group trigger must see every message
+ * of a bound group, not only the ones the gate reaches. It consumes only what is its own (an `idl:` tap, `/start ident_<token>`, a typed
+ * name from a person with an open question); everything else returns `false` and is dispatched exactly as before. The group trigger
+ * runs on its own promise and never delays the existing save or turn.
+ *
+ * THE ONE WRITER. `claimTraveller` is the only code that writes a Telegram person link for a self-claim (D8). Order is load-bearing:
+ * the site first (atomic set-if-empty, persisted into the config so a boot cannot undo it), the control plane second, and the site
+ * write is UNDONE if the second fails. A crash between the two leaves a site id with no link (the traveller drops off the unclaimed list
+ * and the People tile says "Couldn't check"); no organizer route clears an id (the agent key's PATCH can only replace one), so an operator clears it on the site. Named as a residual, not hidden.
+ *
+ * WHAT NEVER LEAVES, AND WHAT IS NEVER LOGGED (AC-20): a Telegram id, a digest, a chat id, a prompt token. Log lines carry fixed event
+ * names and counts only. Every English string here has a Hebrew draft beside it that is OWED A NATIVE REVIEW (flagged in the handover).
+ */
+import { createHash, randomBytes } from "node:crypto";
+import type pg from "pg";
+import { isTripOrganizer, resolveChatRoute, resolveTripPerson, tripLanguage, type InlineKeyboard } from "../chat-router.js";
+import { featureEnabled } from "../feature-switches.js";
+import { telegramDisplayName } from "../identity.js";
+import { IDENTITY_NOTICE_TYPE } from "../identity-link-notice.js";
+import { fetchTripRoster, type RosterPerson } from "../people.js";
+import { structuredLog } from "../redaction.js";
+import type { TelegramUpdate, TelegramMessage } from "./normalize.js";
+import type { TelegramClient } from "./telegram-api.js";
+import type { SiteIdentityWrite, TripPhotoGateway } from "./trip-photo-gateway.js";
+
+export { IDENTITY_NOTICE_TYPE, identityClaimNoticeText } from "../identity-link-notice.js";
+export const IDENTITY_SWITCH = "telegram_identity_link";
+/** How long a question is answerable once it is shown (spec: the tap's step 1). */
+export const QUESTION_TTL_MS = 15 * 60_000;
+/** How long the group's invitation (the start link) can be opened, and the least gap between two prompts for one person. */
+export const INVITATION_TTL_MS = 24 * 60 * 60_000;
+/** The group gets at most one invitation line in this long. */
+export const GROUP_LINE_GAP_MS = 15 * 60_000;
+/** "None of these" and a third typed miss keep a person quiet this long on this trip. */
+export const DECLINE_QUIET_MS = 7 * 24 * 60 * 60_000;
+export const MAX_BUTTONS = 24;
+export const MAX_OFFERED = 200;
+const MAX_TYPED_MISSES = 3;
+const NEGATIVE_CACHE_MS = 10 * 60_000;
+/** The anonymous-admin placeholder Telegram puts in `from` for a message an admin sent as the group. */
+const ANONYMOUS_ADMIN_ID = "1087968824";
+
+type Lang = "en" | "he";
+
+// ── The words ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+// English first; the Hebrew is a DRAFT and owed a native review (flagged in the handover). `{x}` slots are filled by split/join, so a
+// name containing `$&` cannot rewrite the text.
+
+const TEXT = {
+  groupLine: {
+    en: "To link your name on this trip, tap the button.",
+    he: "כדי לקשר את השם שלך בטיול, לחצו על הכפתור.",
+  },
+  groupButton: { en: "Tell me who you are on this trip", he: "ספרו לי מי אתם בטיול" },
+  question: { en: "Hi {first}. Who are you on {trip}?", he: "היי {first}. מי אתם ב{trip}?" },
+  suggestion: { en: "Hi {first}. Are you {name}?", he: "היי {first}. האם אתם {name}?" },
+  thatsMe: { en: "That's me: {name}", he: "זה אני: {name}" },
+  noneOfThese: { en: "Someone else, or none of these", he: "מישהו אחר, או אף אחד מאלה" },
+  done: {
+    en: "Done, you're {name}. Your photos and messages on this trip will carry your name.",
+    he: "מוכן, אתם {name}. התמונות וההודעות שלכם בטיול יופיעו בשמכם.",
+  },
+  askOrganizer: {
+    en: "I can only link people on this trip's list. Ask the organizer to add you, then write here again.",
+    he: "אני יכול לקשר רק אנשים מרשימת הטיול. בקשו מהמארגן להוסיף אתכם, ואז כתבו כאן שוב.",
+  },
+  notYours: { en: "This question is for someone else.", he: "השאלה הזאת מיועדת למישהו אחר." },
+  expired: { en: "This question has expired. Write in the trip's group again in a while and I'll ask afresh.", he: "פג תוקף השאלה. כתבו שוב בקבוצת הטיול בעוד זמן מה ואשאל מחדש." },
+  cantCheck: { en: "Can't check right now, try again in a minute.", he: "אי אפשר לבדוק כרגע, נסו שוב בעוד דקה." },
+  notAvailable: { en: "That choice isn't available.", he: "הבחירה הזאת אינה זמינה." },
+  taken: { en: "That name was just taken. Here is the updated list.", he: "השם הזה נתפס זה עתה. הנה הרשימה המעודכנת." },
+  noMatch: { en: "I couldn't match that to a name on the list. Pick one below, or tap \"none of these\".", he: "לא מצאתי התאמה לשם ברשימה. בחרו מהרשימה, או לחצו על \"אף אחד מאלה\"." },
+  unavailable: { en: "This isn't available right now.", he: "זה אינו זמין כרגע." },
+} as const;
+
+function say(key: keyof typeof TEXT, lang: Lang, slots: Record<string, string> = {}): string {
+  let out: string = TEXT[key][lang];
+  for (const [name, value] of Object.entries(slots)) out = out.split(`{${name}}`).join(value);
+  return out;
+}
+
+// ── Names, and the guess ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** NFKC, collapsed spaces, case folded: the one comparison every rule below shares. */
+export function fold(value: string): string {
+  return value.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
+}
+const squash = (value: string) => fold(value).replace(/[\s._\-']+/g, "");
+const firstToken = (value: string) => fold(value).split(" ")[0] ?? "";
+
+export interface Traveller { username: string; name: string; nameEn: string | null }
+
+/**
+ * The suggestion (D3): the Telegram first and last name, or the @handle, matched to the roster, by the same family of rule as the
+ * WhatsApp photo-sender suggestion and no looser. Staged: the first stage that matches anyone decides, and it suggests only when EXACTLY
+ * ONE traveller matches (two matches or none give no suggestion). A suggestion reorders the buttons; it never writes anything.
+ */
+export function guessTraveller(from: { first_name?: string; last_name?: string; username?: string }, candidates: Traveller[]): string | null {
+  const first = typeof from.first_name === "string" ? fold(from.first_name) : "";
+  const last = typeof from.last_name === "string" ? fold(from.last_name) : "";
+  const handle = typeof from.username === "string" ? squash(from.username) : "";
+  const stages: Array<() => string[]> = [];
+  if (first && last) stages.push(() => candidates.filter((c) => fold(c.name) === `${first} ${last}` || (c.nameEn !== null && fold(c.nameEn) === `${first} ${last}`)).map((c) => c.username));
+  if (first) stages.push(() => candidates.filter((c) => firstToken(c.name) === first || (c.nameEn !== null && firstToken(c.nameEn) === first)).map((c) => c.username));
+  if (handle.length >= 3) stages.push(() => candidates.filter((c) => c.nameEn !== null && squash(c.nameEn) === handle).map((c) => c.username));
+  for (const stage of stages) {
+    const found = [...new Set(stage())];
+    if (found.length > 0) return found.length === 1 ? found[0]! : null;
+  }
+  return null;
+}
+
+/** The traveller a typed answer names: the folded text equals exactly one offered traveller's name or English name. */
+export function matchTyped(text: string, candidates: Traveller[]): string | null {
+  const wanted = fold(text);
+  if (!wanted) return null;
+  const found = candidates.filter((c) => fold(c.name) === wanted || (c.nameEn !== null && fold(c.nameEn) === wanted));
+  return found.length === 1 ? found[0]!.username : null;
+}
+
+const nameFor = (person: Pick<Traveller, "name" | "nameEn">, lang: Lang) => (lang === "en" ? person.nameEn || person.name : person.name);
+
+// ── Ports ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+export interface IdentitySite {
+  /** The trip's travellers (people.ts `fetchTripRoster`), or null for any failure. */
+  roster(tripId: string): Promise<RosterPerson[] | null>;
+  /** The Telegram ids the site already holds, or null when that cannot be read (then it is not a reason to skip). Never logged. */
+  knownTelegramIds(tripId: string): Promise<Set<string> | null>;
+  setTelegramId(tripId: string, username: string, telegramId: string): Promise<SiteIdentityWrite>;
+  clearTelegramId(tripId: string, username: string, telegramId: string): Promise<SiteIdentityWrite & { cleared?: boolean }>;
+  creditPhotos(tripId: string, username: string, photoIds: string[]): Promise<number>;
+}
+
+/** The production site port: the people.ts roster read and the photo gateway's three writes, all through the runtime gateway. */
+export function httpIdentitySite(deps: { runtimeOrigin: string; runtimeExchangeKey: string; gateway: TripPhotoGateway; log?: (line: string) => void }): IdentitySite {
+  const gw = deps.gateway;
+  const unavailable: SiteIdentityWrite = { kind: "unavailable" };
+  return {
+    roster: (tripId) => fetchTripRoster({ runtimeOrigin: deps.runtimeOrigin, runtimeExchangeKey: deps.runtimeExchangeKey, ...(deps.log ? { emailAuthLog: deps.log } : {}) }, tripId),
+    async knownTelegramIds(tripId) {
+      const settings = await gw.settings(tripId).catch(() => null);
+      // Empty with both photo switches off means "the site did not say", never "nobody": it is only a reason to SKIP when it names the sender.
+      return settings ? new Set(settings.participants.map((p) => p.telegramId)) : null;
+    },
+    setTelegramId: (tripId, username, telegramId) => gw.setTelegramId?.(tripId, username, telegramId) ?? Promise.resolve(unavailable),
+    clearTelegramId: (tripId, username, telegramId) => gw.clearTelegramId?.(tripId, username, telegramId) ?? Promise.resolve(unavailable),
+    async creditPhotos(tripId, username, photoIds) {
+      const result = await (gw.creditPhotos?.(tripId, username, photoIds) ?? Promise.resolve({ kind: "none" as const })).catch(() => ({ kind: "none" as const }));
+      return result.kind === "ok" ? result.credited : 0;
+    },
+  };
+}
+
+export interface IdentityLinkDeps {
+  db: pg.Pool;
+  telegram: TelegramClient;
+  site: IdentitySite;
+  /** The bot's own @username (without the @), for the group invitation's start link. */
+  botUsername: () => string | undefined;
+  /** The guest photos this sender sent that the relay still remembers (trip-moments.ts); absent: nothing is re-credited. */
+  recentGuestPhotos?: (tripId: string, telegramUserId: string) => string[];
+  /** Told a claim just changed who the site knows, so the relay's cached site settings for the trip are dropped. */
+  dropTripConfig?: (tripId: string) => void;
+  /** Tests only: the switch, the clock. */
+  switchOn?: (tripId: string) => Promise<boolean>;
+  now?: () => number;
+  log?: (line: string) => void;
+}
+
+// ── The one writer ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+export type ClaimResult =
+  | { ok: true; linkId: string }
+  /** The traveller or the Telegram account is already linked (here or on the site), or the site refused: nothing was written. */
+  | { ok: false; reason: "taken" }
+  /** The site refused for a reason that is not "taken" (it will not write an organizer, say): nothing is written, the person is not told it was taken. */
+  | { ok: false; reason: "refused" }
+  /** The trip's site has not got the switch yet (it reads it at boot): nothing is written; the question stays open. */
+  | { ok: false; reason: "site_not_ready" }
+  | { ok: false; reason: "site_unavailable" }
+  | { ok: false; reason: "site_unreachable" }
+  | { ok: false; reason: "failed" };
+
+const opaque = (prefix: string) => `${prefix}_${randomBytes(16).toString("hex")}`;
+const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+const isUniqueViolation = (error: unknown) => (error as { code?: string } | null)?.code === "23505";
+
+/**
+ * Writes "this Telegram account is this traveller on this trip" in BOTH stores, in the order that fails safe (D8). The only code that
+ * does it for a self-claim. The caller has already checked the person is in the group now, the traveller is a `member` with no id, and
+ * the tap was the subject's own. This function does not decide who may claim; it makes the two writes agree or neither stand.
+ */
+export async function claimTraveller(
+  db: pg.Pool,
+  deps: Pick<IdentityLinkDeps, "site" | "log">,
+  input: { tripId: string; username: string; displayName: string; telegramUserId: string; promptId?: string; now?: Date },
+): Promise<ClaimResult> {
+  const log = deps.log ?? (() => {});
+  const at = input.now ?? new Date();
+  // A cheap refusal before the site is touched: a link already names this traveller or this Telegram account on the trip.
+  const clash = await db.query(
+    `SELECT 1 FROM control_plane.trip_person_links
+      WHERE trip_id = $1 AND platform = 'telegram' AND (participant_username = $2 OR telegram_user_id = $3) LIMIT 1`,
+    [input.tripId, input.username, input.telegramUserId],
+  );
+  if ((clash.rowCount ?? 0) > 0) return { ok: false, reason: "taken" };
+
+  const written = await deps.site.setTelegramId(input.tripId, input.username, input.telegramUserId);
+  if (written.kind === "taken") return { ok: false, reason: "taken" };
+  if (written.kind === "refused") return { ok: false, reason: "refused" };
+  if (written.kind === "feature_off") return { ok: false, reason: "site_not_ready" };
+  if (written.kind === "unavailable") return { ok: false, reason: "site_unavailable" };
+  if (written.kind === "unreachable") {
+    // The write may have landed before the connection failed. Undo best effort; the clear is a no-op if it did not.
+    await deps.site.clearTelegramId(input.tripId, input.username, input.telegramUserId).catch(() => undefined);
+    return { ok: false, reason: "site_unreachable" };
+  }
+
+  const undo = async (why: string) => {
+    const cleared = await deps.site.clearTelegramId(input.tripId, input.username, input.telegramUserId).catch(() => ({ kind: "unreachable" as const, reason: "THROWN" }));
+    if (cleared.kind !== "ok") log(structuredLog("error", "relay.identity_link.undo_failed", { why }));
+  };
+  const client = await db.connect();
+  const linkId = opaque("tpl");
+  try {
+    await client.query("BEGIN");
+    // One claim at a time per trip: the rule is checked here as well as by the unique indexes, so a database without the traveller index
+    // (the migration skips it when old duplicates exist) is still correct.
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`telegram-identity-claim:${input.tripId}`]);
+    const again = await client.query(
+      `SELECT 1 FROM control_plane.trip_person_links
+        WHERE trip_id = $1 AND platform = 'telegram' AND (participant_username = $2 OR telegram_user_id = $3) LIMIT 1`,
+      [input.tripId, input.username, input.telegramUserId],
+    );
+    if ((again.rowCount ?? 0) > 0) {
+      await client.query("ROLLBACK");
+      await undo("conflict");
+      return { ok: false, reason: "taken" };
+    }
+    await client.query(
+      `INSERT INTO control_plane.trip_person_links
+         (id, trip_id, telegram_user_id, participant_username, display_name, role, verified_via, platform)
+       VALUES ($1, $2, $3, $4, $5, 'participant', 'group_chat_claim', 'telegram')`,
+      [linkId, input.tripId, input.telegramUserId, input.username, input.displayName],
+    );
+    if (input.promptId) {
+      await client.query(
+        "UPDATE control_plane.telegram_identity_prompts SET state = 'used', decided_at = $2, claimed_username = $3 WHERE id = $1",
+        [input.promptId, at, input.username],
+      );
+    }
+    await client.query("COMMIT");
+    return { ok: true, linkId };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    await undo(isUniqueViolation(error) ? "unique" : "error");
+    if (isUniqueViolation(error)) return { ok: false, reason: "taken" };
+    log(structuredLog("error", "relay.identity_link.claim_failed", { safe_error_code: error instanceof Error ? error.name : "UNKNOWN" }));
+    return { ok: false, reason: "failed" };
+  } finally {
+    client.release();
+  }
+}
+
+// ── The organizer's side: the list, Release, and the lazy clean-up ──────────────────────────────────────────────────────────
+
+export interface SelfLink {
+  id: string;
+  /** The traveller's username on the trip site (the key the People panel's rows already carry). */
+  username: string;
+  name: string | null;
+  telegramFirstName: string | null;
+  telegramUsername: string | null;
+  linkedAt: string;
+}
+
+/** The self-made links of a trip: traveller, the person's Telegram first name and @handle, the date. Never an id, a digest or a chat id. */
+export async function listSelfLinks(db: pg.Pool, tripId: string): Promise<SelfLink[]> {
+  const { rows } = await db.query<{ id: string; participant_username: string; display_name: string | null; created_at: Date; telegram_first_name: string | null; telegram_username: string | null }>(
+    `SELECT l.id, l.participant_username, l.display_name, l.created_at, p.telegram_first_name, p.telegram_username
+       FROM control_plane.trip_person_links l
+       LEFT JOIN LATERAL (
+         SELECT telegram_first_name, telegram_username FROM control_plane.telegram_identity_prompts p
+          WHERE p.trip_id = l.trip_id AND p.telegram_user_id = l.telegram_user_id AND p.state = 'used'
+          ORDER BY p.decided_at DESC NULLS LAST LIMIT 1) p ON true
+      WHERE l.trip_id = $1 AND l.platform = 'telegram' AND l.verified_via = 'group_chat_claim' AND l.participant_username IS NOT NULL
+      ORDER BY l.created_at, l.id`,
+    [tripId],
+  );
+  return rows.map((row) => ({
+    id: row.id, username: row.participant_username, name: row.display_name,
+    telegramFirstName: row.telegram_first_name, telegramUsername: row.telegram_username, linkedAt: row.created_at.toISOString(),
+  }));
+}
+
+export type ReleaseResult = { ok: true } | { ok: false; reason: "NOT_FOUND" | "SITE_UNREACHABLE" };
+
+/**
+ * Ends one self-made link (D6): the site's id is cleared ONLY if it still equals the id the link held, then the person link is deleted,
+ * the traveller is claimable again, and that Telegram account is BLOCKED from prompts on this trip (otherwise its next message would
+ * ask it again). Nothing is sent to the released person. The site is cleared first so a site that is down changes nothing: the
+ * organizer sees the failure and tries again; a clear is a no-op the second time.
+ */
+export async function releaseSelfLink(
+  db: pg.Pool,
+  deps: Pick<IdentityLinkDeps, "site" | "log">,
+  input: { tripId: string; linkId: string; now?: Date },
+): Promise<ReleaseResult> {
+  const at = input.now ?? new Date();
+  const found = await db.query<{ telegram_user_id: string; participant_username: string }>(
+    `SELECT telegram_user_id, participant_username FROM control_plane.trip_person_links
+      WHERE id = $1 AND trip_id = $2 AND platform = 'telegram' AND verified_via = 'group_chat_claim' AND participant_username IS NOT NULL`,
+    [input.linkId, input.tripId],
+  );
+  const link = found.rows[0];
+  if (!link) return { ok: false, reason: "NOT_FOUND" };
+  const cleared = await deps.site.clearTelegramId(input.tripId, link.participant_username, link.telegram_user_id).catch(() => ({ kind: "unreachable" as const, reason: "THROWN" }));
+  // 404 is an older site that never held a claim: nothing to clear there. Anything we cannot tell is a failure to retry.
+  if (cleared.kind !== "ok" && cleared.kind !== "unavailable") return { ok: false, reason: "SITE_UNREACHABLE" };
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const removed = await client.query(
+      "DELETE FROM control_plane.trip_person_links WHERE id = $1 AND trip_id = $2 AND verified_via = 'group_chat_claim'",
+      [input.linkId, input.tripId],
+    );
+    if ((removed.rowCount ?? 0) === 0) { await client.query("ROLLBACK"); return { ok: false, reason: "NOT_FOUND" }; }
+    await client.query(
+      "UPDATE control_plane.telegram_identity_prompts SET state = 'blocked', blocked_until = 'infinity', decided_at = $3 WHERE trip_id = $1 AND telegram_user_id = $2 AND state = 'open'",
+      [input.tripId, link.telegram_user_id, at],
+    );
+    await client.query(
+      `INSERT INTO control_plane.telegram_identity_prompts (id, trip_id, telegram_user_id, token_digest, state, expires_at, decided_at, blocked_until)
+       VALUES ($1, $2, $3, $4, 'blocked', $5, $5, 'infinity')`,
+      [opaque("tip"), input.tripId, link.telegram_user_id, sha256(randomBytes(16).toString("hex")), at],
+    );
+    await client.query("COMMIT");
+    return { ok: true };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * AC-19, the half the control plane can see (G2): a self-made link whose traveller is no longer on the site's roster (removed there) is
+ * deleted the next time the roster is read, so a link never outlives its traveller. Only on a roster that answered and is not empty.
+ */
+export async function reconcileSelfLinks(db: pg.Pool, tripId: string, roster: RosterPerson[] | null): Promise<number> {
+  if (!roster || roster.length === 0) return 0;
+  const result = await db.query(
+    `DELETE FROM control_plane.trip_person_links
+      WHERE trip_id = $1 AND platform = 'telegram' AND verified_via = 'group_chat_claim' AND NOT (participant_username = ANY($2::text[]))`,
+    [tripId, roster.map((person) => person.username)],
+  );
+  return result.rowCount ?? 0;
+}
+
+/** The travellers who may be offered (D7, "Who may be offered"): members only, with no Telegram id on the site or in the control plane. */
+export async function eligibleTravellers(db: pg.Pool, tripId: string, roster: RosterPerson[]): Promise<Traveller[]> {
+  const linked = await db.query<{ participant_username: string }>(
+    "SELECT participant_username FROM control_plane.trip_person_links WHERE trip_id = $1 AND platform = 'telegram' AND participant_username IS NOT NULL",
+    [tripId],
+  );
+  const taken = new Set(linked.rows.map((row) => row.participant_username));
+  return roster
+    .filter((person) => person.role === "member" && !person.telegramLinked && !taken.has(person.username))
+    .map((person) => ({ username: person.username, name: person.name, nameEn: person.nameEn ?? null }));
+}
+
+/** Organizers' own private chats for a trip: the owners' (via their Telegram link) and the secondary organizers'. Raw chat ids, never sent on. */
+async function organizerChats(db: pg.Pool, tripId: string): Promise<string[]> {
+  const { rows } = await db.query<{ chat_id: string }>(
+    `SELECT DISTINCT b.chat_id FROM control_plane.telegram_chat_bindings b
+      WHERE b.trip_id = $1 AND b.closed_at IS NULL AND b.platform = 'telegram' AND b.chat_id ~ '^[0-9]{1,20}$'
+        AND ('sha256:' || encode(sha256(convert_to(b.chat_id, 'UTF8')), 'hex')) IN (
+              SELECT o.telegram_subject_digest FROM control_plane.telegram_organizer_links o
+                JOIN control_plane.trip_memberships m ON m.user_id = o.user_id AND m.trip_id = $1 AND m.role IN ('owner', 'organizer') AND m.status = 'active'
+              UNION
+              SELECT so.telegram_subject_digest FROM control_plane.trip_secondary_organizers so WHERE so.trip_id = $1 AND so.revoked_at IS NULL)`,
+    [tripId],
+  );
+  return rows.map((row) => row.chat_id);
+}
+
+// ── The flow ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+interface PromptRow {
+  id: string;
+  trip_id: string;
+  telegram_user_id: string;
+  state: string;
+  offered: string[];
+  suggested: string | null;
+  private_chat: boolean;
+  telegram_first_name: string | null;
+  telegram_username: string | null;
+  asked_at: Date | null;
+  created_at: Date;
+  expires_at: Date;
+  attempts: number;
+}
+const PROMPT_COLUMNS = "id, trip_id, telegram_user_id, state, offered, suggested, private_chat, telegram_first_name, telegram_username, asked_at, created_at, expires_at, attempts";
+
+const START_PAYLOAD = /^ident_([a-f0-9]{16})$/;
+const TAP = /^idl:([a-f0-9]{16}):([0-9]{1,3}|x)$/;
+const CONTENT_FIELDS = ["text", "caption", "photo", "document", "voice", "audio", "video"] as const;
+
+export class TelegramIdentityLink {
+  private readonly now: () => number;
+  private readonly log: (line: string) => void;
+  /** Per trip and person: "nothing to offer or not our business" for a while, so a chatty person costs no roster read per message. */
+  private readonly quiet = new Map<string, number>();
+  private readonly pending = new Set<Promise<void>>();
+
+  constructor(private readonly deps: IdentityLinkDeps) {
+    this.now = deps.now ?? Date.now;
+    this.log = deps.log ?? (() => {});
+  }
+
+  /** Waits for the group triggers started so far (tests; the poller never waits). */
+  async settled(): Promise<void> {
+    while (this.pending.size > 0) await Promise.allSettled([...this.pending]);
+  }
+
+  private async on(tripId: string): Promise<boolean> {
+    try { return await (this.deps.switchOn ?? ((id) => featureEnabled(this.deps.db, id, IDENTITY_SWITCH, this.log)))(tripId); } catch { return false; }
+  }
+
+  /**
+   * Consumes an update that is the identity link's own and returns true; returns false for everything else, which is then dispatched as
+   * before. A group message only STARTS the trigger (on its own promise) and returns false at once. Never throws.
+   */
+  async handle(update: TelegramUpdate): Promise<boolean> {
+    try {
+      const callback = update.callback_query;
+      if (callback?.data !== undefined) {
+        if (!callback.data.startsWith("idl:")) return false;
+        this.spawn("tap", () => this.onTap(callback));
+        return true;
+      }
+      const message = update.message;
+      if (!message?.chat || message.from?.id === undefined) return false;
+      const chatType = message.chat.type;
+      if (chatType === "private") {
+        const text = message.text ?? "";
+        const start = /^\/start(?:@\w+)?\s+(\S+)\s*$/.exec(text);
+        const payload = start?.[1] ? START_PAYLOAD.exec(start[1]) : null;
+        if (payload) { this.spawn("start", () => this.onStart(message, payload[1]!)); return true; }
+        if (start || text.startsWith("/")) return false;
+        // Whether a typed message is ours is decided here, on cheap database reads; what it then asks of Telegram and the trip site runs
+        // on its own promise, like every other part of this feature (a slow site never holds the poll loop, which every chat shares).
+        const prompt = await this.typedPrompt(message);
+        if (!prompt) return false;
+        this.spawn("typed", () => this.answerTyped(message, prompt));
+        return true;
+      }
+      if (chatType === "group" || chatType === "supergroup") this.spawn("observe", () => this.observe(message));
+      return false;
+    } catch (error) {
+      this.log(structuredLog("error", "relay.identity_link.failed", { safe_error_code: error instanceof Error ? error.name : "UNKNOWN" }));
+      // A tap or a start of ours that blew up is still ours: it is not forwarded to anyone else.
+      return update.callback_query?.data?.startsWith("idl:") === true;
+    }
+  }
+
+  /** Runs one piece of work on its own promise: never awaited by the poll loop, never throws, tracked so tests can wait for it. */
+  private spawn(what: string, work: () => Promise<void>): void {
+    const running: Promise<void> = work().catch((error) => {
+      this.log(structuredLog("warn", "relay.identity_link.work_failed", { what, safe_error_code: error instanceof Error ? error.name : "UNKNOWN" }));
+    }).finally(() => { this.pending.delete(running); });
+    this.pending.add(running);
+  }
+
+  // ── The trigger ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  private humanSender(message: TelegramMessage): { id: string; first_name?: string; last_name?: string; username?: string } | null {
+    const from = message.from;
+    if (!from || from.id === undefined || from.is_bot === true) return null;
+    const id = String(from.id);
+    if (!/^[0-9]{1,20}$/.test(id) || id === ANONYMOUS_ADMIN_ID || from.username === "GroupAnonymousBot") return null;
+    const raw = message as Record<string, unknown>;
+    // A channel post, a message sent as a chat, a forward (any of its fields): not the sender speaking for themselves.
+    for (const field of ["sender_chat", "forward_date", "forward_origin", "forward_from", "forward_from_chat", "is_automatic_forward", "via_bot"]) if (raw[field] !== undefined) return null;
+    if (!CONTENT_FIELDS.some((field) => raw[field] !== undefined)) return null;
+    return { id, ...(from.first_name !== undefined ? { first_name: from.first_name } : {}), ...(from.last_name !== undefined ? { last_name: from.last_name } : {}), ...(from.username !== undefined ? { username: from.username } : {}) };
+  }
+
+  private async observe(message: TelegramMessage): Promise<void> {
+    const sender = this.humanSender(message);
+    const chatId = message.chat?.id === undefined ? "" : String(message.chat.id);
+    if (!sender || !/^-[0-9]{1,20}$/.test(chatId)) return;
+    const route = await resolveChatRoute(this.deps.db, chatId);
+    if (route.kind !== "companion" || route.platform !== "telegram") return;
+    const tripId = route.tripId;
+    // AC-1: the switch first. Off, unknown or unreadable: nothing below happens (no Telegram call, no gateway call).
+    if (!(await this.on(tripId))) return;
+    const key = `${tripId}\u0000${sender.id}`;
+    if ((this.quiet.get(key) ?? 0) > this.now()) return;
+    if (this.quiet.size > 5000) for (const [stale, until] of this.quiet) if (until <= this.now()) this.quiet.delete(stale);
+    const db = this.deps.db;
+    // Already someone: a person link on this trip, any role (the organizer, a secondary organizer, an earlier claim).
+    if ((await resolveTripPerson(db, tripId, sender.id)) || (await isTripOrganizer(db, tripId, sender.id))) { this.quiet.set(key, this.now() + NEGATIVE_CACHE_MS); return; }
+    const nowDate = new Date(this.now());
+    // Blocked (a Release, "none of these"), or asked inside the last 24 hours (AC-2: a second message sends nothing more).
+    const recent = await db.query(
+      `SELECT 1 FROM control_plane.telegram_identity_prompts
+        WHERE trip_id = $1 AND telegram_user_id = $2 AND (blocked_until > $3 OR created_at > $4) LIMIT 1`,
+      [tripId, sender.id, nowDate, new Date(this.now() - INVITATION_TTL_MS)],
+    );
+    if ((recent.rowCount ?? 0) > 0) return;
+    // An open prompt older than the invitation's life is over: closed here so the person can be asked again (one open prompt per person).
+    await db.query(
+      "UPDATE control_plane.telegram_identity_prompts SET state = 'expired' WHERE trip_id = $1 AND telegram_user_id = $2 AND state = 'open' AND created_at <= $3",
+      [tripId, sender.id, new Date(this.now() - INVITATION_TTL_MS)],
+    );
+    const groupRecent = await db.query(
+      "SELECT 1 FROM control_plane.telegram_identity_prompts WHERE trip_id = $1 AND group_line_at > $2 LIMIT 1",
+      [tripId, new Date(this.now() - GROUP_LINE_GAP_MS)],
+    );
+    const groupLineAllowed = (groupRecent.rowCount ?? 0) === 0;
+
+    const roster = await this.deps.site.roster(tripId);
+    // AC-14: no roster, or a roster without `nameEn` on every row (an older site or gateway), and the feature does nothing, silently.
+    if (!roster || roster.length === 0 || !roster.every((person) => person.nameEn !== undefined)) { this.quiet.set(key, this.now() + NEGATIVE_CACHE_MS); this.log(structuredLog("info", "relay.identity_link.skipped", { reason: "site_not_ready" })); return; }
+    await reconcileSelfLinks(db, tripId, roster).catch(() => 0);
+    const known = await this.deps.site.knownTelegramIds(tripId);
+    if (known?.has(sender.id)) { this.quiet.set(key, this.now() + NEGATIVE_CACHE_MS); return; }
+    const eligible = await eligibleTravellers(db, tripId, roster);
+    if (eligible.length === 0) { this.quiet.set(key, this.now() + NEGATIVE_CACHE_MS); return; }
+
+    const name = telegramDisplayName({ first_name: sender.first_name, username: sender.username });
+    const token = randomBytes(8).toString("hex");
+    const promptId = opaque("tip");
+    try {
+      await db.query(
+        `INSERT INTO control_plane.telegram_identity_prompts
+           (id, trip_id, telegram_user_id, token_digest, state, telegram_first_name, telegram_username, created_at, expires_at)
+         VALUES ($1, $2, $3, $4, 'open', $5, $6, $7, $8)`,
+        [promptId, tripId, sender.id, sha256(token), name?.firstName ?? null, name?.username ?? null, nowDate, new Date(this.now() + INVITATION_TTL_MS)],
+      );
+    } catch (error) {
+      if (isUniqueViolation(error)) return; // a concurrent message of the same person made it
+      throw error;
+    }
+    const lang = await tripLanguage(db, tripId);
+    // 1. A private chat that already exists: ask there. Telegram refuses (403) for a person who never opened one, and `ok` says so.
+    const asked = await this.askPrivately({ promptId, tripId, token, userId: sender.id, from: sender, eligible, lang });
+    if (asked) return;
+    // 2. The usual case: one invitation line in the group, as a reply to their own message, naming no one.
+    const bot = this.deps.botUsername();
+    if (!groupLineAllowed || !bot || !/^[A-Za-z0-9_]{3,32}$/.test(bot) || message.message_id === undefined) {
+      await db.query("DELETE FROM control_plane.telegram_identity_prompts WHERE id = $1", [promptId]);
+      return;
+    }
+    const sent = await this.deps.telegram.sendMessage({
+      chatId,
+      text: say("groupLine", lang),
+      replyTo: String(message.message_id),
+      replyMarkup: { inline_keyboard: [[{ text: say("groupButton", lang), url: `https://t.me/${bot}?start=ident_${token}` }]] },
+    });
+    if (!sent.ok) { await db.query("DELETE FROM control_plane.telegram_identity_prompts WHERE id = $1", [promptId]); return; }
+    await db.query("UPDATE control_plane.telegram_identity_prompts SET group_line_at = $2 WHERE id = $1", [promptId, new Date(this.now())]);
+    this.log(structuredLog("info", "relay.identity_link.invited", { via: "group_line" }));
+  }
+
+  // ── Showing the question ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+  /** Builds and sends the question to the person's private chat. False when Telegram would not deliver it (they never opened one). */
+  private async askPrivately(input: {
+    promptId: string; tripId: string; token: string; userId: string;
+    from: { first_name?: string; last_name?: string; username?: string }; eligible: Traveller[]; lang: Lang;
+  }): Promise<boolean> {
+    const { eligible, lang } = input;
+    const suggested = guessTraveller(input.from, eligible);
+    const ordered = [...eligible].sort((a, b) => nameFor(a, lang).localeCompare(nameFor(b, lang), lang));
+    if (suggested) ordered.sort((a, b) => Number(b.username === suggested) - Number(a.username === suggested));
+    const offered = ordered.slice(0, MAX_OFFERED);
+    const shown = offered.slice(0, MAX_BUTTONS);
+    const title = (await this.tripTitle(input.tripId)) ?? (lang === "he" ? "הטיול" : "this trip");
+    const first = telegramDisplayName({ first_name: input.from.first_name, username: input.from.username })?.firstName ?? (lang === "he" ? "שלום" : "there");
+    const suggestedPerson = suggested ? offered.find((person) => person.username === suggested) : undefined;
+    const rows: InlineKeyboard["inline_keyboard"] = shown.map((person, index) => [{
+      text: (suggestedPerson && person.username === suggestedPerson.username ? say("thatsMe", lang, { name: nameFor(person, lang) }) : nameFor(person, lang)).slice(0, 60),
+      callback_data: `idl:${input.token}:${index}`,
+    }]);
+    rows.push([{ text: say("noneOfThese", lang), callback_data: `idl:${input.token}:x` }]);
+    const text = suggestedPerson
+      ? say("suggestion", lang, { first, name: nameFor(suggestedPerson, lang) })
+      : say("question", lang, { first, trip: title });
+    const sent = await this.deps.telegram.sendMessage({ chatId: input.userId, text, replyMarkup: { inline_keyboard: rows } });
+    if (!sent.ok) return false;
+    await this.deps.db.query(
+      `UPDATE control_plane.telegram_identity_prompts
+          SET offered = $2::jsonb, suggested = $3, private_chat = true, asked_at = $4, expires_at = $5 WHERE id = $1`,
+      [input.promptId, JSON.stringify(offered.map((person) => person.username)), suggestedPerson?.username ?? null, new Date(this.now()), new Date(this.now() + QUESTION_TTL_MS)],
+    );
+    return true;
+  }
+
+  /** The trip's own title as the dashboard names it (the title, else its destination), or null. */
+  private async tripTitle(tripId: string): Promise<string | null> {
+    const { rows } = await this.deps.db.query<{ title: string | null }>("SELECT coalesce(nullif(title, ''), nullif(destination_label, '')) AS title FROM control_plane.trips WHERE id = $1", [tripId]);
+    return rows[0]?.title?.trim().slice(0, 120) || null;
+  }
+
+  private async prompt(where: string, params: unknown[]): Promise<PromptRow | null> {
+    const { rows } = await this.deps.db.query<PromptRow>(`SELECT ${PROMPT_COLUMNS} FROM control_plane.telegram_identity_prompts WHERE ${where} LIMIT 1`, params);
+    return rows[0] ?? null;
+  }
+
+  private async sendPrivate(userId: string, text: string, replyMarkup?: InlineKeyboard): Promise<void> {
+    await this.deps.telegram.sendMessage({ chatId: userId, text, ...(replyMarkup ? { replyMarkup } : {}) }).catch(() => undefined);
+  }
+
+  /** Is the person in the trip's group right now? `in`, `out` (every group says so) or `unknown` (anything else): only `in` lets a claim on. */
+  private async inGroup(tripId: string, userId: string): Promise<"in" | "out" | "unknown"> {
+    const ask = this.deps.telegram.getChatMemberState;
+    if (!ask) return "unknown";
+    const groups = await this.deps.db.query<{ chat_id: string }>(
+      "SELECT chat_id FROM control_plane.telegram_chat_bindings WHERE trip_id = $1 AND platform = 'telegram' AND chat_id ~ '^-[0-9]+$' AND closed_at IS NULL ORDER BY created_at, id",
+      [tripId],
+    );
+    if (groups.rows.length === 0) return "unknown";
+    let unknown = false;
+    for (const group of groups.rows) {
+      const state = await ask.call(this.deps.telegram, group.chat_id, userId);
+      if (state === "in") return "in";
+      if (state === "unknown") unknown = true;
+    }
+    return unknown ? "unknown" : "out";
+  }
+
+  // ── /start ident_<token> ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  private async onStart(message: TelegramMessage, token: string): Promise<void> {
+    const userId = String(message.from!.id);
+    const chatId = String(message.chat!.id);
+    if (userId !== chatId) return; // private chats only; never answered anywhere else
+    const prompt = await this.prompt("token_digest = $1", [sha256(token)]);
+    const lang0: Lang = prompt ? await tripLanguage(this.deps.db, prompt.trip_id) : "en";
+    if (!prompt || !["open", "expired"].includes(prompt.state) || prompt.created_at.getTime() + INVITATION_TTL_MS < this.now()) return void await this.sendPrivate(userId, say("expired", lang0));
+    if (prompt.telegram_user_id !== userId) return void await this.sendPrivate(userId, say("notYours", lang0));
+    if (!(await this.on(prompt.trip_id))) return void await this.sendPrivate(userId, say("unavailable", lang0));
+    const here = await this.inGroup(prompt.trip_id, userId);
+    // A start link opened by someone who is not in the group (any more) gets the same line as "none of these"; Telegram trouble gets the retry line.
+    if (here === "out") return void await this.sendPrivate(userId, say("askOrganizer", lang0));
+    if (here === "unknown") return void await this.sendPrivate(userId, say("cantCheck", lang0));
+    const roster = await this.deps.site.roster(prompt.trip_id);
+    if (!roster || !roster.every((person) => person.nameEn !== undefined)) return void await this.sendPrivate(userId, say("cantCheck", lang0));
+    await reconcileSelfLinks(this.deps.db, prompt.trip_id, roster).catch(() => 0);
+    const eligible = await eligibleTravellers(this.deps.db, prompt.trip_id, roster);
+    if (eligible.length === 0) return void await this.sendPrivate(userId, say("askOrganizer", lang0));
+    // The question is (re)shown: a fresh 15 minutes, and the row is open again if the question had lapsed.
+    await this.deps.db.query("UPDATE control_plane.telegram_identity_prompts SET state = 'open' WHERE id = $1 AND state = 'expired'", [prompt.id]).catch(() => undefined);
+    const shown = await this.askPrivately({ promptId: prompt.id, tripId: prompt.trip_id, token, userId, from: message.from ?? {}, eligible, lang: lang0 });
+    if (!shown) this.log(structuredLog("warn", "relay.identity_link.question_not_delivered", {}));
+  }
+
+  // ── The tap ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  private async onTap(callback: NonNullable<TelegramUpdate["callback_query"]>): Promise<void> {
+    const ack = async (text: string) => { await this.deps.telegram.answerCallbackQuery({ callbackQueryId: callback.id, text }).catch(() => undefined); };
+    const parsed = TAP.exec(callback.data ?? "");
+    const fromId = callback.from?.id === undefined ? "" : String(callback.from.id);
+    if (!parsed || !/^[0-9]{1,20}$/.test(fromId)) return void await ack(say("notAvailable", "en"));
+    const prompt = await this.prompt("token_digest = $1", [sha256(parsed[1]!)]);
+    if (!prompt) return void await ack(say("expired", "en"));
+    const lang = await tripLanguage(this.deps.db, prompt.trip_id);
+    // 1. The subject's own tap, on an open, shown, unexpired question.
+    if (prompt.telegram_user_id !== fromId) return void await ack(say("notYours", lang));
+    if (prompt.state !== "open" || !prompt.asked_at || prompt.expires_at.getTime() < this.now()) {
+      if (prompt.state === "open") await this.deps.db.query("UPDATE control_plane.telegram_identity_prompts SET state = 'expired' WHERE id = $1 AND state = 'open'", [prompt.id]).catch(() => undefined);
+      return void await ack(say("expired", lang));
+    }
+    if (!(await this.on(prompt.trip_id))) return void await ack(say("unavailable", lang));
+    // "None of these": nothing is created, nobody is told, the person is quiet for a week.
+    if (parsed[2] === "x") return void await this.decline(prompt, fromId, lang, ack);
+    const index = Number(parsed[2]);
+    const username = prompt.offered[index];
+    // A button index outside what was OFFERED (and shown) is refused, whatever the tap says.
+    if (!Number.isInteger(index) || index >= MAX_BUTTONS || typeof username !== "string") return void await ack(say("notAvailable", lang));
+    await this.claimFromPrompt(prompt, username, fromId, lang, ack);
+  }
+
+  private async decline(prompt: PromptRow, userId: string, lang: Lang, ack: (text: string) => Promise<void>): Promise<void> {
+    await this.deps.db.query(
+      "UPDATE control_plane.telegram_identity_prompts SET state = 'declined', decided_at = $2, blocked_until = $3 WHERE id = $1",
+      [prompt.id, new Date(this.now()), new Date(this.now() + DECLINE_QUIET_MS)],
+    );
+    await ack(say("askOrganizer", lang));
+    await this.sendPrivate(userId, say("askOrganizer", lang));
+  }
+
+  /** Steps 2 to 7 of the tap, shared by a button and a typed name: the group, the roster, the two writes, the notice, the photos. */
+  private async claimFromPrompt(prompt: PromptRow, username: string, userId: string, lang: Lang, ack: (text: string) => Promise<void>): Promise<void> {
+    const tripId = prompt.trip_id;
+    // 2. A live check that the person is in THIS trip's group now.
+    const here = await this.inGroup(tripId, userId);
+    if (here === "out") return void await this.decline(prompt, userId, lang, ack);
+    if (here === "unknown") return void await ack(say("cantCheck", lang));
+    // 3. The roster again: the chosen traveller still exists, is a member, and still has no Telegram id.
+    const roster = await this.deps.site.roster(tripId);
+    if (!roster || !roster.every((person) => person.nameEn !== undefined)) return void await ack(say("cantCheck", lang));
+    await reconcileSelfLinks(this.deps.db, tripId, roster).catch(() => 0);
+    const eligible = await eligibleTravellers(this.deps.db, tripId, roster);
+    const traveller = eligible.find((person) => person.username === username);
+    if (!traveller) return void await this.refreshAfterTaken(prompt, userId, lang, roster, ack);
+    // 4 and 5. The site first, then the control plane; the site write is undone if the second fails.
+    const claimed = await claimTraveller(this.deps.db, { site: this.deps.site, log: this.log }, {
+      tripId, username, displayName: nameFor(traveller, lang), telegramUserId: userId, promptId: prompt.id, now: new Date(this.now()),
+    });
+    if (!claimed.ok) {
+      if (claimed.reason === "taken") return void await this.refreshAfterTaken(prompt, userId, lang, roster, ack);
+      // Only a real "taken" shows the list again. A site that has not got the switch yet, an older site, or a refusal of this traveller
+      // each get their own fixed line and leave the question open: a name that was never taken is never reported as taken.
+      if (claimed.reason === "refused") return void await ack(say("notAvailable", lang));
+      return void await ack(say(claimed.reason === "site_unavailable" || claimed.reason === "site_not_ready" ? "unavailable" : "cantCheck", lang));
+    }
+    // 6. The organizers are told once each; the person is told who they are; nothing is posted in the group.
+    this.quiet.set(`${tripId}\u0000${userId}`, this.now() + NEGATIVE_CACHE_MS);
+    await ack(say("done", lang, { name: nameFor(traveller, lang) }));
+    await this.sendPrivate(userId, say("done", lang, { name: nameFor(traveller, lang) }));
+    await this.noticeOrganizers(prompt, traveller, lang).catch((error) => this.log(structuredLog("warn", "relay.identity_link.notice_failed", { safe_error_code: error instanceof Error ? error.name : "UNKNOWN" })));
+    // 7. The relay's cached site settings are dropped, and the photos it still remembers are credited (best effort; the claim stands).
+    this.deps.dropTripConfig?.(tripId);
+    try {
+      const ids = this.deps.recentGuestPhotos?.(tripId, userId) ?? [];
+      const credited = ids.length > 0 ? await this.deps.site.creditPhotos(tripId, username, ids) : 0;
+      this.log(structuredLog("info", "relay.identity_link.claimed", { photos_credited: credited }));
+    } catch {
+      this.log(structuredLog("warn", "relay.identity_link.credit_failed", {}));
+    }
+  }
+
+  /** A name that was just taken, or no longer eligible: the person is shown the refreshed list (or told to ask the organizer if it is empty). */
+  private async refreshAfterTaken(prompt: PromptRow, userId: string, lang: Lang, roster: RosterPerson[], ack: (text: string) => Promise<void>): Promise<void> {
+    const eligible = await eligibleTravellers(this.deps.db, prompt.trip_id, roster);
+    await ack(say("taken", lang));
+    if (eligible.length === 0) return void await this.sendPrivate(userId, say("askOrganizer", lang));
+    // A fresh question on the same token: the prompt row keeps its life, its offered list changes.
+    const name = { first_name: prompt.telegram_first_name ?? undefined, ...(prompt.telegram_username ? { username: prompt.telegram_username } : {}) };
+    await this.reshow(prompt, userId, eligible, name, lang);
+  }
+
+  private async reshow(prompt: PromptRow, userId: string, eligible: Traveller[], from: { first_name?: string; username?: string }, lang: Lang): Promise<void> {
+    // The token is not stored raw: a re-shown question needs a token the buttons can carry, so the digest is replaced with a new one.
+    const token = randomBytes(8).toString("hex");
+    await this.deps.db.query("UPDATE control_plane.telegram_identity_prompts SET token_digest = $2 WHERE id = $1", [prompt.id, sha256(token)]);
+    await this.askPrivately({ promptId: prompt.id, tripId: prompt.trip_id, token, userId, from, eligible, lang });
+  }
+
+  private async noticeOrganizers(prompt: PromptRow, traveller: Traveller, lang: Lang): Promise<void> {
+    const chats = await organizerChats(this.deps.db, prompt.trip_id);
+    const payload = {
+      first_name: prompt.telegram_first_name, username: prompt.telegram_username, traveller: nameFor(traveller, lang), language: lang,
+      trip_title: await this.tripTitle(prompt.trip_id),
+    };
+    for (const chat of chats) {
+      await this.deps.db.query(
+        `INSERT INTO control_plane.notification_outbox
+           (id, trip_id, kind, recipient, payload, signup_request_id, notification_type, adapter, state)
+         VALUES ($1, $2, $3, $4, $5::jsonb, NULL, $3, 'control-plane', 'pending')`,
+        [opaque("notif"), prompt.trip_id, IDENTITY_NOTICE_TYPE, chat, JSON.stringify(payload)],
+      );
+    }
+  }
+
+  // ── A typed name ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  /**
+   * A person with an open question types a traveller's name instead of tapping (a button is a shortcut, not syntax). Only in a private
+   * chat that is NOT already routed to a trip or an interview (decision G5: a typed word must never be taken from a companion DM), and
+   * only from the chat's own person. `typedPrompt` decides whether the message is this exchange's; `answerTyped` does the rest.
+   */
+  private async typedPrompt(message: TelegramMessage): Promise<PromptRow | null> {
+    const userId = String(message.from!.id);
+    if (String(message.chat!.id) !== userId || typeof message.text !== "string" || !message.text.trim()) return null;
+    const prompt = await this.prompt(
+      "telegram_user_id = $1 AND state = 'open' AND asked_at IS NOT NULL AND expires_at > $2 ORDER BY asked_at DESC",
+      [userId, new Date(this.now())],
+    );
+    if (!prompt) return null;
+    if ((await resolveChatRoute(this.deps.db, userId)).kind !== "unbound") return null;
+    if (!(await this.on(prompt.trip_id))) return null;
+    return prompt;
+  }
+
+  private async answerTyped(message: TelegramMessage, prompt: PromptRow): Promise<void> {
+    const userId = String(message.from!.id);
+    const lang = await tripLanguage(this.deps.db, prompt.trip_id);
+    const ack = async (text: string) => { await this.sendPrivate(userId, text); };
+    const roster = await this.deps.site.roster(prompt.trip_id);
+    if (!roster || !roster.every((person) => person.nameEn !== undefined)) { await ack(say("cantCheck", lang)); return; }
+    const eligible = await eligibleTravellers(this.deps.db, prompt.trip_id, roster);
+    const offered = prompt.offered.slice(0, MAX_OFFERED).map((username) => eligible.find((person) => person.username === username)).filter((person): person is Traveller => Boolean(person));
+    const matched = matchTyped(message.text ?? "", offered);
+    if (matched) {
+      // `ack` for the tap's own answer is the private message here; the done line is sent by the shared path.
+      await this.claimFromPrompt(prompt, matched, userId, lang, async () => undefined);
+      return;
+    }
+    const attempts = prompt.attempts + 1;
+    if (attempts >= MAX_TYPED_MISSES) {
+      await this.deps.db.query("UPDATE control_plane.telegram_identity_prompts SET attempts = $2 WHERE id = $1", [prompt.id, attempts]);
+      await this.decline(prompt, userId, lang, async () => undefined);
+      return;
+    }
+    await this.deps.db.query("UPDATE control_plane.telegram_identity_prompts SET attempts = $2 WHERE id = $1", [prompt.id, attempts]);
+    await ack(say("noMatch", lang));
+    if (eligible.length > 0) {
+      const name = { first_name: prompt.telegram_first_name ?? undefined, ...(prompt.telegram_username ? { username: prompt.telegram_username } : {}) };
+      await this.reshow({ ...prompt, attempts }, userId, eligible, name, lang);
+    }
+  }
+}

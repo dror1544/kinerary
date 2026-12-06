@@ -25,7 +25,9 @@ import { groupProactiveLevel, setGroupProactiveLevel, type ProactiveLevel } from
 import { leaveClosedTelegramGroup, listTelegramGroups, ownerHasLiveTelegramLink, removeTelegramGroup } from "./telegram-group-codes.js";
 import { structuredLog } from "./redaction.js";
 import type { ChatMemberInfo } from "./adapters/telegram.js";
-import { buildPeopleView, ChatMembershipChecker } from "./people.js";
+import { buildPeopleView, ChatMembershipChecker, fetchTripRoster } from "./people.js";
+import { httpIdentitySite, IDENTITY_SWITCH, listSelfLinks, reconcileSelfLinks, releaseSelfLink } from "./relay/telegram-identity.js";
+import { HttpTripPhotoGateway } from "./relay/trip-photo-gateway.js";
 import {
   GOOGLE_NOT_CONFIGURED as PHOTO_GOOGLE_NOT_CONFIGURED, NOT_CONFIGURED as PHOTO_NOT_CONFIGURED, connectImmich, disconnectConnection, getTripPhotoLibrary, listConnections, setDefaultConnection,
   setTripPhotoLibrary, testConnection,
@@ -2297,6 +2299,54 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       if (!(await companionSwitchOn(tripId))) return reply.code(404).send({ error: "NOT_FOUND" });
       if (!admitLogin(peopleReadAttempts, user.id, 30)) return reply.header("retry-after", "60").code(429).send({ error: "RATE_LIMITED" });
       return buildPeopleView(deps, chatMembership, tripId);
+    });
+  });
+
+  // THE PEOPLE A GROUP MEMBER LINKED THEMSELVES AS (x-telegram-identity-link, AC-16 and AC-17): the organizer's list of self-made Telegram
+  // links and the control that ends one. Policy "account" (a Telegram-minted session is refused 403 before the handler, by the portal's
+  // default-deny scope), and the SAME viewers as the People panel: the owner or an organizer with dashboard access. A member, a secondary
+  // organizer (no dashboard access), another trip's owner and a trip whose switch `telegram_identity_link` is off get ONE 404, before the
+  // trip site, the gateway or Telegram is asked. The list is a traveller, the person's Telegram first name and @handle, and a date: never an
+  // id, a digest, a chat id or a group title. A Release clears the site's id only if it still equals the one the link held, deletes the link,
+  // and blocks that Telegram account from being asked again on this trip; nothing is sent to the released person.
+  const identityLinkAttempts: Attempts = new Map();
+  const identityLinkViewer = async (tripId: string, userId: string): Promise<boolean> => {
+    const member = await membership(deps, tripId, userId);
+    if (!member || !isOrganizerRole(member.role) || !member.dashboard_access) return false;
+    return featureEnabled(deps.db, tripId, IDENTITY_SWITCH, deps.emailAuthLog);
+  };
+  app.get("/v1/trips/:id/telegram-identity-links", async (request, reply) => {
+    const user = await requireUser(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    const tripId = (request.params as { id?: string }).id ?? "";
+    return telegramGroupRoute(reply, "GET /v1/trips/:id/telegram-identity-links", async () => {
+      if (!(await identityLinkViewer(tripId, user.id))) return reply.code(404).send({ error: "NOT_FOUND" });
+      if (!admitLogin(identityLinkAttempts, user.id, 30)) return reply.header("retry-after", "60").code(429).send({ error: "RATE_LIMITED" });
+      // A link whose traveller the site no longer lists does not outlive them (AC-19): cleaned when the roster is next read.
+      await reconcileSelfLinks(deps.db, tripId, await fetchTripRoster(deps, tripId)).catch(() => 0);
+      return { links: await listSelfLinks(deps.db, tripId) };
+    });
+  });
+  app.delete("/v1/trips/:id/telegram-identity-links/:linkId", async (request, reply) => {
+    const user = await requireMutation(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    const params = request.params as { id?: string; linkId?: string };
+    const tripId = params.id ?? "";
+    return telegramGroupRoute(reply, "DELETE /v1/trips/:id/telegram-identity-links/:linkId", async () => {
+      if (!(await identityLinkViewer(tripId, user.id))) return reply.code(404).send({ error: "NOT_FOUND" });
+      if (!admitLogin(identityLinkAttempts, user.id, 30)) return reply.header("retry-after", "60").code(429).send({ error: "RATE_LIMITED" });
+      const site = httpIdentitySite({
+        runtimeOrigin: deps.runtimeOrigin, runtimeExchangeKey: deps.runtimeExchangeKey,
+        gateway: new HttpTripPhotoGateway({ runtimeOrigin: deps.runtimeOrigin, exchangeKey: deps.runtimeExchangeKey }),
+      });
+      const released = await releaseSelfLink(deps.db, { site, ...(deps.emailAuthLog ? { log: deps.emailAuthLog } : {}) }, { tripId, linkId: params.linkId ?? "" });
+      if (!released.ok) {
+        if (released.reason === "NOT_FOUND") return reply.code(404).send({ error: "NOT_FOUND" });
+        return reply.code(502).send({ error: "SITE_UNREACHABLE" });
+      }
+      return { status: "released" };
     });
   });
 
