@@ -262,6 +262,10 @@ services:
       # above (not companion PROVISIONING) to see the host at all.
       GATEWAY_RECONCILE_MODE: ${GATEWAY_RECONCILE_MODE:-}
       GATEWAY_RECONCILE_MINUTES: ${GATEWAY_RECONCILE_MINUTES:-}
+      # Owner dashboard S2b: the companions' Hermes token counters, read into the usage ledger every COMPANION_USAGE_MINUTES (default 5).
+      # Needs USAGE_LEDGER_ENABLED=1 (exactly) and the companion SSH settings above; the worker says at startup which one is missing.
+      USAGE_LEDGER_ENABLED: ${USAGE_LEDGER_ENABLED:-}
+      COMPANION_USAGE_MINUTES: ${COMPANION_USAGE_MINUTES:-}
       # Companion host = this VM, reached from the container as
       # host.docker.internal (extra_hosts below). The key is VM-only — it never
       # authorizes into the Mac — and ~hermes/.ssh/authorized_keys pins it to one
@@ -567,6 +571,8 @@ services:
       CONTROL_PLANE_INTERVIEW_AGENT_KEY: ${CONTROL_PLANE_INTERVIEW_AGENT_KEY:?CONTROL_PLANE_INTERVIEW_AGENT_KEY must be set}
       EXTRACT_RUNNER: ${EXTRACT_RUNNER:?EXTRACT_RUNNER must be set}
       EXTRACT_MODEL: ${EXTRACT_MODEL:-}
+      # The owner's cost ledger: this sidecar has no database and reports each model call to the API (usage-ledger.ts). Off unless 1.
+      USAGE_LEDGER_ENABLED: ${USAGE_LEDGER_ENABLED:-}
       CODEX_HOME: /codex
       CLAUDE_CONFIG_DIR: /home/node/.claude-config
     env_file:

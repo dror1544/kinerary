@@ -17,7 +17,8 @@
  * `{ ok: false }` — the interviewer proceeds without `days[]`, never blocked.
  */
 import { execFile } from "node:child_process";
-import { hermesChildEnv, modelRunnerFromEnv, type StructuredModelRunner } from "./model-runner.js";
+import { attributionFor, hermesChildEnv, modelRunnerFromEnv, type StructuredModelRunner } from "./model-runner.js";
+import { recordHermesCall } from "./usage-ledger.js";
 
 const HERMES_BIN = process.env.HERMES_BIN || "hermes";
 const HERMES_EXTRACT_PROFILE = process.env.HERMES_EXTRACT_PROFILE || "";
@@ -72,6 +73,8 @@ export type ExtractItineraryArgs = {
   phases: PhaseRef[];
   travelers?: string[];
   documentText: string;
+  /** For the owner's cost ledger only (never in the prompt): the trip and the person the interview session names, when the caller has them. */
+  attribution?: { tripId?: string; userId?: string };
 };
 
 export type ExtractItineraryResult =
@@ -452,7 +455,7 @@ export async function searchVenueUrls(names: string[], destination: string): Pro
   if (!unique.length) return { ok: true, urls: new Map() };
   let raw: string;
   try {
-    raw = await runVenueLinkSearch(buildVenueLinkPrompt(unique, destination));
+    raw = await recordHermesCall("enrichment", () => runVenueLinkSearch(buildVenueLinkPrompt(unique, destination)));
   } catch (e) {
     return { ok: false, rateLimited: isRateLimited(String((e as Error)?.message ?? e)) };
   }
@@ -581,6 +584,7 @@ export async function extractItinerary(
       parse: (raw) => (raw && typeof raw === "object" ? raw : null),
       schema: EXTRACT_OUTPUT_SCHEMA,
       timeoutMs: EXTRACT_TIMEOUT_MS,
+      ...attributionFor(args.attribution ?? {}),
     });
     if (result.ok) parsed = result.value;
     else if (result.reason !== "NOT_CONFIGURED") {
@@ -592,7 +596,8 @@ export async function extractItinerary(
     if (!HERMES_EXTRACT_PROFILE) return { ok: false, reason: "EXTRACT_NOT_CONFIGURED" };
     let stdout: string;
     try {
-      stdout = await runExtract(prompt);
+      // The Hermes fallback prints no token counts: recorded as a call (service, latency, outcome), its cost unknown.
+      stdout = await recordHermesCall("relay.extract", () => runExtract(prompt));
     } catch (e) {
       return { ok: false, reason: "EXTRACTION_FAILED", detail: String((e as Error)?.message ?? e).slice(0, 200) };
     }

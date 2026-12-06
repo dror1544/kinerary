@@ -1455,9 +1455,19 @@ never message text.
    `USAGE_LEDGER_ENABLED=1`** (exactly `1`; unset or anything else is off). Each process logs one `usage_ledger.enabled` or
    `usage_ledger.disabled` line at start; **off is the default**, so shipping this release changes nothing until the variable is
    set on both. The ledger holds counts, closed words and ids, never a prompt, an answer or a message, and a call that carries no
-   trip is shown as "unattributed". It records only what the control plane's own runners call (interpret, extract, vision, the
-   group judge, plan review); the companions' own model use and the Hermes extraction fallback are **not recorded yet**, and the
-   enabled line says so. Cost needs a price per model: `owner-cli.js price-set --provider <runner> --model <id> --input <usd>
+   trip is shown as "unattributed". It records what the control plane's own runners call (interpret, extract, vision, the
+   group judge, plan review, native names), the interview sidecar's extraction (it reports to the api over its own session, so the
+   sidecar also needs `USAGE_LEDGER_ENABLED=1`; service `interview`), and the companions (service `companion`, below). The Hermes
+   one-shots (extraction fallback, venue-link, consular and destination-info searches) are recorded as calls with **no token counts**,
+   so their cost reads **unknown**; the boot line says so. **Companions:** the worker reads each trip profile's Hermes token counters
+   (`session_model_usage` in its `state.db`, numbers only) every `COMPANION_USAGE_MINUTES` (default 5) over the existing companion SSH
+   forced command, and writes the difference since the last read as one row with `calls` = the calls it stands for. It needs
+   `USAGE_LEDGER_ENABLED=1` on the worker and the companion SSH settings, and **the host's `companion-install-host.sh` updated to this
+   release** (the new read-only `companion_usage_read` request; an older host refuses it and the worker logs `companion_usage.host_failed`).
+   The host reads only profiles that carry the `kinerary-managed` marker (like every other companion action; an unmarked one is `refused`, so run the gateway marker backfill first where it applies), and refuses outright if the protected-profiles list is empty. The interview sidecar's reports (`POST /v1/interview/:id/model-usage`) are bounded: a count over its limit is 400, a session may send 20 per 10 minutes (then 429), and they use a write queue of their own. A profile the host cannot read in full (`unsupported`, `unreadable`, `refused`) is logged and contributes nothing, never zero. A
+   companion row has no user (a conversation is not one person's). Export: `GET /v1/owner/usage.csv` (read scope) or the page's
+   Download CSV button; a TOTAL row closes the file and an unpriced cost is an empty cell.
+   Cost needs a price per model: `owner-cli.js price-set --provider <runner> --model <id> --input <usd>
    --output <usd> [--from YYYY-MM-DD]` (dollars per million tokens, provider is the runner kind: claude, codex, openrouter,
    hermes) and `price-list`. A price change adds a dated row and never rewrites what an earlier call cost; a model with no price,
    and a call that reported no token counts, shows its cost as **unknown**, never as 0, and the page names the models to price.
@@ -1502,7 +1512,7 @@ written to `audit_events` (action `owner.*`; the actor is an owner id, never a u
 **Way back.** A feature switch is not the mechanism here: take the `owner` block out of the profile and restart the api, and the
 routes are gone (404). The four `owner_*` tables stay, harmless (migrations `20261204100000` and `20261204140000` are `rollback: compatible`).
 The ledger is switched off by unsetting `USAGE_LEDGER_ENABLED` and restarting; `model_usage_events` and `model_prices` stay, harmless
-(migration `20261205100000` is `rollback: compatible`).
+(migrations `20261205100000` and `20261205150000` are `rollback: compatible`).
 **Before rolling the VM back to a release without the owner dashboard, remove the `owner` block first**: the profile's top level
 is strict, so an older api refuses a profile that carries it (the set-aside only protects this release from a bad block).
 

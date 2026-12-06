@@ -40,6 +40,8 @@ import { registerPortalRoutes, type PortalDependencies } from "./portal.js";
 import { registerOwnerRoutes, type OwnerDependencies } from "./owner-routes.js";
 import { ingestHermesToolOutcomes } from "./hermes-ingest.js";
 import { timingSafeKeyMatch } from "./secure-compare.js";
+import { reportInterviewUsage } from "./interview-usage.js";
+import type { UsageLedger } from "./usage-ledger.js";
 import { describeFeatureSwitches, findTrip, listFeatureSwitches, setFeatureSwitch, type SetFeatureSwitchFailure } from "./feature-switches.js";
 import {
   startSignup,
@@ -64,6 +66,8 @@ export interface SignupDependencies {
 export interface InterviewDependencies {
   db: pg.Pool;
   config: EnrollmentConfig;
+  /** The owner's cost ledger (usage-ledger.ts), when this process records one: what the interview sidecar's reports are written to. It is a ledger of its OWN (its own small queue), so sidecar traffic cannot crowd out any other writer. */
+  usageLedger?: UsageLedger;
 }
 
 export interface PlannerDependencies {
@@ -758,6 +762,23 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
       return reply.code(result.reason === "NOT_FOUND" ? 404 : 400).send({ error: result.reason });
     }
     return reply.code(200).send({ queued: result.queued });
+  });
+
+  // POST /v1/interview/:sessionId/model-usage — the interview sidecar reports ONE model call it made (service, model, counts,
+  // latency, outcome) for the owner's cost ledger. The trip and the person come from the session the token belongs to, never from the
+  // body. Best-effort: the sidecar does not wait on it. Header: Authorization: Bearer <session-token>.
+  app.post("/v1/interview/:sessionId/model-usage", async (request, reply) => {
+    if (!dependencies.interview) {
+      return reply.code(503).send({ error: "INTERVIEW_NOT_CONFIGURED" });
+    }
+    const authHeader = (request.headers as Record<string, unknown>)["authorization"];
+    const rawToken = typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+      ? authHeader.slice(7) : null;
+    if (!rawToken) return reply.code(401).send({ error: "AUTHENTICATION_REQUIRED" });
+    const sessionId = String((request.params as { sessionId?: unknown }).sessionId ?? "");
+    const result = await reportInterviewUsage(dependencies.interview.db, dependencies.interview.usageLedger, rawToken, sessionId, request.body);
+    if (!result.ok) return reply.code(result.reason === "NOT_FOUND" ? 404 : result.reason === "RATE_LIMITED" ? 429 : 400).send({ error: result.reason });
+    return reply.code(202).send({ accepted: result.accepted });
   });
 
   // GET /v1/interview/:sessionId/status — lifecycle status for the organizer status UI.

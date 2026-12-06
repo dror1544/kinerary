@@ -18,10 +18,17 @@
  * THE SWITCH is `USAGE_LEDGER_ENABLED=1` (exactly "1"), default OFF and read per process, in the shape of `ASSISTANT_EVENTS_ENABLED`:
  * shipping this code never switches recording on. Every process that builds a runner logs `usage_ledger.enabled|disabled` at start.
  *
- * WHAT IS NOT RECORDED YET, so nobody reads a missing row as a free call (`UNWIRED_SOURCES`): the companions (Hermes keeps its own
- * session token counts; a worker job reading them into this table through `recordUsageEvent` with a `sourceKey` is the later slice)
- * and the Hermes extraction fallback inside `itinerary-extract.ts`, which does not go through a runner.
+ * OTHER SOURCES, and what each leaves out (`UNWIRED_SOURCES`, printed with the boot line so nobody reads a missing row as a free call):
+ *   - the INTERVIEW sidecar (interview-mcp.ts) has no database; it reports its extraction call to the API over its own session
+ *     (`httpUsageLedger`, POST /v1/interview/:id/model-usage), service `interview`.
+ *   - HERMES ONE-SHOTS (the extraction fallback, the venue-link, consular and destination-info web searches) run the `hermes` CLI, which
+ *     prints the answer and no token counts. They are recorded through `recordHermesCall`: a row with the service, latency and outcome
+ *     and NO tokens and NO model, so they count as calls but their cost is "unknown", never 0.
+ *   - the COMPANIONS (Hermes sessions of the trips' own profiles) are read by the worker's companion usage sweep
+ *     (worker/control_plane_worker/companion_usage.py) from each profile's session counters, service `companion`; that job has its own
+ *     switch and boot line, in the worker.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import type { RunnerFailure, RunnerResult, StructuredModelRequest, StructuredModelRunner } from "./model-runner.js";
@@ -30,7 +37,10 @@ import { structuredLog } from "./redaction.js";
 export const USAGE_LEDGER_SETTING = "USAGE_LEDGER_ENABLED";
 
 /** What the ledger cannot see yet. Printed with the boot line so a deployment knows what the totals leave out. */
-export const UNWIRED_SOURCES = ["companion (Hermes sessions)", "hermes extraction fallback"] as const;
+export const UNWIRED_SOURCES = [
+  "hermes one-shot calls carry no token counts (their cost reads as unknown)",
+  "companion sessions are recorded by the worker's usage sweep, not by this process",
+] as const;
 
 /** The ledger's `service` for a runner task. A task nobody mapped is recorded as `other` (never the free text of its name). */
 const SERVICE_BY_TASK: Readonly<Record<string, string>> = {
@@ -47,6 +57,7 @@ export function serviceForTask(task: string): string {
   return SERVICE_BY_TASK[task] ?? "other";
 }
 
+const SERVICE = /^[a-z][a-z0-9_.]{0,47}$/;
 const TRIP_ID = /^trip_[A-Za-z0-9]{8,64}$/;
 const USER_ID = /^user_[A-Za-z0-9]{8,64}$/;
 const PROVIDER = /^[a-z0-9][a-z0-9_.-]{0,39}$/;
@@ -79,6 +90,8 @@ export interface UsageEvent {
   usedFallback?: boolean;
   /** Idempotency for a source that reads usage after the fact: the same key written twice is one row. */
   sourceKey?: string | null;
+  /** How many model calls this row stands for: 1 (the default) for a call recorded as it happened, more for a row that sums a companion's turns. */
+  calls?: number | null;
 }
 
 const count = (value: unknown): number | null =>
@@ -94,14 +107,16 @@ export const USAGE_WRITE_TIMEOUT_MS = 2000;
 /** Writes in flight at once, and writes waiting for their turn. Beyond both, a write is dropped and counted. */
 export const USAGE_WRITE_CONCURRENCY = 2;
 export const USAGE_WRITE_MAX_PENDING = 100;
+/** The `calls` column is an integer: a row never stands for more calls than it holds. */
+export const MAX_CALLS_PER_ROW = 2_000_000_000;
 
 type LedgerDb = Pick<pg.Pool, "query"> & Partial<Pick<pg.Pool, "connect">>;
 
 export async function recordUsageEvent(db: LedgerDb, event: UsageEvent, options: { timeoutMs?: number } = {}): Promise<boolean> {
   const sql = `INSERT INTO control_plane.model_usage_events
        (id, occurred_at, trip_id, user_id, service, provider, model, input_tokens, output_tokens, cached_tokens, total_tokens,
-        latency_ms, outcome, used_fallback, source_key)
-     VALUES ($1, COALESCE($2, now()), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+        latency_ms, outcome, used_fallback, source_key, calls)
+     VALUES ($1, COALESCE($2, now()), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
      ON CONFLICT (source_key) DO NOTHING`;
   const values = [
     `usg_${randomBytes(12).toString("hex")}`, event.occurredAt ?? null,
@@ -109,6 +124,7 @@ export async function recordUsageEvent(db: LedgerDb, event: UsageEvent, options:
     matching(PROVIDER, event.provider), matching(MODEL, event.model),
     count(event.inputTokens), count(event.outputTokens), count(event.cachedTokens), count(event.totalTokens),
     count(event.latencyMs), event.outcome, event.usedFallback === true, event.sourceKey ?? null,
+    Math.min(MAX_CALLS_PER_ROW, Math.max(1, count(event.calls) ?? 1)),
   ];
   // On a pool, in a transaction of its own with a lock and a statement timeout: a lock someone else holds on the ledger (a migration,
   // a manual LOCK) ends this write after `timeoutMs` and returns its connection instead of holding it, so the relay's own queries,
@@ -158,7 +174,11 @@ function sqlstateOf(error: unknown): string | undefined {
  * is DROPPED and counted, with one `usage_ledger.dropped` line carrying the count when the queue next empties. A cost row lost in a
  * database that cannot take it is the lesser harm; the relay's other queries starved behind it is the greater.
  */
-export function databaseUsageLedger(db: LedgerDb, log: (line: string) => void = () => {}, options: { timeoutMs?: number } = {}): UsageLedger {
+export function databaseUsageLedger(
+  db: LedgerDb, log: (line: string) => void = () => {}, options: { timeoutMs?: number; concurrency?: number; maxPending?: number } = {},
+): UsageLedger {
+  const concurrency = Math.max(1, Math.floor(options.concurrency ?? USAGE_WRITE_CONCURRENCY));
+  const maxPending = Math.max(1, Math.floor(options.maxPending ?? USAGE_WRITE_MAX_PENDING));
   const queue: UsageEvent[] = [];
   let running = 0;
   let dropped = 0;
@@ -167,7 +187,7 @@ export function databaseUsageLedger(db: LedgerDb, log: (line: string) => void = 
     try { log(structuredLog("warn", event, fields)); } catch { /* logging is never the reason a call fails */ }
   };
   const pump = (): void => {
-    while (running < USAGE_WRITE_CONCURRENCY && queue.length > 0) {
+    while (running < concurrency && queue.length > 0) {
       const event = queue.shift()!;
       running += 1;
       void recordUsageEvent(db, event, options).then(() => undefined, (error: unknown) => {
@@ -186,7 +206,7 @@ export function databaseUsageLedger(db: LedgerDb, log: (line: string) => void = 
   };
   return {
     record(event) {
-      if (running + queue.length >= USAGE_WRITE_MAX_PENDING) { dropped += 1; return; }
+      if (running + queue.length >= maxPending) { dropped += 1; return; }
       queue.push(event);
       pump();
     },
@@ -221,8 +241,11 @@ export function usageLedgerFromEnv(
  * and a switchable runner's `apply`, `canServe`, `effective`) is passed through untouched. With no ledger, `inner` itself comes back.
  * NOT_CONFIGURED is not recorded: no model was contacted.
  */
-export function withUsageLedger<R extends StructuredModelRunner>(inner: R, ledger: UsageLedger | undefined): R {
+export function withUsageLedger<R extends StructuredModelRunner>(
+  inner: R, ledger: UsageLedger | undefined, options: { service?: string } = {},
+): R {
   if (!ledger) return inner;
+  const forcedService = options.service !== undefined && SERVICE.test(options.service) ? options.service : undefined;
   return {
     ...inner,
     async run<T>(req: StructuredModelRequest<T>): Promise<RunnerResult<T>> {
@@ -240,7 +263,7 @@ export function withUsageLedger<R extends StructuredModelRunner>(inner: R, ledge
         ledger.record({
           tripId: req.attribution?.tripId ?? null,
           userId: req.attribution?.userId ?? null,
-          service: serviceForTask(req.task),
+          service: forcedService ?? serviceForTask(req.task),
           provider: served?.provider ?? null,
           model: served?.model ?? null,
           inputTokens: usage?.inputTokens ?? null,
@@ -254,6 +277,130 @@ export function withUsageLedger<R extends StructuredModelRunner>(inner: R, ledge
       return result;
     },
   } as R;
+}
+
+// ── Calls that go through no runner ─────────────────────────────────────────────
+
+/**
+ * The ledger a call site with no runner of its own writes to. Two layers: the one a request or tool call is running under
+ * (`runWithUsageLedger`, the interview sidecar's per-session ledger) and the process's own (`setProcessUsageLedger`, set once at boot
+ * by the relay and the API). With neither, `recordHermesCall` runs the call and records nothing: the same "off" as the switch.
+ */
+const callScope = new AsyncLocalStorage<{ ledger: UsageLedger; service?: string }>();
+let processLedger: UsageLedger | undefined;
+
+export function setProcessUsageLedger(ledger: UsageLedger | undefined): void {
+  processLedger = ledger;
+}
+
+/** `service` relabels every call under it EXCEPT `enrichment` (the interview sidecar: an extraction fallback is `interview`, a web search stays `enrichment`). */
+export function runWithUsageLedger<T>(ledger: UsageLedger | undefined, fn: () => T, options: { service?: string } = {}): T {
+  return ledger ? callScope.run({ ledger, ...(options.service ? { service: options.service } : {}) }, fn) : fn();
+}
+
+/**
+ * Runs one `hermes` CLI one-shot (a web search, an extraction fallback) and records it: service, latency, a closed outcome. The CLI
+ * prints no token counts, so the row has none and no model, and the owner's page counts it as an UNPRICED call, not a free one.
+ * Whatever `fn` returns or throws is passed through unchanged; nothing of either (an answer, an error message) is recorded.
+ */
+export async function recordHermesCall<T>(
+  service: string, fn: () => Promise<T>, attribution: { tripId?: string | null; userId?: string | null } = {},
+): Promise<T> {
+  const scoped = callScope.getStore();
+  const ledger = scoped?.ledger ?? processLedger;
+  if (!ledger) return fn();
+  const labelled = scoped?.service && service !== "enrichment" ? scoped.service : service;
+  const started = Date.now();
+  const write = (outcome: UsageOutcome): void => {
+    try {
+      ledger.record({
+        service: labelled, provider: "hermes", model: null, tripId: attribution.tripId ?? null, userId: attribution.userId ?? null,
+        latencyMs: Date.now() - started, outcome,
+      });
+    } catch { /* recording never changes a call */ }
+  };
+  try {
+    const value = await fn();
+    write("ok");
+    return value;
+  } catch (error) {
+    // Only the START of the error's message is read, for one closed word: the CLI wrappers begin a timeout with "hermes timed out".
+    const message = error instanceof Error ? error.message : "";
+    write(/^hermes timed out/.test(message) ? "timed_out" : "failed");
+    throw error;
+  }
+}
+
+/**
+ * A ledger for a process that has no database (the interview sidecar): each event is POSTed to the API, which validates and writes it.
+ * Fire and forget, bounded (at most HTTP_USAGE_MAX_IN_FLIGHT at once, the rest dropped and counted like a full database queue), and a
+ * failure is one warning line with no response body. `post` is the caller's authenticated request; the body is the event's counts and
+ * closed words, never a prompt or an answer.
+ */
+export const HTTP_USAGE_MAX_IN_FLIGHT = 4;
+export function httpUsageLedger(post: (body: Record<string, unknown>) => Promise<unknown>, log: (line: string) => void = () => {}): UsageLedger {
+  let inFlight = 0;
+  let dropped = 0;
+  let idle: Array<() => void> = [];
+  const say = (event: string, fields: Record<string, unknown>) => {
+    try { log(structuredLog("warn", event, fields)); } catch { /* never the reason a call fails */ }
+  };
+  return {
+    record(event) {
+      if (inFlight >= HTTP_USAGE_MAX_IN_FLIGHT) { dropped += 1; return; }
+      inFlight += 1;
+      const body: Record<string, unknown> = {
+        service: event.service, provider: event.provider ?? null, model: event.model ?? null,
+        inputTokens: event.inputTokens ?? null, outputTokens: event.outputTokens ?? null, totalTokens: event.totalTokens ?? null,
+        latencyMs: event.latencyMs ?? null, outcome: event.outcome, usedFallback: event.usedFallback === true,
+      };
+      void post(body).then(() => undefined, () => { say("usage_ledger.report_failed", { effect: "that call has no ledger row" }); }).finally(() => {
+        inFlight -= 1;
+        if (inFlight === 0) {
+          if (dropped > 0) { say("usage_ledger.dropped", { count: dropped, effect: "those calls have no ledger row" }); dropped = 0; }
+          const waiting = idle;
+          idle = [];
+          for (const resolve of waiting) resolve();
+        }
+      });
+    },
+    flush: () => (inFlight === 0 ? Promise.resolve() : new Promise<void>((resolve) => { idle.push(resolve); })),
+  };
+}
+
+/**
+ * What a sidecar's report may carry, re-checked on the server (the sidecar is a process outside this one): a closed service list, the
+ * ledger's own shapes, counts. A value of the wrong shape is dropped to NULL by `recordUsageEvent`, and a service outside the list is
+ * refused. The trip and the user are NOT taken from the report: the route fills them from the session the sidecar authenticated with.
+ */
+export const REPORTABLE_SERVICES = ["interview", "enrichment"] as const;
+const OUTCOMES: readonly UsageOutcome[] = ["ok", "failed", "rate_limited", "timed_out", "upstream_error", "unauthorized", "bad_output"];
+/** The most one reported call may say it used (a count beyond it is refused, not clamped: it is not a call), and the longest it may say it took (a latency beyond it is clamped: it is no cost input). */
+export const REPORTED_MAX_TOKENS = 2_000_000;
+export const REPORTED_MAX_LATENCY_MS = 300_000;
+export function parseReportedUsage(raw: unknown): { ok: true; event: UsageEvent } | { ok: false } {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return { ok: false };
+  const r = raw as Record<string, unknown>;
+  if (typeof r.service !== "string" || !(REPORTABLE_SERVICES as readonly string[]).includes(r.service)) return { ok: false };
+  if (typeof r.outcome !== "string" || !(OUTCOMES as readonly string[]).includes(r.outcome)) return { ok: false };
+  // A count is absent (null or missing) or a whole number within its bound. Anything else (a string, a fraction, a negative, 9e15) is a
+  // bad report: refused whole, so a caller cannot book a bill by sending a number the writer would only round.
+  const bounded = (value: unknown, max: number): number | null | undefined =>
+    value === undefined || value === null ? null : typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= max ? value : undefined;
+  const inputTokens = bounded(r.inputTokens, REPORTED_MAX_TOKENS);
+  const outputTokens = bounded(r.outputTokens, REPORTED_MAX_TOKENS);
+  const totalTokens = bounded(r.totalTokens, REPORTED_MAX_TOKENS);
+  // Latency is not a cost input: a number past the cap is clamped to it, not a reason to lose the call's tokens. Negative or not a whole number is still refused.
+  const latencyMs = bounded(r.latencyMs, Number.MAX_SAFE_INTEGER);
+  if (inputTokens === undefined || outputTokens === undefined || totalTokens === undefined || latencyMs === undefined) return { ok: false };
+  return {
+    ok: true,
+    event: {
+      service: r.service, outcome: r.outcome as UsageOutcome,
+      provider: matching(PROVIDER, r.provider), model: matching(MODEL, r.model),
+      inputTokens, outputTokens, totalTokens, latencyMs: latencyMs === null ? null : Math.min(latencyMs, REPORTED_MAX_LATENCY_MS), usedFallback: r.usedFallback === true,
+    },
+  };
 }
 
 // ── Prices ─────────────────────────────────────────────────────────────────────

@@ -172,6 +172,16 @@ export interface StructuredModelRequest<T> {
   attribution?: { tripId?: string; userId?: string };
 }
 
+/**
+ * The `attribution` field for a call site that may or may not know the trip and the person: `{}` when it knows neither, so the
+ * request carries no empty object. A `userId` is passed ONLY by a caller that resolved a person (an interview session's own user);
+ * it is never worked out from a chat or platform id here.
+ */
+export function attributionFor(who: { tripId?: string; userId?: string }): { attribution?: { tripId?: string; userId?: string } } {
+  const attribution = { ...(who.tripId ? { tripId: who.tripId } : {}), ...(who.userId ? { userId: who.userId } : {}) };
+  return Object.keys(attribution).length > 0 ? { attribution } : {};
+}
+
 export interface StructuredModelRunner {
   run<T>(req: StructuredModelRequest<T>): Promise<RunnerResult<T>>;
   /**
