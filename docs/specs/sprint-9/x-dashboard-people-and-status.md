@@ -184,9 +184,15 @@ What changes (P2 and P3 read as follows where they differ):
   login stamp nothing. The column keeps its name; the participants route still serves it as `lastLoginAt`, and the closed list of six
   fields is unchanged. It is never in `/api/auth/me` or a login response.
 - **Boot backfill.** When the site starts, a person whose time is empty gets the latest time of something they did on the site themselves:
-  venue and photo comments, RSVPs, trivia scores, photos and moments made on the site (not ones the companion saved for them), and web
-  chat messages they wrote. Only where the time is empty, as an ISO instant, never in the future, never from a row that is not a readable
-  time, idempotent. Ratings and reactions carry no time and count for nothing. A person with no such row still reads "Hasn't logged in yet".
+  venue and photo comments, RSVPs, ticked tasks and web chat messages they wrote. Only where the time is empty, as an ISO instant, never in
+  the future, never from a row that is not a readable time, idempotent. **Only rows the companion cannot write in a person's name count**
+  (boundary review, 2026-12-06): photos (the companion's `uploaded_for` upload defaults its source to `site`, the same value a member's own
+  upload carries), moments (the companion may name an author and a source) and trivia scores (a trivia the companion runs registers its admin
+  as a player) are left out, as are ratings and reactions (no time). A person with no such row still reads "Hasn't logged in yet" until their
+  next request: under-claiming is the rule, never over-claiming.
+- **Known behaviour (F3).** A request the trip's own connector makes on a person's behalf (it carries that person's loopback token) is an
+  authenticated request and stamps them as seen. It is kept: it is the person's own session being used, and separating it would need a
+  marker on the token that does not exist.
 - **Portal.** No change: the People tile already takes the later of the site's `lastLoginAt` and its own signals.
 - **Wording kept.** "Hasn't logged in yet" stays "what we saw", never "never".
 
@@ -197,7 +203,9 @@ Acceptance (AC-P6 extended; `tests/last-seen-activity.test.js`, `tests/participa
 - AC-P6b No token, a garbage, foreign-signed or expired token, a failed login, a wrong exchange key and the agent key set no time for anybody.
 - AC-P6c A web chat send sets its author's time.
 - AC-P6d Boot sets the latest activity time for a person with none, in either of the site's timestamp formats, as an ISO instant the gateway
-  accepts; never overwrites a time; ignores a future or unreadable time and rows the companion wrote; a second boot changes nothing.
+  accepts; never overwrites a time; ignores a future or unreadable time; does not count photos, moments or trivia scores, including an
+  agent-uploaded photo, an agent-drafted moment and an agent-run trivia row that carry `source` `site` or a person's name; a second boot
+  changes nothing.
 - AC-P6e The owner's dashboard session stamps the roster row of the owner; an organizer who is not the owner enters as a hidden user and
   the roster row of that name is unchanged (pinned as today's behaviour, so a later change is a decision).
 

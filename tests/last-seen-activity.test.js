@@ -15,9 +15,10 @@
  *   - a request that is not authenticated (no token, a bad token, a token signed by someone else, the agent key, a wrong exchange key)
  *     stamps nothing, for anybody;
  *   - a web chat send stamps its author;
- *   - on boot, a person with NO time gets the latest time of something they wrote in their own session (comments, RSVPs, trivia, photos
- *     and moments made on the site, member chat messages), as an ISO instant the gateway accepts; a time already there is never touched,
- *     a future or unreadable time is ignored, a row the companion wrote for them is not counted, and a second boot changes nothing;
+ *   - on boot, a person with NO time gets the latest time of something only they can have written in their own session (venue and photo
+ *     comments, RSVPs, ticked tasks, member chat messages), as an ISO instant the gateway accepts; a time already there is never touched,
+ *     a future or unreadable time is ignored, and a second boot changes nothing. Rows the companion can write in a person's name (photos
+ *     with source 'site' via `uploaded_for`, moments, trivia scores) are NOT counted, even when they look like the person's own;
  *   - the new column is still never in /api/auth/me or a login response.
  */
 import { test, describe, before, after } from 'node:test';
@@ -205,8 +206,9 @@ describe('boot backfill from what each person wrote on the site', () => {
     commentOld: '2026-11-30 09:15:00',           // SQLite's own format: no T, no Z
     rsvpNewer: '2026-12-02 18:30:00',
     chatNewest: '2026-12-03T08:00:00.000Z',        // an ISO instant
-    photoSite: '2026-12-01T10:00:00.000Z',
-    photoChatOlderRow: '2026-12-04T10:00:00.000Z', // the companion's, not counted
+    taskDone: '2026-11-29 07:45:00',
+    photoSite: '2026-12-01T10:00:00.000Z',         // later than taskDone, but a photo row is never counted
+    photoChatOlderRow: '2026-12-04T10:00:00.000Z', // rows the companion can write in a person\'s name, not counted
     existing: '2026-12-05T07:00:00.000Z',
   };
   let secondBoot;
@@ -230,13 +232,20 @@ describe('boot backfill from what each person wrote on the site', () => {
       comment.run('v1', 'eve', 'nice', T.commentOld);
       rsvp.run('a1', 'eve', 'yes', T.rsvpNewer);
       chat.run('member', 'eve', 'hi', 'all', T.chatNewest);
-      // dave: only a photo the companion saved for him (source chat) and a companion chat row naming him -> nothing counts
+      // dave: only rows the companion can write in a person's name -> nothing counts (boundary review F1, F2):
+      //   a photo it saved for him (source chat), and ONE it uploaded with `uploaded_for` that defaults its source to 'site' (the same
+      //   row a member's own upload makes), a trivia row (a trivia the companion runs registers the admin as a player), a moment it
+      //   drafted in his name with source 'site', and a companion chat row naming him
       photo.run('p-chat', 'p-chat.jpg', 'dave', T.photoChatOlderRow, 'chat');
+      photo.run('p-agent-site', 'p-agent-site.jpg', 'dave', T.photoChatOlderRow, 'site');
+      db.prepare('INSERT INTO trivia_scores (game_id, username, name, played_at) VALUES (?,?,?,?)').run('g1', 'dave', 'Dave', T.photoChatOlderRow);
+      db.prepare('INSERT INTO trip_moments (id, author, caption, source, created_at) VALUES (?,?,?,?,?)').run('m-agent-site', 'dave', 'drafted', 'site', T.photoChatOlderRow);
       chat.run('companion', 'dave', 'reply', 'all', T.chatNewest);
       // bob: already has a time (kept), with newer activity (ignored)
       db.prepare('UPDATE users SET last_login_at = ? WHERE username = ?').run(T.existing, 'bob');
       comment.run('v1', 'bob', 'later', '2026-12-05 20:00:00');
-      // alice: a site photo (legacy row, no source) -> that time
+      // alice: a ticked task -> that time; a LATER legacy photo row (no source) is not counted, so the task time stays the answer
+      db.prepare('INSERT INTO task_done (task_id, done_by, done_at) VALUES (?,?,?)').run('t1', 'alice', T.taskDone);
       photo.run('p-legacy', 'p-legacy.jpg', 'alice', T.photoSite, null);
       // carol: a comment dated in the future and one that is not a date at all -> nothing counts
       comment.run('v1', 'carol', 'from the future', '2999-01-01 00:00:00');
@@ -252,7 +261,7 @@ describe('boot backfill from what each person wrote on the site', () => {
 
   test('a person with no time gets the latest thing they wrote, in any table\'s format, as an ISO instant', () => {
     assert.equal(at(secondBoot, 'eve'), T.chatNewest, 'the web chat message is the newest of eve\'s three');
-    assert.equal(at(secondBoot, 'alice'), T.photoSite, 'a legacy photo row (no source) is a photo made on the site');
+    assert.equal(at(secondBoot, 'alice'), '2026-11-29T07:45:00.000Z', 'the ticked task, not the later photo row (photos are never counted)');
     for (const row of secondBoot) assert.ok(row.lastLoginAt === null || ISO_INSTANT.test(row.lastLoginAt), `${row.username}: ${row.lastLoginAt}`);
   });
 
@@ -260,7 +269,7 @@ describe('boot backfill from what each person wrote on the site', () => {
     assert.equal(at(secondBoot, 'bob'), T.existing);
   });
 
-  test('never invented: a companion-written photo or chat row, a future time and an unreadable one count for nothing', () => {
+  test('never invented: an agent-run trivia row, an agent-uploaded photo and an agent-drafted moment with source "site", a companion chat row, a future time and an unreadable one count for nothing', () => {
     assert.equal(at(secondBoot, 'dave'), null);
     assert.equal(at(secondBoot, 'carol'), null);
   });
@@ -287,7 +296,8 @@ describe('the backfill module on its own', () => {
     const result = backfillLastSeen(db, { now: Date.parse('2026-12-06T00:00:00Z'), log: (line) => lines.push(line) });
     assert.equal(result.written, 1);
     assert.equal(db.prepare('SELECT last_login_at AS at FROM users').get().at, '2026-12-02T10:00:00.000Z');
-    assert.ok(result.report.some((entry) => entry.startsWith('photos=unreadable')), result.report.join(' '));
+    assert.ok(result.report.some((entry) => entry.startsWith('rsvps=unreadable')), result.report.join(' '));
+    assert.ok(!result.report.some((entry) => /^(photos|trip_moments|trivia_scores)=/.test(entry)), 'the sources the companion can write in a person\'s name are not read at all');
     assert.match(lines[0], /venue_comments=1/);
     assert.equal(backfillLastSeen(db, { now: Date.parse('2026-12-06T00:00:00Z'), log: () => {} }).written, 0, 'a second run writes nothing');
     db.close();
