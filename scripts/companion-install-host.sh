@@ -840,6 +840,10 @@ find_yaml_python() {
 # merge is deliberate here rather than blind: any subtree still holding a
 # placeholder is DROPPED, never written. A missing key is a capability the
 # companion does not have yet; a placeholder key is one it thinks it has.
+#
+# Existing config wins at the top level, with one exception: `mcp_servers` is merged per server, so a profile that
+# predates a server the overlay carries (`trip-control`) gets it, and a server the profile already has is never
+# changed. A server is dropped for a placeholder on its own, not together with the servers beside it.
 merge_overlay() {
   local name="$1"
   local home="$HOME/.hermes/profiles/$name"
@@ -856,7 +860,7 @@ merge_overlay() {
   }
 
   "$py" -I - "$overlay" "$config" <<'PYMERGE'
-import sys, yaml
+import copy, sys, yaml
 overlay_path, config_path = sys.argv[1], sys.argv[2]
 PLACEHOLDER = "SET_VIA_SECURE_CONFIG"
 
@@ -881,7 +885,15 @@ def strip(node):
         return [strip(v) for v in node if not has_placeholder(v)]
     return node
 
-overlay = strip(yaml.safe_load(open(overlay_path)) or {}) or {}
+overlay = yaml.safe_load(open(overlay_path)) or {}
+# mcp_servers is judged one server at a time. Stripping the whole subtree would drop the entire block as soon as one
+# server in it (the trip-site one, whose url is a placeholder until the bridge sets it) carries a placeholder, and
+# every server beside it with it: a companion would never get trip-control from the overlay.
+if isinstance(overlay.get("mcp_servers"), dict):
+    overlay["mcp_servers"] = {n: s for n, s in overlay["mcp_servers"].items() if not has_placeholder(s)}
+    if not overlay["mcp_servers"]:
+        del overlay["mcp_servers"]
+overlay = strip(overlay) or {}
 try:
     existing = yaml.safe_load(open(config_path)) or {}
 except FileNotFoundError:
@@ -891,8 +903,31 @@ except FileNotFoundError:
 # choice someone already made in the target profile.
 merged = dict(overlay)
 merged.update(existing)
+
+# The one block merged below the top level: mcp_servers, per server. A server the overlay carries and the profile
+# lacks is added (a copy: no overlay object is shared into the output); a server the profile already has is never
+# changed, whatever the overlay says about it. A null block (every entry commented out) counts as empty. A block that
+# is neither null nor a mapping is left exactly as it is and reported, not guessed at. A server a person removed on
+# purpose is added again: there is no opt-out, the overlay is what every companion is meant to have.
+added = []
+overlay_servers = overlay.get("mcp_servers")
+if overlay_servers:
+    own = existing.get("mcp_servers")
+    if own is None:
+        added = list(overlay_servers)
+        merged["mcp_servers"] = copy.deepcopy(overlay_servers)
+    elif isinstance(own, dict):
+        added = [n for n in overlay_servers if n not in own]
+        if added:
+            merged["mcp_servers"] = dict(own)
+            for n in added:
+                merged["mcp_servers"][n] = copy.deepcopy(overlay_servers[n])
+    else:
+        print(f"companion-install-host: mcp_servers in {config_path} is not a mapping; left as it is, so the overlay servers were not added", file=sys.stderr)
 with open(config_path, "w") as fh:
     yaml.safe_dump(merged, fh, sort_keys=False, allow_unicode=True)
+if added:
+    print("added mcp_servers: " + ", ".join(str(n) for n in added), file=sys.stderr)
 print(f"merged overlay -> {config_path} (model={merged.get('model', {}).get('default', 'NONE')})", file=sys.stderr)
 PYMERGE
 }
