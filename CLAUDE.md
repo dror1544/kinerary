@@ -124,6 +124,12 @@ this conversation, and quote it.** A marker he did not give is the one thing in
 this file that is plainly dishonest; every use is logged. A subagent and Codex
 cannot use it.
 
+**An unattended session has nobody to ask** (a scheduled task, a CI job), so
+there the marker is not read at all: everything on this list is refused. Leave
+it undone, finish the rest, and say in the report what is waiting for the
+owner and why. Such a session runs with `KINERARY_UNATTENDED=1`; CI is
+recognised without it.
+
 Something is unclear, or a rule seems wrong for the case in front of you: ask.
 Questions are welcome; silent workarounds are not.
 
@@ -136,7 +142,9 @@ from a branch of this repository; **every check on its head commit is green**;
 the sprint lock is open; and **no changed path is risk-class**. A red or
 missing check is refused outright, with prompts on or off. Anything else is on the "ask first" list.
 Risk-class is a migration, an auth or boundary path (`server/`, `shared/`,
-`mcp/`, `model-runner`), relay behaviour, a policy path (`CLAUDE.md`,
+`mcp/`, `model-runner`), relay behaviour, anything under `control-plane/`
+(it reaches every live trip at the next VM restart), `profile-templates/` or
+`companion-control/` (a prompt is live when a profile is refreshed), a policy path (`CLAUDE.md`,
 `.claude/`, `.github/`, `.githooks/`, `scripts/`), trip data, a compose file
 or Dockerfile. Those also get a regression plan and the boundary review. A
 merge through `gh api` is a merge: the hook classifies it.

@@ -39,7 +39,7 @@ class Harness(unittest.TestCase):
         for name in ("pretooluse-bash.sh", "match-command.py"):
             shutil.copy2(REPO / "scripts/claude-hooks" / name, self.root / "scripts/claude-hooks" / name)
         # Never the developer's own notes folder (a synced, slow share on some machines): see NotesDirIsNeverTheDevelopersOwn.
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in ("KINERARY_NOTES_DIR", "KINERARY_STANDING_DEPLOY_APPROVAL", "KINERARY_HOOK_CALLER")}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in ("KINERARY_NOTES_DIR", "KINERARY_STANDING_DEPLOY_APPROVAL", "KINERARY_HOOK_CALLER", "KINERARY_UNATTENDED", "CI", "GITHUB_ACTIONS", "CLAUDE_CODE_SESSION_ATTENDED")}
         self.env["HERMES_HOME"] = self.hermes.name
         # What each prompt SAYS is checked with prompts on; NoApprovalPrompts checks the default.
         self.env["KINERARY_HOOK_PROMPTS"] = "1"
@@ -809,7 +809,11 @@ class MergeOnGreen(GithubStub):
                      "control-plane/api/src/auth/session.ts", "control-plane/api/src/relay/loop.ts", "CLAUDE.md",
                      "scripts/claude-hooks/pretooluse-bash.sh", ".github/workflows/control-plane.yml",
                      "control-plane/api/src/model-runner.ts", "trips/japan-2025/trip.config.json", "mcp/provision.js",
-                     ".project/sprint.json", "control-plane/deployment/compose.local.yml"):
+                     ".project/sprint.json", "control-plane/deployment/compose.local.yml",
+                     # By tree, not by name (#835's assessment, F2): none of these names says "risk".
+                     "control-plane/api/src/portal.ts", "control-plane/api/src/portal-scope.ts",
+                     "control-plane/api/src/planner.ts", "control-plane/worker/control_plane_worker/jobs.py",
+                     "profile-templates/companion/SOUL.md", "companion-control/server.mjs"):
             self.github(files=("docs/a.md", path))
             self.assertEqual(self.decision("gh pr merge 7"), "ask", path)
 
@@ -931,6 +935,33 @@ class NoApprovalPrompts(GithubStub):
         # No lock change is staged here, so it is an ordinary commit; the point is the next line.
         self.assertNotEqual(out.get("permissionDecision"), "ask")
         self.assertEqual(self.decision('git push origin main -m "the # owner-confirmed: marker"'), "deny")
+
+    def test_the_site_trees_still_merge_on_green(self):
+        self.github(files=("site/js/app.js", "trip-web/src/App.tsx", "web/src/main.ts", "tests/site.test.js", "docs/a.md"))
+        self.assertEqual(self.decision("gh pr merge 7"), "allow")
+
+    def test_an_unattended_session_cannot_confirm_for_the_owner(self):
+        for env in ({"KINERARY_UNATTENDED": "1"}, {"CI": "true"}, {"GITHUB_ACTIONS": "true"},
+                    {"CLAUDE_CODE_SESSION_ATTENDED": "0"}, {"CLAUDE_CODE_SESSION_ATTENDED": "false"}):
+            self.env.update(env)
+            for command in self.IMPORTANT:
+                for form in (command, command + "  # owner-confirmed: yes, go ahead"):
+                    d = self.hook(form)
+                    self.assertEqual(d.get("permissionDecision"), "deny", (env, form))
+                    self.assertIn("unattended", d["permissionDecisionReason"])
+                    self.assertIn("Leave it undone", d["permissionDecisionReason"])
+            # Routine work and a green, safe merge are unchanged: nothing there needed an owner.
+            self.assertEqual(self.hook("git merge feat/x"), {}, env)
+            self.assertEqual(self.decision("gh pr merge 7"), "allow", env)
+            for k in env:
+                del self.env[k]
+
+    def test_an_attended_session_is_not_mistaken_for_an_unattended_one(self):
+        for env in ({}, {"CLAUDE_CODE_SESSION_ATTENDED": "1"}, {"KINERARY_UNATTENDED": "0"}, {"KINERARY_UNATTENDED": ""}):
+            self.env.update(env)
+            self.assertEqual(self.hook("git push origin main  # owner-confirmed: yes"), {}, env)
+            for k in env:
+                del self.env[k]
 
     def test_a_push_whose_target_is_a_variable_is_asked_about(self):
         for command in ("git push origin $BRANCH", 'git push origin "${BRANCH}"', "git push origin `cat b`",

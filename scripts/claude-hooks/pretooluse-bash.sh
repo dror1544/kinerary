@@ -476,6 +476,11 @@ is_risk_path() {
   is_policy_path "$1" && return 0
   case "$1" in
     shared/*|server/*|mcp/*|.agents/*|.project/*|trips/*|trip/*|site/modern/*) return 0 ;;
+    # By tree, not by filename (owner's decision, 2026-12-06, from #835's assessment, F2):
+    # the control plane reaches every live trip at the next VM restart, and a name such
+    # as portal-scope.ts says nothing of the visibility rules inside it. A prompt change
+    # is live the moment a profile is refreshed.
+    control-plane/*|profile-templates/*|companion-control/*) return 0 ;;
   esac
   lower="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
   case "$lower" in
@@ -761,6 +766,16 @@ fi
 PROMPTS=""
 case "${KINERARY_HOOK_PROMPTS:-}" in ''|0|false|no|off) ;; *) PROMPTS=1 ;; esac
 [ -z "${KINERARY_HOOK_CALLER:-}" ] || PROMPTS=1
+# An unattended session has nobody to ask (owner's decision, 2026-12-06, #835's
+# assessment, F4): a scheduled task, a CI job. There the marker would be the session
+# answering its own question, so it is not read at all, and an `important` decision is
+# a plain refusal to leave undone and report. Explicit: KINERARY_UNATTENDED=1 in the
+# environment such sessions run in. Inferred: CI, or a harness that says the session is
+# not attended. Unset means attended, because a person's own terminal sets none of these.
+UNATTENDED=""
+case "${KINERARY_UNATTENDED:-}" in ''|0|false|no|off) ;; *) UNATTENDED=1 ;; esac
+[ -z "${CI:-}${GITHUB_ACTIONS:-}" ] || UNATTENDED=1
+case "${CLAUDE_CODE_SESSION_ATTENDED:-unset}" in 0|false|no|off) UNATTENDED=1 ;; esac
 CONFIRMED=""
 # Only as a trailing shell comment on the last line, outside quotes and heredocs: the
 # phrase inside a commit message or a file being written is not the owner's answer.
@@ -769,6 +784,13 @@ CONFIRMED=""
 decide() {  # decide <routine|important> <reason>
   if [ -n "$PROMPTS" ]; then emit ask "$2"; fi
   if [ "$1" = "routine" ]; then log_decision go; exit 0; fi
+  if [ -n "$UNATTENDED" ]; then
+    emit deny "Not run: this session is unattended, so there is nobody to ask, and this is on the ask-the-owner-first list.
+
+$2
+
+Leave it undone. Do not look for another way, and do not write an owner-confirmed marker: nobody gave one. Finish what does not depend on it and say plainly in your report what is waiting for the owner and why."
+  fi
   if [ -n "$CONFIRMED" ]; then log_decision confirmed; exit 0; fi
   emit deny "Not run yet: ask the owner first.
 
