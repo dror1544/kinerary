@@ -45,10 +45,12 @@ if (!options.pairOnly && !sessionIsPaired(sessionDir)) {
 
 // The library is loaded only now, after the arguments are good.
 const baileys = await import("@whiskeysockets/baileys");
+const { resolveWebVersion } = await import("./web-version.js");
 const lib = {
   makeWASocket: baileys.makeWASocket ?? baileys.default,
   useMultiFileAuthState: baileys.useMultiFileAuthState,
-  fetchLatestBaileysVersion: baileys.fetchLatestBaileysVersion,
+  // The library's own lookup quietly returns a stale version when its file is gone; see web-version.js.
+  fetchLatestBaileysVersion: () => resolveWebVersion(baileys),
   downloadMediaMessage: baileys.downloadMediaMessage,
   DisconnectReason: baileys.DisconnectReason,
 };
