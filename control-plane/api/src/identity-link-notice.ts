@@ -7,7 +7,7 @@ export const IDENTITY_NOTICE_TYPE = "telegram_identity_claim_notice";
 
 const NOTICE = {
   en: "{who} linked themselves as {traveller} from the trip's group. Not them? Release it on the trip page.",
-  he: "{who} קישר/ה את עצמו/ה בתור {traveller} מקבוצת הטיול. לא הוא/היא? אפשר לשחרר את הקישור בעמוד הטיול.",
+  he: "בקבוצת הטיול נוצר קישור בין {who} לבין {traveller}. לא נכון? אפשר לשחרר את הקישור בעמוד הטיול.",
 } as const;
 
 export function identityClaimNoticeText(payload: Record<string, unknown>): string | null {
