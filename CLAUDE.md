@@ -8,20 +8,19 @@ the one place the rules live, not two files kept in sync by hand.
 
 > These override any default behavior. No exceptions.
 
-1. **Never `git commit` without explicit user approval.** Finish the change,
-   summarize what's ready, then wait for "commit", "go ahead", or equivalent.
-   (Exceptions, all in "Delivery rules" below: docs-only commits, commits on
-   a feature branch, and since 2026-12-06 a merge that passes "Merge on
-   green". Everything else that lands commits asks.)
-2. **Never deploy a live trip site without explicit approval** — pushing code
-   to a running container, `docker compose up -d --force-recreate`, restarting
-   `trip-server`, etc. Ask "ready to deploy?" after committing; a commit
-   instruction does not imply a deploy instruction.
-   (Since 2026-11-14 one approval may cover a whole named rollout, and a
-   feature switch on a test trip needs none — see "Faster delivery" below.
-   Since 2026-11-20 the owner's **standing approval** covers routine deploys
-   by the lead session: it acts, verifies and reports afterwards, and asks
-   only for what "Standing deploy approval" below still names.)
+1. **Nothing reaches `main` unchecked, and what cannot be undone is asked
+   about first.** A commit, a push of a branch to its own name and a local
+   merge are yours to make: they reach nobody. A pull request merges when CI
+   is green on its head commit. Before anything on the "ask the owner first"
+   list (in "Delivery rules" below), stop and put one question to the owner,
+   saying why it matters. There are no approval prompts (2026-12-06): the
+   question is asked in the conversation, in words.
+2. **A deploy is reported, and a deploy with no way back is asked about
+   first.** A routine deploy — a trip's wrapper, a site or bridge restart, a
+   rollout, a feature switch on one trip — is done, verified and reported:
+   what changed, what was checked, how to undo it. A commit instruction is
+   still not a deploy instruction: deploy when the task calls for it. The
+   deploys on the "ask the owner first" list wait for his answer.
 3. **Never commit binary files (PDFs, images, audio) into git.** They belong
    outside the repo — NFS, iCloud, wherever the deployment already syncs media
    from — not in the tree.
@@ -75,42 +74,69 @@ rule 6's test, so nothing here does: a second Kinerary sets its own.
 - **Codex and Hermes** do not inherit this session's environment: the variable
   has to be exported in their own.
 
-## Delivery rules — what asks and what does not
+## Delivery rules — what runs, what is refused, what is asked first
 
-**Machines check; the owner decides only what cannot be undone.** Each row
-removes a prompt, not a protection: every hard rule above still holds. Why each
-row exists, the measurements, the hook's exact matching, and the longer wording
-this section replaced on 2026-12-06: `docs/delivery-rules-rationale.md`.
+**No approval prompts (owner's decision, 2026-12-06).** Machines check; the
+owner is asked only about what cannot be undone, as a question in the
+conversation that says why it matters. Why each rule exists, the measurements,
+the hook's exact matching and the earlier wording of this section:
+`docs/delivery-rules-rationale.md`.
 
 **`main` is both the leading branch and the production branch** (2026-11-15).
-Work reaches it through a PR; nothing is committed to it directly, docs
-included (`docs/*` branch and a PR).
+Work reaches it through a PR; nothing is committed or pushed to it directly,
+docs included.
 
-| What the lead session does | The rule |
+**Runs, no question** (lead session):
+
+- a commit on any branch, once the mechanical checks pass;
+- a push of a branch to its own name on origin;
+- a local merge, rebase, cherry-pick or revert;
+- a pull-request merge that passes "Merge on green";
+- a read-only production probe (health, versions, trip dates, config paths);
+- a routine deploy, and a feature switch on one trip or on a test trip.
+
+**Refused, and nothing overrides it:** a commit that fails
+`scripts/preflight-checks.sh`; a pull-request merge whose head commit is not
+green; and every commit, push, merge or deploy **by a subagent**, which hands
+back the change, the verifier report and a commit message instead.
+
+**Ask the owner first.** Each is here because a mistake cannot be taken back,
+and the reason is what you tell him:
+
+| Before you… | Because |
 |---|---|
-| Commit or push on a `fix/`, `feat/`, `carry/`, `chore/` or `claude/` branch, to its own name on origin | No prompt. The mechanical checks run first. |
-| Docs-only commit or push on a `docs/*` branch (`docs/**/*.md`, `CHANGELOG.md`, `FRAMEWORK.md`, `README.md`) | No prompt |
-| A commit that stages a policy path: `CLAUDE.md`, `AGENTS.md`, `.claude/`, `.codex/`, `.githooks/`, `.github/`, `scripts/`, `.preflight-allow` | **Asks** |
-| Merge of a PR that passes **Merge on green** (below) | No prompt |
-| Any other merge, cherry-pick, revert, rebase; a push to `main` or another branch; a force; `--amend`; `--no-verify` | **Asks** |
-| Read-only production probe (health, versions, trip dates, config paths) | No prompt |
-| Routine deploy, with the standing approval set | Act, verify, report |
-| Deploy without it, and everything on the "still asks" list | **Asks** |
-| Feature switch on a test trip (before `ready_private`) | No prompt |
-| **A subagent**: any commit, push, merge or deploy | **Refused.** It hands back the change, the verifier report and a commit message. |
+| force-push, or delete a branch or tag on origin | It rewrites or removes what others already fetched; origin keeps no copy. |
+| push to `main` directly | `main` is production. A direct push skips CI and the PR that says what changed. |
+| merge a PR that touches a risk-class path, is a draft, comes from a fork, or that the hook could not read | Green CI does not test what a migration, an auth change or relay behaviour breaks for trips in use. |
+| merge while the sprint lock is locked, or commit a change to `.project/sprint.json` | The locks are the owner's own switch for "may this be merged and deployed". |
+| remove, stop or recreate a shared container (hard rule 7) | Other sessions and live trips lose their database or their site at once. |
+| delete a real trip or travellers' data | People wrote it; a backup restores rows, not their trust. |
+| upgrade or roll back the VM (`kinerary-cp-release`) | Only its dry run can see a `breaking` migration, and a rollback past one discards the database. Say what the dry run reported. |
+| switch a feature for **every** trip (`--all`) | It reaches every family's trip in use at the same moment. |
+
+How it works: the hook refuses these with the reason. Ask your one question;
+when the owner has answered, run the same command ending in
+`# owner-confirmed: <his words>`. **Write that marker only after his answer in
+this conversation, and quote it.** A marker he did not give is the one thing in
+this file that is plainly dishonest; every use is logged. A subagent and Codex
+cannot use it.
+
+Something is unclear, or a rule seems wrong for the case in front of you: ask.
+Questions are welcome; silent workarounds are not.
 
 ### Merge on green (owner's decision, 2026-12-06)
 
-A merge needs no prompt when the hook can see all of this, and asks when it
-cannot read any of it: one plain `gh pr merge <n>` (or `gh api -X PUT
+A pull request merges, with no question, when the hook can see all of this:
+one plain `gh pr merge <n>` (or `gh api -X PUT
 repos/<this repo>/pulls/<n>/merge`); the PR is open, not a draft, into `main`,
 from a branch of this repository; **every check on its head commit is green**;
-the sprint lock is open; and **no changed path is risk-class**. Risk-class is a
-migration, an auth or boundary path (`server/`, `shared/`, `mcp/`,
-`model-runner`), relay behaviour, a policy path, trip data, a compose or
-Dockerfile. Those still get the owner, a regression plan and the boundary
-review. Codex is not covered. A merge through `gh api` is a merge: the hook
-classifies it, and it was a way around the prompt until this date.
+the sprint lock is open; and **no changed path is risk-class**. A red or
+missing check is refused outright. Anything else is on the "ask first" list.
+Risk-class is a migration, an auth or boundary path (`server/`, `shared/`,
+`mcp/`, `model-runner`), relay behaviour, a policy path (`CLAUDE.md`,
+`.claude/`, `.github/`, `.githooks/`, `scripts/`), trip data, a compose file
+or Dockerfile. Those also get a regression plan and the boundary review. A
+merge through `gh api` is a merge: the hook classifies it.
 
 ### MVP phase — lighter rules (2026-09-25, 2026-09-26)
 
@@ -137,8 +163,8 @@ classifies it, and it was a way around the prompt until this date.
 
 **What stays a gate:** boundary review for security paths, a regression plan
 before a release that carries a risk-class change, the integrator on any merge
-that is not clean, every merge that fails "Merge on green", and every deploy
-outside the standing approval.
+that is not clean, green CI on every pull-request merge, and the "ask the
+owner first" list.
 
 ## Faster delivery (owner's decision, 2026-11-14)
 
@@ -149,9 +175,8 @@ outside the standing approval.
 - **One rollout command per trip**: site payload, bridge restart, health check,
   prompt refresh, in that order, with the previous version kept as the way
   back. Staging trip first, then one trip, then the rest.
-- **A deploy is approved per rollout, not per step.** One approval names the
-  commit, the trips and the steps, and covers exactly those. A failed step
-  stops the rollout.
+- **A rollout is one unit, not a string of steps.** It names the commit, the
+  trips and the steps, and does exactly those. A failed step stops it.
 - **A regression plan and the owner's manual test before a merge** are for a
   change set that carries a risk-class change. For any other, green CI on the
   merge ref and the last green nightly are the evidence.
@@ -164,25 +189,16 @@ outside the standing approval.
 
 ## Standing deploy approval (owner's decision, 2026-11-20)
 
-**The lead session deploys without asking first, then verifies and reports**
-what changed, what was checked and how to undo it: a trip's deploy wrapper, a
-site or bridge restart, a rollout, promoting a release to `available`, a
-feature switch on one trip or on future trips, a VM upgrade whose `--dry-run`
-reports no `breaking` migration, a bot's settings.
+Dror: *"Do not hold back anymore, I want fast deployment."* **The lead session
+deploys, then verifies and reports** what changed, what was checked and how to
+undo it: a trip's deploy wrapper, a site or bridge restart, a rollout,
+promoting a release to `available`, a feature switch on one trip or on future
+trips, a bot's settings. Since 2026-12-06 this needs no setting: it is how the
+hook behaves. What still waits for the owner is the "ask the owner first" list
+above. **A subagent deploys nothing, and Codex is not covered.**
 
-**It still asks first:**
-
-- deleting a real trip or travellers' data (`teardown-trip.py --execute` on a
-  trip in use, anything that drops rows a person wrote);
-- a VM upgrade that carries a `breaking` migration, and a rollback that would
-  discard the database (`kinerary-cp-release upgrade` always asks: one click
-  per VM release, after the dry run);
-- removing, stopping or recreating a shared container (hard rule 7);
-- a feature switch for **every** trip (`--all`).
-
-**A subagent deploys nothing, and Codex is not covered.** The grant is set in
-the owner's *user* settings, never in this repository
-(`KINERARY_STANDING_DEPLOY_APPROVAL=1`); unset, every deploy asks.
+`KINERARY_HOOK_PROMPTS=1` in a person's own settings brings the permission
+prompts back for that person, with the same evidence in them.
 
 ## What this repo is
 
@@ -363,9 +379,9 @@ so no commit path escapes:
 - **`.claude/settings.json` hooks** for Claude Code. `git commit`, `git push`,
   `git merge`, `cherry-pick`, `revert`, `rebase`, `am`, `gh pr merge`, deploy
   verbs, and `docker rm|stop|kill` / `docker compose down|rm|stop|kill|restart`
-  become a **prompt** (bar the rows in "Delivery rules" that say no prompt). A tool call from any subagent is **refused** for all of these: it
-  hands back the change, the verifier report and a proposed commit message, and
-  the lead session runs the command. Classification lives in
+  are classified and then run, are refused, or are refused until the owner
+  has been asked ("Delivery rules"). A tool call from any subagent is
+  **refused** for all of these. Classification lives in
   `scripts/claude-hooks/match-command.py`.
 
 ```bash
@@ -404,7 +420,7 @@ scripts/project-state.py check           # consistent with the tree? exit 1 says
   with `--by` and `--reason`). The Write hook refuses a hand edit.
 - **Moving the baseline while it is locked, or changing the sprint while it is
   locked, needs `--override`**, which is recorded in `history`. The change is
-  then a commit, so hard rule 1 makes it a human approval.
+  then a commit, and that commit is on the "ask the owner first" list.
 
 ## Agents and run tooling
 

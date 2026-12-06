@@ -349,6 +349,35 @@ ran only when asked. Three mechanisms, so nobody has to remember:
   branch whose tip sits on a mainline's first-parent line (just created, not
   merged). Unmerged work is reported, never deleted.
 
+## No approval prompts (owner's decision, 2026-12-06)
+
+The owner: *"I do not want a user prompting for approval (questions are fine)
+for rules, and if you think something is important explain why."* The other
+repository he runs has one automatic gate (green CI before a merge) and no
+prompts, and it moved faster with no incident that a prompt would have caught.
+
+What changed in `scripts/claude-hooks/pretooluse-bash.sh`: the last step.
+Classification, the mechanical checks and the evidence text are unchanged;
+`decide` no longer prompts. Routine work runs; a failed check refuses; the list
+in CLAUDE.md ("Ask the owner first") is refused with its reason until the
+session has asked the owner in the conversation, after which the same command
+runs with a trailing `# owner-confirmed: <his words>`.
+
+What that marker is and is not. It is the session's own statement, so it stops
+a mistake (a force push typed in passing), not a session that lies. That is the
+same trust the other repository's prose rules rest on, with two additions: the
+refusal carries the reason, so the question the owner gets is an informed one,
+and every use is a `confirmed` line in the decision log. A red check on a
+pull-request merge has no marker at all: nothing a session writes overrides it.
+
+Why each item is on the list is in CLAUDE.md's table. What came off it: an
+ordinary commit, a push of a branch, a local merge, a routine deploy. Each of
+those reaches nobody, or has a way back.
+
+`KINERARY_HOOK_PROMPTS=1` restores the prompts with the same text. Codex runs
+that way always (its adapter refuses a prompt), and the tests of what each
+prompt says run that way, so the evidence is still covered.
+
 ## The wording CLAUDE.md carried until 2026-12-06
 
 On 2026-12-06 the owner asked for CLAUDE.md to be shorter (it is read in every

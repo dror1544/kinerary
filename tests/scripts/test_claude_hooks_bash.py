@@ -39,8 +39,10 @@ class Harness(unittest.TestCase):
         for name in ("pretooluse-bash.sh", "match-command.py"):
             shutil.copy2(REPO / "scripts/claude-hooks" / name, self.root / "scripts/claude-hooks" / name)
         # Never the developer's own notes folder (a synced, slow share on some machines): see NotesDirIsNeverTheDevelopersOwn.
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in ("KINERARY_NOTES_DIR", "KINERARY_STANDING_DEPLOY_APPROVAL")}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in ("KINERARY_NOTES_DIR", "KINERARY_STANDING_DEPLOY_APPROVAL", "KINERARY_HOOK_CALLER")}
         self.env["HERMES_HOME"] = self.hermes.name
+        # What each prompt SAYS is checked with prompts on; NoApprovalPrompts checks the default.
+        self.env["KINERARY_HOOK_PROMPTS"] = "1"
         self.log = self.root.parent / (self.root.name + "-decisions.tsv")
         self.env["KINERARY_HOOK_LOG"] = str(self.log)  # never the real log
         subprocess.run(["git", "init", "-q", "-b", "main"], cwd=self.root, check=True)
@@ -742,14 +744,8 @@ class FeatureBranchWork(Harness):
         self.assertIn("could not read", d["permissionDecisionReason"])
 
 
-class MergeOnGreen(Harness):
-    """2026-12-06 (owner's decision): a merge that a machine can vouch for needs no prompt.
-
-    Green CI on the PR's head commit, into main, from this repository, not a draft, no
-    risk-class path, the sprint lock open, one plain command, the lead Claude session.
-    Each test below takes one of those away and the prompt comes back. GitHub is a stub
-    that answers the three REST reads the hook makes; anything it cannot read asks.
-    """
+class GithubStub(Harness):
+    """A stand-in for GitHub that answers the three REST reads the merge check makes."""
 
     def setUp(self):
         super().setUp()
@@ -779,6 +775,12 @@ class MergeOnGreen(Harness):
 
     def decision(self, command, **kw):
         return self.hook(command, **kw).get("permissionDecision")
+
+
+class MergeOnGreen(GithubStub):
+    """2026-12-06 (owner's decision): a merge that a machine can vouch for needs no prompt.
+    (With prompts on, as in every class here but NoApprovalPrompts.)
+    """
 
     def test_a_green_safe_merge_is_allowed_in_every_plain_spelling(self):
         for command in ("gh pr merge 7", "gh pr merge 7 --squash --delete-branch",
@@ -854,6 +856,106 @@ class MergeOnGreen(Harness):
     def test_the_decision_is_logged_as_allow(self):
         self.decision("gh pr merge 7")
         self.assertTrue(self.log.read_text().strip().endswith("merge\tallow"))
+
+
+class NoApprovalPrompts(GithubStub):
+    """2026-12-06 (owner's decision): "I do not want a user prompting for approval;
+    questions are fine; if something is important explain why."
+
+    The default, with KINERARY_HOOK_PROMPTS unset: the hook never answers `ask`. Routine
+    work runs (no decision), a failed check refuses, and the short list that cannot be
+    undone is refused WITH THE REASON until the session has asked the owner in the
+    conversation and says so on the command line. Every other class in this file runs
+    with prompts on, because it checks what a prompt says.
+    """
+
+    ROUTINE = ("git commit -m 'note'", "git merge feat/x", "git rebase main", "git cherry-pick abc123",
+               "git push origin fix/one", "git push -u origin HEAD",
+               "kinerary-deploy/trips/a/deploy.sh", "sudo systemctl restart trip-server",
+               "npm run feature -- set moments on --trip alsace --live")
+    IMPORTANT = ("git push --force origin fix/one", "git push --force-with-lease origin fix/one", "git push origin +fix/one",
+                 "git push origin main", "git push origin HEAD:main", "git push origin :fix/one", "git push --delete origin fix/one",
+                 "git push --tags", "docker rm -f kinerary-sprint5-testdb", "docker compose down",
+                 "scripts/teardown-trip.py --trip alsace --execute", "sudo kinerary-cp-release upgrade",
+                 "npm run feature -- set moments on --all --live",
+                 "gh pr merge 7 --admin", "gh api -X POST repos/acme/kin/merges -f base=main -f head=x")
+
+    def setUp(self):
+        super().setUp()
+        del self.env["KINERARY_HOOK_PROMPTS"]
+        subprocess.run(["git", "checkout", "-q", "-b", "fix/one"], cwd=self.root, check=True)
+
+    def test_nothing_is_ever_a_prompt(self):
+        for command in self.ROUTINE + self.IMPORTANT + ("gh pr merge 7",):
+            self.assertNotEqual(self.decision(command), "ask", command)
+
+    def test_routine_work_just_runs(self):
+        for command in self.ROUTINE:
+            # No decision, or an explicit allow where the hook vouches (a feature-branch commit or push).
+            self.assertIn(self.decision(command), (None, "allow"), command)
+        self.assertEqual(self.hook("git merge feat/x"), {})
+
+    def test_what_cannot_be_undone_is_refused_with_the_reason_and_the_way_forward(self):
+        for command in self.IMPORTANT:
+            d = self.hook(command)
+            self.assertEqual(d.get("permissionDecision"), "deny", command)
+            for part in ("ask the owner first", "ONE question", "# owner-confirmed:"):
+                self.assertIn(part, d["permissionDecisionReason"], command)
+
+    def test_the_reason_says_why_it_matters(self):
+        for command, why in (("git push --force origin fix/one", "rewrites"), ("git push origin main", "main is production"),
+                             ("git push origin :fix/one", "deletes a branch"),
+                             ("docker rm -f kinerary-sprint5-testdb", "container others may be using")):
+            self.assertIn(why, self.hook(command)["permissionDecisionReason"], command)
+
+    def test_after_the_owner_answered_the_same_command_runs_and_is_logged(self):
+        for command in self.IMPORTANT:
+            self.assertEqual(self.hook(command + "  # owner-confirmed: yes, go ahead"), {}, command)
+        self.assertIn("\tconfirmed", self.log.read_text())
+        # An empty marker is not an answer.
+        self.assertEqual(self.decision("git push origin main  # owner-confirmed:"), "deny")
+
+    def test_a_green_safe_merge_runs_a_red_one_is_refused_and_nothing_overrides_it(self):
+        self.assertEqual(self.decision("gh pr merge 7"), "allow")
+        self.github(runs=(("completed", "success"), ("completed", "failure")))
+        for command in ("gh pr merge 7", "gh pr merge 7  # owner-confirmed: do it",
+                        "gh api -X PUT repos/acme/kin/pulls/7/merge  # owner-confirmed: do it"):
+            d = self.hook(command)
+            self.assertEqual(d.get("permissionDecision"), "deny", command)
+            self.assertIn("CI is not green", d["permissionDecisionReason"])
+            self.assertNotIn("owner-confirmed", d["permissionDecisionReason"])
+        self.github(runs=())
+        self.assertIn("no check has run", self.hook("gh pr merge 7")["permissionDecisionReason"])
+
+    def test_a_green_merge_of_a_risk_class_change_asks_the_owner_and_says_which_path(self):
+        self.github(files=("docs/a.md", "control-plane/db/migrations/20261201000000_x.sql"))
+        d = self.hook("gh pr merge 7")
+        self.assertEqual(d.get("permissionDecision"), "deny")
+        for part in ("risk-class path", "migrations/20261201000000_x.sql", "ask the owner first"):
+            self.assertIn(part, d["permissionDecisionReason"])
+        self.assertEqual(self.hook("gh pr merge 7  # owner-confirmed: yes, the migration is compatible"), {})
+
+    def test_a_failed_mechanical_check_still_refuses_a_commit(self):
+        (self.root / "photo.png").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(64))
+        subprocess.run(["git", "add", "photo.png"], cwd=self.root, check=True)
+        d = self.hook("git commit -m 'x'  # owner-confirmed: yes")
+        self.assertEqual(d.get("permissionDecision"), "deny")
+        self.assertIn("preflight-checks.sh", d["permissionDecisionReason"])
+
+    def test_a_subagent_is_still_refused_and_a_marker_does_not_help_it(self):
+        for command in ("git commit -m 'x'", "git push origin fix/one", "gh pr merge 7", "kinerary-deploy/trips/a/deploy.sh",
+                        "git push origin main  # owner-confirmed: yes"):
+            self.assertEqual(self.decision(command, agent_type="developer"), "deny", command)
+
+    def test_codex_keeps_its_prompts_which_its_adapter_refuses(self):
+        self.env["KINERARY_HOOK_CALLER"] = "codex"
+        for command in ("git merge feat/x", "gh pr merge 7", "kinerary-deploy/trips/a/deploy.sh",
+                        "git push origin main  # owner-confirmed: yes"):
+            self.assertEqual(self.decision(command), "ask", command)
+
+    def test_routine_decisions_are_counted(self):
+        self.hook("git merge feat/x")
+        self.assertTrue(self.log.read_text().strip().endswith("merge\tgo"))
 
 
 class TheFormsSessionsActuallyUse(Harness):

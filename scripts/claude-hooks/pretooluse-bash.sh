@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
-# PreToolUse/Bash — enforces CLAUDE.md hard rules 1 and 2.
+# PreToolUse/Bash — enforces CLAUDE.md hard rules 1 and 2 without a permission prompt.
 #
-# Rule 1 (never commit without approval) and rule 2 (never deploy without
-# approval) cannot be checked by a script: they are about intent. What a hook
-# CAN do is make them a prompt every single time, instead of an instruction an
-# agent has to remember. That is what permissionDecision "ask" is for.
-# Since 2026-11-20 the owner's standing approval (CLAUDE.md, "Standing deploy
-# approval") quiets the ROUTINE deploys only, and only when he has opted in; see
-# standing_deploy_ok below.
+# Until 2026-12-06 this hook turned every commit, push, merge and deploy into a
+# prompt (permissionDecision "ask"). The owner asked for no approval prompts:
+# questions in the conversation are fine, and anything important is explained.
+# So a command now gets one of three answers, described where they are defined
+# (`decide`, near the end of this file): routine work runs, a
+# failed check refuses, and the short list of things that cannot be undone is
+# refused with the reason until the session has asked the owner in words.
 #
-# A commit additionally runs the mechanical checks first, so a violation is
-# refused with the reason rather than becoming a prompt someone has to reason
-# about.
+# A commit runs the mechanical checks first, so a violation is refused with the
+# reason.
 #
 # Classification lives in match-command.py, not in a grep here: the words "git"
 # and "commit" appear constantly inside heredocs and documentation being
@@ -489,44 +488,101 @@ is_risk_path() {
 RE_PR_MERGE='^gh pr merge ([0-9]+)( --merge| --squash| --delete-branch| -d)*$'
 RE_API_MERGE='^gh api (-X PUT|--method PUT) /?repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pulls/([0-9]+)/merge( -f merge_method=(merge|squash))?$'
 
-merge_green_ok() {  # sets MERGE_NOTE on success
-  local c="$1" n named="" slug pr sha files count runs f
-  [ -z "${KINERARY_HOOK_CALLER:-}" ] || return 1
+# merge_check <command>: 0 = green and safe (MERGE_NOTE), 1 = the owner should be asked
+# first (MERGE_WHY says why), 2 = CI is not green on the head commit (MERGE_WHY), which
+# nothing here overrides, 3 = not a pull-request merge at all (a local git merge).
+merge_check() {
+  local c="$1" n named="" slug pr sha files count runs f state
+  MERGE_WHY=""; MERGE_NOTE=""
   c="${c#"cd $REPO_ROOT && "}"
+  # The owner's-answer marker is a comment, not part of the command being judged.
+  if [[ "$c" =~ ^(.*[^[:space:]])[[:space:]]+\#[[:space:]]*owner-confirmed:.*$ ]]; then c="${BASH_REMATCH[1]}"; fi
   if [[ "$c" =~ $RE_PR_MERGE ]]; then
     n="${BASH_REMATCH[1]}"
   elif [[ "$c" =~ $RE_API_MERGE ]]; then
     named="${BASH_REMATCH[2]}"; n="${BASH_REMATCH[3]}"
-  else
+  elif [[ "$c" =~ (^|[[:space:];&|])gh[[:space:]]+(pr[[:space:]]+merge|api)([[:space:]]|$) ]]; then
+    MERGE_WHY="it is not one plain merge command (an --admin, an --auto, another repository, a branch merged without a pull request, or more than one command on the line), so what it lands could not be checked"
     return 1
+  else
+    return 3
   fi
-  command -v gh >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 1
+  if ! { command -v gh >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; }; then
+    MERGE_WHY="gh or jq is missing, so CI on PR #$n could not be read"; return 1
+  fi
   slug="$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null | sed -E 's#\.git$##; s#^.*[:/]([^/:]+/[^/]+)$#\1#')"
-  [[ "$slug" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 1
-  [ -z "$named" ] || [ "$named" = "$slug" ] || return 1
-  if [ -f "$REPO_ROOT/.project/sprint.json" ]; then
-    [ "$(jq -r '.locks.sprint.state // "?"' "$REPO_ROOT/.project/sprint.json" 2>/dev/null)" = "open" ] || return 1
+  if ! [[ "$slug" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    MERGE_WHY="this checkout's origin could not be read, so CI on PR #$n could not be checked"; return 1
   fi
-  pr="$(gh api "repos/$slug/pulls/$n" 2>/dev/null)" || return 1
-  [ "$(printf '%s' "$pr" | jq -r '[.state, (.draft|tostring), .base.ref, .head.repo.full_name] | join(" ")' 2>/dev/null)" \
-    = "open false main $slug" ] || return 1
+  if [ -n "$named" ] && [ "$named" != "$slug" ]; then
+    MERGE_WHY="that merge is in $named, not this repository"; return 1
+  fi
+  if [ -f "$REPO_ROOT/.project/sprint.json" ] \
+     && [ "$(jq -r '.locks.sprint.state // "?"' "$REPO_ROOT/.project/sprint.json" 2>/dev/null)" != "open" ]; then
+    MERGE_WHY="the sprint lock is not open: the owner locked the leading branch against merges"; return 1
+  fi
+  if ! pr="$(gh api "repos/$slug/pulls/$n" 2>/dev/null)"; then
+    MERGE_WHY="PR #$n could not be read from GitHub, so its CI is unknown"; return 1
+  fi
+  state="$(printf '%s' "$pr" | jq -r '[.state, (.draft|tostring), .base.ref, .head.repo.full_name] | join(" ")' 2>/dev/null)"
   sha="$(printf '%s' "$pr" | jq -r '.head.sha // empty' 2>/dev/null)"
-  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
-  files="$(gh api "repos/$slug/pulls/$n/files?per_page=100" 2>/dev/null)" || return 1
-  count="$(printf '%s' "$files" | jq -r 'length' 2>/dev/null)" || return 1
-  # 100 is a full page: there may be more, and an unread path cannot be vouched for.
-  [[ "$count" =~ ^[0-9]+$ ]] && [ "$count" -gt 0 ] && [ "$count" -lt 100 ] || return 1
-  while IFS= read -r f; do
-    [ -n "$f" ] || return 1
-    is_risk_path "$f" && return 1
-  done < <(printf '%s' "$files" | jq -r '.[] | .filename, (.previous_filename // empty)' 2>/dev/null)
-  runs="$(gh api "repos/$slug/commits/$sha/check-runs?per_page=100" 2>/dev/null)" || return 1
-  [ "$(printf '%s' "$runs" | jq -r '
+  if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+    MERGE_WHY="PR #$n could not be read from GitHub, so its CI is unknown"; return 1
+  fi
+  # CI first: a red check is refused whatever else is true of the PR.
+  if ! runs="$(gh api "repos/$slug/commits/$sha/check-runs?per_page=100" 2>/dev/null)"; then
+    MERGE_WHY="the checks on ${sha:0:7} (PR #$n) could not be read from GitHub"; return 1
+  fi
+  case "$(printf '%s' "$runs" | jq -r '
       (.check_runs | length) as $n
-      | if $n > 0 and $n < 100 and .total_count == $n
-           and all(.check_runs[]; .status == "completed" and (.conclusion | IN("success","skipped","neutral")))
-        then "green" else "no" end' 2>/dev/null)" = "green" ] || return 1
+      | if ($n == 0) then "none"
+        elif any(.check_runs[]; .status != "completed" or (.conclusion | IN("success","skipped","neutral") | not)) then "red"
+        elif ($n >= 100 or .total_count != $n) then "partial"
+        else "green" end' 2>/dev/null)" in
+    green) ;;
+    red)  MERGE_WHY="CI is not green on ${sha:0:7}, the head of PR #$n: $(printf '%s' "$runs" | jq -r '[.check_runs[] | select(.status != "completed" or (.conclusion | IN("success","skipped","neutral") | not)) | "\(.name // "check") \(.conclusion // .status)"] | .[0:5] | join(", ")' 2>/dev/null)"; return 2 ;;
+    none) MERGE_WHY="no check has run on ${sha:0:7}, the head of PR #$n"; return 2 ;;
+    *)    MERGE_WHY="not every check on ${sha:0:7} (PR #$n) could be read"; return 1 ;;
+  esac
+  if [ "$state" != "open false main $slug" ]; then
+    MERGE_WHY="PR #$n is not an open, non-draft pull request into main from a branch of this repository (it is: $(printf '%s' "$state" | tr -cd '[:alnum:] _./-'))"; return 1
+  fi
+  if ! files="$(gh api "repos/$slug/pulls/$n/files?per_page=100" 2>/dev/null)" \
+     || ! count="$(printf '%s' "$files" | jq -r 'length' 2>/dev/null)" \
+     || ! [[ "$count" =~ ^[0-9]+$ ]] || [ "$count" -eq 0 ] || [ "$count" -ge 100 ]; then
+    # 100 is a full page: there may be more, and an unread path cannot be vouched for.
+    MERGE_WHY="the list of files PR #$n changes could not be read whole, so a risk-class path cannot be ruled out"; return 1
+  fi
+  while IFS= read -r f; do
+    if [ -z "$f" ] || is_risk_path "$f"; then
+      MERGE_WHY="PR #$n changes a risk-class path ($(printf '%s' "$f" | tr -cd '[:alnum:]_./-')): a migration, an auth or boundary path, relay behaviour, policy, trip data or a compose file. Green CI does not test what those break in production"
+      return 1
+    fi
+  done < <(printf '%s' "$files" | jq -r '.[] | .filename, (.previous_filename // empty)' 2>/dev/null)
   MERGE_NOTE="PR #$n into main: every check on ${sha:0:7} is green ($(printf '%s' "$runs" | jq -r '.check_runs | length') runs), $count changed paths, none risk-class."
+  return 0
+}
+
+# What a push does beyond publishing a branch under its own name: rewrites history, removes
+# a ref, or writes to main. Prints the reason, or nothing.
+push_danger() {
+  local c="$1" branch
+  target_of "$c"
+  c="$REST"
+  if [[ "$c" =~ (^|[[:space:]])(-f|--force|--force-with-lease[^[:space:]]*|--force-if-includes|--mirror)([[:space:]]|$) ]] \
+     || [[ "$c" =~ [[:space:]]\+[^[:space:]]+ ]]; then
+    printf 'a force push rewrites what everyone who fetched already has, and the old commits cannot be got back from origin'; return
+  fi
+  if [[ "$c" =~ (^|[[:space:]])(-d|--delete|--prune)([[:space:]]|$) ]] || [[ "$c" =~ [[:space:]]:[^[:space:]]+ ]]; then
+    printf 'it deletes a branch or tag on origin'; return
+  fi
+  if [[ "$c" =~ (^|[[:space:]]|:)(refs/heads/)?main([[:space:]]|$) ]] || [[ "$c" =~ --all|--tags ]]; then
+    printf 'it writes to main (or to every ref) directly: main is production, and work reaches it through a pull request with green CI'; return
+  fi
+  branch="$(git -C "$TARGET" rev-parse --abbrev-ref HEAD 2>/dev/null)"
+  if [ "$branch" = "main" ]; then
+    printf 'the checked-out branch is main: main is production, and work reaches it through a pull request with green CI'
+  fi
 }
 
 # A rollout is approved once, per plan (CLAUDE.md "Faster delivery", 2026-11-14; spec
@@ -663,67 +719,119 @@ Approve only if you meant to change that right now."
   return 0
 }
 
-# The owner's standing approval for routine deploys (CLAUDE.md hard rule 2, Dror,
-# 2026-11-20: "I want fast deployment"). It is the owner's own grant, so it lives in
-# HIS settings, never in this repository: KINERARY_STANDING_DEPLOY_APPROVAL in the
-# `env` of his user-level ~/.claude/settings.json. A second Kinerary, Codex
-# (codex-adapter.py drops the variable) and a subagent (refused above all of this)
-# never inherit it. Unset, every deploy asks exactly as before.
-#
-# Set, a deploy that match-command.py --deploy-class calls `routine` (every deploy
-# verb in it on the routine allow-list, nothing in it that commits, merges or pushes)
-# gets NO decision from this hook: it is not vouched for, only not asked here, so the
-# harness's own permission rules still judge the whole command. Everything else —
-# hard rule 7, data deletion, the VM's version, every-trip switches — asks as before.
-standing_deploy_ok() {
-  case "${KINERARY_STANDING_DEPLOY_APPROVAL:-}" in ''|0|false|no|off) return 1 ;; esac
-  [ "$(printf '%s' "$1" | python3 "$MATCH" --deploy-class 2>/dev/null)" = "routine" ]
-}
-
 if [ -n "$agent" ]; then
   case "$kind" in
     deploy) rule="hard rule 2 — never deploy a live trip site without explicit approval" ;;
     *)      rule="hard rule 1 — never git commit without explicit user approval; a merge, cherry-pick, revert, rebase, gh pr merge or push is a commit by another name" ;;
   esac
-  emit deny "A subagent never commits, merges, pushes or deploys (CLAUDE.md: none can commit or deploy — $rule). You are '$agent'. Hand back instead: the change, the verifier report and a proposed commit message; the lead session runs the command after the person approves. Classified as: $kind."
+  emit deny "A subagent never commits, merges, pushes or deploys (CLAUDE.md: none can commit or deploy — $rule). You are '$agent'. Hand back instead: the change, the verifier report and a proposed commit message; the lead session runs the command. Classified as: $kind."
 fi
+
+# No approval prompts (owner's decision, 2026-12-06: "I do not want a user prompting for
+# approval; questions are fine; if something is important explain why").
+#
+# Everything above still works out WHAT a command is and what a person would want to
+# know about it. What changed is the last step. `decide` used to be a permission prompt
+# every time; now it is one of three answers and none of them is a prompt:
+#
+#   routine    no decision: the command runs. A commit, a push of a branch to its own
+#              name, a local merge or rebase, a routine deploy. The mechanical checks
+#              have already run.
+#   important  the short list where a mistake cannot be undone. The command is refused
+#              WITH THE REASON, and the session is told to put one question to the owner
+#              in the conversation, saying why it matters. When he has answered, the
+#              same command runs with a trailing `# owner-confirmed: <what he said>`.
+#   (refused)  a failed check — preflight, red CI on a pull request — is `emit deny` as
+#              before, and nothing overrides it from here.
+#
+# The marker is the session's own statement that the owner answered: a speed bump
+# against a mistake, not a lock against a session that lies. Every use is in the
+# decision log (`confirmed`), and CLAUDE.md says a session writes it only after the
+# owner's answer in this conversation.
+#
+# Prompts are still here for whoever wants them: KINERARY_HOOK_PROMPTS=1 makes every
+# `decide` a prompt again, with the same text. Codex always runs that way (its adapter
+# turns a prompt into a refusal, as before), and the tests of what each prompt SAYS run
+# that way too, so the evidence is still checked.
+PROMPTS=""
+case "${KINERARY_HOOK_PROMPTS:-}" in ''|0|false|no|off) ;; *) PROMPTS=1 ;; esac
+[ -z "${KINERARY_HOOK_CALLER:-}" ] || PROMPTS=1
+CONFIRMED=""
+if [[ "$cmd" =~ \#[[:space:]]*owner-confirmed:[[:space:]]*[^[:space:]] ]]; then CONFIRMED=1; fi
+
+decide() {  # decide <routine|important> <reason>
+  if [ -n "$PROMPTS" ]; then emit ask "$2"; fi
+  if [ "$1" = "routine" ]; then log_decision go; exit 0; fi
+  if [ -n "$CONFIRMED" ]; then log_decision confirmed; exit 0; fi
+  emit deny "Not run yet: ask the owner first.
+
+$2
+
+Do not look for another way to do this. Put ONE question to the owner in the conversation: what you are about to do, why it cannot be undone, and what you checked. When he has answered yes, run the same command with this at the end of the line:
+  # owner-confirmed: <his words>"
+}
+
+# The owner's standing approval for routine deploys, as an opt-in in his own settings,
+# is what quiets a routine deploy when prompts are on. With prompts off it is not
+# needed: every routine deploy is `routine`.
+standing_deploy_ok() {
+  case "${KINERARY_STANDING_DEPLOY_APPROVAL:-}" in ''|0|false|no|off) return 1 ;; esac
+  [ "$(printf '%s' "$1" | python3 "$MATCH" --deploy-class 2>/dev/null)" = "routine" ]
+}
 
 case "$kind" in
   merge)
-    # Lands commits without the word "commit". A local merge runs the
-    # git-side pre-merge-commit hook for the mechanical checks; `gh pr merge`
-    # runs on GitHub and gets no hook at all. Either way, this is the approval.
-    if merge_green_ok "$norm"; then
-      emit allow "Merge on green (CLAUDE.md, 2026-12-06): $MERGE_NOTE The sprint lock is open. A red or missing check, a risk-class path, a draft or a fork would have asked."
+    # A pull-request merge lands on main at once, so it is the one that is checked. A
+    # local merge, cherry-pick, revert or rebase changes this checkout only; it reaches
+    # nobody until it is pushed, and a push to main is asked about below.
+    merge_check "$norm"; rc=$?
+    if [ "$rc" = 0 ] && [ -z "${KINERARY_HOOK_CALLER:-}" ]; then
+      emit allow "Merge on green (CLAUDE.md, 2026-12-06): $MERGE_NOTE The sprint lock is open. A red or missing check, a risk-class path, a draft or a fork would not have been let through."
     fi
-    emit ask "CLAUDE.md hard rule 1 — a merge, cherry-pick, revert, rebase or gh pr merge creates commits, so it needs the same explicit approval as git commit. Approve only if you meant to land this now.$(merge_evidence "$cmd")"
+    if [ "$rc" = 2 ] && [ -z "$PROMPTS" ]; then
+      emit deny "Merge refused: $MERGE_WHY. Nothing overrides a red or missing check from here: get CI green on that commit (a later push needs a new run), then merge.$(merge_evidence "$cmd")"
+    fi
+    severity=important; [ "$rc" = 3 ] && severity=routine
+    decide "$severity" "CLAUDE.md hard rule 1 — a merge, cherry-pick, revert, rebase or gh pr merge creates commits.${MERGE_WHY:+ This one lands on main, and $MERGE_WHY.}$(merge_evidence "$cmd")"
     ;;
   push)
     if docs_only_push_ok "$norm"; then
-      emit allow "MVP-phase rule (CLAUDE.md, 2026-09-25): pushing docs-only commits on an integration or docs branch, to the branch's own upstream, needs no per-push approval. Every commit being pushed changes only documentation."
+      emit allow "Delivery rules (CLAUDE.md, 2026-09-25): pushing docs-only commits on an integration or docs branch, to the branch's own upstream. Every commit being pushed changes only documentation."
     fi
     if feature_push_ok "$norm"; then
-      emit allow "MVP-phase rule (CLAUDE.md, 2026-09-26): pushing a feature branch (fix/, feat/, carry/, chore/, claude/) to its own name on origin needs no per-push approval; nothing lands until it is merged, and that merge is prompted."
+      emit allow "Delivery rules (CLAUDE.md, 2026-09-26): pushing a feature branch (fix/, feat/, carry/, chore/, claude/) to its own name on origin; nothing lands until it is merged."
     fi
-    emit ask "Pushing publishes commits to origin: after this they exist for everyone who fetches, and a force push rewrites what they already had. Approve only if you meant to push right now."
+    danger="$(push_danger "$norm")"
+    severity=routine; [ -n "$danger" ] && severity=important
+    decide "$severity" "Pushing publishes commits to origin: after this they exist for everyone who fetches, and a force push rewrites what they already had.${danger:+ This push is not a branch published under its own name: $danger.}"
     ;;
   deploy)
     if standing_deploy_ok "$cmd"; then
       log_decision standing
       exit 0
     fi
-    # A feature switch set with --live gets a prompt that names what it changes,
-    # because "approve a deploy" says nothing about which trips feel it (#567).
+    # Routine deploys each have a way back (the previous release, the switch off, the
+    # same command again), so they run and are reported afterwards. Everything else on
+    # the deploy list removes a way back: a shared container (hard rule 7), travellers'
+    # data, the VM's version (its migration may be `breaking`), every trip at once.
+    severity=important
+    [ "$(printf '%s' "$cmd" | python3 "$MATCH" --deploy-class 2>/dev/null)" = "routine" ] && severity=routine
+    # A feature switch set with --live names what it changes, because "a deploy" says
+    # nothing about which trips feel it (#567).
     if feature_live_note "$cmd"; then
-      emit ask "$FEATURE_NOTE"
+      decide "$severity" "$FEATURE_NOTE"
     fi
     # Deploys do not go through git, so this is the only place to catch them.
     rollout="$(rollout_note "$cmd")"
-    emit ask "CLAUDE.md hard rule 2 — never deploy a live trip site without explicit approval. A commit instruction does not imply a deploy instruction. Approve only if you meant to deploy right now.
+    why=""
+    [ "$severity" = important ] && why="
+
+Why this one is asked about: it is not on the routine deploy list. It removes, stops or recreates a container others may be using, deletes data, changes the VM's version, or reaches every trip at once, and those have no quick way back."
+    decide "$severity" "CLAUDE.md hard rule 2 — never deploy a live trip site without explicit approval. A commit instruction does not imply a deploy instruction. Approve only if you meant to deploy right now.
 ${rollout:+
 $rollout
 }
-$(plan_note)"
+$(plan_note)$why"
     ;;
   commit)
     out=""
@@ -744,10 +852,10 @@ Fix the BLOCK lines above, or bypass deliberately with: git commit --no-verify"
       fi
     fi
     # A change to .project/sprint.json — a lock, the baseline, the sprint, an
-    # override — is approved BY NAME inside this prompt, not as one more diff.
+    # override — is the owner's switch, so it is named, never one more diff.
     changes="$(printf '%s\n' "$out" | grep -E '^warn +state change' || true)"
     if [ -n "$changes" ]; then
-      emit ask "CLAUDE.md hard rule 1 — never git commit without explicit user approval. Mechanical checks passed; this prompt is the approval.
+      decide important "CLAUDE.md hard rule 1 — never git commit without explicit user approval. Mechanical checks passed. The locks are how the owner says whether the leading branch may be merged and deployed, so a session does not move them on its own.
 
 THIS COMMIT CHANGES THE SPRINT/BASELINE STATE (.project/sprint.json):
 $changes"
@@ -758,7 +866,7 @@ $changes"
     if feature_commit_ok "$norm"; then
       emit allow "MVP-phase rule (CLAUDE.md, 2026-09-26): a commit on a feature branch (fix/, feat/, carry/, chore/, claude/) needs no per-commit approval. No staged path is policy and the mechanical checks passed; the approval comes at the merge into the leading branch."
     fi
-    emit ask "CLAUDE.md hard rule 1 — never git commit without explicit user approval. Mechanical checks passed; this prompt is the approval."
+    decide routine "CLAUDE.md hard rule 1 — never git commit without explicit user approval. Mechanical checks passed; this prompt is the approval."
     ;;
 esac
 exit 0
