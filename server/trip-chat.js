@@ -193,7 +193,7 @@ const ATTACHMENTS_PER_MESSAGE = 10;
 const COMPANION_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 const ATTACHMENT_ID = /^[0-9a-f]{32}$/;
 const UPLOAD_LIMIT = 20; // per member per minute
-const UPLOAD_UNCLAIMED_MAX = 20; // uploads one member holds that no message has claimed yet (until the sweep takes them: ORPHAN_AGE_MS)
+const UPLOAD_UNCLAIMED_MAX = 20; // uploads one member holds that no message has claimed yet (counted whatever their age, until the sweep takes them)
 // Uploads being read at this moment (boundary review of PR #741, L2): a file is buffered in memory up to 25 MB, so what is allowed to
 // be in flight is bounded before a body is read, not only what is allowed per minute.
 const UPLOAD_INFLIGHT_PER_MEMBER = 2;
@@ -650,10 +650,10 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
   const guardUpload = (req, res, next) => {
     if (!attachmentsReady()) return res.status(503).json({ error: 'attachments_unavailable' });
     const username = req.user.username;
-    // Every unclaimed upload the sweep has not taken yet counts, not only those still claimable: that is what bounds the disk one member
-    // can hold at UPLOAD_UNCLAIMED_MAX files, now that an orphan lives a day.
-    const heldAfter = new Date(Date.now() - ATTACHMENT_ORPHAN_AGE_MS).toISOString();
-    if (db.prepare('SELECT count(*) AS n FROM chat_attachments WHERE owner = ? AND message_seq IS NULL AND created_at >= ?').get(username, heldAfter).n >= UPLOAD_UNCLAIMED_MAX) {
+    // Every unclaimed upload of this member counts, whatever its age: one past ORPHAN_AGE_MS stays on the disk until the next sweep (every
+    // SWEEP_EVERY_MS), and counting only the younger ones would let a member hold twice the cap for that long. So what one member can hold
+    // on the disk is UPLOAD_UNCLAIMED_MAX files, at every moment.
+    if (db.prepare('SELECT count(*) AS n FROM chat_attachments WHERE owner = ? AND message_seq IS NULL').get(username).n >= UPLOAD_UNCLAIMED_MAX) {
       return refuseUpload(res, 429, 'too_many_unsent_files', 60);
     }
     const release = uploadsInFlight.acquire(username);

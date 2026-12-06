@@ -3386,7 +3386,14 @@ export default function App() {
   // around a dead session is what made the site look empty rather than closed.
   const [authed, setAuthed] = useState(() => Boolean(tokenStore.get()));
   useEffect(() => {
-    const ended = () => setAuthed(false);
+    const ended = () => {
+      setAuthed(false);
+      // The session ended (any 401 from this trip's API, whether or not the chat is on the page: a browser that arrives with a stale token gets
+      // its 401 before the chat mounts). What the browser kept for photos waiting to be sent is cleared and sealed, so a hostname that a later
+      // trip reuses with the same member name cannot post the earlier trip's photos, and nothing is written for the trip until the next sign-in
+      // (which reloads the page). Photos still waiting when a session expires have to be attached again.
+      void clearOutbox(outboxTrip());
+    };
     window.addEventListener(UNAUTHORIZED_EVENT, ended);
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, ended);
   }, []);

@@ -204,8 +204,9 @@ S7
   the agent key, not the relay. A message that holds it is answered again with the stored row on a
   retry (AC-9), whatever the file's age.
 - AC-27c What one member can leave unclaimed is bounded: 20 uploads (`UPLOAD_UNCLAIMED_MAX`),
-  counted until the sweep takes them (25 hours), so a day's orphans cost at most 20 files of up to
-  25 MB per member; two uploads in flight per member and eight per site, and 20 uploads a minute,
+  counted whatever their age until the sweep takes them (an upload past 25 hours still counts
+  while it is on the disk, so what one member holds on the disk is at most 20 files of up to
+  25 MB at every moment); two uploads in flight per member and eight per site, and 20 uploads a minute,
   are unchanged. The uploader lets go of one with `DELETE /api/chat/attachments/:id` (204; the same
   404 for a file a message holds, another member's, a missing id or anything that is not an id),
   which frees its place at once.
@@ -229,8 +230,9 @@ S7
   stored bytes are uploaded again from the first byte (the server has no chunked upload); the rows
   reappear as "Resuming n photos…" / "ממשיך n תמונות…". Records are keyed by the site's address and
   the signed-in member: another member on the same browser neither sees nor posts them (their
-  records are deleted when the chat opens). The menu's Sign out and a session that ends (a 401)
-  delete the trip's records, and nothing is written for the trip after a sign-out; the Classic
+  records are deleted when the chat opens). The menu's Sign out and a session that ends (any 401 from the
+  trip's API, whether or not the chat is on the page) delete the trip's records and seal them, so
+  nothing is written for the trip until the next sign-in; the Classic
   site's sign-out does not, so another member's records are cleared the next time the chat opens
   (a session that ends costs the photos still waiting: they are attached again). An id older than
   23.5 hours with no bytes left, an id the server no longer holds, and a record nobody came back

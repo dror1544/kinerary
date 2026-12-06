@@ -13,7 +13,7 @@
 //    the `chat` revision, so no event would correct it.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ApiError, UNAUTHORIZED_EVENT } from "./api";
+import { ApiError } from "./api";
 import { CLAIM_REFRESH_MS, STALL_MS, UploadQueue, isRefusalCode, type UploadJob } from "./chat-outbox";
 import { KEEP_MS, outboxScope, outboxStore, type StoredFile } from "./chat-outbox-store";
 import { rememberPreview } from "./chat-previews";
@@ -547,14 +547,6 @@ export function useChatRoom({ enabled, me, tripKey }: { enabled: boolean; me?: s
     window.addEventListener("pageshow", wake);
     return () => { document.removeEventListener("visibilitychange", wake); window.removeEventListener("pageshow", wake); };
   }, [client, uploads, deliver, retry, resume]);
-
-  // The session ended (a 401): what this trip kept for it is cleared. A hostname that a later trip reuses, with the same member name, must not
-  // post the earlier trip's photos into its room. The cost: photos still waiting when a session expires have to be attached again.
-  useEffect(() => {
-    const ended = () => { written.current.clear(); void outboxStore().clearTrip(tripKey ?? ""); };
-    window.addEventListener(UNAUTHORIZED_EVENT, ended);
-    return () => window.removeEventListener(UNAUTHORIZED_EVENT, ended);
-  }, [tripKey]);
 
   const dismissLost = useCallback(() => setLost(0), []);
 

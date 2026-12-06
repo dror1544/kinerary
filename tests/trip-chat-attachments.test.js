@@ -343,10 +343,19 @@ describe('S7 attachments', () => {
       // Letting one go frees its place.
       assert.equal((await u.raw(u.as('eve'), `/api/chat/attachments/${twentieth.body.id}`, { method: 'DELETE' })).status, 204);
       assert.equal((await u.upload('eve', pngN(4), 'again.png', 'image/png')).status, 201);
-      // Past the orphan age the sweep has taken them: they no longer count.
+      // Past the orphan age, but not yet swept: the files are still on the disk, so they still count (the bound on disk stays 20).
       const later = u.db();
       try { later.prepare("UPDATE chat_attachments SET created_at = ? WHERE owner = 'eve'").run(new Date(Date.now() - 26 * 3_600_000).toISOString()); } finally { later.close(); }
-      assert.equal((await u.upload('eve', pngN(5), 'fresh.png', 'image/png')).status, 201);
+      const stillHeld = await u.upload('eve', pngN(5), 'fresh.png', 'image/png');
+      assert.equal(stillHeld.status, 429, 'expired but unswept rows still count');
+      assert.equal(stillHeld.body.error, 'too_many_unsent_files');
+      const dir = join(u.dataDir, 'chat-attachments');
+      const held = u.db();
+      try { assert.equal(held.prepare("SELECT count(*) n FROM chat_attachments WHERE owner = 'eve' AND message_seq IS NULL").get().n, 20, 'the rows (and their files) are still there until the sweep'); } finally { held.close(); }
+      // Once the sweep has taken them they no longer count.
+      const sweep = u.db();
+      try { chat.sweepChat(sweep, dir); } finally { sweep.close(); }
+      assert.equal((await u.upload('eve', pngN(6), 'after-sweep.png', 'image/png')).status, 201);
     });
   });
 

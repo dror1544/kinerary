@@ -7,7 +7,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppMenu } from "./App";
-import { UNAUTHORIZED_EVENT } from "./api";
+import { renderTrip, useJsdomBasics } from "./test/video-fixtures";
 import { useChatRoom } from "./chat-room";
 import { clearOutbox, MemoryBackend, OutboxStore, outboxScope, outboxStore, outboxTrip, reopenOutbox, useOutboxStoreForTests, type StoredFile } from "./chat-outbox-store";
 
@@ -27,7 +27,7 @@ const record = (id: string, trip: string, extra: Partial<StoredFile> = {}): Stor
 });
 
 let backend: MemoryBackend;
-beforeEach(() => { backend = new MemoryBackend(); useOutboxStoreForTests(new OutboxStore(backend)); });
+beforeEach(() => { useJsdomBasics(); backend = new MemoryBackend(); useOutboxStoreForTests(new OutboxStore(backend)); });
 afterEach(() => { cleanup(); useOutboxStoreForTests(null); vi.restoreAllMocks(); Reflect.deleteProperty(window, "runtimeLogout"); });
 
 describe("signing out", () => {
@@ -72,16 +72,31 @@ describe("signing out", () => {
 });
 
 describe("a session that ended", () => {
-  it("clears what this trip kept for photos waiting to be sent (a reused hostname must not post the earlier trip's photos), and only this trip's", async () => {
-    const trip = "trip.test/";
-    await backend.put(record("old", trip));
+  it("a 401 from the trip's API clears what this trip kept, even when the chat was never on the page (a stale token is refused before the dock mounts), and seals it: a later write cannot put a record back; another trip's are untouched", async () => {
+    await backend.put(record("old", outboxTrip()));
     await backend.put(record("elsewhere", "other.test/"));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: { "content-type": "application/json" } })));
+    renderTrip(); // a token is in storage; every request answers 401, so the chat button never appears
+    await waitFor(() => expect([...backend.records.keys()]).toEqual(["elsewhere"]));
+    expect(screen.queryByRole("button", { name: /^Trip chat/ })).toBeNull();
+    // A late write (an upload that ended after the 401) is refused for this trip, not for another.
+    await outboxStore().put(record("late", outboxTrip()));
+    await outboxStore().put(record("other-late", "other.test/"));
+    expect([...backend.records.keys()].sort()).toEqual(["elsewhere", "other-late"]);
+    vi.unstubAllGlobals();
+  });
+
+  it("a hook that is mounted when the 401 arrives cannot write its record back afterwards", async () => {
+    const trip = outboxTrip();
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const wrapper = ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children);
     const view = renderHook(() => useChatRoom({ enabled: true, me: "zed", tripKey: trip }), { wrapper });
     await waitFor(() => expect(view.result.current.state).toBeDefined());
-    act(() => { window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT)); });
-    await waitFor(() => expect([...backend.records.keys()]).toEqual(["elsewhere"]));
+    await outboxStore().signOut(trip); // what the App does on the 401
+    act(() => view.result.current.send("", true, { jobs: [view.result.current.uploads.add(new File([new Uint8Array(5)], "a.png", { type: "image/png" })).key] }));
+    await waitFor(() => expect(view.result.current.state!.outgoing).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(backend.records.size, "sealed: the photo is not written for the trip").toBe(0);
   });
 });
 
