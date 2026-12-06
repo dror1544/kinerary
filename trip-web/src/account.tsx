@@ -365,8 +365,8 @@ export function Account({
         <p>
           {tr(
             lang,
-            "On by default: a photo is filed and named by its place, and a photo without one takes the location you share with its message. Turn it off and the place is removed from your photos, now and from here on.",
-            "ברירת המחדל: התמונה משויכת ומקבלת שם לפי המקום שבו צולמה, ותמונה בלי מיקום לוקחת את המיקום ששיתפת עם ההודעה. בכיבוי, המיקום מוסר מהתמונות שלך, מעכשיו ולהבא.",
+            "On by default: a photo is filed and named by its place, and a photo without one takes the location you share with its message. Anyone you share a photo with by link sees where it was taken too. Turn it off and the place is removed from your photos, now and from here on.",
+            "ברירת המחדל: התמונה משויכת ומקבלת שם לפי המקום שבו צולמה, ותמונה בלי מיקום לוקחת את המיקום ששיתפת עם ההודעה. גם מי שמקבל קישור לתמונה יראה איפה צולמה. בכיבוי, המיקום מוסר מהתמונות שלך, מעכשיו ולהבא.",
           )}
         </p>
         <ActionState action={photoLocation} lang={lang} />

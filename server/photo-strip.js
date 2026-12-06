@@ -1,14 +1,16 @@
-// Where a photo was taken is the owner's to share (owner's decisions 2026-12-03/04/05): a member who keeps photo places private never has
-// exact coordinates reach another person, and nobody's reach an outsider. ONE gate decides it, at the moment bytes leave the site:
+// Where a photo was taken is the owner's to share (owner's decisions 2026-12-03/04/05/06): a member who keeps photo places private never
+// has exact coordinates reach another person, and a member who shares them shares them wherever the photo goes, the public share link
+// included (2026-12-06). ONE gate decides it, at the moment bytes leave the site:
 //
 //   createPhotoGate({ sharesLocation })  .decide({ owner, viewer, audience })  ->  'original' | 'strip'
 //                                        .strip(bytes)       lossless first, re-encoded as a last resort; null when neither is safe
 //                                        .stripLossless(bytes)  the same, synchronous, never re-encodes
 //
 // The rule, from the owner's CURRENT setting (so a later choice takes effect on old photos, with nothing rewritten on disk):
-//   audience 'public' (the share page and its og:image, anyone with the link)  always stripped, sharer or not
 //   the signed-in owner looking at their own photo                          the original
-//   anyone else, when the owner shares places                               the original (participants may see each other's location)
+//   anyone else, when the owner shares places                               the original (participants may see each other's location;
+//                                                                           the public share page and its og:image follow the same
+//                                                                           setting, owner's decision 2026-12-06)
 //   anyone else, when the owner keeps them private, or the owner is unknown  stripped
 //
 // Stripping is an ALLOW-LIST, never a deny-list: only the segments, chunks and blocks named below survive, so a format feature nobody
@@ -479,13 +481,12 @@ async function strip(bytes) {
 /**
  * `sharesLocation(username)` -> whether that member lets their photos carry the place they were taken at.
  * `decide({ owner, viewer, audience })`: owner = the username that took the photo (null/unknown is treated as private), viewer = the
- * signed-in member looking (null when the request carries no identity: a signed link, the companion, the relay), audience = 'public' for
- * the share page and its image, anything else for the trip's own people.
+ * signed-in member looking (null when the request carries no identity: a signed link, the companion, the relay, the public share page).
+ * `audience` is accepted and no longer changes the answer (2026-12-06): the public follows the owner's setting like everyone else.
  */
 function createPhotoGate({ sharesLocation }) {
   if (typeof sharesLocation !== 'function') throw new Error('photo-strip: a sharesLocation function is required');
-  function decide({ owner, viewer, audience } = {}) {
-    if (audience === 'public') return 'strip';
+  function decide({ owner, viewer } = {}) {
     if (typeof owner !== 'string' || !owner) return 'strip';
     if (typeof viewer === 'string' && viewer === owner) return 'original';
     return sharesLocation(owner) ? 'original' : 'strip';

@@ -3574,9 +3574,9 @@ app.patch('/api/lost-found/:id', authRequired, (req, res) => {
 });
 
 // ── PER-PHOTO SHARE PAGE (Open Graph tags for Facebook) ──────────────────────
-// The picture on this page is its own route, signed with the same share signature as the page, and it is ALWAYS sent without its
-// position, whoever took the photo and whoever asks (owner's decision: a shared photo shows the place and the season, never the point).
-// It used to be the album's member-grade signed file link, which carries the photo as stored.
+// The picture on this page is its own route, signed with the same share signature as the page. It follows the owner's "share where my
+// photos were taken" setting like every other route (owner's decision 2026-12-06): the original when they share places, without its
+// position (and time and camera) when they keep them private or nobody in particular owns it.
 const photoShareImageUrl = (id) => `/photo/${encodeURIComponent(id)}/image?s=${shareTokens.sign(String(id))}`;
 app.get('/photo/:id/image', async (req, res) => {
   const photo = shareTokens.verify(req.params.id, req.query.s)
