@@ -3585,7 +3585,8 @@ export default function App() {
       </nav>
       {chatOn ? (
         <ChatDock lang={lang} me={me.data?.username} participants={config.data?.participants} companionName={companionName}
-          open={chatOpen} onOpenChange={onChatOpenChange} focusSeq={chatLink?.messageId} onPresent={setChatPresent} onOpenPlace={openChatPlace} />
+          open={chatOpen} onOpenChange={onChatOpenChange} focusSeq={chatLink?.messageId} onPresent={setChatPresent} onOpenPlace={openChatPlace}
+          dictation={featureOn(config.data, "web_chat_dictation")} />
       ) : null}
       {(config.isError || itinerary.isError) ? (
         <div className="toast"><RefreshCw size={16} /> Offline or stale data may be shown from the app cache.</div>

@@ -20,7 +20,7 @@ function row(seq: number, author: string | null, text: string, extra: Row = {}):
 const act_ = (action: string, type: string, id: string) => ({ type: "action", action, id, target: { type, id } });
 
 const cfg = () => ({
-  ...baseConfig({ web_chat: true }),
+  ...baseConfig({ web_chat: true, web_chat_dictation: true }),
   phases: [{ id: "colmar", title: { en: "Colmar", he: "קולמר" }, dates: { start: "2026-12-02", end: "2026-12-06" }, accommodation: { name: "Hotel Le Marechal", phone: "+33 3 89 41 60 32" } }],
 });
 const items = () => [

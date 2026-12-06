@@ -78,6 +78,13 @@ A trip's travellers reach the companion through Telegram or WhatsApp. The site's
   reads the message and its files and answers in the room. With it off, only the family
   sees it. The group rules that hold in a Telegram group also hold here: the assistant's
   name, a reply to it, and the conversation windows count as addressing.
+- Voice dictation in the message line (a microphone, a settings gear with the dictation language, silence time and log) is behind
+  its own per-trip switch, `web_chat_dictation`, **off everywhere** by default (owner, 2026-12-05): the browser's speech
+  recognition was unreliable on phones (Chrome opened a silent second session; the iPhone's installed app cannot do it), and the
+  keyboard's own dictation is used instead. With the switch off the message line is attach, the box and send; no microphone, gear,
+  language tag, log or hint is drawn, no recognition object is built and no microphone permission can be asked. The location
+  switch stays in the header. The switch is member-visible (the browser reads `features.web_chat_dictation` as it reads
+  `features.web_chat`), only the literal `true` turns it on, and it changes no route, role or visibility.
 - A message shows its state: sending, the companion is writing, no answer yet (with "Send
   again"), the companion is offline.
 - The companion's answer may name a day, a plan item or a booking. The site shows it as its
