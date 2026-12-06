@@ -18,6 +18,9 @@ import { MEDIA_TTL_MS } from "./media-store.js";
 
 export const SAVED_PHOTO_IDS_PER_CHAT = 200;
 export const SAVED_PHOTO_CHATS_MAX = 500;
+/** Guest photos remembered per sender (the site's credit route takes at most 50), and senders remembered. */
+export const GUEST_PHOTOS_PER_SENDER = 50;
+export const GUEST_SENDERS_MAX = 500;
 
 interface Entry {
   tripId: string;
@@ -27,6 +30,13 @@ interface Entry {
 
 export class SavedPhotoIds {
   private readonly chats = new Map<string, Map<string, Entry>>();
+  /**
+   * GUEST photos by trip and sender (x-telegram-identity-link): the album ids of photos the site filed under "a guest" for a Telegram
+   * sender nobody had named yet, so that when they say who they are the photos they sent in the media's last hour can be credited to them.
+   * In memory, bounded, the media's hour, and read ONLY by the identity link. It holds the sender's id in memory for that hour and never
+   * logs it. A restart forgets it: older photos stay as they were.
+   */
+  private readonly guests = new Map<string, Array<{ photoId: string; at: number }>>();
 
   constructor(private readonly now: () => number = Date.now) {}
 
@@ -56,6 +66,27 @@ export class SavedPhotoIds {
     if (!entry || entry.tripId !== tripId) return null;
     if (this.now() - entry.at > MEDIA_TTL_MS) return null;
     return entry.photoId;
+  }
+
+  /** A photo the site filed as a guest's, sent by this Telegram sender. */
+  noteGuest(tripId: string, senderId: string, photoId: string): void {
+    const key = `${tripId}\u0000${senderId}`;
+    const list = (this.guests.get(key) ?? []).filter((entry) => entry.photoId !== photoId);
+    list.push({ photoId, at: this.now() });
+    while (list.length > GUEST_PHOTOS_PER_SENDER) list.shift();
+    this.guests.delete(key);
+    this.guests.set(key, list);
+    while (this.guests.size > GUEST_SENDERS_MAX) {
+      const oldest = this.guests.keys().next();
+      if (oldest.done) break;
+      this.guests.delete(oldest.value);
+    }
+  }
+
+  /** The guest photos this sender sent for this trip that are still inside the media's hour, newest last. */
+  guestPhotosOf(tripId: string, senderId: string): string[] {
+    const list = this.guests.get(`${tripId}\u0000${senderId}`) ?? [];
+    return list.filter((entry) => this.now() - entry.at <= MEDIA_TTL_MS).map((entry) => entry.photoId);
   }
 
   /** The group moved to another trip: its photos are not the new trip's. */

@@ -66,6 +66,7 @@ import { WhatsAppConfigError, createWhatsAppTransport, whatsappRuntimeConfig, ty
 import { GroupContext } from "./group-context.js";
 import { HttpTripPhotoGateway } from "./trip-photo-gateway.js";
 import { TripMoments } from "./trip-moments.js";
+import { TelegramIdentityLink, httpIdentitySite } from "./telegram-identity.js";
 import { findSwitch } from "../../../../shared/feature-switches.js";
 import { HttpWebRoomClient } from "./web/client.js";
 import { WebOutbound } from "./web/outbound.js";
@@ -573,6 +574,7 @@ async function main(): Promise<void> {
   // Trip photos and moments (trip-moments.ts): built after the connector, which it hands turns to, so the connector's send guard
   // reads it through this holder. Absent - no database, or no way to reach the sites - the guard delivers everything.
   let moments: TripMoments | undefined;
+  let identityLink: TelegramIdentityLink | undefined;
   const connector = new RelayConnector({
     outboundGuard: (chatId, replyTo, latestTurnId, content) => moments?.guard(chatId, replyTo, latestTurnId, content) ?? { kind: "deliver" },
     gatewaySecrets: runtime.gatewaySecrets,
@@ -714,11 +716,23 @@ async function main(): Promise<void> {
         log,
       });
       log(structuredLog("info", "relay.trip_moments", { enabled: true, hint: "inert for a trip until its chat_photos_to_album / trip_moments_capture switches are on" }));
+      // A group member says who they are on the trip (x-telegram-identity-link): inert for a trip until `telegram_identity_link` is on.
+      const siteGateway = new HttpTripPhotoGateway({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, exchangeKey: runtime.tripPhotos.exchangeKey, log });
+      identityLink = new TelegramIdentityLink({
+        db,
+        telegram: runtime.telegram,
+        site: httpIdentitySite({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, runtimeExchangeKey: runtime.tripPhotos.exchangeKey, gateway: siteGateway, log }),
+        botUsername: () => runtime.botIdentity?.username,
+        recentGuestPhotos: (tripId, senderId) => moments?.guestPhotosOf(tripId, senderId) ?? [],
+        dropTripConfig: (tripId) => moments?.dropTripConfig(tripId),
+        log,
+      });
     }
     stopPolling = startTripBotPoller({
       db: runtime.db,
       groupContext,
       ...(moments ? { moments } : {}),
+      ...(identityLink ? { identityLink } : {}),
       telegram: runtime.telegram,
       connector,
       botIdentity: runtime.botIdentity,

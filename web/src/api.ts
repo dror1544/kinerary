@@ -444,6 +444,22 @@ const peopleSchema: z.ZodType<People> = z.object({
 });
 export const getPeople = (tripId: string) => api<unknown>(`/v1/trips/${encodeURIComponent(tripId)}/people`).then((value) => peopleSchema.parse(value));
 
+/**
+ * The people who linked themselves as a traveller from the trip's Telegram group (x-telegram-identity-link, AC-16/17): the traveller's site
+ * username, name, the person's Telegram first name and @handle, and the date. Never an id. A trip with the switch off, or a viewer who may
+ * not see it, answers 404, which the panel reads as "none": the row simply shows no Release.
+ */
+export type SelfLink = { id: string; username: string; name: string | null; telegramFirstName: string | null; telegramUsername: string | null; linkedAt: string };
+const selfLinksSchema = z.object({
+  links: z.array(z.object({
+    id: z.string(), username: z.string(), name: z.string().nullable(), telegramFirstName: z.string().nullable(), telegramUsername: z.string().nullable(), linkedAt: z.string(),
+  })),
+});
+export const getSelfLinks = (tripId: string) =>
+  api<unknown>(`/v1/trips/${encodeURIComponent(tripId)}/telegram-identity-links`).then((value) => selfLinksSchema.parse(value).links);
+export const releaseSelfLink = (tripId: string, linkId: string) =>
+  api<{ status: string }>(`/v1/trips/${encodeURIComponent(tripId)}/telegram-identity-links/${encodeURIComponent(linkId)}`, { method: "DELETE" });
+
 /** Edit trip (S4, first slice): the owner changes the name, destination or type. The server's own sentences come back as the error message. */
 const tripDetailsSchema = z.object({ id: z.string(), title: z.string().nullable(), destination: z.string().nullable(), tripType: z.enum(["family", "couple", "group", "other"]) });
 export const updateTripDetails = (tripId: string, change: { name?: string; destination?: string; type?: string }) =>

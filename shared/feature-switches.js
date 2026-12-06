@@ -149,6 +149,18 @@ const FEATURE_SWITCHES = Object.freeze([
     surfaces: Object.freeze(['site']),
     memberVisible: true,
   }),
+  // A Telegram group member says who they are on the trip with one tap (docs/specs/sprint-9/x-telegram-identity-link.md). RECORDED
+  // EXCEPTION to "a switch never widens visibility or permission", as `whatsapp` and `member_group_sign_in` are: this switch gates a NEW
+  // WAY TO WRITE AN IDENTITY FACT (who a Telegram account is on a trip, in the control plane's person links and on the site's traveller
+  // row). It changes no allow-list and no auth middleware, grants no sign-in (D9), and the site's `telegram-login` route is untouched.
+  // OFF by default; switched on one staging trip first, then one real trip, never `--all`. Not member-visible: the name of an
+  // unreleased feature is itself withheld.
+  Object.freeze({
+    name: 'telegram_identity_link',
+    summary: 'A person in the trip\'s Telegram group is asked once, privately, who they are on the trip; one tap links their Telegram account to that traveller (photos and messages carry their name); an organizer can Release it',
+    surfaces: Object.freeze(['relay', 'control_plane', 'site']),
+    memberVisible: false,
+  }),
 ]);
 
 // Fail loud at load: a malformed registry is a code bug, not a runtime state.

@@ -1,5 +1,6 @@
-import { useQuery } from "@tanstack/react-query";
-import { getPeople, type People, type PeopleSite, type PersonRow } from "../../api";
+import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { getPeople, getSelfLinks, releaseSelfLink, type People, type PeopleSite, type PersonRow, type SelfLink } from "../../api";
 
 /**
  * Who is on the trip (docs/specs/sprint-9/x-dashboard-people-and-status.md, P3): the trip's own traveller list, each person's use of the
@@ -7,6 +8,7 @@ import { getPeople, type People, type PeopleSite, type PersonRow } from "../../a
  * check" or "unknown", never "no": absence of data is not an answer.
  */
 export const PEOPLE_KEY = (tripId: string) => ["people", tripId];
+export const SELF_LINKS_KEY = (tripId: string) => ["self-links", tripId];
 
 const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
 const sameDay = (a: Date, b: Date) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
@@ -37,8 +39,44 @@ function asOfSentence(asOf: string): string {
   return Number.isNaN(Date.parse(asOf)) ? "" : `As of ${new Date(asOf).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}. Chat answers can be up to ten minutes old.`;
 }
 
+/**
+ * "Linked by themselves · Release" (x-telegram-identity-link, D6): a traveller whose Telegram the person linked from the group is marked as
+ * such, with the control that undoes it. Only the first name and handle the server sends are shown. Releasing asks first, says what it does,
+ * and tells the truth if it could not be done.
+ */
+function SelfLinkLine({ tripId, link }: { tripId: string; link: SelfLink }) {
+  const queryClient = useQueryClient();
+  const [asking, setAsking] = useState(false);
+  const release = useMutation({
+    mutationFn: () => releaseSelfLink(tripId, link.id),
+    onSuccess: async () => {
+      setAsking(false);
+      await Promise.all([queryClient.invalidateQueries({ queryKey: SELF_LINKS_KEY(tripId) }), queryClient.invalidateQueries({ queryKey: PEOPLE_KEY(tripId) })]);
+    },
+  });
+  const who = [link.telegramFirstName, link.telegramUsername ? `@${link.telegramUsername}` : null].filter(Boolean).join(" ");
+  return (
+    <span className="v2-people-selflink">
+      Linked by themselves{who ? ` (${who})` : ""} ·{" "}
+      {!asking ? (
+        <button type="button" className="button button-quiet" onClick={() => setAsking(true)}>Release</button>
+      ) : (
+        <span role="group" aria-label="Release this link">
+          <span>Release this link? They can be linked again, but this Telegram account will not be asked again on this trip.</span>{" "}
+          <button type="button" className="button button-quiet" disabled={release.isPending} onClick={() => release.mutate()}>Yes, release</button>{" "}
+          <button type="button" className="button button-quiet" disabled={release.isPending} onClick={() => setAsking(false)}>Keep</button>
+        </span>
+      )}
+      {release.isError && <span className="notice" role="alert"> Could not release it. Please try again.</span>}
+    </span>
+  );
+}
+
 export function PeoplePanel({ tripId }: { tripId: string }) {
   const query = useQuery({ queryKey: PEOPLE_KEY(tripId), queryFn: () => getPeople(tripId), retry: false });
+  // A 404 (the switch is off, or this viewer may not see it), an older control plane or a failure all read as "no self-made links".
+  const selfLinks = useQuery({ queryKey: SELF_LINKS_KEY(tripId), queryFn: () => getSelfLinks(tripId).catch(() => [] as SelfLink[]), retry: false });
+  const linkOf = new Map((selfLinks.data ?? []).map((link) => [link.username, link]));
   const people = query.data;
   if (!people) {
     return query.isError
@@ -64,6 +102,7 @@ export function PeoplePanel({ tripId }: { tripId: string }) {
               <strong>{person.name}{person.role === "organizer" ? " · organizer" : ""}</strong>
               <span>{siteSentence(person.site, now)}</span>
               <span>Telegram: {TELEGRAM_WORDS[person.telegram]}</span>
+              {linkOf.has(person.username) && <SelfLinkLine tripId={tripId} link={linkOf.get(person.username)!} />}
               <span>WhatsApp: {WHATSAPP_WORDS[person.whatsapp]}</span>
             </li>
           ))}

@@ -129,6 +129,18 @@ describe('the features node (shared/config-visibility.js)', () => {
     }
   });
 
+  // docs/specs/sprint-9/x-telegram-identity-link.md: a switch for a new way to write an identity fact. Registered, never served to a
+  // member (the name of an unreleased feature is withheld), off for every trip that does not carry the literal true.
+  test('telegram_identity_link is registered for relay, control plane and site, is NOT member-visible, and is never served in /api/config', () => {
+    const entry = FEATURE_SWITCHES.find((s) => s.name === 'telegram_identity_link');
+    assert.ok(entry, 'telegram_identity_link must be in shared/feature-switches.js');
+    assert.equal(entry.memberVisible, false);
+    assert.deepEqual([...entry.surfaces].sort(), ['control_plane', 'relay', 'site']);
+    for (const value of [true, false, 'true', 1]) {
+      assert.ok(!('features' in publicConfig(withFeatures({ telegram_identity_link: value }))), JSON.stringify(value));
+    }
+  });
+
   test('absent, empty and all-off blocks serve no features key at all', () => {
     for (const features of [undefined, {}]) {
       const served = publicConfig(withFeatures(features));

@@ -394,6 +394,35 @@ describe("AC-9: with the setting off nothing is uploaded; a request is still hon
   });
 });
 
+describe("x-telegram-identity-link AC-15: the guest photos a sender sent are remembered for a later claim", () => {
+  test("only a photo the site filed as a GUEST's is remembered, per trip and per sender, and only for the media's hour", async () => {
+    const h = harness();
+    await h.gate(photoTurn("8101", { sender: "777", at: T0 }));
+    await h.gate(photoTurn("8102", { sender: "888", at: T0 }));
+    await h.gate(photoTurn("8103", { sender: "101", at: T0 }));
+    await h.settle();
+    const guest = h.moments.guestPhotosOf(TRIP, "777");
+    assert.equal(guest.length, 1);
+    assert.deepEqual(h.moments.guestPhotosOf(TRIP, "888").length, 1);
+    assert.ok(!h.moments.guestPhotosOf(TRIP, "888").includes(guest[0]!), "B's guest photo is never A's");
+    assert.deepEqual(h.moments.guestPhotosOf(TRIP, "101"), [], "a photo the site credited to a participant is not a guest photo");
+    assert.deepEqual(h.moments.guestPhotosOf("trip_someoneelse01", "777"), [], "another trip's photos are never offered");
+    h.advance(MEDIA_TTL_MS + 1);
+    assert.deepEqual(h.moments.guestPhotosOf(TRIP, "777"), [], "older photos stay as they were");
+  });
+
+  test("dropTripConfig makes the next photo read the site's settings afresh", async () => {
+    const h = harness();
+    await h.gate(photoTurn("8201", { sender: "777", at: T0 }));
+    await h.settle();
+    h.site.settingsNow = { ...h.site.settingsNow!, autosave: false };
+    h.moments.dropTripConfig(TRIP);
+    await h.gate(photoTurn("8202", { sender: "777", at: T0 }));
+    await h.settle();
+    assert.equal(h.site.saved.length, 1, "with autosave off the guest's photo is no longer saved, as the fresh settings say");
+  });
+});
+
 describe("AC-10: someone who is not a participant", () => {
   test("their photo is sent for saving as a guest (the SITE enforces the setting) and their lines are never quoted", async () => {
     const h = harness();

@@ -16,11 +16,13 @@ export const MIGRATIONS_DIR = fileURLToPath(new URL("../../../db/migrations/", i
 export const S2_MIGRATION = "20261122090000_chat_binding_platform.sql";
 /** Extends S2's platform CHECKs to `web`, so it cannot be applied to a database without S2: "the old schema" has neither. */
 export const WEB_MIGRATION = "20261129100000_chat_binding_web.sql";
+/** Builds on S2 too (it widens a CHECK on the `platform` column S2 added), so it cannot be applied to a database without S2. */
+export const IDENTITY_LINK_MIGRATION = "20261206120000_telegram_identity_link.sql";
 
 const hex = (n = 8) => randomBytes(n).toString("hex");
 export const uid = (prefix: string) => `${prefix}_${hex(10)}`;
 
-/** A fresh schema. `oldSchema` applies every migration EXCEPT the S2 one and the web one that builds on it. */
+/** A fresh schema. `oldSchema` applies every migration EXCEPT the S2 one and the two that build on it (web, identity link). */
 export async function freshDatabase(options: { oldSchema?: boolean } = {}): Promise<pg.Pool> {
   const pool = testPool({ max: 8 });
   const client = await pool.connect();
@@ -31,7 +33,7 @@ export async function freshDatabase(options: { oldSchema?: boolean } = {}): Prom
     if (options.oldSchema) {
       dir = await mkdtemp(join(tmpdir(), "mig-old-"));
       for (const name of await readdir(MIGRATIONS_DIR)) {
-        if (name !== S2_MIGRATION && name !== WEB_MIGRATION && name.endsWith(".sql")) await copyFile(join(MIGRATIONS_DIR, name), join(dir, name));
+        if (name !== S2_MIGRATION && name !== WEB_MIGRATION && name !== IDENTITY_LINK_MIGRATION && name.endsWith(".sql")) await copyFile(join(MIGRATIONS_DIR, name), join(dir, name));
       }
     }
     await applyMigrations(client, dir);
