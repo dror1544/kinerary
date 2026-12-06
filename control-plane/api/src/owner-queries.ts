@@ -17,7 +17,7 @@
 import type pg from "pg";
 import { NOT_RETIRED_SQL } from "./trip-retirement.js";
 
-const ACTIVE_STATES_SQL = "('ready_private', 'activation_approved', 'active')";
+export const ACTIVE_STATES_SQL = "('ready_private', 'activation_approved', 'active')";
 
 /** One row per non-retired trip, with the two derived columns every query below shares. */
 const TRIP_FACTS_SQL = `

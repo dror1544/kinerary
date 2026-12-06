@@ -7,6 +7,8 @@ import { readSite, startPlanChangePoller } from "./plan-change-poller.js";
 import { startAnnouncementWorker } from "./announcement-worker.js";
 import { organizerAddressStoreFromRef } from "./organizer-addresses.js";
 import type { AnnouncementDeps } from "./announcement-routes.js";
+import { announceOwnerLive, ownerLiveSetting } from "./owner-live-health.js";
+import type { LiveDeps } from "./owner-live.js";
 import { startFlightChangePoller } from "./flight-change-poller.js";
 import { startGroupPhotoPoller } from "./group-photo-poller.js";
 import { createPhotoLibraryReporter, startPhotoLibraryPoller } from "./photo-library-poller.js";
@@ -273,7 +275,16 @@ if (announcements) {
   else process.stderr.write(`${structuredLog("warn", "announcements.zone_unreadable", { reason: "no web profile with runtime_exchange_key_secret_ref", effect: "announcements are queued but wait: no trip's local time is known" })}\n`);
   startAnnouncementWorker(() => ({ db: pool, ...live, log: (line: string) => process.stderr.write(`${line}\n`) }));
 }
-const owner = ownerSettings ? { db: pool, origin: ownerSettings.origin, host: ownerSettings.host, secureCookies: ownerSettings.secureCookies, sessionTtlSeconds: ownerSettings.sessionTtlSeconds, ...(announcements ? { announcements } : {}) } : undefined;
+// The live view (S4, owner-live.ts): mounted only with the owner surface AND OWNER_LIVE_ENABLED=1. Said either way, once, so a deployment that
+// forgot the variable does not get a silent 404 on the page's Live tab. Its messages are the relay's assistant events: the relay says, in its
+// own boot log, when the view is on and those are not recorded.
+let ownerLive: LiveDeps | undefined;
+if (ownerSettings) {
+  if (announceOwnerLive(process.env, (line) => process.stderr.write(`${line}\n`), "api")) ownerLive = {};
+} else if (ownerLiveSetting(process.env).enabled) {
+  process.stderr.write(`${structuredLog("warn", "owner_live.no_owner_block", { effect: "OWNER_LIVE_ENABLED is 1 but the profile has no valid owner block: there is no owner surface to mount the live view on" })}\n`);
+}
+const owner = ownerSettings ? { db: pool, origin: ownerSettings.origin, host: ownerSettings.host, secureCookies: ownerSettings.secureCookies, sessionTtlSeconds: ownerSettings.sessionTtlSeconds, ...(announcements ? { announcements } : {}), ...(ownerLive ? { live: ownerLive } : {}) } : undefined;
 
 // The interviewer agent's chat-addressed interview routes, which the MCP
 // sidecar forwards `get_interview_for_chat` / `submit_answer_for_chat` to.

@@ -19,6 +19,7 @@ import {
   EVENT_TYPES,
   LENGTH_BUCKETS,
   MEDIA_KINDS,
+  PLATFORMS,
   REQUESTER_ROLES,
   TRIGGER_TYPES,
   validateAssistantEvent,
@@ -45,8 +46,10 @@ const ALLOWED_COLUMNS = [
   "metadata",
   "occurred_at",
   "outcome",
+  "platform",
   "requester_role",
   "response_latency_ms",
+  "seq",
   "source_service",
   "tool_name",
   "trigger_type",
@@ -92,6 +95,7 @@ function event(tripId: string, overrides: Partial<AssistantEvent> = {}): Assista
     media_kind: "none",
     metadata: {},
     tool_name: null,
+    platform: null,
     ...overrides,
   };
 }
@@ -105,17 +109,18 @@ describe("control_plane.assistant_events", () => {
       );
       const columns = rows.map((r) => r.column_name);
       assert.deepEqual(columns, ALLOWED_COLUMNS);
-      assert.deepEqual(columns, [...EVENT_FIELDS].sort());
+      // `seq` is the one column that is not an event field: the database assigns it (GENERATED ALWAYS), so no caller can set it.
+      assert.deepEqual(columns, [...EVENT_FIELDS, "seq"].sort());
     });
   });
 
-  test("its indexes are the primary key on event_id and (trip_id, occurred_at)", { skip: SKIP }, async () => {
+  test("its indexes are the primary key on event_id, (trip_id, occurred_at) and the live view's cursor (seq)", { skip: SKIP }, async () => {
     await withDb(async (pool) => {
       const { rows } = await pool.query<{ indexdef: string }>(
         "SELECT indexdef FROM pg_indexes WHERE schemaname = 'control_plane' AND tablename = 'assistant_events' ORDER BY indexname",
       );
       const defs = rows.map((r) => r.indexdef.replace(/^.* USING btree /, ""));
-      assert.deepEqual(defs.sort(), ["(event_id)", "(trip_id, occurred_at)"]);
+      assert.deepEqual(defs.sort(), ["(event_id)", "(seq)", "(trip_id, occurred_at)"]);
     });
   });
 
@@ -166,6 +171,7 @@ describe("control_plane.assistant_events", () => {
       REQUESTER_ROLES.forEach((v) => batch.push(event(tripId, { requester_role: v })));
       LENGTH_BUCKETS.forEach((v) => batch.push(event(tripId, { message_length_bucket: v })));
       MEDIA_KINDS.forEach((v) => batch.push(event(tripId, { media_kind: v })));
+      PLATFORMS.forEach((v) => batch.push(event(tripId, { platform: v })));
       batch.push(event(tripId, { metadata: { attachments_joined: 2, documents: 3, document_held: true } }));
       const result = await writeAssistantEvents(pool, batch);
       assert.deepEqual(result, { inserted: batch.length, duplicates: 0, rejected: [] });
@@ -195,6 +201,7 @@ describe("control_plane.assistant_events", () => {
       const cases: [string, Partial<Record<keyof AssistantEvent, unknown>>][] = [
         ["unknown channel", { channel_type: "participant_dm" }],
         ["unknown role", { requester_role: "admin" }],
+        ["unknown platform", { platform: "signal" }],
         ["`answered`", { event_type: "reply_sent", outcome: "answered" }],
         ["a text key in metadata", { metadata: { filename: "voucher.pdf" } }],
         ["a string count", { metadata: { documents: "two" } }],

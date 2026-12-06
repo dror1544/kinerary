@@ -50,6 +50,7 @@
  */
 import type pg from "pg";
 import { featureEnabled } from "../../feature-switches.js";
+import type { InboundFacts } from "../../analytics/relay-facts.js";
 import { structuredLog } from "../../redaction.js";
 import { NOT_RETIRED_SQL } from "../../trip-retirement.js";
 import { ensureWebRoomBinding } from "../../web-room.js";
@@ -83,6 +84,11 @@ export interface WebInboundSink {
   canReachProfile(profile: string): boolean;
 }
 
+/** What the loop records for assistant events (#177), when recording is on: the same call the Telegram and WhatsApp loops make. */
+export interface WebAssistantEvents {
+  handedOff(chatKey: string, facts: InboundFacts, delivered: boolean, messageId?: string): void;
+}
+
 export interface WebLoopDeps {
   db: pg.Pool;
   client: WebRoomClient;
@@ -94,6 +100,12 @@ export interface WebLoopDeps {
   groupContext: GroupContext;
   /** The trip's `web_chat` switch. Unreadable must read as off. */
   switchOn(tripId: string): Promise<boolean>;
+  /**
+   * Assistant events (#177). Absent: nothing is recorded for the room, as before. Present: a turn the gate forwards is recorded
+   * once the gateway has taken it (a push that is refused is retried, not lost, so it is not recorded as a lost turn), and the
+   * companion's reply, which the connector reports against this room's chat id, finds its trip and platform from that record.
+   */
+  assistantEvents?: WebAssistantEvents;
   /**
    * The media plane (S7), the same store the other platforms re-host into and the base URL the gateway fetches it from. Absent, a row's
    * files are not fetched: that is said once per trip (`relay.web_chat_media_unwired`), never silent.
@@ -358,7 +370,12 @@ class TripLoop {
       enabled: () => this.enabled(),
       gate: (row) => this.gate(row),
       hold: (row) => this.hold(row),
-      push: (event, turn) => deps.connector.pushInbound(event, turn),
+      push: (event, turn, analytics) => {
+        const taken = deps.connector.pushInbound(event, turn);
+        // Only a taken turn: a refused one stays pending and is pushed again, and recording each attempt would count one message many times.
+        if (taken && analytics) deps.assistantEvents?.handedOff(chatId, analytics, true, event.message_id);
+        return taken;
+      },
       ack: (seq, read) => this.ack(seq, read),
       mark: (seq, state) => this.mark(seq, state),
       log: this.log,
@@ -560,6 +577,8 @@ class TripLoop {
       outageNotices: { allow: () => true },
       companionPendingText: "",
       platformWording: "web",
+      // Assistant events on: the gate describes the turn (platform "web"), and the loop records it when the push is taken.
+      ...(this.deps.assistantEvents ? { assistantEvents: true } : {}),
     };
     const decision = await companionGate(turn, { kind: "event", event, route }, gateDeps);
     if (decision.kind !== "to_gateway") return { kind: "refused", reason: decision.kind === "drop" ? decision.reason : decision.kind };
@@ -567,7 +586,11 @@ class TripLoop {
     const rehosted = await this.rehost(decision.event, row);
     let event2 = rehosted.event;
     if (row.location) event2 = { ...event2, text: event2.text ? `${event2.text}\n\n${locationLine(row.displayName, row.location)}` : locationLine(row.displayName, row.location) };
-    return { kind: "event", event: event2, explicit: decision.explicit === true, ...(rehosted.read.length ? { readAttachments: rehosted.read } : {}) };
+    return {
+      kind: "event", event: event2, explicit: decision.explicit === true,
+      ...(rehosted.read.length ? { readAttachments: rehosted.read } : {}),
+      ...(decision.analytics ? { analytics: decision.analytics } : {}),
+    };
   }
 
   /**

@@ -26,6 +26,7 @@
  */
 import { structuredLog } from "../../redaction.js";
 import type { WireMessageEvent } from "../protocol.js";
+import type { InboundFacts } from "../../analytics/relay-facts.js";
 
 export const HOLD_MS = 120_000;
 /** AC-21: the site's PENDING_EXPIRES_MS. A row older than this is never pushed, whatever its state here. */
@@ -53,7 +54,7 @@ export interface RoomRow {
 
 /** What the gate made of a turn: the event to push, or why there is none. */
 export type GateResult =
-  | { kind: "event"; event: WireMessageEvent; explicit: boolean; readAttachments?: string[] }
+  | { kind: "event"; event: WireMessageEvent; explicit: boolean; readAttachments?: string[]; analytics?: InboundFacts }
   | { kind: "refused"; reason: string };
 
 export type AckResult = "delivered" | "late" | "failed";
@@ -73,7 +74,8 @@ export interface RoomDeps {
   gate(row: RoomRow): Promise<GateResult>;
   /** Overheard context: a row with "Ask companion" off. */
   hold(row: RoomRow): void;
-  push(event: WireMessageEvent, turn: { explicit: boolean }): boolean;
+  /** `analytics` is the gate's descriptor for this turn (present only while assistant events are on): the loop records it once the push is taken. */
+  push(event: WireMessageEvent, turn: { explicit: boolean }, analytics?: InboundFacts): boolean;
   /** Acknowledges a delivered row at the site (retried inside). */
   ack(seq: number, readAttachments?: string[]): Promise<AckResult>;
   /** A state move the site allows the relay (`expired`; `answered` or `unanswered` from `delivered`). Best effort, never throws. */
@@ -87,7 +89,7 @@ export interface RoomDeps {
 
 type Item =
   | { kind: "context"; row: RoomRow }
-  | { kind: "turn"; row: RoomRow; built?: { event: WireMessageEvent; explicit: boolean; readAttachments?: string[] } };
+  | { kind: "turn"; row: RoomRow; built?: { event: WireMessageEvent; explicit: boolean; readAttachments?: string[]; analytics?: InboundFacts } };
 
 export class WebRoom {
   private readonly queue: Item[] = [];
@@ -225,7 +227,11 @@ export class WebRoom {
           await this.deps.mark(head.row.seq, "expired");
           continue;
         }
-        head.built = { event: gated.event, explicit: gated.explicit, ...(gated.readAttachments ? { readAttachments: gated.readAttachments } : {}) };
+        head.built = {
+          event: gated.event, explicit: gated.explicit,
+          ...(gated.readAttachments ? { readAttachments: gated.readAttachments } : {}),
+          ...(gated.analytics ? { analytics: gated.analytics } : {}),
+        };
       }
       // The age is checked again where it counts: a turn can wait behind the slot, or behind a gate that took a moment.
       if (this.now() - head.row.createdAtMs > this.maxAgeMs) {
@@ -234,7 +240,7 @@ export class WebRoom {
         await this.deps.mark(head.row.seq, "expired");
         continue;
       }
-      if (!this.deps.push(head.built.event, { explicit: head.built.explicit })) {
+      if (!this.deps.push(head.built.event, { explicit: head.built.explicit }, head.built.analytics)) {
         this.noteWaiting("GATEWAY_UNAVAILABLE");
         this.scheduleRetry();
         return;

@@ -59,6 +59,16 @@ export type SourceService = (typeof SOURCE_SERVICES)[number];
 export const CHANNEL_TYPES = ["group", "organizer_dm", "other", "unclassified"] as const;
 export type ChannelType = (typeof CHANNEL_TYPES)[number];
 
+/**
+ * WHERE the conversation happened: which of the relay's three transports carried the message. Added for the owner's live view
+ * (docs/specs/sprint-10/x-owner-dashboard.md, S4). `channel_type` says what KIND of chat it was (a group, an organizer's private
+ * chat) and cannot say this. Optional on every event and null where the source does not know it: rows written before the column
+ * existed, and everything a Hermes plugin writes. A closed list: a new transport is a reviewed change here, in the schema and in
+ * the table's CHECK, never a free string.
+ */
+export const PLATFORMS = ["telegram", "whatsapp", "web"] as const;
+export type Platform = (typeof PLATFORMS)[number];
+
 export const TRIGGER_TYPES = [
   "dm",
   "mention",
@@ -167,6 +177,7 @@ export const EVENT_FIELDS = [
   "media_kind",
   "metadata",
   "tool_name",
+  "platform",
 ] as const;
 export type EventField = (typeof EVENT_FIELDS)[number];
 
@@ -311,6 +322,7 @@ export interface AssistantEvent {
   media_kind: MediaKindClass | null;
   metadata: EventMetadata;
   tool_name: ToolName | null;
+  platform: Platform | null;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -413,6 +425,7 @@ export function validateAssistantEvent(raw: unknown): ValidationResult {
       media_kind: nullableString("media_kind", (v) => inSet(MEDIA_KINDS, v)) as MediaKindClass | null,
       metadata: validMetadata(input.metadata),
       tool_name: nullableString("tool_name", (v) => inSet(TOOL_NAMES, v)) as ToolName | null,
+      platform: nullableString("platform", (v) => inSet(PLATFORMS, v)) as Platform | null,
     };
 
     const rules = EVENT_RULES[event.event_type];

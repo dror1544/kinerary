@@ -437,6 +437,7 @@ async function eventTurn<Extra>(
       tripId: routedTripId,
       // The platform's own type for the channel; the gate's mapped one for the trigger.
       telegramChatType: turn.rawChatType,
+      platform: turn.platform,
       trigger: classifyTrigger({
         addressed,
         capturedAsReply,
@@ -989,6 +990,7 @@ async function companionPendingFacts<Extra>(
   return inboundFacts({
     tripId: route.tripId,
     telegramChatType: turn.rawChatType,
+      platform: turn.platform,
     trigger: classifyTrigger({ addressed, capturedAsReply: false, ...gate }),
     linkRole: senderId ? (await deps.resolvePerson(route.tripId, senderId))?.role : null,
     attachmentKind: turn.attachment?.kind ?? null,
