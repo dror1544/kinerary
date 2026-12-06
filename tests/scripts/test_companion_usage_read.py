@@ -268,6 +268,113 @@ class WhatItRefuses(UsageRead):
         self.assertIn("larger than 64 KiB", result.stderr)
 
 
+class CostWords(UsageRead):
+    """Owner dashboard S2c: the cost Hermes keeps for a series. The words are whole millionths of a dollar or `-`, only when the request
+    says schema_version 2, and only what the real Hermes databases showed is trusted: 0 is "worked nothing out", a subscription's estimate
+    is not money spent, and a status other than actual/estimated says nothing."""
+
+    def ask2(self, *names: str, **over) -> dict:
+        return {**self.ask(*names), "schema_version": 2, **over}
+
+    def costed(self, name: str, *rows) -> Path:
+        """`rows`: (model, estimated, actual, status, mode). One session, one series per model."""
+        db = self.profile(name, [(SESSION, model, "p", "", 4, 100, 10, 0, 0, 5.0) for model, *_ in rows])
+        conn = sqlite3.connect(db)
+        for model, estimated, actual, status, mode in rows:
+            conn.execute("UPDATE session_model_usage SET estimated_cost_usd = ?, actual_cost_usd = ?, cost_status = ?, billing_mode = ? WHERE model = ?",
+                         (estimated, actual, status, mode, model))
+        conn.commit(); conn.close()
+        return db
+
+    def words(self, result: subprocess.CompletedProcess) -> dict[str, str]:
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return {line.split()[-3]: " ".join(line.split()[-2:]) for line in result.stdout.splitlines() if line.startswith("USAGE ")}
+
+    def test_an_old_worker_asking_with_version_1_gets_the_line_it_always_did_whatever_the_costs_are(self) -> None:
+        self.costed("alsace-companion", ("m", 0.5, 0.0, "estimated", ""))
+        line = [x for x in self.send(self.ask("alsace-companion")).stdout.splitlines() if x.startswith("USAGE ")][0]
+        self.assertEqual(line.split()[-2:], ["p", "m"], "no cost words on the v1 line")
+
+    def test_each_status_in_the_real_databases_books_what_it_should_and_nothing_more(self) -> None:
+        self.costed(
+            "alsace-companion",
+            ("est", 0.30924125, 0.0, "estimated", ""),                                  # Hermes's own estimate: 309241 millionths (rounded)
+            ("act", 0.7, 0.5, "actual", ""),                                            # a billed cost wins; the estimate rides along
+            ("act-no-fig", 0.25, 0.0, "actual", ""),                                    # status says actual but there is no actual figure: the estimate
+            ("sub", 19.338333749999997, 0.0, "estimated", "subscription_included"),     # a flat subscription: an estimate is not money spent
+            ("incl", 0.0, 0.0, "included", ""),
+            ("incl-est", 3.0, 0.0, "included", ""),                                     # whatever estimate it kept
+            ("unk", 2.0, 0.0, "unknown", ""),
+            ("blank", 5.047446, 0.0, "", ""),                                           # legacy rows: a cost and no status
+            ("null-status", 5.0, 0.0, None, ""),
+            ("zero", 0.0, 0.0, "estimated", ""),                                         # worked nothing out: not a free call
+            ("tiny", 0.0000004, 0.0, "estimated", ""),                                  # rounds to nothing
+        )
+        got = self.words(self.send(self.ask2("alsace-companion")))
+        self.assertEqual(got, {
+            "est": "- 309241", "act": "500000 700000", "act-no-fig": "- 250000", "sub": "- -", "incl": "- -", "incl-est": "- -",
+            "unk": "- -", "blank": "- -", "null-status": "- -", "zero": "- -", "tiny": "- -",
+        })
+
+    def test_the_words_are_only_digits_or_a_dash_and_the_text_columns_are_compared_never_sent(self) -> None:
+        self.costed("alsace-companion", ("m", 1.5, 0.0, f"estimated {MARKER}", f"mode {MARKER}"), ("n", 1.5, 0.0, "estimated", "Subscription_x"))
+        result = self.send(self.ask2("alsace-companion"))
+        self.assertNotIn(MARKER, result.stdout)
+        self.assertEqual(self.words(result), {"m": "- -", "n": "- -"}, "an unknown status is `-`; a subscription mode in any case is `-`")
+        for line in result.stdout.splitlines():
+            if line.startswith("USAGE "):
+                self.assertRegex(line, r"^USAGE [a-z0-9-]+ [a-f0-9]{32} \d+ \d+ \d+ \d+ \d+ \d+ \S+ \S+ (-|\d{1,12}) (-|\d{1,12})$")
+
+    def test_a_hermes_without_the_cost_columns_still_reports_its_counters_with_dashes(self) -> None:
+        old = USAGE_DDL.replace("estimated_cost_usd REAL NOT NULL DEFAULT 0,\n    actual_cost_usd REAL NOT NULL DEFAULT 0, cost_status TEXT, cost_source TEXT,", "")
+        self.assertNotIn("estimated_cost_usd", old)
+        self.profile("alsace-companion", [(SESSION, "m", "p", "", 4, 100, 10, 0, 0, 5.0)], ddl=old)
+        result = self.send(self.ask2("alsace-companion"))
+        self.assertEqual(result.stdout.splitlines()[0], "PROFILE alsace-companion ok", result.stdout + result.stderr)
+        self.assertEqual(self.words(result), {"m": "- -"})
+        self.assertIn(" 4 100 10 0 0 ", result.stdout)
+
+    def test_a_value_that_is_not_a_cost_refuses_that_profile_like_a_bad_counter_and_the_batch_goes_on(self) -> None:
+        for name, row in {
+            "negative": ("m", -0.5, 0.0, "estimated", ""),
+            "over-a-million": ("m", 1_000_000.0, 0.0, "estimated", ""),
+            "infinite": ("m", float("inf"), 0.0, "estimated", ""),
+            "text-cost": ("m", "plenty", 0.0, "estimated", ""),
+            "negative-actual": ("m", 0.0, -1.0, "actual", ""),
+            "status-not-text": ("m", 1.0, 0.0, b"blob", ""),       # TEXT affinity turns a number into text, but a blob stays a blob
+            "mode-not-text": ("m", 1.0, 0.0, "estimated", b"blob"),
+        }.items():
+            self.costed(name, row)
+        self.costed("fine", ("m", 999_999.0, 0.0, "estimated", ""))
+        names = ["negative", "over-a-million", "infinite", "text-cost", "negative-actual", "status-not-text", "mode-not-text", "fine"]
+        result = self.send(self.ask2(*names))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertEqual(lines[:8], [f"PROFILE {n} unsupported" for n in names[:-1]] + ["PROFILE fine ok"])
+        self.assertTrue(lines[8].endswith(" - 999999000000"), lines[8])
+        self.assertEqual(lines[-1], "USAGE_END 1")
+
+    def test_the_same_bad_value_costs_nothing_for_a_worker_that_does_not_ask_for_cost(self) -> None:
+        self.costed("alsace-companion", ("m", -0.5, 0.0, "estimated", ""))
+        self.assertEqual(self.send(self.ask("alsace-companion")).stdout.splitlines()[0], "PROFILE alsace-companion ok")
+
+    def test_the_version_is_one_or_two_and_a_whole_number(self) -> None:
+        self.costed("alsace-companion", ("m", 1.0, 0.0, "estimated", ""))
+        for version in (3, 0, "2", 2.0, True, None, [2]):
+            with self.subTest(version=version):
+                result = self.send(self.ask2("alsace-companion", schema_version=version))
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("unsafe usage read request", result.stderr)
+        self.assertEqual(self.send(self.ask2("alsace-companion")).returncode, 0)
+
+    def test_the_database_is_still_left_as_it_was_and_the_messages_table_unread(self) -> None:
+        db = self.costed("alsace-companion", ("m", 1.0, 0.0, "estimated", ""))
+        before = db.read_bytes()
+        result = self.send(self.ask2("alsace-companion"))
+        self.assertNotIn(MARKER, result.stdout)
+        self.assertEqual(db.read_bytes(), before)
+
+
 class ImmutableFallback(UsageRead):
     """R1: the immutable fallback returns the main file as it is, ignoring a -wal, so it is taken only when nobody can have the
     database open (no -wal, no -shm) and never after a busy or locked error. The probe is run with sqlite3.connect replaced."""
@@ -290,7 +397,7 @@ class ImmutableFallback(UsageRead):
                 raise sqlite3.OperationalError(first_error)
             return real(target, *args, **kwargs)
         namespace["sqlite3"] = type("S", (), {"connect": staticmethod(connect), "Error": sqlite3.Error})
-        status, _rows = namespace["fetch"](str(db), 0)
+        status, _rows, _costed = namespace["fetch"](str(db), 0, False)
         return seen, status
 
     def test_it_falls_back_when_neither_wal_nor_shm_exists_and_the_error_was_not_a_lock(self) -> None:

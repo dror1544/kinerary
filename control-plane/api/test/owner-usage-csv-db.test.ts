@@ -56,6 +56,12 @@ const SLUG_FORMULA = `csv-formula-${suffix}`; // a slug is [a-z0-9-] by the tabl
 const NAME_FORMULA = `=HYPERLINK("http://example.invalid","click")`;
 const NAME_COMMA = `Last, First "Q"`;
 
+function parseOk(raw: Record<string, unknown>) {
+  const parsed = parseUsageQuery({ by: "service", limit: "500", ...raw }, new Date("2026-12-11T00:00:00Z"));
+  assert.ok(parsed.ok);
+  return parsed.ok ? parsed.query : (undefined as never);
+}
+
 const D = (day: string, time = "12:00:00") => new Date(`${day}T${time}Z`);
 
 /** A small RFC 4180 reader: quoted cells, doubled quotes, CRLF. Enough to read back what the route writes. */
@@ -155,39 +161,79 @@ describe("owner dashboard S2b: complete ledger, cost export", { skip: skip ? "no
     await pool.end();
   });
 
-  describe("AC-4: every slice adds up to the same grand total, for any range and filter", () => {
-    test("totals by trip, service, user, model and day are equal, and each slice's rows sum to them exactly", async () => {
-      let nonEmpty = 0;
-      for (const range of RANGES) {
-        for (const filter of FILTERS) {
-          const parsedFor = (by: string) => {
-            const parsed = parseUsageQuery({ by, ...range, ...filter, limit: "500" }, new Date("2026-12-11T00:00:00Z"));
-            assert.ok(parsed.ok, JSON.stringify(parsed));
-            return parsed.ok ? parsed.query : (undefined as never);
-          };
-          const reports: UsageReport[] = [];
-          for (const by of USAGE_GROUPS) reports.push(await usageReport(pool, parsedFor(by)));
-          const label = `${range.from}..${range.to} ${JSON.stringify(filter)}`;
-          const first = reports[0]!;
-          if (first.totals.calls > 0) nonEmpty += 1;
-          for (const r of reports) {
-            assert.equal(r.truncated, false, `${label} ${r.by}: the limit is above the group count`);
-            assert.deepEqual(r.totals, first.totals, `${label} ${r.by}: the same grand total`);
-            const sum = (pick: (row: UsageReport["rows"][number]) => number) => r.rows.reduce((n, row) => n + pick(row), 0);
-            assert.equal(sum((x) => x.calls), r.totals.calls, `${label} ${r.by}: calls`);
-            assert.equal(sum((x) => x.okCalls), r.totals.okCalls, `${label} ${r.by}: ok calls`);
-            assert.equal(sum((x) => x.fallbackCalls), r.totals.fallbackCalls, `${label} ${r.by}: fallback calls`);
-            assert.equal(sum((x) => x.inputTokens), r.totals.inputTokens, `${label} ${r.by}: input tokens`);
-            assert.equal(sum((x) => x.outputTokens), r.totals.outputTokens, `${label} ${r.by}: output tokens`);
-            assert.equal(sum((x) => x.totalTokens), r.totals.totalTokens, `${label} ${r.by}: total tokens`);
-            assert.equal(sum((x) => x.noTokenCalls), r.totals.noTokenCalls, `${label} ${r.by}: calls with no counts`);
-            assert.equal(sum((x) => x.unpricedCalls), r.totals.unpricedCalls, `${label} ${r.by}: unpriced calls`);
-            const rowCosts = r.rows.map((row) => row.costUsd);
-            assert.ok(await sameDecimal(await decimalSum(rowCosts), r.totals.costUsd), `${label} ${r.by}: cost, exactly (${rowCosts.join(" + ")} vs ${r.totals.costUsd})`);
+  /** The AC-4 property over every range and filter: one grand total whichever slice is read, each slice's rows summing to it exactly. */
+  async function checkAc4(): Promise<number> {
+    let nonEmpty = 0;
+    for (const range of RANGES) {
+      for (const filter of FILTERS) {
+        const parsedFor = (by: string) => {
+          const parsed = parseUsageQuery({ by, ...range, ...filter, limit: "500" }, new Date("2026-12-11T00:00:00Z"));
+          assert.ok(parsed.ok, JSON.stringify(parsed));
+          return parsed.ok ? parsed.query : (undefined as never);
+        };
+        const reports: UsageReport[] = [];
+        for (const by of USAGE_GROUPS) reports.push(await usageReport(pool, parsedFor(by)));
+        const label = `${range.from}..${range.to} ${JSON.stringify(filter)}`;
+        const first = reports[0]!;
+        if (first.totals.calls > 0) nonEmpty += 1;
+        for (const r of reports) {
+          assert.equal(r.truncated, false, `${label} ${r.by}: the limit is above the group count`);
+          assert.deepEqual(r.totals, first.totals, `${label} ${r.by}: the same grand total`);
+          const sum = (pick: (row: UsageReport["rows"][number]) => number) => r.rows.reduce((n, row) => n + pick(row), 0);
+          assert.equal(sum((x) => x.calls), r.totals.calls, `${label} ${r.by}: calls`);
+          assert.equal(sum((x) => x.okCalls), r.totals.okCalls, `${label} ${r.by}: ok calls`);
+          assert.equal(sum((x) => x.fallbackCalls), r.totals.fallbackCalls, `${label} ${r.by}: fallback calls`);
+          assert.equal(sum((x) => x.inputTokens), r.totals.inputTokens, `${label} ${r.by}: input tokens`);
+          assert.equal(sum((x) => x.outputTokens), r.totals.outputTokens, `${label} ${r.by}: output tokens`);
+          assert.equal(sum((x) => x.totalTokens), r.totals.totalTokens, `${label} ${r.by}: total tokens`);
+          assert.equal(sum((x) => x.noTokenCalls), r.totals.noTokenCalls, `${label} ${r.by}: calls with no counts`);
+          assert.equal(sum((x) => x.unpricedCalls), r.totals.unpricedCalls, `${label} ${r.by}: unpriced calls`);
+          assert.equal(sum((x) => x.reportedCalls), r.totals.reportedCalls, `${label} ${r.by}: reported calls`);
+          assert.equal(sum((x) => x.estimatedCalls), r.totals.estimatedCalls, `${label} ${r.by}: estimated calls`);
+          assert.equal(sum((x) => x.computedCalls), r.totals.computedCalls, `${label} ${r.by}: computed calls`);
+          for (const group of [r.totals, ...r.rows]) {
+            assert.equal(group.reportedCalls + group.estimatedCalls + group.computedCalls + group.unpricedCalls, group.calls, `${label} ${r.by}: every call is reported, estimated, computed or unknown`);
+            assert.equal(group.costUsd === null, group.costSource === null, `${label} ${r.by}: a cost has a source, no cost has none`);
           }
+          const rowCosts = r.rows.map((row) => row.costUsd);
+          assert.ok(await sameDecimal(await decimalSum(rowCosts), r.totals.costUsd), `${label} ${r.by}: cost, exactly (${rowCosts.join(" + ")} vs ${r.totals.costUsd})`);
         }
       }
-      assert.ok(nonEmpty >= 12, `the property was checked on ranges that hold calls (${nonEmpty})`);
+    }
+    return nonEmpty;
+  }
+
+  describe("AC-4: every slice adds up to the same grand total, for any range and filter", () => {
+    test("totals by trip, service, user, model and day are equal, and each slice's rows sum to them exactly", async () => {
+      assert.ok(await checkAc4() >= 12, "the property was checked on ranges that hold calls");
+    });
+
+    test("AC-4 holds on a mix of all three costs and unknown: reported, estimated (a companion's own), computed from a price, and none", async () => {
+      const ev = (over: Partial<UsageEvent>) => recordUsageEvent(pool, { service: "relay.interpret", outcome: "ok", provider: "claude", model: "model-a", ...over });
+      try {
+        // reported on a model that HAS a price (the reported figure wins, so the price is not used), reported on one that has none, a reported 0
+        await ev({ occurredAt: D("2026-12-02", "10:00:00"), tripId: T1, userId: U1, inputTokens: 1_000_000, outputTokens: 0, reportedCostUsd: 0.123456, costSource: "reported" });
+        await ev({ occurredAt: D("2026-12-03", "10:00:00"), tripId: T2, userId: U2, model: "model-b", inputTokens: 10, outputTokens: 5, reportedCostUsd: 0.00004321, costSource: "reported" });
+        await ev({ occurredAt: D("2026-12-03", "11:00:00"), tripId: T2, userId: U2, provider: "openrouter", model: "vendor/free", reportedCostUsd: 0, costSource: "reported" });
+        // a companion's estimate for many calls, and a reported cost with no token counts at all
+        await ev({ occurredAt: D("2026-12-04", "10:00:00"), tripId: T3, userId: null, service: "companion", model: "model-c", calls: 9, inputTokens: 90, outputTokens: 9, reportedCostUsd: 1.25, costSource: "estimated" });
+        await ev({ occurredAt: D("2026-12-05", "10:00:00"), tripId: T3, userId: U3, service: "enrichment", provider: "hermes", model: null, reportedCostUsd: 0.5, costSource: "reported" });
+        const whole = await usageReport(pool, parseOk({ from: "2026-11-30", to: "2026-12-10" }));
+        const t = whole.totals;
+        assert.equal(t.reportedCalls, 4);
+        assert.equal(t.estimatedCalls, 9);
+        assert.ok(t.computedCalls > 0 && t.unpricedCalls > 0, "the seeded rows still give computed and unknown calls");
+        assert.equal(t.costSource, "mixed");
+        assert.ok(await checkAc4() >= 12);
+        // the models with no cost at all are the only ones the page asks the owner to price: a model with reported costs is not listed
+        assert.ok(!whole.unpricedModels.some((m) => m.model === "vendor/free"));
+        const model = await usageReport(pool, parseOk({ by: "model", from: "2026-12-03", to: "2026-12-03", trip: T2 }));
+        const b = model.rows.find((r) => r.key === "claude/model-b")!;
+        assert.equal(b.costSource, "reported");
+        assert.ok(await sameDecimal(b.costUsd, "0.00004321"));
+      } finally {
+        await pool.query("DELETE FROM control_plane.model_usage_events WHERE reported_cost_usd IS NOT NULL");
+      }
     });
 
     test("a companion row stands for its `calls`: every count is a sum of them, a missing or invalid count is one call, and the slices still agree", async () => {
@@ -285,7 +331,7 @@ describe("owner dashboard S2b: complete ledger, cost export", { skip: skip ? "no
       for (const by of USAGE_GROUPS) {
         const rows = parseCsv((await get(csvUrl(by), bearer(readKey))).body);
         const [header, ...body] = rows;
-        assert.deepEqual(header, [by, "label", "calls", "ok_calls", "fallback_calls", "input_tokens", "output_tokens", "total_tokens", "no_token_calls", "cost_usd", "unpriced_calls"]);
+        assert.deepEqual(header, [by, "label", "calls", "ok_calls", "fallback_calls", "input_tokens", "output_tokens", "total_tokens", "no_token_calls", "cost_usd", "cost_source", "reported_calls", "estimated_calls", "computed_calls", "unpriced_calls"]);
         for (const row of rows) assert.equal(row.length, header!.length, `${by}: every row has every cell`);
         const total = body[body.length - 1]!;
         assert.equal(total[0], "TOTAL");
@@ -293,7 +339,9 @@ describe("owner dashboard S2b: complete ledger, cost export", { skip: skip ? "no
         assert.equal(Number(total[2]), page.totals.calls, `${by}: calls`);
         assert.equal(groups.reduce((n, r) => n + Number(r[2]), 0), page.totals.calls);
         assert.equal(groups.reduce((n, r) => n + Number(r[5]), 0), page.totals.inputTokens, `${by}: input tokens add up`);
-        assert.equal(Number(total[10]), page.totals.unpricedCalls);
+        assert.equal(Number(total[14]), page.totals.unpricedCalls);
+        assert.equal(total[10], page.totals.costSource ?? "", `${by}: the TOTAL says where its cost comes from`);
+        assert.equal(Number(total[11]) + Number(total[12]) + Number(total[13]) + Number(total[14]), page.totals.calls, `${by}: reported + estimated + computed + unknown calls are all the calls`);
         assert.ok(await sameDecimal(total[9] === "" ? null : total[9]!, page.totals.costUsd), `${by}: the TOTAL cost is the page's`);
         assert.ok(await sameDecimal(await decimalSum(groups.map((r) => (r[9] === "" ? null : r[9]!))), page.totals.costUsd), `${by}: the rows' cost adds up to it, exactly`);
       }

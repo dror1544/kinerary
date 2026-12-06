@@ -5,11 +5,22 @@ A trip's companion is a Hermes profile. Hermes keeps CUMULATIVE token counters p
 
   1. asks the companion host (the same forced command every other companion request uses; `companion_usage_read` in
      scripts/companion-install-host.sh) for the counters of the profiles the control plane knows, changed since a lower bound;
-  2. writes ONE ledger row per series that moved: the DIFFERENCE from what that series had reported at the last sweep, priced at
-     read time like every other row (`service = 'companion'`, `calls` = the calls since, tokens = the tokens since);
+  2. writes ONE ledger row per series that moved: the DIFFERENCE from what that series had reported at the last sweep
+     (`service = 'companion'`, `calls` = the calls since, tokens = the tokens since, and the cost since when Hermes kept one: its own
+     `estimated` figure, or what a provider billed, `reported`; else NULL and the row is priced at read time like any other);
   3. records the new cumulative figures in `companion_usage_cursors` in the SAME transaction as the row, so a crash between the two
      is a retry of the same difference, never a double count; and the row's `source_key` names the series and its cumulative call
      count, so even a lost cursor cannot write the same stretch twice.
+
+THE COST (slice S2c). The host also sends, for a version-2 request, two cumulative figures in millionths of a dollar or `-`: `actual`
+(a provider's bill) and `estimated` (Hermes's own estimate). Each has its own cursor; the row books the difference of `actual` when it
+moved, else of `estimated`. A series with no cost baseline (its cursor predates this) gets one from its first reading and books
+nothing for it; a cost moving without a call moving waits for the next row, because the row key is the call count; a cost that went
+down is a bad read that costs only the cost (the row's calls and tokens are still booked, the cursor keeps the higher figure).
+
+A row written while a cost cursor is set but the reading carries no cost (or a lower one) is marked `deferred`, with no figure:
+the next reading books everything since the cursor, those calls included, so the owner's page must not also price the row from the
+price table (it counts it as unknown).
 
 WHAT NEVER CROSSES. The host sends integers, a provider id, a model id and a one-way hash of (profile, session, model, provider,
 task) in place of the session id. No message text, no title, no chat or user id ever leaves the host, and none can be stored here:
@@ -38,6 +49,7 @@ import secrets
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any, Callable, Sequence
 
 from .gateway_reconcile import GatewayHostError, SshGatewayAdapter
@@ -62,6 +74,9 @@ _STATUS_LINE = re.compile(r"PROFILE ([a-z0-9][a-z0-9-]{1,62}) (ok|absent|refused
 _USAGE_LINE = re.compile(
     r"USAGE ([a-z0-9][a-z0-9-]{1,62}) ([a-f0-9]{32}) ([0-9]{1,12}) ([0-9]{1,15}) ([0-9]{1,15}) ([0-9]{1,15}) ([0-9]{1,15}) ([0-9]{1,15}) "
     r"(-|[a-z0-9][a-z0-9_.-]{0,39}) (-|[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,99})"
+    # The cost words (slice S2c): two figures in millionths of a dollar, or `-`, present only when the host answers a version-2 request,
+    # so the worker still reads a host that has not been updated, with no cost. At most 12 digits: under a million dollars.
+    r"(?: (-|[0-9]{1,12}) (-|[0-9]{1,12}))?"
 )
 _USAGE_END = re.compile(r"USAGE_END ([0-9]{1,6})")
 
@@ -80,6 +95,12 @@ class SeriesUsage:
     cache_write_tokens: int
     provider: str | None
     model: str | None
+    #: Hermes's cumulative cost for the series in millionths of a dollar: what a provider billed, and Hermes's own estimate. None is
+    #: "no reading" (a host that does not send them, a subscription, a status that says nothing), never 0.
+    actual_cost_micros: int | None = None
+    estimated_cost_micros: int | None = None
+    #: The host's line carried the two cost words (a dash is still a word). False is a host from before slice S2c.
+    cost_words: bool = False
 
 
 @dataclass(frozen=True)
@@ -108,7 +129,7 @@ class SshUsageAdapter(SshGatewayAdapter):
                 merged = UsageRead({**merged.statuses, **part.statuses}, merged.series + part.series)
             return merged
         lines = self._ssh(
-            {"record_type": "companion_usage_read", "schema_version": 1, "profiles": names, "since_epoch": int(since_epoch)},
+            {"record_type": "companion_usage_read", "schema_version": 2, "profiles": names, "since_epoch": int(since_epoch)},
             self.USAGE_TIMEOUT_SECONDS, "usage read",
         )
         statuses: dict[str, str] = {}
@@ -135,6 +156,9 @@ class SshUsageAdapter(SshGatewayAdapter):
                 profile=g[0], series=g[1], last_seen=int(g[2]), calls=int(g[3]), input_tokens=int(g[4]), output_tokens=int(g[5]),
                 cache_read_tokens=int(g[6]), cache_write_tokens=int(g[7]),
                 provider=None if g[8] == "-" else g[8], model=None if g[9] == "-" else g[9],
+                actual_cost_micros=None if g[10] in (None, "-") else int(g[10]),
+                estimated_cost_micros=None if g[11] in (None, "-") else int(g[11]),
+                cost_words=g[10] is not None,
             ))
         if ended is None or ended != len(series) or set(statuses) != set(names):
             raise GatewayHostError(f"usage read answered for {len(statuses)} of {len(names)} profile(s), end marker {ended}")
@@ -170,6 +194,7 @@ class CompanionUsageSweep:
         enabled, self._unrecognized = usage_ledger_enabled(env if env is not None else os.environ)
         self._last: float | None = None
         self._last_status: dict[str, str] = {}
+        self._last_sends_cost: bool | None = None
         self.enabled = enabled and self._interval > 0 and callable(getattr(adapter, "usage", None))
         self._switch_on = enabled
 
@@ -234,7 +259,7 @@ class CompanionUsageSweep:
     def run(self, should_stop: Callable[[], bool] = lambda: False) -> dict[str, Any]:
         summary: dict[str, Any] = {
             "profiles": 0, "read": 0, "not_read": 0, "series": 0, "written": 0, "calls": 0, "unchanged": 0, "stale": 0,
-            "unattributed": 0, "rejected": 0, "failed_profiles": 0, "result": "ok",
+            "unattributed": 0, "rejected": 0, "costed": 0, "failed_profiles": 0, "result": "ok",
         }
         conn = self._connect()
         try:
@@ -257,6 +282,7 @@ class CompanionUsageSweep:
                     logger.warning(log_fields("companion_usage.host_failed", reason=getattr(exc, "safe_reason", "see worker log")))
                     return summary
                 self._note_statuses(answer.statuses, summary)
+                self._note_cost_support(answer.series, summary)
                 salt = self.load_salt(conn)
                 by_profile: dict[str, list[SeriesUsage]] = {}
                 for item in answer.series:
@@ -288,6 +314,23 @@ class CompanionUsageSweep:
             conn.close()
         logger.info(log_fields("companion_usage.sweep", **summary))
         return summary
+
+    def _note_cost_support(self, items: Sequence[SeriesUsage], summary: dict[str, Any]) -> None:
+        """A host whose script predates slice S2c answers the old line: every companion row then books NO cost, and nothing else shows
+        it. Said when it changes (not every five minutes), as a profile that cannot be read is. An answer with no series says nothing."""
+        if not items:
+            return
+        sends = any(item.cost_words for item in items)
+        summary["host_sends_cost"] = sends
+        if sends != self._last_sends_cost and (not sends or self._last_sends_cost is not None):
+            if sends:
+                logger.info(log_fields("companion_usage.host_sends_cost", effect="companion rows now carry the cost Hermes kept"))
+            else:
+                logger.warning(log_fields(
+                    "companion_usage.host_sends_no_cost",
+                    effect="companion rows carry no cost; they are priced from the price table or unknown",
+                    fix="install the companion host script from this release"))
+        self._last_sends_cost = sends
 
     def _note_statuses(self, statuses: dict[str, str], summary: dict[str, Any]) -> None:
         for profile, status in statuses.items():
@@ -324,26 +367,35 @@ class CompanionUsageSweep:
         """One profile's series, in one transaction: each row and its cursor commit together or not at all."""
         summary["series"] += len(rows)
         # Counted locally and added only once the profile's transaction has committed: a rolled-back row is not a written one.
-        local = {"written": 0, "calls": 0, "unchanged": 0, "stale": 0, "unattributed": 0, "rejected": 0}
+        local = {"written": 0, "calls": 0, "unchanged": 0, "stale": 0, "unattributed": 0, "rejected": 0, "costed": 0}
         with conn.transaction():
             for item in rows:
                 key = self.series_key(salt, item.series)
                 cursor = conn.execute(
-                    "SELECT api_calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens "
+                    "SELECT api_calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, "
+                    "estimated_cost_micros, actual_cost_micros "
                     "FROM control_plane.companion_usage_cursors WHERE series_key = %s FOR UPDATE", (key,),
                 ).fetchone()
                 before = (0, 0, 0, 0, 0) if cursor is None else (
                     cursor["api_calls"], cursor["input_tokens"], cursor["output_tokens"],
                     cursor["cache_read_tokens"], cursor["cache_write_tokens"])
                 now = (item.calls, item.input_tokens, item.output_tokens, item.cache_read_tokens, item.cache_write_tokens)
+                # A cost that went DOWN is a bad read too, but it costs only the cost: the calls and tokens of the row are still true,
+                # and a series whose cost Hermes reset must not stop being counted. Its cursor keeps the higher figure (`_set_cursor`).
+                d_act = self._cost_difference(item.actual_cost_micros, cursor, "actual_cost_micros")
+                d_est = self._cost_difference(item.estimated_cost_micros, cursor, "estimated_cost_micros")
                 if any(n < b for n, b in zip(now, before)):
-                    # A cumulative counter only goes up. A lower figure is a BAD READ (a copy read while a writer held pages the copy
-                    # lacked, a restored backup), not a new series: nothing is written and the cursor stays where it is, so the next
-                    # true reading is counted from the highest figure seen and nothing is counted twice.
+                    # A cumulative counter only goes up. A lower figure is a BAD READ (a copy read while a writer held pages
+                    # the copy lacked, a restored backup), not a new series: nothing is written and the cursor stays where it is, so
+                    # the next true reading is counted from the highest figure seen and nothing is counted twice.
                     local["stale"] += 1
                     continue
                 d_calls, d_in, d_out, d_cr, d_cw = (n - b for n, b in zip(now, before))
                 if not (d_calls or d_in or d_out or d_cr or d_cw):
+                    # Cost moving alone is not a stretch: it is booked with the next row that has calls (a row for it would need a key of
+                    # its own, and the cursor stays so nothing is lost). Only a series that has no cost baseline yet is given one.
+                    if cursor is not None and self._lacks_baseline(cursor, item):
+                        self._fill_baseline(conn, key, item)
                     local["unchanged"] += 1
                     continue
                 if d_calls > MAX_CALLS_PER_ROW:
@@ -353,38 +405,108 @@ class CompanionUsageSweep:
                 now_ts = int(self._now().timestamp())
                 occurred = datetime.fromtimestamp(min(item.last_seen, now_ts), tz=timezone.utc)
                 calls = max(1, d_calls)
+                cost, cost_source = self._booked_cost(d_act, d_est)
+                if cost is None and self._deferred(item, cursor):
+                    # The series has a cost cursor and this reading did not move it (no cost word, or one below it): the next reading
+                    # books everything since the cursor, these calls included. The row must not ALSO be priced from the table.
+                    cost_source = "deferred"
                 written = conn.execute(
                     "INSERT INTO control_plane.model_usage_events "
                     "(id, occurred_at, trip_id, user_id, service, provider, model, input_tokens, output_tokens, cached_tokens, "
-                    " total_tokens, latency_ms, outcome, used_fallback, source_key, calls) "
-                    "VALUES (%s, %s, %s, NULL, %s, %s, %s, %s, %s, %s, NULL, NULL, 'ok', false, %s, %s) "
+                    " total_tokens, latency_ms, outcome, used_fallback, source_key, calls, reported_cost_usd, cost_source) "
+                    "VALUES (%s, %s, %s, NULL, %s, %s, %s, %s, %s, %s, NULL, NULL, 'ok', false, %s, %s, %s, %s) "
                     "ON CONFLICT (source_key) DO NOTHING",
                     (new_event_id(), occurred, trip_id, SERVICE,
                      item.provider if item.provider and _PROVIDER.fullmatch(item.provider) else None,
                      item.model if item.model and _MODEL.fullmatch(item.model) else None,
                      # The ledger's convention (the claude adapter's): input includes the cached prompt. Hermes reports the
                      # cache buckets separately, so they are added back; `cached_tokens` keeps the read share.
-                     d_in + d_cr + d_cw, d_out, d_cr, f"cmp:{key}:{item.calls}", calls),
+                     d_in + d_cr + d_cw, d_out, d_cr, f"cmp:{key}:{item.calls}", calls, cost, cost_source),
                 ).rowcount
-                self._set_cursor(conn, key, item, cursor is not None)
+                self._set_cursor(conn, key, item, cursor is not None, cursor)
                 if written:
                     local["written"] += 1
                     local["calls"] += calls
+                    if cost is not None:
+                        local["costed"] += 1
                     if trip_id is None:
                         local["unattributed"] += 1
         for name, value in local.items():
             summary[name] += value
 
+    # -- the cost cursors (slice S2c) ------------------------------------------
+
     @staticmethod
-    def _set_cursor(conn: Any, key: str, item: SeriesUsage, exists: bool) -> None:
+    def _lacks_baseline(cursor: dict[str, Any], item: SeriesUsage) -> bool:
+        """This reading has a cost figure the cursor has no baseline for."""
+        return ((item.estimated_cost_micros is not None and cursor["estimated_cost_micros"] is None)
+                or (item.actual_cost_micros is not None and cursor["actual_cost_micros"] is None))
+
+    @staticmethod
+    def _fill_baseline(conn: Any, key: str, item: SeriesUsage) -> None:
+        """Gives a cost cursor that has no baseline its first reading and touches nothing else: a figure whose cursor is already set
+        stays where it is, so a cost that moved without a call moving is still booked with the next row, not lost here."""
+        conn.execute(
+            "UPDATE control_plane.companion_usage_cursors SET estimated_cost_micros = coalesce(estimated_cost_micros, %s), "
+            "actual_cost_micros = coalesce(actual_cost_micros, %s), updated_at = now() WHERE series_key = %s",
+            (item.estimated_cost_micros, item.actual_cost_micros, key))
+
+    @staticmethod
+    def _cost_difference(reading: int | None, cursor: dict[str, Any] | None, column: str) -> int | None:
+        """The cost since the cursor in millionths of a dollar, or None when there is none to book.
+
+        No reading is no difference (a series whose status flips to a subscription's is not a bad read).
+        A series new to the cursor table starts from 0, as its counters do. A series whose cursor predates the cost columns has no
+        baseline: this reading is it, and nothing is booked, because its earlier rows carry no cost and the whole history on one row
+        would put it on the wrong day. A reading below the cursor is a bad read: nothing is booked for it."""
+        if reading is None:
+            return None
+        if cursor is None:
+            return reading
+        before = cursor[column]
+        if before is None or reading < before:
+            return None
+        return reading - before
+
+    @staticmethod
+    def _deferred(item: SeriesUsage, cursor: dict[str, Any] | None) -> bool:
+        """True when a later reading will book these calls' cost again: some cost cursor is set and this reading is absent or below it."""
+        if cursor is None:
+            return False
+        for reading, column in ((item.actual_cost_micros, "actual_cost_micros"), (item.estimated_cost_micros, "estimated_cost_micros")):
+            before = cursor[column]
+            if before is not None and (reading is None or reading < before):
+                return True
+        return False
+
+    @staticmethod
+    def _booked_cost(d_actual: int | None, d_estimated: int | None) -> tuple[Decimal | None, str | None]:
+        """What the row says its calls cost: what a provider billed when that moved, else Hermes's own estimate, else nothing. The two
+        are separate cumulative figures with separate cursors, so a series that changed status between sweeps is never read as a
+        jump in one of them. Whole millionths, exactly: no float is ever a dollar figure here."""
+        for delta, source in ((d_actual, "reported"), (d_estimated, "estimated")):
+            if delta is not None and delta > 0:
+                return Decimal(delta) / Decimal(1_000_000), source
+        return None, None
+
+    @staticmethod
+    def _set_cursor(conn: Any, key: str, item: SeriesUsage, exists: bool, before: dict[str, Any] | None = None) -> None:
         values = (item.calls, item.input_tokens, item.output_tokens, item.cache_read_tokens, item.cache_write_tokens)
+        # A cost that was not read this time keeps the figure the cursor had: it is the last true reading, and a later one is
+        # counted from it.
+        def kept(reading: int | None, column: str) -> int | None:
+            last = (before or {}).get(column)
+            return last if reading is None else reading if last is None else max(reading, last)
+        est, act = kept(item.estimated_cost_micros, "estimated_cost_micros"), kept(item.actual_cost_micros, "actual_cost_micros")
         if exists:
             conn.execute(
                 "UPDATE control_plane.companion_usage_cursors SET api_calls = %s, input_tokens = %s, output_tokens = %s, "
-                "cache_read_tokens = %s, cache_write_tokens = %s, updated_at = now() WHERE series_key = %s",
-                (*values, key))
+                "cache_read_tokens = %s, cache_write_tokens = %s, estimated_cost_micros = %s, actual_cost_micros = %s, "
+                "updated_at = now() WHERE series_key = %s",
+                (*values, est, act, key))
         else:
             conn.execute(
                 "INSERT INTO control_plane.companion_usage_cursors "
-                "(series_key, api_calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) VALUES (%s, %s, %s, %s, %s, %s)",
-                (key, *values))
+                "(series_key, api_calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, "
+                " estimated_cost_micros, actual_cost_micros) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                (key, *values, est, act))

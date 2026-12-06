@@ -735,9 +735,10 @@ async function tripHeroSourceRoute(req, res, tripId) {
 }
 
 // The trip's own traveller list for the organizer dashboard's People tile (docs/specs/sprint-9/x-dashboard-people-and-status.md, P2).
-//   GET /internal/t/<trip>/participants   { participants: [ { username, name, role, family, telegramLinked, lastLoginAt } ] } or 404
+//   GET /internal/t/<trip>/participants   { participants: [ { username, name, nameEn?, role, family, telegramLinked, lastLoginAt } ] } or 404
 // Shaped like hero-source (exchange key in, the trip's OWN key out, no redirect followed, a body cap) and, like it, never a pass-through:
-// the answer is parsed and rebuilt here from a CLOSED list of six fields, each checked on its own, so a field the trip adds (age, a
+// the answer is parsed and rebuilt here from a CLOSED list of six fields (plus `nameEn`, kept ONLY when the site sent the key: its presence is
+// how the control plane knows the site has the self-link routes below, x-telegram-identity-link G3), each checked on its own, so a field the trip adds (age, a
 // Telegram id, a pin) cannot ride along and a malformed row makes the whole answer a 502 rather than a quietly smaller headcount. A site
 // that has no such route yet answers 404, passed on as 404 (the dashboard then shows the account-based list). The same path with POST is
 // the binding route above and is unchanged.
@@ -750,11 +751,14 @@ function cleanParticipant(row) {
   const { username, name, role, family, telegramLinked, lastLoginAt } = row;
   if (typeof username !== "string" || !PARTICIPANT_USERNAME.test(username)) return null;
   if (typeof name !== "string" || name.trim() === "" || name.length > 120 || /[\u0000-\u001f\u007f]/.test(name)) return null;
+  // The English name: a string or null, kept only when the site sent the key at all (an older site does not).
+  const hasNameEn = Object.prototype.hasOwnProperty.call(row, "nameEn");
+  if (hasNameEn && row.nameEn !== null && (typeof row.nameEn !== "string" || row.nameEn.trim() === "" || row.nameEn.length > 120 || /[\u0000-\u001f\u007f]/.test(row.nameEn))) return null;
   if (role !== "organizer" && role !== "member") return null;
   if (family !== null && (typeof family !== "string" || family.length > 120 || /[\u0000-\u001f\u007f]/.test(family))) return null;
   if (typeof telegramLinked !== "boolean") return null;
   if (lastLoginAt !== null && (typeof lastLoginAt !== "string" || !ISO_INSTANT.test(lastLoginAt) || Number.isNaN(Date.parse(lastLoginAt)))) return null;
-  return { username, name, role, family, telegramLinked, lastLoginAt };
+  return { username, name, ...(hasNameEn ? { nameEn: row.nameEn } : {}), role, family, telegramLinked, lastLoginAt };
 }
 async function tripParticipantsRoute(req, res, tripId) {
   if (!sameKey(req.headers["x-api-key"])) return json(res, 401, { error: "AUTHENTICATION_REQUIRED" });
@@ -789,6 +793,79 @@ async function tripParticipantsRoute(req, res, tripId) {
     return json(res, 502, { error: "UPSTREAM_ERROR" });
   }
   return json(res, 200, { participants });
+}
+
+// A Telegram group member says who they are on the trip (docs/specs/sprint-9/x-telegram-identity-link.md). Three server-to-server routes on
+// the exchange key, shaped like the participants read above: this gateway reaches the trip with the key the ROUTE says it holds, a redirect
+// is never followed, and what is sent upstream is built HERE from the path's trip id and a closed set of validated fields, never from the raw
+// body. The ANSWER is built here too, from a closed set: a status the site may give and one fixed word; nothing else it said is forwarded.
+//   PUT    /internal/t/<trip>/participants/<username>/telegram  { telegramId }            200 { ok } | 404 | 403 | 409 { error }
+//   DELETE /internal/t/<trip>/participants/<username>/telegram  { telegramId }            200 { ok, cleared } | 404
+//   POST   /internal/t/<trip>/photos/credit                     { username, photoIds }    200 { ok, credited } | 404 | 409 { error }  (at most 50 ids)
+// The Telegram id rides the request body (never a path or query, which a proxy or log would keep) and is in NO answer and NO log line.
+const IDENTITY_BODY_MAX_BYTES = 8192;
+const IDENTITY_ANSWER_MAX_BYTES = 4096;
+const TELEGRAM_ID = /^[0-9]{1,20}$/;
+const PHOTO_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const IDENTITY_CONFLICTS = new Set(["feature_off", "already_linked", "telegram_id_taken"]);
+async function tripIdentityRoute(req, res, tripId, kind, username) {
+  if (!sameKey(req.headers["x-api-key"])) return json(res, 401, { error: "AUTHENTICATION_REQUIRED" });
+  if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return json(res, 404, { error: "NOT_FOUND" });
+  let body;
+  try { body = await readJson(req, IDENTITY_BODY_MAX_BYTES); }
+  catch (error) { return json(res, error?.message === "BODY_TOO_LARGE" ? 413 : 400, { error: error?.message === "BODY_TOO_LARGE" ? "BODY_TOO_LARGE" : "INVALID_REQUEST" }); }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return json(res, 400, { error: "INVALID_REQUEST" });
+  // The trip id may be in the body (optional); if it is there it must be the path's.
+  if (body.tripId !== undefined && body.tripId !== tripId) return json(res, 400, { error: "INVALID_REQUEST" });
+  let method;
+  let upstreamPath;
+  let upstreamBody;
+  if (kind === "credit") {
+    const ids = body.photoIds;
+    if (typeof body.username !== "string" || !PARTICIPANT_USERNAME.test(body.username)) return json(res, 400, { error: "INVALID_REQUEST" });
+    if (!Array.isArray(ids) || ids.length === 0 || ids.length > 50 || !ids.every((id) => typeof id === "string" && PHOTO_ID.test(id))) return json(res, 400, { error: "INVALID_REQUEST" });
+    method = "POST"; upstreamPath = "/api/internal/control-plane/photos/credit";
+    upstreamBody = { tripId, username: body.username, photoIds: ids };
+  } else {
+    if (!PARTICIPANT_USERNAME.test(username) || typeof body.telegramId !== "string" || !TELEGRAM_ID.test(body.telegramId)) return json(res, 400, { error: "INVALID_REQUEST" });
+    method = kind === "set" ? "PUT" : "DELETE";
+    upstreamPath = `/api/internal/control-plane/participants/${encodeURIComponent(username)}/telegram`;
+    upstreamBody = { tripId, telegramId: body.telegramId };
+  }
+  const route = await routeFor(tripId);
+  const key = tripKeyFor(tripId, route); // throws 503 before any request to the trip
+  let response;
+  try {
+    response = await fetch(`${route.upstreamOrigin}${route.upstreamBasePath}${upstreamPath}`, {
+      method, redirect: "manual", signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      headers: { "content-type": "application/json", "x-api-key": key, accept: "application/json" }, body: JSON.stringify(upstreamBody),
+    });
+  } catch { return json(res, 502, { error: "UPSTREAM_ERROR" }); }
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.trip_identity_redirect: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+  }
+  const type = String(response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  let small = null;
+  if (type === "application/json") small = await readCapped(response, IDENTITY_ANSWER_MAX_BYTES);
+  else await response.body?.cancel().catch(() => {});
+  let answer = null;
+  try { answer = JSON.parse(small ?? ""); } catch { answer = null; }
+  const word = answer && typeof answer === "object" && typeof answer.error === "string" ? answer.error : null;
+  if (response.status === 200 && answer && answer.ok === true) {
+    if (kind === "clear") return json(res, 200, { ok: true, cleared: answer.cleared === true });
+    if (kind === "credit") return json(res, 200, { ok: true, credited: Number.isInteger(answer.credited) && answer.credited >= 0 && answer.credited <= 50 ? answer.credited : 0 });
+    // `unchanged`: the site already held exactly this claim (a repeat of the same request). The caller must know, so that it never
+    // undoes a write another request made (x-telegram-identity-link, F3).
+    return json(res, 200, answer.unchanged === true ? { ok: true, unchanged: true } : { ok: true });
+  }
+  if (response.status === 404) return json(res, 404, { error: "NOT_FOUND" });
+  if (response.status === 403 && word === "organizer_not_claimable") return json(res, 403, { error: "organizer_not_claimable" });
+  if (response.status === 409 && IDENTITY_CONFLICTS.has(word)) return json(res, 409, { error: word });
+  if (response.status === 400) return json(res, 400, { error: "INVALID_REQUEST" });
+  console.error(`runtime_gateway.trip_identity_unusable: trip=${tripId} status=${response.status}`);
+  return json(res, 502, { error: "UPSTREAM_ERROR" });
 }
 
 async function tripChatMedia(req, res, tripId, mediaId) {
@@ -1244,6 +1321,12 @@ export function createRuntimeGateway() {
       const internalHeroSource = url.pathname.match(/^\/internal\/t\/([^/]+)\/hero-source$/);
       if (internalHeroSource && req.method === "GET") return await tripHeroSourceRoute(req, res, decodeURIComponent(internalHeroSource[1]));
       if (internal && req.method === "GET") return await tripParticipantsRoute(req, res, decodeURIComponent(internal[1]));
+      const internalIdentity = url.pathname.match(/^\/internal\/t\/([^/]+)\/participants\/([^/]+)\/telegram$/);
+      if (internalIdentity && (req.method === "PUT" || req.method === "DELETE")) {
+        return await tripIdentityRoute(req, res, decodeURIComponent(internalIdentity[1]), req.method === "PUT" ? "set" : "clear", decodeURIComponent(internalIdentity[2]));
+      }
+      const internalCredit = url.pathname.match(/^\/internal\/t\/([^/]+)\/photos\/credit$/);
+      if (internalCredit && req.method === "POST") return await tripIdentityRoute(req, res, decodeURIComponent(internalCredit[1]), "credit", null);
       const internalParticipant = url.pathname.match(/^\/internal\/t\/([^/]+)\/participants\/([^/]+)$/);
       if (internalParticipant && req.method === "GET") return await participantExists(req, res, decodeURIComponent(internalParticipant[1]), decodeURIComponent(internalParticipant[2]));
       const match = url.pathname.match(/^\/t\/([^/]+)(\/.*)?$/);

@@ -1690,6 +1690,8 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 /* Blocks (S8): the companion's cards and action buttons, built from the viewer's own data (chat-blocks.tsx). The rows are the Plan
    page's own DayRow, smaller. */
 .video-layout .chat-blocks { display: grid; gap: 8px; margin-top: 9px; }
+/* A message that recommends several places puts each place's blocks under its text, so the next place's text follows a block group. */
+.video-layout .chat-blocks + .chat-text { margin-top: 12px; }
 .video-layout .chat-card {
   overflow: hidden;
   color: var(--kit-ink);

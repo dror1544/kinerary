@@ -38,11 +38,15 @@ const accounts: People = {
   accounts: [{ name: "Dana Owner", role: "owner", site: site("2020-01-01T10:00:00.000Z") }, { name: "Noa Account", role: "member", site: site(null) }], organizers: [],
 };
 
-function mount(people: People | Response, scope: "full" | "telegram" = "full") {
+type SelfLinkStub = { id: string; username: string; name: string | null; telegramFirstName: string | null; telegramUsername: string | null; linkedAt: string };
+function mount(people: People | Response, scope: "full" | "telegram" = "full", selfLinks: SelfLinkStub[] | "off" = "off") {
   const calls: string[] = [];
-  vi.stubGlobal("fetch", vi.fn(async (input: unknown) => {
+  vi.stubGlobal("fetch", vi.fn(async (input: unknown, init?: RequestInit) => {
     const path = String(input);
-    calls.push(path);
+    calls.push(init?.method && init.method !== "GET" ? `${init.method} ${path}` : path);
+    // x-telegram-identity-link: "off" is a trip whose switch is off (the server's one 404); otherwise the list the server would send.
+    if (path === `/v1/trips/${live.id}/telegram-identity-links` && selfLinks !== "off") return json({ links: selfLinks });
+    if (path.startsWith(`/v1/trips/${live.id}/telegram-identity-links/`) && init?.method === "DELETE") return json({ status: "released" });
     if (path === "/v1/me") return json({ id: "user_1", displayName: "Dana", scope });
     if (path === "/v1/trips") return json({ trips: [live] });
     if (path === `/v1/trips/${live.id}`) return json(live);
@@ -113,6 +117,45 @@ describe("the People panel", () => {
     expect(await within(panel).findByText(/not the headcount/)).toBeInTheDocument();
     expect(within(panel).queryByRole("list", { name: "Travellers" })).toBeNull();
     expect(within(panel).getByRole("list", { name: "Logins" })).toHaveTextContent("Dana Owner · owner");
+  });
+});
+
+describe("Linked by themselves · Release (x-telegram-identity-link)", () => {
+  const link: SelfLinkStub = { id: "tpl_abc", username: "lee", name: "Lee", telegramFirstName: "Leo", telegramUsername: "leo_tg", linkedAt: "2026-12-06T10:00:00.000Z" };
+
+  it("marks only the traveller who linked themselves, with the first name and handle and a Release control; nobody else", async () => {
+    mount(roster, "full", [link]);
+    fireEvent.click(await screen.findByRole("button", { name: /^People/ }));
+    const panel = await screen.findByRole("dialog", { name: "People" });
+    const travellers = within(within(panel).getByRole("list", { name: "Travellers" }));
+    const lee = travellers.getByText("Lee").closest("li")!;
+    expect(await within(lee).findByText(/Linked by themselves \(Leo @leo_tg\)/)).toBeInTheDocument();
+    expect(within(lee).getByRole("button", { name: "Release" })).toBeInTheDocument();
+    expect(travellers.getByText("Avi").closest("li")).not.toHaveTextContent("Linked by themselves");
+    expect(travellers.getByText(/^Dana · organizer/).closest("li")).not.toHaveTextContent("Release");
+  });
+
+  it("a trip whose switch is off (the list answers 404) shows no such line and no error", async () => {
+    mount(roster, "full", "off");
+    fireEvent.click(await screen.findByRole("button", { name: /^People/ }));
+    const panel = await screen.findByRole("dialog", { name: "People" });
+    await within(panel).findByRole("list", { name: "Travellers" });
+    expect(panel).not.toHaveTextContent("Linked by themselves");
+    expect(within(panel).queryByRole("alert")).toBeNull();
+  });
+
+  it("Release asks first, says what it does, can be kept, and only 'Yes, release' sends the DELETE for that link", async () => {
+    const calls = mount(roster, "full", [link]);
+    fireEvent.click(await screen.findByRole("button", { name: /^People/ }));
+    const panel = await screen.findByRole("dialog", { name: "People" });
+    fireEvent.click(await within(panel).findByRole("button", { name: "Release" }));
+    expect(within(panel).getByText(/will not be asked again on this trip/)).toBeInTheDocument();
+    expect(calls.some((c) => c.startsWith("DELETE"))).toBe(false);
+    fireEvent.click(within(panel).getByRole("button", { name: "Keep" }));
+    expect(within(panel).queryByText(/will not be asked again/)).toBeNull();
+    fireEvent.click(within(panel).getByRole("button", { name: "Release" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "Yes, release" }));
+    await waitFor(() => expect(calls).toContain(`DELETE /v1/trips/${live.id}/telegram-identity-links/tpl_abc`));
   });
 });
 

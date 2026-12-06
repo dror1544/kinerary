@@ -850,8 +850,13 @@ cards, and they would show as written.
   or leave it out; do not write the phone number or the street address in the room.
 - **Use them when they help:** name the day or item you are answering about (`[[item:…]]` after "Dinner is at 20:30."), offer
   `navigate` or `ride` when someone is asking how to get there, `call` for a stay's phone, `open_booking` / `open_confirmation`
-  when someone asks for their reservation, `show_day` for "what is on Thursday". Plain questions need none: one or two tokens
-  per answer is plenty, and a token is never a replacement for the sentence that answers.
+  when someone asks for their reservation, `show_day` for "what is on Thursday". Plain questions need none: one place needs
+  one or two tokens, and a token is never a replacement for the sentence that answers.
+- **Several places in one answer: each place's tokens go on the line directly after that place's text, never collected at the
+  end.** The site draws a place's buttons under the text before them, so the reader can tell which button belongs to which
+  place. Write each place as its own short paragraph (a blank line between places), then its tokens, for example
+  `Cafe Lumiere is cosy and open till ten.` / `[[item:<uid>]] [[action:navigate item:<uid>]]` on the next line, then the next
+  place. At most 8 tokens go to one message; use the ones that help, not one of every kind per place.
 - A token that is not exactly one of these shapes is shown as written. Do not wrap a token in Markdown or code formatting.
 
 ## Files and the phone's location (the website chat room)

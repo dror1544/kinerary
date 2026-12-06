@@ -433,7 +433,7 @@ function refusingWithoutBody(internal) {
 
 // deps: db, authRequired, internal (controlPlaneAuth.internal), featureOn, isOrganizer(req) -> boolean (server.js builds it from
 // the logic organizerSession uses).
-function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganizer, attachmentsDir, onMessageFiles, servedImage }) {
+function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganizer, attachmentsDir, onMessageFiles, servedImage, recordSeen }) {
   if (typeof internal !== 'function') throw new Error('trip-chat: the relay routes need controlPlaneAuth.internal');
   // S7: where uploaded files live. Not optional: without it a member could post a file nothing could store.
   if (typeof attachmentsDir !== 'string' || !path.isAbsolute(attachmentsDir)) throw new Error('trip-chat: attachments need an absolute attachmentsDir');
@@ -480,7 +480,8 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     if (row.blocks && row.author_kind === 'companion') {
       try {
         // Rebuilt, not passed through: only the registry's keys, each block once, at most MAX_BLOCKS (boundary review of S8, L1).
-        const valid = canonicalBlocks(JSON.parse(row.blocks));
+        // `at` (where in the text the token stood) is one of those keys, kept only while it points inside this row's text.
+        const valid = canonicalBlocks(JSON.parse(row.blocks), typeof row.text === 'string' ? row.text.length : 0);
         blocks = valid.length ? valid : null;
       } catch { blocks = null; }
     }
@@ -626,6 +627,10 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
       } catch (err) { console.error(`trip-chat: message files not passed on (${err && (err.code || err.name) || 'error'})`); }
     }
     wake();
+    // Someone who wrote in the web chat was certainly on the site: their time is recorded (the authenticated request has recorded it
+    // already; this is the chat's own statement of the same fact, so it holds even if the route's guard is ever changed). The same
+    // once-an-hour conditional write, never able to fail the send.
+    if (typeof recordSeen === 'function') recordSeen(username);
     res.status(201).json(toRow(db.prepare('SELECT * FROM chat_messages WHERE seq = ?').get(seq), organizer));
   });
 

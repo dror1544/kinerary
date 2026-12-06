@@ -50,15 +50,22 @@ to describe the same role — never edit a `.toml` by hand.
 never guess which sprint owns an item — see the standing instruction at the top
 of `docs/signup-test-execution-capture (Manual).md`.
 
-`regression-planner` also runs itself, in CI:
-`.github/workflows/regression-assessment.yml` posts an assessment when a PR or
-an issue is opened. The agent file is the single source of truth for what the
-assessment says — change the analysis there, not in the workflow. Since #320
-(2026-09-30) a PR whose every changed path is docs-only, test-only or a
-stylesheet skips the Opus run entirely: the Collect-context step pipes the
-PR's file list into `scripts/regression-assessment-scope.sh` before any model
-runs, and only its exit 0 sets `relevant=false`; an unreadable or empty list
-assesses, and the `regression-assessment` label always overrides it back on.
+`regression-planner` runs **before a deploy**, locally, over the whole change
+set going out (owner's decision, 2026-12-06; `docs/agent-team-plan.md`,
+decision 13). It used to run in CI on every PR, where it often hit its turn
+limit with no verdict (#814). Now `.github/workflows/regression-assessment.yml`
+does two things:
+
+- **Per PR, with no model:** the `risk-class` job feeds the PR's file list to
+  `scripts/risk-class-paths.sh` (taken from the base branch, not the PR) and
+  labels a PR carrying a migration, an auth or boundary path, or relay
+  behaviour `risk-class`, so the release knows where to look.
+- **On the `regression-assessment` label only:** the model assesses that PR or
+  issue and posts a comment. The agent file is the single source of truth for
+  what it says: change the analysis there, not in the workflow.
+
+`scripts/regression-assessment-scope.sh` is no longer called by CI; it still
+decides the Small tier (CLAUDE.md, "MVP phase", item 4).
 
 Three things about that workflow are load-bearing, all because **this repo is
 public** and anyone can open an issue:
@@ -76,9 +83,9 @@ public** and anyone can open an issue:
   tests that pin this.
 - **`pull_request`, never `pull_request_target`.** A fork PR gets no secrets
   and the job skips. Switching that one word runs untrusted code with a key.
-- **An issue is assessed automatically only for OWNER/MEMBER/COLLABORATOR.**
-  For anyone else a maintainer applies the `regression-assessment` label, which
-  is the opt-in and also the way to re-run one by hand.
+- **The model starts only on the `regression-assessment` label**, which only
+  someone with triage access can apply, so a stranger's issue never spends a
+  run.
 
 **CI has no production access, on purpose** — no SSH key, no database, no
 deploy host. So the agent's live-fleet step is not performed there, and the

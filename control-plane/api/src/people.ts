@@ -98,6 +98,12 @@ export class ChatMembershipChecker {
 export interface RosterPerson {
   username: string;
   name: string;
+  /**
+   * The English display name, present ONLY when the site sent the key (a string, or null for a traveller with none). Its presence is the
+   * capability marker for the self-link routes (x-telegram-identity-link, G3): an older site, or an older gateway, leaves it absent.
+   * It is read by the guess and never copied into a `PersonView`.
+   */
+  nameEn?: string | null;
   role: "organizer" | "member";
   family: string | null;
   telegramLinked: boolean;
@@ -111,17 +117,20 @@ const USERNAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 const hasControl = (value: string) => /[\u0000-\u001f\u007f]/.test(value);
 
-/** One row, from the closed list of six, or null: this process applies the rule itself, as the gateway does, and trusts neither. */
+/** One row, from the closed list of six (and the optional seventh, `nameEn`), or null: this process applies the rule itself, as the gateway does, and trusts neither. */
 function checkedRosterPerson(row: unknown): RosterPerson | null {
   if (!row || typeof row !== "object" || Array.isArray(row)) return null;
   const { username, name, role, family, telegramLinked, lastLoginAt } = row as Record<string, unknown>;
   if (typeof username !== "string" || !USERNAME.test(username)) return null;
   if (typeof name !== "string" || name.trim() === "" || name.length > 120 || hasControl(name)) return null;
+  const hasNameEn = Object.prototype.hasOwnProperty.call(row, "nameEn");
+  const nameEn = (row as Record<string, unknown>).nameEn;
+  if (hasNameEn && nameEn !== null && (typeof nameEn !== "string" || nameEn.trim() === "" || nameEn.length > 120 || hasControl(nameEn))) return null;
   if (role !== "organizer" && role !== "member") return null;
   if (family !== null && (typeof family !== "string" || family.length > 120 || hasControl(family))) return null;
   if (typeof telegramLinked !== "boolean") return null;
   if (lastLoginAt !== null && (typeof lastLoginAt !== "string" || !ISO_INSTANT.test(lastLoginAt) || Number.isNaN(Date.parse(lastLoginAt)))) return null;
-  return { username, name, role, family, telegramLinked, lastLoginAt };
+  return { username, name, ...(hasNameEn ? { nameEn: nameEn as string | null } : {}), role, family, telegramLinked, lastLoginAt };
 }
 
 /**

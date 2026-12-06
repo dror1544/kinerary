@@ -203,6 +203,14 @@ export interface TelegramClient {
    */
   exportChatInviteLink?(chatId: string): Promise<string | null>;
   answerCallbackQuery(params: { callbackQueryId: string; text?: string }): Promise<void>;
+  /**
+   * Whether `userId` is in `chatId` right now, as Telegram says it (`getChatMember`): `in` for creator, administrator, member and a
+   * restricted member who is still in; `out` for left, kicked and a restricted member who is not; `unknown` for EVERYTHING else (an
+   * error, a timeout, a status this code does not know, a chat the bot cannot see). Never throws. The identity link
+   * (x-telegram-identity-link) writes nothing on `unknown`: only `in` lets a claim through, and only `out` says the person left.
+   * Optional so a client that predates it is still a TelegramClient (the identity link then does nothing).
+   */
+  getChatMemberState?(chatId: string, userId: string): Promise<"in" | "out" | "unknown">;
   getChatInfo(chatId: string): Promise<ChatInfo | null>;
   /**
    * The bot's own identity. Asked rather than configured: the group relevance
@@ -505,6 +513,23 @@ export class HttpTelegramClient implements TelegramClient {
       text: params.text,
       show_alert: false,
     });
+  }
+
+  async getChatMemberState(chatId: string, userId: string): Promise<"in" | "out" | "unknown"> {
+    if (!/^-[0-9]{1,20}$/.test(chatId) || !/^[0-9]{1,20}$/.test(userId)) return "unknown";
+    try {
+      const res = await this.post("getChatMember", { chat_id: chatId, user_id: Number(userId) });
+      if (!res.ok) return "unknown";
+      const member = res.result as { status?: unknown; is_member?: unknown } | null;
+      const status = typeof member?.status === "string" ? member.status : "";
+      if (status === "creator" || status === "administrator" || status === "member") return "in";
+      if (status === "left" || status === "kicked") return "out";
+      // A restricted member is in the group only while `is_member` says so; without that field it is not known.
+      if (status === "restricted" && typeof member?.is_member === "boolean") return member.is_member ? "in" : "out";
+      return "unknown";
+    } catch {
+      return "unknown";
+    }
   }
 
   async getChatInfo(chatId: string): Promise<ChatInfo | null> {

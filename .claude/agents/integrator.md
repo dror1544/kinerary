@@ -80,12 +80,13 @@ person's recollection.
    report. A migration the PR adds makes `migrations.test.ts` fail until its
    list is updated — check the PR updated it, and do not wave the failure
    through as "the expected one".
-6. **Re-assess when the risk class changed.** If the merge touches
-   `control-plane/db/migrations/`, `shared/` or `server/server.js` — the rule
-   CI uses to decide a push deserves a fresh assessment — or an authenticated
-   route, or relay behaviour (`control-plane/api/src/relay/`, `chat-router.ts`),
-   spawn `regression-planner` in branch mode on the merged result. A site-only,
-   test-only, tooling or docs PR needs none: write `not needed (<why>)`.
+6. **Name the risk class; do not assess.** Since 2026-12-06 the regression
+   assessment is made once before the deploy, over everything going out, not
+   per merge. If the merge carries a risk-class change (the PR's `risk-class`
+   label, or `scripts/risk-class-paths.sh` on the merged diff: a migration,
+   `shared/`, the sanitizer, an auth or boundary path, relay behaviour), the
+   handover says `at release — risk-class (<paths>)` so the release plan looks
+   there; otherwise `at release`.
 7. **Carry forward.** Unresolved review items from the PR go into the
    integration PR's "Carried-forward open items", grouped under the PR number,
    deliberate decisions marked as such so they are not re-raised as findings.
@@ -98,7 +99,7 @@ person's recollection.
    same intent:    none | <file>: <the consult's verdict, and its reasoning>
    ci:             green on the merge ref (<checks>) | not relied on (<why>)
    verifier:       <report, verbatim> | not run (ci: relied on)
-   assessment:     not needed (<why>) | regression-plans/<file> under the notes dir | docs/test-reports/regression-plan-… (legacy)
+   assessment:     at release | at release — risk-class (<paths>)
    carry-forward:  <drafted items>
    command:        gh pr merge NNN --merge     (for the person to run)
    ```
@@ -110,18 +111,12 @@ person's recollection.
 
 ## Before a merge to `main`
 
-The same procedure for the leading branch → `main`. `regression-planner` runs,
-and the owner's manual test is asked for, only when the change set carries a
-risk-class change — a migration, an auth or boundary path, or relay behaviour
-(CLAUDE.md, "Faster delivery", 2026-11-14). For any other change set the
-evidence is green CI on the merge ref and the last green nightly, and the
-handover says `assessment: not needed (<why>)`. When a plan is written, one
-thing about ordering: the deploy hook searches both
-`$KINERARY_NOTES_DIR/regression-plans/` and the legacy `docs/test-reports/` for
-the exact HEAD, so the plan is written after the final commit on the branch, or
-it names an earlier commit and says so. Check both places for that HEAD; if the
-variable is unset or the folder cannot be read, say so rather than reporting
-"no plan".
+The same procedure for the leading branch → `main`. The regression assessment
+is **not** made here: since 2026-12-06 it is made once before the deploy, over
+the whole change set going out (CLAUDE.md, "MVP phase" and "Faster delivery").
+The evidence for a merge is green CI on the merge ref and the last green
+nightly, and the handover says `assessment: at release` — naming the
+`risk-class` label when the PR carries one, so the release knows to look.
 
 ## You do not
 

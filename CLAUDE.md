@@ -161,9 +161,12 @@ merge through `gh api` is a merge: the hook classifies it.
   exits 0, do not brief a developer or an integrator. `verifier` still runs.
   Work in a worktree that is not the tree served to staging or production
   (`docker inspect` says which). The PR body carries `Path: direct` and `size:S`.
-- **The per-PR regression plan** is for PRs that add a migration, touch auth or
-  a boundary path, or change relay behaviour. Any other PR records
-  "assessment: not needed (why)".
+- **The regression assessment runs before a deploy, not per PR** (owner's
+  decision, 2026-12-06): one `regression-planner` run over the whole change set
+  going out, made locally so it reads the live fleet, filed in
+  `$KINERARY_NOTES_DIR/regression-plans/`. Per PR, CI only labels a PR
+  `risk-class` (`scripts/risk-class-paths.sh`, no model); the model runs in CI
+  only when someone applies the `regression-assessment` label.
 - **Green CI on the PR's merge ref stands in for the integrator's merged-tree
   verifier** when the merge is clean, no file is touched by both sides and no
   security path is involved. On any overlap or security path the full path
@@ -188,9 +191,11 @@ owner first" list.
   back. Staging trip first, then one trip, then the rest.
 - **A rollout is one unit, not a string of steps.** It names the commit, the
   trips and the steps, and does exactly those. A failed step stops it.
-- **A regression plan and the owner's manual test before a merge** are for a
-  change set that carries a risk-class change. For any other, green CI on the
-  merge ref and the last green nightly are the evidence.
+- **A regression plan, and the owner's manual test when the plan asks for
+  one, come before the deploy of a change set that carries a risk-class
+  change** (PRs labelled `risk-class`). They are made once per release, over
+  everything going out, not per PR or per merge. A merge to `main` needs green
+  CI on the merge ref and the last green nightly.
 - **A trip at `ready_private` or later is in use**: a switch on it is a deploy
   (hard rule 2), enforced with `--live`.
 - **Unchanged:** hard rules 3–7; boundary review with live request/response
@@ -460,10 +465,12 @@ issue queue: `docs/agent-team-plan.md`.
   (preflight B9). Never edit a `.toml` by hand.
 - **`sprint-scribe` and `run-capture` never record human approval and never
   guess which sprint owns an item.**
-- **`regression-planner` is the single source of truth for the CI assessment**
-  (`.github/workflows/regression-assessment.yml`): change the analysis in the
-  agent file, not the workflow. Locally, `/regression-plan` reads the live
-  fleet; plans go to `$KINERARY_NOTES_DIR/regression-plans/`.
+- **`regression-planner` is the single source of truth for the assessment**:
+  change the analysis in the agent file, not the workflow. It runs before a
+  deploy, locally, where `/regression-plan` reads the live fleet; plans go to
+  `$KINERARY_NOTES_DIR/regression-plans/`. In CI
+  (`.github/workflows/regression-assessment.yml`) it runs only on the
+  `regression-assessment` label.
 
 **Invariants in this tooling that look incidental and are not.** The full
 list with its reasons is in `docs/agents-and-run-tooling.md`; read it before
@@ -471,7 +478,9 @@ touching any of these:
 
 - **The regression-assessment workflow** (this repo is public): the model never
   gets a GitHub token and has no shell or MCP; the trigger is `pull_request`,
-  never `pull_request_target`; CI has no production access.
+  never `pull_request_target`; the model starts only on the
+  `regression-assessment` label, which only a maintainer can apply; CI has no
+  production access.
 - **The fleet monitor** reads through a read-only MCP and files issues through
   a second server that only creates issues. A companion reports; the monitor
   decides.

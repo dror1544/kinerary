@@ -8,12 +8,12 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { parseBlocks, isValidBlock, hashFor, MAX_BLOCKS, canonicalBlocks, placeSearchUrl } = require('../shared/chat-blocks.js');
+const { parseBlocks, isValidBlock, hashFor, MAX_BLOCKS, canonicalBlocks, canonicalBlock, placeSearchUrl } = require('../shared/chat-blocks.js');
 
 describe('parseBlocks (AC-28)', () => {
   test('a day, an item and a booking become blocks and leave the text', () => {
     const out = parseBlocks('Dinner is at 20:30. [[item:itm_8f2c]] See [[day:2026-12-03]] and [[booking:17]].');
-    assert.deepEqual(out.blocks, [
+    assert.deepEqual(out.blocks.map(({ at, ...rest }) => rest), [
       { type: 'item', id: 'itm_8f2c' }, { type: 'day', id: '2026-12-03' }, { type: 'booking', id: '17' },
     ]);
     assert.equal(out.text, 'Dinner is at 20:30. See and.');
@@ -21,7 +21,7 @@ describe('parseBlocks (AC-28)', () => {
 
   test('an action carries its action and its target, ids only', () => {
     const out = parseBlocks('Go now [[action:navigate item:itm_8f2c]]');
-    assert.deepEqual(out.blocks, [{ type: 'action', action: 'navigate', id: 'itm_8f2c', target: { type: 'item', id: 'itm_8f2c' } }]);
+    assert.deepEqual(out.blocks, [{ type: 'action', action: 'navigate', id: 'itm_8f2c', target: { type: 'item', id: 'itm_8f2c' }, at: 6 }]);
     assert.equal(out.text, 'Go now');
   });
 
@@ -81,7 +81,7 @@ describe('parseBlocks (AC-28)', () => {
   test('a token-only message leaves empty text and its blocks', () => {
     assert.deepEqual(parseBlocks('[[item:a]]\n[[action:navigate item:a]]'), {
       text: '',
-      blocks: [{ type: 'item', id: 'a' }, { type: 'action', action: 'navigate', id: 'a', target: { type: 'item', id: 'a' } }],
+      blocks: [{ type: 'item', id: 'a', at: 0 }, { type: 'action', action: 'navigate', id: 'a', target: { type: 'item', id: 'a' }, at: 0 }],
     });
   });
 
@@ -135,7 +135,7 @@ describe('a place the trip does not store: only a navigate button, built from it
   const ID = 'Carrefour%20Colmar%20Houssen%2C%20ZAC%20du%20Buhlfeld';
   test('navigate may be aimed at a place; the token holds encoded text and nothing else', () => {
     const out = parseBlocks(`Here you go [[action:navigate place:${ID}]]`);
-    assert.deepEqual(out.blocks, [{ type: 'action', action: 'navigate', id: ID, target: { type: 'place', id: ID } }]);
+    assert.deepEqual(out.blocks, [{ type: 'action', action: 'navigate', id: ID, target: { type: 'place', id: ID }, at: 11 }]);
     assert.equal(out.text, 'Here you go');
     assert.equal(hashFor(out.blocks[0]), null, 'the site has no address for it');
     assert.equal(placeSearchUrl(out.blocks[0]), 'https://www.google.com/maps/search/?api=1&query=Carrefour%20Colmar%20Houssen%2C%20ZAC%20du%20Buhlfeld');
@@ -160,5 +160,79 @@ describe('a place the trip does not store: only a navigate button, built from it
     assert.equal(parseBlocks(`[[action:navigate place:${short}]]`).blocks.length, 1);
     const long = encodeURIComponent('ש'.repeat(40));
     assert.equal(parseBlocks(`[[action:navigate place:${long}]]`).blocks.length, 0);
+  });
+});
+
+// Where a token stood: `at` is an offset (UTF-16 units) into the CLEANED text, so a page can draw a block under the text before it.
+describe('at: where each token stood in the cleaned text', () => {
+  const two = 'Cafe Lumiere is cosy, open till ten.\n[[item:cafe1]]\n[[action:navigate item:cafe1]]\n\nBistro Aurore does a fine soup.\n[[item:bistro2]]\n[[action:navigate item:bistro2]]';
+
+  test('a two-place message: each place\'s tokens stand at the end of that place\'s text, in order', () => {
+    const { text, blocks } = parseBlocks(two);
+    assert.equal(text, 'Cafe Lumiere is cosy, open till ten.\n\nBistro Aurore does a fine soup.');
+    assert.deepEqual(blocks.map((b) => b.id), ['cafe1', 'cafe1', 'bistro2', 'bistro2']);
+    for (const b of blocks) assert.ok(Number.isInteger(b.at) && b.at >= 0 && b.at <= text.length, JSON.stringify(b));
+    // The two Cafe blocks sit at, or just past, the end of the first paragraph; the Bistro blocks at the end of the text.
+    assert.ok(text.slice(0, blocks[0].at).trimEnd().endsWith('open till ten.'));
+    assert.ok(text.slice(0, blocks[1].at).trimEnd().endsWith('open till ten.'));
+    assert.equal(blocks[2].at, text.length);
+    assert.equal(blocks[3].at, text.length);
+    assert.ok(blocks[0].at <= blocks[1].at && blocks[1].at <= blocks[2].at, 'offsets never run backwards');
+  });
+
+  test('an offset indexes the FINAL text: leading space, a blank-line run and a trim before it do not shift it', () => {
+    const lead = parseBlocks('   \n  Alpha one.\n\n\n\n[[item:a]]\n\n\n\nBeta two.\n[[item:b]]  \n');
+    assert.equal(lead.text, 'Alpha one.\n\nBeta two.');
+    assert.equal(lead.text.slice(0, lead.blocks[0].at).trimEnd(), 'Alpha one.');
+    assert.equal(lead.blocks[1].at, lead.text.length);
+    const mid = parseBlocks('Alpha [[item:a]] beta [[item:b]] gamma');
+    assert.equal(mid.text, 'Alpha beta gamma');
+    assert.deepEqual(mid.blocks.map((b) => mid.text.slice(0, b.at)), ['Alpha', 'Alpha beta']);
+    const first = parseBlocks('[[item:a]] Alpha');
+    assert.equal(first.text, 'Alpha'); assert.equal(first.blocks[0].at, 0);
+  });
+
+  test('a repeated token is one block, positioned where it first stood; a token past the cap stays text and has no block', () => {
+    const out = parseBlocks('One [[item:a]] two [[item:a]]');
+    assert.deepEqual(out.blocks, [{ type: 'item', id: 'a', at: 3 }]);
+    assert.equal(out.text, 'One two');
+  });
+
+  test('every offset is a non-negative integer no larger than the text, across awkward inputs', () => {
+    for (const input of ['[[item:a]]', 'x[[item:a]]y', '\n\n[[item:a]]\n\n', 'a\n\n\n\n[[item:a]]\n\n\n\nb[[item:b]]', '😀 [[item:a]] 😀 [[item:b]]', 'שלום [[item:a]] עולם\n[[item:b]]']) {
+      const { text, blocks } = parseBlocks(input);
+      for (const b of blocks) assert.ok(Number.isInteger(b.at) && b.at >= 0 && b.at <= text.length, `${JSON.stringify(input)} ${b.at}`);
+    }
+  });
+
+  test('a message with no recognised token has no blocks and no positions', () => {
+    assert.deepEqual(parseBlocks('plain [[nope:1]]'), { text: 'plain [[nope:1]]', blocks: [] });
+  });
+});
+
+describe('at is the one optional key a block may carry', () => {
+  const item = { type: 'item', id: 'a' };
+  const act = { type: 'action', action: 'navigate', id: 'a', target: { type: 'item', id: 'a' } };
+
+  test('a valid at is kept by canonicalBlock, on a card and on an action, and nothing else new rides along', () => {
+    assert.deepEqual(canonicalBlock({ ...item, at: 12, html: '<b>' }), { type: 'item', id: 'a', at: 12 });
+    assert.deepEqual(canonicalBlock({ ...act, at: 0, href: 'javascript:x' }), { ...act, at: 0 });
+    assert.deepEqual(canonicalBlock({ ...act, target: { ...act.target, at: 4 } }), act, 'at belongs to the block, not to its target');
+    assert.equal(isValidBlock({ ...item, at: 3 }), true);
+  });
+
+  test('a bad at never drops the block and is never trusted: the block is served without it', () => {
+    for (const at of [-1, 1.5, '3', NaN, Infinity, 1e99, Number.MAX_SAFE_INTEGER + 2, null, {}, [], true, 'abc']) {
+      assert.deepEqual(canonicalBlock({ ...item, at }), item, String(at));
+      assert.deepEqual(canonicalBlock({ ...act, at }), act, String(at));
+      assert.equal(isValidBlock({ ...item, at }), false, `isValidBlock is exact about ${String(at)}`);
+    }
+  });
+
+  test('canonicalBlocks serves a block once whatever its at, and drops an at past the text when told the text\'s length', () => {
+    assert.deepEqual(canonicalBlocks([{ ...item, at: 3 }, { ...item, at: 9 }]), [{ ...item, at: 3 }]);
+    assert.deepEqual(canonicalBlocks([{ ...item, at: 5 }, { ...act, at: 6 }, { ...item, id: 'b', at: 7 }], 5), [{ ...item, at: 5 }, act, { type: 'item', id: 'b' }]);
+    assert.deepEqual(canonicalBlocks([{ ...item, at: 6 }], 5), [item]);
+    assert.deepEqual(canonicalBlocks([{ ...item, at: 6 }]), [{ ...item, at: 6 }], 'with no length given, only the shape is checked');
   });
 });
