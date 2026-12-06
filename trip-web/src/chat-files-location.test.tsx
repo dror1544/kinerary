@@ -9,6 +9,7 @@ import { roundFix, takeFix, locationEnabled, LOCATION_KEY, FIX_MAX_AGE_MS, FIX_T
 import { SOFT_NOTE_MS } from "./chat-location-switch";
 import { readAttachments, readRow } from "./chat-api";
 import { applyChanges, type Outgoing, type RoomState } from "./chat-room";
+import { MemoryBackend, OutboxStore, outboxScope, outboxTrip, useOutboxStoreForTests, type StoredFile } from "./chat-outbox-store";
 import { config, dayItems, renderTrip, stubTripFetch, todayContext, useJsdomBasics } from "./test/video-fixtures";
 
 vi.mock("./event-stream", () => ({ startEventStream: () => () => {} }));
@@ -127,6 +128,7 @@ beforeEach(() => {
   URL.revokeObjectURL = vi.fn();
 });
 afterEach(() => {
+  useOutboxStoreForTests(null);
   cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); localStorage.clear(); window.location.hash = "";
   Reflect.deleteProperty(navigator, "geolocation");
 });
@@ -187,15 +189,16 @@ describe("S7: files in the composer (AC-25)", () => {
     // A limit (429) is not a refusal: the queue waits and goes again (chat-outbox.test.ts), so no reason is shown for it.
   });
 
-  it("a message of files alone can be sent: the files ride the POST by id, and the message shows them", async () => {
+  it("files alone can be sent: each file is a message of its own and rides its POST by id, and the messages show them", async () => {
     const server = chatServer();
     renderTrip();
     await openDock();
     pick([bigFile("room.png", 1000), bigFile("ticket.pdf", 2000)]);
     await waitFor(() => expect(within(dock()).getByRole("button", { name: "Send" })).toBeEnabled());
     send();
-    await waitFor(() => expect(posts(server)).toHaveLength(1));
-    expect(posts(server)[0]!.body).toMatchObject({ text: "", addressed: true, attachments: [PNG_ID, PDF_ID] });
+    await waitFor(() => expect(posts(server)).toHaveLength(2));
+    expect(posts(server)[0]!.body).toMatchObject({ text: "", addressed: true, attachments: [PNG_ID] });
+    expect(posts(server)[1]!.body).toMatchObject({ text: "", addressed: true, attachments: [PDF_ID] });
     expect(posts(server)[0]!.body).not.toHaveProperty("location");
     expect(within(dock()).queryByRole("list", { name: "Files to send" })).toBeNull();
     expect(await within(dock()).findByRole("button", { name: "Open ticket.pdf" })).toBeInTheDocument();
@@ -563,7 +566,7 @@ describe("asynchronous sending with files", () => {
   beforeEach(() => { uploadAnswer = goodAnswer; });
   const bodies = (server: ReturnType<typeof chatServer>) => posts(server).map((call) => call.body!);
 
-  it("the composer is free at once: the message shows with its pictures and 'Uploading 0 of 3', two files go up at a time, nothing is posted yet", async () => {
+  it("the composer is free at once: each picture shows as its own pending message, the words on the first, two files go up at a time, nothing is posted yet", async () => {
     const server = chatServer();
     renderTrip();
     await openDock();
@@ -573,10 +576,12 @@ describe("asynchronous sending with files", () => {
     send();
     expect(within(dock()).getByRole("textbox", { name: "Message" })).toHaveValue("");
     expect(within(dock()).queryByRole("list", { name: "Files to send" })).toBeNull();
-    const pending = dock().querySelector<HTMLElement>(".is-outgoing")!;
-    expect(pending).toHaveTextContent("Dinner tonight");
-    expect(within(pending).getAllByRole("img")).toHaveLength(3);
-    expect(within(pending).getByRole("status")).toHaveTextContent("Uploading 0 of 3…");
+    const rows = () => [...dock().querySelectorAll<HTMLElement>(".is-outgoing")];
+    expect(rows()).toHaveLength(3);
+    expect(rows()[0]).toHaveTextContent("Dinner tonight");
+    expect(rows()[1]).not.toHaveTextContent("Dinner tonight");
+    for (const row of rows()) expect(within(row).getAllByRole("img")).toHaveLength(1);
+    expect(within(rows()[0]!).getByRole("status")).toHaveTextContent("Uploading…");
     expect(uploads).toHaveLength(2); // the server holds two in flight per member
     expect(posts(server)).toHaveLength(0);
     // The member goes on writing meanwhile.
@@ -584,11 +589,30 @@ describe("asynchronous sending with files", () => {
     write("and the second message");
     expect(within(dock()).getByRole("button", { name: "Send" })).toBeEnabled();
     await settleUploads();
-    await waitFor(() => expect(posts(server)).toHaveLength(1));
-    expect(bodies(server)[0]).toMatchObject({ text: "Dinner tonight", attachments: [idFor("a.png"), idFor("b.png"), idFor("c.png")] });
+    await waitFor(() => expect(posts(server)).toHaveLength(3));
+    expect(bodies(server).map((body) => [body.text, body.attachments])).toEqual([
+      ["Dinner tonight", [idFor("a.png")]], ["", [idFor("b.png")]], ["", [idFor("c.png")]],
+    ]);
   });
 
-  it("messages are posted in the order they were sent, a text message behind a message with files; each pending row becomes the real one once, with no new download of the pictures", async () => {
+  it("each picture is posted as soon as ITS upload is done: the first goes while the others are still going up", async () => {
+    const server = chatServer();
+    renderTrip();
+    await openDock();
+    holdUploads = true;
+    pick([png("a.png"), png("b.png"), png("c.png")]);
+    write("caption");
+    send();
+    await waitFor(() => expect(pendingUploads).toHaveLength(2));
+    await act(async () => { pendingUploads.shift()!(); await new Promise((resolve) => setTimeout(resolve, 20)); });
+    await waitFor(() => expect(posts(server)).toHaveLength(1));
+    expect(bodies(server)[0]).toMatchObject({ text: "caption", attachments: [idFor("a.png")] });
+    expect(dock().querySelectorAll(".is-outgoing")).toHaveLength(2);
+    await settleUploads();
+    await waitFor(() => expect(posts(server)).toHaveLength(3));
+  });
+
+  it("messages are posted in the order they were sent, a text message behind the pictures sent before it; each pending row becomes the real one once, with no new download of the pictures", async () => {
     const server = chatServer();
     renderTrip();
     await openDock();
@@ -598,68 +622,76 @@ describe("asynchronous sending with files", () => {
     send();
     write("second, words only");
     send();
-    await waitFor(() => expect(dock().querySelectorAll(".is-outgoing")).toHaveLength(2));
-    expect(dock().querySelectorAll(".is-outgoing")[1]).toHaveTextContent("Sending…");
+    await waitFor(() => expect(dock().querySelectorAll(".is-outgoing")).toHaveLength(3));
+    expect(dock().querySelectorAll(".is-outgoing")[2]).toHaveTextContent("Sending…");
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
     expect(posts(server), "the words wait for the pictures sent before them").toHaveLength(0);
     await settleUploads();
-    await waitFor(() => expect(posts(server)).toHaveLength(2));
-    expect(bodies(server).map((body) => body.text)).toEqual(["first, with pictures", "second, words only"]);
+    await waitFor(() => expect(posts(server)).toHaveLength(3));
+    expect(bodies(server).map((body) => body.text)).toEqual(["first, with pictures", "", "second, words only"]);
+    expect(bodies(server).map((body) => body.attachments)).toEqual([[idFor("a.png")], [idFor("b.png")], undefined]);
     await waitFor(() => expect(dock().querySelectorAll(".is-outgoing")).toHaveLength(0));
     expect(within(dock()).getAllByText("first, with pictures")).toHaveLength(1);
     expect(within(dock()).getAllByText("second, words only")).toHaveLength(1);
     const message = dock().querySelector<HTMLElement>("#chat-msg-1000")!;
-    expect(within(message).getAllByRole("img")).toHaveLength(2);
+    expect(within(message).getAllByRole("img")).toHaveLength(1);
+    expect(dock().querySelector<HTMLElement>("#chat-msg-1001")!.querySelectorAll("img")).toHaveLength(1);
     expect(server.calls.filter((call) => call.method === "GET" && call.path.startsWith("/api/chat/attachments/")), "the pictures are the member's own copies").toHaveLength(0);
   });
 
-  it("a file that does not go up: the message stays with its words, says which file, and goes when it is tried again; a later message is not held up", async () => {
+  it("a file that does not go up: it shows its own try again / remove and holds nobody back; the rest of the send, and a later message, are posted", async () => {
     const server = chatServer();
     renderTrip();
     await openDock();
     uploadAnswer = (name, size) => (name === "bad.png" ? { status: 500, body: { error: "save_failed" } } : goodAnswer(name, size));
-    pick([png("good.png"), png("bad.png")]);
-    write("two pictures");
+    pick([png("good.png"), png("bad.png"), png("fine.png")]);
+    write("three pictures");
     send();
     const pending = () => dock().querySelector<HTMLElement>(".is-outgoing")!;
+    await waitFor(() => expect(posts(server)).toHaveLength(2));
+    expect(bodies(server)[0]).toMatchObject({ text: "three pictures", attachments: [idFor("good.png")] });
+    expect(bodies(server)[1]).toMatchObject({ text: "", attachments: [idFor("fine.png")] });
     await waitFor(() => expect(pending()).toHaveTextContent("Not sent: a file did not go up"));
-    expect(pending()).toHaveTextContent("two pictures");
-    expect(posts(server)).toHaveLength(0);
+    expect(dock().querySelectorAll(".is-outgoing")).toHaveLength(1);
     write("something else");
     send();
-    await waitFor(() => expect(posts(server)).toHaveLength(1));
-    expect(bodies(server)[0]).toMatchObject({ text: "something else" });
-    expect(pending()).toHaveTextContent("two pictures");
+    await waitFor(() => expect(posts(server)).toHaveLength(3));
+    expect(bodies(server)[2]).toMatchObject({ text: "something else" });
     uploadAnswer = goodAnswer;
     fireEvent.click(within(pending()).getByRole("button", { name: "Try bad.png again" }));
-    await waitFor(() => expect(posts(server)).toHaveLength(2));
-    expect(bodies(server)[1]).toMatchObject({ text: "two pictures", attachments: [idFor("good.png"), idFor("bad.png")] });
+    await waitFor(() => expect(posts(server)).toHaveLength(4));
+    expect(bodies(server)[3]).toMatchObject({ text: "", attachments: [idFor("bad.png")] });
     await waitFor(() => expect(dock().querySelectorAll(".is-outgoing")).toHaveLength(0));
   });
 
-  it("a file taken off a message that did not go up: the rest is sent with the words; a message of nothing else is dropped", async () => {
+  it("when the first picture does not go up the words go with the first picture that is posted; a picture taken off with words and nothing behind it posts the words alone", async () => {
     const server = chatServer();
     renderTrip();
     await openDock();
     uploadAnswer = (name, size) => (name === "bad.png" ? { status: 500, body: { error: "save_failed" } } : goodAnswer(name, size));
-    pick([png("good.png"), png("bad.png")]);
+    pick([png("bad.png"), png("good.png")]);
     write("keep my words");
     send();
-    const pending = () => dock().querySelector<HTMLElement>(".is-outgoing")!;
-    await waitFor(() => expect(pending()).toHaveTextContent("Not sent: a file did not go up"));
-    fireEvent.click(within(pending()).getByRole("button", { name: "Remove bad.png" }));
     await waitFor(() => expect(posts(server)).toHaveLength(1));
     expect(bodies(server)[0]).toMatchObject({ text: "keep my words", attachments: [idFor("good.png")] });
-    // Only a failed file, no words: removing it removes the message.
-    pick([png("bad.png")]);
-    send();
+    const pending = () => dock().querySelector<HTMLElement>(".is-outgoing")!;
     await waitFor(() => expect(pending()).toHaveTextContent("Not sent"));
+    expect(pending()).not.toHaveTextContent("keep my words");
+    pick([png("bad.png")]);
+    write("only words left");
+    send();
+    await waitFor(() => expect(dock().querySelectorAll(".is-outgoing")).toHaveLength(2));
+    fireEvent.click(within(dock().querySelectorAll<HTMLElement>(".is-outgoing")[1]!).getByRole("button", { name: "Remove bad.png" }));
+    await waitFor(() => expect(posts(server)).toHaveLength(2));
+    expect(bodies(server)[1]).toMatchObject({ text: "only words left" });
+    expect(bodies(server)[1]).not.toHaveProperty("attachments");
+    // Only a failed file, no words: removing it removes the message.
     fireEvent.click(within(pending()).getByRole("button", { name: "Remove bad.png" }));
     await waitFor(() => expect(dock().querySelectorAll(".is-outgoing")).toHaveLength(0));
-    expect(bodies(server), "no empty message is ever posted").toHaveLength(1);
+    expect(bodies(server), "no empty message is ever posted").toHaveLength(2);
   });
 
-  it("files that waited past the server's 30-minute window are uploaded again before their message is posted", async () => {
+  it("files that waited past the server's 24-hour window are uploaded again before their message is posted", async () => {
     const server = chatServer();
     const realNow = Date.now.bind(Date);
     let skew = 0;
@@ -675,12 +707,58 @@ describe("asynchronous sending with files", () => {
     send();
     await waitFor(() => expect(pendingUploads).toHaveLength(2));
     await act(async () => { pendingUploads.splice(1, 1)[0]!(); }); // b is up first and then waits behind A
-    skew = 26 * 60_000;
+    skew = 24 * 3_600_000;
     await settleUploads();
     await waitFor(() => expect(posts(server)).toHaveLength(2));
     expect(bodies(server).map((body) => body.text)).toEqual(["A", "B"]);
     expect(uploads.map((upload) => upload.name), "b went up a second time").toEqual(["a.png", "b.png", "b.png"]);
     vi.restoreAllMocks();
+  });
+
+  it("after a reload the photos that were waiting come back as pending rows that say they are being resumed, in both languages; they go up, post, and leave nothing on the phone", async () => {
+    const backend = new MemoryBackend();
+    useOutboxStoreForTests(new OutboxStore(backend));
+    const scope = outboxScope(outboxTrip(), "avi");
+    const record = (id: string, order: number, extra: Partial<StoredFile>): StoredFile => ({
+      id, trip: outboxTrip(), scope, group: "g-1", order, text: "", addressed: true, createdAt: new Date().toISOString(),
+      name: `${id}.png`, type: "image/png", size: 20, savedAt: Date.now(), ...extra,
+    });
+    await backend.put(record("w-up", 1, { text: "from the lake", uploaded: { id: idFor("up.png"), filename: "up.png", mime: "image/png", size: 20 }, uploadedAt: Date.now() }));
+    await backend.put(record("w-blob", 2, { blob: png("blob.png"), name: "blob.png" }));
+    const server = chatServer();
+    holdUploads = true;
+    renderTrip();
+    await openDock();
+    await waitFor(() => expect(dock().querySelectorAll(".is-outgoing").length + posts(server).length).toBeGreaterThan(0));
+    expect(posts(server)[0]!.body).toMatchObject({ client_nonce: "w-up", text: "from the lake", attachments: [idFor("up.png")] });
+    const pending = () => dock().querySelectorAll<HTMLElement>(".is-outgoing");
+    await waitFor(() => expect(pending()).toHaveLength(1));
+    expect(pending()[0]).toHaveTextContent("Resuming 1 photo…");
+    expect(uploads.map((upload) => upload.name)).toEqual(["blob.png"]);
+    await settleUploads();
+    await waitFor(() => expect(posts(server)).toHaveLength(2));
+    expect(posts(server)[1]!.body).toMatchObject({ client_nonce: "w-blob", attachments: [idFor("blob.png")] });
+    await waitFor(() => expect(pending()).toHaveLength(0));
+    expect(backend.records.size).toBe(0);
+  });
+
+  it("the resuming line reads in Hebrew, and counts the photos that are still to go", async () => {
+    const backend = new MemoryBackend();
+    useOutboxStoreForTests(new OutboxStore(backend));
+    for (const [index, name] of ["a", "b", "c"].entries()) {
+      await backend.put({
+        id: `w-${name}`, trip: outboxTrip(), scope: outboxScope(outboxTrip(), "avi"), group: "g-2", order: index + 1, text: "", addressed: true, createdAt: new Date().toISOString(),
+        name: `${name}.png`, type: "image/png", size: 20, blob: png(`${name}.png`), savedAt: Date.now(),
+      });
+    }
+    chatServer();
+    holdUploads = true;
+    localStorage.setItem("tripLang", "he");
+    renderTrip();
+    fireEvent.click(await screen.findByRole("button", { name: /^צ'אט הטיול/ }));
+    const dockEl = screen.getByRole("dialog", { name: "צ'אט הטיול" });
+    await waitFor(() => expect(dockEl.querySelectorAll(".is-outgoing")).toHaveLength(3));
+    expect(dockEl.querySelector(".is-outgoing")).toHaveTextContent("ממשיך 3 תמונות…");
   });
 
   it("the location is taken when the message is posted, not when the button was pressed (a fix is good for two minutes only)", async () => {
@@ -724,7 +802,7 @@ describe("a pending message and the room's own feed", () => {
     seq, change_seq: seq, author_kind: "member", author: "avi", text, blocks: null, addressed: 1, relay_state: "local", created_at: "2026-12-03T09:00:00.000Z",
     attachments: Array.from({ length: attachments }, () => ({ id: "a".repeat(32), filename: "p.png", mime: "image/png", size: 1, read: false })),
   })!;
-  const entry = (patch: Partial<Outgoing>): Outgoing => ({ nonce: "w-1", text: "hello", addressed: true, files: [], jobs: [], status: "sending", afterSeq: 0, created_at: "2026-12-03T09:00:00.000Z", ...patch });
+  const entry = (patch: Partial<Outgoing>): Outgoing => ({ nonce: "w-1", text: "hello", addressed: true, files: [], jobs: [], group: "g-1", order: 1, status: "sending", afterSeq: 0, created_at: "2026-12-03T09:00:00.000Z", ...patch });
   const state = (outgoing: Outgoing[]): RoomState => ({ rows: [], cursor: 0, hasEarlier: false, unread: 0, outgoing, incoming: null, status: null });
 
   it("a row with the same words does not settle a message that has not been posted yet (its files are still going up, or it failed to upload)", () => {

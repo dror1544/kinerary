@@ -24,6 +24,7 @@ import { heroCandidates, useHeroPhoto } from "./hero-photo";
 import { useTripUpdates, useLiveEditGuard } from "./live-updates";
 import { featureOn } from "./features";
 import ChatDock from "./ChatDock";
+import { clearOutbox, outboxTrip, reopenOutbox } from "./chat-outbox-store";
 import { hrefFor, isValidDeepLink, parseDeepLink, type DeepLink } from "./deep-link";
 import { GroupPhotoControl } from "./group-photo";
 import { GroupLineToggle } from "./group-line";
@@ -3298,10 +3299,11 @@ export function AppMenu({
             type="button"
             className="danger-menu"
             onClick={async () => {
+              await clearOutbox(outboxTrip()); // photos waiting to be sent do not stay on this device after sign-out
               const logout = (window as unknown as { runtimeLogout?: () => Promise<void> }).runtimeLogout;
               if (logout) {
                 try { await logout(); }
-                catch { window.alert("Sign out failed. Please try again."); }
+                catch { reopenOutbox(outboxTrip()); window.alert("Sign out failed. Please try again."); }
                 return;
               }
               tokenStore.clear();
@@ -3384,7 +3386,14 @@ export default function App() {
   // around a dead session is what made the site look empty rather than closed.
   const [authed, setAuthed] = useState(() => Boolean(tokenStore.get()));
   useEffect(() => {
-    const ended = () => setAuthed(false);
+    const ended = () => {
+      setAuthed(false);
+      // The session ended (any 401 from this trip's API, whether or not the chat is on the page: a browser that arrives with a stale token gets
+      // its 401 before the chat mounts). What the browser kept for photos waiting to be sent is cleared and sealed, so a hostname that a later
+      // trip reuses with the same member name cannot post the earlier trip's photos, and nothing is written for the trip until the next sign-in
+      // (which reloads the page). Photos still waiting when a session expires have to be attached again.
+      void clearOutbox(outboxTrip());
+    };
     window.addEventListener(UNAUTHORIZED_EVENT, ended);
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, ended);
   }, []);

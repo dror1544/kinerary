@@ -71,7 +71,13 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
       tokenStore.clear();
       window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
     }
-    throw new ApiError(payload.error || "Request failed", response.status, payload && typeof payload === "object" ? payload : {});
+    const body: Record<string, unknown> = payload && typeof payload === "object" ? payload : {};
+    // A limit says how long to wait (Retry-After, seconds): a caller that goes again after it (the chat's photo messages) reads it here.
+    if (response.status === 429 && body.retry_after === undefined) {
+      const wait = Number(response.headers?.get?.("Retry-After"));
+      if (Number.isFinite(wait) && wait > 0) body.retry_after = wait;
+    }
+    throw new ApiError(payload.error || "Request failed", response.status, body);
   }
   return response.status === 204 ? (undefined as T) : response.json();
 }

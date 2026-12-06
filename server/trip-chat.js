@@ -193,15 +193,18 @@ const ATTACHMENTS_PER_MESSAGE = 10;
 const COMPANION_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 const ATTACHMENT_ID = /^[0-9a-f]{32}$/;
 const UPLOAD_LIMIT = 20; // per member per minute
-const UPLOAD_UNCLAIMED_MAX = 20; // uploads one member holds that no message has claimed yet
+const UPLOAD_UNCLAIMED_MAX = 20; // uploads one member holds that no message has claimed yet (counted whatever their age, until the sweep takes them)
 // Uploads being read at this moment (boundary review of PR #741, L2): a file is buffered in memory up to 25 MB, so what is allowed to
 // be in flight is bounded before a body is read, not only what is allowed per minute.
 const UPLOAD_INFLIGHT_PER_MEMBER = 2;
 const UPLOAD_INFLIGHT_PER_SITE = 8;
 // A message may claim an upload its own author made in this window. An upload nobody claimed is removed after ORPHAN_AGE_MS. That is
 // the ONLY thing the sweep removes (D7, AC-27a): a file a message holds is never touched by age.
-const ATTACHMENT_CLAIM_WINDOW_MS = 30 * 60_000;
-const ATTACHMENT_ORPHAN_AGE_MS = 60 * 60_000;
+// Both are a day, not minutes (2026-12-05): the browser keeps the id of a photo that is up and not yet posted (a phone that was locked or
+// killed mid-send comes back later) and posts it then. Orphan > claim stays true, so an upload that can still be claimed is never swept.
+// What an unclaimed upload costs on disk is bounded by UPLOAD_UNCLAIMED_MAX (counted over ORPHAN_AGE_MS, below), not by these.
+const ATTACHMENT_CLAIM_WINDOW_MS = 24 * 60 * 60_000;
+const ATTACHMENT_ORPHAN_AGE_MS = 25 * 60 * 60_000;
 // D9 / AC-39 / AC-42.
 const LOCATION_KEEP_MS = 24 * 60 * 60_000;
 const LOCATION_FIX_MAX_AGE_MS = 2 * 60_000 + 30_000; // two minutes, and the time a request takes to arrive
@@ -289,7 +292,7 @@ function sweepLocations(db, now = Date.now()) {
   return db.prepare('DELETE FROM chat_locations WHERE taken_at < ? OR received_at < ?').run(cut, cut).changes;
 }
 
-// The only removal by age in the chat: an upload that no message claimed within the hour (its sender never sent the message), and a
+// The only removal by age in the chat: an upload that no message claimed within ATTACHMENT_ORPHAN_AGE_MS (its sender never sent the message), and a
 // stored file with no row (a crash between the write and the insert). A file a message holds is not selected here (D7, AC-27a).
 function sweepUploads(db, dir, now = Date.now()) {
   const cut = new Date(now - ATTACHMENT_ORPHAN_AGE_MS).toISOString();
@@ -647,8 +650,10 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
   const guardUpload = (req, res, next) => {
     if (!attachmentsReady()) return res.status(503).json({ error: 'attachments_unavailable' });
     const username = req.user.username;
-    const claimAfter = new Date(Date.now() - ATTACHMENT_CLAIM_WINDOW_MS).toISOString();
-    if (db.prepare('SELECT count(*) AS n FROM chat_attachments WHERE owner = ? AND message_seq IS NULL AND created_at >= ?').get(username, claimAfter).n >= UPLOAD_UNCLAIMED_MAX) {
+    // Every unclaimed upload of this member counts, whatever its age: one past ORPHAN_AGE_MS stays on the disk until the next sweep (every
+    // SWEEP_EVERY_MS), and counting only the younger ones would let a member hold twice the cap for that long. So what one member can hold
+    // on the disk is UPLOAD_UNCLAIMED_MAX files, at every moment.
+    if (db.prepare('SELECT count(*) AS n FROM chat_attachments WHERE owner = ? AND message_seq IS NULL').get(username).n >= UPLOAD_UNCLAIMED_MAX) {
       return refuseUpload(res, 429, 'too_many_unsent_files', 60);
     }
     const release = uploadsInFlight.acquire(username);
@@ -693,6 +698,19 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     if (!allowed) return res.status(404).json({ error: 'not_found' });
     // The viewer is the signed-in member; the gate keeps another person from a private member's coordinates.
     sendAttachment(res, attachmentsDir, row, servedImage && ((r, read) => servedImage({ row: r, viewer: req.user.username, read })));
+  });
+
+  // DELETE /attachments/:id   the uploader lets go of an upload no message holds (a photo taken off a pending message): the file and its row.
+  //                     Anything else (a file a message holds, someone else's, a missing id, not an id) is the same 404 as the GET's. Without it
+  //                     a member who removes photos would hold their slots (UPLOAD_UNCLAIMED_MAX) for the day the orphan lives.
+  router.delete('/attachments/:id', (req, res) => {
+    if (!attachmentsReady()) return res.status(503).json({ error: 'attachments_unavailable' });
+    const id = req.params.id;
+    if (!ATTACHMENT_ID.test(id)) return res.status(404).json({ error: 'not_found' });
+    const gone = db.prepare('DELETE FROM chat_attachments WHERE id = ? AND owner = ? AND message_seq IS NULL').run(id, req.user.username).changes;
+    if (gone !== 1) return res.status(404).json({ error: 'not_found' });
+    try { fs.unlinkSync(path.join(attachmentsDir, id)); } catch { /* already gone */ }
+    res.status(204).end();
   });
 
   router.post('/read', (req, res) => {
@@ -1094,5 +1112,5 @@ function registerOrganizerRoute(router, { db, isOrganizer }) {
 }
 
 module.exports = {
-  registerOrganizerRoute, pulseOf, COMPANION_FRESH_MS, COMPANION_GRACE_MS, companionStatus, CHAT_MIGRATIONS, createSchema, registerRoutes, TEXT_MAX, COMPANION_TEXT_MAX, PENDING_MAX_BYTES, PENDING_MAX_HELD, PAGE_MAX, CHANGES_MAX, POST_LIMIT, inflightGate, UPLOAD_INFLIGHT_PER_MEMBER, UPLOAD_INFLIGHT_PER_SITE, sweepChat, sweepLocations, sweepUploads, sniffAttachment, cleanFilename, readLocation, ATTACHMENT_MAX_BYTES, LOCATION_KEEP_MS,
+  registerOrganizerRoute, pulseOf, COMPANION_FRESH_MS, COMPANION_GRACE_MS, companionStatus, CHAT_MIGRATIONS, createSchema, registerRoutes, TEXT_MAX, COMPANION_TEXT_MAX, PENDING_MAX_BYTES, PENDING_MAX_HELD, PAGE_MAX, CHANGES_MAX, POST_LIMIT, inflightGate, UPLOAD_INFLIGHT_PER_MEMBER, UPLOAD_INFLIGHT_PER_SITE, sweepChat, sweepLocations, sweepUploads, sniffAttachment, cleanFilename, readLocation, ATTACHMENT_MAX_BYTES, ATTACHMENT_CLAIM_WINDOW_MS, ATTACHMENT_ORPHAN_AGE_MS, UPLOAD_UNCLAIMED_MAX, LOCATION_KEEP_MS,
 };

@@ -238,11 +238,125 @@ describe('S7 attachments', () => {
     assert.deepEqual(changes.changes.find((m) => m.seq === sent.body.seq).attachments, sent.body.attachments);
   });
 
-  test('a file is claimed only within the claim window of its upload', async () => {
-    const { id } = (await t.upload('bob', PNG, 'old.png')).body;
+  test('a file is claimed only within the claim window of its upload: 23 hours on it can still be claimed (a phone that came back later), 25 hours on it cannot', async () => {
+    assert.equal(chat.ATTACHMENT_CLAIM_WINDOW_MS, 24 * 60 * 60_000);
+    assert.equal(chat.ATTACHMENT_ORPHAN_AGE_MS, 25 * 60 * 60_000);
+    assert.ok(chat.ATTACHMENT_ORPHAN_AGE_MS > chat.ATTACHMENT_CLAIM_WINDOW_MS, 'an upload that can still be claimed is never swept');
+    const back = (id, hours) => {
+      const db = t.db();
+      try { db.prepare('UPDATE chat_attachments SET created_at = ? WHERE id = ?').run(new Date(Date.now() - hours * 3_600_000).toISOString(), id); } finally { db.close(); }
+    };
+    const recent = (await t.upload('bob', PNG, 'recent.png')).body;
+    back(recent.id, 23);
+    const claimed = await t.say('bob', { text: 'back from a locked phone', attachments: [recent.id], client_nonce: 'late-23h' });
+    assert.equal(claimed.status, 201, JSON.stringify(claimed.body));
+    assert.equal(claimed.body.attachments.length, 1);
+    const old = (await t.upload('bob', PNG, 'old.png')).body;
+    back(old.id, 25);
+    assert.equal((await t.say('bob', { text: 'late', attachments: [old.id] })).status, 400);
+    // A retry of the claimed message is answered with the stored row, even though its file is now far older than the window.
+    back(recent.id, 40);
+    const replay = await t.say('bob', { text: 'back from a locked phone', attachments: [recent.id], client_nonce: 'late-23h' });
+    assert.equal(replay.status, 200);
+    assert.equal(replay.body.seq, claimed.body.seq);
+  });
+
+  test('the sweep keeps an unclaimed upload that is 2 hours old (it can still be claimed) and removes one that is 26 hours old', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'chat-sweep-day-'));
+    const db = new Database(':memory:');
+    try {
+      chat.createSchema(db);
+      const hoursAgo = (h) => new Date(Date.now() - h * 3_600_000).toISOString();
+      const put = (id, createdAt) => {
+        writeFileSync(join(dir, id), 'x');
+        db.prepare('INSERT INTO chat_attachments (id, message_seq, filename, mime, size, created_at, owner) VALUES (?, NULL, ?, ?, 1, ?, ?)').run(id, 'f.png', 'image/png', createdAt, 'bob');
+      };
+      put('a'.repeat(32), hoursAgo(2));
+      put('b'.repeat(32), hoursAgo(24.5)); // past the claim window, inside the orphan age: not claimable, not yet swept
+      put('c'.repeat(32), hoursAgo(26));
+      // a stray file with no row: kept at 2 hours, removed at 26
+      writeFileSync(join(dir, 'd'.repeat(32)), 'stray'); writeFileSync(join(dir, 'e'.repeat(32)), 'stray');
+      utimesSync(join(dir, 'd'.repeat(32)), new Date(Date.now() - 2 * 3_600_000), new Date(Date.now() - 2 * 3_600_000));
+      utimesSync(join(dir, 'e'.repeat(32)), new Date(Date.now() - 26 * 3_600_000), new Date(Date.now() - 26 * 3_600_000));
+      chat.sweepChat(db, dir, Date.now());
+      assert.ok(existsSync(join(dir, 'a'.repeat(32))), '2 hours old stays');
+      assert.equal(db.prepare('SELECT count(*) n FROM chat_attachments WHERE id = ?').get('a'.repeat(32)).n, 1);
+      assert.ok(existsSync(join(dir, 'b'.repeat(32))), '24.5 hours old stays until 25');
+      assert.ok(!existsSync(join(dir, 'c'.repeat(32))), '26 hours old goes');
+      assert.equal(db.prepare('SELECT count(*) n FROM chat_attachments WHERE id = ?').get('c'.repeat(32)).n, 0);
+      assert.ok(existsSync(join(dir, 'd'.repeat(32))), 'a stray file of 2 hours stays');
+      assert.ok(!existsSync(join(dir, 'e'.repeat(32))), 'a stray file of 26 hours goes');
+    } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test('an unclaimed upload is its uploader\'s alone however old it is: not an organizer, not another member, not the agent key; the claim window changes none of that', async () => {
+    const { id } = (await t.upload('bob', PNG, 'waiting.png')).body;
     const db = t.db();
-    try { db.prepare('UPDATE chat_attachments SET created_at = ? WHERE id = ?').run(new Date(Date.now() - 31 * 60_000).toISOString(), id); } finally { db.close(); }
-    assert.equal((await t.say('bob', { text: 'late', attachments: [id] })).status, 400);
+    try { db.prepare('UPDATE chat_attachments SET created_at = ? WHERE id = ?').run(new Date(Date.now() - 20 * 3_600_000).toISOString(), id); } finally { db.close(); }
+    assert.equal((await t.raw(t.as('bob'), `/api/chat/attachments/${id}`)).status, 200);
+    assert.equal((await t.raw(t.as('eve'), `/api/chat/attachments/${id}`)).status, 404);
+    assert.equal((await t.raw(t.as('alice'), `/api/chat/attachments/${id}`)).status, 404);
+    assert.equal((await t.raw({ 'x-api-key': AGENT_KEY }, `/api/chat/attachments/${id}`)).status, 403);
+    assert.equal((await t.raw({}, `/api/chat/attachments/${id}`)).status, 401);
+    assert.equal((await t.media(id)).status, 404, 'the relay never reads an unclaimed upload');
+  });
+
+  test('DELETE /attachments/:id lets the uploader go of an unclaimed upload and nothing else: not another member, not an organizer, not the agent, not a file a message holds', async () => {
+    const dir = join(t.dataDir, 'chat-attachments');
+    const mine = (await t.upload('bob', PNG, 'mine.png')).body;
+    const del = (name, id) => t.raw(typeof name === 'string' ? t.as(name) : name, `/api/chat/attachments/${id}`, { method: 'DELETE' });
+    assert.equal((await del('eve', mine.id)).status, 404, 'another member');
+    assert.equal((await del('alice', mine.id)).status, 404, 'an organizer');
+    assert.equal((await del({ 'x-api-key': AGENT_KEY }, mine.id)).status, 403, 'the agent key');
+    assert.equal((await del({}, mine.id)).status, 401, 'no credentials');
+    assert.ok(existsSync(join(dir, mine.id)), 'none of those removed it');
+    assert.equal((await del('bob', 'not-an-id')).status, 404);
+    assert.equal((await del('bob', 'f'.repeat(32))).status, 404, 'a missing id');
+    const gone = await del('bob', mine.id);
+    assert.equal(gone.status, 204);
+    assert.ok(!existsSync(join(dir, mine.id)), 'the file is removed');
+    assert.equal((await t.raw(t.as('bob'), `/api/chat/attachments/${mine.id}`)).status, 404);
+    assert.equal((await del('bob', mine.id)).status, 404, 'a second time');
+    // A file a message holds is not the uploader's to remove.
+    const held = (await t.upload('bob', PNG, 'held.png')).body;
+    assert.equal((await t.say('bob', { text: 'held', attachments: [held.id] })).status, 201);
+    assert.equal((await del('bob', held.id)).status, 404);
+    assert.equal((await t.raw(t.as('eve'), `/api/chat/attachments/${held.id}`)).status, 200);
+  });
+
+  test('a member holds at most UPLOAD_UNCLAIMED_MAX unclaimed uploads for as long as the sweep has not taken them (a day: past the claim window too), and one let go frees its place', async () => {
+    assert.equal(chat.UPLOAD_UNCLAIMED_MAX, 20);
+    await withServer({ web_chat: true }, async (u) => {
+      // 19 unclaimed rows of eve's, 24.5 hours old: not claimable any more, still on the disk until 25 hours.
+      const db = u.db();
+      try {
+        const insert = db.prepare('INSERT INTO chat_attachments (id, message_seq, filename, mime, size, created_at, owner) VALUES (?, NULL, ?, ?, 1, ?, ?)');
+        for (let i = 0; i < 19; i += 1) insert.run(String(i % 10).repeat(31) + String.fromCharCode(97 + Math.floor(i / 10)), 'f.png', 'image/png', new Date(Date.now() - 24.5 * 3_600_000).toISOString(), 'eve');
+      } finally { db.close(); }
+      const twentieth = await u.upload('eve', pngN(1), 'twentieth.png', 'image/png');
+      assert.equal(twentieth.status, 201, JSON.stringify(twentieth.body));
+      const over = await u.upload('eve', pngN(2), 'over.png', 'image/png');
+      assert.equal(over.status, 429, 'the 21st unswept upload of one member');
+      assert.equal(over.body.error, 'too_many_unsent_files');
+      assert.ok(Number(over.headers.get('retry-after')) >= 1);
+      assert.equal((await u.upload('bob', pngN(3), 'bob.png', 'image/png')).status, 201, 'another member is not held up');
+      // Letting one go frees its place.
+      assert.equal((await u.raw(u.as('eve'), `/api/chat/attachments/${twentieth.body.id}`, { method: 'DELETE' })).status, 204);
+      assert.equal((await u.upload('eve', pngN(4), 'again.png', 'image/png')).status, 201);
+      // Past the orphan age, but not yet swept: the files are still on the disk, so they still count (the bound on disk stays 20).
+      const later = u.db();
+      try { later.prepare("UPDATE chat_attachments SET created_at = ? WHERE owner = 'eve'").run(new Date(Date.now() - 26 * 3_600_000).toISOString()); } finally { later.close(); }
+      const stillHeld = await u.upload('eve', pngN(5), 'fresh.png', 'image/png');
+      assert.equal(stillHeld.status, 429, 'expired but unswept rows still count');
+      assert.equal(stillHeld.body.error, 'too_many_unsent_files');
+      const dir = join(u.dataDir, 'chat-attachments');
+      const held = u.db();
+      try { assert.equal(held.prepare("SELECT count(*) n FROM chat_attachments WHERE owner = 'eve' AND message_seq IS NULL").get().n, 20, 'the rows (and their files) are still there until the sweep'); } finally { held.close(); }
+      // Once the sweep has taken them they no longer count.
+      const sweep = u.db();
+      try { chat.sweepChat(sweep, dir); } finally { sweep.close(); }
+      assert.equal((await u.upload('eve', pngN(6), 'after-sweep.png', 'image/png')).status, 201);
+    });
   });
 
   test('member GET: another member reads a file of a message they can see; the headers keep it from running', async () => {

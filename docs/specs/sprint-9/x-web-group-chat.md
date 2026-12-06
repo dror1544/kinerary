@@ -34,6 +34,10 @@ A trip's travellers reach the companion through Telegram or WhatsApp. The site's
 - **D7 Attachments.** "Same as in regular chat services, the same policy." Read here as: a
   file stays for as long as its message does, with no expiry of its own, and goes when the
   message or the trip is deleted. (The reading is the lead's; the words are Dror's.)
+  Before a message holds it, an upload waits for its message for a day (2026-12-05, after a phone
+  that was locked mid-send left seven uploaded photos with no message: the claim window went from
+  30 minutes to 24 hours, the orphan sweep from 1 hour to 25), and each photo is its own message
+  (AC-27d, AC-27e).
 - **D8 Reminders in the room.** Yes, in a later version: "when this will become an iOS app
   and notification will be supported it makes a lot of sense". Not in this version.
 
@@ -193,6 +197,52 @@ S7
 - AC-27 After delivery the attachment shows "read by the companion".
 - AC-27a An attachment is still served for as long as its message exists; no job removes it
   by age (D7).
+- AC-27b An upload no message holds yet (an "unclaimed" upload) can be claimed by its uploader for
+  24 hours (`ATTACHMENT_CLAIM_WINDOW_MS`) and is removed by the sweep after 25 hours
+  (`ATTACHMENT_ORPHAN_AGE_MS`): the sweep never takes an upload that can still be claimed. Until a
+  message holds it, the upload is its uploader's alone: not another member, not an organizer, not
+  the agent key, not the relay. A message that holds it is answered again with the stored row on a
+  retry (AC-9), whatever the file's age.
+- AC-27c What one member can leave unclaimed is bounded: 20 uploads (`UPLOAD_UNCLAIMED_MAX`),
+  counted whatever their age until the sweep takes them (an upload past 25 hours still counts
+  while it is on the disk, so what one member holds on the disk is at most 20 files of up to
+  25 MB at every moment); two uploads in flight per member and eight per site, and 20 uploads a minute,
+  are unchanged. The uploader lets go of one with `DELETE /api/chat/attachments/:id` (204; the same
+  404 for a file a message holds, another member's, a missing id or anything that is not an id),
+  which frees its place at once.
+- AC-27d **Each photo stands on its own.** A send of N files is N messages, not one that waits for
+  all N. Each is posted as soon as ITS upload is done, in the order the member picked them and
+  behind the message before it (one still going up holds the ones after it; one that failed does
+  not). The words go with the first photo that is posted (if the first fails, with the first that
+  is; a photo taken off passes them on; words with no photo behind them are an ordinary message).
+  Every message of a send has the same addressed setting, and the phone's location (D9) is taken
+  once per send, for the first message that is posted, and only for an addressed send. A photo
+  that fails shows "try again / remove" on its own row and holds nobody back. A "too many
+  messages" answer (30 a minute) is waited out for a photo message, not shown as a failure.
+- AC-27e **Photos that wait to be sent survive a reload or a killed app, and only what is needed:**
+  a photo not yet uploaded, or mid-upload, is kept on the device as its bytes (IndexedDB) until its
+  upload succeeds, and the bytes are dropped in the same write that records the upload; a photo
+  that is up and not yet posted is kept as its attachment id and what its message needs (the words
+  if not yet posted, addressed, order, nonce, time written), never its bytes. A record goes when
+  the server answers the POST, the photo is taken off, or the member signs out. When the chat
+  opens again (page load, dock mount, `visibilitychange` to visible, `pageshow`) the uploaded ids
+  are posted with their original nonces (a stored message is returned, never stored twice) and the
+  stored bytes are uploaded again from the first byte (the server has no chunked upload); the rows
+  reappear as "Resuming n photos…" / "ממשיך n תמונות…". Records are keyed by the site's address and
+  the signed-in member: another member on the same browser neither sees nor posts them (their
+  records are deleted when the chat opens). The menu's Sign out and a session that ends (any 401 from the
+  trip's API, whether or not the chat is on the page) delete the trip's records and seal them, so
+  nothing is written for the trip until the next sign-in; the Classic
+  site's sign-out does not, so another member's records are cleared the next time the chat opens
+  (a session that ends costs the photos still waiting: they are attached again). An id older than
+  23.5 hours with no bytes left, an id the server no longer holds, and a record nobody came back
+  for in 7 days are dropped with a visible note ("n photos could not be sent, please attach them
+  again"). Where storage is missing, refused or full, the chat works as it did before: in memory,
+  with no error shown, and one console line (`chat outbox: browser storage …`) saying that photos
+  waiting to be sent will not survive a reload.
+- AC-27f A page that comes back to the screen starts again what the system froze: an upload with no
+  progress for 15 seconds is stopped and started again, a request that died with the network is
+  tried again (a few times, then shown), a POST with no answer is asked again with the same nonce.
 
 S8
 
@@ -269,7 +319,8 @@ pending|delivered|answered|unanswered|expired|local, `change_seq`, `created_at`)
 
 **Member routes** (`authRequired`, agent refused): `GET /api/chat/changes`,
 `GET /api/chat/messages?before&limit`, `POST /api/chat/messages`,
-`POST /api/chat/attachments`, `GET /api/chat/attachments/:id`, `POST /api/chat/read`.
+`POST /api/chat/attachments`, `GET /api/chat/attachments/:id`, `DELETE /api/chat/attachments/:id`
+(an unclaimed upload, by its uploader only), `POST /api/chat/read`.
 
 **Wire event.** `platform` carries the primary platform stamp, as WhatsApp's does
 (`relay/whatsapp/poller.ts`, spec 625 AC-0); `chat_id` is the room's own binding;
