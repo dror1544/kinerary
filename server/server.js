@@ -583,7 +583,8 @@ try { db.exec('ALTER TABLE users ADD COLUMN removed_at TEXT'); } catch {}
 try { db.exec('ALTER TABLE users ADD COLUMN share_photo_location INTEGER'); } catch {}
 // When the person last signed in on this site (an ISO time), for the organizer dashboard's People list
 // (docs/specs/sprint-9/x-dashboard-people-and-status.md, P2). Additive: NULL until their next login after this release. Written by
-// controlPlaneAuth.recordLogin only, at most once an hour per person; never served to a user (getUser and the login responses drop it).
+// controlPlaneAuth.recordLogin (a login) and recordSeen (any verified request), at most once an hour per person, and by the boot backfill
+// (server/last-seen-backfill.js) only where it is NULL; never served to a user (getUser and the login responses drop it).
 try { db.exec('ALTER TABLE users ADD COLUMN last_login_at TEXT'); } catch {}
 try { db.exec(`CREATE TABLE IF NOT EXISTS phase_plan_items (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -948,6 +949,9 @@ function authRequired(req, res, next) {
     // #523: a SECONDARY organizer (added by the main organizer with a trip link) is an organizer of THIS trip only. The mark
     // exists only on a verified managed session whose binding is on file for this trip; it is read, never taken from a request.
     if (controlPlaneAuth.isSecondaryOrganizerPayload(payload)) req.user.secondaryOrganizer = true;
+    // A verified session of a person is "seen" (x-dashboard-people-and-status.md, Amendment 2026-12-06). Not reached by the agent key
+    // (returned above) or by a token that failed verification; never throws; at most one indexed read per request inside the hour.
+    controlPlaneAuth.recordSeen(payload.username);
     next();
   } catch {
     return res.status(401).json({ error: 'invalid_token' });
@@ -1208,6 +1212,7 @@ function organizerOrAgentRequired(req, res, next) {
   if (who.agent) { req.user = AGENT_USER; return next(); }
   if (!who.main && !who.secondary) return res.status(403).json({ error: 'organizer_only' });
   req.user = { username: who.username, ...(who.secondary && !who.main ? { secondaryOrganizer: true } : {}) };
+  controlPlaneAuth.recordSeen(who.username); // a second verify path (it never goes through authRequired): the same rule, after admission
   next();
 }
 function mainOrganizerOrAgentRequired(req, res, next) {
@@ -1216,6 +1221,7 @@ function mainOrganizerOrAgentRequired(req, res, next) {
   if (who.agent) { req.user = AGENT_USER; return next(); }
   if (!who.main) return res.status(403).json({ error: 'organizer_only' });
   req.user = { username: who.username };
+  controlPlaneAuth.recordSeen(who.username);
   next();
 }
 
@@ -1487,7 +1493,7 @@ require('./companion-conversation').registerCompanionConversation({ app, db, aut
 // The live group chat (members only; the agent key is refused inside). An organizer is whoever organizerSession() admits:
 // a configured main organizer, or a secondary one authRequired already marked from the same verified session payload.
 tripChat.registerRoutes(app, {
-  db, authRequired, featureOn, internal: controlPlaneAuth.internal,
+  db, authRequired, featureOn, internal: controlPlaneAuth.internal, recordSeen: controlPlaneAuth.recordSeen,
   attachmentsDir: path.join(DATA_DIR, 'chat-attachments'),
   onMessageFiles: (info) => savePhotosFromWebChat(info),
   // A picture in the chat goes to a viewer through the photo gate: a member who keeps places private is seen without them by anyone else.
@@ -6052,5 +6058,9 @@ if (SEED_RECONCILE_MODE === 'dry-run') {
     process.exit(0);
   });
 } else {
+  // People who were on the site before the last-seen column existed read "Hasn't logged in yet" until their next request: give them the
+  // time of the last thing they did here (server/last-seen-backfill.js). Only where NULL, so it is idempotent; never fails the boot.
+  // Before listening, so no request races it. A rehearsal on a copy (dry-run, above) writes nothing.
+  try { require('./last-seen-backfill').backfillLastSeen(db); } catch (error) { console.warn(`last_seen_backfill: skipped (${error?.code || error?.name || 'error'})`); }
   app.listen(PORT, HOST, () => console.log(`Trip server running on ${HOST || '*'}:${PORT}`));
 }

@@ -233,21 +233,38 @@ function createControlPlaneAuth({ app, db, tripDir, config, ready, jwtSecret }) 
 
   // One signed-in person's time, written at most once an hour. ONE conditional statement (no read-then-write), run only after a login
   // has succeeded, and wrapped so that a failed write (a locked database, a column that is not there) is logged and never fails the login.
-  // This is the only thing the trip site writes on a login.
+  // This is the only thing the trip site writes on a login. `recordSeen` below runs the same statement for any other verified request.
   const LOGIN_STAMP_THROTTLE_MS = 60 * 60 * 1000;
   let stampLogin;
-  let stampFailureLogged = false; // said once per process: a column that is not there would otherwise be one line per login
+  let readStamp;
+  let stampFailureLogged = false; // said once per process: a column that is not there would otherwise be one line per request
+  function stampFailed(error) {
+    if (stampFailureLogged) return;
+    stampFailureLogged = true;
+    console.warn(`control_plane.login_stamp_failed: ${error?.code || error?.name || 'error'} (requests still work; the People tile will show no login times)`);
+  }
   function recordLogin(username) {
     try {
       stampLogin = stampLogin || db.prepare('UPDATE users SET last_login_at = ? WHERE username = ? AND (last_login_at IS NULL OR last_login_at < ?)');
       const now = Date.now();
       stampLogin.run(new Date(now).toISOString(), username, new Date(now - LOGIN_STAMP_THROTTLE_MS).toISOString());
-    } catch (error) {
-      if (!stampFailureLogged) {
-        stampFailureLogged = true;
-        console.warn(`control_plane.login_stamp_failed: ${error?.code || error?.name || 'error'} (logins still work; the People tile will show no login times)`);
-      }
-    }
+    } catch (error) { stampFailed(error); }
+  }
+  // "Last seen": any request that carried a VERIFIED session of a person. A login form is only one way in: a token minted before this
+  // column existed (30 days) or a dashboard launch (12 hours) never calls login again (x-dashboard-people-and-status.md, Amendment
+  // 2026-12-06). The caller has verified the token (and, for a managed session, its binding); this takes a username and nothing from
+  // the request. The throttle is the conditional UPDATE above and nothing else: no in-memory skip, so a restart, or a time changed from
+  // outside, is always honoured. A plain read of the stored time comes first so a busy person's requests inside the hour never take the
+  // database's write lock. A name that is not a `users` row (the agent key's service account) stamps nothing. Never throws.
+  function recordSeen(username) {
+    try {
+      if (typeof username !== 'string' || !username) return;
+      readStamp = readStamp || db.prepare('SELECT last_login_at FROM users WHERE username = ?');
+      const row = readStamp.get(username);
+      if (!row) return;
+      if (typeof row.last_login_at === 'string' && row.last_login_at >= new Date(Date.now() - LOGIN_STAMP_THROTTLE_MS).toISOString()) return;
+    } catch (error) { stampFailed(error); return; }
+    recordLogin(username);
   }
 
   app.get('/api/internal/control-plane/participants/:username', internal, (req, res) => {
@@ -312,6 +329,6 @@ function createControlPlaneAuth({ app, db, tripDir, config, ready, jwtSecret }) 
     return Boolean(row && row.username === payload.username);
   }
   // `internal` is exported so a second module can mount a route behind the same gate (the plan-changes read, video Release 1C).
-  return { internal, recordLogin, validManagedPayload, dashboardUrlFor, dashboardUrlForOrganizer, isSecondaryOrganizerPayload, isSecondaryUsername };
+  return { internal, recordLogin, recordSeen, validManagedPayload, dashboardUrlFor, dashboardUrlForOrganizer, isSecondaryOrganizerPayload, isSecondaryUsername };
 }
 module.exports = { createControlPlaneAuth, safeDashboardUrl, safePortalOrigin };
