@@ -47,7 +47,7 @@ re-decide:
 | **Developer** | new | `developer` subagent, one worktree each, in the background | Sonnet 5 · high; Opus 5 when the brief is marked *design-heavy* (§7) | code and tests inside its owned paths, spawn `verifier`, ask the manager | commit, push, merge, deploy, touch paths outside its brief, edit plan/ledger/agents/hooks |
 | **Reviewer** | exists as `/code-review` + `boundary-reviewer` | run by the manager against the developer's worktree, fresh context | Opus 5 · high | read, report | fix |
 | **Integrator** | half exists (`pr-steward`, `sprint-scribe`) | `integrator` subagent | Sonnet 5 · high; an Opus 5 consult for the same-intent check and conflict resolution | order the merge queue, `merge-tree`, resolve conflicts on a throwaway branch, verify the merged tree, prepare carry-forward | merge, push, close issues, record approval, promote a release |
-| **Regression planner** | exists | as today: CI on PR open; locally before a risk-class merge, including a risk-class merge to `main` | Opus 5 (CI already pins it) · high | assess, cost, plan | deploy, approve, edit the plan doc |
+| **Regression planner** | exists | before a deploy, over the change set going out (decision 13); in CI only on the `regression-assessment` label | Opus 5 (CI already pins it) · high | assess, cost, plan | deploy, approve, edit the plan doc |
 | `verifier` | exists | spawned by developer and integrator | Sonnet 5 · medium | run the suites, paste real output | edit |
 | `sprint-scribe`, `run-capture` | exist | once a day, for the merges since the last run / after every live run | Sonnet 5 · high | mark plan and ledger, route rows | invent an owner, record approval |
 | `pr-steward` | exists | once a day; sprint end | Sonnet 5 · medium | sweep branches and PRs (doc drift is `doc-keeper`'s since 2026-09-20) | delete an unmerged branch |
@@ -300,12 +300,12 @@ Runs when the manager says a PR is ready, and at sprint end.
    suite red or missing, spawn `verifier` on the merged tree. A migration added
    by the PR makes `migrations.test.ts` fail until its list is updated — the
    planner already says so; the integrator checks that the PR updated it.
-6. **Re-run `regression-planner` (branch mode) on the merged result** when the
-   merge changes the risk class — a migration, `shared/`, the sanitizer, an
-   authenticated route, or relay behaviour. A site-only, test-only, tooling or
-   docs PR needs no plan: the handover says `not needed (<why>)`. Since
-   2026-11-14 the same test decides the plan before a merge to `main`
-   (decision 12): no risk-class change, no plan and no manual test.
+6. **Name the risk class; the plan waits for the release** (decision 13,
+   2026-12-06). A merge carrying a migration, `shared/`, the sanitizer, an
+   authenticated route or relay behaviour is handed over as
+   `at release — risk-class (<paths>)`; anything else as `at release`.
+   `regression-planner` runs once before the deploy, over the whole change
+   set.
 7. **Carry forward.** Unresolved review items from the PR are written into the
    integration PR's "Carried-forward open items" section, grouped under the PR
    number, deliberate-decision rows marked as such (memory
@@ -318,11 +318,9 @@ Runs when the manager says a PR is ready, and at sprint end.
    day for the merges since the last run, and at sprint end, not per merge
    (2026-09-26).
 
-**Before a merge to `main`:** the same procedure for the leading branch →
-`main`, plus `regression-planner` when the change set carries a risk-class
-change (decision 12, 2026-11-14), plus the deploy hook's plan note (it greps
-`docs/test-reports/` for the exact HEAD — so the plan is written *after* the
-final commit, or it names an earlier commit and says so).
+**Before a merge to `main`:** the same procedure. The regression plan is not
+made here since decision 13; it is made before the deploy, and the deploy
+hook's plan note shows whether one exists for the exact HEAD going out.
 
 **Respects the lock.** Sprint 6 is locked as of 2026-09-20 (`.project/sprint.json`,
 `locks.sprint`); while it is, the integrator neither assesses nor prepares the
@@ -344,9 +342,11 @@ started. Not from a memory file, not from a person.
 
 ### 3.5 Regression planner — unchanged
 
-Three seats in the flow: CI on PR open (no fleet access, says so); locally,
-triggered by the integrator, when a merge changes the risk class; and before a
-merge to `main` or a VM upgrade that carries a risk-class change (decision 12). Its plan file is what the deploy hook reads back to Dror.
+One seat in the flow since decision 13 (2026-12-06): before a deploy (a VM
+release, a trip rollout), locally, over the whole change set going out. Its
+plan file is what the deploy hook reads back to Dror. In CI it runs only when
+someone applies the `regression-assessment` label; per PR, CI only labels a
+`risk-class` PR, with no model.
 Model stays Opus 5 — the CI workflow already pins `claude-opus-5`.
 
 ### 3.6 Doc keeper — `.claude/agents/doc-keeper.md`
@@ -795,6 +795,20 @@ Principles behind the table:
     PR targets `main`, and the integrator prepares that one merge. §4's
     diagram still draws the integration branch between the PR and `main`;
     read it with that hop removed.
+
+13. **The regression assessment moves from every PR to before the deploy
+    (2026-12-06).** The CI assessment ran on every PR, and on PRs carrying the
+    rebuilt `site/modern` bundle it regularly hit its 40-turn limit with no
+    verdict (#814): tokens spent, a red check, nothing learned. Most PRs are
+    site or tooling changes it would call "not needed", and what reaches a
+    trip is the whole change set of a release, where changes can combine.
+    Dror: run it before deployment, not per PR, to speed up development and
+    cut token use. Now: CI labels a PR `risk-class` with a path list and no
+    model (`scripts/risk-class-paths.sh`); the model runs in CI only on the
+    `regression-assessment` label; `regression-planner` runs once before a
+    deploy over everything going out, and the owner's manual test, when its
+    plan asks for one, comes before that deploy. Implemented in CLAUDE.md
+    ("MVP phase", "Faster delivery"), the workflow and the integrator.
 
 ---
 

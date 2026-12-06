@@ -1,5 +1,14 @@
-# Regression assessment — posts a deployment-risk assessment when a PR or an
-# issue is opened.
+# Regression assessment — posts a deployment-risk assessment on a PR or an
+# issue when a maintainer applies the `regression-assessment` label.
+#
+# WHEN (owner's decision, 2026-12-06): the model no longer runs on every PR.
+# The assessment that counts is the one made before a deploy, over the whole
+# change set going out, locally where the live fleet can be read
+# (`/regression-plan`; the deploy hook shows whether one exists for that
+# HEAD). Per PR, a model-free job (`risk-class`) runs
+# scripts/risk-class-paths.sh and labels a PR `risk-class` when it carries a
+# migration, an auth or boundary path, or relay behaviour, so the release
+# knows where to look. The model runs here only on the label, as an opt-in.
 #
 # It runs the `regression-planner` agent (.claude/agents/regression-planner.md),
 # which is the single source of truth for what the assessment contains. This
@@ -19,13 +28,9 @@
 # 3. `pull_request`, never `pull_request_target`. A fork PR therefore gets no
 #    secrets — the job skips rather than running untrusted code with a key.
 #
-# WHO IT RUNS FOR. On a PUBLIC repo anyone can open an issue, so an issue is
-# only assessed automatically when its author has write access; for anyone else
-# a maintainer applies the `regression-assessment` label, which is the opt-in.
-# On a PRIVATE repo everyone who can open an issue already has access, so every
-# opened issue is assessed. The gate reads `github.event.repository.private`
-# and does the right thing either way — flipping the repo's visibility needs no
-# edit here.
+# WHO IT RUNS FOR. Only someone who can apply a label (triage access or
+# better) can start the model, on a PR or an issue, so a stranger's issue on
+# this public repo never spends a model run by itself.
 #
 # Note what does NOT change when the repo goes private: issue bodies are still
 # untrusted text. The fleet monitor files issues containing words typed by
@@ -37,25 +42,15 @@
 # The agent's "live-fleet exposure" step is therefore not performed here and the
 # comment says so. That half is still owed locally before a deploy.
 #
-# An `opened`/`ready_for_review` PR is ALSO skipped, before the Opus step runs
-# at all, when scripts/regression-assessment-scope.sh says every changed path
-# is documentation, tests or stylesheets. That list is positive and short —
-# it grows only by a recorded decision, not by habit — and fails toward
-# assessing on anything it cannot read or does not recognise. A `labeled`
-# event with the `regression-assessment` label always assesses regardless;
-# that label is the manual override this filter cannot see past.
-
 name: Regression assessment
 
 on:
   pull_request:
-    # `synchronize` = a push to an open PR. It does NOT re-assess everything —
-    # a later step drops out unless the push changed something that moves the
-    # risk class (a migration, shared schema, the sanitizer). Re-posting a full
-    # assessment on every push is how a bot gets muted.
+    # opened/ready_for_review/synchronize feed only the model-free
+    # `risk-class` job; `labeled` with our label is what runs the model.
     types: [opened, ready_for_review, labeled, synchronize]
   issues:
-    types: [opened, labeled]
+    types: [labeled]
 
 # Least privilege. `contents: read` is enough — the agent analyses, it never
 # pushes. The two `write` scopes exist only for the final comment step.
@@ -65,30 +60,67 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: regression-assessment-${{ github.event.pull_request.number || github.event.issue.number }}
+  # The label job and the model job get separate groups, so a push to the PR
+  # never cancels an assessment someone asked for.
+  group: regression-assessment-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.event.action == 'labeled' && 'assess' || 'risk' }}
   cancel-in-progress: true
 
 jobs:
+  # No model, no secret, no checkout of the PR's code: the file list comes
+  # from the API and is matched against a path list taken from the BASE
+  # branch (the default checkout of a pull_request event would be the PR's
+  # merge ref, whose copy of the script a PR could rewrite).
+  risk-class:
+    name: Risk class
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.action != 'labeled'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: scripts/risk-class-paths.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Label a risk-class PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          files="$(gh pr diff "$NUMBER" --repo "$REPO" --name-only)"
+          if hits="$(printf '%s\n' "$files" | scripts/risk-class-paths.sh)"; then
+            echo "risk-class paths:"; printf '%s\n' "$hits"
+            gh label create risk-class --repo "$REPO" --color B60205 \
+              --description "Carries a migration, auth/boundary path or relay change: look hard at the release" 2>/dev/null || true
+            gh pr edit "$NUMBER" --repo "$REPO" --add-label risk-class
+            {
+              echo "### Risk class"
+              echo "This PR carries a risk-class change. The release that ships it needs a regression plan before the deploy."
+              echo '```'; printf '%s\n' "$hits"; echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "no risk-class path in this PR"
+          fi
+
   assess:
     name: Assess deployment risk
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
-    # A label event only counts when it is OUR label — otherwise every
-    # `bug`/`enhancement` tag would re-run this.
+    # Only OUR label starts the model (owner's decision, 2026-12-06); every
+    # other event and label leaves it alone.
     if: >-
-      (github.event_name == 'pull_request'
-        && github.event.pull_request.head.repo.full_name == github.repository
-        && github.event.pull_request.draft == false
-        && (github.event.action != 'labeled' || github.event.label.name == 'regression-assessment'))
-      ||
-      (github.event_name == 'issues'
-        && (github.event.action == 'labeled'
-            && github.event.label.name == 'regression-assessment'
-            || github.event.action == 'opened'
-               && (github.event.repository.private
-                   || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
-                               github.event.issue.author_association))))
+      github.event.action == 'labeled'
+      && github.event.label.name == 'regression-assessment'
+      && (github.event_name == 'issues'
+          || (github.event_name == 'pull_request'
+              && github.event.pull_request.head.repo.full_name == github.repository
+              && github.event.pull_request.draft == false))
 
     steps:
       # ── Is this thing even configured? ────────────────────────────────────
@@ -139,8 +171,6 @@ jobs:
           ACTION: ${{ github.event.action }}
           NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
-          BEFORE: ${{ github.event.before }}
-          AFTER: ${{ github.event.after }}
         run: |
           set -euo pipefail
           mkdir -p .assessment-context
@@ -148,58 +178,9 @@ jobs:
           echo "$ACTION" > .assessment-context/event-action
           echo "$NUMBER" > .assessment-context/number
 
-          # ── Is this push worth a fresh assessment? ────────────────────────
-          #
-          # Only on `synchronize`, and only when the push moved the risk class:
-          # a migration (one-way against live rows), shared schema (where an
-          # unknown value must fail safe), or the sanitizer (the blanket rule).
-          # Everything else on an open PR is already covered by the assessment
-          # posted when it opened.
-          #
-          # Fails OPEN: if the range cannot be diffed, assess rather than skip.
-          # A missed assessment is silent; a redundant one is merely noise.
+          # Always true since the label became the only trigger
+          # (2026-12-06); kept as the guard the later steps read.
           RELEVANT=true
-          if [ "$EVENT" = "pull_request" ] && [ "$ACTION" = "synchronize" ]; then
-            git fetch --no-tags --quiet origin "$BEFORE" "$AFTER" 2>/dev/null || true
-            if CHANGED=$(git diff --name-only "$BEFORE" "$AFTER" 2>/dev/null); then
-              if printf '%s\n' "$CHANGED" | grep -Eq \
-                   '^(control-plane/db/migrations/|shared/|server/server\.js)'; then
-                echo "risk-relevant paths in this push:"
-                printf '%s\n' "$CHANGED" | grep -E '^(control-plane/db/migrations/|shared/|server/server\.js)'
-              else
-                RELEVANT=false
-                echo "::notice title=Assessment skipped::\
-          This push changed no migration, no shared schema and not the sanitizer. \
-          The assessment posted when the PR opened still stands."
-              fi
-            else
-              echo "could not diff $BEFORE..$AFTER — assessing anyway"
-            fi
-          fi
-
-          # ── Is this PR entirely docs, tests or stylesheets? ───────────────
-          #
-          # Only on `opened`/`ready_for_review` — never `labeled` (that is the
-          # `regression-assessment` label, the manual override, and it must
-          # always assess) and never `synchronize` (handled above already).
-          # scripts/regression-assessment-scope.sh holds the positive safe
-          # list; this step only calls it. Fails OPEN: if the file list
-          # cannot be fetched, or is empty, or the scope script itself is
-          # unhappy, assess rather than skip.
-          if [ "$EVENT" = "pull_request" ] \
-               && { [ "$ACTION" = "opened" ] || [ "$ACTION" = "ready_for_review" ]; }; then
-            if SCOPE_FILES=$(gh pr diff "$NUMBER" --name-only 2>/dev/null) && [ -n "$SCOPE_FILES" ]; then
-              if printf '%s\n' "$SCOPE_FILES" | scripts/regression-assessment-scope.sh; then
-                RELEVANT=false
-                echo "::notice title=Assessment skipped::Every changed path is documentation, tests or stylesheets (scripts/regression-assessment-scope.sh). Apply the regression-assessment label to assess anyway."
-              else
-                echo "not every changed path is safe to skip — assessing"
-              fi
-            else
-              echo "could not list changed files for #$NUMBER — assessing anyway"
-            fi
-          fi
-
           echo "relevant=$RELEVANT" >> "$GITHUB_OUTPUT"
           [ "$RELEVANT" = "true" ] || exit 0
 
@@ -275,12 +256,8 @@ jobs:
             `.assessment-context/`:
 
               - `event-kind`      — either `pull_request` or `issues`
-              - `event-action`    — `opened`, `ready_for_review`, `labeled`, or
-                                    `synchronize`. On `synchronize` an
-                                    assessment was already posted when the PR
-                                    opened and something risk-relevant has since
-                                    been pushed: say what *changed* about the
-                                    risk, and open with that.
+              - `event-action`    — always `labeled`: a maintainer asked
+                                    for this assessment by hand
               - `number`          — the PR or issue number
               - `pull-request.json` / `issue.json` — its metadata and body
               - `changed-files.txt`, `diff.patch` — the change, on a PR only

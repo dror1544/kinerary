@@ -286,7 +286,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m unittest -v tests.scripts.test_regression_assessment_workflow tests.scripts.test_regression_assessment_scope
+      - run: python -m unittest -v tests.scripts.test_regression_assessment_workflow tests.scripts.test_regression_assessment_scope tests.scripts.test_risk_class_paths
       # The trip-container forced command is a boundary that can run containers on the host (vm-container spec,
       # AC-4/AC-5). As an ordinary user, with a fake docker and a fake mount behind a test-owned configuration;
       # no service, no real docker call. Its production branch (root) runs in the next job.

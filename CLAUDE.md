@@ -139,9 +139,12 @@ the first two ask (rules 1 and 2), the last is refused.
 regression plan before a release that carries a risk-class change, and every
 merge to `main` and deploy. What is narrower since 2026-09-26:
 
-- the per-PR regression plan is for PRs that add a migration, touch auth or a
-  boundary path, or change relay behaviour; a site-only, test-only, tooling or
-  docs PR is recorded as "assessment: not needed (why)";
+- the regression assessment runs **before a deploy, not per PR** (owner's
+  decision, 2026-12-06): one `regression-planner` run over the whole change set
+  going out, made locally so it reads the live fleet, filed in
+  `$KINERARY_NOTES_DIR/regression-plans/`. Per PR, CI only labels a PR
+  `risk-class` (`scripts/risk-class-paths.sh`, no model); the model runs in CI
+  only when someone applies the `regression-assessment` label;
 - green CI on the PR's merge ref stands in for the integrator's local
   merged-tree verifier when the merge is clean, no file is touched by both
   sides and no security path is involved (`model-runner.ts`, `server/server.js`,
@@ -174,11 +177,12 @@ is briefed):
 
 **Rules that changed:**
 
-- **A regression plan, and the owner's manual test, before a merge to `main`
-  are for a change set that carries a risk-class change**: a migration, an auth
-  or boundary path, or relay behaviour. For any other change set, green CI on
-  the merge ref and the last green nightly are the evidence, and the PR records
-  "assessment: not needed (why)". The merge to `main` itself still asks.
+- **A regression plan, and the owner's manual test when the plan asks for
+  one, come before the deploy of a change set that carries a risk-class
+  change**: a migration, an auth or boundary path, or relay behaviour (PRs
+  labelled `risk-class`). Since 2026-12-06 they are made once per release, over
+  everything going out, not per PR or per merge. A merge to `main` needs green
+  CI on the merge ref and the last green nightly; the merge itself still asks.
 - **A deploy is approved per rollout, not per step.** One approval names the
   commit, the trips and the steps, and covers exactly those. A step that fails
   stops the rollout; anything outside the named set asks again.
@@ -557,10 +561,12 @@ issue queue: `docs/agent-team-plan.md`.
   (preflight B9). Never edit a `.toml` by hand.
 - **`sprint-scribe` and `run-capture` never record human approval and never
   guess which sprint owns an item.**
-- **`regression-planner` is the single source of truth for the CI assessment**
-  (`.github/workflows/regression-assessment.yml`): change the analysis in the
-  agent file, not the workflow. Locally, `/regression-plan` reads the live
-  fleet; plans go to `$KINERARY_NOTES_DIR/regression-plans/`.
+- **`regression-planner` is the single source of truth for the assessment**:
+  change the analysis in the agent file, not the workflow. It runs before a
+  deploy, locally, where `/regression-plan` reads the live fleet; plans go to
+  `$KINERARY_NOTES_DIR/regression-plans/`. In CI
+  (`.github/workflows/regression-assessment.yml`) it runs only on the
+  `regression-assessment` label.
 
 **Invariants in this tooling that look incidental and are not** (each is
 explained in `docs/agents-and-run-tooling.md`; read it before touching one):
@@ -568,8 +574,9 @@ explained in `docs/agents-and-run-tooling.md`; read it before touching one):
 - **The regression-assessment workflow, because this repo is public:** the
   model never gets a GitHub token and runs with `Read,Grep,Glob,Write` only (no
   shell, no MCP); the trigger is `pull_request`, never `pull_request_target`;
-  an issue is assessed automatically only for OWNER/MEMBER/COLLABORATOR. CI has
-  no production access, on purpose.
+  the model starts only on the `regression-assessment` label, which only a
+  maintainer can apply, so a stranger's issue never spends a run. CI has no
+  production access, on purpose.
 - **The fleet monitor reads through a read-only MCP** (`fleet-mcp.mjs`) and
   files issues through a second server (`issue-mcp.mjs`) that only creates
   issues, never falls back to the `gh` CLI's login, and requires a
