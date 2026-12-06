@@ -367,6 +367,8 @@ Write the tests first, from the ACs.
   for the next one. Nothing else about it changes: photos keep saving as guest photos; nothing already stored is rewritten.
 - **Undo:** the switch off stops every prompt at once; Release (or the link list's delete) undoes a claim; nothing needs a database
   rollback (the migration is compatible).
+  **A SITE rollback is the exception:** Release every claim first (or switch off and Release), because the previous site would show the
+  claimant their own id in its login responses (G9).
 - **People spec dependency:** its AC-P10 holds as written once rows exist.
 
 ## Implementation resolutions (2026-12-06)
@@ -450,6 +452,21 @@ unchanged; where it says otherwise, this section is what was built.
     (`telegram_identity_prompts_open_user_idx`, `WHERE state = 'open'`) that is empty while the feature is off, so nothing else runs.
   - The lazy clean-up also purges `expired` and `declined` prompts older than 30 days once their quiet period is over; `used` rows (the
     organizer's list reads a person's name from them) and `blocked` rows (a Release) are kept.
+- **G9: residuals found by the boundary review of #831, and what they mean for operations.**
+  - *Promoted after claiming (fixed).* The site's `DELETE …/telegram` clears `telegram_claim_id` for **any** traveller, an organizer included,
+    only if it still equals the id sent, and never writes `telegram_id`; `PUT` still refuses an organizer. Release reports "released" only
+    when the site answers cleared or "not held" (or has no such route); a refusal, an outage or anything else is a 502 `SITE_UNREACHABLE`
+    that changes nothing.
+  - *Rolling the SITE back (known).* An older site release does not know `telegram_claim_id`: its login and `/api/auth/me` answers spread the
+    whole `users` row, so while any claim exists they would show the claimant their own numeric Telegram id. No sign-in follows (the old site
+    reads only `telegram_id` too). **Release every claim, or switch the feature off and Release them, before rolling a site back.**
+  - *A trip re-provision (known, consistency only).* Regenerating `trip.config.json` drops `participants[].telegram_claim_id` while the
+    control-plane link stays, so the two stores disagree: photos go back to "a guest" for that person until the claim is released and made
+    again. Nothing is exposed.
+  - *"Someone the trip knows" (by design).* A self-claim makes the claimant a participant for the relay's own checks in
+    `relay/trip-moments.ts` (`person()`): saving group photos on request, a Save tap, whose words may be quoted. That lasts until Release.
+    It is the point of the feature (D2, "their photos and messages are attributed to that named person"); the organizer is told of every
+    claim and Release is the control (D6).
 - **G6: AC-16's "404 for a Telegram-scoped session".** Built as the portal already does for every `account` route: the scoped session is
   refused **403** `ACCOUNT_SIGN_IN_REQUIRED` before the handler (default deny, `portal-scope.ts`); every other refusal is the one 404.
 

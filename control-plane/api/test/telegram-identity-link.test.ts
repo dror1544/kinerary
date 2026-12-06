@@ -940,6 +940,20 @@ describe("telegram identity link", { skip: SKIP }, () => {
     const [foreign] = await listSelfLinks(pool, other.tripId);
     assert.deepEqual(await releaseSelfLink(pool, { site: w.site }, { tripId: w.tripId, linkId: foreign!.id }), { ok: false, reason: "NOT_FOUND" });
     assert.equal((await links(other.tripId)).length, 1);
+    // a site that REFUSES the clear, or answers anything else: not released, nothing changes (R1)
+    const w4 = await world();
+    const u4 = nextId();
+    const q4 = await asked(w4, u4);
+    await w4.link.handle(tapUpdate(u4, buttonFor(q4, "Lee").data!));
+    await w4.link.settled();
+    const [kept] = await listSelfLinks(pool, w4.tripId);
+    for (const answer of [{ kind: "refused" }, { kind: "taken" }, { kind: "feature_off" }, { kind: "unreachable", reason: "HTTP_502" }] as const) {
+      const refusing = { ...w4.site, clearTelegramId: async () => answer } as unknown as IdentitySite;
+      assert.deepEqual(await releaseSelfLink(pool, { site: refusing }, { tripId: w4.tripId, linkId: kept!.id }), { ok: false, reason: "SITE_UNREACHABLE" }, JSON.stringify(answer));
+    }
+    assert.equal((await links(w4.tripId)).length, 1, "a refused Release deleted nothing");
+    assert.equal((await pool.query("SELECT 1 FROM control_plane.telegram_identity_prompts WHERE trip_id = $1 AND state = 'blocked'", [w4.tripId])).rowCount, 0, "and blocked nobody");
+    assert.equal(w4.site.idOf("lee"), u4);
     // a site that is down: nothing changes, and a retry works
     w.site.clearFails = true;
     const w3 = await world();

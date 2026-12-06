@@ -242,20 +242,23 @@ test('D9: a traveller with a login id cannot be claimed (already_linked) and a c
   assert.equal((await roster()).find((p) => p.username === 'frank').telegramLinked, true, 'a login id still counts as linked');
 });
 
-test('F5: DELETE refuses an organizer, the owner and a secondary organizer, as PUT does, and touches nothing of theirs', async () => {
+test('R1/F5: DELETE never clears an organizer\'s or anyone\'s LOGIN id: it clears a claim only, and for an organizer with no claim it is a harmless "not held"', async () => {
   const res = await del('alice', '700001');
-  assert.equal(res.status, 403);
-  assert.deepEqual(await res.json(), { error: 'organizer_not_claimable' });
-  console.log(`EVIDENCE DELETE organizer: HTTP ${res.status} body=${JSON.stringify({ error: 'organizer_not_claimable' })}`);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true, cleared: false });
+  console.log(`EVIDENCE DELETE organizer's login id: HTTP ${res.status} body={"ok":true,"cleared":false}`);
   assert.equal(loginIdOf('alice'), '700001', 'the organizer\'s own login id is untouched');
   assert.equal(configLoginIdOf('alice'), '700001');
+  assert.equal((await del('frank', '700002')).status, 200);
+  assert.equal(loginIdOf('frank'), '700002', 'nor a hand-bound member\'s');
   const exchange = await fetch(`http://localhost:${port}${BASE}/session`, {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': EXCHANGE_KEY },
     body: JSON.stringify({ tripId: TRIP_ID, userId: 'user_secondary002', runtimeUsername: null, role: 'organizer' }),
   });
   assert.equal(exchange.status, 200);
   const hidden = withDb((db) => db.prepare("SELECT username FROM users WHERE username LIKE 'org-%' ORDER BY rowid DESC").get().username);
-  assert.equal((await del(hidden, '700001')).status, 403, 'a secondary organizer');
+  assert.deepEqual(await (await del(hidden, '700001')).json(), { ok: true, cleared: false }, 'a secondary organizer: nothing to clear, nothing touched');
+  assert.equal(loginIdOf('alice'), '700001');
   // an ordinary member's claim is still clearable
   assert.equal((await del('dave', '700123')).status, 200);
   assert.equal((await put('dave', '700123')).status, 200);
@@ -346,4 +349,28 @@ test('EVIDENCE: the request/response pairs of the three routes, as the booted si
   await show('DELETE with the held id', await del('carol', '700888'));
   addPhoto('ev1', '_guest');
   await show('credit a guest photo', await credit({ username: 'carol', photoIds: ['ev1', 'nope'] }));
+});
+
+// R1: a traveller claimed and then made an organizer must still be releasable, or the claim is stranded on them.
+test('R1: a claimed traveller promoted to organizer AFTER the claim: Release (DELETE) still clears the claim, in the database and the config, and PUT still refuses them', async () => {
+  assert.equal((await put('carol', '700444')).status, 200);
+  assert.equal(idOf('carol'), '700444');
+  await stopTestServerKeepData();
+  const file = join(testTripDir(), 'trip.config.json');
+  const config = JSON.parse(readFileSync(file, 'utf8'));
+  config.agent.organizers = [...new Set([...(config.agent.organizers || [config.agent.organizer]), 'carol'])];
+  writeFileSync(file, JSON.stringify(config, null, 2));
+  await boot({ telegram_identity_link: true, chat_photos_to_album: true }, true);
+  assert.equal(idOf('carol'), '700444', 'the claim survived the restart and the promotion');
+  assert.equal((await roster()).find((p) => p.username === 'carol').role, 'organizer');
+  assert.equal((await put('carol', '700445')).status, 403, 'an organizer still cannot be claimed');
+  assert.equal(loginIdOf('carol'), null);
+  const stale = await del('carol', '700999');
+  assert.deepEqual(await stale.json(), { ok: true, cleared: false }, 'clear-only-if-equal holds for an organizer too');
+  assert.equal(idOf('carol'), '700444');
+  const released = await del('carol', '700444');
+  console.log(`EVIDENCE DELETE promoted organizer's claim: HTTP ${released.status} body=${JSON.stringify({ ok: true, cleared: true })}`);
+  assert.deepEqual(await released.json(), { ok: true, cleared: true });
+  assert.equal(idOf('carol'), null);
+  assert.equal(configIdOf('carol'), null);
 });

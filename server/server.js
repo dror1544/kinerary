@@ -2395,8 +2395,8 @@ app.put('/api/internal/control-plane/participants/:username/telegram', controlPl
   }
   res.json({ ok: true });
 });
-// Clears the CLAIM only, and only if it still equals the id sent. A login id (`telegram_id`) is never touched here, so a Release can
-// never undo an organizer's own binding.
+// Clears the CLAIM only, and only if it still equals the id sent, for any traveller (a claimed traveller promoted to organizer since
+// included). A login id (`telegram_id`) is never touched here, so a Release can never undo an organizer's own binding.
 app.delete('/api/internal/control-plane/participants/:username/telegram', controlPlaneAuth.internal, (req, res) => {
   const uname = String(req.params.username);
   const tgId = req.body && req.body.telegramId;
@@ -2405,10 +2405,9 @@ app.delete('/api/internal/control-plane/participants/:username/telegram', contro
   const participant = (TRIP_CONFIG.participants || []).find((p) => p.username === uname);
   const user = db.prepare('SELECT username FROM users WHERE username = ?').get(uname);
   if (!participant && !user) return res.status(404).json({ error: 'user_not_found' });
-  // As PUT: an organizer, an owner or a secondary organizer is never a claimant, so there is nothing here to clear for them.
-  if (normalizeOrganizers(TRIP_CONFIG.agent).includes(uname) || controlPlaneAuth.isSecondaryUsername(uname)) {
-    return res.status(403).json({ error: 'organizer_not_claimable' });
-  }
+  // NO organizer refusal here, unlike PUT: a traveller who was claimed and then made an organizer must still be releasable, or the claim
+  // would be stranded on them. What protects an organizer is that this clears `telegram_claim_id` and nothing else: their login
+  // `telegram_id` is never written by this route, whoever the target is, and the id must still equal the claim.
   const cleared = db.prepare('UPDATE users SET telegram_claim_id = NULL WHERE username = ? AND telegram_claim_id = ?').run(uname, tgId).changes;
   if (participant && String(participant.telegram_claim_id || '') === tgId) {
     delete participant.telegram_claim_id;

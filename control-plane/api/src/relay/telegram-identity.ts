@@ -340,9 +340,10 @@ export async function releaseSelfLink(
   const link = found.rows[0];
   if (!link) return { ok: false, reason: "NOT_FOUND" };
   const cleared = await deps.site.clearTelegramId(input.tripId, link.participant_username, link.telegram_user_id).catch(() => ({ kind: "unreachable" as const, reason: "THROWN" }));
-  // 404 is an older site that never held a claim: nothing to clear there. A refusal is a traveller the site now treats as an organizer:
-  // the link must still be releasable. Anything else we cannot tell is a failure to retry.
-  if (cleared.kind !== "ok" && cleared.kind !== "unavailable" && cleared.kind !== "refused") return { ok: false, reason: "SITE_UNREACHABLE" };
+  // Released only when the site says the claim is cleared or was not held (`ok`), or has no such route (404: an older site never held one).
+  // A refusal, an outage, a redirect, anything else: NOT released, and nothing here changes, so the organizer is told and can try again
+  // (the site's DELETE clears a claim for any traveller, an organizer included, so a refusal is not an expected answer).
+  if (cleared.kind !== "ok" && cleared.kind !== "unavailable") return { ok: false, reason: "SITE_UNREACHABLE" };
   const client = await db.connect();
   try {
     await client.query("BEGIN");
