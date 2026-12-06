@@ -83,7 +83,7 @@ function sha256hex(input: string): string {
   return createHash("sha256").update(input).digest("hex");
 }
 
-function sessionTokenDigest(token: string): string {
+export function sessionTokenDigest(token: string): string {
   return `sha256:${sha256hex(token)}`;
 }
 

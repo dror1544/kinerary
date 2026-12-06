@@ -85,6 +85,13 @@ head -c 65537 > "$HANDOFF"
 # `companion_gateway_action`, one profile name, a verb from the closed set
 # start|stop, and optionally the trip slug whose bridge to check first.
 #
+# Since 2026-12-05 (owner dashboard slice S2b) one more READ-ONLY request:
+# `companion_usage_read`, a list of profile NAMES and a `since_epoch`. It answers
+# with each profile's Hermes token COUNTERS (numbers, a model id, a provider id)
+# and nothing a person wrote: the one table it opens is `session_model_usage`, in
+# `state.db` opened read-only, with a hash made here in place of the session id.
+# See write_usage_probe below.
+#
 # Since 2026-11-16 (#568 slice R2) one more: `companion_profile_rerender`, which
 # brings an EXISTING companion's SOUL.md and skills to the release a rollout is
 # bringing its trip to. It carries a profile name, a mode (check|apply), whether
@@ -108,8 +115,18 @@ if not isinstance(d, dict):
 kind = d.get("record_type") or "trip_assistant_profile_input"
 if kind not in ("trip_assistant_profile_input", "trip_mcp_bridge_request", "trip_mcp_bridge_probe",
                 "companion_gateway_status", "companion_gateway_backfill", "companion_gateway_action",
-                "companion_profile_rerender"):
+                "companion_profile_rerender", "companion_usage_read"):
     print(f"refusing unknown request type: {kind!r}", file=sys.stderr); raise SystemExit(2)
+if kind == "companion_usage_read":
+    # Profile NAMES and one integer, nothing else (owner dashboard S2b). Same name pattern as every other request, because the probe
+    # below turns each name into a directory under ~/.hermes/profiles.
+    names = d.get("profiles")
+    since = d.get("since_epoch")
+    if (not isinstance(names, list) or not 1 <= len(names) <= 200 or len(set(map(str, names))) != len(names)
+            or not all(isinstance(n, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{1,62}", n) for n in names)
+            or type(since) is not int or not 0 <= since <= 4102444800):
+        print("refusing an unsafe usage read request", file=sys.stderr); raise SystemExit(2)
+    print(f"{kind}\t\t\t"); raise SystemExit(0)
 if kind in ("companion_gateway_status", "companion_gateway_backfill"):
     # A list of profile NAMES and nothing else (issue 349). Each one is checked
     # with the same pattern as every other name that reaches this host, because
@@ -470,6 +487,153 @@ mark_managed() {
 if [ "$REQUEST_KIND" = "companion_gateway_status" ]; then
   write_gateway_probe
   /usr/bin/python3 "$WORK/gateway_probe.py" status "$HANDOFF" "$HOME/.hermes/profiles" || die "gateway status failed"
+  exit 0
+fi
+
+# ── Companion token usage (owner dashboard slice S2b) ─────────────────────────
+#
+# READ-ONLY and NUMBERS-ONLY. A companion's Hermes keeps, per profile, a SQLite `state.db` that also holds every message the family
+# wrote. This request opens exactly one table of it, `session_model_usage` (cumulative counters per session, model, provider and
+# task), through a read-only connection (`mode=ro`, `PRAGMA query_only`), and selects only: the session id (HASHED here, together
+# with the profile and the series, so the id never leaves this host), the model and provider ids (each kept only if it has the shape
+# of an identifier, else `-`), and integer counters. It never touches `messages`, `sessions.title`, `system_prompts` or any other
+# table, and no request field names a path, a table or a column: the request is a list of profile names (charset-checked above) and a
+# lower bound for `last_seen`.
+#
+# A profile on the deny list, one WITHOUT the `kinerary-managed` marker (only a companion this system installed is read, as for every
+# other action), a profile directory or `state.db` that is a symlink, a `session_model_usage` that is a view and not a table, a
+# counter or time that is not a plain bounded number, and a Hermes whose table lacks any column asked for are each REFUSED OUT LOUD (`PROFILE <name> refused|unsupported`), never read as zero.
+#
+# Answer: one `PROFILE <name> <ok|absent|refused|unsupported|unreadable>` per name asked, then `USAGE <name> <series> <last_seen>
+# <calls> <input> <output> <cache_read> <cache_write> <provider|-> <model|->` lines (only for a profile that said ok), then
+# `USAGE_END <number of USAGE lines>`.
+write_usage_probe() {
+  cat > "$WORK/usage_probe.py" <<'PYUSAGE'
+import hashlib, json, math, os, re, sqlite3, stat, sys, urllib.parse
+
+NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,62}")
+PROVIDER = re.compile(r"[a-z0-9][a-z0-9_.-]{0,39}")
+MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,99}")
+COLUMNS = ("session_id", "model", "billing_provider", "task", "api_call_count", "input_tokens", "output_tokens",
+           "cache_read_tokens", "cache_write_tokens", "last_seen")
+MAX_ROWS = 5000
+MARKER = "kinerary-managed"
+# At most 15 digits, the same bound the worker's parser holds: a counter past it is not a counter, and the profile is `unsupported`.
+COUNTER_LIMIT = 10 ** 15
+LAST_SEEN_LIMIT = 4102444800
+
+
+def counter(value):
+    # sqlite stores whatever it is given: only a plain non-negative integer is a counter.
+    return type(value) is int and 0 <= value < COUNTER_LIMIT
+
+
+def moment(value):
+    # A REAL column can hold inf, nan or a year 292 million: only a finite time between 1970 and 2100 is a time.
+    return type(value) in (int, float) and math.isfinite(value) and 0 <= value < LAST_SEEN_LIMIT
+
+
+def fetch(db, since):
+    busy = False
+    """The rows, read read-only. A database last closed cleanly in WAL mode has no -shm or -wal file, and a read-only connection
+    cannot create them, so the first open fails: then it is opened `immutable=1` (nothing is written, no lock is taken), which is
+    exact for a database nobody has open. Never a copy, never a write.
+
+    The fallback is taken ONLY when neither `-wal` nor `-shm` exists (nobody has the database open, so the file is the whole truth)
+    and the first failure was not a busy or locked one: a writer that is running holds a lock and has pages in its -wal, and an
+    immutable read of the main file then returns an OLD snapshot as if it were current."""
+    for query in ("?mode=ro", "?mode=ro&immutable=1"):
+        if "immutable" in query and (os.path.exists(db + "-wal") or os.path.exists(db + "-shm") or busy):
+            break
+        try:
+            conn = sqlite3.connect("file:" + urllib.parse.quote(db) + query, uri=True, timeout=5)
+            try:
+                conn.execute("PRAGMA query_only = 1")
+                # A TABLE, not a view: a view named like it could select a message's text into the model column.
+                kind = conn.execute("SELECT type FROM sqlite_master WHERE name = ?", ("session_model_usage",)).fetchone()
+                if kind is None or kind[0] != "table":
+                    return "unsupported", []
+                present = {row[1] for row in conn.execute("PRAGMA table_info(session_model_usage)")}
+                if not set(COLUMNS) <= present:
+                    return "unsupported", []
+                return "ok", conn.execute(
+                    "SELECT " + ", ".join(COLUMNS) + " FROM session_model_usage WHERE last_seen >= ? ORDER BY session_id, model LIMIT ?",
+                    (since, MAX_ROWS + 1)).fetchall()
+            finally:
+                conn.close()
+        except sqlite3.Error as error:
+            busy = busy or "locked" in str(error).lower() or "busy" in str(error).lower()
+    return "unreadable", []
+
+
+def read_profile(base, name, since):
+    """(status, rows). Never raises for a profile's own state."""
+    path = os.path.join(base, name)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return "absent", []
+    if not stat.S_ISDIR(st.st_mode):
+        return "refused", []
+    # Like every other action here: only a profile THIS system installed (it carries the marker, a plain file in the profile directory).
+    try:
+        marked = stat.S_ISREG(os.lstat(os.path.join(path, MARKER)).st_mode)
+    except OSError:
+        marked = False
+    if not marked:
+        return "refused", []
+    db = os.path.join(path, "state.db")
+    try:
+        dst = os.lstat(db)
+    except FileNotFoundError:
+        return "absent", []
+    if not stat.S_ISREG(dst.st_mode):
+        return "refused", []
+    status, fetched = fetch(db, since)
+    if status != "ok":
+        return status, []
+    if len(fetched) > MAX_ROWS:
+        return "unsupported", []
+    rows = []
+    for session_id, model, provider, task, calls, i, o, cr, cw, seen in fetched:
+        if not (isinstance(session_id, str) and isinstance(model, str) and isinstance(provider, str) and isinstance(task, str)
+                and all(counter(v) for v in (calls, i, o, cr, cw)) and moment(seen)):
+            return "unsupported", []
+        series = hashlib.sha256("\x1f".join([name, session_id, model, provider, task]).encode()).hexdigest()[:32]
+        shown_provider = provider.lower() if PROVIDER.fullmatch(provider.lower()) else "-"
+        shown_model = model if MODEL.fullmatch(model) else "-"
+        rows.append((series, int(seen), calls, i, o, cr, cw, shown_provider, shown_model))
+    return "ok", rows
+
+
+request = json.load(open(sys.argv[1]))
+base, deny = sys.argv[2], sys.argv[3]
+names = request.get("profiles")
+since = request.get("since_epoch")
+if (not isinstance(names, list) or not names or not all(isinstance(n, str) and NAME.fullmatch(n) for n in names)
+        or type(since) is not int):
+    print("companion-install-host: refusing an unsafe usage read request", file=sys.stderr)
+    raise SystemExit(2)
+usage = []
+for name in names:
+    if (" " + name + " ") in deny:
+        print(f"PROFILE {name} refused")
+        continue
+    status, rows = read_profile(base, name, since)
+    print(f"PROFILE {name} {status}")
+    usage.extend((name,) + row for row in rows)
+for row in usage:
+    print("USAGE " + " ".join(str(v) for v in row))
+print(f"USAGE_END {len(usage)}")
+PYUSAGE
+}
+
+if [ "$REQUEST_KIND" = "companion_usage_read" ]; then
+  gateway_denied none || true     # load (and validate) the protected list before anything is read
+  # Fail closed: a list with no entry in it (every line a comment, or a truncated file) protects nothing, and is not "nothing to protect".
+  [ "$GATEWAY_DENY" != " " ] || die "the protected-profiles list at $PROTECTED_FILE has no entries: refusing to read any usage"
+  write_usage_probe
+  /usr/bin/python3 "$WORK/usage_probe.py" "$HANDOFF" "$HOME/.hermes/profiles" "$GATEWAY_DENY" || die "usage read failed"
   exit 0
 fi
 

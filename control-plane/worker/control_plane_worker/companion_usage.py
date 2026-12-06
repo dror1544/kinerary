@@ -1,0 +1,390 @@
+"""The companions' model usage, read into the owner's usage ledger (owner dashboard slice S2b, AC-3).
+
+A trip's companion is a Hermes profile. Hermes keeps CUMULATIVE token counters per session, model, provider and task in the profile's
+`state.db` (`session_model_usage`); nothing there says "this turn". So this sweep, every few minutes on the worker's idle poll:
+
+  1. asks the companion host (the same forced command every other companion request uses; `companion_usage_read` in
+     scripts/companion-install-host.sh) for the counters of the profiles the control plane knows, changed since a lower bound;
+  2. writes ONE ledger row per series that moved: the DIFFERENCE from what that series had reported at the last sweep, priced at
+     read time like every other row (`service = 'companion'`, `calls` = the calls since, tokens = the tokens since);
+  3. records the new cumulative figures in `companion_usage_cursors` in the SAME transaction as the row, so a crash between the two
+     is a retry of the same difference, never a double count; and the row's `source_key` names the series and its cumulative call
+     count, so even a lost cursor cannot write the same stretch twice.
+
+WHAT NEVER CROSSES. The host sends integers, a provider id, a model id and a one-way hash of (profile, session, model, provider,
+task) in place of the session id. No message text, no title, no chat or user id ever leaves the host, and none can be stored here:
+the ledger has no column for one. The user is NOT attributed: a companion's session is a group's or a person's conversation, and a
+guess would charge the wrong person; `user_id` stays NULL.
+
+PROFILE TO TRIP. From `trips.hermes_profile`: the one live trip that names it (not a retired slug). A profile that names none or
+more than one live trip is booked to NO trip (NULL), never to a guess.
+
+NOTHING IS READ AS ZERO. A profile the host could not read in full (`unsupported`: a Hermes without the table or a column,
+`unreadable`, `refused`, a counter that is not a number) is LOGGED, once each time its state changes, and contributes nothing; the
+sweep's summary line counts them every time. A counter that went DOWN is a bad read, not a new series: it writes nothing and the cursor keeps its higher figure
+(`stale` in the summary), so a stale read followed by the true one never counts the stretch twice.
+
+THE SWITCH is the ledger's own, `USAGE_LEDGER_ENABLED=1` (exactly "1"), read here from this process's environment: the sweep is OFF
+and says so at startup unless it is set, and OFF when there is no companion SSH host, so shipping this code records nothing by itself.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import logging
+import os
+import re
+import secrets
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Sequence
+
+from .gateway_reconcile import GatewayHostError, SshGatewayAdapter
+from .mcp_bridge import log_fields
+
+logger = logging.getLogger(__name__)
+
+LEDGER_SETTING = "USAGE_LEDGER_ENABLED"
+SERVICE = "companion"
+#: A series is read while it has moved within this many days: long enough that a worker down over a long weekend loses nothing.
+LOOKBACK_DAYS = 7
+STATEMENT_TIMEOUT_MS = 20_000
+#: The ledger's `calls` column is an integer: a series that claims more calls than this since the last sweep is not a series.
+MAX_CALLS_PER_ROW = 2_000_000_000
+ADVISORY_LOCK_TEXT = "kinerary.companion_usage_sweep"
+
+_PROFILE = re.compile(r"[a-z0-9][a-z0-9-]{1,62}")
+_TRIP_ID = re.compile(r"trip_[A-Za-z0-9]{8,64}")
+_PROVIDER = re.compile(r"[a-z0-9][a-z0-9_.-]{0,39}")
+_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,99}")
+_STATUS_LINE = re.compile(r"PROFILE ([a-z0-9][a-z0-9-]{1,62}) (ok|absent|refused|unsupported|unreadable)")
+_USAGE_LINE = re.compile(
+    r"USAGE ([a-z0-9][a-z0-9-]{1,62}) ([a-f0-9]{32}) ([0-9]{1,12}) ([0-9]{1,15}) ([0-9]{1,15}) ([0-9]{1,15}) ([0-9]{1,15}) ([0-9]{1,15}) "
+    r"(-|[a-z0-9][a-z0-9_.-]{0,39}) (-|[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,99})"
+)
+_USAGE_END = re.compile(r"USAGE_END ([0-9]{1,6})")
+
+
+@dataclass(frozen=True)
+class SeriesUsage:
+    """One cumulative series as the host reports it. Every figure is a count since the session began."""
+
+    profile: str
+    series: str
+    last_seen: int
+    calls: int
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    cache_write_tokens: int
+    provider: str | None
+    model: str | None
+
+
+@dataclass(frozen=True)
+class UsageRead:
+    #: profile -> ok | absent | refused | unsupported | unreadable, for EXACTLY the profiles asked.
+    statuses: dict[str, str]
+    series: list[SeriesUsage]
+
+
+class SshUsageAdapter(SshGatewayAdapter):
+    """The gateway adapter's forced-command connection, asking one more thing."""
+
+    USAGE_TIMEOUT_SECONDS = 90
+
+    def usage(self, profiles: Sequence[str], since_epoch: int) -> UsageRead:
+        """The host's usage answer for `profiles`, parsed by FULL MATCH. Raises GatewayHostError unless the host answered for
+        exactly the profiles asked, every USAGE line belongs to a profile that said `ok`, and the closing count matches: a
+        truncated answer is not a shorter one."""
+        names = list(dict.fromkeys(profiles))
+        if not names or not all(_PROFILE.fullmatch(n) for n in names):
+            raise GatewayHostError(f"refusing to ask about {len(names)} profile(s)")
+        if len(names) > self.MAX_PROFILES:
+            merged = UsageRead({}, [])
+            for start in range(0, len(names), self.MAX_PROFILES):
+                part = self.usage(names[start:start + self.MAX_PROFILES], since_epoch)
+                merged = UsageRead({**merged.statuses, **part.statuses}, merged.series + part.series)
+            return merged
+        lines = self._ssh(
+            {"record_type": "companion_usage_read", "schema_version": 1, "profiles": names, "since_epoch": int(since_epoch)},
+            self.USAGE_TIMEOUT_SECONDS, "usage read",
+        )
+        statuses: dict[str, str] = {}
+        series: list[SeriesUsage] = []
+        ended: int | None = None
+        for index, line in enumerate(lines):
+            end = _USAGE_END.fullmatch(line)
+            if end:
+                if index != len(lines) - 1:
+                    raise GatewayHostError("usage read had lines after its end marker")
+                ended = int(end.group(1))
+                continue
+            status = _STATUS_LINE.fullmatch(line)
+            if status:
+                if status.group(1) not in names or status.group(1) in statuses or series:
+                    raise GatewayHostError(f"usage read returned a status line that does not belong (line {index + 1})")
+                statuses[status.group(1)] = status.group(2)
+                continue
+            row = _USAGE_LINE.fullmatch(line)
+            if not row or statuses.get(row.group(1)) != "ok":
+                raise GatewayHostError(f"usage read returned a line that is not usage (line {index + 1})")
+            g = row.groups()
+            series.append(SeriesUsage(
+                profile=g[0], series=g[1], last_seen=int(g[2]), calls=int(g[3]), input_tokens=int(g[4]), output_tokens=int(g[5]),
+                cache_read_tokens=int(g[6]), cache_write_tokens=int(g[7]),
+                provider=None if g[8] == "-" else g[8], model=None if g[9] == "-" else g[9],
+            ))
+        if ended is None or ended != len(series) or set(statuses) != set(names):
+            raise GatewayHostError(f"usage read answered for {len(statuses)} of {len(names)} profile(s), end marker {ended}")
+        return UsageRead(statuses, series)
+
+
+def usage_ledger_enabled(env: dict[str, str] | os._Environ[str] = os.environ) -> tuple[bool, bool]:
+    """(enabled, unrecognized): only exactly `1` turns it on, as in usage-ledger.ts."""
+    raw = (env.get(LEDGER_SETTING) or "").strip()
+    return raw == "1", raw not in ("", "0", "1")
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def new_event_id() -> str:
+    return "usg_" + secrets.token_hex(12)
+
+
+class CompanionUsageSweep:
+    """Reads the companions' counters and writes the differences. One per worker process; `maybe_run` is what the poll loop calls on
+    an idle poll, and it does nothing until the interval has passed."""
+
+    def __init__(
+        self, db_url: str, adapter: Any, *, interval_minutes: float = 5.0, lookback_days: int = LOOKBACK_DAYS,
+        env: dict[str, str] | None = None, clock: Callable[[], float] = time.monotonic, now_fn: Callable[[], datetime] = _utcnow,
+    ) -> None:
+        self._db_url, self._adapter = db_url, adapter
+        self._interval = max(0.0, float(interval_minutes)) * 60
+        self._lookback = max(1, int(lookback_days))
+        self._clock, self._now = clock, now_fn
+        enabled, self._unrecognized = usage_ledger_enabled(env if env is not None else os.environ)
+        self._last: float | None = None
+        self._last_status: dict[str, str] = {}
+        self.enabled = enabled and self._interval > 0 and callable(getattr(adapter, "usage", None))
+        self._switch_on = enabled
+
+    # -- startup line ---------------------------------------------------------
+
+    def describe(self) -> str:
+        if self.enabled:
+            return (f"companion usage: ON every {self._interval / 60:g} min over the companion forced command "
+                    "(counters and ids only; the user is never attributed)")
+        if self._unrecognized:
+            return f"companion usage: OFF ({LEDGER_SETTING} is set to something other than 1; only 1 turns it on)"
+        if not self._switch_on:
+            return f"companion usage: OFF ({LEDGER_SETTING} is not 1): the companions' model calls are NOT in the usage ledger"
+        if self._interval <= 0:
+            return "companion usage: OFF (--companion-usage-minutes 0): the companions' model calls are NOT in the usage ledger"
+        return (f"companion usage: OFF ({type(self._adapter).__name__} cannot ask a host for usage: no companion SSH host is "
+                "configured): the companions' model calls are NOT in the usage ledger")
+
+    # -- scheduling -----------------------------------------------------------
+
+    def maybe_run(self, should_stop: Callable[[], bool] = lambda: False) -> dict[str, Any] | None:
+        if not self.enabled:
+            return None
+        now = self._clock()
+        if self._last is not None and now - self._last < self._interval:
+            return None
+        self._last = now
+        return self.run(should_stop)
+
+    # -- one sweep ------------------------------------------------------------
+
+    def _connect(self) -> Any:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        conn = psycopg.connect(self._db_url, row_factory=dict_row, connect_timeout=10)
+        try:
+            conn.execute(f"SET statement_timeout = {int(STATEMENT_TIMEOUT_MS)}")
+            conn.commit()
+        except Exception:
+            conn.close()
+            raise
+        return conn
+
+    @staticmethod
+    def profile_trips(conn: Any) -> dict[str, str | None]:
+        """profile -> the ONE live trip that names it, else None (none live, or several: never a guess)."""
+        rows = conn.execute(
+            "SELECT hermes_profile AS profile, id AS trip_id, (slug LIKE 'retired-%%') AS retired FROM control_plane.trips "
+            "WHERE hermes_profile IS NOT NULL ORDER BY hermes_profile, id"
+        ).fetchall()
+        named: dict[str, list[tuple[str, bool]]] = {}
+        for row in rows:
+            if _PROFILE.fullmatch(row["profile"]):
+                named.setdefault(row["profile"], []).append((row["trip_id"], bool(row["retired"])))
+        out: dict[str, str | None] = {}
+        for profile, trips in named.items():
+            live = [trip for trip, retired in trips if not retired] or [trip for trip, _ in trips]
+            out[profile] = live[0] if len(live) == 1 and _TRIP_ID.fullmatch(live[0]) else None
+        return out
+
+    def run(self, should_stop: Callable[[], bool] = lambda: False) -> dict[str, Any]:
+        summary: dict[str, Any] = {
+            "profiles": 0, "read": 0, "not_read": 0, "series": 0, "written": 0, "calls": 0, "unchanged": 0, "stale": 0,
+            "unattributed": 0, "rejected": 0, "failed_profiles": 0, "result": "ok",
+        }
+        conn = self._connect()
+        try:
+            if not conn.execute("SELECT pg_try_advisory_lock(hashtext(%s)) AS got", (ADVISORY_LOCK_TEXT,)).fetchone()["got"]:
+                summary["result"] = "lock_busy"
+                return summary
+            try:
+                trips = self.profile_trips(conn)
+                conn.commit()
+                summary["profiles"] = len(trips)
+                if not trips:
+                    return summary
+                since = int((self._now() - timedelta(days=self._lookback)).timestamp())
+                try:
+                    answer = self._adapter.usage(sorted(trips), since)
+                except GatewayHostError as exc:
+                    # The host could not be ASKED or answered with something that is not a verdict: nothing is recorded, and it is
+                    # said so, with the adapter's own safe reason.
+                    summary["result"] = "host_unreachable"
+                    logger.warning(log_fields("companion_usage.host_failed", reason=getattr(exc, "safe_reason", "see worker log")))
+                    return summary
+                self._note_statuses(answer.statuses, summary)
+                salt = self.load_salt(conn)
+                by_profile: dict[str, list[SeriesUsage]] = {}
+                for item in answer.series:
+                    by_profile.setdefault(item.profile, []).append(item)
+                for profile in sorted(by_profile):
+                    if should_stop():
+                        summary["result"] = "stopped"
+                        break
+                    try:
+                        self._record_profile(conn, profile, trips.get(profile), by_profile[profile], salt, summary)
+                    except Exception as exc:
+                        # One profile's rows and cursors rolled back together (its transaction); the others still record. Said, with the
+                        # class and SQLSTATE only: a driver's text can carry a connection string.
+                        summary["failed_profiles"] += 1
+                        if summary["result"] == "ok":
+                            summary["result"] = "partial"
+                        logger.error(log_fields("companion_usage.profile_failed", profile=profile, error=type(exc).__name__,
+                                                sqlstate=getattr(exc, "sqlstate", None), effect="its usage this sweep is not in the ledger"))
+            finally:
+                try:
+                    conn.execute("SELECT pg_advisory_unlock(hashtext(%s))", (ADVISORY_LOCK_TEXT,))
+                    conn.commit()
+                except Exception:
+                    pass
+        except Exception as exc:  # the loop's own handler prints the class and SQLSTATE; the summary says it happened
+            summary["result"] = "failed"
+            logger.error(log_fields("companion_usage.sweep_failed", error=type(exc).__name__, sqlstate=getattr(exc, "sqlstate", None)))
+        finally:
+            conn.close()
+        logger.info(log_fields("companion_usage.sweep", **summary))
+        return summary
+
+    def _note_statuses(self, statuses: dict[str, str], summary: dict[str, Any]) -> None:
+        for profile, status in statuses.items():
+            if status == "ok":
+                summary["read"] += 1
+            else:
+                summary["not_read"] += 1
+                # Said when it CHANGES (a profile whose directory was torn down would otherwise be named every five minutes).
+                # `unsupported` and `unreadable` are always worth a line the first time: a Hermes this reader does not understand
+                # is the failure that must not look like a free companion.
+                if self._last_status.get(profile) != status:
+                    level = logging.WARNING if status in ("unsupported", "unreadable", "refused") else logging.INFO
+                    logger.log(level, log_fields("companion_usage.profile_not_read", profile=profile, status=status,
+                                                 effect="its model calls are not in the usage ledger"))
+        self._last_status = dict(statuses)
+
+    @staticmethod
+    def load_salt(conn: Any) -> bytes:
+        """The deployment's one random salt, made on first use. The host's series hash is of low-entropy ids (a session id is a
+        date and six hex digits), so stored as it came it could be tested against guesses; keyed with this it cannot, by anyone
+        who reads the ledger or the cursors but not this table."""
+        conn.execute("INSERT INTO control_plane.companion_usage_salt (salt) VALUES (%s) ON CONFLICT DO NOTHING", (secrets.token_bytes(32),))
+        row = conn.execute("SELECT salt FROM control_plane.companion_usage_salt WHERE only_row").fetchone()
+        conn.commit()
+        return bytes(row["salt"])
+
+    @staticmethod
+    def series_key(salt: bytes, host_hash: str) -> str:
+        return hmac.new(salt, host_hash.encode(), hashlib.sha256).hexdigest()[:32]
+
+    def _record_profile(
+        self, conn: Any, profile: str, trip_id: str | None, rows: list[SeriesUsage], salt: bytes, summary: dict[str, Any],
+    ) -> None:
+        """One profile's series, in one transaction: each row and its cursor commit together or not at all."""
+        summary["series"] += len(rows)
+        # Counted locally and added only once the profile's transaction has committed: a rolled-back row is not a written one.
+        local = {"written": 0, "calls": 0, "unchanged": 0, "stale": 0, "unattributed": 0, "rejected": 0}
+        with conn.transaction():
+            for item in rows:
+                key = self.series_key(salt, item.series)
+                cursor = conn.execute(
+                    "SELECT api_calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens "
+                    "FROM control_plane.companion_usage_cursors WHERE series_key = %s FOR UPDATE", (key,),
+                ).fetchone()
+                before = (0, 0, 0, 0, 0) if cursor is None else (
+                    cursor["api_calls"], cursor["input_tokens"], cursor["output_tokens"],
+                    cursor["cache_read_tokens"], cursor["cache_write_tokens"])
+                now = (item.calls, item.input_tokens, item.output_tokens, item.cache_read_tokens, item.cache_write_tokens)
+                if any(n < b for n, b in zip(now, before)):
+                    # A cumulative counter only goes up. A lower figure is a BAD READ (a copy read while a writer held pages the copy
+                    # lacked, a restored backup), not a new series: nothing is written and the cursor stays where it is, so the next
+                    # true reading is counted from the highest figure seen and nothing is counted twice.
+                    local["stale"] += 1
+                    continue
+                d_calls, d_in, d_out, d_cr, d_cw = (n - b for n, b in zip(now, before))
+                if not (d_calls or d_in or d_out or d_cr or d_cw):
+                    local["unchanged"] += 1
+                    continue
+                if d_calls > MAX_CALLS_PER_ROW:
+                    # Not a count of calls: said every sweep (the cursor does not move) and written never.
+                    local["rejected"] += 1
+                    continue
+                now_ts = int(self._now().timestamp())
+                occurred = datetime.fromtimestamp(min(item.last_seen, now_ts), tz=timezone.utc)
+                calls = max(1, d_calls)
+                written = conn.execute(
+                    "INSERT INTO control_plane.model_usage_events "
+                    "(id, occurred_at, trip_id, user_id, service, provider, model, input_tokens, output_tokens, cached_tokens, "
+                    " total_tokens, latency_ms, outcome, used_fallback, source_key, calls) "
+                    "VALUES (%s, %s, %s, NULL, %s, %s, %s, %s, %s, %s, NULL, NULL, 'ok', false, %s, %s) "
+                    "ON CONFLICT (source_key) DO NOTHING",
+                    (new_event_id(), occurred, trip_id, SERVICE,
+                     item.provider if item.provider and _PROVIDER.fullmatch(item.provider) else None,
+                     item.model if item.model and _MODEL.fullmatch(item.model) else None,
+                     # The ledger's convention (the claude adapter's): input includes the cached prompt. Hermes reports the
+                     # cache buckets separately, so they are added back; `cached_tokens` keeps the read share.
+                     d_in + d_cr + d_cw, d_out, d_cr, f"cmp:{key}:{item.calls}", calls),
+                ).rowcount
+                self._set_cursor(conn, key, item, cursor is not None)
+                if written:
+                    local["written"] += 1
+                    local["calls"] += calls
+                    if trip_id is None:
+                        local["unattributed"] += 1
+        for name, value in local.items():
+            summary[name] += value
+
+    @staticmethod
+    def _set_cursor(conn: Any, key: str, item: SeriesUsage, exists: bool) -> None:
+        values = (item.calls, item.input_tokens, item.output_tokens, item.cache_read_tokens, item.cache_write_tokens)
+        if exists:
+            conn.execute(
+                "UPDATE control_plane.companion_usage_cursors SET api_calls = %s, input_tokens = %s, output_tokens = %s, "
+                "cache_read_tokens = %s, cache_write_tokens = %s, updated_at = now() WHERE series_key = %s",
+                (*values, key))
+        else:
+            conn.execute(
+                "INSERT INTO control_plane.companion_usage_cursors "
+                "(series_key, api_calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) VALUES (%s, %s, %s, %s, %s, %s)",
+                (key, *values))

@@ -33,7 +33,7 @@ import {
   tidyDocumentText,
   type DocumentCoverageUnit,
 } from "./document-text.js";
-import type { StructuredModelRunner } from "./model-runner.js";
+import { attributionFor, type StructuredModelRunner } from "./model-runner.js";
 
 export const VISION_TASK = "read_image";
 
@@ -194,7 +194,7 @@ export function visionTextFrom(transcript: VisionTranscript, filename: string | 
  */
 export async function readWithVision(
   runner: StructuredModelRunner | undefined,
-  input: { bytes: Uint8Array; mime: string | undefined; filename?: string; timeoutMs?: number; tripId?: string },
+  input: { bytes: Uint8Array; mime: string | undefined; filename?: string; timeoutMs?: number; tripId?: string; userId?: string },
 ): Promise<VisionReadResult> {
   const file = visionFileFor(input.mime, input.filename);
   if (!file) return { ok: false, reason: "UNSUPPORTED_TYPE", detail: input.mime ?? input.filename ?? "unknown" };
@@ -210,7 +210,7 @@ export async function readWithVision(
     parse: parseVisionOutput,
     schema: VISION_OUTPUT_SCHEMA,
     attachments: [{ mime: file.mime, bytes: input.bytes }],
-    ...(input.tripId ? { attribution: { tripId: input.tripId } } : {}),
+    ...attributionFor(input),
     ...(input.timeoutMs ? { timeoutMs: input.timeoutMs } : {}),
   });
   if (!result.ok) {

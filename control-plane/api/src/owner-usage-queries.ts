@@ -10,6 +10,10 @@
  * total). NULL is never summed as 0: a group's cost is the sum of its PRICED calls, `unpricedCalls` says how many it leaves out, and a
  * group that has no priced call at all has `costUsd: null`. The page shows that as "unknown", never "$0.00".
  *
+ * A ROW IS `calls` CALLS. A relay call is one row of one call; a companion's row (the worker's sweep of its Hermes session counters)
+ * stands for every call made since the last sweep, so every count below is `sum(calls)`, never `count(*)`: a companion's turns are
+ * not understated, and the slices still add up (AC-4).
+ *
  * ONE ROW SET, FIVE SLICES. Every slice reads the same filtered, priced rows, so the grand total (calls, tokens, cost, unpriced) is
  * the same whichever slice the owner picks (AC-4), and `totals` is computed over ALL rows of the range, not just the page of groups
  * returned. A NULL trip, user or model is its own group (key null), the "unattributed" calls, never dropped.
@@ -99,15 +103,15 @@ const GROUP_KEY_SQL: Readonly<Record<UsageGroup, string>> = {
 };
 
 const MEASURES_SQL = `
-  count(*)::int AS calls,
-  count(*) FILTER (WHERE outcome = 'ok')::int AS ok_calls,
-  count(*) FILTER (WHERE used_fallback)::int AS fallback_calls,
+  coalesce(sum(calls), 0)::bigint AS calls,
+  coalesce(sum(calls) FILTER (WHERE outcome = 'ok'), 0)::bigint AS ok_calls,
+  coalesce(sum(calls) FILTER (WHERE used_fallback), 0)::bigint AS fallback_calls,
   coalesce(sum(input_tokens), 0)::text AS input_tokens,
   coalesce(sum(output_tokens), 0)::text AS output_tokens,
   coalesce(sum(total_tokens), 0)::text AS total_tokens,
-  count(*) FILTER (WHERE input_tokens IS NULL AND output_tokens IS NULL AND total_tokens IS NULL)::int AS no_token_calls,
+  coalesce(sum(calls) FILTER (WHERE input_tokens IS NULL AND output_tokens IS NULL AND total_tokens IS NULL), 0)::bigint AS no_token_calls,
   sum(cost)::text AS cost_usd,
-  count(*) FILTER (WHERE cost IS NULL)::int AS unpriced_calls`;
+  coalesce(sum(calls) FILTER (WHERE cost IS NULL), 0)::bigint AS unpriced_calls`;
 
 export interface UsageMeasures {
   calls: number;
@@ -146,16 +150,18 @@ export interface UsageReport {
   firstRecordedAt: string | null;
 }
 
+// Counts of calls come back from Postgres as bigint, which the driver hands over as a string: they are summed over `calls`, which a
+// companion row sets to many, so an int cast would fail the whole page (and a JS number stays exact to 2^53).
 type MeasureRow = {
-  calls: number; ok_calls: number; fallback_calls: number; input_tokens: string; output_tokens: string; total_tokens: string;
-  no_token_calls: number; cost_usd: string | null; unpriced_calls: number;
+  calls: string | number; ok_calls: string | number; fallback_calls: string | number; input_tokens: string; output_tokens: string; total_tokens: string;
+  no_token_calls: string | number; cost_usd: string | null; unpriced_calls: string | number;
 };
 
 function measures(r: MeasureRow): UsageMeasures {
   return {
-    calls: r.calls, okCalls: r.ok_calls, fallbackCalls: r.fallback_calls,
+    calls: Number(r.calls), okCalls: Number(r.ok_calls), fallbackCalls: Number(r.fallback_calls),
     inputTokens: Number(r.input_tokens), outputTokens: Number(r.output_tokens), totalTokens: Number(r.total_tokens),
-    noTokenCalls: r.no_token_calls, costUsd: r.cost_usd, unpricedCalls: r.unpriced_calls,
+    noTokenCalls: Number(r.no_token_calls), costUsd: r.cost_usd, unpricedCalls: Number(r.unpriced_calls),
   };
 }
 
@@ -173,9 +179,9 @@ export async function usageReport(db: pg.Pool, q: UsageQuery): Promise<UsageRepo
       LIMIT $7`,
     [...params, q.by, q.limit + 1],
   );
-  const unpriced = await db.query<{ provider: string | null; model: string | null; calls: number }>(
+  const unpriced = await db.query<{ provider: string | null; model: string | null; calls: string }>(
     `WITH priced AS (${PRICED_SQL})
-     SELECT provider, model, count(*)::int AS calls FROM priced WHERE in_price IS NULL
+     SELECT provider, model, sum(calls)::bigint AS calls FROM priced WHERE in_price IS NULL
       GROUP BY provider, model ORDER BY calls DESC, provider, model LIMIT 50`,
     params,
   );
@@ -188,7 +194,7 @@ export async function usageReport(db: pg.Pool, q: UsageQuery): Promise<UsageRepo
     totals: measures(totals.rows[0]!),
     rows: groups.rows.slice(0, q.limit).map((r) => ({ key: r.key, label: r.label, ...measures(r) })),
     truncated: groups.rows.length > q.limit,
-    unpricedModels: unpriced.rows,
+    unpricedModels: unpriced.rows.map((r) => ({ provider: r.provider, model: r.model, calls: Number(r.calls) })),
     firstRecordedAt: first.rows[0]?.first ? first.rows[0].first.toISOString() : null,
   };
 }

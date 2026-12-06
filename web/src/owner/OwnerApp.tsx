@@ -374,6 +374,10 @@ function CostPage() {
         <label>From<input type="date" value={from} max={to} onChange={(event) => setFrom(event.target.value)} /></label>
         <label>To<input type="date" value={to} min={from} onChange={(event) => setTo(event.target.value)} /></label>
       </form>
+      <p>
+        <a className="text-button" href={ownerApi.usageCsvUrl({ by, from, to, trip: trip?.id ?? null, user: user?.id ?? null })} download>Download CSV</a>
+        <span className="subtle"> of this slice: one row per group, then a TOTAL row. An unpriced cost is left empty, not 0.</span>
+      </p>
       {(trip || user) && (
         <p>
           Inside {trip ? <>trip <strong>{trip.label}</strong> <button className="text-button" onClick={() => setTrip(null)}>clear</button></> : null}
@@ -385,7 +389,7 @@ function CostPage() {
       {data && (
         <>
           {data.firstRecordedAt === null && (
-            <Notice>Nothing has been recorded yet. The ledger fills only where <code>USAGE_LEDGER_ENABLED=1</code> is set on the relay and the api; until then every total here is zero calls.</Notice>
+            <Notice>Nothing has been recorded yet. The ledger fills only where <code>USAGE_LEDGER_ENABLED=1</code> is set (the relay, the api, the interview service and the worker, which reads the companions); until then every total here is zero calls.</Notice>
           )}
           <dl aria-label="Totals" style={{ display: "flex", gap: 24, flexWrap: "wrap" }}>
             <div><dt>Calls</dt><dd>{count(data.totals.calls)}</dd></div>
