@@ -186,3 +186,35 @@ greps the **gateway's own** post-restart log line for each one, so "the agent
 can speak" is read off the gateway rather than inferred from an upstream
 process being alive. It refuses to restart the relay under a live conversation
 (`awaiting = 'machine'`, updated recently) unless told to anyway.
+
+## The invariants as CLAUDE.md listed them until 2026-12-06
+
+Moved here unchanged when CLAUDE.md was shortened; CLAUDE.md keeps a one-line
+version of each.
+
+**Invariants in this tooling that look incidental and are not** (each is
+explained in `docs/agents-and-run-tooling.md`; read it before touching one):
+
+- **The regression-assessment workflow, because this repo is public:** the
+  model never gets a GitHub token and runs with `Read,Grep,Glob,Write` only (no
+  shell, no MCP); the trigger is `pull_request`, never `pull_request_target`;
+  an issue is assessed automatically only for OWNER/MEMBER/COLLABORATOR. CI has
+  no production access, on purpose.
+- **The fleet monitor reads through a read-only MCP** (`fleet-mcp.mjs`) and
+  files issues through a second server (`issue-mcp.mjs`) that only creates
+  issues, never falls back to the `gh` CLI's login, and requires a
+  `fingerprint` on every call.
+- **A companion reports; the monitor decides.** The companion cannot file an
+  issue itself. No tool takes a trip id; the report has no state column; and
+  any fleet-MCP query that selects a free-text column folds it to one line in
+  SQL (`foldSql`).
+- **Operator invitations** (`.agents/skills/organizer-invites/`) are unmounted
+  unless `CONTROL_PLANE_OPERATOR_KEY` is set. An invitation bypasses the
+  organizer's login, never their identity: every path that answers "which user
+  is this address?" goes through `resolveOrCreateEmailAccount`, one address is
+  one `user_id`, and every email account holds a credential from birth. There
+  is no password reset in the control plane.
+- **`.agents/skills/interview-stack-deploy/`** restarts the four interview
+  services and refuses to restart the relay under a live conversation.
+  `.agents/skills/live-run/` drives the 🤖 steps of `docs/setup-test-plan.md`,
+  stops at every 🧍, and never deploys or tears down.

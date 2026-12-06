@@ -115,6 +115,31 @@ class Classify(unittest.TestCase):
         ):
             self.assertEqual(classify(command), "merge", command)
 
+    def test_a_merge_through_the_rest_api_is_a_merge(self):
+        # 2026-12-06: a cloud session has no `gh pr merge`, only `gh api`, and every one
+        # of these classified as `none`: the merge prompt could be walked around.
+        for command in (
+            "gh api -X PUT repos/o/r/pulls/5/merge",
+            "gh api --method PUT \"repos/o/r/pulls/5/merge\" -f merge_method=squash",
+            "gh api repos/o/r/pulls/5/merge -XPUT",
+            "cd x && gh api -X put /repos/o/r/pulls/5/merge",
+            "gh api repos/o/r/pulls/5/ccr/auto_merge -X PUT -f merge_method=squash",
+            "gh api -X POST repos/o/r/merges -f base=main -f head=feat/x",
+            "gh api /repos/o/r/merges -f base=main -f head=feat/x",
+        ):
+            self.assertEqual(classify(command), "merge", command)
+            self.assertEqual(deploy_class("scripts/preflight-deploy.sh --deploy && " + command), "asks", command)
+
+    def test_reading_through_the_rest_api_does_not_prompt(self):
+        for command in (
+            "gh api repos/o/r/pulls/5/merge",          # GET: "is it merged?"
+            "gh api repos/o/r/pulls/5",
+            "gh api repos/o/r/pulls/5/files",
+            "gh api repos/o/r/commits/abc/check-runs",
+            "cat > notes.md <<'EOF'\ngh api -X PUT repos/o/r/pulls/5/merge\nEOF",
+        ):
+            self.assertEqual(classify(command), "none", command)
+
     def test_read_only_merge_relatives_and_undo_do_not_prompt(self):
         for command in (
             "git merge-tree --write-tree integration/sprint-6 main",

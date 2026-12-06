@@ -635,9 +635,9 @@ class FeatureBranchWork(Harness):
         self.assertEqual(self.decision(f"cd {self.wt} && git commit -m 'feat: the thing'"), "allow")
         self.assertEqual(self.decision(f"git -C {self.wt} commit -m 'feat: the thing'"), "allow")
 
-    def test_only_the_four_feature_prefixes_qualify(self):
+    def test_only_the_five_feature_prefixes_qualify(self):
         self.stage(self.root, "src/app.ts")
-        for branch, expected in (("fix/a", "allow"), ("feat/a", "allow"), ("carry/a", "allow"), ("chore/a", "allow"),
+        for branch, expected in (("fix/a", "allow"), ("feat/a", "allow"), ("carry/a", "allow"), ("chore/a", "allow"), ("claude/quirky-carson-lf955e", "allow"),
                                  ("main", "ask"), ("integration/sprint-6", "ask"), ("feature/a", "ask"),
                                  ("sec/a", "ask"), ("release/a", "ask"), ("wip", "ask")):
             self.git(self.root, "checkout", "-q", "-B", branch)
@@ -740,6 +740,120 @@ class FeatureBranchWork(Harness):
         self.assertEqual(d["permissionDecision"], "ask")
         self.assertIn("creates commits", d["permissionDecisionReason"])
         self.assertIn("could not read", d["permissionDecisionReason"])
+
+
+class MergeOnGreen(Harness):
+    """2026-12-06 (owner's decision): a merge that a machine can vouch for needs no prompt.
+
+    Green CI on the PR's head commit, into main, from this repository, not a draft, no
+    risk-class path, the sprint lock open, one plain command, the lead Claude session.
+    Each test below takes one of those away and the prompt comes back. GitHub is a stub
+    that answers the three REST reads the hook makes; anything it cannot read asks.
+    """
+
+    def setUp(self):
+        super().setUp()
+        subprocess.run(["git", "remote", "add", "origin", "https://github.com/acme/kin.git"], cwd=self.root, check=True)
+        self.bin = tempfile.TemporaryDirectory()
+        self.addCleanup(self.bin.cleanup)
+        self.env["PATH"] = f"{self.bin.name}:{self.env['PATH']}"
+        self.github()
+
+    def github(self, pr=None, files=("docs/a.md", "site/app.js"), runs=(("completed", "success"), ("completed", "skipped")),
+               total=None, slug="acme/kin"):
+        pr = {"state": "open", "draft": False, "base": {"ref": "main"},
+              "head": {"sha": "a" * 40, "repo": {"full_name": "acme/kin"}}, **(pr or {})}
+        answers = {
+            f"repos/{slug}/pulls/7": pr,
+            f"repos/{slug}/pulls/7/files?per_page=100": [{"filename": f} for f in files],
+            f"repos/{slug}/commits/{'a' * 40}/check-runs?per_page=100": {
+                "total_count": len(runs) if total is None else total,
+                "check_runs": [{"status": s, "conclusion": c} for s, c in runs]},
+        }
+        d = Path(self.bin.name)
+        (d / "answers.json").write_text(json.dumps(answers))
+        gh = d / "gh"
+        gh.write_text("#!/bin/sh\n[ \"$1\" = api ] || exit 1\n"
+                      f"exec jq -e --arg k \"$2\" '.[$k] // empty' '{d}/answers.json'\n")
+        gh.chmod(0o755)
+
+    def decision(self, command, **kw):
+        return self.hook(command, **kw).get("permissionDecision")
+
+    def test_a_green_safe_merge_is_allowed_in_every_plain_spelling(self):
+        for command in ("gh pr merge 7", "gh pr merge 7 --squash --delete-branch",
+                        "gh api -X PUT repos/acme/kin/pulls/7/merge",
+                        "gh api --method PUT repos/acme/kin/pulls/7/merge -f merge_method=squash"):
+            d = self.hook(command)
+            self.assertEqual(d.get("permissionDecision"), "allow", command)
+            self.assertIn("aaaaaaa", d["permissionDecisionReason"])
+
+    def test_a_check_that_is_red_running_or_missing_asks(self):
+        for runs in ((("completed", "success"), ("completed", "failure")), (("in_progress", None),),
+                     (("completed", "cancelled"),), (("completed", "timed_out"),), ()):
+            self.github(runs=runs)
+            self.assertEqual(self.decision("gh pr merge 7"), "ask", runs)
+
+    def test_more_check_runs_than_were_read_asks(self):
+        self.github(total=140)
+        self.assertEqual(self.decision("gh pr merge 7"), "ask")
+
+    def test_a_risk_class_path_asks(self):
+        for path in ("control-plane/db/migrations/20261201000000_x.sql", "server/server.js", "shared/config-visibility.js",
+                     "control-plane/api/src/auth/session.ts", "control-plane/api/src/relay/loop.ts", "CLAUDE.md",
+                     "scripts/claude-hooks/pretooluse-bash.sh", ".github/workflows/control-plane.yml",
+                     "control-plane/api/src/model-runner.ts", "trips/japan-2025/trip.config.json", "mcp/provision.js",
+                     ".project/sprint.json", "control-plane/deployment/compose.local.yml"):
+            self.github(files=("docs/a.md", path))
+            self.assertEqual(self.decision("gh pr merge 7"), "ask", path)
+
+    def test_a_rename_away_from_a_risk_path_asks(self):
+        self.github()
+        answers = json.loads((Path(self.bin.name) / "answers.json").read_text())
+        answers["repos/acme/kin/pulls/7/files?per_page=100"] = [{"filename": "docs/old.md", "previous_filename": "server/server.js"}]
+        (Path(self.bin.name) / "answers.json").write_text(json.dumps(answers))
+        self.assertEqual(self.decision("gh pr merge 7"), "ask")
+
+    def test_a_full_page_of_files_or_none_asks(self):
+        for files in (tuple(f"docs/{i}.md" for i in range(100)), ()):
+            self.github(files=files)
+            self.assertEqual(self.decision("gh pr merge 7"), "ask", len(files))
+
+    def test_a_draft_a_fork_a_closed_pr_or_another_base_asks(self):
+        for pr in ({"draft": True}, {"state": "closed"}, {"base": {"ref": "integration/sprint-8"}},
+                   {"head": {"sha": "a" * 40, "repo": {"full_name": "stranger/kin"}}},
+                   {"head": {"sha": "a" * 40, "repo": None}}):
+            self.github(pr=pr)
+            self.assertEqual(self.decision("gh pr merge 7"), "ask", pr)
+
+    def test_a_locked_sprint_asks(self):
+        (self.root / ".project").mkdir()
+        (self.root / ".project/sprint.json").write_text(json.dumps({"locks": {"sprint": {"state": "locked"}}}))
+        self.assertEqual(self.decision("gh pr merge 7"), "ask")
+        (self.root / ".project/sprint.json").write_text(json.dumps({"locks": {"sprint": {"state": "open"}}}))
+        self.assertEqual(self.decision("gh pr merge 7"), "allow")
+
+    def test_anything_but_the_plain_command_asks(self):
+        for command in ("gh pr merge 7 --admin", "gh pr merge 7 --auto", "gh pr merge", "gh pr merge 7 && git push",
+                        "gh pr merge 7; scripts/x.sh", "gh pr merge 7 --rebase", "git merge feat/x",
+                        "gh api -X PUT repos/other/repo/pulls/7/merge",
+                        "gh api -X PUT repos/acme/kin/pulls/7/merge -f sha=abc",
+                        "gh api -X PUT repos/acme/kin/pulls/7/ccr/auto_merge -f merge_method=squash",
+                        "gh api -X POST repos/acme/kin/merges -f base=main -f head=x"):
+            self.assertIn(self.decision(command), ("ask",), command)
+
+    def test_github_unreadable_asks(self):
+        (Path(self.bin.name) / "gh").write_text("#!/bin/sh\nexit 1\n")
+        self.assertEqual(self.decision("gh pr merge 7"), "ask")
+
+    def test_a_subagent_is_refused_and_codex_is_asked(self):
+        self.assertEqual(self.decision("gh pr merge 7", agent_type="integrator"), "deny")
+        self.env["KINERARY_HOOK_CALLER"] = "codex"
+        self.assertEqual(self.decision("gh pr merge 7"), "ask")
+
+    def test_the_decision_is_logged_as_allow(self):
+        self.decision("gh pr merge 7")
+        self.assertTrue(self.log.read_text().strip().endswith("merge\tallow"))
 
 
 class TheFormsSessionsActuallyUse(Harness):

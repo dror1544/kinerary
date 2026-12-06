@@ -370,7 +370,9 @@ docs_only_push_ok() {
 # feature branch lives in its own worktree, so the command may start with `cd <dir> &&`
 # or `git -C <dir>`. <dir> must be a worktree of THIS repository — an unrelated
 # repository is not vouched for — and the mechanical checks run against that index.
-RE_FEATURE_BRANCH='^(fix|feat|carry|chore)/[A-Za-z0-9._-]+$'
+# `claude/` joined the list on 2026-12-06: it is the branch a cloud session is given,
+# and it reaches nobody until merged, exactly like the other four.
+RE_FEATURE_BRANCH='^(fix|feat|carry|chore|claude)/[A-Za-z0-9._-]+$'
 RE_FEATURE_PUSH='^git push( -u| --set-upstream| -q| --quiet)* origin ([A-Za-z0-9_./-]+)$'
 
 # Split a leading `cd <dir> && ` or `git -C <dir> ` off a command: sets TARGET (the
@@ -447,6 +449,84 @@ merge_evidence() {
     *) where="$base" ;;
   esac
   printf '\n\nPR #%s -> %s. Checks: %s.%s' "$n" "$where" "$checks" "$draft"
+}
+
+# Merge on green (owner's decision, 2026-12-06: "Go" on aligning with the faster repo).
+#
+# A merge used to ask every time. Most of those prompts were approved without reading,
+# because what the owner would check is what a machine can check: is CI green on the
+# commit being merged, and does the change touch anything risky. So the hook checks
+# exactly that, and a merge that passes needs no prompt. Everything else still asks.
+#
+# It vouches only when ALL of this holds, and anything it cannot read is a prompt:
+#   - the lead Claude session (a subagent is refused above; Codex keeps asking);
+#   - one plain `gh pr merge <n>` or `gh api -X PUT repos/<this repo>/pulls/<n>/merge`,
+#     nothing else on the line, no --admin, no --auto;
+#   - the sprint lock is open;
+#   - the PR is open, not a draft, into main, from a branch of THIS repository
+#     (a fork's branch is somebody else's code);
+#   - every check run on the PR's head commit has completed as success, skipped or
+#     neutral, and there is at least one;
+#   - no changed path is risk-class (below), and the file list is complete.
+#
+# Risk-class is the list CLAUDE.md names for a regression plan and a boundary review
+# (a migration, an auth or boundary path, relay behaviour) plus policy and trip data.
+# It is a deny-list on purpose kept wide: a name that merely sounds risky asks.
+is_risk_path() {
+  local lower
+  is_policy_path "$1" && return 0
+  case "$1" in
+    shared/*|server/*|mcp/*|.agents/*|.project/*|trips/*|trip/*|site/modern/*) return 0 ;;
+  esac
+  lower="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
+  case "$lower" in
+    *migration*|*auth*|*relay*|*model-runner*|*sanitiz*|*visibility*|*token*|*secret*|*credential*|*password*|*provision*) return 0 ;;
+    *dockerfile*|*compose*.yml|*compose*.yaml|*.env|*.env.*) return 0 ;;
+  esac
+  return 1
+}
+
+RE_PR_MERGE='^gh pr merge ([0-9]+)( --merge| --squash| --delete-branch| -d)*$'
+RE_API_MERGE='^gh api (-X PUT|--method PUT) /?repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pulls/([0-9]+)/merge( -f merge_method=(merge|squash))?$'
+
+merge_green_ok() {  # sets MERGE_NOTE on success
+  local c="$1" n named="" slug pr sha files count runs f
+  [ -z "${KINERARY_HOOK_CALLER:-}" ] || return 1
+  c="${c#"cd $REPO_ROOT && "}"
+  if [[ "$c" =~ $RE_PR_MERGE ]]; then
+    n="${BASH_REMATCH[1]}"
+  elif [[ "$c" =~ $RE_API_MERGE ]]; then
+    named="${BASH_REMATCH[2]}"; n="${BASH_REMATCH[3]}"
+  else
+    return 1
+  fi
+  command -v gh >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 1
+  slug="$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null | sed -E 's#\.git$##; s#^.*[:/]([^/:]+/[^/]+)$#\1#')"
+  [[ "$slug" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 1
+  [ -z "$named" ] || [ "$named" = "$slug" ] || return 1
+  if [ -f "$REPO_ROOT/.project/sprint.json" ]; then
+    [ "$(jq -r '.locks.sprint.state // "?"' "$REPO_ROOT/.project/sprint.json" 2>/dev/null)" = "open" ] || return 1
+  fi
+  pr="$(gh api "repos/$slug/pulls/$n" 2>/dev/null)" || return 1
+  [ "$(printf '%s' "$pr" | jq -r '[.state, (.draft|tostring), .base.ref, .head.repo.full_name] | join(" ")' 2>/dev/null)" \
+    = "open false main $slug" ] || return 1
+  sha="$(printf '%s' "$pr" | jq -r '.head.sha // empty' 2>/dev/null)"
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+  files="$(gh api "repos/$slug/pulls/$n/files?per_page=100" 2>/dev/null)" || return 1
+  count="$(printf '%s' "$files" | jq -r 'length' 2>/dev/null)" || return 1
+  # 100 is a full page: there may be more, and an unread path cannot be vouched for.
+  [[ "$count" =~ ^[0-9]+$ ]] && [ "$count" -gt 0 ] && [ "$count" -lt 100 ] || return 1
+  while IFS= read -r f; do
+    [ -n "$f" ] || return 1
+    is_risk_path "$f" && return 1
+  done < <(printf '%s' "$files" | jq -r '.[] | .filename, (.previous_filename // empty)' 2>/dev/null)
+  runs="$(gh api "repos/$slug/commits/$sha/check-runs?per_page=100" 2>/dev/null)" || return 1
+  [ "$(printf '%s' "$runs" | jq -r '
+      (.check_runs | length) as $n
+      | if $n > 0 and $n < 100 and .total_count == $n
+           and all(.check_runs[]; .status == "completed" and (.conclusion | IN("success","skipped","neutral")))
+        then "green" else "no" end' 2>/dev/null)" = "green" ] || return 1
+  MERGE_NOTE="PR #$n into main: every check on ${sha:0:7} is green ($(printf '%s' "$runs" | jq -r '.check_runs | length') runs), $count changed paths, none risk-class."
 }
 
 # A rollout is approved once, per plan (CLAUDE.md "Faster delivery", 2026-11-14; spec
@@ -613,6 +693,9 @@ case "$kind" in
     # Lands commits without the word "commit". A local merge runs the
     # git-side pre-merge-commit hook for the mechanical checks; `gh pr merge`
     # runs on GitHub and gets no hook at all. Either way, this is the approval.
+    if merge_green_ok "$norm"; then
+      emit allow "Merge on green (CLAUDE.md, 2026-12-06): $MERGE_NOTE The sprint lock is open. A red or missing check, a risk-class path, a draft or a fork would have asked."
+    fi
     emit ask "CLAUDE.md hard rule 1 — a merge, cherry-pick, revert, rebase or gh pr merge creates commits, so it needs the same explicit approval as git commit. Approve only if you meant to land this now.$(merge_evidence "$cmd")"
     ;;
   push)
@@ -620,7 +703,7 @@ case "$kind" in
       emit allow "MVP-phase rule (CLAUDE.md, 2026-09-25): pushing docs-only commits on an integration or docs branch, to the branch's own upstream, needs no per-push approval. Every commit being pushed changes only documentation."
     fi
     if feature_push_ok "$norm"; then
-      emit allow "MVP-phase rule (CLAUDE.md, 2026-09-26): pushing a feature branch (fix/, feat/, carry/, chore/) to its own name on origin needs no per-push approval; nothing lands until it is merged, and that merge is prompted."
+      emit allow "MVP-phase rule (CLAUDE.md, 2026-09-26): pushing a feature branch (fix/, feat/, carry/, chore/, claude/) to its own name on origin needs no per-push approval; nothing lands until it is merged, and that merge is prompted."
     fi
     emit ask "Pushing publishes commits to origin: after this they exist for everyone who fetches, and a force push rewrites what they already had. Approve only if you meant to push right now."
     ;;
@@ -673,7 +756,7 @@ $changes"
       emit allow "MVP-phase rule (CLAUDE.md, 2026-09-25): a docs-only commit on an integration or docs branch needs no per-commit approval. Every staged path is documentation and the mechanical checks passed."
     fi
     if feature_commit_ok "$norm"; then
-      emit allow "MVP-phase rule (CLAUDE.md, 2026-09-26): a commit on a feature branch (fix/, feat/, carry/, chore/) needs no per-commit approval. No staged path is policy and the mechanical checks passed; the approval comes at the merge into the leading branch."
+      emit allow "MVP-phase rule (CLAUDE.md, 2026-09-26): a commit on a feature branch (fix/, feat/, carry/, chore/, claude/) needs no per-commit approval. No staged path is policy and the mechanical checks passed; the approval comes at the merge into the leading branch."
     fi
     emit ask "CLAUDE.md hard rule 1 — never git commit without explicit user approval. Mechanical checks passed; this prompt is the approval."
     ;;
