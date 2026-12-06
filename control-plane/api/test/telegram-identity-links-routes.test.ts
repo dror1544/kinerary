@@ -192,6 +192,20 @@ describe("telegram identity links: the organizer's list and Release", { skip: SK
     assert.equal((await call(f.owner, "GET", linksUrl(f.tripId))).statusCode, 404);
   });
 
+  test("F4: an organizer-role row that kept verified_via 'group_chat_claim' is not in the list and cannot be released by id", async () => {
+    reset();
+    const f = await fixture();
+    const flipped = uid("tpl");
+    await pool.query("INSERT INTO control_plane.trip_person_links(id,trip_id,telegram_user_id,participant_username,display_name,role,verified_via) VALUES ($1,$2,'5550007777','zed','Zed','organizer','group_chat_claim')", [flipped, f.tripId]);
+    const list = await call(f.owner, "GET", linksUrl(f.tripId));
+    assert.deepEqual(list.json().links.map((l: { username: string }) => l.username), ["lee"]);
+    assert.ok(!list.body.includes(flipped));
+    const del = await call(f.owner, "DELETE", `${linksUrl(f.tripId)}/${flipped}`);
+    assert.equal(del.statusCode, 404);
+    assert.equal((await pool.query("SELECT role FROM control_plane.trip_person_links WHERE id = $1", [flipped])).rows[0].role, "organizer", "untouched");
+    assert.deepEqual(seen.filter((s) => s.method === "DELETE"), [], "the site was never asked to clear anything");
+  });
+
   test("AC-16: the owner's list is the self-made links only: traveller, first name, @handle, date; never an id, a digest, a chat id or a group title", async () => {
     reset();
     const f = await fixture();

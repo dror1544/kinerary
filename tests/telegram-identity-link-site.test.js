@@ -242,6 +242,25 @@ test('D9: a traveller with a login id cannot be claimed (already_linked) and a c
   assert.equal((await roster()).find((p) => p.username === 'frank').telegramLinked, true, 'a login id still counts as linked');
 });
 
+test('F5: DELETE refuses an organizer, the owner and a secondary organizer, as PUT does, and touches nothing of theirs', async () => {
+  const res = await del('alice', '700001');
+  assert.equal(res.status, 403);
+  assert.deepEqual(await res.json(), { error: 'organizer_not_claimable' });
+  console.log(`EVIDENCE DELETE organizer: HTTP ${res.status} body=${JSON.stringify({ error: 'organizer_not_claimable' })}`);
+  assert.equal(loginIdOf('alice'), '700001', 'the organizer\'s own login id is untouched');
+  assert.equal(configLoginIdOf('alice'), '700001');
+  const exchange = await fetch(`http://localhost:${port}${BASE}/session`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': EXCHANGE_KEY },
+    body: JSON.stringify({ tripId: TRIP_ID, userId: 'user_secondary002', runtimeUsername: null, role: 'organizer' }),
+  });
+  assert.equal(exchange.status, 200);
+  const hidden = withDb((db) => db.prepare("SELECT username FROM users WHERE username LIKE 'org-%' ORDER BY rowid DESC").get().username);
+  assert.equal((await del(hidden, '700001')).status, 403, 'a secondary organizer');
+  // an ordinary member's claim is still clearable
+  assert.equal((await del('dave', '700123')).status, 200);
+  assert.equal((await put('dave', '700123')).status, 200);
+});
+
 test('the claim is read for what it is for: a photo sent by the claimed id is credited to the traveller, and the relay\'s participant list carries it', async () => {
   const JPEG = Buffer.from('/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=', 'base64');
   const bytes = Buffer.concat([JPEG, Buffer.from(`claim-${Date.now()}`)]);

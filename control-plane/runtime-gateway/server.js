@@ -856,7 +856,9 @@ async function tripIdentityRoute(req, res, tripId, kind, username) {
   if (response.status === 200 && answer && answer.ok === true) {
     if (kind === "clear") return json(res, 200, { ok: true, cleared: answer.cleared === true });
     if (kind === "credit") return json(res, 200, { ok: true, credited: Number.isInteger(answer.credited) && answer.credited >= 0 && answer.credited <= 50 ? answer.credited : 0 });
-    return json(res, 200, { ok: true });
+    // `unchanged`: the site already held exactly this claim (a repeat of the same request). The caller must know, so that it never
+    // undoes a write another request made (x-telegram-identity-link, F3).
+    return json(res, 200, answer.unchanged === true ? { ok: true, unchanged: true } : { ok: true });
   }
   if (response.status === 404) return json(res, 404, { error: "NOT_FOUND" });
   if (response.status === 403 && word === "organizer_not_claimable") return json(res, 403, { error: "organizer_not_claimable" });

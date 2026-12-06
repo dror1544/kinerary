@@ -2405,6 +2405,10 @@ app.delete('/api/internal/control-plane/participants/:username/telegram', contro
   const participant = (TRIP_CONFIG.participants || []).find((p) => p.username === uname);
   const user = db.prepare('SELECT username FROM users WHERE username = ?').get(uname);
   if (!participant && !user) return res.status(404).json({ error: 'user_not_found' });
+  // As PUT: an organizer, an owner or a secondary organizer is never a claimant, so there is nothing here to clear for them.
+  if (normalizeOrganizers(TRIP_CONFIG.agent).includes(uname) || controlPlaneAuth.isSecondaryUsername(uname)) {
+    return res.status(403).json({ error: 'organizer_not_claimable' });
+  }
   const cleared = db.prepare('UPDATE users SET telegram_claim_id = NULL WHERE username = ? AND telegram_claim_id = ?').run(uname, tgId).changes;
   if (participant && String(participant.telegram_claim_id || '') === tgId) {
     delete participant.telegram_claim_id;

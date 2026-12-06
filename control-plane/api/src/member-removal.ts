@@ -79,7 +79,7 @@ export async function removeMember(
     try {
       await client.query(
         `DELETE FROM control_plane.trip_person_links
-          WHERE trip_id = $1 AND platform = 'telegram' AND verified_via = 'group_chat_claim'
+          WHERE trip_id = $1 AND platform = 'telegram' AND verified_via = 'group_chat_claim' AND role = 'participant'
             AND participant_username IN (
                   SELECT runtime_username FROM control_plane.site_invites WHERE trip_id = $1 AND redeemed_by = $2 AND state = 'redeemed'
                   UNION

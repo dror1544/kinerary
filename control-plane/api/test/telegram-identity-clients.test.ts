@@ -57,6 +57,13 @@ describe("the gateway client for the identity routes", () => {
     assert.equal((await down.setTelegramId!(TRIP, "lee", TGID)).kind, "unreachable");
   });
 
+  test("a repeat of the same claim comes back as 'unchanged', so a caller never undoes what an earlier request wrote", async () => {
+    const { gateway } = gatewayWith(() => json(200, { ok: true, unchanged: true }));
+    assert.deepEqual(await gateway.setTelegramId!(TRIP, "lee", TGID), { kind: "ok", unchanged: true });
+    const plain = gatewayWith(() => json(200, { ok: true }));
+    assert.deepEqual(await plain.gateway.setTelegramId!(TRIP, "lee", TGID), { kind: "ok" });
+  });
+
   test("DELETE says whether it cleared; credit says how many moved and sends at most 50 well-formed ids", async () => {
     const { gateway, calls } = gatewayWith((call) => json(200, call.method === "DELETE" ? { ok: true, cleared: false } : { ok: true, credited: 2 }));
     assert.deepEqual(await gateway.clearTelegramId!(TRIP, "lee", TGID), { kind: "ok", cleared: false });

@@ -181,7 +181,8 @@ export interface IdentityLinkDeps {
 // ── The one writer ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 export type ClaimResult =
-  | { ok: true; linkId: string }
+  /** `already`: this exact claim (this trip, this account, this traveller) was made before or by a concurrent call; this call wrote and undid nothing. */
+  | { ok: true; linkId: string; already?: true }
   /** The traveller or the Telegram account is already linked (here or on the site), or the site refused: nothing was written. */
   | { ok: false; reason: "taken" }
   /** The site refused for a reason that is not "taken" (it will not write an organizer, say): nothing is written, the person is not told it was taken. */
@@ -208,13 +209,20 @@ export async function claimTraveller(
 ): Promise<ClaimResult> {
   const log = deps.log ?? (() => {});
   const at = input.now ?? new Date();
-  // A cheap refusal before the site is touched: a link already names this traveller or this Telegram account on the trip.
-  const clash = await db.query(
-    `SELECT 1 FROM control_plane.trip_person_links
-      WHERE trip_id = $1 AND platform = 'telegram' AND (participant_username = $2 OR telegram_user_id = $3) LIMIT 1`,
+  // IDEMPOTENT per (trip, account, traveller). The same account tapping the same name twice, at once or later, ends with one link and
+  // both stores agreeing; it must never be reported as "taken", and the second call must never undo what the first wrote (F3).
+  const clashes = (q: Pick<pg.PoolClient, "query">) => q.query<{ id: string; participant_username: string; telegram_user_id: string; verified_via: string; role: string }>(
+    `SELECT id, participant_username, telegram_user_id, verified_via, role FROM control_plane.trip_person_links
+      WHERE trip_id = $1 AND platform = 'telegram' AND (participant_username = $2 OR telegram_user_id = $3)`,
     [input.tripId, input.username, input.telegramUserId],
   );
-  if ((clash.rowCount ?? 0) > 0) return { ok: false, reason: "taken" };
+  const identical = (rows: Array<{ id: string; participant_username: string; telegram_user_id: string; verified_via: string; role: string }>) =>
+    rows.find((row) => row.participant_username === input.username && row.telegram_user_id === input.telegramUserId && row.verified_via === "group_chat_claim" && row.role === "participant");
+  // A cheap answer before the site is touched: an identical link is success; any other link on this traveller or this account is "taken".
+  const before = await clashes(db);
+  const sameBefore = identical(before.rows);
+  if (sameBefore) return { ok: true, linkId: sameBefore.id, already: true };
+  if (before.rows.length > 0) return { ok: false, reason: "taken" };
 
   const written = await deps.site.setTelegramId(input.tripId, input.username, input.telegramUserId);
   if (written.kind === "taken") return { ok: false, reason: "taken" };
@@ -222,12 +230,16 @@ export async function claimTraveller(
   if (written.kind === "feature_off") return { ok: false, reason: "site_not_ready" };
   if (written.kind === "unavailable") return { ok: false, reason: "site_unavailable" };
   if (written.kind === "unreachable") {
-    // The write may have landed before the connection failed. Undo best effort; the clear is a no-op if it did not.
-    await deps.site.clearTelegramId(input.tripId, input.username, input.telegramUserId).catch(() => undefined);
+    // The write may have landed before the connection failed. Undo best effort; the clear is a no-op if it did not. Not when this same
+    // claim has meanwhile been made by another call (a double tap): that call's id is not ours to clear.
+    if (!identical((await clashes(db)).rows)) await deps.site.clearTelegramId(input.tripId, input.username, input.telegramUserId).catch(() => undefined);
     return { ok: false, reason: "site_unreachable" };
   }
 
+  // The undo runs ONLY when this call wrote the id: a site that answered "unchanged" already held it for someone's earlier request, and
+  // clearing it would wipe the winner's id (F3).
   const undo = async (why: string) => {
+    if (written.kind === "ok" && written.unchanged) return;
     const cleared = await deps.site.clearTelegramId(input.tripId, input.username, input.telegramUserId).catch(() => ({ kind: "unreachable" as const, reason: "THROWN" }));
     if (cleared.kind !== "ok") log(structuredLog("error", "relay.identity_link.undo_failed", { why }));
   };
@@ -238,12 +250,14 @@ export async function claimTraveller(
     // One claim at a time per trip: the rule is checked here as well as by the unique indexes, so a database without the traveller index
     // (the migration skips it when old duplicates exist) is still correct.
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`telegram-identity-claim:${input.tripId}`]);
-    const again = await client.query(
-      `SELECT 1 FROM control_plane.trip_person_links
-        WHERE trip_id = $1 AND platform = 'telegram' AND (participant_username = $2 OR telegram_user_id = $3) LIMIT 1`,
-      [input.tripId, input.username, input.telegramUserId],
-    );
-    if ((again.rowCount ?? 0) > 0) {
+    const again = await clashes(client);
+    const sameAgain = identical(again.rows);
+    if (sameAgain) {
+      // A concurrent call of the same account for the same traveller got here first: the claim stands, and it is theirs to keep.
+      await client.query("ROLLBACK");
+      return { ok: true, linkId: sameAgain.id, already: true };
+    }
+    if (again.rows.length > 0) {
       await client.query("ROLLBACK");
       await undo("conflict");
       return { ok: false, reason: "taken" };
@@ -294,7 +308,7 @@ export async function listSelfLinks(db: pg.Pool, tripId: string): Promise<SelfLi
          SELECT telegram_first_name, telegram_username FROM control_plane.telegram_identity_prompts p
           WHERE p.trip_id = l.trip_id AND p.telegram_user_id = l.telegram_user_id AND p.state = 'used'
           ORDER BY p.decided_at DESC NULLS LAST LIMIT 1) p ON true
-      WHERE l.trip_id = $1 AND l.platform = 'telegram' AND l.verified_via = 'group_chat_claim' AND l.participant_username IS NOT NULL
+      WHERE l.trip_id = $1 AND l.platform = 'telegram' AND l.verified_via = 'group_chat_claim' AND l.role = 'participant' AND l.participant_username IS NOT NULL
       ORDER BY l.created_at, l.id`,
     [tripId],
   );
@@ -320,19 +334,20 @@ export async function releaseSelfLink(
   const at = input.now ?? new Date();
   const found = await db.query<{ telegram_user_id: string; participant_username: string }>(
     `SELECT telegram_user_id, participant_username FROM control_plane.trip_person_links
-      WHERE id = $1 AND trip_id = $2 AND platform = 'telegram' AND verified_via = 'group_chat_claim' AND participant_username IS NOT NULL`,
+      WHERE id = $1 AND trip_id = $2 AND platform = 'telegram' AND verified_via = 'group_chat_claim' AND role = 'participant' AND participant_username IS NOT NULL`,
     [input.linkId, input.tripId],
   );
   const link = found.rows[0];
   if (!link) return { ok: false, reason: "NOT_FOUND" };
   const cleared = await deps.site.clearTelegramId(input.tripId, link.participant_username, link.telegram_user_id).catch(() => ({ kind: "unreachable" as const, reason: "THROWN" }));
-  // 404 is an older site that never held a claim: nothing to clear there. Anything we cannot tell is a failure to retry.
-  if (cleared.kind !== "ok" && cleared.kind !== "unavailable") return { ok: false, reason: "SITE_UNREACHABLE" };
+  // 404 is an older site that never held a claim: nothing to clear there. A refusal is a traveller the site now treats as an organizer:
+  // the link must still be releasable. Anything else we cannot tell is a failure to retry.
+  if (cleared.kind !== "ok" && cleared.kind !== "unavailable" && cleared.kind !== "refused") return { ok: false, reason: "SITE_UNREACHABLE" };
   const client = await db.connect();
   try {
     await client.query("BEGIN");
     const removed = await client.query(
-      "DELETE FROM control_plane.trip_person_links WHERE id = $1 AND trip_id = $2 AND verified_via = 'group_chat_claim'",
+      "DELETE FROM control_plane.trip_person_links WHERE id = $1 AND trip_id = $2 AND platform = 'telegram' AND verified_via = 'group_chat_claim' AND role = 'participant'",
       [input.linkId, input.tripId],
     );
     if ((removed.rowCount ?? 0) === 0) { await client.query("ROLLBACK"); return { ok: false, reason: "NOT_FOUND" }; }
@@ -365,7 +380,7 @@ export async function reconcileSelfLinks(db: pg.Pool, tripId: string, roster: Ro
   if (!roster || roster.length === 0) return 0;
   const result = await db.query(
     `DELETE FROM control_plane.trip_person_links
-      WHERE trip_id = $1 AND platform = 'telegram' AND verified_via = 'group_chat_claim' AND NOT (participant_username = ANY($2::text[]))`,
+      WHERE trip_id = $1 AND platform = 'telegram' AND verified_via = 'group_chat_claim' AND role = 'participant' AND NOT (participant_username = ANY($2::text[]))`,
     [tripId, roster.map((person) => person.username)],
   );
   return result.rowCount ?? 0;
@@ -753,6 +768,8 @@ export class TelegramIdentityLink {
     this.quiet.set(`${tripId}\u0000${userId}`, this.now() + NEGATIVE_CACHE_MS);
     await ack(say("done", lang, { name: nameFor(traveller, lang) }));
     await this.sendPrivate(userId, say("done", lang, { name: nameFor(traveller, lang) }));
+    // The same account's repeat of a claim already made (a double tap): they are told again, and nothing else is done a second time.
+    if (claimed.already) return;
     await this.noticeOrganizers(prompt, traveller, lang).catch((error) => this.log(structuredLog("warn", "relay.identity_link.notice_failed", { safe_error_code: error instanceof Error ? error.name : "UNKNOWN" })));
     // 7. The relay's cached site settings are dropped, and the photos it still remembers are credited (best effort; the claim stands).
     this.deps.dropTripConfig?.(tripId);

@@ -54,7 +54,19 @@ class StandInSite implements IdentitySite {
   settingsDown = false;
   setFails: SiteIdentityWrite | null = null;
   clearFails = false;
+  /** A site that cannot say "unchanged" (an older gateway): the second identical write then looks like a plain success. */
+  reportUnchanged = true;
+  /** Holds each `setTelegramId` until this many callers have arrived: both have then passed the control plane's cheap check. */
+  barrier = 0;
+  private waiting: Array<() => void> = [];
   calls: string[] = [];
+  private async meet(): Promise<void> {
+    if (!this.barrier) return;
+    await new Promise<void>((resolve) => {
+      this.waiting.push(resolve);
+      if (this.waiting.length >= this.barrier) for (const release of this.waiting.splice(0)) release();
+    });
+  }
 
   async roster(): Promise<RosterPerson[] | null> {
     this.calls.push("roster");
@@ -69,11 +81,12 @@ class StandInSite implements IdentitySite {
   }
   async setTelegramId(_trip: string, username: string, telegramId: string): Promise<SiteIdentityWrite> {
     this.calls.push(`set:${username}`);
+    await this.meet();
     if (this.setFails) return this.setFails;
     const t = this.travellers.find((x) => x.username === username && !x.removed);
     if (!t) return { kind: "unavailable" };
     if (t.role !== "member") return { kind: "refused" };
-    if (t.telegramId === telegramId) return { kind: "ok" };
+    if (t.telegramId === telegramId) return this.reportUnchanged ? { kind: "ok", unchanged: true } : { kind: "ok" };
     if (t.telegramId !== null) return { kind: "taken" };
     if (this.travellers.some((x) => x.telegramId === telegramId)) return { kind: "taken" };
     t.telegramId = telegramId;
@@ -592,6 +605,84 @@ describe("telegram identity link", { skip: SKIP }, () => {
     w.site.setFails = null;
     await tap();
     assert.equal(w.site.idOf("lee"), user);
+  });
+
+  test("F3: the SAME account tapping the same name twice at once ends with ONE link, the site's id intact, one notice per organizer, and nobody told 'taken'", async () => {
+    for (const reportUnchanged of [true, false]) {
+      const w = await world({ ownerChats: 1 });
+      w.site.reportUnchanged = reportUnchanged; // false: an older gateway that cannot say "unchanged"; the control plane's own lock must still hold
+      const user = nextId();
+      const q = await asked(w, user);
+      w.site.barrier = 2; // both taps are past the cheap check before either writes
+      const lee = buttonFor(q, "Lee").data!;
+      await Promise.all([act(w, tapUpdate(user, lee)), act(w, tapUpdate(user, lee))]);
+      const label = `unchanged ${reportUnchanged ? "reported" : "NOT reported"}`;
+      assert.equal(w.site.idOf("lee"), user, `the winner's id on the site is intact (${label})`);
+      const rows = await links(w.tripId);
+      assert.equal(rows.length, 1, label);
+      assert.equal(rows[0].telegram_user_id, user);
+      assert.equal(w.site.calls.filter((c) => c === "clear:lee").length, 0, `nothing was undone (${label})`);
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM control_plane.notification_outbox WHERE trip_id = $1 AND notification_type = 'telegram_identity_claim_notice'", [w.tripId])).rows[0].n, 1, `one notice, not two (${label})`);
+      assert.ok(!w.tg.answers.some((a) => /just taken/.test(a.text ?? "")), `never "taken" to the same person (${label})`);
+      assert.equal((await prompts(w.tripId))[0].state, "used");
+    }
+  });
+
+  test("F3: the one writer is idempotent for the same account and traveller: a repeat is success, writes and undoes nothing, and says it was already there", async () => {
+    const w = await world();
+    const user = nextId();
+    const input = { tripId: w.tripId, username: "lee", displayName: "Lee", telegramUserId: user };
+    const first = await claimTraveller(pool, { site: w.site }, input);
+    assert.ok(first.ok && !first.already);
+    const callsBefore = w.site.calls.length;
+    const again = await claimTraveller(pool, { site: w.site }, input);
+    assert.ok(again.ok && again.already === true);
+    assert.equal(again.ok && again.linkId, first.ok && first.linkId);
+    assert.equal(w.site.calls.length, callsBefore, "the site was not touched again");
+    assert.equal(w.site.idOf("lee"), user);
+    assert.equal((await links(w.tripId)).length, 1);
+    // a DIFFERENT account for the same traveller, and the same account for a DIFFERENT traveller, are still "taken"
+    assert.deepEqual(await claimTraveller(pool, { site: w.site }, { ...input, telegramUserId: nextId() }), { ok: false, reason: "taken" });
+    assert.deepEqual(await claimTraveller(pool, { site: w.site }, { ...input, username: "avi", displayName: "Avi" }), { ok: false, reason: "taken" });
+    assert.equal(w.site.idOf("lee"), user, "and neither of those undid the winner");
+  });
+
+  test("F3: two DIFFERENT accounts racing for one traveller still end with exactly one winner, both stores agreeing, and the loser's refusal clears nothing of the winner's", async () => {
+    const w = await world();
+    const a = nextId(); const b = nextId();
+    const qa = await asked(w, a);
+    const qb = await asked(w, b);
+    w.site.barrier = 2;
+    await Promise.all([act(w, tapUpdate(a, buttonFor(qa, "Lee").data!)), act(w, tapUpdate(b, buttonFor(qb, "Lee").data!))]);
+    const rows = await links(w.tripId);
+    assert.equal(rows.length, 1);
+    assert.equal(w.site.idOf("lee"), rows[0].telegram_user_id, "the site and the control plane agree on who won");
+  });
+
+  test("F4: only a participant-role group_chat_claim row is ever listed, released, reconciled or removed: an organizer-role row that kept that verified_via is invisible to all four", async () => {
+    const w = await world();
+    const user = nextId();
+    const organizerId = nextId();
+    // The row the PREVIOUS release's provisioner upsert can make: a claim row flipped to role 'organizer', verified_via kept.
+    const flipped = uid("tpl");
+    await pool.query("INSERT INTO control_plane.trip_person_links(id,trip_id,telegram_user_id,participant_username,display_name,role,verified_via) VALUES ($1,$2,$3,'dana','Dana','organizer','group_chat_claim')", [flipped, w.tripId, organizerId]);
+    const q = await asked(w, user);
+    await act(w, tapUpdate(user, buttonFor(q, "Lee").data!));
+    const listed = await listSelfLinks(pool, w.tripId);
+    assert.deepEqual(listed.map((l) => l.username), ["lee"], "the organizer-role row is not listed");
+    assert.deepEqual(await releaseSelfLink(pool, { site: w.site }, { tripId: w.tripId, linkId: flipped }), { ok: false, reason: "NOT_FOUND" });
+    // a roster that no longer names 'dana' does not delete it either
+    assert.equal(await reconcileSelfLinks(pool, w.tripId, [{ username: "noa", name: "נ", nameEn: "Noa", role: "member", family: null, telegramLinked: false, lastLoginAt: null }]), 1, "only the participant claim of 'lee' is reconciled away");
+    assert.equal((await pool.query("SELECT 1 FROM control_plane.trip_person_links WHERE id = $1", [flipped])).rowCount, 1, "the organizer row is still there");
+    // and removing an account's membership never deletes it
+    const owner = await mkUser(pool, "Owner"); await mkMember(pool, w.tripId, owner, "owner");
+    const account = await mkUser(pool, "Dana account"); await mkMember(pool, w.tripId, account, "member");
+    await pool.query(
+      `INSERT INTO control_plane.site_invites (id, trip_id, created_by, intended_display_name, runtime_username, token_digest, state, expires_at, redeemed_by, redeemed_at)
+       VALUES ($1,$2,$3,'Dana','dana',$4,'redeemed',now()+interval '1 day',$5,now())`,
+      [`invite_${uid("x").slice(2)}`, w.tripId, owner, `sha256:${"c".repeat(64)}`, account]);
+    assert.deepEqual(await removeMember(pool, { tripId: w.tripId, actorUserId: owner, targetUserId: account }), { ok: true });
+    assert.equal((await pool.query("SELECT 1 FROM control_plane.trip_person_links WHERE id = $1", [flipped])).rowCount, 1);
   });
 
   test("the one writer refuses a traveller or a Telegram account that is already linked, before the site is touched", async () => {

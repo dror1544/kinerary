@@ -88,6 +88,22 @@ test("PUT reaches THAT trip's site with the trip's own key and a body built here
   assert.notEqual(seen[0].key, EXCHANGE, "the control-plane key is never sent to a trip");
 });
 
+test("PUT carries the site's `unchanged` signal (a repeat of the same claim) through, and only as the literal true", async () => {
+  trip({ ok: true, unchanged: true });
+  assert.deepEqual(await (await claim()).json(), { ok: true, unchanged: true });
+  trip({ ok: true, unchanged: "yes" });
+  assert.deepEqual(await (await claim()).json(), { ok: true });
+  trip({ ok: true });
+  assert.deepEqual(await (await claim()).json(), { ok: true });
+});
+
+test("DELETE refuses an organizer's name the way PUT does: the site's 403 organizer_not_claimable is the gateway's own", async () => {
+  trip({ error: "organizer_not_claimable" }, 403);
+  const response = await release();
+  assert.equal(response.status, 403);
+  assert.deepEqual(await response.json(), { error: "organizer_not_claimable" });
+});
+
 test("DELETE clears and says whether it did; credit says how many moved", async () => {
   trip({ ok: true, cleared: true });
   assert.deepEqual(await (await release()).json(), { ok: true, cleared: true });

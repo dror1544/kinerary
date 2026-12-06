@@ -75,7 +75,8 @@ export type CaptionOutcome = { kind: "ok"; updated: number } | { kind: "refused"
 
 /** What the site said to a write of a traveller's Telegram id (x-telegram-identity-link). Never carries the id. */
 export type SiteIdentityWrite =
-  | { kind: "ok" }
+  /** `unchanged`: the site already held exactly this id for this traveller, so THIS call wrote nothing and must undo nothing. */
+  | { kind: "ok"; unchanged?: true }
   /** Someone else holds the id, or the traveller already has one: nobody is written. */
   | { kind: "taken" }
   /** The trip's site has not got the switch (it reads it at boot): not a refusal of this person, and nothing to retry until the rollout. */
@@ -250,7 +251,9 @@ export class HttpTripPhotoGateway implements TripPhotoGateway {
   private identityWrite(answer: CallAnswer): SiteIdentityWrite & { cleared?: boolean } {
     if (!answer.ok) return { kind: "unreachable", reason: answer.reason };
     const body = (typeof answer.json === "object" && answer.json !== null ? answer.json : {}) as Record<string, unknown>;
-    if (answer.status === 200 && body.ok === true) return { kind: "ok", ...(typeof body.cleared === "boolean" ? { cleared: body.cleared } : {}) };
+    if (answer.status === 200 && body.ok === true) {
+      return { kind: "ok", ...(body.unchanged === true ? { unchanged: true as const } : {}), ...(typeof body.cleared === "boolean" ? { cleared: body.cleared } : {}) };
+    }
     if (answer.status === 404) return { kind: "unavailable" };
     if (answer.status === 409 && (body.error === "already_linked" || body.error === "telegram_id_taken")) return { kind: "taken" };
     if (answer.status === 409 && body.error === "feature_off") return { kind: "feature_off" };
@@ -261,7 +264,7 @@ export class HttpTripPhotoGateway implements TripPhotoGateway {
   async setTelegramId(tripId: string, username: string, telegramId: string): Promise<SiteIdentityWrite> {
     const answer = await this.call(tripId, `participants/${encodeURIComponent(username)}/telegram`, { method: "PUT", timeoutMs: SETTINGS_TIMEOUT_MS, body: { telegramId } });
     const write = this.identityWrite(answer);
-    return write.kind === "ok" ? { kind: "ok" } : write;
+    return write.kind === "ok" ? { kind: "ok", ...(write.unchanged ? { unchanged: true as const } : {}) } : write;
   }
 
   async clearTelegramId(tripId: string, username: string, telegramId: string): Promise<SiteIdentityWrite & { cleared?: boolean }> {
