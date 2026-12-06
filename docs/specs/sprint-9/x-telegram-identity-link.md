@@ -1,6 +1,6 @@
 # A Telegram group member says who they are on the trip, with one tap
 
-Status: draft (2026-12-06) · Issue: none yet (`x-`) · Track: T5 (identity) · Size: L · Tier: High
+Status: approved (Dror, 2026-12-06; Q1-Q8 take the recommendations; Q8 narrowed: one shared link, no new sign-in method, Telegram Login stays ruled out) · Issue: none yet (`x-`) · Track: T5 (identity) · Size: L · Tier: High
 Security path: yes (identity linking: a self-made claim writes who a Telegram account IS on a trip, in the control plane and on the trip site) ·
 Migration: yes · Live-trip behaviour: yes, behind a per-trip switch, off by default
 
