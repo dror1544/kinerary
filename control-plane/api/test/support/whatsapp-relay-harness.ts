@@ -22,7 +22,7 @@ import { makeUpgradeToken } from "../../src/relay/protocol.js";
 import type { ChatInfo, SendResult, TelegramClient } from "../../src/relay/telegram-api.js";
 import { createHttpWhatsAppClient, type WhatsAppClient } from "../../src/relay/whatsapp/client.js";
 import type { ScopeRoute } from "../../src/relay/outbound-scope.js";
-import { startWhatsAppLoop, type WhatsAppLoop } from "../../src/relay/whatsapp/poller.js";
+import { startWhatsAppLoop, type WhatsAppLoop, type WhatsAppLoopDeps } from "../../src/relay/whatsapp/poller.js";
 import type { RelayAssistantEvents } from "../../src/analytics/emitter.js";
 import { BridgeStateTracker, WhatsAppMessageLedger } from "../../src/relay/whatsapp/state.js";
 import { startFakeWhatsApp, type FakeWhatsApp } from "../../tools/fake-whatsapp.js";
@@ -154,6 +154,8 @@ export interface RelayOptions {
   interim?: { delayMs: number; retireMs: number; capMs?: number; renewMs?: { whatsapp?: number } };
   /** The relay's assistant-event emitter (#177), handed to BOTH the loop (inbound) and the connector (replies), as server.ts does. Absent: nothing is recorded. */
   assistantEvents?: RelayAssistantEvents;
+  /** The WhatsApp identity link (x-whatsapp-identity-link): built once the client, state and ledger exist. Absent: the loop has none, as before. */
+  identity?: (parts: { pool: pg.Pool; client: WhatsAppClient; state: BridgeStateTracker; ledger: WhatsAppMessageLedger; log: (line: string) => void }) => WhatsAppLoopDeps["identity"];
 }
 
 export async function startRelay(pool: pg.Pool, options: RelayOptions = {}): Promise<Relay> {
@@ -204,6 +206,7 @@ export async function startRelay(pool: pg.Pool, options: RelayOptions = {}): Pro
     ...(options.assistantEvents ? { assistantEvents: options.assistantEvents } : {}),
     media: { store: mediaStore, baseUrl, log },
     ...(options.moments ? { moments: options.moments(client) } : {}),
+    ...(options.identity ? { identity: options.identity({ pool, client, state, ledger, log }) } : {}),
   }, { waitMs: 150, minBackoffMs: 20, maxBackoffMs: 100 });
   if (options.waitReady !== false) await loop.ready;
   const parsed = () => lines.flatMap((l) => { try { return [JSON.parse(l) as Record<string, unknown>]; } catch { return []; } });

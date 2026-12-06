@@ -6,7 +6,7 @@ import { issueGroupBindingToken } from "./group-binding.js";
 import { chatForOutboxRow } from "./operator-chats.js";
 import { SIGN_IN_NOTICE_TYPE, signInNoticeText } from "./telegram-mini-app.js";
 import { CONNECTION_NOTICE_TYPE, whatsappConnectionNoticeText } from "./chat-binding-codes.js";
-import { IDENTITY_NOTICE_TYPE, identityClaimNoticeText } from "./identity-link-notice.js";
+import { IDENTITY_NOTICE_TYPE, WHATSAPP_IDENTITY_NOTICE_TYPE, identityClaimNoticeText, whatsappIdentityNoticeText } from "./identity-link-notice.js";
 import { confirmAudience, skippedLine } from "./trip-audience.js";
 import { renderPlanChangeLine, type PlanChange } from "./plan-change-line.js";
 import { FLIGHT_CHANGE_KINDS, renderFlightChangeLine, type FlightChangeKind, type FlightLineChange } from "./flight-change-line.js";
@@ -162,6 +162,8 @@ function messageTextFor(row: OutboxRow, options?: DispatchOptions): string | Int
   if (row.notification_type === CONNECTION_NOTICE_TYPE) return whatsappConnectionNoticeText(row.payload ?? {});
   // A group member linked themselves as a traveller (x-telegram-identity-link): the organizer is told once, with a first name and a handle and no id.
   if (row.notification_type === IDENTITY_NOTICE_TYPE) return identityClaimNoticeText(row.payload ?? {});
+  // The same for a WhatsApp sender who linked themselves from the group (x-whatsapp-identity-link): a display name as text, never a number or an id.
+  if (row.notification_type === WHATSAPP_IDENTITY_NOTICE_TYPE) return whatsappIdentityNoticeText(row.payload ?? {});
   if (row.notification_type === SIGN_IN_NOTICE_TYPE) {
     // About an account, not a trip (trip_id is NULL). Wording lives with the
     // sign-in code that queues it.

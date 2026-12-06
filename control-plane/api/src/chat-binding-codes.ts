@@ -407,6 +407,23 @@ export async function redeemChatBindingCode(db: pg.Pool, input: RedeemInput): Pr
 
     // A `me` code: this private chat becomes the issuing account's connection to the trip.
     const traveller = await travellerOf(client, row.trip_id, row.issued_by_user_id);
+    // A link this sender made from the trip's group (x-whatsapp-identity-link, Behaviour 6): its own sender, no account, made by the sender's
+    // own reply or an organizer's confirmation. Connecting privately REPLACES it in this same transaction (the delete below), keeping the
+    // traveller it named when the account has none; a DIFFERENT traveller is a conflict, refused with the code still unspent, so one person
+    // cannot be two travellers and the organizer can Release the old link first.
+    const earlierIdentity = await client.query<{ participant_username: string | null; display_name: string | null }>(
+      `SELECT participant_username, display_name FROM control_plane.trip_person_links
+        WHERE trip_id = $1 AND platform = 'whatsapp' AND telegram_user_id = $2 AND account_user_id IS NULL
+          AND verified_via IN ('group_membership', 'organizer_confirmed')`,
+      [row.trip_id, input.senderId],
+    );
+    const earlier = earlierIdentity.rows[0] ?? null;
+    if (earlier?.participant_username && traveller && traveller.username !== earlier.participant_username) {
+      await rollback();
+      return { ok: false, reason: "CONFLICT", spent: false };
+    }
+    const keptUsername = traveller?.username ?? earlier?.participant_username ?? null;
+    const keptName = traveller?.displayName ?? (earlier && (!traveller || traveller.username === earlier.participant_username) ? earlier.display_name : null);
     // Any other WhatsApp link of the trip that names the same account, or the same traveller (AC-9). A `me` connection
     // outranks a claim made from the group: it replaces a `group_membership` link naming the same traveller.
     const others = await client.query<{ telegram_user_id: string }>(
@@ -462,7 +479,7 @@ export async function redeemChatBindingCode(db: pg.Pool, input: RedeemInput): Pr
       `INSERT INTO control_plane.trip_person_links
          (id, trip_id, telegram_user_id, participant_username, display_name, role, verified_via, platform, account_user_id)
        VALUES ($1, $2, $3, $4, $5, 'participant', 'dashboard_code', 'whatsapp', $6)`,
-      [opaque("tpl"), row.trip_id, input.senderId, traveller?.username ?? null, traveller?.displayName ?? null, row.issued_by_user_id],
+      [opaque("tpl"), row.trip_id, input.senderId, keptUsername, keptName, row.issued_by_user_id],
     );
     await spend(bindingId);
     await client.query("COMMIT");
@@ -637,7 +654,7 @@ export async function closeIfMembershipEnded(db: pg.Pool, chatId: string): Promi
 
 // ── The dashboard's list, and Remove ────────────────────────────────────────────────────────────────────────────────
 
-export type ConnectionVia = "group_code" | "added_to_group" | "dashboard_code" | "group_membership";
+export type ConnectionVia = "group_code" | "added_to_group" | "dashboard_code" | "group_membership" | "organizer_confirmed";
 
 export interface WhatsAppConnection {
   bindingId: string;
@@ -682,7 +699,7 @@ export async function listWhatsAppConnections(db: Queryable, tripId: string): Pr
     }
     return {
       bindingId: row.id, kind: "person", name: cleanChatText(row.person_name),
-      via: row.verified_via === "group_membership" ? "group_membership" : "dashboard_code",
+      via: row.verified_via === "group_membership" ? "group_membership" : row.verified_via === "organizer_confirmed" ? "organizer_confirmed" : "dashboard_code",
       connectedAt: row.created_at.toISOString(),
       ...(row.phone_last4 ? { lastFour: row.phone_last4 } : {}),
     };

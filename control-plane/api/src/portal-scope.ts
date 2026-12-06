@@ -150,6 +150,15 @@ export const PORTAL_SCOPE_POLICY: Readonly<Record<string, RouteScope>> = Object.
   // identities and the second ends one, so a Telegram-minted session (a forwardee's phone) may do neither: a password or Google sign-in only.
   "GET /v1/trips/:id/telegram-identity-links": "account",
   "DELETE /v1/trips/:id/telegram-identity-links/:linkId": "account",
+  // The same for a WhatsApp sender (x-whatsapp-identity-link AC-16): the organizer's "who is who" list, Confirm, Confirm all, "Not a
+  // member", the links this feature made and Release. They read and write other people's chat identities: a password or Google sign-in only.
+  "GET /v1/trips/:id/whatsapp-people": "account",
+  "POST /v1/trips/:id/whatsapp-people/confirm-many": "account",
+  "POST /v1/trips/:id/whatsapp-people/:rowId/confirm": "account",
+  "POST /v1/trips/:id/whatsapp-people/:rowId/ignore": "account",
+  "POST /v1/trips/:id/whatsapp-people/:rowId/unignore": "account",
+  "GET /v1/trips/:id/whatsapp-identity-links": "account",
+  "DELETE /v1/trips/:id/whatsapp-identity-links/:linkId": "account",
   "GET /v1/trips/:id/interview-link": "trip",
   // These three MINT a way into the account: an interview link or a Telegram link redeemed by
   // another Telegram account becomes a link of its own, one that outlives the Unlink of the

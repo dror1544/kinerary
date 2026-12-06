@@ -161,6 +161,27 @@ const FEATURE_SWITCHES = Object.freeze([
     surfaces: Object.freeze(['relay', 'control_plane', 'site']),
     memberVisible: false,
   }),
+  // A WhatsApp group member is recognised as a traveller and shows as in the chat, with when they were last seen
+  // (docs/specs/sprint-9/x-whatsapp-identity-link.md, D4: two switches so the quiet part ships alone). RECORDED EXCEPTION to "a switch
+  // never widens visibility or permission", as `whatsapp` and `telegram_identity_link` are: this switch gates a NEW WAY TO WRITE AN
+  // IDENTITY FACT (who a WhatsApp sender IS on a trip: an organizer's confirmation in the control plane and on the site's photo-sender
+  // record) and a new metadata-only record of who was seen in a group. It changes no allow-list and no auth middleware, grants no
+  // sign-in (D6), and the site's `/api/photo-senders*` routes keep their organizer-session-only rule. OFF by default; staging trip
+  // first, then one real trip the owner names, never `--all`. Not member-visible: the name of an unreleased feature is withheld.
+  Object.freeze({
+    name: 'whatsapp_identity_link',
+    summary: 'Records who was seen in a trip\'s WhatsApp group (a time and a kind, never message text), shows "In the chat, last seen" on the People tile, and gives the organizer a one-pass "who is who" list that links each sender to a traveller; an organizer can Release a link',
+    surfaces: Object.freeze(['relay', 'control_plane', 'site']),
+    memberVisible: false,
+  }),
+  // The bot speaks in the group (spec D4): needs `whatsapp_identity_link` as well. One friendly reply-to-the-person prompt, with limits,
+  // asking which traveller they are; the answer is a numbered reply from their own account. Same recorded exception as above.
+  Object.freeze({
+    name: 'whatsapp_identity_prompt',
+    summary: 'With whatsapp_identity_link on: the bot asks a WhatsApp group member once, in the group and as a reply to their own message, which traveller they are; their own numbered reply links them (never silently)',
+    surfaces: Object.freeze(['relay', 'control_plane']),
+    memberVisible: false,
+  }),
 ]);
 
 // Fail loud at load: a malformed registry is a code bug, not a runtime state.

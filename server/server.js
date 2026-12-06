@@ -2457,6 +2457,67 @@ app.post('/api/internal/control-plane/photos/credit', controlPlaneAuth.internal,
   res.json({ ok: true, credited });
 });
 
+// ── A WHATSAPP GROUP MEMBER IS RECOGNISED AS A TRAVELLER (docs/specs/sprint-9/x-whatsapp-identity-link.md) ─────────────────────────────
+// Three internal routes the control plane's relay and portal reach through the runtime gateway (control-plane-auth.js `internal`: the
+// dedicated key, this trip's id in the header or the body, the owner mapping). Nobody else can: not a member, not the agent key, not an
+// organizer's bearer. They are the SAME decisions as the organizer's Photo senders page, made by one function (`assignSenderToMember`),
+// keyed by the exchange key instead of an organizer session:
+//   GET    .../whatsapp-senders        the site's photo senders, from a CLOSED list of eight fields, NEVER the phone number (AC-5)
+//   PUT    .../whatsapp-senders/:ref   { tripId, username }  this sender IS this member: only where the member has no number and the
+//                                      sender no other member; re-credits earlier guest photos; creates the sender if the site never saw it
+//   DELETE .../whatsapp-senders/:ref   { tripId, username }  clear ONLY while the sender still names that member (Release, and the undo of a
+//                                      claim whose control-plane half failed); photos credited through it go back to the guest
+// GET and PUT answer 409 `feature_off` while `whatsapp_identity_link` is not exactly true; DELETE never does (an undo must always work).
+// Whether the caller is a member claiming themselves or an organizer confirming is the CONTROL PLANE's decision (it re-reads the roster
+// to enforce "members only" for a self-claim); this site cannot tell the two apart and does not pretend to.
+const whatsappIdentityOn = (_req, res, next) => (featureOn('whatsapp_identity_link') ? next() : res.status(409).json({ error: 'feature_off' }));
+const isoOrNull = (value) => {
+  if (typeof value !== 'string' || !value) return null;
+  const at = Date.parse(value.includes('T') ? value : `${value.replace(' ', 'T')}Z`);
+  return Number.isFinite(at) ? new Date(at).toISOString() : null;
+};
+app.get('/api/internal/control-plane/whatsapp-senders', controlPlaneAuth.internal, whatsappIdentityOn, (_req, res) => {
+  const members = new Set(activeMembers().map((m) => m.username));
+  const rows = db.prepare(`SELECT s.sender_ref, s.name, s.username, s.ignored, s.first_seen, s.last_seen,
+      (SELECT MAX(p.uploaded_at) FROM photos p WHERE p.sender_ref = s.sender_ref) AS last_photo_at,
+      (SELECT COUNT(*) FROM photos p WHERE p.sender_ref = s.sender_ref) AS photo_count
+    FROM whatsapp_senders s ORDER BY s.last_seen DESC LIMIT 500`).all();
+  const name = (value) => (typeof value === 'string' && value.trim() ? textRules.cleanText(value, { kind: 'line', max: 80 }) || null : null);
+  res.json({
+    senders: rows.map((r) => ({
+      ref: r.sender_ref,
+      name: name(r.name),
+      firstSeen: isoOrNull(r.first_seen),
+      lastSeen: isoOrNull(r.last_seen),
+      lastPhotoAt: isoOrNull(r.last_photo_at),
+      photoCount: Number(r.photo_count) || 0,
+      // An assignment to a member who has since been removed is not an assignment.
+      username: r.username && members.has(r.username) ? r.username : null,
+      ignored: r.ignored === 1,
+    })),
+  });
+});
+app.put('/api/internal/control-plane/whatsapp-senders/:ref', controlPlaneAuth.internal, whatsappIdentityOn, (req, res) => {
+  const ref = String(req.params.ref);
+  const username = req.body && req.body.username;
+  if (!SENDER_REF.test(ref)) return res.status(400).json({ error: 'invalid_sender' });
+  if (typeof username !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(username)) return res.status(400).json({ error: 'invalid_username' });
+  if (!activeMembers().some((m) => m.username === username)) return res.status(404).json({ error: 'user_not_found' });
+  const { outcome, recredited } = assignSenderToMember(ref, username, 'control-plane', { create: true, free: true });
+  if (outcome === 'unchanged') return res.json({ ok: true, unchanged: true, recredited: 0 });
+  if (outcome === 'already_assigned') return res.status(409).json({ error: 'already_linked' });
+  if (outcome === 'sender_taken') return res.status(409).json({ error: 'sender_taken' });
+  if (outcome === 'sender_ignored') return res.status(409).json({ error: 'sender_ignored' });
+  res.json({ ok: true, recredited });
+});
+app.delete('/api/internal/control-plane/whatsapp-senders/:ref', controlPlaneAuth.internal, (req, res) => {
+  const ref = String(req.params.ref);
+  const username = req.body && req.body.username;
+  if (!SENDER_REF.test(ref)) return res.status(400).json({ error: 'invalid_sender' });
+  if (typeof username !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(username)) return res.status(400).json({ error: 'invalid_username' });
+  const { cleared, returned } = unassignSender(ref, 'control-plane', { onlyUsername: username });
+  res.json({ ok: true, cleared, returned });
+});
 // A caption said AFTER a photo was saved ("here are five photos" ... "Sunset at the market"): put on the chat photos it names, only where
 // they have none, so an organizer's or the sender's own caption is never overwritten. Same cleaning as a caption sent with the photo.
 app.post('/api/internal/control-plane/photo-captions', controlPlaneAuth.internal, chatPhotosOn, (req, res) => {
@@ -2827,22 +2888,32 @@ app.get('/api/photo-senders', organizerSessionOnly, (req, res) => {
   res.json({ senders, duplicates, assigned, notMembers, members: members.map((m) => ({ username: m.username, name: m.name || null, name_en: m.name_en || null, taken: takenBy.has(m.username) })) });
 });
 
-app.post('/api/photo-senders/:ref/assign', organizerSessionOnly, (req, res) => {
-  const ref = req.params.ref;
-  if (!SENDER_REF.test(ref)) return res.status(400).json({ error: 'invalid_sender' });
-  const username = req.body && req.body.username;
-  if (typeof username !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(username)) return res.status(400).json({ error: 'invalid_username' });
-  if (!db.prepare('SELECT 1 FROM whatsapp_senders WHERE sender_ref = ?').get(ref)) return res.status(404).json({ error: 'sender_not_found' });
-  if (!activeMembers().some((m) => m.username === username)) return res.status(400).json({ error: 'invalid_username' });
-  const by = req.user.isAgent ? 'agent' : req.user.username;
-  // Not more than one WhatsApp number per person (owner's decision, 2026-12-05): a member another sender already holds is refused.
-  // The same sender again is a no-op, and is decided first so a duplicate made before this rule can still be fixed from its own row.
-  // Checked and written in one transaction (the driver is synchronous, so no second request runs between the two).
+// ONE FUNCTION for "this sender is this member", used by the organizer's page below AND by the control plane's WhatsApp identity link
+// (x-whatsapp-identity-link: the `PUT /api/internal/control-plane/whatsapp-senders/:ref` route), so the two cannot diverge: one member, one
+// number, the re-credit of earlier guest photos, and a member's choice to keep photo places private all live here and nowhere else.
+// Returns { outcome, recredited }; outcome is 'assigned' | 'unchanged' | 'already_assigned' | 'sender_not_found' | 'sender_taken' | 'sender_ignored'.
+//   create  the control plane's claim may name a sender the site has never seen (a person who only wrote text): the row is made here.
+//   free    refuse (`sender_taken`) a sender that already holds a DIFFERENT member, and (`sender_ignored`) one an organizer marked "not a member":
+//           the organizer's page may move or restore a sender, a claim may not.
+// The caller has already checked the username is an active member (`activeMembers()`). Checked and written in one transaction (the driver
+// is synchronous, so no second request runs between the two).
+function assignSenderToMember(ref, username, by, { create = false, free = false } = {}) {
   let recredited = 0;
   let outcome = 'assigned';
   db.transaction(() => {
-    const current = db.prepare('SELECT username FROM whatsapp_senders WHERE sender_ref = ?').get(ref);
+    let current = db.prepare('SELECT username, ignored FROM whatsapp_senders WHERE sender_ref = ?').get(ref);
+    if (!current) {
+      if (!create) { outcome = 'sender_not_found'; return; }
+      const now = new Date().toISOString();
+      db.prepare('INSERT INTO whatsapp_senders (sender_ref, first_seen, last_seen) VALUES (?,?,?)').run(ref, now, now);
+      current = { username: null };
+    }
+    // The control plane's claim never overrides an organizer's "not a member" (x-whatsapp-identity-link F1): only the organizer's own page may.
+    if (free && current.ignored === 1) { outcome = 'sender_ignored'; return; }
     if (current.username === username) { outcome = 'unchanged'; return; }
+    if (free && current.username) { outcome = 'sender_taken'; return; }
+    // Not more than one WhatsApp number per person (owner's decision, 2026-12-05): a member another sender already holds is refused.
+    // The same sender again is a no-op, and is decided first so a duplicate made before this rule can still be fixed from its own row.
     if (db.prepare('SELECT 1 FROM whatsapp_senders WHERE username = ? AND ignored = 0 AND sender_ref != ?').get(username, ref)) { outcome = 'already_assigned'; return; }
     // Photos the sender sent while credited to the previous member move with the sender; so do those still filed as the guest. A photo
     // credited to anyone else (an organizer's own correction) is left alone. A sender with no previous member has only guest photos.
@@ -2851,27 +2922,49 @@ app.post('/api/photo-senders/:ref/assign', organizerSessionOnly, (req, res) => {
     if (!sharesPhotoLocation(username)) db.prepare("UPDATE photos SET lat = NULL, lng = NULL, place = NULL, place_source = NULL WHERE sender_ref = ? AND username = ?").run(ref, username);
     db.prepare("UPDATE whatsapp_senders SET username = ?, ignored = 0, name = NULL, phone = NULL, assigned_by = ?, assigned_at = datetime('now') WHERE sender_ref = ?").run(username, by, ref);
   })();
+  return { outcome, recredited };
+}
+
+// The other half: the sender waits for an organizer again and the photos credited through it to that member go back to the guest, so the
+// next assign moves them on. Another member's photos from the same sender (an organizer's own correction) stay. `onlyUsername` (the
+// control plane's undo and Release) clears ONLY while the sender still names that member. Returns { found, returned, cleared }.
+function unassignSender(ref, by, { onlyUsername = null } = {}) {
+  let returned = 0;
+  let found = true;
+  let cleared = false;
+  db.transaction(() => {
+    const current = db.prepare('SELECT username FROM whatsapp_senders WHERE sender_ref = ?').get(ref);
+    if (!current) { found = false; return; }
+    if (!current.username) return;
+    if (onlyUsername !== null && current.username !== onlyUsername) return;
+    returned = db.prepare('UPDATE photos SET username = ? WHERE sender_ref = ? AND username = ?').run(GUEST_USERNAME, ref, current.username).changes;
+    db.prepare("UPDATE whatsapp_senders SET username = NULL, assigned_by = ?, assigned_at = datetime('now') WHERE sender_ref = ?").run(by, ref);
+    cleared = true;
+  })();
+  return { found, returned, cleared };
+}
+
+app.post('/api/photo-senders/:ref/assign', organizerSessionOnly, (req, res) => {
+  const ref = req.params.ref;
+  if (!SENDER_REF.test(ref)) return res.status(400).json({ error: 'invalid_sender' });
+  const username = req.body && req.body.username;
+  if (typeof username !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(username)) return res.status(400).json({ error: 'invalid_username' });
+  if (!db.prepare('SELECT 1 FROM whatsapp_senders WHERE sender_ref = ?').get(ref)) return res.status(404).json({ error: 'sender_not_found' });
+  if (!activeMembers().some((m) => m.username === username)) return res.status(400).json({ error: 'invalid_username' });
+  const by = req.user.isAgent ? 'agent' : req.user.username;
+  const { outcome, recredited } = assignSenderToMember(ref, username, by);
   // Nothing about the other sender is said: its name and number were erased when it was assigned, and its id is not the caller's to learn here.
   if (outcome === 'already_assigned') return res.status(409).json({ error: 'already_assigned' });
   res.json({ ok: true, recredited });
 });
 
-// Undo an assignment: the number waits for an organizer again, and the photos credited through it to that member go back to the guest, so
-// the next assign moves them on. Another member's photos from the same sender (an organizer's own correction) stay. This is what makes a
-// swap possible (unassign one, move the other, assign the first), because a member can hold only one number at a time.
+// Undo an assignment (the organizer's page): see `unassignSender` above. This is what makes a swap possible (unassign one, move the
+// other, assign the first), because a member can hold only one number at a time.
 app.post('/api/photo-senders/:ref/unassign', organizerSessionOnly, (req, res) => {
   const ref = req.params.ref;
   if (!SENDER_REF.test(ref)) return res.status(400).json({ error: 'invalid_sender' });
   const by = req.user.isAgent ? 'agent' : req.user.username;
-  let returned = 0;
-  let found = true;
-  db.transaction(() => {
-    const current = db.prepare('SELECT username FROM whatsapp_senders WHERE sender_ref = ?').get(ref);
-    if (!current) { found = false; return; }
-    if (!current.username) return;
-    returned = db.prepare('UPDATE photos SET username = ? WHERE sender_ref = ? AND username = ?').run(GUEST_USERNAME, ref, current.username).changes;
-    db.prepare("UPDATE whatsapp_senders SET username = NULL, assigned_by = ?, assigned_at = datetime('now') WHERE sender_ref = ?").run(by, ref);
-  })();
+  const { found, returned } = unassignSender(ref, by);
   if (!found) return res.status(404).json({ error: 'sender_not_found' });
   res.json({ ok: true, returned });
 });
