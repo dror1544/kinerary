@@ -1,6 +1,6 @@
 # A WhatsApp group member is recognised as a traveller, and shows as in the chat with when they were last seen
 
-Status: draft (2026-12-06) · Issue: none yet (`x-`) · Track: T5 (identity) · Size: L · Tier: High
+Status: approved (Dror, 2026-12-06; Q1-Q9 take the recommendations, with the tone and name-suggestion direction below) · Issue: none yet (`x-`) · Track: T5 (identity) · Size: L · Tier: High
 Security path: yes (identity linking: it writes who a WhatsApp sender IS on a trip, in the control plane and on the trip site; a new
 record of who spoke in a group) · Migration: yes · Live-trip behaviour: yes, behind two per-trip switches, both off by default
 
@@ -8,6 +8,17 @@ Builds on `x-telegram-identity-link.md` (approved: the one traveller claim, neve
 `625-whatsapp-via-relay.md` (AC-29 and AC-30, the group claim: specified, **not built**), `x-whatsapp-photo-senders.md` (built: the
 site's record of who sent a group photo, assigned by an organizer) and `x-dashboard-people-and-status.md` (the People tile whose
 WhatsApp column this makes real).
+
+## Direction from Dror (2026-12-06, on approval)
+
+- **The prompt is friendly, a welcome, not a form.** Wording in the spirit of "we'd be happy to get to know you": warm, short, no
+  bureaucratic phrasing. Every string, in Hebrew and English, goes to Dror for a copy review before it ships. The Telegram
+  prompt (x-telegram-identity-link.md) gets the same warmth in its copy review.
+- **Use the WhatsApp name on the message to suggest the match.** When the sender's push name matches a roster name (exact, then
+  first name), the bot or the organizer's list shows it as the suggestion ("Are you <name>?"). It is a suggestion the person
+  confirms or changes, never a silent link: the security rule of both identity specs stands.
+- Q1-Q9 follow the recommendations written below.
+
 
 ## Problem
 
