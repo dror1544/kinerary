@@ -336,6 +336,41 @@ describe("whatsapp identity links: the organizer's list, Confirm, Confirm all, R
     }
   });
 
+  test("F3: two senders whose names both match one traveller are both marked contested; neither is in \"Confirm all\" (the server refuses both), and a single confirm still works", async () => {
+    reset();
+    const [real, twin, other] = [waSender().senderId, waSender().senderId, waSender().senderId];
+    const f = await fixture({ senders: [{ name: "Noa Levi", ref: real }, { name: "noa  LEVI", ref: twin }, { name: "Avi Katz", ref: other }] });
+    const list = (await call(f.owner, "GET", `${base(f.tripId)}/whatsapp-people`)).json() as { rows: Array<{ id: string; contested: boolean; suggestion: { username: string } | null }> };
+    assert.deepEqual(list.rows.map((r) => [r.id, r.contested, r.suggestion?.username]).sort(), [
+      [f.rows[0]!.id, true, "noa"], [f.rows[1]!.id, true, "noa"], [f.rows[2]!.id, false, "avi"],
+    ].sort());
+    const response = await call(f.owner, "POST", `${base(f.tripId)}/whatsapp-people/confirm-many`, { pairs: [
+      { rowId: f.rows[1]!.id, username: "noa" }, { rowId: f.rows[0]!.id, username: "noa" }, { rowId: f.rows[2]!.id, username: "avi" },
+    ] });
+    evidence("owner POST confirm-many with two rows matching one traveller", response);
+    const out = response.json() as { applied: string[]; refused: Array<{ rowId: string; reason: string }> };
+    assert.deepEqual(out.applied, [f.rows[2]!.id]);
+    assert.deepEqual(out.refused.map((r) => r.reason).sort(), ["CONTESTED", "CONTESTED"]);
+    assert.deepEqual((await linksIn(f.tripId)).map((l) => l.participant_username), ["avi"], "neither twin was linked");
+    assert.equal((await call(f.owner, "POST", `${base(f.tripId)}/whatsapp-people/${f.rows[0]!.id}/confirm`, { username: "noa" })).statusCode, 200, "the organizer's own pick of the right one still works");
+  });
+
+  test("F1: the site's \"not a member\" is copied onto the control plane's row when the list is opened: the sender moves to Hidden, name erased, blocked from prompts", async () => {
+    reset();
+    const ref = waSender().senderId;
+    const f = await fixture({ senders: [{ name: "The Driver", ref }] });
+    siteSenders.set(ref, { username: null, name: null, ignored: true, photos: 0, lastPhotoAt: null });
+    const list = (await call(f.owner, "GET", `${base(f.tripId)}/whatsapp-people`)).json() as { rows: unknown[]; hidden: Array<{ id: string }> };
+    assert.deepEqual(list.rows, []);
+    assert.deepEqual(list.hidden.map((h) => h.id), [f.rows[0]!.id]);
+    const [row] = (await pool.query("SELECT state, display_name, blocked_until FROM control_plane.whatsapp_chat_presence WHERE id = $1", [f.rows[0]!.id])).rows;
+    assert.deepEqual([row.state, row.display_name, String(row.blocked_until)], ["ignored", null, "Infinity"]);
+    // A confirm of that sender is refused by the site's own rule even if the organizer's request names a traveller.
+    putAnswer = { status: 409, body: { error: "sender_ignored" } };
+    assert.notEqual((await call(f.owner, "POST", `${base(f.tripId)}/whatsapp-people/${f.rows[0]!.id}/confirm`, { username: "noa" })).statusCode, 200);
+    assert.deepEqual(await linksIn(f.tripId), []);
+  });
+
   test("AC-22: a site or gateway without the routes (404) shows presence rows without the site columns, and a confirm there changes nothing", async () => {
     reset();
     sendersRoute = "missing";

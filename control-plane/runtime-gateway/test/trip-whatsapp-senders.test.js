@@ -172,7 +172,7 @@ test("a body past the cap is 413 and nothing reaches the trip", async () => {
 });
 
 test("the site's refusals become the gateway's own fixed words; anything else is a 502 with no detail", async () => {
-  for (const word of ["already_linked", "sender_taken", "feature_off"]) {
+  for (const word of ["already_linked", "sender_taken", "sender_ignored", "feature_off"]) {
     trip({ error: word, detail: "SECRETPATH" }, 409);
     const response = await assign();
     const text = await response.text();

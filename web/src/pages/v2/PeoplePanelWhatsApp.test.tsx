@@ -35,10 +35,10 @@ const roster: People = {
 };
 const list = (over: Partial<WhatsAppPeople> = {}): WhatsAppPeople => ({
   rows: [
-    { id: "wip_1", displayName: "Noa L", firstSeen: "2026-12-01T10:00:00.000Z", lastSeen: "2026-12-04T10:00:00.000Z", lastPhoto: "2026-12-03T10:00:00.000Z", photoCount: 3, state: "seen", suggestion: { username: "noa", name: "Noa Levi", nameEn: "Noa Levi", basis: "exact_name" } },
-    { id: "wip_2", displayName: "Leonard", firstSeen: "2026-12-01T10:00:00.000Z", lastSeen: "2026-12-02T10:00:00.000Z", lastPhoto: null, photoCount: null, state: "seen", suggestion: { username: "lee", name: "Lee", nameEn: "Lee", basis: "first_name" } },
-    { id: "wip_3", displayName: null, firstSeen: "2026-12-01T10:00:00.000Z", lastSeen: "2026-12-02T10:00:00.000Z", lastPhoto: null, photoCount: null, state: "seen", suggestion: null },
-    { id: "wip_4", displayName: "Avi K", firstSeen: "2026-12-01T10:00:00.000Z", lastSeen: "2026-12-02T10:00:00.000Z", lastPhoto: null, photoCount: 1, state: "seen", suggestion: { username: "avi", name: "Avi", nameEn: "Avi", basis: "site_assignment" } },
+    { id: "wip_1", displayName: "Noa L", firstSeen: "2026-12-01T10:00:00.000Z", lastSeen: "2026-12-04T10:00:00.000Z", lastPhoto: "2026-12-03T10:00:00.000Z", photoCount: 3, state: "seen", contested: false, suggestion: { username: "noa", name: "Noa Levi", nameEn: "Noa Levi", basis: "exact_name" } },
+    { id: "wip_2", displayName: "Leonard", firstSeen: "2026-12-01T10:00:00.000Z", lastSeen: "2026-12-02T10:00:00.000Z", lastPhoto: null, photoCount: null, state: "seen", contested: false, suggestion: { username: "lee", name: "Lee", nameEn: "Lee", basis: "first_name" } },
+    { id: "wip_3", displayName: null, firstSeen: "2026-12-01T10:00:00.000Z", lastSeen: "2026-12-02T10:00:00.000Z", lastPhoto: null, photoCount: null, state: "seen", contested: false, suggestion: null },
+    { id: "wip_4", displayName: "Avi K", firstSeen: "2026-12-01T10:00:00.000Z", lastSeen: "2026-12-02T10:00:00.000Z", lastPhoto: null, photoCount: 1, state: "seen", contested: false, suggestion: { username: "avi", name: "Avi", nameEn: "Avi", basis: "site_assignment" } },
   ],
   hidden: [{ id: "wip_9", lastSeen: "2026-11-30T10:00:00.000Z" }],
   travellers: [{ username: "noa", name: "Noa Levi", nameEn: "Noa Levi" }, { username: "lee", name: "Lee", nameEn: "Lee" }, { username: "avi", name: "Avi", nameEn: "Avi" }],

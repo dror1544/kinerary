@@ -173,6 +173,20 @@ export function suggestTraveller(displayName: string | null, siteUsername: strin
   return similar.length === 1 ? { username: similar[0]!, basis: "first_name" } : null;
 }
 
+/**
+ * What the site's photo-sender records say about WHO IS DECIDED (F1, F2): `held` are travellers an organizer assigned to some sender there
+ * (one member, one number: offering them only leads to a refusal), `ignored` are senders an organizer marked "not a member". The site's
+ * "not a member" WINS over everything here: such a sender is never prompted, never claims, and is hidden on the list.
+ * `read` is the port's answer; anything but `ok` yields `null` (the caller decides how to fail).
+ */
+export function siteDecisions(read: SiteSenderRead): { held: Set<string>; ignored: Set<string> } | null {
+  if (read.kind !== "ok") return null;
+  return {
+    held: new Set(read.senders.filter((s) => s.username && !s.ignored).map((s) => s.username!)),
+    ignored: new Set(read.senders.filter((s) => s.ignored).map((s) => s.ref)),
+  };
+}
+
 /** Who may be offered: roster minus anyone who already holds a WhatsApp link in the control plane. Organizers are filtered by the caller (D5). */
 export async function unlinkedTravellers(db: pg.Pool, tripId: string, roster: RosterPerson[]): Promise<Array<Traveller & { role: "organizer" | "member" }>> {
   const linked = await db.query<{ participant_username: string }>(
@@ -217,6 +231,17 @@ export async function claimWhatsAppTraveller(
   const person = roster.find((candidate) => candidate.username === input.username);
   if (!person) return { ok: false, reason: "not_found" };
   if (input.selfClaim && person.role !== "member") return { ok: false, reason: "refused" };
+
+  // The site's "not a member" wins (F1): a sender an organizer marked there is never claimed, by themselves or by a confirm. The control
+  // plane's own "ignored" is checked for a self-claim too. A site that cannot be read fails closed; one without the routes (404) or with
+  // the switch off reaches the assign below, which refuses it for its own reason.
+  const decided = await site.senders(input.tripId);
+  if (decided.kind === "unreachable") return { ok: false, reason: "site_unreachable" };
+  if (decided.kind === "ok" && decided.senders.some((sender) => sender.ref === input.senderId && sender.ignored)) return { ok: false, reason: "refused" };
+  if (input.selfClaim) {
+    const hidden = await db.query("SELECT 1 FROM control_plane.whatsapp_chat_presence WHERE trip_id = $1 AND sender_id = $2 AND state = 'ignored'", [input.tripId, input.senderId]);
+    if ((hidden.rowCount ?? 0) > 0) return { ok: false, reason: "refused" };
+  }
 
   type Clash = { id: string; participant_username: string | null; telegram_user_id: string };
   const clashes = (q: Pick<pg.PoolClient, "query">) => q.query<Clash>(
@@ -331,6 +356,8 @@ export interface PeopleRow {
   photoCount: number | null;
   state: "seen" | "left";
   suggestion: { username: string; name: string; nameEn: string | null; basis: SuggestionBasis } | null;
+  /** More than one row carries this same suggestion (F3): shown, but never part of "Confirm all", and refused there by the server. */
+  contested: boolean;
 }
 export interface WhatsAppPeopleList {
   rows: PeopleRow[];
@@ -370,6 +397,9 @@ export async function listWhatsAppPeople(deps: ClaimDeps, tripId: string): Promi
       `INSERT INTO control_plane.whatsapp_chat_presence (id, trip_id, sender_id, first_seen_at, last_seen_at, last_photo_at, display_name, state)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT (trip_id, sender_id) DO UPDATE SET
+         state = CASE WHEN EXCLUDED.state = 'ignored' THEN 'ignored' ELSE whatsapp_chat_presence.state END,
+         display_name = CASE WHEN EXCLUDED.state = 'ignored' THEN NULL ELSE whatsapp_chat_presence.display_name END,
+         blocked_until = CASE WHEN EXCLUDED.state = 'ignored' THEN 'infinity'::timestamptz ELSE whatsapp_chat_presence.blocked_until END,
          first_seen_at = LEAST(whatsapp_chat_presence.first_seen_at, EXCLUDED.first_seen_at),
          last_seen_at = GREATEST(whatsapp_chat_presence.last_seen_at, EXCLUDED.last_seen_at),
          last_photo_at = CASE WHEN EXCLUDED.last_photo_at IS NULL THEN whatsapp_chat_presence.last_photo_at
@@ -404,9 +434,15 @@ export async function listWhatsAppPeople(deps: ClaimDeps, tripId: string): Promi
       lastPhoto: row.last_photo_at ? row.last_photo_at.toISOString() : null,
       photoCount: site ? site.photoCount : null,
       state: row.state === "left" ? "left" : "seen",
+      contested: false,
       suggestion: suggestion ? { username: suggestion.username, name: nameOf.get(suggestion.username)?.name ?? suggestion.username, nameEn: nameOf.get(suggestion.username)?.nameEn ?? null, basis: suggestion.basis } : null,
     });
   }
+  // Two senders that both match the same traveller are indistinguishable to a name rule (someone may have renamed themselves to a
+  // traveller's exact name): neither is bulk-confirmable, and one organizer click picks the right one.
+  const carried = new Map<string, number>();
+  for (const row of rows) if (row.suggestion) carried.set(row.suggestion.username, (carried.get(row.suggestion.username) ?? 0) + 1);
+  for (const row of rows) if (row.suggestion && (carried.get(row.suggestion.username) ?? 0) > 1) row.contested = true;
   return {
     rows, hidden,
     travellers: free.map((person) => ({ username: person.username, name: person.name, nameEn: person.nameEn })),
@@ -455,6 +491,7 @@ export async function confirmMany(deps: ClaimDeps, input: { tripId: string; pair
     const row = byId.get(pair.rowId);
     if (!row) { out.refused.push({ rowId: pair.rowId, reason: "NOT_FOUND" }); continue; }
     if (!row.suggestion || row.suggestion.username !== pair.username) { out.refused.push({ rowId: pair.rowId, reason: "SUGGESTION_CHANGED" }); continue; }
+    if (row.contested) { out.refused.push({ rowId: pair.rowId, reason: "CONTESTED" }); continue; }
     if (row.suggestion.basis === "first_name") { out.refused.push({ rowId: pair.rowId, reason: "WEAK_MATCH" }); continue; }
     const result = await confirmSender(deps, { tripId: input.tripId, rowId: pair.rowId, username: pair.username });
     if (result.ok) out.applied.push(pair.rowId); else out.refused.push({ rowId: pair.rowId, reason: result.reason });

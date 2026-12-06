@@ -27,7 +27,7 @@ import type pg from "pg";
 import { structuredLog } from "../../redaction.js";
 import { tripLanguage } from "../../chat-router.js";
 import { MESSAGE_ID, type WhatsAppClient } from "./client.js";
-import { claimWhatsAppTraveller, fold, matchTyped, noticeOrganizersOfClaim, suggestTraveller, unlinkedTravellers, GROUP_MEMBERSHIP, type SenderSite, type Traveller } from "./identity-claim.js";
+import { claimWhatsAppTraveller, fold, matchTyped, noticeOrganizersOfClaim, siteDecisions, suggestTraveller, unlinkedTravellers, GROUP_MEMBERSHIP, type SenderSite, type Traveller } from "./identity-claim.js";
 import { IDENTITY_LINK_SWITCH, IDENTITY_PROMPT_SWITCH, type WhatsAppPresence } from "./presence.js";
 import type { BridgeStateTracker, WhatsAppMessageLedger } from "./state.js";
 
@@ -173,8 +173,20 @@ export class WhatsAppIdentityPrompt {
     };
     const roster = await site.roster(input.tripId);
     if (!roster) return give();
+    // The site's decisions come first (F1, F2): a sender an organizer marked "not a member" there is never asked (and the control plane's
+    // row is brought into line at once), and a traveller the site already holds for another sender is not offered. A site that cannot be
+    // read, or answers anything but its list, is a prompt that is not sent.
+    const decisions = siteDecisions(await site.senders(input.tripId));
+    if (!decisions) return give();
+    if (decisions.ignored.has(input.senderId)) {
+      await db.query(
+        "UPDATE control_plane.whatsapp_chat_presence SET state = 'ignored', display_name = NULL, blocked_until = 'infinity', last_prompt_at = NULL WHERE id = $1",
+        [slot.rows[0]!.id],
+      ).catch(() => undefined);
+      return this.hush(input.tripId, input.senderId, PROMPT_DECLINE_MS);
+    }
     // Members only: an organizer, an owner or a secondary organizer is never offered in the group (D5, AC-9).
-    const eligible = (await unlinkedTravellers(db, input.tripId, roster)).filter((person) => person.role === "member");
+    const eligible = (await unlinkedTravellers(db, input.tripId, roster)).filter((person) => person.role === "member" && !decisions.held.has(person.username));
     if (eligible.length === 0) return give();
     const lang = await tripLanguage(db, input.tripId);
     const sorted = [...eligible].sort((a, b) => fold(nameFor(a, lang)).localeCompare(fold(nameFor(b, lang))));
@@ -276,8 +288,12 @@ export class WhatsAppIdentityPrompt {
     if (claimed.reason === "taken" || claimed.reason === "refused" || claimed.reason === "not_found") {
       // Someone else got there first, or the name is no longer one that may be claimed: the refreshed list, or nothing if none is left.
       this.open.delete(key);
+      // A taken answer is a MISS like a wrong one (F2): three of them end it, so one person cannot make the bot post the list again and again.
+      prompt.misses += 1;
+      if (prompt.misses >= MAX_MISSES) { await this.block(prompt.tripId, input.senderId, PROMPT_DECLINE_MS); return; }
       const roster = await this.deps.site.roster(prompt.tripId);
-      const eligible = roster ? (await unlinkedTravellers(db, prompt.tripId, roster)).filter((person) => person.role === "member") : [];
+      const decisions = siteDecisions(await this.deps.site.senders(prompt.tripId));
+      const eligible = roster && decisions ? (await unlinkedTravellers(db, prompt.tripId, roster)).filter((person) => person.role === "member" && !decisions.held.has(person.username)) : [];
       if (eligible.length === 0) { await reply(TEXT.cantCheck[prompt.lang]); return; }
       const offered = eligible.slice(0, MAX_OFFERED).map(({ username: u, name, nameEn }) => ({ username: u, name, nameEn }));
       const sent = await reply(promptText(prompt.lang, offered, null, "taken"));

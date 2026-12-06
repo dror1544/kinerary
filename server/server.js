@@ -2457,8 +2457,6 @@ app.post('/api/internal/control-plane/photos/credit', controlPlaneAuth.internal,
   res.json({ ok: true, credited });
 });
 
-// A caption said AFTER a photo was saved ("here are five photos" ... "Sunset at the market"): put on the chat photos it names, only where
-// they have none, so an organizer's or the sender's own caption is never overwritten. Same cleaning as a caption sent with the photo.
 // ── A WHATSAPP GROUP MEMBER IS RECOGNISED AS A TRAVELLER (docs/specs/sprint-9/x-whatsapp-identity-link.md) ─────────────────────────────
 // Three internal routes the control plane's relay and portal reach through the runtime gateway (control-plane-auth.js `internal`: the
 // dedicated key, this trip's id in the header or the body, the owner mapping). Nobody else can: not a member, not the agent key, not an
@@ -2509,6 +2507,7 @@ app.put('/api/internal/control-plane/whatsapp-senders/:ref', controlPlaneAuth.in
   if (outcome === 'unchanged') return res.json({ ok: true, unchanged: true, recredited: 0 });
   if (outcome === 'already_assigned') return res.status(409).json({ error: 'already_linked' });
   if (outcome === 'sender_taken') return res.status(409).json({ error: 'sender_taken' });
+  if (outcome === 'sender_ignored') return res.status(409).json({ error: 'sender_ignored' });
   res.json({ ok: true, recredited });
 });
 app.delete('/api/internal/control-plane/whatsapp-senders/:ref', controlPlaneAuth.internal, (req, res) => {
@@ -2519,6 +2518,8 @@ app.delete('/api/internal/control-plane/whatsapp-senders/:ref', controlPlaneAuth
   const { cleared, returned } = unassignSender(ref, 'control-plane', { onlyUsername: username });
   res.json({ ok: true, cleared, returned });
 });
+// A caption said AFTER a photo was saved ("here are five photos" ... "Sunset at the market"): put on the chat photos it names, only where
+// they have none, so an organizer's or the sender's own caption is never overwritten. Same cleaning as a caption sent with the photo.
 app.post('/api/internal/control-plane/photo-captions', controlPlaneAuth.internal, chatPhotosOn, (req, res) => {
   const body = req.body || {};
   const keys = body.messageKeys;
@@ -2890,22 +2891,25 @@ app.get('/api/photo-senders', organizerSessionOnly, (req, res) => {
 // ONE FUNCTION for "this sender is this member", used by the organizer's page below AND by the control plane's WhatsApp identity link
 // (x-whatsapp-identity-link: the `PUT /api/internal/control-plane/whatsapp-senders/:ref` route), so the two cannot diverge: one member, one
 // number, the re-credit of earlier guest photos, and a member's choice to keep photo places private all live here and nowhere else.
-// Returns { outcome, recredited }; outcome is 'assigned' | 'unchanged' | 'already_assigned' | 'sender_not_found' | 'sender_taken'.
+// Returns { outcome, recredited }; outcome is 'assigned' | 'unchanged' | 'already_assigned' | 'sender_not_found' | 'sender_taken' | 'sender_ignored'.
 //   create  the control plane's claim may name a sender the site has never seen (a person who only wrote text): the row is made here.
-//   free    refuse (`sender_taken`) a sender that already holds a DIFFERENT member: the organizer's page may move a sender, a claim may not.
+//   free    refuse (`sender_taken`) a sender that already holds a DIFFERENT member, and (`sender_ignored`) one an organizer marked "not a member":
+//           the organizer's page may move or restore a sender, a claim may not.
 // The caller has already checked the username is an active member (`activeMembers()`). Checked and written in one transaction (the driver
 // is synchronous, so no second request runs between the two).
 function assignSenderToMember(ref, username, by, { create = false, free = false } = {}) {
   let recredited = 0;
   let outcome = 'assigned';
   db.transaction(() => {
-    let current = db.prepare('SELECT username FROM whatsapp_senders WHERE sender_ref = ?').get(ref);
+    let current = db.prepare('SELECT username, ignored FROM whatsapp_senders WHERE sender_ref = ?').get(ref);
     if (!current) {
       if (!create) { outcome = 'sender_not_found'; return; }
       const now = new Date().toISOString();
       db.prepare('INSERT INTO whatsapp_senders (sender_ref, first_seen, last_seen) VALUES (?,?,?)').run(ref, now, now);
       current = { username: null };
     }
+    // The control plane's claim never overrides an organizer's "not a member" (x-whatsapp-identity-link F1): only the organizer's own page may.
+    if (free && current.ignored === 1) { outcome = 'sender_ignored'; return; }
     if (current.username === username) { outcome = 'unchanged'; return; }
     if (free && current.username) { outcome = 'sender_taken'; return; }
     // Not more than one WhatsApp number per person (owner's decision, 2026-12-05): a member another sender already holds is refused.

@@ -473,6 +473,8 @@ export type WhatsAppSuggestionBasis = "site_assignment" | "exact_name" | "first_
 export type WhatsAppPeopleRow = {
   id: string; displayName: string | null; firstSeen: string; lastSeen: string; lastPhoto: string | null; photoCount: number | null; state: "seen" | "left";
   suggestion: { username: string; name: string; nameEn: string | null; basis: WhatsAppSuggestionBasis } | null;
+  /** Another sender carries the same suggestion: shown, never part of "Confirm all". */
+  contested: boolean;
 };
 export type WhatsAppPeople = {
   rows: WhatsAppPeopleRow[]; hidden: Array<{ id: string; lastSeen: string }>; travellers: Array<{ username: string; name: string; nameEn: string | null }>; siteRead: boolean; rosterRead: boolean;
@@ -481,6 +483,7 @@ const whatsappPeopleSchema: z.ZodType<WhatsAppPeople> = z.object({
   rows: z.array(z.object({
     id: z.string(), displayName: z.string().nullable(), firstSeen: z.string(), lastSeen: z.string(), lastPhoto: z.string().nullable(), photoCount: z.number().int().nullable(), state: z.enum(["seen", "left"]),
     suggestion: z.object({ username: z.string(), name: z.string(), nameEn: z.string().nullable(), basis: z.enum(["site_assignment", "exact_name", "first_name"]) }).nullable(),
+    contested: z.boolean(),
   })),
   hidden: z.array(z.object({ id: z.string(), lastSeen: z.string() })),
   travellers: z.array(z.object({ username: z.string(), name: z.string(), nameEn: z.string().nullable() })),

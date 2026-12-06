@@ -880,7 +880,7 @@ async function tripIdentityRoute(req, res, tripId, kind, username) {
 const WHATSAPP_SENDERS_MAX_BYTES = 512 * 1024;
 const WHATSAPP_SENDERS_MAX_ROWS = 500;
 const WHATSAPP_SENDER_REF = /^wa_[0-9a-f]{32}$/;
-const WHATSAPP_SENDER_CONFLICTS = new Set(["feature_off", "already_linked", "sender_taken"]);
+const WHATSAPP_SENDER_CONFLICTS = new Set(["feature_off", "already_linked", "sender_taken", "sender_ignored"]);
 function cleanWhatsappSender(row) {
   if (!row || typeof row !== "object" || Array.isArray(row)) return null;
   const { ref, name, firstSeen, lastSeen, lastPhotoAt, photoCount, username, ignored } = row;

@@ -152,7 +152,7 @@ function WhatsAppPeopleSection({ tripId }: { tripId: string }) {
   if (!data || (data.rows.length === 0 && data.hidden.length === 0)) return null;
   const now = new Date();
   const chosen = (row: WhatsAppPeopleRow) => picks[row.id] ?? row.suggestion?.username ?? "";
-  const bulk = data.rows.filter((row) => row.suggestion && row.suggestion.basis !== "first_name");
+  const bulk = data.rows.filter((row) => row.suggestion && row.suggestion.basis !== "first_name" && !row.contested);
   const pairs = bulk.map((row) => ({ rowId: row.id, username: row.suggestion!.username }));
   return (
     <section className="v2-people-whatsapp" aria-label="Who is who on WhatsApp">
@@ -184,7 +184,7 @@ function WhatsAppPeopleSection({ tripId }: { tripId: string }) {
           <li key={row.id} className="v2-people-row">
             <strong>{row.displayName ?? "A sender with no name"}</strong>
             <span>{row.state === "left" ? "Left the chat" : `Last seen ${shortDate(row.lastSeen)}`}{row.lastPhoto ? ` · last photo ${shortDate(row.lastPhoto)}` : ""}{row.photoCount ? ` · ${plural(row.photoCount, "photo", "photos")}` : ""}</span>
-            {row.suggestion && <span>{`Maybe ${nameOf(row.suggestion)} (${BASIS_WORDS[row.suggestion.basis]})`}</span>}
+            {row.suggestion && <span>{`Maybe ${nameOf(row.suggestion)} (${BASIS_WORDS[row.suggestion.basis]})`}{row.contested ? " · another sender matches the same name, so please choose by hand" : ""}</span>}
             <label>
               <span className="subtle">Who is this? </span>
               <select aria-label={`Who is ${row.displayName ?? "this sender"}?`} value={chosen(row)} onChange={(event) => setPicks((current) => ({ ...current, [row.id]: event.target.value }))}>

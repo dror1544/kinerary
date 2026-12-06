@@ -185,6 +185,20 @@ test('PUT: an unknown, removed, guest or malformed name and a malformed sender n
   withDb((db) => db.prepare('UPDATE users SET removed_at = NULL WHERE username = ?').run('eve'));
 });
 
+test('F1: PUT never resets an organizer\'s "not a member": a sender marked ignored is 409 sender_ignored and stays ignored and unassigned; the organizer\'s own page may still restore it', async () => {
+  reset();
+  sender(REF, { ignored: 1, name: null, phone: null });
+  const refused = await put(REF, 'dave');
+  assert.equal(refused.status, 409);
+  assert.deepEqual(await refused.json(), { error: 'sender_ignored' });
+  assert.deepEqual(senderRow(REF), { username: null, name: null, phone: null, ignored: 1 });
+  const org = await api('/api/auth/login', { method: 'POST', body: { username: 'alice', password: '1234' } });
+  const token = (await org.json()).token;
+  const restored = await fetch(`http://localhost:${port}/api/photo-senders/${REF}/assign`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ username: 'dave' }) });
+  assert.equal(restored.status, 200, 'an organizer\'s own decision on the Photo senders page still restores a sender');
+  assert.equal(senderRow(REF).ignored, 0);
+});
+
 test('PUT keeps a member\'s choice to keep places private: the re-credited photos lose their place at once', async () => {
   reset();
   sender(REF);

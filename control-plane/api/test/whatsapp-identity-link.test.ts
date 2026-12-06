@@ -618,6 +618,57 @@ describe("a WhatsApp group member is recognised as a traveller", { skip: SKIP },
     } finally { await w.close(); }
   });
 
+  test("F1: a sender the site marked \"not a member\" is never prompted (and the control plane's row follows at once), and a claim for them is refused in either way in", async () => {
+    const w = await world({ prompt: true });
+    try {
+      const driver = person("The Driver");
+      w.site.store.set(driver.hash, { username: null, name: null, ignored: true, firstSeen: new Date().toISOString(), lastSeen: new Date().toISOString(), lastPhotoAt: null });
+      await w.say(driver, "hello everyone");
+      assert.equal(w.sent().length, 0, "no prompt for a sender the site's organizer ruled out");
+      const [row] = await presenceRows(w.trip.tripId);
+      assert.deepEqual([row.state, row.display_name, String(row.blocked_until), row.last_prompt_at], ["ignored", null, "Infinity", null]);
+      for (const selfClaim of [true, false]) {
+        const refused = await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: driver.hash, username: "noa", via: selfClaim ? GROUP_MEMBERSHIP : ORGANIZER_CONFIRMED, selfClaim });
+        assert.deepEqual(refused, { ok: false, reason: "refused" }, `selfClaim=${selfClaim}`);
+      }
+      assert.deepEqual(await linksOf(w.trip.tripId), []);
+      assert.equal(w.site.holder(driver.hash), null);
+      assert.ok(!w.site.calls.includes("assign:noa"), "the site was never asked to assign");
+      // The control plane's own `ignored` row refuses a self-claim even where the site has no record.
+      const own = person("Hidden One");
+      await w.say(own, "hi");
+      await pool.query("UPDATE control_plane.whatsapp_chat_presence SET state = 'ignored', display_name = NULL WHERE sender_id = $1", [own.hash]);
+      assert.deepEqual(await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: own.hash, username: "lee", via: GROUP_MEMBERSHIP, selfClaim: true }), { ok: false, reason: "refused" });
+      // A site that cannot be read: a self-claim fails closed.
+      w.site.sendersRead = "unreachable";
+      assert.deepEqual(await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: person("X").hash, username: "lee", via: GROUP_MEMBERSHIP, selfClaim: true }), { ok: false, reason: "site_unreachable" });
+      w.site.sendersRead = "ok";
+    } finally { await w.close(); }
+  });
+
+  test("F2: a traveller the site already holds is not offered; a `taken` answer is a miss (three end it, 7 days), and the refreshed list never repeats the held name", async () => {
+    const w = await world({ prompt: true });
+    try {
+      w.site.store.set(person("Other").hash, { username: "lee", name: null, ignored: false, firstSeen: new Date().toISOString(), lastSeen: new Date().toISOString(), lastPhotoAt: null });
+      const cara = person("Cara K");
+      await w.say(cara, "hello everyone");
+      const prompt = lastPrompt(w);
+      assert.deepEqual(prompt.lines.slice(1), ["1 · Avi Katz", "2 · Noa Levi", "0 · None of these"], "Lee is held on the site only: not offered");
+      // After the prompt, the site comes to hold Noa for someone else: the reply for Noa is `taken` at the site.
+      w.site.store.set(person("Another").hash, { username: "noa", name: null, ignored: false, firstSeen: new Date().toISOString(), lastSeen: new Date().toISOString(), lastPhotoAt: null });
+      let current = prompt;
+      const before = w.sent().length;
+      for (let i = 0; i < 3; i += 1) {
+        await w.say(cara, "noa levi", { quotedMessageId: current.id });
+        if (i < 2) { current = lastPrompt(w); assert.ok(!current.text.includes("Noa Levi") && !current.text.includes("Lee"), "the refreshed list drops what the site holds"); }
+      }
+      assert.equal(w.sent().length - before, 2, "two re-sends at most, then it ends: never one per reply");
+      assert.deepEqual(await linksOf(w.trip.tripId), []);
+      const row = (await presenceRows(w.trip.tripId)).find((r) => r.sender_id === cara.hash)!;
+      assert.ok(new Date(row.blocked_until).getTime() > w.clock.now + 6 * 86_400_000, "blocked for 7 days");
+    } finally { await w.close(); }
+  });
+
   test("fail closed: a roster that cannot be read, a site without the routes, or nothing left to offer means no prompt and no claim", async () => {
     const w = await world({ prompt: true });
     try {
@@ -735,7 +786,6 @@ describe("a WhatsApp group member is recognised as a traveller", { skip: SKIP },
       await w.say(loser, "hello everyone");
       const prompt = lastPrompt(w);
       assert.ok(!prompt.text.includes("Noa Levi"), "the claimed traveller is no longer offered");
-      await w.site.assign(w.trip.tripId, "wa_" + "f".repeat(32), "lee").catch(() => undefined);
       const took = await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: person("Z").hash, username: "avi", via: GROUP_MEMBERSHIP, selfClaim: true });
       assert.ok(took.ok);
       await w.say(loser, numberOf(prompt, "Avi Katz"), { quotedMessageId: prompt.id });
