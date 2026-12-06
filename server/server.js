@@ -1656,7 +1656,8 @@ app.post('/api/agent/participants', mainOrganizerOrAgentRequired, async (req, re
     return res.status(409).json({ error: 'username_taken' });
   }
   const tgId = telegram_id ? String(telegram_id) : null;
-  if (tgId && db.prepare('SELECT 1 FROM users WHERE telegram_id = ?').get(tgId)) {
+  // An id held as ANOTHER traveller's self-made claim (x-telegram-identity-link) is held too: it must not also become a login id.
+  if (tgId && db.prepare('SELECT 1 FROM users WHERE telegram_id = ? OR telegram_claim_id = ?').get(tgId, tgId)) {
     return res.status(409).json({ error: 'telegram_id_taken' });
   }
 
@@ -1777,7 +1778,8 @@ app.patch('/api/agent/participants/:username/telegram', mainOrganizerOrAgentRequ
   if (agentActingOnOrganizer(req, uname)) {
     return res.status(403).json({ error: 'organizer_credential_not_agent_resettable' });
   }
-  const conflict = db.prepare('SELECT username FROM users WHERE telegram_id = ? AND username != ?').get(tgId, uname);
+  // As above: another traveller's claim counts. This traveller's OWN claim of the same id is no conflict (an organizer confirming it).
+  const conflict = db.prepare('SELECT username FROM users WHERE (telegram_id = ? OR telegram_claim_id = ?) AND username != ?').get(tgId, tgId, uname);
   if (conflict) return res.status(409).json({ error: 'telegram_id_taken' });
 
   participant.telegram_id = tgId;
@@ -2415,9 +2417,17 @@ app.delete('/api/internal/control-plane/participants/:username/telegram', contro
   // would be stranded on them. What protects an organizer is that this clears `telegram_claim_id` and nothing else: their login
   // `telegram_id` is never written by this route, whoever the target is, and the id must still equal the claim.
   const cleared = db.prepare('UPDATE users SET telegram_claim_id = NULL WHERE username = ? AND telegram_claim_id = ?').run(uname, tgId).changes;
-  if (participant && String(participant.telegram_claim_id || '') === tgId) {
-    delete participant.telegram_claim_id;
-    try { persistConfigChange(); } catch (error) { console.error(`telegram_identity.persist_failed: ${error && error.code ? error.code : 'unknown'}`); return res.status(500).json({ error: 'persist_failed' }); }
+  const inConfig = Boolean(participant) && String(participant.telegram_claim_id || '') === tgId;
+  if (inConfig) delete participant.telegram_claim_id;
+  if (cleared > 0 || inConfig) {
+    try { persistConfigChange(); } catch (error) {
+      // As PUT: not half done. A Release that the config cannot hold would be undone by the next boot (the boot sync reads the config), so
+      // the row and the in-memory field go back as they were and the caller is told, and the two stores keep agreeing.
+      if (cleared > 0) db.prepare('UPDATE users SET telegram_claim_id = ? WHERE username = ? AND telegram_claim_id IS NULL').run(tgId, uname);
+      if (inConfig) participant.telegram_claim_id = tgId;
+      console.error(`telegram_identity.persist_failed: ${error && error.code ? error.code : 'unknown'}`);
+      return res.status(500).json({ error: 'persist_failed' });
+    }
   }
   res.json({ ok: true, cleared: cleared > 0 });
 });

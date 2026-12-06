@@ -467,6 +467,21 @@ unchanged; where it says otherwise, this section is what was built.
     `relay/trip-moments.ts` (`person()`): saving group photos on request, a Save tap, whose words may be quoted. That lasts until Release.
     It is the point of the feature (D2, "their photos and messages are attributed to that named person"); the organizer is told of every
     claim and Release is the control (D6).
+- **G10: boundary review of the merged branch: two fixed, two to know.**
+  - *Fixed, the site's Release persists like the claim does.* `DELETE …/telegram` now puts the database row and the in-memory field back and
+    answers 500 `persist_failed` if the config cannot be written, so a failed Release leaves the stores agreeing and nothing is stranded
+    after a restart.
+  - *Fixed, the agent key's PATCH and POST see a held claim as a held id.* `PATCH`/`POST /api/agent/participants` answer 409
+    `telegram_id_taken` for an id that is another traveller's claim, so one id cannot be one traveller's claim and another's login id. A
+    traveller confirming their own claimed id is no conflict.
+  - *Rollout rule: no claim traffic during a switches rollout.* `trip-rollout.py --steps switches` reads the trip config before it stops the
+    container, so a claim or a Release made in that window is lost or undone, and the site's boot sync then overwrites the database from the
+    config. On a trip where the feature is already on, make no claim or Release during a switches rollout; the **first** switch-on is safe
+    because the site refuses claims until it has read the switch. Do the switch row on and `--steps switches` back to back, and after any
+    LATER switches rollout list the claims (the portal's list, the People panel) and compare them with the site's roster.
+  - *A site 404 on Release means "never held".* The relay reads it that way and the link is deleted. On a site rolled back below this feature
+    the claim column is exposed in its login answers (G9), so **release every claim before a site rollback, and never roll a site back under
+    existing claims.**
 - **G6: AC-16's "404 for a Telegram-scoped session".** Built as the portal already does for every `account` route: the scoped session is
   refused **403** `ACCOUNT_SIGN_IN_REQUIRED` before the handler (default deny, `portal-scope.ts`); every other refusal is the one 404.
 

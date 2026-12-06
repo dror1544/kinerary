@@ -18,7 +18,7 @@ import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startTestServer, stopTestServer, stopTestServerKeepData, api, testDataDir, testTripDir } from './helpers/server.js';
@@ -373,4 +373,63 @@ test('R1: a claimed traveller promoted to organizer AFTER the claim: Release (DE
   assert.deepEqual(await released.json(), { ok: true, cleared: true });
   assert.equal(idOf('carol'), null);
   assert.equal(configIdOf('carol'), null);
+});
+
+// F2: a Release the config cannot hold is not half done.
+test('F2: DELETE with an UNWRITABLE config is a 500 that puts the claim back (row, memory and config agree), and nothing is stranded after a restart', async () => {
+  assert.equal((await put('dave', '700901')).status, 200);
+  const file = join(testTripDir(), 'trip.config.json');
+  chmodSync(file, 0o444);
+  try {
+    const failed = await del('dave', '700901');
+    console.log(`EVIDENCE DELETE with an unwritable config: HTTP ${failed.status} body=${await failed.text()}`);
+    assert.equal(failed.status, 500);
+    assert.equal(idOf('dave'), '700901', 'the database row was restored');
+    assert.equal(configIdOf('dave'), '700901', 'the config still holds it');
+    // PUT does the same: a claim the config cannot hold is not kept
+    assert.equal((await put('carol', '700902')).status, 403, 'carol is an organizer by now (R1), so PUT refuses before writing anything');
+  } finally { chmodSync(file, 0o644); }
+  // The claim is still released by the next request (nothing was stranded), and a restart agrees with what was said.
+  await stopTestServerKeepData();
+  await boot({ telegram_identity_link: true, chat_photos_to_album: true }, true);
+  assert.equal(idOf('dave'), '700901', 'after a restart the claim is exactly what the failed Release left');
+  assert.deepEqual(await (await del('dave', '700901')).json(), { ok: true, cleared: true });
+  assert.equal(idOf('dave'), null);
+  assert.equal(configIdOf('dave'), null);
+  await stopTestServerKeepData();
+  await boot({ telegram_identity_link: true, chat_photos_to_album: true }, true);
+  assert.equal(idOf('dave'), null, 'and a restart does not bring it back');
+});
+
+test('F2: PUT with an unwritable config is a 500 and keeps nothing (the claim is not half made)', async () => {
+  const file = join(testTripDir(), 'trip.config.json');
+  chmodSync(file, 0o444);
+  try {
+    const failed = await put('dave', '700903');
+    assert.equal(failed.status, 500);
+    assert.equal(idOf('dave'), null);
+    assert.equal(configIdOf('dave'), null);
+  } finally { chmodSync(file, 0o644); }
+});
+
+// F3: the agent key's PATCH and POST see a held claim as a held id.
+test('F3: PATCH and POST /api/agent/participants refuse an id that is held as ANOTHER traveller\'s claim (409); the traveller\'s own claim is no conflict', async () => {
+  assert.equal((await put('dave', '700904')).status, 200);
+  const patch = (user, id) => api(`/api/agent/participants/${user}/telegram`, { method: 'PATCH', apiKey: AGENT_KEY, body: { telegram_id: id } });
+  const taken = await patch('frank', '700904');
+  console.log(`EVIDENCE PATCH an id held as another traveller's claim: HTTP ${taken.status} body=${await taken.clone().text()}`);
+  assert.equal(taken.status, 409);
+  assert.deepEqual(await taken.json(), { error: 'telegram_id_taken' });
+  assert.equal(loginIdOf('frank'), '700002', 'frank keeps his own login id');
+  const post = await api('/api/agent/participants', { method: 'POST', apiKey: AGENT_KEY, body: { username: 'newbie', name: 'Newbie', name_en: 'Newbie', telegram_id: '700904' } });
+  console.log(`EVIDENCE POST an id held as another traveller's claim: HTTP ${post.status} body=${await post.clone().text()}`);
+  assert.equal(post.status, 409);
+  assert.deepEqual(await post.json(), { error: 'telegram_id_taken' });
+  // a free id still works, and a login id elsewhere is still refused as before
+  assert.equal((await api('/api/agent/participants', { method: 'POST', apiKey: AGENT_KEY, body: { username: 'newbie', name: 'Newbie', name_en: 'Newbie', telegram_id: '700905' } })).status, 200);
+  assert.equal((await patch('dave', '700002')).status, 409, 'frank\'s login id is still taken');
+  // the same traveller confirming their own claimed id is no conflict
+  assert.equal((await patch('dave', '700904')).status, 200);
+  assert.equal(loginIdOf('dave'), '700904');
+  assert.equal(idOf('dave'), '700904');
 });
