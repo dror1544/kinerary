@@ -22,7 +22,8 @@ const { repairDayStamp, stampRest } = require('../shared/day-stamp');
 const { projectConfig, publicConfig, publicPart, featureEntries, makeFeatureOn } = require('../shared/config-visibility');
 const { publicUser } = require('./public-user');
 const textRules = require('./text-rules');
-const { readPhotoMeta, createPlaceLookup, stripJpegLocation } = require('./photo-meta');
+const { readPhotoMeta, createPlaceLookup } = require('./photo-meta');
+const { createPhotoGate, sniffImage, mimeOf } = require('./photo-strip');
 const { rateLimitKey } = require('./client-address');
 const { createFileTokens, createShareTokens } = require('./file-token');
 
@@ -482,6 +483,9 @@ const SEED_USERS = (TRIP_CONFIG.participants || []).filter((p) => {
 
 // ── SCHEMA MIGRATIONS ─────────────────────────────────────────────────────────
 try { db.exec('ALTER TABLE photos ADD COLUMN immich_id TEXT'); } catch {}
+// The member a photo is FOR when the agent key saved it with `uploaded_for` while the album switch was off (the row is then the agent's):
+// whose choice about the place applies. NULL = the row's own username.
+try { db.exec('ALTER TABLE photos ADD COLUMN privacy_owner TEXT'); } catch {}
 // Where a photo came from: 'site' (the album's own upload), 'chat' (saved from the trip's group) or 'connector' (a member's Claude or
 // ChatGPT upload page). Nullable: a photo from before this column reads as 'site'.
 try { db.exec('ALTER TABLE photos ADD COLUMN source TEXT'); } catch (err) {
@@ -1432,6 +1436,31 @@ app.delete('/api/ui-settings/logo', organizerOrAgentRequired, tripLogoSwitchOn, 
 require('./group-photo').create({ db, effectiveLogo, featureOn })
   .registerRoutes(app, { organizerOrAgentRequired, internal: controlPlaneAuth.internal });
 
+// ── Where a photo was taken: ONE gate on every road that carries a photo's bytes to somebody (server/photo-strip.js) ───────────────
+// Whether a member lets their photos carry the place they were taken at (default yes; a guest has no choice to make: shared).
+const sharesPhotoLocation = (username) => {
+  const row = username ? db.prepare('SELECT share_photo_location AS v FROM users WHERE username = ?').get(username) : null;
+  return !row || row.v !== 0;
+};
+// Decided at the moment the bytes leave, from the owner's CURRENT choice: nothing on disk is ever rewritten, so a later choice reaches
+// old photos too, and no route depends on an album row, a switch, a size or a dedup. Every place the server reads a stored photo to send
+// it goes through `photoGate.decide` (tests/photo-location-serving.test.js fails when one does not).
+// The gate asks a STRICTER question than the metadata does: only a member who exists and has not turned places off shares them. A name with
+// no `users` row (the agent key's `hermes`, the WhatsApp guest `_guest`, a typo, a deleted account) is nobody who chose to share, so its
+// photos go to other members and to the public without their position. (The agent key itself is still served what it saved: it is the
+// owner of its own rows. Metadata keeps the older rule: a guest's photo is still named by its place.)
+const sharesPlaceExplicitly = (username) => {
+  const row = username ? db.prepare('SELECT share_photo_location AS v FROM users WHERE username = ?').get(username) : null;
+  return Boolean(row) && row.v !== 0;
+};
+const photoGate = createPhotoGate({ sharesLocation: sharesPlaceExplicitly });
+// Whose choice decides a stored album file, by its name: the member the photo is for, else the row's username; null when no row names it
+// (then it is treated as private).
+const ownerOfAlbumFile = (filename) => {
+  const row = db.prepare('SELECT username, privacy_owner FROM photos WHERE filename = ?').get(String(filename));
+  return row ? (row.privacy_owner || row.username) : null;
+};
+
 // ── The photo library per user (docs/specs/sprint-9/699-user-photo-library.md, S2) ─────────────────────────────────────
 // The site only keeps the queue and hands it to the control plane on request; it never holds a library credential. server/photo-library.js.
 const photoLibrary = require('./photo-library').create({
@@ -1444,6 +1473,9 @@ const photoLibrary = require('./photo-library').create({
   dayAt: (date) => journey.dayAt(date),
   authorName: (username) => (username === GUEST_USERNAME ? 'a guest' : (() => { const u = getUser(username); return u ? (u.name_en || u.name || null) : null; })()),
   secrets: [process.env.HERMES_API_KEY, JWT_SECRET, process.env.CONTROL_PLANE_EXCHANGE_KEY, IMMICH_KEY],
+  // The control plane puts the photo in the trip OWNER's library, which is another person's: a member who keeps places private is sent
+  // without them (a lossless cut; null = cannot be done, and the job ends `failed`). Anyone else's photo goes as stored.
+  photoBytes: ({ owner, bytes }) => (photoGate.decide({ owner, viewer: null, audience: 'trip' }) === 'original' ? bytes : photoGate.stripLossless(bytes)),
 });
 
 journey.registerRoutes(app, { authRequired, organizerOrAgentRequired, internal: controlPlaneAuth.internal, onMomentChanged: (photoIds) => photoLibrary.momentChanged(photoIds) });
@@ -1458,6 +1490,13 @@ tripChat.registerRoutes(app, {
   db, authRequired, featureOn, internal: controlPlaneAuth.internal,
   attachmentsDir: path.join(DATA_DIR, 'chat-attachments'),
   onMessageFiles: (info) => savePhotosFromWebChat(info),
+  // A picture in the chat goes to a viewer through the photo gate: a member who keeps places private is seen without them by anyone else.
+  // A picture with no owner (the one the companion drew) is nobody's photo.
+  servedImage: async ({ row, viewer, read }) => {
+    if (!row.owner || photoGate.decide({ owner: row.owner, viewer, audience: 'member' }) === 'original') return null;
+    const clean = await photoGate.strip(read());
+    return clean ? { bytes: clean } : { withheld: true };
+  },
   isOrganizer: (req) => !req.user?.isAgent && (req.user?.secondaryOrganizer === true || normalizeOrganizers(TRIP_CONFIG.agent).includes(req.user?.username)),
 });
 require('./companion-control').registerCompanionControl({ app, authRequired, organizerOrAgentRequired, fetchImpl: fetch });
@@ -1936,22 +1975,15 @@ app.delete('/api/auth/avatar', authRequired, (req, res) => {
 });
 
 // Whether the photos this person uploads carry the place they were taken at (default yes). Turning it off also takes the place off the
-// photos they already have: the stored point and town name go, and a JPEG's own position is cut out of its file.
+// photos they already have: the stored point and town name go. The files are not rewritten: the position inside a stored file is cut out
+// whenever the file is SENT to anyone but its owner (photoGate), so this choice, and a later change of mind, reach every old photo at once.
 app.put('/api/auth/photo-location', authRequired, (req, res) => {
   if (req.user.isAgent) return res.status(403).json({ error: 'forbidden' });
   const share = req.body && req.body.share;
   if (typeof share !== 'boolean') return res.status(400).json({ error: 'invalid_share' });
   db.prepare('UPDATE users SET share_photo_location = ? WHERE username = ?').run(share ? 1 : 0, req.user.username);
   if (!share) {
-    for (const row of db.prepare('SELECT id, filename FROM photos WHERE username = ?').all(req.user.username)) {
-      try {
-        const file = path.join(UPLOADS_DIR, row.filename);
-        const original = fs.readFileSync(file);
-        const kept = stripJpegLocation(original);
-        if (kept.stripped && kept.bytes.length !== original.length) fs.writeFileSync(file, kept.bytes);
-      } catch { /* a file that is gone or unreadable is left */ }
-    }
-    db.prepare("UPDATE photos SET lat = NULL, lng = NULL, place = NULL, place_source = NULL, exif_checked_at = COALESCE(exif_checked_at, datetime('now')) WHERE username = ?").run(req.user.username);
+    db.prepare("UPDATE photos SET lat = NULL, lng = NULL, place = NULL, place_source = NULL, exif_checked_at = COALESCE(exif_checked_at, datetime('now')) WHERE username = ? OR privacy_owner = ?").run(req.user.username, req.user.username); // also the photos the agent key saved FOR this member (their row is the agent's)
   }
   res.json({ ok: true, share });
 });
@@ -2138,18 +2170,21 @@ app.post('/api/photos/upload', authRequired, photoUpload.single('photo'), async 
     if (!target || target.removed_at) return refuse(400, 'unknown_participant');
     owner = target.username;
   }
+  // Whose choice about the place applies: the member the agent key says the photo is for, even when the album switch is off and the row
+  // stays the agent's (an `uploaded_for` that names nobody valid changes nothing).
+  let privacyOwner = owner;
+  if (req.user.isAgent && typeof req.body?.uploaded_for === 'string') {
+    const target = getUser(req.body.uploaded_for);
+    if (target && !target.removed_at) privacyOwner = target.username;
+  }
   const now = new Date().toISOString();
   // The photo's own GPS and day (a JPEG's EXIF block) and its hash, from the file multer just wrote. The same image again (the companion's
   // add_photo after the site already took it, a retry, a second phone) is not saved twice: the photo already there is the answer.
   let meta = {};
   try {
-    const original = fs.readFileSync(req.file.path);
-    meta = readPhotoMeta(original);
-    if (!sharesPhotoLocation(req.user.isAgent && typeof req.body?.uploaded_for === 'string' ? req.body.uploaded_for : req.user.username)) {
-      const kept = withoutPhotoLocation(original, meta);
-      if (kept.bytes !== original) fs.writeFileSync(req.file.path, kept.bytes);
-      meta = kept.meta;
-    }
+    meta = readPhotoMeta(fs.readFileSync(req.file.path));
+    // A member who keeps places private has no point or town on the row (the file itself keeps what was uploaded: it is cut when sent).
+    if (!sharesPhotoLocation(privacyOwner)) meta = withoutPhotoLocation(meta);
   } catch { /* an unreadable file is saved without them */ }
   const sameBytes = meta.sha256 ? photoWithSameBytes(meta.sha256, req.user.isAgent ? null : req.user.username) : null;
   if (sameBytes) {
@@ -2166,9 +2201,10 @@ app.post('/api/photos/upload', authRequired, photoUpload.single('photo'), async 
   try {
     db.transaction(() => {
       db.prepare(
-        'INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source, lat, lng, taken_at, content_sha256, exif_checked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)'
+        'INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source, lat, lng, taken_at, content_sha256, exif_checked_at, privacy_owner) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
       ).run(id, req.file.filename, req.file.originalname, albumPhase, caption || '', owner, now, source,
-        Number.isFinite(meta.lat) ? meta.lat : null, Number.isFinite(meta.lng) ? meta.lng : null, meta.takenAt || null, meta.sha256 || null, now);
+        Number.isFinite(meta.lat) ? meta.lat : null, Number.isFinite(meta.lng) ? meta.lng : null, meta.takenAt || null, meta.sha256 || null, now,
+        privacyOwner !== owner ? privacyOwner : null);
       photoLibrary.enqueueUpload(id, albumPhase);
     })();
   } catch (error) {
@@ -2182,28 +2218,39 @@ app.post('/api/photos/upload', authRequired, photoUpload.single('photo'), async 
   res.json({ ok: true, photo: { id, filename: req.file.filename, originalName: req.file.originalname, phase: albumPhase, caption: caption || '', username: owner, uploadedAt: now, source, url: photoFileUrl(req.file.filename), shareUrl: photoShareUrl(id), user: safeUser } });
 
   // Push to Immich in background (non-blocking)
-  pushPhotoToImmich({ filePath: req.file.path, originalName: req.file.originalname, mime: req.file.mimetype, size: req.file.size, id, phase, now });
+  pushPhotoToImmich({ filePath: req.file.path, originalName: req.file.originalname, mime: req.file.mimetype, size: req.file.size, id, phase, now, owner: privacyOwner });
 });
 
 // The background push of one saved photo to Immich (non-blocking, never fails the save). Shared by the album's own upload and the
 // relay's photos from the trip's group, so a photo reaches Immich the same way whichever door it came through.
-function pushPhotoToImmich({ filePath, originalName, mime, size, id, phase, now }) {
+// The library is somebody else's to see (the trip's family, and a shared link that can be forwarded), so a photo whose OWNER keeps places
+// private is sent without them; a sharer's photo is sent as stored. `owner` is the username that took it.
+function pushPhotoToImmich({ filePath, originalName, mime, size, id, phase, now, owner }) {
   if (!(IMMICH_URL && IMMICH_KEY)) return;
   if (photoLibraryOn()) return; // the control plane sends it to the owner's library instead (#699): one upload, never two
   (async () => {
     try {
       const form = new FormData();
-      const source = fs.createReadStream(filePath);
       const cancel = new AbortController();
-      // The background push must never take the process down: an unreadable upload ends this push, not the site.
-      source.on('error', (error) => {
-        console.error(`Immich push: cannot read ${path.basename(filePath)} (${error.code || 'error'})`);
-        cancel.abort();
-      });
+      let source;
+      let length = size;
+      if (photoGate.decide({ owner, viewer: null, audience: 'trip' }) === 'strip') {
+        const clean = await photoGate.strip(fs.readFileSync(filePath));
+        if (!clean) { console.error(`Immich push: ${path.basename(filePath)} withheld (its position cannot be removed)`); return; }
+        source = clean;
+        length = clean.length;
+      } else {
+        source = fs.createReadStream(filePath);
+        // The background push must never take the process down: an unreadable upload ends this push, not the site.
+        source.on('error', (error) => {
+          console.error(`Immich push: cannot read ${path.basename(filePath)} (${error.code || 'error'})`);
+          cancel.abort();
+        });
+      }
       form.append('assetData', source, {
         filename: originalName,
         contentType: mime,
-        knownLength: size,
+        knownLength: length,
       });
       form.append('deviceAssetId', `${originalName}-${id}`);
       form.append('deviceId', 'trip-website');
@@ -2325,19 +2372,19 @@ function stopForPhoto({ lat, lng, takenDay, fallbackMs }) {
 }
 function notePhotoPlace(id, lat, lng) {
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
-  placeLookup(lat, lng).then((name) => { if (name) db.prepare('UPDATE photos SET place = ? WHERE id = ? AND place IS NULL').run(name, id); }).catch(() => {});
+  placeLookup(lat, lng).then((name) => {
+    if (!name) return;
+    // The lookup is slow: the member may have turned places off since it was asked. Their choice, read now, wins.
+    const row = db.prepare('SELECT username, privacy_owner FROM photos WHERE id = ?').get(id);
+    if (!row || !sharesPhotoLocation(row.privacy_owner || row.username)) return;
+    db.prepare('UPDATE photos SET place = ? WHERE id = ? AND place IS NULL').run(name, id);
+  }).catch(() => {});
 }
-// Whether this person lets their photos carry the place they were taken at. A guest (no account) has no choice to make: shared.
-const sharesPhotoLocation = (username) => {
-  const row = username ? db.prepare('SELECT share_photo_location AS v FROM users WHERE username = ?').get(username) : null;
-  return !row || row.v !== 0;
-};
-// For a person who keeps their photos' place to themselves: the photo loses its position, its place name and any use of the point shared
-// with its message. Its day stays. Returns the bytes to save and what is left of the metadata.
-function withoutPhotoLocation(bytes, meta) {
-  const { bytes: clean } = stripJpegLocation(bytes);
+// For a person who keeps their photos' place to themselves: the photo row keeps no position, no place name and no use of the point shared
+// with its message. Its day stays. (The FILE is not touched: what a viewer receives is decided when it is sent, by `photoGate`.)
+function withoutPhotoLocation(meta) {
   const { lat, lng, ...rest } = meta || {};
-  return { bytes: clean, meta: rest };
+  return rest;
 }
 // With `username` only that person's own copy counts: one member's upload never swallows another's (their caption, album and delete right).
 const photoWithSameBytes = (sha, username) => (username
@@ -2348,9 +2395,9 @@ const photoWithSameBytes = (sha, username) => (username
 // and name the places a second apart. A photo whose file is gone or unreadable is marked checked and left as it is.
 async function backfillPhotoMeta() {
   try {
-    const rows = db.prepare('SELECT id, filename, username FROM photos WHERE exif_checked_at IS NULL ORDER BY uploaded_at DESC LIMIT 500').all();
+    const rows = db.prepare('SELECT id, filename, username, privacy_owner FROM photos WHERE exif_checked_at IS NULL ORDER BY uploaded_at DESC LIMIT 500').all();
     for (const row of rows) {
-      if (!sharesPhotoLocation(row.username)) { db.prepare("UPDATE photos SET exif_checked_at = datetime('now') WHERE id = ?").run(row.id); continue; }
+      if (!sharesPhotoLocation(row.privacy_owner || row.username)) { db.prepare("UPDATE photos SET exif_checked_at = datetime('now') WHERE id = ?").run(row.id); continue; }
       let meta = null;
       try { meta = readPhotoMeta(fs.readFileSync(path.join(UPLOADS_DIR, row.filename))); } catch { meta = null; }
       db.prepare(`UPDATE photos SET exif_checked_at = datetime('now'),
@@ -2384,10 +2431,31 @@ function nearestStopTo(point) {
   }
   return best && best.km <= WEB_PHOTO_NEAREST_STOP_KM ? best.id : null;
 }
+// ONE copy of a photo attached in the web chat (owner's request, 2026-12-05). The chat keeps the file at DATA_DIR/chat-attachments/<id>;
+// the album's entry is a second NAME for that same file (a hard link in UPLOADS_DIR), so the bytes are on disk once and both routes
+// keep their own rules: the album serves `uploads/<name>` with its signed links, the chat serves `chat-attachments/<id>` by the message's
+// audience. Because they are two names for one file, deleting one never touches the other, and the disk gives the bytes back when the
+// last name goes: the album's delete unlinks its name, the chat sweep unlinks the other. Nothing here rewrites either name: the bytes on
+// disk are what the member sent, and what a viewer receives is decided when it is sent (photoGate), so the two names cannot part.
+// A volume that cannot link (another device, a share that forbids it) gets a copy instead, and says so in the log.
+function linkOrCopyPhoto(source, destination, bytes) {
+  try {
+    fs.linkSync(source, destination);
+    return 'linked';
+  } catch (error) {
+    if (error && error.code === 'EEXIST') throw error;
+    console.error(`chat_photo.link_failed: ${error && error.code ? error.code : 'unknown'}; a separate copy was written`);
+    fs.writeFileSync(destination, bytes, { flag: 'wx' });
+    return 'copied';
+  }
+}
+// Whether a photo of this member's will reach the album when its message is sent: the same gate savePhotosFromWebChat applies first.
+// The file is stored exactly as the member sent it and is never rewritten: a member who keeps places private has the position cut out of
+// every copy that is SENT to anyone else (photoGate, whichever name they ask by), and a later change of mind reaches old photos too.
+const webChatPhotosReachAlbum = (username) => featureOn('chat_photos_to_album') && journey.tripSettings().group_photo_autosave === true
+  && Boolean(db.prepare('SELECT 1 FROM users WHERE username = ? AND removed_at IS NULL').get(username));
 function savePhotosFromWebChat({ username, text, addressed, createdAt, files, location }) {
-  if (!featureOn('chat_photos_to_album')) return;
-  if (journey.tripSettings().group_photo_autosave !== true) return;
-  if (!db.prepare('SELECT 1 FROM users WHERE username = ? AND removed_at IS NULL').get(username)) return;
+  if (!webChatPhotosReachAlbum(username)) return;
   const caption = !addressed && text ? (textRules.cleanText(text, { kind: 'multiline', max: 500 }) || '') : '';
   const sentMs = Number.isFinite(Date.parse(createdAt)) ? Date.parse(createdAt) : Date.now();
   const sentAt = new Date(sentMs).toISOString();
@@ -2397,23 +2465,23 @@ function savePhotosFromWebChat({ username, text, addressed, createdAt, files, lo
       const messageKey = `web:${file.id}`;
       if (db.prepare('SELECT 1 FROM photos WHERE source_ref = ?').get(messageKey)) continue;
       if (!(file.size > 0 && file.size <= CHAT_PHOTO_MAX_BYTES)) continue;
-      let bytes = fs.readFileSync(file.path);
+      const bytes = fs.readFileSync(file.path);
       const extension = chatPhotoExtension(bytes); // sniffed from the bytes, as for every chat photo: a PDF or a video is not one
       if (!extension) continue;
       let meta = readPhotoMeta(bytes);
       const shares = sharesPhotoLocation(username);
-      if (!shares) { const kept = withoutPhotoLocation(bytes, meta); bytes = kept.bytes; meta = kept.meta; }
+      if (!shares) meta = withoutPhotoLocation(meta);
       if (photoWithSameBytes(meta.sha256, username)) continue; // the companion, a retry or another chat already put this very image in the album
       // The photo's own GPS beats the point the member shared with the message, which beats the day.
       // The photo's own point (its EXIF data) is its location. Only when it has none, the member's current location sent with the message stands in for it (owner's decision, 2026-12-03). Never served as coordinates, only as a town name.
       const where = location && Number.isFinite(location.lat) && Number.isFinite(location.lng) ? { lat: location.lat, lng: location.lng } : null;
-  const own = Number.isFinite(meta.lat) ? { lat: meta.lat, lng: meta.lng } : (shares ? where : null);
+      const own = Number.isFinite(meta.lat) ? { lat: meta.lat, lng: meta.lng } : (shares ? where : null);
       const phase = stopForPhoto({ ...(own || {}), takenDay: plausibleDay(meta.takenDay), fallbackMs: sentMs });
       const filename = `${Date.now()}-${Math.random().toString(36).slice(2)}${extension}`;
       const filePath = path.join(UPLOADS_DIR, filename);
       const originalName = `chat-photo${extension}`;
       const id = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-      fs.writeFileSync(filePath, bytes, { flag: 'wx' });
+      linkOrCopyPhoto(file.path, filePath, bytes);
       try {
         db.transaction(() => {
           db.prepare('INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source, source_ref, lat, lng, taken_at, content_sha256, exif_checked_at, place_source) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
@@ -2421,12 +2489,12 @@ function savePhotosFromWebChat({ username, text, addressed, createdAt, files, lo
           photoLibrary.enqueueUpload(id, phase);
         })();
       } catch (error) {
-        try { fs.unlinkSync(filePath); } catch {}
+        try { fs.unlinkSync(filePath); } catch {} // the album's name only: the chat's own file is never removed here
         throw error;
       }
       first = false;
       notePhotoPlace(id, own ? own.lat : NaN, own ? own.lng : NaN);
-      pushPhotoToImmich({ filePath, originalName, mime: { '.jpg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp', '.heic': 'image/heic' }[extension], size: bytes.length, id, phase, now: sentAt });
+      pushPhotoToImmich({ filePath, originalName, mime: { '.jpg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp', '.heic': 'image/heic' }[extension], size: bytes.length, id, phase, now: sentAt, owner: username });
     } catch (error) {
       console.error(`chat_photo.web_save_failed: ${error && error.code ? error.code : 'unknown'}`);
     }
@@ -2518,7 +2586,7 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
   if (lapsed) db.prepare('UPDATE whatsapp_senders SET username = NULL, assigned_by = NULL, assigned_at = NULL WHERE sender_ref = ?').run(senderRef);
   if (!credited && settings.group_photo_autosave !== true) return res.status(403).json({ error: 'guest_requires_autosave' });
   const owner = credited ? credited.username : GUEST_USERNAME;
-  if (!sharesPhotoLocation(owner)) { const kept = withoutPhotoLocation(bytes, meta); bytes = kept.bytes; meta = kept.meta; }
+  if (!sharesPhotoLocation(owner)) meta = withoutPhotoLocation(meta);
   const sameBytes = photoWithSameBytes(meta.sha256, owner);
   if (sameBytes) return res.json({ ok: true, duplicate: true, photo: { id: sameBytes.id, phase: sameBytes.phase, username: sameBytes.username, guest: sameBytes.username === GUEST_USERNAME } });
 
@@ -2555,7 +2623,7 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
     return res.status(500).json({ error: 'save_failed' });
   }
   notePhotoPlace(id, meta.lat, meta.lng);
-  pushPhotoToImmich({ filePath, originalName, mime: { '.jpg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp', '.heic': 'image/heic' }[extension], size: bytes.length, id, phase, now: sentAt });
+  pushPhotoToImmich({ filePath, originalName, mime: { '.jpg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp', '.heic': 'image/heic' }[extension], size: bytes.length, id, phase, now: sentAt, owner });
   res.json({ ok: true, duplicate: false, photo: { id, phase, username: owner, guest: !credited } });
 });
 
@@ -2579,9 +2647,22 @@ app.get('/api/photo-senders', organizerSessionOnly, (req, res) => {
       FROM whatsapp_senders s WHERE s.username IS NULL ${includeIgnored ? '' : 'AND s.ignored = 0'}
     ) WHERE photo_count > 0 OR ? = 1 ORDER BY last_seen DESC LIMIT 200`).all(GUEST_USERNAME, includeIgnored ? 1 : 0);
   const members = activeMembers();
+  // Not more than one WhatsApp number per person: who already has one, and (for data made before that rule) who has several.
+  const held = db.prepare('SELECT sender_ref, username, last_seen FROM whatsapp_senders WHERE username IS NOT NULL AND ignored = 0 ORDER BY last_seen DESC').all();
+  const takenBy = new Set(held.map((h) => h.username));
+  const duplicates = members.filter((m) => held.filter((h) => h.username === m.username).length > 1).map((m) => ({
+    username: m.username,
+    senders: held.filter((h) => h.username === m.username).map((h) => ({
+      id: h.sender_ref,
+      lastSeen: h.last_seen,
+      photoCount: db.prepare('SELECT COUNT(*) AS n FROM photos WHERE sender_ref = ? AND username = ?').get(h.sender_ref, m.username).n,
+      photoIds: db.prepare('SELECT id FROM photos WHERE sender_ref = ? AND username = ? ORDER BY uploaded_at DESC LIMIT 4').all(h.sender_ref, m.username).map((p) => p.id),
+    })),
+  }));
   const senders = rows.map((s) => {
     const wanted = foldName(s.name);
-    const matches = wanted ? members.filter((m) => foldName(m.name) === wanted || foldName(m.name_en) === wanted) : [];
+    // A member who already has a number is never suggested: the suggestion would only lead to the refusal on assign.
+    const matches = wanted ? members.filter((m) => !takenBy.has(m.username) && (foldName(m.name) === wanted || foldName(m.name_en) === wanted)) : [];
     return {
       id: s.sender_ref,
       name: s.name,
@@ -2594,8 +2675,24 @@ app.get('/api/photo-senders', organizerSessionOnly, (req, res) => {
       suggested: matches.length === 1 ? matches[0].username : null,
     };
   });
+  // The numbers an organizer has already decided: who each is credited to, and the ones marked "not a member". Their name and number were
+  // erased when they were decided, so a row is told apart by the member and the photos. Listed so a mistake can be seen and fixed.
+  const memberNames = new Set(members.map((m) => m.username));
+  const assigned = held.filter((h) => memberNames.has(h.username)).map((h) => ({
+    id: h.sender_ref,
+    username: h.username,
+    lastSeen: h.last_seen,
+    photoCount: db.prepare('SELECT COUNT(*) AS n FROM photos WHERE sender_ref = ? AND username = ?').get(h.sender_ref, h.username).n,
+    photoIds: db.prepare('SELECT id FROM photos WHERE sender_ref = ? AND username = ? ORDER BY uploaded_at DESC LIMIT 4').all(h.sender_ref, h.username).map((p) => p.id),
+  }));
+  const notMembers = db.prepare('SELECT sender_ref, last_seen FROM whatsapp_senders WHERE ignored = 1 ORDER BY last_seen DESC LIMIT 100').all().map((r) => ({
+    id: r.sender_ref,
+    lastSeen: r.last_seen,
+    photoCount: db.prepare('SELECT COUNT(*) AS n FROM photos WHERE sender_ref = ?').get(r.sender_ref).n,
+    photoIds: db.prepare('SELECT id FROM photos WHERE sender_ref = ? ORDER BY uploaded_at DESC LIMIT 4').all(r.sender_ref).map((p) => p.id),
+  })).filter((r) => r.photoCount > 0);
   res.set('Cache-Control', 'no-store');
-  res.json({ senders, members: members.map((m) => ({ username: m.username, name: m.name || null, name_en: m.name_en || null })) });
+  res.json({ senders, duplicates, assigned, notMembers, members: members.map((m) => ({ username: m.username, name: m.name || null, name_en: m.name_en || null, taken: takenBy.has(m.username) })) });
 });
 
 app.post('/api/photo-senders/:ref/assign', organizerSessionOnly, (req, res) => {
@@ -2606,12 +2703,45 @@ app.post('/api/photo-senders/:ref/assign', organizerSessionOnly, (req, res) => {
   if (!db.prepare('SELECT 1 FROM whatsapp_senders WHERE sender_ref = ?').get(ref)) return res.status(404).json({ error: 'sender_not_found' });
   if (!activeMembers().some((m) => m.username === username)) return res.status(400).json({ error: 'invalid_username' });
   const by = req.user.isAgent ? 'agent' : req.user.username;
+  // Not more than one WhatsApp number per person (owner's decision, 2026-12-05): a member another sender already holds is refused.
+  // The same sender again is a no-op, and is decided first so a duplicate made before this rule can still be fixed from its own row.
+  // Checked and written in one transaction (the driver is synchronous, so no second request runs between the two).
   let recredited = 0;
+  let outcome = 'assigned';
   db.transaction(() => {
-    recredited = db.prepare('UPDATE photos SET username = ? WHERE sender_ref = ? AND username = ?').run(username, ref, GUEST_USERNAME).changes;
+    const current = db.prepare('SELECT username FROM whatsapp_senders WHERE sender_ref = ?').get(ref);
+    if (current.username === username) { outcome = 'unchanged'; return; }
+    if (db.prepare('SELECT 1 FROM whatsapp_senders WHERE username = ? AND ignored = 0 AND sender_ref != ?').get(username, ref)) { outcome = 'already_assigned'; return; }
+    // Photos the sender sent while credited to the previous member move with the sender; so do those still filed as the guest. A photo
+    // credited to anyone else (an organizer's own correction) is left alone. A sender with no previous member has only guest photos.
+    recredited = db.prepare('UPDATE photos SET username = ? WHERE sender_ref = ? AND (username = ? OR username = ?)').run(username, ref, GUEST_USERNAME, current.username || GUEST_USERNAME).changes;
+    // The photos now belong to a member who may keep places private: what the row still holds of where they were taken goes at once.
+    if (!sharesPhotoLocation(username)) db.prepare("UPDATE photos SET lat = NULL, lng = NULL, place = NULL, place_source = NULL WHERE sender_ref = ? AND username = ?").run(ref, username);
     db.prepare("UPDATE whatsapp_senders SET username = ?, ignored = 0, name = NULL, phone = NULL, assigned_by = ?, assigned_at = datetime('now') WHERE sender_ref = ?").run(username, by, ref);
   })();
+  // Nothing about the other sender is said: its name and number were erased when it was assigned, and its id is not the caller's to learn here.
+  if (outcome === 'already_assigned') return res.status(409).json({ error: 'already_assigned' });
   res.json({ ok: true, recredited });
+});
+
+// Undo an assignment: the number waits for an organizer again, and the photos credited through it to that member go back to the guest, so
+// the next assign moves them on. Another member's photos from the same sender (an organizer's own correction) stay. This is what makes a
+// swap possible (unassign one, move the other, assign the first), because a member can hold only one number at a time.
+app.post('/api/photo-senders/:ref/unassign', organizerSessionOnly, (req, res) => {
+  const ref = req.params.ref;
+  if (!SENDER_REF.test(ref)) return res.status(400).json({ error: 'invalid_sender' });
+  const by = req.user.isAgent ? 'agent' : req.user.username;
+  let returned = 0;
+  let found = true;
+  db.transaction(() => {
+    const current = db.prepare('SELECT username FROM whatsapp_senders WHERE sender_ref = ?').get(ref);
+    if (!current) { found = false; return; }
+    if (!current.username) return;
+    returned = db.prepare('UPDATE photos SET username = ? WHERE sender_ref = ? AND username = ?').run(GUEST_USERNAME, ref, current.username).changes;
+    db.prepare("UPDATE whatsapp_senders SET username = NULL, assigned_by = ?, assigned_at = datetime('now') WHERE sender_ref = ?").run(by, ref);
+  })();
+  if (!found) return res.status(404).json({ error: 'sender_not_found' });
+  res.json({ ok: true, returned });
 });
 
 app.post('/api/photo-senders/:ref/ignore', organizerSessionOnly, (req, res) => {
@@ -2739,22 +2869,32 @@ function photoFileAccess(req, res, next) {
 // renderable type.
 const ACTIVE_CONTENT_EXTENSIONS = new Set(['.html', '.htm', '.xhtml', '.svg', '.xml', '.js', '.mjs']);
 
-app.get('/api/photos/file/:filename', photoFileAccess, (req, res) => {
-  // The name is never trusted as a path: it must be a bare filename, and the
-  // resolved file must still sit inside UPLOADS_DIR after symlinks are followed.
-  const name = req.params.filename;
-  if (!name || name !== path.basename(name)) return res.status(404).json({ error: 'not_found' });
-  let filePath;
+// The stored file for a bare name, or null: never trusted as a path, and the resolved file must still sit inside UPLOADS_DIR after symlinks.
+function resolveUploadedPhoto(name) {
+  if (!name || name !== path.basename(name)) return null;
   try {
     // The uploads directory is written by whoever fills the trip store: if it is itself a link, whatever it points at is served.
     if (!documentGuard.rootIsPlainDirectory(UPLOADS_DIR)) {
       console.error(`photo refused (the uploads directory is a link): ${JSON.stringify(UPLOADS_DIR)}`);
-      return res.status(404).json({ error: 'not_found' });
+      return null;
     }
     const root = fs.realpathSync(UPLOADS_DIR);
-    filePath = fs.realpathSync(path.join(root, name));
-    if (!filePath.startsWith(root + path.sep)) return res.status(404).json({ error: 'not_found' });
-  } catch { return res.status(404).json({ error: 'not_found' }); }
+    const filePath = fs.realpathSync(path.join(root, name));
+    return filePath.startsWith(root + path.sep) ? filePath : null;
+  } catch { return null; }
+}
+
+// Sends one stored photo. `audience` 'public' is the share page's image (anyone with the link); otherwise the viewer is the signed-in
+// member, or nobody when the request came with a signed link. The bytes sent are what photoGate says: the file as stored, byte for byte
+// (sendFile, as ever), or a copy without its position (never a stored file rewritten, never a partial answer: the whole copy or a 404).
+async function sendStoredPhoto(res, args) {
+  try { return await sendStoredPhotoNow(res, args); } catch (error) {
+    // Whatever went wrong, nothing partial and nothing uncleaned is sent: the answer is the one for a file that is not there.
+    console.error(`photo.send_failed: ${error && error.code ? error.code : 'unknown'}`);
+    return res.headersSent ? res.destroy() : res.status(404).json({ error: 'not_found' });
+  }
+}
+async function sendStoredPhotoNow(res, { name, filePath, owner, viewer, audience }) {
   const safeName = name.replace(/[^A-Za-z0-9._-]/g, '_');
   const headers = {
     'X-Content-Type-Options': 'nosniff',
@@ -2762,8 +2902,31 @@ app.get('/api/photos/file/:filename', photoFileAccess, (req, res) => {
     'Content-Disposition': `inline; filename="${safeName}"`,
     'Cache-Control': 'private, max-age=300',
   };
-  if (ACTIVE_CONTENT_EXTENSIONS.has(path.extname(name).toLowerCase())) headers['Content-Type'] = 'application/octet-stream';
-  res.sendFile(filePath, { headers, cacheControl: false });
+  if (audience === 'public') headers['Cache-Control'] = 'public, max-age=300';
+  const active = ACTIVE_CONTENT_EXTENSIONS.has(path.extname(name).toLowerCase());
+  if (active) headers['Content-Type'] = 'application/octet-stream';
+  if (photoGate.decide({ owner, viewer, audience }) === 'original') return res.sendFile(filePath, { headers, cacheControl: false });
+  const stored = fs.readFileSync(filePath);
+  // A file no row names that is not a picture by its own bytes (a leftover of the days before uploads were filtered) has no position to
+  // guard, and goes as it always did (an active type sandboxed as a download). One that IS a picture is nobody's to share: stripped.
+  if (!owner && audience !== 'public' && !sniffImage(stored)) return res.sendFile(filePath, { headers, cacheControl: false });
+  let clean = null;
+  try { clean = await photoGate.strip(stored); } catch { clean = null; }
+  // An active type (svg, html) is never a photo; one that cannot be cleaned is not sent, and the answer is the same as for a missing file.
+  if (!clean || active) return res.status(404).json({ error: 'not_found' });
+  const type = mimeOf(clean, null) || { '.heic': 'image/heic', '.heif': 'image/heif', '.avif': 'image/avif' }[path.extname(name).toLowerCase()] || 'application/octet-stream';
+  for (const [key, value] of Object.entries({ ...headers, 'Content-Type': type, 'Content-Length': String(clean.length) })) res.setHeader(key, value);
+  return res.status(200).end(clean);
+}
+
+app.get('/api/photos/file/:filename', photoFileAccess, async (req, res) => {
+  const name = req.params.filename;
+  const filePath = resolveUploadedPhoto(name);
+  if (!filePath) return res.status(404).json({ error: 'not_found' });
+  // A request that came with a valid signed link has no identity (req.user is unset): it is "another person" to the photo's owner. The
+  // agent key is identified by its own username, so it is served what it saved itself and nothing more than another member is.
+  const viewer = req.user ? req.user.username : null;
+  return sendStoredPhoto(res, { name, filePath, owner: ownerOfAlbumFile(name), viewer, audience: 'trip' });
 });
 
 // The owner approves the place the site gave a photo, or changes it (the town and/or the album). A place taken from the member's current
@@ -3102,10 +3265,17 @@ app.post('/api/upload', authRequired, upload.array('files'), async (req, res) =>
   for (const file of files) {
     try {
       const form = new FormData();
-      form.append('assetData', file.buffer, {
+      // The uploader's own choice about the place: a member who keeps it private, and the agent key (no member, so nobody who chose to
+      // share), send the library a copy without it.
+      let body = file.buffer;
+      if (photoGate.decide({ owner: req.user.username, viewer: null, audience: 'trip' }) === 'strip') {
+        body = await photoGate.strip(file.buffer);
+        if (!body) { results.push({ name: file.originalname, ok: false, error: 'position_cannot_be_removed' }); continue; }
+      }
+      form.append('assetData', body, {
         filename: file.originalname,
         contentType: file.mimetype,
-        knownLength: file.size,
+        knownLength: body.length,
       });
       form.append('deviceAssetId', `${file.originalname}-${Date.now()}`);
       form.append('deviceId', 'trip-website');
@@ -3398,6 +3568,17 @@ app.patch('/api/lost-found/:id', authRequired, (req, res) => {
 });
 
 // ── PER-PHOTO SHARE PAGE (Open Graph tags for Facebook) ──────────────────────
+// The picture on this page is its own route, signed with the same share signature as the page, and it is ALWAYS sent without its
+// position, whoever took the photo and whoever asks (owner's decision: a shared photo shows the place and the season, never the point).
+// It used to be the album's member-grade signed file link, which carries the photo as stored.
+const photoShareImageUrl = (id) => `/photo/${encodeURIComponent(id)}/image?s=${shareTokens.sign(String(id))}`;
+app.get('/photo/:id/image', async (req, res) => {
+  const photo = shareTokens.verify(req.params.id, req.query.s)
+    ? db.prepare('SELECT * FROM photos WHERE id = ?').get(req.params.id) : null;
+  const filePath = photo ? resolveUploadedPhoto(photo.filename) : null;
+  if (!filePath) return res.status(404).send('Not found');
+  return sendStoredPhoto(res, { name: photo.filename, filePath, owner: photo.username, viewer: null, audience: 'public' });
+});
 app.get('/photo/:id', (req, res) => {
   // Capability link: the signature is the credential. Unknown id, no signature,
   // a bad one and another photo's all answer the same 404, so the page never
@@ -3407,8 +3588,7 @@ app.get('/photo/:id', (req, res) => {
   if (!photo) return res.status(404).send('Not found');
   const origin = process.env.PUBLIC_ORIGIN || `${req.protocol}://${req.get('host')}`;
   const esc = (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-  // Signed like the listing's links: the raw file route is no longer public.
-  const imgUrl = esc(`${origin}${photoFileUrl(photo.filename)}`);
+  const imgUrl = esc(`${origin}${photoShareImageUrl(photo.id)}`);
   const pageUrl = esc(`${origin}${photoShareUrl(photo.id)}`);
   const brand = esc(TRIP_CONFIG.meta?.brand || TRIP_CONFIG.meta?.title || 'Trip');
   res.setHeader('Content-Type', 'text/html; charset=utf-8');

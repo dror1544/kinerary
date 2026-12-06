@@ -3,7 +3,10 @@ import { createNotificationAdapter } from "./adapters/notification.js";
 import { loadArchitectureProfile, ownerPortalSettings, photoLibraryPortalSettings, validateBeforeProvider, whatsappPortalSettings } from "./config.js";
 import { createDatabasePool, databaseReadiness } from "./database.js";
 import { dispatchPendingTripNotifications } from "./outbox-dispatcher.js";
-import { startPlanChangePoller } from "./plan-change-poller.js";
+import { readSite, startPlanChangePoller } from "./plan-change-poller.js";
+import { startAnnouncementWorker } from "./announcement-worker.js";
+import { organizerAddressStoreFromRef } from "./organizer-addresses.js";
+import type { AnnouncementDeps } from "./announcement-routes.js";
 import { startFlightChangePoller } from "./flight-change-poller.js";
 import { startGroupPhotoPoller } from "./group-photo-poller.js";
 import { createPhotoLibraryReporter, startPhotoLibraryPoller } from "./photo-library-poller.js";
@@ -17,6 +20,7 @@ import { destinationInfoSearchConfigured, refreshStaleDestinationInfo } from "./
 import { venueLinkSearchConfigured } from "./itinerary-extract.js";
 import { resolvePendingVenueLinks } from "./venue-links.js";
 import { modelRunnerFromEnv } from "./model-runner.js";
+import { usageLedgerFromEnv, withUsageLedger } from "./usage-ledger.js";
 import { runPendingPlanReviews } from "./plan-review-store.js";
 import { structuredLog } from "./redaction.js";
 import { resolveSecretRef } from "./secrets.js";
@@ -222,7 +226,46 @@ if (portal) portal.dashboardV2 = profile.web?.dashboard_v2 === true;
 // The owner dashboard (docs/specs/sprint-10/x-owner-dashboard.md, S1): `/v1/owner/*`, only when the profile has an `owner` block. Absent
 // or invalid (set aside, logged once by ownerPortalSettings) means the routes are not mounted at all and answer 404.
 const ownerSettings = ownerPortalSettings(profile);
-const owner = ownerSettings ? { db: pool, origin: ownerSettings.origin, host: ownerSettings.host, secureCookies: ownerSettings.secureCookies, sessionTtlSeconds: ownerSettings.sessionTtlSeconds } : undefined;
+// Announcements to users (S6). Built here, completed below once the Telegram sender exists (the routes hold this one object). Every
+// channel that cannot work says why, once, in the boot log: an announcement that cannot be sent is refused 409 by the route, never queued to die.
+let announcements: AnnouncementDeps | undefined;
+if (ownerSettings) {
+  const a = ownerSettings.announcements ?? {};
+  announcements = {};
+  if (a.testEmail || a.testTelegramChatId) announcements.testDestination = { ...(a.testEmail ? { email: a.testEmail } : {}), ...(a.testTelegramChatId ? { telegramChatId: a.testTelegramChatId } : {}) };
+  // Organizers' addresses, encrypted, captured at their next sign-in (organizer-addresses.ts). Without a key nothing is stored, and the
+  // boot line says why (there is then no address for anyone: email recipients are all reported as no_address).
+  const addressStore = await organizerAddressStoreFromRef(pool, a.addressKeySecretRef);
+  if (addressStore) {
+    announcements.addressFor = (userId) => addressStore.addressFor(userId);
+    if (portal) portal.captureOrganizerAddress = (userId, email) => addressStore.capture(userId, email);
+  }
+  const realMailer = portal?.mailer && (!(portal.mailer instanceof LogMailer) || profile.environment === "development") ? portal.mailer : undefined;
+  if (!realMailer) process.stderr.write(`${structuredLog("warn", "announcements.email_off", { reason: "no mailer that delivers (web.email_provider unset or log-only)" })}\n`);
+  else if (!a.unsubscribeSecretRef || !portal) process.stderr.write(`${structuredLog("warn", "announcements.email_off", { reason: "owner.announcements.unsubscribe_secret_ref is not set: a bulk mail is never sent without its unsubscribe link" })}\n`);
+  else {
+    try {
+      announcements.unsubscribe = { secret: await resolveSecretRef(a.unsubscribeSecretRef), origin: portal.publicOrigin };
+      announcements.mailer = realMailer;
+    } catch (error) {
+      process.stderr.write(`${structuredLog("error", "announcements.email_off", { reason: "unsubscribe key unresolved", safe_error_code: error instanceof Error ? error.name : "UNKNOWN" })}\n`);
+    }
+  }
+}
+if (announcements) {
+  // The worker takes a trip's local time through the same gateway road the plan-change poller reads; without that road no zone can be
+  // read and every announcement waits (then expires after seven days), so it says so here. It is started whenever the owner surface
+  // exists, not inside the bot block below: its deps are read at each tick, so the Telegram sender set later is seen.
+  const live = announcements;
+  const runtime = portal?.runtimeExchangeKey ? { exchangeKey: portal.runtimeExchangeKey, runtimeOrigin: portal.runtimeOrigin, upstreamHostSuffixes: portal.runtimeUpstreamHostSuffixes, upstreamAllowedHosts: portal.runtimeUpstreamAllowedHosts } : null;
+  if (runtime) live.zoneFor = async (tripId) => {
+    const site = await readSite({ db: pool, ...runtime }, tripId, null);
+    return site.ok ? site.body.time_zone : null;
+  };
+  else process.stderr.write(`${structuredLog("warn", "announcements.zone_unreadable", { reason: "no web profile with runtime_exchange_key_secret_ref", effect: "announcements are queued but wait: no trip's local time is known" })}\n`);
+  startAnnouncementWorker(() => ({ db: pool, ...live, log: (line: string) => process.stderr.write(`${line}\n`) }));
+}
+const owner = ownerSettings ? { db: pool, origin: ownerSettings.origin, host: ownerSettings.host, secureCookies: ownerSettings.secureCookies, sessionTtlSeconds: ownerSettings.sessionTtlSeconds, ...(announcements ? { announcements } : {}) } : undefined;
 
 // The interviewer agent's chat-addressed interview routes, which the MCP
 // sidecar forwards `get_interview_for_chat` / `submit_answer_for_chat` to.
@@ -367,6 +410,9 @@ if (outboxNotification && outboxBotToken) {
       reason: !groupPhotoApi ? "the outbox does not send through the Telegram adapter" : "no web profile with runtime_exchange_key_secret_ref",
     })}\n`);
   }
+  // Announcements (S6): the same bot sends them, in a direct chat or a bound group (the worker itself is started above, once, whether
+  // or not this block exists: an email-only announcement needs no bot).
+  if (announcements) announcements.telegram = notification;
   const resolveBotUsername = createBotUsernameResolver({
     configured: profile.web?.telegram_bot_username ?? process.env.TELEGRAM_BOT_USERNAME ?? null,
     botToken: outboxBotToken,
@@ -599,12 +645,15 @@ if (destinationInfoSearchConfigured()) {
 {
   let reviewing = false;
   const PLAN_REVIEW_POLL_INTERVAL_MS = 5 * 60_000;
+  // The owner's cost ledger (usage-ledger.ts): plan review is the API process's one model call. Off unless USAGE_LEDGER_ENABLED=1.
   const planReviewRunner = modelRunnerFromEnv();
+  const planReviewLedger = usageLedgerFromEnv(process.env, pool, (line) => process.stderr.write(`${line}\n`), "api");
+  const recordedPlanReviewRunner = planReviewRunner ? withUsageLedger(planReviewRunner, planReviewLedger) : undefined;
   const timer = setInterval(() => {
     if (reviewing) return;
     reviewing = true;
     runPendingPlanReviews(pool, {
-      runner: planReviewRunner,
+      runner: recordedPlanReviewRunner,
       log: (line) => process.stderr.write(`${line}\n`),
     })
       .catch((error) => {

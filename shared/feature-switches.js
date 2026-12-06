@@ -137,6 +137,18 @@ const FEATURE_SWITCHES = Object.freeze([
     surfaces: Object.freeze(['site', 'control_plane']),
     memberVisible: true,
   }),
+  // The chat dock's own dictation: a microphone in the message line (the browser's SpeechRecognition), its settings gear and panel,
+  // the language tag and the dictation log (docs/specs/sprint-9/x-web-group-chat.md). OFF everywhere until an operator turns it
+  // on: dictation was unreliable on phones (Chrome opened a silent second session; the iPhone installed app cannot do it), and
+  // the owner chose the keyboard's own dictation instead (2026-12-05). Off, the dock draws none of it and never builds a
+  // recognition object, so no microphone permission can be asked. memberVisible because every member's browser reads
+  // features.web_chat_dictation, as it reads features.web_chat; this switch changes no route, role or visibility.
+  Object.freeze({
+    name: 'web_chat_dictation',
+    summary: 'The trip chat\'s own dictation on the website: a microphone in the message line and a dictation settings gear (off: the keyboard\'s own dictation is used)',
+    surfaces: Object.freeze(['site']),
+    memberVisible: true,
+  }),
 ]);
 
 // Fail loud at load: a malformed registry is a code bug, not a runtime state.

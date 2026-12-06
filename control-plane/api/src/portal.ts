@@ -419,6 +419,11 @@ export interface PortalDependencies {
    */
   telegramGroups?: { leaveChat(chatId: string): Promise<void>; getChatMember?(chatId: string, userId: number): Promise<ChatMemberInfo> };
   /**
+   * Announcements (owner dashboard S6): called after a successful email or Google sign-in with the address the person just signed in with.
+   * Absent unless the profile supplies an address key. It stores the address (encrypted) only for an account that organizes a trip; it never
+   * throws, and the sign-in does not wait for it (organizer-addresses.ts).
+   */
+  captureOrganizerAddress?: (userId: string, email: string) => Promise<void>;  /**
    * A photo library per user (#699): `photo_library` from the profile (`photoLibraryPortalSettings`, config.ts). ABSENT
    * (no `photo_library.credential_key_secret_ref`) means every `/v1/photo-connections` route answers 503
    * `photo_library_not_configured` and stores nothing.
@@ -1213,6 +1218,9 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       const session = await createWebSession(client, user.rows[0].id, deps.sessionTtlSeconds);
       await client.query("COMMIT");
       setWebSessionCookies(reply, deps, session, { embedded: embeddedRequest(body) });
+      // Announcements: remember the address this organizer just signed in with (encrypted; organizers only). Not awaited, and its
+      // failure is not the sign-in's.
+      if (deps.captureOrganizerAddress) { const capture = deps.captureOrganizerAddress; const who = String(user.rows[0].id); const address = body.email; void (async () => capture(who, address))().catch(() => {}); }
       return { appPath: validatedReturnTo(body.returnTo) };
     } catch (error) { await client.query("ROLLBACK"); throw error; }
     finally { client.release(); }
@@ -1626,6 +1634,7 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       await recordFunnelEvent(client, "google_auth", { outcome: "success", userId });
       await client.query("COMMIT");
       setWebSessionCookies(reply, deps, session, { embedded: embeddedRequest(body) });
+      if (deps.captureOrganizerAddress) { const capture = deps.captureOrganizerAddress; const who = userId; void (async () => capture(who, email))().catch(() => {}); }
       return { appPath: validatedReturnTo(body.returnTo) };
     } catch (error) {
       await client.query("ROLLBACK").catch(() => undefined);

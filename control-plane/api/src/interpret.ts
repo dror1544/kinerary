@@ -2228,6 +2228,8 @@ export async function extractIntakeFromDocument(
     questions?: readonly IntakeQuestion[];
     timeoutMs?: number;
     today?: Date;
+    /** For the owner's cost ledger only (never in a prompt). */
+    tripId?: string;
   },
 ): Promise<InterpretResult> {
   const once = () => runner.run<InterpretPayload>({
@@ -2236,6 +2238,7 @@ export async function extractIntakeFromDocument(
     schema: INTERPRET_OUTPUT_SCHEMA,
     parse: (raw) => parseInterpretPayload(raw, []),
     ...(args.timeoutMs ? { timeoutMs: args.timeoutMs } : {}),
+    ...(args.tripId ? { attribution: { tripId: args.tripId } } : {}),
   });
 
   let result = await once();
@@ -2270,6 +2273,8 @@ export async function extractIntakeFromDocument(
 
 export interface InterpretBurstArgs extends BuildInterpretPromptArgs {
   messageIds?: readonly string[];
+  /** For the owner's cost ledger only (never in a prompt). */
+  tripId?: string;
 }
 
 /** One-shot. Failure is a value; the caller falls back to its own copy. */
@@ -2283,6 +2288,7 @@ export async function interpretBurst(
     prompt: buildInterpretPrompt(args),
     schema: INTERPRET_OUTPUT_SCHEMA,
     parse: (raw) => parseInterpretPayload(raw, messageIds),
+    ...(args.tripId ? { attribution: { tripId: args.tripId } } : {}),
   });
   if (!result.ok) return { ok: false, reason: result.reason, detail: result.detail, attempts: result.attempts, ms: result.ms };
   return { ok: true, payload: result.value, attempts: result.attempts, ms: result.ms };
@@ -2454,13 +2460,14 @@ export function buildBoundaryPrompt(args: BuildBoundaryPromptArgs): string {
  */
 export async function readBoundaryReply(
   runner: StructuredModelRunner,
-  args: BuildBoundaryPromptArgs,
+  args: BuildBoundaryPromptArgs & { tripId?: string },
 ): Promise<BoundaryResult> {
   const result = await runner.run<BoundaryReading>({
     task: INTERPRET_TASK,
     prompt: buildBoundaryPrompt(args),
     schema: BOUNDARY_OUTPUT_SCHEMA,
     parse: parseBoundaryReading,
+    ...(args.tripId ? { attribution: { tripId: args.tripId } } : {}),
   });
   if (!result.ok) {
     return { ok: false, reason: result.reason, detail: result.detail, attempts: result.attempts, ms: result.ms };

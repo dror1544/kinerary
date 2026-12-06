@@ -9,6 +9,7 @@ import { after, before, describe, test } from "node:test";
 import type pg from "pg";
 import { issueChatBindingCode, resolveWhatsAppPerson } from "../src/chat-binding-codes.js";
 import { GroupContext } from "../src/relay/group-context.js";
+import { INTERIM_WORDS } from "../src/relay/interim.js";
 import { TripMoments } from "../src/relay/trip-moments.js";
 import { fetchWhatsAppPhoto } from "../src/relay/whatsapp/photo-fetch.js";
 import { buildJudgePrompt } from "../src/relay/group-judge.js";
@@ -134,12 +135,12 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
   after(async () => { await pool?.end(); });
 
   /** One relay and one trip's gateway per test. */
-  async function scene(options: { switchOn?: boolean; whatsappClient?: boolean; moments?: RelayOptions["moments"]; replyWindow?: boolean } = {}) {
+  async function scene(options: { switchOn?: boolean; whatsappClient?: boolean; moments?: RelayOptions["moments"]; replyWindow?: boolean; interim?: RelayOptions["interim"] } = {}) {
     // The fixture chats are the same in every test: each test starts with none of them bound.
     await pool.query("UPDATE control_plane.telegram_chat_bindings SET closed_at = now(), closed_reason = 'test_reset', transport_address = NULL, phone_last4 = NULL WHERE closed_at IS NULL");
     await pool.query("DELETE FROM control_plane.trip_person_links WHERE platform = 'whatsapp'");
     await pool.query("DELETE FROM control_plane.chat_binding_codes");
-    const relay = await startRelay(pool, { ...(options.whatsappClient === false ? { whatsappClient: false } : {}), ...(options.moments ? { moments: options.moments } : {}), ...(options.replyWindow ? { replyWindow: true } : {}) });
+    const relay = await startRelay(pool, { ...(options.whatsappClient === false ? { whatsappClient: false } : {}), ...(options.moments ? { moments: options.moments } : {}), ...(options.replyWindow ? { replyWindow: true } : {}), ...(options.interim ? { interim: options.interim } : {}) });
     const trip = await waTrip(pool, options.switchOn === false ? { switchOn: false } : {});
     const gateway = await dialGateway(relay.connector.address!, trip.profile);
     await waitFor(() => relay.connector.canReachProfile(trip.profile), 3000, "gateway connected");
@@ -205,6 +206,102 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
       const result = await gateway.act({ op: "send", chat_id: alias.group(NEW_GROUP), content: "Check-in is at 15:00." });
       assert.equal(result.success, true);
       assert.equal(sends(relay)[0]!.chatId, NEW_GROUP);
+    } finally { await done(); }
+  });
+
+  test("interim: a group turn that named the companion and is still unanswered gets ONE 'one moment' line, as a reply to the member's message; it is not deleted (no route), not an edit target, and the answer follows normally", async () => {
+    const { relay, trip, gateway, done } = await scene({ interim: { delayMs: 60, retireMs: 5000 } });
+    try {
+      await bindGroup(pool, trip, NEW_GROUP);
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: ALICE, senderName: "Alice", text: "Liv, what is the weather like on Saturday?", messageId: "WAG7" });
+      const [frame] = await waitFor(() => gateway.inbound().length >= 1 && gateway.inbound(), 6000, "addressed frame");
+      const event = frame!.event as { source: Record<string, unknown>; message_id: string };
+      assert.equal(event.message_id, "WAG7");
+      const notice = await waitFor(() => sends(relay).find((c) => INTERIM_WORDS.en.includes(c.text ?? "")), 4000, "the notice");
+      assert.equal(notice.chatId, NEW_GROUP, "the address comes from the binding row");
+      assert.equal(notice.replyTo, "WAG7", "a reply to the member's own message");
+      assert.equal(notice.quoted, true);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      assert.equal(sends(relay).length, 1, "one, however long the wait");
+      // it is not the companion's sent message: it cannot be edited into an answer, and nothing about it is an exchange
+      const edit = await gateway.act({ op: "edit", chat_id: alias.group(NEW_GROUP), message_id: notice.messageId, content: "edited by the companion" });
+      assert.deepEqual(edit, { success: false, error: EDIT_REFUSED });
+      assert.equal(relay.connector.groupExchanges.replyBySent(alias.group(NEW_GROUP), trip.tripId, notice.messageId), null);
+      // the answer arrives; the notice stays (WhatsApp has no delete) and no delete or edit call was made
+      const answered = await gateway.act({ op: "send", chat_id: alias.group(NEW_GROUP), content: "Sunny, 24 degrees.", reply_to: "WAG7" });
+      assert.equal(answered.success, true);
+      assert.deepEqual(relay.fake.control.sent().filter((c) => c.kind !== "typing").map((c) => c.kind), ["send", "send"], "no edit; the only other calls are the working indicator's presence");
+      assert.equal(sends(relay)[1]!.text, "Sunny, 24 degrees.");
+      assert.equal(relay.telegram.calls.length, 0);
+    } finally { await done(); }
+  });
+
+  test("working indicator: an addressed WhatsApp turn is kept 'composing' by the relay from the start, Hermes' own pings are not forwarded meanwhile, and 'paused' follows the answer", async () => {
+    // A renewal far longer than the test: exactly ONE composing is the relay's own first tick, so a second one could only be Hermes' ping.
+    const { relay, trip, gateway, done } = await scene({ interim: { delayMs: 5000, retireMs: 9000, capMs: 20_000, renewMs: { whatsapp: 60_000 } } });
+    try {
+      await bindGroup(pool, trip, NEW_GROUP);
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: ALICE, senderName: "Alice", text: "Liv, what is the weather like on Saturday?", messageId: "WAG17" });
+      await waitFor(() => gateway.inbound().length >= 1, 6000, "addressed frame");
+      const typing = () => relay.fake.control.sent().filter((c) => c.kind === "typing" && c.chatId === NEW_GROUP);
+      await waitFor(() => typing().length >= 1, 4000, "composing from the start");
+      assert.deepEqual(typing().map((c) => c.state), ["composing"]);
+      assert.deepEqual(await gateway.act({ op: "typing", chat_id: alias.group(NEW_GROUP) }), { success: true });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      assert.deepEqual(typing().map((c) => c.state), ["composing"], "Hermes' ping was acknowledged and not sent to the bridge");
+      const answered = await gateway.act({ op: "send", chat_id: alias.group(NEW_GROUP), content: "Sunny, 24 degrees.", reply_to: "WAG17" });
+      assert.equal(answered.success, true);
+      await waitFor(() => typing().at(-1)?.state === "paused", 3000, "paused after the answer");
+      assert.deepEqual(typing().map((c) => c.state), ["composing", "paused"]);
+      assert.deepEqual(await gateway.act({ op: "typing", chat_id: alias.group(NEW_GROUP) }), { success: true });
+      assert.equal(typing().length, 3, "and Hermes' own pings go through again once the turn is over");
+      assert.equal(sends(relay).length, 1, "the indicator sent no message: only the answer");
+      assert.ok(relay.events("relay.working_indicator").some((e) => e.phase === "started" && e.platform === "whatsapp" && typeof e.trip_id === "string"));
+      assert.ok(relay.events("relay.working_indicator").some((e) => e.phase === "stopped" && e.reason === "settled"));
+    } finally { await done(); }
+  });
+
+  test("working indicator: it is renewed while the turn is open", async () => {
+    const { relay, trip, gateway, done } = await scene({ interim: { delayMs: 5000, retireMs: 9000, capMs: 20_000, renewMs: { whatsapp: 80 } } });
+    try {
+      await bindGroup(pool, trip, NEW_GROUP);
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: ALICE, senderName: "Alice", text: "Liv, what is the weather like on Saturday?", messageId: "WAG19" });
+      await waitFor(() => gateway.inbound().length >= 1, 6000, "addressed frame");
+      const typing = () => relay.fake.control.sent().filter((c) => c.kind === "typing" && c.chatId === NEW_GROUP);
+      await waitFor(() => typing().length >= 3, 4000, "composing, renewed");
+      assert.ok(typing().every((c) => c.state === "composing"));
+      await gateway.act({ op: "send", chat_id: alias.group(NEW_GROUP), content: "Sunny.", reply_to: "WAG19" });
+      await waitFor(() => typing().at(-1)?.state === "paused", 3000, "paused");
+      const count = typing().length;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.equal(typing().length, count, "nothing more once the turn is over");
+    } finally { await done(); }
+  });
+
+  test("working indicator: an overheard group message never starts one", async () => {
+    const { relay, trip, done } = await scene({ interim: { delayMs: 5000, retireMs: 9000, capMs: 20_000, renewMs: { whatsapp: 50 } } });
+    try {
+      await bindGroup(pool, trip, NEW_GROUP);
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: BOB, senderName: "Bob", text: "I am so tired after the drive", messageId: "WAG18" });
+      await relay.until("whatsapp.inbound_dropped", { reason: "NOT_ADDRESSED" });
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      assert.deepEqual(relay.fake.control.sent(), []);
+      assert.equal(relay.events("relay.working_indicator").length, 0);
+    } finally { await done(); }
+  });
+
+  test("interim: a private WhatsApp turn answered inside the delay never gets one; an overheard group message never does either", async () => {
+    const { relay, trip, gateway, done } = await scene({ interim: { delayMs: 250, retireMs: 5000 } });
+    try {
+      await bindPrivate(pool, trip, ALICE);
+      relay.fake.control.message({ chatId: ALICE, senderId: ALICE, senderName: "Alice", text: "where is the hotel?", messageId: "WAIN9" });
+      const [frame] = await waitFor(() => gateway.inbound().length >= 1 && gateway.inbound(), 6000, "inbound frame");
+      await gateway.act({ op: "send", chat_id: (frame!.event as { source: { chat_id: string } }).source.chat_id, content: "Rue de la Paix.", reply_to: "WAIN9" });
+      await bindGroup(pool, trip, NEW_GROUP);
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: BOB, senderName: "Bob", text: "I am so tired after the drive", messageId: "WAG8" });
+      await relay.until("whatsapp.inbound_dropped", { reason: "NOT_ADDRESSED" });
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      assert.deepEqual(sends(relay).map((c) => c.text), ["Rue de la Paix."], "only the answer: no notice for the answered turn, none for the overheard one");
     } finally { await done(); }
   });
 
@@ -282,6 +379,30 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
         assert.ok(!/[0-9]{9,}/.test(turn), "no id or number rides along");
       }
       assert.ok(!relay.lines.some((l) => l.includes("cafe") || l.includes("pills")), "no log line carries the words");
+    } finally { await done(); }
+  });
+
+  test("a Hermes system notice in a WhatsApp group (2026-12-05) is dropped and the pending question stays open: the real answer, a minute later, still pairs and is carried to the next member", async () => {
+    const { relay, trip, gateway, done } = await scene();
+    try {
+      await bindGroup(pool, trip, NEW_GROUP);
+      const ASK = "Liv, can you suggest a quiet cafe for lunch?";
+      const REAL = "Try the bakery on the square, it is quiet before noon.";
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: ALICE, senderName: "Alice", text: ASK, messageId: "WAN1" });
+      await waitFor(() => gateway.inbound().length >= 1 && gateway.inbound(), 6000, "Alice's turn");
+      const notice = await gateway.act({ op: "send", chat_id: alias.group(NEW_GROUP), content: "\u{1F4EC} No home channel is set for whatsapp. Type /sethome to make this chat your home channel, or ignore to skip.", reply_to: "WAN1" });
+      assert.equal(notice.success, true, "reported as delivered: the gateway's future resolves");
+      assert.deepEqual(sends(relay), [], "the notice never reaches the group");
+      assert.ok(relay.lines.some((l) => l.includes("relay.internal_leak_suppressed") && l.includes('"notice":true')));
+      const real = await gateway.act({ op: "send", chat_id: alias.group(NEW_GROUP), content: REAL, reply_to: "WAN1" });
+      assert.equal(real.success, true);
+      assert.equal(sends(relay).length, 1, "only the real answer is sent");
+      assert.ok(!relay.lines.some((l) => l.includes("relay.group_exchange_unpaired")), "the answer paired with Alice's question");
+
+      relay.fake.control.message({ chatId: NEW_GROUP, senderId: BOB, senderName: "Bob", text: "Liv, and for dinner?", messageId: "WAN2" });
+      const [, b] = await waitFor(() => gateway.inbound().length >= 2 && gateway.inbound(), 6000, "Bob's turn");
+      const bText = (b!.event as { text: string }).text;
+      assert.ok(bText.includes(`Alice asked you: "${ASK}" — you answered: "${REAL}"`), bText);
     } finally { await done(); }
   });
 

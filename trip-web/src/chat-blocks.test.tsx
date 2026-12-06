@@ -20,7 +20,7 @@ function row(seq: number, author: string | null, text: string, extra: Row = {}):
 const act_ = (action: string, type: string, id: string) => ({ type: "action", action, id, target: { type, id } });
 
 const cfg = () => ({
-  ...baseConfig({ web_chat: true }),
+  ...baseConfig({ web_chat: true, web_chat_dictation: true }),
   phases: [{ id: "colmar", title: { en: "Colmar", he: "קולמר" }, dates: { start: "2026-12-02", end: "2026-12-06" }, accommodation: { name: "Hotel Le Marechal", phone: "+33 3 89 41 60 32" } }],
 });
 const items = () => [
@@ -204,6 +204,30 @@ describe("the dock folds to a small bar on a phone, and stays open on desktop", 
     await waitFor(() => expect(scrolled.mock.contexts.some((el) => (el as HTMLElement | undefined)?.id === "chat-msg-2")).toBe(true));
     // Reopening wrote no chat address: the page keeps the place it was on.
     expect(window.location.hash).toBe("#/plan/item/walk");
+  });
+
+  it("a phone: folding the sheet to the bar stops a dictation in progress and keeps what was heard (the microphone never runs under a hidden composer)", async () => {
+    /* eslint-disable @typescript-eslint/no-explicit-any */
+    const sessions: any[] = [];
+    class Recognition {
+      onresult: ((event: any) => void) | null = null; onend: (() => void) | null = null; onerror: ((event: any) => void) | null = null;
+      start = vi.fn(() => { sessions.push(this); }); abort = vi.fn(); stop = vi.fn(() => { this.onend?.(); });
+    }
+    (window as any).SpeechRecognition = Recognition;
+    try {
+      phone(false);
+      serve([row(1, "bat", "What is happening today?"), COMPANION]);
+      renderTrip();
+      await openDock();
+      await waitFor(() => expect(companionMsg().querySelector('[data-block="item"]')).not.toBeNull());
+      fireEvent.click(within(dock()).getByRole("button", { name: "Dictate a message" }));
+      act(() => sessions[0].onresult?.({ results: [Object.assign([{ transcript: "running late" }], { isFinal: true })], resultIndex: 0 }));
+      fireEvent.click(within(companionMsg().querySelector('[data-block="item"]') as HTMLElement).getByRole("link", { name: "Open in the plan ›" }));
+      await waitFor(() => expect(document.querySelector(".chat-panel")).toHaveClass("is-folded"));
+      expect(sessions[0].stop).toHaveBeenCalled();
+      expect(sessions).toHaveLength(1);
+      expect(document.querySelector<HTMLTextAreaElement>("textarea.chat-input")).toHaveValue("running late");
+    } finally { delete (window as any).SpeechRecognition; }
   });
 
   it("a phone: a place action (Show the day) folds it too, and the bar's × closes the chat", async () => {

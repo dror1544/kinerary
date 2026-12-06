@@ -31,7 +31,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import type { InlineKeyboard } from "../chat-router.js";
 import { chatKind, chatPlatformOf, digestTelegramId } from "../identity.js";
 import { structuredLog } from "../redaction.js";
-import { detectInternalLeak } from "./internal-leak.js";
+import { detectInternalLeak, type LeakVerdict } from "./internal-leak.js";
 import {
   CHAT_NOT_IN_SCOPE,
   SCOPE_CHECK_FAILED,
@@ -41,6 +41,16 @@ import {
 } from "./outbound-scope.js";
 import { ExplicitTurns, silenceVerdict } from "./stay-silent.js";
 import { GroupExchanges } from "./group-exchange.js";
+import {
+  InterimNotices,
+  interimText,
+  WEB_STATUS_SECONDS,
+  type InterimContext,
+  type InterimDelivery,
+  type InterimPlatform,
+  type InterimScheduler,
+  type InterimTurn,
+} from "./interim.js";
 import { toWebText } from "./web/text.js";
 import { isHermesResetBanner, PendingResets, resetAcknowledgement, SESSION_RESET_WIRE_TEXT } from "./start-fresh.js";
 import {
@@ -305,11 +315,33 @@ export interface ConnectorOptions {
   siteUrlOf?: (tripId: string) => Promise<string | null>;
   /** The clock for the pending-reset markers (`PendingResets`); tests move it. Default `Date.now`. */
   now?: () => number;
+  /**
+   * The "one moment, checking" notice's clock (interim.ts). Tests only: the production values are the constants in interim.ts, and a
+   * scheduler is how a test moves time without touching the global `setTimeout` the rest of the harness waits on.
+   */
+  interim?: { scheduler?: InterimScheduler; delayMs?: number; retireMs?: number; capMs?: number; renewMs?: Partial<Record<InterimPlatform, number>> };
 }
 
 /** Ids the relay gives its own turns (trip-moments.ts): never a Telegram message id. */
 const SYNTHETIC_TURN_ID = /^k(?:moment|save)-/;
 const KEYBOARDS_MAX = 200;
+
+/**
+ * The leak verdict for an outbound text. On the web path the text the room will show (toWebText undoes MarkdownV2 escapes) is
+ * checked too (boundary review of S6, Low 1): a notice on the raw text can hide a worse kind behind an escape, and the worse wins.
+ */
+function leakVerdictFor(content: string, web: boolean): LeakVerdict {
+  const raw = detectInternalLeak(content);
+  if (!web || (raw.leaks && raw.kind !== "gateway_notice")) return raw;
+  const shown = detectInternalLeak(toWebText(content));
+  return shown.leaks && (!raw.leaks || shown.kind !== "gateway_notice") ? shown : raw;
+}
+
+/** Whether a send is only a Hermes gateway notice (#807): the companion's turn is still running, so nothing about it settles. */
+function isGatewayNoticeOnly(content: string, web: boolean): boolean {
+  const verdict = leakVerdictFor(content, web);
+  return verdict.leaks && verdict.kind === "gateway_notice";
+}
 
 export class RelayConnector {
   private readonly wss: WebSocketServer;
@@ -345,6 +377,8 @@ export class RelayConnector {
   private readonly whatsapp: WhatsAppOutbound | null;
   /** Trips whose missing site address has been logged: once each, so a trip with none does not flood the log. */
   private readonly tokenSiteWarned = new Set<string>();
+  /** The "one moment, checking" notices of the turns in flight (interim.ts). Sent straight to the transport, never through `send`. */
+  private readonly interim: InterimNotices;
 
   constructor(private readonly options: ConnectorOptions) {
     this.groupExchanges = new GroupExchanges(options.now);
@@ -358,6 +392,24 @@ export class RelayConnector {
     );
     if (masterProblem) throw new Error(masterProblem);
     this.log = options.log ?? (() => {});
+    this.interim = new InterimNotices({
+      deliver: (turn) => this.deliverInterim(turn),
+      ...(options.interim?.scheduler ? { scheduler: options.interim.scheduler } : {}),
+      ...(options.interim?.delayMs !== undefined ? { delayMs: options.interim.delayMs } : {}),
+      ...(options.interim?.retireMs !== undefined ? { retireMs: options.interim.retireMs } : {}),
+      ...(options.interim?.capMs !== undefined ? { capMs: options.interim.capMs } : {}),
+      ...(options.interim?.renewMs ? { renewMs: options.interim.renewMs } : {}),
+      resolve: (turn) => this.interimContext(turn.chatId),
+      pulse: (chatId, ctx) => this.pulseWorking(chatId, ctx),
+      stopPulse: (chatId, ctx) => this.stopWorking(chatId, ctx),
+      // One fixed-word line per outcome, never an id or a word of the notice. The platform and the trip id say where it went: ids, no text.
+      log: (outcome, ctx) => this.log(structuredLog(outcome === "failed" ? "warn" : "info", "relay.interim_notice", {
+        outcome, ...(ctx ? { platform: ctx.platform, trip_id: ctx.tripId } : {}),
+      })),
+      logWorking: (event, info) => this.log(structuredLog(info.reason === "failures" ? "warn" : "info", "relay.working_indicator", {
+        phase: event, platform: info.ctx.platform, trip_id: info.ctx.tripId, ...(info.reason ? { reason: info.reason } : {}), pulses: info.pulses,
+      })),
+    });
     this.pendingResets = new PendingResets(options.now);
     this.path = options.path ?? "/relay";
     this.whatsapp = options.whatsapp
@@ -649,6 +701,8 @@ export class RelayConnector {
     // has already run, so only the room's own gateway gets this far; the trip is the one the scope check approved.
     const web = route.kind === "companion" && route.platform === "web";
     const webPort = this.options.web;
+    // Which transport this action reaches, for a log line that must say so without carrying text.
+    const platform = web ? "web" : whatsapp ? "whatsapp" : "telegram";
     if (web) {
       if (!webPort) {
         this.log(structuredLog("warn", "relay.outbound_platform_unavailable", { op: action.op, platform: "web" }));
@@ -689,7 +743,9 @@ export class RelayConnector {
           const interviewLeak = detectInternalLeak(action.content);
           if (interviewLeak.leaks) {
             this.log(structuredLog("warn", "relay.internal_leak_suppressed", {
-              matched: interviewLeak.term ?? "",
+              matched: interviewLeak.term,
+              op: action.op,
+              platform,
             }));
             return { success: true };
           }
@@ -706,6 +762,14 @@ export class RelayConnector {
           // has to resolve, and there is nothing here it could usefully retry.
           return { success: true };
         }
+
+        // The companion has answered, or chosen not to, or been held back: whichever it was, the turn this send names is over, and its
+        // "one moment, checking" notice (interim.ts) goes with it. Here, before the verdicts below, so every outcome - delivered, the
+        // silence sentinel, a leak suppression, the moments hold-back, a reset-banner replacement - cancels it, and no later branch can
+        // forget to. Fire and forget: the notice's removal never delays or fails the answer.
+        // Except a Hermes gateway NOTICE ("Redirected current run", "/sethome", the "⏳ Working" heartbeat): the turn is still running,
+        // so its notice stays (#807). Decided exactly as the notice branch below decides it, raw text and the room's text alike.
+        if (!isGatewayNoticeOnly(action.content, web)) void this.interim.settle(action.chat_id, action.reply_to);
 
         // The companion chose not to answer a message in the conversation
         // window that was not meant for it (stay-silent.ts). Nothing goes to
@@ -759,6 +823,30 @@ export class RelayConnector {
           }
         }
 
+        const leak = leakVerdictFor(content, web);
+
+        // A gateway NOTICE (internal-leak.ts, `gateway_notice`): Hermes reporting on itself - "/sethome" on a session's first
+        // message, "Redirected current run", a model fallback - while the companion's turn is STILL RUNNING. It is not an answer
+        // and is not the end of anything, so it is dropped and nothing about the turn changes: the web room's slot stays taken and the
+        // member's row stays in progress, the group's pending question stays open, no reply is counted, and the typing indicator is
+        // left alone (the turn is still running). Live 2026-12-05 (Alsace): the notice settled the member's message as
+        // "did not answer" and freed the slot, so the next message interrupted the running turn; the real answer came 66 s later.
+        // BEFORE the moments guard below, which would take a notice for the turn's one draft (ask_in_chat) or count it as a held-back
+        // reply. If the real answer never comes, HOLD_MS (web/rooms.ts) still releases a web room; a group has no slot to hold.
+        // Reported as delivered, like every suppression here: the gateway's per-request future has to resolve.
+        // The one thing it does touch is a guard on the group's exchange memory: a notice that NAMES the turn makes that turn's
+        // answer name it too (`noticed`), so a later send that names nothing is not filed as the member's answer. The turn stays open.
+        if (leak.leaks && leak.kind === "gateway_notice") {
+          if (route.kind === "companion" && !web) this.groupExchanges.noticed(action.chat_id, tripId, action.reply_to);
+          this.log(structuredLog("warn", "relay.internal_leak_suppressed", {
+            matched: leak.term,
+            notice: true,
+            op: action.op,
+            platform,
+          }));
+          return { success: true };
+        }
+
         // A reply to a trip-moment turn (trip-moments.ts): held back, or sent with its Save button. Reported as delivered, like
         // the suppressions around it: the gateway's per-request future has to resolve and there is nothing it could retry.
         const guarded = this.options.outboundGuard?.(action.chat_id, action.reply_to, this.explicitTurns.latestMessageId(action.chat_id), content);
@@ -771,13 +859,14 @@ export class RelayConnector {
           return { success: true };
         }
 
-        const rawLeak = detectInternalLeak(content);
-        // As above: on the web path also check the text the room will show (boundary review of S6, Low 1).
-        const leak = web && !rawLeak.leaks ? detectInternalLeak(toWebText(content)) : rawLeak;
+        // `leak` was read above, before the guard (a notice never reaches the guard). What is left here is what the model wrote, or
+        // an approval prompt: both end the turn, as before.
         if (leak.leaks) {
           if (route.kind === "companion" && !web) this.groupExchanges.closed(action.chat_id, tripId, action.reply_to);
           this.log(structuredLog("warn", "relay.internal_leak_suppressed", {
-            matched: leak.term ?? "",
+            matched: leak.term,
+            op: action.op,
+            platform,
           }));
           if (web) webPort!.replied(action.chat_id, "silent");
           this.options.assistantEvents?.replySent(action.chat_id, "suppressed", content.length, action.reply_to);
@@ -944,6 +1033,10 @@ export class RelayConnector {
         return edited.ok ? { success: true } : { success: false, error: gatewayError(edited.error, "EDIT_FAILED") };
       }
       case "typing":
+        // The relay is keeping this chat's "typing..." up itself for a turn in flight (interim.ts): Hermes' own ping, every two seconds,
+        // would be the same call again. Acknowledged, not forwarded. When the relay's ticker is not live (it stopped for its failures, or
+        // there is no turn it armed for) the ping goes through as ever.
+        if (this.interim.workingFor(action.chat_id)) return { success: true };
         if (web) {
           const typed = await webPort!.typing(action.chat_id, tripId);
           return typed.ok ? { success: true } : { success: false, error: typed.error };
@@ -1076,6 +1169,14 @@ export class RelayConnector {
     if (delivered && turn && event.source.chat_id) {
       this.explicitTurns.note(event.source.chat_id, event.message_id, turn.explicit === true);
     }
+    // The "one moment, checking" notice: only for a turn the companion must answer (see `wantsInterim`).
+    if (delivered && turn && this.wantsInterim(event, turn)) {
+      this.interim.arm({
+        chatId: event.source.chat_id,
+        messageId: event.message_id!,
+        group: event.source.chat_type !== "dm",
+      });
+    }
     // A bare `/new` that reached a gateway will be answered with Hermes's reset banner: remember it, so the banner can be told
     // from any other reply and swapped for the relay's own (performAction, "send"). The wire text is exact on purpose - it is
     // what Hermes reads as the command, and the only thing the gate ever sends for a reset (start-fresh.ts).
@@ -1092,6 +1193,114 @@ export class RelayConnector {
       );
     }
     return delivered;
+  }
+
+  /**
+   * Whether a turn just handed to a gateway is one the companion MUST answer, so a slow answer deserves a "one moment" (interim.ts).
+   *
+   * Yes: a private chat, and a group turn that explicitly addressed the companion (`turn.explicit`: its name, an @mention, a reply to
+   * it, the web room's own "Ask companion" switch). No: a call with no `turn` (the interview's pushes, which are not the companion's);
+   * a turn with no id to match its answer to; one of the relay's own synthetic turns (a trip-moment turn: its reply is held back or
+   * carries a Save button, and its id is no message of the platform); a `/new` (answered by the relay's own line within moments);
+   * and a group turn let in only by a window or the judge, which may end in the silence sentinel.
+   */
+  private wantsInterim(event: WireMessageEvent, turn: { explicit?: boolean }): boolean {
+    const messageId = event.message_id;
+    if (!event.source.chat_id || !messageId || SYNTHETIC_TURN_ID.test(messageId)) return false;
+    if (event.text.trim() === SESSION_RESET_WIRE_TEXT) return false;
+    return event.source.chat_type === "dm" || turn.explicit === true;
+  }
+
+  /** The chat's binding row, bounded by the scope lookup's own timeout; null for anything that is not a companion chat, or cannot be read. */
+  /** Turns the relay is holding a notice or an indicator for. Tests read it to prove nothing outlives its turn. */
+  get pendingInterims(): number { return this.interim.pending; }
+
+  private async companionRoute(chatId: string): Promise<Extract<ScopeRoute, { kind: "companion" }> | null> {
+    const resolveRoute = this.options.resolveRoute;
+    if (!resolveRoute) return null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timedOut = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new ScopeLookupTimeout()), this.options.scopeLookupTimeoutMs ?? SCOPE_LOOKUP_TIMEOUT_MS);
+        timer.unref?.();
+      });
+      const route = await Promise.race([resolveRoute(chatId), timedOut]);
+      return route.kind === "companion" ? route : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** What a turn's chat is, read once when the turn is armed (interim.ts): the transport and the trip, for the indicator and the logs. */
+  private async interimContext(chatId: string): Promise<InterimContext | null> {
+    const route = await this.companionRoute(chatId);
+    return route ? { platform: route.platform, tripId: route.tripId } : null;
+  }
+
+  /**
+   * One "typing..." for a chat the relay is keeping alive (interim.ts), straight on the transport the binding row names. Never throws, and
+   * never touches `send`: no answer, no window, no exchange record, no assistant event, no `replied` on the web room (which has no ticker).
+   */
+  private async pulseWorking(chatId: string, ctx: InterimContext): Promise<"ok" | "failed"> {
+    try {
+      if (ctx.platform === "whatsapp") {
+        if (!this.whatsapp) return "failed";
+        return (await this.whatsapp.typing(chatId, ctx.tripId)).ok ? "ok" : "failed";
+      }
+      if (ctx.platform === "telegram") {
+        const telegram = this.options.telegram;
+        if (telegram.sendChatActionChecked) return (await telegram.sendChatActionChecked({ chatId })) ? "ok" : "failed";
+        await telegram.sendChatAction({ chatId });
+        return "ok";
+      }
+    } catch { /* cosmetic */ }
+    return "failed";
+  }
+
+  /** The chat's last turn is over: WhatsApp's presence is switched off (it would otherwise run on to its own expiry); Telegram's lapses alone. */
+  private async stopWorking(chatId: string, ctx: InterimContext): Promise<void> {
+    if (ctx.platform === "whatsapp") await this.whatsapp?.typing(chatId, ctx.tripId, "paused").catch(() => undefined);
+  }
+
+  /**
+   * Puts the notice up, straight on the transport the chat's BINDING ROW names (never the frame), and returns how to take it back.
+   * Resolved afresh when the delay is over: a chat that is no longer a companion chat, or whose route cannot be read, gets nothing.
+   * Nothing here touches `performAction`'s send: no exchange pairing, no "?" window, no conversation renewal, no assistant event, no
+   * `replied` on the web room.
+   */
+  private async deliverInterim(turn: InterimTurn): Promise<InterimDelivery> {
+    const route = await this.companionRoute(turn.chatId);
+    if (!route) return null;
+    const tripId = route.tripId;
+    const language = await this.options.languageOf?.(tripId).catch(() => "en" as const) ?? "en";
+    const text = interimText(language === "he" ? "he" : "en", turn.messageId);
+
+    if (route.platform === "web") {
+      const web = this.options.web;
+      if (!web?.status || !(await web.enabled(tripId))) return null;
+      const set = await web.status(turn.chatId, tripId, "checking", WEB_STATUS_SECONDS);
+      if (!set.ok) return null;
+      return { retract: async () => { await web.status?.(turn.chatId, tripId, null); } };
+    }
+    if (route.platform === "whatsapp") {
+      if (!this.whatsapp) return null;
+      // The bridge has no delete route: the line stays, and says only that the companion is working.
+      const sent = await this.whatsapp.interim(turn.chatId, tripId, text, turn.group ? turn.messageId : undefined);
+      return sent.ok ? { retract: null } : null;
+    }
+    // A group's notice is a reply to the member's message (who it is for); a private chat's is a plain line.
+    const telegram = this.options.telegram;
+    const sent = await telegram.sendMessage({
+      chatId: turn.chatId,
+      text,
+      ...(turn.group ? { replyTo: turn.messageId } : {}),
+    });
+    const sentId = sent.ok ? sent.messageId : undefined;
+    if (!sent.ok) return null;
+    if (!sentId || !telegram.deleteMessage) return { retract: null };
+    return { retract: async () => { await telegram.deleteMessage!({ chatId: turn.chatId, messageId: sentId }); } };
   }
 
   /**
@@ -1198,6 +1407,8 @@ export class RelayConnector {
   }
 
   async close(): Promise<void> {
+    // No notice timer outlives the relay, and a notice that is up is taken back if that is quick (bounded).
+    await this.interim.shutdown();
     for (const peers of this.gateways.values()) for (const ws of peers) ws.close();
     this.gateways.clear();
     await new Promise<void>((resolve) => this.wss.close(() => resolve()));

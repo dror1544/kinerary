@@ -100,6 +100,27 @@ describe("GroupExchanges", () => {
     assert.equal(store.recent(CHAT, TRIP, "dana")[0]!.reply, "First part. Second part.");
   });
 
+  test("a turn that got only a system notice answers to its own message id alone: a send naming nothing is not its answer, one naming it is", () => {
+    const store = new GroupExchanges();
+    ask(store);
+    store.noticed(CHAT, TRIP, "m1");
+    assert.equal(store.answered(CHAT, TRIP, undefined, "A proactive post."), "unpaired");
+    assert.deepEqual(store.recent(CHAT, TRIP, "omer"), []);
+    // The notice is not a closure: the real answer, naming the turn, still pairs.
+    assert.equal(store.answered(CHAT, TRIP, "m1", "Try the bakery.", "r1"), "paired");
+    assert.deepEqual(store.recent(CHAT, TRIP, "omer"), [{ sender: "Maya", ask: "is there a cafe nearby", reply: "Try the bakery." }]);
+  });
+
+  test("a notice for another trip's turn, an unknown turn, or an already answered turn marks nothing", () => {
+    const store = new GroupExchanges();
+    ask(store);
+    store.noticed(CHAT, "trip_b", "m1");
+    store.noticed(CHAT, TRIP, "m9");
+    assert.equal(store.answered(CHAT, TRIP, undefined, "Try the bakery."), "paired", "the turn is untouched, and an unnamed send still pairs as before");
+    store.noticed(CHAT, TRIP, "m1");
+    assert.equal(store.answered(CHAT, TRIP, "m1", "More: the cafe opens at 8."), "paired", "an answered turn takes its second chunk as before");
+  });
+
   test("a turn answered with a silence is closed: a later send with no reply_to is not filed as its answer", () => {
     const store = new GroupExchanges();
     ask(store, { id: "m1" });

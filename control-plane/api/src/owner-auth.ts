@@ -61,9 +61,12 @@ export type OwnerAuditAction =
   | "owner.enrol_started" | "owner.enrolled" | "owner.recovery_code_used"
   | "owner.key_created" | "owner.key_revoked" | "owner.key_denied"
   // The operator's bootstrap command (owner-cli.ts): actor is `operator:cli`, target is the owner's id.
-  | "owner.read.accounts" | "owner.read.account" | "owner.read.trips"
+  | "owner.read.accounts" | "owner.read.account" | "owner.read.trips" | "owner.read.usage" | "owner.read.prices" | "owner.price_set"
   | "owner.created" | "owner.unlocked" | "owner.disabled" | "owner.enabled" | "owner.second_factor_reset"
-  | "owner.password_set";
+  | "owner.password_set"
+  // Announcements (slice S6): ids and counts only.
+  | "owner.read.announcements" | "owner.announcement.created" | "owner.announcement.updated" | "owner.announcement.test_sent"
+  | "owner.announcement.sent" | "owner.announcement.consent_out";
 
 /**
  * One row in `audit_events`, the table `/v1/admin/audit` reads. `actorRef` is `owner:<id>` or `owner:anonymous`; `targetRef` is an id.

@@ -19,7 +19,8 @@
  *   4. CSRF. A state-changing request from a session carries its CSRF header and, when the browser says where it came from, our own
  *      origin. A key is not a cookie and needs neither.
  *
- * NOTHING HERE SERVES MESSAGE TEXT. Responses carry ids, counts, states and timestamps (owner-queries.ts), and `Cache-Control: no-store`.
+ * NOTHING HERE SERVES A TRAVELLER'S MESSAGE TEXT. Responses carry ids, counts, states and timestamps (owner-queries.ts), and `Cache-Control: no-store`.
+ * The one text served is the owner's own announcement draft (announcement-routes.ts).
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type pg from "pg";
@@ -30,6 +31,10 @@ import {
   type KeyScope, type OwnerAccount, type OwnerAuditAction, type OwnerSession,
 } from "./owner-auth.js";
 import { getAccount, listAccounts, listTrips, pageOf } from "./owner-queries.js";
+import { parseUsageQuery, usageReport } from "./owner-usage-queries.js";
+import { findPrice, insertPrice, listPrices, parsePriceInput } from "./usage-ledger.js";
+import { registerAnnouncementRoutes, type AnnouncementDeps } from "./announcement-routes.js";
+import { registerNewsUnsubscribeRoutes } from "./news-unsubscribe-routes.js";
 import { timingSafeKeyMatch } from "./secure-compare.js";
 
 export const OWNER_SESSION_COOKIE = "kit_owner_session";
@@ -52,6 +57,8 @@ export interface OwnerDependencies {
   sessionTtlSeconds: number;
   log?: (line: string) => void;
   now?: () => number;
+  /** Announcements to users (slice S6). Absent: the routes exist, but nothing can be sent and the preview says every channel is unavailable. */
+  announcements?: AnnouncementDeps;
 }
 
 interface OwnerContext {
@@ -272,6 +279,47 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
       return listTrips(deps.db, pageOf((request.query ?? {}) as Record<string, unknown>));
     });
 
+    // ── Cost (slice S2) ────────────────────────────────────────────────────────
+    // The two reads are `read` scope; setting a price (POST /v1/owner/prices, below) is `act`. The query string is checked against closed lists and strict shapes (owner-usage-queries.ts), and
+    // a bad one is a 400 with a code, never the driver's message.
+
+    scope.get("/v1/owner/usage", async (request, reply) => {
+      const who = await guard(request, reply, "read", false);
+      if (!who) return reply;
+      const parsed = parseUsageQuery((request.query ?? {}) as Record<string, unknown>, new Date(now()));
+      if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+      await auditRead(who, "owner.read.usage", `usage_by_${parsed.query.by}`);
+      return usageReport(deps.db, parsed.query);
+    });
+
+    scope.get("/v1/owner/prices", async (request, reply) => {
+      const who = await guard(request, reply, "read", false);
+      if (!who) return reply;
+      await auditRead(who, "owner.read.prices", "model_prices");
+      return { prices: await listPrices(deps.db) };
+    });
+
+    // A price is a dated fact and this only ever INSERTS one (usage-ledger.ts `insertPrice`): the same provider, model and instant a
+    // second time is a 409 and changes nothing, and a later `from` adds a row without touching an earlier one. A `from` in the past is
+    // 400 PRICE_IN_PAST: cost is computed at read time from the price in force at each call's time, so a backdated price would reprice
+    // calls already recorded. Only the operator command can do that, with an explicit `--backdate`. `act` scope: a read key
+    // is 403, a session needs its CSRF token. Same validation as the operator command (`parsePriceInput`).
+    scope.post("/v1/owner/prices", async (request, reply) => {
+      const who = await guard(request, reply, "act", true);
+      if (!who) return reply;
+      const raw = request.body && typeof request.body === "object" && !Array.isArray(request.body) ? request.body as Record<string, unknown> : {};
+      const parsed = parsePriceInput({ provider: raw.provider, model: raw.model, input: raw.input, output: raw.output, from: raw.from }, new Date(now()));
+      if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+      if (!(await insertPrice(deps.db, parsed, `owner:${who.owner.id}`))) return reply.code(409).send({ error: "PRICE_EXISTS" });
+      await audit("owner.price_set", who.owner.id, `${parsed.provider}/${parsed.model}`, {
+        via: who.via, ...(who.keyId ? { keyRef: who.keyId } : {}), effectiveFrom: parsed.effectiveFrom.toISOString(),
+        inputUsdPerMillion: parsed.input, outputUsdPerMillion: parsed.output,
+      });
+      return reply.code(201).send({ price: await findPrice(deps.db, parsed.provider, parsed.model, parsed.effectiveFrom) });
+    });
+    // ── Announcements (slice S6): its own file, on this plugin's guard ─────────────
+    registerAnnouncementRoutes({ scope, db: deps.db, deps: deps.announcements ?? {}, guard, audit, now });
+
     // ── API keys ───────────────────────────────────────────────────────────────
     // Listing which keys exist is an `act` matter (a read key does not learn what other keys there are); making and revoking one is
     // for a person at the page only, so a leaked key cannot mint itself a successor.
@@ -303,6 +351,9 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
       return { ok: true };
     });
   });
+
+  // The unsubscribe link in an announcement email answers on the organizer portal's host, so it is NOT inside the plugin above.
+  if (deps.announcements?.unsubscribe) registerNewsUnsubscribeRoutes(app, { db: deps.db, secret: deps.announcements.unsubscribe.secret, log });
 
   log(structuredLog("info", "owner.enabled", { effect: "/v1/owner/* answers on the configured owner host only" }));
 }

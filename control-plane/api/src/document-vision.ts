@@ -194,7 +194,7 @@ export function visionTextFrom(transcript: VisionTranscript, filename: string | 
  */
 export async function readWithVision(
   runner: StructuredModelRunner | undefined,
-  input: { bytes: Uint8Array; mime: string | undefined; filename?: string; timeoutMs?: number },
+  input: { bytes: Uint8Array; mime: string | undefined; filename?: string; timeoutMs?: number; tripId?: string },
 ): Promise<VisionReadResult> {
   const file = visionFileFor(input.mime, input.filename);
   if (!file) return { ok: false, reason: "UNSUPPORTED_TYPE", detail: input.mime ?? input.filename ?? "unknown" };
@@ -210,6 +210,7 @@ export async function readWithVision(
     parse: parseVisionOutput,
     schema: VISION_OUTPUT_SCHEMA,
     attachments: [{ mime: file.mime, bytes: input.bytes }],
+    ...(input.tripId ? { attribution: { tripId: input.tripId } } : {}),
     ...(input.timeoutMs ? { timeoutMs: input.timeoutMs } : {}),
   });
   if (!result.ok) {

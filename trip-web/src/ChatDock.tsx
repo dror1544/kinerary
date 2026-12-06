@@ -8,16 +8,20 @@
 //
 // The button never hides the page (D6): the page reserves room under its last content for it (styles.css, `.has-chat`),
 // it shrinks and fades while the page scrolls and returns 600 ms after, and the new-message card goes away on scroll.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { ArrowDown, ArrowUp, MessageCircle, Sparkles, X } from "lucide-react";
 import type { ChatRow } from "./chat-api";
-import { AttachButton, ComposerFiles, MessageFiles, useComposerFiles } from "./chat-attachments";
+import { AttachButton, ComposerFiles, MessageFiles, PendingFiles, useComposerFiles, useQueueVersion } from "./chat-attachments";
 import { ChatBlocks } from "./chat-blocks";
 import { ChatText } from "./chat-text";
 import { LocationSwitch, useLocationSwitch } from "./chat-location-switch";
 import ChatOrganizerStrip from "./ChatOrganizerStrip";
 import type { DeepLink } from "./deep-link";
 import { useChatRoom, type Outgoing } from "./chat-room";
+import { useWorking } from "./chat-working";
+import { MAX_TEXT, useDictation, useVoiceLang } from "./voice";
+import { MicButton, voiceStatus } from "./voice-controls";
+import { SettingsButton, SettingsPanel } from "./chat-settings";
 
 type Lang = "he" | "en";
 const copy = (lang: Lang, en: string, he: string) => (lang === "he" ? he : en);
@@ -37,6 +41,13 @@ export type ChatDockProps = {
   onPresent?: (present: boolean) => void;
   /** A card or action in a companion message asks to open a place in the site (App's own openers). On a phone the dock then folds. */
   onOpenPlace?: (link: DeepLink) => void;
+  /**
+   * The trip's `web_chat_dictation` switch (App passes `featureOn(config, "web_chat_dictation")`). Only the literal `true` turns the
+   * browser's dictation on: the microphone, the settings gear and panel, the language tag, the dictation log and the status lines.
+   * Missing or anything else, none of them is drawn and no recognition object is made (owner, 2026-12-05: dictation was unreliable
+   * on phones, the keyboard's own microphone is used). The code stays; this is the one gate.
+   */
+  dictation?: boolean;
 };
 
 export const PEEK_MS = 5000;
@@ -46,6 +57,8 @@ const TOP_SLACK = 60; // px from the top at which the next older page is fetched
 const CLOSE_DRAG = 90; // px a sheet must be pulled down, from its smallest size, to close
 const STEP_DRAG = 40; // px a drag must travel to move the sheet one size
 const SIZE_KEY = "kinerary.chat.size";
+/** How tall the message box may grow, in px, before it scrolls. Keep in step with `.chat-input` in styles.css. */
+export const INPUT_MAX_HEIGHT = 168;
 
 /**
  * How much of a phone's screen the chat takes: the whole screen, three quarters (the default), or only the command line, the page
@@ -94,15 +107,37 @@ function dayLabel(value: string, lang: Lang) {
   return new Date(value).toLocaleDateString(lang === "he" ? "he-IL" : "en-GB", { weekday: "long", day: "numeric", month: "long" });
 }
 
+/** Three dots that rise in turn: the companion is on it. Still (all three, dimmed) under prefers-reduced-motion; invisible to a screen reader, which is told in words. */
+function WorkingDots() {
+  return <span className="chat-dots" aria-hidden="true"><i /><i /><i /></span>;
+}
+
 type Shown =
   | { key: string; kind: "row"; row: ChatRow }
   | { key: string; kind: "outgoing"; entry: Outgoing };
 
-export default function ChatDock({ lang, me, participants = [], companionName, open, onOpenChange, focusSeq, onPresent, onOpenPlace }: ChatDockProps) {
+export default function ChatDock({ lang, me, participants = [], companionName, open, onOpenChange, focusSeq, onPresent, onOpenPlace, dictation: dictationSwitch }: ChatDockProps) {
+  const dictationOn = dictationSwitch === true; // off unless the literal true: a missing or odd value is off
   const room = useChatRoom({ enabled: true, me });
   const state = room.state;
   const present = Boolean(state);
   useEffect(() => { onPresent?.(present); return () => onPresent?.(false); }, [present, onPresent]);
+
+  // The room's status line ("the companion is checking", from the relay after a slow start): it expires by itself, and nothing moves the
+  // revision when it does, so the dock counts it down and draws again at that moment.
+  const [, redraw] = useState(0);
+  const statusUntil = state?.status?.until ?? 0;
+  useEffect(() => {
+    if (!statusUntil) return;
+    const left = statusUntil - Date.now();
+    if (left <= 0) return;
+    const timer = setTimeout(() => redraw((n) => n + 1), left + 25);
+    return () => clearTimeout(timer);
+  }, [statusUntil]);
+  const checking = state?.status?.key === "checking" && statusUntil > Date.now();
+  // The three animated dots (chat-working.ts): on the asker's own state line, and as a typing bubble at the foot of the thread for
+  // everyone else, for as long as the companion has a member's question and has not answered, to the cap.
+  const working = useWorking(state?.rows ?? []);
 
   const people = useMemo(() => new Map(participants.map((person) => [person.username, person])), [participants]);
   const nameOf = useCallback((username: string | null) => (username ? personName(people.get(username), username, lang) : ""), [people, lang]);
@@ -178,17 +213,29 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     // The focus belongs to the moment of opening, not to a later change of the linked message.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+  // The settings panel (the gear in the header): Escape closes it first, and the chat on the next press.
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  useEffect(() => { if (!open) setSettingsOpen(false); }, [open]);
   useEffect(() => {
     if (!open) return;
-    const onKey = (event: globalThis.KeyboardEvent) => { if (event.key === "Escape") close(); };
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (dictationOn && settingsOpen) setSettingsOpen(false); else close(); // no gear, no panel to close first, when dictation is off
+    };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [open, close]);
+  }, [open, close, settingsOpen, dictationOn]);
+  const toggleSettings = () => {
+    if (!settingsOpen && size === "bar") chooseSize("three"); // the panel is drawn above the thread: not in the command-line-only size
+    setSettingsOpen(!settingsOpen);
+  };
 
   const rows = state?.rows ?? [];
   const outgoing = state?.outgoing ?? [];
   const newest = rows.length ? rows[rows.length - 1]!.seq : 0;
   const oldest = rows.length ? rows[0]!.seq : 0;
+  // Somebody else's question is being worked on: they see their own on their state line, so this is for the rest of the room.
+  const othersWorking = working.working.some((row) => row.author !== me);
 
   // The end of the thread follows new messages while the member is at it; reading older ones is left alone.
   useLayoutEffect(() => {
@@ -203,7 +250,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
       setBehind(true);
     }
     lastNewest.current = newest;
-  }, [open, newest, oldest, outgoing.length, Boolean(state)]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open, newest, oldest, outgoing.length, Boolean(state), othersWorking]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Read when the end is on screen.
   const { markRead } = room;
@@ -350,27 +397,67 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
   const [draft, setDraft] = useState("");
   const [ask, setAsk] = useState(true); // D3: starts on; off means the family only
   const [resent, setResent] = useState<Set<number>>(new Set());
-  const files = useComposerFiles(); // S7: the files being attached to the message being written
+  const files = useComposerFiles(room.uploads); // S7: the files being attached to the message being written; they go up in the background
+  useQueueVersion(room.uploads); // the pending rows say how far their files have gone
   const where = useLocationSwitch(lang); // S11: off until the member turns it on, per device
   useEffect(() => {
     const el = field.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+    // scrollHeight leaves out the border, and the box is border-box: without it a full box is two pixels short and scrolls by itself
+    const border = Math.max(0, el.offsetHeight - el.clientHeight);
+    el.style.height = `${Math.min(el.scrollHeight + border, INPUT_MAX_HEIGHT)}px`;
   }, [draft, open]);
-  const submit = () => {
-    const text = draft.trim();
-    if ((!text && !files.uploaded.length) || files.busy) return;
+  const submitText = (raw: string) => {
+    const text = raw.trim();
+    if (!text && !files.sendable.length) return;
     stick.current = true;
-    // S11: a location is taken only for an addressed message, and only when the switch is on; a family-only message never asks.
-    room.send(text, ask, { files: files.uploaded, ...(ask && where.on ? { fix: where.fixForSend() } : {}) });
+    // S11: a location is taken only for an addressed message, and only when the switch is on; a family-only message never asks. The
+    // fix is taken when the message is posted (after its files are up), because a fix is only good for two minutes.
+    // The message does not wait for its files: it shows now, the files go on uploading, and the composer is free.
+    room.send(text, ask, { jobs: files.sendable, ...(ask && where.on ? { fix: () => where.fixForSend() } : {}) });
     setDraft("");
     files.clear();
   };
+  // Dictation: the language comes from what was typed (voice.ts), the words are added after what is in the box, and a send pressed while
+  // listening stops first and sends what was heard. `submitRef` keeps the send current for the stop that arrives a moment later.
+  const submitRef = useRef(submitText);
+  submitRef.current = submitText;
+  const voiceLang = useVoiceLang(lang);
+  const dictation = useDictation({
+    uiLang: lang, getLang: voiceLang.current, text: draft, setText: setDraft, onSend: (text) => submitRef.current(text), enabled: dictationOn,
+  });
+  const submit = () => { dictation.clearError(); if (!dictationOn || !dictation.stopAndSend()) submitText(draft); };
+  // The microphone sits inside the message line. It goes away once the PERSON types (keyboard, paste) into the box, to give the writing
+  // the room, and comes back when the box is cleared or the message sent. Words the dictation itself put there do not hide it: after a
+  // silence stop the person can go on dictating. While listening it is the stop button, and after a pause the phone forced ("tap the
+  // microphone to continue") it stays for the note to point at.
+  const [typed, setTyped] = useState(false);
+  useEffect(() => { if (!draft) setTyped(false); }, [draft]);
+  const micShown = dictationOn && dictation.supported && (dictation.phase !== "idle" || dictation.paused || !typed);
+  // The microphone never outlives the composer: closing the dock or folding it to the bar stops it (what was heard stays in the box).
+  const stopDictation = dictation.stop;
+  const prefetchLayout = voiceLang.prefetch;
+  useEffect(() => {
+    // Switched off: the keyboard layout is not read; a dictation that was running (the switch changed under it) is stopped, and an idle one logs nothing.
+    if (!dictationOn) stopDictation("switched off");
+    else if (!open || folded) stopDictation("dock closed");
+    else prefetchLayout();
+  }, [open, folded, dictationOn]); // eslint-disable-line react-hooks/exhaustive-deps
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (dictationOn && event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) voiceLang.noteTyped(event.key);
     if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || isDesktop() === false) return;
     event.preventDefault();
     submit();
+  };
+  const onInput = (event: ChangeEvent<HTMLTextAreaElement>) => {
+    if (dictationOn) {
+      dictation.clearError();
+      dictation.interrupt(); // typing while listening ends the dictation: the box now holds the person's own text
+      voiceLang.noteTyped((event.nativeEvent as InputEvent).data);
+    }
+    setTyped(event.target.value !== ""); // this handler is the person's own input (typing, paste); dictation writes the box from code
+    setDraft(event.target.value);
   };
   const sendAgain = (row: ChatRow) => {
     setResent((current) => new Set(current).add(row.seq));
@@ -395,7 +482,9 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     if (!row.addressed) return <span className="chat-state">{copy(lang, "Family only · the companion does not answer", "למשפחה בלבד · העוזר לא עונה")}</span>;
     switch (row.relay_state) {
       case "pending": return <span className="chat-state">{copy(lang, "Waiting for the companion…", "ממתין לעוזר…")}</span>;
-      case "delivered": return <span className="chat-state">{copy(lang, "The companion is writing…", "העוזר כותב…")}</span>;
+      case "delivered": return <span className="chat-state">{checking
+        ? copy(lang, `${companionName || "The companion"} is checking…`, "העוזר בודק…")
+        : copy(lang, "The companion is writing…", "העוזר כותב…")}{working.dotsFor(row.seq) ? <WorkingDots /> : null}</span>;
       case "expired": return <span className="chat-state">{copy(lang, "The companion did not get this message", "העוזר לא קיבל את ההודעה")}</span>;
       case "unanswered": return row.attachments.length
         ? <span className="chat-state">{copy(lang, "No answer yet · attach the files again to ask again", "עדיין אין תשובה · צרפו את הקבצים שוב כדי לשאול שוב")}</span>
@@ -432,6 +521,15 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     );
   };
 
+  /** "Uploading 1 of 3" while its files go up; "Sending…" once they are all up (or it has none). */
+  const uploadingLine = (entry: Outgoing) => {
+    const jobs = entry.jobs.flatMap((key) => { const job = room.uploads.get(key); return job ? [job] : []; });
+    const done = jobs.filter((job) => job.status === "done").length;
+    return entry.status === "uploading" && jobs.length && done < jobs.length
+      ? copy(lang, `Uploading ${done} of ${jobs.length}…`, `מעלה ${done} מתוך ${jobs.length}…`)
+      : copy(lang, "Sending…", "שולח…");
+  };
+
   const pending = (entry: Outgoing, previous: Shown | undefined) => {
     const stamp = when(entry.created_at, lang);
     const prevDay = previous?.kind === "row" ? when(previous.row.created_at, lang).day : previous?.kind === "outgoing" ? when(previous.entry.created_at, lang).day : null;
@@ -441,14 +539,19 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
         <div className="chat-row">
           <div className="chat-bubble">
             {entry.text ? <ChatText text={entry.text} lang={lang} /> : null}
-            {entry.files.length ? <ul className="chat-files">{entry.files.map((file) => <li key={file.id} className="chat-file-item"><span className="chat-file"><span className="chat-file-name" dir="auto">{file.filename}</span></span></li>)}</ul> : null}
+            {entry.jobs.length
+              ? <PendingFiles lang={lang} queue={room.uploads} jobs={entry.jobs}
+                onRetry={(key) => room.uploads.retry(key)} onRemove={(key) => room.removeFile(entry.nonce, key)} />
+              : entry.files.length ? <ul className="chat-files">{entry.files.map((file) => <li key={file.id} className="chat-file-item"><span className="chat-file"><span className="chat-file-name" dir="auto">{file.filename}</span></span></li>)}</ul> : null}
             {stamp.time ? <span className="chat-time"><bdi dir="ltr">{stamp.time}</bdi></span> : null}
           </div>
         </div>
-        {entry.status === "sending"
-          ? <span className="chat-state">{copy(lang, "Sending…", "שולח…")}</span>
+        {entry.status === "uploading" || entry.status === "sending"
+          ? <span className="chat-state" role="status">{uploadingLine(entry)}</span>
           : <span className="chat-state is-error">
-            {entry.why === "rate" ? copy(lang, "Too many messages. Wait a moment and try again.", "יותר מדי הודעות. המתינו רגע ונסו שוב.") : copy(lang, "Not sent", "לא נשלחה")}
+            {entry.why === "rate" ? copy(lang, "Too many messages. Wait a moment and try again.", "יותר מדי הודעות. המתינו רגע ונסו שוב.")
+              : entry.why === "upload" ? copy(lang, "Not sent: a file did not go up", "לא נשלחה: קובץ לא עלה")
+              : copy(lang, "Not sent", "לא נשלחה")}
             {" · "}
             <button type="button" className="chat-link" onClick={() => room.retry(entry.nonce)}>{copy(lang, "Try again", "ניסיון חוזר")}</button>
             {" · "}
@@ -479,7 +582,6 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
             style={liveHeight !== null ? { height: `${liveHeight}px`, transition: "none" } : undefined}>
             <header className="chat-head" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={endPull} onPointerCancel={endPull}>
               <button type="button" className="chat-grab" aria-label={copy(lang, "Resize the chat: drag, or tap to switch between whole screen, three quarters and only the message line", "שינוי גודל הצ'אט: גוררים, או לוחצים כדי לעבור בין מסך מלא, שלושה רבעים ושורת ההודעה בלבד")} />
-              <b className="chat-title">{label}</b>
               <span className="chat-avs" aria-hidden="true">
                 {others.map((person, index) => <span key={person.username} className={`chat-av ${(["", "c2", "c3"] as const)[index % 3]}`}>{initials(personName(person, person.username, lang))}</span>)}
                 {participants.length > others.length ? <span className="chat-av more" dir="ltr">+{participants.length - others.length}</span> : null}
@@ -491,9 +593,15 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
                   title={ask ? copy(lang, "The companion answers this message", "העוזר יענה להודעה") : copy(lang, "Family only: the companion does not answer", "למשפחה בלבד: העוזר לא יענה")}>
                   <Sparkles size={16} aria-hidden="true" />
                 </button>
+                {dictationOn ? <SettingsButton lang={lang} open={settingsOpen} onToggle={toggleSettings} /> : null}
               </span>
               <button type="button" className="chat-x" aria-label={copy(lang, "Close chat", "סגירת הצ'אט")} onClick={close}><X size={18} aria-hidden="true" /></button>
             </header>
+            {dictationOn && settingsOpen ? (
+              <SettingsPanel lang={lang} silenceSec={dictation.silenceSec} onChangeSilence={dictation.chooseSilence}
+                choice={voiceLang.choice} detected={voiceLang.detected} onChooseLang={voiceLang.choose}
+                unavailable={!dictation.supported ? "unsupported" : dictation.blocked} />
+            ) : null}
             <div ref={thread} className="chat-thread" role="log" aria-label={label} onScroll={onThreadScroll}>
               {state.hasEarlier ? (
                 <button type="button" className="chat-earlier" disabled={room.loadingEarlier} onClick={earlier}>
@@ -506,6 +614,12 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
                   ? bubble(entry.row, entry.row.author_kind === "member" && entry.row.author === me, shown[index - 1])
                   : pending(entry.entry, shown[index - 1]))}
               </ol>
+              {othersWorking ? (
+                <div className="chat-typing" role="status">
+                  <span className="chat-av bot" aria-hidden="true">{initials(companionName || "?")}</span>
+                  <div className="chat-bubble"><WorkingDots /><span className="chat-sr">{copy(lang, `${companionName || "The companion"} is writing…`, "העוזר כותב…")}</span></div>
+                </div>
+              ) : null}
             </div>
             {behind && !atBottom ? (
               <button type="button" className="chat-jump" onClick={toEnd}><ArrowDown size={14} aria-hidden="true" />{copy(lang, "New messages", "הודעות חדשות")}</button>
@@ -516,12 +630,24 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
               <ComposerFiles lang={lang} items={files.items} onRemove={files.remove} />
               <div className="chat-compose-row">
                 <AttachButton lang={lang} onPick={files.add} />
-                <textarea ref={field} rows={1} maxLength={4000} value={draft} dir="auto" className="chat-input"
-                  aria-label={copy(lang, "Message", "הודעה")} placeholder={copy(lang, "Message the family…", "הודעה למשפחה…")}
-                  onChange={(event) => setDraft(event.target.value)} onKeyDown={onKeyDown} />
-                <button type="submit" className="chat-send" aria-label={copy(lang, "Send", "שליחה")} disabled={(!draft.trim() && !files.uploaded.length) || files.busy}><ArrowUp size={18} aria-hidden="true" /></button>
+                <div className="chat-input-wrap">
+                  {/* Empty, the box takes the page's direction (a Hebrew page starts at the right); with text it follows the text itself. */}
+                  <textarea ref={field} rows={1} maxLength={MAX_TEXT} value={draft} dir={draft ? "auto" : lang === "he" ? "rtl" : "ltr"} className={`chat-input${micShown ? " has-mic" : ""}`}
+                    aria-label={copy(lang, "Message", "הודעה")} placeholder={copy(lang, "Message the family…", "הודעה למשפחה…")}
+                    onChange={onInput} onKeyDown={onKeyDown} onFocus={dictationOn ? prefetchLayout : undefined} />
+                  {micShown
+                    ? <MicButton lang={lang} phase={dictation.phase} silenceSec={dictation.silenceSec} unavailable={dictation.blocked}
+                      onMic={() => { if (dictation.phase !== "idle") dictation.stop(); else dictation.start(); }} />
+                    : null}
+                </div>
+                <button type="submit" className="chat-send" aria-label={copy(lang, "Send", "שליחה")}
+                  title={dictationOn && dictation.phase !== "idle" ? copy(lang, "Stop dictating and send", "עצירת ההכתבה ושליחה") : undefined}
+                  disabled={!draft.trim() && !files.sendable.length}><ArrowUp size={18} aria-hidden="true" /></button>
               </div>
-              {where.notice ? <p className="chat-loc-note" role="status">{where.notice}</p> : null}
+              {dictationOn && dictation.error ? <p className="chat-notice" role="alert">{dictation.error}</p> : null}
+              {dictationOn && dictation.notice ? <p className="chat-voice-note" role="status">{dictation.notice}</p> : null}
+              {dictationOn && dictation.phase !== "idle" ? <p className={dictation.hint || !dictation.listening ? "chat-voice-note" : "chat-sr"} role="status">{voiceStatus(lang, voiceLang.lang, dictation.hint, dictation.silenceSec, dictation.phase)}</p> : null}
+              {where.notice ? <p className={`chat-loc-note${where.noticeSoft ? " is-soft" : ""}`} role="status">{where.notice}</p> : null}
             </form>
           </section>
           {folded ? (

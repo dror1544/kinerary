@@ -74,6 +74,8 @@ services:
   api:
     <<: *api-image
     environment:
+      # Owner dashboard S2 (docs/specs/sprint-10/x-owner-dashboard.md): "1" records each model call in model_usage_events.
+      USAGE_LEDGER_ENABLED: ${USAGE_LEDGER_ENABLED:-}
       CONTROL_PLANE_ARCHITECTURE_PROFILE: /run/config/architecture.json
       # Optional: the operator-notices chat (a group the bot sits in). Read only when the
       # architecture profile's signup.operator_notices_chat_id_secret_ref names it, e.g.
@@ -109,6 +111,10 @@ services:
       # portal that cannot sign anyone in. Google needs no variable: its OAuth client ID is a
       # public string in the profile (`web.google_client_id`) and there is no client secret.
       RUNTIME_EXCHANGE_KEY: ${RUNTIME_EXCHANGE_KEY:-}
+      # Owner dashboard S6: profile env:// refs for the announcement-email keys (owner.announcements.*_secret_ref). Optional:
+      # unset, the api has no email channel for announcements and stores no organizer address.
+      OWNER_UNSUBSCRIBE_KEY: ${OWNER_UNSUBSCRIBE_KEY:-}
+      OWNER_ADDRESS_KEY: ${OWNER_ADDRESS_KEY:-}
       # The email provider's API key for the portal's own sign-up and password reset
       # (profile `web.email_api_key_secret_ref: env://PORTAL_EMAIL_API_KEY`). Optional:
       # with no email block in the profile it is inert, and the sign-up routes answer 503.
@@ -371,6 +377,8 @@ services:
     command: ["node", "dist/relay/server.js"]
     network_mode: host
     environment:
+      # Owner dashboard S2 (docs/specs/sprint-10/x-owner-dashboard.md): "1" records each model call in model_usage_events.
+      USAGE_LEDGER_ENABLED: ${USAGE_LEDGER_ENABLED:-}
       CONTROL_PLANE_ARCHITECTURE_PROFILE: /run/config/architecture.json
       # Optional: the operator-notices chat the relay stays SILENT in (a group the bot sits in). Read only when the
       # architecture profile's signup.operator_notices_chat_id_secret_ref names it, e.g.

@@ -471,6 +471,31 @@ for (const [composeFile, services] of [["compose.vm.yml", ["api", "relay"]], ["c
   });
 }
 
+// Owner dashboard S6: a profile names the announcement keys as env:// refs (owner.announcements.unsubscribe_secret_ref and
+// address_key_secret_ref); the api reads them, so it must receive them. Optional: unset means no email channel.
+test("compose.vm.yml passes the announcement keys to the api, optionally", async () => {
+  const composeText = await readFile(fileURLToPath(new URL("../../deployment/compose.vm.yml", import.meta.url)), "utf8");
+  const api = extractServiceBlock(composeText, "api");
+  for (const name of ["OWNER_UNSUBSCRIBE_KEY", "OWNER_ADDRESS_KEY"]) {
+    assert.match(api, new RegExp(`${name}: \\$\\{${name}:-\\}`), `compose.vm.yml's api service must pass ${name} through as an optional var`);
+  }
+});
+
+// Owner dashboard S2: the usage ledger switch is read by the api and the relay (usageLedgerFromEnv), so both must
+// receive it, or setting it on the host does nothing. Optional (`:-`): unset is "off".
+for (const [composeFile, services] of [["compose.vm.yml", ["api", "relay"]], ["compose.local.yml", ["api"]]] as const) {
+  test(`${composeFile} passes USAGE_LEDGER_ENABLED to ${services.join(" and ")}, optionally`, async () => {
+    const composeText = await readFile(fileURLToPath(new URL(`../../deployment/${composeFile}`, import.meta.url)), "utf8");
+    for (const service of services) {
+      assert.match(
+        extractServiceBlock(composeText, service),
+        /USAGE_LEDGER_ENABLED: \$\{USAGE_LEDGER_ENABLED:-\}/,
+        `${composeFile}'s ${service} service must pass USAGE_LEDGER_ENABLED through as an optional var`,
+      );
+    }
+  });
+}
+
 test("the real portal server boots without Google credentials and advertises email login", async () => {
   const port = await freePort(), workerPort = await freePort();
   const server = await bootServer({ ...baseProfile(port, workerPort), web: {

@@ -195,7 +195,8 @@ export async function readCapped(response: Response, maxBytes: number): Promise<
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function readSite(
+/** Exported for the announcement worker (it reads only the trip's `time_zone`, through the same gateway road). */
+export async function readSite(
   deps: PlanChangePollerDeps,
   tripId: string,
   since: string | null,

@@ -74,6 +74,13 @@ A trip's travellers reach the companion through Telegram or WhatsApp. The site's
   reads the message and its files and answers in the room. With it off, only the family
   sees it. The group rules that hold in a Telegram group also hold here: the assistant's
   name, a reply to it, and the conversation windows count as addressing.
+- Voice dictation in the message line (a microphone, a settings gear with the dictation language, silence time and log) is behind
+  its own per-trip switch, `web_chat_dictation`, **off everywhere** by default (owner, 2026-12-05): the browser's speech
+  recognition was unreliable on phones (Chrome opened a silent second session; the iPhone's installed app cannot do it), and the
+  keyboard's own dictation is used instead. With the switch off the message line is attach, the box and send; no microphone, gear,
+  language tag, log or hint is drawn, no recognition object is built and no microphone permission can be asked. The location
+  switch stays in the header. The switch is member-visible (the browser reads `features.web_chat_dictation` as it reads
+  `features.web_chat`), only the literal `true` turns it on, and it changes no route, role or visibility.
 - A message shows its state: sending, the companion is writing, no answer yet (with "Send
   again"), the companion is offline.
 - The companion's answer may name a day, a plan item or a booking. The site shows it as its
@@ -222,9 +229,14 @@ S11 (after S6 and S8)
 - AC-38 The location switch is off by default on every device; with it off, no message carries
   a location and the browser never asks for permission.
 - AC-39 With it on, an addressed message carries `{lat, lng, accuracy_m, taken_at}` rounded to
-  3 decimals, from a fix at most 2 minutes old; a "family only" message carries none. Refused
-  or failed permission sends the message without a location and turns the switch off with a
-  short reason.
+  3 decimals, from a fix at most 2 minutes old by the position's own timestamp (the server
+  accepts 2 min 30 s on arrival); a "family only" message carries none; nothing is read when
+  the chat opens. A stale, slow or unavailable first look is retried once for a position taken
+  now (`maximumAge: 0`, 12 s). A REFUSED permission (or a browser that cannot share a location)
+  sends the message without a location and turns the switch off with a short reason. A failure
+  that may pass (still stale after the retry, too slow, unavailable) sends that message without
+  a location, keeps the switch ON and shows a short soft note that clears itself (2026-12-05:
+  a phone's cached position, older than 2 minutes, had turned the switch off for good).
 - AC-40 No member route, history page, change feed or SSE event carries a location; shown as a
   live request and response for a second member and for an organizer.
 - AC-41 The relay adds the sender's location to the companion's turn as one context line, and

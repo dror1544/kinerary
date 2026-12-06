@@ -57,6 +57,8 @@ services:
       context: ../..
       dockerfile: control-plane/api/Dockerfile
     environment:
+      # Owner dashboard S2 (docs/specs/sprint-10/x-owner-dashboard.md): "1" records each model call in model_usage_events.
+      USAGE_LEDGER_ENABLED: ${USAGE_LEDGER_ENABLED:-}
       CONTROL_PLANE_ARCHITECTURE_PROFILE: /run/config/architecture.json
       # Optional: the operator-notices chat (a group the bot sits in). Read only when the
       # architecture profile's signup.operator_notices_chat_id_secret_ref names it, e.g.

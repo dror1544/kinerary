@@ -98,7 +98,9 @@ async function withServer(features, fn, tweak) {
     const bindTelegram = (username, telegram_id) => call(agent, `/api/agent/participants/${username}/telegram`, { method: 'PATCH', body: JSON.stringify({ telegram_id }) });
     const setSettings = (body) => call(organizer, '/api/settings', { method: 'PATCH', body: JSON.stringify(body) });
     const readDb = (sql, ...args) => { const handle = new Database(join(dataDir, 'trip.db'), { readonly: true }); try { return handle.prepare(sql).all(...args); } finally { handle.close(); } };
-    return await fn({ member, organizer, agent, call, send, settings, notice, album, files, bindTelegram, setSettings, readDb, internal });
+    // Only for setting up data the API refuses to make any more (a duplicate that was made before the rule existed).
+    const writeDb = (sql, ...args) => { const handle = new Database(join(dataDir, 'trip.db')); try { return handle.prepare(sql).run(...args); } finally { handle.close(); } };
+    return await fn({ member, organizer, agent, call, send, settings, notice, album, files, bindTelegram, setSettings, readDb, writeDb, internal });
   } finally {
     proc.kill('SIGTERM');
     await new Promise((r) => setTimeout(r, 150));
@@ -521,6 +523,211 @@ describe('WhatsApp photo senders: captured with the photo, identified once by an
       // A removed participant cannot be assigned.
       assert.equal((await call(agent, '/api/agent/participants/bob', { method: 'DELETE' })).status, 200);
       assert.equal((await assign(organizer, REF, 'bob')).status, 400);
+    });
+  });
+
+  // ── Not more than one WhatsApp number per person (owner's decision, 2026-12-05) ──────────────────────────────────────────────
+  const assignTo = (call, organizer, ref, username) => call(organizer, `/api/photo-senders/${ref}/assign`, { method: 'POST', body: JSON.stringify({ username }) });
+
+  test('a second number for a member who already has one is refused with 409 already_assigned, names nobody, and changes nothing', async () => {
+    await withServer(ON, async ({ send, organizer, call, readDb }) => {
+      await send(sender({ messageKey: 'wa:d1' }));
+      await send(sender({ senderRef: OTHER, senderName: 'Dana Second', senderPhone: '972507777777', messageKey: 'wa:d2' }));
+      assert.equal((await assignTo(call, organizer, REF, 'bob')).status, 200);
+      const refused = await assignTo(call, organizer, OTHER, 'bob');
+      assert.equal(refused.status, 409, refused.text);
+      assert.deepEqual(refused.body, { error: 'already_assigned' });
+      for (const needle of [REF, OTHER, '972501234567', 'Dana']) assert.ok(!refused.text.includes(needle), `the refusal names ${needle}`);
+      const [pending] = readDb('SELECT username, name, phone FROM whatsapp_senders WHERE sender_ref = ?', OTHER);
+      assert.deepEqual({ username: pending.username, name: pending.name, phone: pending.phone }, { username: null, name: 'Dana Second', phone: '972507777777' }, 'the second sender still waits, untouched');
+      assert.equal(readDb('SELECT username FROM photos WHERE sender_ref = ?', OTHER)[0].username, '_guest');
+      // Another member is still fine for the second number.
+      assert.equal((await assignTo(call, organizer, OTHER, 'eve')).status, 200);
+    });
+  });
+
+  test('assigning the same sender to the same member again is a 200 no-op', async () => {
+    await withServer(ON, async ({ send, organizer, call, readDb, writeDb }) => {
+      await send(sender({ messageKey: 'wa:n1' }));
+      assert.equal((await assignTo(call, organizer, REF, 'bob')).status, 200);
+      writeDb("UPDATE whatsapp_senders SET assigned_by = 'earlier', assigned_at = '2026-12-01 10:00:00' WHERE sender_ref = ?", REF);
+      const again = await assignTo(call, organizer, REF, 'bob');
+      assert.equal(again.status, 200, again.text);
+      assert.equal(again.body.recredited, 0);
+      const [row] = readDb('SELECT username, assigned_by, assigned_at FROM whatsapp_senders WHERE sender_ref = ?', REF);
+      assert.deepEqual(row, { username: 'bob', assigned_by: 'earlier', assigned_at: '2026-12-01 10:00:00' }, 'the record is not rewritten');
+    });
+  });
+
+  test('re-pointing a sender moves the photos credited to the old member (and any still filed as the guest) to the new one, and no one else\'s', async () => {
+    await withServer(ON, async ({ send, organizer, call, readDb, writeDb }) => {
+      assert.equal((await send(sender({ messageKey: 'wa:r1' }))).status, 200);
+      assert.equal((await assignTo(call, organizer, REF, 'bob')).status, 200);
+      const later = await send(sender({ messageKey: 'wa:r2' }));
+      assert.equal(later.body.photo.username, 'bob', 'credited to bob since the assignment');
+      const third = (await send(sender({ messageKey: 'wa:r3' }))).body.photo.id;
+      const guestOne = (await send(sender({ messageKey: 'wa:r4' }))).body.photo.id;
+      const elsewhere = (await send(sender({ messageKey: 'wa:r5' }))).body.photo.id;
+      writeDb("UPDATE photos SET username = '_guest' WHERE id = ?", guestOne);
+      writeDb("UPDATE photos SET username = 'alice' WHERE id = ?", elsewhere); // an organizer already corrected this one by hand
+      const moved = await assignTo(call, organizer, REF, 'eve');
+      assert.equal(moved.status, 200, moved.text);
+      assert.equal(moved.body.recredited, 4, 'three of bob\'s and the one still the guest\'s');
+      const byId = Object.fromEntries(readDb('SELECT id, username FROM photos WHERE sender_ref = ?', REF).map((r) => [r.id, r.username]));
+      assert.equal(byId[later.body.photo.id], 'eve');
+      assert.equal(byId[third], 'eve');
+      assert.equal(byId[guestOne], 'eve');
+      assert.equal(byId[elsewhere], 'alice', 'a photo credited to someone else entirely is left alone');
+      assert.equal(readDb('SELECT username FROM whatsapp_senders WHERE sender_ref = ?', REF)[0].username, 'eve');
+      assert.equal((await send(sender({ messageKey: 'wa:r6' }))).body.photo.username, 'eve', 'later photos follow the new member');
+      // bob is free to have a number again.
+      await send(sender({ senderRef: OTHER, senderName: 'Someone', senderPhone: '972508888888', messageKey: 'wa:r7' }));
+      assert.equal((await assignTo(call, organizer, OTHER, 'bob')).status, 200);
+    });
+  });
+
+  test('"not a member" frees the member for another number, and leaves the photos already credited as they are', async () => {
+    await withServer(ON, async ({ send, organizer, call, readDb }) => {
+      await send(sender({ messageKey: 'wa:i1' }));
+      await send(sender({ senderRef: OTHER, senderName: 'Other', senderPhone: '972508888888', messageKey: 'wa:i2' }));
+      assert.equal((await assignTo(call, organizer, REF, 'bob')).status, 200);
+      assert.equal((await assignTo(call, organizer, OTHER, 'bob')).status, 409);
+      assert.equal((await call(organizer, `/api/photo-senders/${REF}/ignore`, { method: 'POST' })).status, 200);
+      assert.equal(readDb('SELECT username FROM photos WHERE sender_ref = ?', REF)[0].username, 'bob', 'ignoring does not undo earlier credit');
+      assert.equal((await assignTo(call, organizer, OTHER, 'bob')).status, 200);
+    });
+  });
+
+  test('the list marks members who already have a number, never suggests one of them, and flags a duplicate made before the rule', async () => {
+    await withServer(ON, async ({ send, organizer, member, agent, call, writeDb }) => {
+      await send(sender({ messageKey: 'wa:l1' }));
+      await send(sender({ senderRef: OTHER, senderName: 'Bob', senderPhone: '972508888888', messageKey: 'wa:l2' }));
+      let listed = (await call(organizer, '/api/photo-senders')).body;
+      assert.deepEqual(listed.duplicates, []);
+      assert.ok(listed.members.every((m) => m.taken === false));
+      assert.equal(listed.senders.find((s) => s.id === OTHER).suggested, 'bob', 'same display name as one member');
+      assert.equal((await assignTo(call, organizer, REF, 'bob')).status, 200);
+      listed = (await call(organizer, '/api/photo-senders')).body;
+      assert.deepEqual(listed.members.filter((m) => m.taken).map((m) => m.username), ['bob']);
+      assert.equal(listed.senders.find((s) => s.id === OTHER).suggested, null, 'the suggestion would only run into the refusal');
+
+      // Data from before the rule: two numbers on bob.
+      writeDb("UPDATE whatsapp_senders SET username = 'bob', ignored = 0 WHERE sender_ref = ?", OTHER);
+      writeDb("UPDATE photos SET username = 'bob' WHERE sender_ref = ?", OTHER);
+      listed = (await call(organizer, '/api/photo-senders')).body;
+      assert.equal(listed.duplicates.length, 1);
+      const [dup] = listed.duplicates;
+      assert.equal(dup.username, 'bob');
+      assert.deepEqual(dup.senders.map((s) => s.id).sort(), [REF, OTHER].sort());
+      for (const s of dup.senders) assert.deepEqual({ photoCount: s.photoCount, photoIds: s.photoIds.length }, { photoCount: 1, photoIds: 1 });
+      assert.ok(!JSON.stringify(dup).includes('9725'), 'no number in the duplicate flag');
+      // Fixing it: re-pointing the extra number to someone else works; saying the same again on a duplicate's own row is not a 409.
+      assert.equal((await assignTo(call, organizer, OTHER, 'bob')).status, 200);
+      assert.equal((await assignTo(call, organizer, OTHER, 'eve')).status, 200);
+      assert.deepEqual((await call(organizer, '/api/photo-senders')).body.duplicates, []);
+      // The duplicate flag is for organizers' own sessions only.
+      assert.equal((await call(agent, '/api/photo-senders')).status, 403);
+      assert.equal((await call(member, '/api/photo-senders')).status, 403);
+    });
+  });
+
+  // ── Fixing a mistake: the assigned numbers are listed, can be changed to another member, or unassigned ─────────────────────────
+  const unassign = (call, organizer, ref) => call(organizer, `/api/photo-senders/${ref}/unassign`, { method: 'POST' });
+
+  test('the list shows the assigned and the not-a-member numbers (no name or number), so a wrong assignment can be seen and changed', async () => {
+    await withServer(ON, async ({ send, organizer, call }) => {
+      await send(sender({ messageKey: 'wa:a1' }));
+      await send(sender({ messageKey: 'wa:a2' }));
+      await send(sender({ senderRef: OTHER, senderName: 'Visitor', senderPhone: '972508888888', messageKey: 'wa:a3' }));
+      assert.equal((await assignTo(call, organizer, REF, 'bob')).status, 200);
+      assert.equal((await call(organizer, `/api/photo-senders/${OTHER}/ignore`, { method: 'POST' })).status, 200);
+      const listed = (await call(organizer, '/api/photo-senders')).body;
+      assert.deepEqual(listed.senders, [], 'nothing waits');
+      assert.equal(listed.assigned.length, 1);
+      const [one] = listed.assigned;
+      assert.deepEqual({ id: one.id, username: one.username, photoCount: one.photoCount, photoIds: one.photoIds.length }, { id: REF, username: 'bob', photoCount: 2, photoIds: 2 });
+      assert.ok(one.lastSeen);
+      assert.equal(listed.notMembers.length, 1);
+      assert.deepEqual({ id: listed.notMembers[0].id, photoCount: listed.notMembers[0].photoCount }, { id: OTHER, photoCount: 1 });
+      const text = JSON.stringify({ assigned: listed.assigned, notMembers: listed.notMembers });
+      for (const needle of ['972501234567', '972508888888', 'Dana', 'Visitor', '"name"', '"phone"']) assert.ok(!text.includes(needle), `the lists carry ${needle}`);
+      // Undoing "not a member": assigning from there credits the photos still filed as the guest's.
+      const back = await assignTo(call, organizer, OTHER, 'eve');
+      assert.equal(back.status, 200, back.text);
+      assert.equal(back.body.recredited, 1);
+      assert.deepEqual((await call(organizer, '/api/photo-senders')).body.notMembers, []);
+    });
+  });
+
+  test('"change to" on an assigned number moves its photos to the other member, and a member who has another number is still refused', async () => {
+    await withServer(ON, async ({ send, organizer, call, readDb }) => {
+      await send(sender({ messageKey: 'wa:c1' }));
+      await send(sender({ senderRef: OTHER, senderName: 'Other', senderPhone: '972508888888', messageKey: 'wa:c2' }));
+      assert.equal((await assignTo(call, organizer, REF, 'bob')).status, 200);
+      assert.equal((await assignTo(call, organizer, OTHER, 'eve')).status, 200);
+      assert.equal((await assignTo(call, organizer, REF, 'eve')).status, 409, 'eve has the other number');
+      assert.equal((await assignTo(call, organizer, REF, 'alice')).status, 200);
+      assert.equal(readDb('SELECT username FROM photos WHERE sender_ref = ?', REF)[0].username, 'alice');
+      const listed = (await call(organizer, '/api/photo-senders')).body;
+      assert.deepEqual(listed.assigned.map((a) => [a.id, a.username]).sort(), [[OTHER, 'eve'], [REF, 'alice']].sort());
+    });
+  });
+
+  test('unassign sends the number back to waiting, returns its photos from that member to the guest, frees the member, and leaves other people\'s photos alone', async () => {
+    await withServer(ON, async ({ send, organizer, call, readDb, writeDb }) => {
+      await send(sender({ messageKey: 'wa:u1' }));
+      assert.equal((await assignTo(call, organizer, REF, 'bob')).status, 200);
+      const mine = (await send(sender({ messageKey: 'wa:u2' }))).body.photo.id;
+      const hers = (await send(sender({ messageKey: 'wa:u3' }))).body.photo.id;
+      writeDb("UPDATE photos SET username = 'alice' WHERE id = ?", hers); // an organizer's own correction of one photo
+      const undone = await unassign(call, organizer, REF);
+      assert.equal(undone.status, 200, undone.text);
+      assert.deepEqual(undone.body, { ok: true, returned: 2 });
+      const byId = Object.fromEntries(readDb('SELECT id, username FROM photos WHERE sender_ref = ?', REF).map((r) => [r.id, r.username]));
+      assert.equal(byId[mine], '_guest');
+      assert.equal(byId[hers], 'alice');
+      const [row] = readDb('SELECT username, ignored, name, phone FROM whatsapp_senders WHERE sender_ref = ?', REF);
+      assert.deepEqual(row, { username: null, ignored: 0, name: null, phone: null });
+      const listed = (await call(organizer, '/api/photo-senders')).body;
+      assert.deepEqual(listed.senders.map((x) => x.id), [REF], 'it waits again');
+      assert.deepEqual(listed.assigned, []);
+      assert.equal(listed.members.find((m) => m.username === 'bob').taken, false);
+      assert.equal((await send(sender({ messageKey: 'wa:u4' }))).body.photo.guest, true, 'later photos are the guest\'s until it is assigned again');
+      // Unassigning what is not assigned changes nothing.
+      const again = await unassign(call, organizer, REF);
+      assert.deepEqual(again.body, { ok: true, returned: 0 });
+      assert.equal((await unassign(call, organizer, OTHER)).status, 404);
+      assert.equal((await unassign(call, organizer, 'wa_short')).status, 400);
+    });
+  });
+
+  test('a swap (A to bob and B to eve, both wrong) is fixed end to end: unassign A, move B to bob, give A to eve', async () => {
+    await withServer(ON, async ({ send, organizer, call, readDb }) => {
+      await send(sender({ messageKey: 'wa:w1' }));
+      await send(sender({ senderRef: OTHER, senderName: 'Other', senderPhone: '972508888888', messageKey: 'wa:w2' }));
+      assert.equal((await assignTo(call, organizer, REF, 'bob')).status, 200);
+      assert.equal((await assignTo(call, organizer, OTHER, 'eve')).status, 200);
+      assert.equal((await assignTo(call, organizer, REF, 'eve')).status, 409, 'the swap alone cannot be done in one step');
+      assert.equal((await unassign(call, organizer, REF)).status, 200);
+      assert.equal((await assignTo(call, organizer, OTHER, 'bob')).status, 200);
+      assert.equal((await assignTo(call, organizer, REF, 'eve')).status, 200);
+      const owner = (ref) => readDb('SELECT username FROM photos WHERE sender_ref = ?', ref)[0].username;
+      assert.equal(owner(REF), 'eve');
+      assert.equal(owner(OTHER), 'bob');
+    });
+  });
+
+  test('unassign is for an organizer\'s own session only: a member and the agent key are 403, no credentials 401, and nothing changes', async () => {
+    await withServer(ON, async ({ send, organizer, member, agent, call, readDb }) => {
+      await send(sender({ messageKey: 'wa:x1' }));
+      assert.equal((await assignTo(call, organizer, REF, 'bob')).status, 200);
+      assert.equal((await unassign(call, member, REF)).status, 403);
+      assert.equal((await unassign(call, agent, REF)).status, 403);
+      assert.equal((await unassign(call, {}, REF)).status, 401);
+      assert.equal(readDb('SELECT username FROM whatsapp_senders WHERE sender_ref = ?', REF)[0].username, 'bob');
+      assert.equal(readDb('SELECT username FROM photos WHERE sender_ref = ?', REF)[0].username, 'bob');
+      const lists = [await call(member, '/api/photo-senders'), await call(agent, '/api/photo-senders')];
+      assert.deepEqual(lists.map((r) => r.status), [403, 403]);
     });
   });
 

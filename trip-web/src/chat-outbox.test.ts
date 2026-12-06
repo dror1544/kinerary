@@ -1,0 +1,159 @@
+/**
+ * The chat's upload queue (chat-outbox.ts): two at a time, a limit is waited out and not a failure, a failure can be tried again, a file
+ * the server would refuse never starts, and a job that is let go stops. Against a fake uploader, with the clock under the test's control.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "./api";
+import { UPLOAD_CONCURRENCY, UploadQueue } from "./chat-outbox";
+import type { UploadedFile } from "./chat-api";
+
+type Held = { file: File; finish: () => void; fail: (error: ApiError) => void; signal: AbortSignal; progress: (n: number) => void };
+
+function harness() {
+  const started: Held[] = [];
+  const upload = (file: File, onProgress: (n: number) => void, signal: AbortSignal) => new Promise<UploadedFile>((resolve, reject) => {
+    const held: Held = {
+      file, signal, progress: onProgress,
+      finish: () => resolve({ id: `${started.indexOf(held)}`.padStart(32, "0"), filename: file.name, mime: "image/png", size: file.size }),
+      fail: reject,
+    };
+    signal.addEventListener("abort", () => reject(new ApiError("aborted", 0, {})), { once: true });
+    started.push(held);
+  });
+  return { started, queue: new UploadQueue(upload, () => null) };
+}
+const file = (name: string, size = 10) => new File([new Uint8Array(size)], name, { type: "image/png" });
+const settle = () => vi.advanceTimersByTimeAsync(0);
+
+beforeEach(() => { vi.useFakeTimers(); });
+afterEach(() => { vi.useRealTimers(); });
+
+describe("UploadQueue", () => {
+  it("runs two uploads at a time, in the order the files were picked, and starts the next when one ends", async () => {
+    const { started, queue } = harness();
+    ["a", "b", "c", "d"].forEach((name) => queue.add(file(`${name}.png`)));
+    await settle();
+    expect(UPLOAD_CONCURRENCY).toBe(2);
+    expect(started.map((held) => held.file.name)).toEqual(["a.png", "b.png"]);
+    started[0]!.finish();
+    await settle();
+    expect(started.map((held) => held.file.name)).toEqual(["a.png", "b.png", "c.png"]);
+    started[1]!.finish(); started[2]!.finish();
+    await settle();
+    expect(started).toHaveLength(4);
+    started[3]!.finish();
+    await settle();
+    expect([...["u1", "u2", "u3", "u4"]].map((key) => queue.get(key)!.status)).toEqual(["done", "done", "done", "done"]);
+    expect(queue.get("u3")!.uploaded).toMatchObject({ filename: "c.png" });
+  });
+
+  it("a file the server would refuse (over 25 MB, empty) is a failed job and never starts; a refused file is not retried", async () => {
+    const { started, queue } = harness();
+    const big = queue.add(Object.defineProperty(file("big.png"), "size", { value: 25 * 1024 * 1024 + 1 }));
+    const empty = queue.add(new File([], "e.png", { type: "image/png" }));
+    await settle();
+    expect(started).toHaveLength(0);
+    expect([big.status, big.error, empty.status, empty.error]).toEqual(["failed", "file_too_large", "failed", "no_file"]);
+    queue.retry(big.key);
+    expect(queue.get(big.key)!.status).toBe("failed");
+  });
+
+  it("a limit (429) is waited out and tried again, not shown as a failure: the server's Retry-After decides how long", async () => {
+    const { started, queue } = harness();
+    const job = queue.add(file("a.png"));
+    await settle();
+    started[0]!.fail(new ApiError("too_many_uploads_in_flight", 429, { retry_after: 2 }));
+    await settle();
+    expect(job.status).toBe("queued");
+    await vi.advanceTimersByTimeAsync(1_900);
+    expect(started).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(started).toHaveLength(2);
+    started[1]!.finish();
+    await settle();
+    expect(job.status).toBe("done");
+  });
+
+  it("a limit that does not lift becomes a failure after a few tries; a refusal such as an unsupported type fails at once and says why", async () => {
+    const { started, queue } = harness();
+    const limited = queue.add(file("a.png"));
+    for (let attempt = 0; attempt < 12 && limited.status !== "failed"; attempt += 1) {
+      await vi.advanceTimersByTimeAsync(31_000);
+      started.at(-1)!.fail(new ApiError("rate_limited", 429, { retry_after: 60 }));
+      await settle();
+    }
+    expect(limited).toMatchObject({ status: "failed", error: "rate_limited" });
+    const refused = queue.add(file("run.exe"));
+    await settle();
+    started.at(-1)!.fail(new ApiError("unsupported_file_type", 415, {}));
+    await settle();
+    expect(refused).toMatchObject({ status: "failed", error: "unsupported_file_type" });
+    queue.retry(refused.key);
+    expect(refused.status).toBe("failed"); // the same bytes get the same answer
+  });
+
+  it("a failed upload can be tried again, and the next file did not wait for it", async () => {
+    const { started, queue } = harness();
+    const first = queue.add(file("a.png"));
+    const second = queue.add(file("b.png"));
+    await settle();
+    started[0]!.fail(new ApiError("network", 0, {}));
+    await settle();
+    expect(first.status).toBe("failed");
+    started[1]!.finish();
+    await settle();
+    expect(second.status).toBe("done");
+    queue.retry(first.key);
+    await settle();
+    expect(started).toHaveLength(3);
+    started[2]!.finish();
+    await settle();
+    expect(first).toMatchObject({ status: "done", error: undefined });
+  });
+
+  it("letting a job go aborts it and frees its place for the next one; its progress is reported without a flood", async () => {
+    const { started, queue } = harness();
+    const a = queue.add(file("a.png"));
+    queue.add(file("b.png"));
+    queue.add(file("c.png"));
+    await settle();
+    expect(started).toHaveLength(2);
+    started[0]!.progress(0.5);
+    started[0]!.progress(0.505);
+    expect(a.progress).toBe(0.5);
+    queue.release(a.key);
+    await settle();
+    expect(started[0]!.signal.aborted).toBe(true);
+    expect(queue.get(a.key)).toBeUndefined();
+    expect(started).toHaveLength(3);
+  });
+
+  it("an uploaded file can be uploaded again (a message that waited past the server's claim window)", async () => {
+    const { started, queue } = harness();
+    const job = queue.add(file("a.png"));
+    await settle();
+    started[0]!.finish();
+    await settle();
+    expect(job.status).toBe("done");
+    queue.refresh(job.key);
+    await settle();
+    expect(job).toMatchObject({ status: "uploading", uploaded: undefined });
+    started[1]!.finish();
+    await settle();
+    expect(job.status).toBe("done");
+    expect(started).toHaveLength(2);
+  });
+
+  it("when the page goes away nothing more starts; reopening (React's development double-mount) goes on", async () => {
+    const { started, queue } = harness();
+    queue.add(file("a.png"));
+    queue.dispose();
+    queue.add(file("b.png"));
+    await settle();
+    expect(started[0]!.signal.aborted).toBe(true);
+    expect(started).toHaveLength(1);
+    queue.reopen();
+    await settle();
+    expect(started.length).toBeGreaterThan(1);
+  });
+});

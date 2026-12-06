@@ -26,6 +26,7 @@
 import { loadArchitectureProfile } from "../config.js";
 import { createDatabasePool } from "../database.js";
 import { modelRunnerFromEnv } from "../model-runner.js";
+import { usageLedgerFromEnv, withUsageLedger } from "../usage-ledger.js";
 import { structuredLog } from "../redaction.js";
 import { resolveSecretRef } from "../secrets.js";
 import { resolveOperatorNoticesChatId } from "../operator-chats.js";
@@ -493,9 +494,12 @@ async function main(): Promise<void> {
     }
   }
   const envRunner = modelRunnerFromEnv();
+  // The owner's cost ledger (usage-ledger.ts): wrapped OUTSIDE the switchable runner so a `/model` override is recorded under the
+  // model that served it, and `apply`/`canServe`/`effective` still reach the switchable one. Off unless USAGE_LEDGER_ENABLED=1.
+  const usageLedger = usageLedgerFromEnv(process.env, runtime.db, log, "relay");
   const modelRunner = envRunner
-    ? switchableRunner(envRunner, (task, binding) =>
-        runnerForBinding(binding.runner, binding.model, taskTimeoutMs(task), task))
+    ? withUsageLedger(switchableRunner(envRunner, (task, binding) =>
+        runnerForBinding(binding.runner, binding.model, taskTimeoutMs(task), task)), usageLedger)
     : undefined;
   // The group judge: asked, last of all, whether an unaddressed group message
   // is meant for the assistant. Its model is the `group_judge` task
