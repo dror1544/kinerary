@@ -307,10 +307,12 @@ class TheGuardNeverWritesUnsafelyAndNeverFallsThrough(Sandbox):
         self.assertEqual([".env"], sorted(p.name for p in self.profile.iterdir() if p.name.startswith(".env")))
 
 
-class TheSecretIsReadTheWayHermesReadsIt(Sandbox):
-    """Hermes reads .env with python-dotenv. The token is signed over the secret it reads, not over the raw text after
-    the equals sign: a trailing ` # comment` is not part of the value, an `export ` prefix is a prefix, quotes wrap the
-    value, and a later duplicate wins."""
+class TheSecretIsReadWithPythonDotenvRules(Sandbox):
+    """The guard reads .env with python-dotenv rules (Hermes loads it with python-dotenv). The token is signed over the
+    value those rules give, not over the raw text after the equals sign: a trailing ` # comment` is not part of the
+    value, an `export ` prefix is a prefix, quotes wrap the value, a later duplicate wins, a leading BOM is ignored.
+    NOT reproduced, known and a follow-up: `${VAR}` expansion inside values, and the latin-1 fallback for a file that is
+    not UTF-8 (the guard refuses such a file instead)."""
     HELD = "held-secret-xyz"
 
     def enrolled_with(self, body: str) -> str:
@@ -350,6 +352,82 @@ class TheSecretIsReadTheWayHermesReadsIt(Sandbox):
         result = self.install(self.arch_shared)
         self.assertEqual((0, f"ALREADY_PRESENT {NAME}"), (result.returncode, self.last_line(result)), result.stderr)
         self.assertEqual(SHARED, self.env_values()["GATEWAY_RELAY_SECRET"])
+
+
+class TheGuardFailsClosedOnWhatItCannotTrust(Sandbox):
+    def drop(self, *keys: str) -> None:
+        kept = [ln for ln in self.env_text().splitlines() if ln.split("=", 1)[0] not in keys]
+        (self.profile / ".env").write_text("\n".join(kept) + "\n")
+
+    def test_a_relay_host_that_is_not_a_plain_host_never_becomes_a_line_in_env(self) -> None:
+        self.first_install()
+        self.drop("GATEWAY_RELAY_URL")
+        held = self.env_values()["GATEWAY_RELAY_SECRET"]
+        before = self.env_text()
+        for label, extra in {
+            "newline": {"bind_host": "h\nGATEWAY_RELAY_SECRET=x"},
+            "carriage return": {"bind_host": "h\rGATEWAY_RELAY_SECRET=x"},
+            "space": {"bind_host": "h GATEWAY_RELAY_SECRET=x"},
+            "tab": {"bind_host": "h\tx"},
+            "control char": {"bind_host": "h\x07x"},
+            "quote": {"bind_host": 'h"x'},
+            "not a string": {"bind_host": 5},
+            "port zero": {"port": 0},
+            "port too large": {"port": 65536},
+            "port a string": {"port": "4312"},
+            "port a bool": {"port": True},
+            "port negative": {"port": -1},
+        }.items():
+            with self.subTest(case=label):
+                result = self.install(self.arch(**extra))
+                self.assertEqual((0, f"ALREADY_PRESENT {NAME}"), (result.returncode, self.last_line(result)), result.stderr)
+                self.assertEqual(digest(before), digest(self.env_text()), ".env changed")
+                self.assertEqual(digest(held), digest(self.env_values()["GATEWAY_RELAY_SECRET"]))
+                self.assertNotIn("GATEWAY_RELAY_SECRET=x", self.env_text())
+                self.assertIn("GATEWAY_RELAY_URL", result.stderr, "a skipped repair says so")
+
+    def test_a_leading_bom_does_not_hide_the_gateway_id(self) -> None:
+        self.first_install()
+        # The id is the FIRST line, where a BOM would otherwise be read as part of its name.
+        text = "\ufeff" + "".join(f"{k}={v}\n" for k, v in self.env_values().items() if k == "GATEWAY_RELAY_ID") + \
+            "".join(f"{k}={v}\n" for k, v in self.env_values().items() if k != "GATEWAY_RELAY_ID")
+        (self.profile / ".env").write_bytes(text.encode("utf-8"))
+        before = (self.profile / ".env").read_bytes()
+        result = self.install(self.arch_derived)
+        self.assertEqual((0, f"ALREADY_PRESENT {NAME}"), (result.returncode, self.last_line(result)), result.stderr)
+        self.assertEqual(digest(before.decode("utf-8")), digest((self.profile / ".env").read_bytes().decode("utf-8")))
+        self.assertNotIn("enrolled " + NAME + " with the relay", result.stderr)
+
+    def test_a_bom_is_kept_on_disk_when_a_line_is_appended(self) -> None:
+        self.first_install()
+        values = {k: v for k, v in self.env_values().items() if k != "COMPANION_CONTROL_TOKEN"}
+        body = "\ufeff" + f"GATEWAY_RELAY_ID={NAME}\n" + "".join(f"{k}={v}\n" for k, v in values.items() if k != "GATEWAY_RELAY_ID")
+        (self.profile / ".env").write_bytes(body.encode("utf-8"))
+        self.install(self.arch_derived)
+        after = (self.profile / ".env").read_bytes()
+        self.assertTrue(after.startswith(body.encode("utf-8")), "the BOM and every original byte are kept")
+        self.assertIn(token_for(NAME, SHARED), after.decode("utf-8"))
+
+    def test_a_profile_directory_that_cannot_be_searched_stops_the_install_before_any_key_is_fetched(self) -> None:
+        import os
+        if os.getuid() == 0:
+            self.skipTest("root searches every directory")
+        self.first_install(self.arch_derived)
+        before = self.env_text()
+        hook = self.root / "key-hook"
+        exe(hook, f'#!/bin/sh\necho called >> "{self.hook_calls}"\necho {"ab" * 32}\n')
+        for mode in (0o600, 0o000):
+            with self.subTest(mode=oct(mode)):
+                self.profile.chmod(mode)
+                try:
+                    result = self.install(self.arch_derived, KINERARY_RELAY_GATEWAY_KEY_HOOK=str(hook))
+                finally:
+                    self.profile.chmod(0o700)
+                self.assertNotEqual(0, result.returncode)
+                self.assertNotIn("ALREADY_PRESENT", result.stdout)
+                self.assertFalse(self.hook_calls.exists(), "the key hook ran for a profile that could not be read")
+                self.assertEqual(digest(before), digest(self.env_text()))
+                self.assertQuiet(result)
 
 
 class AProfileThatIsNotEnrolledYetStillEnrols(Sandbox):

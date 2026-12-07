@@ -1229,13 +1229,17 @@ enroll_relay() {
   #     A URL that is there is left alone even if it looks stale: which relay it should name is a decision for an
   #     enrolment, not for a repair. If it cannot be derived the repair is skipped with a line on stderr;
   #   - HERMES_WRITE_SAFE_ROOT and its write-sandbox directory.
-  # The .env is read the way Hermes reads it (python-dotenv rules: `export `, quotes, a trailing ` # comment`, the
-  # last duplicate wins), so the token is signed over the secret Hermes holds. Changes are appended and written
-  # atomically (a temp file beside it, fsync, rename, mode 600). A .env that is a symlink, or that cannot be read or
-  # written, STOPS the install (exit 2, .env as it was): it is never read as "not enrolled", which would re-mint.
+  # The .env is read with python-dotenv rules, which is what Hermes loads it with (`export `, quotes, a trailing
+  # ` # comment`, the last duplicate wins, a leading BOM ignored), so the token is signed over the secret Hermes holds.
+  # NOT reproduced, and a known follow-up: `${VAR}` expansion inside a value, and python-dotenv's latin-1 fallback
+  # (a file that is not UTF-8 stops the install, below). Changes are appended (a BOM and every byte already there are
+  # kept) and written atomically (a temp file beside it, fsync, rename, mode 600). Whether there is a .env at all is
+  # this block's own lstat to decide, not a shell test that reads "cannot look" as "absent": a .env that is a symlink,
+  # or that cannot be examined, read or written, STOPS the install (exit 2, .env as it was, no key fetched). It is
+  # never read as "not enrolled", which would re-mint.
   # The retry of a refused install is not affected: a refusal wrote no secret, so that profile is not enrolled yet.
   # Re-minting is a decision, made on the host and never in a request: KINERARY_RELAY_REENROL set to exactly 1.
-  if [ "${KINERARY_RELAY_REENROL-}" != 1 ] && { [ -e "$env_file" ] || [ -L "$env_file" ]; }; then
+  if [ "${KINERARY_RELAY_REENROL-}" != 1 ]; then
     local held
     held="$(/usr/bin/python3 - "$env_file" "$name" "$ARCH_PROFILE" "$profile_dir/write-sandbox" <<'PY'
 import base64, codecs, hashlib, hmac, json, os, re, stat, sys, tempfile
@@ -1271,7 +1275,7 @@ def unescape(value, pattern):
 
 
 def parse(text):
-    # The python-dotenv rules, which are the ones Hermes reads this file with. A line that is not a binding is skipped.
+    # The python-dotenv rules (Hermes loads this file with python-dotenv). A line that is not a binding is skipped.
     out, pos = {}, 0
     while True:
         pos = SKIP_WS.match(text, pos).end()
@@ -1309,7 +1313,8 @@ if not stat.S_ISREG(st.st_mode):
 try:
     with open(path, encoding="utf-8", newline="") as fh:
         text = fh.read()
-    held = parse(text)
+    # A leading BOM is not part of the first key (python-dotenv drops it), and stays in the file as it is.
+    held = parse(text[1:] if text.startswith(chr(0xFEFF)) else text)
 except Exception as exc:
     refuse("cannot be read (%s)" % type(exc).__name__)
 secret = held.get("GATEWAY_RELAY_SECRET") or ""
@@ -1327,7 +1332,12 @@ if not held.get("GATEWAY_RELAY_URL"):
     try:
         relay = json.load(open(arch)).get("relay") or {}
         host, port = relay.get("bind_host"), relay.get("port")
-        url = "http://%s:%s" % (host, port) if host and port else ""
+        # Whatever is derived here becomes a LINE of .env, and the last line of a key wins: a host with a newline in
+        # it would write a secret of its own. Only a plain host (letters, digits, dot, colon, brackets, dash,
+        # underscore) and a real port number make a url; anything else is not derived.
+        if (isinstance(host, str) and re.fullmatch(r"[A-Za-z0-9._:\[\]-]{1,253}", host)
+                and type(port) is int and 1 <= port <= 65535):
+            url = "http://%s:%d" % (host, port)
     except Exception:
         url = ""
     if url:
