@@ -335,6 +335,116 @@ describe("telegram identity link", { skip: SKIP }, () => {
     // (a person the SITE knows by id but the control plane has no link for IS asked: see the tests below)
   });
 
+  // ── diagnosability: every early return of the group trigger leaves one counted line, with a fixed reason and no id ────────────────
+
+  /** The parsed `relay.identity_link.skipped` lines. */
+  const skipLines = (w: World) => w.logs.filter((l) => l.includes("relay.identity_link.skipped")).map((l) => JSON.parse(l) as Record<string, unknown>);
+  /** Exactly the fixed fields: a line that carries nothing else cannot carry an id, a name, a chat id or a number. */
+  function assertOnlyReason(w: World, reason: string, secrets: string[], count = 1): void {
+    const lines = w.logs.filter((l) => l.includes("relay.identity_link.skipped") && l.includes(`"reason":"${reason}"`));
+    assert.equal(lines.length, 1, `exactly one ${reason} line: ${JSON.stringify(w.logs)}`);
+    const parsed = JSON.parse(lines[0]!) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(parsed).sort(), ["count", "event", "level", "reason"], "only fixed fields");
+    assert.equal(parsed.level, "info");
+    assert.equal(parsed.count, count);
+    for (const secret of [...secrets, w.tripId, w.group]) assert.ok(!lines[0]!.includes(secret), `the ${reason} line carries ${secret}`);
+  }
+
+  test("a sender who is not a human (a bot) leaves one not_a_human_sender line, no id", async () => {
+    const w = await world();
+    const user = nextId();
+    await say(w, user, {}, { is_bot: true });
+    assertOnlyReason(w, "not_a_human_sender", [user]);
+    assert.equal(w.tg.sent.length, 0);
+  });
+
+  test("a message in a chat that is not a bound trip group leaves one not_a_bound_group line, no id", async () => {
+    const w = await world();
+    const user = nextId();
+    const stranger = `-100${String(7_000_000_000 + (++seq) * 11)}`;
+    await act(w, { update_id: ++updateId, message: { message_id: ++updateId, chat: { id: stranger, type: "supergroup" }, from: { id: user, is_bot: false, first_name: "X" }, text: "hi" } } as unknown as TelegramUpdate);
+    assertOnlyReason(w, "not_a_bound_group", [user, stranger]);
+    assert.equal(w.tg.sent.length, 0);
+  });
+
+  test("a bound group whose trip has the switch off leaves one switch_off line, no id", async () => {
+    const w = await world({ switchOn: false });
+    const user = nextId();
+    await say(w, user);
+    assertOnlyReason(w, "switch_off", [user]);
+    assert.deepEqual([w.tg.sent.length, w.site.calls.length], [0, 0], "and nothing else happens");
+  });
+
+  test("a person already linked is counted as already_linked, and the cache that answers their next message is counted as quiet", async () => {
+    const w = await world();
+    const user = nextId();
+    await pool.query("INSERT INTO control_plane.trip_person_links(id,trip_id,telegram_user_id,participant_username,display_name,role,verified_via,platform) VALUES ($1,$2,$3,'lee','Lee','participant','interview_chat','telegram')", [uid("tpl"), w.tripId, user]);
+    await say(w, user);
+    await say(w, user, { text: "again" });
+    assertOnlyReason(w, "already_linked", [user]);
+    assertOnlyReason(w, "quiet", [user]);
+  });
+
+  test("a person asked in the last 24 hours leaves one recently_asked_or_blocked line on their next message, no id", async () => {
+    const w = await world();
+    const user = nextId();
+    w.tg.privateOk.add(user);
+    await say(w, user);
+    assert.equal(w.tg.sent.length, 1);
+    assert.equal(skipLines(w).length, 0, "the question itself leaves no skip line");
+    await say(w, user, { text: "again" });
+    assertOnlyReason(w, "recently_asked_or_blocked", [user]);
+    assert.equal(w.tg.sent.length, 1);
+  });
+
+  test("a site that does not answer the roster leaves one site_not_ready line with a count, no id, and nothing above info", async () => {
+    const w = await world();
+    const user = nextId();
+    w.site.rosterDown = true;
+    await say(w, user);
+    assertOnlyReason(w, "site_not_ready", [user]);
+    assert.ok(!w.logs.some((l) => /"level":"(warn|error)"/.test(l)));
+  });
+
+  test("a second person inside the group's 15 minutes leaves one group_line_gap line, and the row it made is still removed", async () => {
+    const w = await world();
+    const a = nextId(); const b = nextId();
+    await say(w, a);
+    await say(w, b);
+    assert.equal(w.tg.to(w.group).length, 1);
+    assertOnlyReason(w, "group_line_gap", [a, b]);
+    assert.equal((await prompts(w.tripId)).filter((p) => p.telegram_user_id === b).length, 0);
+  });
+
+  test("a relay that does not know its own bot username leaves one no_bot_username line instead of asking in silence", async () => {
+    const w = await world();
+    const user = nextId();
+    const link = new TelegramIdentityLink({ db: pool, telegram: w.tg as unknown as TelegramClient, site: w.site, botUsername: () => undefined, now: () => w.clock.now, log: (line) => w.logs.push(line) });
+    await link.handle(groupMessage(w, user));
+    await link.settled();
+    assertOnlyReason(w, "no_bot_username", [user]);
+    assert.equal(w.tg.sent.length, 0);
+    assert.equal((await prompts(w.tripId)).length, 0);
+  });
+
+  test("a group line Telegram refuses to send leaves one group_line_failed line, no id", async () => {
+    const w = await world();
+    const user = nextId();
+    w.tg.sendMessage = async () => ({ ok: false, error: "Forbidden: bot was kicked", permanent: true }) as never;
+    await say(w, user);
+    assertOnlyReason(w, "group_line_failed", [user]);
+    assert.equal((await prompts(w.tripId)).length, 0);
+  });
+
+  test("a busy group does not flood the log: the first occurrence, then the running count at powers of two, and the count stays right", async () => {
+    const w = await world();
+    const user = nextId();
+    for (let i = 0; i < 17; i += 1) await say(w, user, {}, { is_bot: true });
+    const lines = skipLines(w).filter((l) => l.reason === "not_a_human_sender");
+    assert.deepEqual(lines.map((l) => l.count), [1, 2, 4, 8, 16]);
+    assert.ok(!w.logs.join("\n").includes(user));
+  });
+
   // ── the site holds the id, the control plane has no link (the "Couldn't check" people) ──────────────────────────────────────────
 
   const skippedLines = (w: World, reason: string) => w.logs.filter((l) => l.includes("relay.identity_link.skipped") && l.includes(reason));

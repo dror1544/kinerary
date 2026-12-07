@@ -506,10 +506,15 @@ export class TelegramIdentityLink {
     this.log = deps.log ?? (() => {});
   }
 
-  /** One log line for an early return, carrying a fixed reason and the running count for that reason; never an id. */
+  /**
+   * One log line for an early return, carrying a fixed reason and the running count for that reason; never an id. A busy group sends one
+   * message after another, so a reason is said at its first occurrence and then when the count reaches a power of two (1, 2, 4, 8, ...):
+   * a silent path always leaves a trace, and the trace never grows faster than a reader can use it.
+   */
   private counted(event: string, reason: string): void {
     const count = (this.counts.get(`${event}:${reason}`) ?? 0) + 1;
     this.counts.set(`${event}:${reason}`, count);
+    if ((count & (count - 1)) !== 0) return;
     this.log(structuredLog("info", event, { reason, count }));
   }
 
@@ -594,14 +599,16 @@ export class TelegramIdentityLink {
   private async observe(message: TelegramMessage): Promise<void> {
     const sender = this.humanSender(message);
     const chatId = message.chat?.id === undefined ? "" : String(message.chat.id);
-    if (!sender || !/^-[0-9]{1,20}$/.test(chatId)) return;
+    // Every early return below leaves one counted line with a fixed reason (never an id), so a group that gets no prompt can be told why.
+    if (!sender) return this.counted("relay.identity_link.skipped", "not_a_human_sender");
+    if (!/^-[0-9]{1,20}$/.test(chatId)) return this.counted("relay.identity_link.skipped", "not_a_bound_group");
     const route = await resolveChatRoute(this.deps.db, chatId);
-    if (route.kind !== "companion" || route.platform !== "telegram") return;
+    if (route.kind !== "companion" || route.platform !== "telegram") return this.counted("relay.identity_link.skipped", "not_a_bound_group");
     const tripId = route.tripId;
     // AC-1: the switch first. Off, unknown or unreadable: nothing below happens (no Telegram call, no gateway call).
-    if (!(await this.on(tripId))) return;
+    if (!(await this.on(tripId))) return this.counted("relay.identity_link.skipped", "switch_off");
     const key = `${tripId}\u0000${sender.id}`;
-    if ((this.quiet.get(key) ?? 0) > this.now()) return;
+    if ((this.quiet.get(key) ?? 0) > this.now()) return this.counted("relay.identity_link.skipped", "quiet");
     if (this.quiet.size > 5000) for (const [stale, until] of this.quiet) if (until <= this.now()) this.quiet.delete(stale);
     const db = this.deps.db;
     // Already someone: a person link on this trip, any role (the organizer, a secondary organizer, an earlier claim).
@@ -617,7 +624,7 @@ export class TelegramIdentityLink {
         WHERE trip_id = $1 AND telegram_user_id = $2 AND (blocked_until > $3 OR created_at > $4) LIMIT 1`,
       [tripId, sender.id, nowDate, new Date(this.now() - INVITATION_TTL_MS)],
     );
-    if ((recent.rowCount ?? 0) > 0) return;
+    if ((recent.rowCount ?? 0) > 0) return this.counted("relay.identity_link.skipped", "recently_asked_or_blocked");
     // An open prompt older than the invitation's life is over: closed here so the person can be asked again (one open prompt per person).
     await db.query(
       "UPDATE control_plane.telegram_identity_prompts SET state = 'expired' WHERE trip_id = $1 AND telegram_user_id = $2 AND state = 'open' AND created_at <= $3",
@@ -631,7 +638,7 @@ export class TelegramIdentityLink {
 
     const roster = await this.deps.site.roster(tripId);
     // AC-14: no roster, or a roster without `nameEn` on every row (an older site or gateway), and the feature does nothing, silently.
-    if (!roster || roster.length === 0 || !roster.every((person) => person.nameEn !== undefined)) { this.quiet.set(key, this.now() + NEGATIVE_CACHE_MS); this.log(structuredLog("info", "relay.identity_link.skipped", { reason: "site_not_ready" })); return; }
+    if (!roster || roster.length === 0 || !roster.every((person) => person.nameEn !== undefined)) { this.quiet.set(key, this.now() + NEGATIVE_CACHE_MS); this.counted("relay.identity_link.skipped", "site_not_ready"); return; }
     await reconcileSelfLinks(db, tripId, roster).catch(() => 0);
     // The site may hold this person's id with no link here (the interview, the agent key): that is a reason to ASK, not to skip. Only an id
     // the site holds for someone who cannot be offered (an organizer, who is never offered, or a traveller another account is linked to)
@@ -662,7 +669,7 @@ export class TelegramIdentityLink {
     const bot = this.deps.botUsername();
     if (!groupLineAllowed || !bot || !/^[A-Za-z0-9_]{3,32}$/.test(bot) || message.message_id === undefined) {
       await db.query("DELETE FROM control_plane.telegram_identity_prompts WHERE id = $1", [promptId]);
-      return;
+      return this.counted("relay.identity_link.skipped", !groupLineAllowed ? "group_line_gap" : "no_bot_username");
     }
     const sent = await this.deps.telegram.sendMessage({
       chatId,
@@ -670,7 +677,7 @@ export class TelegramIdentityLink {
       replyTo: String(message.message_id),
       replyMarkup: { inline_keyboard: [[{ text: say("groupButton", lang), url: `https://t.me/${bot}?start=ident_${token}` }]] },
     });
-    if (!sent.ok) { await db.query("DELETE FROM control_plane.telegram_identity_prompts WHERE id = $1", [promptId]); return; }
+    if (!sent.ok) { await db.query("DELETE FROM control_plane.telegram_identity_prompts WHERE id = $1", [promptId]); return this.counted("relay.identity_link.skipped", "group_line_failed"); }
     await db.query("UPDATE control_plane.telegram_identity_prompts SET group_line_at = $2 WHERE id = $1", [promptId, new Date(this.now())]);
     this.log(structuredLog("info", "relay.identity_link.invited", { via: "group_line" }));
   }
