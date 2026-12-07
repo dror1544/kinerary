@@ -1,0 +1,159 @@
+import type pg from "pg";
+
+/**
+ * The shared flight status service's provider (docs/specs/sprint-9/x-flight-status-service.md). The control plane holds the one
+ * key; a trip site never sees it. This module is the ONLY place that knows the provider (AeroDataBox): it turns the provider's
+ * answer for one flight number and day into the closed instance shape the trip site reads, caches it, and counts the calls
+ * against a monthly budget before each one is made.
+ *
+ * The provider's own text is data: every value is checked and shortened here, and the site checks it again.
+ */
+
+export const DEFAULT_MONTHLY_CALLS = 180; // the free plan is 400 units and a flight-status call costs 2: 200 calls, with a margin
+export const CACHE_MS = 10 * 60_000;
+const TIMEOUT_MS = 8_000;
+const MAX_BODY_BYTES = 256 * 1024;
+const MAX_FLIGHTS = 10;
+
+export interface FeedFlight {
+  status: string | null;
+  cancelled: boolean;
+  diverted: boolean;
+  scheduled_out: string | null;
+  estimated_out: string | null;
+  scheduled_in: string | null;
+  estimated_in: string | null;
+  origin: { code_iata: string | null; timezone: string | null };
+  destination: { code_iata: string | null; timezone: string | null };
+  gate_origin: string | null;
+  terminal_origin: string | null;
+  gate_destination: string | null;
+  terminal_destination: string | null;
+  baggage_claim: string | null;
+}
+
+/** What one look at a flight came to: the candidate instances (maybe none), or a short code saying why not. */
+export type LookupResult = { ok: true; flights: FeedFlight[] } | { ok: false; code: string };
+
+const str = (value: unknown, max: number): string | null => (typeof value === "string" && value.trim() ? value.trim().slice(0, max) : null);
+const iso = (value: unknown): string | null => {
+  const text = typeof value === "string" ? value : null;
+  if (!text) return null;
+  const ms = Date.parse(text);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+};
+const utc = (moment: unknown): string | null => (moment && typeof moment === "object" ? iso((moment as { utc?: unknown }).utc) : null);
+
+/** One AeroDataBox FlightContract as the closed feed instance. Pure. `Canceled` (one L) is a cancellation; `CanceledUncertain` is a guess, not one. */
+export function fromAeroDataBox(raw: unknown): FeedFlight {
+  const f = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const side = (key: string) => (f[key] && typeof f[key] === "object" ? f[key] : {}) as Record<string, unknown>;
+  const dep = side("departure");
+  const arr = side("arrival");
+  const airport = (m: Record<string, unknown>) => {
+    const a = (m.airport && typeof m.airport === "object" ? m.airport : {}) as Record<string, unknown>;
+    return { code_iata: str(a.iata, 4), timezone: str(a.timeZone, 64) };
+  };
+  const status = str(f.status, 40);
+  return {
+    status,
+    cancelled: status === "Canceled",
+    diverted: status === "Diverted",
+    scheduled_out: utc(dep.scheduledTime),
+    estimated_out: utc(dep.revisedTime) ?? utc(dep.predictedTime),
+    scheduled_in: utc(arr.scheduledTime),
+    estimated_in: utc(arr.revisedTime) ?? utc(arr.predictedTime),
+    origin: airport(dep),
+    destination: airport(arr),
+    gate_origin: str(dep.gate, 12),
+    terminal_origin: str(dep.terminal, 12),
+    gate_destination: str(arr.gate, 12),
+    terminal_destination: str(arr.terminal, 12),
+    baggage_claim: str(arr.baggageBelt, 12),
+  };
+}
+
+export interface FlightProviderDeps {
+  db: pg.Pool;
+  apiKey: string;
+  baseUrl?: string;
+  /** The header the key travels in: `X-Api-Key` for the provider's own API, another name for a marketplace plan. */
+  authHeader?: string;
+  monthlyCalls?: number;
+  fetchImpl?: typeof fetch;
+  now?: () => Date;
+  log?: (line: string) => void;
+}
+
+export interface FlightProvider {
+  lookup(identifier: string, dateFrom: string): Promise<LookupResult>;
+}
+
+const monthOf = (now: Date) => now.toISOString().slice(0, 7);
+
+/** Counts one call against this month's budget, atomically; false when the month is spent. */
+export async function takeBudget(db: pg.Pool, now: Date, cap: number): Promise<boolean> {
+  const result = await db.query(
+    `INSERT INTO control_plane.flight_provider_usage (month, calls, updated_at) VALUES ($1, 1, $2::timestamptz)
+     ON CONFLICT (month) DO UPDATE SET calls = control_plane.flight_provider_usage.calls + 1, updated_at = EXCLUDED.updated_at
+       WHERE control_plane.flight_provider_usage.calls < $3
+     RETURNING calls`,
+    [monthOf(now), now.toISOString(), cap],
+  );
+  return (result.rowCount ?? 0) === 1;
+}
+
+export function createFlightProvider(deps: FlightProviderDeps): FlightProvider {
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const now = deps.now ?? (() => new Date());
+  const cap = deps.monthlyCalls ?? DEFAULT_MONTHLY_CALLS;
+  const base = (deps.baseUrl || "https://api.aerodatabox.com").replace(/\/$/, "");
+  const header = /^[A-Za-z0-9-]{1,40}$/.test(deps.authHeader ?? "") ? (deps.authHeader as string) : "X-Api-Key";
+  // One look per flight and day at a time, and the answer kept for a few minutes: two trips on one flight, or a site that asks
+  // twice, cost one call. A failure is kept too, so a provider that is down is not asked again by every trip.
+  const cache = new Map<string, { at: number; result: LookupResult }>();
+  const inflight = new Map<string, Promise<LookupResult>>();
+
+  async function call(identifier: string, dateFrom: string): Promise<LookupResult> {
+    if (!(await takeBudget(deps.db, now(), cap))) return { ok: false, code: "BUDGET_SPENT" };
+    let response: Response;
+    try {
+      response = await fetchImpl(`${base}/flights/Number/${encodeURIComponent(identifier)}/${dateFrom}`, {
+        headers: { [header]: deps.apiKey, accept: "application/json" },
+        redirect: "manual",
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+    } catch {
+      return { ok: false, code: "PROVIDER_UNREACHABLE" };
+    }
+    if (response.status === 204) return { ok: true, flights: [] };
+    if (!response.ok) return { ok: false, code: `PROVIDER_HTTP_${response.status}` };
+    let body: unknown;
+    try {
+      const text = await response.text();
+      if (text.length > MAX_BODY_BYTES) return { ok: false, code: "PROVIDER_BODY_INVALID" };
+      body = JSON.parse(text);
+    } catch {
+      return { ok: false, code: "PROVIDER_BODY_INVALID" };
+    }
+    if (!Array.isArray(body)) return { ok: false, code: "PROVIDER_BODY_INVALID" };
+    return { ok: true, flights: body.slice(0, MAX_FLIGHTS).map(fromAeroDataBox) };
+  }
+
+  return {
+    async lookup(identifier, dateFrom) {
+      const key = `${identifier}|${dateFrom}`;
+      const hit = cache.get(key);
+      if (hit && now().getTime() - hit.at < CACHE_MS) return hit.result;
+      const running = inflight.get(key);
+      if (running) return running;
+      const p = call(identifier, dateFrom).catch((): LookupResult => ({ ok: false, code: "PROVIDER_ERROR" })).then((result) => {
+        cache.set(key, { at: now().getTime(), result });
+        if (cache.size > 500) for (const k of cache.keys()) { cache.delete(k); if (cache.size <= 250) break; }
+        return result;
+      }).finally(() => inflight.delete(key));
+      inflight.set(key, p);
+      return p;
+    },
+  };
+}

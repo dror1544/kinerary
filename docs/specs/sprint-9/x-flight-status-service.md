@@ -1,0 +1,62 @@
+# Flight status service — one provider key for every trip (video Release 2, follow-up)
+
+Status: built 2026-12-08, awaiting boundary review and a staging check with a real key. Extends
+`x-flight-status-watch.md`; read that first. Decided by the owner 2026-12-08: "the flight status service should be a tool for all
+trips to use, to a specific trip or account", because the provider key does not belong to a trip and FlightAware would not open an
+account. A trip site keeps its own FlightAware key path (`FLIGHTAWARE_API_KEY` on the site) for a standalone deployment.
+
+## What changes
+
+The control plane holds the one provider key (AeroDataBox) and looks flights up for every trip whose switch
+`flight_status_watch` is on. A trip site holds no key and calls nothing. Change detection, the organizer's switches, the Flights
+tab and the group line are unchanged: they still run on the site from what the site stored.
+
+**Direction: the control plane pulls and pushes; no site calls the control plane.** Every road between them already runs
+control plane → gateway → site, so there is no new inbound credential in any trip's environment and no new surface on the control
+plane. (The first idea, a site calling a control-plane endpoint, was dropped for that reason.)
+
+```
+every minute, per live trip with the switch on:
+  CP  --GET  gateway /internal/t/<trip>/flight-watch/wanted-->  site   → [{identifier, date_from, route}]  (window + cadence decided by the site)
+  CP  looks each up: shared cache (10 min) → monthly budget → provider (AeroDataBox) → closed instance shape
+  CP  --POST gateway /internal/t/<trip>/flight-watch/observations {identifier, date_from, flights[] | error}-->  site
+  site: picks the instance on the booked day and route, normalizes, diffs, records (the existing code path)
+```
+
+## Acceptance criteria
+
+- **S-1** `GET /api/internal/control-plane/flight-watch/wanted` and `POST .../observations` are behind `internal()`: no key, a wrong
+  key, the agent key, a member session are 401; another trip's id is 403.
+- **S-2** `wanted` lists only flights inside their window whose cadence has elapsed, with identifier, day and the two airport codes
+  from the name, never a confirmation, passenger or note. It is empty when the feature switch is off, when the organizer turned the
+  check off, and when the site has a key of its own.
+- **S-3** `observations` records only for a flight the site itself asked about (404 otherwise); a body that does not fit is 400; the
+  candidate instances go through the same `pick` and `normalize` as an own-key fetch (closed keys, every value checked). An `error`
+  code is recorded as `last_error` and moves `checked_at`, so the site waits its cadence instead of asking every minute.
+- **S-4** The gateway routes check the exchange key, read the trip with ITS OWN key, build the POST body from the path's trip id and a
+  closed set of fields, and refuse a redirect, an oversized or a non-JSON answer (502).
+- **S-5** The provider key lives only in the control plane's environment (`AERODATABOX_API_KEY`; optional
+  `AERODATABOX_API_BASE_URL`, `AERODATABOX_AUTH_HEADER` default `X-Api-Key`, `FLIGHT_PROVIDER_MONTHLY_CALLS` default 180). It is never
+  sent to a trip, logged or stored. Without it the feed does not start and a site with no key says "no provider" to its organizer.
+- **S-6** Two trips on one flight and day cost one provider call; an answer, success or failure, is kept 10 minutes in process.
+- **S-7** Every real call is counted first in `control_plane.flight_provider_usage` (per UTC month), atomically; a spent month posts
+  `BUDGET_SPENT` and makes no call. The count survives a restart.
+- **S-8** The organizer's "no provider" notice reads `control_plane` once the control plane has asked the site in the last 6 hours.
+
+## Decisions, and what is not decided
+
+- **Per trip, not per account.** There is no account-level switch; the per-trip switch plus the monthly budget cap use. A per-account
+  quota is a new decision for the owner (it needs an owner-to-trip join the feed does not have today).
+- **Cadence is coarser on the service** (60 / 30 / 15 minutes, against 30 / 10 / 5 for a site's own key) because the free plan is
+  400 units and a flight-status call costs 2: about 200 calls a month, kept to 180. Raising it is an environment value and a paid plan
+  (Pro, about 7.50 USD a month for 5,000 units, allows commercial use; the free plan does not).
+- **Page opens no longer fetch.** With the service, opening Today serves what is stored; only the feed refreshes it.
+- **The watch's `source` string stays `"flightaware"`** on stored observations (the web reads it as "a live observation"); renaming it
+  is a web change and a rebuilt bundle, left for a later cleanup.
+
+## Not verified, and owed
+
+The provider's response shape, auth header and the exact `utc` time format come from its OpenAPI document, not from a live call.
+One staging run with the real key must confirm them before the switch is turned on for a trip in use. A marketplace plan (RapidAPI,
+api.market) names its own auth header and base URL; set `AERODATABOX_AUTH_HEADER` and `AERODATABOX_API_BASE_URL` for it.
+Deployment (the key in the control plane's environment on the VM) is `kinerary-deploy`'s, not this repository's.

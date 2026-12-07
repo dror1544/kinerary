@@ -10,6 +10,8 @@ import type { AnnouncementDeps } from "./announcement-routes.js";
 import { announceOwnerLive, ownerLiveSetting } from "./owner-live-health.js";
 import type { LiveDeps } from "./owner-live.js";
 import { startFlightChangePoller } from "./flight-change-poller.js";
+import { startFlightFeedPoller } from "./flight-feed-poller.js";
+import { createFlightProvider, DEFAULT_MONTHLY_CALLS } from "./flight-provider.js";
 import { startGroupPhotoPoller } from "./group-photo-poller.js";
 import { createPhotoLibraryReporter, startPhotoLibraryPoller } from "./photo-library-poller.js";
 import { GROUP_PHOTO_SWITCH, createGroupPhotoReporter } from "./group-photo.js";
@@ -488,6 +490,25 @@ if (outboxNotification && outboxBotToken) {
       upstreamAllowedHosts: portal.runtimeUpstreamAllowedHosts,
       log: (line) => process.stderr.write(`${line}\n`),
     });
+    // The shared flight service: the one provider key lives here, never on a trip. Without it the sites that have a key of their own
+    // still work and the rest say "no provider" to their organizer.
+    const flightKey = process.env.AERODATABOX_API_KEY;
+    if (flightKey) {
+      const monthly = Number(process.env.FLIGHT_PROVIDER_MONTHLY_CALLS);
+      startFlightFeedPoller({
+        db: pool,
+        exchangeKey: portal.runtimeExchangeKey,
+        runtimeOrigin: portal.runtimeOrigin,
+        upstreamHostSuffixes: portal.runtimeUpstreamHostSuffixes,
+        upstreamAllowedHosts: portal.runtimeUpstreamAllowedHosts,
+        provider: createFlightProvider({
+          db: pool, apiKey: flightKey, baseUrl: process.env.AERODATABOX_API_BASE_URL, authHeader: process.env.AERODATABOX_AUTH_HEADER,
+          monthlyCalls: Number.isInteger(monthly) && monthly > 0 ? monthly : DEFAULT_MONTHLY_CALLS,
+          log: (line) => process.stderr.write(`${line}\n`),
+        }),
+        log: (line) => process.stderr.write(`${line}\n`),
+      });
+    }
   } else {
     process.stderr.write(`${structuredLog("warn", "plan_change_poll.disabled", {
       reason: "no web profile with runtime_exchange_key_secret_ref: the group line cannot reach any trip site",

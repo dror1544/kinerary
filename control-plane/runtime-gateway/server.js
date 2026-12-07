@@ -406,6 +406,60 @@ async function flightChanges(req, res, tripId, searchParams) {
   res.end(payload);
 }
 
+// The shared flight service (docs/specs/sprint-9/x-flight-status-service.md): the control plane asks a trip's site which flights it
+// wants looked up, and posts what the provider said. Exactly as the routes above: the exchange key is checked, the trip is read
+// with ITS OWN key, a redirect or an oversized or non-JSON answer is a 502. The POST body is built HERE from the path's trip id and
+// a closed set of fields (the site's gate takes the trip id from a POST's body): a caller cannot name another trip or add a field.
+const FLIGHT_FEED_BODY_MAX_BYTES = 192 * 1024;
+const FLIGHT_FEED_IDENT_RE = /^[A-Z0-9]{2,3}\d{1,4}$/;
+const FLIGHT_FEED_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const FLIGHT_FEED_ERROR_RE = /^[A-Z0-9_]{1,40}$/;
+async function flightWatchFeed(req, res, tripId, action) {
+  if (!sameKey(req.headers["x-api-key"])) return json(res, 401, { error: "AUTHENTICATION_REQUIRED" });
+  if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return json(res, 404, { error: "NOT_FOUND" });
+  let body = null;
+  if (action === "observations") {
+    let given;
+    try { given = await readJson(req, FLIGHT_FEED_BODY_MAX_BYTES); }
+    catch (error) { return json(res, error?.message === "BODY_TOO_LARGE" ? 413 : 400, { error: error?.message === "BODY_TOO_LARGE" ? "BODY_TOO_LARGE" : "INVALID_REQUEST" }); }
+    if (!given || typeof given !== "object" || Array.isArray(given)
+      || typeof given.identifier !== "string" || !FLIGHT_FEED_IDENT_RE.test(given.identifier)
+      || typeof given.date_from !== "string" || !FLIGHT_FEED_DAY_RE.test(given.date_from)
+      || !(given.flights === undefined || (Array.isArray(given.flights) && given.flights.length <= 10 && given.flights.every((f) => f && typeof f === "object" && !Array.isArray(f))))
+      || !(given.error === undefined || (typeof given.error === "string" && FLIGHT_FEED_ERROR_RE.test(given.error)))) {
+      return json(res, 400, { error: "INVALID_REQUEST" });
+    }
+    body = { tripId, identifier: given.identifier, date_from: given.date_from, flights: given.flights ?? [], ...(given.error ? { error: given.error } : {}) };
+  } else {
+    req.resume(); // nothing is read from a GET
+  }
+  const route = await routeFor(tripId);
+  const key = tripKeyFor(tripId, route); // throws 503 before any request to the trip
+  const response = await timedFetch(`${route.upstreamOrigin}${route.upstreamBasePath}/api/internal/control-plane/flight-watch/${action}`, {
+    method: body ? "POST" : "GET", redirect: "manual",
+    headers: { "x-api-key": key, "x-control-plane-trip-id": tripId, accept: "application/json", ...(body ? { "content-type": "application/json" } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.flight_watch_redirect: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+  }
+  const payload = await readCapped(response, PLAN_CHANGES_MAX_BYTES);
+  if (payload === null) {
+    console.error(`runtime_gateway.flight_watch_body_too_large: trip=${tripId}`);
+    return json(res, 502, { error: "UPSTREAM_BODY_TOO_LARGE" });
+  }
+  let parsedOk = true;
+  try { JSON.parse(payload); } catch { parsedOk = false; }
+  if (!parsedOk) {
+    if (response.ok) return json(res, 502, { error: "UPSTREAM_NOT_JSON" });
+    return json(res, response.status, { error: "UPSTREAM_ERROR" });
+  }
+  res.writeHead(response.status, { "content-type": "application/json", "cache-control": "no-store" });
+  res.end(payload);
+}
+
 // The trip group's photo (docs/specs/sprint-9/x-trip-group-photo.md): the control plane CLAIMS the newest pending request
 // (and the logo as a PNG) and REPORTS how it ended. Two POSTs, both on the exchange key like the routes above; this
 // gateway reads the trip's own site with that trip's key (tripKeyFor) and nothing else is carried over. The site's gate
@@ -1389,6 +1443,8 @@ export function createRuntimeGateway() {
       if (internalPlanChanges && req.method === "GET") return await planChanges(req, res, decodeURIComponent(internalPlanChanges[1]), url.searchParams);
       const internalFlightChanges = url.pathname.match(/^\/internal\/t\/([^/]+)\/flight-changes$/);
       if (internalFlightChanges && req.method === "GET") return await flightChanges(req, res, decodeURIComponent(internalFlightChanges[1]), url.searchParams);
+      const internalFlightWatch = url.pathname.match(/^\/internal\/t\/([^/]+)\/flight-watch\/(wanted|observations)$/);
+      if (internalFlightWatch && req.method === (internalFlightWatch[2] === "wanted" ? "GET" : "POST")) return await flightWatchFeed(req, res, decodeURIComponent(internalFlightWatch[1]), internalFlightWatch[2]);
       const internalGroupPhoto = url.pathname.match(/^\/internal\/t\/([^/]+)\/group-photo\/(claim|result)$/);
       if (internalGroupPhoto && req.method === "POST") return await groupPhoto(req, res, decodeURIComponent(internalGroupPhoto[1]), internalGroupPhoto[2]);
       const internalPhotoLibrary = url.pathname.match(/^\/internal\/t\/([^/]+)\/photo-library\/(claim|result)$/);

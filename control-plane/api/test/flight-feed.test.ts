@@ -1,0 +1,180 @@
+import assert from "node:assert/strict";
+import { createServer, type Server } from "node:http";
+import { after, before, beforeEach, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import pg from "pg";
+import { setFeatureSwitch } from "../src/feature-switches.js";
+import { applyMigrations } from "../src/migrations.js";
+import { pollFlightFeedOnce } from "../src/flight-feed-poller.js";
+import { CACHE_MS, createFlightProvider, fromAeroDataBox, takeBudget } from "../src/flight-provider.js";
+import { seedTrip } from "./support/plan-change-site.js";
+import { testDatabaseUrl, testPool } from "./support/test-database.js";
+
+// The shared flight status service (docs/specs/sprint-9/x-flight-status-service.md): the provider's mapping, its cache and its
+// monthly budget, and the feed that asks each trip what it wants and posts the answer. The provider and the gateway are
+// stand-ins on ports the OS picks; the real provider is never called.
+const databaseUrl = testDatabaseUrl();
+const skip = !databaseUrl;
+const migrationsDir = fileURLToPath(new URL("../../db/migrations/", import.meta.url));
+const EXCHANGE = "test-exchange-key-not-a-real-one";
+const PROVIDER_KEY = "test-aerodatabox-key-not-real";
+const DAY = "2026-12-02";
+
+const move = (iata: string, tz: string, time: string, rest: Record<string, unknown> = {}) => ({
+  airport: { iata, timeZone: tz }, scheduledTime: { utc: `${DAY} ${time}Z`, local: `${DAY} ${time}+00:00` }, quality: ["Basic"], ...rest,
+});
+const contract = (dep: Record<string, unknown> = {}, arr: Record<string, unknown> = {}, over: Record<string, unknown> = {}) => ({
+  number: "LY 8801", status: "Expected", codeshareStatus: "Unknown", isCargo: false, lastUpdatedUtc: `${DAY} 03:00Z`,
+  departure: move("TLV", "Asia/Jerusalem", "06:00", dep), arrival: move("ATH", "Europe/Athens", "09:30", arr), ...over,
+});
+
+describe("the provider's mapping", () => {
+  test("a FlightContract becomes the closed instance, times as ISO, Canceled (one L) a cancellation", () => {
+    const f = fromAeroDataBox(contract({ gate: "B12", terminal: "3", revisedTime: { utc: `${DAY} 06:40Z`, local: "x" } }, { baggageBelt: "5" }, { status: "Canceled" }));
+    assert.equal(f.cancelled, true);
+    assert.equal(f.diverted, false);
+    assert.equal(f.scheduled_out, "2026-12-02T06:00:00.000Z");
+    assert.equal(f.estimated_out, "2026-12-02T06:40:00.000Z");
+    assert.equal(f.gate_origin, "B12");
+    assert.equal(f.terminal_origin, "3");
+    assert.equal(f.baggage_claim, "5");
+    assert.deepEqual(f.origin, { code_iata: "TLV", timezone: "Asia/Jerusalem" });
+    assert.equal(fromAeroDataBox(contract({}, {}, { status: "CanceledUncertain" })).cancelled, false);
+    assert.equal(fromAeroDataBox(contract({}, {}, { status: "Diverted" })).diverted, true);
+  });
+  test("anything missing or of the wrong type is null, never a guess", () => {
+    const f = fromAeroDataBox({ departure: "x", arrival: null, status: 5 });
+    assert.equal(f.status, null);
+    assert.equal(f.scheduled_out, null);
+    assert.equal(f.gate_origin, null);
+    assert.equal(f.origin.code_iata, null);
+  });
+});
+
+describe("the shared flight service", { skip }, () => {
+  let pool: pg.Pool;
+  let provider: Server;
+  let gateway: Server;
+  let providerUrl = "";
+  let gatewayUrl = "";
+  let calls: Array<{ url: string; key: string | undefined }> = [];
+  let providerStatus = 200;
+  let providerBody: unknown = [];
+  let wanted: Array<Record<string, unknown>> = [];
+  let posted: Array<{ url: string; body: Record<string, unknown>; key: string | undefined }> = [];
+  let clock: Date;
+  let tripId: string;
+
+  const listen = (server: Server) => new Promise<string>((resolve) => server.listen(0, "127.0.0.1", () => resolve(`http://127.0.0.1:${(server.address() as { port: number }).port}`)));
+  const shut = (server: Server) => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); });
+  const make = (monthlyCalls = 180) => createFlightProvider({ db: pool, apiKey: PROVIDER_KEY, baseUrl: providerUrl, monthlyCalls, now: () => clock });
+  const feed = (p = make()) => pollFlightFeedOnce({ db: pool, exchangeKey: EXCHANGE, runtimeOrigin: gatewayUrl, upstreamHostSuffixes: ["localhost"], provider: p });
+
+  before(async () => {
+    provider = createServer((req, res) => {
+      calls.push({ url: req.url ?? "", key: req.headers["x-api-key"] as string | undefined });
+      if (req.headers["x-api-key"] !== PROVIDER_KEY) { res.writeHead(401); return res.end("{}"); }
+      if (providerStatus === 204) { res.writeHead(204); return res.end(); }
+      res.writeHead(providerStatus, { "content-type": "application/json" });
+      res.end(JSON.stringify(providerBody));
+    });
+    gateway = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (c) => { raw += c; });
+      req.on("end", () => {
+        if (req.headers["x-api-key"] !== EXCHANGE) { res.writeHead(401); return res.end("{}"); }
+        res.writeHead(200, { "content-type": "application/json" });
+        if (req.method === "GET") return res.end(JSON.stringify({ flights: wanted }));
+        posted.push({ url: req.url ?? "", body: JSON.parse(raw), key: req.headers["x-api-key"] as string | undefined });
+        res.end(JSON.stringify({ ok: true, recorded: true }));
+      });
+    });
+    providerUrl = await listen(provider);
+    gatewayUrl = await listen(gateway);
+    pool = testPool();
+    const client = await pool.connect();
+    try {
+      await client.query("DROP SCHEMA IF EXISTS control_plane CASCADE");
+      await client.query("DROP TABLE IF EXISTS public.control_plane_schema_migrations");
+      await applyMigrations(client, migrationsDir);
+    } finally { client.release(); }
+  });
+  after(async () => {
+    await Promise.all([shut(provider), shut(gateway)]);
+    const client = await pool.connect();
+    try {
+      await client.query("DROP SCHEMA IF EXISTS control_plane CASCADE");
+      await client.query("DROP TABLE IF EXISTS public.control_plane_schema_migrations");
+    } finally { client.release(); await pool.end(); }
+  });
+  beforeEach(async () => {
+    await pool.query("TRUNCATE control_plane.flight_provider_usage, control_plane.runtime_routes, control_plane.jobs, control_plane.plans, control_plane.feature_switch_settings, control_plane.trips CASCADE");
+    tripId = await seedTrip(pool, "flight-svc", "http://localhost:9");
+    assert.equal((await setFeatureSwitch(pool, { switch: "flight_status_watch", enabled: true, scope: "trip", trip: tripId, live: true, by: "test" })).ok, true);
+    clock = new Date("2026-12-02T04:00:00Z");
+    calls = []; posted = []; providerStatus = 200; providerBody = [contract()];
+    wanted = [{ identifier: "LY8801", date_from: DAY, route: ["TLV", "ATH"] }];
+  });
+
+  test("a wanted flight is looked up with the one key and posted to the trip's own route; the key never travels to the trip", async () => {
+    const summary = await feed();
+    assert.deepEqual(summary, { trips: 1, looked: 1, posted: 1, failed: 0 });
+    assert.deepEqual(calls, [{ url: `/flights/Number/LY8801/${DAY}`, key: PROVIDER_KEY }]);
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0]!.url, `/internal/t/${tripId}/flight-watch/observations`);
+    assert.equal(posted[0]!.key, EXCHANGE);
+    assert.equal(JSON.stringify(posted[0]!.body).includes(PROVIDER_KEY), false);
+    assert.equal((posted[0]!.body.flights as unknown[]).length, 1);
+  });
+
+  test("two trips on one flight cost one provider call; a second tick inside the cache costs none", async () => {
+    const second = await seedTrip(pool, "flight-svc-2", "http://localhost:9");
+    await setFeatureSwitch(pool, { switch: "flight_status_watch", enabled: true, scope: "trip", trip: second, live: true, by: "test" });
+    const p = make();
+    assert.equal((await feed(p)).posted, 2);
+    assert.equal(calls.length, 1);
+    await feed(p);
+    assert.equal(calls.length, 1);
+    clock = new Date(clock.getTime() + CACHE_MS + 1000);
+    await feed(p);
+    assert.equal(calls.length, 2);
+  });
+
+  test("a trip with the switch off is not asked and costs nothing", async () => {
+    await setFeatureSwitch(pool, { switch: "flight_status_watch", enabled: false, scope: "trip", trip: tripId, live: true, by: "test" });
+    assert.deepEqual(await feed(), { trips: 0, looked: 0, posted: 0, failed: 0 });
+    assert.deepEqual(calls, []);
+  });
+
+  test("the monthly budget is counted before each call and survives a new provider object; a spent month is posted as a code", async () => {
+    assert.equal(await takeBudget(pool, clock, 2), true);
+    assert.equal(await takeBudget(pool, clock, 2), true);
+    assert.equal(await takeBudget(pool, clock, 2), false);
+    assert.equal(await takeBudget(pool, new Date("2027-01-02T00:00:00Z"), 2), true, "a new month starts again");
+    await pool.query("TRUNCATE control_plane.flight_provider_usage");
+    assert.equal((await feed(make(1))).posted, 1);
+    wanted = [{ identifier: "DL496", date_from: DAY, route: [] }];
+    assert.equal((await feed(make(1))).posted, 1); // a NEW provider object: the count came from the database
+    assert.equal(calls.length, 1, "the second flight was refused before any call");
+    assert.deepEqual(posted[1]!.body, { identifier: "DL496", date_from: DAY, error: "BUDGET_SPENT" });
+  });
+
+  test("a failing or empty provider is posted as a code or as no flights, never thrown, and is kept so it is not asked again at once", async () => {
+    providerStatus = 503;
+    const p = make();
+    assert.equal((await feed(p)).posted, 1);
+    assert.deepEqual(posted[0]!.body, { identifier: "LY8801", date_from: DAY, error: "PROVIDER_HTTP_503" });
+    await feed(p);
+    assert.equal(calls.length, 1);
+    clock = new Date(clock.getTime() + CACHE_MS + 1000);
+    providerStatus = 204;
+    await feed(p);
+    assert.deepEqual(posted[2]!.body, { identifier: "LY8801", date_from: DAY, flights: [] });
+  });
+
+  test("a wanted list that does not fit is a failed trip, and nothing is looked up", async () => {
+    wanted = [{ identifier: "ly8801", date_from: DAY, route: [] }];
+    assert.deepEqual(await feed(), { trips: 1, looked: 0, posted: 0, failed: 1 });
+    assert.deepEqual(calls, []);
+  });
+});

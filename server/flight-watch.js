@@ -14,6 +14,13 @@
 // becoming cancelled or diverted. The first observation is a baseline, except that it is compared with the schedule.
 const FLIGHTAWARE_API_BASE = () => (process.env.FLIGHTAWARE_API_BASE_URL || 'https://aeroapi.flightaware.com/aeroapi').replace(/\/$/, '');
 const MIN = 60_000;
+// THE SHARED SERVICE. A trip with no key of its own is fed by the control plane (docs/specs/sprint-9/x-flight-status-service.md):
+// it reads `wanted()` through the gateway and posts what the provider said to `ingest()`. A site that was asked recently is
+// "served" (this is what the organizer's no-provider notice reads); one process serves one trip, so this is plain module state.
+let servicePolledAt = 0;
+const SERVICE_FRESH_MS = 6 * 60 * MIN;
+function serviceActive(at = Date.now()) { return servicePolledAt > 0 && at - servicePolledAt <= SERVICE_FRESH_MS; }
+const MAX_FED_FLIGHTS = 10;
 const HOUR = 60 * MIN;
 const MOVE_MS = 15 * MIN;
 const FETCH_TIMEOUT_MS = 8000;
@@ -156,10 +163,13 @@ function createFlightWatch({ db, fetchImpl, featureOn, now = () => Date.now() })
     if (process.env.FLIGHT_WATCH_CADENCE_MS !== undefined && Number.isFinite(forced) && forced >= 0) return forced;
     const dep = Date.parse(effectiveOut(obs) || '') || null;
     const arr = Date.parse(effectiveIn(obs) || '') || (dep ? dep + 3 * HOUR : null);
-    if (arr && at > arr + HOUR) return 30 * MIN;
-    if (dep && at >= dep - HOUR) return 5 * MIN;
-    if (dep && at >= dep - 6 * HOUR) return 10 * MIN;
-    return 30 * MIN;
+    // [far away, in the last 6 hours, from 1 hour before departure]. The shared service has a monthly call budget, so it is
+    // asked less often than a trip's own key would be; the control plane enforces the budget, this only keeps the asking modest.
+    const [far, near, close] = apiKey() ? [30 * MIN, 10 * MIN, 5 * MIN] : [60 * MIN, 30 * MIN, 15 * MIN];
+    if (arr && at > arr + HOUR) return far;
+    if (dep && at >= dep - HOUR) return close;
+    if (dep && at >= dep - 6 * HOUR) return near;
+    return far;
   }
 
   function inWindow(group, obs, at) {
@@ -224,6 +234,11 @@ function createFlightWatch({ db, fetchImpl, featureOn, now = () => Date.now() })
       upsertWatch.run({ ...base, last_error: String(error?.message || 'FETCH_FAILED').slice(0, 80) });
       return;
     }
+    apply(group, base, previous, instance, stamp);
+  }
+
+  /** What an observation does once there is one: no match is recorded as such; a match is normalized, diffed and stored in one transaction. */
+  function apply(group, base, previous, instance, stamp) {
     if (!instance) { upsertWatch.run({ ...base, last_error: 'NO_MATCH' }); return; }
     const next = normalize(instance, previous);
     const { changes, reported } = diff(previous, next);
@@ -232,6 +247,48 @@ function createFlightWatch({ db, fetchImpl, featureOn, now = () => Date.now() })
       upsertWatch.run({ ...base, fa_flight_id: next.fa_flight_id || base.fa_flight_id, observation: JSON.stringify(next), observed_at: stamp });
       for (const c of changes) insertChange.run(group.key, group.ident, group.date_from, stamp, c.kind, c.previous, c.current);
     })();
+  }
+
+  /** The flights the shared service is to look up now: the same window and cadence as an own-key watch, and only for a site with no key of its own. */
+  function wanted() {
+    servicePolledAt = now();
+    if (apiKey() || !on() || !checkOn()) return [];
+    const at = now();
+    const out = [];
+    for (const group of groups(approvedFlights()).values()) {
+      const row = db.prepare('SELECT * FROM flight_watch WHERE flight_key = ?').get(group.key);
+      const previous = row?.observation ? JSON.parse(row.observation) : null;
+      if (!inWindow(group, previous, at)) continue;
+      if (row?.checked_at && at - Date.parse(row.checked_at) < cadence(previous || {}, at)) continue;
+      out.push({ identifier: group.ident, date_from: group.date_from, route: group.codes });
+    }
+    return out;
+  }
+
+  /**
+   * What the shared service found for one wanted flight: `flights` are the provider's candidate instances for that number and
+   * day (the site picks the one on the booked day and route, as ever) or `error` is a short code. A flight the site did not
+   * ask about is refused: the service cannot add a watch.
+   */
+  function ingest(body) {
+    const ident = typeof body?.identifier === 'string' ? body.identifier : '';
+    const date = typeof body?.date_from === 'string' ? body.date_from : '';
+    const group = [...groups(approvedFlights()).values()].find((g) => g.ident === ident && g.date_from === date);
+    if (!group) return { ok: false, code: 'UNKNOWN_FLIGHT' };
+    if (apiKey() || !on() || !checkOn()) return { ok: true, recorded: false };
+    const flights = Array.isArray(body.flights) ? body.flights.slice(0, MAX_FED_FLIGHTS).filter((f) => f && typeof f === 'object') : [];
+    const at = now();
+    const stamp = new Date(at).toISOString();
+    const row = db.prepare('SELECT * FROM flight_watch WHERE flight_key = ?').get(group.key);
+    const previous = row?.observation ? JSON.parse(row.observation) : null;
+    const base = { flight_key: group.key, identifier: group.ident, date_from: group.date_from, flight_name: group.name,
+      fa_flight_id: row?.fa_flight_id || null, observation: row?.observation || null, observed_at: row?.observed_at || null, checked_at: stamp, last_error: null };
+    if (typeof body.error === 'string' && body.error) {
+      upsertWatch.run({ ...base, last_error: body.error.replace(/[^A-Z0-9_]/g, '').slice(0, 40) || 'SERVICE_ERROR' });
+      return { ok: true, recorded: true };
+    }
+    apply(group, base, previous, pick(flights, group), stamp);
+    return { ok: true, recorded: true };
   }
 
   /** Observes one flight at most once at a time: a tick and a page open that overlap share the same call. */
@@ -303,7 +360,7 @@ function createFlightWatch({ db, fetchImpl, featureOn, now = () => Date.now() })
     `);
   }
 
-  return { schema, observe, tick, served, groups, changesSince, approvedFlights, on, checkOn, readFlag };
+  return { schema, observe, tick, served, groups, changesSince, approvedFlights, on, checkOn, readFlag, wanted, ingest };
 }
 
-module.exports = { createFlightWatch, flightIdentifier, routeCodes, normalize, diff, cleanName, KINDS };
+module.exports = { createFlightWatch, serviceActive, flightIdentifier, routeCodes, normalize, diff, cleanName, KINDS };
