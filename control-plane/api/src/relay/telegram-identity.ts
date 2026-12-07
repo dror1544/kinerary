@@ -37,7 +37,7 @@ import { fetchTripRoster, type RosterPerson } from "../people.js";
 import { structuredLog } from "../redaction.js";
 import type { TelegramUpdate, TelegramMessage } from "./normalize.js";
 import type { TelegramClient } from "./telegram-api.js";
-import type { SiteIdentityWrite, TripPhotoGateway } from "./trip-photo-gateway.js";
+import type { SiteIdentityWhy, SiteIdentityWrite, TripPhotoGateway } from "./trip-photo-gateway.js";
 
 export { IDENTITY_NOTICE_TYPE, identityClaimNoticeText } from "../identity-link-notice.js";
 export const IDENTITY_SWITCH = "telegram_identity_link";
@@ -196,10 +196,10 @@ export type ClaimResult =
   /** The site already holds this Telegram id for a DIFFERENT traveller than the one chosen: nothing was written, nothing is overwritten. */
   | { ok: false; reason: "site_holds_other" }
   /** The site refused for a reason that is not "taken" (it will not write an organizer, say): nothing is written, the person is not told it was taken. */
-  | { ok: false; reason: "refused" }
+  | { ok: false; reason: "refused"; why?: SiteIdentityWhy }
   /** The trip's site has not got the switch yet (it reads it at boot): nothing is written; the question stays open. */
   | { ok: false; reason: "site_not_ready" }
-  | { ok: false; reason: "site_unavailable" }
+  | { ok: false; reason: "site_unavailable"; why?: SiteIdentityWhy }
   | { ok: false; reason: "site_unreachable" }
   | { ok: false; reason: "failed" };
 
@@ -258,9 +258,9 @@ export async function claimTraveller(
     else return { ok: false, reason: again === null ? "taken" : "site_holds_other" };
   }
   if (written.kind === "taken") return { ok: false, reason: "taken" };
-  if (written.kind === "refused") return { ok: false, reason: "refused" };
+  if (written.kind === "refused") return { ok: false, reason: "refused", ...(written.why ? { why: written.why } : {}) };
   if (written.kind === "feature_off") return { ok: false, reason: "site_not_ready" };
-  if (written.kind === "unavailable") return { ok: false, reason: "site_unavailable" };
+  if (written.kind === "unavailable") return { ok: false, reason: "site_unavailable", ...(written.why ? { why: written.why } : {}) };
   if (written.kind === "unreachable") {
     // The write may have landed before the connection failed. Undo best effort; the clear is a no-op if it did not. Not when this same
     // claim has meanwhile been made by another call (a double tap): that call's id is not ours to clear.
@@ -511,12 +511,17 @@ export class TelegramIdentityLink {
    * message after another, so a reason is said at its first occurrence and then when the count reaches a power of two (1, 2, 4, 8, ...):
    * a silent path always leaves a trace, and the trace never grows faster than a reader can use it.
    */
-  private counted(event: string, reason: string): void {
-    const count = (this.counts.get(`${event}:${reason}`) ?? 0) + 1;
-    this.counts.set(`${event}:${reason}`, count);
+  private counted(event: string, reason: string, why?: string): void {
+    // A `why` (a fixed word, like the reason) is part of what is counted: each answer the site gives is said at its own first occurrence.
+    const key = `${event}:${reason}:${why ?? ""}`;
+    const count = (this.counts.get(key) ?? 0) + 1;
+    this.counts.set(key, count);
     if ((count & (count - 1)) !== 0) return;
-    this.log(structuredLog("info", event, { reason, count }));
+    this.log(structuredLog("info", event, { reason, ...(why ? { why } : {}), count }));
   }
+
+  /** A tap that got no useful answer: one counted line with a fixed reason (and, for the site's refusals, a fixed `why`); never an id. */
+  private tapRefused(reason: string, why?: string): void { this.counted("relay.identity_link.tap_refused", reason, why); }
 
   /**
    * The traveller the site holds this sender's id for, when it says (null: it does not, or it names someone who is not on the roster),
@@ -786,26 +791,29 @@ export class TelegramIdentityLink {
   // ── The tap ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
   private async onTap(callback: NonNullable<TelegramUpdate["callback_query"]>): Promise<void> {
+    // First of all: proof that a tap on the identity prompt reached the handler, before any exit below can leave nothing behind.
+    this.counted("relay.identity_link.tap_seen", "idl_tap");
     const ack = async (text: string) => { await this.deps.telegram.answerCallbackQuery({ callbackQueryId: callback.id, text }).catch(() => undefined); };
     const parsed = TAP.exec(callback.data ?? "");
     const fromId = callback.from?.id === undefined ? "" : String(callback.from.id);
-    if (!parsed || !/^[0-9]{1,20}$/.test(fromId)) return void await ack(say("notAvailable", "en"));
+    if (!parsed || !/^[0-9]{1,20}$/.test(fromId)) { this.tapRefused("bad_callback"); return void await ack(say("notAvailable", "en")); }
     const prompt = await this.prompt("token_digest = $1", [sha256(parsed[1]!)]);
-    if (!prompt) return void await ack(say("expired", "en"));
+    if (!prompt) { this.tapRefused("no_prompt"); return void await ack(say("expired", "en")); }
     const lang = await tripLanguage(this.deps.db, prompt.trip_id);
     // 1. The subject's own tap, on an open, shown, unexpired question.
-    if (prompt.telegram_user_id !== fromId) return void await ack(say("notYours", lang));
+    if (prompt.telegram_user_id !== fromId) { this.tapRefused("not_the_asker"); return void await ack(say("notYours", lang)); }
     if (prompt.state !== "open" || !prompt.asked_at || prompt.expires_at.getTime() < this.now()) {
+      this.tapRefused("not_open_or_expired");
       if (prompt.state === "open") await this.deps.db.query("UPDATE control_plane.telegram_identity_prompts SET state = 'expired' WHERE id = $1 AND state = 'open'", [prompt.id]).catch(() => undefined);
       return void await ack(say("expired", lang));
     }
-    if (!(await this.on(prompt.trip_id))) return void await ack(say("unavailable", lang));
+    if (!(await this.on(prompt.trip_id))) { this.tapRefused("switch_off"); return void await ack(say("unavailable", lang)); }
     // "None of these": nothing is created, nobody is told, the person is quiet for a week.
     if (parsed[2] === "x") return void await this.decline(prompt, fromId, lang, ack);
     const index = Number(parsed[2]);
     const username = prompt.offered[index];
     // A button index outside what was OFFERED (and shown) is refused, whatever the tap says.
-    if (!Number.isInteger(index) || index >= MAX_BUTTONS || typeof username !== "string") return void await ack(say("notAvailable", lang));
+    if (!Number.isInteger(index) || index >= MAX_BUTTONS || typeof username !== "string") { this.tapRefused("bad_index"); return void await ack(say("notAvailable", lang)); }
     await this.claimFromPrompt(prompt, username, fromId, lang, ack);
   }
 
@@ -823,24 +831,24 @@ export class TelegramIdentityLink {
     const tripId = prompt.trip_id;
     // 2. A live check that the person is in THIS trip's group now.
     const here = await this.inGroup(tripId, userId);
-    if (here === "out") return void await this.decline(prompt, userId, lang, ack);
-    if (here === "unknown") return void await ack(say("cantCheck", lang));
+    if (here === "out") { this.tapRefused("left_group"); return void await this.decline(prompt, userId, lang, ack); }
+    if (here === "unknown") { this.tapRefused("group_unknown"); return void await ack(say("cantCheck", lang)); }
     // 3. The roster again: the chosen traveller still exists, is a member, and still has no Telegram id.
     const roster = await this.deps.site.roster(tripId);
-    if (!roster || !roster.every((person) => person.nameEn !== undefined)) return void await ack(say("cantCheck", lang));
+    if (!roster || !roster.every((person) => person.nameEn !== undefined)) { this.tapRefused("roster_unreadable"); return void await ack(say("cantCheck", lang)); }
     await reconcileSelfLinks(this.deps.db, tripId, roster).catch(() => 0);
     const { eligible, holder } = await this.eligibleFor(tripId, userId, roster);
     const traveller = eligible.find((person) => person.username === username);
-    if (!traveller) return void await this.refreshAfterTaken(prompt, userId, lang, roster, ack);
+    if (!traveller) { this.tapRefused("not_eligible"); return void await this.refreshAfterTaken(prompt, userId, lang, roster, ack); }
     // 4 and 5. The site first, then the control plane; the site write is undone if the second fails.
     const claimed = await claimTraveller(this.deps.db, { site: this.deps.site, log: this.log }, {
       tripId, username, displayName: nameFor(traveller, lang), telegramUserId: userId, promptId: prompt.id, now: new Date(this.now()), siteHolder: holder,
     });
     if (!claimed.ok) {
-      if (claimed.reason === "taken") return void await this.refreshAfterTaken(prompt, userId, lang, roster, ack);
+      if (claimed.reason === "taken") { this.tapRefused("claim_taken"); return void await this.refreshAfterTaken(prompt, userId, lang, roster, ack); }
       // Only a real "taken" shows the list again. A site that has not got the switch yet, an older site, or a refusal of this traveller
       // each get their own fixed line and leave the question open: a name that was never taken is never reported as taken.
-      if (claimed.reason === "refused") return void await ack(say("notAvailable", lang));
+      if (claimed.reason === "refused") { this.tapRefused("claim_refused", claimed.why); return void await ack(say("notAvailable", lang)); }
       // The site holds this person's id for another traveller: refused, said so, counted; the question stays open for the right name.
       if (claimed.reason === "site_holds_other") {
         this.counted("relay.identity_link.claim_refused", "site_holds_other_traveller");
@@ -849,6 +857,10 @@ export class TelegramIdentityLink {
         if (typed) await this.sendPrivate(userId, say("notAvailable", lang));
         return;
       }
+      // Every other failure: the site's switch, an older site, or one that could not be reached or a claim that could not be written.
+      if (claimed.reason === "site_unavailable") this.tapRefused("claim_site_unavailable", claimed.why);
+      else if (claimed.reason === "site_not_ready") this.tapRefused("claim_site_not_ready");
+      else this.tapRefused("claim_other");
       return void await ack(say(claimed.reason === "site_unavailable" || claimed.reason === "site_not_ready" ? "unavailable" : "cantCheck", lang));
     }
     // 6. The organizers are told once each; the person is told who they are; nothing is posted in the group.

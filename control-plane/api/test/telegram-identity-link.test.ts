@@ -490,6 +490,179 @@ describe("telegram identity link", { skip: SKIP }, () => {
     assert.deepEqual(w.logs.filter((l) => l.includes("relay.identity_link.update_seen")).map((l) => (JSON.parse(l) as { count: number }).count), [1, 2, 4, 8]);
   });
 
+  // ── a tap that gets no useful answer leaves ONE counted line saying which exit it took (never an id) ───────────────────────────
+
+  const tapLines = (w: World, event: string) => w.logs.filter((l) => l.includes(`"event":"relay.identity_link.${event}"`)).map((l) => ({ raw: l, parsed: JSON.parse(l) as Record<string, unknown> }));
+  const tokensOf = (q: Sent) => q.buttons.filter((b) => b.data).map((b) => tokenOf(b.data!));
+  /** Exactly one `tap_refused` line, with exactly the fixed keys, carrying no id, token or chat; `why` is null when the line has none. */
+  function assertRefusedOnce(w: World, reason: string, why: string | null, secrets: string[]): void {
+    const lines = tapLines(w, "tap_refused");
+    assert.equal(lines.length, 1, `exactly one tap_refused line: ${JSON.stringify(w.logs)}`);
+    const { raw, parsed } = lines[0]!;
+    assert.deepEqual(Object.keys(parsed).sort(), why === null ? ["count", "event", "level", "reason"] : ["count", "event", "level", "reason", "why"], "only fixed fields");
+    assert.deepEqual([parsed.level, parsed.count, parsed.reason], ["info", 1, reason]);
+    if (why !== null) assert.equal(parsed.why, why);
+    for (const secret of [...secrets, w.tripId, w.group, ...w.ownerChats]) assert.ok(!raw.includes(secret), `the line carries ${secret}`);
+    const seen = tapLines(w, "tap_seen");
+    assert.equal(seen.length, 1, "one tap_seen line");
+    assert.deepEqual(Object.keys(seen[0]!.parsed).sort(), ["count", "event", "level", "reason"]);
+    assert.equal(seen[0]!.parsed.reason, "idl_tap");
+  }
+
+  test("tap_seen: a tap on the identity prompt says idl_tap once, before anything decides, no id", async () => {
+    const w = await world();
+    const user = nextId();
+    await act(w, tapUpdate(user, "idl:0123456789abcdef:0"));
+    const seen = tapLines(w, "tap_seen");
+    assert.equal(seen.length, 1);
+    assert.deepEqual(Object.keys(seen[0]!.parsed).sort(), ["count", "event", "level", "reason"]);
+    assert.deepEqual([seen[0]!.parsed.level, seen[0]!.parsed.count, seen[0]!.parsed.reason], ["info", 1, "idl_tap"]);
+    assert.ok(!seen[0]!.raw.includes(user));
+    // a tap that is not ours never reaches onTap: no tap_seen
+    const other = await world();
+    await act(other, tapUpdate(nextId(), "somebody-else:1"));
+    assert.equal(tapLines(other, "tap_seen").length, 0);
+  });
+
+  test("tap_refused bad_callback: data that starts idl: but does not parse, and a sender id that is not a number", async () => {
+    const a = await world();
+    const user = nextId();
+    await act(a, tapUpdate(user, "idl:not-a-token:0"));
+    assert.equal(a.tg.answers.at(-1)!.text, "That choice isn't available.");
+    assertRefusedOnce(a, "bad_callback", null, [user]);
+    const b = await world();
+    await act(b, tapUpdate("not-a-number", "idl:0123456789abcdef:0"));
+    assertRefusedOnce(b, "bad_callback", null, ["not-a-number"]);
+  });
+
+  test("tap_refused no_prompt: a well-formed tap whose question is not on file", async () => {
+    const w = await world();
+    const user = nextId();
+    await act(w, tapUpdate(user, "idl:0123456789abcdef:0"));
+    assertRefusedOnce(w, "no_prompt", null, [user, "0123456789abcdef"]);
+  });
+
+  test("tap_refused not_the_asker: somebody else's tap on the question", async () => {
+    const w = await world();
+    const user = nextId();
+    const q = await asked(w, user);
+    const intruder = nextId();
+    await act(w, tapUpdate(intruder, buttonFor(q, "Lee").data!));
+    assert.equal(w.tg.answers.at(-1)!.text, "This question is for someone else.");
+    assertRefusedOnce(w, "not_the_asker", null, [user, intruder, ...tokensOf(q)]);
+  });
+
+  test("tap_refused not_open_or_expired: a tap after the question lapsed, and on a question that is not open", async () => {
+    const w = await world();
+    const user = nextId();
+    const q = await asked(w, user);
+    w.clock.now += QUESTION_TTL_MS + 1000;
+    await act(w, tapUpdate(user, buttonFor(q, "Lee").data!));
+    assertRefusedOnce(w, "not_open_or_expired", null, [user, ...tokensOf(q)]);
+    const used = await world();
+    const user2 = nextId();
+    const q2 = await asked(used, user2);
+    await pool.query("UPDATE control_plane.telegram_identity_prompts SET state = 'declined' WHERE trip_id = $1", [used.tripId]);
+    await act(used, tapUpdate(user2, buttonFor(q2, "Lee").data!));
+    assertRefusedOnce(used, "not_open_or_expired", null, [user2]);
+  });
+
+  test("tap_refused switch_off: the switch was turned off after the question was asked", async () => {
+    const w = await world();
+    const user = nextId();
+    const q = await asked(w, user);
+    await setFeatureSwitch(pool, { switch: "telegram_identity_link", enabled: false, scope: "trip", trip: w.tripId, live: true, by: "test" });
+    await act(w, tapUpdate(user, buttonFor(q, "Lee").data!));
+    assert.equal(w.tg.answers.at(-1)!.text, "This isn't available right now.");
+    assertRefusedOnce(w, "switch_off", null, [user, ...tokensOf(q)]);
+  });
+
+  test("tap_refused bad_index: a button index outside what was offered", async () => {
+    const w = await world();
+    const user = nextId();
+    const q = await asked(w, user);
+    const token = tokensOf(q)[0]!;
+    await act(w, tapUpdate(user, `idl:${token}:23`));
+    assert.equal(w.tg.answers.at(-1)!.text, "That choice isn't available.");
+    assertRefusedOnce(w, "bad_index", null, [user, token]);
+  });
+
+  test("tap_refused left_group and group_unknown: the live membership check says out, and says it cannot tell", async () => {
+    for (const [state, reason] of [["out", "left_group"], ["unknown", "group_unknown"]] as const) {
+      const w = await world();
+      const user = nextId();
+      const q = await asked(w, user);
+      w.tg.members.set(`${w.group}:${user}`, state);
+      await act(w, tapUpdate(user, buttonFor(q, "Lee").data!));
+      assertRefusedOnce(w, reason, null, [user, ...tokensOf(q)]);
+    }
+  });
+
+  test("tap_refused roster_unreadable: the roster cannot be read at the tap", async () => {
+    const w = await world();
+    const user = nextId();
+    const q = await asked(w, user);
+    w.site.rosterDown = true;
+    await act(w, tapUpdate(user, buttonFor(q, "Lee").data!));
+    assert.equal(w.tg.answers.at(-1)!.text, "Can't check right now, try again in a minute.");
+    assertRefusedOnce(w, "roster_unreadable", null, [user, ...tokensOf(q)]);
+  });
+
+  test("tap_refused not_eligible: the chosen traveller left the roster after the question was shown", async () => {
+    const w = await world();
+    const user = nextId();
+    const q = await asked(w, user);
+    const lee = buttonFor(q, "Lee").data!;
+    w.site.travellers.find((t) => t.username === "lee")!.removed = true;
+    await act(w, tapUpdate(user, lee));
+    assertRefusedOnce(w, "not_eligible", null, [user, tokenOf(lee)]);
+  });
+
+  describe("tap_refused for each way the claim itself can fail", () => {
+    const failing = async (answer: SiteIdentityWrite) => {
+      const w = await world();
+      const user = nextId();
+      const q = await asked(w, user);
+      w.site.setFails = answer;
+      await act(w, tapUpdate(user, buttonFor(q, "Lee").data!));
+      return { w, secrets: [user, ...tokensOf(q)] };
+    };
+    test("claim_taken: the site says the name or the id is taken", async () => {
+      const { w, secrets } = await failing({ kind: "taken" });
+      assertRefusedOnce(w, "claim_taken", null, secrets);
+    });
+    test("claim_refused carries the site's answer as a fixed word, never the body", async () => {
+      for (const why of ["invalid_telegram_id", "organizer_not_claimable", "other"] as const) {
+        const { w, secrets } = await failing({ kind: "refused", why });
+        assertRefusedOnce(w, "claim_refused", why, secrets);
+      }
+      // a site that cannot say (no `why`) leaves the line without one: nothing is invented
+      const { w, secrets } = await failing({ kind: "refused" });
+      assertRefusedOnce(w, "claim_refused", null, secrets);
+    });
+    test("claim_site_unavailable carries the site's answer as a fixed word", async () => {
+      for (const why of ["user_not_found", "other"] as const) {
+        const { w, secrets } = await failing({ kind: "unavailable", why });
+        assertRefusedOnce(w, "claim_site_unavailable", why, secrets);
+      }
+    });
+    test("claim_site_not_ready: the site has not got the switch", async () => {
+      const { w, secrets } = await failing({ kind: "feature_off" });
+      assertRefusedOnce(w, "claim_site_not_ready", null, secrets);
+    });
+    test("claim_other: the site could not be reached", async () => {
+      const { w, secrets } = await failing({ kind: "unreachable", reason: "HTTP_502" });
+      assertRefusedOnce(w, "claim_other", null, secrets);
+    });
+  });
+
+  test("tap_refused is rate limited like every counted line: first, then powers of two", async () => {
+    const w = await world();
+    const user = nextId();
+    for (let i = 0; i < 5; i += 1) await act(w, tapUpdate(user, "idl:0123456789abcdef:0"));
+    assert.deepEqual(tapLines(w, "tap_refused").map((l) => l.parsed.count), [1, 2, 4]);
+  });
+
   test("a busy group does not flood the log: the first occurrence, then the running count at powers of two, and the count stays right", async () => {
     const w = await world();
     const user = nextId();
