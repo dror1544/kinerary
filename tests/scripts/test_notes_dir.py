@@ -318,10 +318,13 @@ class TheAgentsWriteWhereTheRuleSays(unittest.TestCase):
         self.assertIn("$KINERARY_NOTES_DIR/run-notes/", t)
         self.assertIn("signup-test-run1-raw-notes.md", t)  # the precedent stays as a historical reference
 
-    def test_the_integrator_looks_in_both_places(self):
+    def test_the_integrator_names_the_risk_class_and_does_not_assess(self):
+        # Since 2026-12-06 the assessment is made once before a deploy, so the integrator
+        # no longer reads plans from either folder: it only names the risk class.
         t = self.read(".claude/agents/integrator.md")
-        self.assertIn("regression-plans/", t)
-        self.assertIn("docs/test-reports/", t)
+        self.assertIn("scripts/risk-class-paths.sh", t)
+        self.assertIn("at release", t)
+        self.assertNotIn("docs/test-reports/", t)
 
     def test_implementation_specs_live_in_the_repo(self):
         claude = self.read("CLAUDE.md")

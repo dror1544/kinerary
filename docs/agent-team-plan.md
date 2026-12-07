@@ -165,8 +165,9 @@ code. Small-tier items may use the short form. Lifecycle and template:
 
 **Small-tier exception (owner's decision, 2026-09-30, reviewed in
 `docs/kinerary-sdlc-process-proposal-review-2026-09-29.md` §4; CLAUDE.md
-MVP item 4):** the lead session may write the change itself, instead of
-briefing a developer, exactly when it is mechanically Small — `git diff
+MVP item 4). Since 2026-12-06 it is the default, not the exception:** when the
+check below passes, the lead session does the change itself and does not brief
+a developer or an integrator. A change is mechanically Small exactly when `git diff
 --name-only <base>...HEAD | scripts/regression-assessment-scope.sh` exits 0
 (at least one changed path, every one on the safe side, never-safe checked
 first). That script is the ONE place the path list lives — the same list #320
