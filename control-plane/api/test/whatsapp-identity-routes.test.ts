@@ -362,7 +362,7 @@ describe("whatsapp identity links: the organizer's list, Confirm, Confirm all, R
     assert.equal((await call(f.owner, "POST", `${base(f.tripId)}/whatsapp-people/${f.rows[0]!.id}/confirm`, { username: "noa" })).statusCode, 200, "the organizer's own pick of the right one still works");
   });
 
-  test("F1: the site's \"not a member\" is copied onto the control plane's row when the list is opened: the sender moves to Hidden, name erased, blocked from prompts", async () => {
+  test("F1: the site's \"not a member\" is copied onto the control plane's row when the list is opened: the sender moves to Hidden, name erased, and `ignored` alone keeps prompts away (the follow writes no block of its own: N3)", async () => {
     reset();
     const ref = waSender().senderId;
     const f = await fixture({ senders: [{ name: "The Driver", ref }] });
@@ -371,7 +371,7 @@ describe("whatsapp identity links: the organizer's list, Confirm, Confirm all, R
     assert.deepEqual(list.rows, []);
     assert.deepEqual(list.hidden.map((h) => h.id), [f.rows[0]!.id]);
     const [row] = (await pool.query("SELECT state, display_name, blocked_until FROM control_plane.whatsapp_chat_presence WHERE id = $1", [f.rows[0]!.id])).rows;
-    assert.deepEqual([row.state, row.display_name, String(row.blocked_until)], ["ignored", null, "Infinity"]);
+    assert.deepEqual([row.state, row.display_name, String(row.blocked_until)], ["ignored", null, "null"]);
     // A confirm of that sender is refused by the site's own rule even if the organizer's request names a traveller.
     putAnswer = { status: 409, body: { error: "sender_ignored" } };
     assert.notEqual((await call(f.owner, "POST", `${base(f.tripId)}/whatsapp-people/${f.rows[0]!.id}/confirm`, { username: "noa" })).statusCode, 200);

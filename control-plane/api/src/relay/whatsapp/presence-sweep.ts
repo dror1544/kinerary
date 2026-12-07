@@ -8,7 +8,8 @@
  *   2. THE SITE'S "NOT A MEMBER", FOLLOWED (R1, R3). The organizer's Photo senders page is on the trip site and the control plane cannot be
  *      told, so every few minutes the relay asks the site for the senders of each trip that has something to follow (an identity link, or a row
  *      the site hid) and brings its own presence rows into line: ignored there is ignored here, which SUSPENDS a link (resolveWhatsAppPerson
- *      returns nobody for it), and restored there is restored here by the rules of `restoreFromSite`. Only for a trip whose
+ *      returns nobody for it), a linked sender the page Unassigned or moved to another traveller is suspended the same way (N2), and restored there
+ *      is restored here by the rules of `restoreFromSite`. Only for a trip whose
  *      `whatsapp_identity_link` switch is on (the site routes answer 409 `feature_off` otherwise, and AC-1 says an off trip makes no site call).
  *      The lag between the organizer's click and the suspension is therefore at most one interval plus the switch answer's cache: the page
  *      is also followed at once whenever an organizer opens the list or the person answers a prompt. A site that cannot be read changes nothing.

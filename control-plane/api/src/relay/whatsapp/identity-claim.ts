@@ -191,38 +191,46 @@ export function siteDecisions(read: SiteSenderRead): { held: Set<string>; ignore
 }
 
 /**
- * THE SITE'S "NOT A MEMBER", COPIED HERE (R1, R2, R3 of the PR #841 re-review). The site's organizer decides on the Photo senders page; the
- * control plane has no way to be told, so it reads (the list, the prompt, the sweep) and follows. Two moves, both on an EXISTING presence row:
+ * THE SITE'S DECISION ABOUT A SENDER, COPIED HERE (R1, R2, R3 of the PR #841 re-review; N2, N3 of the PR #850 one). The site's organizer
+ * decides on the Photo senders page; the control plane has no way to be told, so it reads (the list, the prompt, the sweep) and follows.
+ * Three moves, all on a presence row (the third makes one for a linked sender that has none):
  *
  *   `markSiteIgnored`  the row becomes `ignored`, its name is erased, no prompt for ever, and `ignored_by = 'site'` (unless an organizer here had
  *                      already ignored it: that origin is kept). For a sender who is LINKED this is what SUSPENDS the link: `resolveWhatsAppPerson`
  *                      returns nobody for an identity link whose sender is `ignored`, so the companion, the gate and the photo saver treat the
  *                      sender as nobody. The link row is NOT deleted (it is the organizer's to Release) and the site's assignment is not touched.
+ *   `suspendIfSiteDisagrees` (N2) the page's Unassign, or a move to ANOTHER traveller, is the same decision about a linked sender: the site no
+ *                      longer says "this sender is this traveller". The link is suspended through the same state, and revives by the same rule below.
  *   `restoreFromSite`  the row becomes `seen` again, but ONLY when the site's own record says so:
  *                        - an UNLINKED sender, and the row was ignored BY THE SITE (`ignored_by = 'site'`): the site restoring follows through. A row an
  *                          organizer hid here (or one from before the column, NULL) stays hidden whatever the site says;
  *                        - a sender with an IDENTITY LINK (made here, no account), and the site now names the SAME traveller as the link: the link
  *                          is live again. A site restore to a DIFFERENT traveller (or to none) leaves it suspended, because the two stores would
  *                          disagree about who this is: the organizer Releases the link (which works on a suspended link) and links again.
+ *
+ * FOLLOWING THE SITE NEVER WRITES `blocked_until` (N3). `state = 'ignored'` alone keeps a sender from every prompt, claim and purge, so a block
+ * that was there before (Release's permanent one, a 7-day "none of these") is left exactly as it was and is still there when the sender is
+ * restored. It used to be overwritten with 'infinity' on the way in and with NULL on the way out, which lost it.
  */
 export async function markSiteIgnored(db: Pick<pg.Pool, "query">, tripId: string, senderId: string): Promise<void> {
   await db.query(
     `UPDATE control_plane.whatsapp_chat_presence
         SET ignored_by = CASE WHEN state = 'ignored' THEN ignored_by ELSE 'site' END,
-            state = 'ignored', display_name = NULL, blocked_until = 'infinity', last_prompt_at = NULL
+            state = 'ignored', display_name = NULL, last_prompt_at = NULL
       WHERE trip_id = $1 AND sender_id = $2`,
     [tripId, senderId],
   );
 }
 
+const IDENTITY_LINK_OF_ROW = `l.trip_id = p.trip_id AND l.platform = 'whatsapp' AND l.telegram_user_id = p.sender_id AND l.verified_via = ANY($4::text[]) AND l.account_user_id IS NULL`;
+
 export async function restoreFromSite(db: Pick<pg.Pool, "query">, tripId: string, senderId: string, siteUsername: string | null): Promise<boolean> {
-  const identity = `l.trip_id = p.trip_id AND l.platform = 'whatsapp' AND l.telegram_user_id = p.sender_id AND l.verified_via = ANY($4::text[]) AND l.account_user_id IS NULL`;
   const result = await db.query(
     `UPDATE control_plane.whatsapp_chat_presence p
-        SET state = 'seen', blocked_until = NULL, ignored_by = NULL
+        SET state = 'seen', ignored_by = NULL
       WHERE p.trip_id = $1 AND p.sender_id = $2 AND p.state = 'ignored'
-        AND CASE WHEN EXISTS (SELECT 1 FROM control_plane.trip_person_links l WHERE ${identity})
-                 THEN EXISTS (SELECT 1 FROM control_plane.trip_person_links l WHERE ${identity} AND l.participant_username = $3::text)
+        AND CASE WHEN EXISTS (SELECT 1 FROM control_plane.trip_person_links l WHERE ${IDENTITY_LINK_OF_ROW})
+                 THEN EXISTS (SELECT 1 FROM control_plane.trip_person_links l WHERE ${IDENTITY_LINK_OF_ROW} AND l.participant_username = $3::text)
                  ELSE p.ignored_by = 'site' END`,
     [tripId, senderId, siteUsername, IDENTITY_VIAS],
   );
@@ -230,10 +238,35 @@ export async function restoreFromSite(db: Pick<pg.Pool, "query">, tripId: string
 }
 
 /**
+ * N2. A sender with an identity link (made here, no account) whom the site's page now leaves with NO traveller, or with ANOTHER one, is
+ * suspended like one the site ignored. Returns whether it suspended. A sender with no such link, or whose site traveller IS the link's, is
+ * not touched; neither is one that is already `ignored`. Writes the row for a linked sender that has none (a link always made one, so this
+ * is only the safe reading of a row lost to a manual clean-up); nothing is ever deleted.
+ */
+export async function suspendIfSiteDisagrees(db: Pick<pg.Pool, "query">, tripId: string, senderId: string, siteUsername: string | null, at: Date = new Date()): Promise<boolean> {
+  const result = await db.query(
+    `INSERT INTO control_plane.whatsapp_chat_presence (id, trip_id, sender_id, first_seen_at, last_seen_at, state, ignored_by)
+     SELECT $1, $2, $3, $4, $4, 'ignored', 'site'
+      WHERE EXISTS (SELECT 1 FROM control_plane.trip_person_links l
+                     WHERE l.trip_id = $2 AND l.platform = 'whatsapp' AND l.telegram_user_id = $3 AND l.verified_via = ANY($6::text[])
+                       AND l.account_user_id IS NULL AND l.participant_username IS DISTINCT FROM $5::text)
+     ON CONFLICT (trip_id, sender_id) DO UPDATE SET ignored_by = 'site', state = 'ignored', display_name = NULL, last_prompt_at = NULL
+        WHERE whatsapp_chat_presence.state <> 'ignored'`,
+    [presenceRowId(), tripId, senderId, at, siteUsername, IDENTITY_VIAS],
+  );
+  return (result.rowCount ?? 0) > 0;
+}
+
+/** What the site says about one sender it does NOT hide, brought into this database: a suspension for a linked sender it moved or unassigned, else a restore. True when a row changed. */
+export async function followSiteAssignment(db: Pick<pg.Pool, "query">, tripId: string, senderId: string, siteUsername: string | null): Promise<boolean> {
+  return (await suspendIfSiteDisagrees(db, tripId, senderId, siteUsername)) || (await restoreFromSite(db, tripId, senderId, siteUsername));
+}
+
+/**
  * Brings the presence rows this database ALREADY HAS into line with what the site's senders say (the sweep, and the prompt's answer path):
- * ignored on the site, then ignored here; restored on the site, then restored here (by the rules above). Writes nothing for a sender with no
- * row, nothing to the site, and never reads a number (the port never carries one). A read that is not `ok` changes NOTHING, in either direction.
- * Returns how many rows changed.
+ * ignored on the site, then ignored here; moved or unassigned on the site, then a linked sender is suspended here; restored on the site, then
+ * restored here (by the rules above). Writes nothing for an unlinked sender with no row, nothing to the site, and never reads a number (the port
+ * never carries one). A read that is not `ok` changes NOTHING, in either direction. Returns how many rows changed.
  */
 export async function syncSiteDecisions(db: pg.Pool, read: SiteSenderRead, tripId: string): Promise<number> {
   if (read.kind !== "ok") return 0;
@@ -243,12 +276,12 @@ export async function syncSiteDecisions(db: pg.Pool, read: SiteSenderRead, tripI
       const result = await db.query(
         `UPDATE control_plane.whatsapp_chat_presence
             SET ignored_by = CASE WHEN state = 'ignored' THEN ignored_by ELSE 'site' END,
-                state = 'ignored', display_name = NULL, blocked_until = 'infinity', last_prompt_at = NULL
-          WHERE trip_id = $1 AND sender_id = $2 AND (state <> 'ignored' OR blocked_until IS DISTINCT FROM 'infinity'::timestamptz)`,
+                state = 'ignored', display_name = NULL, last_prompt_at = NULL
+          WHERE trip_id = $1 AND sender_id = $2 AND state <> 'ignored'`,
         [tripId, sender.ref],
       );
       changed += result.rowCount ?? 0;
-    } else if (await restoreFromSite(db, tripId, sender.ref, sender.username)) changed += 1;
+    } else if (await followSiteAssignment(db, tripId, sender.ref, sender.username)) changed += 1;
   }
   return changed;
 }
@@ -468,7 +501,6 @@ export async function listWhatsAppPeople(deps: ClaimDeps, tripId: string): Promi
          ignored_by = CASE WHEN EXCLUDED.state = 'ignored' AND whatsapp_chat_presence.state <> 'ignored' THEN 'site' ELSE whatsapp_chat_presence.ignored_by END,
          state = CASE WHEN EXCLUDED.state = 'ignored' THEN 'ignored' ELSE whatsapp_chat_presence.state END,
          display_name = CASE WHEN EXCLUDED.state = 'ignored' THEN NULL ELSE whatsapp_chat_presence.display_name END,
-         blocked_until = CASE WHEN EXCLUDED.state = 'ignored' THEN 'infinity'::timestamptz ELSE whatsapp_chat_presence.blocked_until END,
          first_seen_at = LEAST(whatsapp_chat_presence.first_seen_at, EXCLUDED.first_seen_at),
          last_seen_at = GREATEST(whatsapp_chat_presence.last_seen_at, EXCLUDED.last_seen_at),
          last_photo_at = CASE WHEN EXCLUDED.last_photo_at IS NULL THEN whatsapp_chat_presence.last_photo_at
@@ -476,8 +508,8 @@ export async function listWhatsAppPeople(deps: ClaimDeps, tripId: string): Promi
       [presenceRowId(), tripId, sender.ref, new Date(Math.min(Date.parse(first), lastMs)), last, sender.lastPhotoAt ? new Date(sender.lastPhotoAt) : null,
         keepName, sender.ignored ? "ignored" : "seen"],
     );
-    // R3: a restore on the site page follows through here (by the rules of `restoreFromSite`), so no second "unignore" is needed.
-    if (!sender.ignored) await restoreFromSite(db, tripId, sender.ref, sender.username);
+    // R3, N2: a restore, a move or an Unassign on the site page follows through here (by the rules above), so no second step is needed.
+    if (!sender.ignored) await followSiteAssignment(db, tripId, sender.ref, sender.username);
   }
   const presence = await db.query<PresenceRow>(
     `SELECT id, sender_id, first_seen_at, last_seen_at, last_photo_at, display_name, state
@@ -590,7 +622,7 @@ export async function setSenderIgnored(db: pg.Pool, input: { tripId: string; row
 
 export interface IdentityLink {
   id: string; username: string; name: string | null; via: ClaimVia; linkedAt: string; lastSeen: string | null;
-  /** The trip site's organizer marked this sender "not a member": the link is kept (Release is the organizer's) but nobody is resolved through it. */
+  /** The trip site's organizer marked this sender "not a member", or Unassigned it or moved it to another traveller: the link is kept (Release is the organizer's) but nobody is resolved through it. */
   suspended: boolean;
 }
 

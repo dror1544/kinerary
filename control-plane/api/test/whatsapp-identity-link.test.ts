@@ -630,7 +630,7 @@ describe("a WhatsApp group member is recognised as a traveller", { skip: SKIP },
       await w.say(driver, "hello everyone");
       assert.equal(w.sent().length, 0, "no prompt for a sender the site's organizer ruled out");
       const [row] = await presenceRows(w.trip.tripId);
-      assert.deepEqual([row.state, row.display_name, String(row.blocked_until), row.last_prompt_at], ["ignored", null, "Infinity", null]);
+      assert.deepEqual([row.state, row.display_name, String(row.blocked_until), row.last_prompt_at], ["ignored", null, "null", null], "`ignored` alone keeps every prompt away; following the site writes no block of its own (N3)");
       for (const selfClaim of [true, false]) {
         const refused = await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: driver.hash, username: "noa", via: selfClaim ? GROUP_MEMBERSHIP : ORGANIZER_CONFIRMED, selfClaim });
         assert.deepEqual(refused, { ok: false, reason: "ignored" }, `selfClaim=${selfClaim}`);
@@ -934,7 +934,7 @@ describe("a WhatsApp group member is recognised as a traveller", { skip: SKIP },
       assert.deepEqual(links.map((l) => [l.username, l.suspended]).sort(), [["lee", false], ["noa", true]]);
       assert.equal((await linksOf(w.trip.tripId)).length, 2);
       const row = await presenceOf(w.trip.tripId, yael.hash);
-      assert.deepEqual([row.state, row.ignored_by, String(row.blocked_until)], ["ignored", "site", "Infinity"]);
+      assert.deepEqual([row.state, row.ignored_by, row.blocked_until], ["ignored", "site", null], "state alone keeps prompts away; following the site writes no block (N3)");
       // Writing in the group again does not bring the link back (the sighting keeps `ignored`), and does not prompt.
       w.clock.now += PRESENCE_THROTTLE_MS + 1000;
       await w.say(yael, "still here");
@@ -1028,6 +1028,206 @@ describe("a WhatsApp group member is recognised as a traveller", { skip: SKIP },
       await follow(w);
       assert.equal((await resolveWhatsAppPerson(pool, w.trip.tripId, owner.hash))?.username, "dana", "an account's own link is not the site's to suspend");
       assert.equal(await resolveWhatsAppPerson(pool, w.trip.tripId, yael.hash), null);
+    } finally { await w.close(); }
+  });
+
+  // ── Follow-ups to #850 (N1, N2, N3 of the 2026-12-07 boundary review) ──────────────────────────────────────────────────────────
+
+  test("N1: a `me` code redeemed over a SUSPENDED link is refused, unspent, whoever issued it: it never turns a link the site ruled out into an account link (which can no longer be suspended), and never lends a role", async () => {
+    const w = await world();
+    try {
+      await isolate(w);
+      const yael = person("Yael");
+      await w.say(yael, "hi");
+      await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: yael.hash, username: "noa", via: GROUP_MEMBERSHIP, selfClaim: true });
+      siteIgnores(w, yael);
+      await follow(w);
+      const resolved = async () => resolveWhatsAppPerson(pool, w.trip.tripId, yael.hash);
+      assert.equal(await resolved(), null, "suspended");
+      const chatId = `${yael.hash}@p`;
+      const redeem = async (account: string) => {
+        const issued = await issueChatBindingCode(pool, { tripId: w.trip.tripId, userId: account, kind: "me" });
+        assert.ok(issued.ok);
+        const code = (issued as { code: string }).code;
+        return { code, result: await redeemChatBindingCode(pool, { text: `my code ${code}`, chatId, senderId: yael.hash, transportAddress: "100000000000777@lid" }) };
+      };
+      const untouched = async (label: string) => {
+        assert.deepEqual((await linksOf(w.trip.tripId)).map((l) => [l.participant_username, l.verified_via, l.account_user_id]), [["noa", "group_membership", null]], `${label}: the link is as it was`);
+        assert.equal((await pool.query("SELECT 1 FROM control_plane.telegram_chat_bindings WHERE chat_id = $1", [chatId])).rowCount, 0, `${label}: nothing was bound`);
+        assert.equal(await resolved(), null, `${label}: still nobody, and never an organizer`);
+        assert.equal((await listIdentityLinks(pool, w.trip.tripId))[0]!.suspended, true, `${label}: still listed as suspended, so Release still works on it`);
+      };
+
+      // (a) the OWNER's code (no traveller of their own: the case that would have given the sender the organizer role).
+      const byOwner = await redeem(w.trip.ownerId);
+      assert.deepEqual(byOwner.result, { ok: false, reason: "CONFLICT", spent: false });
+      await untouched("owner's code");
+      // (b) a member account that has no traveller.
+      const bare = await mkUser(pool, "Bare Member");
+      await mkMember(pool, w.trip.tripId, bare, "member");
+      assert.deepEqual((await redeem(bare)).result, { ok: false, reason: "CONFLICT", spent: false });
+      await untouched("a member with no traveller");
+      // (c) an account whose OWN traveller is the same one: also refused (the site said "not a member" for this phone; a code does not overrule it).
+      const noa = await mkUser(pool, "Noa Levi");
+      await mkMember(pool, w.trip.tripId, noa, "member");
+      await pool.query(
+        `INSERT INTO control_plane.site_invites (id, trip_id, created_by, intended_display_name, runtime_username, token_digest, state, expires_at, redeemed_by, redeemed_at)
+         VALUES ($1,$2,$3,'Noa Levi','noa',$4,'redeemed',now()+interval '1 day',$3,now())`,
+        [`invite_${uid("x").slice(2)}`, w.trip.tripId, noa, `sha256:${randomBytes(32).toString("hex")}`]);
+      assert.deepEqual((await redeem(noa)).result, { ok: false, reason: "CONFLICT", spent: false });
+      await untouched("the same traveller's own account");
+      // The refused code is still unspent.
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM control_plane.chat_binding_codes WHERE trip_id = $1 AND state = 'redeemed'", [w.trip.tripId])).rows[0].n, 0, "every refused code is still unspent");
+
+      // Once the site restores her to the SAME traveller the link is live again and the same redemption works (the AC-20 replacement).
+      w.site.store.set(yael.hash, siteRow({ username: "noa" }));
+      assert.equal((await follow(w)).changed, 1);
+      assert.equal((await resolved())?.username, "noa");
+      const done = await redeem(w.trip.ownerId);
+      assert.ok(done.result.ok, JSON.stringify(done.result));
+      assert.deepEqual((await linksOf(w.trip.tripId)).map((l) => [l.participant_username, l.verified_via]), [["noa", "dashboard_code"]]);
+    } finally { await w.close(); }
+  });
+
+  test("N2: the site page's Unassign, or a move to another traveller, suspends the link the same way (the sweep and the opened list both follow it); the same traveller again revives it; nothing is deleted; the second round changes nothing", async () => {
+    const w = await world();
+    try {
+      await isolate(w);
+      const yael = person("Yael");
+      const ben = person("Ben");
+      await w.say(yael, "hi");
+      await w.say(ben, "hi");
+      await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: yael.hash, username: "noa", via: GROUP_MEMBERSHIP, selfClaim: true });
+      await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: ben.hash, username: "lee", via: ORGANIZER_CONFIRMED, selfClaim: false });
+      const who = async (p: Person) => (await resolveWhatsAppPerson(pool, w.trip.tripId, p.hash))?.username ?? null;
+      assert.equal((await follow(w)).changed, 0, "the site and the links agree: nothing to do");
+      assert.deepEqual([await who(yael), await who(ben)], ["noa", "lee"]);
+
+      // Unassign on the page (the row stays, with no traveller): by the SWEEP.
+      w.site.store.set(yael.hash, siteRow({ username: null }));
+      assert.equal(await who(yael), "noa", "the lag, as for an ignore");
+      assert.equal((await follow(w)).changed, 1);
+      assert.equal(await who(yael), null, "she is nobody here, as she is nobody there");
+      assert.equal(await who(ben), "lee");
+      assert.deepEqual((await listIdentityLinks(pool, w.trip.tripId)).map((l) => [l.username, l.suspended]).sort(), [["lee", false], ["noa", true]]);
+      assert.equal((await linksOf(w.trip.tripId)).length, 2, "nothing is deleted");
+      const row = await presenceOf(w.trip.tripId, yael.hash);
+      assert.deepEqual([row.state, row.ignored_by], ["ignored", "site"]);
+      assert.equal((await follow(w)).changed, 0, "a second round says nothing new");
+
+      // The site then names ANOTHER traveller: still suspended. Back to the same traveller: live again.
+      w.site.store.set(yael.hash, siteRow({ username: "avi" }));
+      assert.equal((await follow(w)).changed, 0);
+      assert.equal(await who(yael), null);
+      w.site.store.set(yael.hash, siteRow({ username: "noa" }));
+      assert.equal((await follow(w)).changed, 1);
+      assert.equal(await who(yael), "noa");
+      assert.equal((await listIdentityLinks(pool, w.trip.tripId)).every((l) => !l.suspended), true);
+
+      // A move to another traveller on the page: by OPENING THE LIST, with no sweep.
+      w.site.store.set(ben.hash, siteRow({ username: "avi" }));
+      await listWhatsAppPeople({ db: pool, site: w.site }, w.trip.tripId);
+      assert.equal(await who(ben), null);
+      assert.equal((await listIdentityLinks(pool, w.trip.tripId)).find((l) => l.username === "lee")!.suspended, true);
+      assert.equal((await linksOf(w.trip.tripId)).length, 2);
+      // ...and it stays out of the list's rows (a linked sender is never a row to confirm), but the traveller stays taken.
+      assert.equal((await listWhatsAppPeople({ db: pool, site: w.site }, w.trip.tripId)).travellers.some((t) => t.username === "lee"), false);
+    } finally { await w.close(); }
+  });
+
+  test("N2: a code-redeemed (account) link is not suspended by the page's Unassign either, and a site that cannot be read still changes nothing", async () => {
+    const w = await world();
+    try {
+      await isolate(w);
+      const owner = person("Dana the owner");
+      const yael = person("Yael");
+      await w.say(owner, "hi");
+      await w.say(yael, "hi");
+      await pool.query(
+        "INSERT INTO control_plane.trip_person_links(id,trip_id,telegram_user_id,participant_username,display_name,role,verified_via,platform,account_user_id) VALUES ($1,$2,$3,'dana','Dana','participant','dashboard_code','whatsapp',$4)",
+        [uid("tpl"), w.trip.tripId, owner.hash, w.trip.ownerId]);
+      await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: yael.hash, username: "noa", via: GROUP_MEMBERSHIP, selfClaim: true });
+      w.site.store.set(owner.hash, siteRow({ username: null }));
+      w.site.store.set(yael.hash, siteRow({ username: null }));
+      for (const down of ["unreachable", "unavailable", "feature_off"] as const) {
+        w.site.sendersRead = down;
+        assert.equal((await follow(w)).changed, 0, down);
+        assert.equal((await resolveWhatsAppPerson(pool, w.trip.tripId, yael.hash))?.username, "noa", down);
+      }
+      w.site.sendersRead = "ok";
+      assert.equal((await follow(w)).changed, 1, "only yael's link");
+      assert.equal((await resolveWhatsAppPerson(pool, w.trip.tripId, owner.hash))?.username, "dana");
+      assert.equal(await resolveWhatsAppPerson(pool, w.trip.tripId, yael.hash), null);
+    } finally { await w.close(); }
+  });
+
+  test("N2 + Release: Release works on a link the page unassigned, and its permanent prompt block is not undone by the next sweep (she is not asked again)", async () => {
+    const w = await world({ prompt: true });
+    try {
+      await isolate(w);
+      const yael = person("Yael");
+      await w.say(yael, "hi");
+      const asked = w.sent().length;
+      await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: yael.hash, username: "noa", via: GROUP_MEMBERSHIP, selfClaim: true });
+      w.site.store.set(yael.hash, siteRow({ username: null }));
+      assert.equal((await follow(w)).changed, 1);
+      assert.equal(await resolveWhatsAppPerson(pool, w.trip.tripId, yael.hash), null);
+      const released = await releaseIdentityLink({ db: pool, site: w.site }, { tripId: w.trip.tripId, linkId: (await linksOf(w.trip.tripId))[0].id });
+      assert.deepEqual(released, { ok: true });
+      assert.deepEqual(await linksOf(w.trip.tripId), []);
+      // The next sweeps see a sender the site does not hide: she is a normal row again, and still blocked from prompts.
+      await follow(w);
+      await follow(w);
+      const row = await presenceOf(w.trip.tripId, yael.hash);
+      assert.deepEqual([row.state, row.ignored_by, String(row.blocked_until)], ["seen", null, "Infinity"]);
+      w.clock.now += 25 * 3_600_000;
+      await w.say(yael, "back again");
+      assert.equal(w.sent().length, asked, "she is not prompted again");
+      // N3 itself: the organizer then ignores her on the site's page and restores her (an assignment); Release's block is still there.
+      siteIgnores(w, yael);
+      await listWhatsAppPeople({ db: pool, site: w.site }, w.trip.tripId);
+      assert.equal((await presenceOf(w.trip.tripId, yael.hash)).state, "ignored");
+      w.site.store.set(yael.hash, siteRow({ username: "avi" }));
+      assert.equal((await follow(w)).changed, 1);
+      assert.deepEqual((({ state, blocked_until }) => [state, String(blocked_until)])(await presenceOf(w.trip.tripId, yael.hash)), ["seen", "Infinity"]);
+      w.clock.now += 25 * 3_600_000;
+      await w.say(yael, "and again");
+      assert.equal(w.sent().length, asked, "after the site's ignore and restore she is still not prompted");
+    } finally { await w.close(); }
+  });
+
+  test("N3: a block that predates a site \"not a member\" (Release's permanent one, a 7-day decline) survives the site ignoring and then restoring the sender, by the sweep and the list; following the site never writes a block of its own", async () => {
+    const w = await world();
+    try {
+      await isolate(w);
+      const rina = person("Rina");
+      const sam = person("Sam");
+      const tal = person("Tal");
+      for (const p of [rina, sam, tal]) await w.say(p, "hi");
+      const week = new Date(Date.now() + 7 * 86_400_000);
+      await pool.query("UPDATE control_plane.whatsapp_chat_presence SET blocked_until = 'infinity' WHERE sender_id = $1", [rina.hash]);
+      await pool.query("UPDATE control_plane.whatsapp_chat_presence SET blocked_until = $2 WHERE sender_id = $1", [sam.hash, week]);
+      const block = async (p: Person) => String((await presenceOf(w.trip.tripId, p.hash)).blocked_until);
+
+      // Ignored on the site, then restored by an assignment on the page.
+      // (an unlinked sender is first learned as hidden by the list or the prompt; the sweep follows the trip from then on)
+      for (const p of [rina, sam, tal]) siteIgnores(w, p);
+      await listWhatsAppPeople({ db: pool, site: w.site }, w.trip.tripId);
+      assert.deepEqual((await Promise.all([rina, sam, tal].map(async (p) => (await presenceOf(w.trip.tripId, p.hash)).state))), ["ignored", "ignored", "ignored"]);
+      assert.equal(await block(tal), "null", "an ignore from the site writes no block: the state alone keeps prompts away");
+      for (const [p, user] of [[rina, "noa"], [sam, "avi"], [tal, "lee"]] as const) w.site.store.set(p.hash, siteRow({ username: user }));
+      await follow(w);
+      assert.deepEqual([await block(rina), await block(sam), await block(tal)], ["Infinity", String(week), "null"]);
+      assert.equal((await presenceOf(w.trip.tripId, rina.hash)).state, "seen");
+
+      // The list's backfill, in and out.
+      for (const p of [rina, sam]) siteIgnores(w, p);
+      await listWhatsAppPeople({ db: pool, site: w.site }, w.trip.tripId);
+      assert.deepEqual([(await presenceOf(w.trip.tripId, rina.hash)).state, await block(rina)], ["ignored", "Infinity"]);
+      w.site.store.set(rina.hash, siteRow({ username: "noa" }));
+      w.site.store.set(sam.hash, siteRow({ username: "avi" }));
+      await listWhatsAppPeople({ db: pool, site: w.site }, w.trip.tripId);
+      assert.deepEqual([await block(rina), await block(sam)], ["Infinity", String(week)]);
     } finally { await w.close(); }
   });
 
