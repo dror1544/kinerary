@@ -733,6 +733,15 @@ async function main(): Promise<void> {
         log,
       });
     }
+    // One line, once, whichever way it went: the link is built only when the relay can reach the trip sites, and a link that was never
+    // built sees no group message at all (nothing downstream can then say why nobody was asked), so its absence is said here, loudly.
+    log(identityLink
+      ? structuredLog("info", "relay.identity_link.built", { built: true, reason: "trip_site_reachable" })
+      : structuredLog("warn", "relay.identity_link.built", {
+          built: false,
+          reason: "no_trip_site",
+          effect: "group members are NOT asked who they are, whatever a trip's telegram_identity_link switch says",
+        }));
     stopPolling = startTripBotPoller({
       db: runtime.db,
       groupContext,
