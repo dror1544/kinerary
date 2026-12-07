@@ -57,6 +57,29 @@ describe("the gateway client for the identity routes", () => {
     assert.equal((await down.setTelegramId!(TRIP, "lee", TGID)).kind, "unreachable");
   });
 
+  test("a refused or unavailable answer carries `why`: a fixed word from the status and error code, never the body, never an id", async () => {
+    const cases: Array<[Response, string, string]> = [
+      [json(400, { error: "invalid_telegram_id" }), "refused", "invalid_telegram_id"],
+      [json(403, { error: "organizer_not_claimable" }), "refused", "organizer_not_claimable"],
+      [json(409, { error: "something_new" }), "refused", "other"],
+      [json(400, { error: "INVALID_REQUEST" }), "refused", "other"],
+      [json(403, { error: `organizer_not_claimable ${TGID}` }), "refused", "other"],
+      [json(404, { error: "user_not_found" }), "unavailable", "user_not_found"],
+      [json(404, { error: "NOT_FOUND" }), "unavailable", "other"],
+      [json(404, { message: TGID }), "unavailable", "other"],
+    ];
+    for (const [answer, kind, why] of cases) {
+      const { gateway } = gatewayWith(() => answer.clone());
+      for (const write of [await gateway.setTelegramId!(TRIP, "lee", TGID), await gateway.clearTelegramId!(TRIP, "lee", TGID)]) {
+        assert.deepEqual(write, { kind, why }, `${answer.status} -> ${kind}/${why}`);
+        assert.ok(!JSON.stringify(write).includes(TGID));
+      }
+    }
+    // the answers that are not refusals keep their shape: no `why` on them
+    assert.deepEqual(await gatewayWith(() => json(409, { error: "already_linked" })).gateway.setTelegramId!(TRIP, "lee", TGID), { kind: "taken" });
+    assert.deepEqual(await gatewayWith(() => json(409, { error: "feature_off" })).gateway.setTelegramId!(TRIP, "lee", TGID), { kind: "feature_off" });
+  });
+
   test("a repeat of the same claim comes back as 'unchanged', so a caller never undoes what an earlier request wrote", async () => {
     const { gateway } = gatewayWith(() => json(200, { ok: true, unchanged: true }));
     assert.deepEqual(await gateway.setTelegramId!(TRIP, "lee", TGID), { kind: "ok", unchanged: true });

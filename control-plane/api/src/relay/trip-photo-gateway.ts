@@ -73,6 +73,12 @@ export type SaveOutcome =
 
 export type CaptionOutcome = { kind: "ok"; updated: number } | { kind: "refused"; status: number; error: string } | { kind: "unreachable"; reason: string };
 
+/**
+ * The site's answer to a refused or unavailable write, as one fixed word (derived from the HTTP status and the error code, never the
+ * body, never an id), so a log line can say why without carrying anything the site wrote. `other` is every code not named here.
+ */
+export type SiteIdentityWhy = "invalid_telegram_id" | "organizer_not_claimable" | "user_not_found" | "other";
+
 /** What the site said to a write of a traveller's Telegram id (x-telegram-identity-link). Never carries the id. */
 export type SiteIdentityWrite =
   /** `unchanged`: the site already held exactly this id for this traveller, so THIS call wrote nothing and must undo nothing. */
@@ -82,9 +88,9 @@ export type SiteIdentityWrite =
   /** The trip's site has not got the switch (it reads it at boot): not a refusal of this person, and nothing to retry until the rollout. */
   | { kind: "feature_off" }
   /** The traveller is an organizer, or the site refuses them for another fixed reason. */
-  | { kind: "refused" }
+  | { kind: "refused"; why?: SiteIdentityWhy }
   /** An older site, or a gateway that has no such route: 404. The feature does nothing there. */
-  | { kind: "unavailable" }
+  | { kind: "unavailable"; why?: SiteIdentityWhy }
   /** A network failure, a timeout, a 5xx: the write may or may not have happened; the caller must not assume either. */
   | { kind: "unreachable"; reason: string };
 
@@ -254,10 +260,14 @@ export class HttpTripPhotoGateway implements TripPhotoGateway {
     if (answer.status === 200 && body.ok === true) {
       return { kind: "ok", ...(body.unchanged === true ? { unchanged: true as const } : {}), ...(typeof body.cleared === "boolean" ? { cleared: body.cleared } : {}) };
     }
-    if (answer.status === 404) return { kind: "unavailable" };
+    if (answer.status === 404) return { kind: "unavailable", why: body.error === "user_not_found" ? "user_not_found" : "other" };
     if (answer.status === 409 && (body.error === "already_linked" || body.error === "telegram_id_taken")) return { kind: "taken" };
     if (answer.status === 409 && body.error === "feature_off") return { kind: "feature_off" };
-    if (answer.status === 409 || answer.status === 403 || answer.status === 400) return { kind: "refused" };
+    if (answer.status === 409 || answer.status === 403 || answer.status === 400) {
+      const why: SiteIdentityWhy = answer.status === 400 && body.error === "invalid_telegram_id" ? "invalid_telegram_id"
+        : answer.status === 403 && body.error === "organizer_not_claimable" ? "organizer_not_claimable" : "other";
+      return { kind: "refused", why };
+    }
     return { kind: "unreachable", reason: `HTTP_${answer.status}` };
   }
 
