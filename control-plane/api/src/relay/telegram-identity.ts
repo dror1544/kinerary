@@ -543,6 +543,12 @@ export class TelegramIdentityLink {
    */
   async handle(update: TelegramUpdate): Promise<boolean> {
     try {
+      // First of all, before anything can return: proof that an update reached the identity link, and of what kind. When a group message
+      // leaves no other line, this one says whether it ever arrived (a message with no sender counts too).
+      const seenType = update.message?.chat?.type;
+      this.counted("relay.identity_link.update_seen", update.callback_query ? "callback"
+        : seenType === "group" || seenType === "supergroup" ? "group_message"
+        : seenType === "private" ? "private_message" : "other");
       const callback = update.callback_query;
       if (callback?.data !== undefined) {
         if (!callback.data.startsWith("idl:")) return false;

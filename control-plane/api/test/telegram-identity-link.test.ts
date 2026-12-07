@@ -436,6 +436,60 @@ describe("telegram identity link", { skip: SKIP }, () => {
     assert.equal((await prompts(w.tripId)).length, 0);
   });
 
+  // ── the line that says an update ARRIVED at the identity link at all, before anything decides what to do with it ────────────────
+
+  const seenLines = (w: World, reason: string) => w.logs.filter((l) => l.includes("relay.identity_link.update_seen") && l.includes(`"reason":"${reason}"`));
+  function assertSeenOnce(w: World, reason: string, secrets: string[]): void {
+    assert.equal(w.logs.filter((l) => l.includes("relay.identity_link.update_seen")).length, 1, `exactly one update_seen line: ${JSON.stringify(w.logs)}`);
+    const lines = seenLines(w, reason);
+    assert.equal(lines.length, 1, `the line says ${reason}`);
+    const parsed = JSON.parse(lines[0]!) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(parsed).sort(), ["count", "event", "level", "reason"], "only fixed fields");
+    assert.equal(parsed.level, "info");
+    assert.equal(parsed.count, 1);
+    for (const secret of [...secrets, w.tripId, w.group]) assert.ok(!lines[0]!.includes(secret), `the line carries ${secret}`);
+  }
+
+  test("update_seen: a group message, a supergroup message and a group message with no sender each say group_message once, no id", async () => {
+    const w = await world({ switchOn: false });
+    const user = nextId();
+    await w.link.handle(groupMessage(w, user));
+    await w.link.settled();
+    assertSeenOnce(w, "group_message", [user]);
+    const withoutFrom = await world({ switchOn: false });
+    await withoutFrom.link.handle({ update_id: ++updateId, message: { message_id: ++updateId, chat: { id: withoutFrom.group, type: "group" }, text: "hi" } } as unknown as TelegramUpdate);
+    await withoutFrom.link.settled();
+    assertSeenOnce(withoutFrom, "group_message", []);
+  });
+
+  test("update_seen: a message in a private chat says private_message once, no id", async () => {
+    const w = await world();
+    const user = nextId();
+    await act(w, { update_id: ++updateId, message: { message_id: ++updateId, chat: { id: user, type: "private" }, from: { id: user, is_bot: false, first_name: "X" }, text: "hello there" } } as unknown as TelegramUpdate);
+    assertSeenOnce(w, "private_message", [user]);
+  });
+
+  test("update_seen: a button tap says callback once (ours or not), no id", async () => {
+    const w = await world();
+    const user = nextId();
+    await act(w, tapUpdate(user, "somebody-else:1"));
+    assertSeenOnce(w, "callback", [user]);
+  });
+
+  test("update_seen: anything else (an edited message) says other once, no id", async () => {
+    const w = await world();
+    const user = nextId();
+    await act(w, { update_id: ++updateId, edited_message: { message_id: 1, chat: { id: w.group, type: "supergroup" }, from: { id: user, first_name: "X" }, text: "e" } } as unknown as TelegramUpdate);
+    assertSeenOnce(w, "other", [user]);
+  });
+
+  test("update_seen is rate limited like every counted line: first, then powers of two", async () => {
+    const w = await world({ switchOn: false });
+    const user = nextId();
+    for (let i = 0; i < 9; i += 1) await say(w, user);
+    assert.deepEqual(w.logs.filter((l) => l.includes("relay.identity_link.update_seen")).map((l) => (JSON.parse(l) as { count: number }).count), [1, 2, 4, 8]);
+  });
+
   test("a busy group does not flood the log: the first occurrence, then the running count at powers of two, and the count stays right", async () => {
     const w = await world();
     const user = nextId();
