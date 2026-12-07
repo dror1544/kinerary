@@ -200,6 +200,158 @@ class AnEnrolledProfileKeepsItsCredentials(Sandbox):
         self.assertEqual(digest(text), digest(self.env_text()))
 
 
+class AnEnrolledProfileGetsWhatIsMissingButNotItsCredentials(Sandbox):
+    """#846 review: the guard protects credentials, not the rest of the install. The write sandbox setting and directory
+    and a missing relay URL are added to an enrolled profile; id, secret and token are never touched. A URL that is
+    already there, even a stale one, is left alone: which relay it should name is the architecture profile's call at
+    enrolment, and guessing it here would be a second way to re-point a working gateway."""
+
+    def drop(self, *keys: str) -> None:
+        kept = [ln for ln in self.env_text().splitlines() if ln.split("=", 1)[0] not in keys]
+        (self.profile / ".env").write_text("\n".join(kept) + "\n")
+
+    def credentials(self) -> tuple[str, ...]:
+        values = self.env_values()
+        return tuple(digest(values[k]) for k in ("GATEWAY_RELAY_ID", "GATEWAY_RELAY_SECRET", "COMPANION_CONTROL_TOKEN"))
+
+    def test_the_write_sandbox_setting_and_directory_are_added_when_missing(self) -> None:
+        self.first_install()
+        self.drop("HERMES_WRITE_SAFE_ROOT")
+        (self.profile / "write-sandbox").rmdir()
+        held = self.credentials()
+        result = self.install(self.arch_derived)
+        self.assertEqual((0, f"ALREADY_PRESENT {NAME}"), (result.returncode, self.last_line(result)), result.stderr)
+        self.assertEqual(str(self.profile / "write-sandbox"), self.env_values()["HERMES_WRITE_SAFE_ROOT"])
+        self.assertTrue((self.profile / "write-sandbox").is_dir())
+        self.assertEqual(held, self.credentials())
+
+    def test_the_directory_is_made_when_only_the_directory_is_missing(self) -> None:
+        self.first_install()
+        (self.profile / "write-sandbox").rmdir()
+        before = self.env_text()
+        self.install(self.arch_derived)
+        self.assertTrue((self.profile / "write-sandbox").is_dir())
+        self.assertEqual(digest(before), digest(self.env_text()))
+
+    def test_a_missing_relay_url_is_added_even_when_the_key_environment_would_be_refused(self) -> None:
+        self.first_install(self.arch_derived)
+        self.drop("GATEWAY_RELAY_URL")
+        held = self.credentials()
+        result = self.install(self.arch_derived, KINERARY_RELAY_GATEWAY_KEY_MODE="shared")   # key_mode_lowered
+        self.assertEqual((0, f"ALREADY_PRESENT {NAME}"), (result.returncode, self.last_line(result)), result.stderr)
+        self.assertEqual("http://127.0.0.1:4312", self.env_values()["GATEWAY_RELAY_URL"])
+        self.assertEqual(held, self.credentials())
+
+    def test_a_missing_url_that_cannot_be_derived_is_skipped_and_said_and_the_install_succeeds(self) -> None:
+        self.first_install()
+        self.drop("GATEWAY_RELAY_URL")
+        held = self.credentials()
+        broken = self.root / "broken.json"
+        broken.write_text("{ not json")
+        result = self.install(broken)
+        self.assertEqual((0, f"ALREADY_PRESENT {NAME}"), (result.returncode, self.last_line(result)), result.stderr)
+        self.assertNotIn("GATEWAY_RELAY_URL", self.env_values())
+        self.assertIn("GATEWAY_RELAY_URL", result.stderr, "a skipped repair says so")
+        self.assertEqual(held, self.credentials())
+
+    def test_a_url_that_is_there_is_left_alone_even_if_it_differs_from_the_architecture_profile(self) -> None:
+        self.first_install()
+        text = self.env_text().replace("GATEWAY_RELAY_URL=http://127.0.0.1:4312", "GATEWAY_RELAY_URL=http://stale.invalid:1")
+        (self.profile / ".env").write_text(text)
+        self.install(self.arch_derived)
+        self.assertEqual(digest(text), digest(self.env_text()))
+
+
+class TheGuardNeverWritesUnsafelyAndNeverFallsThrough(Sandbox):
+    def minus_token(self) -> bytes:
+        lines = [ln for ln in self.env_text().splitlines() if not ln.startswith("COMPANION_CONTROL_TOKEN=")]
+        (self.profile / ".env").write_text("\n".join(lines) + "\n")
+        return (self.profile / ".env").read_bytes()
+
+    def test_a_write_that_fails_is_a_refusal_not_a_re_mint_and_leaves_the_env_file_byte_identical(self) -> None:
+        import os
+        if os.getuid() == 0:
+            self.skipTest("root writes through a read-only directory")
+        self.first_install()
+        before = self.minus_token()
+        self.profile.chmod(0o500)            # no new file can be made beside .env: the atomic write has nowhere to go
+        self.addCleanup(self.profile.chmod, 0o700)
+        result = self.install(self.arch_derived)
+        self.assertNotEqual(0, result.returncode, "an install that could not write must not look like a success")
+        self.assertNotIn("ALREADY_PRESENT", result.stdout)
+        self.assertEqual(digest(before.decode()), digest((self.profile / ".env").read_bytes().decode()))
+        self.assertNotIn("enrolled " + NAME + " with the relay", result.stderr, "fell through to a full re-mint")
+        self.assertQuiet(result)
+
+    def test_a_symlinked_env_file_is_refused_and_nothing_behind_it_is_written(self) -> None:
+        self.first_install()
+        target = self.root / "elsewhere.env"
+        target.write_bytes(self.minus_token())
+        (self.profile / ".env").unlink()
+        (self.profile / ".env").symlink_to(target)
+        before = target.read_bytes()
+        result = self.install(self.arch_derived)
+        self.assertNotEqual(0, result.returncode)
+        self.assertNotIn("ALREADY_PRESENT", result.stdout)
+        self.assertEqual(digest(before.decode()), digest(target.read_bytes().decode()))
+        self.assertTrue((self.profile / ".env").is_symlink())
+
+    def test_a_successful_repair_keeps_mode_600_leaves_no_temp_file_and_changes_only_by_appending(self) -> None:
+        self.first_install()
+        before = self.minus_token()
+        (self.profile / ".env").chmod(0o640)
+        self.install(self.arch_derived)
+        after = (self.profile / ".env").read_bytes()
+        self.assertTrue(after.startswith(before), "existing lines are kept as they were")
+        self.assertEqual(0o600, (self.profile / ".env").stat().st_mode & 0o777)
+        self.assertEqual([".env"], sorted(p.name for p in self.profile.iterdir() if p.name.startswith(".env")))
+
+
+class TheSecretIsReadTheWayHermesReadsIt(Sandbox):
+    """Hermes reads .env with python-dotenv. The token is signed over the secret it reads, not over the raw text after
+    the equals sign: a trailing ` # comment` is not part of the value, an `export ` prefix is a prefix, quotes wrap the
+    value, and a later duplicate wins."""
+    HELD = "held-secret-xyz"
+
+    def enrolled_with(self, body: str) -> str:
+        self.profile.mkdir(parents=True, exist_ok=True)
+        (self.profile / ".env").write_text(body)
+        result = self.install(self.arch_derived)
+        self.assertEqual((0, f"ALREADY_PRESENT {NAME}"), (result.returncode, self.last_line(result)), result.stderr)
+        new = self.env_text()
+        self.assertTrue(new.startswith(body), "the original lines are untouched")
+        self.assertNotIn("enrolled " + NAME + " with the relay", result.stderr, "re-enrolled instead of leaving it")
+        tokens = [ln.split("=", 1)[1] for ln in new.splitlines() if ln.startswith("COMPANION_CONTROL_TOKEN=")]
+        self.assertEqual(1, len(tokens))
+        return tokens[0]
+
+    def test_each_form_signs_the_token_over_the_value_hermes_reads(self) -> None:
+        held = self.HELD
+        cases = {
+            "trailing comment": (f"GATEWAY_RELAY_ID={NAME}\nGATEWAY_RELAY_SECRET={held} # rotated in june\n", held),
+            "tab before comment": (f"GATEWAY_RELAY_ID={NAME}\nGATEWAY_RELAY_SECRET={held}\t# note\n", held),
+            "hash without space is part of the value": (f"GATEWAY_RELAY_ID={NAME}\nGATEWAY_RELAY_SECRET=ab#cd\n", "ab#cd"),
+            "export prefix": (f"export GATEWAY_RELAY_ID={NAME}\nexport GATEWAY_RELAY_SECRET={held}\n", held),
+            "double quotes": (f'GATEWAY_RELAY_ID={NAME}\nGATEWAY_RELAY_SECRET="{held}"\n', held),
+            "single quotes": (f"GATEWAY_RELAY_ID={NAME}\nGATEWAY_RELAY_SECRET='{held}'\n", held),
+            "quotes then comment": (f'GATEWAY_RELAY_ID="{NAME}"\nGATEWAY_RELAY_SECRET="{held}"  # c\n', held),
+            "spaces around equals": (f"GATEWAY_RELAY_ID = {NAME}\nGATEWAY_RELAY_SECRET = {held}\n", held),
+            "duplicates, last wins": (f"GATEWAY_RELAY_ID={NAME}\nGATEWAY_RELAY_SECRET=first-one\n# c\nGATEWAY_RELAY_SECRET={held}\n", held),
+            "a commented-out line is not a binding": (f"#GATEWAY_RELAY_SECRET=nope\nGATEWAY_RELAY_ID={NAME}\nGATEWAY_RELAY_SECRET={held}\n", held),
+        }
+        for label, (body, secret) in cases.items():
+            with self.subTest(case=label):
+                self.assertEqual(token_for(NAME, secret), self.enrolled_with(body))
+
+    def test_a_later_empty_duplicate_means_not_enrolled_as_hermes_would_read_it(self) -> None:
+        body = f"GATEWAY_RELAY_ID={NAME}\nGATEWAY_RELAY_SECRET={self.HELD}\nGATEWAY_RELAY_SECRET=\n"
+        self.profile.mkdir(parents=True)
+        (self.profile / ".env").write_text(body)
+        result = self.install(self.arch_shared)
+        self.assertEqual((0, f"ALREADY_PRESENT {NAME}"), (result.returncode, self.last_line(result)), result.stderr)
+        self.assertEqual(SHARED, self.env_values()["GATEWAY_RELAY_SECRET"])
+
+
 class AProfileThatIsNotEnrolledYetStillEnrols(Sandbox):
     def test_a_fresh_install_mints_once_and_the_control_server_is_in_config_before_the_bridge_runs(self) -> None:
         result = self.install(self.arch_shared)

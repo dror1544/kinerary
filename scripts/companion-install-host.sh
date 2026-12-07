@@ -1217,52 +1217,160 @@ enroll_relay() {
   local env_file="$profile_dir/.env"
 
   # AN ENROLLED PROFILE KEEPS ITS CREDENTIALS (#846). A profile whose .env already names this gateway id and holds a
-  # relay secret is enrolled, and a plain install leaves that secret, the id, the url and any control token exactly as
-  # they are. Everything below derives a key from THIS run's environment (key mode, hook, master): on 2026-12-06 a
-  # rollout whose key mode did not match the relay's overwrote a working Thailand .env that way, and the gateway lost
-  # its relay connection and trip-control answered 401. This is decided first, before the architecture profile, the
-  # key mode or the key hook are looked at: none of them is needed to leave credentials alone, so none of their
-  # refusals applies to a profile that has them. Only what is missing is added: a control token (the `trip-control`
-  # connection refers to it by name) is minted from the secret the .env already holds, never from this run's key.
+  # relay secret is enrolled, and a plain install never changes that id, that secret or a control token it holds.
+  # Everything below derives a key from THIS run's environment (key mode, hook, master): on 2026-12-06 a rollout whose
+  # key mode did not match the relay's overwrote a working Thailand .env that way, and the gateway lost its relay
+  # connection and trip-control answered 401. This is decided first, before the key mode or the key hook are looked
+  # at: none of them is needed to leave credentials alone, so none of their refusals applies to a profile that has
+  # them. What is MISSING is still added, and nothing else is touched:
+  #   - a control token (the `trip-control` connection refers to it by name), signed with the secret the .env already
+  #     holds, never with this run's key;
+  #   - GATEWAY_RELAY_URL, from the architecture profile's relay bind_host and port (no key mode is involved in that).
+  #     A URL that is there is left alone even if it looks stale: which relay it should name is a decision for an
+  #     enrolment, not for a repair. If it cannot be derived the repair is skipped with a line on stderr;
+  #   - HERMES_WRITE_SAFE_ROOT and its write-sandbox directory.
+  # The .env is read the way Hermes reads it (python-dotenv rules: `export `, quotes, a trailing ` # comment`, the
+  # last duplicate wins), so the token is signed over the secret Hermes holds. Changes are appended and written
+  # atomically (a temp file beside it, fsync, rename, mode 600). A .env that is a symlink, or that cannot be read or
+  # written, STOPS the install (exit 2, .env as it was): it is never read as "not enrolled", which would re-mint.
   # The retry of a refused install is not affected: a refusal wrote no secret, so that profile is not enrolled yet.
   # Re-minting is a decision, made on the host and never in a request: KINERARY_RELAY_REENROL set to exactly 1.
-  if [ "${KINERARY_RELAY_REENROL-}" != 1 ] && [ -f "$env_file" ]; then
+  if [ "${KINERARY_RELAY_REENROL-}" != 1 ] && { [ -e "$env_file" ] || [ -L "$env_file" ]; }; then
     local held
-    held="$(/usr/bin/python3 - "$env_file" "$name" <<'PY'
-import base64, hashlib, hmac, sys
-path, gid = sys.argv[1:3]
+    held="$(/usr/bin/python3 - "$env_file" "$name" "$ARCH_PROFILE" "$profile_dir/write-sandbox" <<'PY'
+import base64, codecs, hashlib, hmac, json, os, re, stat, sys, tempfile
+path, gid, arch, sandbox = sys.argv[1:5]
+
+
+def say(text):
+    print("companion-install-host: " + text, file=sys.stderr)
+
+
+def refuse(why):
+    say("%s: its .env %s; nothing was changed and the install stopped" % (gid, why))
+    sys.exit(2)
+
+
+SQ, DQ = chr(39), chr(34)
+BINDING = re.compile(
+    r"(?:export[^\S\r\n]+)?"
+    r"(?:" + SQ + r"(?P<qkey>[^" + SQ + r"]+)" + SQ + r"|(?P<key>[^=\#\s]+))"
+    r"[^\S\r\n]*"
+    r"(?:=[^\S\r\n]*(?:" + SQ + r"(?P<sq>(?:\\" + SQ + r"|[^" + SQ + r"])*)" + SQ
+    + r"|" + DQ + r"(?P<dq>(?:\\" + DQ + r"|[^" + DQ + r"])*)" + DQ
+    + r"|(?![" + SQ + DQ + r"])(?P<raw>[^\r\n]*)))?"
+    r"[^\S\r\n]*(?:\#[^\r\n]*)?(?:\r\n|\n|\r|$)")
+ESC_SQ = "\\\\[\\\\" + SQ + "]"
+ESC_DQ = "\\\\[\\\\" + SQ + DQ + "abfnrtv]"
+SKIP_WS = re.compile(r"\s*")
+SKIP_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)?")
+
+
+def unescape(value, pattern):
+    return re.sub(pattern, lambda m: codecs.decode(m.group(0), "unicode-escape"), value)
+
+
+def parse(text):
+    # The python-dotenv rules, which are the ones Hermes reads this file with. A line that is not a binding is skipped.
+    out, pos = {}, 0
+    while True:
+        pos = SKIP_WS.match(text, pos).end()
+        if pos >= len(text):
+            return out
+        if text[pos] == "#":
+            pos = SKIP_LINE.match(text, pos).end()
+            continue
+        m = BINDING.match(text, pos)
+        if not m:
+            pos = SKIP_LINE.match(text, pos).end()
+            continue
+        pos = m.end()
+        key = m.group("qkey") or m.group("key")
+        if m.group("sq") is not None:
+            out[key] = unescape(m.group("sq"), ESC_SQ)
+        elif m.group("dq") is not None:
+            out[key] = unescape(m.group("dq"), ESC_DQ)
+        elif m.group("raw") is not None:
+            out[key] = re.sub(r"\s+#.*", "", m.group("raw")).rstrip()
+        else:
+            out[key] = None
+
+
 try:
-    with open(path) as fh:
-        lines = fh.read().splitlines()
-except OSError:
+    st = os.lstat(path)
+except FileNotFoundError:
     print("NOT"); sys.exit(0)
-held = {}
-for ln in lines:
-    if "=" in ln and not ln.lstrip().startswith("#"):
-        k, v = ln.split("=", 1)
-        held[k.strip()] = v.strip().strip("\"'")
-secret = held.get("GATEWAY_RELAY_SECRET", "")
+except OSError as exc:
+    refuse("cannot be examined (%s)" % type(exc).__name__)
+if stat.S_ISLNK(st.st_mode):
+    refuse("is a symlink")
+if not stat.S_ISREG(st.st_mode):
+    refuse("is not a regular file")
+try:
+    with open(path, encoding="utf-8", newline="") as fh:
+        text = fh.read()
+    held = parse(text)
+except Exception as exc:
+    refuse("cannot be read (%s)" % type(exc).__name__)
+secret = held.get("GATEWAY_RELAY_SECRET") or ""
 if held.get("GATEWAY_RELAY_ID") != gid or not secret:
     print("NOT"); sys.exit(0)
-if held.get("COMPANION_CONTROL_TOKEN"):
-    print("HELD"); sys.exit(0)
-signed = f"{gid}:0"
-sig = hmac.new(secret.encode(), signed.encode(), hashlib.sha256).hexdigest()
-token = base64.urlsafe_b64encode(f"{signed}:{sig}".encode()).decode().rstrip("=")
-kept = [ln for ln in lines if ln.split("=", 1)[0].strip() != "COMPANION_CONTROL_TOKEN"]
-kept.append(f"COMPANION_CONTROL_TOKEN={token}")
-with open(path, "w") as fh:
-    fh.write("\n".join(kept) + "\n")
-print("TOKEN")
+
+add, added = [], []
+if not held.get("COMPANION_CONTROL_TOKEN"):
+    signed = "%s:0" % gid
+    sig = hmac.new(secret.encode(), signed.encode(), hashlib.sha256).hexdigest()
+    add.append("COMPANION_CONTROL_TOKEN=" + base64.urlsafe_b64encode(("%s:%s" % (signed, sig)).encode()).decode().rstrip("="))
+    added.append("a control token from the secret it holds")
+if not held.get("GATEWAY_RELAY_URL"):
+    url = ""
+    try:
+        relay = json.load(open(arch)).get("relay") or {}
+        host, port = relay.get("bind_host"), relay.get("port")
+        url = "http://%s:%s" % (host, port) if host and port else ""
+    except Exception:
+        url = ""
+    if url:
+        add.append("GATEWAY_RELAY_URL=" + url)
+        added.append("the relay url")
+    else:
+        say("%s: GATEWAY_RELAY_URL is missing and could not be derived from the architecture profile; left as it is" % gid)
+try:
+    os.makedirs(sandbox, exist_ok=True)
+    sandbox_ok = os.path.isdir(sandbox)
+except OSError:
+    sandbox_ok = False
+if not held.get("HERMES_WRITE_SAFE_ROOT"):
+    if sandbox_ok:
+        add.append("HERMES_WRITE_SAFE_ROOT=" + sandbox)
+        added.append("the write sandbox")
+    else:
+        say("%s: HERMES_WRITE_SAFE_ROOT is missing and its directory could not be made; left as it is" % gid)
+
+if add:
+    new = text + ("" if not text or text.endswith("\n") else "\n") + "\n".join(add) + "\n"
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".env.")
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            fh.write(new)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    except Exception as exc:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        refuse("could not be updated (%s)" % type(exc).__name__)
+say("%s already holds its relay credentials; left as they are%s" % (gid, " (added: " + ", ".join(added) + ")" if added else ""))
+print("ENROLLED")
 PY
-    )" || held=NOT
-    case "$held" in
-      HELD|TOKEN)
-        chmod 600 "$env_file"
-        printf 'companion-install-host: %s already holds its relay credentials; left as they are%s\n' "$name" \
-          "$([ "$held" = TOKEN ] && printf ' (a missing control token was added from the secret it holds)')" >&2
-        return 0 ;;
-    esac
+    )" || die "$name: its relay credentials could not be checked or completed; the install stopped with nothing changed (see the line above)"
+    [ "$held" != ENROLLED ] || return 0
   fi
 
   if [ ! -f "$ARCH_PROFILE" ]; then
