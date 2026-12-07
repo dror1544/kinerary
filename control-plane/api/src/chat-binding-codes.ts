@@ -422,6 +422,21 @@ export async function redeemChatBindingCode(db: pg.Pool, input: RedeemInput): Pr
       await rollback();
       return { ok: false, reason: "CONFLICT", spent: false };
     }
+    // A SUSPENDED link (x-whatsapp-identity-link §7): the trip site's organizer marked this very sender "not a member" (or moved or
+    // unassigned it) and the presence row says `ignored`. Replacing the link here would make an ACCOUNT link, which is never suspended,
+    // carrying the traveller the site ruled out (and the organizer role, under an owner's code). So the redemption is refused exactly as
+    // a different traveller's is: rolled back, the code unspent, the same fixed reply. It works again once the site restores the sender
+    // to the same traveller (the link is live), or the organizer Releases the link. No new line, and no role is granted either way.
+    if (earlier) {
+      const suspended = await client.query(
+        "SELECT 1 FROM control_plane.whatsapp_chat_presence WHERE trip_id = $1 AND sender_id = $2 AND state = 'ignored'",
+        [row.trip_id, input.senderId],
+      );
+      if ((suspended.rowCount ?? 0) > 0) {
+        await rollback();
+        return { ok: false, reason: "CONFLICT", spent: false };
+      }
+    }
     const keptUsername = traveller?.username ?? earlier?.participant_username ?? null;
     const keptName = traveller?.displayName ?? (earlier && (!traveller || traveller.username === earlier.participant_username) ? earlier.display_name : null);
     // Any other WhatsApp link of the trip that names the same account, or the same traveller (AC-9). A `me` connection
@@ -563,7 +578,7 @@ export interface WhatsAppPerson { username: string; displayName: string | null; 
  * `secondary_organizer`; anything else, and every link with no account, is `participant`. A sender with no link is nobody.
  *
  * SUSPENDED LINKS. A link this feature made from the group (`group_membership` or `organizer_confirmed`, no account) is NOT honoured
- * while the sender's presence row is `ignored`: the trip site's organizer marked the sender "not a member" there and the control plane
+ * while the sender's presence row is `ignored`: the trip site's organizer marked the sender "not a member" there (or Unassigned it, or moved it to another traveller) and the control plane
  * copied that decision (identity-claim.ts `markSiteIgnored`). The link row stays (Release is the organizer's, and restoring the sender on
  * the site brings the link back); nobody is resolved through it meanwhile, so the gate, the people list and the photo saver treat the
  * sender as nobody. A link with an account (a code redeemed in a private chat) is a different mechanism and is never suspended by this.
