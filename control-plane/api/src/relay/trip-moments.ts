@@ -272,7 +272,7 @@ export class TripMoments implements MomentsPort {
       now: this.now,
       ...(deps.autoRunSaver === false ? { autoRun: false } : {}),
       onOutcome: (job, outcome) => this.recordOutcome(job, outcome),
-      onSaved: (job, outcome) => this.photoSaved(job, outcome.photoId),
+      onSaved: (job, outcome) => this.photoSaved(job, outcome.photoId, outcome.guest),
     });
     this.bursts = new PhotoBursts({
       groupContext: deps.groupContext,
@@ -661,8 +661,10 @@ export class TripMoments implements MomentsPort {
     });
   }
 
-  private async photoSaved(job: SaveJob, photoId: string): Promise<void> {
+  private async photoSaved(job: SaveJob, photoId: string, guest = false): Promise<void> {
     this.held.markSaved(job.chatId, job.messageId, photoId);
+    // A Telegram sender the site could not name: remembered (in memory, the media's hour) so a later "this is who I am" can credit it.
+    if (guest && job.platform !== "whatsapp" && job.sender && /^[0-9]{1,20}$/.test(job.sender)) this.savedIds.noteGuest(job.tripId, job.sender, photoId);
     // Saved, or already there (a duplicate answer carries the existing id): either way this message's photo has that id in the album.
     this.rememberSavedPhoto(job.chatId, job.messageId, job.tripId, photoId);
     const cfg = await this.config(job.tripId);
@@ -815,6 +817,17 @@ export class TripMoments implements MomentsPort {
    */
   savedPhotoId(chatId: string, tripId: string, messageId: string): string | null {
     return this.savedIds.find(chatId, messageId, tripId);
+  }
+
+  /** The guest photos a Telegram sender sent that the relay still remembers (x-telegram-identity-link: re-credit on a claim). */
+  guestPhotosOf(tripId: string, senderId: string): string[] {
+    return this.savedIds.guestPhotosOf(tripId, senderId);
+  }
+
+  /** Drops the cached site settings of a trip, so the next photo reads who the site now knows (a claim just changed that). */
+  dropTripConfig(tripId: string): void {
+    this.cache.delete(tripId);
+    this.refreshing.delete(tripId);
   }
 
   /** Whether this message's photo is waiting for, or in the middle of, its save (the gate's "no id yet, but it is on its way"). */

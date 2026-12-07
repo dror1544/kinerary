@@ -8,12 +8,13 @@
 //
 // A tap on "Open in the plan ›" / "Open booking ›" / a place action opens that place through `onOpen` (App's own openers, so the
 // focus mark and the address are the ones a tap in the page would give). On a phone ChatDock then folds the dock to its small bar.
-import { useMemo, type MouseEvent, type ReactNode } from "react";
+import { Fragment, useMemo, type MouseEvent, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ExternalLink, Phone } from "lucide-react";
 import { getBookings, getConfig, getItinerary, type Booking, type ItineraryItem } from "./api";
 import { AuthenticatedDocumentAction, DayRow } from "./App";
-import { findBooking, findItem, linkOf, resolveAction, type ChatBlock, type ChatData, type ResolvedAction } from "./chat-actions";
+import { findBooking, findItem, linkOf, resolveAction, type ChatBlock, type ChatData, type PlacedSegment, type ResolvedAction } from "./chat-actions";
+import { ChatText, textDirection } from "./chat-text";
 import { hrefFor, type DeepLink } from "./deep-link";
 import { bookingTypeIcon, bookingTypeLabel } from "./item-types";
 import { useNavApp } from "./trip-settings";
@@ -130,9 +131,8 @@ function Pill({ action, onOpen }: { action: ResolvedAction; onOpen?: OpenPlace }
   }
 }
 
-/** The blocks of one companion message: its cards, then its action buttons. Renders nothing for what the viewer's data does not hold. */
-export function ChatBlocks({ blocks, lang, onOpen }: { blocks: ChatBlock[]; lang: Lang; onOpen?: OpenPlace }) {
-  const data = useChatData(lang);
+/** The cards, then the action buttons, of these blocks. Renders nothing for what the viewer's data does not hold. */
+function BlockList({ blocks, data, onOpen }: { blocks: ChatBlock[]; data: ChatData; onOpen?: OpenPlace }) {
   const cards: ReactNode[] = [];
   const pills: ReactNode[] = [];
   blocks.forEach((block, index) => {
@@ -145,7 +145,7 @@ export function ChatBlocks({ blocks, lang, onOpen }: { blocks: ChatBlock[]; lang
       if (item) cards.push(<ItemCard key={key} item={item} data={data} onOpen={onOpen} />);
     } else if (block.type === "booking") {
       const booking = findBooking(data, block.id);
-      if (booking) cards.push(<BookingCard key={key} booking={booking} lang={lang} onOpen={onOpen} />);
+      if (booking) cards.push(<BookingCard key={key} booking={booking} lang={data.lang} onOpen={onOpen} />);
     } else if (block.type === "day") {
       if (data.days.some((day) => day.date === block.id) || data.items.some((item) => item.date === block.id)) {
         cards.push(<DayCardBlock key={key} date={block.id} data={data} onOpen={onOpen} />);
@@ -158,5 +158,31 @@ export function ChatBlocks({ blocks, lang, onOpen }: { blocks: ChatBlock[]; lang
       {cards}
       {pills.length ? <ul className="chat-acts">{pills}</ul> : null}
     </div>
+  );
+}
+
+/** The blocks of one companion message: its cards, then its action buttons. Renders nothing for what the viewer's data does not hold. */
+export function ChatBlocks({ blocks, lang, onOpen }: { blocks: ChatBlock[]; lang: Lang; onOpen?: OpenPlace }) {
+  const data = useChatData(lang);
+  return <BlockList blocks={blocks} data={data} onOpen={onOpen} />;
+}
+
+/**
+ * A message that recommends several places (`placeBlocks` cut it): each stretch of text, then the cards and buttons that belong to
+ * it, all inside the one bubble the caller draws. The text is still drawn by ChatText, as text; one direction for every paragraph.
+ */
+export function PlacedBlocks({ text, segments, tail, lang, onOpen }: { text: string; segments: PlacedSegment[]; tail: ChatBlock[]; lang: Lang; onOpen?: OpenPlace }) {
+  const data = useChatData(lang);
+  const dir = textDirection(text);
+  return (
+    <>
+      {segments.map((segment, index) => (
+        <Fragment key={index}>
+          {segment.text ? <ChatText text={segment.text} lang={lang} dir={dir} /> : null}
+          {segment.blocks.length ? <BlockList blocks={segment.blocks} data={data} onOpen={onOpen} /> : null}
+        </Fragment>
+      ))}
+      {tail.length ? <BlockList blocks={tail} data={data} onOpen={onOpen} /> : null}
+    </>
   );
 }

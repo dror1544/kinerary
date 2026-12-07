@@ -4,8 +4,11 @@
  *
  *   - ONE ROW PER GROUP, then ONE final row whose first column is `TOTAL`: the grand total of the whole range, which equals the sum of
  *     the rows above it (AC-4) and is the same whichever slice was exported. A sum over the group rows alone gives the same number.
- *   - COST IS EMPTY, NEVER 0, for a group none of whose calls could be priced, exactly as the page says "unknown"; `unpriced_calls` says
- *     how many calls a group's cost leaves out. A call with no trip, user or model is its own row, labelled `(unattributed)`.
+ *   - COST IS EMPTY, NEVER 0, for a group none of whose calls has a cost, exactly as the page says "unknown"; `unpriced_calls` says
+ *     how many (unknown) calls a group's cost leaves out. `cost_source` says where the cost comes from: `reported` (the providers' own
+ *     figures), `estimated` (an estimate, not a billed figure), `computed` (the owner's price table, for a provider that reports none) or
+ *     `mixed`; `reported_calls`, `estimated_calls` and `computed_calls` count the calls behind each, and with `unpriced_calls` they add
+ *     up to `calls`. A call with no trip, user or model is its own row, labelled `(unattributed)`.
  *   - NOTHING IS TRUNCATED. The page cuts a long slice at its `limit`; a file that quietly did the same would be a total that does not
  *     add up. The route asks for up to `USAGE_CSV_MAX_GROUPS` groups and refuses (413) rather than hand back fewer.
  *   - SPREADSHEET INJECTION. A trip's slug and a person's display name are text somebody typed. A cell that starts with `=`, `+`, `-`,
@@ -28,11 +31,15 @@ export function csvCell(value: string | number | null | undefined): string {
 }
 
 const COLUMNS = [
-  "label", "calls", "ok_calls", "fallback_calls", "input_tokens", "output_tokens", "total_tokens", "no_token_calls", "cost_usd", "unpriced_calls",
+  "label", "calls", "ok_calls", "fallback_calls", "input_tokens", "output_tokens", "total_tokens", "no_token_calls", "cost_usd", "cost_source",
+  "reported_calls", "estimated_calls", "computed_calls", "unpriced_calls",
 ] as const;
 
 function measureCells(m: UsageMeasures): Array<string | number | null> {
-  return [m.calls, m.okCalls, m.fallbackCalls, m.inputTokens, m.outputTokens, m.totalTokens, m.noTokenCalls, m.costUsd, m.unpricedCalls];
+  return [
+    m.calls, m.okCalls, m.fallbackCalls, m.inputTokens, m.outputTokens, m.totalTokens, m.noTokenCalls, m.costUsd, m.costSource,
+    m.reportedCalls, m.estimatedCalls, m.computedCalls, m.unpricedCalls,
+  ];
 }
 
 function groupCells(by: UsageGroup, row: UsageRow): Array<string | number | null> {

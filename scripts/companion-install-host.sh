@@ -124,7 +124,8 @@ if kind == "companion_usage_read":
     since = d.get("since_epoch")
     if (not isinstance(names, list) or not 1 <= len(names) <= 200 or len(set(map(str, names))) != len(names)
             or not all(isinstance(n, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{1,62}", n) for n in names)
-            or type(since) is not int or not 0 <= since <= 4102444800):
+            or type(since) is not int or not 0 <= since <= 4102444800
+            or d.get("schema_version", 1) not in (1, 2) or type(d.get("schema_version", 1)) is not int):
         print("refusing an unsafe usage read request", file=sys.stderr); raise SystemExit(2)
     print(f"{kind}\t\t\t"); raise SystemExit(0)
 if kind in ("companion_gateway_status", "companion_gateway_backfill"):
@@ -505,8 +506,22 @@ fi
 # counter or time that is not a plain bounded number, and a Hermes whose table lacks any column asked for are each REFUSED OUT LOUD (`PROFILE <name> refused|unsupported`), never read as zero.
 #
 # Answer: one `PROFILE <name> <ok|absent|refused|unsupported|unreadable>` per name asked, then `USAGE <name> <series> <last_seen>
-# <calls> <input> <output> <cache_read> <cache_write> <provider|-> <model|->` lines (only for a profile that said ok), then
-# `USAGE_END <number of USAGE lines>`.
+# <calls> <input> <output> <cache_read> <cache_write> <provider|-> <model|-> [<actual|-> <estimated|->]` lines (only for a profile
+# that said ok), then `USAGE_END <number of USAGE lines>`.
+#
+# THE COST (owner dashboard slice S2c). Only when the request says `schema_version: 2` (a worker from before S2c asks with 1 and gets
+# the line it always did), each line ends with two more words: the cumulative cost Hermes has booked for the series as a whole number
+# of MILLIONTHS of a dollar, `actual` (what a provider billed) and `estimated` (Hermes's own estimate from a price snapshot), each `-`
+# when there is nothing to say. The four columns it takes them from (`estimated_cost_usd`, `actual_cost_usd`, `cost_status`,
+# `billing_mode`) are read like the counters, with these rules, each seen in a real Hermes database:
+#   - Hermes writes 0 where it worked nothing out (both cost columns are NOT NULL DEFAULT 0), so 0 is `-`, never a free call;
+#   - a series whose `billing_mode` begins with `subscription`, or whose `cost_status` is `included`, is paid by a flat subscription:
+#     `-` for both, whatever estimate Hermes kept (an estimate there is what the calls WOULD cost, not what was spent);
+#   - `actual` is sent only when `cost_status` is `actual`; `estimated` only when it is `estimated` or `actual`; any other status
+#     (`unknown`, empty, NULL) is `-`. Hermes overwrites `cost_status` with the LATEST write's, so it describes the last call, not the series;
+#   - a figure that is not a plain finite number from 0 up to one million dollars, or a status or mode that is not text, refuses the
+#     profile (`unsupported`) exactly as a bad counter does; a Hermes whose table lacks one of the four columns still answers, with `-` `-`.
+# The status and the mode are compared here and never sent: the answer carries only integers and the closed word `-`.
 write_usage_probe() {
   cat > "$WORK/usage_probe.py" <<'PYUSAGE'
 import hashlib, json, math, os, re, sqlite3, stat, sys, urllib.parse
@@ -516,11 +531,14 @@ PROVIDER = re.compile(r"[a-z0-9][a-z0-9_.-]{0,39}")
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,99}")
 COLUMNS = ("session_id", "model", "billing_provider", "task", "api_call_count", "input_tokens", "output_tokens",
            "cache_read_tokens", "cache_write_tokens", "last_seen")
+COST_COLUMNS = ("estimated_cost_usd", "actual_cost_usd", "cost_status", "billing_mode")
 MAX_ROWS = 5000
 MARKER = "kinerary-managed"
 # At most 15 digits, the same bound the worker's parser holds: a counter past it is not a counter, and the profile is `unsupported`.
 COUNTER_LIMIT = 10 ** 15
 LAST_SEEN_LIMIT = 4102444800
+# A cost is whole millionths of a dollar below this many dollars: at most 12 digits, the bound the worker's parser holds.
+COST_LIMIT_USD = 1_000_000
 
 
 def counter(value):
@@ -533,7 +551,32 @@ def moment(value):
     return type(value) in (int, float) and math.isfinite(value) and 0 <= value < LAST_SEEN_LIMIT
 
 
-def fetch(db, since):
+def micros(value):
+    """None when there is no figure (NULL, or 0: what Hermes writes where it worked nothing out); False when it is not a cost at all."""
+    if value is None:
+        return None
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or value >= COST_LIMIT_USD:
+        return False
+    whole = int(round(value * 1_000_000))
+    if whole >= COST_LIMIT_USD * 1_000_000:
+        return False
+    return whole if whole > 0 else None
+
+
+def cost_words(estimated, actual, status, mode):
+    """(actual, estimated) as the two words sent, or None when a value is not what its column holds (the profile is then unsupported)."""
+    figures = (micros(actual), micros(estimated))
+    if False in figures or not all(v is None or isinstance(v, str) for v in (status, mode)):
+        return None
+    actual_m, estimated_m = figures
+    status = (status or "").strip().lower()
+    if (mode or "").strip().lower().startswith("subscription") or status == "included":
+        return "-", "-"
+    return (str(actual_m) if actual_m is not None and status == "actual" else "-",
+            str(estimated_m) if estimated_m is not None and status in ("estimated", "actual") else "-")
+
+
+def fetch(db, since, with_cost):
     busy = False
     """The rows, read read-only. A database last closed cleanly in WAL mode has no -shm or -wal file, and a read-only connection
     cannot create them, so the first open fails: then it is opened `immutable=1` (nothing is written, no lock is taken), which is
@@ -552,21 +595,23 @@ def fetch(db, since):
                 # A TABLE, not a view: a view named like it could select a message's text into the model column.
                 kind = conn.execute("SELECT type FROM sqlite_master WHERE name = ?", ("session_model_usage",)).fetchone()
                 if kind is None or kind[0] != "table":
-                    return "unsupported", []
+                    return "unsupported", [], False
                 present = {row[1] for row in conn.execute("PRAGMA table_info(session_model_usage)")}
                 if not set(COLUMNS) <= present:
-                    return "unsupported", []
+                    return "unsupported", [], False
+                # The cost columns are optional: a Hermes without them still reports its counters, with the cost words `-`.
+                costed = with_cost and set(COST_COLUMNS) <= present
                 return "ok", conn.execute(
-                    "SELECT " + ", ".join(COLUMNS) + " FROM session_model_usage WHERE last_seen >= ? ORDER BY session_id, model LIMIT ?",
-                    (since, MAX_ROWS + 1)).fetchall()
+                    "SELECT " + ", ".join(COLUMNS + (COST_COLUMNS if costed else ())) + " FROM session_model_usage WHERE last_seen >= ? ORDER BY session_id, model LIMIT ?",
+                    (since, MAX_ROWS + 1)).fetchall(), costed
             finally:
                 conn.close()
         except sqlite3.Error as error:
             busy = busy or "locked" in str(error).lower() or "busy" in str(error).lower()
-    return "unreadable", []
+    return "unreadable", [], False
 
 
-def read_profile(base, name, since):
+def read_profile(base, name, since, with_cost):
     """(status, rows). Never raises for a profile's own state."""
     path = os.path.join(base, name)
     try:
@@ -589,20 +634,26 @@ def read_profile(base, name, since):
         return "absent", []
     if not stat.S_ISREG(dst.st_mode):
         return "refused", []
-    status, fetched = fetch(db, since)
+    status, fetched, costed = fetch(db, since, with_cost)
     if status != "ok":
         return status, []
     if len(fetched) > MAX_ROWS:
         return "unsupported", []
     rows = []
-    for session_id, model, provider, task, calls, i, o, cr, cw, seen in fetched:
+    for row in fetched:
+        session_id, model, provider, task, calls, i, o, cr, cw, seen = row[:10]
         if not (isinstance(session_id, str) and isinstance(model, str) and isinstance(provider, str) and isinstance(task, str)
                 and all(counter(v) for v in (calls, i, o, cr, cw)) and moment(seen)):
             return "unsupported", []
+        words = ()
+        if with_cost:
+            words = cost_words(*row[10:14]) if costed else ("-", "-")
+            if words is None:
+                return "unsupported", []
         series = hashlib.sha256("\x1f".join([name, session_id, model, provider, task]).encode()).hexdigest()[:32]
         shown_provider = provider.lower() if PROVIDER.fullmatch(provider.lower()) else "-"
         shown_model = model if MODEL.fullmatch(model) else "-"
-        rows.append((series, int(seen), calls, i, o, cr, cw, shown_provider, shown_model))
+        rows.append((series, int(seen), calls, i, o, cr, cw, shown_provider, shown_model) + tuple(words))
     return "ok", rows
 
 
@@ -610,6 +661,7 @@ request = json.load(open(sys.argv[1]))
 base, deny = sys.argv[2], sys.argv[3]
 names = request.get("profiles")
 since = request.get("since_epoch")
+with_cost = request.get("schema_version") == 2
 if (not isinstance(names, list) or not names or not all(isinstance(n, str) and NAME.fullmatch(n) for n in names)
         or type(since) is not int):
     print("companion-install-host: refusing an unsafe usage read request", file=sys.stderr)
@@ -619,7 +671,7 @@ for name in names:
     if (" " + name + " ") in deny:
         print(f"PROFILE {name} refused")
         continue
-    status, rows = read_profile(base, name, since)
+    status, rows = read_profile(base, name, since, with_cost)
     print(f"PROFILE {name} {status}")
     usage.extend((name,) + row for row in rows)
 for row in usage:
@@ -788,6 +840,10 @@ find_yaml_python() {
 # merge is deliberate here rather than blind: any subtree still holding a
 # placeholder is DROPPED, never written. A missing key is a capability the
 # companion does not have yet; a placeholder key is one it thinks it has.
+#
+# Existing config wins at the top level, with one exception: `mcp_servers` is merged per server, so a profile that
+# predates a server the overlay carries (`trip-control`) gets it, and a server the profile already has is never
+# changed. A server is dropped for a placeholder on its own, not together with the servers beside it.
 merge_overlay() {
   local name="$1"
   local home="$HOME/.hermes/profiles/$name"
@@ -804,7 +860,7 @@ merge_overlay() {
   }
 
   "$py" -I - "$overlay" "$config" <<'PYMERGE'
-import sys, yaml
+import copy, sys, yaml
 overlay_path, config_path = sys.argv[1], sys.argv[2]
 PLACEHOLDER = "SET_VIA_SECURE_CONFIG"
 
@@ -829,7 +885,15 @@ def strip(node):
         return [strip(v) for v in node if not has_placeholder(v)]
     return node
 
-overlay = strip(yaml.safe_load(open(overlay_path)) or {}) or {}
+overlay = yaml.safe_load(open(overlay_path)) or {}
+# mcp_servers is judged one server at a time. Stripping the whole subtree would drop the entire block as soon as one
+# server in it (the trip-site one, whose url is a placeholder until the bridge sets it) carries a placeholder, and
+# every server beside it with it: a companion would never get trip-control from the overlay.
+if isinstance(overlay.get("mcp_servers"), dict):
+    overlay["mcp_servers"] = {n: s for n, s in overlay["mcp_servers"].items() if not has_placeholder(s)}
+    if not overlay["mcp_servers"]:
+        del overlay["mcp_servers"]
+overlay = strip(overlay) or {}
 try:
     existing = yaml.safe_load(open(config_path)) or {}
 except FileNotFoundError:
@@ -839,8 +903,31 @@ except FileNotFoundError:
 # choice someone already made in the target profile.
 merged = dict(overlay)
 merged.update(existing)
+
+# The one block merged below the top level: mcp_servers, per server. A server the overlay carries and the profile
+# lacks is added (a copy: no overlay object is shared into the output); a server the profile already has is never
+# changed, whatever the overlay says about it. A null block (every entry commented out) counts as empty. A block that
+# is neither null nor a mapping is left exactly as it is and reported, not guessed at. A server a person removed on
+# purpose is added again: there is no opt-out, the overlay is what every companion is meant to have.
+added = []
+overlay_servers = overlay.get("mcp_servers")
+if overlay_servers:
+    own = existing.get("mcp_servers")
+    if own is None:
+        added = list(overlay_servers)
+        merged["mcp_servers"] = copy.deepcopy(overlay_servers)
+    elif isinstance(own, dict):
+        added = [n for n in overlay_servers if n not in own]
+        if added:
+            merged["mcp_servers"] = dict(own)
+            for n in added:
+                merged["mcp_servers"][n] = copy.deepcopy(overlay_servers[n])
+    else:
+        print(f"companion-install-host: mcp_servers in {config_path} is not a mapping; left as it is, so the overlay servers were not added", file=sys.stderr)
 with open(config_path, "w") as fh:
     yaml.safe_dump(merged, fh, sort_keys=False, allow_unicode=True)
+if added:
+    print("added mcp_servers: " + ", ".join(str(n) for n in added), file=sys.stderr)
 print(f"merged overlay -> {config_path} (model={merged.get('model', {}).get('default', 'NONE')})", file=sys.stderr)
 PYMERGE
 }
@@ -1111,6 +1198,8 @@ ARCH_PROFILE="${KINERARY_ARCHITECTURE_PROFILE:-$REPO_ROOT/control-plane/deployme
 #       line and exit 3 (finish_install, at the bottom) instead of INSTALLED / ALREADY_PRESENT. The
 #       rest of the install still ran (marker, plugins, gateway), so a retry that finds the cause fixed
 #       takes the ALREADY_PRESENT path, enrols, and ends 0. The worker reads the token, never the prose.
+#       A refusal writes no secret, which is why the retry still enrols: a profile that already holds one is
+#       enrolled and is left alone (#846, the first block in the function).
 #
 # enroll_relay itself still returns 0 in every case: under `set -e` a return here would stop the install
 # before mark_managed, and the retry (ALREADY_PRESENT) never marks.
@@ -1126,6 +1215,173 @@ enroll_relay() {
   relay_not_configured() { printf 'companion-install-host: RELAY UNENROLLED %s: %s\n' "$1" "$2" >&2; }
   local profile_dir="$HOME/.hermes/profiles/$name"
   local env_file="$profile_dir/.env"
+
+  # AN ENROLLED PROFILE KEEPS ITS CREDENTIALS (#846). A profile whose .env already names this gateway id and holds a
+  # relay secret is enrolled, and a plain install never changes that id, that secret or a control token it holds.
+  # Everything below derives a key from THIS run's environment (key mode, hook, master): on 2026-12-06 a rollout whose
+  # key mode did not match the relay's overwrote a working Thailand .env that way, and the gateway lost its relay
+  # connection and trip-control answered 401. This is decided first, before the key mode or the key hook are looked
+  # at: none of them is needed to leave credentials alone, so none of their refusals applies to a profile that has
+  # them. What is MISSING is still added, and nothing else is touched:
+  #   - a control token (the `trip-control` connection refers to it by name), signed with the secret the .env already
+  #     holds, never with this run's key;
+  #   - GATEWAY_RELAY_URL, from the architecture profile's relay bind_host and port (no key mode is involved in that).
+  #     A URL that is there is left alone even if it looks stale: which relay it should name is a decision for an
+  #     enrolment, not for a repair. If it cannot be derived the repair is skipped with a line on stderr;
+  #   - HERMES_WRITE_SAFE_ROOT and its write-sandbox directory.
+  # The .env is read with python-dotenv rules, which is what Hermes loads it with (`export `, quotes, a trailing
+  # ` # comment`, the last duplicate wins, a leading BOM ignored), so the token is signed over the secret Hermes holds.
+  # NOT reproduced, and a known follow-up: `${VAR}` expansion inside a value, and python-dotenv's latin-1 fallback
+  # (a file that is not UTF-8 stops the install, below). Changes are appended (a BOM and every byte already there are
+  # kept) and written atomically (a temp file beside it, fsync, rename, mode 600). Whether there is a .env at all is
+  # this block's own lstat to decide, not a shell test that reads "cannot look" as "absent": a .env that is a symlink,
+  # or that cannot be examined, read or written, STOPS the install (exit 2, .env as it was, no key fetched). It is
+  # never read as "not enrolled", which would re-mint.
+  # The retry of a refused install is not affected: a refusal wrote no secret, so that profile is not enrolled yet.
+  # Re-minting is a decision, made on the host and never in a request: KINERARY_RELAY_REENROL set to exactly 1.
+  if [ "${KINERARY_RELAY_REENROL-}" != 1 ]; then
+    local held
+    held="$(/usr/bin/python3 - "$env_file" "$name" "$ARCH_PROFILE" "$profile_dir/write-sandbox" <<'PY'
+import base64, codecs, hashlib, hmac, json, os, re, stat, sys, tempfile
+path, gid, arch, sandbox = sys.argv[1:5]
+
+
+def say(text):
+    print("companion-install-host: " + text, file=sys.stderr)
+
+
+def refuse(why):
+    say("%s: its .env %s; nothing was changed and the install stopped" % (gid, why))
+    sys.exit(2)
+
+
+SQ, DQ = chr(39), chr(34)
+BINDING = re.compile(
+    r"(?:export[^\S\r\n]+)?"
+    r"(?:" + SQ + r"(?P<qkey>[^" + SQ + r"]+)" + SQ + r"|(?P<key>[^=\#\s]+))"
+    r"[^\S\r\n]*"
+    r"(?:=[^\S\r\n]*(?:" + SQ + r"(?P<sq>(?:\\" + SQ + r"|[^" + SQ + r"])*)" + SQ
+    + r"|" + DQ + r"(?P<dq>(?:\\" + DQ + r"|[^" + DQ + r"])*)" + DQ
+    + r"|(?![" + SQ + DQ + r"])(?P<raw>[^\r\n]*)))?"
+    r"[^\S\r\n]*(?:\#[^\r\n]*)?(?:\r\n|\n|\r|$)")
+ESC_SQ = "\\\\[\\\\" + SQ + "]"
+ESC_DQ = "\\\\[\\\\" + SQ + DQ + "abfnrtv]"
+SKIP_WS = re.compile(r"\s*")
+SKIP_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)?")
+
+
+def unescape(value, pattern):
+    return re.sub(pattern, lambda m: codecs.decode(m.group(0), "unicode-escape"), value)
+
+
+def parse(text):
+    # The python-dotenv rules (Hermes loads this file with python-dotenv). A line that is not a binding is skipped.
+    out, pos = {}, 0
+    while True:
+        pos = SKIP_WS.match(text, pos).end()
+        if pos >= len(text):
+            return out
+        if text[pos] == "#":
+            pos = SKIP_LINE.match(text, pos).end()
+            continue
+        m = BINDING.match(text, pos)
+        if not m:
+            pos = SKIP_LINE.match(text, pos).end()
+            continue
+        pos = m.end()
+        key = m.group("qkey") or m.group("key")
+        if m.group("sq") is not None:
+            out[key] = unescape(m.group("sq"), ESC_SQ)
+        elif m.group("dq") is not None:
+            out[key] = unescape(m.group("dq"), ESC_DQ)
+        elif m.group("raw") is not None:
+            out[key] = re.sub(r"\s+#.*", "", m.group("raw")).rstrip()
+        else:
+            out[key] = None
+
+
+try:
+    st = os.lstat(path)
+except FileNotFoundError:
+    print("NOT"); sys.exit(0)
+except OSError as exc:
+    refuse("cannot be examined (%s)" % type(exc).__name__)
+if stat.S_ISLNK(st.st_mode):
+    refuse("is a symlink")
+if not stat.S_ISREG(st.st_mode):
+    refuse("is not a regular file")
+try:
+    with open(path, encoding="utf-8", newline="") as fh:
+        text = fh.read()
+    # A leading BOM is not part of the first key (python-dotenv drops it), and stays in the file as it is.
+    held = parse(text[1:] if text.startswith(chr(0xFEFF)) else text)
+except Exception as exc:
+    refuse("cannot be read (%s)" % type(exc).__name__)
+secret = held.get("GATEWAY_RELAY_SECRET") or ""
+if held.get("GATEWAY_RELAY_ID") != gid or not secret:
+    print("NOT"); sys.exit(0)
+
+add, added = [], []
+if not held.get("COMPANION_CONTROL_TOKEN"):
+    signed = "%s:0" % gid
+    sig = hmac.new(secret.encode(), signed.encode(), hashlib.sha256).hexdigest()
+    add.append("COMPANION_CONTROL_TOKEN=" + base64.urlsafe_b64encode(("%s:%s" % (signed, sig)).encode()).decode().rstrip("="))
+    added.append("a control token from the secret it holds")
+if not held.get("GATEWAY_RELAY_URL"):
+    url = ""
+    try:
+        relay = json.load(open(arch)).get("relay") or {}
+        host, port = relay.get("bind_host"), relay.get("port")
+        # Whatever is derived here becomes a LINE of .env, and the last line of a key wins: a host with a newline in
+        # it would write a secret of its own. Only a plain host (letters, digits, dot, colon, brackets, dash,
+        # underscore) and a real port number make a url; anything else is not derived.
+        if (isinstance(host, str) and re.fullmatch(r"[A-Za-z0-9._:\[\]-]{1,253}", host)
+                and type(port) is int and 1 <= port <= 65535):
+            url = "http://%s:%d" % (host, port)
+    except Exception:
+        url = ""
+    if url:
+        add.append("GATEWAY_RELAY_URL=" + url)
+        added.append("the relay url")
+    else:
+        say("%s: GATEWAY_RELAY_URL is missing and could not be derived from the architecture profile; left as it is" % gid)
+try:
+    os.makedirs(sandbox, exist_ok=True)
+    sandbox_ok = os.path.isdir(sandbox)
+except OSError:
+    sandbox_ok = False
+if not held.get("HERMES_WRITE_SAFE_ROOT"):
+    if sandbox_ok:
+        add.append("HERMES_WRITE_SAFE_ROOT=" + sandbox)
+        added.append("the write sandbox")
+    else:
+        say("%s: HERMES_WRITE_SAFE_ROOT is missing and its directory could not be made; left as it is" % gid)
+
+if add:
+    new = text + ("" if not text or text.endswith("\n") else "\n") + "\n".join(add) + "\n"
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".env.")
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            fh.write(new)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    except Exception as exc:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        refuse("could not be updated (%s)" % type(exc).__name__)
+say("%s already holds its relay credentials; left as they are%s" % (gid, " (added: " + ", ".join(added) + ")" if added else ""))
+print("ENROLLED")
+PY
+    )" || die "$name: its relay credentials could not be checked or completed; the install stopped with nothing changed (see the line above)"
+    [ "$held" != ENROLLED ] || return 0
+  fi
 
   if [ ! -f "$ARCH_PROFILE" ]; then
     relay_not_configured "$name" "no architecture profile at $ARCH_PROFILE (it would answer as the interviewer)"
@@ -1410,15 +1666,15 @@ PY
   local sandbox_dir="$profile_dir/write-sandbox"
   mkdir -p "$sandbox_dir"
 
-  # Rewritten in place, not appended: this runs again on every retry, and three
-  # copies of GATEWAY_RELAY_ID with different values is a worse state than none.
+  # Rewritten in place, not appended: this runs again on a retry of a refused install, or on a deliberate
+  # KINERARY_RELAY_REENROL=1, and three copies of GATEWAY_RELAY_ID with different values is a worse state than none.
   umask 077
   touch "$env_file"
   local write_mode="$key_mode"
   [ "$prederived" != 1 ] || write_mode=prederived
-  /usr/bin/python3 - "$env_file" "$relay_url" "$name" "$secret_file" "$sandbox_dir" "$write_mode" <<'PY'
-import base64, hashlib, hmac, sys
-env_path, url, gid, secret_file, sandbox_dir, key_mode = sys.argv[1:7]
+  /usr/bin/python3 - "$env_file" "$relay_url" "$name" "$secret_file" "$sandbox_dir" "$write_mode" "$ARCH_PROFILE" <<'PY'
+import base64, hashlib, hmac, json, os, sys
+env_path, url, gid, secret_file, sandbox_dir, key_mode, arch_path = sys.argv[1:8]
 with open(secret_file) as fh:
     # `shared`: the shared secret. `both`/`derived`: the DERIVATION master
     # (relay.gateway_key_master_refs[0]), chosen by the caller above.
@@ -1447,6 +1703,32 @@ def derive_gateway_key(master_key, gateway_id):
 # `prederived`: the key a deployment hook printed (already validated by the caller
 # as 64 lowercase hex), used as it is. It is NOT derived again.
 secret = master if key_mode in ("shared", "prederived") else derive_gateway_key(master, gid)
+
+# AN ENROLLED PROFILE KEEPS ITS KEY. A plain install request on a profile that already holds a relay secret is a repair, not a
+# rotation (scripts/relay-rekey.py rotates). Re-deriving here from whatever this host's architecture profile says wrote a key the
+# running relay did not accept: on 2026-12-06 the VM's installer profile carried no key mode, so it wrote the SHARED secret over a
+# derived key and the gateway lost the relay until the old .env was restored. The one value that is always replaced is the
+# master itself (a profile that holds the shared secret or the derivation master is the leak this function exists to remove).
+existing_secret = ""
+try:
+    with open(env_path) as fh:
+        for ln in fh.read().splitlines():
+            if ln.split("=", 1)[0].strip() == "GATEWAY_RELAY_SECRET":
+                existing_secret = ln.split("=", 1)[1].strip()
+except OSError:
+    pass
+shared_values = set()
+try:
+    for ref in (json.load(open(arch_path)).get("relay") or {}).get("gateway_secret_refs") or []:
+        if isinstance(ref, str) and ref.startswith("file://"):
+            shared_values.add(open(ref[len("file://"):]).read().strip())
+        elif isinstance(ref, str) and ref.startswith("env://"):
+            shared_values.add((os.environ.get(ref[len("env://"):]) or "").strip())
+except (OSError, ValueError):
+    pass
+if existing_secret and existing_secret != master and existing_secret not in shared_values and existing_secret != secret:
+    secret = existing_secret
+    print("kept this profile's existing relay key (a plain install does not rotate it)", file=sys.stderr)
 
 
 def control_token(gateway_id, key):

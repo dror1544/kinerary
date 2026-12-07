@@ -9,7 +9,9 @@
  * serve it now) and `describeFallback(task)` for a call whose result says `usedFallback`, because `describe` always names the primary
  * and would price every fallback call at the wrong model.
  *
- * WHAT IS RECORDED: counts, closed words, ids, a timestamp. NEVER the prompt, the answer, an attachment, or a failure's `detail` (a
+ * WHAT IS RECORDED: counts, closed words, ids, a timestamp, and the cost the PROVIDER reported on the call (OpenRouter's `usage.cost` as
+ * `reported`; the Claude CLI's `total_cost_usd`, an API-price equivalent, as `estimated`) with its source, `reported_cost_usd` / `cost_source`: bounded, never worked out here, NULL for a runner
+ * that reports none (the Codex CLI). The owner's page reads it before the price table (owner-usage-queries.ts). NEVER the prompt, the answer, an attachment, or a failure's `detail` (a
  * BAD_OUTPUT detail is the model's own text). The outcome is the runner's failure REASON, a closed word.
  *
  * RECORDING NEVER CHANGES A CALL. The write is started after the result is in hand and is not awaited (the group judge answers inside
@@ -40,6 +42,7 @@ export const USAGE_LEDGER_SETTING = "USAGE_LEDGER_ENABLED";
 export const UNWIRED_SOURCES = [
   "hermes one-shot calls carry no token counts (their cost reads as unknown)",
   "companion sessions are recorded by the worker's usage sweep, not by this process",
+  "the interview service's calls are reported without the cost a provider gave (priced from the price table, or unknown)",
 ] as const;
 
 /** The ledger's `service` for a runner task. A task nobody mapped is recorded as `other` (never the free text of its name). */
@@ -92,6 +95,29 @@ export interface UsageEvent {
   sourceKey?: string | null;
   /** How many model calls this row stands for: 1 (the default) for a call recorded as it happened, more for a row that sums a companion's turns. */
   calls?: number | null;
+  /**
+   * What the provider SAID this call (or, for a companion row, these calls) cost, in dollars: the owner's page reads it before the price
+   * table. Absent or invalid is NULL, never 0 (a reported 0 is a real 0). It is stored only together with `costSource`.
+   */
+  reportedCostUsd?: number | null;
+  costSource?: CostSource | null;
+}
+
+/**
+ * `reported`: the provider said so on the call, as money charged. `estimated`: a figure that is not money a provider billed (a
+ * companion Hermes's own estimate, or the Claude CLI's "what this would cost at API prices"). A third value, `deferred`, is written only
+ * by the worker's companion sweep (a row whose cost the next reading books) and is never a figure: see the migration.
+ */
+export const COST_SOURCES = ["reported", "estimated"] as const;
+export type CostSource = (typeof COST_SOURCES)[number];
+/** No single call or row reports more than this (the column's CHECK holds the same bound): a figure beyond it is not a cost, so it is dropped to NULL, not clamped. */
+export const MAX_REPORTED_COST_USD = 1_000_000;
+
+/** The pair the ledger stores: both set or both NULL. A figure that is not a finite number in range, or has no known source, is NULL. */
+export function reportedCostPair(cost: unknown, source: unknown): { cost: string | null; source: CostSource | null } {
+  if (typeof cost !== "number" || !Number.isFinite(cost) || cost < 0 || cost > MAX_REPORTED_COST_USD) return { cost: null, source: null };
+  if (typeof source !== "string" || !(COST_SOURCES as readonly string[]).includes(source)) return { cost: null, source: null };
+  return { cost: cost.toFixed(8), source: source as CostSource };
 }
 
 const count = (value: unknown): number | null =>
@@ -115,9 +141,10 @@ type LedgerDb = Pick<pg.Pool, "query"> & Partial<Pick<pg.Pool, "connect">>;
 export async function recordUsageEvent(db: LedgerDb, event: UsageEvent, options: { timeoutMs?: number } = {}): Promise<boolean> {
   const sql = `INSERT INTO control_plane.model_usage_events
        (id, occurred_at, trip_id, user_id, service, provider, model, input_tokens, output_tokens, cached_tokens, total_tokens,
-        latency_ms, outcome, used_fallback, source_key, calls)
-     VALUES ($1, COALESCE($2, now()), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+        latency_ms, outcome, used_fallback, source_key, calls, reported_cost_usd, cost_source)
+     VALUES ($1, COALESCE($2, now()), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
      ON CONFLICT (source_key) DO NOTHING`;
+  const paid = reportedCostPair(event.reportedCostUsd, event.costSource);
   const values = [
     `usg_${randomBytes(12).toString("hex")}`, event.occurredAt ?? null,
     matching(TRIP_ID, event.tripId), matching(USER_ID, event.userId), event.service,
@@ -125,6 +152,7 @@ export async function recordUsageEvent(db: LedgerDb, event: UsageEvent, options:
     count(event.inputTokens), count(event.outputTokens), count(event.cachedTokens), count(event.totalTokens),
     count(event.latencyMs), event.outcome, event.usedFallback === true, event.sourceKey ?? null,
     Math.min(MAX_CALLS_PER_ROW, Math.max(1, count(event.calls) ?? 1)),
+    paid.cost, paid.source,
   ];
   // On a pool, in a transaction of its own with a lock and a statement timeout: a lock someone else holds on the ledger (a migration,
   // a manual LOCK) ends this write after `timeoutMs` and returns its connection instead of holding it, so the relay's own queries,
@@ -272,6 +300,11 @@ export function withUsageLedger<R extends StructuredModelRunner>(
           latencyMs: result.ms,
           outcome: result.ok ? "ok" : OUTCOME_BY_REASON[result.reason] ?? "failed",
           usedFallback: result.usedFallback === true,
+          // What the provider reported on this call, as it said it: OpenRouter's `usage.cost` (`billed`) is `reported`; the Claude CLI's
+          // `total_cost_usd` (`api_equivalent`: what the call would cost at API prices, a quota signal on a subscription, not money
+          // spent) is `estimated`, and so is a cost whose kind is not stated: a figure is never called billed unless the runner says so.
+          // A runner that reports none (the Codex CLI) leaves it NULL; nothing is worked out here from a price.
+          ...(usage?.costUsd !== undefined ? { reportedCostUsd: usage.costUsd, costSource: usage.costKind === "billed" ? "reported" as const : "estimated" as const } : {}),
         });
       } catch { /* recording never changes the answer */ }
       return result;
@@ -444,8 +477,9 @@ function parsePriceDate(value: unknown): Date | null {
 
 /**
  * A price starts NOW unless a later `from` is given. A start in the past is refused (PRICE_IN_PAST) unless `allowPast` is set, because
- * cost is computed at read time from the price in force at each call's own time: a price dated before calls already recorded reprices
- * them. Only the operator's `--backdate` sets `allowPast`.
+ * a cost that is COMPUTED (the call reported none) is read from the price in force at each call's own time: a price dated before calls
+ * already recorded reprices them. A cost the provider reported is stored with the call and never repriced. Only the operator's
+ * `--backdate` sets `allowPast`.
  */
 export function parsePriceInput(
   raw: { provider?: unknown; model?: unknown; input?: unknown; output?: unknown; from?: unknown }, now: Date, options: { allowPast?: boolean } = {},

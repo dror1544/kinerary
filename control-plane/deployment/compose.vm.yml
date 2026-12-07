@@ -554,6 +554,7 @@ services:
       CONTROL_PLANE_ARCHITECTURE_PROFILE: /run/config/architecture.json
       COMPANION_MCP_PORT: "4313"
       RELAY_GATEWAY_KEY_MASTER: ${RELAY_GATEWAY_KEY_MASTER:-}  # #597 K1, as on the relay
+      MAP_SNAPSHOT_TOOL: ${MAP_SNAPSHOT_TOOL:-}  # render_map; off unless "1" (#786/#788)
     secrets:
       - source: control_plane_database_url_host
         target: control_plane_database_url

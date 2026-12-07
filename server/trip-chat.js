@@ -494,7 +494,8 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     if (row.blocks && row.author_kind === 'companion') {
       try {
         // Rebuilt, not passed through: only the registry's keys, each block once, at most MAX_BLOCKS (boundary review of S8, L1).
-        const valid = canonicalBlocks(JSON.parse(row.blocks));
+        // `at` (where in the text the token stood) is one of those keys, kept only while it points inside this row's text.
+        const valid = canonicalBlocks(JSON.parse(row.blocks), typeof row.text === 'string' ? row.text.length : 0);
         blocks = valid.length ? valid : null;
       } catch { blocks = null; }
     }

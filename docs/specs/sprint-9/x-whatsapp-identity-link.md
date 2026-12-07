@@ -256,8 +256,36 @@ The existing `me` code (AC-8) and the AC-29 exchange write `trip_person_links` f
 trip. When a link already exists for that sender with `verified_via IN ('group_membership', 'organizer_confirmed')` and **no
 account**, redeeming a `me` code **replaces it in the same transaction**, keeping `participant_username` when the account's traveller
 is the same or the account has none; a link with a **different** traveller is refused as a conflict and the owner sees the line
-the code path already uses. `listWhatsAppConnections` maps `organizer_confirmed` to its own `via` value instead of `dashboard_code`.
-AC-29/30 are otherwise **not built by this spec** (Non-goals).
+the code path already uses. A link that is **suspended** (§7: the presence row is `ignored`) is refused the same way, whoever issued the code and
+whichever traveller the account has: replacing it would make an account link, which is never suspended, out of a sender the site's organizer
+ruled out (and, under an owner's code, give them the organizer role). The code stays unspent and works again once the site restores the sender
+to the same traveller, or the organizer Releases the link. `listWhatsAppConnections` maps `organizer_confirmed` to its own `via` value instead of
+`dashboard_code`. AC-29/30 are otherwise **not built by this spec** (Non-goals).
+
+### 7. The site's "Not a member" wins, for a linked sender too (follow-ups to PR #841, 2026-12-07)
+
+The organizer's Photo senders page is on the trip site; the control plane cannot be told, so it **reads and follows**: when an organizer
+opens the list, when a prompt is answered, and in the relay's own sweep (every 5 minutes, for a trip whose `whatsapp_identity_link` switch is
+on and that has an identity link or a row the site hid). A site read that fails changes nothing, in either direction.
+
+- **Ignored on the site, and for a linked sender also Unassigned or moved to another traveller there,** makes the presence row `ignored`
+  (`ignored_by = 'site'`): the site no longer says "this sender is this traveller". For a sender with a link this feature made (no account) that
+  **suspends** the link: `resolveWhatsAppPerson` returns nobody for it, so the gate, the people list and the photo saver treat the sender as
+  nobody. The link row is **kept** (nothing is deleted silently, the traveller stays taken, Release works on it) and the Release list shows it
+  as paused. A link made by a redeemed code (an account) is a different mechanism and is never suspended by this.
+- **Restored on the site** restores the row here with no second "unignore": an unlinked sender only if the site hid it (`ignored_by = 'site'`; a
+  sender an organizer hid in this list, or a row from before the column, stays hidden whatever the site says); a **linked** sender only if the
+  site now names the **same** traveller as the link (the site's restore is an assignment). A restore to a different traveller leaves the link
+  suspended until the organizer Releases it and links again, because the two stores would otherwise disagree about who this is.
+- **A block that was there before is kept.** Following the site never writes `blocked_until`: `state = 'ignored'` alone keeps a sender from every
+  prompt, claim and purge, so Release's permanent block and a 7-day "none of these" are still there when the sender is restored. (A row the
+  previous release already ignored carries the 'infinity' it wrote, and keeps it after a restore.)
+- **A prompt open when the site ignores the sender** is closed in silence: no list, no "just taken" caption, nothing written.
+- **Lag.** A suspension takes effect at the next of those three moments: at most about five minutes (plus the switch answer's 30-second cache)
+  for a sender nobody opens the list for. A message in that window is still resolved as the traveller.
+- **Retention** (the 60-day purge of AC-21) runs from the same sweep, shortly after boot and hourly, on every trip, whatever the switches say:
+  it no longer waits for a presence row to be written, which a relay with every switch off never does. This amends AC-1's "no new database
+  call" for an off trip by exactly that one metadata-only DELETE; the site is still never asked for a trip whose switch is off.
 
 ## Acceptance criteria
 
@@ -331,6 +359,15 @@ AC-29/30 are otherwise **not built by this spec** (Non-goals).
   prompt is made, and nothing is logged above info; given a new site and an old gateway or the reverse, the same.
 - AC-23 Given any log line, outbox payload, People response or error, then it holds no WhatsApp id (real or hashed), phone number,
   display name (outside the organizer list and notice), message text or prompt token.
+- AC-24 Given a sender linked by this feature whom the site's organizer then marks "not a member", then after the next list, answer or sweep
+  `resolveWhatsAppPerson` returns nobody for them, the link row and the traveller's taken state are unchanged, the Release list shows the link
+  as paused, and Release works on it; given a restore on the site naming the same traveller, the link is live again without a step here, and
+  naming another traveller it stays suspended. The same holds when the site's page Unassigns the sender or moves it to another traveller (the
+  link is suspended, not deleted, and revives when the site names the link's traveller again). A `me` code redeemed over a suspended link is
+  refused with the code unspent (§6). A block set before (Release, a decline) survives a site ignore and restore. A site that cannot be read
+  changes nothing; a trip whose switch is off is not read.
+- AC-25 Given a prompt open when the site marks its subject "not a member", then the answer posts nothing and writes nothing, and the row
+  becomes `ignored`; given a sender an organizer hid in this list, then a site restore does not unhide them.
 
 ## Contracts
 

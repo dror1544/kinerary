@@ -15,7 +15,8 @@ import { getMe } from "./api";
 import type { BotBehavior, ChatRow } from "./chat-api";
 import { useBotBehavior } from "./chat-behavior";
 import { AttachButton, ComposerFiles, MessageFiles, PendingFiles, useComposerFiles, useQueueVersion } from "./chat-attachments";
-import { ChatBlocks } from "./chat-blocks";
+import { ChatBlocks, PlacedBlocks } from "./chat-blocks";
+import { placeBlocks } from "./chat-actions";
 import { outboxTrip } from "./chat-outbox-store";
 import { ChatText } from "./chat-text";
 import { LocationSwitch, useLocationSwitch } from "./chat-location-switch";
@@ -529,6 +530,8 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     const stamp = when(row.created_at, lang);
     const prevDay = previous?.kind === "row" ? when(previous.row.created_at, lang).day : previous?.kind === "outgoing" ? when(previous.entry.created_at, lang).day : null;
     const name = companion ? companionName : nameOf(row.author);
+    // A companion message that recommends several places draws each place's links under that place's text (null: as always).
+    const placed = companion && row.text && row.blocks.length > 1 ? placeBlocks(row.text, row.blocks) : null;
     return (
       <li key={`m${row.seq}`} id={`chat-msg-${row.seq}`}
         className={`chat-msg${mine ? " is-me" : ""}${companion ? " is-companion" : ""}${system ? " is-system" : ""}${linked === row.seq ? " is-linked" : ""}`}>
@@ -538,9 +541,18 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
           <div className="chat-bubble">
             {!mine && !system && name ? <small className="chat-from">{name}</small> : null}
             {row.audience && row.audience !== "all" ? <small className="chat-from chat-organizers">{copy(lang, "Only organizers see this", "רק מארגנים רואים את זה")}</small> : null}
-            {row.text ? <ChatText text={row.text} lang={lang} /> : null}
-            <MessageFiles files={row.attachments} lang={lang} />
-            {row.blocks.length ? <ChatBlocks blocks={row.blocks} lang={lang} onOpen={(link) => openPlace(link, row)} /> : null}
+            {placed ? (
+              <>
+                <PlacedBlocks text={row.text} segments={placed.segments} tail={placed.tail} lang={lang} onOpen={(link) => openPlace(link, row)} />
+                <MessageFiles files={row.attachments} lang={lang} />
+              </>
+            ) : (
+              <>
+                {row.text ? <ChatText text={row.text} lang={lang} /> : null}
+                <MessageFiles files={row.attachments} lang={lang} />
+                {row.blocks.length ? <ChatBlocks blocks={row.blocks} lang={lang} onOpen={(link) => openPlace(link, row)} /> : null}
+              </>
+            )}
             {stamp.time ? <span className="chat-time"><bdi dir="ltr">{stamp.time}</bdi></span> : null}
           </div>
         </div>

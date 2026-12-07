@@ -290,6 +290,8 @@ const TRIP_CONFIG_PUBLIC = object({
     needs,
     // Server-side authentication material, never trip UI data.
     telegram_id: withheld,
+    // An id a person claimed from the trip's Telegram group (x-telegram-identity-link): attribution only, never served.
+    telegram_claim_id: withheld,
     pin: withheld,
   })),
   families: list(object({

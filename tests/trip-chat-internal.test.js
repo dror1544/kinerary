@@ -611,9 +611,9 @@ describe('web_chat ON', () => {
       const res = await t.say({ text: 'Dinner is at 20:30. [[item:itm_8f2c]] [[action:navigate item:itm_8f2c]] [[booking:17]]', request_id: 'blk-1' });
       assert.equal(res.status, 201);
       const expected = [
-        { type: 'item', id: 'itm_8f2c' },
-        { type: 'action', action: 'navigate', id: 'itm_8f2c', target: { type: 'item', id: 'itm_8f2c' } },
-        { type: 'booking', id: '17' },
+        { type: 'item', id: 'itm_8f2c', at: 19 },
+        { type: 'action', action: 'navigate', id: 'itm_8f2c', target: { type: 'item', id: 'itm_8f2c' }, at: 19 },
+        { type: 'booking', id: '17', at: 19 },
       ];
       const d = t.db();
       try {
@@ -643,7 +643,7 @@ describe('web_chat ON', () => {
       const res = await t.say({ text: '[[day:2026-12-03]]', request_id: 'blk-3' });
       assert.equal(res.status, 201);
       const seen = await blockRow('bob', res.body.seq);
-      assert.equal(seen.text, ''); assert.deepEqual(seen.blocks, [{ type: 'day', id: '2026-12-03' }]);
+      assert.equal(seen.text, ''); assert.deepEqual(seen.blocks, [{ type: 'day', id: '2026-12-03', at: 0 }]);
       assert.equal((await t.say({ text: '   ', request_id: 'blk-3b' })).status, 400);
     });
 
@@ -651,12 +651,12 @@ describe('web_chat ON', () => {
       const a = await t.say({ text: 'Here [[item:itm_r1]]', request_id: 'blk-4' });
       const b = await t.say({ text: 'Here [[item:itm_r1]]', request_id: 'blk-4' });
       assert.equal(a.body.seq, b.body.seq);
-      assert.deepEqual((await blockRow('bob', a.body.seq)).blocks, [{ type: 'item', id: 'itm_r1' }]);
+      assert.deepEqual((await blockRow('bob', a.body.seq)).blocks, [{ type: 'item', id: 'itm_r1', at: 4 }]);
     });
 
     test('PATCH re-reads the blocks: tokens in the edit replace the old ones, an edit with none clears them, a half-written token is text', async () => {
       const made = await t.say({ text: 'draft [[booking:3]]', request_id: 'blk-5' });
-      assert.deepEqual((await blockRow('bob', made.body.seq)).blocks, [{ type: 'booking', id: '3' }]);
+      assert.deepEqual((await blockRow('bob', made.body.seq)).blocks, [{ type: 'booking', id: '3', at: 5 }]);
       assert.equal((await t.edit(made.body.seq, { text: 'draft [[item:itm_' })).status, 200);
       let seen = await blockRow('bob', made.body.seq);
       assert.equal(seen.text, 'draft [[item:itm_'); assert.equal(seen.blocks, null);
@@ -696,6 +696,53 @@ describe('web_chat ON', () => {
         ]), made.body.seq);
       } finally { d.close(); }
       assert.deepEqual((await blockRow('bob', made.body.seq)).blocks, [{ type: 'item', id: 'itm_ok' }]);
+    });
+
+    // Position: each place's tokens stand where they were written, and the row hands that back to every member.
+    test('a two-place message round-trips `at`: stored with the block, served to members and in the change feed, each place\'s blocks at its own text', async () => {
+      const text = 'Cafe Lumiere is cosy.\n[[item:cafe1]]\n[[action:navigate item:cafe1]]\n\nBistro Aurore has fine soup.\n[[item:bistro2]]\n[[action:navigate item:bistro2]]';
+      const res = await t.say({ text, request_id: 'blk-at-1' });
+      assert.equal(res.status, 201);
+      const d = t.db();
+      let storedBlocks;
+      try { storedBlocks = JSON.parse(d.prepare('SELECT blocks FROM chat_messages WHERE seq = ?').get(res.body.seq).blocks); } finally { d.close(); }
+      assert.deepEqual(storedBlocks.map((b) => b.at), [22, 23, 51, 51]);
+      for (const who of ['bob', 'eve']) {
+        const seen = await blockRow(who, res.body.seq);
+        assert.equal(seen.text, 'Cafe Lumiere is cosy.\n\nBistro Aurore has fine soup.');
+        assert.deepEqual(seen.blocks, storedBlocks);
+        assert.ok(seen.text.slice(0, seen.blocks[0].at).trimEnd().endsWith('cosy.'));
+        assert.ok(seen.text.slice(0, seen.blocks[1].at).trimEnd().endsWith('cosy.'));
+        assert.equal(seen.blocks[2].at, seen.text.length); assert.equal(seen.blocks[3].at, seen.text.length);
+        const changes = await t.memberRead(who, '/api/chat/changes?after=0');
+        assert.deepEqual(changes.changes.find((m) => m.seq === res.body.seq).blocks, storedBlocks);
+      }
+    });
+
+    test('an `at` that is not a safe integer inside the text is left off the block (the block stays), and an old row without `at` is served as it was', async () => {
+      const made = await t.say({ text: 'plain words', request_id: 'blk-at-2' }); // 11 characters
+      const d = t.db();
+      const stash = (blocks) => d.prepare('UPDATE chat_messages SET blocks = ? WHERE seq = ?').run(JSON.stringify(blocks), made.body.seq);
+      try {
+        stash([{ type: 'item', id: 'a', at: 11 }, { type: 'item', id: 'b', at: 12 }, { type: 'item', id: 'c', at: -1 }, { type: 'item', id: 'd', at: 1.5 },
+          { type: 'item', id: 'e', at: '3' }, { type: 'item', id: 'f' }, { type: 'item', id: 'g', at: 0, url: 'javascript:x' },
+          { type: 'action', action: 'navigate', id: 'h', target: { type: 'item', id: 'h', at: 3 }, at: 4 }]);
+        assert.deepEqual((await blockRow('bob', made.body.seq)).blocks, [
+          { type: 'item', id: 'a', at: 11 }, { type: 'item', id: 'b' }, { type: 'item', id: 'c' }, { type: 'item', id: 'd' },
+          { type: 'item', id: 'e' }, { type: 'item', id: 'f' }, { type: 'item', id: 'g', at: 0 },
+          { type: 'action', action: 'navigate', id: 'h', target: { type: 'item', id: 'h' }, at: 4 },
+        ]);
+        stash([{ type: 'item', id: 'a', at: 2 }, { type: 'item', id: 'a', at: 5 }]);
+        assert.deepEqual((await blockRow('bob', made.body.seq)).blocks, [{ type: 'item', id: 'a', at: 2 }], 'one block, whatever its positions');
+      } finally { d.close(); }
+    });
+
+    test('PATCH re-reads the positions too: the edited text\'s tokens stand where the edit put them', async () => {
+      const made = await t.say({ text: 'one [[item:p1]]', request_id: 'blk-at-3' });
+      assert.equal((await t.edit(made.body.seq, { text: 'Alpha place.\n[[item:p1]]\n\nBeta place.\n[[item:p2]]' })).status, 200);
+      const seen = await blockRow('bob', made.body.seq);
+      assert.equal(seen.text, 'Alpha place.\n\nBeta place.');
+      assert.deepEqual(seen.blocks.map((b) => [b.id, seen.text.slice(0, b.at).trimEnd().split('\n').pop()]), [['p1', 'Alpha place.'], ['p2', 'Beta place.']]);
     });
   });
 

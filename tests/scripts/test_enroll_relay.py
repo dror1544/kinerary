@@ -88,7 +88,14 @@ class EnrollRelay(unittest.TestCase):
         path.write_text(json.dumps({"relay": relay}))
         return path
 
-    def enroll(self, arch: Path, name: str = PROFILE, extra_env: dict | None = None) -> subprocess.CompletedProcess:
+    def enroll(self, arch: Path, name: str = PROFILE, extra_env: dict | None = None,
+               keep_enrolment: bool = False) -> subprocess.CompletedProcess:
+        # #846: a profile whose .env already holds its id and secret is enrolled, and enroll_relay leaves it alone (see
+        # test_companion_install_no_reenrol.py). These tests loop over modes on one profile and each iteration means a
+        # FIRST enrolment, so the previous one is forgotten unless a test says otherwise (keep_enrolment).
+        env_file = self.env_file(name)
+        if not keep_enrolment and env_file.exists() and "GATEWAY_RELAY_ID=" in env_file.read_text():
+            env_file.unlink()
         script = f'set -euo pipefail\nARCH_PROFILE="{arch}"\n{self.function}\nenroll_relay "{name}"\n'
         env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", **(extra_env or {})}
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=60)
@@ -181,13 +188,32 @@ class EnrollRelay(unittest.TestCase):
 
     def test_a_rerun_replaces_the_managed_lines_and_keeps_the_rest(self) -> None:
         self.make_profile()
-        self.env_file().write_text("OTHER_SETTING=kept\nGATEWAY_RELAY_SECRET=old-master-value\n")
+        self.env_file().write_text("OTHER_SETTING=kept\nGATEWAY_RELAY_SECRET=" + SHARED + "\n")
         self.enroll(self.arch(gateway_key_mode="derived"))
-        self.enroll(self.arch(gateway_key_mode="derived"))
+        # Asked for explicitly (KINERARY_RELAY_REENROL=1), a second run replaces the managed lines and keeps the rest;
+        # without it the second run leaves an enrolled profile alone (#846).
+        self.enroll(self.arch(gateway_key_mode="derived"), keep_enrolment=True, extra_env={"KINERARY_RELAY_REENROL": "1"})
         text = self.env_file().read_text()
         self.assertIn("OTHER_SETTING=kept", text)
         self.assertEqual(text.count("GATEWAY_RELAY_SECRET="), 1)
-        self.assertNotIn("old-master-value", text)
+        self.assertNotIn(SHARED, text, "a profile holding the shared secret is re-keyed")
+
+    def test_an_enrolled_profile_keeps_its_own_key_on_a_plain_install(self) -> None:
+        self.make_profile()
+        held = "ab" * 32   # a key the profile already runs on (a hook's key, or one a rekey wrote): not the shared secret, not the master
+        self.env_file().write_text("OTHER_SETTING=kept\nGATEWAY_RELAY_SECRET=" + held + "\n")
+        result = self.enroll(self.arch())   # an architecture profile with no key mode: shared, which would write SHARED
+        self.assertEqual(0, result.returncode, result.stderr)
+        values = self.env_values()
+        self.assertEqual(held, values["GATEWAY_RELAY_SECRET"])
+        self.assertNotIn(SHARED, self.env_file().read_text())
+        self.assertIn("COMPANION_CONTROL_TOKEN", values)
+        self.assertEqual("kept", self.env_values()["OTHER_SETTING"])
+
+    def test_a_new_profile_still_gets_its_key_from_the_configured_mode(self) -> None:
+        self.make_profile()
+        self.assertEqual(0, self.enroll(self.arch()).returncode)
+        self.assertEqual(SHARED, self.env_values()["GATEWAY_RELAY_SECRET"])
 
     # -- nothing on a command line -------------------------------------------------
 

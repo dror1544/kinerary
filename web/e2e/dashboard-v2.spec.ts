@@ -112,6 +112,8 @@ async function mockApi(page: Page, scope: "full" | "telegram" = "full", cover: C
     if (path === "/v1/trips") return ok({ trips: [live, planning, ended] });
     if (path === `/v1/trips/${live.id}`) return ok(live);
     if (path === `/v1/trips/${live.id}/people`) return ok(people === "site" ? PEOPLE_SITE : PEOPLE_ACCOUNTS);
+    // x-telegram-identity-link: one person who linked themselves, with a long Telegram first name and handle (the 375 px layout at its worst).
+    if (path === `/v1/trips/${live.id}/telegram-identity-links` && method === "GET") return ok({ links: [{ id: "tpl_selflink1", username: "lee", name: "Lee", telegramFirstName: "Leopoldine-Maximiliane", telegramUsername: "leopoldine_maximiliane_the_traveller", linkedAt: "2026-12-06T10:00:00.000Z" }] });
     if (path === `/v1/trips/${live.id}/companion`) {
       if (method === "PUT") { const change = JSON.parse(route.request().postData() ?? "{}"); if (change.level) companion.level = companion.effectiveLevel = change.level; if (change.name) { companion.names = change.name.split(" / "); companion.name = companion.names[0]; } if (change.renamePolicy) companion.renamePolicy = change.renamePolicy; }
       return ok(companion);
@@ -302,6 +304,13 @@ test("the People tile and panel at 375 px: the count line, a long name, every st
   await expect(dialog).toContainText("Also organizing, not counted: Sami");
   await expectFits(page, "People panel");
   expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), "People panel scrolls sideways").toBe(true);
+  // x-telegram-identity-link: "Linked by themselves · Release" on the one person who did, and its question, at 375 px.
+  await expect(rows.nth(1)).toContainText("Linked by themselves (Leopoldine-Maximiliane @leopoldine_maximiliane_the_traveller)");
+  await expect(rows.nth(0)).not.toContainText("Linked by themselves");
+  await rows.nth(1).getByRole("button", { name: "Release" }).click();
+  await expect(rows.nth(1)).toContainText("will not be asked again on this trip");
+  await expectFits(page, "People panel with the Release question");
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), "People panel scrolls sideways with the Release question").toBe(true);
 });
 
 test("the People tile at 375 px on a trip site that cannot list its travellers yet: 'people with a login', never the headcount, no error text", async ({ page }) => {

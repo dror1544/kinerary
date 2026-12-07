@@ -478,6 +478,8 @@ const SEED_USERS = (TRIP_CONFIG.participants || []).filter((p) => {
 }).map(p => ({
   username: p.username, name: p.name, name_en: p.name_en,
   telegram_id: p.telegram_id ? String(p.telegram_id) : null,
+  // A Telegram id the person CLAIMED from the group (x-telegram-identity-link): attribution only, never a login key (D9).
+  telegram_claim_id: p.telegram_claim_id ? String(p.telegram_claim_id) : null,
   age: p.age, family: p.family, color: p.color,
 }));
 
@@ -569,6 +571,11 @@ try { db.exec('ALTER TABLE users ADD COLUMN google_email TEXT'); } catch {}
 try { db.exec('ALTER TABLE users ADD COLUMN google_picture TEXT'); } catch {}
 try { db.exec('ALTER TABLE users ADD COLUMN telegram_id TEXT'); } catch {}
 try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_id ON users(telegram_id) WHERE telegram_id IS NOT NULL'); } catch {}
+// A Telegram id a group member CLAIMED themselves (x-telegram-identity-link). A different column from `telegram_id` on purpose: `telegram_id`
+// is a LOGIN key (POST /api/auth/telegram-login), and a self-made claim grants no sign-in (D9). This one is read only for photo attribution,
+// the roster's `telegramLinked` and the relay's list of who is a participant; telegram-login never looks at it.
+try { db.exec('ALTER TABLE users ADD COLUMN telegram_claim_id TEXT'); } catch {}
+try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_claim_id ON users(telegram_claim_id) WHERE telegram_claim_id IS NOT NULL'); } catch {}
 // #279: DELETE /api/agent/participants/:username revokes access (scrambles
 // the password, clears telegram_id) but never deletes the users row —
 // photos/bookings/ratings reference the username by text, so a hard delete
@@ -720,6 +727,14 @@ for (const u of SEED_USERS) {
     db.prepare('UPDATE users SET telegram_id = ? WHERE username = ?').run(u.telegram_id, u.username);
   } catch (e) {
     console.error(`Skipped telegram_id sync for ${u.username}: ${e.message}`);
+  }
+}
+// The claimed id is kept in the config the same way, so a restart does not undo a claim.
+for (const u of SEED_USERS) {
+  try {
+    db.prepare('UPDATE users SET telegram_claim_id = ? WHERE username = ?').run(u.telegram_claim_id, u.username);
+  } catch (e) {
+    console.error(`Skipped telegram_claim_id sync for ${u.username}: ${e.message}`);
   }
 }
 
@@ -924,7 +939,7 @@ const controlPlaneAuth = createControlPlaneAuth({ app, db, tripDir: TRIP_DIR, co
 function getUser(username) {
   const u = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
   if (!u) return null;
-  const { password: _p, last_login_at: _l, ...safe } = u;
+  const { password: _p, last_login_at: _l, telegram_claim_id: _tc, ...safe } = u;
   return safe;
 }
 
@@ -1641,7 +1656,8 @@ app.post('/api/agent/participants', mainOrganizerOrAgentRequired, async (req, re
     return res.status(409).json({ error: 'username_taken' });
   }
   const tgId = telegram_id ? String(telegram_id) : null;
-  if (tgId && db.prepare('SELECT 1 FROM users WHERE telegram_id = ?').get(tgId)) {
+  // An id held as ANOTHER traveller's self-made claim (x-telegram-identity-link) is held too: it must not also become a login id.
+  if (tgId && db.prepare('SELECT 1 FROM users WHERE telegram_id = ? OR telegram_claim_id = ?').get(tgId, tgId)) {
     return res.status(409).json({ error: 'telegram_id_taken' });
   }
 
@@ -1762,7 +1778,8 @@ app.patch('/api/agent/participants/:username/telegram', mainOrganizerOrAgentRequ
   if (agentActingOnOrganizer(req, uname)) {
     return res.status(403).json({ error: 'organizer_credential_not_agent_resettable' });
   }
-  const conflict = db.prepare('SELECT username FROM users WHERE telegram_id = ? AND username != ?').get(tgId, uname);
+  // As above: another traveller's claim counts. This traveller's OWN claim of the same id is no conflict (an organizer confirming it).
+  const conflict = db.prepare('SELECT username FROM users WHERE (telegram_id = ? OR telegram_claim_id = ?) AND username != ?').get(tgId, tgId, uname);
   if (conflict) return res.status(409).json({ error: 'telegram_id_taken' });
 
   participant.telegram_id = tgId;
@@ -1799,7 +1816,7 @@ app.delete('/api/agent/participants/:username', mainOrganizerOrAgentRequired, as
   // #279: removed_at is what makes this revocation survive a later
   // reset-password — see the ALTER TABLE comment above. Set unconditionally;
   // there is no un-remove route, so this never needs to be cleared back.
-  db.prepare("UPDATE users SET telegram_id = NULL, password = ?, removed_at = datetime('now') WHERE username = ?").run(randomPasswordHash, uname);
+  db.prepare("UPDATE users SET telegram_id = NULL, telegram_claim_id = NULL, password = ?, removed_at = datetime('now') WHERE username = ?").run(randomPasswordHash, uname);
 
   res.json({
     ok: true, username: uname,
@@ -1910,7 +1927,7 @@ app.post('/api/auth/login', async (req, res) => {
 
   const token = jwt.sign({ username: user.username }, JWT_SECRET, { expiresIn: '30d' });
   controlPlaneAuth.recordLogin(user.username);
-  const { password: _p, last_login_at: _l, ...safeUser } = user;
+  const { password: _p, last_login_at: _l, telegram_claim_id: _tc, ...safeUser } = user;
   res.json({ token, user: safeUser });
 });
 
@@ -1926,7 +1943,7 @@ app.post('/api/auth/telegram-login', async (req, res) => {
   if (!user) return res.status(403).json({ error: 'telegram_account_not_linked' });
   const token = jwt.sign({ username: user.username }, JWT_SECRET, { expiresIn: '30d' });
   controlPlaneAuth.recordLogin(user.username);
-  const { password: _p, telegram_id: _tid, last_login_at: _l, ...safeUser } = user;
+  const { password: _p, telegram_id: _tid, last_login_at: _l, telegram_claim_id: _tc, ...safeUser } = user;
   res.json({ token, user: safeUser });
 });
 
@@ -2048,7 +2065,7 @@ app.post('/api/auth/google-login', async (req, res) => {
 
   const token = jwt.sign({ username: user.username }, JWT_SECRET, { expiresIn: '30d' });
   controlPlaneAuth.recordLogin(user.username);
-  const { password: _p, last_login_at: _l, ...safeUser } = user;
+  const { password: _p, last_login_at: _l, telegram_claim_id: _tc, ...safeUser } = user;
   res.json({ token, user: safeUser });
 });
 
@@ -2327,12 +2344,180 @@ app.get('/api/internal/control-plane/photo-settings', controlPlaneAuth.internal,
     // save, whose words may be quoted) and the album agree on who is a participant. Only participants whose id is bound and who
     // have not been removed; names are the display names the family already sees. The internal key is the only way here.
     participants: photos || featureOn('trip_moments_capture')
-      ? db.prepare('SELECT username, name, name_en, telegram_id FROM users WHERE telegram_id IS NOT NULL AND removed_at IS NULL ORDER BY username').all()
+      ? db.prepare('SELECT username, name, name_en, COALESCE(telegram_id, telegram_claim_id) AS telegram_id FROM users WHERE (telegram_id IS NOT NULL OR telegram_claim_id IS NOT NULL) AND removed_at IS NULL ORDER BY username').all()
           .map((u) => ({ telegram_id: String(u.telegram_id), username: u.username, name: u.name || null, name_en: u.name_en || null }))
       : [],
   });
 });
 
+// ── A TELEGRAM GROUP MEMBER SAYS WHO THEY ARE (docs/specs/sprint-9/x-telegram-identity-link.md) ──────────────────────────────────────
+// Three internal routes the control plane's relay reaches through the runtime gateway (control-plane-auth.js `internal`: the dedicated
+// key, this trip's id in the body, the owner mapping). Nobody else can: not a member, not the agent key, not the organizer's bearer.
+//   PUT    .../participants/:username/telegram  { tripId, telegramId }  set the id ONLY where it is empty (the claim's first write)
+//   DELETE .../participants/:username/telegram  { tripId, telegramId }  clear it ONLY if it still equals that id (Release, and the undo)
+//   POST   .../photos/credit                    { tripId, username, photoIds }  move guest photos to the person who just claimed
+// The id is stored in its OWN column, `telegram_claim_id`, which POST /api/auth/telegram-login never reads (D9: a claim grants no sign-in),
+// and lands only on a configured, non-removed MEMBER, never an organizer or a secondary organizer.
+// The write is persisted into the config, because the boot sync overwrites `users.telegram_claim_id` from it on every start.
+// PUT and credit answer 409 `feature_off` while `telegram_identity_link` is not exactly true; DELETE never does (an undo must always work).
+const TELEGRAM_ID_PATTERN = /^[0-9]{1,20}$/;
+const PARTICIPANT_NAME_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const identityLinkOn = (_req, res, next) => (featureOn('telegram_identity_link') ? next() : res.status(409).json({ error: 'feature_off' }));
+const claimableMember = (uname) => {
+  if (!PARTICIPANT_NAME_PATTERN.test(uname) || uname === GUEST_USERNAME) return null;
+  const participant = (TRIP_CONFIG.participants || []).find((p) => p.username === uname);
+  const user = db.prepare('SELECT username, telegram_id, telegram_claim_id FROM users WHERE username = ? AND removed_at IS NULL').get(uname);
+  return participant && user ? { participant, user } : null;
+};
+// The claim is written to `telegram_claim_id`, NEVER to `telegram_id` (D9): `telegram_id` is what POST /api/auth/telegram-login finds a user
+// by, and a self-made claim grants no sign-in. The claimed id is read only for photo attribution, the roster's `telegramLinked` and the
+// relay's list of who is a participant. A traveller who already has a login id (an organizer's own binding) is "already linked".
+app.put('/api/internal/control-plane/participants/:username/telegram', controlPlaneAuth.internal, identityLinkOn, (req, res) => {
+  const uname = String(req.params.username);
+  const tgId = req.body && req.body.telegramId;
+  if (typeof tgId !== 'string' || !TELEGRAM_ID_PATTERN.test(tgId)) return res.status(400).json({ error: 'invalid_telegram_id' });
+  const found = claimableMember(uname);
+  if (!found) return res.status(404).json({ error: 'user_not_found' });
+  if (normalizeOrganizers(TRIP_CONFIG.agent).includes(uname) || controlPlaneAuth.isSecondaryUsername(uname)) {
+    return res.status(403).json({ error: 'organizer_not_claimable' });
+  }
+  if (found.user.telegram_claim_id === tgId) return res.json({ ok: true, unchanged: true });
+  // Another traveller holds this id, as a login id or as a claim: nobody is written. (The site is one process and these statements run
+  // without an await between them, so no second request can interleave.)
+  if (db.prepare('SELECT 1 FROM users WHERE username != ? AND removed_at IS NULL AND (telegram_id = ? OR telegram_claim_id = ?)').get(uname, tgId, tgId)) {
+    return res.status(409).json({ error: 'telegram_id_taken' });
+  }
+  let changes = 0;
+  try {
+    // One statement: the claim is written only while the traveller has neither a login id nor a claim.
+    changes = db.prepare('UPDATE users SET telegram_claim_id = ? WHERE username = ? AND telegram_id IS NULL AND telegram_claim_id IS NULL AND removed_at IS NULL').run(tgId, uname).changes;
+  } catch { return res.status(409).json({ error: 'telegram_id_taken' }); }
+  if (changes === 0) return res.status(409).json({ error: 'already_linked' });
+  found.participant.telegram_claim_id = tgId;
+  try { persistConfigChange(); } catch (error) {
+    // Not kept: a claim the config cannot hold would be undone by the next boot, which is worse than no claim.
+    db.prepare('UPDATE users SET telegram_claim_id = NULL WHERE username = ? AND telegram_claim_id = ?').run(uname, tgId);
+    delete found.participant.telegram_claim_id;
+    console.error(`telegram_identity.persist_failed: ${error && error.code ? error.code : 'unknown'}`);
+    return res.status(500).json({ error: 'persist_failed' });
+  }
+  res.json({ ok: true });
+});
+// Clears the CLAIM only, and only if it still equals the id sent, for any traveller (a claimed traveller promoted to organizer since
+// included). A login id (`telegram_id`) is never touched here, so a Release can never undo an organizer's own binding.
+app.delete('/api/internal/control-plane/participants/:username/telegram', controlPlaneAuth.internal, (req, res) => {
+  const uname = String(req.params.username);
+  const tgId = req.body && req.body.telegramId;
+  if (typeof tgId !== 'string' || !TELEGRAM_ID_PATTERN.test(tgId)) return res.status(400).json({ error: 'invalid_telegram_id' });
+  if (!PARTICIPANT_NAME_PATTERN.test(uname)) return res.status(404).json({ error: 'user_not_found' });
+  const participant = (TRIP_CONFIG.participants || []).find((p) => p.username === uname);
+  const user = db.prepare('SELECT username FROM users WHERE username = ?').get(uname);
+  if (!participant && !user) return res.status(404).json({ error: 'user_not_found' });
+  // NO organizer refusal here, unlike PUT: a traveller who was claimed and then made an organizer must still be releasable, or the claim
+  // would be stranded on them. What protects an organizer is that this clears `telegram_claim_id` and nothing else: their login
+  // `telegram_id` is never written by this route, whoever the target is, and the id must still equal the claim.
+  const cleared = db.prepare('UPDATE users SET telegram_claim_id = NULL WHERE username = ? AND telegram_claim_id = ?').run(uname, tgId).changes;
+  const inConfig = Boolean(participant) && String(participant.telegram_claim_id || '') === tgId;
+  if (inConfig) delete participant.telegram_claim_id;
+  if (cleared > 0 || inConfig) {
+    try { persistConfigChange(); } catch (error) {
+      // As PUT: not half done. A Release that the config cannot hold would be undone by the next boot (the boot sync reads the config), so
+      // the row and the in-memory field go back as they were and the caller is told, and the two stores keep agreeing.
+      if (cleared > 0) db.prepare('UPDATE users SET telegram_claim_id = ? WHERE username = ? AND telegram_claim_id IS NULL').run(tgId, uname);
+      if (inConfig) participant.telegram_claim_id = tgId;
+      console.error(`telegram_identity.persist_failed: ${error && error.code ? error.code : 'unknown'}`);
+      return res.status(500).json({ error: 'persist_failed' });
+    }
+  }
+  res.json({ ok: true, cleared: cleared > 0 });
+});
+// Photos a person sent before they said who they are: ONLY photos the guest owns and the chat saved move, and only to an active,
+// non-secondary participant. The relay names the ids it remembers; the site cannot tell whose photo a guest photo is, so what it
+// guarantees is that nothing but a guest chat photo can ever be moved by this route.
+app.post('/api/internal/control-plane/photos/credit', controlPlaneAuth.internal, identityLinkOn, (req, res) => {
+  const body = req.body || {};
+  const uname = body.username;
+  const ids = body.photoIds;
+  if (typeof uname !== 'string' || !PARTICIPANT_NAME_PATTERN.test(uname)) return res.status(400).json({ error: 'invalid_username' });
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > 50 || !ids.every((id) => typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id))) {
+    return res.status(400).json({ error: 'invalid_photo_ids' });
+  }
+  if (!claimableMember(uname) || controlPlaneAuth.isSecondaryUsername(uname)) return res.status(404).json({ error: 'user_not_found' });
+  const move = db.prepare("UPDATE photos SET username = ? WHERE id = ? AND username = ? AND source = 'chat'");
+  const hide = db.prepare('UPDATE photos SET lat = NULL, lng = NULL, place = NULL, place_source = NULL WHERE id = ? AND username = ?');
+  let credited = 0;
+  db.transaction(() => {
+    for (const id of new Set(ids)) {
+      const changed = move.run(uname, id, GUEST_USERNAME).changes;
+      credited += changed;
+      // As for a WhatsApp sender an organizer identifies: a member who keeps places private owns no place from the moment they own the photo.
+      if (changed && !sharesPhotoLocation(uname)) hide.run(id, uname);
+    }
+  })();
+  res.json({ ok: true, credited });
+});
+
+// ── A WHATSAPP GROUP MEMBER IS RECOGNISED AS A TRAVELLER (docs/specs/sprint-9/x-whatsapp-identity-link.md) ─────────────────────────────
+// Three internal routes the control plane's relay and portal reach through the runtime gateway (control-plane-auth.js `internal`: the
+// dedicated key, this trip's id in the header or the body, the owner mapping). Nobody else can: not a member, not the agent key, not an
+// organizer's bearer. They are the SAME decisions as the organizer's Photo senders page, made by one function (`assignSenderToMember`),
+// keyed by the exchange key instead of an organizer session:
+//   GET    .../whatsapp-senders        the site's photo senders, from a CLOSED list of eight fields, NEVER the phone number (AC-5)
+//   PUT    .../whatsapp-senders/:ref   { tripId, username }  this sender IS this member: only where the member has no number and the
+//                                      sender no other member; re-credits earlier guest photos; creates the sender if the site never saw it
+//   DELETE .../whatsapp-senders/:ref   { tripId, username }  clear ONLY while the sender still names that member (Release, and the undo of a
+//                                      claim whose control-plane half failed); photos credited through it go back to the guest
+// GET and PUT answer 409 `feature_off` while `whatsapp_identity_link` is not exactly true; DELETE never does (an undo must always work).
+// Whether the caller is a member claiming themselves or an organizer confirming is the CONTROL PLANE's decision (it re-reads the roster
+// to enforce "members only" for a self-claim); this site cannot tell the two apart and does not pretend to.
+const whatsappIdentityOn = (_req, res, next) => (featureOn('whatsapp_identity_link') ? next() : res.status(409).json({ error: 'feature_off' }));
+const isoOrNull = (value) => {
+  if (typeof value !== 'string' || !value) return null;
+  const at = Date.parse(value.includes('T') ? value : `${value.replace(' ', 'T')}Z`);
+  return Number.isFinite(at) ? new Date(at).toISOString() : null;
+};
+app.get('/api/internal/control-plane/whatsapp-senders', controlPlaneAuth.internal, whatsappIdentityOn, (_req, res) => {
+  const members = new Set(activeMembers().map((m) => m.username));
+  const rows = db.prepare(`SELECT s.sender_ref, s.name, s.username, s.ignored, s.first_seen, s.last_seen,
+      (SELECT MAX(p.uploaded_at) FROM photos p WHERE p.sender_ref = s.sender_ref) AS last_photo_at,
+      (SELECT COUNT(*) FROM photos p WHERE p.sender_ref = s.sender_ref) AS photo_count
+    FROM whatsapp_senders s ORDER BY s.last_seen DESC LIMIT 500`).all();
+  const name = (value) => (typeof value === 'string' && value.trim() ? textRules.cleanText(value, { kind: 'line', max: 80 }) || null : null);
+  res.json({
+    senders: rows.map((r) => ({
+      ref: r.sender_ref,
+      name: name(r.name),
+      firstSeen: isoOrNull(r.first_seen),
+      lastSeen: isoOrNull(r.last_seen),
+      lastPhotoAt: isoOrNull(r.last_photo_at),
+      photoCount: Number(r.photo_count) || 0,
+      // An assignment to a member who has since been removed is not an assignment.
+      username: r.username && members.has(r.username) ? r.username : null,
+      ignored: r.ignored === 1,
+    })),
+  });
+});
+app.put('/api/internal/control-plane/whatsapp-senders/:ref', controlPlaneAuth.internal, whatsappIdentityOn, (req, res) => {
+  const ref = String(req.params.ref);
+  const username = req.body && req.body.username;
+  if (!SENDER_REF.test(ref)) return res.status(400).json({ error: 'invalid_sender' });
+  if (typeof username !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(username)) return res.status(400).json({ error: 'invalid_username' });
+  if (!activeMembers().some((m) => m.username === username)) return res.status(404).json({ error: 'user_not_found' });
+  const { outcome, recredited } = assignSenderToMember(ref, username, 'control-plane', { create: true, free: true });
+  if (outcome === 'unchanged') return res.json({ ok: true, unchanged: true, recredited: 0 });
+  if (outcome === 'already_assigned') return res.status(409).json({ error: 'already_linked' });
+  if (outcome === 'sender_taken') return res.status(409).json({ error: 'sender_taken' });
+  if (outcome === 'sender_ignored') return res.status(409).json({ error: 'sender_ignored' });
+  res.json({ ok: true, recredited });
+});
+app.delete('/api/internal/control-plane/whatsapp-senders/:ref', controlPlaneAuth.internal, (req, res) => {
+  const ref = String(req.params.ref);
+  const username = req.body && req.body.username;
+  if (!SENDER_REF.test(ref)) return res.status(400).json({ error: 'invalid_sender' });
+  if (typeof username !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(username)) return res.status(400).json({ error: 'invalid_username' });
+  const { cleared, returned } = unassignSender(ref, 'control-plane', { onlyUsername: username });
+  res.json({ ok: true, cleared, returned });
+});
 // A caption said AFTER a photo was saved ("here are five photos" ... "Sunset at the market"): put on the chat photos it names, only where
 // they have none, so an organizer's or the sender's own caption is never overwritten. Same cleaning as a caption sent with the photo.
 app.post('/api/internal/control-plane/photo-captions', controlPlaneAuth.internal, chatPhotosOn, (req, res) => {
@@ -2574,7 +2759,9 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
   let meta = readPhotoMeta(bytes);
 
   const participant = sender
-    ? db.prepare('SELECT username FROM users WHERE telegram_id = ? AND removed_at IS NULL').get(sender)
+    // A login id first, then an id the person claimed from the group (x-telegram-identity-link): both name the same traveller for a photo.
+    ? (db.prepare('SELECT username FROM users WHERE telegram_id = ? AND removed_at IS NULL').get(sender)
+      || db.prepare('SELECT username FROM users WHERE telegram_claim_id = ? AND removed_at IS NULL').get(sender))
     // A secondary organizer's local name (org-<hash>, derived from an internal id) is never attributable by name: it is a guest here.
     : senderUsername && !controlPlaneAuth.isSecondaryUsername(senderUsername)
       ? db.prepare('SELECT username FROM users WHERE username = ? AND removed_at IS NULL').get(senderUsername)
@@ -2701,22 +2888,32 @@ app.get('/api/photo-senders', organizerSessionOnly, (req, res) => {
   res.json({ senders, duplicates, assigned, notMembers, members: members.map((m) => ({ username: m.username, name: m.name || null, name_en: m.name_en || null, taken: takenBy.has(m.username) })) });
 });
 
-app.post('/api/photo-senders/:ref/assign', organizerSessionOnly, (req, res) => {
-  const ref = req.params.ref;
-  if (!SENDER_REF.test(ref)) return res.status(400).json({ error: 'invalid_sender' });
-  const username = req.body && req.body.username;
-  if (typeof username !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(username)) return res.status(400).json({ error: 'invalid_username' });
-  if (!db.prepare('SELECT 1 FROM whatsapp_senders WHERE sender_ref = ?').get(ref)) return res.status(404).json({ error: 'sender_not_found' });
-  if (!activeMembers().some((m) => m.username === username)) return res.status(400).json({ error: 'invalid_username' });
-  const by = req.user.isAgent ? 'agent' : req.user.username;
-  // Not more than one WhatsApp number per person (owner's decision, 2026-12-05): a member another sender already holds is refused.
-  // The same sender again is a no-op, and is decided first so a duplicate made before this rule can still be fixed from its own row.
-  // Checked and written in one transaction (the driver is synchronous, so no second request runs between the two).
+// ONE FUNCTION for "this sender is this member", used by the organizer's page below AND by the control plane's WhatsApp identity link
+// (x-whatsapp-identity-link: the `PUT /api/internal/control-plane/whatsapp-senders/:ref` route), so the two cannot diverge: one member, one
+// number, the re-credit of earlier guest photos, and a member's choice to keep photo places private all live here and nowhere else.
+// Returns { outcome, recredited }; outcome is 'assigned' | 'unchanged' | 'already_assigned' | 'sender_not_found' | 'sender_taken' | 'sender_ignored'.
+//   create  the control plane's claim may name a sender the site has never seen (a person who only wrote text): the row is made here.
+//   free    refuse (`sender_taken`) a sender that already holds a DIFFERENT member, and (`sender_ignored`) one an organizer marked "not a member":
+//           the organizer's page may move or restore a sender, a claim may not.
+// The caller has already checked the username is an active member (`activeMembers()`). Checked and written in one transaction (the driver
+// is synchronous, so no second request runs between the two).
+function assignSenderToMember(ref, username, by, { create = false, free = false } = {}) {
   let recredited = 0;
   let outcome = 'assigned';
   db.transaction(() => {
-    const current = db.prepare('SELECT username FROM whatsapp_senders WHERE sender_ref = ?').get(ref);
+    let current = db.prepare('SELECT username, ignored FROM whatsapp_senders WHERE sender_ref = ?').get(ref);
+    if (!current) {
+      if (!create) { outcome = 'sender_not_found'; return; }
+      const now = new Date().toISOString();
+      db.prepare('INSERT INTO whatsapp_senders (sender_ref, first_seen, last_seen) VALUES (?,?,?)').run(ref, now, now);
+      current = { username: null };
+    }
+    // The control plane's claim never overrides an organizer's "not a member" (x-whatsapp-identity-link F1): only the organizer's own page may.
+    if (free && current.ignored === 1) { outcome = 'sender_ignored'; return; }
     if (current.username === username) { outcome = 'unchanged'; return; }
+    if (free && current.username) { outcome = 'sender_taken'; return; }
+    // Not more than one WhatsApp number per person (owner's decision, 2026-12-05): a member another sender already holds is refused.
+    // The same sender again is a no-op, and is decided first so a duplicate made before this rule can still be fixed from its own row.
     if (db.prepare('SELECT 1 FROM whatsapp_senders WHERE username = ? AND ignored = 0 AND sender_ref != ?').get(username, ref)) { outcome = 'already_assigned'; return; }
     // Photos the sender sent while credited to the previous member move with the sender; so do those still filed as the guest. A photo
     // credited to anyone else (an organizer's own correction) is left alone. A sender with no previous member has only guest photos.
@@ -2725,27 +2922,49 @@ app.post('/api/photo-senders/:ref/assign', organizerSessionOnly, (req, res) => {
     if (!sharesPhotoLocation(username)) db.prepare("UPDATE photos SET lat = NULL, lng = NULL, place = NULL, place_source = NULL WHERE sender_ref = ? AND username = ?").run(ref, username);
     db.prepare("UPDATE whatsapp_senders SET username = ?, ignored = 0, name = NULL, phone = NULL, assigned_by = ?, assigned_at = datetime('now') WHERE sender_ref = ?").run(username, by, ref);
   })();
+  return { outcome, recredited };
+}
+
+// The other half: the sender waits for an organizer again and the photos credited through it to that member go back to the guest, so the
+// next assign moves them on. Another member's photos from the same sender (an organizer's own correction) stay. `onlyUsername` (the
+// control plane's undo and Release) clears ONLY while the sender still names that member. Returns { found, returned, cleared }.
+function unassignSender(ref, by, { onlyUsername = null } = {}) {
+  let returned = 0;
+  let found = true;
+  let cleared = false;
+  db.transaction(() => {
+    const current = db.prepare('SELECT username FROM whatsapp_senders WHERE sender_ref = ?').get(ref);
+    if (!current) { found = false; return; }
+    if (!current.username) return;
+    if (onlyUsername !== null && current.username !== onlyUsername) return;
+    returned = db.prepare('UPDATE photos SET username = ? WHERE sender_ref = ? AND username = ?').run(GUEST_USERNAME, ref, current.username).changes;
+    db.prepare("UPDATE whatsapp_senders SET username = NULL, assigned_by = ?, assigned_at = datetime('now') WHERE sender_ref = ?").run(by, ref);
+    cleared = true;
+  })();
+  return { found, returned, cleared };
+}
+
+app.post('/api/photo-senders/:ref/assign', organizerSessionOnly, (req, res) => {
+  const ref = req.params.ref;
+  if (!SENDER_REF.test(ref)) return res.status(400).json({ error: 'invalid_sender' });
+  const username = req.body && req.body.username;
+  if (typeof username !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(username)) return res.status(400).json({ error: 'invalid_username' });
+  if (!db.prepare('SELECT 1 FROM whatsapp_senders WHERE sender_ref = ?').get(ref)) return res.status(404).json({ error: 'sender_not_found' });
+  if (!activeMembers().some((m) => m.username === username)) return res.status(400).json({ error: 'invalid_username' });
+  const by = req.user.isAgent ? 'agent' : req.user.username;
+  const { outcome, recredited } = assignSenderToMember(ref, username, by);
   // Nothing about the other sender is said: its name and number were erased when it was assigned, and its id is not the caller's to learn here.
   if (outcome === 'already_assigned') return res.status(409).json({ error: 'already_assigned' });
   res.json({ ok: true, recredited });
 });
 
-// Undo an assignment: the number waits for an organizer again, and the photos credited through it to that member go back to the guest, so
-// the next assign moves them on. Another member's photos from the same sender (an organizer's own correction) stay. This is what makes a
-// swap possible (unassign one, move the other, assign the first), because a member can hold only one number at a time.
+// Undo an assignment (the organizer's page): see `unassignSender` above. This is what makes a swap possible (unassign one, move the
+// other, assign the first), because a member can hold only one number at a time.
 app.post('/api/photo-senders/:ref/unassign', organizerSessionOnly, (req, res) => {
   const ref = req.params.ref;
   if (!SENDER_REF.test(ref)) return res.status(400).json({ error: 'invalid_sender' });
   const by = req.user.isAgent ? 'agent' : req.user.username;
-  let returned = 0;
-  let found = true;
-  db.transaction(() => {
-    const current = db.prepare('SELECT username FROM whatsapp_senders WHERE sender_ref = ?').get(ref);
-    if (!current) { found = false; return; }
-    if (!current.username) return;
-    returned = db.prepare('UPDATE photos SET username = ? WHERE sender_ref = ? AND username = ?').run(GUEST_USERNAME, ref, current.username).changes;
-    db.prepare("UPDATE whatsapp_senders SET username = NULL, assigned_by = ?, assigned_at = datetime('now') WHERE sender_ref = ?").run(by, ref);
-  })();
+  const { found, returned } = unassignSender(ref, by);
   if (!found) return res.status(404).json({ error: 'sender_not_found' });
   res.json({ ok: true, returned });
 });
@@ -2911,6 +3130,8 @@ async function sendStoredPhotoNow(res, { name, filePath, owner, viewer, audience
   if (audience === 'public') headers['Cache-Control'] = 'public, max-age=300';
   const active = ACTIVE_CONTENT_EXTENSIONS.has(path.extname(name).toLowerCase());
   if (active) headers['Content-Type'] = 'application/octet-stream';
+  // An active type (svg, html) is never a photo and never goes to the public, whatever its owner shares.
+  if (active && audience === 'public') return res.status(404).json({ error: 'not_found' });
   if (photoGate.decide({ owner, viewer, audience }) === 'original') return res.sendFile(filePath, { headers, cacheControl: false });
   const stored = fs.readFileSync(filePath);
   // A file no row names that is not a picture by its own bytes (a leftover of the days before uploads were filtered) has no position to
@@ -3574,16 +3795,17 @@ app.patch('/api/lost-found/:id', authRequired, (req, res) => {
 });
 
 // ── PER-PHOTO SHARE PAGE (Open Graph tags for Facebook) ──────────────────────
-// The picture on this page is its own route, signed with the same share signature as the page, and it is ALWAYS sent without its
-// position, whoever took the photo and whoever asks (owner's decision: a shared photo shows the place and the season, never the point).
-// It used to be the album's member-grade signed file link, which carries the photo as stored.
+// The picture on this page is its own route, signed with the same share signature as the page. It follows the owner's "share where my
+// photos were taken" setting like every other route (owner's decision 2026-12-06): the original when they share places, without its
+// position (and time and camera) when they keep them private or nobody in particular owns it.
 const photoShareImageUrl = (id) => `/photo/${encodeURIComponent(id)}/image?s=${shareTokens.sign(String(id))}`;
 app.get('/photo/:id/image', async (req, res) => {
   const photo = shareTokens.verify(req.params.id, req.query.s)
     ? db.prepare('SELECT * FROM photos WHERE id = ?').get(req.params.id) : null;
   const filePath = photo ? resolveUploadedPhoto(photo.filename) : null;
   if (!filePath) return res.status(404).send('Not found');
-  return sendStoredPhoto(res, { name: photo.filename, filePath, owner: photo.username, viewer: null, audience: 'public' });
+  // The same owner every other route judges by: a photo saved on someone's behalf is theirs to share or not (privacy_owner).
+  return sendStoredPhoto(res, { name: photo.filename, filePath, owner: photo.privacy_owner || photo.username, viewer: null, audience: 'public' });
 });
 app.get('/photo/:id', (req, res) => {
   // Capability link: the signature is the credential. Unknown id, no signature,

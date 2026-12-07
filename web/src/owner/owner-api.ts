@@ -43,10 +43,18 @@ export type OwnerUsageGroup = "trip" | "service" | "user" | "model" | "day";
 export interface OwnerUsageMeasures {
   calls: number; okCalls: number; fallbackCalls: number; inputTokens: number; outputTokens: number; totalTokens: number;
   noTokenCalls: number;
-  /** An exact decimal string in dollars, or null when no call of the group could be priced: the page says "unknown", never 0. */
+  /** An exact decimal string in dollars, or null when no call of the group has a cost: the page says "unknown", never 0. */
   costUsd: string | null;
+  /**
+   * Where the cost comes from: what the providers reported, a companion's own estimate, the owner's price table (for a provider that
+   * reports none), or `mixed`. Null when no call has a cost. Optional so a page reading an older server still renders.
+   */
+  costSource?: OwnerCostSource | null;
+  /** The calls behind each source; with `unpricedCalls` (the unknown calls, left out of `costUsd`) they add up to `calls`. */
+  reportedCalls?: number; estimatedCalls?: number; computedCalls?: number;
   unpricedCalls: number;
 }
+export type OwnerCostSource = "reported" | "estimated" | "computed" | "mixed";
 export interface OwnerUsageRow extends OwnerUsageMeasures { key: string | null; label: string | null }
 export interface OwnerUsageReport {
   by: OwnerUsageGroup; range: { from: string; to: string }; filters: { trip: string | null; user: string | null; service: string | null };

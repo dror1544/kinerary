@@ -90,6 +90,8 @@ import {
 import { sendFixedText } from "./outbound.js";
 import { rewriteMentions, whatsappChatTitle, whatsappFilename, whatsappSenderName } from "./text.js";
 import { BridgeStateTracker, WhatsAppMessageLedger } from "./state.js";
+import type { WhatsAppIdentityPrompt } from "./identity-prompt.js";
+import { IDENTITY_LINK_SWITCH, type WhatsAppPresence } from "./presence.js";
 
 /**
  * The platform the relay stamps on a WhatsApp turn: the gateway's PRIMARY one (AC-0).
@@ -152,6 +154,12 @@ export interface WhatsAppLoopDeps {
   /** The line for a trip whose companion has not been announced as up: Telegram's own (DEFAULT_STRINGS) unless given. */
   companionPendingText?: string;
   unboundPrivateMessage?: UnboundPrivateMessageHook;
+  /**
+   * A group sender is recognised as a traveller (docs/specs/sprint-9/x-whatsapp-identity-link.md): who was SEEN in a bound group
+   * (`presence`, switch `whatsapp_identity_link`) and, behind its own second switch, the bot's one friendly question
+   * (`prompt`, `whatsapp_identity_prompt`). Absent, or both switches off for a trip: this loop does exactly what it did before.
+   */
+  identity?: { presence: WhatsAppPresence; prompt?: WhatsAppIdentityPrompt };
 }
 
 export interface WhatsAppLoopOptions {
@@ -413,7 +421,7 @@ class WhatsAppEventHandler {
           this.log(structuredLog("info", "whatsapp.group_title_changed", { bound: changed }));
           return;
         }
-        case "participant_left": return this.left(event);
+        case "participant_left": return await this.left(event);
       }
     } catch (error) {
       this.log(structuredLog("error", "whatsapp.event_failed", {
@@ -428,12 +436,30 @@ class WhatsAppEventHandler {
    * the binding ("Leaving the group is a later slice", Non-goals), so nothing is closed:
    * the state is logged for the operator. Anyone else is S3c's (AC-30).
    */
-  private left(event: BridgeParticipantLeft): void {
+  private left(event: BridgeParticipantLeft): Promise<void> {
     const self = this.ownIds.has(event.participantId);
     this.log(structuredLog(self ? "warn" : "info", "whatsapp.participant_left", {
       self,
       ...(self ? { effect: "binding left open; remove it on the trip's WhatsApp page" } : {}),
     }));
+    return self ? Promise.resolve() : this.noteLeft(event);
+  }
+
+  /**
+   * Someone else left a bound group: a sender who has a presence row is marked `left` (never deleted; a link they hold stays, AC-14).
+   * Only for a trip whose `whatsapp_identity_link` switch is on, and never throws or waits on anything but its own two reads.
+   */
+  private async noteLeft(event: BridgeParticipantLeft): Promise<void> {
+    const identity = this.deps.identity;
+    if (!identity || !isAcceptedWhatsAppGroupId(event.chatId) || !PERSON_REAL_ID.test(event.participantId)) return;
+    const { db, senderKey } = this.deps;
+    const alias = whatsappChatAlias(senderKey, event.chatId, "group");
+    const bound = await db.query<{ trip_id: string }>(
+      "SELECT trip_id FROM control_plane.telegram_chat_bindings WHERE chat_id = $1 AND platform = 'whatsapp' AND closed_at IS NULL LIMIT 1", [alias],
+    );
+    const tripId = bound.rows[0]?.trip_id;
+    if (!tripId || !(await identity.presence.switchOn(tripId, IDENTITY_LINK_SWITCH))) return;
+    identity.presence.noteLeft({ tripId, senderId: whatsappOpaqueId(senderKey, event.participantId) });
   }
 
   // ── added_to_group (AC-28) ──
@@ -545,6 +571,12 @@ class WhatsAppEventHandler {
     }
     if (!text.trim() && !attachment) return this.drop("NO_TEXT");
 
+    // 7b. Who was seen in this group, and the bot's one question (x-whatsapp-identity-link). Only a group's first pass of a message (a
+    // judged message comes through here twice), only with a switch on, and nothing here waits for a database before the turn goes on.
+    if (kind === "group" && pass.defer && this.deps.identity) {
+      if (await this.identityStep(m, alias, route.tripId, senderId, text, attachment)) return;
+    }
+
     // 8. The gate.
     const turn: InboundTurn = {
       ...this.turnOf(m, alias, kind === "group" ? "group" : "dm", senderId, text, quotedText, attachment),
@@ -564,6 +596,31 @@ class WhatsAppEventHandler {
         isReplyToAssistant: turn.isReplyToAssistant,
       }),
     });
+  }
+
+  /**
+   * The identity link's part of one group message. Returns true when the message was the person's ANSWER to the bot's question, so it
+   * ends here and the companion's gate never sees a bare "2". Never throws: a failure is the message handled exactly as without it.
+   */
+  private async identityStep(m: BridgeMessage, alias: string, tripId: string, senderId: string | null, text: string, attachment: AttachmentRef | null): Promise<boolean> {
+    const identity = this.deps.identity!;
+    try {
+      if (!(await identity.presence.switchOn(tripId, IDENTITY_LINK_SWITCH))) return false;
+      if (senderId === null) { identity.presence.noteUnresolved(); return false; }
+      const image = attachment?.kind === "image";
+      const written = identity.presence.note({ tripId, senderId, kind: image ? "photo" : "message", displayName: whatsappSenderName(m.senderName) });
+      if (!identity.prompt) return false;
+      const taken = await identity.prompt.consume({ tripId, alias, address: m.chatId, senderId, messageId: m.messageId, quotedMessageId: m.quotedMessageId, text });
+      if (taken) return true;
+      // The question is asked of a person who WROTE (text), not for a bare photo, and not for something that is itself a reply to the bot.
+      if (!image && text.trim() && !this.repliesToAssistant(m, alias)) {
+        identity.prompt.maybePrompt({ tripId, alias, address: m.chatId, senderId, messageId: m.messageId, displayName: whatsappSenderName(m.senderName), written });
+      }
+      return false;
+    } catch (error) {
+      this.log(structuredLog("warn", "whatsapp.identity_step_failed", { safe_error_code: error instanceof Error ? error.name : "UNKNOWN" }));
+      return false;
+    }
   }
 
   /** A reply to something the assistant itself sent: the number's own id was quoted, or the message is one this relay sent. */

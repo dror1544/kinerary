@@ -188,8 +188,10 @@ describe('orientation reading', () => {
 describe('the gate: who may be served exact coordinates', () => {
   const shares = { sharer: true, private: false };
   const gate = createPhotoGate({ sharesLocation: (user) => shares[user] !== false });
-  test('public: always stripped, sharer or not, and whoever the owner is', () => {
-    for (const owner of ['sharer', 'private', null]) assert.equal(gate.decide({ owner, viewer: owner, audience: 'public' }), 'strip', String(owner));
+  test('public follows the owner\'s setting (2026-12-06): the original from a sharer, stripped from a private member or an unknown owner', () => {
+    assert.equal(gate.decide({ owner: 'sharer', viewer: null, audience: 'public' }), 'original');
+    assert.equal(gate.decide({ owner: 'private', viewer: null, audience: 'public' }), 'strip');
+    assert.equal(gate.decide({ owner: null, viewer: null, audience: 'public' }), 'strip');
   });
   test('the signed-in owner sees their own original, private or not', () => {
     assert.equal(gate.decide({ owner: 'private', viewer: 'private', audience: 'member' }), 'original');
@@ -208,7 +210,7 @@ describe('the gate: who may be served exact coordinates', () => {
       assert.equal(strict.decide({ owner, viewer: 'eve', audience: 'member' }), 'strip', owner);
       assert.equal(strict.decide({ owner, viewer: null, audience: 'member' }), 'strip', owner);
       assert.equal(strict.decide({ owner, viewer: owner, audience: 'member' }), 'original', `${owner} sees its own`);
-      assert.equal(strict.decide({ owner, viewer: owner, audience: 'public' }), 'strip', owner);
+      assert.equal(strict.decide({ owner, viewer: null, audience: 'public' }), 'strip', owner);
     }
   });
   test('an owner nobody can name is private: unknown fails safe', () => {

@@ -570,6 +570,15 @@ textarea { min-height: 132px; resize: vertical; }
 .photo-comment-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
 .photo-comment-form button { display: grid; width: 44px; border: 0; border-radius: var(--kit-radius); place-items: center; color: white; background: var(--kit-teal); cursor: pointer; }
 .photo-delete-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; color: #8c1d18; font-size: 13px; font-weight: 750; }
+.photo-actions { display: grid; gap: 6px; }
+.photo-actions-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.photo-actions-buttons button { display: inline-flex; min-height: 44px; min-width: 44px; align-items: center; justify-content: center; gap: 6px; border: 1px solid var(--kit-line); border-radius: 10px; padding: 0 14px; color: var(--kit-ink-soft); background: white; font-weight: 800; cursor: pointer; }
+.photo-actions-buttons button:disabled { opacity: .6; cursor: progress; }
+.photo-actions-buttons button:focus-visible, .photo-actions-manual input:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
+.photo-actions-note { color: #067647; font-weight: 750; }
+.photo-actions-note.form-error { color: #a5211b; }
+.photo-actions-manual { display: grid; gap: 4px; color: var(--kit-ink-soft); }
+.photo-actions-manual input { min-height: 44px; border: 1px solid var(--kit-line); border-radius: 8px; padding: 0 10px; }
 .extract-panel label { display: grid; gap: 6px; color: var(--kit-ink-soft); font-weight: 800; }
 .extract-panel input {
   min-height: 44px;
@@ -1690,6 +1699,8 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 /* Blocks (S8): the companion's cards and action buttons, built from the viewer's own data (chat-blocks.tsx). The rows are the Plan
    page's own DayRow, smaller. */
 .video-layout .chat-blocks { display: grid; gap: 8px; margin-top: 9px; }
+/* A message that recommends several places puts each place's blocks under its text, so the next place's text follows a block group. */
+.video-layout .chat-blocks + .chat-text { margin-top: 12px; }
 .video-layout .chat-card {
   overflow: hidden;
   color: var(--kit-ink);

@@ -62,10 +62,15 @@ import { OutageNoticeLimiter } from "./dispatch.js";
 import { resolveWhatsAppPerson } from "../chat-binding-codes.js";
 import { fetchWhatsAppPhoto } from "./whatsapp/photo-fetch.js";
 import { startWhatsAppLoop } from "./whatsapp/poller.js";
+import { httpSenderSite } from "./whatsapp/identity-claim.js";
+import { WhatsAppIdentityPrompt } from "./whatsapp/identity-prompt.js";
+import { WhatsAppPresence } from "./whatsapp/presence.js";
+import { startWhatsAppPresenceSweep } from "./whatsapp/presence-sweep.js";
 import { WhatsAppConfigError, createWhatsAppTransport, whatsappRuntimeConfig, type WhatsAppRuntimeConfig, type WhatsAppTransport } from "./whatsapp/runtime.js";
 import { GroupContext } from "./group-context.js";
 import { HttpTripPhotoGateway } from "./trip-photo-gateway.js";
 import { TripMoments } from "./trip-moments.js";
+import { TelegramIdentityLink, httpIdentitySite } from "./telegram-identity.js";
 import { findSwitch } from "../../../../shared/feature-switches.js";
 import { HttpWebRoomClient } from "./web/client.js";
 import { WebOutbound } from "./web/outbound.js";
@@ -573,6 +578,7 @@ async function main(): Promise<void> {
   // Trip photos and moments (trip-moments.ts): built after the connector, which it hands turns to, so the connector's send guard
   // reads it through this holder. Absent - no database, or no way to reach the sites - the guard delivers everything.
   let moments: TripMoments | undefined;
+  let identityLink: TelegramIdentityLink | undefined;
   const connector = new RelayConnector({
     outboundGuard: (chatId, replyTo, latestTurnId, content) => moments?.guard(chatId, replyTo, latestTurnId, content) ?? { kind: "deliver" },
     gatewaySecrets: runtime.gatewaySecrets,
@@ -665,6 +671,7 @@ async function main(): Promise<void> {
   let stopSweeping: (() => void) | undefined;
   let stopOverrides: (() => void) | undefined;
   let stopEventsPurge: (() => void) | undefined;
+  let stopPresenceSweep: (() => void) | undefined;
   let stopWhatsApp: (() => void) | undefined;
   let stopWebChat: (() => void) | undefined;
   let stopHealthBeat: (() => void) | undefined;
@@ -714,11 +721,32 @@ async function main(): Promise<void> {
         log,
       });
       log(structuredLog("info", "relay.trip_moments", { enabled: true, hint: "inert for a trip until its chat_photos_to_album / trip_moments_capture switches are on" }));
+      // A group member says who they are on the trip (x-telegram-identity-link): inert for a trip until `telegram_identity_link` is on.
+      const siteGateway = new HttpTripPhotoGateway({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, exchangeKey: runtime.tripPhotos.exchangeKey, log });
+      identityLink = new TelegramIdentityLink({
+        db,
+        telegram: runtime.telegram,
+        site: httpIdentitySite({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, runtimeExchangeKey: runtime.tripPhotos.exchangeKey, gateway: siteGateway, log }),
+        botUsername: () => runtime.botIdentity?.username,
+        recentGuestPhotos: (tripId, senderId) => moments?.guestPhotosOf(tripId, senderId) ?? [],
+        dropTripConfig: (tripId) => moments?.dropTripConfig(tripId),
+        log,
+      });
     }
+    // One line, once, whichever way it went: the link is built only when the relay can reach the trip sites, and a link that was never
+    // built sees no group message at all (nothing downstream can then say why nobody was asked), so its absence is said here, loudly.
+    log(identityLink
+      ? structuredLog("info", "relay.identity_link.built", { built: true, reason: "trip_site_reachable" })
+      : structuredLog("warn", "relay.identity_link.built", {
+          built: false,
+          reason: "no_trip_site",
+          effect: "group members are NOT asked who they are, whatever a trip's telegram_identity_link switch says",
+        }));
     stopPolling = startTripBotPoller({
       db: runtime.db,
       groupContext,
       ...(moments ? { moments } : {}),
+      ...(identityLink ? { identityLink } : {}),
       telegram: runtime.telegram,
       connector,
       botIdentity: runtime.botIdentity,
@@ -745,6 +773,17 @@ async function main(): Promise<void> {
     // The WhatsApp loop (#625 S3), beside the Telegram one and independent of it: a
     // bridge that is down pauses WhatsApp and nothing else (AC-32).
     if (whatsapp) {
+      // A group sender is recognised as a traveller (x-whatsapp-identity-link): inert for a trip until `whatsapp_identity_link` is on, and
+      // the bot only speaks when `whatsapp_identity_prompt` is on as well. The prompt needs the trip site (the claim writes there too).
+      const presence = new WhatsAppPresence({ db: runtime.db, log });
+      const identityPrompt = runtime.tripPhotos
+        ? new WhatsAppIdentityPrompt({
+            db: runtime.db, client: whatsapp.client, state: whatsapp.state, ledger: whatsapp.ledger, presence,
+            site: httpSenderSite({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, runtimeExchangeKey: runtime.tripPhotos.exchangeKey, log }),
+            dropTripConfig: (tripId) => moments?.dropTripConfig(tripId),
+            log,
+          })
+        : undefined;
       const loop = startWhatsAppLoop({
         db: runtime.db,
         client: whatsapp.client,
@@ -759,6 +798,7 @@ async function main(): Promise<void> {
         ...(groupJudge ? { groupJudge } : {}),
         ...(assistantEvents ? { assistantEvents } : {}),
         outageNotices: new OutageNoticeLimiter(),
+        identity: { presence, ...(identityPrompt ? { prompt: identityPrompt } : {}) },
       });
       stopWhatsApp = () => loop.stop();
     }
@@ -788,6 +828,15 @@ async function main(): Promise<void> {
     // when recording is on (`ASSISTANT_EVENTS_ENABLED=1`) — otherwise no timer
     // exists. Undefined when off.
     stopEventsPurge = startAssistantEventsPurge(process.env, runtime.db, log);
+    // The WhatsApp identity link's two standing chores (x-whatsapp-identity-link; PR #841 follow-ups), started wherever there is a database and
+    // NOT only where WhatsApp is on: the 60-day purge of who-spoke rows must not wait for a presence write (a relay whose switches are all off
+    // writes none), and the trip site's "not a member" is followed here so a linked sender the organizer ruled out there stops being that
+    // traveller here. The site is read only for a trip whose `whatsapp_identity_link` switch is on; without a trip site only the purge runs.
+    stopPresenceSweep = startWhatsAppPresenceSweep({
+      db: runtime.db,
+      ...(runtime.tripPhotos ? { site: httpSenderSite({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, runtimeExchangeKey: runtime.tripPhotos.exchangeKey, log }) } : {}),
+      log,
+    });
     // The owner dashboard's live view (S4): this relay's heartbeat and its WhatsApp bridge's state, for the API to read. OFF unless
     // OWNER_LIVE_ENABLED=1, and said either way. The view's message feed is the assistant events above, so it is also said here when the
     // two do not agree: a view switched on over events that are not recorded is empty, and nothing else would say why.
@@ -824,6 +873,7 @@ async function main(): Promise<void> {
       stopSweeping?.();
       stopOverrides?.();
       stopEventsPurge?.();
+      stopPresenceSweep?.();
       stopHealthBeat?.();
       // One last bounded write of what is queued; a failure only drops events.
       void (assistantEvents?.stop() ?? Promise.resolve())

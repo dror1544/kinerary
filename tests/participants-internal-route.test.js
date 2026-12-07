@@ -7,7 +7,7 @@
  *
  *   - no key, a wrong key, the agent key, a member's session: 401; the right key with another trip's id (or none): 403; and no body
  *     of either carries a traveller;
- *   - the right key and the trip id: 200 with EXACTLY { username, name, role, family, telegramLinked, lastLoginAt } on every row, and a
+ *   - the right key and the trip id: 200 with EXACTLY { username, name, nameEn, role, family, telegramLinked, lastLoginAt } on every row, and a
  *     planted telegram id, pin, age, needs text and Google address appear nowhere in the body (a grep over the raw text, not only a
  *     key check);
  *   - the roster is the configured participants who are not removed: a secondary organizer (a hidden `users` row) is not listed, a
@@ -31,7 +31,8 @@ const EXCHANGE_KEY = 'test-dedicated-exchange-key';
 const AGENT_KEY = 'test-hermes-key';
 const TRIP_ID = 'trip_participants01';
 const ROUTE = '/api/internal/control-plane/participants';
-const FIELDS = ['family', 'lastLoginAt', 'name', 'role', 'telegramLinked', 'username'];
+// Seven since x-telegram-identity-link: `nameEn` is always present (a string or null) and doubles as the capability marker for the self-link routes.
+const FIELDS = ['family', 'lastLoginAt', 'name', 'nameEn', 'role', 'telegramLinked', 'username'];
 // Values that must never be served, planted on a configured participant (the site keeps them in the config and its users table).
 const PLANTED = { telegram: '7700112233', pin: 'PIN-4242-SECRET', needs: 'Planted shellfish allergy', age: 4711 };
 
@@ -106,6 +107,7 @@ test('the exchange key and the trip id get exactly the closed field list, no cac
   for (const p of participants) {
     assert.deepEqual(Object.keys(p).sort(), FIELDS, `${p.username} has exactly the closed list`);
     assert.equal(typeof p.telegramLinked, 'boolean');
+    assert.ok(p.nameEn === null || (typeof p.nameEn === 'string' && p.nameEn.length <= 120 && !/[\u0000-\u001f\u007f]/.test(p.nameEn)), `${p.username}: nameEn`);
     assert.ok(p.lastLoginAt === null || typeof p.lastLoginAt === 'string');
   }
   // Role and family come from the site's own rules: the configured organizer, and the household each person is listed under.
@@ -114,6 +116,8 @@ test('the exchange key and the trip id get exactly the closed field list, no cac
   assert.equal(byName.bob.role, 'member');
   assert.equal(byName.carol.family, 'family-b');
   assert.equal(byName.carol.telegramLinked, true);
+  assert.equal(byName.carol.nameEn, 'Carol');
+  assert.equal(byName.alice.nameEn, 'Alice');
   assert.equal(byName.dave.telegramLinked, false);
   // A planted value never appears ANYWHERE in the body, however the field list is later changed.
   for (const secret of [PLANTED.telegram, PLANTED.pin, PLANTED.needs, String(PLANTED.age), 'Severe peanut allergy', 'password', '#112233']) {
@@ -193,6 +197,7 @@ test('every row the site serves meets the gateway\'s own rules, so the whole lis
     assert.ok(['organizer', 'member'].includes(p.role));
     assert.ok(p.family === null || (typeof p.family === 'string' && p.family.length <= 120 && !/[\u0000-\u001f\u007f]/.test(p.family)), `${p.username}: family`);
     assert.equal(typeof p.telegramLinked, 'boolean');
+    assert.ok(p.nameEn === null || (typeof p.nameEn === 'string' && p.nameEn.length <= 120 && !/[\u0000-\u001f\u007f]/.test(p.nameEn)), `${p.username}: nameEn`);
     assert.ok(p.lastLoginAt === null || /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(p.lastLoginAt), `${p.username}: lastLoginAt`);
   }
 });
