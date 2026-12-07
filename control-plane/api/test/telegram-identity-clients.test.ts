@@ -78,10 +78,21 @@ describe("the gateway client for the identity routes", () => {
     assert.deepEqual(await failing.gateway.creditPhotos!(TRIP, "lee", ["p1"]), { kind: "none" });
   });
 
-  test("the production site port: an unreadable roster is null, an unknown-ids read is null when settings fail, and a missing method is 'unavailable'", async () => {
+  test("the production site port names WHO holds each id from the site's participants, and says nothing when the site says nothing", async () => {
+    const settings = (participants: Array<{ telegramId: string; username: string }>) => ({
+      settings: async () => ({ photosSwitch: true, momentsSwitch: false, autosave: false, mode: "organizer_draft" as const, noticePending: false, participants: participants.map((p) => ({ ...p, name: null, nameEn: null })) }),
+      savePhoto: async () => ({ kind: "unreachable" as const, reason: "x" }), ackNotice: async () => false,
+    });
+    const site = httpIdentitySite({ runtimeOrigin: ORIGIN, runtimeExchangeKey: KEY, gateway: settings([{ telegramId: TGID, username: "lee" }, { telegramId: "700123457", username: "avi" }]), log: () => {} });
+    assert.deepEqual([...(await site.telegramHolders(TRIP))!], [[TGID, "lee"], ["700123457", "avi"]]);
+    const empty = httpIdentitySite({ runtimeOrigin: ORIGIN, runtimeExchangeKey: KEY, gateway: settings([]), log: () => {} });
+    assert.equal((await empty.telegramHolders(TRIP))!.size, 0, "an empty list names nobody; it never rules anybody out");
+  });
+
+  test("the production site port: an unreadable roster is null, an unknown-holders read is null when settings fail, and a missing method is 'unavailable'", async () => {
     const { gateway } = gatewayWith(() => json(500, {}));
     const site = httpIdentitySite({ runtimeOrigin: ORIGIN, runtimeExchangeKey: KEY, gateway, log: () => {} });
-    assert.equal(await site.knownTelegramIds(TRIP), null);
+    assert.equal(await site.telegramHolders(TRIP), null);
     assert.equal(await site.creditPhotos(TRIP, "lee", ["p1"]), 0);
     const bare = httpIdentitySite({ runtimeOrigin: ORIGIN, runtimeExchangeKey: KEY, gateway: { settings: async () => null, savePhoto: async () => ({ kind: "unreachable", reason: "x" }), ackNotice: async () => false }, log: () => {} });
     assert.deepEqual(await bare.setTelegramId(TRIP, "lee", TGID), { kind: "unavailable" });
