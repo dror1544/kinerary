@@ -181,13 +181,30 @@ class EnrollRelay(unittest.TestCase):
 
     def test_a_rerun_replaces_the_managed_lines_and_keeps_the_rest(self) -> None:
         self.make_profile()
-        self.env_file().write_text("OTHER_SETTING=kept\nGATEWAY_RELAY_SECRET=old-master-value\n")
+        self.env_file().write_text("OTHER_SETTING=kept\nGATEWAY_RELAY_SECRET=" + SHARED + "\n")
         self.enroll(self.arch(gateway_key_mode="derived"))
         self.enroll(self.arch(gateway_key_mode="derived"))
         text = self.env_file().read_text()
         self.assertIn("OTHER_SETTING=kept", text)
         self.assertEqual(text.count("GATEWAY_RELAY_SECRET="), 1)
-        self.assertNotIn("old-master-value", text)
+        self.assertNotIn(SHARED, text, "a profile holding the shared secret is re-keyed")
+
+    def test_an_enrolled_profile_keeps_its_own_key_on_a_plain_install(self) -> None:
+        self.make_profile()
+        held = "ab" * 32   # a key the profile already runs on (a hook's key, or one a rekey wrote): not the shared secret, not the master
+        self.env_file().write_text("OTHER_SETTING=kept\nGATEWAY_RELAY_SECRET=" + held + "\n")
+        result = self.enroll(self.arch())   # an architecture profile with no key mode: shared, which would write SHARED
+        self.assertEqual(0, result.returncode, result.stderr)
+        values = self.env_values()
+        self.assertEqual(held, values["GATEWAY_RELAY_SECRET"])
+        self.assertNotIn(SHARED, self.env_file().read_text())
+        self.assertIn("COMPANION_CONTROL_TOKEN", values)
+        self.assertEqual("kept", self.env_values()["OTHER_SETTING"])
+
+    def test_a_new_profile_still_gets_its_key_from_the_configured_mode(self) -> None:
+        self.make_profile()
+        self.assertEqual(0, self.enroll(self.arch()).returncode)
+        self.assertEqual(SHARED, self.env_values()["GATEWAY_RELAY_SECRET"])
 
     # -- nothing on a command line -------------------------------------------------
 

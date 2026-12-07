@@ -1503,9 +1503,9 @@ PY
   touch "$env_file"
   local write_mode="$key_mode"
   [ "$prederived" != 1 ] || write_mode=prederived
-  /usr/bin/python3 - "$env_file" "$relay_url" "$name" "$secret_file" "$sandbox_dir" "$write_mode" <<'PY'
-import base64, hashlib, hmac, sys
-env_path, url, gid, secret_file, sandbox_dir, key_mode = sys.argv[1:7]
+  /usr/bin/python3 - "$env_file" "$relay_url" "$name" "$secret_file" "$sandbox_dir" "$write_mode" "$ARCH_PROFILE" <<'PY'
+import base64, hashlib, hmac, json, os, sys
+env_path, url, gid, secret_file, sandbox_dir, key_mode, arch_path = sys.argv[1:8]
 with open(secret_file) as fh:
     # `shared`: the shared secret. `both`/`derived`: the DERIVATION master
     # (relay.gateway_key_master_refs[0]), chosen by the caller above.
@@ -1534,6 +1534,32 @@ def derive_gateway_key(master_key, gateway_id):
 # `prederived`: the key a deployment hook printed (already validated by the caller
 # as 64 lowercase hex), used as it is. It is NOT derived again.
 secret = master if key_mode in ("shared", "prederived") else derive_gateway_key(master, gid)
+
+# AN ENROLLED PROFILE KEEPS ITS KEY. A plain install request on a profile that already holds a relay secret is a repair, not a
+# rotation (scripts/relay-rekey.py rotates). Re-deriving here from whatever this host's architecture profile says wrote a key the
+# running relay did not accept: on 2026-12-06 the VM's installer profile carried no key mode, so it wrote the SHARED secret over a
+# derived key and the gateway lost the relay until the old .env was restored. The one value that is always replaced is the
+# master itself (a profile that holds the shared secret or the derivation master is the leak this function exists to remove).
+existing_secret = ""
+try:
+    with open(env_path) as fh:
+        for ln in fh.read().splitlines():
+            if ln.split("=", 1)[0].strip() == "GATEWAY_RELAY_SECRET":
+                existing_secret = ln.split("=", 1)[1].strip()
+except OSError:
+    pass
+shared_values = set()
+try:
+    for ref in (json.load(open(arch_path)).get("relay") or {}).get("gateway_secret_refs") or []:
+        if isinstance(ref, str) and ref.startswith("file://"):
+            shared_values.add(open(ref[len("file://"):]).read().strip())
+        elif isinstance(ref, str) and ref.startswith("env://"):
+            shared_values.add((os.environ.get(ref[len("env://"):]) or "").strip())
+except (OSError, ValueError):
+    pass
+if existing_secret and existing_secret != master and existing_secret not in shared_values and existing_secret != secret:
+    secret = existing_secret
+    print("kept this profile's existing relay key (a plain install does not rotate it)", file=sys.stderr)
 
 
 def control_token(gateway_id, key):
