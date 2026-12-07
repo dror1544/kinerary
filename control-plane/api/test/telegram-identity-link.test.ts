@@ -54,6 +54,11 @@ class StandInSite implements IdentitySite {
   withNameEn = true;
   rosterDown = false;
   settingsDown = false;
+  /** Reads of who holds ids answer normally this many times (counted from `holdersCalls = 0`), then fail like an unreadable site. */
+  holdersCalls = 0;
+  holdersFailAfter: number | null = null;
+  /** Runs inside `setTelegramId`, before the site decides: a move of the id between the relay's read and its write. */
+  beforeSet: (() => void) | null = null;
   setFails: SiteIdentityWrite | null = null;
   clearFails = false;
   /** A site that cannot say "unchanged" (an older gateway): the second identical write then looks like a plain success. */
@@ -79,10 +84,13 @@ class StandInSite implements IdentitySite {
   }
   async telegramHolders(): Promise<Map<string, string> | null> {
     this.calls.push("holders");
+    this.holdersCalls += 1;
+    if (this.holdersFailAfter !== null && this.holdersCalls > this.holdersFailAfter) return null;
     return this.settingsDown ? null : new Map(this.travellers.filter((t) => t.telegramId && !t.removed).map((t) => [t.telegramId!, t.username] as const));
   }
   async setTelegramId(_trip: string, username: string, telegramId: string): Promise<SiteIdentityWrite> {
     this.calls.push(`set:${username}`);
+    this.beforeSet?.();
     await this.meet();
     if (this.setFails) return this.setFails;
     const t = this.travellers.find((x) => x.username === username && !x.removed);
@@ -472,6 +480,84 @@ describe("telegram identity link", { skip: SKIP }, () => {
     assert.deepEqual(await claimTraveller(failingInsert, { site: d.site, log: () => {} }, input(d, user)), { ok: false, reason: "failed" });
     assert.equal(d.site.idOf("lee"), null);
     assert.ok(d.site.calls.includes("clear:lee"));
+  });
+
+  test("F1: a crash-left claim is never cleared when the claim's own read of who holds ids fails after the tap step's read named her", async () => {
+    // direct: the verdict of the first read travels in, the second read fails, the site write is dropped
+    const a = await world();
+    const userA = nextId();
+    a.site.travellers.find((t) => t.username === "lee")!.telegramId = userA; // a claim a crash left behind (viaLogin unset)
+    a.site.settingsDown = true;
+    a.site.setFails = { kind: "unreachable", reason: "NETWORK" };
+    assert.deepEqual(await claimTraveller(pool, { site: a.site }, { tripId: a.tripId, username: "lee", displayName: "Lee", telegramUserId: userA, siteHolder: "lee" }), { ok: false, reason: "site_unreachable" });
+    assert.equal(a.site.idOf("lee"), userA, "the id that was there before this call is still there");
+    assert.ok(!a.site.calls.some((c) => c.startsWith("clear:")));
+    // and with no verdict carried in, an unreadable second read still fails closed: nothing is cleared
+    assert.deepEqual(await claimTraveller(pool, { site: a.site }, { tripId: a.tripId, username: "lee", displayName: "Lee", telegramUserId: userA }), { ok: false, reason: "site_unreachable" });
+    assert.equal(a.site.idOf("lee"), userA);
+    assert.ok(!a.site.calls.some((c) => c.startsWith("clear:")));
+    // through the tap: the tap step's read answers, the writer's own read does not, the site write is dropped
+    const w = await world();
+    const user = nextId();
+    w.site.travellers.find((t) => t.username === "lee")!.telegramId = user;
+    const q = await asked(w, user);
+    w.site.holdersCalls = 0;
+    w.site.holdersFailAfter = 1;
+    w.site.setFails = { kind: "unreachable", reason: "NETWORK" };
+    await act(w, tapUpdate(user, buttonFor(q, "Lee").data!));
+    assert.equal(w.site.idOf("lee"), user, "the claim survives");
+    assert.ok(!w.site.calls.some((c) => c.startsWith("clear:")), "no DELETE was sent");
+    assert.equal((await links(w.tripId)).length, 0);
+  });
+
+  test("F2: a `taken` answer is the person's own only when a re-read still names the SAME traveller; an id moved to someone else between the read and the write writes no link", async () => {
+    const w = await world();
+    const user = nextId();
+    const lee = w.site.travellers.find((t) => t.username === "lee")!;
+    const avi = w.site.travellers.find((t) => t.username === "avi")!;
+    lee.telegramId = user; lee.viaLogin = true;
+    // an organizer or the agent key moves the id to avi after the relay read it and before the relay's PUT
+    w.site.beforeSet = () => { lee.telegramId = null; lee.viaLogin = false; avi.telegramId = user; avi.viaLogin = true; };
+    assert.deepEqual(await claimTraveller(pool, { site: w.site, log: (l) => w.logs.push(l) }, { tripId: w.tripId, username: "lee", displayName: "Lee", telegramUserId: user }), { ok: false, reason: "site_holds_other" });
+    assert.equal((await links(w.tripId)).length, 0, "no link that the site contradicts");
+    assert.equal(w.site.idOf("avi"), user, "the traveller the site now holds keeps it");
+    assert.ok(!w.site.calls.some((c) => c.startsWith("clear:")));
+    // a re-read that cannot be made is not proof either
+    const w2 = await world();
+    const user2 = nextId();
+    const lee2 = w2.site.travellers.find((t) => t.username === "lee")!;
+    lee2.telegramId = user2; lee2.viaLogin = true;
+    w2.site.holdersFailAfter = 1;
+    assert.deepEqual(await claimTraveller(pool, { site: w2.site }, { tripId: w2.tripId, username: "lee", displayName: "Lee", telegramUserId: user2 }), { ok: false, reason: "taken" });
+    assert.equal((await links(w2.tripId)).length, 0);
+    assert.equal(w2.site.idOf("lee"), user2);
+    // and the ordinary case still links: the re-read names the same traveller
+    const w3 = await world();
+    const user3 = nextId();
+    const lee3 = w3.site.travellers.find((t) => t.username === "lee")!;
+    lee3.telegramId = user3; lee3.viaLogin = true;
+    assert.equal((await claimTraveller(pool, { site: w3.site }, { tripId: w3.tripId, username: "lee", displayName: "Lee", telegramUserId: user3 })).ok, true);
+    assert.equal((await links(w3.tripId)).length, 1);
+  });
+
+  test("F3: a person who TYPES a different traveller's name than the one the site holds for her id is told so, privately, and the question stays open", async () => {
+    const w = await world();
+    const user = nextId();
+    const lee = w.site.travellers.find((t) => t.username === "lee")!;
+    lee.telegramId = user; lee.viaLogin = true;
+    await asked(w, user);
+    const sentBefore = w.tg.to(user).length;
+    const consumed = await act(w, { update_id: ++updateId, message: { message_id: 1, chat: { id: user, type: "private" }, from: { id: user, first_name: "X" }, text: "Avi Katz" } } as unknown as TelegramUpdate);
+    assert.equal(consumed, true);
+    const reply = w.tg.to(user).slice(sentBefore);
+    assert.deepEqual(reply.map((m) => m.text), ["That choice isn't available."]);
+    assert.equal((await links(w.tripId)).length, 0);
+    assert.equal(w.site.idOf("avi"), null);
+    assert.deepEqual((await prompts(w.tripId)).map((p) => p.state), ["open"]);
+    assert.equal(w.logs.filter((l) => l.includes("relay.identity_link.claim_refused")).length, 1);
+    // typing her own name still works
+    await act(w, { update_id: ++updateId, message: { message_id: 2, chat: { id: user, type: "private" }, from: { id: user, first_name: "X" }, text: "Lee" } } as unknown as TelegramUpdate);
+    assert.equal((await links(w.tripId)).length, 1);
   });
 
   test("a tap on a DIFFERENT traveller than the one the site holds for this id is refused with its own fixed line: nothing written, nothing overwritten, one counted line", async () => {

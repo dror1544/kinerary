@@ -511,8 +511,15 @@ unchanged; where it says otherwise, this section is what was built.
     (empty with both photo switches off, or unreachable) falls back to the site's own rule, so such a traveller still cannot pick herself:
     named residual.
   - *The tap, a different traveller:* when the site holds the id for someone else the writer refuses without a site write
-    (`site_holds_other`); the person gets the existing "That choice isn't available." line, the question stays open for the right name, and one
-    `relay.identity_link.claim_refused` line is counted. No new string.
+    (`site_holds_other`); the person gets the existing "That choice isn't available." line (a typed name gets it as a private message, since
+    it has no tap to answer), the question stays open for the right name, and one `relay.identity_link.claim_refused` line is counted. No new
+    string.
+  - *Boundary review of #851 (2026-12-07), three fixes.* (F1) The tap step passes the holder it read into `claimTraveller` (`siteHolder`),
+    so an id the site held for the chosen traveller before the call began is never cleared even if the writer's own read fails; and with no
+    read at all (null) an unreachable write is not undone either: a possibly-landed id with no link is a person who is asked again, a wrong
+    clear is a lost claim. (F2) The site's `taken` means both "already linked" and "taken by another traveller"; it is read as her own only when a
+    fresh read still names the same traveller, and otherwise no link is written (`site_holds_other`, or `taken` when the read cannot be made).
+    (F3) the typed-name refusal is answered, as above.
   - *Unchanged:* organizers never offered, one prompt per person per 24 hours, the claim bound to `callback.from.id` with the live
     `getChatMember` check, suggest-and-confirm, undo of a site write this call made, and no copy of a site id into the control plane
     without the person's tap.
