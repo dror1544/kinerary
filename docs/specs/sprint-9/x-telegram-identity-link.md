@@ -79,7 +79,8 @@ The organizer cannot be asked to type 15 Telegram ids. The person at the keyboar
 ## Decisions (Dror, 2026-12-06)
 
 - **D1: the bot asks, privately, "Who are you on this trip?"** when a Telegram group member sends a photo, or otherwise first
-  interacts, and their Telegram id is not linked to a traveller on the trip. One button per traveller who has no Telegram id yet.
+  interacts, and their Telegram id is not linked to a traveller on the trip. One button per traveller who has no Telegram id yet (and,
+  since G10, the one traveller the site already holds the asker's own id for).
 - **D2: one tap links them** (`trip_person_links`, `platform = 'telegram'`). Their photos and messages are then attributed to that
   named person.
 - **D3: where the bot can guess, it suggests; it never links silently.** The guess comes from the Telegram first and last name or the
@@ -106,7 +107,7 @@ Decisions taken in this draft, to be confirmed at approval (each reasoned in the
 A message (text, photo, document, voice) in a Telegram group **bound to a trip**, from a human sender, with the switch
 `telegram_identity_link` on for that trip, where:
 
-- the sender's Telegram id has no `trip_person_links` row for the trip and is not on the site's roster (`photo-settings.participants`);
+- the sender's Telegram id has no `trip_person_links` row for the trip (a site id alone is **not** a reason to stay quiet since 2026-12-07: G10);
 - the sender is not a bot, not the anonymous-admin placeholder, not a channel post, and not an edited or forwarded copy;
 - the site answers the roster route (an old site makes the feature do nothing, silently: AC-14);
 - the sender is not blocked on this trip (a Release or a "none of these" answer, below) and has not been asked 3 times in 24 hours.
@@ -134,7 +135,8 @@ wait for a photo: any first message qualifies.
 ### Who may be offered
 
 The roster from the site (`fetchTripRoster`), minus: every traveller with a Telegram id on the site or a Telegram person link in the
-control plane; every organizer, owner and secondary organizer (D7); a removed traveller. An empty list sends nobody anything (the
+control plane (except, G10, the traveller the site holds the asker's own id for, when she has no link here); every organizer, owner and
+secondary organizer (D7); a removed traveller. An empty list sends nobody anything (the
 person is told to ask the organizer, D5).
 
 ### The guess
@@ -160,9 +162,12 @@ name or a username. On the tap, in this order, and any failed step ends with one
 2. A **live** `getChatMember` on the trip's bound Telegram group says the tapper is an active member (the rule of
    `isActiveMemberReply`: `creator`, `administrator`, `member`, or `restricted` with `is_member`). Telegram unreachable counts as
    "not now": "Can't check right now, try again in a minute".
-3. The roster is re-read: the chosen traveller still exists, is role `member`, and still has no Telegram id.
+3. The roster is re-read: the chosen traveller still exists, is role `member`, and still has no Telegram id (G10: or holds exactly the
+   tapper's own id on the site, with no link here).
 4. **The site claims first**, atomically: the new internal route sets the traveller's `telegram_id` **only where it is empty**
    (and writes the config too, so a reboot keeps it). `409` means someone else got there; the person is shown the updated list.
+   (G10: when the site already holds the tapper's own id for the chosen traveller this step is "unchanged" and is never undone; when it
+   holds it for a different traveller the tap is refused here.)
 5. The control plane writes the `trip_person_links` row (`participant`, `verified_via = 'group_chat_claim'`, `display_name` = the
    roster name) and marks the prompt used, in one transaction. A conflict here (the unique indexes) undoes the site write
    (cleared only if it still holds this id) and answers as step 4's 409.
@@ -214,12 +219,18 @@ created and no organizer is notified of a stranger. The sender is quiet for 7 da
 
 - AC-1 Given the switch `telegram_identity_link` is OFF, unknown or unreadable for a trip, when an unlinked person writes in the
   trip's group, then the relay behaves exactly as today: no prompt, no group line, no Telegram call, no gateway call.
-- AC-2 Given the switch is ON and the site answers the roster route, when a human with no link and no site id sends a photo in the
+- AC-2 Given the switch is ON and the site answers the roster route, when a human with no link (and, until G10, no site id) sends a photo in the
   bound group, then the photo is saved as today (guest) and the person gets exactly one prompt: a private message with the question,
   one button per unclaimed traveller and "none of these" when they have a private chat with the bot; otherwise one reply in the group
   with a URL button and no traveller name. Sending a second message inside 24 hours sends nothing more.
 - AC-3 Given a Telegram bot, the anonymous-admin placeholder, a channel post, a forwarded or edited message, or a person already
-  linked on either store, then no prompt is made.
+  linked in the control plane, then no prompt is made. (Until G10 "linked on either store" included a site id with no link here; it no
+  longer does: such a person is asked, AC-21.)
+- AC-21 (G10) Given a person whose Telegram id the site holds for a member and who has no `trip_person_links` row, when she writes in the
+  group, then she is asked and the traveller the site names for her is the first button; her tap on that traveller writes the link and
+  leaves the site's id as it was (and never clears it, even when the link insert fails); a tap on any other traveller is refused with
+  "That choice isn't available." and writes nothing; a person with a link is not asked, and the early return leaves one counted line with no
+  id.
 - AC-4 Given the roster has one traveller whose English name equals the person's Telegram "first last", then that traveller's button is
   first and the text asks "Are you <name>?". Given two travellers match, or none, then no suggestion is made and the order is by name.
   Given a handle that equals no name, no suggestion. Nothing is written by a suggestion alone, however strong (D3, D4).
@@ -400,9 +411,10 @@ unchanged; where it says otherwise, this section is what was built.
   cap of 3 is never reached; `attempts` counts typed misses only (AC-11). A prompt open past its 24 hours is closed (`expired`) before a new
   one is made, so the one-open-prompt index cannot block it.
 - **G5: smaller forks.**
-  - *Who is already known on the site:* the roster's `telegramLinked` (a traveller who has an id) plus, when it answers,
-    `photo-settings.participants` (which names the sender). That list is empty when both photo switches are off, so it is only ever a reason to
-    skip when it names the sender, never a reason to prompt.
+  - *Who is already known on the site:* the roster's `telegramLinked` (a traveller who has an id) takes that traveller off the list, and,
+    when it answers, `photo-settings.participants` names which traveller holds the sender's id. It is empty when both photo switches are
+    off, so it can only ever NAME a traveller, never rule one out. (Superseded for the skip by G10: the first build skipped a sender the list
+    named, which left a person with a site id and no link unasked for ever.)
   - *Whether the bot can message a person privately:* nothing records it, so it tries and falls back to the group line on a refusal.
   - *Who gets the organizer notice:* the private chat of each owner or organizer with a Telegram link, and of each live secondary organizer,
     through the outbox (`telegram_identity_claim_notice`, worded in the dispatcher).
@@ -484,6 +496,26 @@ unchanged; where it says otherwise, this section is what was built.
     existing claims.**
 - **G6: AC-16's "404 for a Telegram-scoped session".** Built as the portal already does for every `account` route: the scoped session is
   refused **403** `ACCOUNT_SIGN_IN_REQUIRED` before the handler (default deny, `portal-scope.ts`); every other refusal is the one 404.
+- **G10: a site id with no control-plane link is asked, not skipped (owner's decision, 2026-12-07, fixing #831).** The first build returned
+  quietly, with a 10-minute quiet period and no log, when `photo-settings.participants` held the sender's id. A traveller whose site id was
+  set by the interview or the agent key and who has no `trip_person_links` row was therefore never asked, and the People tile said "Couldn't
+  check" for her for ever. Now the question runs unless the control plane already holds a link for her on this trip (`resolveTripPerson`,
+  `isTripOrganizer`: the early return, which now leaves one `relay.identity_link.skipped` line with a fixed `reason` and a running `count`,
+  never an id). What changed around it, and what did not:
+  - *Offered:* the traveller the site holds her id for is offered although the site has an id on it (`eligibleTravellers(..., siteHolder)`),
+    and is the suggestion, ahead of any guess from her Telegram name. Still members only, still no one who has a link here, still the roster
+    cap. A holder who is an organizer or secondary organizer is not offered and the sender is skipped (`reason: site_id_not_claimable`).
+  - *The tap, same traveller:* `claimTraveller` reads who the site holds the id for. The site's PUT answers `already_linked` for an id that is
+    a traveller's LOGIN id (G7), so when the holder is this very traveller that answer is read as "unchanged": the control-plane link is
+    written, the site is not touched and is **never undone**, even if the link insert then fails. A site that cannot say who holds ids
+    (empty with both photo switches off, or unreachable) falls back to the site's own rule, so such a traveller still cannot pick herself:
+    named residual.
+  - *The tap, a different traveller:* when the site holds the id for someone else the writer refuses without a site write
+    (`site_holds_other`); the person gets the existing "That choice isn't available." line, the question stays open for the right name, and one
+    `relay.identity_link.claim_refused` line is counted. No new string.
+  - *Unchanged:* organizers never offered, one prompt per person per 24 hours, the claim bound to `callback.from.id` with the live
+    `getChatMember` check, suggest-and-confirm, undo of a site write this call made, and no copy of a site id into the control plane
+    without the person's tap.
 
 ## Open questions
 
@@ -502,7 +534,8 @@ Each with a recommendation; none blocks drafting.
   WhatsApp's `sender_ref`: more durable, needs a key and a site column, and keeps an identifier of someone not yet identified.
 - **Q5. Hand-set site ids with no control-plane row.** An organizer-bound id on the site is attributed already but leaves the People
   tile saying "Couldn't check" (the control plane has no row). Recommended: a separate, organizer-confirmed backfill list, not a silent copy
-  (the agent key can set a site id, and the agent key is not an organizer).
+  (the agent key can set a site id, and the agent key is not an organizer). **Decided 2026-12-07 (owner): the person's own one-tap flow, not a
+  copy: G10.** An organizer-bound id (a login id on an organizer) is still skipped, never offered.
 - **Q6. The handle as a signal.** Keep it as the weakest rule (as drafted) or drop it? Recommended: keep it; it only reorders the
   buttons and the person still taps.
 - **Q7. The WhatsApp side.** Build AC-29 on `claimTraveller` and this spec's list and suggestion in the same sprint, or leave it?
