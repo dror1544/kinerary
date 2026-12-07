@@ -29,8 +29,6 @@ export const PRESENCE_THROTTLE_MS = 10 * 60_000;
 export const SWITCH_CACHE_MS = 30_000;
 /** An undecided sender not seen for this long is forgotten (spec: retention, Q9). */
 export const PRESENCE_RETENTION_MS = 60 * 24 * 60 * 60_000;
-/** How often the relay looks for such senders. */
-const PURGE_EVERY_MS = 60 * 60_000;
 const MAX_REMEMBERED = 5000;
 
 export type SightingKind = "message" | "photo";
@@ -50,7 +48,6 @@ export class WhatsAppPresence {
   private readonly written = new Map<string, number>();
   private readonly switches = new Map<string, { on: boolean; until: number }>();
   private readonly pending = new Set<Promise<void>>();
-  private lastPurge = 0;
 
   constructor(private readonly deps: PresenceDeps) {
     this.now = deps.now ?? Date.now;
@@ -97,7 +94,6 @@ export class WhatsAppPresence {
     if (last !== undefined && at - last < PRESENCE_THROTTLE_MS) return null;
     this.remember(key, at);
     const running: Promise<void> = this.write(input, new Date(at))
-      .then(() => this.maybePurge(at))
       .catch((error) => {
         // Not remembered as written, so the next message tries again; one fixed line, no sender, no name, no text.
         this.written.delete(key);
@@ -155,15 +151,12 @@ export class WhatsAppPresence {
     this.pending.add(running);
   }
 
-  /** Lazily, at most hourly: forgets undecided senders not seen for 60 days (a linked, ignored or blocked row is a decision, and stays). */
-  private async maybePurge(at: number): Promise<void> {
-    if (at - this.lastPurge < PURGE_EVERY_MS) return;
-    this.lastPurge = at;
-    await purgeStalePresence(this.deps.db, new Date(at));
-  }
 }
 
 /**
+ * Run by the relay's own hourly sweep (presence-sweep.ts), NOT as a side effect of a write: a relay whose trips all have the switch off
+ * writes nothing and used to purge nothing. A linked, ignored or blocked row is a decision, and stays.
+ *
  * Deletes every trip's undecided sender not seen for 60 days, and EVERY row of a retired trip (teardown renames a trip's slug with the
  * `retired-` prefix and keeps its row, so the cascade on delete never fires for it: a retired trip keeps nothing of who spoke in its
  * group). Returns how many.

@@ -27,7 +27,7 @@ import type pg from "pg";
 import { structuredLog } from "../../redaction.js";
 import { tripLanguage } from "../../chat-router.js";
 import { MESSAGE_ID, type WhatsAppClient } from "./client.js";
-import { claimWhatsAppTraveller, fold, matchTyped, noticeOrganizersOfClaim, siteDecisions, suggestTraveller, unlinkedTravellers, GROUP_MEMBERSHIP, type SenderSite, type Traveller } from "./identity-claim.js";
+import { claimWhatsAppTraveller, fold, markSiteIgnored, matchTyped, noticeOrganizersOfClaim, siteDecisions, suggestTraveller, unlinkedTravellers, GROUP_MEMBERSHIP, type SenderSite, type Traveller } from "./identity-claim.js";
 import { IDENTITY_LINK_SWITCH, IDENTITY_PROMPT_SWITCH, type WhatsAppPresence } from "./presence.js";
 import type { BridgeStateTracker, WhatsAppMessageLedger } from "./state.js";
 
@@ -179,10 +179,7 @@ export class WhatsAppIdentityPrompt {
     const decisions = siteDecisions(await site.senders(input.tripId));
     if (!decisions) return give();
     if (decisions.ignored.has(input.senderId)) {
-      await db.query(
-        "UPDATE control_plane.whatsapp_chat_presence SET state = 'ignored', display_name = NULL, blocked_until = 'infinity', last_prompt_at = NULL WHERE id = $1",
-        [slot.rows[0]!.id],
-      ).catch(() => undefined);
+      await markSiteIgnored(db, input.tripId, input.senderId).catch(() => undefined);
       return this.hush(input.tripId, input.senderId, PROMPT_DECLINE_MS);
     }
     // Members only: an organizer, an owner or a secondary organizer is never offered in the group (D5, AC-9).
@@ -247,6 +244,10 @@ export class WhatsAppIdentityPrompt {
     const { db } = this.deps;
     const reply = (text: string) => this.send(prompt.address, prompt.alias, input.messageId, text);
     const text = input.text.trim();
+    // R2: the site's organizer may have marked this sender "not a member" while the prompt was open. Then nothing is answered, no list is
+    // posted and no claim is tried: the prompt is closed, this database's row follows the site, and the sender is not asked again. A site
+    // that cannot be read is no decision either way (the claim below fails closed on its own), so it falls through.
+    if (await this.siteIgnored(prompt.tripId, input.senderId)) { this.open.delete(key); return; }
     if (DECLINE_WORDS.has(fold(text))) {
       this.open.delete(key);
       await this.block(prompt.tripId, input.senderId, PROMPT_DECLINE_MS);
@@ -285,6 +286,8 @@ export class WhatsAppIdentityPrompt {
       this.log(structuredLog("info", "whatsapp.identity_claimed", {}));
       return;
     }
+    // The site marked them between the check above and the write (or the control plane's own row says so): the same silence.
+    if (claimed.reason === "ignored") { this.open.delete(key); await this.settleIgnored(prompt.tripId, input.senderId); return; }
     if (claimed.reason === "taken" || claimed.reason === "refused" || claimed.reason === "not_found") {
       // Someone else got there first, or the name is no longer one that may be claimed: the refreshed list, or nothing if none is left.
       this.open.delete(key);
@@ -302,6 +305,19 @@ export class WhatsAppIdentityPrompt {
     }
     // The site or the roster could not be reached: nothing was written, the prompt stays open, the person is told to try again.
     await reply(TEXT.cantCheck[prompt.lang]);
+  }
+
+  /** Whether the trip site's list marks this sender "not a member"; when it does, the row here follows and the person is hushed for a week. */
+  private async siteIgnored(tripId: string, senderId: string): Promise<boolean> {
+    const decisions = siteDecisions(await this.deps.site.senders(tripId));
+    if (!decisions?.ignored.has(senderId)) return false;
+    await this.settleIgnored(tripId, senderId);
+    return true;
+  }
+
+  private async settleIgnored(tripId: string, senderId: string): Promise<void> {
+    await markSiteIgnored(this.deps.db, tripId, senderId).catch(() => undefined);
+    this.hush(tripId, senderId, PROMPT_DECLINE_MS);
   }
 
   private async block(tripId: string, senderId: string, ms: number): Promise<void> {

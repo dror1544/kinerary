@@ -498,9 +498,10 @@ export const confirmManyWhatsAppPeople = (tripId: string, pairs: Array<{ rowId: 
   api<ConfirmManyResult>(`/v1/trips/${encodeURIComponent(tripId)}/whatsapp-people/confirm-many`, { method: "POST", body: JSON.stringify({ pairs }) });
 export const setWhatsAppPersonHidden = (tripId: string, rowId: string, hidden: boolean) =>
   api<{ status: string }>(`/v1/trips/${encodeURIComponent(tripId)}/whatsapp-people/${encodeURIComponent(rowId)}/${hidden ? "ignore" : "unignore"}`, { method: "POST", body: JSON.stringify({}) });
-export type WhatsAppIdentityLink = { id: string; username: string; name: string | null; via: "group_membership" | "organizer_confirmed"; linkedAt: string; lastSeen: string | null };
+/** `suspended`: the trip site's organizer marked this sender "not a member", so nobody is recognised through the link until it is restored there or released here. */
+export type WhatsAppIdentityLink = { id: string; username: string; name: string | null; via: "group_membership" | "organizer_confirmed"; linkedAt: string; lastSeen: string | null; suspended: boolean };
 const whatsappIdentityLinksSchema = z.object({
-  links: z.array(z.object({ id: z.string(), username: z.string(), name: z.string().nullable(), via: z.enum(["group_membership", "organizer_confirmed"]), linkedAt: z.string(), lastSeen: z.string().nullable() })),
+  links: z.array(z.object({ id: z.string(), username: z.string(), name: z.string().nullable(), via: z.enum(["group_membership", "organizer_confirmed"]), linkedAt: z.string(), lastSeen: z.string().nullable(), suspended: z.boolean().default(false) })),
 });
 export const getWhatsAppIdentityLinks = (tripId: string) =>
   api<unknown>(`/v1/trips/${encodeURIComponent(tripId)}/whatsapp-identity-links`).then((value) => whatsappIdentityLinksSchema.parse(value).links);

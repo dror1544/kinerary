@@ -561,11 +561,18 @@ export interface WhatsAppPerson { username: string; displayName: string | null; 
  * id. The role is DERIVED NOW from the link's account and never read from the stored column (which is always
  * 'participant'): an active `owner` membership is `organizer`; an active `organizer` membership is
  * `secondary_organizer`; anything else, and every link with no account, is `participant`. A sender with no link is nobody.
+ *
+ * SUSPENDED LINKS. A link this feature made from the group (`group_membership` or `organizer_confirmed`, no account) is NOT honoured
+ * while the sender's presence row is `ignored`: the trip site's organizer marked the sender "not a member" there and the control plane
+ * copied that decision (identity-claim.ts `markSiteIgnored`). The link row stays (Release is the organizer's, and restoring the sender on
+ * the site brings the link back); nobody is resolved through it meanwhile, so the gate, the people list and the photo saver treat the
+ * sender as nobody. A link with an account (a code redeemed in a private chat) is a different mechanism and is never suspended by this.
  */
 export async function resolveWhatsAppPerson(db: Queryable, tripId: string, senderId: string): Promise<WhatsAppPerson | null> {
   if (!tripId || !WHATSAPP_SENDER_ID.test(senderId ?? "")) return null;
-  const r = await db.query<{ participant_username: string | null; display_name: string | null; membership_role: string | null }>(
+  const r = await db.query<{ participant_username: string | null; display_name: string | null; membership_role: string | null; from_group: boolean }>(
     `SELECT l.participant_username, l.display_name,
+            (l.verified_via IN ('group_membership', 'organizer_confirmed') AND l.account_user_id IS NULL) AS from_group,
             (SELECT m.role FROM control_plane.trip_memberships m
               WHERE m.trip_id = l.trip_id AND m.user_id = l.account_user_id AND m.status = 'active'
               ORDER BY (m.role = 'owner') DESC, (m.role = 'organizer') DESC LIMIT 1) AS membership_role
@@ -576,6 +583,15 @@ export async function resolveWhatsAppPerson(db: Queryable, tripId: string, sende
   );
   const row = r.rows[0];
   if (!row) return null;
+  // A link made from the group is asked one more thing, and only then (a sender with an account's link, or none, costs no second read): is
+  // the sender suspended? A failure of this read is the caller's, exactly as a failure of the read above is: nobody is resolved on a guess.
+  if (row.from_group) {
+    const suspended = await db.query(
+      "SELECT 1 FROM control_plane.whatsapp_chat_presence WHERE trip_id = $1 AND sender_id = $2 AND state = 'ignored'",
+      [tripId, senderId],
+    );
+    if ((suspended.rowCount ?? 0) > 0) return null;
+  }
   const role = row.membership_role === "owner" ? "organizer" : row.membership_role === "organizer" ? SECONDARY_ORGANIZER_ROLE : "participant";
   return { username: row.participant_username ?? "", displayName: row.display_name, role };
 }

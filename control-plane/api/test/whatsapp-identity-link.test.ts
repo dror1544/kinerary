@@ -15,7 +15,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import type pg from "pg";
-import { redeemChatBindingCode, issueChatBindingCode, listWhatsAppConnections } from "../src/chat-binding-codes.js";
+import { redeemChatBindingCode, issueChatBindingCode, listWhatsAppConnections, resolveWhatsAppPerson } from "../src/chat-binding-codes.js";
 import { digestTelegramId } from "../src/identity.js";
 import { whatsappIdentityNoticeText } from "../src/identity-link-notice.js";
 import { FakeNotificationAdapter } from "../src/adapters/notification.js";
@@ -23,9 +23,10 @@ import { dispatchPendingTripNotifications } from "../src/outbox-dispatcher.js";
 import { setFeatureSwitch } from "../src/feature-switches.js";
 import { buildPeopleView, ChatMembershipChecker, type RosterPerson } from "../src/people.js";
 import {
-  claimWhatsAppTraveller, GROUP_MEMBERSHIP, ORGANIZER_CONFIRMED, suggestTraveller, type SenderSite, type SiteSender, type SiteSenderRead, type SiteSenderWrite,
+  claimWhatsAppTraveller, GROUP_MEMBERSHIP, ORGANIZER_CONFIRMED, listIdentityLinks, listWhatsAppPeople, releaseIdentityLink, setSenderIgnored, suggestTraveller, type SenderSite, type SiteSender, type SiteSenderRead, type SiteSenderWrite,
 } from "../src/relay/whatsapp/identity-claim.js";
 import { PROMPT_GROUP_GAP_MS, PROMPT_PERSON_GAP_MS, PROMPT_TTL_MS, WhatsAppIdentityPrompt, promptText } from "../src/relay/whatsapp/identity-prompt.js";
+import { startWhatsAppPresenceSweep, sweepWhatsAppPresence } from "../src/relay/whatsapp/presence-sweep.js";
 import { IDENTITY_LINK_SWITCH, IDENTITY_PROMPT_SWITCH, PRESENCE_RETENTION_MS, PRESENCE_THROTTLE_MS, WhatsAppPresence, purgeStalePresence } from "../src/relay/whatsapp/presence.js";
 import type { BridgeEvent } from "../src/relay/whatsapp/client.js";
 import { testDatabaseUrl } from "./support/test-database.js";
@@ -69,6 +70,7 @@ class StandInSite implements SenderSite {
     return this.travellers.map((t) => ({ username: t.username, name: t.name, ...(this.withNameEn ? { nameEn: t.nameEn } : {}), role: t.role, family: null, telegramLinked: false, lastLoginAt: null }));
   }
   async senders(): Promise<SiteSenderRead> {
+    this.calls.push("senders");
     return this.sendersRead === "ok"
       ? { kind: "ok", senders: [...this.store].map(([ref, s]): SiteSender => ({ ref, name: s.name, firstSeen: s.firstSeen, lastSeen: s.lastSeen, lastPhotoAt: s.lastPhotoAt, photoCount: [...this.photos.values()].filter((p) => p.ref === ref).length, username: s.username, ignored: s.ignored })) }
       : ({ kind: this.sendersRead } as SiteSenderRead);
@@ -80,6 +82,8 @@ class StandInSite implements SenderSite {
     const person = this.travellers.find((t) => t.username === username);
     if (!person) return { kind: "unavailable" };
     const current = this.store.get(ref) ?? { username: null, name: null, ignored: false, lastSeen: new Date().toISOString(), firstSeen: new Date().toISOString(), lastPhotoAt: null };
+    // The real PUT never overrides an organizer's "not a member" (409 sender_ignored).
+    if (current.ignored) return { kind: "ignored" };
     if (current.username === username) return { kind: "ok", unchanged: true, recredited: 0 };
     if (current.username) return { kind: "taken" };
     for (const [other, s] of this.store) if (other !== ref && s.username === username) return { kind: "taken" };
@@ -238,7 +242,7 @@ describe("a WhatsApp group member is recognised as a traveller", { skip: SKIP },
       assert.match(rows[0].id, /^wip_[0-9a-f]{32}$/);
       assert.equal(rows[0].display_name, "Cara K", "the display name is kept while the sender is undecided");
       assert.equal(rows[0].last_photo_at, null);
-      assert.deepEqual(Object.keys(rows[0]).sort(), ["blocked_until", "display_name", "first_seen_at", "id", "last_photo_at", "last_prompt_at", "last_seen_at", "left_at", "prompt_count", "sender_id", "state", "trip_id"]);
+      assert.deepEqual(Object.keys(rows[0]).sort(), ["blocked_until", "display_name", "first_seen_at", "id", "ignored_by", "last_photo_at", "last_prompt_at", "last_seen_at", "left_at", "prompt_count", "sender_id", "state", "trip_id"]);
       const writes = () => w.dbCalls.filter((sql) => /INSERT INTO control_plane\.whatsapp_chat_presence/.test(sql)).length;
       assert.equal(writes(), 1);
       await w.say(cara, "and again");
@@ -629,7 +633,7 @@ describe("a WhatsApp group member is recognised as a traveller", { skip: SKIP },
       assert.deepEqual([row.state, row.display_name, String(row.blocked_until), row.last_prompt_at], ["ignored", null, "Infinity", null]);
       for (const selfClaim of [true, false]) {
         const refused = await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: driver.hash, username: "noa", via: selfClaim ? GROUP_MEMBERSHIP : ORGANIZER_CONFIRMED, selfClaim });
-        assert.deepEqual(refused, { ok: false, reason: "refused" }, `selfClaim=${selfClaim}`);
+        assert.deepEqual(refused, { ok: false, reason: "ignored" }, `selfClaim=${selfClaim}`);
       }
       assert.deepEqual(await linksOf(w.trip.tripId), []);
       assert.equal(w.site.holder(driver.hash), null);
@@ -638,7 +642,7 @@ describe("a WhatsApp group member is recognised as a traveller", { skip: SKIP },
       const own = person("Hidden One");
       await w.say(own, "hi");
       await pool.query("UPDATE control_plane.whatsapp_chat_presence SET state = 'ignored', display_name = NULL WHERE sender_id = $1", [own.hash]);
-      assert.deepEqual(await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: own.hash, username: "lee", via: GROUP_MEMBERSHIP, selfClaim: true }), { ok: false, reason: "refused" });
+      assert.deepEqual(await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: own.hash, username: "lee", via: GROUP_MEMBERSHIP, selfClaim: true }), { ok: false, reason: "ignored" });
       // A site that cannot be read: a self-claim fails closed.
       w.site.sendersRead = "unreachable";
       assert.deepEqual(await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: person("X").hash, username: "lee", via: GROUP_MEMBERSHIP, selfClaim: true }), { ok: false, reason: "site_unreachable" });
@@ -889,6 +893,279 @@ describe("a WhatsApp group member is recognised as a traveller", { skip: SKIP },
       assert.equal((await listWhatsAppConnections(pool, w.trip.tripId)).some((c) => c.via === "organizer_confirmed"), false, "a link with no private binding is on no connections list");
       await openBinding(pool, { tripId: w.trip.tripId, chatId: confirmed.chatId, platform: "whatsapp", transportAddress: "100000000000556@lid" });
       assert.ok((await listWhatsAppConnections(pool, w.trip.tripId)).some((c) => c.via === "organizer_confirmed"));
+    } finally { await w.close(); }
+  });
+
+  // ── PR #841 re-review follow-ups (R1, R2, R3, the purge) ─────────────────────────────────────────────────────────────────────
+
+  const siteRow = (over: Partial<{ username: string | null; ignored: boolean }> = {}) => ({
+    username: null, name: null, ignored: false, firstSeen: new Date().toISOString(), lastSeen: new Date().toISOString(), lastPhotoAt: null, ...over,
+  });
+  const follow = (w: World) => sweepWhatsAppPresence({ db: pool, site: w.site }, { purge: false, site: true });
+  const presenceOf = async (tripId: string, sender: string) => (await pool.query("SELECT state, ignored_by, blocked_until, display_name FROM control_plane.whatsapp_chat_presence WHERE trip_id = $1 AND sender_id = $2", [tripId, sender])).rows[0];
+  /** The sweep looks at every trip with something to follow; the trips other tests made in this database are retired so only this world's is read. */
+  const isolate = (w: World) => pool.query("UPDATE control_plane.trips SET slug = 'retired-' || slug WHERE id <> $1 AND slug NOT LIKE 'retired-%'", [w.trip.tripId]);
+  /** What the site's organizer's "Not a member" does to a sender's record (the real route clears the assignment and the name). */
+  const siteIgnores = (w: World, sender: Person) => w.site.store.set(sender.hash, siteRow({ ignored: true }));
+
+  test("R1: a linked sender the site then marks \"not a member\" is suspended, not deleted: nobody resolves through the link, it shows as suspended, and nothing the sender writes revives it", async () => {
+    const w = await world();
+    try {
+      await isolate(w);
+      const yael = person("Yael");
+      const ben = person("Ben");
+      await w.say(yael, "hi");
+      await w.say(ben, "hi");
+      // One link by the person's own reply (switch two's path), one by an organizer's confirm (switch one alone).
+      assert.equal((await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: yael.hash, username: "noa", via: GROUP_MEMBERSHIP, selfClaim: true })).ok, true);
+      assert.equal((await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: ben.hash, username: "lee", via: ORGANIZER_CONFIRMED, selfClaim: false })).ok, true);
+      const who = async (p: Person) => (await resolveWhatsAppPerson(pool, w.trip.tripId, p.hash))?.username ?? null;
+      assert.deepEqual([await who(yael), await who(ben)], ["noa", "lee"]);
+
+      // The organizer ignores yael on the SITE's page (the real route clears the assignment). No list is opened, nothing is prompted.
+      siteIgnores(w, yael);
+      assert.equal(await who(yael), "noa", "the lag: until the control plane next reads the site, the link still stands");
+      const round = await follow(w);
+      assert.deepEqual([round.followed, round.changed], [1, 1]);
+      assert.equal(await who(yael), null, "the companion, the gate and the photo saver treat her as nobody");
+      assert.equal(await who(ben), "lee", "another sender's link is untouched");
+      // Not deleted, not hidden from the organizer: the link is listed as suspended, and its traveller stays taken (nobody else can claim it).
+      const links = await listIdentityLinks(pool, w.trip.tripId);
+      assert.deepEqual(links.map((l) => [l.username, l.suspended]).sort(), [["lee", false], ["noa", true]]);
+      assert.equal((await linksOf(w.trip.tripId)).length, 2);
+      const row = await presenceOf(w.trip.tripId, yael.hash);
+      assert.deepEqual([row.state, row.ignored_by, String(row.blocked_until)], ["ignored", "site", "Infinity"]);
+      // Writing in the group again does not bring the link back (the sighting keeps `ignored`), and does not prompt.
+      w.clock.now += PRESENCE_THROTTLE_MS + 1000;
+      await w.say(yael, "still here");
+      assert.equal(await who(yael), null);
+      assert.equal(w.sent().length, 0);
+      // Running the same round twice changes nothing more.
+      assert.equal((await follow(w)).changed, 0);
+    } finally { await w.close(); }
+  });
+
+  test("R1: a site that cannot be read changes nothing, in either direction; a trip whose switch is off is not read at all", async () => {
+    const w = await world();
+    try {
+      await isolate(w);
+      const yael = person("Yael");
+      await w.say(yael, "hi");
+      await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: yael.hash, username: "noa", via: GROUP_MEMBERSHIP, selfClaim: true });
+      siteIgnores(w, yael);
+      for (const down of ["unreachable", "unavailable", "feature_off"] as const) {
+        w.site.sendersRead = down;
+        assert.equal((await follow(w)).changed, 0, down);
+        assert.equal((await resolveWhatsAppPerson(pool, w.trip.tripId, yael.hash))?.username, "noa", `${down}: the link still stands`);
+      }
+      w.site.sendersRead = "ok";
+      await setSwitch(w, IDENTITY_LINK_SWITCH, false);
+      const reads = w.site.calls.filter((c) => c === "senders").length;
+      assert.deepEqual(await follow(w), { purged: null, followed: 0, changed: 0 });
+      assert.equal(w.site.calls.filter((c) => c === "senders").length, reads, "no site call for a trip whose switch is off (AC-1)");
+      assert.equal((await resolveWhatsAppPerson(pool, w.trip.tripId, yael.hash))?.username, "noa");
+      await setSwitch(w, IDENTITY_LINK_SWITCH, true);
+      assert.equal((await follow(w)).changed, 1);
+      assert.equal(await resolveWhatsAppPerson(pool, w.trip.tripId, yael.hash), null);
+    } finally { await w.close(); }
+  });
+
+  test("R1: the site restoring the sender revives the link only when it names the SAME traveller; a restore to another traveller stays suspended until Release, which works on a suspended link", async () => {
+    const w = await world();
+    try {
+      await isolate(w);
+      const yael = person("Yael");
+      await w.say(yael, "hi");
+      await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: yael.hash, username: "noa", via: GROUP_MEMBERSHIP, selfClaim: true });
+      const who = async () => (await resolveWhatsAppPerson(pool, w.trip.tripId, yael.hash))?.username ?? null;
+      siteIgnores(w, yael);
+      await follow(w);
+      assert.equal(await who(), null);
+      // The organizer restores her on the site's page, but to ANOTHER member: the two stores would disagree, so the link stays suspended.
+      w.site.store.set(yael.hash, siteRow({ username: "avi" }));
+      await follow(w);
+      assert.equal(await who(), null);
+      assert.equal((await listIdentityLinks(pool, w.trip.tripId))[0]!.suspended, true);
+      // Restored to no one (the site's "assign" always names a member, but a read that says so is no restore): still suspended.
+      w.site.store.set(yael.hash, siteRow({ username: null }));
+      await follow(w);
+      assert.equal(await who(), null);
+      // Release works on a suspended link: the link goes, the traveller is free again, and she is not asked again.
+      const released = await releaseIdentityLink({ db: pool, site: w.site }, { tripId: w.trip.tripId, linkId: (await linksOf(w.trip.tripId))[0].id });
+      assert.deepEqual(released, { ok: true });
+      assert.deepEqual(await linksOf(w.trip.tripId), []);
+      // A second sender, restored by the site to the SAME traveller: the link is live again, with no step by anyone here.
+      const ben = person("Ben");
+      await w.say(ben, "hi");
+      await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: ben.hash, username: "lee", via: ORGANIZER_CONFIRMED, selfClaim: false });
+      w.site.store.set(ben.hash, siteRow({ ignored: true }));
+      await follow(w);
+      assert.equal((await resolveWhatsAppPerson(pool, w.trip.tripId, ben.hash)), null);
+      w.site.store.set(ben.hash, siteRow({ username: "lee" }));
+      assert.equal((await follow(w)).changed, 1);
+      assert.equal((await resolveWhatsAppPerson(pool, w.trip.tripId, ben.hash))?.username, "lee");
+      assert.equal((await listIdentityLinks(pool, w.trip.tripId))[0]!.suspended, false);
+      const row = await presenceOf(w.trip.tripId, ben.hash);
+      assert.deepEqual([row.state, row.ignored_by, row.blocked_until], ["seen", null, null]);
+    } finally { await w.close(); }
+  });
+
+  test("R1: only a link this feature made is suspended: a sender with a code-redeemed (account) link keeps it whatever the site says", async () => {
+    const w = await world();
+    try {
+      await isolate(w);
+      const owner = person("Dana the owner");
+      await w.say(owner, "hi");
+      await pool.query(
+        "INSERT INTO control_plane.trip_person_links(id,trip_id,telegram_user_id,participant_username,display_name,role,verified_via,platform,account_user_id) VALUES ($1,$2,$3,'dana','Dana','participant','dashboard_code','whatsapp',$4)",
+        [uid("tpl"), w.trip.tripId, owner.hash, w.trip.ownerId]);
+      // A second sender gives the trip something to follow.
+      const yael = person("Yael");
+      await w.say(yael, "hi");
+      await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: yael.hash, username: "noa", via: GROUP_MEMBERSHIP, selfClaim: true });
+      siteIgnores(w, owner);
+      siteIgnores(w, yael);
+      await follow(w);
+      assert.equal((await resolveWhatsAppPerson(pool, w.trip.tripId, owner.hash))?.username, "dana", "an account's own link is not the site's to suspend");
+      assert.equal(await resolveWhatsAppPerson(pool, w.trip.tripId, yael.hash), null);
+    } finally { await w.close(); }
+  });
+
+  test("R3: a restore on the site's page reaches the control plane row with no second \"unignore\": by the sweep and by opening the list; a row an organizer hid HERE stays hidden", async () => {
+    const w = await world();
+    try {
+      await isolate(w);
+      const gil = person("Gil");
+      const hana = person("Hana");
+      await w.say(gil, "hi");
+      await w.say(hana, "hi");
+      // Both are ignored on the site; the control plane learns by opening the list (the backfill), and the origin is the SITE.
+      siteIgnores(w, gil);
+      siteIgnores(w, hana);
+      await listWhatsAppPeople({ db: pool, site: w.site }, w.trip.tripId);
+      assert.deepEqual((await presenceRows(w.trip.tripId)).map((r) => [r.state, r.ignored_by]), [["ignored", "site"], ["ignored", "site"]]);
+      // The organizer restores Gil on the site (the page's only restore is an assignment) and the sweep carries it over.
+      w.site.store.set(gil.hash, siteRow({ username: "noa" }));
+      assert.equal((await follow(w)).changed, 1);
+      const gilRow = await presenceOf(w.trip.tripId, gil.hash);
+      assert.deepEqual([gilRow.state, gilRow.ignored_by, gilRow.blocked_until], ["seen", null, null]);
+      // And Hana's restore is carried over by simply opening the list.
+      w.site.store.set(hana.hash, siteRow({ username: "avi" }));
+      const list = await listWhatsAppPeople({ db: pool, site: w.site }, w.trip.tripId);
+      assert.equal((await presenceOf(w.trip.tripId, hana.hash)).state, "seen");
+      assert.ok(list.rows.some((row) => row.suggestion?.basis === "site_assignment" && row.suggestion.username === "avi"), "she is a row again, with the site's assignment as the suggestion");
+      assert.deepEqual(list.hidden, []);
+
+      // A sender an organizer hid in the control plane's own list is NOT revived by a site assignment, by either path.
+      const ivan = person("Ivan");
+      await w.say(ivan, "hi");
+      const ivanId = (await pool.query("SELECT id FROM control_plane.whatsapp_chat_presence WHERE sender_id = $1", [ivan.hash])).rows[0].id;
+      assert.equal(await setSenderIgnored(pool, { tripId: w.trip.tripId, rowId: ivanId, ignored: true }), "ok");
+      w.site.store.set(ivan.hash, siteRow({ username: "lee" }));
+      await follow(w);
+      await listWhatsAppPeople({ db: pool, site: w.site }, w.trip.tripId);
+      const ivanRow = await presenceOf(w.trip.tripId, ivan.hash);
+      assert.deepEqual([ivanRow.state, ivanRow.ignored_by], ["ignored", "organizer"]);
+      // The organizer's own "unignore" still brings him back.
+      assert.equal(await setSenderIgnored(pool, { tripId: w.trip.tripId, rowId: ivanId, ignored: false }), "ok");
+      assert.deepEqual((({ state, ignored_by }) => [state, ignored_by])(await presenceOf(w.trip.tripId, ivan.hash)), ["seen", null]);
+    } finally { await w.close(); }
+  });
+
+  test("R2: a prompt left open when the site marks the sender \"not a member\" is closed in silence: no list is posted, no \"just taken\" caption, nothing is linked", async () => {
+    const w = await world({ prompt: true });
+    try {
+      for (const answer of ["1", "noa levi", "banana", "0"]) {
+        const zed = person(`Zed ${answer}`);
+        await w.say(zed, "hello everyone");
+        const prompt = lastPrompt(w);
+        const before = w.sent().length;
+        siteIgnores(w, zed);
+        await w.say(zed, answer === "1" ? numberOf(prompt, "Avi Katz") : answer, { quotedMessageId: prompt.id });
+        assert.equal(w.sent().length, before, `answer ${answer}: the bot posted nothing`);
+        assert.equal((await presenceOf(w.trip.tripId, zed.hash)).state, "ignored", `answer ${answer}: the row follows the site`);
+        assert.equal((await presenceOf(w.trip.tripId, zed.hash)).ignored_by, "site");
+        w.clock.now += PROMPT_GROUP_GAP_MS + 1000;
+      }
+      assert.deepEqual(await linksOf(w.trip.tripId), []);
+    } finally { await w.close(); }
+  });
+
+  test("R2: the site marking the sender between the check and the write is refused in the same silence (its own reason, never \"taken\")", async () => {
+    const w = await world({ prompt: true });
+    try {
+      const zed = person("Zed");
+      await w.say(zed, "hello everyone");
+      const prompt = lastPrompt(w);
+      const before = w.sent().length;
+      // The list says "fine" when the answer starts; the site's PUT then refuses (409 sender_ignored).
+      w.site.assignFails = { kind: "ignored" };
+      await w.say(zed, numberOf(prompt, "Noa Levi"), { quotedMessageId: prompt.id });
+      assert.equal(w.sent().length, before, "no list and no caption");
+      assert.equal((await presenceOf(w.trip.tripId, zed.hash)).state, "ignored");
+      assert.deepEqual(await linksOf(w.trip.tripId), []);
+      // The claim itself says why, and an organizer's confirm keeps the answer the portal already sends.
+      assert.deepEqual(await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: zed.hash, username: "noa", via: ORGANIZER_CONFIRMED, selfClaim: false }), { ok: false, reason: "ignored" });
+    } finally { await w.close(); }
+  });
+
+  test("the sweep's schedule follows the site too: a first run after a minute then every five minutes, a suspension made by a tick, a line for a round that changed something, and a warning at start when there is no site", async () => {
+    const w = await world();
+    try {
+      await isolate(w);
+      const yael = person("Yael");
+      await w.say(yael, "hi");
+      await claimWhatsAppTraveller({ db: pool, site: w.site }, { tripId: w.trip.tripId, senderId: yael.hash, username: "noa", via: GROUP_MEMBERSHIP, selfClaim: true });
+      siteIgnores(w, yael);
+      const timers: Array<{ kind: string; fn: () => void; ms: number }> = [];
+      const make = (kind: string) => (fn: () => void, ms: number) => { timers.push({ kind, fn, ms }); return { unref: () => undefined }; };
+      const scheduler = { setTimeout: make("timeout"), setInterval: make("interval"), clearTimeout: () => undefined, clearInterval: () => undefined };
+      const lines: string[] = [];
+      const stop = startWhatsAppPresenceSweep({ db: pool, site: w.site, log: (line) => lines.push(line) }, { scheduler });
+      assert.deepEqual(timers.map((t) => [t.kind, t.ms]), [["timeout", 60_000], ["interval", 300_000]]);
+      assert.equal(lines.length, 0, "with a site there is nothing to warn about");
+      timers[1]!.fn();
+      for (let i = 0; i < 100 && (await resolveWhatsAppPerson(pool, w.trip.tripId, yael.hash)); i += 1) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(await resolveWhatsAppPerson(pool, w.trip.tripId, yael.hash), null, "a tick suspended her");
+      for (let i = 0; i < 100 && !lines.some((l) => l.includes("whatsapp.presence_sweep")); i += 1) await new Promise((r) => setTimeout(r, 20));
+      const said = lines.find((l) => l.includes("whatsapp.presence_sweep"))!;
+      assert.ok(said && !said.includes(yael.hash) && !said.includes(w.trip.tripId), "the line holds counts only");
+      stop();
+      // Without a site the sweep says, once, that the site is not followed.
+      const quiet: string[] = [];
+      startWhatsAppPresenceSweep({ db: pool, log: (line) => quiet.push(line) }, { scheduler })();
+      assert.equal(quiet.filter((l) => l.includes("whatsapp.site_follow_inactive")).length, 1);
+    } finally { await w.close(); }
+  });
+
+  test("the 60-day purge runs from its own sweep, with every switch off and no sender writing; a recent, linked or decided row stays; the sweep stops and is unref'd", async () => {
+    const w = await world({ link: false });
+    try {
+      const old = new Date(Date.now() - PRESENCE_RETENTION_MS - 86_400_000);
+      const row = (sender: string, at: Date, state = "seen") => pool.query(
+        "INSERT INTO control_plane.whatsapp_chat_presence (id, trip_id, sender_id, first_seen_at, last_seen_at, state) VALUES ($1,$2,$3,$4,$4,$5)",
+        [`wip_${randomBytes(16).toString("hex")}`, w.trip.tripId, sender, at, state]);
+      const [stale, fresh, ignored] = [waSender().senderId, waSender().senderId, waSender().senderId];
+      await row(stale, old); await row(fresh, new Date()); await row(ignored, old, "ignored");
+      // No switch is on, nothing was written, and the site is not even a dependency of the purge.
+      const round = await sweepWhatsAppPresence({ db: pool }, { purge: true, site: true });
+      assert.ok(round.purged !== null && round.purged >= 1 && round.followed === 0 && round.changed === 0, JSON.stringify(round));
+      assert.deepEqual((await presenceRows(w.trip.tripId)).map((r) => r.sender_id).sort(), [fresh, ignored].sort());
+
+      // The schedule: a first run after boot and then on an interval; the purge hourly, the site look sooner; stopped, it never runs again.
+      await row(stale, old);
+      const timers: Array<{ kind: string; fn: () => void; ms: number; unref: number; cleared: boolean }> = [];
+      const make = (kind: string) => (fn: () => void, ms: number) => { const t = { kind, fn, ms, unref: 0, cleared: false }; timers.push(t); return { unref: () => { t.unref += 1; }, t }; };
+      const clock = { now: Date.now() };
+      const stop = startWhatsAppPresenceSweep({ db: pool, now: () => clock.now }, {
+        scheduler: { setTimeout: make("timeout"), setInterval: make("interval"), clearTimeout: (h) => { (h as { t: { cleared: boolean } }).t.cleared = true; }, clearInterval: (h) => { (h as { t: { cleared: boolean } }).t.cleared = true; } },
+      });
+      assert.deepEqual(timers.map((t) => [t.kind, t.unref]), [["timeout", 1], ["interval", 1]]);
+      timers[0]!.fn();
+      for (let i = 0; i < 50 && (await pool.query("SELECT 1 FROM control_plane.whatsapp_chat_presence WHERE sender_id = $1", [stale])).rowCount; i += 1) await new Promise((r) => setTimeout(r, 20));
+      assert.equal((await pool.query("SELECT 1 FROM control_plane.whatsapp_chat_presence WHERE sender_id = $1", [stale])).rowCount, 0, "the first run after boot purged it");
+      stop();
+      assert.deepEqual(timers.map((t) => t.cleared), [true, true]);
     } finally { await w.close(); }
   });
 });

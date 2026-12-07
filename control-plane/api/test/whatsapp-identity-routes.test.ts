@@ -282,7 +282,14 @@ describe("whatsapp identity links: the organizer's list, Confirm, Confirm all, R
     evidence("owner GET whatsapp-identity-links", links);
     assert.equal(links.statusCode, 200);
     clean("the links list", links.body);
-    assert.deepEqual((links.json() as { links: Array<{ username: string; via: string }> }).links.map((l) => [l.username, l.via]), [["noa", "organizer_confirmed"]]);
+    assert.deepEqual((links.json() as { links: Array<{ username: string; via: string; suspended: boolean }> }).links.map((l) => [l.username, l.via, l.suspended]), [["noa", "organizer_confirmed", false]]);
+    // The site's organizer then marks the sender "not a member": the link is still listed (Release is the organizer's), now as suspended.
+    await pool.query("UPDATE control_plane.whatsapp_chat_presence SET state = 'ignored', display_name = NULL, ignored_by = 'site', blocked_until = 'infinity' WHERE id = $1", [f.rows[0]!.id]);
+    const paused = await call(f.owner, "GET", `${base(f.tripId)}/whatsapp-identity-links`);
+    evidence("owner GET whatsapp-identity-links, the sender suspended by the site's Not a member", paused);
+    clean("the links list, suspended", paused.body);
+    assert.deepEqual((paused.json() as { links: Array<{ username: string; suspended: boolean }> }).links.map((l) => [l.username, l.suspended]), [["noa", true]]);
+    await pool.query("UPDATE control_plane.whatsapp_chat_presence SET state = 'seen', ignored_by = NULL, blocked_until = NULL WHERE id = $1", [f.rows[0]!.id]);
     const after = (await call(f.owner, "GET", `${base(f.tripId)}/whatsapp-people`)).json() as { rows: Array<{ id: string }>; travellers: Array<{ username: string }> };
     assert.ok(!after.rows.some((r) => r.id === f.rows[0]!.id));
     assert.ok(!after.travellers.some((t) => t.username === "noa"), "the traveller is no longer offered");
