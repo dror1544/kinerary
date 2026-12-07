@@ -775,6 +775,8 @@ async function main(): Promise<void> {
         switchOn: webChatSwitchOn(runtime.db, log),
         // Files a member attaches reach the companion through the same media plane as WhatsApp and Telegram (S7).
         media: { store: mediaStore, baseUrl: mediaBaseUrl, log },
+        // The same judge the groups use: asked only in a room whose Bot behavior is `judge` (relay/web/behavior.ts).
+        ...(groupJudge ? { groupJudge } : {}),
         ...(assistantEvents ? { assistantEvents } : {}),
         log,
       });

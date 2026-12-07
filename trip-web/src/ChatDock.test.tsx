@@ -37,9 +37,16 @@ function row(seq: number, author: string | null, text: string, extra: Partial<Ro
 }
 
 /** server/trip-chat.js, as far as the browser can tell. `rows` is the room; the test edits it and emits a revision. */
-function chatServer(opts: { rows?: Row[]; unread?: number; off?: boolean; switchOff?: boolean; features?: Record<string, unknown>; post?: (body: Record<string, unknown>) => Response | Promise<Response> } = {}) {
+function chatServer(opts: { rows?: Row[]; unread?: number; off?: boolean; switchOff?: boolean; features?: Record<string, unknown>; post?: (body: Record<string, unknown>) => Response | Promise<Response>;
+  /** The room's Bot behavior as GET /api/chat/settings answers it, any string; undefined is a site from before the setting (the route answers 404). */
+  behavior?: string; user?: Record<string, unknown> } = {}) {
   const server = {
     rows: opts.rows ?? [], unread: opts.unread ?? 0, off: Boolean(opts.off),
+    behavior: opts.behavior as string | undefined,
+    /** Make the next PUT /api/chat/settings fail with this status. */
+    putFails: null as number | null,
+    /** Make GET /api/chat/settings fail with this status (a network that drops one refresh). */
+    getFails: null as number | null,
     /** The room's status line as the server serves it (server/trip-chat.js `status`); null is none. */
     status: null as unknown,
     calls: [] as Array<{ method: string; path: string; search: string; body?: Record<string, unknown> }>,
@@ -48,7 +55,8 @@ function chatServer(opts: { rows?: Row[]; unread?: number; off?: boolean; switch
   const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
     new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
   const all = stubTripFetch(() => ({ // The composer tests run with dictation switched ON (web_chat_dictation); the switch-off tests pass their own `features`.
-    config: opts.switchOff ? config() : config((opts.features ?? { web_chat: true, web_chat_dictation: true }) as Record<string, boolean>), today: todayContext(dayItems()), items: dayItems() }));
+    config: opts.switchOff ? config() : config((opts.features ?? { web_chat: true, web_chat_dictation: true }) as Record<string, boolean>), today: todayContext(dayItems()), items: dayItems(),
+    ...(opts.user ? { user: opts.user } : {}) }));
   const base = all.getMockImplementation()!;
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), "http://trip.test");
@@ -71,6 +79,15 @@ function chatServer(opts: { rows?: Row[]; unread?: number; off?: boolean; switch
       return json({ changes: changed, has_more: false, cursor: changed.length ? changed[changed.length - 1]!.change_seq : after, unread: server.unread, status: server.status });
     }
     if (url.pathname === "/api/chat/read") { server.unread = 0; return json({ ok: true, unread: 0 }); }
+    if (url.pathname === "/api/chat/settings") {
+      if (method === "GET" && server.getFails) return json({ error: "internal_error" }, server.getFails);
+      if (method === "GET") return server.behavior === undefined ? new Response("<html>Cannot GET</html>", { status: 404 }) : json({ bot_behavior: server.behavior });
+      if (method === "PUT") {
+        if (server.putFails) return json({ error: server.putFails === 403 ? "organizer_only" : "internal_error" }, server.putFails);
+        server.behavior = String(body!.bot_behavior);
+        return json({ bot_behavior: server.behavior });
+      }
+    }
     if (url.pathname === "/api/chat/messages" && method === "POST") {
       if (opts.post) return opts.post(body!);
       const stored = row(server.nextSeq, "avi", String(body!.text), { addressed: body!.addressed ? 1 : 0, relay_state: body!.addressed ? "pending" : "local" });
@@ -870,8 +887,8 @@ describe("dictation in the composer (voice.ts): the microphone inside the messag
   const MIC_NAME = /^(Dictate a message|הכתבת הודעה|Stop dictating|עצירת ההכתבה|Starting the microphone…|מפעיל את המיקרופון…|Stopping dictation…|עוצר את ההכתבה…)$/;
   const mic = () => within(dock()).getByRole("button", { name: MIC_NAME });
   const noMic = () => within(dock()).queryByRole("button", { name: MIC_NAME });
-  const gear = () => within(dock()).getByRole("button", { name: /^(Chat settings|הגדרות הצ'אט)$/ });
-  const openSettings = () => { if (gear().getAttribute("aria-expanded") !== "true") fireEvent.click(gear()); return within(dock()).getByRole("region", { name: /^(Chat settings|הגדרות הצ'אט)$/ }); };
+  const gear = () => within(dock()).getByRole("button", { name: /^(Preferences|העדפות)$/ });
+  const openSettings = () => { if (gear().getAttribute("aria-expanded") !== "true") fireEvent.click(gear()); return within(dock()).getByRole("region", { name: /^(Preferences|העדפות)$/ }); };
   /** What a person typing does: the value changes and the input event carries the typed character. */
   const type = (text: string, char: string) => fireEvent.input(field(), { target: { value: text }, data: char, inputType: "insertText" });
   const clear = () => fireEvent.input(field(), { target: { value: "" }, data: null, inputType: "deleteContentBackward" });
@@ -894,7 +911,7 @@ describe("dictation in the composer (voice.ts): the microphone inside the messag
     expect(openSettings()).toHaveTextContent("This browser cannot dictate here. Use the microphone on your keyboard, or type.");
   });
 
-  it("the message line is attach, the box (the microphone inside it, at its end) and send, and nothing else: no language tag, no gear", async () => {
+  it("the message line is attach, the box (the microphone inside it, at its end) and send, and nothing else: no language tag, and no gear in the line (it is in the header)", async () => {
     chatServer({ rows: [] });
     renderTrip();
     await openDock();
@@ -917,15 +934,15 @@ describe("dictation in the composer (voice.ts): the microphone inside the messag
     expect(gear().closest(".chat-head")).not.toBeNull();
     expect(gear().closest(".chat-composer")).toBeNull();
     expect(gear()).toHaveAttribute("aria-expanded", "false");
-    expect(within(dock()).queryByRole("region", { name: "Chat settings" })).toBeNull();
+    expect(within(dock()).queryByRole("region", { name: "Preferences" })).toBeNull();
     fireEvent.click(gear());
-    const panel = within(dock()).getByRole("region", { name: "Chat settings" });
+    const panel = within(dock()).getByRole("region", { name: "Preferences" });
     expect(gear()).toHaveAttribute("aria-expanded", "true");
     expect(gear().getAttribute("aria-controls")).toBe(panel.id);
     expect(panel.previousElementSibling).toBe(dock().querySelector(".chat-head")); // a sibling of the header, so its drag handlers never see the selects
     expect(dock().querySelector(".chat-head")!.contains(panel)).toBe(false);
     fireEvent.click(gear());
-    expect(within(dock()).queryByRole("region", { name: "Chat settings" })).toBeNull();
+    expect(within(dock()).queryByRole("region", { name: "Preferences" })).toBeNull();
   });
 
   it("the gear reads in Hebrew, and the panel and its choices are Hebrew", async () => {
@@ -933,7 +950,7 @@ describe("dictation in the composer (voice.ts): the microphone inside the messag
     chatServer({ rows: [] });
     renderTrip();
     await openDock();
-    expect(gear()).toHaveAccessibleName("הגדרות הצ'אט");
+    expect(gear()).toHaveAccessibleName("העדפות");
     const panel = openSettings();
     expect(within(panel).getByRole("combobox", { name: "שפת ההכתבה" })).toHaveValue("auto");
     expect(within(panel).getByRole("combobox", { name: "הפסקת ההאזנה" })).toBeInTheDocument();
@@ -1294,7 +1311,7 @@ describe("dictation in the composer (voice.ts): the microphone inside the messag
     await openDock();
     openSettings();
     fireEvent.keyDown(document, { key: "Escape" });
-    expect(within(dock()).queryByRole("region", { name: "Chat settings" })).toBeNull();
+    expect(within(dock()).queryByRole("region", { name: "Preferences" })).toBeNull();
     expect(dock()).toBeInTheDocument();
     fireEvent.keyDown(document, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Trip chat" })).toBeNull());
@@ -1402,7 +1419,7 @@ describe("dictation in the composer (voice.ts): the microphone inside the messag
   });
 });
 
-describe("dictation is behind its own switch, web_chat_dictation: off, the dock has no microphone, no settings and never touches the speech APIs", () => {
+describe("dictation is behind its own switch, web_chat_dictation: off, the dock has no microphone, no dictation settings and never touches the speech APIs", () => {
   /* eslint-disable @typescript-eslint/no-explicit-any */
   const constructed = { speech: 0, webkit: 0 };
   class Spy { constructor() { constructed.speech += 1; } start = vi.fn(); stop = vi.fn(); abort = vi.fn(); }
@@ -1429,17 +1446,24 @@ describe("dictation is behind its own switch, web_chat_dictation: off, the dock 
   const expectNoDictation = () => {
     const panel = dock();
     expect(within(panel).queryByRole("button", { name: /Dictate a message|הכתבת הודעה|Stop dictating|עצירת ההכתבה|Starting the microphone|Stopping dictation/ })).toBeNull();
-    expect(within(panel).queryByRole("button", { name: /^(Chat settings|הגדרות הצ'אט)$/ })).toBeNull();
-    expect(within(panel).queryByRole("region", { name: /^(Chat settings|הגדרות הצ'אט)$/ })).toBeNull();
     expect(within(panel).queryByRole("log", { name: "Dictation log" })).toBeNull();
-    expect(panel.querySelector(".chat-voice-note, .chat-mic, .chat-settings, .chat-settings-btn")).toBeNull();
+    expect(panel.querySelector(".chat-voice-note, .chat-mic")).toBeNull();
+    // The preferences gear is always there (Bot behavior lives in it); opened, it holds no dictation setting, only the disabled Voice row.
+    const gear = within(panel).getByRole("button", { name: /^(Preferences|העדפות)$/ });
+    if (gear.getAttribute("aria-expanded") !== "true") fireEvent.click(gear);
+    const prefs = within(panel).getByRole("region", { name: /^(Preferences|העדפות)$/ });
+    expect(within(prefs).queryByRole("combobox")).toBeNull();
+    expect(within(prefs).queryByRole("button", { name: /Dictation log|יומן הכתבה/ })).toBeNull();
+    expect(within(prefs).queryByText(/Dictation language|שפת ההכתבה/)).toBeNull();
+    expect(prefs.querySelector(".chat-voice-log-box, .chat-voice-log")).toBeNull();
+    fireEvent.click(gear);
     expect(field()).not.toHaveClass("has-mic");
     expect(constructed).toEqual({ speech: 0, webkit: 0 });
     expect(getUserMedia).not.toHaveBeenCalled();
     expect(getLayoutMap).not.toHaveBeenCalled();
   };
 
-  it("off (the switch missing): the message line is attach, the box and send; no microphone, gear, language tag, log or hint; the location switch stays in the header", async () => {
+  it("off (the switch missing): the message line is attach, the box and send; no microphone, language tag, log or hint (the Preferences gear is there, with no dictation in it); the location switch stays in the header", async () => {
     chatServer({ rows: [], features: { web_chat: true } });
     renderTrip();
     await openDock();
@@ -1449,7 +1473,7 @@ describe("dictation is behind its own switch, web_chat_dictation: off, the dock 
     const tools = dock().querySelector(".chat-tools")!;
     expect(within(tools as HTMLElement).getByRole("switch", { name: "Let the companion use my location" })).toBeInTheDocument();
     expect(within(tools as HTMLElement).getByRole("switch", { name: "Ask the companion" })).toBeInTheDocument();
-    expect(tools.querySelectorAll("button")).toHaveLength(2); // the location switch and "Ask the companion"; no gear
+    expect(tools.querySelectorAll("button")).toHaveLength(3); // the location switch, "Ask the companion" and the preferences gear (no dictation in it)
     expectNoDictation();
   });
 
@@ -1473,7 +1497,7 @@ describe("dictation is behind its own switch, web_chat_dictation: off, the dock 
     expect(Object.keys(localStorage).filter((key) => /voice|dictat/i.test(key))).toEqual([]); // nothing of dictation is kept in the browser
   });
 
-  it("off: Escape closes the chat at once (there is no settings panel to close first)", async () => {
+  it("off: Escape closes the chat at once (the preferences panel is not open, so there is none to close first)", async () => {
     chatServer({ rows: [], features: { web_chat: true } });
     renderTrip();
     await openDock();
@@ -1497,12 +1521,223 @@ describe("dictation is behind its own switch, web_chat_dictation: off, the dock 
     expectNoDictation();
   });
 
-  it("on (the literal true): the microphone and the gear are there, as before", async () => {
+  it("on (the literal true): the microphone and the gear are there, as before, and the Voice section is the dictation settings, not the placeholder", async () => {
     chatServer({ rows: [], features: { web_chat: true, web_chat_dictation: true } });
     renderTrip();
     await openDock();
     expect(within(dock()).getByRole("button", { name: "Dictate a message" })).toBeInTheDocument();
-    expect(within(dock()).getByRole("button", { name: "Chat settings" })).toBeInTheDocument();
+    fireEvent.click(within(dock()).getByRole("button", { name: "Preferences" }));
+    const prefs = within(dock()).getByRole("region", { name: "Preferences" });
+    expect(within(prefs).getByRole("combobox", { name: "Dictation language" })).toBeInTheDocument();
+    expect(within(prefs).queryByRole("button", { name: /Coming soon/ })).toBeNull();
     expect(field()).toHaveClass("has-mic");
+  });
+});
+
+describe("Bot behavior (spec D11): how the companion takes part in the room, a preference an organizer sets and every member reads", () => {
+  // The page may be in either language here.
+  const dock = () => screen.getByRole("dialog", { name: /^(Trip chat|צ'אט הטיול)$/ });
+  const openDock = async () => { fireEvent.click(await screen.findByRole("button", { name: /^(Trip chat|צ'אט הטיול)/ })); return dock(); };
+  const toggle = () => within(dock()).getByRole("switch", { name: /^(Ask the companion|לשאול את העוזר)$/ });
+  const type = (text: string) => fireEvent.change(within(dock()).getByRole("textbox", { name: "Message" }), { target: { value: text } });
+  const send = () => fireEvent.click(within(dock()).getByRole("button", { name: "Send" }));
+  const gear = () => within(dock()).getByRole("button", { name: /^(Preferences|העדפות)$/ });
+  const prefs = () => within(dock()).getByRole("region", { name: /^(Preferences|העדפות)$/ });
+  /** The dock has asked the site for the setting and drawn the answer. */
+  const settled = async (server: ReturnType<typeof chatServer>) => { await waitFor(() => expect(chatCalls(server)).toContain("GET /api/chat/settings")); await act(async () => { await new Promise((r) => setTimeout(r, 30)); }); };
+  const MEMBER = { username: "bat", name: "בת", name_en: "Bat", is_organizer: false };
+
+  it("default (the setting not set): 'Ask the companion' starts ON and the message goes out addressed, as it always has", async () => {
+    const server = chatServer({ rows: [], behavior: "default" });
+    renderTrip();
+    await openDock();
+    await settled(server);
+    expect(toggle()).toHaveAttribute("aria-checked", "true");
+    type("What time is dinner?"); send();
+    await waitFor(() => expect(posts(server)[0]?.body).toMatchObject({ text: "What time is dinner?", addressed: true }));
+  });
+
+  it("a site from before the setting (the route is not there) behaves exactly as default: ON, no error, no note", async () => {
+    const server = chatServer({ rows: [] });
+    renderTrip();
+    await openDock();
+    await settled(server);
+    expect(toggle()).toHaveAttribute("aria-checked", "true");
+    expect(within(dock()).queryByRole("alert")).toBeNull();
+    type("hello"); send();
+    await waitFor(() => expect(posts(server)[0]?.body).toMatchObject({ addressed: true }));
+  });
+
+  it("judge: the switch starts OFF; a message sent so is addressed:false and is not said to be closed to the companion; turning it on is an explicit turn", async () => {
+    const server = chatServer({ rows: [], behavior: "judge" });
+    renderTrip();
+    await openDock();
+    await waitFor(() => expect(toggle()).toHaveAttribute("aria-checked", "false"));
+    expect(toggle()).toHaveAttribute("title", "Not asked: the companion reads it and may join in");
+    type("Anyone know the wifi password?"); send();
+    await waitFor(() => expect(posts(server)[0]?.body).toMatchObject({ text: "Anyone know the wifi password?", addressed: false }));
+    expect(await within(dock()).findByText("Not asked of the companion · it may still join in")).toBeInTheDocument();
+    expect(within(dock()).queryByText(/does not answer/)).toBeNull();
+    fireEvent.click(toggle());
+    expect(toggle()).toHaveAttribute("aria-checked", "true");
+    type("Victor, where is the lobby?"); send();
+    await waitFor(() => expect(posts(server)[1]?.body).toMatchObject({ addressed: true }));
+  });
+
+  it("quiet: the switch starts OFF and the family-only line says it answers only when named", async () => {
+    const server = chatServer({ rows: [], behavior: "quiet" });
+    renderTrip();
+    await openDock();
+    await waitFor(() => expect(toggle()).toHaveAttribute("aria-checked", "false"));
+    type("Who has the charger?"); send();
+    await waitFor(() => expect(posts(server)[0]?.body).toMatchObject({ addressed: false }));
+    expect(await within(dock()).findByText("Family only · the companion answers only if you name it")).toBeInTheDocument();
+  });
+
+  it("FAIL SAFE: a value the page does not know is quiet (OFF), never default", async () => {
+    const server = chatServer({ rows: [], behavior: "chatty-v2" });
+    renderTrip();
+    await openDock();
+    await waitFor(() => expect(toggle()).toHaveAttribute("aria-checked", "false"));
+    type("hi"); send();
+    await waitFor(() => expect(posts(server)[0]?.body).toMatchObject({ addressed: false }));
+  });
+
+  it("a change an organizer makes reaches an open dock with the room's revision: an untouched switch follows it; a touched one goes back to the new start", async () => {
+    const server = chatServer({ rows: [], behavior: "default" });
+    renderTrip();
+    await openDock();
+    await settled(server);
+    expect(toggle()).toHaveAttribute("aria-checked", "true");
+    server.behavior = "judge";
+    await server.emit(5);
+    await waitFor(() => expect(toggle()).toHaveAttribute("aria-checked", "false"));
+    fireEvent.click(toggle()); // the member turns it on for a moment
+    expect(toggle()).toHaveAttribute("aria-checked", "true");
+    await server.emit(6); // a revision that changes nothing about the setting leaves the member's choice alone
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+    expect(toggle()).toHaveAttribute("aria-checked", "true");
+    server.behavior = "quiet";
+    await server.emit(7);
+    await waitFor(() => expect(toggle()).toHaveAttribute("aria-checked", "false"));
+  });
+
+  it("FAIL SAFE: a refresh of the setting that fails (a bad network, a 500) keeps the last answer: a quiet room stays OFF and a member's own choice is not reset", async () => {
+    const server = chatServer({ rows: [], behavior: "quiet" });
+    renderTrip();
+    await openDock();
+    await waitFor(() => expect(toggle()).toHaveAttribute("aria-checked", "false"));
+    server.getFails = 500;
+    const asked = server.calls.filter((call) => call.path === "/api/chat/settings").length;
+    await server.emit(5);
+    await waitFor(() => expect(server.calls.filter((call) => call.path === "/api/chat/settings").length).toBeGreaterThan(asked));
+    await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
+    expect(toggle()).toHaveAttribute("aria-checked", "false"); // never flipped to ON by a failed read
+    fireEvent.click(toggle());
+    expect(toggle()).toHaveAttribute("aria-checked", "true");
+    await server.emit(6);
+    await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
+    expect(toggle()).toHaveAttribute("aria-checked", "true"); // and the member's own choice survives it
+    type("hello"); send();
+    await waitFor(() => expect(posts(server)[0]?.body).toMatchObject({ addressed: true }));
+  });
+
+  it("the gear is in the header with Bot behavior inside; an organizer sees the three options with the current one chosen, and a click saves exactly that one value", async () => {
+    const server = chatServer({ rows: [], behavior: "default", features: { web_chat: true } });
+    renderTrip();
+    await openDock();
+    await settled(server);
+    expect(gear().closest(".chat-head")).not.toBeNull();
+    expect(gear()).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(gear());
+    const group = within(prefs()).getByRole("radiogroup", { name: "Bot behavior" });
+    const options = within(group).getAllByRole("radio");
+    expect(options.map((radio) => (radio as HTMLInputElement).value)).toEqual(["default", "judge", "quiet"]);
+    expect(options.map((radio) => (radio as HTMLInputElement).checked)).toEqual([true, false, false]);
+    expect(within(group).getByRole("radio", { name: /^Joins in/ })).toBeInTheDocument();
+    expect(within(group).getByRole("radio", { name: /^Only when called/ })).toBeInTheDocument();
+    fireEvent.click(within(group).getByRole("radio", { name: /^Joins in/ }));
+    await waitFor(() => expect(server.calls.filter((call) => call.method === "PUT")).toHaveLength(1));
+    expect(server.calls.find((call) => call.method === "PUT")).toMatchObject({ path: "/api/chat/settings", body: { bot_behavior: "judge" } });
+    await waitFor(() => expect(within(group).getByRole("radio", { name: /^Joins in/ })).toBeChecked());
+    await waitFor(() => expect(toggle()).toHaveAttribute("aria-checked", "false")); // the composer follows the new start
+  });
+
+  it("a save the site refuses says so, and the options show what the site holds, not what was clicked", async () => {
+    const server = chatServer({ rows: [], behavior: "default", features: { web_chat: true } });
+    renderTrip();
+    await openDock();
+    await settled(server);
+    fireEvent.click(gear());
+    server.putFails = 403;
+    fireEvent.click(within(prefs()).getByRole("radio", { name: /^Only when called/ }));
+    expect(await within(prefs()).findByRole("alert")).toHaveTextContent("That was not saved. Try again.");
+    await waitFor(() => expect(within(prefs()).getByRole("radio", { name: /^Default/ })).toBeChecked());
+    expect(server.behavior).toBe("default");
+  });
+
+  it("a member (not an organizer) reads the current option as text, with no control and no PUT, and is told only organizers change it", async () => {
+    const server = chatServer({ rows: [], behavior: "judge", features: { web_chat: true }, user: MEMBER });
+    renderTrip();
+    await openDock();
+    await settled(server);
+    fireEvent.click(gear());
+    expect(within(prefs()).queryByRole("radiogroup")).toBeNull();
+    expect(within(prefs()).queryByRole("radio")).toBeNull();
+    expect(within(prefs()).getByText("Joins in")).toBeInTheDocument();
+    expect(within(prefs()).getByText("Only organizers can change this.")).toBeInTheDocument();
+    expect(server.calls.filter((call) => call.method === "PUT")).toEqual([]);
+  });
+
+  it("the panel is a list of sections: Bot behavior, then a disabled Voice row that says it is coming (dictation is off)", async () => {
+    const server = chatServer({ rows: [], behavior: "default", features: { web_chat: true } });
+    renderTrip();
+    await openDock();
+    await settled(server);
+    fireEvent.click(gear());
+    const sections = [...prefs().children];
+    expect(sections).toHaveLength(2);
+    expect(within(sections[0] as HTMLElement).getByRole("heading", { name: "Bot behavior" })).toBeInTheDocument();
+    const voice = within(prefs()).getByRole("button", { name: /Voice/ });
+    expect(voice).toBeDisabled();
+    expect(voice).toHaveTextContent("Coming soon");
+    expect(sections[1]).toBe(voice);
+  });
+
+  it("Hebrew: the gear, the section, the options, the member's note and the Voice row read in Hebrew (flagged for native review)", async () => {
+    localStorage.setItem("tripLang", "he");
+    const server = chatServer({ rows: [], behavior: "quiet", features: { web_chat: true } });
+    renderTrip();
+    await openDock();
+    await settled(server);
+    expect(gear()).toHaveAccessibleName("העדפות");
+    fireEvent.click(gear());
+    const panel = within(dock()).getByRole("region", { name: "העדפות" });
+    expect(within(panel).getByRole("radiogroup", { name: "התנהגות העוזר" })).toBeInTheDocument();
+    for (const name of [/^ברירת מחדל/, /^מצטרף לשיחה/, /^רק כשקוראים לו/]) expect(within(panel).getByRole("radio", { name })).toBeInTheDocument();
+    expect(within(panel).getByRole("radio", { name: /^רק כשקוראים לו/ })).toBeChecked();
+    expect(within(panel).getByRole("button", { name: /קול/ })).toHaveTextContent("בקרוב");
+    expect(within(dock()).getByRole("switch", { name: "לשאול את העוזר" })).toHaveAttribute("aria-checked", "false");
+  });
+
+  it("Escape closes the preferences first, and the chat on the next press, with dictation off too", async () => {
+    const server = chatServer({ rows: [], features: { web_chat: true } });
+    renderTrip();
+    await openDock();
+    await settled(server);
+    fireEvent.click(gear());
+    expect(prefs()).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(within(dock()).queryByRole("region", { name: "Preferences" })).toBeNull();
+    expect(dock()).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Trip chat" })).toBeNull());
+  });
+
+  it("the styles for it use logical properties and the kit's tokens only (RTL-safe), and the options are drawn as cards", () => {
+    expect(chatCss).toMatch(/\.chat-pref-option\s*\{[^}]*border:\s*1\.5px solid var\(--kit-line\)[^}]*border-radius:\s*14px/);
+    expect(chatCss).toMatch(/\.chat-pref-option\.is-on\s*\{[^}]*border-color:\s*var\(--chat-deep\)/);
+    expect(chatCss).toMatch(/\.chat-pref-row\s*\{[^}]*text-align:\s*start/);
+    expect(chatCss).toMatch(/\.chat-pref-row\s*\{[^}]*inline-size:\s*100%/);
   });
 });

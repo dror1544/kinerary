@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "./api";
-import { deleteChatAttachment, newNonce, postChatMessage, readRow, readStatus } from "./chat-api";
+import { BOT_BEHAVIORS, deleteChatAttachment, getBotBehavior, newNonce, postChatMessage, putBotBehavior, readRow, readStatus, resolveBotBehavior } from "./chat-api";
 import { statusFrom } from "./chat-room";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -127,5 +127,52 @@ describe("the chat's own routes for photos that wait", () => {
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe(`/api/chat/attachments/${"b".repeat(32)}`);
     expect(init.method).toBe("DELETE");
+  });
+});
+
+describe("the room's Bot behavior (spec D11): the browser's copy of the one rule", () => {
+  const ok = (body: unknown) => vi.fn(async () => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }));
+
+  it("absent is default; the three values are themselves; anything else that IS there is quiet, the most restrictive", () => {
+    expect(resolveBotBehavior(undefined)).toBe("default");
+    expect(resolveBotBehavior(null)).toBe("default");
+    for (const value of BOT_BEHAVIORS) expect(resolveBotBehavior(value)).toBe(value);
+    for (const odd of ["", "Judge", " judge", "loud", 0, 1, true, {}, [], ["judge"]]) expect(resolveBotBehavior(odd)).toBe("quiet");
+  });
+
+  it("reads the value from the one key the route serves, and nothing else it might carry", async () => {
+    vi.stubGlobal("fetch", ok({ bot_behavior: "judge", status: { key: "checking" } }));
+    expect(await getBotBehavior()).toBe("judge");
+    vi.stubGlobal("fetch", ok({ bot_behavior: "chatty" }));
+    expect(await getBotBehavior()).toBe("quiet");
+    vi.stubGlobal("fetch", ok({}));
+    expect(await getBotBehavior()).toBe("default");
+  });
+
+  it("a read that fails THROWS (a 404 from a site before the setting, a refusal, no network): it is never turned into `default`, so a failed refresh cannot move a quiet room to ON", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>not found</html>", { status: 404 })));
+    await expect(getBotBehavior()).rejects.toMatchObject({ status: 404 });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "internal_error" }), { status: 500, headers: { "content-type": "application/json" } })));
+    await expect(getBotBehavior()).rejects.toMatchObject({ status: 500 });
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("offline"); }));
+    await expect(getBotBehavior()).rejects.toThrow();
+  });
+
+  it("a write is a PUT of exactly one key, and a value the page does not know is never sent", async () => {
+    const fetchMock = ok({ bot_behavior: "judge" });
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await putBotBehavior("judge")).toBe("judge");
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/chat/settings");
+    expect(init.method).toBe("PUT");
+    expect(JSON.parse(String(init.body))).toEqual({ bot_behavior: "judge" });
+    fetchMock.mockClear();
+    await expect(putBotBehavior("loud" as never)).rejects.toThrow();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("a refused write (a member, 403) throws, so the page can say it was not saved", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "organizer_only" }), { status: 403, headers: { "content-type": "application/json" } })));
+    await expect(putBotBehavior("quiet")).rejects.toMatchObject({ status: 403, message: "organizer_only" });
   });
 });

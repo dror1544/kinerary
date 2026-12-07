@@ -686,7 +686,7 @@ rest are described beside the code that creates them.
 | `trip_resource_revisions` | Change counters behind the live-update events |
 | `control_plane_identities` | Maps a control-plane user to a local username and role |
 | `companion_conversation` / `companion_inbox_status` / `companion_connection` | The shared companion thread and its group-connection state |
-| `chat_messages` / `chat_attachments` / `chat_read_state` / `chat_room_state` | The live group chat (`server/trip-chat.js`, behind the `web_chat` switch): the room's messages with a per-row `change_seq`, files, each member's read position, and the room's counter and typing state. `chat_messages` and `chat_room_state` wake the `chat` live-update resource; `chat_read_state` does not |
+| `chat_messages` / `chat_attachments` / `chat_read_state` / `chat_room_state` | The live group chat (`server/trip-chat.js`, behind the `web_chat` switch): the room's messages with a per-row `change_seq`, files, each member's read position, and the room's counter, typing state, status line and Bot behavior (`default`/`judge`/`quiet`, an organizer's setting: how the companion takes part when "Ask companion" is off). `chat_messages` and `chat_room_state` wake the `chat` live-update resource; `chat_read_state` does not |
 | `mcp_oauth_clients` / `_codes` / `_grants` / `_tokens` | Trip connector OAuth state — created only when the connector is enabled (`TRIP_MCP_ENABLED` and a valid `PUBLIC_ORIGIN`) |
 
 ---

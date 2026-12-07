@@ -109,7 +109,21 @@ const CHAT_MIGRATIONS = Object.freeze([
   Object.freeze({ version: 4, up: (db) => db.exec(`
     ALTER TABLE chat_room_state ADD COLUMN status TEXT;
     ALTER TABLE chat_room_state ADD COLUMN status_until TEXT;`) }),
+  // v5 (spec D11): the room's "Bot behavior", one of BOT_BEHAVIORS. NULL, the value of a room nobody has set, reads `default`: every trip
+  // that exists keeps the behaviour it has. No default and no CHECK on purpose: a value written by a later version, then a rollback, must
+  // still be readable here, and it reads `quiet` (resolveBotBehavior).
+  Object.freeze({ version: 5, up: (db) => db.exec('ALTER TABLE chat_room_state ADD COLUMN bot_behavior TEXT') }),
 ]);
+
+// How the companion takes part in the web room (spec D11; the relay's copy is control-plane/api/src/relay/web/behavior.ts, the browser's
+// is trip-web/src/chat-api.ts, and a test pins each). `default`: "Ask companion" on is a turn, off is overheard context. `judge`: off goes
+// to the group judge. `quiet`: off reaches the companion only by its name. Only the three are ever WRITTEN; reading is fail-safe: NULL (never
+// set) is `default`, anything else this code does not know is `quiet`, the most restrictive, never `default` or `judge`.
+const BOT_BEHAVIORS = Object.freeze(['default', 'judge', 'quiet']);
+function resolveBotBehavior(value) {
+  if (value === undefined || value === null) return 'default';
+  return BOT_BEHAVIORS.includes(value) ? value : 'quiet';
+}
 
 function createSchema(db, { migrations = CHAT_MIGRATIONS } = {}) {
   createVersionOne(db);
@@ -730,6 +744,26 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     res.json({ ok: true, unread: unread(username, organizer) });
   });
 
+  // The room's Bot behavior (spec D11). Every signed-in member reads it (GET: that one key and nothing else); only an organizer writes it.
+  // `authRequired` takes a member's session or the agent key and the router's gate above refuses the agent, so the organizer check here is
+  // what makes a write an organizer's: it comes BEFORE the body is looked at, so a member learns nothing about what would have been accepted.
+  const botBehaviorStmt = db.prepare('SELECT bot_behavior FROM chat_room_state WHERE id = 1');
+  router.get('/settings', (_req, res) => {
+    res.json({ bot_behavior: resolveBotBehavior(botBehaviorStmt.get()?.bot_behavior) });
+  });
+  router.put('/settings', (req, res) => {
+    if (!isOrganizer(req)) return res.status(403).json({ error: 'organizer_only' });
+    const body = req.body;
+    const keys = body !== null && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+    if (keys.length !== 1 || keys[0] !== 'bot_behavior' || typeof body.bot_behavior !== 'string' || !BOT_BEHAVIORS.includes(body.bot_behavior)) {
+      return res.status(400).json({ error: 'invalid_settings' });
+    }
+    // The same value again writes nothing: the write moves the `chat` revision, and every open browser refetches on it.
+    db.prepare('UPDATE chat_room_state SET bot_behavior = ?, updated_at = ? WHERE id = 1 AND bot_behavior IS NOT ?')
+      .run(body.bot_behavior, new Date().toISOString(), body.bot_behavior);
+    res.json({ bot_behavior: resolveBotBehavior(botBehaviorStmt.get()?.bot_behavior) });
+  });
+
   registerOrganizerRoute(router, { db, isOrganizer });
   app.use('/api/chat', authRequired, router);
   registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir, attachmentsReady, servedImage });
@@ -772,6 +806,7 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
   // S7/S11: what a pending row carries beyond its text. The files are descriptors (the bytes come from /media/<id>). The location is
   // served for ONE kind of row only: the sender's own addressed row that is still waiting to be delivered, and only while it is under a
   // day old. After a restart the relay re-reads old rows from seq 0; none of those gets its location again.
+  const botBehaviorOf = db.prepare('SELECT bot_behavior FROM chat_room_state WHERE id = 1');
   const filesStmt = db.prepare('SELECT id, filename, mime, size FROM chat_attachments WHERE message_seq = ? ORDER BY rowid');
   const locationStmt = db.prepare('SELECT lat, lng, accuracy_m, taken_at FROM chat_locations WHERE message_seq = ? AND taken_at >= ? AND received_at >= ?');
 
@@ -801,7 +836,9 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
       bytes += size;
       messages.push(out);
     }
-    return { messages, cursor: messages.length ? messages[messages.length - 1].seq : after, has_more: truncated };
+    // The room's Bot behavior rides on EVERY page, an empty one too (resolved, never the stored string): the relay applies it to the rows
+    // of the page it came with, so a change reaches the next rows it reads without a second call or a secret of its own.
+    return { messages, cursor: messages.length ? messages[messages.length - 1].seq : after, has_more: truncated, bot_behavior: resolveBotBehavior(botBehaviorOf.get()?.bot_behavior) };
   }
 
   router.get('/pending', (req, res) => {
@@ -1116,5 +1153,5 @@ function registerOrganizerRoute(router, { db, isOrganizer }) {
 }
 
 module.exports = {
-  registerOrganizerRoute, pulseOf, COMPANION_FRESH_MS, COMPANION_GRACE_MS, companionStatus, CHAT_MIGRATIONS, createSchema, registerRoutes, TEXT_MAX, COMPANION_TEXT_MAX, PENDING_MAX_BYTES, PENDING_MAX_HELD, PAGE_MAX, CHANGES_MAX, POST_LIMIT, inflightGate, UPLOAD_INFLIGHT_PER_MEMBER, UPLOAD_INFLIGHT_PER_SITE, sweepChat, sweepLocations, sweepUploads, sniffAttachment, cleanFilename, readLocation, ATTACHMENT_MAX_BYTES, ATTACHMENT_CLAIM_WINDOW_MS, ATTACHMENT_ORPHAN_AGE_MS, UPLOAD_UNCLAIMED_MAX, LOCATION_KEEP_MS,
+  BOT_BEHAVIORS, resolveBotBehavior, registerOrganizerRoute, pulseOf, COMPANION_FRESH_MS, COMPANION_GRACE_MS, companionStatus, CHAT_MIGRATIONS, createSchema, registerRoutes, TEXT_MAX, COMPANION_TEXT_MAX, PENDING_MAX_BYTES, PENDING_MAX_HELD, PAGE_MAX, CHANGES_MAX, POST_LIMIT, inflightGate, UPLOAD_INFLIGHT_PER_MEMBER, UPLOAD_INFLIGHT_PER_SITE, sweepChat, sweepLocations, sweepUploads, sniffAttachment, cleanFilename, readLocation, ATTACHMENT_MAX_BYTES, ATTACHMENT_CLAIM_WINDOW_MS, ATTACHMENT_ORPHAN_AGE_MS, UPLOAD_UNCLAIMED_MAX, LOCATION_KEEP_MS,
 };

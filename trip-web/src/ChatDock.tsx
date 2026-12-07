@@ -10,7 +10,10 @@
 // it shrinks and fades while the page scrolls and returns 600 ms after, and the new-message card goes away on scroll.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { ArrowDown, ArrowUp, MessageCircle, Sparkles, X } from "lucide-react";
-import type { ChatRow } from "./chat-api";
+import { useQuery } from "@tanstack/react-query";
+import { getMe } from "./api";
+import type { BotBehavior, ChatRow } from "./chat-api";
+import { useBotBehavior } from "./chat-behavior";
 import { AttachButton, ComposerFiles, MessageFiles, PendingFiles, useComposerFiles, useQueueVersion } from "./chat-attachments";
 import { ChatBlocks } from "./chat-blocks";
 import { outboxTrip } from "./chat-outbox-store";
@@ -44,7 +47,8 @@ export type ChatDockProps = {
   onOpenPlace?: (link: DeepLink) => void;
   /**
    * The trip's `web_chat_dictation` switch (App passes `featureOn(config, "web_chat_dictation")`). Only the literal `true` turns the
-   * browser's dictation on: the microphone, the settings gear and panel, the language tag, the dictation log and the status lines.
+   * browser's dictation on: the microphone, the dictation settings in the Preferences panel (the gear and the panel are always there since
+   * D11, with Bot behavior in them and a disabled "Voice" row in place of these), the language tag, the dictation log and the status lines.
    * Missing or anything else, none of them is drawn and no recognition object is made (owner, 2026-12-05: dictation was unreliable
    * on phones, the keyboard's own microphone is used). The code stays; this is the one gate.
    */
@@ -79,6 +83,18 @@ const FOCUS_PAGES = 10; // older pages followed to find a linked message
 /** true / false when the viewport says, null when it cannot (no matchMedia: a test, an old browser). */
 function isDesktop(): boolean | null {
   return typeof window.matchMedia === "function" ? window.matchMedia("(min-width: 881px)").matches : null;
+}
+
+/** What a message sent with "Ask the companion" off is, by the room's Bot behavior (D11). The default's words are the ones it has always had. Hebrew: native review. */
+function offState(lang: Lang, behavior: BotBehavior): string {
+  if (behavior === "judge") return copy(lang, "Not asked of the companion · it may still join in", "לא נשלח לעוזר · הוא עשוי להצטרף");
+  if (behavior === "quiet") return copy(lang, "Family only · the companion answers only if you name it", "למשפחה בלבד · העוזר עונה רק אם פונים אליו בשם");
+  return copy(lang, "Family only · the companion does not answer", "למשפחה בלבד · העוזר לא עונה");
+}
+function offHint(lang: Lang, behavior: BotBehavior): string {
+  if (behavior === "judge") return copy(lang, "Not asked: the companion reads it and may join in", "לא נשאל: העוזר קורא ועשוי להצטרף");
+  if (behavior === "quiet") return copy(lang, "Family only: the companion answers only if you name it", "למשפחה בלבד: העוזר עונה רק אם פונים אליו בשם");
+  return copy(lang, "Family only: the companion does not answer", "למשפחה בלבד: העוזר לא יענה");
 }
 
 function personName(person: ChatPerson | undefined, username: string, lang: Lang) {
@@ -120,6 +136,10 @@ type Shown =
 export default function ChatDock({ lang, me, participants = [], companionName, open, onOpenChange, focusSeq, onPresent, onOpenPlace, dictation: dictationSwitch }: ChatDockProps) {
   const dictationOn = dictationSwitch === true; // off unless the literal true: a missing or odd value is off
   const room = useChatRoom({ enabled: true, me, tripKey: outboxTrip() });
+  // The room's Bot behavior (D11): everyone reads it; only an organizer's control changes it (the site refuses anyone else as well).
+  const { behavior, change: changeBehavior, saving: savingBehavior, failed: behaviorFailed } = useBotBehavior();
+  const account = useQuery({ queryKey: ["me"], queryFn: getMe, staleTime: Infinity });
+  const isOrganizer = account.data?.is_organizer === true;
   const state = room.state;
   const present = Boolean(state);
   useEffect(() => { onPresent?.(present); return () => onPresent?.(false); }, [present, onPresent]);
@@ -221,11 +241,11 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     if (!open) return;
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (event.key !== "Escape") return;
-      if (dictationOn && settingsOpen) setSettingsOpen(false); else close(); // no gear, no panel to close first, when dictation is off
+      if (settingsOpen) setSettingsOpen(false); else close();
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [open, close, settingsOpen, dictationOn]);
+  }, [open, close, settingsOpen]);
   const toggleSettings = () => {
     if (!settingsOpen && size === "bar") chooseSize("three"); // the panel is drawn above the thread: not in the command-line-only size
     setSettingsOpen(!settingsOpen);
@@ -396,7 +416,13 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
 
   // ── the composer ────────────────────────────────────────────────────────────────────────────────────────────
   const [draft, setDraft] = useState("");
-  const [ask, setAsk] = useState(true); // D3: starts on; off means the family only
+  // D3: "Ask companion" starts ON in the default room; off means the family only. D11: in a `judge` or `quiet` room it starts OFF (the
+  // companion joins in, or answers when named). The switch the member touches stays where they put it until the room's setting changes, and
+  // then it goes back to that setting's start: what a person chose for the old behavior says nothing about the new one.
+  const [touched, setTouched] = useState<boolean | null>(null);
+  const ask = touched ?? (behavior === "default");
+  const setAsk = (value: boolean) => setTouched(value);
+  useEffect(() => { setTouched(null); }, [behavior]);
   const [resent, setResent] = useState<Set<number>>(new Set());
   const files = useComposerFiles(room.uploads); // S7: the files being attached to the message being written; they go up in the background
   useQueueVersion(room.uploads); // the pending rows say how far their files have gone
@@ -481,7 +507,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
 
   const line = (row: ChatRow) => {
     if (row.author_kind !== "member" || row.author !== me) return null;
-    if (!row.addressed) return <span className="chat-state">{copy(lang, "Family only · the companion does not answer", "למשפחה בלבד · העוזר לא עונה")}</span>;
+    if (!row.addressed) return <span className="chat-state">{offState(lang, behavior)}</span>;
     switch (row.relay_state) {
       case "pending": return <span className="chat-state">{copy(lang, "Waiting for the companion…", "ממתין לעוזר…")}</span>;
       case "delivered": return <span className="chat-state">{checking
@@ -594,17 +620,21 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
                 <LocationSwitch lang={lang} state={where} />
                 <button type="button" role="switch" aria-checked={ask} className={`chat-tool chat-ask${ask ? " is-on" : ""}`} onClick={() => setAsk(!ask)}
                   aria-label={copy(lang, "Ask the companion", "לשאול את העוזר")}
-                  title={ask ? copy(lang, "The companion answers this message", "העוזר יענה להודעה") : copy(lang, "Family only: the companion does not answer", "למשפחה בלבד: העוזר לא יענה")}>
+                  title={ask ? copy(lang, "The companion answers this message", "העוזר יענה להודעה") : offHint(lang, behavior)}>
                   <Sparkles size={16} aria-hidden="true" />
                 </button>
-                {dictationOn ? <SettingsButton lang={lang} open={settingsOpen} onToggle={toggleSettings} /> : null}
+                <SettingsButton lang={lang} open={settingsOpen} onToggle={toggleSettings} />
               </span>
               <button type="button" className="chat-x" aria-label={copy(lang, "Close chat", "סגירת הצ'אט")} onClick={close}><X size={18} aria-hidden="true" /></button>
             </header>
-            {dictationOn && settingsOpen ? (
-              <SettingsPanel lang={lang} silenceSec={dictation.silenceSec} onChangeSilence={dictation.chooseSilence}
-                choice={voiceLang.choice} detected={voiceLang.detected} onChooseLang={voiceLang.choose}
-                unavailable={!dictation.supported ? "unsupported" : dictation.blocked} />
+            {settingsOpen ? (
+              <SettingsPanel lang={lang}
+                bot={{ behavior, canEdit: isOrganizer, saving: savingBehavior, failed: behaviorFailed, onChange: changeBehavior }}
+                voice={dictationOn ? {
+                  silenceSec: dictation.silenceSec, onChangeSilence: dictation.chooseSilence,
+                  choice: voiceLang.choice, detected: voiceLang.detected, onChooseLang: voiceLang.choose,
+                  unavailable: !dictation.supported ? "unsupported" : dictation.blocked,
+                } : null} />
             ) : null}
             <div ref={thread} className="chat-thread" role="log" aria-label={label} onScroll={onThreadScroll}>
               {state.hasEarlier ? (

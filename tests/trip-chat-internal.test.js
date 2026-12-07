@@ -303,7 +303,7 @@ describe('web_chat ON', () => {
       const res = await t.pending(`?after=${top}&wait=1`);
       const took = Date.now() - started;
       assert.equal(res.status, 200);
-      assert.deepEqual(res.body, { messages: [], cursor: top, has_more: false });
+      assert.deepEqual(res.body, { messages: [], cursor: top, has_more: false, bot_behavior: 'default' });
       assert.ok(took >= 900 && took < 2500, `held ${took} ms`);
     });
 
@@ -911,6 +911,161 @@ describe('web_chat ON', () => {
     });
   });
 
+  // The web room's "Bot behavior" (spec D11): one three-way setting on the room's single state row, written by an organizer on the member
+  // router, read by every member there, and said on every page the relay pulls. NULL (never set) is `default`; a stored value this code
+  // does not know is `quiet`, the most restrictive.
+  describe('bot behavior (D11)', () => {
+    const stored = (d) => d.prepare('SELECT bot_behavior FROM chat_room_state WHERE id = 1').get().bot_behavior;
+    const rev = (d) => d.prepare("SELECT revision FROM trip_resource_revisions WHERE resource = 'chat'").get().revision;
+    const asAgent = { 'x-api-key': AGENT_KEY };
+    const put = (headers, body) => t.call(headers, '/api/chat/settings', { method: 'PUT', body: JSON.stringify(body) });
+    const read = (headers) => t.call(headers, '/api/chat/settings');
+    const reset = (d) => d.prepare('UPDATE chat_room_state SET bot_behavior = NULL WHERE id = 1').run();
+
+    test('a trip nobody has set is `default` for a member, an organizer and the relay: existing trips are unchanged', async () => {
+      const d = t.db();
+      try {
+        reset(d);
+        assert.equal(stored(d), null);
+        for (const name of ['bob', 'eve', 'alice']) {
+          const res = await read(t.asMember(name));
+          assert.equal(res.status, 200, name);
+          assert.deepEqual(res.body, { bot_behavior: 'default' }, name);
+        }
+        const page = await t.pending('?after=999999');
+        assert.equal(page.body.bot_behavior, 'default');
+      } finally { d.close(); }
+    });
+
+    test('an organizer sets each value; every member reads it back, and the read carries that one key and nothing else', async () => {
+      const d = t.db();
+      try {
+        reset(d);
+        for (const value of ['judge', 'quiet', 'default']) {
+          const res = await put(t.asMember('alice'), { bot_behavior: value });
+          assert.equal(res.status, 200, value);
+          assert.deepEqual(res.body, { bot_behavior: value });
+          assert.equal(stored(d), value);
+          for (const name of ['bob', 'alice']) {
+            const got = await read(t.asMember(name));
+            assert.deepEqual(got.body, { bot_behavior: value }, name);
+            assert.deepEqual(Object.keys(got.body), ['bot_behavior'], 'a member GET returns nothing else');
+            assert.equal(got.headers.get('cache-control'), 'no-store');
+          }
+        }
+      } finally { reset(d); d.close(); }
+    });
+
+    test('BOUNDARY: a member cannot write it (403 organizer_only), the agent key cannot (403), no session cannot (401), the exchange key is not a member credential (401); nothing is stored and the revision does not move', async () => {
+      const d = t.db();
+      try {
+        reset(d);
+        const before = rev(d);
+        const refused = [
+          [await put(t.asMember('bob'), { bot_behavior: 'judge' }), 403, { error: 'organizer_only' }],
+          [await put(t.asMember('eve'), { bot_behavior: 'quiet' }), 403, { error: 'organizer_only' }],
+          [await put(asAgent, { bot_behavior: 'judge' }), 403, { error: 'agent_not_allowed' }],
+          [await put({}, { bot_behavior: 'judge' }), 401, null],
+          [await put({ 'x-api-key': EXCHANGE_KEY }, { bot_behavior: 'judge' }), 401, null],
+          [await put({ 'x-api-key': t.tokens.bob }, { bot_behavior: 'judge' }), 401, null],
+        ];
+        for (const [res, status, body] of refused) {
+          assert.equal(res.status, status, res.text);
+          if (body) assert.deepEqual(res.body, body);
+        }
+        assert.equal(stored(d), null, 'nothing was stored');
+        assert.equal(rev(d), before, 'and nothing woke the open browsers');
+        // The read is the member's: the agent and anonymous callers do not get it either.
+        assert.equal((await read(asAgent)).status, 403);
+        assert.equal((await read({})).status, 401);
+        assert.equal((await read({ 'x-api-key': EXCHANGE_KEY })).status, 401);
+      } finally { d.close(); }
+    });
+
+    test('a write that is not exactly one of the three values is 400 and stores nothing: unknown values, other cases, other fields, other shapes', async () => {
+      const d = t.db();
+      try {
+        reset(d);
+        const bad = [
+          { bot_behavior: 'loud' }, { bot_behavior: 'Judge' }, { bot_behavior: ' judge' }, { bot_behavior: '' }, { bot_behavior: null },
+          { bot_behavior: 1 }, { bot_behavior: true }, { bot_behavior: ['judge'] }, { bot_behavior: { judge: true } },
+          {}, { behavior: 'judge' }, { bot_behavior: 'judge', extra: 1 }, { bot_behavior: 'judge', status: 'checking' },
+        ];
+        for (const body of bad) {
+          const res = await put(t.asMember('alice'), body);
+          assert.equal(res.status, 400, JSON.stringify(body));
+          assert.deepEqual(res.body, { error: 'invalid_settings' });
+        }
+        for (const raw of ['null', '[]', '"judge"', '7']) {
+          const res = await t.call(t.asMember('alice'), '/api/chat/settings', { method: 'PUT', body: raw });
+          assert.equal(res.status, 400, raw);
+        }
+        assert.equal(stored(d), null);
+      } finally { d.close(); }
+    });
+
+    test('FAIL SAFE: a stored value this code does not know is served as `quiet`, to members and to the relay; NULL is `default`', async () => {
+      const d = t.db();
+      try {
+        for (const garbage of ['chatty', 'JUDGE', '', 'judge ', '0']) {
+          d.prepare('UPDATE chat_room_state SET bot_behavior = ? WHERE id = 1').run(garbage);
+          assert.deepEqual((await read(t.asMember('bob'))).body, { bot_behavior: 'quiet' }, JSON.stringify(garbage));
+          assert.equal((await t.pending('?after=999999')).body.bot_behavior, 'quiet', JSON.stringify(garbage));
+        }
+        reset(d);
+        assert.deepEqual((await read(t.asMember('bob'))).body, { bot_behavior: 'default' });
+      } finally { reset(d); d.close(); }
+    });
+
+    test('the relay\'s pending page says the setting every time, an empty page too, and follows a write', async () => {
+      const d = t.db();
+      try {
+        reset(d);
+        const top = Number(d.prepare('SELECT COALESCE(MAX(seq),0) m FROM chat_messages').get().m);
+        assert.deepEqual((await t.pending(`?after=${top}`)).body, { messages: [], cursor: top, has_more: false, bot_behavior: 'default' });
+        await put(t.asMember('alice'), { bot_behavior: 'judge' });
+        const mine = insertMember(d, 'bob', 'where is the lobby?', { addressed: 0, state: 'local' });
+        const page = await t.pending(`?after=${top}`);
+        assert.equal(page.body.bot_behavior, 'judge');
+        assert.deepEqual(page.body.messages.map((m) => m.seq), [mine]);
+        assert.equal(page.body.messages[0].relay_state, 'local', 'the row itself is unchanged: still local');
+        await put(t.asMember('alice'), { bot_behavior: 'quiet' });
+        assert.equal((await t.pending(`?after=${top}&wait=1`)).body.bot_behavior, 'quiet');
+        // it is the relay's page only: a member's session and the agent key cannot read it
+        assert.equal((await t.call(t.asMember('bob'), `${BASE}/pending?after=0`)).status, 401);
+      } finally { reset(d); d.close(); }
+    });
+
+    test('a write moves the chat revision once (open browsers refetch), writes no chat row, and the same value again changes nothing', async () => {
+      const d = t.db();
+      try {
+        reset(d);
+        const rows = count(d);
+        const before = rev(d);
+        await put(t.asMember('alice'), { bot_behavior: 'judge' });
+        const after = rev(d);
+        assert.ok(after > before, 'the chat revision moved');
+        assert.equal(count(d), rows, 'a setting is never a chat row');
+        await put(t.asMember('alice'), { bot_behavior: 'judge' });
+        assert.equal(rev(d), after, 'the same value again writes nothing, so nothing is refetched');
+        await t.call(t.asMember('bob'), '/api/chat/settings');
+        assert.equal(rev(d), after, 'a read writes nothing');
+      } finally { reset(d); d.close(); }
+    });
+
+    test('it does not leak into the rows or the room feed: messages and changes carry no setting, and the settings route is not a way to read the status line or the typing clock', async () => {
+      const d = t.db();
+      try {
+        await put(t.asMember('alice'), { bot_behavior: 'judge' });
+        await t.send('POST', '/status', { key: 'checking', seconds: 30 });
+        const got = await read(t.asMember('bob'));
+        assert.deepEqual(got.body, { bot_behavior: 'judge' });
+        assert.ok(!got.text.includes('checking'));
+        await t.send('POST', '/status', { key: null });
+      } finally { reset(d); d.close(); }
+    });
+  });
+
   test('the member routes are unchanged: the exchange key is not a member credential', async () => {
     for (const path of ['/api/chat/changes?after=0', '/api/chat/messages']) {
       const res = await t.call({ 'x-api-key': EXCHANGE_KEY }, path);
@@ -983,8 +1138,11 @@ describe('through the runtime gateway', () => {
       } finally { d.close(); }
       const seen = await t.memberRead('eve');
       assert.ok(seen.messages.some((m) => m.author_kind === 'companion' && m.text === 'At seven, at the harbour.'), 'a member sees the companion\'s message');
+      assert.equal(got.body.bot_behavior, 'default', 'the room\'s Bot behavior reaches the relay through the gateway, resolved');
       const again = await t.via('GET', TRIP_ID, `pending?after=${got.body.cursor}&wait=0`);
       assert.deepEqual(again.body.messages, [], 'a companion row is never pulled back');
+      assert.equal((await t.call(t.asMember('alice'), '/api/chat/settings', { method: 'PUT', body: JSON.stringify({ bot_behavior: 'judge' }) })).status, 200);
+      assert.equal((await t.via('GET', TRIP_ID, `pending?after=${got.body.cursor}&wait=0`)).body.bot_behavior, 'judge', 'an organizer\'s change is on the next page, empty or not');
       // A long-poll through the gateway wakes on a member's message.
       const started = Date.now();
       const waiting = t.via('GET', TRIP_ID, `pending?after=${got.body.cursor}&wait=20`);

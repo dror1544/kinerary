@@ -1777,6 +1777,49 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .chat-voice-log-box { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .video-layout .chat-voice-log { box-sizing: border-box; inline-size: 100%; max-block-size: 190px; margin: 0; padding: 8px 10px; overflow: auto; border: 1px solid var(--kit-line); border-radius: 10px; color: var(--kit-ink); background: rgba(16, 38, 58, .04); font: 600 11px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; text-align: start; }
 .video-layout .chat-settings-btn[aria-expanded="true"] { border-color: transparent; color: #fff; background: var(--chat-deep); }
+/* Preferences are a list of sections (chat-settings.tsx): the groups stack with a rule between them. "Bot behavior": three options as soft
+   glass cards, the chosen one in the chat's deep colour; a member sees the current one as text. "Voice" while dictation is off: a disabled row. */
+.video-layout .chat-settings { display: flex; flex-direction: column; gap: 14px; }
+.video-layout .chat-settings > * + * { padding-block-start: 12px; border-block-start: 1px solid var(--kit-line); }
+.video-layout .chat-pref-options { display: flex; flex-direction: column; gap: 8px; }
+.video-layout .chat-pref-option {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  column-gap: 10px;
+  row-gap: 2px;
+  padding: 10px 12px;
+  border: 1.5px solid var(--kit-line);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, .72);
+  cursor: pointer;
+}
+.video-layout .chat-pref-option input { grid-row: 1 / span 2; inline-size: 20px; block-size: 20px; margin: 0; accent-color: var(--chat-deep); }
+.video-layout .chat-pref-option:focus-within { box-shadow: var(--kit-focus); }
+.video-layout .chat-pref-option.is-on { border-color: var(--chat-deep); background: rgba(14, 143, 134, .1); }
+.video-layout .chat-pref-option input:disabled { cursor: default; }
+.video-layout .chat-pref-name { font-weight: 800; }
+.video-layout .chat-pref-option small { grid-column: 2; }
+.video-layout .chat-pref-current { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 10px 12px; border: 1.5px solid var(--kit-line); border-radius: 14px; background: rgba(255, 255, 255, .72); }
+.video-layout .chat-pref-note { color: var(--kit-ink-soft); }
+.video-layout .chat-pref-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  inline-size: 100%;
+  padding: 10px 12px;
+  border: 1.5px dashed var(--kit-line);
+  border-radius: 14px;
+  color: var(--kit-ink-soft);
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  text-align: start;
+  cursor: default;
+}
+.video-layout .chat-pref-row:disabled { opacity: .75; }
+.video-layout .chat-pref-row small { font-size: 12px; font-weight: 600; }
 /* Dictation (voice.ts): the microphone sits inside the message box at its end; red while listening, dimmed where dictation cannot work. */
 .video-layout .chat-mic { position: absolute; inset-block-end: 5px; inset-inline-end: 5px; display: grid; place-items: center; width: 38px; height: 38px; border: 0; border-radius: 50%; color: var(--chat-deep); background: rgba(14, 143, 134, .1); cursor: pointer; }
 .video-layout .chat-mic.is-unavailable { opacity: .5; cursor: help; }

@@ -1,6 +1,6 @@
 # Live group chat in the trip site
 
-Status: approved (2026-11-29, by Dror: "approved, go ahead") · Issue: none yet · Track: companion · Size: L (eleven slices) · Tier: High
+Status: approved (2026-11-29, by Dror: "approved, go ahead"); D11 and S12 (Bot behavior) added 2026-12-06 on Dror's decision · Issue: none yet · Track: companion · Size: L (twelve slices) · Tier: High
 Security path: yes (`server/server.js` auth, the internal routes behind `server/control-plane-auth.js`, organizer-only rows, the relay's outbound scope) · Migration: yes · Live-trip behaviour: no, until the `web_chat` switch is turned on for a trip
 
 ## Problem
@@ -64,6 +64,27 @@ A trip's travellers reach the companion through Telegram or WhatsApp. The site's
   byte-for-byte as uploaded. What does not change: one member's coordinates are never posted into the room for the other
   members, and one member's location is never told to another (D9).
 
+- **D11 Bot behavior** (Dror, 2026-12-06): the room's "Ask companion" rule becomes a per-trip, three-way setting, because a room that
+  answers whenever the switch is on and never reads anything else does not fit every family. The setting is one value for the whole room.
+  An organizer changes it from the chat's Preferences (the gear in the panel header); every member sees the current value, read only.
+  - **`default`** (what the room has always done, and what every trip has until an organizer chooses otherwise): the switch starts ON.
+    On is a turn; off is overheard context and never anything else (AC-22).
+  - **`judge`** (the group's level 3, as Telegram and WhatsApp have it): the switch starts OFF. A message sent with it off is not only
+    context: it goes through the existing group judge (`relay/group-judge.ts`, with its fail-closed rules and the stay-silent sentinel), and
+    a YES forwards it with the conversation mark. The switch on is an explicit turn as before.
+  - **`quiet`** (level 1): the switch starts OFF. No judge, no "?" window, no conversation window. The companion answers a message sent
+    with it off only when the assistant is named or @mentioned (the gate's own explicit-address rule), or when the switch is on.
+  - **Unrecognised and missing** (CLAUDE.md: unknown resolves to the most restrictive): a value that is **missing** (a trip nobody has set, a
+    site from before the setting) is `default`, so existing trips do not change; a value that is **present and not one of the three** is
+    `quiet`, never `default` and never `judge`.
+  - **Where it lives:** on the site, on the room's single state row (`chat_room_state.bot_behavior`, chat schema v5: the site's own
+    SQLite, not a control-plane migration). The relay learns it from every page of the poll it already makes, so it needs no secret and no
+    column of its own. The portal's per-trip group level (`telegram_chat_bindings.proactive_level`) was **not** used: it is written by
+    `/proactive` and the dashboard for Telegram and WhatsApp groups only (the portal's `companionGroups` names "never ... a web room"),
+    it has three levels and no way to say "default" apart from "judge", and the site has no write path to the control plane.
+  - **Voice** is the next section of the same Preferences list. Until it exists the panel shows a disabled "Voice" row, "coming soon"; with
+    the `web_chat_dictation` switch on, that place holds the dictation settings.
+
 ## Behaviour
 
 - A signed-in member sees one chat button on every page of the site. It shows the count of
@@ -77,13 +98,16 @@ A trip's travellers reach the companion through Telegram or WhatsApp. The site's
 - A member writes a message and may attach files. With "Ask companion" on, the companion
   reads the message and its files and answers in the room. With it off, only the family
   sees it. The group rules that hold in a Telegram group also hold here: the assistant's
-  name, a reply to it, and the conversation windows count as addressing.
-- Voice dictation in the message line (a microphone, a settings gear with the dictation language, silence time and log) is behind
-  its own per-trip switch, `web_chat_dictation`, **off everywhere** by default (owner, 2026-12-05): the browser's speech
+  name, a reply to it, and the conversation windows count as addressing. (That is the `default`
+  Bot behavior, D11; the other two change what "off" means and where the switch starts, and an
+  organizer chooses.)
+- Voice dictation in the message line (a microphone, and in the Preferences panel the dictation language, silence time and log) is
+  behind its own per-trip switch, `web_chat_dictation`, **off everywhere** by default (owner, 2026-12-05): the browser's speech
   recognition was unreliable on phones (Chrome opened a silent second session; the iPhone's installed app cannot do it), and the
-  keyboard's own dictation is used instead. With the switch off the message line is attach, the box and send; no microphone, gear,
-  language tag, log or hint is drawn, no recognition object is built and no microphone permission can be asked. The location
-  switch stays in the header. The switch is member-visible (the browser reads `features.web_chat_dictation` as it reads
+  keyboard's own dictation is used instead. With the switch off the message line is attach, the box and send; no microphone,
+  language tag, dictation setting, log or hint is drawn, no recognition object is built and no microphone permission can be asked.
+  (The Preferences gear itself is always in the header since D11: it holds Bot behavior, and a disabled "Voice" row where the
+  dictation settings are when the switch is on.) The location switch stays in the header. The switch is member-visible (the browser reads `features.web_chat_dictation` as it reads
   `features.web_chat`), only the literal `true` turns it on, and it changes no route, role or visibility.
 - A message shows its state: sending, the companion is writing, no answer yet (with "Send
   again"), the companion is offline.
@@ -116,6 +140,7 @@ Each is behind the `web_chat` switch and useful or inert alone.
 | S9 | Organizer rows | auth |
 | S10 | Retire the board | no |
 | S11 | The phone's location for location questions (D9) | auth (who may read it) |
+| S12 | Bot behavior: default, judge, quiet (D11) | auth (an organizer-only write) and relay (the gate's input) |
 
 ## Acceptance criteria
 
@@ -179,8 +204,10 @@ S6
   socket the row stays pending and the member sees "offline".
 - AC-20 After a relay restart, pending rows are delivered once; nothing is lost or doubled.
 - AC-21 A row pending for more than ten minutes expires and is never delivered.
-- AC-22 A message with "Ask companion" off follows the same path as an unaddressed group
-  message: not forwarded, held as overheard context.
+- AC-22 In the `default` Bot behavior (D11, AC-44), which is every room that nobody has set:
+  a message with "Ask companion" off follows the same path as an unaddressed group
+  message: not forwarded, held as overheard context. It never reaches the gate, so not even the
+  assistant's name or the judge can admit it.
 - AC-23 The companion's `send`, `edit` and `typing` for the room's chat id reach the site;
   for a chat id whose binding belongs to another profile they are refused by
   `outboundChatAllowed`; the silence sentinel and the leak filter apply as on Telegram.
@@ -295,6 +322,36 @@ S11 (after S6 and S8)
 - AC-43 The companion's prompt says: use the location for "near me" questions; never write
   coordinates into the room; never tell one member where another is.
 
+S12 (D11: Bot behavior)
+
+- AC-44 The setting is `default`, `judge` or `quiet`. A room nobody has set reads `default`; a stored value the code does not know reads
+  `quiet`. The site (`resolveBotBehavior`), the relay (`relay/web/behavior.ts`) and the browser (`chat-api.ts`) apply the same rule, each
+  pinned by its own test, and only the resolved value is ever served.
+- AC-45 `GET /api/chat/settings` answers every signed-in member with `{bot_behavior}` and nothing else. `PUT /api/chat/settings` takes
+  exactly `{bot_behavior}` with one of the three values and is an organizer's alone (a main or a secondary organizer): a member is 403
+  `organizer_only`, the agent key 403 `agent_not_allowed`, no session 401, anything else in the body 400 `invalid_settings`; a refused
+  write stores nothing and moves no revision. Shown as a live request and response.
+- AC-46 The relay's poll page (`GET /internal/t/<trip>/chat/pending`) carries `bot_behavior` on every page, an empty one too, resolved;
+  the relay applies it to the rows of the page it came with. The runtime gateway passes the page through unchanged, and there is no new
+  secret and no new column on the control plane.
+- AC-47 `judge`: a message with "Ask companion" off, written after the room's loop began, is put to the group judge (`group-judge.ts`: the
+  same model, confidence threshold, rate limit and fail-closed outcomes, and the trip's reply-capture opt-out). A YES is forwarded with the
+  conversation mark; a NO or any fallback is held as overheard context and nothing else happens. The row stays `local` at the site: it is
+  never acknowledged and never moved, and the companion's reply to it frees the room's one turn slot (AC-24a). With no judge model bound
+  the relay says so once (`relay.web_chat_judge_unavailable`) and nothing is judged: the name, the "?" window and the conversation window
+  still apply, as in a group at level 3 whose judge is off. A trip that opted out of reply capture is never judged, as in a group.
+- AC-48 `quiet`: a message with the switch off reaches the companion only when `isAddressedToAssistant` says it names or @mentions the
+  assistant; the judge and both windows are never reached. Every other such message is overheard context.
+- AC-49 A message with the switch off written before the room's loop began is context only in every mode (a restart re-reads the room, and
+  a `local` row carries no state that says it was already judged); one that has waited two minutes in the queue is held as context and
+  not judged. A message that is not forwarded is logged by its reason code only, never by its text or its author.
+- AC-50 The composer starts with "Ask companion" ON in `default` and OFF in `judge` and `quiet`; a member's own choice stays until the room's
+  setting changes, which an open dock sees with the room's revision. The family-only line and the switch's hint say what off means in the
+  current mode. A site that does not answer the route reads as `default`.
+- AC-51 The chat panel header has a Preferences gear (always, dictation or not). Its panel is a list of sections: "Bot behavior" (three
+  options for an organizer, the current one as text for a member) and "Voice" (the dictation settings when `web_chat_dictation` is on,
+  otherwise a disabled "Voice · coming soon" row). English and Hebrew; logical CSS properties only.
+
 ## Contracts
 
 **Transport.** The site never calls out (`plan-change-poller.ts`: "The site never calls out
@@ -320,7 +377,10 @@ pending|delivered|answered|unanswered|expired|local, `change_seq`, `created_at`)
 **Member routes** (`authRequired`, agent refused): `GET /api/chat/changes`,
 `GET /api/chat/messages?before&limit`, `POST /api/chat/messages`,
 `POST /api/chat/attachments`, `GET /api/chat/attachments/:id`, `DELETE /api/chat/attachments/:id`
-(an unclaimed upload, by its uploader only), `POST /api/chat/read`.
+(an unclaimed upload, by its uploader only), `POST /api/chat/read`, `GET /api/chat/settings` and
+`PUT /api/chat/settings` (`{bot_behavior}`; the write is an organizer's, D11).
+
+**Relay poll page.** `{messages, cursor, has_more, bot_behavior}`; `bot_behavior` is the resolved room setting on every page (D11).
 
 **Wire event.** `platform` carries the primary platform stamp, as WhatsApp's does
 (`relay/whatsapp/poller.ts`, spec 625 AC-0); `chat_id` is the room's own binding;
@@ -364,7 +424,10 @@ Changed: `server/server.js`, `server/trip-events.js`, `trip-web/src/App.tsx`,
   `controlPlaneAuth.internal` only. Organizer rows are filtered in SQL per viewer with the
   logic `organizerSession` uses, not with `authRequired` alone.
 - **Fail safe.** An unknown `audience` reads as organizers-only; an unknown block type
-  stays text; an unknown platform resolves as unbound; an unknown switch is off.
+  stays text; an unknown platform resolves as unbound; an unknown switch is off; an unknown Bot
+  behavior is `quiet` (a missing one is `default`, so no trip changes without an organizer's say).
+- **Bot behavior (D11).** The write route checks the organizer BEFORE it reads the body, so a member learns nothing of what would be
+  accepted. The setting carries no member data and no text; the relay's input stays what the site served, resolved.
 - **No raw config.** The chat serves nothing from `trip.config.json`; cards render from the
   routes that already serve the viewer.
 - **Trust.** The room's trip and profile come from the binding row and the route's trip id,
@@ -427,6 +490,13 @@ container: the same three code paths are present at the same lines (`session.py:
 
 ## Open questions
 
-None. Attachment retention is D7. Reminders in the room are D8: a later version, with
+**D11 (Bot behavior), for Dror:** (1) the Hebrew copy (the gear "העדפות", "התנהגות העוזר", the three option names and lines, "קול / בקרוב", the
+two family-only lines) is drafted, not reviewed by a native speaker; (2) a message the judge forwards stays `local` at the site, so the
+room shows no "the companion is writing" on it and the organizer strip's "no answer yet" never counts it: promoting such a row to
+`delivered`/`answered` would widen the relay's routes and is left for a decision; (3) the judge's YES turn carries the conversation mark but
+not the web room's own wording (`addressedMark(…, "web")` goes only on explicit turns), so the companion may answer it in Markdown;
+(4) the setting is one value per room, not per member.
+
+Otherwise none. Attachment retention is D7. Reminders in the room are D8: a later version, with
 notifications; spec 625 left companion-initiated sends to relayed chats unsettled, and that
 is settled then, not here.
