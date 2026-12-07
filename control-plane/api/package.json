@@ -11,6 +11,7 @@
     "feature": "node --import tsx src/feature-cli.ts",
     "owner": "node --import tsx src/owner-cli.ts",
     "test": "node --import tsx --test --test-concurrency=1 --test-timeout=300000 test/*.test.ts",
+    "test:shard": "node --import tsx --test --test-concurrency=1 --test-timeout=300000 --test-shard=${TEST_SHARD:?set TEST_SHARD, for example 1/4} test/*.test.ts",
     "test:unit": "node --import tsx --test --test-concurrency=1 --test-timeout=60000 test/config.test.ts test/contracts.test.ts test/lifecycle.test.ts test/redaction.test.ts test/adapters.test.ts",
     "test:migrations": "node --import tsx --test --test-concurrency=1 --test-timeout=60000 test/migrations.test.ts"
   },
