@@ -88,7 +88,14 @@ class EnrollRelay(unittest.TestCase):
         path.write_text(json.dumps({"relay": relay}))
         return path
 
-    def enroll(self, arch: Path, name: str = PROFILE, extra_env: dict | None = None) -> subprocess.CompletedProcess:
+    def enroll(self, arch: Path, name: str = PROFILE, extra_env: dict | None = None,
+               keep_enrolment: bool = False) -> subprocess.CompletedProcess:
+        # #846: a profile whose .env already holds its id and secret is enrolled, and enroll_relay leaves it alone (see
+        # test_companion_install_no_reenrol.py). These tests loop over modes on one profile and each iteration means a
+        # FIRST enrolment, so the previous one is forgotten unless a test says otherwise (keep_enrolment).
+        env_file = self.env_file(name)
+        if not keep_enrolment and env_file.exists() and "GATEWAY_RELAY_ID=" in env_file.read_text():
+            env_file.unlink()
         script = f'set -euo pipefail\nARCH_PROFILE="{arch}"\n{self.function}\nenroll_relay "{name}"\n'
         env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", **(extra_env or {})}
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=60)
@@ -183,7 +190,9 @@ class EnrollRelay(unittest.TestCase):
         self.make_profile()
         self.env_file().write_text("OTHER_SETTING=kept\nGATEWAY_RELAY_SECRET=old-master-value\n")
         self.enroll(self.arch(gateway_key_mode="derived"))
-        self.enroll(self.arch(gateway_key_mode="derived"))
+        # Asked for explicitly (KINERARY_RELAY_REENROL=1), a second run replaces the managed lines and keeps the rest;
+        # without it the second run leaves an enrolled profile alone (#846).
+        self.enroll(self.arch(gateway_key_mode="derived"), keep_enrolment=True, extra_env={"KINERARY_RELAY_REENROL": "1"})
         text = self.env_file().read_text()
         self.assertIn("OTHER_SETTING=kept", text)
         self.assertEqual(text.count("GATEWAY_RELAY_SECRET="), 1)

@@ -1198,6 +1198,8 @@ ARCH_PROFILE="${KINERARY_ARCHITECTURE_PROFILE:-$REPO_ROOT/control-plane/deployme
 #       line and exit 3 (finish_install, at the bottom) instead of INSTALLED / ALREADY_PRESENT. The
 #       rest of the install still ran (marker, plugins, gateway), so a retry that finds the cause fixed
 #       takes the ALREADY_PRESENT path, enrols, and ends 0. The worker reads the token, never the prose.
+#       A refusal writes no secret, which is why the retry still enrols: a profile that already holds one is
+#       enrolled and is left alone (#846, the first block in the function).
 #
 # enroll_relay itself still returns 0 in every case: under `set -e` a return here would stop the install
 # before mark_managed, and the retry (ALREADY_PRESENT) never marks.
@@ -1213,6 +1215,55 @@ enroll_relay() {
   relay_not_configured() { printf 'companion-install-host: RELAY UNENROLLED %s: %s\n' "$1" "$2" >&2; }
   local profile_dir="$HOME/.hermes/profiles/$name"
   local env_file="$profile_dir/.env"
+
+  # AN ENROLLED PROFILE KEEPS ITS CREDENTIALS (#846). A profile whose .env already names this gateway id and holds a
+  # relay secret is enrolled, and a plain install leaves that secret, the id, the url and any control token exactly as
+  # they are. Everything below derives a key from THIS run's environment (key mode, hook, master): on 2026-12-06 a
+  # rollout whose key mode did not match the relay's overwrote a working Thailand .env that way, and the gateway lost
+  # its relay connection and trip-control answered 401. This is decided first, before the architecture profile, the
+  # key mode or the key hook are looked at: none of them is needed to leave credentials alone, so none of their
+  # refusals applies to a profile that has them. Only what is missing is added: a control token (the `trip-control`
+  # connection refers to it by name) is minted from the secret the .env already holds, never from this run's key.
+  # The retry of a refused install is not affected: a refusal wrote no secret, so that profile is not enrolled yet.
+  # Re-minting is a decision, made on the host and never in a request: KINERARY_RELAY_REENROL set to exactly 1.
+  if [ "${KINERARY_RELAY_REENROL-}" != 1 ] && [ -f "$env_file" ]; then
+    local held
+    held="$(/usr/bin/python3 - "$env_file" "$name" <<'PY'
+import base64, hashlib, hmac, sys
+path, gid = sys.argv[1:3]
+try:
+    with open(path) as fh:
+        lines = fh.read().splitlines()
+except OSError:
+    print("NOT"); sys.exit(0)
+held = {}
+for ln in lines:
+    if "=" in ln and not ln.lstrip().startswith("#"):
+        k, v = ln.split("=", 1)
+        held[k.strip()] = v.strip().strip("\"'")
+secret = held.get("GATEWAY_RELAY_SECRET", "")
+if held.get("GATEWAY_RELAY_ID") != gid or not secret:
+    print("NOT"); sys.exit(0)
+if held.get("COMPANION_CONTROL_TOKEN"):
+    print("HELD"); sys.exit(0)
+signed = f"{gid}:0"
+sig = hmac.new(secret.encode(), signed.encode(), hashlib.sha256).hexdigest()
+token = base64.urlsafe_b64encode(f"{signed}:{sig}".encode()).decode().rstrip("=")
+kept = [ln for ln in lines if ln.split("=", 1)[0].strip() != "COMPANION_CONTROL_TOKEN"]
+kept.append(f"COMPANION_CONTROL_TOKEN={token}")
+with open(path, "w") as fh:
+    fh.write("\n".join(kept) + "\n")
+print("TOKEN")
+PY
+    )" || held=NOT
+    case "$held" in
+      HELD|TOKEN)
+        chmod 600 "$env_file"
+        printf 'companion-install-host: %s already holds its relay credentials; left as they are%s\n' "$name" \
+          "$([ "$held" = TOKEN ] && printf ' (a missing control token was added from the secret it holds)')" >&2
+        return 0 ;;
+    esac
+  fi
 
   if [ ! -f "$ARCH_PROFILE" ]; then
     relay_not_configured "$name" "no architecture profile at $ARCH_PROFILE (it would answer as the interviewer)"
@@ -1497,8 +1548,8 @@ PY
   local sandbox_dir="$profile_dir/write-sandbox"
   mkdir -p "$sandbox_dir"
 
-  # Rewritten in place, not appended: this runs again on every retry, and three
-  # copies of GATEWAY_RELAY_ID with different values is a worse state than none.
+  # Rewritten in place, not appended: this runs again on a retry of a refused install, or on a deliberate
+  # KINERARY_RELAY_REENROL=1, and three copies of GATEWAY_RELAY_ID with different values is a worse state than none.
   umask 077
   touch "$env_file"
   local write_mode="$key_mode"
