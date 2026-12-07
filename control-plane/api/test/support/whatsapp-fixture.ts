@@ -20,6 +20,8 @@ export const WEB_MIGRATION = "20261129100000_chat_binding_web.sql";
 export const IDENTITY_LINK_MIGRATION = "20261206120000_telegram_identity_link.sql";
 /** Also builds on S2 (it restates the same `verified_via` CHECK, which has a `platform` column only from S2 on). */
 export const WHATSAPP_IDENTITY_MIGRATION = "20261206140000_whatsapp_identity_link.sql";
+/** Adds a column to the table WHATSAPP_IDENTITY_MIGRATION makes, so it cannot be applied without it either. */
+export const WHATSAPP_PRESENCE_IGNORED_BY_MIGRATION = "20261207100000_whatsapp_presence_ignored_by.sql";
 
 const hex = (n = 8) => randomBytes(n).toString("hex");
 export const uid = (prefix: string) => `${prefix}_${hex(10)}`;
@@ -35,7 +37,7 @@ export async function freshDatabase(options: { oldSchema?: boolean } = {}): Prom
     if (options.oldSchema) {
       dir = await mkdtemp(join(tmpdir(), "mig-old-"));
       for (const name of await readdir(MIGRATIONS_DIR)) {
-        if (name !== S2_MIGRATION && name !== WEB_MIGRATION && name !== IDENTITY_LINK_MIGRATION && name !== WHATSAPP_IDENTITY_MIGRATION && name.endsWith(".sql")) await copyFile(join(MIGRATIONS_DIR, name), join(dir, name));
+        if (name !== S2_MIGRATION && name !== WEB_MIGRATION && name !== IDENTITY_LINK_MIGRATION && name !== WHATSAPP_IDENTITY_MIGRATION && name !== WHATSAPP_PRESENCE_IGNORED_BY_MIGRATION && name.endsWith(".sql")) await copyFile(join(MIGRATIONS_DIR, name), join(dir, name));
       }
     }
     await applyMigrations(client, dir);

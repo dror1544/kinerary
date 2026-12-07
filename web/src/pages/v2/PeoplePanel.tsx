@@ -108,7 +108,8 @@ function WhatsAppLinkLine({ tripId, link }: { tripId: string; link: WhatsAppIden
   });
   return (
     <span className="v2-people-selflink">
-      {link.via === "organizer_confirmed" ? "WhatsApp confirmed by an organizer" : "WhatsApp linked by themselves"} ·{" "}
+      {link.via === "organizer_confirmed" ? "WhatsApp confirmed by an organizer" : "WhatsApp linked by themselves"}
+      {link.suspended && " · paused: marked \"Not a member\" on the photo senders page, so this link is not used (restore it there, or release it here)"} ·{" "}
       {!asking ? (
         <button type="button" className="button button-quiet" onClick={() => setAsking(true)}>Release</button>
       ) : (

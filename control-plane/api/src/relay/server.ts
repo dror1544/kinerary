@@ -65,6 +65,7 @@ import { startWhatsAppLoop } from "./whatsapp/poller.js";
 import { httpSenderSite } from "./whatsapp/identity-claim.js";
 import { WhatsAppIdentityPrompt } from "./whatsapp/identity-prompt.js";
 import { WhatsAppPresence } from "./whatsapp/presence.js";
+import { startWhatsAppPresenceSweep } from "./whatsapp/presence-sweep.js";
 import { WhatsAppConfigError, createWhatsAppTransport, whatsappRuntimeConfig, type WhatsAppRuntimeConfig, type WhatsAppTransport } from "./whatsapp/runtime.js";
 import { GroupContext } from "./group-context.js";
 import { HttpTripPhotoGateway } from "./trip-photo-gateway.js";
@@ -670,6 +671,7 @@ async function main(): Promise<void> {
   let stopSweeping: (() => void) | undefined;
   let stopOverrides: (() => void) | undefined;
   let stopEventsPurge: (() => void) | undefined;
+  let stopPresenceSweep: (() => void) | undefined;
   let stopWhatsApp: (() => void) | undefined;
   let stopWebChat: (() => void) | undefined;
   let stopHealthBeat: (() => void) | undefined;
@@ -815,6 +817,15 @@ async function main(): Promise<void> {
     // when recording is on (`ASSISTANT_EVENTS_ENABLED=1`) — otherwise no timer
     // exists. Undefined when off.
     stopEventsPurge = startAssistantEventsPurge(process.env, runtime.db, log);
+    // The WhatsApp identity link's two standing chores (x-whatsapp-identity-link; PR #841 follow-ups), started wherever there is a database and
+    // NOT only where WhatsApp is on: the 60-day purge of who-spoke rows must not wait for a presence write (a relay whose switches are all off
+    // writes none), and the trip site's "not a member" is followed here so a linked sender the organizer ruled out there stops being that
+    // traveller here. The site is read only for a trip whose `whatsapp_identity_link` switch is on; without a trip site only the purge runs.
+    stopPresenceSweep = startWhatsAppPresenceSweep({
+      db: runtime.db,
+      ...(runtime.tripPhotos ? { site: httpSenderSite({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, runtimeExchangeKey: runtime.tripPhotos.exchangeKey, log }) } : {}),
+      log,
+    });
     // The owner dashboard's live view (S4): this relay's heartbeat and its WhatsApp bridge's state, for the API to read. OFF unless
     // OWNER_LIVE_ENABLED=1, and said either way. The view's message feed is the assistant events above, so it is also said here when the
     // two do not agree: a view switched on over events that are not recorded is empty, and nothing else would say why.
@@ -851,6 +862,7 @@ async function main(): Promise<void> {
       stopSweeping?.();
       stopOverrides?.();
       stopEventsPurge?.();
+      stopPresenceSweep?.();
       stopHealthBeat?.();
       // One last bounded write of what is queued; a failure only drops events.
       void (assistantEvents?.stop() ?? Promise.resolve())

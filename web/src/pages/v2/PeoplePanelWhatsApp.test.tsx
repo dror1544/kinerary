@@ -135,6 +135,26 @@ describe("Who is who on WhatsApp", () => {
     expect(calls.find((c) => c.call.endsWith("/confirm-many"))!.body).toEqual({ pairs: [{ rowId: "wip_1", username: "noa" }, { rowId: "wip_4", username: "avi" }] });
   });
 
+  it("a contested row (another sender matches the same traveller) is left out of Confirm all and of its dialog, says why, and is never in the request", async () => {
+    // wip_4 and a second sender both suggest "avi": the server marks them contested, so the page must not offer to bulk-link either of them.
+    const contested = list();
+    contested.rows = contested.rows.map((row) => (row.id === "wip_4" ? { ...row, contested: true } : row));
+    const calls = mount({ people: contested });
+    const s = await section();
+    expect(s.getByRole("button", { name: "Confirm all 1" })).toBeTruthy();
+    expect(s.queryByRole("button", { name: "Confirm all 2" })).toBeNull();
+    fireEvent.click(s.getByRole("button", { name: "Confirm all 1" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Confirm all" }));
+    expect(dialog.getByText("Noa L → Noa Levi")).toBeTruthy();
+    expect(dialog.queryByText(/Avi K/)).toBeNull();
+    expect(s.getByText(/another sender matches the same name, so please choose by hand/)).toBeTruthy();
+    fireEvent.click(dialog.getByRole("button", { name: "Link these 1" }));
+    await waitFor(() => expect(calls.some((c) => c.call.endsWith("/whatsapp-people/confirm-many"))).toBe(true));
+    expect(calls.find((c) => c.call.endsWith("/confirm-many"))!.body).toEqual({ pairs: [{ rowId: "wip_1", username: "noa" }] });
+    // The contested row can still be confirmed by hand, one at a time.
+    expect((within(s.getByLabelText("Who is Avi K?").closest("li")!).getByRole("button", { name: "Confirm" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it("Not a member hides a sender, Hidden brings it back, and the section is absent when the server says 404", async () => {
     const calls = mount();
     const s = await section();
@@ -158,6 +178,15 @@ describe("Who is who on WhatsApp", () => {
     const s = await section();
     expect(s.getByText(/earlier photo senders can't be read yet/)).toBeTruthy();
     expect(s.getByText(/list of travellers can't be read right now/)).toBeTruthy();
+  });
+
+  it("a link the site's \"Not a member\" paused says so, and can still be Released", async () => {
+    const calls = mount({ links: [{ id: "tpl_abc", username: "noa", name: "Noa Levi", via: "group_membership", linkedAt: "2026-12-04T10:00:00.000Z", lastSeen: null, suspended: true }] });
+    await openPanel();
+    const line = await screen.findByText(/WhatsApp linked by themselves · paused: marked "Not a member" on the photo senders page/);
+    fireEvent.click(within(line.closest("span")!).getByRole("button", { name: "Release" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Yes, release" }));
+    await waitFor(() => expect(calls.some((c) => c.call === "DELETE /v1/trips/trip_alsace0001/whatsapp-identity-links/tpl_abc")).toBe(true));
   });
 
   it("a link made from the group shows how it was made and can be Released after a question", async () => {
