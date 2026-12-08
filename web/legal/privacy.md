@@ -153,10 +153,16 @@ rounded to about one kilometre, and nothing else: no photo, no name, no trip. On
 
 This is your choice, per person: in your account settings, "Share where my photos were taken" is on by default. While it is on, the
 travellers of your trip, and anyone you or they share one of your photos with by link, receive the photo as you took it, with where
-and when it was taken. Turn it off and the
-photos you upload carry no place: the position and the town name are not kept, no place lookup is made for them, and a JPEG's
-own position is cut out of the file we store. Photos you already have are cleaned the same way. Copies already sent to a
-photo library or shared outside the trip site are not changed by this.
+and when it was taken. Turn it off and the photos you upload carry no place: the position and the town name are not kept, and no
+place lookup is made for them. Photos you already have lose their saved position and town name the same way.
+
+We do not change the file you uploaded. It stays as you sent it, and you always see it as it is. When a copy goes to anyone else, the
+position, time and camera details inside it are cut out of that copy, at that moment, so your choice, and a later change of mind,
+applies to all your photos at once. If they cannot be cut out cleanly, the photo is not sent. After you turn the setting off, a
+picture a browser or a link preview has already loaded can still show its place for up to 5 minutes. A copy that was already taken
+(downloaded, kept by a link-preview service, or sent to a photo library) cannot be recalled.
+
+If you are removed from a trip, what you published there stays, and your last choice about sharing where your photos were taken keeps applying, unless the organizer asks us to remove it.
 
 **Dictation in the trip chat**: the microphone button uses your browser's own speech-to-text. Depending on the browser, it may send
 what you say to the browser's maker (for example Google for Chrome, Apple for Safari) to turn it into text. We never receive the
