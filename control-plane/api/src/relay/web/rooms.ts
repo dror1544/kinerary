@@ -7,10 +7,15 @@
  * order the members wrote them. Changing `busy_input_mode` on the profile was rejected: it would change the trip's Telegram
  * groups too.
  *
- * THE QUEUE holds what the loop read, in the site's own order, as two kinds of item:
+ * THE QUEUE holds what the loop read, in the site's own order, as three kinds of item:
  *
  *   context  a message with "Ask companion" off. It is overheard context, never a turn (`hold`). It is applied when it reaches the
  *            head of the queue, so a line written AFTER a queued turn never leads that turn's overheard block.
+ *   local    a message with "Ask companion" off in a room whose Bot behavior is `judge` or `quiet` (behavior.ts). It MAY become a turn:
+ *            `gateLocal` decides (the group judge, or the assistant's name). It is a turn the site never marked pending: its row is
+ *            `local`, so it is never acknowledged and never moved, and it is dropped, not retried, when anything is in the way (too old,
+ *            no companion, a refused push): a message nobody addressed to the companion is never worth a stalled queue. A forwarded one
+ *            holds the room's one turn slot like any turn, until the companion's `send` or HOLD_MS.
  *   turn     an addressed message. When it reaches the head with the slot free and the companion reachable, it goes through the
  *            companion gate ONCE (the gate is not idempotent: it consumes the "?" window, opens the conversation window and takes the
  *            overheard lines) and the event it builds is pushed to the gateway. A push that fails keeps the BUILT event and retries
@@ -32,6 +37,12 @@ export const HOLD_MS = 120_000;
 /** AC-21: the site's PENDING_EXPIRES_MS. A row older than this is never pushed, whatever its state here. */
 export const MAX_AGE_MS = 10 * 60_000;
 export const RETRY_MS = 3_000;
+/**
+ * A message with the switch off is put to the judge only while it is this fresh. A stale answer to a remark reads as the companion
+ * butting in late, and an unaddressed row has no state at the site that says it was already answered. Two minutes is the room's own turn
+ * slot (HOLD_MS), so a message that waited behind a running turn is still answerable when its turn comes.
+ */
+export const LOCAL_MAX_AGE_MS = 120_000;
 /** Items queued per room before the loop stops reading more (the site's page is 50 rows; backpressure, not loss). */
 export const QUEUE_SOFT_CAP = 100;
 
@@ -57,6 +68,14 @@ export type GateResult =
   | { kind: "event"; event: WireMessageEvent; explicit: boolean; readAttachments?: string[]; analytics?: InboundFacts }
   | { kind: "refused"; reason: string };
 
+/** What `gateLocal` made of a message nobody addressed to the companion. */
+export type LocalGateResult =
+  | { kind: "event"; event: WireMessageEvent; explicit: boolean; analytics?: InboundFacts }
+  /** Not for the companion: the room holds the line as overheard context. */
+  | { kind: "held" }
+  /** The gate (or the route) decided it is not a turn, and the gate has already held the line itself where it holds it. */
+  | { kind: "passed"; reason: string };
+
 export type AckResult = "delivered" | "late" | "failed";
 
 export interface RoomDeps {
@@ -72,6 +91,8 @@ export interface RoomDeps {
   enabled?(): Promise<boolean>;
   /** Runs the companion gate for one addressed row. Called once per row. */
   gate(row: RoomRow): Promise<GateResult>;
+  /** Runs the gate for a switch-off row in a `judge` or `quiet` room. Absent: such a row is overheard context, as in `default`. */
+  gateLocal?(row: RoomRow, mode: "judge" | "quiet"): Promise<LocalGateResult>;
   /** Overheard context: a row with "Ask companion" off. */
   hold(row: RoomRow): void;
   /** `analytics` is the gate's descriptor for this turn (present only while assistant events are on): the loop records it once the push is taken. */
@@ -85,15 +106,19 @@ export interface RoomDeps {
   holdMs?: number;
   maxAgeMs?: number;
   retryMs?: number;
+  /** How old a switch-off row may be and still be put to the judge or the name check (default LOCAL_MAX_AGE_MS). */
+  localMaxAgeMs?: number;
 }
 
 type Item =
+  | { kind: "local"; row: RoomRow; mode: "judge" | "quiet" }
   | { kind: "context"; row: RoomRow }
   | { kind: "turn"; row: RoomRow; built?: { event: WireMessageEvent; explicit: boolean; readAttachments?: string[]; analytics?: InboundFacts } };
 
 export class WebRoom {
   private readonly queue: Item[] = [];
-  private inflight: { seq: number; timer: ReturnType<typeof setTimeout> } | null = null;
+  /** `local`: the row is one the site never marked pending (judge/quiet), so no state move is asked for it. */
+  private inflight: { seq: number; timer: ReturnType<typeof setTimeout>; local?: true } | null = null;
   private lastSeq: number | undefined;
   private pumping = false;
   private repump = false;
@@ -106,12 +131,14 @@ export class WebRoom {
   private readonly holdMs: number;
   private readonly maxAgeMs: number;
   private readonly retryMs: number;
+  private readonly localMaxAgeMs: number;
 
   constructor(private readonly deps: RoomDeps) {
     this.now = deps.now ?? Date.now;
     this.holdMs = deps.holdMs ?? HOLD_MS;
     this.maxAgeMs = deps.maxAgeMs ?? MAX_AGE_MS;
     this.retryMs = deps.retryMs ?? RETRY_MS;
+    this.localMaxAgeMs = deps.localMaxAgeMs ?? LOCAL_MAX_AGE_MS;
   }
 
   get chatId(): string { return this.deps.chatId; }
@@ -123,9 +150,9 @@ export class WebRoom {
   get replyTarget(): number | undefined { return this.inflight?.seq ?? this.lastSeq; }
 
   /** Adds one row, in the order the site gave it. */
-  enqueue(item: { kind: "context" | "turn"; row: RoomRow }): void {
+  enqueue(item: { kind: "context" | "turn"; row: RoomRow } | { kind: "local"; row: RoomRow; mode: "judge" | "quiet" }): void {
     if (this.stopped) return;
-    this.queue.push({ kind: item.kind, row: item.row });
+    this.queue.push(item.kind === "local" ? { kind: "local", row: item.row, mode: item.mode } : { kind: item.kind, row: item.row });
     void this.pump();
   }
 
@@ -139,12 +166,14 @@ export class WebRoom {
   replied(kind: "sent" | "silent" = "sent"): void {
     if (this.stopped || !this.inflight) return;
     const seq = this.inflight.seq;
+    const local = this.inflight.local === true;
     clearTimeout(this.inflight.timer);
     const done = this.acking ?? Promise.resolve();
     void done.then(async () => {
       if (this.stopped) return;
       if (this.inflight?.seq === seq) this.inflight = null;
-      await this.deps.mark(seq, kind === "sent" ? "answered" : "unanswered");
+      // A local row is not `delivered` at the site and has no move to `answered`: asking would only be refused.
+      if (!local) await this.deps.mark(seq, kind === "sent" ? "answered" : "unanswered");
       void this.pump();
     });
   }
@@ -197,6 +226,13 @@ export class WebRoom {
       if (head.kind === "context") {
         this.queue.shift();
         this.deps.hold(head.row);
+        continue;
+      }
+      if (head.kind === "local") {
+        // One at a time, like a turn: it may become one, and a second sender would interrupt the running turn.
+        if (this.inflight) return;
+        this.queue.shift();
+        await this.drainLocal(head);
         continue;
       }
       // A turn: one at a time.
@@ -260,18 +296,51 @@ export class WebRoom {
     }
   }
 
+  /**
+   * One switch-off row in a `judge` or `quiet` room, already taken off the queue. Every way out other than a forward is quiet: the
+   * line is held as overheard context where the gate did not already hold it, and nothing is marked at the site (the row is `local`).
+   */
+  private async drainLocal(head: Extract<Item, { kind: "local" }>): Promise<void> {
+    const { row } = head;
+    if (this.now() - row.createdAtMs > this.localMaxAgeMs) {
+      this.deps.log(structuredLog("info", "relay.web_chat_local_stale", { mode: head.mode }));
+      this.deps.hold(row);
+      return;
+    }
+    if (this.deps.enabled && !(await this.deps.enabled())) return; // the room is switched off: nothing is kept or sent
+    if (this.stopped) return;
+    if (!this.deps.gateLocal || !this.deps.canReach()) {
+      // No companion to hand it to: it is context, and no model call is spent on a message that could not go anywhere.
+      this.deps.hold(row);
+      return;
+    }
+    const result = await this.deps.gateLocal(row, head.mode);
+    if (this.stopped) return;
+    if (result.kind === "held") { this.deps.hold(row); return; }
+    if (result.kind === "passed") {
+      this.deps.log(structuredLog("info", "relay.web_chat_local_not_forwarded", { mode: head.mode, reason: result.reason }));
+      return;
+    }
+    if (!this.deps.push(result.event, { explicit: result.explicit }, result.analytics)) {
+      this.deps.log(structuredLog("warn", "relay.web_chat_local_not_pushed", { mode: head.mode, effect: "the gateway took nothing; this message is dropped, not retried (it was never addressed to the companion)" }));
+      return;
+    }
+    this.lastSeq = row.seq;
+    this.inflight = { seq: row.seq, timer: this.startHoldTimer(row.seq, true), local: true };
+  }
+
   private noteWaiting(reason: string): void {
     if (this.waitingNoted) return;
     this.waitingNoted = true;
     this.deps.log(structuredLog("warn", "relay.web_chat_turn_waiting", { reason, effect: "the member's message stays pending at the site (the room shows the companion as offline) until it is delivered or ten minutes old" }));
   }
 
-  private startHoldTimer(seq: number): ReturnType<typeof setTimeout> {
+  private startHoldTimer(seq: number, local = false): ReturnType<typeof setTimeout> {
     const timer = setTimeout(() => {
       if (this.stopped || this.inflight?.seq !== seq) return;
       this.deps.log(structuredLog("warn", "relay.web_chat_turn_unanswered", { after_ms: this.holdMs }));
       this.inflight = null;
-      void (this.acking ?? Promise.resolve()).then(() => this.deps.mark(seq, "unanswered")).catch(() => {}).then(() => this.pump());
+      void (this.acking ?? Promise.resolve()).then(() => (local ? undefined : this.deps.mark(seq, "unanswered"))).catch(() => {}).then(() => this.pump());
     }, this.holdMs);
     timer.unref?.();
     return timer;

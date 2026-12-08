@@ -18,6 +18,7 @@ import { WebSocket } from "ws";
 import { webRoomChatId } from "../src/identity.js";
 import { RelayConnector } from "../src/relay/connector.js";
 import { GroupContext } from "../src/relay/group-context.js";
+import type { GroupJudge, JudgeOutcome } from "../src/relay/group-judge.js";
 import { MediaStore } from "../src/relay/media-store.js";
 import { outboundScopeOptions } from "../src/relay/outbound-scope.js";
 import { makeUpgradeToken } from "../src/relay/protocol.js";
@@ -91,11 +92,12 @@ describe("the relay's web loop and web transport", { skip: SKIP }, () => {
     senderOf(username: string): string;
   }
 
-  async function stack(options: { holdMs?: number; maxAgeMs?: number; noWeb?: boolean; startLoop?: boolean; switchedOn?: boolean; noMedia?: boolean; interim?: { delayMs: number; retireMs: number } } = {}): Promise<Stack> {
+  async function stack(options: { holdMs?: number; maxAgeMs?: number; noWeb?: boolean; startLoop?: boolean; switchedOn?: boolean; noMedia?: boolean; interim?: { delayMs: number; retireMs: number }; groupJudge?: GroupJudge; behavior?: string | null; localMaxAgeMs?: number } = {}): Promise<Stack> {
     const profile = `gw-${Math.random().toString(36).slice(2, 8)}`;
     const tripId = await mkTrip(pool, { profile });
     const chatId = webRoomChatId(ROOM_KEY, tripId);
     const site = new FakeWebChatSite(EXCHANGE_KEY, tripId);
+    if (options.behavior !== undefined) site.botBehavior = options.behavior;
     await site.listen();
     cleanups.push(() => site.close());
     const logs: string[] = [];
@@ -116,8 +118,8 @@ describe("the relay's web loop and web transport", { skip: SKIP }, () => {
     const groupContext = new GroupContext();
     const mediaStore = new MediaStore();
     const loop = startWebLoop(
-      { db: pool, client, roomKey: ROOM_KEY, rooms, connector, groupContext, switchOn, log, ...(options.noMedia ? {} : { media: { store: mediaStore, baseUrl: "http://127.0.0.1:4312", log } }) },
-      { waitSeconds: 1, refreshMs: 3_600_000, minBackoffMs: 20, maxBackoffMs: 100, retryMs: 20, absentRecheckMs: 50, offRecheckMs: 50, ...(options.holdMs ? { holdMs: options.holdMs } : {}), ...(options.maxAgeMs ? { maxAgeMs: options.maxAgeMs } : {}) },
+      { db: pool, client, roomKey: ROOM_KEY, rooms, connector, groupContext, switchOn, log, ...(options.groupJudge ? { groupJudge: options.groupJudge } : {}), ...(options.noMedia ? {} : { media: { store: mediaStore, baseUrl: "http://127.0.0.1:4312", log } }) },
+      { waitSeconds: 1, refreshMs: 3_600_000, minBackoffMs: 20, maxBackoffMs: 100, retryMs: 20, absentRecheckMs: 50, offRecheckMs: 50, ...(options.holdMs ? { holdMs: options.holdMs } : {}), ...(options.maxAgeMs ? { maxAgeMs: options.maxAgeMs } : {}), ...(options.localMaxAgeMs ? { localMaxAgeMs: options.localMaxAgeMs } : {}) },
     );
     cleanups.push(() => loop.stop());
     const gateway = async (as = profile): Promise<Gateway> => {
@@ -345,6 +347,266 @@ describe("the relay's web loop and web transport", { skip: SKIP }, () => {
     const text = String(gw.inbound[0]!.text);
     assert.match(text, /Dana: just now/);
     assert.ok(!text.includes("yesterday"));
+  });
+
+  // ── Bot behavior (2026-12-06): the room's three-way setting, read from every pending page ───────────────────────────────────
+
+  const YES: JudgeOutcome = { kind: "yes", confidence: 0.9, ms: 5, model: "fake/judge" };
+  const NO: JudgeOutcome = { kind: "no", confidence: 0.9, ms: 5, model: "fake/judge", belowThreshold: false };
+  function scriptedJudge(...outcomes: JudgeOutcome[]): GroupJudge & { calls: string[]; inputs: Array<Record<string, unknown>> } {
+    const calls: string[] = [];
+    const inputs: Array<Record<string, unknown>> = [];
+    let i = 0;
+    return { calls, inputs, model: () => "fake/judge", async judge(input) { calls.push(input.text); inputs.push(input as unknown as Record<string, unknown>); return outcomes[Math.min(i++, outcomes.length - 1)]!; } };
+  }
+
+  test("bot behavior 'judge': a message with Ask companion off goes to the group judge; a YES forwards it with the conversation mark and no ack or state move (the row stays local at the site)", async () => {
+    const judge = scriptedJudge(YES);
+    const s = await stack({ behavior: "judge", groupJudge: judge });
+    const gw = await s.gateway();
+    const row = s.site.post("dana", "does anyone know when the hotel checks out?", { addressed: false, displayName: "Dana" });
+    await until(() => gw.inbound.length === 1, "the judged message reaches the gateway");
+    assert.deepEqual(judge.calls, ["does anyone know when the hotel checks out?"]);
+    assert.equal(judge.inputs[0]!.platform, "web", "the judge is told it is the trip website");
+    assert.equal(judge.inputs[0]!.chatId, s.chatId);
+    const event = gw.inbound[0]!;
+    const text = String(event.text);
+    assert.ok(text.startsWith("[not addressed to you by name"), "the conversation mark, so the companion can stay silent");
+    assert.ok(text.includes(SILENCE_SENTINEL), "the mark names the stay-silent sentinel");
+    assert.ok(text.endsWith("does anyone know when the hotel checks out?"));
+    assert.equal(event.message_id, String(row.seq));
+    const source = event.source as Record<string, unknown>;
+    assert.equal(source.thread_id, "room");
+    assert.equal(source.user_id, s.senderOf("dana"));
+    await wait(80);
+    assert.equal(s.site.count("POST", "ack"), 0, "a local row is never acknowledged");
+    assert.equal(s.site.count("POST", "state"), 0, "and never moved");
+    assert.equal(s.site.row(row.seq)!.relay_state, "local");
+  });
+
+  test("bot behavior 'judge': a NO is silence: not forwarded, no expiry mark, and the line is held as overheard context for the next turn", async () => {
+    const judge = scriptedJudge(NO);
+    const s = await stack({ behavior: "judge", groupJudge: judge });
+    const gw = await s.gateway();
+    s.site.post("dana", "should we leave at nine?", { addressed: false, displayName: "Dana" });
+    await until(() => judge.calls.length === 1, "the judge was asked");
+    await wait(100);
+    assert.deepEqual(gw.inbound, []);
+    assert.equal(s.site.count("POST", "state"), 0, "a message that is not for the companion is not marked expired: it was never a turn");
+    s.site.post("maya", "what time is checkout?", { displayName: "Maya" });
+    await until(() => gw.inbound.length === 1, "the member's own turn");
+    assert.match(String(gw.inbound[0]!.text), /Dana: should we leave at nine\?/);
+    assert.equal(judge.calls.length, 1, "a message with the switch ON never goes to the judge: it is explicit");
+  });
+
+  test("bot behavior 'judge': the judge's YES row occupies the room's one turn slot, and the companion's reply (naming that row) releases it", async () => {
+    const s = await stack({ behavior: "judge", groupJudge: scriptedJudge(YES) });
+    const gw = await s.gateway();
+    const a = s.site.post("dana", "anyone know the wifi password?", { addressed: false });
+    await until(() => gw.inbound.length === 1, "judged turn");
+    const b = s.site.post("maya", "and where is the lobby?");
+    await wait(150);
+    assert.equal(gw.inbound.length, 1, "the next turn waits for the companion's send");
+    const sent = await gw.ask(sendAction(s.chatId, "It is on the card in the room.", String(a.seq)));
+    assert.equal(sent.success, true);
+    await until(() => gw.inbound.length === 2, "the next turn after the reply");
+    assert.equal(gw.inbound[1]!.message_id, String(b.seq));
+    assert.equal(s.site.companionRows()[0]!.reply_to, a.seq, "the reply names the judged row");
+    await until(() => s.site.row(b.seq)!.relay_state === "delivered", "the addressed row is acknowledged as ever");
+    assert.equal(s.site.requests.filter((r) => r.method === "POST" && r.path.endsWith("/chat/state") && r.body?.seq === a.seq).length, 0, "no state move is asked for the local row");
+  });
+
+  test("bot behavior 'quiet': no judge, no windows; a message with the switch off that does not name the assistant is overheard context only", async () => {
+    const judge = scriptedJudge(YES);
+    const s = await stack({ behavior: "quiet", groupJudge: judge });
+    const gw = await s.gateway();
+    s.site.post("dana", "does anyone know when the hotel checks out?", { addressed: false, displayName: "Dana" });
+    await until(() => s.site.count("GET", "pending") >= 2, "read");
+    await wait(100);
+    assert.deepEqual(judge.calls, [], "the judge is never asked in a quiet room");
+    assert.deepEqual(gw.inbound, []);
+    s.site.post("maya", "what time is checkout?", { displayName: "Maya" });
+    await until(() => gw.inbound.length === 1, "an explicit turn");
+    assert.match(String(gw.inbound[0]!.text), /Dana: does anyone know when the hotel checks out\?/);
+  });
+
+  test("bot behavior 'quiet': the assistant's name in a message with the switch off still reaches it (the gate's own explicit-address rule), with the addressed mark", async () => {
+    const judge = scriptedJudge(NO);
+    const s = await stack({ behavior: "quiet", groupJudge: judge });
+    await pool.query("UPDATE control_plane.trips SET assistant_names = ARRAY['Kin'] WHERE id = $1", [s.tripId]);
+    const gw = await s.gateway();
+    s.site.post("dana", "Kin, what do you think?", { addressed: false, displayName: "Dana" });
+    await until(() => gw.inbound.length === 1, "named, so forwarded");
+    assert.ok(String(gw.inbound[0]!.text).startsWith("[addressed to you directly"));
+    assert.deepEqual(judge.calls, []);
+    await wait(60);
+    assert.equal(s.site.count("POST", "ack"), 0);
+    assert.equal(s.site.count("POST", "state"), 0);
+  });
+
+  test("bot behavior 'default' (the setting absent, as on a site from before it): the switch off is overheard context, even by name, and the judge is never asked", async () => {
+    const judge = scriptedJudge(YES);
+    const s = await stack({ groupJudge: judge }); // the fake site sends no bot_behavior at all
+    await pool.query("UPDATE control_plane.trips SET assistant_names = ARRAY['Kin'] WHERE id = $1", [s.tripId]);
+    const gw = await s.gateway();
+    s.site.post("dana", "should we leave at nine?", { addressed: false });
+    s.site.post("dana", "Kin, what do you think?", { addressed: false });
+    await until(() => s.site.count("GET", "pending") >= 3, "read");
+    await wait(100);
+    assert.deepEqual(gw.inbound, []);
+    assert.deepEqual(judge.calls, []);
+  });
+
+  test("bot behavior: a value this relay does not know resolves to 'quiet' (the most restrictive); an explicit 'default' is today's behaviour", async () => {
+    const judge = scriptedJudge(YES);
+    const s = await stack({ behavior: "chatty-v2", groupJudge: judge });
+    await pool.query("UPDATE control_plane.trips SET assistant_names = ARRAY['Kin'] WHERE id = $1", [s.tripId]);
+    const gw = await s.gateway();
+    s.site.post("dana", "does anyone know the wifi password?", { addressed: false });
+    await until(() => s.site.count("GET", "pending") >= 2, "read");
+    await wait(100);
+    assert.deepEqual(judge.calls, [], "unknown is not judge");
+    assert.deepEqual(gw.inbound, []);
+    s.site.post("dana", "Kin, are you there?", { addressed: false });
+    await until(() => gw.inbound.length === 1, "unknown reads as quiet: a name still reaches the assistant");
+    const d = await stack({ behavior: "default", groupJudge: scriptedJudge(YES) });
+    await pool.query("UPDATE control_plane.trips SET assistant_names = ARRAY['Kin'] WHERE id = $1", [d.tripId]);
+    const gw2 = await d.gateway();
+    d.site.post("dana", "Kin, are you there?", { addressed: false });
+    await until(() => d.site.count("GET", "pending") >= 2, "read");
+    await wait(100);
+    assert.deepEqual(gw2.inbound, [], "'default' never forwards a switch-off message");
+  });
+
+  test("bot behavior: the setting is read from each page, so a change applies to the rows that arrive after it", async () => {
+    const judge = scriptedJudge(YES);
+    const s = await stack({ behavior: "quiet", groupJudge: judge });
+    const gw = await s.gateway();
+    s.site.post("dana", "anyone know the wifi password?", { addressed: false });
+    await until(() => s.site.count("GET", "pending") >= 2, "read as quiet");
+    await wait(80);
+    assert.deepEqual(gw.inbound, []);
+    s.site.botBehavior = "judge";
+    s.site.post("dana", "and the checkout time?", { addressed: false });
+    await until(() => gw.inbound.length === 1, "judged after the change");
+    assert.deepEqual(judge.calls, ["and the checkout time?"]);
+  });
+
+  test("bot behavior 'judge': a switch-off row written before this loop started is context only: a restart re-reads from the top and must not judge or answer it a second time", async () => {
+    const judge = scriptedJudge(YES);
+    const s = await stack({ behavior: "judge", groupJudge: judge, startLoop: false });
+    s.site.post("dana", "anyone know the wifi password?", { addressed: false, ageMs: 30_000 });
+    const gw = await s.gateway();
+    await s.loop.refresh();
+    await until(() => s.site.count("GET", "pending") >= 2, "read");
+    await wait(100);
+    assert.deepEqual(judge.calls, []);
+    assert.deepEqual(gw.inbound, []);
+    s.site.post("maya", "what time is checkout?");
+    await until(() => gw.inbound.length === 1, "turn");
+    assert.match(String(gw.inbound[0]!.text), /Dana: anyone know the wifi password\?/, "still known to the companion as context");
+  });
+
+  test("bot behavior 'judge': the companion answering a judged row with the stay-silent sentinel posts nothing, frees the room's slot, and asks the site for no state move", async () => {
+    const s = await stack({ behavior: "judge", groupJudge: scriptedJudge(YES) });
+    const gw = await s.gateway();
+    const a = s.site.post("dana", "anyone know the wifi password?", { addressed: false });
+    await until(() => gw.inbound.length === 1, "judged turn");
+    const b = s.site.post("maya", "what time is checkout?");
+    await wait(100);
+    assert.equal(gw.inbound.length, 1, "held behind the judged turn");
+    const result = await gw.ask(sendAction(s.chatId, SILENCE_SENTINEL, String(a.seq)));
+    assert.equal(result.success, true);
+    assert.equal(s.site.count("POST", "messages"), 0, "the sentinel never reaches the room");
+    await until(() => gw.inbound.length === 2, "the next turn after the silence");
+    assert.equal(gw.inbound[1]!.message_id, String(b.seq));
+    assert.equal(s.site.requests.filter((r) => r.path.endsWith("/chat/state") && r.body?.seq === a.seq).length, 0, "no state move for the local row");
+    assert.equal(s.site.row(a.seq)!.relay_state, "local");
+  });
+
+  test("bot behavior 'judge': the conversation window also admits a member's follow-up with the switch off, with no judge call; in 'quiet' the same follow-up is only context", async () => {
+    const judge = scriptedJudge(NO);
+    const j = await stack({ behavior: "judge", groupJudge: judge });
+    const gwJ = await j.gateway();
+    const first = j.site.post("maya", "what time is checkout?");
+    await until(() => gwJ.inbound.length === 1, "the explicit turn");
+    await gwJ.ask(sendAction(j.chatId, "At noon.", String(first.seq)));
+    j.site.post("maya", "and breakfast?", { addressed: false });
+    await until(() => gwJ.inbound.length === 2, "the follow-up, admitted by the conversation window");
+    assert.ok(String(gwJ.inbound[1]!.text).startsWith("[not addressed to you by name — sent in an ongoing conversation"), "marked, so the companion may stay silent");
+    assert.deepEqual(judge.calls, [], "no model call: the window admitted it before the judge");
+    const q = await stack({ behavior: "quiet", groupJudge: scriptedJudge(YES) });
+    const gwQ = await q.gateway();
+    const firstQ = q.site.post("maya", "what time is checkout?");
+    await until(() => gwQ.inbound.length === 1, "the explicit turn");
+    await gwQ.ask(sendAction(q.chatId, "At noon.", String(firstQ.seq)));
+    q.site.post("maya", "and breakfast?", { addressed: false });
+    await wait(250);
+    assert.equal(gwQ.inbound.length, 1, "a quiet room opens no window");
+  });
+
+  test("bot behavior 'judge': a switch-off message that waited behind a running turn past the local age is held as context and never judged (a stale remark is not answered late)", async () => {
+    const judge = scriptedJudge(YES);
+    const s = await stack({ behavior: "judge", groupJudge: judge, localMaxAgeMs: 60 });
+    const gw = await s.gateway();
+    const turn = s.site.post("maya", "what time is checkout?");
+    await until(() => gw.inbound.length === 1, "the running turn");
+    s.site.post("dana", "anyone know the wifi password?", { addressed: false });
+    await wait(200); // older than the local age by the time the slot is free
+    await gw.ask(sendAction(s.chatId, "At noon.", String(turn.seq)));
+    await wait(200);
+    assert.deepEqual(judge.calls, [], "no model call is spent on a message that is too old to answer");
+    s.site.post("maya", "and the lobby?");
+    await until(() => gw.inbound.length === 2, "the next turn");
+    assert.match(String(gw.inbound[1]!.text), /Dana: anyone know the wifi password\?/, "still context");
+  });
+
+  test("bot behavior 'judge': no judge model configured is said once and loudly, and the message is not forwarded", async () => {
+    const s = await stack({ behavior: "judge" });
+    const gw = await s.gateway();
+    s.site.post("dana", "anyone know the wifi password?", { addressed: false });
+    s.site.post("dana", "or the checkout time?", { addressed: false });
+    await until(() => s.site.count("GET", "pending") >= 3, "read");
+    await wait(100);
+    assert.deepEqual(gw.inbound, []);
+    const said = s.logs.filter((l) => l.includes("relay.web_chat_judge_unavailable"));
+    assert.equal(said.length, 1, said.join("\n"));
+    assert.ok(!said[0]!.includes("wifi"), "no message text in the log");
+  });
+
+  test("bot behavior 'judge': the judge is fail-closed here as everywhere: a 'fallback' outcome forwards nothing", async () => {
+    const judge = scriptedJudge({ kind: "fallback", reason: "timeout", ms: 3000, model: "fake/judge" });
+    const s = await stack({ behavior: "judge", groupJudge: judge });
+    const gw = await s.gateway();
+    s.site.post("dana", "anyone know the wifi password?", { addressed: false });
+    await until(() => judge.calls.length === 1, "asked");
+    await wait(100);
+    assert.deepEqual(gw.inbound, []);
+  });
+
+  test("bot behavior 'judge': a trip that opted out of reply capture is never judged (the same read the Telegram groups make)", async () => {
+    const judge = scriptedJudge(YES);
+    const s = await stack({ behavior: "judge", groupJudge: judge });
+    await pool.query("UPDATE control_plane.trips SET companion_reply_capture_enabled = false WHERE id = $1", [s.tripId]);
+    const gw = await s.gateway();
+    s.site.post("dana", "anyone know the wifi password?", { addressed: false });
+    await until(() => s.site.count("GET", "pending") >= 2, "read");
+    await wait(100);
+    assert.deepEqual(judge.calls, []);
+    assert.deepEqual(gw.inbound, []);
+  });
+
+  test("bot behavior 'judge': with no companion connected the message is held as context and no model call is spent", async () => {
+    const judge = scriptedJudge(YES);
+    const s = await stack({ behavior: "judge", groupJudge: judge });
+    s.site.post("dana", "anyone know the wifi password?", { addressed: false });
+    await until(() => s.site.count("GET", "pending") >= 2, "read");
+    await wait(100);
+    assert.deepEqual(judge.calls, [], "no gateway socket: no model call is spent");
+    const gw = await s.gateway();
+    s.site.post("maya", "what time is checkout?");
+    await until(() => gw.inbound.length === 1, "turn");
+    assert.match(String(gw.inbound[0]!.text), /Dana: anyone know the wifi password\?/);
   });
 
   // ── AC-24a ───────────────────────────────────────────────────────────────────────────────────────────────

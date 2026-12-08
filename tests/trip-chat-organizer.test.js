@@ -168,6 +168,20 @@ describe('web_chat ON: the organizer layer', () => {
     assert.equal((await t.call({ Authorization: 'Bearer not-a-token' }, '/api/chat/organizer')).status, 401);
   });
 
+  // D11 (Bot behavior): the write is an organizer's, and a secondary organizer is one.
+  test('the Bot behavior setting: the main and a secondary organizer may write it; a member, the agent key and no session may not; the member read is one key', async () => {
+    const put = (headers, body) => t.call(headers, '/api/chat/settings', { method: 'PUT', body: JSON.stringify(body) });
+    const refused = [[t.as('bob'), 403], [t.as('eve'), 403], [{ 'x-api-key': AGENT_KEY }, 403], [{}, 401]];
+    for (const [headers, status] of refused) assert.equal((await put(headers, { bot_behavior: 'judge' })).status, status, JSON.stringify(Object.keys(headers)));
+    assert.deepEqual((await t.call(t.as('bob'), '/api/chat/settings')).body, { bot_behavior: 'default' }, 'nothing was stored by the refused writes');
+    const second = await put(t.as('second'), { bot_behavior: 'quiet' });
+    assert.equal(second.status, 200); assert.deepEqual(second.body, { bot_behavior: 'quiet' });
+    assert.deepEqual((await t.call(t.as('bob'), '/api/chat/settings')).body, { bot_behavior: 'quiet' });
+    const main = await put(t.as('alice'), { bot_behavior: 'default' });
+    assert.equal(main.status, 200); assert.deepEqual(main.body, { bot_behavior: 'default' });
+    assert.deepEqual((await t.call(t.as('second'), '/api/chat/settings')).body, { bot_behavior: 'default' });
+  });
+
   test('the main and the secondary organizer are served the same items', async () => {
     const a = await organizerView('alice');
     const b = await organizerView('second');

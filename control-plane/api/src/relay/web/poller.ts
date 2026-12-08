@@ -54,13 +54,16 @@ import type { InboundFacts } from "../../analytics/relay-facts.js";
 import { structuredLog } from "../../redaction.js";
 import { NOT_RETIRED_SQL } from "../../trip-retirement.js";
 import { ensureWebRoomBinding } from "../../web-room.js";
+import { isAddressedToAssistant } from "../addressing.js";
 import { attachMediaWith, companionGate, type GateDeps, type InboundTurn, type RehostDeps } from "../companion-gate.js";
 import { GROUP_CONTEXT_TTL_MS, type GroupContext } from "../group-context.js";
+import type { GroupJudge } from "../group-judge.js";
 import type { MediaKind, MediaStore } from "../media-store.js";
 import { resolveInbound } from "../normalize.js";
 import type { WireMessageEvent } from "../protocol.js";
 import { ATTACHMENT_ID, MEDIA_MAX_BYTES, type WebCall, type WebRoomClient } from "./client.js";
-import { HOLD_MS, MAX_AGE_MS, QUEUE_SOFT_CAP, WebRoom, type AckResult, type GateResult, type RoomAttachment, type RoomLocation, type RoomRow, type WebRooms } from "./rooms.js";
+import { resolveBotBehavior, type BotBehavior } from "./behavior.js";
+import { HOLD_MS, MAX_AGE_MS, QUEUE_SOFT_CAP, WebRoom, type AckResult, type GateResult, type LocalGateResult, type RoomAttachment, type RoomLocation, type RoomRow, type WebRooms } from "./rooms.js";
 import { defangLocation, LOCATION_MARK, webDisplayName, webSenderId } from "./text.js";
 
 /** The platform the relay stamps on a room's turn: the gateway's PRIMARY one (the same rule as WhatsApp's). A constant, so a test pins it. */
@@ -107,6 +110,12 @@ export interface WebLoopDeps {
    */
   assistantEvents?: WebAssistantEvents;
   /**
+   * The group judge, the same one the Telegram and WhatsApp loops hold. Only a room whose Bot behavior is `judge` ever asks it. Absent
+   * (or without a model bound right now), such a room judges nothing and says so once (`relay.web_chat_judge_unavailable`): never a
+   * room that silently behaves as `quiet` with nobody told.
+   */
+  groupJudge?: GroupJudge;
+  /**
    * The media plane (S7), the same store the other platforms re-host into and the base URL the gateway fetches it from. Absent, a row's
    * files are not fetched: that is said once per trip (`relay.web_chat_media_unwired`), never silent.
    */
@@ -124,6 +133,8 @@ export interface WebLoopOptions {
   holdMs?: number;
   maxAgeMs?: number;
   retryMs?: number;
+  /** Test hook: how old a switch-off row may be and still go to the judge (default LOCAL_MAX_AGE_MS). */
+  localMaxAgeMs?: number;
   /** Test hook: how long a loop waits after the site says its switch is off / the routes are absent. */
   offRecheckMs?: number;
   absentRecheckMs?: number;
@@ -213,10 +224,11 @@ function readRow(value: unknown, nowMs = Date.now()): RawRow | null {
   };
 }
 
-function readPage(body: Record<string, unknown>): { rows: unknown[]; cursor: number; hasMore: boolean } | null {
+function readPage(body: Record<string, unknown>): { rows: unknown[]; cursor: number; hasMore: boolean; behavior: BotBehavior } | null {
   if (!Array.isArray(body.messages)) return null;
   const cursor = typeof body.cursor === "number" && Number.isSafeInteger(body.cursor) && body.cursor >= 0 ? body.cursor : 0;
-  return { rows: body.messages, cursor, hasMore: body.has_more === true };
+  // The room's Bot behavior rides on every page, an empty one too. Absent is `default` (a site from before it); present and unknown is `quiet`.
+  return { rows: body.messages, cursor, hasMore: body.has_more === true, behavior: resolveBotBehavior(body.bot_behavior) };
 }
 
 /** A turn keeps its files and its location; a row held as overheard context keeps neither (nothing of it is fetched or told). */
@@ -352,6 +364,16 @@ class TripLoop {
   private cursor = 0;
   private lastState = "";
   private mediaUnwiredSaid = false;
+  /** The room's Bot behavior as the last page said it (behavior.ts); `default` until a page says otherwise. */
+  private behavior: BotBehavior = "default";
+  private judgeUnavailableSaid = false;
+  /**
+   * When this loop began. A switch-off row written BEFORE it is context only, in a judge or quiet room too: a restart re-reads the
+   * room from the top, and a local row carries no state at the site that says it was already judged or answered (AC-20's guarantee,
+   * which rests on the row's state, does not cover it). Both clocks are in play (the row's is the site's); a site clock behind this
+   * one only makes a message context, which is the safe way for the error to fall.
+   */
+  private readonly startedAtMs: number;
 
   constructor(
     readonly tripId: string,
@@ -363,12 +385,14 @@ class TripLoop {
   ) {
     this.profile = profile;
     this.log = deps.log ?? (() => {});
+    this.startedAtMs = now();
     this.room = new WebRoom({
       chatId,
       tripId,
       canReach: () => this.profile !== null && deps.connector.canReachProfile(this.profile),
       enabled: () => this.enabled(),
       gate: (row) => this.gate(row),
+      gateLocal: (row, mode) => this.gateLocal(row, mode),
       hold: (row) => this.hold(row),
       push: (event, turn, analytics) => {
         const taken = deps.connector.pushInbound(event, turn);
@@ -383,6 +407,7 @@ class TripLoop {
       ...(options.holdMs !== undefined ? { holdMs: options.holdMs } : {}),
       ...(options.maxAgeMs !== undefined ? { maxAgeMs: options.maxAgeMs } : {}),
       ...(options.retryMs !== undefined ? { retryMs: options.retryMs } : {}),
+      ...(options.localMaxAgeMs !== undefined ? { localMaxAgeMs: options.localMaxAgeMs } : {}),
     });
     deps.rooms.set(this.room);
   }
@@ -449,6 +474,7 @@ class TripLoop {
         }
         backoff = 0;
         this.note("ok", () => structuredLog("info", "relay.web_chat_site_reachable", { trip_id: this.tripId }));
+        this.adoptBehavior(page.behavior);
         for (const raw of page.rows) {
           if (this.stopped) break;
           this.take(raw);
@@ -485,6 +511,23 @@ class TripLoop {
     return current === 0 ? min : Math.min(current * 2, max);
   }
 
+  /** The room's Bot behavior from this page: said when it changes, and a `judge` room with no judge to ask is said once, not silently quiet. */
+  private adoptBehavior(next: BotBehavior): void {
+    if (next !== this.behavior) {
+      this.behavior = next;
+      this.log(structuredLog("info", "relay.web_chat_bot_behavior", { trip_id: this.tripId, behavior: next }));
+    }
+    if (next !== "judge") { this.judgeUnavailableSaid = false; return; }
+    if (this.deps.groupJudge?.model()) { this.judgeUnavailableSaid = false; return; }
+    if (this.judgeUnavailableSaid) return;
+    this.judgeUnavailableSaid = true;
+    this.log(structuredLog("error", "relay.web_chat_judge_unavailable", {
+      trip_id: this.tripId,
+      reason: this.deps.groupJudge ? "no_model_bound" : "no_judge_wired",
+      effect: "this room's Bot behavior is judge and no judge can be asked: messages with Ask companion off are held as context and the companion answers only a turn",
+    }));
+  }
+
   /** Reads one row of a page and routes it by its state (see the header). */
   private take(value: unknown): void {
     const raw = readRow(value, this.now());
@@ -497,7 +540,11 @@ class TripLoop {
     const age = this.now() - raw.created_at;
     if (raw.addressed === 0) {
       // "Ask companion" off: overheard context only, and only if it is recent (a restart re-reads from seq 0).
-      if (age <= GROUP_CONTEXT_TTL_MS) this.room.enqueue({ kind: "context", row: toRoomRow(raw) });
+      if (age > GROUP_CONTEXT_TTL_MS) return;
+      // Bot behavior: in a judge or quiet room a row written since this loop began is MAYBE a turn (the room decides, `gateLocal`).
+      // `default` and a row from before this loop are overheard context, byte for byte as ever.
+      if (this.behavior !== "default" && raw.created_at >= this.startedAtMs) this.room.enqueue({ kind: "local", row: toRoomRow(raw), mode: this.behavior });
+      else this.room.enqueue({ kind: "context", row: toRoomRow(raw) });
       return;
     }
     if (raw.relay_state === "pending") {
@@ -528,8 +575,54 @@ class TripLoop {
 
   /** The gate for one addressed row: the room's route from the binding row, the turn, the shared gate. Called once per row. */
   private async gate(row: RoomRow): Promise<GateResult> {
-    const { db, roomKey } = this.deps;
     // No reachability check here: the room checked it before spending the gate, and `pushInbound` is the last word.
+    const prepared = await this.prepare(row, true);
+    if (prepared.kind === "refused") return prepared;
+    const { turn, event, route } = prepared;
+    const gateDeps = this.gateDeps(false);
+    const decision = await companionGate(turn, { kind: "event", event, route }, gateDeps);
+    if (decision.kind !== "to_gateway") return { kind: "refused", reason: decision.kind === "drop" ? decision.reason : decision.kind };
+    // The gate forwards this turn. Only now are its files fetched (AC-26) and its location written down (AC-41).
+    const rehosted = await this.rehost(decision.event, row);
+    let event2 = rehosted.event;
+    if (row.location) event2 = { ...event2, text: event2.text ? `${event2.text}\n\n${locationLine(row.displayName, row.location)}` : locationLine(row.displayName, row.location) };
+    return {
+      kind: "event", event: event2, explicit: decision.explicit === true,
+      ...(rehosted.read.length ? { readAttachments: rehosted.read } : {}),
+      ...(decision.analytics ? { analytics: decision.analytics } : {}),
+    };
+  }
+
+  /**
+   * The gate for one message with "Ask companion" OFF in a room whose Bot behavior is `judge` or `quiet` (behavior.ts). It is NOT the
+   * member's explicit address, so the gate's own doors decide, exactly as for a Telegram or WhatsApp group:
+   *
+   *   quiet  only the assistant's name or an @mention (`isAddressedToAssistant`, the gate's own rule, checked here BEFORE the gate so
+   *          that the gate's windows and its judge, which read the binding's level and not this room's setting, are never reached).
+   *          Anything else is context: `held`.
+   *   judge  the whole gate, with the group judge: name, the "?" window, the conversation window, then the judge. The judge still reads
+   *          the binding's level and the trip's reply-capture opt-out (`prepareGroupJudge`), so it fails closed as it does everywhere.
+   *
+   * The row is `local` at the site: no file is fetched for it (the media route serves a pending row only) and no location rides on it.
+   */
+  private async gateLocal(row: RoomRow, mode: "judge" | "quiet"): Promise<LocalGateResult> {
+    const prepared = await this.prepare(row, false);
+    if (prepared.kind === "refused") return { kind: "passed", reason: prepared.reason };
+    const { turn, event, route } = prepared;
+    if (mode === "quiet" && !isAddressedToAssistant({ chatType: "group", text: turn.text, assistantNames: route.assistantNames, isReplyToAssistant: false })) {
+      return { kind: "held" };
+    }
+    const decision = await companionGate(turn, { kind: "event", event, route }, this.gateDeps(mode === "judge"));
+    // A drop is the ordinary answer here, and the gate has already held the line as overheard context when it was not addressed.
+    if (decision.kind !== "to_gateway") return { kind: "passed", reason: decision.kind === "drop" ? decision.reason : decision.kind };
+    return { kind: "event", event: decision.event, explicit: decision.explicit === true, ...(decision.analytics ? { analytics: decision.analytics } : {}) };
+  }
+
+  /** The room's route (from the binding row, never from the message) and the turn and wire event the gate reads. `explicit`: the member's own switch was on. */
+  private async prepare(row: RoomRow, explicit: boolean): Promise<
+    { kind: "refused"; reason: string } | { kind: "ready"; turn: InboundTurn; event: WireMessageEvent; route: Extract<Awaited<ReturnType<typeof resolveInbound>>, { kind: "routed" }>["route"] }
+  > {
+    const { db, roomKey } = this.deps;
     const resolution = await resolveInbound(db, this.chatId);
     if (resolution.kind !== "routed") return { kind: "refused", reason: resolution.reason };
     const route = resolution.route;
@@ -549,8 +642,8 @@ class TripLoop {
       attachment: null,
       repliedToAttachment: null,
       sentAtMs: row.createdAtMs,
-      // The member's own "Ask companion" switch: explicit addressing, like a name.
-      explicitAddress: true,
+      // The member's own "Ask companion" switch: explicit addressing, like a name. A message with the switch off never claims it.
+      ...(explicit ? { explicitAddress: true as const } : {}),
     };
     const event: WireMessageEvent = {
       text: defang(row.text),
@@ -568,8 +661,13 @@ class TripLoop {
       },
       message_id: String(row.seq),
     };
-    const gateDeps: GateDeps = {
-      db,
+    return { kind: "ready", turn, event, route };
+  }
+
+  /** The gate's dependencies. `judge`: the group judge is offered (only a `judge` room's switch-off rows); every other call has none. */
+  private gateDeps(judge: boolean): GateDeps {
+    return {
+      db: this.deps.db,
       log: this.log,
       // The site names its own members: the control plane has no link record for a room's opaque id.
       resolvePerson: async () => null,
@@ -579,17 +677,7 @@ class TripLoop {
       platformWording: "web",
       // Assistant events on: the gate describes the turn (platform "web"), and the loop records it when the push is taken.
       ...(this.deps.assistantEvents ? { assistantEvents: true } : {}),
-    };
-    const decision = await companionGate(turn, { kind: "event", event, route }, gateDeps);
-    if (decision.kind !== "to_gateway") return { kind: "refused", reason: decision.kind === "drop" ? decision.reason : decision.kind };
-    // The gate forwards this turn. Only now are its files fetched (AC-26) and its location written down (AC-41).
-    const rehosted = await this.rehost(decision.event, row);
-    let event2 = rehosted.event;
-    if (row.location) event2 = { ...event2, text: event2.text ? `${event2.text}\n\n${locationLine(row.displayName, row.location)}` : locationLine(row.displayName, row.location) };
-    return {
-      kind: "event", event: event2, explicit: decision.explicit === true,
-      ...(rehosted.read.length ? { readAttachments: rehosted.read } : {}),
-      ...(decision.analytics ? { analytics: decision.analytics } : {}),
+      ...(judge && this.deps.groupJudge ? { groupJudge: this.deps.groupJudge } : {}),
     };
   }
 

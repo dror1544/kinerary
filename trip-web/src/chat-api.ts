@@ -145,6 +145,38 @@ export async function postChatRead(seq: number): Promise<number | null> {
   return wholeNumber(body?.unread) ? body.unread as number : null;
 }
 
+// ── The room's Bot behavior (spec D11) ───────────────────────────────────────────────────────────────────────────────────
+// One three-way setting for how the companion takes part in the room, held by the site and written by an organizer only. `default`:
+// "Ask companion" starts on (on is a turn, off is the family only). `judge`: it starts off, and a message sent with it off is read by the
+// companion's group judge, which may join in. `quiet`: it starts off, and the companion answers only when it is turned on or named.
+// FAIL SAFE, the same rule the site and the relay apply (server/trip-chat.js, control-plane/api/src/relay/web/behavior.ts): absent is
+// `default` (a site from before the setting), a value that is present and unknown is `quiet`, the most restrictive.
+export const BOT_BEHAVIORS = ["default", "judge", "quiet"] as const;
+export type BotBehavior = (typeof BOT_BEHAVIORS)[number];
+
+export function resolveBotBehavior(value: unknown): BotBehavior {
+  if (value === undefined || value === null) return "default";
+  return value === "default" || value === "judge" || value === "quiet" ? value : "quiet";
+}
+
+/**
+ * The room's setting. A read that FAILS throws: it is never turned into `default`. The dock keeps the last answer it had (a phone on a bad
+ * network that misses one refresh must not move a `quiet` room to ON), and only a dock that has never had an answer reads as `default`
+ * (chat-behavior.ts), which is what a site from before the setting, or one that cannot answer, has always been.
+ * What the companion DOES is decided by the relay from the site's own value, never by this read.
+ */
+export async function getBotBehavior(): Promise<BotBehavior> {
+  const body = await api<unknown>("/api/chat/settings");
+  return resolveBotBehavior(body && typeof body === "object" ? (body as Record<string, unknown>).bot_behavior : undefined);
+}
+
+/** Organizers only (the site answers a member 403 `organizer_only`, which throws here). Only one of the three values is ever sent. */
+export async function putBotBehavior(value: BotBehavior): Promise<BotBehavior> {
+  if (!BOT_BEHAVIORS.includes(value)) throw new Error("Unknown bot behavior");
+  const body = await api<unknown>("/api/chat/settings", { method: "PUT", body: JSON.stringify({ bot_behavior: value }) });
+  return resolveBotBehavior(body && typeof body === "object" ? (body as Record<string, unknown>).bot_behavior : undefined);
+}
+
 /** One nonce per message the person writes: the server stores a message once per author and nonce (AC-9). */
 export function newNonce(): string {
   const id = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"

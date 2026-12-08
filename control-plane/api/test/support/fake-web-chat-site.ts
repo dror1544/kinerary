@@ -14,6 +14,8 @@
  *   - S7: a row may carry `attachments` (descriptors, in `pending`) whose bytes are in `files`; `GET chat/media/<id>` serves a file of an
  *     ADDRESSED, still-PENDING member row and 404s anything else (as the site does); `ack` records the `read_attachments` it was told
  *   - S11: a row may carry a `location`, served by `pending` for an addressed pending row only
+ *   - Bot behavior (2026-12-06): `botBehavior` is what every `pending` page says the room's setting is, as the site serves it (already
+ *     resolved); left `undefined` it is omitted, as a site from before the setting does
  *
  * Every request is recorded (method, path, parsed body), so a test can say what the relay asked and what it did not.
  */
@@ -54,6 +56,8 @@ export class FakeWebChatSite {
   status: { key: string; seconds: number } | null = null;
   /** Every status set or clear in order: a key, or null for a clear. */
   readonly statusLog: Array<string | null> = [];
+  /** The room's "Bot behavior" as the site's pending page says it; undefined: the field is absent (a site from before it). Any string may be set. */
+  botBehavior: string | null | undefined = undefined;
   /** The site predates the status line: the route is a bodiless 404, as an older release's is. */
   noStatusRoute = false;
   /** Make the next pending answers misbehave (cut short, not JSON, 5xx), to see what the relay does with a bad site. */
@@ -265,7 +269,7 @@ export class FakeWebChatSite {
           ...(r.attachments ? { attachments: r.attachments } : {}),
           ...(r.location && (this.serveLocationAlways || (r.addressed === 1 && r.relay_state === "pending")) ? { location: r.location } : {}),
         }));
-        finish(200, { messages, cursor: messages.length ? messages[messages.length - 1]!.seq : after, has_more: false });
+        finish(200, { messages, cursor: messages.length ? messages[messages.length - 1]!.seq : after, has_more: false, ...(this.botBehavior !== undefined ? { bot_behavior: this.botBehavior } : {}) });
       }
     };
     res.on("close", () => { done = true; this.waiters.delete(check); });
