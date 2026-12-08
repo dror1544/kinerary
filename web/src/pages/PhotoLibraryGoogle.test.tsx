@@ -112,7 +112,14 @@ describe("Google Photos tile and connect step (#699 S3b, AC-16)", () => {
     expect(text).toMatch(/never reads or changes your own albums/i);
     expect(text).toMatch(/never deletes anything/i);
     expect(text).toMatch(/one album per trip/i);
-    expect(text).toMatch(/share the album from Google Photos yourself unless Kinerary can make a link/i);
+    // Google has no share link (spec L5 / AC-18): the step says so plainly and no longer hedges ("cannot always", "unless Kinerary can make a link").
+    expect(text).toMatch(/makes no share link/i);
+    expect(text).toMatch(/Google does not let an app make one/i);
+    expect(text).toMatch(/you can share it from there/i);
+    expect(text).not.toMatch(/cannot always|unless Kinerary can make a link/i);
+    // The page's opening paragraph is on screen too: it must not promise a share link for every service.
+    expect(text).toMatch(/With Immich it can create a share link/i);
+    expect(text).not.toMatch(/never deletes anything in your library, not even a photo later removed from a trip, and it can create a share link/i);
     expect(within(box).queryByRole("button", { name: "Connect Immich" })).toBeNull();
     // Back leaves without going anywhere.
     fireEvent.click(within(box).getByRole("button", { name: "Back" }));
