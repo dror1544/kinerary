@@ -8,6 +8,7 @@ const stamp = (value: string | null) => (value ? new Date(value).toLocaleString(
 
 const REASON: Record<string, string> = {
   no_key: "AERODATABOX_API_KEY is not set in the API's environment.",
+  no_notifications: "The API has no notification bot configured, and the flight service starts beside it.",
   no_web_profile: "The API has no web profile with a runtime exchange key, so it cannot reach any trip site.",
 };
 const FAILURE: Record<string, string> = {

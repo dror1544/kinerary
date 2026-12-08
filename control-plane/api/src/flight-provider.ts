@@ -103,12 +103,23 @@ const monthOf = (now: Date) => now.toISOString().slice(0, 7);
 /** Remembers how the provider last answered, for the owner dashboard (times and a short code only). Never throws. */
 async function noteStatus(db: pg.Pool, now: Date, kind: "success" | "refused" | "failure", code: string | null): Promise<void> {
   const at = now.toISOString();
-  const column = kind === "success" ? "last_success_at" : kind === "refused" ? "last_key_refused_at" : "last_failure_at";
+  // A success clears the last failure (time and code together); a refusal or a failure sets both, so a time never sits beside another's code.
   try {
+    if (kind === "success") {
+      await db.query(
+        `INSERT INTO control_plane.flight_provider_status (id, last_success_at, updated_at) VALUES (1, $1::timestamptz, $1::timestamptz)
+         ON CONFLICT (id) DO UPDATE SET last_success_at = EXCLUDED.last_success_at, last_failure_at = NULL, last_failure_code = NULL, updated_at = EXCLUDED.updated_at`,
+        [at],
+      );
+      return;
+    }
     await db.query(
-      `INSERT INTO control_plane.flight_provider_status (id, ${column}, last_failure_code, updated_at) VALUES (1, $1::timestamptz, $2, $1::timestamptz)
-       ON CONFLICT (id) DO UPDATE SET ${column} = EXCLUDED.${column}, last_failure_code = $3, updated_at = EXCLUDED.updated_at`,
-      [at, kind === "success" ? null : code, kind === "success" ? null : code],
+      `INSERT INTO control_plane.flight_provider_status (id, last_key_refused_at, last_failure_at, last_failure_code, updated_at)
+       VALUES (1, CASE WHEN $2 THEN $1::timestamptz END, $1::timestamptz, $3, $1::timestamptz)
+       ON CONFLICT (id) DO UPDATE SET
+         last_key_refused_at = CASE WHEN $2 THEN EXCLUDED.last_key_refused_at ELSE control_plane.flight_provider_status.last_key_refused_at END,
+         last_failure_at = EXCLUDED.last_failure_at, last_failure_code = EXCLUDED.last_failure_code, updated_at = EXCLUDED.updated_at`,
+      [at, kind === "refused", code],
     );
   } catch { /* the dashboard is a view; losing a row never fails a lookup */ }
 }
@@ -196,12 +207,13 @@ export function createFlightProvider(deps: FlightProviderDeps): FlightProvider {
     let body: unknown;
     try {
       const text = await response.text();
-      if (text.length > MAX_BODY_BYTES) return { ok: false, code: "PROVIDER_BODY_INVALID" };
+      if (text.length > MAX_BODY_BYTES) { await noteStatus(deps.db, now(), "failure", "PROVIDER_BODY_INVALID"); return { ok: false, code: "PROVIDER_BODY_INVALID" }; }
       body = JSON.parse(text);
     } catch {
+      await noteStatus(deps.db, now(), "failure", "PROVIDER_BODY_INVALID");
       return { ok: false, code: "PROVIDER_BODY_INVALID" };
     }
-    if (!Array.isArray(body)) return { ok: false, code: "PROVIDER_BODY_INVALID" };
+    if (!Array.isArray(body)) { await noteStatus(deps.db, now(), "failure", "PROVIDER_BODY_INVALID"); return { ok: false, code: "PROVIDER_BODY_INVALID" }; }
     await noteStatus(deps.db, now(), "success", null);
     return { ok: true, flights: body.slice(0, MAX_FLIGHTS).map(fromAeroDataBox) };
   }

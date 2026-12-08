@@ -219,6 +219,22 @@ describe("the shared flight service", { skip }, () => {
     assert.equal(sent[1]!["x-rapidapi-host"], undefined, "a look-alike host is not RapidAPI");
   });
 
+  test("the status row: a success clears the last failure, a refusal and a failure set time and code together, junk 200s are recorded", async () => {
+    const row = async () => (await pool.query("SELECT last_success_at, last_key_refused_at, last_failure_at, last_failure_code FROM control_plane.flight_provider_status WHERE id = 1")).rows[0];
+    const p = make();
+    providerStatus = 500; await p.lookup("LY8801", DAY, tripId);
+    assert.equal((await row()).last_failure_code, "PROVIDER_HTTP_500");
+    clock = new Date(clock.getTime() + CACHE_MS + 1000); providerStatus = 200; providerBody = { not: "a list" };
+    await p.lookup("LY8801", DAY, tripId);
+    assert.equal((await row()).last_failure_code, "PROVIDER_BODY_INVALID");
+    clock = new Date(clock.getTime() + CACHE_MS + 1000); providerBody = [contract()];
+    await p.lookup("LY8801", DAY, tripId);
+    const ok = await row();
+    assert.ok(ok.last_success_at);
+    assert.equal(ok.last_failure_code, null);
+    assert.equal(ok.last_failure_at, null, "no failure time without its reason");
+  });
+
   test("a lookup of a shape the poller would refuse is refused inside the provider too: no call, no key sent", async () => {
     const p = make();
     for (const [id, day] of [["LY8801", "../../admin?x=1#"], ["../x", DAY], ["ly8801", DAY]] as const) {

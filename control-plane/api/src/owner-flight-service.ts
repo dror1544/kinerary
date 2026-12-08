@@ -11,7 +11,7 @@ export interface FlightServiceSetup {
   /** The feed's poller was started in this process. */
   started: boolean;
   /** Why not, as a closed word. */
-  reason: "no_key" | "no_web_profile" | null;
+  reason: "no_key" | "no_web_profile" | "no_notifications" | null;
   monthlyCalls: number;
   tripCalls: number;
 }
@@ -35,6 +35,8 @@ export interface FlightServiceReport {
   trips: Array<{ slug: string; calls: number; cap: number; spent: boolean }>;
 }
 
+/** Only the codes the provider client writes: anything else (a future writer's slip) reads as a generic one, never as its own text. */
+const closedCode = (code: string | null | undefined): string | null => (code ? (/^PROVIDER_(UNREACHABLE|BODY_INVALID|HTTP_[1-5][0-9]{2})$/.test(code) ? code : "PROVIDER_ERROR") : null);
 const iso = (value: Date | string | null | undefined): string | null => (value ? new Date(value).toISOString() : null);
 
 export async function flightServiceReport(db: pg.Pool, setup: FlightServiceSetup, now: Date): Promise<FlightServiceReport> {
@@ -60,7 +62,7 @@ export async function flightServiceReport(db: pg.Pool, setup: FlightServiceSetup
     lastSuccessAt: iso(row?.last_success_at),
     lastKeyRefusedAt: iso(row?.last_key_refused_at),
     lastFailureAt: iso(row?.last_failure_at),
-    lastFailureCode: row?.last_failure_code ?? null,
+    lastFailureCode: closedCode(row?.last_failure_code),
     month,
     used,
     cap,

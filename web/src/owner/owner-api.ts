@@ -64,7 +64,7 @@ export interface OwnerUsageReport {
 }
 /** The shared flight status service (`GET /v1/owner/flight-service`): counts and states only. */
 export interface OwnerFlightService {
-  feed: { state: "running" | "disabled"; reason: "no_key" | "no_web_profile" | null };
+  feed: { state: "running" | "disabled"; reason: "no_key" | "no_web_profile" | "no_notifications" | null };
   key: "accepted" | "refused" | "unknown";
   lastSuccessAt: string | null; lastKeyRefusedAt: string | null; lastFailureAt: string | null; lastFailureCode: string | null;
   month: string; used: number; cap: number; remaining: number; nearlySpent: boolean; spent: boolean; tripCap: number;

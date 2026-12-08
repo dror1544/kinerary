@@ -76,12 +76,24 @@ describe("owner flight service panel", { skip: SKIP }, () => {
     await assert.rejects(h.pool.query("UPDATE control_plane.flight_provider_status SET last_failure_code = 'not a code!' WHERE id = 1"));
   });
 
-  test("the answer names no flight, no person, no key: its keys are the closed set", async () => {
+  test("a failure code outside the provider client's own words reads as a generic one", async () => {
+    await h.pool.query("UPDATE control_plane.flight_provider_status SET last_failure_code = 'UPPERCANARY123', last_key_refused_at = NULL WHERE id = 1");
     const { body, text } = await read();
+    assert.equal(body.lastFailureCode, "PROVIDER_ERROR");
+    assert.equal(text.includes("CANARY"), false);
+  });
+
+  test("the answer names no flight, no person, no key: its keys are the closed set", async () => {
+    const { status, body, text } = await read();
+    assert.equal(status, 200, text);
     assert.deepEqual(Object.keys(body).sort(), ["cap", "feed", "key", "lastFailureAt", "lastFailureCode", "lastKeyRefusedAt", "lastSuccessAt", "month", "nearlySpent", "remaining", "spent", "trips", "tripCap", "used"].sort());
     assert.equal(/AERODATABOX|api[_-]?key|passenger|confirmation/i.test(text), false);
   });
 
+  test("each read is audited", async () => {
+    const rows = await h.pool.query("SELECT count(*)::int AS n FROM control_plane.audit_events WHERE action = 'owner.read.flight_service'");
+    assert.ok(rows.rows[0].n >= 1);
+  });
   test("a disabled feed says why, from a closed word", async () => {
     const off = await startLiveHarness({ live: null, flightService: { started: false, reason: "no_key", monthlyCalls: 180, tripCalls: 45 } });
     try {
@@ -90,8 +102,14 @@ describe("owner flight service panel", { skip: SKIP }, () => {
     } finally { await off.close(); }
   });
 
-  test("each read is audited", async () => {
-    const rows = await h.pool.query("SELECT count(*)::int AS n FROM control_plane.audit_events WHERE action = 'owner.read.flight_service'");
-    assert.ok(rows.rows[0].n >= 1);
+  test("the feed's setup is read at request time: a poller that starts later turns the panel from disabled to running", async () => {
+    const setup = { started: false, reason: "no_notifications" as const, monthlyCalls: 180, tripCalls: 45 };
+    const live = await startLiveHarness({ live: null, flightService: setup });
+    try {
+      assert.deepEqual(JSON.parse((await live.get("/v1/owner/flight-service", live.asReadKey)).body).feed, { state: "disabled", reason: "no_notifications" });
+      setup.started = true; (setup as { reason: string | null }).reason = null;
+      assert.deepEqual(JSON.parse((await live.get("/v1/owner/flight-service", live.asReadKey)).body).feed, { state: "running", reason: null });
+    } finally { await live.close(); }
   });
+
 });

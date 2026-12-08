@@ -292,7 +292,7 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
       const who = await guard(request, reply, "read", false);
       if (!who) return reply;
       await auditRead(who, "owner.read.flight_service", "flight_service");
-      return flightServiceReport(deps.db, deps.flightService ?? { started: false, reason: "no_key", monthlyCalls: 0, tripCalls: 0 }, new Date(now()));
+      return flightServiceReport(deps.db, deps.flightService ?? { started: false, reason: "no_key", monthlyCalls: 180, tripCalls: 45 }, new Date(now()));
     });
 
     // ── Cost (slice S2) ────────────────────────────────────────────────────────
