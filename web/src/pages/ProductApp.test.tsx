@@ -263,6 +263,7 @@ const joinMount = (redeemReply: Response, status = "unused", method?: { payloads
 for (const [code, status] of [["AUTHENTICATION_REQUIRED", 401], ["CSRF_INVALID", 403], ["GOOGLE_SIGN_IN_REQUIRED", 401]] as const) {
   it(`starting with Google while not signed in (${code}) goes to sign-in and back to the same link`, async () => {
     joinMount(json({ error: code }, status));
+    fireEvent.click(await screen.findByRole("button", { name: "Use Google" }));
     fireEvent.click(await screen.findByRole("button", { name: "Join this trip" }));
     await screen.findByTestId("current-path");
     await vi.waitFor(() => expect(screen.getByTestId("current-path")).toHaveTextContent("/sign-in"));
@@ -343,3 +344,20 @@ for (const [code, status, sentence] of [
     expect(screen.queryByText(code)).toBeNull();
   });
 }
+
+it("a new invitee lands on choosing a password, with their username shown, even when Google is available", async () => {
+  const payloads: unknown[] = [];
+  mount("/join#token=invite-fixture", (url, init) => {
+    if (url === "/v1/auth/capabilities") return json({ google: true, emailPassword: true });
+    if (url === "/v1/me") return json({}, 401);
+    if (url === "/v1/site-invites/inspect") return json({ tripTitle: "Rome", displayName: "Guest", runtimeUsername: "guest-user", status: "unused" });
+    if (url === "/v1/site-invites/redeem") { payloads.push(JSON.parse(String(init?.body))); return json({ status: "redeemed", appPath: "/trips/trip_abcdefgh/app" }); }
+    return json({}, 404);
+  });
+  const field = await screen.findByLabelText("Choose a password");
+  expect(screen.getByText("guest-user")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Use Google" })).toBeInTheDocument();
+  fireEvent.change(field, { target: { value: "guest-password" } });
+  fireEvent.click(screen.getByRole("button", { name: "Join this trip" }));
+  await vi.waitFor(() => expect(payloads).toEqual([{ token: "invite-fixture", method: "password", password: "guest-password" }]));
+});
