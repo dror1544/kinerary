@@ -100,6 +100,19 @@ export interface FlightProvider {
 
 const monthOf = (now: Date) => now.toISOString().slice(0, 7);
 
+/** Remembers how the provider last answered, for the owner dashboard (times and a short code only). Never throws. */
+async function noteStatus(db: pg.Pool, now: Date, kind: "success" | "refused" | "failure", code: string | null): Promise<void> {
+  const at = now.toISOString();
+  const column = kind === "success" ? "last_success_at" : kind === "refused" ? "last_key_refused_at" : "last_failure_at";
+  try {
+    await db.query(
+      `INSERT INTO control_plane.flight_provider_status (id, ${column}, last_failure_code, updated_at) VALUES (1, $1::timestamptz, $2, $1::timestamptz)
+       ON CONFLICT (id) DO UPDATE SET ${column} = EXCLUDED.${column}, last_failure_code = $3, updated_at = EXCLUDED.updated_at`,
+      [at, kind === "success" ? null : code, kind === "success" ? null : code],
+    );
+  } catch { /* the dashboard is a view; losing a row never fails a lookup */ }
+}
+
 export interface BudgetState { spent: number; cap: number; trip: number; tripCap: number }
 
 /** Counts one call for `tripId` against this month's budget, atomically; false when the month or the trip's share is spent. */
@@ -140,6 +153,10 @@ export function createFlightProvider(deps: FlightProviderDeps): FlightProvider {
   let warned = ""; // the month and level last said aloud: one line per level per month, not one per call
   const base = (deps.baseUrl || "https://api.aerodatabox.com").replace(/\/$/, "");
   const header = /^[A-Za-z0-9-]{1,40}$/.test(deps.authHeader ?? "") ? (deps.authHeader as string) : "X-Api-Key";
+  // RapidAPI wants the API's host named in a header beside the key; it is sent only when the base URL is a RapidAPI host.
+  const rapidApiHost = ((): Record<string, string> => {
+    try { const h = new URL(base).hostname; return /(^|\.)rapidapi\.com$/i.test(h) ? { "x-rapidapi-host": h } : {}; } catch { return {}; }
+  })();
   // One look per flight and day at a time, and the answer kept for a few minutes: two trips on one flight, or a site that asks
   // twice, cost one call. A failure is kept too, so a provider that is down is not asked again by every trip.
   const cache = new Map<string, { at: number; result: LookupResult }>();
@@ -157,23 +174,25 @@ export function createFlightProvider(deps: FlightProviderDeps): FlightProvider {
     let response: Response;
     try {
       response = await fetchImpl(`${base}/flights/Number/${encodeURIComponent(identifier)}/${dateFrom}`, {
-        headers: { [header]: deps.apiKey, accept: "application/json" },
+        headers: { [header]: deps.apiKey, accept: "application/json", ...rapidApiHost },
         redirect: "manual",
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
     } catch {
       await refundBudget(deps.db, now(), tripId).catch(() => {});
+      await noteStatus(deps.db, now(), "failure", "PROVIDER_UNREACHABLE");
       return { ok: false, code: "PROVIDER_UNREACHABLE" };
     }
     if (response.status === 401 || response.status === 403) {
       // A wrong key or header: nothing was served, so nothing is charged, and the provider is left alone for a while.
       await refundBudget(deps.db, now(), tripId).catch(() => {});
       pausedUntil = now().getTime() + KEY_REFUSED_PAUSE_MS;
+      await noteStatus(deps.db, now(), "refused", `PROVIDER_HTTP_${response.status}`);
       log(structuredLog("error", "flight_provider.key_refused", { safe_error_code: `PROVIDER_HTTP_${response.status}`, effect: "no flight lookups for 30 minutes; check AERODATABOX_API_KEY and AERODATABOX_AUTH_HEADER" }));
       return { ok: false, code: "PROVIDER_KEY_REFUSED" };
     }
-    if (response.status === 204) return { ok: true, flights: [] };
-    if (!response.ok) return { ok: false, code: `PROVIDER_HTTP_${response.status}` };
+    if (response.status === 204) { await noteStatus(deps.db, now(), "success", null); return { ok: true, flights: [] }; }
+    if (!response.ok) { const code = `PROVIDER_HTTP_${response.status}`; await noteStatus(deps.db, now(), "failure", code); return { ok: false, code }; }
     let body: unknown;
     try {
       const text = await response.text();
@@ -183,6 +202,7 @@ export function createFlightProvider(deps: FlightProviderDeps): FlightProvider {
       return { ok: false, code: "PROVIDER_BODY_INVALID" };
     }
     if (!Array.isArray(body)) return { ok: false, code: "PROVIDER_BODY_INVALID" };
+    await noteStatus(deps.db, now(), "success", null);
     return { ok: true, flights: body.slice(0, MAX_FLIGHTS).map(fromAeroDataBox) };
   }
 

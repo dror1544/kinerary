@@ -198,6 +198,27 @@ describe("the shared flight service", { skip }, () => {
     assert.equal(calls.length, 1, "paused: no second call to the provider");
   });
 
+  test("a RapidAPI base URL also sends x-rapidapi-host; any other base URL does not", async () => {
+    const seen: Array<Record<string, string | string[] | undefined>> = [];
+    const fake = createServer((req, res) => { seen.push(req.headers); res.writeHead(200, { "content-type": "application/json" }); res.end("[]"); });
+    await new Promise<void>((resolve) => fake.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const url = `http://127.0.0.1:${(fake.address() as { port: number }).port}`;
+      // 127.0.0.1 is not a rapidapi.com host: no extra header
+      await createFlightProvider({ db: pool, apiKey: PROVIDER_KEY, baseUrl: url, authHeader: "X-RapidAPI-Key", now: () => clock }).lookup("LY8801", DAY, tripId);
+      assert.equal(seen[0]!["x-rapidapi-key"], PROVIDER_KEY);
+      assert.equal(seen[0]!["x-rapidapi-host"], undefined);
+    } finally { await shut(fake); }
+    // the host rule itself, through a base URL that names RapidAPI and a fetch stand-in
+    const sent: Array<Record<string, string>> = [];
+    const fetchImpl = (async (_u: unknown, init?: { headers?: Record<string, string> }) => { sent.push(init?.headers ?? {}); return new Response("[]", { status: 200 }); }) as unknown as typeof fetch;
+    await createFlightProvider({ db: pool, apiKey: PROVIDER_KEY, baseUrl: "https://aerodatabox.p.rapidapi.com", authHeader: "X-RapidAPI-Key", fetchImpl, now: () => clock }).lookup("LY8802", DAY, tripId);
+    assert.equal(sent[0]!["x-rapidapi-host"], "aerodatabox.p.rapidapi.com");
+    assert.equal(sent[0]!["X-RapidAPI-Key"], PROVIDER_KEY);
+    await createFlightProvider({ db: pool, apiKey: PROVIDER_KEY, baseUrl: "https://evilrapidapi.com.example.org", fetchImpl, now: () => clock }).lookup("LY8803", DAY, tripId);
+    assert.equal(sent[1]!["x-rapidapi-host"], undefined, "a look-alike host is not RapidAPI");
+  });
+
   test("a lookup of a shape the poller would refuse is refused inside the provider too: no call, no key sent", async () => {
     const p = make();
     for (const [id, day] of [["LY8801", "../../admin?x=1#"], ["../x", DAY], ["ly8801", DAY]] as const) {

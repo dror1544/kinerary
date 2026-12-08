@@ -52,6 +52,8 @@ every minute, per live trip with the switch on:
 
 - **S-9** (boundary review, 2026-12-08) A time more than 4 days from the booked day is dropped; `fa_flight_id` is kept only if it is plain id characters; markup characters are stripped from `status`; the provider's `CanceledUncertain` is passed on as `Unknown`; the provider module refuses a flight number or day of the wrong shape itself.
 
+- **S-10** (owner dashboard, 2026-12-09) `GET /v1/owner/flight-service` (read scope, audited `owner.read.flight_service`, owner host only, like the other owner reads) and an owner page "Flights" show counts and states only: whether the feed runs (and why not, a closed word), whether the provider accepts the key (from `control_plane.flight_provider_status`: last success, last refused key, last failure code), this month's calls against the cap, each trip's calls against its share (by slug), and a notice when the month is nearly or fully spent or the key is refused. No key, flight number, passenger or provider text is in the answer. For RapidAPI the provider client also sends `x-rapidapi-host` when the base URL is a `rapidapi.com` host.
+
 ## Decisions, and what is not decided
 
 - **Per trip, not per account.** There is no account-level switch; the per-trip switch plus the monthly budget cap use. A per-account

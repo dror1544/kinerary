@@ -286,7 +286,16 @@ if (ownerSettings) {
 } else if (ownerLiveSetting(process.env).enabled) {
   process.stderr.write(`${structuredLog("warn", "owner_live.no_owner_block", { effect: "OWNER_LIVE_ENABLED is 1 but the profile has no valid owner block: there is no owner surface to mount the live view on" })}\n`);
 }
-const owner = ownerSettings ? { db: pool, origin: ownerSettings.origin, host: ownerSettings.host, secureCookies: ownerSettings.secureCookies, sessionTtlSeconds: ownerSettings.sessionTtlSeconds, ...(announcements ? { announcements } : {}), ...(ownerLive ? { live: ownerLive } : {}) } : undefined;
+// The shared flight service's setup, said to the owner dashboard (it is started further down, where the other pollers are).
+const flightMonthly = Number(process.env.FLIGHT_PROVIDER_MONTHLY_CALLS);
+const flightPerTrip = Number(process.env.FLIGHT_PROVIDER_TRIP_CALLS);
+const flightService = {
+  started: Boolean(process.env.AERODATABOX_API_KEY && portal?.runtimeExchangeKey),
+  reason: !process.env.AERODATABOX_API_KEY ? "no_key" as const : !portal?.runtimeExchangeKey ? "no_web_profile" as const : null,
+  monthlyCalls: Number.isInteger(flightMonthly) && flightMonthly > 0 ? flightMonthly : DEFAULT_MONTHLY_CALLS,
+  tripCalls: Number.isInteger(flightPerTrip) && flightPerTrip > 0 ? flightPerTrip : DEFAULT_TRIP_CALLS,
+};
+const owner = ownerSettings ? { db: pool, origin: ownerSettings.origin, host: ownerSettings.host, secureCookies: ownerSettings.secureCookies, sessionTtlSeconds: ownerSettings.sessionTtlSeconds, ...(announcements ? { announcements } : {}), ...(ownerLive ? { live: ownerLive } : {}), flightService } : undefined;
 
 // The interviewer agent's chat-addressed interview routes, which the MCP
 // sidecar forwards `get_interview_for_chat` / `submit_answer_for_chat` to.
