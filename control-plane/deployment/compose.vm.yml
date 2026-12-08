@@ -105,6 +105,15 @@ services:
       AERODATABOX_AUTH_HEADER: ${AERODATABOX_AUTH_HEADER:-}
       FLIGHT_PROVIDER_MONTHLY_CALLS: ${FLIGHT_PROVIDER_MONTHLY_CALLS:-}
       FLIGHT_PROVIDER_TRIP_CALLS: ${FLIGHT_PROVIDER_TRIP_CALLS:-}
+      # Two providers, each with its own key and budget (S-11). FLIGHT_PROVIDER_ORDER: the primary first, e.g. aerodatabox,aviationstack.
+      # AERODATABOX_MONTHLY_CALLS / _TRIP_CALLS override the two FLIGHT_PROVIDER_* names above, which still mean AeroDataBox.
+      AERODATABOX_MONTHLY_CALLS: ${AERODATABOX_MONTHLY_CALLS:-}
+      AERODATABOX_TRIP_CALLS: ${AERODATABOX_TRIP_CALLS:-}
+      AVIATIONSTACK_API_KEY: ${AVIATIONSTACK_API_KEY:-}
+      AVIATIONSTACK_API_BASE_URL: ${AVIATIONSTACK_API_BASE_URL:-}
+      AVIATIONSTACK_MONTHLY_CALLS: ${AVIATIONSTACK_MONTHLY_CALLS:-}
+      AVIATIONSTACK_TRIP_CALLS: ${AVIATIONSTACK_TRIP_CALLS:-}
+      FLIGHT_PROVIDER_ORDER: ${FLIGHT_PROVIDER_ORDER:-}
       CONTROL_PLANE_ADMIN_KEY: ${CONTROL_PLANE_ADMIN_KEY:-}
       # Unlike compose.local.yml there is no default of 1 here: a deployment
       # only ever selects a manifest-backed, digest-verified release.

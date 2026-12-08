@@ -62,13 +62,21 @@ export interface OwnerUsageReport {
   unpricedModels: Array<{ provider: string | null; model: string | null; calls: number }>;
   firstRecordedAt: string | null;
 }
-/** The shared flight status service (`GET /v1/owner/flight-service`): counts and states only. */
-export interface OwnerFlightService {
-  feed: { state: "running" | "disabled"; reason: "no_key" | "no_web_profile" | "no_notifications" | null };
+/** The shared flight status service (`GET /v1/owner/flight-service`): counts and states only, one block per provider. */
+export type OwnerFlightProviderId = "aerodatabox" | "aviationstack";
+export interface OwnerFlightProvider {
+  id: OwnerFlightProviderId;
+  setup: "ready" | "no_key" | "no_adapter";
   key: "accepted" | "refused" | "unknown";
   lastSuccessAt: string | null; lastKeyRefusedAt: string | null; lastFailureAt: string | null; lastFailureCode: string | null;
-  month: string; used: number; cap: number; remaining: number; nearlySpent: boolean; spent: boolean; tripCap: number;
+  used: number; cap: number; remaining: number; nearlySpent: boolean; spent: boolean; tripCap: number;
   trips: Array<{ slug: string; calls: number; cap: number; spent: boolean }>;
+}
+export interface OwnerFlightService {
+  feed: { state: "running" | "disabled"; reason: "no_key" | "no_web_profile" | "no_notifications" | null };
+  order: OwnerFlightProviderId[];
+  month: string;
+  providers: OwnerFlightProvider[];
 }
 export interface OwnerPrice { provider: string; model: string; effectiveFrom: string; inputUsdPerMillion: string; outputUsdPerMillion: string; setBy: string }
 

@@ -2,23 +2,32 @@ import type pg from "pg";
 import { structuredLog } from "./redaction.js";
 
 /**
- * The shared flight status service's provider (docs/specs/sprint-9/x-flight-status-service.md). The control plane holds the one
- * key; a trip site never sees it. This module is the ONLY place that knows the provider (AeroDataBox): it turns the provider's
- * answer for one flight number and day into the closed instance shape the trip site reads, caches it, and counts the calls
- * against a monthly budget before each one is made.
+ * The shared flight status service's providers (docs/specs/sprint-9/x-flight-status-service.md, S-11). The control plane holds the keys; a trip
+ * site never sees one. This module is the ONLY place that knows a provider: each adapter turns one provider's answer for a flight number and
+ * day into the closed instance shape the trip site reads. Around them it keeps what is common: a cache shared by every trip, a call budget
+ * PER PROVIDER (their quotas differ) and per trip, a pause after a refused key, the order providers are tried in, and the last answer each
+ * gave (for the owner dashboard).
+ *
+ * THE KEY NEVER LEAVES `request()`. Aviationstack puts its key in the query string, so a URL is a secret: no URL is ever logged, stored,
+ * returned or put in an error, and a request that fails is reduced to a closed code before anything leaves this module. A base URL that is
+ * not https (a loopback address aside) is refused outright, so a key is never sent in clear text.
  *
  * The provider's own text is data: every value is checked and shortened here, and the site checks it again.
  */
 
-export const DEFAULT_MONTHLY_CALLS = 180; // the free plan is 400 units and a flight-status call costs 2: 200 calls, with a margin
-/** One trip may use this many of the month's calls (a quarter of the default): one trip cannot spend the fleet's month. */
+export const DEFAULT_MONTHLY_CALLS = 180; // AeroDataBox's free plan: 400 units, 2 per flight-status call
 export const DEFAULT_TRIP_CALLS = 45;
-/** After the provider refuses the key, no call is made for this long, and the refused call is not charged. */
+export const AVIATIONSTACK_DEFAULT_MONTHLY_CALLS = 90; // its free plan: 100 requests
+export const AVIATIONSTACK_DEFAULT_TRIP_CALLS = 22;
+/** After a provider refuses its key, it is left alone for this long, and the refused call is not charged. */
 export const KEY_REFUSED_PAUSE_MS = 30 * 60_000;
 export const CACHE_MS = 10 * 60_000;
 const TIMEOUT_MS = 8_000;
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_FLIGHTS = 10;
+
+export const PROVIDER_IDS = ["aerodatabox", "aviationstack"] as const;
+export type ProviderId = (typeof PROVIDER_IDS)[number];
 
 export interface FeedFlight {
   status: string | null;
@@ -40,14 +49,14 @@ export interface FeedFlight {
 /** What one look at a flight came to: the candidate instances (maybe none), or a short code saying why not. */
 export type LookupResult = { ok: true; flights: FeedFlight[] } | { ok: false; code: string };
 
-const str = (value: unknown, max: number): string | null => (typeof value === "string" && value.trim() ? value.trim().slice(0, max) : null);
-const iso = (value: unknown): string | null => {
+export const str = (value: unknown, max: number): string | null => (typeof value === "string" && value.trim() ? value.trim().slice(0, max) : null);
+export const isoTime = (value: unknown): string | null => {
   const text = typeof value === "string" ? value : null;
   if (!text) return null;
   const ms = Date.parse(text);
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 };
-const utc = (moment: unknown): string | null => (moment && typeof moment === "object" ? iso((moment as { utc?: unknown }).utc) : null);
+const utc = (moment: unknown): string | null => (moment && typeof moment === "object" ? isoTime((moment as { utc?: unknown }).utc) : null);
 
 /** One AeroDataBox FlightContract as the closed feed instance. Pure. `Canceled` (one L) is a cancellation; `CanceledUncertain` is a guess, not one. */
 export function fromAeroDataBox(raw: unknown): FeedFlight {
@@ -80,15 +89,49 @@ export function fromAeroDataBox(raw: unknown): FeedFlight {
   };
 }
 
-export interface FlightProviderDeps {
-  db: pg.Pool;
+/** One provider: how to ask, and how to read the answer. `request` is the only place the key is used. */
+export interface ProviderAdapter {
+  id: ProviderId;
+  label: string;
+  defaultBaseUrl: string;
+  /** The request for one flight and day. The returned URL may hold the key (a query parameter): never log or return it. */
+  request(identifier: string, dateFrom: string, key: string, base: string, options: { authHeader?: string }): { url: string; headers: Record<string, string> };
+  /** The flights in a 2xx answer, or null when it is not a flight list. */
+  parse(body: unknown): FeedFlight[] | null;
+}
+
+export const aeroDataBoxAdapter: ProviderAdapter = {
+  id: "aerodatabox",
+  label: "AeroDataBox",
+  defaultBaseUrl: "https://api.aerodatabox.com",
+  request(identifier, dateFrom, key, base, options) {
+    const header = /^[A-Za-z0-9-]{1,40}$/.test(options.authHeader ?? "") ? (options.authHeader as string) : "X-Api-Key";
+    // RapidAPI wants the API's host named in a header beside the key; it is sent only when the base URL is a RapidAPI host.
+    let rapid: Record<string, string> = {};
+    try { const h = new URL(base).hostname; if (/(^|\.)rapidapi\.com$/i.test(h)) rapid = { "x-rapidapi-host": h }; } catch { /* no extra header */ }
+    return { url: `${base}/flights/Number/${encodeURIComponent(identifier)}/${dateFrom}`, headers: { [header]: key, accept: "application/json", ...rapid } };
+  },
+  parse(body) { return Array.isArray(body) ? body.slice(0, MAX_FLIGHTS).map(fromAeroDataBox) : null; },
+};
+
+/** The adapters that exist. Aviationstack is added when its answer is confirmed (S-11): a provider with no adapter is never started. */
+export const ADAPTERS: Partial<Record<ProviderId, ProviderAdapter>> = { aerodatabox: aeroDataBoxAdapter };
+
+export interface ProviderConfig {
+  adapter: ProviderAdapter;
   apiKey: string;
   baseUrl?: string;
-  /** The header the key travels in: `X-Api-Key` for the provider's own API, another name for a marketplace plan. */
+  /** The header the key travels in, for a provider that takes it in a header. */
   authHeader?: string;
-  monthlyCalls?: number;
-  /** One trip's share of the month. */
-  tripCalls?: number;
+  monthlyCalls: number;
+  /** One trip's share of this provider's month. */
+  tripCalls: number;
+}
+
+export interface FlightProviderDeps {
+  db: pg.Pool;
+  /** In the order they are tried: the first is the primary, the rest are fallbacks used only when one before them failed. */
+  providers: ProviderConfig[];
   fetchImpl?: typeof fetch;
   now?: () => Date;
   log?: (line: string) => void;
@@ -100,122 +143,147 @@ export interface FlightProvider {
 
 const monthOf = (now: Date) => now.toISOString().slice(0, 7);
 
-/** Remembers how the provider last answered, for the owner dashboard (times and a short code only). Never throws. */
-async function noteStatus(db: pg.Pool, now: Date, kind: "success" | "refused" | "failure", code: string | null): Promise<void> {
+/** https always; plain http only to a loopback address (a test stand-in). Anything else would send a key in clear text. */
+export function secureBaseUrl(base: string): boolean {
+  try {
+    const u = new URL(base);
+    if (u.protocol === "https:") return true;
+    return u.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(u.hostname);
+  } catch { return false; }
+}
+
+/** Remembers how a provider last answered, for the owner dashboard (times and a closed code only). Never throws. */
+async function noteStatus(db: pg.Pool, now: Date, provider: ProviderId, kind: "success" | "refused" | "failure", code: string | null): Promise<void> {
   const at = now.toISOString();
   // A success clears the last failure (time and code together); a refusal or a failure sets both, so a time never sits beside another's code.
   try {
     if (kind === "success") {
       await db.query(
-        `INSERT INTO control_plane.flight_provider_status (id, last_success_at, updated_at) VALUES (1, $1::timestamptz, $1::timestamptz)
-         ON CONFLICT (id) DO UPDATE SET last_success_at = EXCLUDED.last_success_at, last_failure_at = NULL, last_failure_code = NULL, updated_at = EXCLUDED.updated_at`,
-        [at],
+        `INSERT INTO control_plane.flight_provider_state (provider, last_success_at, updated_at) VALUES ($2, $1::timestamptz, $1::timestamptz)
+         ON CONFLICT (provider) DO UPDATE SET last_success_at = EXCLUDED.last_success_at, last_failure_at = NULL, last_failure_code = NULL, updated_at = EXCLUDED.updated_at`,
+        [at, provider],
       );
       return;
     }
     await db.query(
-      `INSERT INTO control_plane.flight_provider_status (id, last_key_refused_at, last_failure_at, last_failure_code, updated_at)
-       VALUES (1, CASE WHEN $2 THEN $1::timestamptz END, $1::timestamptz, $3, $1::timestamptz)
-       ON CONFLICT (id) DO UPDATE SET
-         last_key_refused_at = CASE WHEN $2 THEN EXCLUDED.last_key_refused_at ELSE control_plane.flight_provider_status.last_key_refused_at END,
+      `INSERT INTO control_plane.flight_provider_state (provider, last_key_refused_at, last_failure_at, last_failure_code, updated_at)
+       VALUES ($4, CASE WHEN $2 THEN $1::timestamptz END, $1::timestamptz, $3, $1::timestamptz)
+       ON CONFLICT (provider) DO UPDATE SET
+         last_key_refused_at = CASE WHEN $2 THEN EXCLUDED.last_key_refused_at ELSE control_plane.flight_provider_state.last_key_refused_at END,
          last_failure_at = EXCLUDED.last_failure_at, last_failure_code = EXCLUDED.last_failure_code, updated_at = EXCLUDED.updated_at`,
-      [at, kind === "refused", code],
+      [at, kind === "refused", code, provider],
     );
   } catch { /* the dashboard is a view; losing a row never fails a lookup */ }
 }
 
 export interface BudgetState { spent: number; cap: number; trip: number; tripCap: number }
 
-/** Counts one call for `tripId` against this month's budget, atomically; false when the month or the trip's share is spent. */
-export async function takeBudget(db: pg.Pool, now: Date, cap: number, tripId = "trip_unknown", tripCap = cap): Promise<boolean> {
+/** Counts one call for `tripId` against THIS provider's month, atomically; false when the month or the trip's share is spent. */
+export async function takeBudget(db: pg.Pool, now: Date, provider: ProviderId, cap: number, tripId = "trip_unknown", tripCap = cap): Promise<boolean> {
   const result = await db.query(
-    `INSERT INTO control_plane.flight_provider_usage (month, trip_id, calls, updated_at)
-       SELECT $1, $2, 1, $3::timestamptz
-        WHERE (SELECT COALESCE(SUM(calls), 0) FROM control_plane.flight_provider_usage WHERE month = $1) < $4
-     ON CONFLICT (month, trip_id) DO UPDATE SET calls = control_plane.flight_provider_usage.calls + 1, updated_at = EXCLUDED.updated_at
-       WHERE control_plane.flight_provider_usage.calls < $5
-         AND (SELECT COALESCE(SUM(calls), 0) FROM control_plane.flight_provider_usage WHERE month = $1) < $4
+    `INSERT INTO control_plane.flight_provider_calls (month, provider, trip_id, calls, updated_at)
+       SELECT $1, $6, $2, 1, $3::timestamptz
+        WHERE (SELECT COALESCE(SUM(calls), 0) FROM control_plane.flight_provider_calls WHERE month = $1 AND provider = $6) < $4
+     ON CONFLICT (month, provider, trip_id) DO UPDATE SET calls = control_plane.flight_provider_calls.calls + 1, updated_at = EXCLUDED.updated_at
+       WHERE control_plane.flight_provider_calls.calls < $5
+         AND (SELECT COALESCE(SUM(calls), 0) FROM control_plane.flight_provider_calls WHERE month = $1 AND provider = $6) < $4
      RETURNING calls`,
-    [monthOf(now), tripId, now.toISOString(), cap, tripCap],
+    [monthOf(now), tripId, now.toISOString(), cap, tripCap, provider],
   );
   return (result.rowCount ?? 0) === 1;
 }
 
 /** Gives back a call that never counted (the provider refused the key, or was not reached). */
-export async function refundBudget(db: pg.Pool, now: Date, tripId: string): Promise<void> {
-  await db.query("UPDATE control_plane.flight_provider_usage SET calls = GREATEST(calls - 1, 0) WHERE month = $1 AND trip_id = $2", [monthOf(now), tripId]);
+export async function refundBudget(db: pg.Pool, now: Date, provider: ProviderId, tripId: string): Promise<void> {
+  await db.query("UPDATE control_plane.flight_provider_calls SET calls = GREATEST(calls - 1, 0) WHERE month = $1 AND provider = $2 AND trip_id = $3", [monthOf(now), provider, tripId]);
 }
 
-export async function budgetState(db: pg.Pool, now: Date, cap: number, tripCap: number, tripId = "trip_unknown"): Promise<BudgetState> {
+export async function budgetState(db: pg.Pool, now: Date, provider: ProviderId, cap: number, tripCap: number, tripId = "trip_unknown"): Promise<BudgetState> {
   const r = await db.query<{ spent: string; trip: string }>(
-    "SELECT COALESCE(SUM(calls), 0) AS spent, COALESCE(SUM(calls) FILTER (WHERE trip_id = $2), 0) AS trip FROM control_plane.flight_provider_usage WHERE month = $1",
-    [monthOf(now), tripId],
+    "SELECT COALESCE(SUM(calls), 0) AS spent, COALESCE(SUM(calls) FILTER (WHERE trip_id = $3), 0) AS trip FROM control_plane.flight_provider_calls WHERE month = $1 AND provider = $2",
+    [monthOf(now), provider, tripId],
   );
   return { spent: Number(r.rows[0]?.spent ?? 0), cap, trip: Number(r.rows[0]?.trip ?? 0), tripCap };
 }
 
+/** Codes after which the NEXT provider is tried: the first one could not answer. An answer, even an empty one, is final. */
+const FALL_BACK = (code: string) => code === "BUDGET_SPENT" || code === "PROVIDER_KEY_REFUSED" || code === "PROVIDER_UNREACHABLE" || code === "PROVIDER_BODY_INVALID" || code.startsWith("PROVIDER_HTTP_");
+
 export function createFlightProvider(deps: FlightProviderDeps): FlightProvider {
   const fetchImpl = deps.fetchImpl ?? fetch;
   const now = deps.now ?? (() => new Date());
-  const cap = deps.monthlyCalls ?? DEFAULT_MONTHLY_CALLS;
-  const tripCap = deps.tripCalls ?? DEFAULT_TRIP_CALLS;
   const log = deps.log ?? (() => {});
-  let pausedUntil = 0;
-  let warned = ""; // the month and level last said aloud: one line per level per month, not one per call
-  const base = (deps.baseUrl || "https://api.aerodatabox.com").replace(/\/$/, "");
-  const header = /^[A-Za-z0-9-]{1,40}$/.test(deps.authHeader ?? "") ? (deps.authHeader as string) : "X-Api-Key";
-  // RapidAPI wants the API's host named in a header beside the key; it is sent only when the base URL is a RapidAPI host.
-  const rapidApiHost = ((): Record<string, string> => {
-    try { const h = new URL(base).hostname; return /(^|\.)rapidapi\.com$/i.test(h) ? { "x-rapidapi-host": h } : {}; } catch { return {}; }
-  })();
+  const pausedUntil = new Map<ProviderId, number>();
+  const warned = new Map<ProviderId, string>(); // the month and level last said aloud: one line per level per month, not one per call
+  const configs = deps.providers.filter((p) => {
+    const base = (p.baseUrl || p.adapter.defaultBaseUrl).replace(/\/$/, "");
+    if (secureBaseUrl(base)) return true;
+    log(structuredLog("error", "flight_provider.insecure_base_url", { provider: p.adapter.id, effect: "this provider is not used: its base URL is not https, and a key would travel in clear text" }));
+    return false;
+  });
   // One look per flight and day at a time, and the answer kept for a few minutes: two trips on one flight, or a site that asks
   // twice, cost one call. A failure is kept too, so a provider that is down is not asked again by every trip.
   const cache = new Map<string, { at: number; result: LookupResult }>();
   const inflight = new Map<string, Promise<LookupResult>>();
 
-  async function call(identifier: string, dateFrom: string, tripId: string): Promise<LookupResult> {
-    if (!/^[A-Z0-9]{2,3}\d{1,4}$/.test(identifier) || !/^\d{4}-\d{2}-\d{2}$/.test(dateFrom)) return { ok: false, code: "INVALID_FLIGHT" };
-    if (now().getTime() < pausedUntil) return { ok: false, code: "PROVIDER_KEY_REFUSED" };
-    if (!(await takeBudget(deps.db, now(), cap, tripId, tripCap))) {
-      const state = await budgetState(deps.db, now(), cap, tripCap, tripId);
-      const level = `${now().toISOString().slice(0, 7)}:${state.spent >= cap ? "month" : "trip"}`;
-      if (warned !== level) { warned = level; log(structuredLog("error", "flight_provider.budget_spent", { trip_id: tripId, spent: state.spent, cap, trip_calls: state.trip, trip_cap: tripCap, effect: state.spent >= cap ? "no trip gets flight updates until the month turns" : "this trip gets no flight updates until the month turns" })); }
+  async function callOne(p: ProviderConfig, identifier: string, dateFrom: string, tripId: string): Promise<LookupResult> {
+    const id = p.adapter.id;
+    if (now().getTime() < (pausedUntil.get(id) ?? 0)) return { ok: false, code: "PROVIDER_KEY_REFUSED" };
+    if (!(await takeBudget(deps.db, now(), id, p.monthlyCalls, tripId, p.tripCalls))) {
+      const state = await budgetState(deps.db, now(), id, p.monthlyCalls, p.tripCalls, tripId);
+      const level = `${now().toISOString().slice(0, 7)}:${state.spent >= p.monthlyCalls ? "month" : "trip"}`;
+      if (warned.get(id) !== level) {
+        warned.set(id, level);
+        log(structuredLog("error", "flight_provider.budget_spent", { provider: id, trip_id: tripId, spent: state.spent, cap: p.monthlyCalls, trip_calls: state.trip, trip_cap: p.tripCalls, effect: state.spent >= p.monthlyCalls ? `no lookup through ${id} until the month turns` : `this trip gets no lookup through ${id} until the month turns` }));
+      }
       return { ok: false, code: "BUDGET_SPENT" };
     }
+    const base = (p.baseUrl || p.adapter.defaultBaseUrl).replace(/\/$/, "");
     let response: Response;
     try {
-      response = await fetchImpl(`${base}/flights/Number/${encodeURIComponent(identifier)}/${dateFrom}`, {
-        headers: { [header]: deps.apiKey, accept: "application/json", ...rapidApiHost },
-        redirect: "manual",
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-      });
+      const req = p.adapter.request(identifier, dateFrom, p.apiKey, base, { authHeader: p.authHeader });
+      response = await fetchImpl(req.url, { headers: req.headers, redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS) });
     } catch {
-      await refundBudget(deps.db, now(), tripId).catch(() => {});
-      await noteStatus(deps.db, now(), "failure", "PROVIDER_UNREACHABLE");
+      // Whatever the error says (it may quote the address, and the address may hold the key) is dropped: only a code goes on.
+      await refundBudget(deps.db, now(), id, tripId).catch(() => {});
+      await noteStatus(deps.db, now(), id, "failure", "PROVIDER_UNREACHABLE");
       return { ok: false, code: "PROVIDER_UNREACHABLE" };
     }
     if (response.status === 401 || response.status === 403) {
       // A wrong key or header: nothing was served, so nothing is charged, and the provider is left alone for a while.
-      await refundBudget(deps.db, now(), tripId).catch(() => {});
-      pausedUntil = now().getTime() + KEY_REFUSED_PAUSE_MS;
-      await noteStatus(deps.db, now(), "refused", `PROVIDER_HTTP_${response.status}`);
-      log(structuredLog("error", "flight_provider.key_refused", { safe_error_code: `PROVIDER_HTTP_${response.status}`, effect: "no flight lookups for 30 minutes; check AERODATABOX_API_KEY and AERODATABOX_AUTH_HEADER" }));
+      await response.body?.cancel().catch(() => {});
+      await refundBudget(deps.db, now(), id, tripId).catch(() => {});
+      pausedUntil.set(id, now().getTime() + KEY_REFUSED_PAUSE_MS);
+      await noteStatus(deps.db, now(), id, "refused", `PROVIDER_HTTP_${response.status}`);
+      log(structuredLog("error", "flight_provider.key_refused", { provider: id, safe_error_code: `PROVIDER_HTTP_${response.status}`, effect: `no lookup through ${id} for 30 minutes; check its key and its settings` }));
       return { ok: false, code: "PROVIDER_KEY_REFUSED" };
     }
-    if (response.status === 204) { await noteStatus(deps.db, now(), "success", null); return { ok: true, flights: [] }; }
-    if (!response.ok) { const code = `PROVIDER_HTTP_${response.status}`; await noteStatus(deps.db, now(), "failure", code); return { ok: false, code }; }
-    let body: unknown;
+    if (response.status === 204) { await noteStatus(deps.db, now(), id, "success", null); return { ok: true, flights: [] }; }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      const code = `PROVIDER_HTTP_${response.status}`;
+      await noteStatus(deps.db, now(), id, "failure", code);
+      return { ok: false, code };
+    }
+    let flights: FeedFlight[] | null = null;
     try {
       const text = await response.text();
-      if (text.length > MAX_BODY_BYTES) { await noteStatus(deps.db, now(), "failure", "PROVIDER_BODY_INVALID"); return { ok: false, code: "PROVIDER_BODY_INVALID" }; }
-      body = JSON.parse(text);
-    } catch {
-      await noteStatus(deps.db, now(), "failure", "PROVIDER_BODY_INVALID");
-      return { ok: false, code: "PROVIDER_BODY_INVALID" };
+      if (text.length <= MAX_BODY_BYTES) flights = p.adapter.parse(JSON.parse(text));
+    } catch { flights = null; }
+    if (!flights) { await noteStatus(deps.db, now(), id, "failure", "PROVIDER_BODY_INVALID"); return { ok: false, code: "PROVIDER_BODY_INVALID" }; }
+    await noteStatus(deps.db, now(), id, "success", null);
+    return { ok: true, flights };
+  }
+
+  async function call(identifier: string, dateFrom: string, tripId: string): Promise<LookupResult> {
+    if (!/^[A-Z0-9]{2,3}\d{1,4}$/.test(identifier) || !/^\d{4}-\d{2}-\d{2}$/.test(dateFrom)) return { ok: false, code: "INVALID_FLIGHT" };
+    if (configs.length === 0) return { ok: false, code: "NO_PROVIDER" };
+    let last: LookupResult = { ok: false, code: "NO_PROVIDER" };
+    for (const p of configs) {
+      last = await callOne(p, identifier, dateFrom, tripId);
+      if (last.ok || !FALL_BACK(last.code)) return last;
     }
-    if (!Array.isArray(body)) { await noteStatus(deps.db, now(), "failure", "PROVIDER_BODY_INVALID"); return { ok: false, code: "PROVIDER_BODY_INVALID" }; }
-    await noteStatus(deps.db, now(), "success", null);
-    return { ok: true, flights: body.slice(0, MAX_FLIGHTS).map(fromAeroDataBox) };
+    return last;
   }
 
   return {
