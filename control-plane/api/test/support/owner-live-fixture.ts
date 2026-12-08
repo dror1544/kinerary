@@ -8,6 +8,7 @@ import { request, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import type pg from "pg";
 import { buildApp } from "../../src/app.js";
+import type { FlightServiceSetup } from "../../src/owner-flight-service.js";
 import { validateArchitectureProfile } from "../../src/config.js";
 import { createOwnerAccount, createOwnerKey, createOwnerSession } from "../../src/owner-auth.js";
 import type { LiveDeps } from "../../src/owner-live.js";
@@ -113,7 +114,7 @@ export function httpGet(port: number, path: string, headers: Record<string, stri
 }
 
 /** A fresh database, an owner, and the real app on a loopback port. `live: undefined` mounts the owner routes without the live view. */
-export async function startLiveHarness(options: { live?: LiveDeps | null; pool?: pg.Pool } = {}): Promise<LiveHarness> {
+export async function startLiveHarness(options: { live?: LiveDeps | null; pool?: pg.Pool; flightService?: FlightServiceSetup } = {}): Promise<LiveHarness> {
   // A pool handed in is the caller's: the relay under test writes to it, and the caller ends it.
   const pool = options.pool ?? await freshDatabase();
   const created = await createOwnerAccount(pool, `owner${randomBytes(3).toString("hex")}`, "correct horse battery staple");
@@ -128,6 +129,7 @@ export async function startLiveHarness(options: { live?: LiveDeps | null; pool?:
   const owner: OwnerDependencies = {
     db: pool, origin: `https://${OWNER_HOST}`, host: OWNER_HOST, secureCookies: true, sessionTtlSeconds: 3600, log: (l) => { lines.push(l); },
     ...(options.live === null ? {} : { live: options.live ?? { pollMs: 100, heartbeatMs: 200 } }),
+    ...(options.flightService ? { flightService: options.flightService } : {}),
   };
   const app = buildApp(profile, { owner });
   await app.listen({ port: 0, host: "127.0.0.1" });

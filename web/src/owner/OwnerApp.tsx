@@ -10,6 +10,7 @@ import {
 import { QrCode } from "./QrCode";
 import AnnouncementsPage from "./AnnouncementsPage";
 import LivePage from "./LivePage";
+import FlightServicePage from "./FlightServicePage";
 
 /**
  * The owner dashboard's route tree (slice S1), mounted at `/owner/*`. It exists only on the owner host: the first thing it does is ask
@@ -41,6 +42,7 @@ export default function OwnerApp() {
         <Route path="accounts/:id" element={<Protected owner={owner}><AccountPage /></Protected>} />
         <Route path="live" element={<Protected owner={owner}><LivePage /></Protected>} />
         <Route path="trips" element={<Protected owner={owner}><TripsPage /></Protected>} />
+        <Route path="flights" element={<Protected owner={owner}><FlightServicePage /></Protected>} />
         <Route path="cost" element={<Protected owner={owner}><CostPage /></Protected>} />
         <Route path="announcements" element={<Protected owner={owner}><AnnouncementsPage /></Protected>} />
         <Route path="keys" element={<Protected owner={owner}><KeysPage /></Protected>} />
@@ -70,6 +72,7 @@ function Protected({ owner, children }: { owner: { id: string; username: string 
           <NavLink to="/owner/accounts">Accounts</NavLink>
           <NavLink to="/owner/trips">Trips</NavLink>
           <NavLink to="/owner/cost">Cost</NavLink>
+          <NavLink to="/owner/flights">Flights</NavLink>
           <NavLink to="/owner/announcements">Announcements</NavLink>
           <NavLink to="/owner/keys">API keys</NavLink>
           <span>{owner.username}</span>

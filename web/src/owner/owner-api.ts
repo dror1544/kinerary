@@ -62,6 +62,14 @@ export interface OwnerUsageReport {
   unpricedModels: Array<{ provider: string | null; model: string | null; calls: number }>;
   firstRecordedAt: string | null;
 }
+/** The shared flight status service (`GET /v1/owner/flight-service`): counts and states only. */
+export interface OwnerFlightService {
+  feed: { state: "running" | "disabled"; reason: "no_key" | "no_web_profile" | "no_notifications" | null };
+  key: "accepted" | "refused" | "unknown";
+  lastSuccessAt: string | null; lastKeyRefusedAt: string | null; lastFailureAt: string | null; lastFailureCode: string | null;
+  month: string; used: number; cap: number; remaining: number; nearlySpent: boolean; spent: boolean; tripCap: number;
+  trips: Array<{ slug: string; calls: number; cap: number; spent: boolean }>;
+}
 export interface OwnerPrice { provider: string; model: string; effectiveFrom: string; inputUsdPerMillion: string; outputUsdPerMillion: string; setBy: string }
 
 export interface OwnerUsageQuery { by: OwnerUsageGroup; from: string; to: string; trip?: string | null; user?: string | null }
@@ -84,6 +92,7 @@ export const ownerApi = {
   usage: (input: OwnerUsageQuery) => call<OwnerUsageReport>("GET", `/v1/owner/usage?${usageQuery(input)}`),
   /** The same slice as a spreadsheet file (`GET /v1/owner/usage.csv`): a link for the browser to follow with its session cookie, not a fetch. */
   usageCsvUrl: (input: OwnerUsageQuery) => `/v1/owner/usage.csv?${usageQuery(input)}`,
+  flightService: () => call<OwnerFlightService>("GET", "/v1/owner/flight-service"),
   prices: () => call<{ prices: OwnerPrice[] }>("GET", "/v1/owner/prices"),
   /** Adds a dated price (dollars per million tokens, as decimal strings). Never changes an earlier one; `from` empty means now. */
   setPrice: (input: { provider: string; model: string; input: string; output: string; from?: string }) =>

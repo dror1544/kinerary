@@ -37,6 +37,7 @@ import { findPrice, insertPrice, listPrices, parsePriceInput } from "./usage-led
 import { registerAnnouncementRoutes, type AnnouncementDeps } from "./announcement-routes.js";
 import { registerNewsUnsubscribeRoutes } from "./news-unsubscribe-routes.js";
 import { registerLiveRoutes, type LiveDeps } from "./owner-live.js";
+import { flightServiceReport, type FlightServiceSetup } from "./owner-flight-service.js";
 import { timingSafeKeyMatch } from "./secure-compare.js";
 
 export const OWNER_SESSION_COOKIE = "kit_owner_session";
@@ -63,6 +64,8 @@ export interface OwnerDependencies {
   announcements?: AnnouncementDeps;
   /** The live view (slice S4). Absent (OWNER_LIVE_ENABLED is not 1): `/v1/owner/live*` is not mounted and answers the same 404 as any unknown path. */
   live?: LiveDeps;
+  /** The shared flight status service (docs/specs/sprint-9/x-flight-status-service.md): what this process did at start. Absent: the page says the feed is disabled. */
+  flightService?: FlightServiceSetup;
 }
 
 interface OwnerContext {
@@ -281,6 +284,15 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
       if (!who) return reply;
       await auditRead(who, "owner.read.trips", "all_trips");
       return listTrips(deps.db, pageOf((request.query ?? {}) as Record<string, unknown>));
+    });
+
+    // ── The shared flight status service ─────────────────────────────────────────
+    // Counts and states only (owner-flight-service.ts): `read` scope, audited like the other reads.
+    scope.get("/v1/owner/flight-service", async (request, reply) => {
+      const who = await guard(request, reply, "read", false);
+      if (!who) return reply;
+      await auditRead(who, "owner.read.flight_service", "flight_service");
+      return flightServiceReport(deps.db, deps.flightService ?? { started: false, reason: "no_key", monthlyCalls: 180, tripCalls: 45 }, new Date(now()));
     });
 
     // ── Cost (slice S2) ────────────────────────────────────────────────────────

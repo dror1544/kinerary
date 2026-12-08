@@ -11,6 +11,7 @@ import { announceOwnerLive, ownerLiveSetting } from "./owner-live-health.js";
 import type { LiveDeps } from "./owner-live.js";
 import { startFlightChangePoller } from "./flight-change-poller.js";
 import { startFlightFeedPoller } from "./flight-feed-poller.js";
+import type { FlightServiceSetup } from "./owner-flight-service.js";
 import { createFlightProvider, DEFAULT_MONTHLY_CALLS, DEFAULT_TRIP_CALLS } from "./flight-provider.js";
 import { startGroupPhotoPoller } from "./group-photo-poller.js";
 import { createPhotoLibraryReporter, startPhotoLibraryPoller } from "./photo-library-poller.js";
@@ -286,7 +287,18 @@ if (ownerSettings) {
 } else if (ownerLiveSetting(process.env).enabled) {
   process.stderr.write(`${structuredLog("warn", "owner_live.no_owner_block", { effect: "OWNER_LIVE_ENABLED is 1 but the profile has no valid owner block: there is no owner surface to mount the live view on" })}\n`);
 }
-const owner = ownerSettings ? { db: pool, origin: ownerSettings.origin, host: ownerSettings.host, secureCookies: ownerSettings.secureCookies, sessionTtlSeconds: ownerSettings.sessionTtlSeconds, ...(announcements ? { announcements } : {}), ...(ownerLive ? { live: ownerLive } : {}) } : undefined;
+// The shared flight service's setup, said to the owner dashboard (it is started further down, where the other pollers are).
+const flightMonthly = Number(process.env.FLIGHT_PROVIDER_MONTHLY_CALLS);
+const flightPerTrip = Number(process.env.FLIGHT_PROVIDER_TRIP_CALLS);
+// `started` is set where the poller is actually started (below), never guessed from the settings: the poller sits inside the block that also
+// needs a notification bot, so a key and a web profile alone do not start it. The reason says which part is missing.
+const flightService: FlightServiceSetup = {
+  started: false,
+  reason: !process.env.AERODATABOX_API_KEY ? "no_key" : !portal?.runtimeExchangeKey ? "no_web_profile" : "no_notifications",
+  monthlyCalls: Number.isInteger(flightMonthly) && flightMonthly > 0 ? flightMonthly : DEFAULT_MONTHLY_CALLS,
+  tripCalls: Number.isInteger(flightPerTrip) && flightPerTrip > 0 ? flightPerTrip : DEFAULT_TRIP_CALLS,
+};
+const owner = ownerSettings ? { db: pool, origin: ownerSettings.origin, host: ownerSettings.host, secureCookies: ownerSettings.secureCookies, sessionTtlSeconds: ownerSettings.sessionTtlSeconds, ...(announcements ? { announcements } : {}), ...(ownerLive ? { live: ownerLive } : {}), flightService } : undefined;
 
 // The interviewer agent's chat-addressed interview routes, which the MCP
 // sidecar forwards `get_interview_for_chat` / `submit_answer_for_chat` to.
@@ -510,6 +522,8 @@ if (outboxNotification && outboxBotToken) {
         }),
         log: (line) => process.stderr.write(`${line}\n`),
       });
+      flightService.started = true;
+      flightService.reason = null;
       process.stderr.write(`${structuredLog("info", "flight_feed.started", { monthly_calls: Number.isInteger(monthly) && monthly > 0 ? monthly : DEFAULT_MONTHLY_CALLS })}\n`);
     } else {
       process.stderr.write(`${structuredLog("warn", "flight_feed.disabled", { reason: "AERODATABOX_API_KEY is not set in the API's environment: trips with the flight switch on get no flight updates from the shared service" })}\n`);
