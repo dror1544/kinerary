@@ -34,11 +34,13 @@ const COPY = {
     label: "Share where my photos were taken",
     info: "More about this setting",
     detail: /Turn it off and the place is removed from your photos, old and new/,
+    unrecoverable: "A place that is removed cannot be recovered, even if you turn the setting back on.",
   },
   he: {
     label: "לשתף איפה התמונות שלי צולמו",
     info: "פרטים נוספים על ההגדרה",
     detail: /בכיבוי, המיקום מוסר מכל התמונות שלך, הישנות והחדשות/,
+    unrecoverable: "מיקום שהוסר לא ניתן לשחזור, גם אם תדליק את ההגדרה שוב.",
   },
 } as const;
 
@@ -62,6 +64,7 @@ for (const lang of ["en", "he"] as const) {
     expect(info).toHaveAttribute("aria-expanded", "true");
     const detail = screen.getByText(t.detail);
     expect(detail).toBeVisible();
+    expect(detail).toHaveTextContent(t.unrecoverable); // a removed place is gone for good (the PUT nulls it), even if the setting goes back on
     expect(detail.id).toBe(info.getAttribute("aria-controls"));
     fireEvent.click(info);
     expect(info).toHaveAttribute("aria-expanded", "false");

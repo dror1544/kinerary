@@ -203,8 +203,8 @@ function PhotoLocationChoice({
         <p id={detailId} className="photo-location-detail">
           {tr(
             lang,
-            "On by default: a photo is filed and named by its place, and a photo without one takes the location you share with its message. The travellers of your trip, and anyone you share a photo with by link, see where it was taken too. Turn it off and the place is removed from your photos, old and new, and cut from every copy we send to others, now and from here on. A copy already taken cannot be recalled.",
-            "ברירת המחדל: התמונה משויכת ומקבלת שם לפי המקום שבו צולמה, ותמונה בלי מיקום לוקחת את המיקום ששיתפת עם ההודעה. המטיילים בטיול, וכל מי שמקבל ממך קישור לתמונה, יראו איפה היא צולמה. בכיבוי, המיקום מוסר מכל התמונות שלך, הישנות והחדשות, ומוסר מכל עותק שנשלח לאחרים, מעכשיו ולהבא. עותק שכבר נלקח אי אפשר להחזיר.",
+            "On by default: a photo is filed and named by its place, and a photo without one takes the location you share with its message. The travellers of your trip, and anyone you share a photo with by link, see where it was taken too. Turn it off and the place is removed from your photos, old and new, and cut from every copy we send to others, now and from here on. A place that is removed cannot be recovered, even if you turn the setting back on. A copy already taken cannot be recalled.",
+            "ברירת המחדל: התמונה משויכת ומקבלת שם לפי המקום שבו צולמה, ותמונה בלי מיקום לוקחת את המיקום ששיתפת עם ההודעה. המטיילים בטיול, וכל מי שמקבל ממך קישור לתמונה, יראו איפה היא צולמה. בכיבוי, המיקום מוסר מכל התמונות שלך, הישנות והחדשות, ומוסר מכל עותק שנשלח לאחרים, מעכשיו ולהבא. מיקום שהוסר לא ניתן לשחזור, גם אם תדליק את ההגדרה שוב. עותק שכבר נלקח אי אפשר להחזיר.",
           )}
         </p>
       )}
