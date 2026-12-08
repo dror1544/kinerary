@@ -28,9 +28,9 @@ every minute, per live trip with the switch on:
 - **S-1** `GET /api/internal/control-plane/flight-watch/wanted` and `POST .../observations` are behind `internal()`: no key, a wrong
   key, the agent key, a member session are 401; another trip's id is 403.
 - **S-2** `wanted` lists only flights inside their window whose cadence has elapsed, with identifier, day and the two airport codes
-  from the name, never a confirmation, passenger or note. It is empty when the feature switch is off, when the organizer turned the
+  from the name, never a confirmation, passenger or note. At most 6 flights are handed out per ask (nearest first), so one trip cannot spend the shared monthly budget by booking many flights. It is empty when the feature switch is off, when the organizer turned the
   check off, and when the site has a key of its own.
-- **S-3** `observations` records only for a flight the site itself asked about (404 otherwise); a body that does not fit is 400; the
+- **S-3** `observations` records only for a flight `wanted` handed out in the last 15 minutes (404 otherwise); a body that does not fit is 400; the
   candidate instances go through the same `pick` and `normalize` as an own-key fetch (closed keys, every value checked). An `error`
   code is recorded as `last_error` and moves `checked_at`, so the site waits its cadence instead of asking every minute.
 - **S-4** The gateway routes check the exchange key, read the trip with ITS OWN key, build the POST body from the path's trip id and a
@@ -42,6 +42,8 @@ every minute, per live trip with the switch on:
 - **S-7** Every real call is counted first in `control_plane.flight_provider_usage` (per UTC month), atomically; a spent month posts
   `BUDGET_SPENT` and makes no call. The count survives a restart.
 - **S-8** The organizer's "no provider" notice reads `control_plane` once the control plane has asked the site in the last 6 hours.
+
+- **S-9** (boundary review, 2026-12-08) A time more than 4 days from the booked day is dropped; `fa_flight_id` is kept only if it is plain id characters; markup characters are stripped from `status`; the provider's `CanceledUncertain` is passed on as `Unknown`; the provider module refuses a flight number or day of the wrong shape itself.
 
 ## Decisions, and what is not decided
 

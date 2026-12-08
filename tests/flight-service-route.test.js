@@ -156,3 +156,24 @@ test('a flight the site did not ask about, a malformed body and a provider error
     assert.equal(page.statuses[0].status, null);
   });
 });
+
+test('boundary review: a flight not just handed out by wanted is refused; far-off times and a hostile id are not kept; wanted is capped', async () => {
+  await withServer(ON, async ({ organizer, member, call, wanted, observe, changes, state, today }) => {
+    // not handed out yet: refused
+    assert.equal((await observe({ tripId: TRIP_ID, identifier: 'LY8801', date_from: today, flights: [instance(state)] })).status, 404);
+    await wanted();
+    const hostile = instance(state, { estimated_in: '9999-12-31T23:59:59Z', status: '<img src=x onerror=1> DELAYED', fa_flight_id: '<svg/onload=1>' });
+    assert.equal((await observe({ tripId: TRIP_ID, identifier: 'LY8801', date_from: today, flights: [{ ...hostile, fa_flight_id: '<svg/onload=1>' }] })).status, 200);
+    const page = (await call(member, '/api/operations/flights')).body.statuses[0];
+    assert.equal(page.status.status.includes('<'), false);
+    assert.equal(page.status.scheduled_in.startsWith('2'), true);
+    assert.notEqual(page.status.estimated_in?.startsWith('9999'), true);
+    assert.equal((await changes(0)).body.changes.length, 0);
+    // many bookings: the site hands out a few at a time
+    for (let i = 0; i < 12; i++) {
+      await call(organizer, '/api/bookings', { method: 'POST', body: JSON.stringify({ phase: 'ny', type: 'flight', name: `ZZ${100 + i} JFK → TLV`, date_from: today }) });
+    }
+    const second = await wanted();
+    assert.ok(second.body.flights.length <= 6, `wanted listed ${second.body.flights.length}`);
+  });
+});

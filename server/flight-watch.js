@@ -18,6 +18,9 @@ const MIN = 60_000;
 // it reads `wanted()` through the gateway and posts what the provider said to `ingest()`. A site that was asked recently is
 // "served" (this is what the organizer's no-provider notice reads); one process serves one trip, so this is plain module state.
 let servicePolledAt = 0;
+const handed = new Map(); // flight key -> when `wanted` last handed it out: `ingest` takes only these
+const HANDED_MS = 15 * 60_000;
+const MAX_WANTED_PER_ASK = 6; // one trip cannot spend the shared monthly budget by booking many flights
 const SERVICE_FRESH_MS = 6 * 60 * MIN;
 function serviceActive(at = Date.now()) { return servicePolledAt > 0 && at - servicePolledAt <= SERVICE_FRESH_MS; }
 const MAX_FED_FLIGHTS = 10;
@@ -83,8 +86,8 @@ const zone = (airport) => (typeof airport?.timezone === 'string' && /^[A-Za-z0-9
 function normalize(f, previous) {
   const keep = (key, value) => value ?? previous?.[key] ?? null; // a value that disappears is not news, and is not forgotten
   const obs = {
-    fa_flight_id: typeof f.fa_flight_id === 'string' ? f.fa_flight_id.slice(0, 120) : null,
-    status: typeof f.status === 'string' ? f.status.replace(UNSAFE, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) : null,
+    fa_flight_id: typeof f.fa_flight_id === 'string' && /^[A-Za-z0-9._:-]{1,120}$/.test(f.fa_flight_id) ? f.fa_flight_id : null,
+    status: typeof f.status === 'string' ? f.status.replace(UNSAFE, ' ').replace(/[<>&"'`]/g, '').replace(/\s+/g, ' ').trim().slice(0, 60) : null,
     cancelled: f.cancelled === true,
     diverted: f.diverted === true,
     scheduled_out: instant(f.scheduled_out) || instant(f.scheduled_off),
@@ -241,6 +244,11 @@ function createFlightWatch({ db, fetchImpl, featureOn, now = () => Date.now() })
   function apply(group, base, previous, instance, stamp) {
     if (!instance) { upsertWatch.run({ ...base, last_error: 'NO_MATCH' }); return; }
     const next = normalize(instance, previous);
+    // A time days away from the booked day is not this flight's: it is dropped, so a hostile or broken answer cannot move the window or tell the group a date in the year 9999.
+    const around = Date.parse(`${group.date_from}T00:00:00Z`);
+    for (const k of ['scheduled_out', 'estimated_out', 'actual_out', 'scheduled_in', 'estimated_in', 'actual_in']) {
+      if (next[k] && Math.abs(Date.parse(next[k]) - around) > 4 * 86_400_000) next[k] = null;
+    }
     const { changes, reported } = diff(previous, next);
     next.reported = reported;
     db.transaction(() => {
@@ -251,15 +259,18 @@ function createFlightWatch({ db, fetchImpl, featureOn, now = () => Date.now() })
 
   /** The flights the shared service is to look up now: the same window and cadence as an own-key watch, and only for a site with no key of its own. */
   function wanted() {
+    if (apiKey() || !on()) return [];
     servicePolledAt = now();
-    if (apiKey() || !on() || !checkOn()) return [];
+    if (!checkOn()) return [];
     const at = now();
     const out = [];
     for (const group of groups(approvedFlights()).values()) {
+      if (out.length >= MAX_WANTED_PER_ASK) break;
       const row = db.prepare('SELECT * FROM flight_watch WHERE flight_key = ?').get(group.key);
       const previous = row?.observation ? JSON.parse(row.observation) : null;
       if (!inWindow(group, previous, at)) continue;
       if (row?.checked_at && at - Date.parse(row.checked_at) < cadence(previous || {}, at)) continue;
+      handed.set(group.key, at);
       out.push({ identifier: group.ident, date_from: group.date_from, route: group.codes });
     }
     return out;
@@ -276,6 +287,7 @@ function createFlightWatch({ db, fetchImpl, featureOn, now = () => Date.now() })
     const group = [...groups(approvedFlights()).values()].find((g) => g.ident === ident && g.date_from === date);
     if (!group) return { ok: false, code: 'UNKNOWN_FLIGHT' };
     if (apiKey() || !on() || !checkOn()) return { ok: true, recorded: false };
+    if (!(now() - (handed.get(group.key) || 0) <= HANDED_MS)) return { ok: false, code: 'UNKNOWN_FLIGHT' }; // only a flight `wanted` just named
     const flights = Array.isArray(body.flights) ? body.flights.slice(0, MAX_FED_FLIGHTS).filter((f) => f && typeof f === 'object') : [];
     const at = now();
     const stamp = new Date(at).toISOString();

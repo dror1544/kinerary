@@ -26,7 +26,7 @@ export const FLIGHT_FEED_SWITCH = "flight_status_watch";
 export const FLIGHT_FEED_INTERVAL_MS = 60_000;
 const SITE_TIMEOUT_MS = 5_000;
 const MAX_BODY_BYTES = 64 * 1024;
-const MAX_WANTED = 20;
+const MAX_WANTED = 6;
 
 const wantedSchema = z.object({
   flights: z.array(z.object({

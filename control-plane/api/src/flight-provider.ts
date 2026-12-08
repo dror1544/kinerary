@@ -54,7 +54,9 @@ export function fromAeroDataBox(raw: unknown): FeedFlight {
     const a = (m.airport && typeof m.airport === "object" ? m.airport : {}) as Record<string, unknown>;
     return { code_iata: str(a.iata, 4), timezone: str(a.timeZone, 64) };
   };
-  const status = str(f.status, 40);
+  // `CanceledUncertain` is a guess: it must not read as a cancellation anywhere (the web matches the word), so it is not passed on.
+  const rawStatus = str(f.status, 40);
+  const status = rawStatus === "CanceledUncertain" ? "Unknown" : rawStatus;
   return {
     status,
     cancelled: status === "Canceled",
@@ -115,6 +117,7 @@ export function createFlightProvider(deps: FlightProviderDeps): FlightProvider {
   const inflight = new Map<string, Promise<LookupResult>>();
 
   async function call(identifier: string, dateFrom: string): Promise<LookupResult> {
+    if (!/^[A-Z0-9]{2,3}\d{1,4}$/.test(identifier) || !/^\d{4}-\d{2}-\d{2}$/.test(dateFrom)) return { ok: false, code: "INVALID_FLIGHT" };
     if (!(await takeBudget(deps.db, now(), cap))) return { ok: false, code: "BUDGET_SPENT" };
     let response: Response;
     try {

@@ -39,7 +39,9 @@ describe("the provider's mapping", () => {
     assert.equal(f.terminal_origin, "3");
     assert.equal(f.baggage_claim, "5");
     assert.deepEqual(f.origin, { code_iata: "TLV", timezone: "Asia/Jerusalem" });
-    assert.equal(fromAeroDataBox(contract({}, {}, { status: "CanceledUncertain" })).cancelled, false);
+    const uncertain = fromAeroDataBox(contract({}, {}, { status: "CanceledUncertain" }));
+    assert.equal(uncertain.cancelled, false);
+    assert.equal(uncertain.status, "Unknown", "the word cancel is not passed on for a guess");
     assert.equal(fromAeroDataBox(contract({}, {}, { status: "Diverted" })).diverted, true);
   });
   test("anything missing or of the wrong type is null, never a guess", () => {
@@ -170,6 +172,14 @@ describe("the shared flight service", { skip }, () => {
     providerStatus = 204;
     await feed(p);
     assert.deepEqual(posted[2]!.body, { identifier: "LY8801", date_from: DAY, flights: [] });
+  });
+
+  test("a lookup of a shape the poller would refuse is refused inside the provider too: no call, no key sent", async () => {
+    const p = make();
+    for (const [id, day] of [["LY8801", "../../admin?x=1#"], ["../x", DAY], ["ly8801", DAY]] as const) {
+      assert.deepEqual(await p.lookup(id, day), { ok: false, code: "INVALID_FLIGHT" });
+    }
+    assert.deepEqual(calls, []);
   });
 
   test("a wanted list that does not fit is a failed trip, and nothing is looked up", async () => {
