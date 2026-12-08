@@ -24,7 +24,7 @@ A trip's travellers reach the companion through Telegram or WhatsApp. The site's
   glass cards on a quiet surface.
 - **D2 Room.** The web chat is its own room, one per trip. It is not a mirror of the
   trip's Telegram or WhatsApp group.
-- **D3 Addressing.** The composer has an "Ask companion" toggle that starts **on**. Off
+- **D3 Addressing.** The composer has an "Ask {name}" toggle that starts **on**. Off
   means the message is for the family only.
 - **D4 Organizer layer.** Pending plan changes with Approve, draft bookings from files with
   Approve, questions with no answer and the companion's status. No private notes from the
@@ -64,7 +64,7 @@ A trip's travellers reach the companion through Telegram or WhatsApp. The site's
   byte-for-byte as uploaded. What does not change: one member's coordinates are never posted into the room for the other
   members, and one member's location is never told to another (D9).
 
-- **D11 Bot behavior** (Dror, 2026-12-06): the room's "Ask companion" rule becomes a per-trip, three-way setting, because a room that
+- **D11 Bot behavior** (Dror, 2026-12-06): the room's "Ask {name}" rule becomes a per-trip, three-way setting, because a room that
   answers whenever the switch is on and never reads anything else does not fit every family. The setting is one value for the whole room.
   An organizer changes it from the chat's Preferences (the gear in the panel header); every member sees the current value, read only.
   - **`default`** (what the room has always done, and what every trip has until an organizer chooses otherwise): the switch starts ON.
@@ -84,6 +84,23 @@ A trip's travellers reach the companion through Telegram or WhatsApp. The site's
     it has three levels and no way to say "default" apart from "judge", and the site has no write path to the control plane.
   - **Voice** is the next section of the same Preferences list. Until it exists the panel shows a disabled "Voice" row, "coming soon"; with
     the `web_chat_dictation` switch on, that place holds the dictation settings.
+- **D12 The bot's name and grammatical gender in the chat's words** (Dror, 2026-12-09): the chat speaks of the bot by its name, and Hebrew is
+  inflected by the gender the organizer gave it, so the copy reads as it would from a person who knows who the bot is.
+  - **The name** is the one the page already shows as the bot's author name: the trip's `agent.name` (Hebrew) or `agent.name_en` (English),
+    then the status name. The switch is "Ask {name}" / "שאל את {name}" (the imperative, as Dror wrote it), and every other sentence that
+    spoke of "the companion" / "העוזר" uses the name where it can carry one. With **no** name the old generic words stay: "Ask the
+    companion", "שאל את הבוט", "הבוט" in Hebrew (never "העוזר": in the chat the bot is "הבוט"). The copy is derived in render from the
+    config, so a name that changes in the config changes every label on the next render; nothing holds a copy of it.
+  - **The gender** is `agent.gender` of the public config, which the site already serves (`shared/agent-schema.js` `projectAgent`: always
+    present, `male` | `female` | `neutral`). Hebrew verbs and adjectives about the bot take the feminine form for `female` only. `neutral`,
+    an unknown value, a value of another type and a missing one all take the masculine ("use masculine if defined, if not use male": Hebrew
+    has no neuter). A bot with no name is "הבוט", a masculine noun, so it is masculine whatever the gender says. An unknown value never
+    breaks the config's parsing.
+  - **Where the page's own voice is the subject** it is not inflected by the bot's gender: "בודקים את {name}…" (the app is checking), "ממתין
+    ל{name}…" (the message is waiting), and "שאל" (addressed to the member). The switch, not the bot, is "כבוי"/"פעיל" in the hints.
+  - **Judge**: "{Name} also sees messages sent with the switch off, and joins in when one is meant for them" (not "reads").
+  - **Hebrew wording fixed with it:** the section is "התנהגות הבוט" (it was "התנהגות העוזר") and a member's note reads "רק מארגנים יכולים
+    לשנות זאת." Hebrew here, the gender forms included, is flagged for a native review.
 
 ## Behaviour
 
@@ -95,7 +112,7 @@ A trip's travellers reach the companion through Telegram or WhatsApp. The site's
 - Opening the button shows the room: every member's messages, the companion's answers, in
   order, live. On a phone it is a sheet over the page; on desktop a panel docked at the
   trailing side, and the site stays usable beside it.
-- A member writes a message and may attach files. With "Ask companion" on, the companion
+- A member writes a message and may attach files. With "Ask {name}" on, the companion
   reads the message and its files and answers in the room. With it off, only the family
   sees it. The group rules that hold in a Telegram group also hold here: the assistant's
   name, a reply to it, and the conversation windows count as addressing. (That is the `default`
@@ -205,7 +222,7 @@ S6
 - AC-20 After a relay restart, pending rows are delivered once; nothing is lost or doubled.
 - AC-21 A row pending for more than ten minutes expires and is never delivered.
 - AC-22 In the `default` Bot behavior (D11, AC-44), which is every room that nobody has set:
-  a message with "Ask companion" off follows the same path as an unaddressed group
+  a message with "Ask {name}" off follows the same path as an unaddressed group
   message: not forwarded, held as overheard context. It never reaches the gate, so not even the
   assistant's name or the judge can admit it.
 - AC-23 The companion's `send`, `edit` and `typing` for the room's chat id reach the site;
@@ -334,7 +351,7 @@ S12 (D11: Bot behavior)
 - AC-46 The relay's poll page (`GET /internal/t/<trip>/chat/pending`) carries `bot_behavior` on every page, an empty one too, resolved;
   the relay applies it to the rows of the page it came with. The runtime gateway passes the page through unchanged, and there is no new
   secret and no new column on the control plane.
-- AC-47 `judge`: a message with "Ask companion" off, written after the room's loop began, is put to the group judge (`group-judge.ts`: the
+- AC-47 `judge`: a message with "Ask {name}" off, written after the room's loop began, is put to the group judge (`group-judge.ts`: the
   same model, confidence threshold, rate limit and fail-closed outcomes, and the trip's reply-capture opt-out). A YES is forwarded with the
   conversation mark; a NO or any fallback is held as overheard context and nothing else happens. The row stays `local` at the site: it is
   never acknowledged and never moved, and the companion's reply to it frees the room's one turn slot (AC-24a). With no judge model bound
@@ -345,12 +362,17 @@ S12 (D11: Bot behavior)
 - AC-49 A message with the switch off written before the room's loop began is context only in every mode (a restart re-reads the room, and
   a `local` row carries no state that says it was already judged); one that has waited two minutes in the queue is held as context and
   not judged. A message that is not forwarded is logged by its reason code only, never by its text or its author.
-- AC-50 The composer starts with "Ask companion" ON in `default` and OFF in `judge` and `quiet`; a member's own choice stays until the room's
+- AC-50 The composer starts with "Ask {name}" ON in `default` and OFF in `judge` and `quiet`; a member's own choice stays until the room's
   setting changes, which an open dock sees with the room's revision. The family-only line and the switch's hint say what off means in the
   current mode. A site that does not answer the route reads as `default`.
 - AC-51 The chat panel header has a Preferences gear (always, dictation or not). Its panel is a list of sections: "Bot behavior" (three
   options for an organizer, the current one as text for a member) and "Voice" (the dictation settings when `web_chat_dictation` is on,
   otherwise a disabled "Voice · coming soon" row). English and Hebrew; logical CSS properties only.
+- AC-52 (D12) The switch reads "Ask {name}" / "שאל את {name}" with the bot's configured name, and "Ask the companion" / "שאל את הבוט" with none;
+  a name or gender that changes in the config changes the labels with no reload of the dock. Hebrew about the bot is feminine for
+  `agent.gender` `female` only: `male`, `neutral`, an unknown value, a non-string and a missing one are masculine, and a config with such a
+  value still loads. The Bot behavior section is "התנהגות הבוט", the judge line says the bot "sees" (רואה) messages, and a member's note
+  reads "רק מארגנים יכולים לשנות זאת." (`trip-web/src/chat-bot-copy.test.tsx`.)
 
 ## Contracts
 
@@ -490,8 +512,9 @@ container: the same three code paths are present at the same lines (`session.py:
 
 ## Open questions
 
-**D11 (Bot behavior), for Dror:** (1) the Hebrew copy (the gear "העדפות", "התנהגות העוזר", the three option names and lines, "קול / בקרוב", the
-two family-only lines) is drafted, not reviewed by a native speaker; (2) a message the judge forwards stays `local` at the site, so the
+**D11 (Bot behavior), for Dror:** (1) the Hebrew copy (the gear "העדפות", "התנהגות הבוט", the three option names and lines, "קול / בקרוב", the
+two family-only lines, and the name and gender forms of D12: "שאל את {name}", מצטרף/מצטרפת, מחובר/מחוברת, לא ענה/לא ענתה, "כשקוראים לו/לה")
+is drafted, not reviewed by a native speaker; (2) a message the judge forwards stays `local` at the site, so the
 room shows no "the companion is writing" on it and the organizer strip's "no answer yet" never counts it: promoting such a row to
 `delivered`/`answered` would widen the relay's routes and is left for a decision; (3) the judge's YES turn carries the conversation mark but
 not the web room's own wording (`addressedMark(…, "web")` goes only on explicit turns), so the companion may answer it in Markdown;

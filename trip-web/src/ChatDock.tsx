@@ -27,6 +27,7 @@ import { useWorking } from "./chat-working";
 import { MAX_TEXT, useDictation, useVoiceLang } from "./voice";
 import { MicButton, voiceStatus } from "./voice-controls";
 import { SettingsButton, SettingsPanel } from "./chat-settings";
+import { askLabel, botWho, enName, heBot, heName, heTo, type BotWho } from "./chat-bot-copy";
 
 type Lang = "he" | "en";
 const copy = (lang: Lang, en: string, he: string) => (lang === "he" ? he : en);
@@ -38,6 +39,8 @@ export type ChatDockProps = {
   me?: string;
   participants?: ChatPerson[];
   companionName: string;
+  /** The bot as the chat speaks of it: its name (empty: none, so "the companion" / "הבוט") and its grammatical gender. Read fresh on every render. */
+  bot?: BotWho;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** `#/chat/m/<id>`: the message to scroll to once the dock is open and the message is loaded. */
@@ -86,16 +89,18 @@ function isDesktop(): boolean | null {
   return typeof window.matchMedia === "function" ? window.matchMedia("(min-width: 881px)").matches : null;
 }
 
-/** What a message sent with "Ask the companion" off is, by the room's Bot behavior (D11). The default's words are the ones it has always had. Hebrew: native review. */
-function offState(lang: Lang, behavior: BotBehavior): string {
-  if (behavior === "judge") return copy(lang, "Not asked of the companion · it may still join in", "לא נשלח לעוזר · הוא עשוי להצטרף");
-  if (behavior === "quiet") return copy(lang, "Family only · the companion answers only if you name it", "למשפחה בלבד · העוזר עונה רק אם פונים אליו בשם");
-  return copy(lang, "Family only · the companion does not answer", "למשפחה בלבד · העוזר לא עונה");
+/** What a message sent with the "Ask <bot>" switch off is, by the room's Bot behavior (D11). Hebrew: native review, gender forms included. */
+function offState(lang: Lang, behavior: BotBehavior, who: BotWho): string {
+  const en = enName(who);
+  if (behavior === "judge") return copy(lang, `Not asked of ${en} · may still join in`, `לא נשלח ${heTo(who)} · ${heBot(who, "הוא עשוי", "היא עשויה")} להצטרף`);
+  if (behavior === "quiet") return copy(lang, `Family only · ${en} answers only if called by name`, `למשפחה בלבד · ${heName(who)} עונה רק אם פונים ${heBot(who, "אליו", "אליה")} בשם`);
+  return copy(lang, `Family only · ${en} does not answer`, `למשפחה בלבד · ${heName(who)} לא עונה`);
 }
-function offHint(lang: Lang, behavior: BotBehavior): string {
-  if (behavior === "judge") return copy(lang, "Not asked: the companion reads it and may join in", "לא נשאל: העוזר קורא ועשוי להצטרף");
-  if (behavior === "quiet") return copy(lang, "Family only: the companion answers only if you name it", "למשפחה בלבד: העוזר עונה רק אם פונים אליו בשם");
-  return copy(lang, "Family only: the companion does not answer", "למשפחה בלבד: העוזר לא יענה");
+function offHint(lang: Lang, behavior: BotBehavior, who: BotWho): string {
+  const en = enName(who);
+  if (behavior === "judge") return copy(lang, `Not asked: ${en} sees it and may join in`, `לא נשאל: ${heName(who)} רואה ${heBot(who, "ועשוי", "ועשויה")} להצטרף`);
+  if (behavior === "quiet") return copy(lang, `Family only: ${en} answers only if called by name`, `למשפחה בלבד: ${heName(who)} עונה רק אם פונים ${heBot(who, "אליו", "אליה")} בשם`);
+  return copy(lang, `Family only: ${en} does not answer`, `למשפחה בלבד: ${heName(who)} ${heBot(who, "לא יענה", "לא תענה")}`);
 }
 
 function personName(person: ChatPerson | undefined, username: string, lang: Lang) {
@@ -134,7 +139,7 @@ type Shown =
   | { key: string; kind: "row"; row: ChatRow }
   | { key: string; kind: "outgoing"; entry: Outgoing };
 
-export default function ChatDock({ lang, me, participants = [], companionName, open, onOpenChange, focusSeq, onPresent, onOpenPlace, dictation: dictationSwitch }: ChatDockProps) {
+export default function ChatDock({ lang, me, participants = [], companionName, bot = botWho(undefined), open, onOpenChange, focusSeq, onPresent, onOpenPlace, dictation: dictationSwitch }: ChatDockProps) {
   const dictationOn = dictationSwitch === true; // off unless the literal true: a missing or odd value is off
   const room = useChatRoom({ enabled: true, me, tripKey: outboxTrip() });
   // The room's Bot behavior (D11): everyone reads it; only an organizer's control changes it (the site refuses anyone else as well).
@@ -506,15 +511,17 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
   const slow = outgoing.some((entry) => entry.status === "failed" && entry.why === "rate");
   const others = participants.slice(0, 3);
 
+  // Derived on every render from `bot`: the name or the gender changing in the trip's config changes this line with it.
+  const writing = copy(lang, `${enName(bot, true)} is writing…`, `${heName(bot)} ${heBot(bot, "כותב", "כותבת")}…`);
   const line = (row: ChatRow) => {
     if (row.author_kind !== "member" || row.author !== me) return null;
-    if (!row.addressed) return <span className="chat-state">{offState(lang, behavior)}</span>;
+    if (!row.addressed) return <span className="chat-state">{offState(lang, behavior, bot)}</span>;
     switch (row.relay_state) {
-      case "pending": return <span className="chat-state">{copy(lang, "Waiting for the companion…", "ממתין לעוזר…")}</span>;
+      case "pending": return <span className="chat-state">{copy(lang, `Waiting for ${enName(bot)}…`, `ממתין ${heTo(bot)}…`)}</span>;
       case "delivered": return <span className="chat-state">{checking
-        ? copy(lang, `${companionName || "The companion"} is checking…`, "העוזר בודק…")
-        : copy(lang, "The companion is writing…", "העוזר כותב…")}{working.dotsFor(row.seq) ? <WorkingDots /> : null}</span>;
-      case "expired": return <span className="chat-state">{copy(lang, "The companion did not get this message", "העוזר לא קיבל את ההודעה")}</span>;
+        ? copy(lang, `${enName(bot, true)} is checking…`, `${heName(bot)} ${heBot(bot, "בודק", "בודקת")}…`)
+        : writing}{working.dotsFor(row.seq) ? <WorkingDots /> : null}</span>;
+      case "expired": return <span className="chat-state">{copy(lang, `${enName(bot, true)} did not get this message`, `${heName(bot)} ${heBot(bot, "לא קיבל", "לא קיבלה")} את ההודעה`)}</span>;
       case "unanswered": return row.attachments.length
         ? <span className="chat-state">{copy(lang, "No answer yet · attach the files again to ask again", "עדיין אין תשובה · צרפו את הקבצים שוב כדי לשאול שוב")}</span>
         : resent.has(row.seq)
@@ -544,12 +551,12 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
             {placed ? (
               <>
                 <PlacedBlocks text={row.text} segments={placed.segments} tail={placed.tail} lang={lang} onOpen={(link) => openPlace(link, row)} />
-                <MessageFiles files={row.attachments} lang={lang} />
+                <MessageFiles files={row.attachments} lang={lang} bot={bot} />
               </>
             ) : (
               <>
                 {row.text ? <ChatText text={row.text} lang={lang} /> : null}
-                <MessageFiles files={row.attachments} lang={lang} />
+                <MessageFiles files={row.attachments} lang={lang} bot={bot} />
                 {row.blocks.length ? <ChatBlocks blocks={row.blocks} lang={lang} onOpen={(link) => openPlace(link, row)} /> : null}
               </>
             )}
@@ -584,7 +591,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
             {entry.jobs.length
               ? <PendingFiles lang={lang} queue={room.uploads} jobs={entry.jobs}
                 onRetry={(key) => room.uploads.retry(key)} onRemove={(key) => room.removeFile(entry.nonce, key)} />
-              : entry.files.length ? <MessageFiles lang={lang} files={entry.files.map((file) => ({ ...file, read: false }))} /> : null}
+              : entry.files.length ? <MessageFiles lang={lang} bot={bot} files={entry.files.map((file) => ({ ...file, read: false }))} /> : null}
             {stamp.time ? <span className="chat-time"><bdi dir="ltr">{stamp.time}</bdi></span> : null}
           </div>
         </div>
@@ -629,10 +636,10 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
                 {participants.length > others.length ? <span className="chat-av more" dir="ltr">+{participants.length - others.length}</span> : null}
               </span>
               <span className="chat-tools">
-                <LocationSwitch lang={lang} state={where} />
+                <LocationSwitch lang={lang} state={where} bot={bot} />
                 <button type="button" role="switch" aria-checked={ask} className={`chat-tool chat-ask${ask ? " is-on" : ""}`} onClick={() => setAsk(!ask)}
-                  aria-label={copy(lang, "Ask the companion", "לשאול את העוזר")}
-                  title={ask ? copy(lang, "The companion answers this message", "העוזר יענה להודעה") : offHint(lang, behavior)}>
+                  aria-label={askLabel(lang, bot)}
+                  title={ask ? copy(lang, `${enName(bot, true)} answers this message`, `${heName(bot)} ${heBot(bot, "יענה", "תענה")} להודעה`) : offHint(lang, behavior, bot)}>
                   <Sparkles size={16} aria-hidden="true" />
                 </button>
                 <SettingsButton lang={lang} open={settingsOpen} onToggle={toggleSettings} />
@@ -640,7 +647,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
               <button type="button" className="chat-x" aria-label={copy(lang, "Close chat", "סגירת הצ'אט")} onClick={close}><X size={18} aria-hidden="true" /></button>
             </header>
             {settingsOpen ? (
-              <SettingsPanel lang={lang}
+              <SettingsPanel lang={lang} botCopy={bot}
                 bot={{ behavior, canEdit: isOrganizer, saving: savingBehavior, failed: behaviorFailed, onChange: changeBehavior }}
                 voice={dictationOn ? {
                   silenceSec: dictation.silenceSec, onChangeSilence: dictation.chooseSilence,
@@ -663,14 +670,14 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
               {othersWorking ? (
                 <div className="chat-typing" role="status">
                   <span className="chat-av bot" aria-hidden="true">{initials(companionName || "?")}</span>
-                  <div className="chat-bubble"><WorkingDots /><span className="chat-sr">{copy(lang, `${companionName || "The companion"} is writing…`, "העוזר כותב…")}</span></div>
+                  <div className="chat-bubble"><WorkingDots /><span className="chat-sr">{writing}</span></div>
                 </div>
               ) : null}
             </div>
             {behind && !atBottom ? (
               <button type="button" className="chat-jump" onClick={toEnd}><ArrowDown size={14} aria-hidden="true" />{copy(lang, "New messages", "הודעות חדשות")}</button>
             ) : null}
-            <ChatOrganizerStrip lang={lang} nameOf={nameOf} companionName={companionName} />
+            <ChatOrganizerStrip lang={lang} nameOf={nameOf} bot={bot} />
             <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); submit(); }}>
               {room.lost ? (
                 <p className="chat-notice" role="status">
