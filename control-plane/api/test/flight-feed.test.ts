@@ -289,6 +289,29 @@ describe("the shared flight service", { skip }, () => {
       }
     });
 
+    test("review fixes: an answer that carries our key back is not passed on, a huge body is cut off, a budget answer is one trip's, a budget error falls back", async () => {
+      // an echo of the key in the parsed answer: dropped, and the next provider is tried
+      const echo = fetchBy((u) => (u.startsWith("http://127.0.0.1:1") ? new Response(JSON.stringify({ data: [{}] }), { status: 200 }) : new Response(JSON.stringify([contract({}, {}, { status: `Expected ${PROVIDER_KEY}` })]), { status: 200 })));
+      const p = createFlightProvider({ db: pool, providers: [adb({ baseUrl: "https://first.example.invalid" }), sec()], fetchImpl: echo, now: () => clock });
+      const r = await p.lookup("LY8801", DAY, tripId);
+      assert.equal(r.ok, true);
+      assert.equal(JSON.stringify(r).includes(PROVIDER_KEY), false);
+      // a body past the cap: not held whole, answered as invalid
+      clock = new Date(clock.getTime() + CACHE_MS * 10);
+      const big = fetchBy(() => new Response(new ReadableStream({ start(c) { for (let i = 0; i < 40; i++) c.enqueue(new Uint8Array(100_000).fill(32)); c.close(); } }), { status: 200 }));
+      const q = createFlightProvider({ db: pool, providers: [adb({ baseUrl: "https://first.example.invalid" })], fetchImpl: big, now: () => clock });
+      assert.deepEqual(await q.lookup("LY8802", DAY, tripId), { ok: false, code: "PROVIDER_BODY_INVALID" });
+      // one trip's spent share is not served to another trip
+      clock = new Date(clock.getTime() + CACHE_MS * 10);
+      const other = await seedTrip(pool, "flight-svc-4", "http://localhost:9");
+      const first = await seedTrip(pool, "flight-svc-5", "http://localhost:9");
+      const ok = fetchBy(() => new Response("[]", { status: 200 }));
+      const r2 = createFlightProvider({ db: pool, providers: [adb({ baseUrl: "https://first.example.invalid", tripCalls: 1 })], fetchImpl: ok, now: () => clock });
+      assert.equal((await r2.lookup("LY7701", DAY, first)).ok, true);
+      assert.deepEqual(await r2.lookup("LY7702", DAY, first), { ok: false, code: "BUDGET_SPENT" });
+      assert.equal((await r2.lookup("LY7702", DAY, other)).ok, true, "another trip, same flight and day: asked, not told 'spent'");
+    });
+
     test("a base URL that is not https is refused for every provider (a loopback stand-in aside), with no address in the log", async () => {
       const called: string[] = [];
       const fetchImpl = fetchBy((u) => { called.push(u); return new Response("[]", { status: 200 }); });

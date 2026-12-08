@@ -15,13 +15,13 @@ export interface FlightServiceSetup {
   reason: "no_key" | "no_web_profile" | "no_notifications" | null;
   /** The order providers are tried in: the first is the primary. */
   order: readonly ProviderId[];
-  providers: ReadonlyArray<{ id: ProviderId; configured: boolean; available: boolean; monthlyCalls: number; tripCalls: number }>;
+  providers: ReadonlyArray<{ id: ProviderId; configured: boolean; available: boolean; insecureBase?: boolean; monthlyCalls: number; tripCalls: number }>;
 }
 
 export interface ProviderReport {
   id: ProviderId;
-  /** `ready`: a key is set and this build can use it; `no_key`; `no_adapter`: a key is set but this build has no adapter for it. */
-  setup: "ready" | "no_key" | "no_adapter";
+  /** `ready`: a key is set and this build can use it; `no_key`; `no_adapter`: a key is set but this build has no adapter for it; `insecure_url`: its base URL is not https, so it is not used. */
+  setup: "ready" | "no_key" | "no_adapter" | "insecure_url";
   /** `accepted`: the provider's latest answer to a call was a success; `refused`: it refused the key and nothing has succeeded since; `unknown`: no call yet. */
   key: "accepted" | "refused" | "unknown";
   lastSuccessAt: string | null;
@@ -74,7 +74,7 @@ export async function flightServiceReport(db: pg.Pool, setup: FlightServiceSetup
     const tripCap = cfg?.tripCalls ?? 0;
     return {
       id,
-      setup: !cfg?.configured ? "no_key" : cfg.available ? "ready" : "no_adapter",
+      setup: !cfg?.configured ? "no_key" : !cfg.available ? "no_adapter" : cfg.insecureBase ? "insecure_url" : "ready",
       key: refused > success ? "refused" : success > 0 ? "accepted" : "unknown",
       lastSuccessAt: iso(row?.last_success_at),
       lastKeyRefusedAt: iso(row?.last_key_refused_at),

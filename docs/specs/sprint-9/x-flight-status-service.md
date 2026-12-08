@@ -68,9 +68,10 @@ every minute, per live trip with the switch on:
 - **The watch's `source` string stays `"flightaware"`** on stored observations (the web reads it as "a live observation"); renaming it
   is a web change and a rebuilt bundle, left for a later cleanup.
 
+## Verified against a real answer (2026-12-09)
+
+AeroDataBox through RapidAPI (`https://aerodatabox.p.rapidapi.com`, header `X-RapidAPI-Key`) answered 200 for `GET /flights/Number/LY1/<day>`; it also answers without `x-rapidapi-host`. The redacted answer is `control-plane/api/test/fixtures/aerodatabox-LY1-real-response.json` and `test/flight-provider-contract.test.ts` holds the mapper (and the trip site's `normalize`) to it: times are `YYYY-MM-DD HH:mmZ`, status `Arrived`, a terminal but no gate for that flight, `departure.revisedTime` the estimate. Still unverified: a gate or baggage value, a cancellation or a diversion in a real answer, and Aviationstack altogether (its adapter waits for one real response).
+
 ## Not verified, and owed
 
-The provider's response shape, auth header and the exact `utc` time format come from its OpenAPI document, not from a live call.
-One staging run with the real key must confirm them before the switch is turned on for a trip in use. A marketplace plan (RapidAPI,
-api.market) names its own auth header and base URL; set `AERODATABOX_AUTH_HEADER` and `AERODATABOX_API_BASE_URL` for it.
-Deployment (the key in the control plane's environment on the VM) is `kinerary-deploy`'s, not this repository's.
+Deployment (the keys in the control plane's environment on the VM) is `kinerary-deploy`'s, not this repository's. A marketplace plan other than RapidAPI (api.market) names its own auth header and base URL: set `AERODATABOX_AUTH_HEADER` and `AERODATABOX_API_BASE_URL` for it.

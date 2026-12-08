@@ -26,6 +26,24 @@ const TIMEOUT_MS = 8_000;
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_FLIGHTS = 10;
 
+/** The body as text, read in pieces and abandoned past the cap (a hostile 400 MB answer is never held whole). Null when too big or unreadable. */
+async function readCappedText(response: Response, maxBytes: number): Promise<string | null> {
+  if (!response.body) return null;
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) { await reader.cancel().catch(() => {}); return null; }
+      chunks.push(value);
+    }
+  } catch { return null; }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString("utf8");
+}
+
 export const PROVIDER_IDS = ["aerodatabox", "aviationstack"] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 
@@ -207,7 +225,7 @@ export async function budgetState(db: pg.Pool, now: Date, provider: ProviderId, 
 }
 
 /** Codes after which the NEXT provider is tried: the first one could not answer. An answer, even an empty one, is final. */
-const FALL_BACK = (code: string) => code === "BUDGET_SPENT" || code === "PROVIDER_KEY_REFUSED" || code === "PROVIDER_UNREACHABLE" || code === "PROVIDER_BODY_INVALID" || code.startsWith("PROVIDER_HTTP_");
+const FALL_BACK = (code: string) => code === "BUDGET_SPENT" || code === "BUDGET_UNAVAILABLE" || code === "PROVIDER_KEY_REFUSED" || code === "PROVIDER_UNREACHABLE" || code === "PROVIDER_BODY_INVALID" || code.startsWith("PROVIDER_HTTP_");
 
 export function createFlightProvider(deps: FlightProviderDeps): FlightProvider {
   const fetchImpl = deps.fetchImpl ?? fetch;
@@ -229,7 +247,14 @@ export function createFlightProvider(deps: FlightProviderDeps): FlightProvider {
   async function callOne(p: ProviderConfig, identifier: string, dateFrom: string, tripId: string): Promise<LookupResult> {
     const id = p.adapter.id;
     if (now().getTime() < (pausedUntil.get(id) ?? 0)) return { ok: false, code: "PROVIDER_KEY_REFUSED" };
-    if (!(await takeBudget(deps.db, now(), id, p.monthlyCalls, tripId, p.tripCalls))) {
+    const takenAt = now(); // a refund goes to the month the call was counted in, even when the answer comes after midnight
+    let taken = false;
+    try { taken = await takeBudget(deps.db, takenAt, id, p.monthlyCalls, tripId, p.tripCalls); } catch {
+      // The count could not be read or written: no call is made, and the next provider is tried. Only a code is kept (the driver's message names a table and a value).
+      log(structuredLog("error", "flight_provider.budget_unavailable", { provider: id, safe_error_code: "BUDGET_UNAVAILABLE" }));
+      return { ok: false, code: "BUDGET_UNAVAILABLE" };
+    }
+    if (!taken) {
       const state = await budgetState(deps.db, now(), id, p.monthlyCalls, p.tripCalls, tripId);
       const level = `${now().toISOString().slice(0, 7)}:${state.spent >= p.monthlyCalls ? "month" : "trip"}`;
       if (warned.get(id) !== level) {
@@ -245,14 +270,14 @@ export function createFlightProvider(deps: FlightProviderDeps): FlightProvider {
       response = await fetchImpl(req.url, { headers: req.headers, redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS) });
     } catch {
       // Whatever the error says (it may quote the address, and the address may hold the key) is dropped: only a code goes on.
-      await refundBudget(deps.db, now(), id, tripId).catch(() => {});
+      await refundBudget(deps.db, takenAt, id, tripId).catch(() => {});
       await noteStatus(deps.db, now(), id, "failure", "PROVIDER_UNREACHABLE");
       return { ok: false, code: "PROVIDER_UNREACHABLE" };
     }
     if (response.status === 401 || response.status === 403) {
       // A wrong key or header: nothing was served, so nothing is charged, and the provider is left alone for a while.
       await response.body?.cancel().catch(() => {});
-      await refundBudget(deps.db, now(), id, tripId).catch(() => {});
+      await refundBudget(deps.db, takenAt, id, tripId).catch(() => {});
       pausedUntil.set(id, now().getTime() + KEY_REFUSED_PAUSE_MS);
       await noteStatus(deps.db, now(), id, "refused", `PROVIDER_HTTP_${response.status}`);
       log(structuredLog("error", "flight_provider.key_refused", { provider: id, safe_error_code: `PROVIDER_HTTP_${response.status}`, effect: `no lookup through ${id} for 30 minutes; check its key and its settings` }));
@@ -267,9 +292,11 @@ export function createFlightProvider(deps: FlightProviderDeps): FlightProvider {
     }
     let flights: FeedFlight[] | null = null;
     try {
-      const text = await response.text();
-      if (text.length <= MAX_BODY_BYTES) flights = p.adapter.parse(JSON.parse(text));
+      const text = await readCappedText(response, MAX_BODY_BYTES);
+      if (text !== null) flights = p.adapter.parse(JSON.parse(text));
     } catch { flights = null; }
+    // An answer that carries our own key back (a provider or a proxy echoing a request) is not passed on to any trip site.
+    if (flights && p.apiKey.length >= 4 && JSON.stringify(flights).includes(p.apiKey)) flights = null;
     if (!flights) { await noteStatus(deps.db, now(), id, "failure", "PROVIDER_BODY_INVALID"); return { ok: false, code: "PROVIDER_BODY_INVALID" }; }
     await noteStatus(deps.db, now(), id, "success", null);
     return { ok: true, flights };
@@ -294,7 +321,8 @@ export function createFlightProvider(deps: FlightProviderDeps): FlightProvider {
       const running = inflight.get(key);
       if (running) return running;
       const p = call(identifier, dateFrom, tripId).catch((): LookupResult => ({ ok: false, code: "PROVIDER_ERROR" })).then((result) => {
-        cache.set(key, { at: now().getTime(), result });
+        // A budget answer is one trip's (or this moment's), never every trip's: only an answer from a provider is kept.
+        if (result.ok || !(result.code === "BUDGET_SPENT" || result.code === "BUDGET_UNAVAILABLE")) cache.set(key, { at: now().getTime(), result });
         if (cache.size > 500) for (const k of cache.keys()) { cache.delete(k); if (cache.size <= 250) break; }
         return result;
       }).finally(() => inflight.delete(key));

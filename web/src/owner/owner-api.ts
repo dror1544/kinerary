@@ -66,7 +66,7 @@ export interface OwnerUsageReport {
 export type OwnerFlightProviderId = "aerodatabox" | "aviationstack";
 export interface OwnerFlightProvider {
   id: OwnerFlightProviderId;
-  setup: "ready" | "no_key" | "no_adapter";
+  setup: "ready" | "no_key" | "no_adapter" | "insecure_url";
   key: "accepted" | "refused" | "unknown";
   lastSuccessAt: string | null; lastKeyRefusedAt: string | null; lastFailureAt: string | null; lastFailureCode: string | null;
   used: number; cap: number; remaining: number; nearlySpent: boolean; spent: boolean; tripCap: number;

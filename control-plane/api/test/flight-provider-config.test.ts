@@ -8,7 +8,7 @@ describe("flight provider settings", () => {
     const s = flightProviderSettings({});
     assert.deepEqual(s.providers, []);
     assert.deepEqual(s.order, ["aerodatabox", "aviationstack"]);
-    assert.deepEqual(s.summary.map((p) => [p.id, p.configured, p.available]), [["aerodatabox", false, true], ["aviationstack", false, false]]);
+    assert.deepEqual(s.summary.map((p) => [p.id, p.configured, p.available, p.insecureBase]), [["aerodatabox", false, true, false], ["aviationstack", false, false, false]]);
   });
 
   test("an AeroDataBox key starts it with its own defaults; the older FLIGHT_PROVIDER_* names still mean it", () => {
@@ -28,6 +28,15 @@ describe("flight provider settings", () => {
     }
   });
 
+  test("a budget larger than a database integer holds is the default; an insecure base URL is listed and not started", () => {
+    const big = flightProviderSettings({ AERODATABOX_API_KEY: "k", AERODATABOX_MONTHLY_CALLS: "1e19", AERODATABOX_TRIP_CALLS: "3000000000", FLIGHT_PROVIDER_MONTHLY_CALLS: "99999999999" });
+    assert.deepEqual([big.providers[0]!.monthlyCalls, big.providers[0]!.tripCalls], [180, 45]);
+    const insecure = flightProviderSettings({ AERODATABOX_API_KEY: "k", AERODATABOX_API_BASE_URL: "http://api.aerodatabox.example" });
+    assert.deepEqual(insecure.providers, []);
+    assert.equal(insecure.summary.find((p) => p.id === "aerodatabox")!.insecureBase, true);
+    assert.equal(flightProviderSettings({ AERODATABOX_API_KEY: "k", AERODATABOX_API_BASE_URL: "https://aerodatabox.p.rapidapi.com" }).providers.length, 1);
+  });
+
   test("the order is a list of provider ids: named ones first, the rest after; anything else is ignored and counted", () => {
     assert.deepEqual(flightProviderSettings({ FLIGHT_PROVIDER_ORDER: "aviationstack, aerodatabox" }).order, ["aviationstack", "aerodatabox"]);
     assert.deepEqual(flightProviderSettings({ FLIGHT_PROVIDER_ORDER: "aviationstack" }).order, ["aviationstack", "aerodatabox"]);
@@ -39,6 +48,6 @@ describe("flight provider settings", () => {
   test("a key for a provider this build has no adapter for is listed, not started", () => {
     const s = flightProviderSettings({ AVIATIONSTACK_API_KEY: "k" });
     assert.deepEqual(s.providers, []);
-    assert.deepEqual(s.summary.find((p) => p.id === "aviationstack"), { id: "aviationstack", configured: true, available: false, monthlyCalls: 90, tripCalls: 22 });
+    assert.deepEqual(s.summary.find((p) => p.id === "aviationstack"), { id: "aviationstack", configured: true, available: false, insecureBase: false, monthlyCalls: 90, tripCalls: 22 });
   });
 });

@@ -1,4 +1,4 @@
-import { ADAPTERS, AVIATIONSTACK_DEFAULT_MONTHLY_CALLS, AVIATIONSTACK_DEFAULT_TRIP_CALLS, DEFAULT_MONTHLY_CALLS, DEFAULT_TRIP_CALLS, PROVIDER_IDS, type ProviderConfig, type ProviderId } from "./flight-provider.js";
+import { ADAPTERS, secureBaseUrl, AVIATIONSTACK_DEFAULT_MONTHLY_CALLS, AVIATIONSTACK_DEFAULT_TRIP_CALLS, DEFAULT_MONTHLY_CALLS, DEFAULT_TRIP_CALLS, PROVIDER_IDS, type ProviderConfig, type ProviderId } from "./flight-provider.js";
 
 /**
  * What the API process reads from its environment for the shared flight status service (docs/specs/sprint-9/x-flight-status-service.md, S-11).
@@ -16,6 +16,8 @@ export interface ProviderSummary {
   configured: boolean;
   /** An adapter for it exists in this build (a provider with a key but no adapter is not started). */
   available: boolean;
+  /** Its base URL is not https (loopback aside): it is not started, because the key would travel in clear text. */
+  insecureBase: boolean;
   monthlyCalls: number;
   tripCalls: number;
 }
@@ -30,9 +32,11 @@ export interface FlightProviderSettings {
   unknownInOrder: number;
 }
 
+/** A budget is a positive whole number a database integer can hold; anything else (or larger) is the default. */
+const MAX_BUDGET = 1_000_000;
 const whole = (value: string | undefined, fallback: number): number => {
   const n = Number(value);
-  return value !== undefined && value !== "" && Number.isInteger(n) && n > 0 ? n : fallback;
+  return value !== undefined && value !== "" && Number.isInteger(n) && n > 0 && n <= MAX_BUDGET ? n : fallback;
 };
 
 export function flightProviderSettings(env: NodeJS.ProcessEnv): FlightProviderSettings {
@@ -49,8 +53,9 @@ export function flightProviderSettings(env: NodeJS.ProcessEnv): FlightProviderSe
     const s = settingsOf(id);
     const key = keyOf[id] ?? "";
     const adapter = ADAPTERS[id];
-    summary.push({ id, configured: key !== "", available: Boolean(adapter), monthlyCalls: s.monthlyCalls, tripCalls: s.tripCalls });
-    if (key && adapter) providers.push({ adapter, apiKey: key, baseUrl: s.baseUrl, authHeader: s.authHeader, monthlyCalls: s.monthlyCalls, tripCalls: s.tripCalls });
+    const insecureBase = Boolean(adapter) && !secureBaseUrl((s.baseUrl || adapter!.defaultBaseUrl).replace(/\/$/, ""));
+    summary.push({ id, configured: key !== "", available: Boolean(adapter), insecureBase, monthlyCalls: s.monthlyCalls, tripCalls: s.tripCalls });
+    if (key && adapter && !insecureBase) providers.push({ adapter, apiKey: key, baseUrl: s.baseUrl, authHeader: s.authHeader, monthlyCalls: s.monthlyCalls, tripCalls: s.tripCalls });
   }
   return { providers, summary, order, unknownInOrder: wanted.length - named.length };
 }

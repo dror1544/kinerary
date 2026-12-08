@@ -506,6 +506,7 @@ if (outboxNotification && outboxBotToken) {
     // still work and the rest say "no provider" to their organizer.
     if (flightSettings.unknownInOrder > 0) process.stderr.write(`${structuredLog("warn", "flight_feed.order_ignored", { count: flightSettings.unknownInOrder, hint: "FLIGHT_PROVIDER_ORDER names only aerodatabox and aviationstack" })}\n`);
     for (const p of flightSettings.summary) {
+      if (p.configured && p.available && p.insecureBase) process.stderr.write(`${structuredLog("error", "flight_feed.insecure_base_url", { provider: p.id, effect: "not used: its base URL is not https, and a key would travel in clear text" })}\n`);
       if (p.configured && !p.available) process.stderr.write(`${structuredLog("warn", "flight_feed.provider_unavailable", { provider: p.id, effect: "a key is set but this build has no adapter for it: it is not used" })}\n`);
     }
     if (flightSettings.providers.length > 0) {

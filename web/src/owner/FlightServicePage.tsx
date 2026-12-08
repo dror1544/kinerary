@@ -55,7 +55,7 @@ function ProviderBlock({ provider, month }: { provider: OwnerFlightProvider; mon
       {provider.key === "refused" ? <div className="notice" role="alert">{name} refused the key{lastFailure ? `: ${lastFailure}` : ""}. Lookups through it are paused until it is fixed.</div> : null}
       <table aria-label={`${name} service`}>
         <tbody>
-          <tr><th scope="row">Setup</th><td>{provider.setup === "ready" ? "Key set" : provider.setup === "no_adapter" ? "A key is set, but this version cannot use it yet" : "No key set"}</td></tr>
+          <tr><th scope="row">Setup</th><td>{provider.setup === "ready" ? "Key set" : provider.setup === "no_adapter" ? "A key is set, but this version cannot use it yet" : provider.setup === "insecure_url" ? "A key is set, but its address is not https, so it is not used" : "No key set"}</td></tr>
           {used ? (
             <>
               <tr><th scope="row">Provider key</th><td>{provider.key === "accepted" ? "Accepted" : provider.key === "refused" ? "Refused" : "Not used yet"}</td></tr>
