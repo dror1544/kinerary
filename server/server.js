@@ -729,14 +729,20 @@ for (const u of SEED_USERS) {
     console.error(`Skipped telegram_id sync for ${u.username}: ${e.message}`);
   }
 }
-// The claimed id is kept in the config the same way, so a restart does not undo a claim.
-for (const u of SEED_USERS) {
-  try {
-    db.prepare('UPDATE users SET telegram_claim_id = ? WHERE username = ?').run(u.telegram_claim_id, u.username);
-  } catch (e) {
-    console.error(`Skipped telegram_claim_id sync for ${u.username}: ${e.message}`);
+// The claimed id is kept in the config the same way, so a restart does not undo a claim. It runs here for a database that already has
+// its users, AND again from initData() right after the first seed: on a fresh data directory the table is empty at this point, so this
+// run updates nothing and the claim would only appear at the second boot (boundary review 2026-12-06, F2). The seed INSERTs do not
+// name the column, so the seed is where the claim has to be loaded. A claim two participants both hold keeps the first and logs.
+function syncTelegramClaims() {
+  for (const u of SEED_USERS) {
+    try {
+      db.prepare('UPDATE users SET telegram_claim_id = ? WHERE username = ?').run(u.telegram_claim_id, u.username);
+    } catch (e) {
+      console.error(`Skipped telegram_claim_id sync for ${u.username}: ${e.message}`);
+    }
   }
 }
+syncTelegramClaims();
 
 // Inserts one brand-new participant's row — used by POST /api/agent/participants
 // to add someone to an already-running trip without a restart. Deliberately
@@ -847,6 +853,7 @@ async function initData() {
       });
       tx();
     }
+    syncTelegramClaims(); // the rows only exist now (see the sync above)
     console.log('Users ready.');
   }
 
@@ -3093,6 +3100,9 @@ function photoFileAccess(req, res, next) {
 // were filtered may still carry these names; they are never sent with a
 // renderable type.
 const ACTIVE_CONTENT_EXTENSIONS = new Set(['.html', '.htm', '.xhtml', '.svg', '.xml', '.js', '.mjs']);
+// What the public share page may be sent: the upload allow-list (PHOTO_EXTENSIONS, the one source) plus .avif, which the gate below
+// already types although no upload writes it.
+const PUBLIC_PICTURE_EXTENSIONS = new Set([...PHOTO_EXTENSIONS, '.avif']);
 
 // The stored file for a bare name, or null: never trusted as a path, and the resolved file must still sit inside UPLOADS_DIR after symlinks.
 function resolveUploadedPhoto(name) {
@@ -3130,8 +3140,10 @@ async function sendStoredPhotoNow(res, { name, filePath, owner, viewer, audience
   if (audience === 'public') headers['Cache-Control'] = 'public, max-age=300';
   const active = ACTIVE_CONTENT_EXTENSIONS.has(path.extname(name).toLowerCase());
   if (active) headers['Content-Type'] = 'application/octet-stream';
-  // An active type (svg, html) is never a photo and never goes to the public, whatever its owner shares.
-  if (active && audience === 'public') return res.status(404).json({ error: 'not_found' });
+  // The public is sent a stored file only when its name is a picture type the site accepts (an allow-list: a deny-list of active types
+  // let .xht, .shtml and .svgz through, review 2026-12-06 F1). Anything else, an active type or no extension at all, is a 404,
+  // whatever its owner shares. Members are not affected.
+  if (audience === 'public' && !PUBLIC_PICTURE_EXTENSIONS.has(path.extname(name).toLowerCase())) return res.status(404).json({ error: 'not_found' });
   if (photoGate.decide({ owner, viewer, audience }) === 'original') return res.sendFile(filePath, { headers, cacheControl: false });
   const stored = fs.readFileSync(filePath);
   // A file no row names that is not a picture by its own bytes (a leftover of the days before uploads were filtered) has no position to

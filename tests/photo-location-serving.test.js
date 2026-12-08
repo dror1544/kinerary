@@ -464,6 +464,34 @@ describe('the public share picture judges the same owner as every other route (b
       assert.equal((await t.publicImage(sent)).image.status, 404);
     });
   });
+
+  // Review 2026-12-06, F1: the public gets a stored file only when its name is a picture type the site accepts; a deny-list of
+  // active types missed .xht, .shtml and .svgz (renderable types, sandboxed). Legacy rows only: no write path makes these names.
+  test('only a picture type is ever sent to the public: legacy names (.xht .shtml .svgz .html .svg .xml .php, none) are a 404, a sharing member\'s own route is unchanged, and every accepted picture type is still served', async () => {
+    await withServer(ON, async (t) => {
+      const bytes = await FORMATS.jpeg.make(point());
+      const sent = await t.sendPhoto('eve', bytes, FORMATS.jpeg);
+      const d = t.db();
+      const setName = (name) => { d.prepare('UPDATE photos SET filename = ? WHERE id = ?').run(name, sent.album.id); };
+      try {
+        for (const name of ['legacy-eve.xht', 'legacy-eve.shtml', 'legacy-eve.svgz', 'legacy-eve.html', 'legacy-eve.svg', 'legacy-eve.xml', 'legacy-eve.php', 'legacy-eve', 'legacy-eve.SVGZ']) {
+          writeFileSync(join(t.dataDir, 'uploads', name), '<html><body><script>1</script></body></html>');
+          setName(name);
+          assert.equal((await t.publicImage(sent)).image.status, 404, `public, ${name}`);
+        }
+        // A member (the album route) is served as before: nothing about this rule is for them.
+        writeFileSync(join(t.dataDir, 'uploads', 'legacy-eve.xht'), '<html/>');
+        setName('legacy-eve.xht');
+        assert.equal((await t.raw(t.as('bob'), '/api/photos/file/legacy-eve.xht')).status, 200, 'another member, album route, unchanged');
+        // Every picture type the site accepts is still sent to the public.
+        for (const ext of ['.jpg', '.jpeg', '.JPG', '.png', '.gif', '.webp', '.heic', '.heif', '.avif']) {
+          writeFileSync(join(t.dataDir, 'uploads', `legacy-eve${ext}`), bytes);
+          setName(`legacy-eve${ext}`);
+          assert.equal((await t.publicImage(sent)).image.status, 200, `public, ${ext}`);
+        }
+      } finally { d.close(); }
+    });
+  });
 });
 
 describe('a later choice reaches the photos the companion saved FOR a member (the row is the agent\'s)', () => {
