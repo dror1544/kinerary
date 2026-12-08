@@ -108,13 +108,24 @@ export function fromAeroDataBox(raw: unknown): FeedFlight {
 }
 
 /**
- * Does `text` carry our key, or a piece of it? A provider (or a proxy) that echoes a request may do so through a field the mapper cuts to a length, which
- * can leave only a fragment of the key; so any 8-character run of the key counts, and so does the name of the query parameter that holds it.
+ * Does `text` carry our key, or a piece of it? A provider (or a proxy) that echoes a request may change its case, percent-encode it, space it out or
+ * cut it to a field's length, so both sides are folded (percent-decoded where possible, lower-cased, everything but letters and digits dropped) and any
+ * 6-character run of the key counts, as does the name of the query parameter that holds it. A run of 6 keeps a false match on an ordinary word rare
+ * (a hex key: about 3 in 10,000 lookups at most), and a wrongly dropped answer only means the next provider is asked.
  */
 export function echoesKey(text: string, key: string): boolean {
-  if (/access_key|api[_-]?key/i.test(text)) return true;
-  if (key.length < 8) return key.length >= 4 && text.includes(key);
-  for (let i = 0; i + 8 <= key.length; i++) if (text.includes(key.slice(i, i + 8))) return true;
+  const fold = (v: string) => {
+    let decoded = v;
+    try { decoded = decodeURIComponent(v); } catch { /* keep the raw text */ }
+    return `${v}\n${decoded}`.toLowerCase().replace(/[^a-z0-9\n]/g, "");
+  };
+  const haystack = fold(text);
+  if (/accesskey|apikey/.test(haystack)) return true;
+  const needle = fold(key).replace(/\n/g, "");
+  if (needle.length === 0) return false;
+  const run = Math.min(6, needle.length);
+  if (needle.length < 4) return false;
+  for (let i = 0; i + run <= needle.length; i++) if (haystack.includes(needle.slice(i, i + run))) return true;
   return false;
 }
 
@@ -152,17 +163,23 @@ export const aeroDataBoxAdapter: ProviderAdapter = {
 export function zonedToUtc(wall: string, timeZone: string): string | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(wall);
   if (!m || !/^[A-Za-z0-9_+/-]{1,64}$/.test(timeZone)) return null;
-  const asUtc = Date.UTC(+m[1]!, +m[2]! - 1, +m[3]!, +m[4]!, +m[5]!, +(m[6] ?? 0));
-  if (!Number.isFinite(asUtc)) return null;
+  const [y, mo, d, h, mi, se] = [+m[1]!, +m[2]!, +m[3]!, +m[4]!, +m[5]!, +(m[6] ?? 0)];
+  // A real calendar time only: no month 13, no 30 February, no 25:00, no year 0-99 (which Date.UTC would move to 19xx).
+  if (y < 1900 || mo < 1 || mo > 12 || d < 1 || h > 23 || mi > 59 || se > 59) return null;
+  const asUtc = Date.UTC(y, mo - 1, d, h, mi, se);
+  const check = new Date(asUtc);
+  if (!Number.isFinite(asUtc) || check.getUTCDate() !== d || check.getUTCMonth() !== mo - 1) return null;
   try {
     const fmt = new Intl.DateTimeFormat("en-US", { timeZone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    const offsetAt = (ms: number): number => {
+    const wallAt = (ms: number): number => {
       const parts = Object.fromEntries(fmt.formatToParts(new Date(ms)).map((p) => [p.type, p.value]));
-      return Date.UTC(+parts.year!, +parts.month! - 1, +parts.day!, +parts.hour!, +parts.minute!, +parts.second!) - ms;
+      return Date.UTC(+parts.year!, +parts.month! - 1, +parts.day!, +parts.hour!, +parts.minute!, +parts.second!);
     };
-    let utc = asUtc - offsetAt(asUtc);
-    utc = asUtc - offsetAt(utc);
-    return new Date(utc).toISOString();
+    // The zone's offsets a day either side bracket any daylight-saving change; an instant is right only if the zone's own clock then reads exactly `wall`.
+    // Never present: the wall clock fell in a spring-forward gap (null, never a guess). Present twice: the autumn repeat, and the EARLIER instant is taken, always.
+    const offsets = new Set([wallAt(asUtc - 86_400_000) - (asUtc - 86_400_000), wallAt(asUtc + 86_400_000) - (asUtc + 86_400_000), wallAt(asUtc) - asUtc]);
+    const matches = [...offsets].map((o) => asUtc - o).filter((utc) => wallAt(utc) === asUtc).sort((a, b) => a - b);
+    return matches.length ? new Date(matches[0]!).toISOString() : null;
   } catch { return null; }
 }
 

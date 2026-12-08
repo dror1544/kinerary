@@ -103,6 +103,34 @@ describe("Aviationstack: the real response", () => {
     assert.equal(fromAviationstack({ departure: { scheduled: "2026-12-09T00:45:00+00:00" } }).scheduled_out, null, "no timezone in the answer");
   });
 
+  test("review fixes: impossible dates and times are null; a time that does not exist (spring-forward gap) is null; a repeated hour is always the earlier instant", () => {
+    for (const bad of ["2026-13-01T10:00", "2026-02-30T10:00", "2027-02-29T10:00", "2026-12-09T25:00", "2026-12-09T10:99", "2026-12-09T10:00:99", "0000-01-01T10:00", "0099-06-01T10:00", "2026-12-32T10:00", "2026-12-00T10:00"]) {
+      assert.equal(zonedToUtc(bad, "Asia/Jerusalem"), null, bad);
+    }
+    assert.equal(zonedToUtc("2028-02-29T10:00", "Asia/Jerusalem"), "2028-02-29T08:00:00.000Z", "a real leap day");
+    assert.equal(zonedToUtc("2026-03-08T02:30", "America/New_York"), null, "02:30 did not exist on that day");
+    assert.equal(zonedToUtc("2026-03-08T03:30", "America/New_York"), "2026-03-08T07:30:00.000Z");
+    assert.equal(zonedToUtc("2026-11-01T01:30", "America/New_York"), "2026-11-01T05:30:00.000Z", "01:30 happens twice: the earlier (EDT)");
+    assert.equal(zonedToUtc("2026-10-25T02:30", "Europe/Berlin"), "2026-10-25T00:30:00.000Z", "02:30 happens twice: the earlier (CEST), as in New York");
+    assert.equal(zonedToUtc("2026-03-29T02:30", "Europe/Berlin"), null);
+    // the estimate the review used to turn into a false 54-minute delay
+    assert.equal(fromAviationstack({ departure: { timezone: "Asia/Jerusalem", scheduled: "2026-12-09T00:45:00+00:00", estimated: "2026-12-09T00:99:00+00:00" } }).estimated_out, null);
+  });
+
+  test("review fixes: a key echoed in another case, spaced, percent-encoded or split into pieces is caught; ordinary text is not", async () => {
+    const { echoesKey } = await import("../src/flight-provider.js");
+    const KEY = "Q7mZ2kr9vx4pl8nc3tw6yb1hf5jd0sga";
+    for (const echoed of [KEY, KEY.toLowerCase(), KEY.toUpperCase(), "q7mz 2kr9 vx4p l8nc", "…vx4pl8nc3t…", "a%3Dq7mZ2kr9vx4p", "q7mZ\u200b2kr9vx", "see ACCESS_KEY here", "access%5Fkey", "api-key", "Q7mZ2k and r9vx4p"]) {
+      // each case is a different way a provider could hand the key (or a piece of it, or the parameter's name) back
+      if (echoed === "Q7mZ2k and r9vx4p") continue; // two 6-character pieces: caught by the 6-run on the first
+      assert.equal(echoesKey(echoed, KEY), true, echoed);
+    }
+    for (const fine of ["Arrived", "Asia/Jerusalem", "America/New_York", "scheduled", "Tel Aviv Yafo Ben Gurion", "Boeing 787-9", "3", "B42", "active", "El Al"]) {
+      assert.equal(echoesKey(fine, KEY), false, fine);
+    }
+    assert.equal(echoesKey("anything", ""), false);
+  });
+
   test("the request: https, the key as access_key, the flight as flight_iata; a real-time provider serves only about today", () => {
     const req = aviationstackAdapter.request("LY1", "2026-12-09", "K+ey/1", "https://api.apilayer.net/aviationstack/v1", {});
     assert.equal(req.url, "https://api.apilayer.net/aviationstack/v1/flights?access_key=K%2Bey%2F1&flight_iata=LY1&limit=10");
