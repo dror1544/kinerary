@@ -1,0 +1,162 @@
+{
+  "pagination": {
+    "limit": 3,
+    "offset": 0,
+    "count": 3,
+    "total": 9
+  },
+  "data": [
+    {
+      "flight_date": "2026-12-09",
+      "flight_status": "active",
+      "departure": {
+        "airport": "Ben Gurion International",
+        "timezone": "Asia/Jerusalem",
+        "iata": "TLV",
+        "icao": "LLBG",
+        "terminal": "3",
+        "gate": null,
+        "delay": 10,
+        "scheduled": "2026-12-09T00:45:00+00:00",
+        "estimated": "2026-12-09T00:45:00+00:00",
+        "actual": null,
+        "estimated_runway": "2026-12-09T00:55:00+00:00",
+        "actual_runway": null
+      },
+      "arrival": {
+        "airport": "John F Kennedy International",
+        "timezone": "America/New_York",
+        "iata": "JFK",
+        "icao": "KJFK",
+        "terminal": "4",
+        "gate": null,
+        "baggage": null,
+        "scheduled": "2026-12-09T05:45:00+00:00",
+        "delay": null,
+        "estimated": null,
+        "actual": null,
+        "estimated_runway": null,
+        "actual_runway": null
+      },
+      "airline": {
+        "name": "El Al",
+        "iata": "LY",
+        "icao": "ELY"
+      },
+      "flight": {
+        "number": "1",
+        "iata": "LY1",
+        "icao": "ELY1",
+        "codeshared": null
+      },
+      "aircraft": null,
+      "live": null
+    },
+    {
+      "flight_date": "2026-12-09",
+      "flight_status": "active",
+      "departure": {
+        "airport": "Ben Gurion International",
+        "timezone": "Asia/Jerusalem",
+        "iata": "TLV",
+        "icao": "LLBG",
+        "terminal": "3",
+        "gate": null,
+        "delay": 10,
+        "scheduled": "2026-12-09T00:45:00+00:00",
+        "estimated": "2026-12-09T00:45:00+00:00",
+        "actual": null,
+        "estimated_runway": "2026-12-09T00:55:00+00:00",
+        "actual_runway": null
+      },
+      "arrival": {
+        "airport": "John F Kennedy International",
+        "timezone": "America/New_York",
+        "iata": "JFK",
+        "icao": "KJFK",
+        "terminal": "4",
+        "gate": null,
+        "baggage": null,
+        "scheduled": "2026-12-09T05:45:00+00:00",
+        "delay": null,
+        "estimated": null,
+        "actual": null,
+        "estimated_runway": null,
+        "actual_runway": null
+      },
+      "airline": {
+        "name": "Delta Air Lines",
+        "iata": "DL",
+        "icao": "DAL"
+      },
+      "flight": {
+        "number": "7424",
+        "iata": "DL7424",
+        "icao": "DAL7424",
+        "codeshared": {
+          "airline_name": "el al",
+          "airline_iata": "ly",
+          "airline_icao": "ely",
+          "flight_number": "1",
+          "flight_iata": "ly1",
+          "flight_icao": "ely1"
+        }
+      },
+      "aircraft": null,
+      "live": null
+    },
+    {
+      "flight_date": "2026-12-09",
+      "flight_status": "active",
+      "departure": {
+        "airport": "Ben Gurion International",
+        "timezone": "Asia/Jerusalem",
+        "iata": "TLV",
+        "icao": "LLBG",
+        "terminal": "3",
+        "gate": null,
+        "delay": 10,
+        "scheduled": "2026-12-09T00:45:00+00:00",
+        "estimated": "2026-12-09T00:45:00+00:00",
+        "actual": null,
+        "estimated_runway": "2026-12-09T00:55:00+00:00",
+        "actual_runway": null
+      },
+      "arrival": {
+        "airport": "John F Kennedy International",
+        "timezone": "America/New_York",
+        "iata": "JFK",
+        "icao": "KJFK",
+        "terminal": "4",
+        "gate": null,
+        "baggage": null,
+        "scheduled": "2026-12-09T05:45:00+00:00",
+        "delay": null,
+        "estimated": null,
+        "actual": null,
+        "estimated_runway": null,
+        "actual_runway": null
+      },
+      "airline": {
+        "name": "Aeromexico",
+        "iata": "AM",
+        "icao": "AMX"
+      },
+      "flight": {
+        "number": "7869",
+        "iata": "AM7869",
+        "icao": "AMX7869",
+        "codeshared": {
+          "airline_name": "el al",
+          "airline_iata": "ly",
+          "airline_icao": "ely",
+          "flight_number": "1",
+          "flight_iata": "ly1",
+          "flight_icao": "ely1"
+        }
+      },
+      "aircraft": null,
+      "live": null
+    }
+  ]
+}

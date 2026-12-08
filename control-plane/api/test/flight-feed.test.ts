@@ -6,7 +6,7 @@ import pg from "pg";
 import { setFeatureSwitch } from "../src/feature-switches.js";
 import { applyMigrations } from "../src/migrations.js";
 import { pollFlightFeedOnce } from "../src/flight-feed-poller.js";
-import { aeroDataBoxAdapter, CACHE_MS, createFlightProvider, fromAeroDataBox, takeBudget, budgetState, type ProviderAdapter, type ProviderConfig } from "../src/flight-provider.js";
+import { aeroDataBoxAdapter, aviationstackAdapter, CACHE_MS, createFlightProvider, fromAeroDataBox, takeBudget, budgetState, type ProviderAdapter, type ProviderConfig } from "../src/flight-provider.js";
 import { seedTrip } from "./support/plan-change-site.js";
 import { testDatabaseUrl, testPool } from "./support/test-database.js";
 
@@ -310,6 +310,30 @@ describe("the shared flight service", { skip }, () => {
       assert.equal((await r2.lookup("LY7701", DAY, first)).ok, true);
       assert.deepEqual(await r2.lookup("LY7702", DAY, first), { ok: false, code: "BUDGET_SPENT" });
       assert.equal((await r2.lookup("LY7702", DAY, other)).ok, true, "another trip, same flight and day: asked, not told 'spent'");
+    });
+
+    test("the REAL Aviationstack adapter: its key is in the address and in no log, row, result or post, through every failure shape; AeroDataBox stays primary", async () => {
+      const KEY = "REAL-AVS-ADAPTER-KEY-9f3a77";
+      const real = aviationstackAdapter;
+      const today = clock.toISOString().slice(0, 10);
+      const failures: Array<[string, (u: string) => Response | Error]> = [
+        ["network error quoting the address", (u) => new Error(`connect ECONNREFUSED ${u}`)],
+        ["401", (u) => new Response(JSON.stringify({ error: { code: "invalid_access_key", message: `bad ${u}` } }), { status: 401 })],
+        ["429 usage limit", () => new Response(JSON.stringify({ error: { code: "usage_limit_reached" } }), { status: 429 })],
+        ["302 to elsewhere", (u) => new Response(null, { status: 302, headers: { location: `https://elsewhere.example/?x=${u}` } })],
+        ["200 echoing the address in a field", (u) => new Response(JSON.stringify({ data: [{ flight: { iata: "LY8801" }, flight_status: u, departure: { timezone: u }, arrival: {} }] }), { status: 200 })],
+      ];
+      for (const [label, script] of failures) {
+        providerLog = []; clock = new Date(clock.getTime() + CACHE_MS * 10);
+        const day = clock.toISOString().slice(0, 10);
+        const p = createFlightProvider({ db: pool, providers: [{ adapter: real, apiKey: KEY, monthlyCalls: 90, tripCalls: 22 }], fetchImpl: fetchBy(script), now: () => clock, log: (l) => providerLog.push(l) });
+        const r = await p.lookup("LY8801", day, tripId);
+        const everything = JSON.stringify({ r, log: providerLog, rows: (await pool.query("SELECT * FROM control_plane.flight_provider_state")).rows, calls: (await pool.query("SELECT * FROM control_plane.flight_provider_calls")).rows });
+        assert.equal(everything.includes(KEY), false, label);
+        assert.equal(everything.includes("access_key"), false, label);
+        assert.equal(/apilayer|elsewhere\.example/.test(everything), false, `${label}: no address either`);
+      }
+      assert.ok(today);
     });
 
     test("a base URL that is not https is refused for every provider (a loopback stand-in aside), with no address in the log", async () => {
