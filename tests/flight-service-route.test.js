@@ -177,3 +177,11 @@ test('boundary review: a flight not just handed out by wanted is refused; far-of
     assert.ok(second.body.flights.length <= 6, `wanted listed ${second.body.flights.length}`);
   });
 });
+
+test('a booking the provider never matched is asked about every 3 hours, not every look', async () => {
+  await withServer(ON, async ({ wanted, observe, today }) => {
+    assert.equal((await wanted()).body.flights.length, 1);
+    assert.equal((await observe({ tripId: TRIP_ID, identifier: 'LY8801', date_from: today, flights: [] })).status, 200); // no match
+    assert.deepEqual((await wanted()).body, { flights: [] });
+  });
+});

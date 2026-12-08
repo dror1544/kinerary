@@ -269,7 +269,9 @@ function createFlightWatch({ db, fetchImpl, featureOn, now = () => Date.now() })
       const row = db.prepare('SELECT * FROM flight_watch WHERE flight_key = ?').get(group.key);
       const previous = row?.observation ? JSON.parse(row.observation) : null;
       if (!inWindow(group, previous, at)) continue;
-      if (row?.checked_at && at - Date.parse(row.checked_at) < cadence(previous || {}, at)) continue;
+      // A booking the provider never matched (a wrong number or day) is asked about every 3 hours, not every look: each ask costs a call.
+      const wait = row?.last_error === 'NO_MATCH' ? Math.max(3 * HOUR, cadence(previous || {}, at)) : cadence(previous || {}, at);
+      if (row?.checked_at && at - Date.parse(row.checked_at) < wait) continue;
       handed.set(group.key, at);
       out.push({ identifier: group.ident, date_from: group.date_from, route: group.codes });
     }

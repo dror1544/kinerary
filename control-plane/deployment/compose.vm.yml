@@ -97,6 +97,14 @@ services:
       # line neither key ever reached this container, so every operator- and
       # admin-gated route 503'd on the VM regardless of vm.env.
       CONTROL_PLANE_OPERATOR_KEY: ${CONTROL_PLANE_OPERATOR_KEY:-}
+      # The shared flight status service (docs/specs/sprint-9/x-flight-status-service.md): the ONE provider key lives here, never on a trip.
+      # Empty/unset: the feed does not start, and the API says so once at start. A staging stack must not share the production key (it
+      # spends quota production cannot see): give it its own, or a small FLIGHT_PROVIDER_MONTHLY_CALLS.
+      AERODATABOX_API_KEY: ${AERODATABOX_API_KEY:-}
+      AERODATABOX_API_BASE_URL: ${AERODATABOX_API_BASE_URL:-}
+      AERODATABOX_AUTH_HEADER: ${AERODATABOX_AUTH_HEADER:-}
+      FLIGHT_PROVIDER_MONTHLY_CALLS: ${FLIGHT_PROVIDER_MONTHLY_CALLS:-}
+      FLIGHT_PROVIDER_TRIP_CALLS: ${FLIGHT_PROVIDER_TRIP_CALLS:-}
       CONTROL_PLANE_ADMIN_KEY: ${CONTROL_PLANE_ADMIN_KEY:-}
       # Unlike compose.local.yml there is no default of 1 here: a deployment
       # only ever selects a manifest-backed, digest-verified release.

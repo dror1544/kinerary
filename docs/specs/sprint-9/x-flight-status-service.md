@@ -39,8 +39,15 @@ every minute, per live trip with the switch on:
   `AERODATABOX_API_BASE_URL`, `AERODATABOX_AUTH_HEADER` default `X-Api-Key`, `FLIGHT_PROVIDER_MONTHLY_CALLS` default 180). It is never
   sent to a trip, logged or stored. Without it the feed does not start and a site with no key says "no provider" to its organizer.
 - **S-6** Two trips on one flight and day cost one provider call; an answer, success or failure, is kept 10 minutes in process.
-- **S-7** Every real call is counted first in `control_plane.flight_provider_usage` (per UTC month), atomically; a spent month posts
-  `BUDGET_SPENT` and makes no call. The count survives a restart.
+- **S-7** Every real call is counted first in `control_plane.flight_provider_usage` (per UTC month and per trip), atomically; the trip that
+  asked is charged. A trip may use `FLIGHT_PROVIDER_TRIP_CALLS` (default 45) of the month's `FLIGHT_PROVIDER_MONTHLY_CALLS` (default 180); a
+  spent month or share posts `BUDGET_SPENT` and makes no call, and says so once per month in the log (`flight_provider.budget_spent`). The
+  count survives a restart. A provider answer of 401/403 is not charged, pauses the provider for 30 minutes and logs
+  `flight_provider.key_refused`, so a wrong key or header cannot spend the month. The API logs `flight_feed.started` or
+  `flight_feed.disabled` (no key) at start. A booking the provider never matched is asked about every 3 hours, not every look.
+  **Budget arithmetic:** a short leg costs about 50 calls over its 24-hour window at the service cadence, a long-haul about 82, so 180 calls
+  cover only a few legs a month for the whole fleet. That is the free plan's limit; a real rollout needs a paid plan or a coarser cadence.
+  A staging stack must use its own key (or a small `FLIGHT_PROVIDER_MONTHLY_CALLS`): sharing production's spends quota production cannot see.
 - **S-8** The organizer's "no provider" notice reads `control_plane` once the control plane has asked the site in the last 6 hours.
 
 - **S-9** (boundary review, 2026-12-08) A time more than 4 days from the booked day is dropped; `fa_flight_id` is kept only if it is plain id characters; markup characters are stripped from `status`; the provider's `CanceledUncertain` is passed on as `Unknown`; the provider module refuses a flight number or day of the wrong shape itself.

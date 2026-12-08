@@ -11,7 +11,7 @@ import { announceOwnerLive, ownerLiveSetting } from "./owner-live-health.js";
 import type { LiveDeps } from "./owner-live.js";
 import { startFlightChangePoller } from "./flight-change-poller.js";
 import { startFlightFeedPoller } from "./flight-feed-poller.js";
-import { createFlightProvider, DEFAULT_MONTHLY_CALLS } from "./flight-provider.js";
+import { createFlightProvider, DEFAULT_MONTHLY_CALLS, DEFAULT_TRIP_CALLS } from "./flight-provider.js";
 import { startGroupPhotoPoller } from "./group-photo-poller.js";
 import { createPhotoLibraryReporter, startPhotoLibraryPoller } from "./photo-library-poller.js";
 import { GROUP_PHOTO_SWITCH, createGroupPhotoReporter } from "./group-photo.js";
@@ -495,6 +495,7 @@ if (outboxNotification && outboxBotToken) {
     const flightKey = process.env.AERODATABOX_API_KEY;
     if (flightKey) {
       const monthly = Number(process.env.FLIGHT_PROVIDER_MONTHLY_CALLS);
+      const perTrip = Number(process.env.FLIGHT_PROVIDER_TRIP_CALLS);
       startFlightFeedPoller({
         db: pool,
         exchangeKey: portal.runtimeExchangeKey,
@@ -504,10 +505,14 @@ if (outboxNotification && outboxBotToken) {
         provider: createFlightProvider({
           db: pool, apiKey: flightKey, baseUrl: process.env.AERODATABOX_API_BASE_URL, authHeader: process.env.AERODATABOX_AUTH_HEADER,
           monthlyCalls: Number.isInteger(monthly) && monthly > 0 ? monthly : DEFAULT_MONTHLY_CALLS,
+          tripCalls: Number.isInteger(perTrip) && perTrip > 0 ? perTrip : DEFAULT_TRIP_CALLS,
           log: (line) => process.stderr.write(`${line}\n`),
         }),
         log: (line) => process.stderr.write(`${line}\n`),
       });
+      process.stderr.write(`${structuredLog("info", "flight_feed.started", { monthly_calls: Number.isInteger(monthly) && monthly > 0 ? monthly : DEFAULT_MONTHLY_CALLS })}\n`);
+    } else {
+      process.stderr.write(`${structuredLog("warn", "flight_feed.disabled", { reason: "AERODATABOX_API_KEY is not set in the API's environment: trips with the flight switch on get no flight updates from the shared service" })}\n`);
     }
   } else {
     process.stderr.write(`${structuredLog("warn", "plan_change_poll.disabled", {

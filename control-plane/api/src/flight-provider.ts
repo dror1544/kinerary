@@ -1,4 +1,5 @@
 import type pg from "pg";
+import { structuredLog } from "./redaction.js";
 
 /**
  * The shared flight status service's provider (docs/specs/sprint-9/x-flight-status-service.md). The control plane holds the one
@@ -10,6 +11,10 @@ import type pg from "pg";
  */
 
 export const DEFAULT_MONTHLY_CALLS = 180; // the free plan is 400 units and a flight-status call costs 2: 200 calls, with a margin
+/** One trip may use this many of the month's calls (a quarter of the default): one trip cannot spend the fleet's month. */
+export const DEFAULT_TRIP_CALLS = 45;
+/** After the provider refuses the key, no call is made for this long, and the refused call is not charged. */
+export const KEY_REFUSED_PAUSE_MS = 30 * 60_000;
 export const CACHE_MS = 10 * 60_000;
 const TIMEOUT_MS = 8_000;
 const MAX_BODY_BYTES = 256 * 1024;
@@ -82,33 +87,57 @@ export interface FlightProviderDeps {
   /** The header the key travels in: `X-Api-Key` for the provider's own API, another name for a marketplace plan. */
   authHeader?: string;
   monthlyCalls?: number;
+  /** One trip's share of the month. */
+  tripCalls?: number;
   fetchImpl?: typeof fetch;
   now?: () => Date;
   log?: (line: string) => void;
 }
 
 export interface FlightProvider {
-  lookup(identifier: string, dateFrom: string): Promise<LookupResult>;
+  lookup(identifier: string, dateFrom: string, tripId?: string): Promise<LookupResult>;
 }
 
 const monthOf = (now: Date) => now.toISOString().slice(0, 7);
 
-/** Counts one call against this month's budget, atomically; false when the month is spent. */
-export async function takeBudget(db: pg.Pool, now: Date, cap: number): Promise<boolean> {
+export interface BudgetState { spent: number; cap: number; trip: number; tripCap: number }
+
+/** Counts one call for `tripId` against this month's budget, atomically; false when the month or the trip's share is spent. */
+export async function takeBudget(db: pg.Pool, now: Date, cap: number, tripId = "trip_unknown", tripCap = cap): Promise<boolean> {
   const result = await db.query(
-    `INSERT INTO control_plane.flight_provider_usage (month, calls, updated_at) VALUES ($1, 1, $2::timestamptz)
-     ON CONFLICT (month) DO UPDATE SET calls = control_plane.flight_provider_usage.calls + 1, updated_at = EXCLUDED.updated_at
-       WHERE control_plane.flight_provider_usage.calls < $3
+    `INSERT INTO control_plane.flight_provider_usage (month, trip_id, calls, updated_at)
+       SELECT $1, $2, 1, $3::timestamptz
+        WHERE (SELECT COALESCE(SUM(calls), 0) FROM control_plane.flight_provider_usage WHERE month = $1) < $4
+     ON CONFLICT (month, trip_id) DO UPDATE SET calls = control_plane.flight_provider_usage.calls + 1, updated_at = EXCLUDED.updated_at
+       WHERE control_plane.flight_provider_usage.calls < $5
+         AND (SELECT COALESCE(SUM(calls), 0) FROM control_plane.flight_provider_usage WHERE month = $1) < $4
      RETURNING calls`,
-    [monthOf(now), now.toISOString(), cap],
+    [monthOf(now), tripId, now.toISOString(), cap, tripCap],
   );
   return (result.rowCount ?? 0) === 1;
+}
+
+/** Gives back a call that never counted (the provider refused the key, or was not reached). */
+export async function refundBudget(db: pg.Pool, now: Date, tripId: string): Promise<void> {
+  await db.query("UPDATE control_plane.flight_provider_usage SET calls = GREATEST(calls - 1, 0) WHERE month = $1 AND trip_id = $2", [monthOf(now), tripId]);
+}
+
+export async function budgetState(db: pg.Pool, now: Date, cap: number, tripCap: number, tripId = "trip_unknown"): Promise<BudgetState> {
+  const r = await db.query<{ spent: string; trip: string }>(
+    "SELECT COALESCE(SUM(calls), 0) AS spent, COALESCE(SUM(calls) FILTER (WHERE trip_id = $2), 0) AS trip FROM control_plane.flight_provider_usage WHERE month = $1",
+    [monthOf(now), tripId],
+  );
+  return { spent: Number(r.rows[0]?.spent ?? 0), cap, trip: Number(r.rows[0]?.trip ?? 0), tripCap };
 }
 
 export function createFlightProvider(deps: FlightProviderDeps): FlightProvider {
   const fetchImpl = deps.fetchImpl ?? fetch;
   const now = deps.now ?? (() => new Date());
   const cap = deps.monthlyCalls ?? DEFAULT_MONTHLY_CALLS;
+  const tripCap = deps.tripCalls ?? DEFAULT_TRIP_CALLS;
+  const log = deps.log ?? (() => {});
+  let pausedUntil = 0;
+  let warned = ""; // the month and level last said aloud: one line per level per month, not one per call
   const base = (deps.baseUrl || "https://api.aerodatabox.com").replace(/\/$/, "");
   const header = /^[A-Za-z0-9-]{1,40}$/.test(deps.authHeader ?? "") ? (deps.authHeader as string) : "X-Api-Key";
   // One look per flight and day at a time, and the answer kept for a few minutes: two trips on one flight, or a site that asks
@@ -116,9 +145,15 @@ export function createFlightProvider(deps: FlightProviderDeps): FlightProvider {
   const cache = new Map<string, { at: number; result: LookupResult }>();
   const inflight = new Map<string, Promise<LookupResult>>();
 
-  async function call(identifier: string, dateFrom: string): Promise<LookupResult> {
+  async function call(identifier: string, dateFrom: string, tripId: string): Promise<LookupResult> {
     if (!/^[A-Z0-9]{2,3}\d{1,4}$/.test(identifier) || !/^\d{4}-\d{2}-\d{2}$/.test(dateFrom)) return { ok: false, code: "INVALID_FLIGHT" };
-    if (!(await takeBudget(deps.db, now(), cap))) return { ok: false, code: "BUDGET_SPENT" };
+    if (now().getTime() < pausedUntil) return { ok: false, code: "PROVIDER_KEY_REFUSED" };
+    if (!(await takeBudget(deps.db, now(), cap, tripId, tripCap))) {
+      const state = await budgetState(deps.db, now(), cap, tripCap, tripId);
+      const level = `${now().toISOString().slice(0, 7)}:${state.spent >= cap ? "month" : "trip"}`;
+      if (warned !== level) { warned = level; log(structuredLog("error", "flight_provider.budget_spent", { trip_id: tripId, spent: state.spent, cap, trip_calls: state.trip, trip_cap: tripCap, effect: state.spent >= cap ? "no trip gets flight updates until the month turns" : "this trip gets no flight updates until the month turns" })); }
+      return { ok: false, code: "BUDGET_SPENT" };
+    }
     let response: Response;
     try {
       response = await fetchImpl(`${base}/flights/Number/${encodeURIComponent(identifier)}/${dateFrom}`, {
@@ -127,7 +162,15 @@ export function createFlightProvider(deps: FlightProviderDeps): FlightProvider {
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
     } catch {
+      await refundBudget(deps.db, now(), tripId).catch(() => {});
       return { ok: false, code: "PROVIDER_UNREACHABLE" };
+    }
+    if (response.status === 401 || response.status === 403) {
+      // A wrong key or header: nothing was served, so nothing is charged, and the provider is left alone for a while.
+      await refundBudget(deps.db, now(), tripId).catch(() => {});
+      pausedUntil = now().getTime() + KEY_REFUSED_PAUSE_MS;
+      log(structuredLog("error", "flight_provider.key_refused", { safe_error_code: `PROVIDER_HTTP_${response.status}`, effect: "no flight lookups for 30 minutes; check AERODATABOX_API_KEY and AERODATABOX_AUTH_HEADER" }));
+      return { ok: false, code: "PROVIDER_KEY_REFUSED" };
     }
     if (response.status === 204) return { ok: true, flights: [] };
     if (!response.ok) return { ok: false, code: `PROVIDER_HTTP_${response.status}` };
@@ -144,13 +187,13 @@ export function createFlightProvider(deps: FlightProviderDeps): FlightProvider {
   }
 
   return {
-    async lookup(identifier, dateFrom) {
+    async lookup(identifier, dateFrom, tripId = "trip_unknown") {
       const key = `${identifier}|${dateFrom}`;
       const hit = cache.get(key);
       if (hit && now().getTime() - hit.at < CACHE_MS) return hit.result;
       const running = inflight.get(key);
       if (running) return running;
-      const p = call(identifier, dateFrom).catch((): LookupResult => ({ ok: false, code: "PROVIDER_ERROR" })).then((result) => {
+      const p = call(identifier, dateFrom, tripId).catch((): LookupResult => ({ ok: false, code: "PROVIDER_ERROR" })).then((result) => {
         cache.set(key, { at: now().getTime(), result });
         if (cache.size > 500) for (const k of cache.keys()) { cache.delete(k); if (cache.size <= 250) break; }
         return result;

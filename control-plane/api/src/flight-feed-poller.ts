@@ -119,7 +119,7 @@ export async function pollFlightFeedOnce(deps: FlightFeedDeps): Promise<FlightFe
       const wanted = await readWanted(deps, tripId);
       if (wanted === null) { summary.failed++; log(structuredLog("warn", "flight_feed.failed", { trip_id: tripId, safe_error_code: "SITE_UNREACHABLE" })); continue; }
       for (const flight of wanted) {
-        const found = await deps.provider.lookup(flight.identifier, flight.date_from);
+        const found = await deps.provider.lookup(flight.identifier, flight.date_from, tripId);
         summary.looked++;
         const body = { identifier: flight.identifier, date_from: flight.date_from, ...(found.ok ? { flights: found.flights } : { error: found.code }) };
         if (await postObservation(deps, tripId, body)) summary.posted++;

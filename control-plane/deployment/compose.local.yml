@@ -103,6 +103,14 @@ services:
       # like the admin key above: unset leaves the routes unmounted (503)
       # rather than failing startup.
       CONTROL_PLANE_OPERATOR_KEY: ${CONTROL_PLANE_OPERATOR_KEY:-}
+      # The shared flight status service (docs/specs/sprint-9/x-flight-status-service.md): the ONE provider key lives here, never on a trip.
+      # Empty/unset: the feed does not start, and the API says so once at start. A staging stack must not share the production key (it
+      # spends quota production cannot see): give it its own, or a small FLIGHT_PROVIDER_MONTHLY_CALLS.
+      AERODATABOX_API_KEY: ${AERODATABOX_API_KEY:-}
+      AERODATABOX_API_BASE_URL: ${AERODATABOX_API_BASE_URL:-}
+      AERODATABOX_AUTH_HEADER: ${AERODATABOX_AUTH_HEADER:-}
+      FLIGHT_PROVIDER_MONTHLY_CALLS: ${FLIGHT_PROVIDER_MONTHLY_CALLS:-}
+      FLIGHT_PROVIDER_TRIP_CALLS: ${FLIGHT_PROVIDER_TRIP_CALLS:-}
     # The secret is still mounted: the profile's file:// database reference
     # resolves to this path.
     # trip_bot_creds is mounted so the stand-down check can resolve the relay's

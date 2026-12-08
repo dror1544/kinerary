@@ -6,7 +6,7 @@ import pg from "pg";
 import { setFeatureSwitch } from "../src/feature-switches.js";
 import { applyMigrations } from "../src/migrations.js";
 import { pollFlightFeedOnce } from "../src/flight-feed-poller.js";
-import { CACHE_MS, createFlightProvider, fromAeroDataBox, takeBudget } from "../src/flight-provider.js";
+import { CACHE_MS, createFlightProvider, fromAeroDataBox, takeBudget, budgetState } from "../src/flight-provider.js";
 import { seedTrip } from "./support/plan-change-site.js";
 import { testDatabaseUrl, testPool } from "./support/test-database.js";
 
@@ -69,7 +69,8 @@ describe("the shared flight service", { skip }, () => {
 
   const listen = (server: Server) => new Promise<string>((resolve) => server.listen(0, "127.0.0.1", () => resolve(`http://127.0.0.1:${(server.address() as { port: number }).port}`)));
   const shut = (server: Server) => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); });
-  const make = (monthlyCalls = 180) => createFlightProvider({ db: pool, apiKey: PROVIDER_KEY, baseUrl: providerUrl, monthlyCalls, now: () => clock });
+  let providerLog: string[] = [];
+  const make = (monthlyCalls = 180, tripCalls = 45) => createFlightProvider({ db: pool, apiKey: PROVIDER_KEY, baseUrl: providerUrl, monthlyCalls, tripCalls, now: () => clock, log: (l) => providerLog.push(l) });
   const feed = (p = make()) => pollFlightFeedOnce({ db: pool, exchangeKey: EXCHANGE, runtimeOrigin: gatewayUrl, upstreamHostSuffixes: ["localhost"], provider: p });
 
   before(async () => {
@@ -114,7 +115,7 @@ describe("the shared flight service", { skip }, () => {
     tripId = await seedTrip(pool, "flight-svc", "http://localhost:9");
     assert.equal((await setFeatureSwitch(pool, { switch: "flight_status_watch", enabled: true, scope: "trip", trip: tripId, live: true, by: "test" })).ok, true);
     clock = new Date("2026-12-02T04:00:00Z");
-    calls = []; posted = []; providerStatus = 200; providerBody = [contract()];
+    providerLog = []; calls = []; posted = []; providerStatus = 200; providerBody = [contract()];
     wanted = [{ identifier: "LY8801", date_from: DAY, route: ["TLV", "ATH"] }];
   });
 
@@ -172,6 +173,29 @@ describe("the shared flight service", { skip }, () => {
     providerStatus = 204;
     await feed(p);
     assert.deepEqual(posted[2]!.body, { identifier: "LY8801", date_from: DAY, flights: [] });
+  });
+
+  test("one trip may use only its share of the month, and the month's end is said aloud once", async () => {
+    const p = make(180, 2);
+    for (const n of [1, 2, 3, 4]) { wanted = [{ identifier: `LY88${n}0`, date_from: DAY, route: [] }]; await feed(p); }
+    assert.equal(calls.length, 2, "the third and fourth were refused before any call");
+    assert.deepEqual(posted.slice(2).map((x) => x.body.error), ["BUDGET_SPENT", "BUDGET_SPENT"]);
+    assert.equal(providerLog.filter((l) => l.includes("flight_provider.budget_spent")).length, 1, "one line, not one per refusal");
+    const other = await seedTrip(pool, "flight-svc-3", "http://localhost:9");
+    assert.equal(await takeBudget(pool, clock, 180, other, 2), true, "another trip still has its share");
+    assert.deepEqual(await budgetState(pool, clock, 180, 2, tripId), { spent: 3, cap: 180, trip: 2, tripCap: 2 });
+  });
+
+  test("a refused key is not charged, is said aloud, and pauses the provider", async () => {
+    const refused = createFlightProvider({ db: pool, apiKey: "wrong-key", baseUrl: providerUrl, now: () => clock, log: (l) => providerLog.push(l) });
+    wanted = [{ identifier: "LY8801", date_from: DAY, route: [] }];
+    await feed(refused);
+    assert.equal(posted[0]!.body.error, "PROVIDER_KEY_REFUSED");
+    assert.equal((await budgetState(pool, clock, 180, 45, tripId)).spent, 0, "nothing charged");
+    assert.ok(providerLog.some((l) => l.includes("flight_provider.key_refused")));
+    clock = new Date(clock.getTime() + CACHE_MS + 1000);
+    await feed(refused);
+    assert.equal(calls.length, 1, "paused: no second call to the provider");
   });
 
   test("a lookup of a shape the poller would refuse is refused inside the provider too: no call, no key sent", async () => {
