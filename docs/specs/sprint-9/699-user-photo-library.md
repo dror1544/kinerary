@@ -1,6 +1,6 @@
 # A photo library per user: connect Immich or Google Photos once, every trip uses it
 
-Status: approved (2026-11-27, by Dror: L1–L5 and open questions 1–5 as the lead's leans; question 6 amended, see "Photos keep their experience") → S1 and S2 merged; S3 (Google Photos) built on two branches, **not yet merged, dark** (see "S3 as built"); S4 after 6 December 2026. **L5 changed by Dror, 2026-12-01** (see "Decided 2026-12-01") · Issue: #699 · Track: video look · Size: L, built as four PRs (S1–S4) · Tier: High
+Status: approved (2026-11-27, by Dror: L1–L5 and open questions 1–5 as the lead's leans; question 6 amended, see "Photos keep their experience") → S1, S2 and S3 merged (S3, Google Photos, in two PRs on 2026-12-01: #757 control plane, #745 dashboard), **S3 dark** until the three Google profile values are set (see "S3 as built"); S4 after 6 December 2026. **L5 changed by Dror, 2026-12-01** (see "Decided 2026-12-01") · Issue: #699 · Track: video look · Size: L, built as four PRs (S1–S4) · Tier: High
 Security path: yes (the control plane stores a third party's credential; it fetches an address the user typed; an OAuth
 sign-in) · Migration: yes (new tables only, `-- rollback: compatible`) · Live-trip behaviour: yes, once the switch is on
 
@@ -84,16 +84,17 @@ Read as three rules, none of which was in the first draft:
 (server address, API key) or **Google Photos** (a Google sign-in), see each connection's state (`active`,
 `needs_reconnect`), test it, disconnect it, and choose the **default** when two are connected. The page says in
 plain words what Kinerary does with a connection: it adds trip photos to an album and writes each photo's story on it, never deletes anything in
-the library, and can create a share link for an album. The Immich connect step names the permissions the key needs
+the library, and (Immich only) can create a share link for an album; Google Photos gives apps no way to make one, and the
+Google connect step says so. The Immich connect step names the permissions the key needs
 (see "Security and boundary notes").
 
 **On a trip (dashboard, organizer).** One switch, "Copy this trip's photos to my photo library", on by default when the
 owner has a connection, and off if an organizer turns it off. It shows which library the trip uses, and (L5, 2026-12-01)
 it is the only place the trip says so: the group in the chat is not told. As built on `main` the section reads "my photo
 library" to the owner and "the owner's photo library" to another organizer, with the service's mark and, for Immich, the
-server's host; it does not show the owner's name, and a Google Photos connection has no host to show
-(`web/src/pages/TripPhotoLibrary.tsx`). Whether "states plainly whose library" needs the owner's name there is open (see
-"Decided 2026-12-01").
+server's host (a Google Photos connection has no host to show), and, since #759 (merged 2026-12-01), a notice that says whose
+library receives the copies: "your" to the owner, the owner's display name (`library.ownerName`) to another organizer, "the trip
+owner's" when the server sends no name (`web/src/pages/TripPhotoLibrary.tsx`).
 
 **On the trip site.** A member uploads or the bot saves a photo, as today. If the trip syncs, the photo also lands in
 the owner's library, in the trip's album, within about two minutes. The album button shows when a share link
@@ -205,15 +206,17 @@ it. The three scopes asked for let Kinerary add to, read and describe only what 
 
 - AC-16 Given the user signs in with Google and grants the photo scopes, then a connection exists with the refresh
   token encrypted (AC-3), and the sign-in uses the authorization-code flow with PKCE and a state value tied to the
-  user's session. A state that does not match is refused. *Built on the S3a branch; the state's rules are under "S3 as
+  user's session. A state that does not match is refused. *Built (S3a, merged in #757); the state's rules are under "S3 as
   built".*
 - AC-17 Given a Google Photos trip, then one album named like the trip is created once and every photo is uploaded
-  into it; no album of the user's own is read or changed. *Built on the S3a branch.*
+  into it; no album of the user's own is read or changed. *Built (S3a, merged in #757).*
 - AC-18 Given the Google library cannot create a share link, then the site draws no public album button for the trip,
-  and the dashboard offers "Open in Google Photos". *Half built: the poller ends the job `done` with no link, so the site
-  draws no album button; the "Open in Google Photos" offer is not built (the album's address is stored and never
-  read). The web's Google step still says Kinerary "cannot always make a share link ... unless Kinerary can make a link",
-  which hedges a question the code has settled.*
+  and the dashboard offers "Open in Google Photos". *Half built, as of 2026-12-09: the poller ends the job `done` with no link, so the site
+  draws no album button, and the web's Google step now says plainly that Kinerary makes no share link because Google does not let
+  an app make one. The "Open in Google Photos" offer is not built. What is missing: nothing reads
+  `photo_google_albums.product_url` (it is stored only when it is an https address on `photos.google.com` or `photos.app.goo.gl`,
+  else null); `GET /v1/trips/:id/photo-library` carries no album address; and no dashboard page draws the link. Who is shown the
+  link, where the address is carried, and what the dashboard says when the trip has no album yet are not recorded in this spec.*
 
 **Boundary**
 
@@ -257,8 +260,15 @@ as the site does today).
 
 - Control plane portal (account session): `GET /v1/photo-connections`, `POST /v1/photo-connections/immich`,
   `POST /v1/photo-connections/:id/test`, `PUT /v1/photo-connections/:id/default`, `DELETE /v1/photo-connections/:id`,
-  `GET /v1/photo-connections/google/start`, `GET /v1/photo-connections/google/callback` (S3a, not merged: `start` answers
+  `GET /v1/photo-connections/google/start`, `GET /v1/photo-connections/google/callback` (S3a, merged in #757: `start` answers
   302 to Google, `callback` answers 302 back to `/trips`; both are account-scoped, so a Telegram-minted session gets 403;
+  `start` checks, in this order, the session (401, or 403 for a Telegram-minted one), `Sec-Fetch-Site: cross-site` (**403
+  `CROSS_SITE_REFUSED`**, before the rate limit is spent or the user's pending connect is replaced; `same-origin`, `same-site`,
+  `none` and an absent header pass), then whether the photo library and Google are configured (503), then the connect rate
+  limit (429); `callback` answers a caller with **no session 302 `/trips?photo=google_error&code=not_signed_in` whether Google
+  is lit, dark or the photo library absent** (so an anonymous request cannot learn whether Google Photos is on), a
+  Telegram-minted session 403, and only a signed-in caller of the right scope is told 503 `google_photos_not_configured`; both
+  orderings were added by review findings F1 and F2 on #757, `7d9874b2`;
   and `GET /v1/photo-connections` gains `providers: { immich, google }`, `google` true only when the three profile values are
   set), `GET|PUT /v1/trips/:id/photo-library` (organizer). The answer is `{ syncEnabled, switchEnabled, library }`:
   `switchEnabled` is whether the trip's `photo_library` switch is on, so the dashboard can say plainly that copying is off
@@ -268,10 +278,10 @@ as the site does today).
   `.../result`, shaped like `group-photo/claim` and `group-photo/result`; the gateway's `tripPhotoRoute` grows the
   matching two paths. The site also gains the member-only `GET /api/photo-album/capabilities` (AC-20).
 - Control plane, `control-plane/api/src/photo-library-poller.ts` and `photo-library.ts` (one adapter per service behind
-  one interface: `ensureAlbum` (takes the trip's id, for the marker, and on the S3a branch a `kind`, `trip` or `best`, which Immich
+  one interface: `ensureAlbum` (takes the trip's id, for the marker, and, since S3a, a `kind`, `trip` or `best`, which Immich
   ignores), `upload`, `describe`, `addToBest`, `shareLink`, `check`; no delete, P1). Besides having no delete call, the guarded fetch under every library call sends only GET,
   POST or PUT, checked at run time before the address is looked at, so a cast, a lower-case spelling or a later edit
-  cannot make a DELETE (`method_not_allowed`). On the S3a branch there is one opt-in: `allowPatch`, set by the Google
+  cannot make a DELETE (`method_not_allowed`). Since S3a there is one opt-in: `allowPatch`, set by the Google
   adapter alone, adds PATCH (Google's `mediaItems.patch` is its documented way to rewrite a description, P2). Immich and
   everything else still cannot send PATCH, and DELETE has no switch. "No DELETE anywhere" means no DELETE is ever sent
   *to a library*: the portal's own `DELETE /v1/photo-connections/:id` and the deletion of Kinerary's own rows are
@@ -297,10 +307,10 @@ in registry order.
 `server/photo-library.js`, `control-plane/runtime-gateway/server.js`, the two new control-plane files above, the portal
 routes in `portal.ts`, `config.ts`, `web/` (the dashboard section, `web/src/pages/PhotoLibrary.tsx`, and the trip toggle,
 `web/src/pages/TripPhotoLibrary.tsx`), `trip-web/src/immich.tsx` and `shared/feature-switches.js`. The first version also
-listed the bot's notice copy; since 2026-12-01 (L5) the bot says nothing of a library, so that entry is gone. What is
-left of it on `main`: `autosaveNoticeWithLibrary` in `control-plane/api/src/relay/photo-copy.ts`, with its own test
-(`control-plane/api/test/photo-copy.test.ts`); a search of `main` found no caller outside that test, so no group is told
-today. It is to be removed (a code change, not made here).
+listed the bot's notice copy; since 2026-12-01 (L5) the bot says nothing of a library, so that entry is gone. What was
+left of it on `main`, `autosaveNoticeWithLibrary` in `control-plane/api/src/relay/photo-copy.ts` and its test
+(`control-plane/api/test/photo-copy.test.ts`), had no caller outside that test, so no group was ever told; both were removed
+in the `chore/699-follow-ups` change (2026-12-09).
 
 ## Non-goals
 
@@ -333,7 +343,7 @@ today. It is to be removed (a code change, not made here).
   `key_lacks_permission`), as AC-6 says.
 - **OAuth (AC-16).** Authorization code with PKCE, `state` bound to the session, the redirect address fixed in the
   profile and never taken from the request, the narrowest scopes that let Kinerary create and fill its own album. As built
-  on the S3a branch, see "S3 as built".
+  as built in S3a, see "S3 as built".
 - **Connection attempts are rate-limited per account** (`photo-attempt-limit.ts`): 5 connects and 10 tests per account per
   rolling 10 minutes, counted in the process's memory (a restart resets them). Attempts are counted, not successes, because
   the outbound call is what is bounded: without a limit one signed-in account could make the control plane hammer any
@@ -362,10 +372,10 @@ Tests are written from the criteria first.
 - `tests/photo-library-site.test.js`: AC-8, 11, 13, 15, 20, 21 (the description, and that a draft moment never appears in it),
   22 (byte-for-byte), 23 and 24 on the site; the legacy path is unchanged with the switch
   off.
-- `control-plane/api/test/photo-google.test.ts` (S3a branch; it was planned as `photo-library-google.test.ts`), with the
+- `control-plane/api/test/photo-google.test.ts` (S3a; it was planned as `photo-library-google.test.ts`), with the
   stand-in `photo-google-standin.ts`: AC-16 to 18 against a stand-in Google, including a wrong `state`, PKCE enforced, a
   revoked token, the redaction of the OAuth values, and that no DELETE can be sent. And `web/src/pages/PhotoLibraryGoogle.test.tsx`
-  (S3b branch): the Google tile, the explanation step, the return from Google and the reconnect road.
+  (S3b): the Google tile, the explanation step, the return from Google and the reconnect road.
 - Manual, once: connect the owner's Immich on the dashboard, upload one photo to the staging trip, see it in the album
   and the share link open; then the same for a Google Photos test account.
 
@@ -374,7 +384,7 @@ Tests are written from the criteria first.
 - **S1** the connection (tables, encryption, address guard, Immich adapter, dashboard section). Nothing syncs yet.
 - **S2** the sync road and the trip setting; the switch `photo_library` on for a staging trip, then one real trip.
   *Superseded by the decisions agreed 2026-11-28, below: no real trip in S2.*
-- **S3** Google Photos: built, **not merged**, dark. See "S3 as built".
+- **S3** Google Photos: built and merged (#757, #745, 2026-12-01), dark until the profile values are set. See "S3 as built".
 - **S4** (**after 6 December 2026**, recorded 2026-12-01; the reason is not recorded here) move the one trip that has a per-site key: the owner connects Immich on the dashboard, the switch goes on for the trip, one photo is
   checked, and the trip's own `IMMICH_*` values come out of the site's environment and the deployment repo's copy. The
   one live trip that uses a per-site key today is the only one this touches.
@@ -396,14 +406,23 @@ Tests are written from the criteria first.
   Kinerary marker, so albums are matched by name and marker (Behaviour, Immich) and Kinerary makes its own beside them
   rather than adopt them, so two albums exist for a phase on that trip. *(Why it was accepted: not recorded.)*
 
-## S3 as built: Google Photos (built, not yet merged, dark)
+## S3 as built: Google Photos (built and merged 2026-12-01, dark)
 
-**Status.** Two branches, neither merged into `main`. Re-check this section against the merged code when each lands. Read
-from the diffs of `feat/699-s3a-google-photos-cp` (`8b54c9c6`, the control plane) and `feat/699-s3b-google-photos-web`
-(`4d2c6847`, with `b4d7bc37`, the dashboard); this spec was written from reading them, not from running their suites. The
-web branch changes only `web/` and reads the new `providers` answer, falling back to "Google Photos: coming soon" when the
-server does not send it, so the two do not depend on each other's merge order. "Dark" has two layers: unmerged, and, once
-merged, a 503 `google_photos_not_configured` until all three `photo_library.google_photos_*` profile values are set (Config).
+**Status.** Both PRs are merged into `main` (2026-12-01): #757, `feat/699-s3a-google-photos-cp`, the control plane, and #745,
+`feat/699-s3b-google-photos-web`, the dashboard. This section was first written from the diffs of the branches
+(`8b54c9c6`, and `4d2c6847` with `b4d7bc37`), not from running their suites, and has **not been re-read line by line against
+the merged code**. What was re-checked on 2026-12-09, against `main`: the start and callback ordering (Routes), the callback's
+`not_signed_in` row, the AC-18 state and the status of the branches; the rest stands as first written. The web half
+reads the `providers` answer and falls back to a disabled Google tile that says "Coming soon" when the server does not send it. "Dark" now has one
+layer: a 503 `google_photos_not_configured` until all three `photo_library.google_photos_*` profile values are set (Config).
+
+**Review findings on #757 (`7d9874b2`).** F1: `start` refuses `Sec-Fetch-Site: cross-site` (Routes). F2: an anonymous
+callback is the same 302 `not_signed_in` lit or dark (Routes). F3: log redaction covers OAuth `code=` and `state=` in free text.
+F4: an album's `productUrl` is stored only for an https address on `photos.google.com` or `photos.app.goo.gl`, else null. The
+same commit documents, in a test, an **open risk left unfixed**: connecting again, possibly as another Google account, keeps the
+connection id and the album mapping of the first, and the stale mapping is dropped only when Google answers 404 for it
+(`photo-google.test.ts`, "OPEN RISK"). The reasons for the order in F1 and F2 are the ones in the code comments in `portal.ts`;
+no other rationale is recorded.
 
 **Real Google has never been run.** The adapter is written against Google's documented Library API as changed on 31 March
 2025 (an app sees and changes only what it created) and has run **only against a stand-in**
@@ -446,7 +465,7 @@ codes, all fixed text, never Google's:
 | `exchange_failed` | no usable code came back, the sealed verifier would not open, the token call failed otherwise (an unreachable Google; a wrong client id or secret too, which is also logged loudly as the operator's), or the callback threw |
 | `no_refresh_token` | the exchange worked and carried no refresh token |
 | `scope_missing` | Google's granted scopes lack one of the three |
-| `not_signed_in` | the browser arrived with no session |
+| `not_signed_in` | the browser arrived with no session (answered before the configuration is looked at, so the same whether Google is lit or dark) |
 | `not_configured` | the three profile values, the encryption key or the client secret did not resolve |
 
 The brief for this update listed eight codes; `state_invalid` is the ninth and is in the code. The web maps these to plain
@@ -467,14 +486,14 @@ retry.
 the poller claims nothing for that trip and says so.
 
 **Tests.** `control-plane/api/test/photo-google.test.ts` and `web/src/pages/PhotoLibraryGoogle.test.tsx` (Test plan).
-`google-id-token-db.test.ts`, `migrations.test.ts` and `photo-connections.test.ts` also change on the S3a branch.
+`google-id-token-db.test.ts`, `migrations.test.ts` and `photo-connections.test.ts` also changed in S3a.
 
 ## Decided 2026-12-01
 
 - **L5 changed (Dror).** The group is not told by the bot that photos are copied to a library; the organizer dashboard says
   whose library receives copies. Rejected: the first version, "and copied to <owner's name>'s photo library" added to the
-  group's one-time notice. *Reason: not recorded — ask Dror.* Open for the developer and the lead: the trip's setting names
-  a service and a host but not the owner (Behaviour, "On a trip"), and no acceptance criterion carries this notice. If
+  group's one-time notice. *Reason: not recorded — ask Dror.* Since #759 (merged 2026-12-01) the trip's setting names the
+  owner (Behaviour, "On a trip"). Still open for the developer and the lead: no acceptance criterion carries this notice. If
   one is wanted, a candidate: "AC-25 Given an organizer opens the trip's photo-library setting, then it says whose library
   receives the copies, and no message to the group's chat mentions a library." *Not added: it is a requirement nobody has
   stated.* The base notice in `x-trip-photos-and-moments.md` (L2, AC-12) is unchanged and still says the photos are saved
@@ -495,4 +514,4 @@ the poller claims nothing for that trip and says so.
    in #699 and not in the library* ("Decided 2026-12-01"). Still open for its designer: how its mark feeds the existing
    "Best of" album (P3).
 2. **Backfill button.** Agreed in principle; its wording and where it sits on the trip's dashboard page are for S2.
-   *(Not found built on `main` or in either S3 branch.)*
+   *(Not found built on `main`, checked 2026-12-09.)*
