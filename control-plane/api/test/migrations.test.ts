@@ -139,6 +139,7 @@ test("fresh and upgrade migrations succeed on PostgreSQL", { skip: !databaseUrl 
     "20261207100000_whatsapp_presence_ignored_by.sql",
     "20261208100000_flight_provider_usage.sql",
     "20261209100000_flight_provider_status.sql",
+    "20261210100000_flight_provider_per_provider.sql",
     ]);
     assert.deepEqual(await applyMigrations(client, migrationsDir), []);
     const tables = await client.query("SELECT count(*)::int AS count FROM information_schema.tables WHERE table_schema = 'control_plane'");
@@ -258,6 +259,7 @@ test("fresh and upgrade migrations succeed on PostgreSQL", { skip: !databaseUrl 
     "20261207100000_whatsapp_presence_ignored_by.sql",
     "20261208100000_flight_provider_usage.sql",
     "20261209100000_flight_provider_status.sql",
+    "20261210100000_flight_provider_per_provider.sql",
     ]);
   } finally {
     await reset(client);

@@ -1,13 +1,14 @@
 import { useQuery } from "@tanstack/react-query";
-import { ownerApi, type OwnerFlightService } from "./owner-api";
+import { ownerApi, type OwnerFlightProvider, type OwnerFlightService } from "./owner-api";
 
-// The shared flight status service as the owner sees it (the owner dashboard, "Flights"): is it running, does the provider accept the key,
-// how much of the month's calls are spent, and each trip's use against its share. Counts and states only: the server sends no key, no
-// flight number and no passenger, and this page has nowhere to show one.
+// The shared flight status service as the owner sees it (the owner dashboard, "Flights"): is it running, and for each provider: is there a key,
+// does the provider accept it, how much of ITS month is spent, and each trip's use against its share. Counts and states only: the server sends
+// no key, no flight number and no passenger, and this page has nowhere to show one.
 const stamp = (value: string | null) => (value ? new Date(value).toLocaleString() : "never");
 
+const NAME: Record<string, string> = { aerodatabox: "AeroDataBox", aviationstack: "Aviationstack" };
 const REASON: Record<string, string> = {
-  no_key: "AERODATABOX_API_KEY is not set in the API's environment.",
+  no_key: "No flight provider key is set in the API's environment.",
   no_notifications: "The API has no notification bot configured, and the flight service starts beside it.",
   no_web_profile: "The API has no web profile with a runtime exchange key, so it cannot reach any trip site.",
 };
@@ -33,33 +34,51 @@ export default function FlightServicePage() {
 
 function Panel({ data }: { data: OwnerFlightService }) {
   const running = data.feed.state === "running";
-  const lastFailure = failureWords(data.lastFailureCode);
   return (
     <>
-      {data.spent ? <div className="notice" role="alert">This month's {data.cap} flight lookups are used up. No trip gets flight updates until {data.month} turns over.</div> : null}
-      {!data.spent && data.nearlySpent ? <div className="notice" role="status">{data.remaining} of this month's {data.cap} lookups are left.</div> : null}
-      {data.key === "refused" ? <div className="notice" role="alert">The provider refused the key{lastFailure ? `: ${lastFailure}` : ""}. Lookups are paused until it is fixed.</div> : null}
-      <table aria-label="Flight service">
+      <p>{running ? "The flight service is running." : `The flight service is not running. ${data.feed.reason ? REASON[data.feed.reason] ?? "" : ""}`}</p>
+      <p>Providers are tried in this order: {data.order.map((id) => NAME[id] ?? id).join(", then ")}. The next one is used only when the one before could not answer.</p>
+      {data.providers.map((provider) => <ProviderBlock key={provider.id} provider={provider} month={data.month} />)}
+    </>
+  );
+}
+
+function ProviderBlock({ provider, month }: { provider: OwnerFlightProvider; month: string }) {
+  const name = NAME[provider.id] ?? provider.id;
+  const lastFailure = failureWords(provider.lastFailureCode);
+  const used = provider.setup === "ready";
+  return (
+    <section aria-label={name}>
+      <h2>{name}</h2>
+      {provider.spent ? <div className="notice" role="alert">{name}: this month's {provider.cap} lookups are used up. It answers nothing until {month} turns over.</div> : null}
+      {!provider.spent && provider.nearlySpent ? <div className="notice" role="status">{name}: {provider.remaining} of this month's {provider.cap} lookups are left.</div> : null}
+      {provider.key === "refused" ? <div className="notice" role="alert">{name} refused the key{lastFailure ? `: ${lastFailure}` : ""}. Lookups through it are paused until it is fixed.</div> : null}
+      <table aria-label={`${name} service`}>
         <tbody>
-          <tr><th scope="row">Service</th><td>{running ? "Running" : `Not running. ${data.feed.reason ? REASON[data.feed.reason] ?? "" : ""}`}</td></tr>
-          <tr><th scope="row">Provider key</th><td>{data.key === "accepted" ? "Accepted" : data.key === "refused" ? "Refused" : "Not used yet"}</td></tr>
-          <tr><th scope="row">Last successful lookup</th><td>{stamp(data.lastSuccessAt)}</td></tr>
-          <tr><th scope="row">Last refused key</th><td>{stamp(data.lastKeyRefusedAt)}</td></tr>
-          <tr><th scope="row">Last failure</th><td>{data.lastFailureAt ? `${stamp(data.lastFailureAt)}${lastFailure ? `, ${lastFailure}` : ""}` : "none"}</td></tr>
-          <tr><th scope="row">Calls in {data.month}</th><td>{data.used} of {data.cap} ({data.remaining} left)</td></tr>
+          <tr><th scope="row">Setup</th><td>{provider.setup === "ready" ? "Key set" : provider.setup === "no_adapter" ? "A key is set, but this version cannot use it yet" : provider.setup === "insecure_url" ? "A key is set, but its address is not https, so it is not used" : "No key set"}</td></tr>
+          {used ? (
+            <>
+              <tr><th scope="row">Provider key</th><td>{provider.key === "accepted" ? "Accepted" : provider.key === "refused" ? "Refused" : "Not used yet"}</td></tr>
+              <tr><th scope="row">Last successful lookup</th><td>{stamp(provider.lastSuccessAt)}</td></tr>
+              <tr><th scope="row">Last refused key</th><td>{stamp(provider.lastKeyRefusedAt)}</td></tr>
+              <tr><th scope="row">Last failure</th><td>{provider.lastFailureAt ? `${stamp(provider.lastFailureAt)}${lastFailure ? `, ${lastFailure}` : ""}` : "none"}</td></tr>
+              <tr><th scope="row">Calls in {month}</th><td>{provider.used} of {provider.cap} ({provider.remaining} left)</td></tr>
+            </>
+          ) : null}
         </tbody>
       </table>
-      <h2>Calls per trip</h2>
-      {data.trips.length === 0 ? <p>No lookups this month.</p> : (
-        <table aria-label="Calls per trip">
-          <thead><tr><th>Trip</th><th>Calls</th><th>Share</th></tr></thead>
-          <tbody>
-            {data.trips.map((trip) => (
-              <tr key={trip.slug}><td>{trip.slug}</td><td>{trip.calls}</td><td>{trip.spent ? `all ${trip.cap} used` : `of ${trip.cap}`}</td></tr>
-            ))}
-          </tbody>
-        </table>
-      )}
-    </>
+      {used ? (
+        provider.trips.length === 0 ? <p>No lookups through {name} this month.</p> : (
+          <table aria-label={`${name} calls per trip`}>
+            <thead><tr><th>Trip</th><th>Calls</th><th>Share</th></tr></thead>
+            <tbody>
+              {provider.trips.map((trip) => (
+                <tr key={trip.slug}><td>{trip.slug}</td><td>{trip.calls}</td><td>{trip.spent ? `all ${trip.cap} used` : `of ${trip.cap}`}</td></tr>
+              ))}
+            </tbody>
+          </table>
+        )
+      ) : null}
+    </section>
   );
 }

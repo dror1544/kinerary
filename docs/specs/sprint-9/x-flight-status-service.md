@@ -54,6 +54,9 @@ every minute, per live trip with the switch on:
 
 - **S-10** (owner dashboard, 2026-12-09) `GET /v1/owner/flight-service` (read scope, audited `owner.read.flight_service`, owner host only, like the other owner reads) and an owner page "Flights" show counts and states only: whether the feed runs (and why not, a closed word), whether the provider accepts the key (from `control_plane.flight_provider_status`: last success, last refused key, last failure code), this month's calls against the cap, each trip's calls against its share (by slug), and a notice when the month is nearly or fully spent or the key is refused. No key, flight number, passenger or provider text is in the answer. For RapidAPI the provider client also sends `x-rapidapi-host` when the base URL is a `rapidapi.com` host.
 
+- **S-11** (two providers, 2026-12-09) The service supports AeroDataBox and Aviationstack. One key variable per provider (`AERODATABOX_API_KEY`, `AVIATIONSTACK_API_KEY`), `FLIGHT_PROVIDER_ORDER` names the order (default `aerodatabox,aviationstack`; the first is primary, the rest are fallbacks). A later provider is tried only when the one before could not answer (budget spent, key refused, unreachable, an HTTP error, a body that is not a flight list); an answer, even an empty one, is final. Each provider has its own monthly budget and trip share (AeroDataBox 180 / 45 on a 400-unit plan at 2 units a call; Aviationstack 90 / 22 on a 100-request plan), its own pause after a refused key, and its own last-answer row (`flight_provider_calls`, `flight_provider_state`, migration `20261210100000`, which copies the earlier single-provider rows in as AeroDataBox's). The owner page shows each provider's setup, key state, calls and per-trip share. **No URL is ever logged, stored, returned or put in an error**: Aviationstack sends its key in the query string, so a failed request is reduced to a closed code before anything leaves the provider module, and a base URL that is not https (a loopback test stand-in aside) is refused for every provider, so a key never travels in clear text. A provider with a key but no adapter in this build is listed as such and not started.
+  - **Aviationstack is NOT built yet.** Its documented free plan is real-time only (`flight_date` is a paid parameter), has 100 requests a month and is non-commercial, and its response shape is unconfirmed (the marketplace example is camelCase with times without offsets; the native docs say snake_case). The adapter is written when one real response is in hand; until then a key set for it is listed and not used.
+
 ## Decisions, and what is not decided
 
 - **Per trip, not per account.** There is no account-level switch; the per-trip switch plus the monthly budget cap use. A per-account
@@ -65,9 +68,10 @@ every minute, per live trip with the switch on:
 - **The watch's `source` string stays `"flightaware"`** on stored observations (the web reads it as "a live observation"); renaming it
   is a web change and a rebuilt bundle, left for a later cleanup.
 
+## Verified against a real answer (2026-12-09)
+
+AeroDataBox through RapidAPI (`https://aerodatabox.p.rapidapi.com`, header `X-RapidAPI-Key`) answered 200 for `GET /flights/Number/LY1/<day>`; it also answers without `x-rapidapi-host`. The redacted answer is `control-plane/api/test/fixtures/aerodatabox-LY1-real-response.json` and `test/flight-provider-contract.test.ts` holds the mapper (and the trip site's `normalize`) to it: times are `YYYY-MM-DD HH:mmZ`, status `Arrived`, a terminal but no gate for that flight, `departure.revisedTime` the estimate. Still unverified: a gate or baggage value, a cancellation or a diversion in a real answer, and Aviationstack altogether (its adapter waits for one real response).
+
 ## Not verified, and owed
 
-The provider's response shape, auth header and the exact `utc` time format come from its OpenAPI document, not from a live call.
-One staging run with the real key must confirm them before the switch is turned on for a trip in use. A marketplace plan (RapidAPI,
-api.market) names its own auth header and base URL; set `AERODATABOX_AUTH_HEADER` and `AERODATABOX_API_BASE_URL` for it.
-Deployment (the key in the control plane's environment on the VM) is `kinerary-deploy`'s, not this repository's.
+Deployment (the keys in the control plane's environment on the VM) is `kinerary-deploy`'s, not this repository's. A marketplace plan other than RapidAPI (api.market) names its own auth header and base URL: set `AERODATABOX_AUTH_HEADER` and `AERODATABOX_API_BASE_URL` for it.
