@@ -329,6 +329,121 @@ describe("dashboard_v2: the People tile", { skip: SKIP }, () => {
     assert.deepEqual(after.people.map((p: Person) => p.username), ["noa"]);
   });
 
+  // The owner's own WhatsApp: a private chat made with a dashboard code carries the owner's ACCOUNT and no traveller name (the database never
+  // recorded which roster name is the owner's), so it is tied to the one roster row of role organizer, and only when that is not a guess.
+  describe("the owner's own WhatsApp connection (an account link with no traveller name)", () => {
+    const ownerLink = async (f: { tripId: string; ownerId: string }, opts: { accountId?: string; open?: boolean } = {}) => {
+      const wa = waSender();
+      if (opts.open !== false) await openBinding(pool, { tripId: f.tripId, chatId: wa.chatId, platform: "whatsapp", phoneLast4: PHONE_LAST4 });
+      await pool.query(
+        "INSERT INTO control_plane.trip_person_links(id,trip_id,telegram_user_id,participant_username,display_name,role,verified_via,platform,account_user_id) VALUES ($1,$2,$3,NULL,NULL,'participant','dashboard_code','whatsapp',$4)",
+        [uid("tpl"), f.tripId, wa.senderId, opts.accountId ?? f.ownerId]);
+      return wa;
+    };
+    const waOf = async (f: { owner: Sess; tripId: string }) => {
+      const r = await get(f.owner, PATH(f.tripId));
+      assert.equal(r.statusCode, 200, r.body);
+      const body = r.json();
+      return { body, by: people(r.body), wa: Object.fromEntries((body.people as Person[]).map((p) => [p.username, p.whatsapp])) as Record<string, string> };
+    };
+
+    test("one organizer row and the owner's open private chat: that row reads 'connected'; no other row changes, a traveller's own link still reads connected, the shape is unchanged", async () => {
+      const f = await fixture();
+      const before = await waOf(f);
+      assert.equal(before.wa.dana, "unknown");
+      await ownerLink(f);
+      const after = await waOf(f);
+      assert.equal(after.wa.dana, "connected");
+      assert.equal(after.wa.noa, "connected", "a traveller's own confirmed link is unchanged");
+      for (const other of ["lee", "mia", "avi", "tal"]) assert.equal(after.wa[other], "unknown", `${other} is unchanged`);
+      assert.deepEqual(Object.keys(after.body).sort(), Object.keys(before.body).sort(), "the response shape is unchanged");
+      assert.deepEqual(Object.keys(after.by.dana!).sort(), Object.keys(before.by.dana!).sort());
+      const raw = JSON.stringify(after.body);
+      for (const planted of [PHONE_LAST4, "@p", "@lid", "dashboard_code", "account_user_id"]) assert.ok(!raw.includes(planted), `the body carries ${planted}`);
+    });
+
+    test("the tile's 'in the chats' count follows the one row that changed", async () => {
+      const f = await fixture();
+      // Dana is already in the group (Telegram), so she is counted; use a roster whose organizer has no Telegram to see the count move.
+      answer = json({ participants: [row("dana", "Dana", { role: "organizer" }), row("noa", "Noa")] });
+      const before = (await waOf(f)).body;
+      await ownerLink(f);
+      const after = (await waOf(f)).body;
+      assert.equal(after.inChats, before.inChats + 1);
+    });
+
+    test("two rows of role organizer: nobody is guessed, both stay 'unknown'", async () => {
+      const f = await fixture();
+      await ownerLink(f);
+      answer = json({ participants: [
+        row("dana", "Dana", { role: "organizer", telegramLinked: true }), row("olive", "Olive", { role: "organizer" }), row("noa", "Noa"),
+      ] });
+      const { wa } = await waOf(f);
+      assert.equal(wa.dana, "unknown");
+      assert.equal(wa.olive, "unknown");
+      assert.equal(wa.noa, "connected");
+    });
+
+    test("no row of role organizer: nobody is guessed", async () => {
+      const f = await fixture();
+      await ownerLink(f);
+      answer = json({ participants: [row("dana", "Dana", { telegramLinked: true }), row("noa", "Noa")] });
+      assert.equal((await waOf(f)).wa.dana, "unknown");
+    });
+
+    test("a closed private chat reads 'unknown' (the link outlives the chat, the tile does not)", async () => {
+      const f = await fixture();
+      const wa = await ownerLink(f);
+      await pool.query("UPDATE control_plane.telegram_chat_bindings SET closed_at = now(), closed_reason = 'membership_ended', transport_address = NULL, phone_last4 = NULL WHERE trip_id = $1 AND chat_id = $2", [f.tripId, wa.chatId]);
+      assert.equal((await waOf(f)).wa.dana, "unknown");
+    });
+
+    test("a secondary organizer's (or any non-owner organizer's) account link maps to nobody", async () => {
+      const f = await fixture();
+      await ownerLink(f, { accountId: f.organizerId });
+      const secondary = (await pool.query<{ user_id: string }>("SELECT user_id FROM control_plane.trip_secondary_organizers WHERE trip_id = $1", [f.tripId])).rows[0]!.user_id;
+      await ownerLink(f, { accountId: secondary });
+      const { wa, body } = await waOf(f);
+      assert.equal(wa.dana, "unknown", "the one organizer row is the owner's; a link of another account is not hers");
+      for (const person of body.people as Person[]) if (person.username !== "noa") assert.equal(person.whatsapp, "unknown", `${person.username}`);
+    });
+
+    test("a member account's link with no traveller name maps to nobody", async () => {
+      const f = await fixture();
+      await ownerLink(f, { accountId: f.gilId });
+      assert.equal((await waOf(f)).wa.dana, "unknown");
+    });
+
+    test("two active owners: the owner is not known, so nobody is guessed", async () => {
+      const f = await fixture();
+      await ownerLink(f);
+      const second = await mkUser(pool, "Second Owner"); await mkMember(pool, f.tripId, second, "owner");
+      assert.equal((await waOf(f)).wa.dana, "unknown");
+    });
+
+    test("an organizer row that belongs to another account (a redeemed site invite) is not the owner's: unknown", async () => {
+      const f = await fixture();
+      await ownerLink(f);
+      // `dana` is the one organizer row, but a site invite for `dana` was redeemed by Gil's account: that row is Gil's.
+      await pool.query(
+        `INSERT INTO control_plane.site_invites(id,trip_id,created_by,intended_display_name,runtime_username,token_digest,state,expires_at,redeemed_by,redeemed_at)
+         VALUES ($1,$2,$3,'Dana',$4,$5,'redeemed',now() + interval '1 day',$6,now())`, [uid("invite"), f.tripId, f.ownerId, "dana", sha256(`invite-c-${hex()}`), f.gilId]);
+      assert.equal((await waOf(f)).wa.dana, "unknown");
+    });
+
+    test("a link that names a traveller keeps naming that traveller: the owner's named link is not also the organizer row", async () => {
+      const f = await fixture();
+      const wa = waSender();
+      await openBinding(pool, { tripId: f.tripId, chatId: wa.chatId, platform: "whatsapp", phoneLast4: PHONE_LAST4 });
+      await pool.query(
+        "INSERT INTO control_plane.trip_person_links(id,trip_id,telegram_user_id,participant_username,display_name,role,verified_via,platform,account_user_id) VALUES ($1,$2,$3,'lee','Lee','participant','dashboard_code','whatsapp',$4)",
+        [uid("tpl"), f.tripId, wa.senderId, f.ownerId]);
+      const states = (await waOf(f)).wa;
+      assert.equal(states.lee, "connected");
+      assert.equal(states.dana, "unknown");
+    });
+  });
+
   test("AC-P10: a Bot API error, a refusal and an exhausted rate limit are 'couldn't check', never 'not in the group'", async () => {
     const f = await fixture();
     chatAnswer = () => new Error("Telegram is down");

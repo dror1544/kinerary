@@ -10,7 +10,9 @@
  *                    trip") and a Telegram Mini App sign-in. A person with no signal at all is "none", not "never".
  *   in the chats     Telegram: the Bot API's `getChatMember` for a person whose Telegram id this database holds (`trip_person_links`)
  *                    and a group the trip has bound, cached for ten minutes and rate-limited (`ChatMembershipChecker`). WhatsApp: an open
- *                    PRIVATE binding linked to the person, else "unknown": WhatsApp cannot be asked from here. With the switch
+ *                    PRIVATE binding linked to the person, else "unknown": WhatsApp cannot be asked from here. The owner's own chat (a
+ *                    dashboard code names the account, not a traveller) counts for the trip's one organizer row, never when it is
+ *                    ambiguous (see "THE OWNER'S OWN WHATSAPP" below). With the switch
  *                    `whatsapp_identity_link` on, `whatsappChat` adds what the relay SAW (x-whatsapp-identity-link): "seen" with the time of
  *                    the person's last message or photo in the trip's group, "left" when the bridge reported them leaving, else "none".
  *                    It says a message was seen, never that anyone is or is not in the chat. With the switch off the field is ABSENT, so
@@ -311,7 +313,7 @@ export async function buildPeopleView(
 
   // Which account is which traveller: a redeemed site invite, or the trip password's own record. The owner and the other organizers
   // are travellers too, but this database never recorded which name is theirs, so their portal-side signals are not guessed at; the
-  // trip site's own `lastLoginAt` covers them.
+  // trip site's own `lastLoginAt` covers them. (The owner's own WhatsApp chat is the one exception, below, and only when it is not a guess.)
   const userOf = new Map<string, string>();
   for (const invite of invites.rows) if (invite.state === "redeemed" && invite.redeemed_by && !userOf.has(invite.runtime_username)) userOf.set(invite.runtime_username, invite.redeemed_by);
   for (const credential of credentials.rows) if (!userOf.has(credential.runtime_username)) userOf.set(credential.runtime_username, credential.user_id);
@@ -319,6 +321,19 @@ export async function buildPeopleView(
   const telegramId = new Map(telegramPeople.rows.map((row) => [row.participant_username, row.telegram_user_id]));
   const whatsappUsers = new Set(whatsappPeople.rows.map((row) => row.participant_username).filter((name): name is string => Boolean(name)));
   const whatsappAccounts = new Set(whatsappPeople.rows.map((row) => row.account_user_id).filter((id): id is string => Boolean(id)));
+
+  // THE OWNER'S OWN WHATSAPP. A private chat made with a dashboard code names the account that made it and, for the owner, no traveller
+  // (this database never recorded which roster name is the owner's), so nothing above ties it to a row. It is tied to exactly one row, and
+  // only when that is not a guess: the trip has ONE active owner membership, that owner's account holds an open private WhatsApp link that
+  // names no traveller, and the roster has ONE row of role organizer (secondary organizers are not that role) which no other account has
+  // claimed through an invite or the trip password. Anything else is "unknown": a second organizer row, a second owner, a link of any
+  // other account, a closed chat, a link that already names a traveller.
+  const owners = memberships.rows.filter((row) => row.role === "owner");
+  const organizerRows = roster.filter((person) => person.role === "organizer");
+  const ownerHasUnnamedLink = owners.length === 1 && whatsappPeople.rows.some((row) => row.account_user_id === owners[0]!.user_id && row.participant_username === null);
+  const ownerRow = ownerHasUnnamedLink && organizerRows.length === 1 && (userOf.get(organizerRows[0]!.username) ?? owners[0]!.user_id) === owners[0]!.user_id
+    ? organizerRows[0]!.username
+    : null;
 
   // Telegram, with an overall deadline: a question still open when it passes is "unknown".
   const groupIds = groups.rows.map((row) => row.chat_id);
@@ -359,7 +374,7 @@ export async function buildPeopleView(
     const userId = userOf.get(person.username);
     const at = later(person.lastLoginAt, userId ? portalSeen.get(userId) : null);
     const site: PersonView["site"] = at ? { state: "seen", at } : invited.has(person.username) ? { state: "invited", at: null } : { state: "none", at: null };
-    const whatsapp: WhatsAppPresence = whatsappUsers.has(person.username) || (userId !== undefined && whatsappAccounts.has(userId)) ? "connected" : "unknown";
+    const whatsapp: WhatsAppPresence = whatsappUsers.has(person.username) || (userId !== undefined && whatsappAccounts.has(userId)) || person.username === ownerRow ? "connected" : "unknown";
     return {
       username: person.username, name: person.name, role: person.role, family: person.family, site, telegram: telegram.get(person.username) ?? "unknown", whatsapp,
       ...(chatOn ? { whatsappChat: chatSeen.get(person.username) ?? { state: "none" as const, at: null } } : {}),

@@ -97,7 +97,10 @@ chat presence:
   "never".
 - **In the chat**: **Telegram:** "In the group", "Not in the group" (both confirmed live by `getChatMember`, cached for 10 minutes and
   rate-limited), "Not linked" (no Telegram id on the roster) or "Couldn't check". **WhatsApp:** "Connected privately" (an open private
-  binding linked to that person) or "Unknown"; never "No".
+  binding linked to that person) or "Unknown"; never "No". The owner's own chat, made with a dashboard code, names the owner's account
+  and no traveller; it counts for the roster's one row of role organizer (amendment 2026-12-09), and only then: the trip has one
+  active owner, that owner's open private link names no traveller, no other account has claimed that row, and no second organizer row
+  exists. Any other case stays "Unknown".
 - **The tile:** "N people · X on the site · Y in the chats", the count being the roster size. Organizers who are not travellers
   (secondary organizers) are listed on a separate line and not counted.
 - **Add a person / Invite to the site** from a row for someone seen in a chat but not on the site follows the S6 flow.
