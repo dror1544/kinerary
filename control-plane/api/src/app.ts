@@ -213,6 +213,11 @@ export interface AppDependencies {
   assistantEventsIngest?: AssistantEventsIngestDependencies;
   /** Optional: mount the owner dashboard's `/v1/owner/*` routes (owner-routes.ts). Off unless the profile has an `owner` block. */
   owner?: OwnerDependencies;
+  /**
+   * Optional: told, without being waited for, that a feature switch changed (feature-push.ts): `null` means every trip. Absent in unit
+   * tests and where the API has no gateway credentials; the scheduled push converges the sites either way.
+   */
+  featurePush?: { kick(tripId: string | null): void };
 }
 
 // A driver's message and stack routinely carry the connection string, so the
@@ -2082,6 +2087,9 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
     if (!result.ok) {
       return reply.code(FEATURE_SWITCH_STATUS[result.reason]).send({ error: result.reason, message: result.message });
     }
+    // The row is committed. Tell the running site(s) now rather than at the next scheduled push. Never awaited and never allowed to
+    // fail this answer: a push that does not get through is retried by the schedule (feature-push.ts).
+    try { dependencies.featurePush?.kick(result.tripId); } catch { /* the dashboard write stands */ }
     return reply.code(200).send({
       switch: result.switch,
       scope: result.scope,

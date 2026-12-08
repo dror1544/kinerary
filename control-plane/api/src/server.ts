@@ -15,6 +15,7 @@ import type { FlightServiceSetup } from "./owner-flight-service.js";
 import { createFlightProvider } from "./flight-provider.js";
 import { flightProviderSettings } from "./flight-provider-config.js";
 import { startGroupPhotoPoller } from "./group-photo-poller.js";
+import { createFeaturePusher } from "./feature-push.js";
 import { createPhotoLibraryReporter, startPhotoLibraryPoller } from "./photo-library-poller.js";
 import { GROUP_PHOTO_SWITCH, createGroupPhotoReporter } from "./group-photo.js";
 import { featureEnabled } from "./feature-switches.js";
@@ -389,6 +390,20 @@ if (assistantEventsIngestKey) {
   }
 }
 
+// The dashboard's feature switch is the one control for a trip's site features: this pushes each trip's resolved site switches to its
+// running site through the runtime gateway (feature-push.ts). Needs the gateway road (the web profile's runtime exchange key); without
+// it the switches still resolve for the relay and the next rollout, and a site is not told: said once, loudly, below.
+const featurePush = portal?.runtimeExchangeKey
+  ? createFeaturePusher({
+      db: pool,
+      exchangeKey: portal.runtimeExchangeKey,
+      runtimeOrigin: portal.runtimeOrigin,
+      upstreamHostSuffixes: portal.runtimeUpstreamHostSuffixes,
+      upstreamAllowedHosts: portal.runtimeUpstreamAllowedHosts,
+      log: (line) => process.stderr.write(`${line}\n`),
+    })
+  : undefined;
+
 const app = buildApp(profile, {
   readiness: withMiniAppReadiness(() => databaseReadiness(pool), miniAppStatus),
   close: () => pool.end(),
@@ -403,6 +418,7 @@ const app = buildApp(profile, {
   admin,
   assistantEventsIngest,
   owner,
+  ...(featurePush ? { featurePush } : {}),
 });
 
 // Dispatches trip notifications (e.g. "your site is ready") that the worker
@@ -566,6 +582,16 @@ if (portal?.photoLibrary && portal.runtimeExchangeKey) {
   process.stderr.write(`${structuredLog("warn", "photo_library_poll.disabled", {
     reason: !portal ? "no web profile" : !portal.photoLibrary ? "no usable photo_library block with credential_key_secret_ref in the profile" : "no web profile with runtime_exchange_key_secret_ref",
     effect: "no trip's photos are copied to a photo library, whatever its photo_library switch says",
+  })}\n`);
+}
+
+// Starts the feature-switch push: a first pass at once (so a site that restarted or was down converges), then every PUSH_INTERVAL_MS.
+if (featurePush) {
+  featurePush.start();
+} else {
+  process.stderr.write(`${structuredLog("warn", "feature_push.disabled", {
+    reason: !portal ? "no web profile" : "no web profile with runtime_exchange_key_secret_ref",
+    effect: "a running trip site is not told when a feature switch changes: it learns the switch at its next rollout, whatever the dashboard says",
   })}\n`);
 }
 
