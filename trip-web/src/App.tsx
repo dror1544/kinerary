@@ -31,6 +31,7 @@ import { PhotoShareActions } from "./photo-share";
 import { GroupLineToggle } from "./group-line";
 import { ChatPhotosSettings } from "./chat-photos";
 import { ROOM_KEY } from "./chat-room";
+import { botWho } from "./chat-bot-copy";
 import { coordinatesFromLocationUrl, hasGoChip, mapUrlFor, navUrlFor, wazeUrlFor } from "./nav-links";
 import { useNavApp } from "./trip-settings";
 import { WeatherFlightsCard } from "./today-cards";
@@ -258,10 +259,15 @@ export function preferredLang(): Lang {
   return languages.some((language) => language?.toLowerCase().startsWith("he") || language?.toLowerCase().startsWith("iw")) ? "he" : "en";
 }
 
-function botDisplayName(config?: TripConfig, hermesName?: string, lang: Lang = "en") {
+/** The bot's own name (the trip's config, then the status name), or "" when the trip has none: the chat then speaks of "the companion". */
+function botRealName(config?: TripConfig, hermesName?: string, lang: Lang = "en") {
   const configured = (lang === "en" ? config?.agent?.name_en : config?.agent?.name) || config?.agent?.name;
   const statusName = hermesName && hermesName.toLowerCase() !== "hermes" ? hermesName : "";
-  return configured || statusName || "Trip companion";
+  return configured || statusName || "";
+}
+
+function botDisplayName(config?: TripConfig, hermesName?: string, lang: Lang = "en") {
+  return botRealName(config, hermesName, lang) || "Trip companion";
 }
 
 function telegramUrl(username?: string | null, message?: string) {
@@ -3554,6 +3560,8 @@ export default function App() {
     : shownModule ? null : activeTab === "today" ? "today" : activeTab === "journey" ? "plan" : null;
   const videoPageName = shownModule ? moduleLabel(shownModule, lang) : activeTab === "more" ? moduleLabel("account", lang) : videoTabLabel(activeTab === "journey" ? "plan" : "today", lang);
   const companionName = botDisplayName(config.data, hermes.data?.identity.name, lang);
+  // The chat names the bot and inflects Hebrew by its gender; both are read from here on every render, so a change in the config shows at once.
+  const chatBot = botWho(botRealName(config.data, hermes.data?.identity.name, lang), config.data?.agent?.gender);
   const tabContent = {
     today: <TodayView itinerary={itinerary.data} config={config.data} lang={lang} isOrganizer={me.data?.is_organizer} onOpenItinerary={openMapItinerary} onOpenBooking={openBooking} onOpenBookings={() => openVideoTab("bookings")} marks={marks} />,
     journey: <JourneyView username={me.data?.username} itinerary={itinerary.data} config={config.data} isOrganizer={me.data?.is_organizer} lang={lang} botName={companionName} telegramUsername={hermes.data?.telegram_username} focus={journeyFocus} today={today.data} marks={marks} />,
@@ -3593,7 +3601,7 @@ export default function App() {
         })}
       </nav>
       {chatOn ? (
-        <ChatDock lang={lang} me={me.data?.username} participants={config.data?.participants} companionName={companionName}
+        <ChatDock lang={lang} me={me.data?.username} participants={config.data?.participants} companionName={companionName} bot={chatBot}
           open={chatOpen} onOpenChange={onChatOpenChange} focusSeq={chatLink?.messageId} onPresent={setChatPresent} onOpenPlace={openChatPlace}
           dictation={featureOn(config.data, "web_chat_dictation")} />
       ) : null}

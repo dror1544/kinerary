@@ -282,10 +282,10 @@ describe("AC-8: a new row arrives with the live revision, without a reload", () 
     const server = chatServer({ rows: [row(1, "avi", "question", { relay_state: "pending" })] });
     renderTrip();
     await openDock();
-    expect(await within(dock()).findByText("Waiting for the companion…")).toBeInTheDocument();
+    expect(await within(dock()).findByText("Waiting for Victor…")).toBeInTheDocument();
     server.rows[0] = { ...server.rows[0]!, change_seq: 2, relay_state: "answered" };
     await server.emit(2);
-    await waitFor(() => expect(within(dock()).queryByText("Waiting for the companion…")).toBeNull());
+    await waitFor(() => expect(within(dock()).queryByText("Waiting for Victor…")).toBeNull());
     expect(dock().querySelectorAll(".chat-msg")).toHaveLength(1);
   });
 
@@ -410,10 +410,10 @@ describe("AC-13: Hebrew mirrors", () => {
     fireEvent.click(button);
     const panel = screen.getByRole("dialog", { name: "צ'אט הטיול" });
     expect(within(panel).getByRole("button", { name: "סגירת הצ'אט" })).toBeInTheDocument();
-    expect(within(panel).getByRole("switch", { name: "לשאול את העוזר" })).toBeInTheDocument();
+    expect(within(panel).getByRole("switch", { name: "שאל את Victor" })).toBeInTheDocument();
     expect(within(panel).getByRole("textbox", { name: "הודעה" })).toHaveAttribute("placeholder", "הודעה למשפחה…");
     expect(await within(panel).findByText("מתי יוצאים מחר?")).toHaveAttribute("dir", "auto");
-    expect(within(panel).getByText("למשפחה בלבד · העוזר לא עונה")).toBeInTheDocument();
+    expect(within(panel).getByText("למשפחה בלבד · Victor לא עונה")).toBeInTheDocument();
     for (const time of panel.querySelectorAll(".chat-time bdi")) expect(time).toHaveAttribute("dir", "ltr");
   });
 });
@@ -428,7 +428,7 @@ describe("the composer", () => {
       init?.method === "POST" && String(input).includes("/api/chat/messages") ? gate.then(() => inner(input, init)) : inner(input, init)));
     renderTrip();
     await openDock();
-    const toggle = within(dock()).getByRole("switch", { name: "Ask the companion" });
+    const toggle = within(dock()).getByRole("switch", { name: "Ask Victor" });
     expect(toggle).toHaveAttribute("aria-checked", "true");
     const field = within(dock()).getByRole("textbox", { name: "Message" });
     fireEvent.change(field, { target: { value: "What time is the boat?" } });
@@ -439,7 +439,7 @@ describe("the composer", () => {
     await act(async () => { release(); await gate; });
     const post = server.calls.find((call) => call.method === "POST" && call.path === "/api/chat/messages")!;
     expect(post.body).toEqual({ text: "What time is the boat?", addressed: true, client_nonce: expect.stringMatching(/^[A-Za-z0-9_.:-]{1,64}$/) });
-    await waitFor(() => expect(within(dock()).getByText("Waiting for the companion…")).toBeInTheDocument());
+    await waitFor(() => expect(within(dock()).getByText("Waiting for Victor…")).toBeInTheDocument());
     expect(within(dock()).queryByText("Sending…")).toBeNull();
     expect(dock().querySelectorAll(".chat-msg")).toHaveLength(2);
   });
@@ -448,13 +448,13 @@ describe("the composer", () => {
     const server = chatServer({ rows: [] });
     renderTrip();
     await openDock();
-    const toggle = within(dock()).getByRole("switch", { name: "Ask the companion" });
+    const toggle = within(dock()).getByRole("switch", { name: "Ask Victor" });
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-checked", "false");
     fireEvent.change(within(dock()).getByRole("textbox", { name: "Message" }), { target: { value: "Who has the charger?" } });
     fireEvent.click(within(dock()).getByRole("button", { name: "Send" }));
     await waitFor(() => expect(posts(server)[0]?.body).toMatchObject({ text: "Who has the charger?", addressed: false }));
-    expect(await within(dock()).findByText("Family only · the companion does not answer")).toBeInTheDocument();
+    expect(await within(dock()).findByText("Family only · Victor does not answer")).toBeInTheDocument();
   });
 
   it("Enter sends, Shift+Enter does not, and an empty message cannot be sent", async () => {
@@ -500,7 +500,7 @@ describe("the composer", () => {
     expect(await within(dock()).findAllByText(/Too many messages\. Wait a moment and try again\./)).not.toHaveLength(0);
     expect(within(dock()).getByText("too fast")).toBeInTheDocument();
     fireEvent.click(within(dock()).getByRole("button", { name: "Try again" }));
-    await waitFor(() => expect(within(dock()).getByText("Waiting for the companion…")).toBeInTheDocument());
+    await waitFor(() => expect(within(dock()).getByText("Waiting for Victor…")).toBeInTheDocument());
     const sent = posts(server);
     expect(sent).toHaveLength(2);
     expect(sent[1]!.body!.client_nonce).toBe(sent[0]!.body!.client_nonce);
@@ -538,10 +538,10 @@ describe("the composer", () => {
 
 describe("the state line under my own addressed message", () => {
   const cases: Array<[string, string, string | null]> = [
-    ["pending", "Waiting for the companion…", null],
-    ["delivered", "The companion is writing…", null],
+    ["pending", "Waiting for Victor…", null],
+    ["delivered", "Victor is writing…", null],
     ["unanswered", "No answer yet", "Send again"],
-    ["expired", "The companion did not get this message", null],
+    ["expired", "Victor did not get this message", null],
   ];
   for (const [state, text] of cases) {
     it(`${state}: "${text}"`, async () => {
@@ -558,7 +558,7 @@ describe("the state line under my own addressed message", () => {
     renderTrip();
     await openDock();
     expect(await within(dock()).findByText("Victor is checking…")).toBeInTheDocument();
-    expect(within(dock()).queryByText("The companion is writing…")).toBeNull();
+    expect(within(dock()).queryByText("Victor is writing…")).toBeNull();
     expect(dock().querySelectorAll(".chat-state")).toHaveLength(1);
     expect(dock().querySelector(".chat-msg:last-of-type .chat-state")).toBeNull();
   });
@@ -567,13 +567,13 @@ describe("the state line under my own addressed message", () => {
     const server = chatServer({ rows: [row(1, "avi", "my question", { relay_state: "delivered" })] });
     renderTrip();
     await openDock();
-    expect(await within(dock()).findByText("The companion is writing…")).toBeInTheDocument();
+    expect(await within(dock()).findByText("Victor is writing…")).toBeInTheDocument();
     server.status = { key: "checking", seconds_left: 60 };
     await server.emit(2);
     expect(await within(dock()).findByText("Victor is checking…")).toBeInTheDocument();
     server.status = null;
     await server.emit(3);
-    expect(await within(dock()).findByText("The companion is writing…")).toBeInTheDocument();
+    expect(await within(dock()).findByText("Victor is writing…")).toBeInTheDocument();
   });
 
   it("it expires in the browser at the moment the server said, with no request: nothing moves the revision when a status runs out", async () => {
@@ -583,7 +583,7 @@ describe("the state line under my own addressed message", () => {
     await openDock();
     expect(await within(dock()).findByText("Victor is checking…")).toBeInTheDocument();
     const before = server.calls.length;
-    expect(await within(dock()).findByText("The companion is writing…", {}, { timeout: 3000 })).toBeInTheDocument();
+    expect(await within(dock()).findByText("Victor is writing…", {}, { timeout: 3000 })).toBeInTheDocument();
     expect(server.calls.length).toBe(before);
   });
 
@@ -593,7 +593,7 @@ describe("the state line under my own addressed message", () => {
       server.status = status;
       renderTrip();
       await openDock();
-      expect(await within(dock()).findByText("The companion is writing…")).toBeInTheDocument();
+      expect(await within(dock()).findByText("Victor is writing…")).toBeInTheDocument();
       expect(within(dock()).queryByText(/is checking/)).toBeNull();
       cleanup();
     }
@@ -605,8 +605,8 @@ describe("the state line under my own addressed message", () => {
     server.status = { key: "checking", seconds_left: 60 };
     renderTrip();
     fireEvent.click(await screen.findByRole("button", { name: /^צ'אט הטיול/ }));
-    expect(await screen.findByText("העוזר בודק…")).toBeInTheDocument();
-    expect(screen.queryByText("העוזר כותב…")).toBeNull();
+    expect(await screen.findByText("Victor בודק…")).toBeInTheDocument();
+    expect(screen.queryByText("Victor כותב…")).toBeNull();
   });
 
   it("answered and local say nothing extra; another member's message never carries a state line", async () => {
@@ -642,7 +642,7 @@ describe("the three dots: the companion is working on a question", () => {
     chatServer({ rows: [row(1, "avi", "my question", { relay_state: "delivered", created_at: fresh() })] });
     renderTrip();
     await openDock();
-    const line = (await within(dock()).findByText("The companion is writing…")).closest(".chat-state")!;
+    const line = (await within(dock()).findByText("Victor is writing…")).closest(".chat-state")!;
     expect(dots(line)).toHaveLength(1);
     expect(line.querySelector(".chat-dots")!.getAttribute("aria-hidden")).toBe("true");
     expect(line.querySelectorAll(".chat-dots i")).toHaveLength(3);
@@ -688,7 +688,7 @@ describe("the three dots: the companion is working on a question", () => {
     chatServer({ rows: [row(1, "avi", "my question", { relay_state: "delivered", created_at: fresh() })] });
     renderTrip();
     await openDock();
-    await within(dock()).findByText("The companion is writing…");
+    await within(dock()).findByText("Victor is writing…");
     expect(dock().querySelector(".chat-typing")).toBeNull();
   });
 
@@ -709,7 +709,7 @@ describe("the three dots: the companion is working on a question", () => {
     chatServer({ rows: [row(1, "avi", "my question", { relay_state: "delivered", created_at: old }), row(2, "bat", "theirs", { relay_state: "delivered", created_at: old })] });
     renderTrip();
     await openDock();
-    expect(await within(dock()).findByText("The companion is writing…")).toBeInTheDocument();
+    expect(await within(dock()).findByText("Victor is writing…")).toBeInTheDocument();
     expect(dots(dock())).toHaveLength(0);
     expect(dock().querySelector(".chat-typing")).toBeNull();
   });
@@ -720,7 +720,7 @@ describe("the three dots: the companion is working on a question", () => {
     renderTrip();
     fireEvent.click(await screen.findByRole("button", { name: /^צ'אט הטיול/ }));
     await screen.findByText("שלהם");
-    expect(screen.getByRole("status", { hidden: true }).querySelector(".chat-sr")!.textContent).toBe("העוזר כותב…");
+    expect(screen.getByRole("status", { hidden: true }).querySelector(".chat-sr")!.textContent).toBe("Victor כותב…");
   });
 
   it("the stylesheet: the dots rise in turn, and stand still (all three, dimmed) under prefers-reduced-motion", () => {
@@ -962,7 +962,7 @@ describe("dictation in the composer (voice.ts): the microphone inside the messag
     chatServer({ rows: [] });
     renderTrip();
     await openDock();
-    const where = within(dock()).getByRole("switch", { name: "Let the companion use my location" });
+    const where = within(dock()).getByRole("switch", { name: "Let Victor use my location" });
     expect(where.closest(".chat-head")).not.toBeNull();
     expect(where).toHaveAttribute("aria-checked", "false");
     Reflect.deleteProperty(navigator, "geolocation");
@@ -1471,9 +1471,9 @@ describe("dictation is behind its own switch, web_chat_dictation: off, the dock 
     expect([...row.children].filter((child) => !(child instanceof HTMLInputElement)).map((child) => child.className.split(" ")[0])).toEqual(["chat-attach", "chat-input-wrap", "chat-send"]);
     expect([...row.querySelector(".chat-input-wrap")!.children]).toEqual([field()]); // the box alone: no microphone inside it
     const tools = dock().querySelector(".chat-tools")!;
-    expect(within(tools as HTMLElement).getByRole("switch", { name: "Let the companion use my location" })).toBeInTheDocument();
-    expect(within(tools as HTMLElement).getByRole("switch", { name: "Ask the companion" })).toBeInTheDocument();
-    expect(tools.querySelectorAll("button")).toHaveLength(3); // the location switch, "Ask the companion" and the preferences gear (no dictation in it)
+    expect(within(tools as HTMLElement).getByRole("switch", { name: "Let Victor use my location" })).toBeInTheDocument();
+    expect(within(tools as HTMLElement).getByRole("switch", { name: "Ask Victor" })).toBeInTheDocument();
+    expect(tools.querySelectorAll("button")).toHaveLength(3); // the location switch, "Ask Victor" and the preferences gear (no dictation in it)
     expectNoDictation();
   });
 
@@ -1538,7 +1538,7 @@ describe("Bot behavior (spec D11): how the companion takes part in the room, a p
   // The page may be in either language here.
   const dock = () => screen.getByRole("dialog", { name: /^(Trip chat|צ'אט הטיול)$/ });
   const openDock = async () => { fireEvent.click(await screen.findByRole("button", { name: /^(Trip chat|צ'אט הטיול)/ })); return dock(); };
-  const toggle = () => within(dock()).getByRole("switch", { name: /^(Ask the companion|לשאול את העוזר)$/ });
+  const toggle = () => within(dock()).getByRole("switch", { name: /^(Ask Victor|שאל את Victor)$/ });
   const type = (text: string) => fireEvent.change(within(dock()).getByRole("textbox", { name: "Message" }), { target: { value: text } });
   const send = () => fireEvent.click(within(dock()).getByRole("button", { name: "Send" }));
   const gear = () => within(dock()).getByRole("button", { name: /^(Preferences|העדפות)$/ });
@@ -1573,10 +1573,10 @@ describe("Bot behavior (spec D11): how the companion takes part in the room, a p
     renderTrip();
     await openDock();
     await waitFor(() => expect(toggle()).toHaveAttribute("aria-checked", "false"));
-    expect(toggle()).toHaveAttribute("title", "Not asked: the companion reads it and may join in");
+    expect(toggle()).toHaveAttribute("title", "Not asked: Victor sees it and may join in");
     type("Anyone know the wifi password?"); send();
     await waitFor(() => expect(posts(server)[0]?.body).toMatchObject({ text: "Anyone know the wifi password?", addressed: false }));
-    expect(await within(dock()).findByText("Not asked of the companion · it may still join in")).toBeInTheDocument();
+    expect(await within(dock()).findByText("Not asked of Victor · may still join in")).toBeInTheDocument();
     expect(within(dock()).queryByText(/does not answer/)).toBeNull();
     fireEvent.click(toggle());
     expect(toggle()).toHaveAttribute("aria-checked", "true");
@@ -1591,7 +1591,7 @@ describe("Bot behavior (spec D11): how the companion takes part in the room, a p
     await waitFor(() => expect(toggle()).toHaveAttribute("aria-checked", "false"));
     type("Who has the charger?"); send();
     await waitFor(() => expect(posts(server)[0]?.body).toMatchObject({ addressed: false }));
-    expect(await within(dock()).findByText("Family only · the companion answers only if you name it")).toBeInTheDocument();
+    expect(await within(dock()).findByText("Family only · Victor answers only if called by name")).toBeInTheDocument();
   });
 
   it("FAIL SAFE: a value the page does not know is quiet (OFF), never default", async () => {
@@ -1713,11 +1713,11 @@ describe("Bot behavior (spec D11): how the companion takes part in the room, a p
     expect(gear()).toHaveAccessibleName("העדפות");
     fireEvent.click(gear());
     const panel = within(dock()).getByRole("region", { name: "העדפות" });
-    expect(within(panel).getByRole("radiogroup", { name: "התנהגות העוזר" })).toBeInTheDocument();
+    expect(within(panel).getByRole("radiogroup", { name: "התנהגות הבוט" })).toBeInTheDocument();
     for (const name of [/^ברירת מחדל/, /^מצטרף לשיחה/, /^רק כשקוראים לו/]) expect(within(panel).getByRole("radio", { name })).toBeInTheDocument();
     expect(within(panel).getByRole("radio", { name: /^רק כשקוראים לו/ })).toBeChecked();
     expect(within(panel).getByRole("button", { name: /קול/ })).toHaveTextContent("בקרוב");
-    expect(within(dock()).getByRole("switch", { name: "לשאול את העוזר" })).toHaveAttribute("aria-checked", "false");
+    expect(within(dock()).getByRole("switch", { name: "שאל את Victor" })).toHaveAttribute("aria-checked", "false");
   });
 
   it("Escape closes the preferences first, and the chat on the next press, with dictation off too", async () => {

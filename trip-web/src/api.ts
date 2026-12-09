@@ -126,6 +126,9 @@ export const configSchema = z.object({
     name: z.string().optional(),
     name_en: z.string().optional(),
     profile: z.string().optional(),
+    // "male" | "female" | "neutral" on the wire (shared/agent-schema.js). Read leniently: a value this build does not know must not
+    // fail the whole config, so it is a plain string here and chat-bot-copy.ts's normalizeBotGender decides what it means.
+    gender: z.string().optional().catch(undefined),
   }).optional(),
   participants: z.array(z.object({
     username: z.string(),
