@@ -728,10 +728,14 @@ export class RelayConnector {
         return { success: false, error: WEB_NOT_IN_SCOPE };
       }
     }
-    // WHICH SERVICES MAY RECEIVE WHAT THE SYSTEM STARTS (x-system-send-channels.md, C-2). A `send` is an ANSWER when a person wrote in this chat within the
-    // reply window; otherwise it is system-started (a scheduled message, a reminder) and goes only to a service the profile allows. Refused BEFORE any
-    // transport, with a closed line (the service and the operation, never the text or the chat id). Edits, typing and chat-info are not new messages.
-    if (action.op === "send" && route.kind === "companion" && !this.systemSends.allows(platform) && !this.inboundClock.recent(action.chat_id, this.systemSends.replyWindowMs)) {
+    // WHICH SERVICES MAY RECEIVE WHAT THE SYSTEM STARTS (x-system-send-channels.md, C-2 to C-4). A `send` is an ANSWER when a person wrote in this chat within the
+    // reply window, or when it names (`reply_to`) a message the relay delivered from this chat in the last two hours (a slow turn's answer); otherwise it is
+    // system-started (a scheduled message, a reminder) and goes only to a service the profile allows. An `edit` can start new messages too (WhatsApp sends
+    // every chunk after the first as a NEW message), so it is held to the window. Refused BEFORE any transport, with a closed line (the service and the
+    // operation, never the text or the chat id). Typing and chat-info are not messages.
+    if ((action.op === "send" || action.op === "edit") && route.kind === "companion" && !this.systemSends.allows(platform)
+      && !this.inboundClock.recent(action.chat_id, this.systemSends.replyWindowMs)
+      && !(action.op === "send" && this.inboundClock.answers(action.chat_id, action.reply_to))) {
       this.systemSendRefusals[platform] = (this.systemSendRefusals[platform] ?? 0) + 1;
       this.log(structuredLog("warn", "relay.system_send_refused", { op: action.op, platform, refused_total: this.systemSendRefusals[platform] }));
       return { success: false, error: SYSTEM_SEND_NOT_ALLOWED };
@@ -1188,7 +1192,7 @@ export class RelayConnector {
     // Remembered only for a turn that reached a companion, and only when the
     // caller says what it was (a group turn): the companion's silence reply is
     // judged against it in performAction.
-    if (delivered && event.source.chat_id) this.inboundClock.note(event.source.chat_id);
+    if (delivered && event.source.chat_id) this.inboundClock.note(event.source.chat_id, event.message_id);
     if (delivered && turn && event.source.chat_id) {
       this.explicitTurns.note(event.source.chat_id, event.message_id, turn.explicit === true);
     }

@@ -55,18 +55,32 @@ let current: SystemSendPolicy = systemSendPolicy(undefined);
 export const currentSystemSendPolicy = (): SystemSendPolicy => current;
 export function setSystemSendPolicy(policy: SystemSendPolicy): void { current = policy; }
 
-/** When a person last wrote in each chat, bounded: an answer is a send inside the reply window of that moment. */
+/** A slow answer still names the message it answers: for this long after a person's message arrived, a `send` carrying that message's id is an answer. */
+export const TURN_ANSWER_MAX_MS = 2 * 60 * 60_000;
+const IDS_PER_CHAT = 20;
+
+/** When a person last wrote in each chat, and which messages they wrote, bounded: an answer is a send inside the reply window of that moment, or one that names a message the relay delivered. */
 export class InboundClock {
-  private readonly at = new Map<string, number>();
+  private readonly chats = new Map<string, { at: number; ids: Array<{ id: string; at: number }> }>();
   constructor(private readonly now: () => number = Date.now, private readonly max = 5000) {}
-  note(chatId: string): void {
-    this.at.delete(chatId); // re-insert: the map's order is least-recently-noted first
-    this.at.set(chatId, this.now());
-    while (this.at.size > this.max) this.at.delete(this.at.keys().next().value as string);
+  note(chatId: string, messageId?: string): void {
+    const previous = this.chats.get(chatId);
+    const at = this.now();
+    const ids = previous?.ids ?? [];
+    if (typeof messageId === "string" && messageId !== "") { ids.push({ id: messageId, at }); while (ids.length > IDS_PER_CHAT) ids.shift(); }
+    this.chats.delete(chatId); // re-insert: the map's order is least-recently-noted first
+    this.chats.set(chatId, { at, ids });
+    while (this.chats.size > this.max) this.chats.delete(this.chats.keys().next().value as string);
   }
   /** Did a person write in this chat within `windowMs`? Unknown is no: a send with no recent inbound is system-started. */
   recent(chatId: string, windowMs: number): boolean {
-    const at = this.at.get(chatId);
-    return at !== undefined && this.now() - at <= windowMs;
+    const entry = this.chats.get(chatId);
+    return entry !== undefined && this.now() - entry.at <= windowMs;
+  }
+  /** Does `replyTo` name a message the relay delivered from this chat, no longer than `maxMs` ago? A made-up id never does (C-3); a long turn's answer does (C-4). */
+  answers(chatId: string, replyTo: string | undefined, maxMs: number = TURN_ANSWER_MAX_MS): boolean {
+    if (typeof replyTo !== "string" || replyTo === "") return false;
+    const entry = this.chats.get(chatId);
+    return entry !== undefined && entry.ids.some((m) => m.id === replyTo && this.now() - m.at <= maxMs);
   }
 }

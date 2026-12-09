@@ -7,7 +7,7 @@
  *
  * Everything the relay logs goes to `lines`, so a test can scan all of it.
  */
-import { systemSendPolicy } from "../../src/system-sends.js";
+import { setSystemSendPolicy, systemSendPolicy } from "../../src/system-sends.js";
 import type { MomentsPort } from "../../src/relay/companion-gate.js";
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
@@ -160,6 +160,8 @@ export interface RelayOptions {
 }
 
 export async function startRelay(pool: pg.Pool, options: RelayOptions = {}): Promise<Relay> {
+  // The poller's owner notices read the process's policy; this harness exercises the WhatsApp transport, so every service is on (the policy has its own tests).
+  setSystemSendPolicy(systemSendPolicy({ telegram: true, web: true, whatsapp: true }));
   const lines: string[] = [];
   const log = (line: string) => { lines.push(line); };
   const fake = await startFakeWhatsApp({ secret: BRIDGE_SECRET });

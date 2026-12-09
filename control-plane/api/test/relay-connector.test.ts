@@ -1691,14 +1691,46 @@ describe("RelayConnector — WhatsApp and Telegram chats never cross (#625 AC-20
       }, { systemSends: defaults });
     });
 
-    test("only `send` is a new message: typing, edit and chat info are not refused by the policy", async () => {
+    test("typing and chat info are not messages and are not refused; an edit is held to the window, because it can start new messages (review F1)", async () => {
+      let now = 5_000_000;
       await withWhatsAppConnector({ [WA_GROUP]: waRoute }, async (h) => {
-        for (const op of OPS.filter((o) => o.name !== "send")) {
-          const r = await askAs(h.port, GW, op.action(WA_GROUP));
-          assert.notEqual(r.error, REFUSED, op.name);
+        for (const op of OPS.filter((o) => o.name === "typing" || o.name === "get_chat_info")) {
+          assert.notEqual((await askAs(h.port, GW, op.action(WA_GROUP))).error, REFUSED, op.name);
         }
-        assert.equal(h.lines.some((l) => l.includes("relay.system_send_refused")), false);
-      }, { systemSends: defaults });
+        const edit = OPS.find((o) => o.name === "edit")!.action(WA_GROUP);
+        assert.deepEqual(await askAs(h.port, GW, edit), { success: false, error: REFUSED }, "no person wrote: an edit is system-started");
+        const { ws, frames } = await dial(h.port, makeUpgradeToken(GW, SECRET, 300));
+        try {
+          assert.equal(inbound(h.connector, WA_GROUP), true);
+          sendFrame(ws, { type: "outbound", requestId: "ed1", action: edit });
+          const inside = await waitFor(() => frames.find((f) => f.type === "outbound_result" && f.requestId === "ed1"));
+          assert.notEqual((inside.result as Record<string, unknown>).error, REFUSED, "inside the window an edit goes through the transport");
+          now += 901_000;
+          sendFrame(ws, { type: "outbound", requestId: "ed2", action: edit });
+          const after = await waitFor(() => frames.find((f) => f.type === "outbound_result" && f.requestId === "ed2"));
+          assert.deepEqual(after.result, { success: false, error: REFUSED });
+        } finally { ws.close(); }
+      }, { systemSends: systemSendPolicy(undefined, 900), now: () => now });
+    });
+
+    test("a slow turn's answer names the message it answers and is delivered after the window; a made-up or expired reply_to is not (C-3, C-4)", async () => {
+      let now = 5_000_000;
+      await withWhatsAppConnector({ [WA_GROUP]: waRoute }, async (h) => {
+        const { ws, frames } = await dial(h.port, makeUpgradeToken(GW, SECRET, 300));
+        const ask = async (id: string, action: Record<string, unknown>) => {
+          sendFrame(ws, { type: "outbound", requestId: id, action });
+          return (await waitFor(() => frames.find((f) => f.type === "outbound_result" && f.requestId === id))).result as Record<string, unknown>;
+        };
+        try {
+          assert.equal(inbound(h.connector, WA_GROUP), true); // message id "in1"
+          now += 20 * 60_000; // a 20-minute turn
+          assert.equal((await ask("a1", wa("the answer", { reply_to: "in1" }))).success, true);
+          assert.deepEqual(await ask("a2", wa("a reminder")), { success: false, error: REFUSED });
+          assert.deepEqual(await ask("a3", wa("a made-up", { reply_to: "in999" })), { success: false, error: REFUSED });
+          now += 2 * 60 * 60_000;
+          assert.deepEqual(await ask("a4", wa("too late", { reply_to: "in1" })), { success: false, error: REFUSED });
+        } finally { ws.close(); }
+      }, { systemSends: systemSendPolicy(undefined, 900), now: () => now });
     });
 
     test("a service the profile switches on, with a transport, is delivered to with no other change (C-6)", async () => {

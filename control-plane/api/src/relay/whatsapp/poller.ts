@@ -46,6 +46,7 @@
  * the `wa_` alias through its own WhatsApp id canonicaliser, which raises and drops the
  * relay socket. The relay alone knows a chat is WhatsApp, from the binding row.
  */
+import { currentSystemSendPolicy, SYSTEM_SEND_NOT_ALLOWED } from "../../system-sends.js";
 import { formatLocationText } from "../location.js";
 import type pg from "pg";
 import { parseInbound } from "../../chat-router.js";
@@ -857,6 +858,8 @@ class WhatsAppEventHandler {
     const notices = await notifyOwnersOfNewBinding(db, {
       // To the owner's connected private chat, by alias; a failure throws so the notice falls back to Telegram.
       sendWhatsApp: async (chatAlias, text) => {
+        // A notice about a binding made in ANOTHER chat is system-started: when WhatsApp is quiet it is not sent (the throw is what moves it to Telegram or the dashboard).
+        if (!currentSystemSendPolicy().allows("whatsapp")) throw new Error(SYSTEM_SEND_NOT_ALLOWED);
         const address = await whatsappAddressOf(db, chatAlias);
         if (!address || !(await sendFixedText(client, state, ledger, { alias: chatAlias, address }, text))) {
           throw new Error("WHATSAPP_NOTICE_FAILED");
@@ -864,6 +867,7 @@ class WhatsAppEventHandler {
       },
       // To a chat whose binding has just closed: the address is in memory, for this one send. Never logged, never kept.
       sendWhatsAppToAddress: async (target, text) => {
+        if (!currentSystemSendPolicy().allows("whatsapp")) throw new Error(SYSTEM_SEND_NOT_ALLOWED);
         if (!(await sendFixedText(client, state, ledger, { alias: target.chatId, address: target.transportAddress }, text))) {
           throw new Error("WHATSAPP_NOTICE_FAILED");
         }
