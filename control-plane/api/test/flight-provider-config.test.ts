@@ -8,7 +8,7 @@ describe("flight provider settings", () => {
     const s = flightProviderSettings({});
     assert.deepEqual(s.providers, []);
     assert.deepEqual(s.order, ["aerodatabox", "aviationstack"]);
-    assert.deepEqual(s.summary.map((p) => [p.id, p.configured, p.available, p.insecureBase]), [["aerodatabox", false, true, false], ["aviationstack", false, false, false]]);
+    assert.deepEqual(s.summary.map((p) => [p.id, p.configured, p.available, p.insecureBase]), [["aerodatabox", false, true, false], ["aviationstack", false, true, false]]);
   });
 
   test("an AeroDataBox key starts it with its own defaults; the older FLIGHT_PROVIDER_* names still mean it", () => {
@@ -45,9 +45,13 @@ describe("flight provider settings", () => {
     assert.equal(s.unknownInOrder, 2);
   });
 
-  test("a key for a provider this build has no adapter for is listed, not started", () => {
+  test("an Aviationstack key starts it, with its own budget and the APILayer address by default; an http address is not started", () => {
     const s = flightProviderSettings({ AVIATIONSTACK_API_KEY: "k" });
-    assert.deepEqual(s.providers, []);
-    assert.deepEqual(s.summary.find((p) => p.id === "aviationstack"), { id: "aviationstack", configured: true, available: false, insecureBase: false, monthlyCalls: 90, tripCalls: 22 });
+    assert.deepEqual(s.providers.map((p) => [p.adapter.id, p.monthlyCalls, p.tripCalls, p.baseUrl]), [["aviationstack", 90, 22, undefined]]);
+    assert.equal(s.providers[0]!.adapter.defaultBaseUrl, "https://api.apilayer.net/aviationstack/v1");
+    assert.deepEqual(s.summary.find((p) => p.id === "aviationstack"), { id: "aviationstack", configured: true, available: true, insecureBase: false, monthlyCalls: 90, tripCalls: 22 });
+    const both = flightProviderSettings({ AERODATABOX_API_KEY: "a", AVIATIONSTACK_API_KEY: "b" });
+    assert.deepEqual(both.providers.map((p) => p.adapter.id), ["aerodatabox", "aviationstack"], "AeroDataBox stays the primary");
+    assert.deepEqual(flightProviderSettings({ AVIATIONSTACK_API_KEY: "k", AVIATIONSTACK_API_BASE_URL: "http://api.aviationstack.com/v1" }).providers, []);
   });
 });

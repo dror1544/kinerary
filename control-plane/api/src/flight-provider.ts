@@ -107,6 +107,28 @@ export function fromAeroDataBox(raw: unknown): FeedFlight {
   };
 }
 
+/**
+ * Does `text` carry our key, or a piece of it? A provider (or a proxy) that echoes a request may change its case, percent-encode it, space it out or
+ * cut it to a field's length, so both sides are folded (percent-decoded where possible, lower-cased, everything but letters and digits dropped) and any
+ * 6-character run of the key counts, as does the name of the query parameter that holds it. A run of 6 keeps a false match on an ordinary word rare
+ * (a hex key: about 3 in 10,000 lookups at most), and a wrongly dropped answer only means the next provider is asked.
+ */
+export function echoesKey(text: string, key: string): boolean {
+  const fold = (v: string) => {
+    let decoded = v;
+    try { decoded = decodeURIComponent(v); } catch { /* keep the raw text */ }
+    return `${v}\n${decoded}`.toLowerCase().replace(/[^a-z0-9\n]/g, "");
+  };
+  const haystack = fold(text);
+  if (/accesskey|apikey/.test(haystack)) return true;
+  const needle = fold(key).replace(/\n/g, "");
+  if (needle.length === 0) return false;
+  const run = Math.min(6, needle.length);
+  if (needle.length < 4) return false;
+  for (let i = 0; i + run <= needle.length; i++) if (haystack.includes(needle.slice(i, i + run))) return true;
+  return false;
+}
+
 /** One provider: how to ask, and how to read the answer. `request` is the only place the key is used. */
 export interface ProviderAdapter {
   id: ProviderId;
@@ -114,8 +136,10 @@ export interface ProviderAdapter {
   defaultBaseUrl: string;
   /** The request for one flight and day. The returned URL may hold the key (a query parameter): never log or return it. */
   request(identifier: string, dateFrom: string, key: string, base: string, options: { authHeader?: string }): { url: string; headers: Record<string, string> };
-  /** The flights in a 2xx answer, or null when it is not a flight list. */
-  parse(body: unknown): FeedFlight[] | null;
+  /** The flights in a 2xx answer for this flight number, or null when it is not a flight list. */
+  parse(body: unknown, identifier: string): FeedFlight[] | null;
+  /** A provider that can only answer for about now (a real-time feed) says so: a lookup for another day skips it, uncharged. */
+  canServe?(dateFrom: string, now: Date): boolean;
 }
 
 export const aeroDataBoxAdapter: ProviderAdapter = {
@@ -132,8 +156,96 @@ export const aeroDataBoxAdapter: ProviderAdapter = {
   parse(body) { return Array.isArray(body) ? body.slice(0, MAX_FLIGHTS).map(fromAeroDataBox) : null; },
 };
 
-/** The adapters that exist. Aviationstack is added when its answer is confirmed (S-11): a provider with no adapter is never started. */
-export const ADAPTERS: Partial<Record<ProviderId, ProviderAdapter>> = { aerodatabox: aeroDataBoxAdapter };
+/**
+ * The wall-clock time `wall` ("YYYY-MM-DDTHH:mm[:ss]", no offset) in the IANA zone `timeZone`, as a UTC instant. Null when the zone or the time is not valid:
+ * never a guess. Two passes settle the offset across a daylight-saving change.
+ */
+export function zonedToUtc(wall: string, timeZone: string): string | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(wall);
+  if (!m || !/^[A-Za-z0-9_+/-]{1,64}$/.test(timeZone)) return null;
+  const [y, mo, d, h, mi, se] = [+m[1]!, +m[2]!, +m[3]!, +m[4]!, +m[5]!, +(m[6] ?? 0)];
+  // A real calendar time only: no month 13, no 30 February, no 25:00, no year 0-99 (which Date.UTC would move to 19xx).
+  if (y < 1900 || mo < 1 || mo > 12 || d < 1 || h > 23 || mi > 59 || se > 59) return null;
+  const asUtc = Date.UTC(y, mo - 1, d, h, mi, se);
+  const check = new Date(asUtc);
+  if (!Number.isFinite(asUtc) || check.getUTCDate() !== d || check.getUTCMonth() !== mo - 1) return null;
+  try {
+    const fmt = new Intl.DateTimeFormat("en-US", { timeZone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const wallAt = (ms: number): number => {
+      const parts = Object.fromEntries(fmt.formatToParts(new Date(ms)).map((p) => [p.type, p.value]));
+      return Date.UTC(+parts.year!, +parts.month! - 1, +parts.day!, +parts.hour!, +parts.minute!, +parts.second!);
+    };
+    // The zone's offsets a day either side bracket any daylight-saving change; an instant is right only if the zone's own clock then reads exactly `wall`.
+    // Never present: the wall clock fell in a spring-forward gap (null, never a guess). Present twice: the autumn repeat, and the EARLIER instant is taken, always.
+    const offsets = new Set([wallAt(asUtc - 86_400_000) - (asUtc - 86_400_000), wallAt(asUtc + 86_400_000) - (asUtc + 86_400_000), wallAt(asUtc) - asUtc]);
+    const matches = [...offsets].map((o) => asUtc - o).filter((utc) => wallAt(utc) === asUtc).sort((a, b) => a - b);
+    return matches.length ? new Date(matches[0]!).toISOString() : null;
+  } catch { return null; }
+}
+
+/**
+ * Aviationstack through APILayer's gateway (https://api.apilayer.net/aviationstack/v1, the key in the `access_key` query parameter). Its free plan is
+ * REAL-TIME only (a day parameter is paid): it answers about flights on the air or about to be, so it serves a lookup for today (UTC) and its neighbours
+ * and is skipped for any other day. A REAL answer's quirk, seen against AeroDataBox for the same flight: the times carry "+00:00" but are the airport's LOCAL
+ * wall clock (LY1 TLV departs "00:45+00:00" = 00:45 in Asia/Jerusalem), so the offset is ignored and the time is read in the airport's own `timezone`;
+ * a time with no valid zone is dropped, never guessed. A codeshare is listed under its own number: only the flight asked for is kept.
+ */
+export function fromAviationstack(raw: unknown): FeedFlight {
+  const f = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const side = (key: string) => (f[key] && typeof f[key] === "object" ? f[key] : {}) as Record<string, unknown>;
+  const dep = side("departure");
+  const arr = side("arrival");
+  const at = (m: Record<string, unknown>, field: string): string | null => {
+    const zone = str(m.timezone, 64);
+    const wall = typeof m[field] === "string" ? (m[field] as string) : null;
+    return zone && wall ? zonedToUtc(wall, zone) : null;
+  };
+  const place = (m: Record<string, unknown>) => ({ code_iata: str(m.iata, 4), timezone: str(m.timezone, 64) });
+  const status = str(f.flight_status, 40);
+  return {
+    status,
+    cancelled: status === "cancelled",
+    diverted: status === "diverted",
+    scheduled_out: at(dep, "scheduled"),
+    estimated_out: at(dep, "estimated"),
+    scheduled_in: at(arr, "scheduled"),
+    estimated_in: at(arr, "estimated"),
+    origin: place(dep),
+    destination: place(arr),
+    gate_origin: str(dep.gate, 12),
+    terminal_origin: str(dep.terminal, 12),
+    gate_destination: str(arr.gate, 12),
+    terminal_destination: str(arr.terminal, 12),
+    baggage_claim: str(arr.baggage, 12),
+  };
+}
+
+export const aviationstackAdapter: ProviderAdapter = {
+  id: "aviationstack",
+  label: "Aviationstack",
+  defaultBaseUrl: "https://api.apilayer.net/aviationstack/v1",
+  request(identifier, _dateFrom, key, base) {
+    // The key is in the address: this URL is a secret and is never logged, stored or returned (the caller reduces any failure to a code).
+    const url = `${base}/flights?access_key=${encodeURIComponent(key)}&flight_iata=${encodeURIComponent(identifier)}&limit=${MAX_FLIGHTS}`;
+    return { url, headers: { accept: "application/json" } };
+  },
+  parse(body, identifier) {
+    const data = body && typeof body === "object" ? (body as { data?: unknown }).data : null;
+    if (!Array.isArray(data)) return null;
+    const wanted = identifier.toUpperCase();
+    return data
+      .filter((d) => { const fl = d && typeof d === "object" ? (d as { flight?: { iata?: unknown } }).flight : null; return typeof fl?.iata === "string" && fl.iata.toUpperCase() === wanted; })
+      .slice(0, MAX_FLIGHTS).map(fromAviationstack);
+  },
+  canServe(dateFrom, now) {
+    const day = Date.parse(`${dateFrom}T00:00:00Z`);
+    const today = Date.parse(`${now.toISOString().slice(0, 10)}T00:00:00Z`);
+    return Number.isFinite(day) && Math.abs(day - today) <= 86_400_000;
+  },
+};
+
+/** The adapters that exist: a provider with no adapter is never started. */
+export const ADAPTERS: Partial<Record<ProviderId, ProviderAdapter>> = { aerodatabox: aeroDataBoxAdapter, aviationstack: aviationstackAdapter };
 
 export interface ProviderConfig {
   adapter: ProviderAdapter;
@@ -293,10 +405,10 @@ export function createFlightProvider(deps: FlightProviderDeps): FlightProvider {
     let flights: FeedFlight[] | null = null;
     try {
       const text = await readCappedText(response, MAX_BODY_BYTES);
-      if (text !== null) flights = p.adapter.parse(JSON.parse(text));
+      if (text !== null) flights = p.adapter.parse(JSON.parse(text), identifier);
     } catch { flights = null; }
     // An answer that carries our own key back (a provider or a proxy echoing a request) is not passed on to any trip site.
-    if (flights && p.apiKey.length >= 4 && JSON.stringify(flights).includes(p.apiKey)) flights = null;
+    if (flights && echoesKey(JSON.stringify(flights), p.apiKey)) flights = null;
     if (!flights) { await noteStatus(deps.db, now(), id, "failure", "PROVIDER_BODY_INVALID"); return { ok: false, code: "PROVIDER_BODY_INVALID" }; }
     await noteStatus(deps.db, now(), id, "success", null);
     return { ok: true, flights };
@@ -305,8 +417,10 @@ export function createFlightProvider(deps: FlightProviderDeps): FlightProvider {
   async function call(identifier: string, dateFrom: string, tripId: string): Promise<LookupResult> {
     if (!/^[A-Z0-9]{2,3}\d{1,4}$/.test(identifier) || !/^\d{4}-\d{2}-\d{2}$/.test(dateFrom)) return { ok: false, code: "INVALID_FLIGHT" };
     if (configs.length === 0) return { ok: false, code: "NO_PROVIDER" };
-    let last: LookupResult = { ok: false, code: "NO_PROVIDER" };
+    let last: LookupResult = { ok: false, code: "NOT_SERVED" };
     for (const p of configs) {
+      // A real-time-only provider is not asked about another day (nothing is charged, nothing is recorded against it).
+      if (p.adapter.canServe && !p.adapter.canServe(dateFrom, now())) continue;
       last = await callOne(p, identifier, dateFrom, tripId);
       if (last.ok || !FALL_BACK(last.code)) return last;
     }
