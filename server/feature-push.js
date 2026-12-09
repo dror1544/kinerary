@@ -15,7 +15,7 @@
 //   * a site with no control-plane identity loads nothing and answers nothing: the file is its control, and the route is a 503 there;
 //   * a stored row counts only if it is THIS trip's, its name is registered, and its value is exactly 0 or 1 — anything else is
 //     ignored (the file answers), never read as "on";
-//   * a push is all or nothing: one unregistered name, one value that is not a boolean, a map that is not a plain non-empty object of
+//   * a push is all or nothing: one unregistered name, one registered name that is not a site-surface switch, one value that is not a boolean, a map that is not a plain non-empty object of
 //     at most MAX_SWITCHES entries refuses the whole request and writes nothing;
 //   * the answer carries counts only (`{ ok, changed }`), never a switch name or a trip id, and nothing is logged with either.
 const registry = require('../shared/feature-switches');
@@ -29,7 +29,11 @@ function createFeaturePush({ log = console } = {}) {
   let store = null;
 
   function accepted(name) {
-    return typeof name === 'string' && NAME_PATTERN.test(name) && Boolean(registry.findSwitch(name));
+    if (typeof name !== 'string' || !NAME_PATTERN.test(name)) return false;
+    // Registered AND a switch whose code runs on a site: the control plane pushes only those, so a name for the relay or the control
+    // plane alone is not this route's to store.
+    const entry = registry.findSwitch(name);
+    return Boolean(entry) && Array.isArray(entry.surfaces) && entry.surfaces.includes('site');
   }
 
   /**

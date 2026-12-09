@@ -183,7 +183,7 @@ route only; nothing else gained one.
 - **Site** (`server/feature-push.js`, wired in `server/server.js`): `POST /api/internal/control-plane/features`
   with `{ tripId, switches: { <name>: true|false } }`, behind `internal()` (exchange key, then this trip's id:
   401, 403 `TRIP_MISMATCH`, 503 `RUNTIME_IDENTITY_NOT_CONFIGURED`). All or nothing: every name must be registered
-  (`shared/feature-switches.js`) and every value a boolean, at most 100 entries, else 400 and not one row written.
+  (`shared/feature-switches.js`) with the `site` surface, and every value a boolean, at most 100 entries, else 400 and not one row written.
   The last pushed value is kept in the site's own SQLite (`feature_switches_pushed`, keyed by trip id and name;
   the site process never writes `trip.config.json`). A row counts only if it is this trip's, registered, and 0 or 1.
 - **Overlay** (`shared/config-visibility.js`): `makeFeatureOn(raw, logger, registry, overlay)` answers a pushed
@@ -198,9 +198,9 @@ route only; nothing else gained one.
 - **Control plane** (`control-plane/api/src/feature-push.ts`, started in `server.ts`): pushes the **resolved** value of
   every `site`-surface switch (from `control_plane.feature_enabled`, so it is what `feature show` and the dashboard
   say) to each trip with a ready runtime route, container or not. When: the admin route kicks it after the row
-  commits (never awaited, never able to fail the write); a first pass when the API starts; then every 30 s. An
-  unchanged, answered map is not sent again until 10 minutes have passed, so a site that was restored or rebuilt
-  converges. An unreadable resolution sends nothing (an error is never an off). A failure is a counted, fixed-word
+  commits (never awaited, never able to fail the write); a first pass when the API starts; then every 30 s. 
+  The whole map is sent on every pass (a few hundred bytes a trip, idempotent), so a site that was restored or rebuilt
+  converges within one pass; a pass that changes nothing logs nothing. An unreadable resolution sends nothing (an error is never an off). A failure is a counted, fixed-word
   log line (`feature_push.failed` / `.tick` / `.read_failed`), retried on the next pass; a 404 (a site older than the
   route) is logged once and asked again every 10 minutes, and it waits for its rollout. A site that refuses the whole
   map (400: the control plane's registry holds a name the older site's does not) is sent the map one switch at a time,

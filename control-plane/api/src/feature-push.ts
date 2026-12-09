@@ -20,7 +20,8 @@ import { runtimeUpstreamFor } from "./runtime-upstream.js";
  *
  * WHAT. The whole resolved map for the trip, every `site` switch as an explicit true or false, from `control_plane.feature_enabled`
  * (the same answer `feature show` and the dashboard give). The push is idempotent: the site stores what it is told. This process keeps
- * the last map it got an answer for, per trip, and does not repeat an unchanged one until REPUSH_MS has passed.
+ * the last map it got an answer for, per trip, only to log a CHANGE and to park an older site. It re-sends the whole map on EVERY pass
+ * (a few hundred bytes a trip, idempotent), so a site rebuilt or restored from a backup converges within one pass.
  *
  * FAIL SAFE, which here means DO NOT PUSH. An unreadable resolution sends nothing: an explicit off built from an error would turn off
  * a feature that is live. A push that fails is a counted, fixed-word log line and is retried on the next tick; it never reaches the
@@ -67,7 +68,7 @@ export interface FeaturePusherDeps {
   fetchImpl?: typeof fetch;
   log?: (line: string) => void;
   now?: () => number;
-  /** How long an answered, unchanged map is trusted before it is sent again. */
+  /** How long an older site (the gateway answered 404) is left alone before it is asked again. */
   repushMs?: number;
   /** Tests: replaces the resolution. */
   resolve?: (tripId: string) => Promise<Record<string, boolean>>;
@@ -78,8 +79,6 @@ export interface FeaturePushSummary {
   trips: number;
   /** Maps sent and answered. */
   pushed: number;
-  /** Trips whose map is what the site last answered for, inside the re-push interval. */
-  unchanged: number;
   /** Trips whose map could not be read or sent (they are retried on the next tick). */
   failed: number;
   /** Trips whose site is older than the route (they wait for a rollout). */
@@ -94,6 +93,8 @@ interface TripState {
   parkedUntil: number;
   /** The fixed word of the failure streak this trip is in, so a retry of the same failure is not logged again. */
   failCode: string | null;
+  /** Registry skew: the names an older site accepted, and when the full map was last tried against it. */
+  known?: { names: string[]; probedAt: number };
 }
 
 type Outcome = { kind: "ok" } | { kind: "unavailable" } | { kind: "failed"; code: string };
@@ -149,7 +150,7 @@ export function createFeaturePusher(deps: FeaturePusherDeps): FeaturePusher {
     return { kind: "failed", code: `SITE_HTTP_${response.status}` };
   }
 
-  async function pushTrip(tripId: string): Promise<"pushed" | "unchanged" | "failed" | "unavailable"> {
+  async function pushTrip(tripId: string): Promise<"pushed" | "failed" | "unavailable"> {
     const t = now();
     const state = states.get(tripId);
     const failed = (code: string) => {
@@ -172,31 +173,36 @@ export function createFeaturePusher(deps: FeaturePusherDeps): FeaturePusher {
     const digest = JSON.stringify(Object.keys(map).sort().map((name) => [name, map[name] === true]));
     if (state && state.digest === digest) {
       if (state.parkedUntil > t) return "unavailable";
-      if (state.okAt > 0 && t - state.okAt < repushMs) return "unchanged";
     }
-    let outcome = await send(tripId, map);
+    // An older site that refused the whole map once is sent only the names it accepted (one request a pass), and the full map is tried
+    // again every repushMs, so a rollout of that site is noticed without a request per switch on every pass.
+    const known = state?.known && t - state.known.probedAt < repushMs ? state.known : undefined;
+    const toSend = known ? Object.fromEntries(known.names.filter((name) => name in map).map((name) => [name, map[name] === true])) : map;
+    let outcome = await send(tripId, toSend);
     // REGISTRY SKEW. The site refuses a whole push (400) when one name is not in ITS registry, and the control plane is upgraded before
     // a site is rolled out, so the first switch added to the registry would otherwise fail every push to every older site, `web_chat`
     // included. On a 400 the map is sent one switch at a time: the ones the site knows land, the ones it refuses are only counted.
     if (outcome.kind === "failed" && outcome.code === "SITE_HTTP_400" && Object.keys(map).length > 1) {
       let accepted = 0;
       let refused = 0;
+      const acceptedNames: string[] = [];
       let broken: Outcome | null = null;
       for (const name of Object.keys(map).sort()) {
         const single = await send(tripId, { [name]: map[name] === true });
-        if (single.kind === "ok") accepted += 1;
+        if (single.kind === "ok") { accepted += 1; acceptedNames.push(name); }
         else if (single.kind === "failed" && single.code === "SITE_HTTP_400") refused += 1;
         else { broken = single; break; }
       }
       if (broken) outcome = broken;
       else if (accepted > 0) {
         if (state?.failCode !== "SITE_PARTIAL") log(structuredLog("warn", "feature_push.partial", { trip_id: tripId, accepted, refused, effect: "the site does not know some switches the control plane does; they take effect after its rollout" }));
-        states.set(tripId, { digest, okAt: t, parkedUntil: 0, failCode: "SITE_PARTIAL" });
+        states.set(tripId, { digest, okAt: t, parkedUntil: 0, failCode: "SITE_PARTIAL", known: { names: acceptedNames, probedAt: t } });
         return "pushed";
       }
     }
     if (outcome.kind === "ok") {
-      states.set(tripId, { digest, okAt: t, parkedUntil: 0, failCode: null });
+      states.set(tripId, { digest, okAt: t, parkedUntil: 0, failCode: known ? "SITE_PARTIAL" : null, ...(known ? { known } : {}) });
+      if (state?.digest !== digest) changedInTick += 1;
       return "pushed";
     }
     if (outcome.kind === "unavailable") {
@@ -207,8 +213,10 @@ export function createFeaturePusher(deps: FeaturePusherDeps): FeaturePusher {
     return failed(outcome.code);
   }
 
+  let changedInTick = 0;
   async function runTick(only?: string): Promise<FeaturePushSummary> {
-    const summary: FeaturePushSummary = { trips: 0, pushed: 0, unchanged: 0, failed: 0, unavailable: 0 };
+    changedInTick = 0;
+    const summary: FeaturePushSummary = { trips: 0, pushed: 0, failed: 0, unavailable: 0 };
     let ids: string[];
     try {
       const candidates = only === undefined
@@ -226,7 +234,7 @@ export function createFeaturePusher(deps: FeaturePusherDeps): FeaturePusher {
       for (;;) {
         const tripId = ids[next++];
         if (tripId === undefined) return;
-        let outcome: "pushed" | "unchanged" | "failed" | "unavailable";
+        let outcome: "pushed" | "failed" | "unavailable";
         try { outcome = await pushTrip(tripId); }
         catch (error) {
           log(structuredLog("warn", "feature_push.failed", { trip_id: tripId, safe_error_code: error instanceof Error ? error.name.slice(0, 40).replace(/[^A-Za-z0-9_]/g, "_").toUpperCase() || "UNKNOWN" : "UNKNOWN" }));
@@ -236,8 +244,9 @@ export function createFeaturePusher(deps: FeaturePusherDeps): FeaturePusher {
       }
     };
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, ids.length) }, worker));
-    // Quiet when nothing moved: a steady fleet is no log line at all.
-    if (summary.pushed + summary.failed + summary.unavailable > 0) log(structuredLog("info", "feature_push.tick", { ...summary }));
+    // Quiet when nothing moved: every pass re-sends every map, so a steady fleet is no log line at all; a changed map, a failure and an
+    // older site are counted.
+    if (changedInTick + summary.failed + summary.unavailable > 0) log(structuredLog("info", "feature_push.tick", { ...summary, changed: changedInTick }));
     return summary;
   }
 
@@ -252,6 +261,7 @@ export function createFeaturePusher(deps: FeaturePusherDeps): FeaturePusher {
   const wantTrips = new Set<string>();
   let draining: Promise<void> | null = null;
   async function drain(): Promise<void> {
+    await Promise.resolve(); // kicks made in the same turn are merged into one pass
     while (wantAll || wantTrips.size > 0) {
       const all = wantAll;
       const ids = [...wantTrips];

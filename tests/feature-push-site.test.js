@@ -28,6 +28,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { freePort } from './helpers/port-guard.js';
 import { makeFeatureOn, applyFeatureOverlay } from '../shared/config-visibility.js';
+import { FEATURE_SWITCHES } from '../shared/feature-switches.js';
 
 const require = createRequire(import.meta.url);
 const Database = require('../server/node_modules/better-sqlite3');
@@ -167,6 +168,21 @@ describe('the contract: registered names, boolean values, all or nothing', () =>
       } finally { await t.stop(); }
     });
   }
+
+  test('a REGISTERED name whose code does not run on the site (not a site-surface switch) is refused: 400 and nothing written, even beside a good one', async () => {
+    const notSite = FEATURE_SWITCHES.find((entry) => !entry.surfaces.includes('site'));
+    assert.ok(notSite, 'the registry holds a switch that is not for the site');
+    const t = await boot();
+    try {
+      for (const switches of [{ [notSite.name]: true }, { web_chat: true, [notSite.name]: true }]) {
+        const res = await t.push(switches);
+        assert.equal(res.status, 400, JSON.stringify(Object.keys(switches)));
+        assert.deepEqual(res.body, { error: 'INVALID_REQUEST' });
+      }
+      assert.deepEqual(t.rows() ?? [], []);
+      assert.equal(await t.memberChat(), 409);
+    } finally { await t.stop(); }
+  });
 
   test('a missing `switches` and a body that is not JSON are 400, not a crash', async () => {
     const t = await boot();

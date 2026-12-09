@@ -126,7 +126,7 @@ describe("the feature-switch push to running sites", { skip: SKIP }, () => {
     const tripId = await trip();
     await set("web_chat", true, "trip", tripId);
     const summary = await createFeaturePusher(deps()).tick();
-    assert.deepEqual(summary, { trips: 1, pushed: 1, unchanged: 0, failed: 0, unavailable: 0 });
+    assert.deepEqual(summary, { trips: 1, pushed: 1, failed: 0, unavailable: 0 });
     assert.equal(posts().length, 1);
     const sent = posts()[0]!;
     assert.equal(sent.url, `/internal/t/${tripId}/features`);
@@ -171,21 +171,23 @@ describe("the feature-switch push to running sites", { skip: SKIP }, () => {
     assert.match(line, /57P01/);
   });
 
-  test("nothing changed: the next tick sends nothing; a change sends exactly that trip; after the re-push interval an unchanged trip is sent again (a restored or restarted site converges)", async () => {
+  test("every tick sends every trip's whole map, so a site whose store was reset or rebuilt converges within ONE tick; a steady fleet logs nothing", async () => {
     const a = await trip();
     const b = await trip();
-    const pusher = createFeaturePusher(deps({ repushMs: 10 * 60_000 }));
+    const pusher = createFeaturePusher(deps());
     assert.equal((await pusher.tick()).pushed, 2);
+    const firstLogs = logs.length;
     gateway.requests.length = 0;
-    assert.deepEqual(await pusher.tick(), { trips: 2, pushed: 0, unchanged: 2, failed: 0, unavailable: 0 });
-    assert.equal(posts().length, 0);
     await set("web_chat", true, "trip", a);
-    assert.deepEqual(await pusher.tick(), { trips: 2, pushed: 1, unchanged: 1, failed: 0, unavailable: 0 });
-    assert.deepEqual(posts().map((r) => r.url), [`/internal/t/${a}/features`]);
-    gateway.requests.length = 0;
-    clock += 10 * 60_000 + 1;
-    assert.equal((await pusher.tick()).pushed, 2, "the same values again: the push is idempotent");
+    // The site's store was wiped (restored backup, fresh trip.db): nothing on this side changed, and the next tick still sends it.
+    assert.deepEqual(await pusher.tick(), { trips: 2, pushed: 2, failed: 0, unavailable: 0 });
+    assert.deepEqual(posts().map((r) => r.url).sort(), [`/internal/t/${a}/features`, `/internal/t/${b}/features`].sort());
+    gateway.requests.length = 0; logs.length = 0;
+    assert.equal((await pusher.tick()).pushed, 2, "the same values again, no waiting for an interval: the push is idempotent");
+    assert.equal(posts(a).length, 1);
     assert.equal(posts(b).length, 1);
+    assert.deepEqual(logs, [], "an unchanged fleet is not a log line");
+    assert.ok(firstLogs > 0, "the first pass that changed something was counted");
   });
 
   test("a fresh pusher (the API restarted) pushes every trip on its first tick", async () => {
@@ -200,11 +202,11 @@ describe("the feature-switch push to running sites", { skip: SKIP }, () => {
     await set("web_chat", true, "trip", tripId);
     const pusher = createFeaturePusher(deps());
     gateway.answers.push({ status: 502, body: { error: "UPSTREAM_ERROR" } });
-    assert.deepEqual(await pusher.tick(), { trips: 1, pushed: 0, unchanged: 0, failed: 1, unavailable: 0 });
+    assert.deepEqual(await pusher.tick(), { trips: 1, pushed: 0, failed: 1, unavailable: 0 });
     gateway.answers.push({ status: 503, body: { error: "RUNTIME_UNAVAILABLE" } });
     assert.equal((await pusher.tick()).failed, 1, "retried on the next tick, not parked");
     assert.equal(posts().length, 2);
-    assert.deepEqual(await pusher.tick(), { trips: 1, pushed: 1, unchanged: 0, failed: 0, unavailable: 0 });
+    assert.deepEqual(await pusher.tick(), { trips: 1, pushed: 1, failed: 0, unavailable: 0 });
     assert.equal(posts().length, 3);
     const failures = logs.filter((l) => l.includes("feature_push.failed"));
     assert.equal(failures.length, 2, "one line per failure that is new or changed, not one per retry of the same code");
@@ -220,9 +222,9 @@ describe("the feature-switch push to running sites", { skip: SKIP }, () => {
     const tripId = await trip();
     const pusher = createFeaturePusher(deps({ repushMs: 10 * 60_000 }));
     gateway.answers.push({ status: 404, body: { error: "NOT_FOUND" } });
-    assert.deepEqual(await pusher.tick(), { trips: 1, pushed: 0, unchanged: 0, failed: 0, unavailable: 1 });
+    assert.deepEqual(await pusher.tick(), { trips: 1, pushed: 0, failed: 0, unavailable: 1 });
     assert.equal(posts(tripId).length, 1);
-    assert.deepEqual(await pusher.tick(), { trips: 1, pushed: 0, unchanged: 0, failed: 0, unavailable: 1 }, "still unavailable, but not a request per minute");
+    assert.deepEqual(await pusher.tick(), { trips: 1, pushed: 0, failed: 0, unavailable: 1 }, "still unavailable, but not a request per minute");
     assert.equal(posts(tripId).length, 1);
     assert.equal(logs.filter((l) => l.includes("feature_push.unavailable")).length, 1);
     clock += 10 * 60_000 + 1;
@@ -252,12 +254,13 @@ describe("the feature-switch push to running sites", { skip: SKIP }, () => {
         return new Response(JSON.stringify(bad ? { error: "INVALID_REQUEST" } : { ok: true, changed: 1 }), { status: bad ? 400 : 200, headers: { "content-type": "application/json" } });
       }) as unknown as typeof fetch,
     }));
-    assert.deepEqual(await pusher.tick(), { trips: 1, pushed: 1, unchanged: 0, failed: 0, unavailable: 0 });
+    assert.deepEqual(await pusher.tick(), { trips: 1, pushed: 1, failed: 0, unavailable: 0 });
     const landed = posts(tripId).filter((r) => Object.keys(r.body.switches!).length === 1 && known.has(Object.keys(r.body.switches!)[0]!));
     assert.deepEqual(landed.map((r) => r.body.switches), [{ web_chat: true }, { web_chat_dictation: false }], "the known switches landed, with their resolved values");
     const requestsAfterFirst = posts().length;
-    assert.equal((await pusher.tick()).unchanged, 1, "answered: not retried every tick");
-    assert.equal(posts().length, requestsAfterFirst);
+    assert.equal((await pusher.tick()).pushed, 1, "answered again on the next pass");
+    assert.equal(posts().length, requestsAfterFirst + 1, "one request: only the names the site accepted, not a request per switch");
+    assert.deepEqual(Object.keys(posts().at(-1)!.body.switches!).sort(), ["web_chat", "web_chat_dictation"]);
     const line = logs.find((l) => l.includes("feature_push.partial"))!;
     assert.ok(line && !line.includes("web_chat"), "a count line with no switch name");
   });
@@ -277,7 +280,7 @@ describe("the feature-switch push to running sites", { skip: SKIP }, () => {
     await set("web_chat", true, "all_trips");
     pusher.kick(null);
     await pusher.idle();
-    assert.deepEqual(posts().map((r) => r.url), [`/internal/t/${b}/features`], "every trip, but only the one whose resolved values changed is sent");
+    assert.deepEqual(posts().map((r) => r.url).sort(), [`/internal/t/${a}/features`, `/internal/t/${b}/features`].sort(), "every trip is sent its whole map");
   });
 
   test("the start loop ticks at once and then on its interval, and the stop function ends it", async () => {
