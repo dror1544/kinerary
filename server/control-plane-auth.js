@@ -332,6 +332,6 @@ function createControlPlaneAuth({ app, db, tripDir, config, ready, jwtSecret }) 
     return Boolean(row && row.username === payload.username);
   }
   // `internal` is exported so a second module can mount a route behind the same gate (the plan-changes read, video Release 1C).
-  return { internal, recordLogin, recordSeen, validManagedPayload, dashboardUrlFor, dashboardUrlForOrganizer, isSecondaryOrganizerPayload, isSecondaryUsername };
+  return { internal, tripId: () => identity?.tripId ?? null, recordLogin, recordSeen, validManagedPayload, dashboardUrlFor, dashboardUrlForOrganizer, isSecondaryOrganizerPayload, isSecondaryUsername };
 }
 module.exports = { createControlPlaneAuth, safeDashboardUrl, safePortalOrigin };

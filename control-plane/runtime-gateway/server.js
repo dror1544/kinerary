@@ -516,6 +516,68 @@ async function groupPhoto(req, res, tripId, action) {
   res.end(payload);
 }
 
+// A trip's feature switches, pushed to its running site (docs/specs/sprint-9/567-feature-switches.md, S3; owner's decision 2026-12-09:
+// the dashboard's switch is the one control, and this is the ONE route a site gained for it). One POST on the exchange key, shaped like the
+// group photo's: the control plane sends the RESOLVED value of each site switch, this gateway reaches the trip's own site with the key the
+// ROUTE says that trip holds (tripKeyFor), and the body sent is built HERE from the path's trip id and a shape-checked map: a name that
+// matches the registry's pattern and a boolean value, at most FEATURE_PUSH_MAX entries, nothing else carried over. Whether a name is
+// REGISTERED is the site's check (it holds the registry; this package does not). The ANSWER is built here from a closed set: for 200 only
+// { ok, changed } (a count), otherwise one fixed word; a redirect is never followed (502).
+//   POST /internal/t/<trip>/features   { switches: { <name>: true|false, ... } }   200 { ok, changed } | 400 | 403 TRIP_MISMATCH | 404 | 503 | 502
+const FEATURE_PUSH_BODY_MAX_BYTES = 8192;
+const FEATURE_PUSH_ANSWER_MAX_BYTES = 4096;
+const FEATURE_PUSH_MAX = 100;
+const FEATURE_NAME = /^[a-z][a-z0-9_]{2,40}$/;
+async function tripFeaturesRoute(req, res, tripId) {
+  if (!sameKey(req.headers["x-api-key"])) return json(res, 401, { error: "AUTHENTICATION_REQUIRED" });
+  if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return json(res, 404, { error: "NOT_FOUND" });
+  let given;
+  try { given = await readJson(req, FEATURE_PUSH_BODY_MAX_BYTES); }
+  catch (error) { return json(res, error?.message === "BODY_TOO_LARGE" ? 413 : 400, { error: error?.message === "BODY_TOO_LARGE" ? "BODY_TOO_LARGE" : "INVALID_REQUEST" }); }
+  if (!given || typeof given !== "object" || Array.isArray(given)) return json(res, 400, { error: "INVALID_REQUEST" });
+  // The trip id may be in the body (optional); if it is there it must be the path's.
+  if (given.tripId !== undefined && given.tripId !== tripId) return json(res, 400, { error: "INVALID_REQUEST" });
+  const givenSwitches = given.switches;
+  if (!givenSwitches || typeof givenSwitches !== "object" || Array.isArray(givenSwitches)) return json(res, 400, { error: "INVALID_REQUEST" });
+  const names = Object.keys(givenSwitches);
+  if (names.length === 0 || names.length > FEATURE_PUSH_MAX) return json(res, 400, { error: "INVALID_REQUEST" });
+  const switches = {};
+  for (const name of names) {
+    if (!FEATURE_NAME.test(name) || typeof givenSwitches[name] !== "boolean") return json(res, 400, { error: "INVALID_REQUEST" });
+    switches[name] = givenSwitches[name];
+  }
+  const route = await routeFor(tripId);
+  const key = tripKeyFor(tripId, route); // throws 503 before any request to the trip
+  let response;
+  try {
+    response = await fetch(`${route.upstreamOrigin}${route.upstreamBasePath}/api/internal/control-plane/features`, {
+      method: "POST", redirect: "manual", signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      headers: { "content-type": "application/json", "x-api-key": key, accept: "application/json" },
+      body: JSON.stringify({ tripId, switches }),
+    });
+  } catch { return json(res, 502, { error: "UPSTREAM_ERROR" }); }
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.trip_features_redirect: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+  }
+  const type = String(response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  let small = null;
+  if (type === "application/json") small = await readCapped(response, FEATURE_PUSH_ANSWER_MAX_BYTES);
+  else await response.body?.cancel().catch(() => {});
+  let answer = null;
+  try { answer = JSON.parse(small ?? ""); } catch { answer = null; }
+  if (response.status === 200 && answer && typeof answer === "object" && answer.ok === true) {
+    return json(res, 200, { ok: true, changed: Number.isInteger(answer.changed) && answer.changed >= 0 && answer.changed <= FEATURE_PUSH_MAX ? answer.changed : 0 });
+  }
+  if (response.status === 404) return json(res, 404, { error: "NOT_FOUND" });
+  if (response.status === 403 && answer?.error === "TRIP_MISMATCH") return json(res, 403, { error: "TRIP_MISMATCH" });
+  if (response.status === 503 && answer?.error === "RUNTIME_IDENTITY_NOT_CONFIGURED") return json(res, 503, { error: "RUNTIME_IDENTITY_NOT_CONFIGURED" });
+  if (response.status === 400) return json(res, 400, { error: "INVALID_REQUEST" });
+  console.error(`runtime_gateway.trip_features_unusable: trip=${tripId} status=${response.status}`);
+  return json(res, 502, { error: "UPSTREAM_ERROR" });
+}
+
 // A trip's photos into its owner's photo library (docs/specs/sprint-9/699-user-photo-library.md, S2a). Two POSTs shaped like the
 // group photo's, on the exchange key: the control plane CLAIMS the trip's oldest pending job (with the stored original, base64, for an
 // upload) and REPORTS how it ended. This gateway reads the trip's own site with that trip's key (tripKeyFor) and nothing else is
@@ -1447,6 +1509,8 @@ export function createRuntimeGateway() {
       if (internalFlightWatch && req.method === (internalFlightWatch[2] === "wanted" ? "GET" : "POST")) return await flightWatchFeed(req, res, decodeURIComponent(internalFlightWatch[1]), internalFlightWatch[2]);
       const internalGroupPhoto = url.pathname.match(/^\/internal\/t\/([^/]+)\/group-photo\/(claim|result)$/);
       if (internalGroupPhoto && req.method === "POST") return await groupPhoto(req, res, decodeURIComponent(internalGroupPhoto[1]), internalGroupPhoto[2]);
+      const internalFeatures = url.pathname.match(/^\/internal\/t\/([^/]+)\/features$/);
+      if (internalFeatures && req.method === "POST") return await tripFeaturesRoute(req, res, decodeURIComponent(internalFeatures[1]));
       const internalPhotoLibrary = url.pathname.match(/^\/internal\/t\/([^/]+)\/photo-library\/(claim|result)$/);
       if (internalPhotoLibrary && req.method === "POST") return await photoLibrary(req, res, decodeURIComponent(internalPhotoLibrary[1]), internalPhotoLibrary[2]);
       const internalPhotos = url.pathname.match(/^\/internal\/t\/([^/]+)\/(photos|photo-notice|photo-settings|photo-captions)$/);

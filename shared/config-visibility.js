@@ -249,15 +249,19 @@ function featureEntries(raw, registry = featureRegistry) {
 }
 
 // featureOn(name): the ONE way server code asks "is this switch on for this trip".
-// Built once, at boot, from the raw block — the site reads trip.config.json once
-// and nothing reloads it (docs/specs/sprint-9/567-feature-switches.md). Server
-// code never reads `config.features` itself: a feature that does would skip the
-// registry check and the literal-true rule.
+// Built once, at boot, from the raw block in trip.config.json (read once; nothing reloads
+// the file), plus an OPTIONAL `overlay`: a function name -> true | false | undefined that
+// answers the last value the control plane PUSHED to this running site (server/feature-push.js,
+// docs/specs/sprint-9/567-feature-switches.md S3). The pushed value wins over the file; when
+// the overlay has no answer for a name — undefined, or anything that is not exactly the
+// boolean true/false, or the overlay throws — the file answers, as it always did. Server code
+// never reads `config.features` itself: a feature that does would skip the registry check, the
+// literal-true rule and the overlay.
 //
 // Asking about a name the registry does not hold is OFF and LOUD, once per name:
 // a typo in the code would otherwise be a feature that can never turn on, with
 // nothing anywhere saying so.
-function makeFeatureOn(raw, logger = console, registry = featureRegistry) {
+function makeFeatureOn(raw, logger = console, registry = featureRegistry, overlay = null) {
   const on = new Set(featureEntries(raw, registry).on);
   const warned = new Set();
   return function featureOn(name) {
@@ -269,8 +273,34 @@ function makeFeatureOn(raw, logger = console, registry = featureRegistry) {
       }
       return false;
     }
+    if (typeof overlay === 'function') {
+      let pushed;
+      try { pushed = overlay(name); } catch { pushed = undefined; }
+      if (pushed === true || pushed === false) return pushed;
+    }
     return on.has(name);
   };
+}
+
+// The config with the pushed values laid over its `features` block, for what /api/config and
+// getPublicConfig project. `pushed` is a plain { name: boolean } (the site's last-pushed state).
+// A pushed true sets the name to the literal true; a pushed false REMOVES it (the node reads
+// anything but true as off, and a removal reports nothing); a name the registry does not hold or
+// a value that is not a boolean is ignored. The input is never mutated: a shallow copy with a
+// rebuilt `features`. Applied BEFORE the allow-list, so the node's closed set and its
+// memberVisible rule still decide what is served: this is not a second way to serve a name.
+function applyFeatureOverlay(cfg, pushed, registry = featureRegistry) {
+  const source = cfg && typeof cfg === 'object' ? cfg : {};
+  const names = pushed && typeof pushed === 'object' ? Object.keys(pushed) : [];
+  if (!names.length) return source;
+  const base = source.features && typeof source.features === 'object' && !Array.isArray(source.features) ? source.features : {};
+  const features = { ...base };
+  for (const name of names) {
+    if (!registry.findSwitch(name)) continue;
+    if (pushed[name] === true) features[name] = true;
+    else if (pushed[name] === false) delete features[name];
+  }
+  return { ...source, features };
 }
 
 const TRIP_CONFIG_PUBLIC = object({
@@ -359,5 +389,5 @@ function publicPart(kind, value) {
 
 module.exports = {
   TRIP_CONFIG_PUBLIC, projectConfig, publicConfig, publicPart,
-  buildFeaturesNode, featureEntries, makeFeatureOn,
+  buildFeaturesNode, featureEntries, makeFeatureOn, applyFeatureOverlay,
 };
