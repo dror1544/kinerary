@@ -14,6 +14,7 @@ import { startFlightFeedPoller } from "./flight-feed-poller.js";
 import type { FlightServiceSetup } from "./owner-flight-service.js";
 import { createFlightProvider } from "./flight-provider.js";
 import { flightProviderSettings } from "./flight-provider-config.js";
+import { setSystemSendPolicy, systemSendPolicy } from "./system-sends.js";
 import { startGroupPhotoPoller } from "./group-photo-poller.js";
 import { createPhotoLibraryReporter, startPhotoLibraryPoller } from "./photo-library-poller.js";
 import { GROUP_PHOTO_SWITCH, createGroupPhotoReporter } from "./group-photo.js";
@@ -290,6 +291,8 @@ if (ownerSettings) {
 }
 // The shared flight service's setup, said to the owner dashboard (it is started further down, where the other pollers are).
 const flightSettings = flightProviderSettings(process.env);
+// What the system may start, and where (x-system-send-channels.md): the same profile block the relay reads, so the outbox audience and the relay agree.
+setSystemSendPolicy(systemSendPolicy(profile.relay?.system_sends, profile.relay?.reply_window_seconds));
 // `started` is set where the poller is actually started (below), never guessed from the settings: the poller sits inside the block that also
 // needs a notification bot, so a key and a web profile alone do not start it. The reason says which part is missing.
 const flightService: FlightServiceSetup = {

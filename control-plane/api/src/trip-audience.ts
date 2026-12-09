@@ -1,3 +1,4 @@
+import { currentSystemSendPolicy } from "./system-sends.js";
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import { structuredLog } from "./redaction.js";
@@ -51,6 +52,8 @@ type Queryable = Pick<pg.Pool, "query">;
  */
 export async function resolveTripAudience(db: Queryable, tripId: string, target: AudienceTarget): Promise<AudienceMember[]> {
   if (target !== "trip_group") return [];
+  // The deployment's policy (x-system-send-channels.md, C-5): Telegram is the one service with an outbox transport today, and a deployment that turned it off gets no audience.
+  if (!currentSystemSendPolicy().allows("telegram")) return [];
   const result = await db.query<{ id: string; chat_id: string }>(
     `SELECT id, chat_id FROM control_plane.telegram_chat_bindings
      WHERE trip_id = $1 AND closed_at IS NULL
@@ -78,6 +81,7 @@ export interface TargetedRow {
  */
 export async function confirmAudience(db: Queryable, row: TargetedRow): Promise<ConfirmResult> {
   if (row.target !== "trip_group") return { ok: false, reason: "target_unsupported" };
+  if (!currentSystemSendPolicy().allows("telegram")) return { ok: false, reason: "no_audience" };
   if (!row.trip_id || !row.binding_id) return { ok: false, reason: "no_audience" };
   const result = await db.query<{ trip_id: string; chat_id: string; closed_at: Date | null }>(
     "SELECT trip_id, chat_id, closed_at FROM control_plane.telegram_chat_bindings WHERE id = $1",

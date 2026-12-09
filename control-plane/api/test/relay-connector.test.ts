@@ -1,3 +1,4 @@
+import { systemSendPolicy } from "../src/system-sends.js";
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { WebSocket } from "ws";
@@ -1605,8 +1606,8 @@ describe("RelayConnector — WhatsApp and Telegram chats never cross (#625 AC-20
 
   async function withWhatsAppConnector(
     routes: Record<string, ChatRoute>,
-    fn: (h: { port: number; telegram: FakeTelegram; whatsapp: RecordingWhatsApp; lines: string[] }) => Promise<void>,
-    options: { client?: boolean } = {},
+    fn: (h: { port: number; telegram: FakeTelegram; whatsapp: RecordingWhatsApp; lines: string[]; connector: RelayConnector }) => Promise<void>,
+    options: { client?: boolean; systemSends?: ReturnType<typeof systemSendPolicy>; now?: () => number } = {},
   ): Promise<void> {
     const telegram = new FakeTelegram();
     const whatsapp = new RecordingWhatsApp();
@@ -1617,11 +1618,14 @@ describe("RelayConnector — WhatsApp and Telegram chats never cross (#625 AC-20
       port: 0,
       log: (l) => lines.push(l),
       resolveRoute: async (chatId) => routes[chatId] ?? { kind: "unbound" },
+      // These tests exercise the WhatsApp transport and the scope check, not the system-send policy (system-sends.test.ts): every service is on here.
+      systemSends: options.systemSends ?? systemSendPolicy({ telegram: true, web: true, whatsapp: true }),
+      ...(options.now ? { now: options.now } : {}),
       ...(options.client === false ? {} : { whatsapp: whatsapp as never, whatsappAddressOf: async (alias: string) => (alias === WA_GROUP ? REAL_GROUP : alias === WA_PRIVATE ? "100000000000001@lid" : null) }),
     });
     await connector.listen();
     try {
-      await fn({ port: connector.address!, telegram, whatsapp, lines });
+      await fn({ port: connector.address!, telegram, whatsapp, lines, connector });
     } finally {
       await connector.close();
     }
@@ -1634,6 +1638,76 @@ describe("RelayConnector — WhatsApp and Telegram chats never cross (#625 AC-20
     ws.close();
     return reply.result as Record<string, unknown>;
   }
+
+  // ── Which services may receive what the system starts (x-system-send-channels.md, C-2 to C-4, C-6) ──
+  describe("the system-send policy", () => {
+    const REFUSED = "SYSTEM_SEND_NOT_ALLOWED";
+    const wa = (content: string, extra: Record<string, unknown> = {}) => ({ op: "send", chat_id: WA_GROUP, content, ...extra });
+    const inbound = (connector: RelayConnector, chatId: string) => connector.pushInbound({ source: { profile: GW, chat_id: chatId, chat_type: "group", user_id: "u1" }, message_id: "in1", text: "what is the plan today?" } as never);
+    const defaults = systemSendPolicy(undefined);
+
+    test("a system-started send to a service that is off is refused before any transport, with a closed line (C-2)", async () => {
+      await withWhatsAppConnector({ [WA_GROUP]: waRoute }, async (h) => {
+        const result = await askAs(h.port, GW, wa("good morning, today's plan"));
+        assert.deepEqual(result, { success: false, error: REFUSED });
+        assert.equal(h.whatsapp.calls.length, 0);
+        assert.equal(telegramCalls(h.telegram), 0);
+        const line = h.lines.find((l) => l.includes("relay.system_send_refused"))!;
+        assert.ok(line);
+        assert.equal(line.includes("good morning"), false, "never the text");
+        assert.equal(line.includes(WA_GROUP), false, "never the chat id");
+        assert.equal(h.connector.systemSendRefusals.whatsapp, 1);
+      }, { systemSends: defaults });
+    });
+
+    test("Telegram, which is on by default, still receives a system-started send", async () => {
+      await withWhatsAppConnector({ [TG_GROUP]: tgRoute }, async (h) => {
+        assert.equal((await askAs(h.port, GW, { op: "send", chat_id: TG_GROUP, content: "good morning" })).success, true);
+        assert.equal(h.telegram.sent.length, 1);
+      }, { systemSends: defaults });
+    });
+
+    test("an answer to a person who wrote in the chat within the window is delivered; after the window it is system-started again (C-2, C-4)", async () => {
+      let now = 5_000_000;
+      await withWhatsAppConnector({ [WA_GROUP]: waRoute }, async (h) => {
+        // The gateway is connected (a turn is only recorded when it reached a companion), a person writes, the companion answers.
+        const { ws, frames } = await dial(h.port, makeUpgradeToken(GW, SECRET, 300));
+        try {
+          assert.equal(inbound(h.connector, WA_GROUP), true);
+          sendFrame(ws, { type: "outbound", requestId: "ans1", action: wa("an answer") });
+          const answered = await waitFor(() => frames.find((f) => f.type === "outbound_result" && f.requestId === "ans1"));
+          assert.equal((answered.result as Record<string, unknown>).success, true);
+          now += 601_000;
+          sendFrame(ws, { type: "outbound", requestId: "rem1", action: wa("a reminder") });
+          const reminder = await waitFor(() => frames.find((f) => f.type === "outbound_result" && f.requestId === "rem1"));
+          assert.deepEqual(reminder.result, { success: false, error: REFUSED });
+        } finally { ws.close(); }
+      }, { systemSends: systemSendPolicy(undefined, 600), now: () => now });
+    });
+
+    test("a reply_to nobody issued does not turn a system-started send into an answer (C-3)", async () => {
+      await withWhatsAppConnector({ [WA_GROUP]: waRoute }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, wa("a", { reply_to: "999" })), { success: false, error: REFUSED });
+      }, { systemSends: defaults });
+    });
+
+    test("only `send` is a new message: typing, edit and chat info are not refused by the policy", async () => {
+      await withWhatsAppConnector({ [WA_GROUP]: waRoute }, async (h) => {
+        for (const op of OPS.filter((o) => o.name !== "send")) {
+          const r = await askAs(h.port, GW, op.action(WA_GROUP));
+          assert.notEqual(r.error, REFUSED, op.name);
+        }
+        assert.equal(h.lines.some((l) => l.includes("relay.system_send_refused")), false);
+      }, { systemSends: defaults });
+    });
+
+    test("a service the profile switches on, with a transport, is delivered to with no other change (C-6)", async () => {
+      await withWhatsAppConnector({ [WA_GROUP]: waRoute }, async (h) => {
+        assert.equal((await askAs(h.port, GW, wa("now allowed"))).success, true);
+        assert.ok(h.whatsapp.calls.length >= 1);
+      }, { systemSends: systemSendPolicy({ telegram: true, whatsapp: true }) });
+    });
+  });
 
   const telegramCalls = (t: FakeTelegram) => t.sent.length + t.edited.length + t.typing.length + t.infoCalls.length;
 

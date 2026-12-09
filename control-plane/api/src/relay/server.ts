@@ -23,6 +23,7 @@
  *     path is also set, so a typo'd profile can never silently degrade into a
  *     connector that answers handshakes and routes nothing.
  */
+import { systemSendPolicy, setSystemSendPolicy, type SystemSendPolicy } from "../system-sends.js";
 import { loadArchitectureProfile } from "../config.js";
 import { createDatabasePool } from "../database.js";
 import { modelRunnerFromEnv } from "../model-runner.js";
@@ -159,6 +160,8 @@ interface Runtime {
    * served by somebody else's process.
    */
   multiplexGatewayId?: string;
+  /** From `relay.system_sends` and `relay.reply_window_seconds` (docs/specs/sprint-9/x-system-send-channels.md): which services may receive what the system starts. */
+  systemSends?: SystemSendPolicy;
   /**
    * Present only when this relay's bot IS the signup bot. Telegram gives each
    * update to exactly one getUpdates caller, so in that topology this loop has
@@ -425,6 +428,7 @@ async function serveRuntime(path: string): Promise<Runtime> {
     tripApp,
     interviewerProfile: relay.interviewer_profile,
     multiplexGatewayId: relay.multiplex_gateway_id,
+    systemSends: systemSendPolicy(relay.system_sends, relay.reply_window_seconds),
     approvals,
     ...(whatsapp ? { whatsapp } : {}),
     ...(tripPhotos ? { tripPhotos } : {}),
@@ -579,6 +583,14 @@ async function main(): Promise<void> {
   // reads it through this holder. Absent - no database, or no way to reach the sites - the guard delivers everything.
   let moments: TripMoments | undefined;
   let identityLink: TelegramIdentityLink | undefined;
+  const systemSends = runtime.systemSends ?? systemSendPolicy(undefined);
+  setSystemSendPolicy(systemSends);
+  log(structuredLog("info", "relay.system_sends", {
+    telegram: systemSends.services.telegram, web: systemSends.services.web, whatsapp: systemSends.services.whatsapp,
+    reply_window_seconds: systemSends.replyWindowMs / 1000,
+    effect: "a message the system starts (not an answer to a person who just wrote) is refused to a service that is off",
+    ...(systemSends.unknownNames > 0 ? { unknown_names_ignored: systemSends.unknownNames } : {}),
+  }));
   const connector = new RelayConnector({
     outboundGuard: (chatId, replyTo, latestTurnId, content) => moments?.guard(chatId, replyTo, latestTurnId, content) ?? { kind: "deliver" },
     gatewaySecrets: runtime.gatewaySecrets,
@@ -591,6 +603,7 @@ async function main(): Promise<void> {
     log,
     ...(assistantEvents ? { assistantEvents } : {}),
     ...(runtime.multiplexGatewayId ? { fallbackGatewayId: runtime.multiplexGatewayId } : {}),
+    systemSends,
     // Outbound actions are scoped to the caller's own chats, and on an
     // interview chat the agent's words reach the organizer only through
     // `say_for_chat` / `ask_question_for_chat`, so the router keeps the

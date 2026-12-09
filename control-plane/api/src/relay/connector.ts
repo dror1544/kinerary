@@ -26,6 +26,7 @@
  * docs/specs/sprint-9/x-relay-chat-scope.md). A refused action has no side
  * effect and is answered `CHAT_NOT_IN_SCOPE` or `SCOPE_CHECK_FAILED`.
  */
+import { InboundClock, SYSTEM_SEND_NOT_ALLOWED, systemSendPolicy, type SystemSendPolicy } from "../system-sends.js";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { InlineKeyboard } from "../chat-router.js";
@@ -313,6 +314,12 @@ export interface ConnectorOptions {
    * once per trip; a host is never guessed. The web room is not rewritten at all (the site draws its own cards).
    */
   siteUrlOf?: (tripId: string) => Promise<string | null>;
+  /**
+   * Which services may receive what the system starts (docs/specs/sprint-9/x-system-send-channels.md). A `send` to a chat on a service that is
+   * off, when no person wrote in that chat within the reply window, is refused SYSTEM_SEND_NOT_ALLOWED before any transport. Absent: the default
+   * policy (Telegram and web on, WhatsApp off).
+   */
+  systemSends?: SystemSendPolicy;
   /** The clock for the pending-reset markers (`PendingResets`); tests move it. Default `Date.now`. */
   now?: () => number;
   /**
@@ -359,6 +366,11 @@ export class RelayConnector {
   private readonly log: (line: string) => void;
   /** Which forwarded group turns named the assistant, so a silence reply to one is counted (stay-silent.ts). */
   private readonly explicitTurns = new ExplicitTurns();
+  /** When a person last wrote in each chat: a send inside the reply window of it is an answer, not system-started. */
+  private readonly inboundClock: InboundClock;
+  private readonly systemSends: SystemSendPolicy;
+  /** Refusals since start, per service: counted for the owner, never with text or a chat id. */
+  readonly systemSendRefusals: Record<string, number> = {};
   /**
    * `/new` messages handed to a gateway whose Hermes reset banner has not come back yet (start-fresh.ts, `PendingResets`).
    * Public for tests, which read it; nothing outside this class writes to it.
@@ -382,6 +394,8 @@ export class RelayConnector {
 
   constructor(private readonly options: ConnectorOptions) {
     this.groupExchanges = new GroupExchanges(options.now);
+    this.inboundClock = new InboundClock(options.now);
+    this.systemSends = options.systemSends ?? systemSendPolicy(undefined);
     // A connector in `both`/`derived` with no usable derivation master, or one
     // that equals a shared secret, would authenticate nothing it should: refuse
     // to be built (field names only, never a value).
@@ -713,6 +727,14 @@ export class RelayConnector {
         this.log(structuredLog("warn", "relay.outbound_platform_switched_off", { op: action.op, platform: "web" }));
         return { success: false, error: WEB_NOT_IN_SCOPE };
       }
+    }
+    // WHICH SERVICES MAY RECEIVE WHAT THE SYSTEM STARTS (x-system-send-channels.md, C-2). A `send` is an ANSWER when a person wrote in this chat within the
+    // reply window; otherwise it is system-started (a scheduled message, a reminder) and goes only to a service the profile allows. Refused BEFORE any
+    // transport, with a closed line (the service and the operation, never the text or the chat id). Edits, typing and chat-info are not new messages.
+    if (action.op === "send" && route.kind === "companion" && !this.systemSends.allows(platform) && !this.inboundClock.recent(action.chat_id, this.systemSends.replyWindowMs)) {
+      this.systemSendRefusals[platform] = (this.systemSendRefusals[platform] ?? 0) + 1;
+      this.log(structuredLog("warn", "relay.system_send_refused", { op: action.op, platform, refused_total: this.systemSendRefusals[platform] }));
+      return { success: false, error: SYSTEM_SEND_NOT_ALLOWED };
     }
     switch (action.op) {
       case "send": {
@@ -1166,6 +1188,7 @@ export class RelayConnector {
     // Remembered only for a turn that reached a companion, and only when the
     // caller says what it was (a group turn): the companion's silence reply is
     // judged against it in performAction.
+    if (delivered && event.source.chat_id) this.inboundClock.note(event.source.chat_id);
     if (delivered && turn && event.source.chat_id) {
       this.explicitTurns.note(event.source.chat_id, event.message_id, turn.explicit === true);
     }
