@@ -613,6 +613,15 @@ export const architectureProfileSchema = z.preprocess((raw) => setAsideInvalidPh
      * this deployment. Its origin and exchange key are the profile's `web` block's; this adds the room-id key only.
      */
     web_chat: webChatBlockSchema.optional(),
+    /**
+     * Which message services may receive what the SYSTEM starts (docs/specs/sprint-9/x-system-send-channels.md): a scheduled message, a plan-change
+     * or flight line, a notification. A map from service (`telegram`, `web`, `whatsapp`) to a boolean; CLOSED and fail-safe: a service not named is
+     * off, a value that is not exactly `true` is off. Absent: Telegram and the web chat on, WhatsApp off (the owner's decision, 2026-12-09). Values
+     * are not typed here on purpose: a malformed entry is OFF for that service, never a refusal of the whole profile (systemSendPolicy).
+     */
+    system_sends: z.record(z.string(), z.unknown()).optional(),
+    /** How long after a person wrote in a chat a message to it is an ANSWER, not system-started (seconds; default 900). */
+    reply_window_seconds: z.number().int().min(60).max(86400).optional(),
     /** NOT A PROFILE KEY: the loader's note that a `web_chat` block was present and refused (`setAsideInvalidWebChat`). */
     web_chat_invalid: z.object({ field: z.string(), reason: z.string() }).strict().optional(),
   }).strict()).optional(),
