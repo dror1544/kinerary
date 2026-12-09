@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import { Info } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { api, runtimeUrl, tokenStore, type CurrentUser } from "./api";
 import {
@@ -149,6 +150,68 @@ export async function cropAvatar(
     bitmap.close();
   }
 }
+// A short label with an info button: the elaboration opens beneath it on a tap or Enter/Space, and closes on a second tap or Escape.
+function PhotoLocationChoice({
+  lang,
+  checked,
+  disabled,
+  onChange,
+}: {
+  lang: Lang;
+  checked: boolean;
+  disabled: boolean;
+  onChange: (share: boolean) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const detailId = useId();
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("keydown", close);
+    return () => document.removeEventListener("keydown", close);
+  }, [open]);
+  return (
+    <div className="photo-location-choice">
+      <div className="photo-location-line">
+        <label className="parity-check">
+          <input
+            type="checkbox"
+            checked={checked}
+            disabled={disabled}
+            onChange={(e) => onChange(e.target.checked)}
+          />
+          {tr(
+            lang,
+            "Share where my photos were taken",
+            "לשתף איפה התמונות שלי צולמו",
+          )}
+        </label>
+        <button
+          type="button"
+          className="photo-location-info"
+          aria-label={tr(lang, "More about this setting", "פרטים נוספים על ההגדרה")}
+          aria-expanded={open}
+          aria-controls={detailId}
+          onClick={() => setOpen(!open)}
+        >
+          <Info size={18} aria-hidden="true" />
+        </button>
+      </div>
+      {open && (
+        <p id={detailId} className="photo-location-detail">
+          {tr(
+            lang,
+            "On by default: a photo is filed and named by its place, and a photo without one takes the location you share with its message. The travellers of your trip, and anyone you share a photo with by link, see where it was taken too. Turn it off and the place is removed from your photos, old and new, and cut from every copy we send to others, now and from here on. A place that is removed cannot be recovered, even if you turn the setting back on. A copy already taken cannot be recalled.",
+            "ברירת המחדל: התמונה משויכת ומקבלת שם לפי המקום שבו צולמה, ותמונה בלי מיקום לוקחת את המיקום ששיתפת עם ההודעה. המטיילים בטיול, וכל מי שמקבל ממך קישור לתמונה, יראו איפה היא צולמה. בכיבוי, המיקום מוסר מכל התמונות שלך, הישנות והחדשות, ומוסר מכל עותק שנשלח לאחרים, מעכשיו ולהבא. מיקום שהוסר לא ניתן לשחזור, גם אם תדליק את ההגדרה שוב. עותק שכבר נלקח אי אפשר להחזיר.",
+          )}
+        </p>
+      )}
+    </div>
+  );
+}
+
 export function Account({
   currentUser,
   lang,
@@ -349,26 +412,12 @@ export function Account({
         <ActionState action={reset} lang={lang} />
       </Section>
       <Section title={tr(lang, "Photo location", "מיקום התמונות")}>
-        <label className="photo-location-choice">
-          <input
-            type="checkbox"
-            checked={(user as { share_photo_location?: number | null } | undefined)?.share_photo_location !== 0}
-            disabled={photoLocation.isPending}
-            onChange={(e) => photoLocation.mutate(e.target.checked)}
-          />{" "}
-          {tr(
-            lang,
-            "Share where my photos were taken",
-            "לשתף איפה התמונות שלי צולמו",
-          )}
-        </label>
-        <p>
-          {tr(
-            lang,
-            "On by default: a photo is filed and named by its place, and a photo without one takes the location you share with its message. Anyone you share a photo with by link sees where it was taken too. Turn it off and the place is removed from your photos, now and from here on.",
-            "ברירת המחדל: התמונה משויכת ומקבלת שם לפי המקום שבו צולמה, ותמונה בלי מיקום לוקחת את המיקום ששיתפת עם ההודעה. גם מי שמקבל קישור לתמונה יראה איפה צולמה. בכיבוי, המיקום מוסר מהתמונות שלך, מעכשיו ולהבא.",
-          )}
-        </p>
+        <PhotoLocationChoice
+          lang={lang}
+          checked={(user as { share_photo_location?: number | null } | undefined)?.share_photo_location !== 0}
+          disabled={photoLocation.isPending}
+          onChange={(share) => photoLocation.mutate(share)}
+        />
         <ActionState action={photoLocation} lang={lang} />
       </Section>
       <Section title={tr(lang, "Trip password", "סיסמת הטיול")}>
