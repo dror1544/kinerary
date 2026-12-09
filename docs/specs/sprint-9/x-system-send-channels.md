@@ -1,6 +1,6 @@
 # Which message services may receive what the system starts — configurable (sprint 9, follow-up to 625 and x-flight-status-watch)
 
-Status: DRAFT 2026-12-09, for the owner's confirmation of the three decisions below. Nothing here is built.
+Status: DECIDED 2026-12-09 (the owner answered the three decisions below); built in slices S1 (policy, the relay's refusal, the audience), S2 (the web room as an outbox transport for the flight and plan-change lines), S3 (scheduled messages in the web room, after the staging check).
 
 Owner's decisions (Dror, 2026-12-09): **WhatsApp stays quiet** — no scheduled or timer-started text there, to avoid the number being blocked; **scheduled messages are allowed, and should be settable, on Telegram and on the web chat**; and **which message service receives them must be configurable**, so that supporting another service later is a setting and not a code change.
 
@@ -50,11 +50,11 @@ relay:
 - **C-7** A scheduled message set from the web room is delivered to that room; one set from Telegram to that group; a request to schedule on WhatsApp is declined in words. (Gated on the staging confirmation below.)
 - **C-8** The refusal count appears on the owner dashboard's health panel; a deployment with a service off sees zero sends to it.
 
-## Decisions for the owner
+## Decisions (the owner, 2026-12-09)
 
-1. **Default for an unnamed service: off** (recommended; it is what makes "add another service" a deliberate act). The alternative, on, would send to a new service the day its transport lands.
-2. **Reply window 15 minutes** (recommended). Shorter drops answers to slow turns; longer lets a scheduled message that lands soon after a chat message through on WhatsApp.
-3. **Web room and the outbox lines.** Plan-change and flight lines go to Telegram groups only today. Should the web room also get them once the policy is on for it? (Recommended: yes for the flight line, because it is event news the family wants where they read, but it needs the web transport for outbox rows, a separate slice.)
+1. **A service the profile does not name is off.** Adding a service is a deliberate act: its transport, then its entry set to `true`.
+2. **The reply window is 15 minutes** (`relay.reply_window_seconds`, default 900).
+3. **The web room also gets the flight line and the plan-change lines once the policy is on for it** ("yes"). It needs the web transport for outbox rows: its own slice (S2), after S1.
 
 ## Open points
 
