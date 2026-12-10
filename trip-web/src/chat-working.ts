@@ -18,7 +18,7 @@ export const WORKING_CAP_MS = 5 * 60_000;
 
 /**
  * A member row that the companion has taken and not yet answered. Addressed or not: a row with "Ask companion" off that the relay FORWARDED
- * (Bot behavior judge or quiet, spec D11/AC-53) is moved to `delivered` like a turn, and `delivered` is a state only the relay gives.
+ * (Bot behavior judge or quiet, spec D11/AC-54) is moved to `delivered` like a turn, and `delivered` is a state only the relay gives.
  */
 export function isWorkingRow(row: ChatRow): boolean {
   return row.author_kind === "member" && row.relay_state === "delivered";

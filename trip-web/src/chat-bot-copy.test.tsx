@@ -7,7 +7,7 @@
  */
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { askLabel, botWho, enName, heBot, heName, heTo, normalizeBotGender } from "./chat-bot-copy";
+import { askLabel, botWho, enName, heBot, heFrom, heName, heTo, normalizeBotGender } from "./chat-bot-copy";
 import { behaviorCopy } from "./chat-settings";
 import { config, dayItems, renderTrip, stubTripFetch, todayContext, useJsdomBasics } from "./test/video-fixtures";
 
@@ -77,6 +77,7 @@ describe("chat-bot-copy: the helpers", () => {
     expect([askLabel("en", unnamed), askLabel("he", unnamed)]).toEqual(["Ask the companion", "שאל את הבוט"]);
     expect([enName(unnamed), enName(unnamed, true), heName(unnamed)]).toEqual(["the companion", "The companion", "הבוט"]);
     expect([heTo(unnamed), heTo(named), heTo(botWho("דנה"))]).toEqual(["לבוט", "ל-Dana", "לדנה"]);
+    expect([heFrom(unnamed), heFrom(named), heFrom(botWho("דנה"))]).toEqual(["מהבוט", "מ-Dana", "מדנה"]);
   });
 });
 

@@ -363,7 +363,7 @@ describe("the relay's web loop and web transport", { skip: SKIP }, () => {
     return { calls, inputs, model: () => "fake/judge", async judge(input) { calls.push(input.text); inputs.push(input as unknown as Record<string, unknown>); return outcomes[Math.min(i++, outcomes.length - 1)]!; } };
   }
 
-  test("bot behavior 'judge': a message with Ask companion off goes to the group judge; a YES forwards it with the conversation mark and moves the row local -> delivered (so the site shows the companion writing), never through ack (D11, AC-53)", async () => {
+  test("bot behavior 'judge': a message with Ask companion off goes to the group judge; a YES forwards it with the conversation mark and moves the row local -> delivered (so the site shows the companion writing), never through ack (D11, AC-54)", async () => {
     const judge = scriptedJudge(YES);
     const s = await stack({ behavior: "judge", groupJudge: judge });
     const gw = await s.gateway();

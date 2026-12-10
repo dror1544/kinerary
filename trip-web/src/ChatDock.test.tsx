@@ -1584,7 +1584,7 @@ describe("Bot behavior (spec D11): how the companion takes part in the room, a p
     await waitFor(() => expect(posts(server)[1]?.body).toMatchObject({ addressed: true }));
   });
 
-  // D11 / AC-53: a switch-off row the relay forwarded is delivered at the site, and the room shows it like a turn's.
+  // D11 / AC-54: a switch-off row the relay forwarded is delivered at the site, and the room shows it like a turn's.
   it("judge: a switch-off row the companion has taken says it is writing (my own line, and the typing bubble when it is someone else's); answered or let go, it goes back to the off line, never 'Send again'", async () => {
     const server = chatServer({ rows: [row(1, "avi", "anyone know the wifi password?", { addressed: 0, relay_state: "delivered" })], behavior: "judge" });
     renderTrip();

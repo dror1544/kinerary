@@ -282,8 +282,8 @@ describe("a stopped room does nothing, and the registry", () => {
   });
 });
 
-// D11 / AC-53: a switch-off row the gate forwards (`local`) is promoted local -> delivered at the site, then settled like a turn.
-describe("AC-53: a forwarded local row is promoted, then settled; one that is not forwarded is never touched", () => {
+// D11 / AC-54: a switch-off row the gate forwards (`local`) is promoted local -> delivered at the site, then settled like a turn.
+describe("AC-54: a forwarded local row is promoted, then settled; one that is not forwarded is never touched", () => {
   function localFixture(options: { promote?: (seq: number) => Promise<boolean>; noPromote?: boolean; gate?: () => "event" | "held" | "passed"; holdMs?: number } = {}) {
     const journal: string[] = [];
     const room = new WebRoom({

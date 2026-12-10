@@ -75,7 +75,7 @@ const REQUEST_ID_MAX = 64;
 // `unanswered -> answered` is allowed because a SLOW answer is still an answer: the relay marks a turn unanswered after two minutes of silence
 // to free the room, and the companion's reply that arrives later (a long tool run, a cold start) must not leave the organizer's strip saying
 // it never answered.
-// `local -> delivered` (spec D11, AC-53) is the relay saying it FORWARDED a message nobody addressed to the companion (judge YES, quiet named): the row
+// `local -> delivered` (spec D11, AC-54) is the relay saying it FORWARDED a message nobody addressed to the companion (judge YES, quiet named): the row
 // then runs the ordinary ladder, so "the companion is writing", the strip and the reply link work for it as for an explicit turn. It is offered by
 // this route alone (never /ack, never a member route) and only for an unaddressed member row (`UNADDRESSED_MOVES`); every other `local` row stays put.
 const STATE_MOVES = { delivered: ['answered', 'unanswered'], unanswered: ['answered'], pending: ['expired'], local: ['delivered'] };

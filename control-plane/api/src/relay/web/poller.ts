@@ -26,8 +26,8 @@
  *                                        window, the group judge) would each be able to admit it, and the member said it is for the family.
  *                                        Held only if written within the overheard window (a restart re-reads from 0). In a `judge` or
  *                                        `quiet` room (D11) a row that is still `local` and was written after this loop began is put to
- *                                        the room's `gateLocal`; if it is forwarded it is promoted `local -> delivered` (AC-53).
- *   'delivered' (read after a restart)   a turn a previous process forwarded and nothing answered, addressed or not (AC-53): marked
+ *                                        the room's `gateLocal`; if it is forwarded it is promoted `local -> delivered` (AC-54).
+ *   'delivered' (read after a restart)   a turn a previous process forwarded and nothing answered, addressed or not (AC-54): marked
  *                                        `unanswered` once it is two minutes old, so the site stops saying the companion is writing.
  *                                        An unaddressed one is also read as context only, never forwarded again.
  *   anything else                        skipped.
@@ -374,7 +374,7 @@ class TripLoop {
   private readonly promoteSaid = new Set<string>();
   /**
    * When this loop began. A switch-off row written BEFORE it is context only, in a judge or quiet room too: a restart re-reads the
-   * room from the top. A row is judged only while the site still says `local` (a forwarded one is `delivered` or later, AC-53, which is
+   * room from the top. A row is judged only while the site still says `local` (a forwarded one is `delivered` or later, AC-54, which is
    * what keeps a restart from forwarding it again), and the clock is a second guard for a site from before the promotion, where a
    * forwarded row stays `local` and carries no state that says it was already judged. Both clocks are in play (the row's is the site's); a site clock behind this
    * one only makes a message context, which is the safe way for the error to fall.
@@ -756,7 +756,7 @@ class TripLoop {
 
   /**
    * A switch-off row this relay has just FORWARDED (judge YES, quiet named): `local -> delivered` at the site, so the room shows the
-   * companion writing and the row is settled like a turn (D11, AC-53). True when the site made the move. A site from before the move
+   * companion writing and the row is settled like a turn (D11, AC-54). True when the site made the move. A site from before the move
    * answers 409: the row stays `local`, as it did, and that is said once per loop, with the effect.
    */
   private async promote(seq: number): Promise<boolean> {

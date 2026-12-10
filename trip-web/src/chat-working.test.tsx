@@ -34,7 +34,7 @@ describe("which rows are being worked on", () => {
     expect(isWorkingRow(row(1, "avi", { relay_state: "answered" }))).toBe(false);
     expect(isWorkingRow(row(1, "avi", { relay_state: "unanswered" }))).toBe(false);
     expect(isWorkingRow(row(1, "avi", { relay_state: "expired" }))).toBe(false);
-    // D11 / AC-53: a switch-off row the relay FORWARDED (judge YES, quiet named) is delivered while the companion works on it; one nobody
+    // D11 / AC-54: a switch-off row the relay FORWARDED (judge YES, quiet named) is delivered while the companion works on it; one nobody
     // forwarded stays local and is not working, and an unaddressed row that is answered or let go is not working either.
     expect(isWorkingRow(row(1, "avi", { addressed: false }))).toBe(true);
     expect(isWorkingRow(row(1, "avi", { addressed: false, relay_state: "local" }))).toBe(false);

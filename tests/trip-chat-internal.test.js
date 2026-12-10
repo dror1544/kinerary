@@ -6,7 +6,7 @@
  *   GET   /api/internal/control-plane/chat/pending?after&wait   long-poll for member rows
  *   POST  /api/internal/control-plane/chat/ack                  an addressed pending row was delivered
  *   POST  /api/internal/control-plane/chat/state                delivered -> answered|unanswered, pending -> expired, local -> delivered (an
- *                                                               unaddressed row the relay forwarded: D11, AC-53)
+ *                                                               unaddressed row the relay forwarded: D11, AC-54)
  *   POST  /api/internal/control-plane/chat/messages             the companion writes into the room
  *   PATCH /api/internal/control-plane/chat/messages/<seq>       the companion edits its own message
  *   POST  /api/internal/control-plane/chat/typing               "the companion is writing"
@@ -432,7 +432,7 @@ describe('web_chat ON', () => {
       }
     });
 
-    // D11 / AC-53: a switch-off row the relay forwarded (judge YES, quiet named) is moved local -> delivered by the relay's own state route, and by
+    // D11 / AC-54: a switch-off row the relay forwarded (judge YES, quiet named) is moved local -> delivered by the relay's own state route, and by
     // nothing else. The move is for a member row nobody addressed (addressed 0) and for the whole room; every other `local` row stays put.
     test('local to delivered is for an unaddressed member row only: an addressed one (which the site never stores as local), an organizers-only row and a companion row are refused', async () => {
       const d = t.db();
@@ -1249,7 +1249,7 @@ describe('through the runtime gateway', () => {
     });
   });
 
-  // D11 / AC-53: a forwarded switch-off row is promoted local -> delivered through the gateway, and settled. WEB_CHAT_EVIDENCE=1 prints each
+  // D11 / AC-54: a forwarded switch-off row is promoted local -> delivered through the gateway, and settled. WEB_CHAT_EVIDENCE=1 prints each
   // request and response (the handover's live evidence for the narrowed route).
   test('a forwarded switch-off row through the gateway: local -> delivered on the exchange key, then answered; a member, the agent key and a wrong key cannot move it; nothing a member reads gains a field', async () => {
     const EVIDENCE = process.env.WEB_CHAT_EVIDENCE === '1';

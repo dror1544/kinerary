@@ -16,7 +16,7 @@
  *            `local`, and it is never acknowledged (ack is the addressed-pending route). One that is NOT forwarded stays `local`, untouched.
  *            It is dropped, not retried, when anything is in the way (too old, no companion, a refused push): a message nobody addressed to
  *            the companion is never worth a stalled queue. A FORWARDED one is promoted `local -> delivered` through the site's state route
- *            (`promote`, D11/AC-53), so the room shows the companion writing, then settles `answered`/`unanswered` like any turn, and it holds
+ *            (`promote`, D11/AC-54), so the room shows the companion writing, then settles `answered`/`unanswered` like any turn, and it holds
  *            the room's one turn slot like any turn, until the companion's `send` or HOLD_MS. A site that refuses the promotion (a release from
  *            before it) leaves the row `local` and the relay asks for no later move on it: exactly the behaviour before D11's promotion.
  *   turn     an addressed message. When it reaches the head with the slot free and the companion reachable, it goes through the
@@ -105,7 +105,7 @@ export interface RoomDeps {
   /** A state move the site allows the relay (`expired`; `answered` or `unanswered` from `delivered`). Best effort, never throws. */
   mark(seq: number, state: "expired" | "answered" | "unanswered"): Promise<void>;
   /**
-   * Moves a switch-off row the relay FORWARDED from `local` to `delivered` at the site (D11, AC-53), true when the site did. Called only
+   * Moves a switch-off row the relay FORWARDED from `local` to `delivered` at the site (D11, AC-54), true when the site did. Called only
    * after the gateway took the push, for a `local` item and for nothing else. Never throws. Absent: such a row stays `local`, as before.
    */
   promote?(seq: number): Promise<boolean>;

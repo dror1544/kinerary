@@ -3,7 +3,7 @@
  * (docs/specs/sprint-9/x-web-group-chat.md, slice S9, decision D4).
  *
  *   GET /api/chat/organizer     DERIVED, not stored: draft bookings, plan/booking changes the trip file made to something an
- *                               organizer edited, addressed questions the companion did not answer (and, D11/AC-53, a switch-off message the relay forwarded and nothing
+ *                               organizer edited, addressed questions the companion did not answer (and, D11/AC-54, a switch-off message the relay forwarded and nothing
  *                               answered), and whether the relay is pulling.
  *
  * Criteria pinned here:
@@ -220,7 +220,7 @@ describe('web_chat ON: the organizer layer', () => {
         answered: insertMember(d, 'bob', 'Q-ANSWERED', { state: 'answered', createdAt: minutesAgo(30) }),
         family: insertMember(d, 'bob', 'Q-FAMILY-ONLY', { addressed: 0, state: 'local', createdAt: minutesAgo(30) }),
         old: insertMember(d, 'bob', 'Q-OLD', { state: 'unanswered', createdAt: minutesAgo(25 * 60) }),
-        // D11 / AC-53: a switch-off row the relay FORWARDED (judge YES, quiet named) and nothing answered is as unanswered as a turn; one still
+        // D11 / AC-54: a switch-off row the relay FORWARDED (judge YES, quiet named) and nothing answered is as unanswered as a turn; one still
         // being worked on, one answered and one nobody forwarded are not listed, and neither is an expired or pending row nobody addressed.
         judged: insertMember(d, 'bob', 'Q-JUDGED-UNANSWERED', { addressed: 0, state: 'unanswered', createdAt: minutesAgo(30) }),
         judgedWorking: insertMember(d, 'bob', 'Q-JUDGED-WORKING', { addressed: 0, state: 'delivered', createdAt: minutesAgo(1) }),
