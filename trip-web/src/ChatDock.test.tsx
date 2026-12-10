@@ -1584,6 +1584,40 @@ describe("Bot behavior (spec D11): how the companion takes part in the room, a p
     await waitFor(() => expect(posts(server)[1]?.body).toMatchObject({ addressed: true }));
   });
 
+  // D11 / AC-53: a switch-off row the relay forwarded is delivered at the site, and the room shows it like a turn's.
+  it("judge: a switch-off row the companion has taken says it is writing (my own line, and the typing bubble when it is someone else's); answered or let go, it goes back to the off line, never 'Send again'", async () => {
+    const server = chatServer({ rows: [row(1, "avi", "anyone know the wifi password?", { addressed: 0, relay_state: "delivered" })], behavior: "judge" });
+    renderTrip();
+    await openDock();
+    expect(await within(dock()).findByText("Victor is writing…")).toBeInTheDocument();
+    expect(within(dock()).queryByText("Not asked of Victor · may still join in")).toBeNull();
+    server.rows = [row(1, "avi", "anyone know the wifi password?", { addressed: 0, relay_state: "unanswered", change_seq: 2 })];
+    await server.emit(2);
+    expect(await within(dock()).findByText("Not asked of Victor · may still join in")).toBeInTheDocument();
+    expect(within(dock()).queryByText(/No answer yet/)).toBeNull();
+    expect(within(dock()).queryByRole("button", { name: "Send again" })).toBeNull();
+    server.rows = [row(1, "avi", "anyone know the wifi password?", { addressed: 0, relay_state: "answered", change_seq: 3 })];
+    await server.emit(3);
+    expect(await within(dock()).findByText("Not asked of Victor · may still join in")).toBeInTheDocument();
+  });
+
+  it("judge: somebody else's forwarded switch-off row shows everyone else the typing bubble, and no message row of its own", async () => {
+    chatServer({ rows: [row(1, "bat", "anyone know the wifi password?", { addressed: 0, relay_state: "delivered", created_at: new Date().toISOString() })], behavior: "judge" });
+    renderTrip();
+    await openDock();
+    await within(dock()).findByText("anyone know the wifi password?");
+    expect(dock().querySelector(".chat-typing")).not.toBeNull();
+    expect(dock().querySelectorAll(".chat-msg")).toHaveLength(1);
+  });
+
+  it("judge: a switch-off row nobody forwarded (local) keeps the off line and no working state", async () => {
+    chatServer({ rows: [row(1, "avi", "should we leave at nine?", { addressed: 0, relay_state: "local" })], behavior: "judge" });
+    renderTrip();
+    await openDock();
+    expect(await within(dock()).findByText("Not asked of Victor · may still join in")).toBeInTheDocument();
+    expect(within(dock()).queryByText("Victor is writing…")).toBeNull();
+  });
+
   it("quiet: the switch starts OFF and the family-only line says it answers only when named", async () => {
     const server = chatServer({ rows: [], behavior: "quiet" });
     renderTrip();

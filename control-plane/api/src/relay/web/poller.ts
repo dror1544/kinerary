@@ -21,12 +21,15 @@
  * cursor: it waits in the queue (still `pending` at the site) until it is pushed or ten minutes old.
  *
  *   relay_state 'pending', addressed 1   a turn. Queued; created within ten minutes (AC-21), else never pushed.
- *   addressed 0                          "Ask companion" off (AC-22): overheard context, NEVER a turn. It does not go through the
- *                                        gate at all: the gate's other doors (a name, the "?" window, the conversation window, the
- *                                        group judge) would each be able to admit it, and the member said it is for the family.
- *                                        Held only if written within the overheard window (a restart re-reads from 0).
- *   'delivered' (read after a restart)   a turn a previous process forwarded and nothing answered: marked `unanswered` once it is
- *                                        two minutes old, so the site stops saying the companion is writing.
+ *   addressed 0                          "Ask companion" off (AC-22): overheard context, NEVER a turn in the `default` Bot behavior. It does
+ *                                        not go through the gate at all: the gate's other doors (a name, the "?" window, the conversation
+ *                                        window, the group judge) would each be able to admit it, and the member said it is for the family.
+ *                                        Held only if written within the overheard window (a restart re-reads from 0). In a `judge` or
+ *                                        `quiet` room (D11) a row that is still `local` and was written after this loop began is put to
+ *                                        the room's `gateLocal`; if it is forwarded it is promoted `local -> delivered` (AC-53).
+ *   'delivered' (read after a restart)   a turn a previous process forwarded and nothing answered, addressed or not (AC-53): marked
+ *                                        `unanswered` once it is two minutes old, so the site stops saying the companion is writing.
+ *                                        An unaddressed one is also read as context only, never forwarded again.
  *   anything else                        skipped.
  *
  * THE WIRE. `source.platform` is the gateway's PRIMARY platform ("telegram"), as WhatsApp's is (spec 625 AC-0; the relay alone
@@ -367,10 +370,13 @@ class TripLoop {
   /** The room's Bot behavior as the last page said it (behavior.ts); `default` until a page says otherwise. */
   private behavior: BotBehavior = "default";
   private judgeUnavailableSaid = false;
+  /** Why a promotion was refused or failed, each said once per loop: a site from before D11 refuses every one, and a line per row would bury it. */
+  private readonly promoteSaid = new Set<string>();
   /**
    * When this loop began. A switch-off row written BEFORE it is context only, in a judge or quiet room too: a restart re-reads the
-   * room from the top, and a local row carries no state at the site that says it was already judged or answered (AC-20's guarantee,
-   * which rests on the row's state, does not cover it). Both clocks are in play (the row's is the site's); a site clock behind this
+   * room from the top. A row is judged only while the site still says `local` (a forwarded one is `delivered` or later, AC-53, which is
+   * what keeps a restart from forwarding it again), and the clock is a second guard for a site from before the promotion, where a
+   * forwarded row stays `local` and carries no state that says it was already judged. Both clocks are in play (the row's is the site's); a site clock behind this
    * one only makes a message context, which is the safe way for the error to fall.
    */
   private readonly startedAtMs: number;
@@ -402,6 +408,7 @@ class TripLoop {
       },
       ack: (seq, read) => this.ack(seq, read),
       mark: (seq, state) => this.mark(seq, state),
+      promote: (seq) => this.promote(seq),
       log: this.log,
       now,
       ...(options.holdMs !== undefined ? { holdMs: options.holdMs } : {}),
@@ -539,11 +546,15 @@ class TripLoop {
     this.cursor = raw.seq;
     const age = this.now() - raw.created_at;
     if (raw.addressed === 0) {
+      // A row an earlier process forwarded (D11: `delivered`) and nothing answered: let go as unanswered, as an addressed one is below, so
+      // the site stops saying the companion is writing. It is never forwarded again: it is read as context only.
+      if (raw.relay_state === "delivered") this.letGoAfterHold(raw);
       // "Ask companion" off: overheard context only, and only if it is recent (a restart re-reads from seq 0).
       if (age > GROUP_CONTEXT_TTL_MS) return;
-      // Bot behavior: in a judge or quiet room a row written since this loop began is MAYBE a turn (the room decides, `gateLocal`).
-      // `default` and a row from before this loop are overheard context, byte for byte as ever.
-      if (this.behavior !== "default" && raw.created_at >= this.startedAtMs) this.room.enqueue({ kind: "local", row: toRoomRow(raw), mode: this.behavior });
+      // Bot behavior: in a judge or quiet room a row written since this loop began AND still `local` (nobody has judged or forwarded it:
+      // the site's own state says so, not only the clock) is MAYBE a turn (the room decides, `gateLocal`).
+      // `default`, a row from before this loop and a row in any other state are overheard context, byte for byte as ever.
+      if (this.behavior !== "default" && raw.relay_state === "local" && raw.created_at >= this.startedAtMs) this.room.enqueue({ kind: "local", row: toRoomRow(raw), mode: this.behavior });
       else this.room.enqueue({ kind: "context", row: toRoomRow(raw) });
       return;
     }
@@ -556,17 +567,21 @@ class TripLoop {
       this.room.enqueue({ kind: "turn", row: toRoomRow(raw, true) });
       return;
     }
-    if (raw.relay_state === "delivered") {
-      // A turn an earlier process forwarded and nothing answered (this process reads each row once): `unanswered` once it has
-      // had as long as a turn is given, so the site stops saying the companion is writing. The site refuses the move for a row
-      // that was answered in the meantime, which is the right answer.
-      const hold = this.options.holdMs ?? HOLD_MS;
-      const wait = Math.max(0, hold - age);
-      const timer = setTimeout(() => { this.timers.delete(timer); void this.mark(raw.seq, "unanswered"); }, wait);
-      timer.unref?.();
-      this.timers.add(timer);
-    }
+    if (raw.relay_state === "delivered") this.letGoAfterHold(raw);
     // answered, unanswered, expired, local: nothing to do.
+  }
+
+  /**
+   * A turn an earlier process forwarded and nothing answered (this process reads each row once): `unanswered` once it has had as long as
+   * a turn is given, so the site stops saying the companion is writing. The site refuses the move for a row that was answered in the
+   * meantime, which is the right answer.
+   */
+  private letGoAfterHold(raw: RawRow): void {
+    const hold = this.options.holdMs ?? HOLD_MS;
+    const wait = Math.max(0, hold - (this.now() - raw.created_at));
+    const timer = setTimeout(() => { this.timers.delete(timer); void this.mark(raw.seq, "unanswered"); }, wait);
+    timer.unref?.();
+    this.timers.add(timer);
   }
 
   private hold(row: RoomRow): void {
@@ -737,6 +752,25 @@ class TripLoop {
       if (call.kind !== "unreachable") return "failed";
     }
     return "failed";
+  }
+
+  /**
+   * A switch-off row this relay has just FORWARDED (judge YES, quiet named): `local -> delivered` at the site, so the room shows the
+   * companion writing and the row is settled like a turn (D11, AC-53). True when the site made the move. A site from before the move
+   * answers 409: the row stays `local`, as it did, and that is said once per loop, with the effect.
+   */
+  private async promote(seq: number): Promise<boolean> {
+    const call = await this.deps.client.state(this.tripId, seq, "delivered").catch(() => null);
+    if (call?.kind === "ok") return true;
+    const reason = !call ? "ERROR" : call.kind === "refused" ? (call.status === 409 ? "SITE_REFUSED_PROMOTION" : `HTTP_${call.status}`) : call.kind;
+    if (!this.promoteSaid.has(reason)) {
+      this.promoteSaid.add(reason);
+      this.log(structuredLog("warn", "relay.web_chat_local_not_promoted", {
+        trip_id: this.tripId, reason,
+        effect: "a message forwarded to the companion stays local at the site: the room shows no 'writing' for it and the organizer strip does not count it. A site built before the promotion does this until it is released",
+      }));
+    }
+    return false;
   }
 
   private async mark(seq: number, state: "expired" | "answered" | "unanswered"): Promise<void> {

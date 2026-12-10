@@ -75,7 +75,11 @@ const REQUEST_ID_MAX = 64;
 // `unanswered -> answered` is allowed because a SLOW answer is still an answer: the relay marks a turn unanswered after two minutes of silence
 // to free the room, and the companion's reply that arrives later (a long tool run, a cold start) must not leave the organizer's strip saying
 // it never answered.
-const STATE_MOVES = { delivered: ['answered', 'unanswered'], unanswered: ['answered'], pending: ['expired'] };
+// `local -> delivered` (spec D11, AC-53) is the relay saying it FORWARDED a message nobody addressed to the companion (judge YES, quiet named): the row
+// then runs the ordinary ladder, so "the companion is writing", the strip and the reply link work for it as for an explicit turn. It is offered by
+// this route alone (never /ack, never a member route) and only for an unaddressed member row (`UNADDRESSED_MOVES`); every other `local` row stays put.
+const STATE_MOVES = { delivered: ['answered', 'unanswered'], unanswered: ['answered'], pending: ['expired'], local: ['delivered'] };
+const UNADDRESSED_MOVES = new Set(['local>delivered']);
 const RELAY_STATES = ['pending', 'delivered', 'answered', 'unanswered', 'expired', 'local'];
 
 
@@ -778,7 +782,8 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
 //                               move its cursor past it and knows not to deliver it). cursor is the highest seq returned, or
 //                               `after` when there is none. Holds up to `wait` (0..25) seconds for a new row.
 //   POST  /ack {seq}            addressed pending -> delivered. Idempotent; any other state is left as it is and reported.
-//   POST  /state {seq, relay_state}   delivered -> answered|unanswered, pending -> expired; the same state again is a no-op; 409 else.
+//   POST  /state {seq, relay_state}   delivered -> answered|unanswered, pending -> expired, and local -> delivered for an unaddressed row the
+//                               relay forwarded (D11); the same state again is a no-op; 409 else.
 //   POST  /messages {text, request_id, reply_to_seq?}   the companion's message: audience 'all' (said here, the column's default
 //                               is the restrictive one), relay_state 'local' (never pulled back). request_id is idempotent.
 //                               Recognised tokens ([[item:<uid>]] ...) are lifted into `blocks` and leave the stored text (S8).
@@ -906,7 +911,8 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
       const row = memberRow(seq);
       if (!row) return { status: 404, body: { error: 'not_found' } };
       if (row.relay_state === target) return { status: 200, body: { seq, relay_state: target } };
-      if (!(STATE_MOVES[row.relay_state] || []).includes(target)) {
+      if (!(STATE_MOVES[row.relay_state] || []).includes(target)
+        || (UNADDRESSED_MOVES.has(`${row.relay_state}>${target}`) && row.addressed !== 0)) {
         return { status: 409, body: { error: 'transition_not_allowed', relay_state: row.relay_state } };
       }
       db.prepare('UPDATE chat_messages SET relay_state = ? WHERE seq = ? AND relay_state = ?').run(target, seq, row.relay_state);
@@ -1135,15 +1141,18 @@ function registerOrganizerRoute(router, { db, isOrganizer }) {
       if (fields.length) items.push({ kind: 'plan_change', target: 'booking', id: r.id, label: clip(r.name, LABEL_MAX), fields });
     }
 
-    // Addressed questions for the whole room, from the last 24 h, that the companion did not answer. A pending row past ten minutes
+    // Addressed questions for the whole room, from the last 24 h, that the companion did not answer. An unaddressed row (Ask companion off) counts
+    // only once the relay FORWARDED it (judge YES, quiet named: `local -> delivered`, D11) and nothing answered it: `unanswered` is a state only the
+    // relay's moves can give such a row, so a message nobody forwarded (`local`) is never listed. A pending row past ten minutes
     // is read as `expired` here: the relay's sweep only runs when it calls in, which is exactly when it is not there.
     // Read-only: a GET never updates a row (an update would move the `chat` revision).
     const now = Date.now();
     const stale = new Date(now - PENDING_EXPIRES_MS).toISOString();
     const since = new Date(now - UNANSWERED_WINDOW_MS).toISOString();
     for (const m of db.prepare(`SELECT seq, author, text, relay_state, created_at FROM chat_messages
-      WHERE author_kind = 'member' AND audience = 'all' AND addressed = 1 AND created_at >= @since
-        AND (relay_state IN ('unanswered', 'expired') OR (relay_state = 'pending' AND created_at < @stale))
+      WHERE author_kind = 'member' AND audience = 'all' AND created_at >= @since
+        AND ((addressed = 1 AND (relay_state IN ('unanswered', 'expired') OR (relay_state = 'pending' AND created_at < @stale)))
+          OR (addressed = 0 AND relay_state = 'unanswered'))
       ORDER BY seq DESC LIMIT ${ORGANIZER_LIST_MAX}`).all({ since, stale })) {
       items.push({ kind: 'unanswered', seq: m.seq, author: m.author, text: clip(m.text, TEXT_PREVIEW_MAX),
         state: m.relay_state === 'unanswered' ? 'unanswered' : 'expired', created_at: m.created_at });

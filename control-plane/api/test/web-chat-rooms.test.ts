@@ -281,3 +281,100 @@ describe("a stopped room does nothing, and the registry", () => {
     assert.equal(rooms.get("web_x@r"), undefined);
   });
 });
+
+// D11 / AC-53: a switch-off row the gate forwards (`local`) is promoted local -> delivered at the site, then settled like a turn.
+describe("AC-53: a forwarded local row is promoted, then settled; one that is not forwarded is never touched", () => {
+  function localFixture(options: { promote?: (seq: number) => Promise<boolean>; noPromote?: boolean; gate?: () => "event" | "held" | "passed"; holdMs?: number } = {}) {
+    const journal: string[] = [];
+    const room = new WebRoom({
+      chatId: "web_x@r", tripId: "trip_1", canReach: () => true,
+      gate: async (r) => ({ kind: "event", event: eventOf(r.seq), explicit: true }),
+      gateLocal: async (r) => {
+        const verdict = options.gate ? options.gate() : "event";
+        journal.push(`gateLocal:${r.seq}:${verdict}`);
+        return verdict === "event" ? { kind: "event", event: eventOf(r.seq), explicit: false } : verdict === "held" ? { kind: "held" } : { kind: "passed", reason: "NOT_ADDRESSED" };
+      },
+      hold: (r) => { journal.push(`hold:${r.seq}`); },
+      push: (e) => { journal.push(`push:${e.message_id}`); return true; },
+      ack: async (seq) => { journal.push(`ack:${seq}`); return "delivered"; },
+      mark: async (seq, s) => { journal.push(`mark:${seq}:${s}`); },
+      ...(options.noPromote ? {} : { promote: async (seq: number) => { journal.push(`promote:${seq}`); return options.promote ? options.promote(seq) : true; } }),
+      log: () => {}, holdMs: options.holdMs ?? 60_000, retryMs: 10,
+    });
+    return { room, journal };
+  }
+  const local = (seq: number) => ({ kind: "local" as const, row: row(seq, { createdAtMs: Date.now() }), mode: "judge" as const });
+
+  test("promote goes after the push and before anything else; the companion's reply then settles it answered, and only then does the next turn go", async () => {
+    const { room, journal } = localFixture();
+    room.enqueue(local(1));
+    room.enqueue({ kind: "turn", row: row(2, { createdAtMs: Date.now() }) });
+    await until(() => journal.includes("promote:1"), "promoted");
+    await wait(30);
+    assert.deepEqual(journal, ["gateLocal:1:event", "push:1", "promote:1"], "no ack for a local row, and the next turn waits for the slot");
+    room.replied("sent");
+    await until(() => journal.includes("ack:2"), "next turn acked");
+    assert.deepEqual(journal.slice(3, 4), ["mark:1:answered"]);
+    assert.ok(journal.indexOf("mark:1:answered") < journal.indexOf("push:2"));
+    assert.ok(!journal.includes("ack:1"));
+  });
+
+  test("a reply that arrives while the promotion is outstanding is settled after it (answered is only reachable from delivered)", async () => {
+    let land: (() => void) | null = null;
+    const { room, journal } = localFixture({ promote: () => new Promise<boolean>((resolve) => { land = () => resolve(true); }) });
+    room.enqueue(local(1));
+    await until(() => journal.includes("promote:1"), "promotion started");
+    room.replied("sent");
+    await wait(30);
+    assert.ok(!journal.some((j) => j.startsWith("mark:")), "nothing is settled before the promotion has landed");
+    land!();
+    await until(() => journal.includes("mark:1:answered"), "settled after the promotion");
+  });
+
+  test("a silence settles a promoted local row as unanswered and releases the slot; the hold does the same", async () => {
+    const quiet = localFixture();
+    quiet.room.enqueue(local(1));
+    await until(() => quiet.journal.includes("promote:1"), "promoted");
+    quiet.room.replied("silent");
+    await until(() => quiet.journal.includes("mark:1:unanswered"), "a silence is unanswered");
+    const held = localFixture({ holdMs: 60 });
+    held.room.enqueue(local(1));
+    held.room.enqueue({ kind: "turn", row: row(2, { createdAtMs: Date.now() }) });
+    await until(() => held.journal.includes("ack:2"), "the hold released the slot", 3000);
+    assert.ok(held.journal.indexOf("mark:1:unanswered") < held.journal.indexOf("push:2"));
+  });
+
+  test("a row the site refused to promote (an older site) is never settled: no move that could only be refused, and the slot still works", async () => {
+    const { room, journal } = localFixture({ promote: async () => false });
+    room.enqueue(local(1));
+    room.enqueue({ kind: "turn", row: row(2, { createdAtMs: Date.now() }) });
+    await until(() => journal.includes("promote:1"), "tried");
+    room.replied("sent");
+    await until(() => journal.includes("ack:2"), "slot released by the reply");
+    assert.ok(!journal.some((j) => j.startsWith("mark:1")), "no move for a row that is still local at the site");
+  });
+
+  test("a relay wired without a promotion behaves as before D11: no state move for a local row at all", async () => {
+    const { room, journal } = localFixture({ noPromote: true, holdMs: 60 });
+    room.enqueue(local(1));
+    room.enqueue({ kind: "turn", row: row(2, { createdAtMs: Date.now() }) });
+    await until(() => journal.includes("ack:2"), "released by the hold", 3000);
+    assert.ok(!journal.some((j) => j.startsWith("promote:") || j.startsWith("mark:1")));
+  });
+
+  test("a held row and a row the gate passes on are never promoted, and a promotion that throws costs the room nothing", async () => {
+    for (const verdict of ["held", "passed"] as const) {
+      const { room, journal } = localFixture({ gate: () => verdict });
+      room.enqueue(local(1));
+      await until(() => journal.some((j) => j.startsWith("gateLocal:")), verdict);
+      await wait(30);
+      assert.ok(!journal.some((j) => j.startsWith("promote:") || j.startsWith("push:") || j.startsWith("mark:")), verdict);
+    }
+    const { room, journal } = localFixture({ promote: async () => { throw new Error("boom"); } });
+    room.enqueue(local(1));
+    room.enqueue({ kind: "turn", row: row(2, { createdAtMs: Date.now() }) });
+    await until(() => journal.includes("promote:1"), "tried");
+    room.replied("sent");
+    await until(() => journal.includes("ack:2"), "the room carries on");
+  });
+});

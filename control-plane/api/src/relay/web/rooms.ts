@@ -13,15 +13,18 @@
  *            head of the queue, so a line written AFTER a queued turn never leads that turn's overheard block.
  *   local    a message with "Ask companion" off in a room whose Bot behavior is `judge` or `quiet` (behavior.ts). It MAY become a turn:
  *            `gateLocal` decides (the group judge, or the assistant's name). It is a turn the site never marked pending: its row is
- *            `local`, so it is never acknowledged and never moved, and it is dropped, not retried, when anything is in the way (too old,
- *            no companion, a refused push): a message nobody addressed to the companion is never worth a stalled queue. A forwarded one
- *            holds the room's one turn slot like any turn, until the companion's `send` or HOLD_MS.
+ *            `local`, and it is never acknowledged (ack is the addressed-pending route). One that is NOT forwarded stays `local`, untouched.
+ *            It is dropped, not retried, when anything is in the way (too old, no companion, a refused push): a message nobody addressed to
+ *            the companion is never worth a stalled queue. A FORWARDED one is promoted `local -> delivered` through the site's state route
+ *            (`promote`, D11/AC-53), so the room shows the companion writing, then settles `answered`/`unanswered` like any turn, and it holds
+ *            the room's one turn slot like any turn, until the companion's `send` or HOLD_MS. A site that refuses the promotion (a release from
+ *            before it) leaves the row `local` and the relay asks for no later move on it: exactly the behaviour before D11's promotion.
  *   turn     an addressed message. When it reaches the head with the slot free and the companion reachable, it goes through the
  *            companion gate ONCE (the gate is not idempotent: it consumes the "?" window, opens the conversation window and takes the
  *            overheard lines) and the event it builds is pushed to the gateway. A push that fails keeps the BUILT event and retries
  *            that, never the gate.
  *
- * THE ORDER OF A TURN: gate -> pushInbound -> (true only) ack. A false push acknowledges nothing: the row stays `pending` at the
+ * THE ORDER OF A TURN: gate -> pushInbound -> (true only) ack. (A local row: gateLocal -> pushInbound -> (true only) promote.) A false push acknowledges nothing: the row stays `pending` at the
  * site, where the member sees the companion as offline (AC-19), and is tried again every RETRY_MS until it is delivered or older
  * than MAX_AGE_MS (AC-21: a stale answer reads as the companion ignoring what was said since; the site expires it as well, and an
  * ack that answers `expired` is a late delivery, said once and never retried).
@@ -101,6 +104,11 @@ export interface RoomDeps {
   ack(seq: number, readAttachments?: string[]): Promise<AckResult>;
   /** A state move the site allows the relay (`expired`; `answered` or `unanswered` from `delivered`). Best effort, never throws. */
   mark(seq: number, state: "expired" | "answered" | "unanswered"): Promise<void>;
+  /**
+   * Moves a switch-off row the relay FORWARDED from `local` to `delivered` at the site (D11, AC-53), true when the site did. Called only
+   * after the gateway took the push, for a `local` item and for nothing else. Never throws. Absent: such a row stays `local`, as before.
+   */
+  promote?(seq: number): Promise<boolean>;
   log: (line: string) => void;
   now?: () => number;
   holdMs?: number;
@@ -110,6 +118,9 @@ export interface RoomDeps {
   localMaxAgeMs?: number;
 }
 
+/** The turn in flight. */
+interface Inflight { seq: number; timer: ReturnType<typeof setTimeout>; local?: true; promoted?: boolean }
+
 type Item =
   | { kind: "local"; row: RoomRow; mode: "judge" | "quiet" }
   | { kind: "context"; row: RoomRow }
@@ -117,8 +128,11 @@ type Item =
 
 export class WebRoom {
   private readonly queue: Item[] = [];
-  /** `local`: the row is one the site never marked pending (judge/quiet), so no state move is asked for it. */
-  private inflight: { seq: number; timer: ReturnType<typeof setTimeout>; local?: true } | null = null;
+  /**
+   * `local`: the row is one the site never marked pending (judge/quiet). It is settled (`answered`/`unanswered`) only once `promoted`: the
+   * site moves a row to those from `delivered` alone, so asking for them on a row that is still `local` could only be refused.
+   */
+  private inflight: Inflight | null = null;
   private lastSeq: number | undefined;
   private pumping = false;
   private repump = false;
@@ -165,15 +179,16 @@ export class WebRoom {
    */
   replied(kind: "sent" | "silent" = "sent"): void {
     if (this.stopped || !this.inflight) return;
-    const seq = this.inflight.seq;
-    const local = this.inflight.local === true;
-    clearTimeout(this.inflight.timer);
+    const entry = this.inflight;
+    const seq = entry.seq;
+    clearTimeout(entry.timer);
     const done = this.acking ?? Promise.resolve();
     void done.then(async () => {
       if (this.stopped) return;
-      if (this.inflight?.seq === seq) this.inflight = null;
-      // A local row is not `delivered` at the site and has no move to `answered`: asking would only be refused.
-      if (!local) await this.deps.mark(seq, kind === "sent" ? "answered" : "unanswered");
+      if (this.inflight === entry) this.inflight = null;
+      // A local row that the site did not promote is not `delivered` there: a move to `answered` would only be refused. (The wait on
+      // `acking` above is what makes `promoted` final: the promotion is the local row's ack.)
+      if (!entry.local || entry.promoted) await this.deps.mark(seq, kind === "sent" ? "answered" : "unanswered");
       void this.pump();
     });
   }
@@ -326,7 +341,15 @@ export class WebRoom {
       return;
     }
     this.lastSeq = row.seq;
-    this.inflight = { seq: row.seq, timer: this.startHoldTimer(row.seq, true), local: true };
+    const entry: Inflight = { seq: row.seq, timer: this.startHoldTimer(row.seq), local: true, promoted: false };
+    this.inflight = entry;
+    if (!this.deps.promote) return;
+    // The promotion is this row's ack: the slot is released (by the reply or the hold) only after it has landed, so the site sees
+    // delivered -> answered|unanswered in order, and a reply that overtook it is settled afterwards by `replied`.
+    const promoting = this.deps.promote(row.seq).then((ok) => { entry.promoted = ok === true; }, () => { entry.promoted = false; });
+    this.acking = promoting;
+    await promoting;
+    if (this.acking === promoting) this.acking = null;
   }
 
   private noteWaiting(reason: string): void {
@@ -335,12 +358,13 @@ export class WebRoom {
     this.deps.log(structuredLog("warn", "relay.web_chat_turn_waiting", { reason, effect: "the member's message stays pending at the site (the room shows the companion as offline) until it is delivered or ten minutes old" }));
   }
 
-  private startHoldTimer(seq: number, local = false): ReturnType<typeof setTimeout> {
+  private startHoldTimer(seq: number): ReturnType<typeof setTimeout> {
     const timer = setTimeout(() => {
-      if (this.stopped || this.inflight?.seq !== seq) return;
+      const entry = this.inflight;
+      if (this.stopped || !entry || entry.seq !== seq) return;
       this.deps.log(structuredLog("warn", "relay.web_chat_turn_unanswered", { after_ms: this.holdMs }));
       this.inflight = null;
-      void (this.acking ?? Promise.resolve()).then(() => (local ? undefined : this.deps.mark(seq, "unanswered"))).catch(() => {}).then(() => this.pump());
+      void (this.acking ?? Promise.resolve()).then(() => (entry.local && !entry.promoted ? undefined : this.deps.mark(seq, "unanswered"))).catch(() => {}).then(() => this.pump());
     }, this.holdMs);
     timer.unref?.();
     return timer;

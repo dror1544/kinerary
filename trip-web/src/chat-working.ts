@@ -1,6 +1,6 @@
 // "The companion is working": which rows get the three animated dots, and for how long.
 //
-// Nothing is asked of the site or the relay for this. A member's addressed row is `delivered` from the moment the relay has handed it to
+// Nothing is asked of the site or the relay for this. A member's addressed row (or a switch-off row the relay forwarded) is `delivered` from the moment the relay has handed it to
 // the companion until the companion answers (`answered`), the relay gives the turn up (`unanswered`, after two minutes), or it never got
 // there (`pending`, `expired`). Every member already receives that state for every visible row (server/trip-chat.js `toRow`), so the dots
 // can be drawn for the asker (on the state line under their own message) and for everyone else (a typing bubble at the foot of the
@@ -16,9 +16,12 @@ import type { ChatRow } from "./chat-api";
 
 export const WORKING_CAP_MS = 5 * 60_000;
 
-/** An addressed member row that the companion has taken and not yet answered. */
+/**
+ * A member row that the companion has taken and not yet answered. Addressed or not: a row with "Ask companion" off that the relay FORWARDED
+ * (Bot behavior judge or quiet, spec D11/AC-53) is moved to `delivered` like a turn, and `delivered` is a state only the relay gives.
+ */
 export function isWorkingRow(row: ChatRow): boolean {
-  return row.author_kind === "member" && row.addressed === true && row.relay_state === "delivered";
+  return row.author_kind === "member" && row.relay_state === "delivered";
 }
 
 export function useWorking(rows: readonly ChatRow[]): { dotsFor(seq: number): boolean; working: readonly ChatRow[] } {
