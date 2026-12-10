@@ -2,7 +2,7 @@ import { currentSystemSendPolicy } from "./system-sends.js";
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import { structuredLog } from "./redaction.js";
-import { isPrivateChatId } from "./identity.js";
+import { isPrivateChatId, WEB_ROOM_CHAT_ID, WEB_ROOM_CHAT_ID_SQL } from "./identity.js";
 
 /**
  * Who a message about a trip is FOR, as a role of the trip and never as a chat id
@@ -19,12 +19,18 @@ import { isPrivateChatId } from "./identity.js";
  * and a row that carried it would end `skipped`, never sent. A direct message to a person is a path that deserves its
  * own review, and 1C does not need one.
  *
- * Telegram is the only channel today. A second channel adds a source to `resolveTripAudience`, and no caller changes.
+ * Two channels: a Telegram group, and the trip's web chat room (x-system-send-channels.md, S2). A channel is in the audience only when the
+ * deployment's policy allows system-started messages to its service (`relay.system_sends`) AND this process has a transport for it
+ * (`setOutboxTransports`): a service the policy turned on that has no transport is skipped and counted, never silently lost. A further
+ * channel adds a source to `classify`, a transport and a policy entry, and no caller changes. WhatsApp is never an audience: its chat ids
+ * match neither shape, and the policy has it off.
  */
 export type AudienceTarget = "trip_group" | "trip_organizer";
 
+export type AudienceChannel = "telegram" | "web";
+
 export interface AudienceMember {
-  channel: "telegram";
+  channel: AudienceChannel;
   bindingId: string;
   chatId: string;
 }
@@ -32,40 +38,70 @@ export interface AudienceMember {
 export type AudienceSkipReason = "binding_closed" | "binding_trip_mismatch" | "no_audience" | "target_unsupported";
 
 /**
- * A Telegram group's chat id is negative. A private chat's is a plain number (identity.ts), and anything else is no group.
- * WHATSAPP (spec 625, "Chat kind"): a WhatsApp group's chat id (`wa_<hex>@g`) matches neither shape, so it is EXCLUDED on
- * purpose and no outbox message goes to a WhatsApp group in this slice (plan-change lines, scheduled messages and
- * notifications stay on Telegram; whatsapp-exclusions.test.ts pins it). Do not widen this to `chatKind`: that would send them.
- * WEB ROOM (spec x-web-group-chat, AC-15): a trip's web chat room (`web_<hex>@r`) is a GROUP to `chatKind` and to the router, and
- * is excluded here for the same reason and by the same shape test: the room is the family's own conversation with the
- * companion, not a place for outbox lines (web-room-binding.test.ts pins it, for `resolveTripAudience` and `confirmAudience`).
+ * What a chat id is, for the outbox: a Telegram group (negative number) or a web chat room (`web_<hex>@r`); anything else is no audience.
+ * WHATSAPP (spec 625, "Chat kind"): a WhatsApp group's chat id (`wa_<hex>@g`) matches neither shape, so it is EXCLUDED on purpose:
+ * plan-change lines, flight lines, scheduled messages and notifications never go to WhatsApp (whatsapp-exclusions.test.ts pins it).
+ * Do not widen this to `chatKind`: that would send them. The web room is a GROUP to `chatKind` and the router (spec x-web-group-chat,
+ * AC-15); it is an outbox audience only through its own transport and the policy (S2), never by shape alone.
  */
-function isGroupChatId(chatId: string): boolean {
-  return !isPrivateChatId(chatId) && /^-\d{1,20}$/.test(chatId);
+function classify(chatId: string): AudienceChannel | null {
+  if (isPrivateChatId(chatId)) return null;
+  if (/^-\d{1,20}$/.test(chatId)) return "telegram";
+  if (WEB_ROOM_CHAT_ID.test(chatId)) return "web";
+  return null;
+}
+
+/** What this process can deliver an outbox row through. Telegram always; the web room only once `setOutboxTransports({ web: true })` ran. */
+let transports: { telegram: boolean; web: boolean } = { telegram: true, web: false };
+export function setOutboxTransports(next: { telegram?: boolean; web?: boolean }): void {
+  transports = { telegram: next.telegram ?? transports.telegram, web: next.web ?? transports.web };
+}
+/**
+ * SQL (POSIX regex) for "a chat id the outbox can address from this process, now": a Telegram group, and a web room only when the policy allows the
+ * web service AND this process has its transport. The pollers use it to find trips with an audience, so a deployment without the web outbox polls
+ * exactly the trips it always did.
+ */
+export function outboxGroupChatSql(): string {
+  const web = transports.web && currentSystemSendPolicy().allows("web");
+  return web ? `(chat_id ~ '^-[0-9]{1,20}$' OR chat_id ~ '${WEB_ROOM_CHAT_ID_SQL}')` : `chat_id ~ '^-[0-9]{1,20}$'`;
+}
+
+/** A service the policy allows but this process has no transport for, since start: counted so a half-made setting is visible. */
+export const audienceNoTransport: Record<string, number> = {};
+
+/** May a system-started message go to this channel from this process? The policy AND a transport. */
+function deliverable(channel: AudienceChannel): boolean {
+  if (!currentSystemSendPolicy().allows(channel)) return false;
+  if (transports[channel]) return true;
+  audienceNoTransport[channel] = (audienceNoTransport[channel] ?? 0) + 1;
+  return false;
 }
 
 type Queryable = Pick<pg.Pool, "query">;
 
 /**
  * The trip's audience for `target`, from its own open bindings, in a stable order.
- * `trip_group`: every open binding of the trip whose chat id is a group's. Others: nobody (see above).
+ * `trip_group`: every open binding of the trip whose chat id is a group's on a channel the CALLER names, the policy allows and this process can reach.
+ * Others: nobody (see above).
  */
-export async function resolveTripAudience(db: Queryable, tripId: string, target: AudienceTarget): Promise<AudienceMember[]> {
+export async function resolveTripAudience(db: Queryable, tripId: string, target: AudienceTarget, channels: readonly AudienceChannel[] = ["telegram"]): Promise<AudienceMember[]> {
   if (target !== "trip_group") return [];
-  // The deployment's policy (x-system-send-channels.md, C-5): Telegram is the one service with an outbox transport today, and a deployment that turned it off gets no audience.
-  if (!currentSystemSendPolicy().allows("telegram")) return [];
   const result = await db.query<{ id: string; chat_id: string }>(
     `SELECT id, chat_id FROM control_plane.telegram_chat_bindings
      WHERE trip_id = $1 AND closed_at IS NULL
      ORDER BY created_at, id`,
     [tripId],
   );
-  return result.rows
-    .filter((row) => isGroupChatId(row.chat_id))
-    .map((row) => ({ channel: "telegram" as const, bindingId: row.id, chatId: row.chat_id }));
+  const members: AudienceMember[] = [];
+  for (const row of result.rows) {
+    const channel = classify(row.chat_id);
+    // A caller reaches only the channels it names (default: Telegram): an announcement or a group photo never goes to a room because a room exists.
+    if (channel && channels.includes(channel) && deliverable(channel)) members.push({ channel, bindingId: row.id, chatId: row.chat_id });
+  }
+  return members;
 }
 
-export type ConfirmResult = { ok: true; chatId: string } | { ok: false; reason: AudienceSkipReason };
+export type ConfirmResult = { ok: true; chatId: string; channel: AudienceChannel } | { ok: false; reason: AudienceSkipReason };
 
 export interface TargetedRow {
   trip_id: string | null;
@@ -81,7 +117,6 @@ export interface TargetedRow {
  */
 export async function confirmAudience(db: Queryable, row: TargetedRow): Promise<ConfirmResult> {
   if (row.target !== "trip_group") return { ok: false, reason: "target_unsupported" };
-  if (!currentSystemSendPolicy().allows("telegram")) return { ok: false, reason: "no_audience" };
   if (!row.trip_id || !row.binding_id) return { ok: false, reason: "no_audience" };
   const result = await db.query<{ trip_id: string; chat_id: string; closed_at: Date | null }>(
     "SELECT trip_id, chat_id, closed_at FROM control_plane.telegram_chat_bindings WHERE id = $1",
@@ -90,8 +125,9 @@ export async function confirmAudience(db: Queryable, row: TargetedRow): Promise<
   const binding = result.rows[0];
   if (!binding || binding.closed_at !== null) return { ok: false, reason: "binding_closed" };
   if (binding.trip_id !== row.trip_id) return { ok: false, reason: "binding_trip_mismatch" };
-  if (!isGroupChatId(binding.chat_id)) return { ok: false, reason: "no_audience" };
-  return { ok: true, chatId: binding.chat_id };
+  const channel = classify(binding.chat_id);
+  if (!channel || !deliverable(channel)) return { ok: false, reason: "no_audience" };
+  return { ok: true, chatId: binding.chat_id, channel };
 }
 
 export interface EnqueueTripMessageInput {
@@ -102,6 +138,8 @@ export interface EnqueueTripMessageInput {
   payload: Record<string, unknown>;
   /** Idempotency: a second enqueue with the same key writes nothing. */
   dedupeKey: string;
+  /** The channels this message is meant for (default Telegram only). The flight and plan-change lines also name `web`. */
+  channels?: readonly AudienceChannel[];
 }
 
 /**
@@ -113,7 +151,7 @@ export interface EnqueueTripMessageInput {
  * what is stored. Pass a transaction's client to make the enqueue part of it.
  */
 export async function enqueueTripMessage(db: Queryable, input: EnqueueTripMessageInput): Promise<number> {
-  const audience = await resolveTripAudience(db, input.tripId, input.target);
+  const audience = await resolveTripAudience(db, input.tripId, input.target, input.channels);
   let written = 0;
   for (const member of audience) {
     const result = await db.query(

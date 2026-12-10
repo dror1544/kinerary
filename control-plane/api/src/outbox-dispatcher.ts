@@ -8,6 +8,7 @@ import { SIGN_IN_NOTICE_TYPE, signInNoticeText } from "./telegram-mini-app.js";
 import { CONNECTION_NOTICE_TYPE, whatsappConnectionNoticeText } from "./chat-binding-codes.js";
 import { IDENTITY_NOTICE_TYPE, WHATSAPP_IDENTITY_NOTICE_TYPE, identityClaimNoticeText, whatsappIdentityNoticeText } from "./identity-link-notice.js";
 import { confirmAudience, skippedLine } from "./trip-audience.js";
+import type { OutboxWebTransport } from "./outbox-web-transport.js";
 import { renderPlanChangeLine, type PlanChange } from "./plan-change-line.js";
 import { FLIGHT_CHANGE_KINDS, renderFlightChangeLine, type FlightChangeKind, type FlightLineChange } from "./flight-change-line.js";
 import type { GroupPhotoApi } from "./adapters/telegram.js";
@@ -274,6 +275,8 @@ export interface DispatchOptions {
    * with a log line saying so (never `skipped` as if it had no words, never sent): the poller is started only when this is
    * present, so a row can reach that branch only if someone configured one without the other.
    */
+  /** The web chat room as a channel for targeted rows (x-system-send-channels.md, S2). ABSENT: a row addressed to a room cannot reach it and is skipped, never sent through Telegram. */
+  webOutbox?: OutboxWebTransport;
   groupPhoto?: {
     api: GroupPhotoApi;
     report: GroupPhotoReporter;
@@ -439,8 +442,18 @@ async function dispatchTargetedRow(
   const text = messageTextFor(row, options);
   if (typeof text !== "string" || text.length === 0) return skip("no_text");
   try {
-    // Plain text on purpose: the line carries a title a person typed, and no parse mode means it cannot be markup.
-    await notification.sendMessage({ chatId: audience.chatId, text });
+    if (audience.channel === "web") {
+      // A room is never reached through Telegram: no web transport in this process is a skipped row, not a send.
+      if (!options?.webOutbox || !row.trip_id) return skip("no_audience");
+      const sent = await options.webOutbox.send(row.trip_id, text, row.id);
+      if (!sent.ok) {
+        if (!sent.retry) return skip("no_audience");
+        throw new Error("WEB_SEND_FAILED");
+      }
+    } else {
+      // Plain text on purpose: the line carries a title a person typed, and no parse mode means it cannot be markup.
+      await notification.sendMessage({ chatId: audience.chatId, text });
+    }
   } catch {
     log(structuredLog("error", "outbox.dispatch_failed", {
       safe_error_code: "NOTIFICATION_SEND_FAILED",
@@ -514,8 +527,9 @@ async function dispatchGroupPhotoRow(
     return end("skipped", { status: "failed", detail: "The feature was switched off before the photo was sent." });
   }
   const audience = await confirmAudience(db, row);
-  if (!audience.ok) {
-    log(skippedLine(row.id, row.target, audience.reason));
+  // A group's photo is a Telegram call: a binding on any other channel is no group for it.
+  if (!audience.ok || audience.channel !== "telegram") {
+    log(skippedLine(row.id, row.target, audience.ok ? "no_audience" : audience.reason));
     return end("skipped", { status: "no_group", detail: null });
   }
   const encoded = payloadString(row, "photo_base64");

@@ -15,6 +15,8 @@ import type { FlightServiceSetup } from "./owner-flight-service.js";
 import { createFlightProvider } from "./flight-provider.js";
 import { flightProviderSettings } from "./flight-provider-config.js";
 import { setSystemSendPolicy, systemSendPolicy } from "./system-sends.js";
+import { createOutboxWebTransport } from "./outbox-web-transport.js";
+import { setOutboxTransports } from "./trip-audience.js";
 import { startGroupPhotoPoller } from "./group-photo-poller.js";
 import { createFeaturePusher } from "./feature-push.js";
 import { createPhotoLibraryReporter, startPhotoLibraryPoller } from "./photo-library-poller.js";
@@ -470,6 +472,12 @@ if (outboxNotification && outboxBotToken) {
     botToken: outboxBotToken,
     log: (line) => process.stderr.write(`${line}\n`),
   });
+  // The web chat room as a second channel for targeted rows (x-system-send-channels.md, S2): only where this process can reach the sites (the
+  // web profile's exchange key). Without it a room is never an audience, whatever the policy says (and the count says so).
+  const webOutbox = portal?.runtimeExchangeKey
+    ? createOutboxWebTransport({ db: pool, runtimeOrigin: portal.runtimeOrigin, exchangeKey: portal.runtimeExchangeKey, log: (line) => process.stderr.write(`${line}\n`) })
+    : undefined;
+  if (webOutbox) setOutboxTransports({ web: true });
   let dispatching = false;
   const OUTBOX_POLL_INTERVAL_MS = 10_000;
   const timer = setInterval(() => {
@@ -488,7 +496,7 @@ if (outboxNotification && outboxBotToken) {
       // nothing logged. The resolver prefers what the deployment states and
       // otherwise asks the bot itself (getMe on the signup token), cached.
       // `publicOrigin` is for the unlink link in the Mini App sign-in notice.
-      { resolveBotUsername, publicOrigin: portal?.publicOrigin ?? null, ...(operatorNoticesChatId ? { operatorNoticesChatId } : {}), ...(groupPhoto ? { groupPhoto } : {}) },
+      { resolveBotUsername, publicOrigin: portal?.publicOrigin ?? null, ...(operatorNoticesChatId ? { operatorNoticesChatId } : {}), ...(groupPhoto ? { groupPhoto } : {}), ...(webOutbox ? { webOutbox } : {}) },
     )
       .catch((error) => {
         process.stderr.write(`${structuredLog("error", "outbox.dispatch_loop_error", {
