@@ -2,10 +2,12 @@ import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Settings2, Play, Clock3 } from 'lucide-react';
 import { api } from './api';
+import { companionCopy } from './companion-copy';
+import type { BotWho } from './chat-bot-copy';
 
 type Task = { id: string; label: { he: string; en: string }; audience: 'website' | 'group' | 'private'; enabled: boolean; schedule: string; timezone: string; next_run: string | null };
 type State = { available: boolean; scheduler_running: boolean; tasks: Task[] };
-export function CompanionTasks({ lang }: { lang: 'he' | 'en' }) {
+export function CompanionTasks({ bot, lang }: { bot: BotWho; lang: 'he' | 'en' }) {
   const [open, setOpen] = useState(false);
   const [notice, setNotice] = useState('');
   const client = useQueryClient();
@@ -33,7 +35,7 @@ export function CompanionTasks({ lang }: { lang: 'he' | 'en' }) {
   };
   const audience = (value: Task['audience']) => value === 'website' ? copy('Website', 'אתר הטיול') : value === 'group' ? copy('Telegram group', 'קבוצת הטלגרם') : copy('Organizer privately', 'למארגן בפרטי');
   return <div className="companion-settings">
-    <button type="button" className="secondary-action companion-settings-toggle" aria-label={copy('Companion settings', 'הגדרות העוזר')} title={copy('Companion settings', 'הגדרות העוזר')} aria-expanded={open} onClick={() => setOpen(!open)}><Settings2 size={18} aria-hidden="true" /></button>
+    <button type="button" className="secondary-action companion-settings-toggle" aria-label={companionCopy(lang, bot).settings} title={companionCopy(lang, bot).settings} aria-expanded={open} onClick={() => setOpen(!open)}><Settings2 size={18} aria-hidden="true" /></button>
     {open && <section aria-label={copy('Scheduled updates', 'עדכונים מתוזמנים')}>
       <h4>{copy('Scheduled updates', 'עדכונים מתוזמנים')}</h4>
       {tasks.isPending && <p>{copy('Loading scheduled updates…', 'טוענים עדכונים מתוזמנים…')}</p>}

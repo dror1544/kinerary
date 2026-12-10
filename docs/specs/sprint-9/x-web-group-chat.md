@@ -101,6 +101,20 @@ A trip's travellers reach the companion through Telegram or WhatsApp. The site's
   - **Judge**: "{Name} also sees messages sent with the switch off, and joins in when one is meant for them" (not "reads").
   - **Hebrew wording fixed with it:** the section is "התנהגות הבוט" (it was "התנהגות העוזר") and a member's note reads "רק מארגנים יכולים
     לשנות זאת." Hebrew here, the gender forms included, is flagged for a native review.
+  - **The old async pages speak the same way** (Dror, 2026-12-10: "make same as others"): the Companion page (`CompanionPanel`), the organizer
+    page's "Companion and Telegram" section (`CompanionOrganizerTools`) and the scheduled-updates gear (`CompanionTasks`) take the same `bot`
+    that `App.tsx` builds for the chat (`botWho(...)`), and draw every sentence about the bot from it in render (`trip-web/src/companion-copy.ts`):
+    the name where the sentence can carry one, otherwise "הבוט" / "the companion" (never "העוזר"), and the Hebrew verbs about the bot by gender
+    (the inbox sentence: אינו בודק / אינה בודקת, יחזור / תחזור; the `/group` sentence: יחזיר / תחזיר). With no name the English words stay exactly
+    as they were. A sentence where the page is the subject is an infinitive or impersonal form, not a plural imperative (Dror, 2026-12-07:
+    one reader, singular, no slash forms): "ממתין ל…", "אפשר לבקש מ…", "יש לפתוח … ולשלוח". "חיבור עוזר AI" (the assistant-connect page's
+    product term) and the chat's photo copy are not part of this.
+- **D13 Members keep the Telegram group link** (Dror, "Go on B", month recorded by the lead as 2026-12; the code that does it landed 2026-11-30,
+  commit `78e44c18`, which cites an owner decision of that date): with `web_chat` on, every signed-in member, not only an organizer, finds the
+  trip's Telegram group in the app menu ("Also on Telegram" / "גם בטלגרם"), as the old Trip conversation page showed it. It is read from
+  `GET /api/companion/group-link` (`authRequired`; answers `{ group_url }` and nothing else, a stored value that is not a `https://t.me` link
+  reads `null`). The binding command, the private chat with the bot and the scheduled tasks stay with organizers (`/api/companion/connection`
+  and `/tasks` refuse a member). The option list "B" was chosen from is not in this spec.
 
 ## Behaviour
 
@@ -314,7 +328,9 @@ S9
 S10
 
 - AC-36 With the switch on, `#companion` opens the chat; scheduled tasks, the group link and
-  the binding command are reachable from the organizer menu.
+  the binding command are reachable from the organizer menu. Every signed-in member, not only an organizer, also has the group link in the
+  app menu ("Also on Telegram", D13); the binding command and the tasks stay organizer-only
+  (`trip-web/src/group-link.test.tsx`, `chat-board-retired.test.tsx`).
 - AC-37 The board's question and reply routes, its two MCP tools and its SOUL paragraphs are
   removed only after the switch is on for every trip.
 
@@ -373,6 +389,12 @@ S12 (D11: Bot behavior)
   `agent.gender` `female` only: `male`, `neutral`, an unknown value, a non-string and a missing one are masculine, and a config with such a
   value still loads. The Bot behavior section is "התנהגות הבוט", the judge line says the bot "sees" (רואה) messages, and a member's note
   reads "רק מארגנים יכולים לשנות זאת." (`trip-web/src/chat-bot-copy.test.tsx`.)
+- AC-53 (D12, 2026-12-10) The Companion page, the organizer page's Telegram section and the scheduled-updates gear name the bot like the chat:
+  "Send to {name}" / "שליחה ל{name}", "{name} and Telegram" / "{name} וטלגרם", "Private chat with {name}", "{name} settings" / "הגדרות {name}";
+  with no name, "Send to companion", "Companion and Telegram", "Private companion chat", "Companion settings" in English and "הבוט" in
+  Hebrew, never "העוזר". The inbox and `/group` sentences are feminine for a named `female` bot only. The name is the app's own bot (config name,
+  then the status name), passed down as a prop, so a name that changes changes every label on the next render, notices included
+  (`trip-web/src/companion-pages-bot-copy.test.tsx`).
 
 ## Contracts
 
@@ -511,6 +533,13 @@ container: the same three code paths are present at the same lines (`session.py:
 - **The Telegram group's session does not change**, because its chat id differs.
 
 ## Open questions
+
+**D12/D13, for Dror:** (1) The decision list for the old pages' wording (D12, last bullet) is the lead's reading of "make same as others": if the
+second decision meant to be recorded was a different one, say which. (2) "Go on B" is recorded without its option list (D13), and its date is
+the lead's ("2026-12"); the code carrying it cites 2026-11-30. (3) The "Private chat with {name}" link opens the shared organizer bot (the
+site hard-codes its username), which may not be the trip bot the name belongs to; the label follows the brief, the target is unchanged.
+(4) The new Hebrew forms of the old pages (שליחה ל{name}, ממתין ל{name}, {name} אינה בודקת, אפשר לבקש מ{name}, יש לפתוח … ולשלוח,
+{name} וטלגרם, הגדרות {name}, שיחה פרטית עם {name}) are drafted, not reviewed by a native speaker.
 
 **D11 (Bot behavior), for Dror:** (1) the Hebrew copy (the gear "העדפות", "התנהגות הבוט", the three option names and lines, "קול / בקרוב", the
 two family-only lines, and the name and gender forms of D12: "שאל את {name}", מצטרף/מצטרפת, מחובר/מחוברת, לא ענה/לא ענתה, "כשקוראים לו/לה")

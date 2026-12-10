@@ -3,6 +3,8 @@ import { useQuery } from '@tanstack/react-query';
 import { Copy } from 'lucide-react';
 import { api } from './api';
 import { CompanionTasks } from './CompanionTasks';
+import { companionCopy } from './companion-copy';
+import type { BotWho } from './chat-bot-copy';
 
 // What "Trip conversation" held that is not the board (docs/specs/sprint-9/x-web-group-chat.md, S10, AC-36): the companion's scheduled
 // tasks, the trip's Telegram group link, the private chat with the companion's bot, the command that binds a group, and the latest
@@ -19,30 +21,36 @@ function TelegramIcon() {
 type Update = { text: string; created_at: string };
 type Board = { connection: { group_url: string | null } | null; latest_update: Update | null };
 
-export function CompanionOrganizerTools({ lang, headingId }: { lang: 'he' | 'en'; headingId?: string }) {
+// `bot` is the one the chat uses (App.tsx builds it once); every sentence ABOUT the bot is derived from it at render.
+type Notice = '' | 'no-command' | 'copied' | 'copy-failed';
+export function CompanionOrganizerTools({ bot, lang, headingId }: { bot: BotWho; lang: 'he' | 'en'; headingId?: string }) {
   const copy = (en: string, he: string) => lang === 'he' ? he : en;
-  const [notice, setNotice] = useState('');
+  const words = companionCopy(lang, bot);
+  // The notice is held as a KEY and drawn below, so the bot's name in it is read at render and never frozen into a stored string.
+  const [notice, setNotice] = useState<Notice>('');
   const board = useQuery({ queryKey: ['companion-conversation'], queryFn: () => api<Board>('/api/companion/conversation'), refetchInterval: 30_000 });
   const connection = useQuery({ queryKey: ['companion-connection'], queryFn: () => api<{ binding_command: string | null; organizer_bot_username: string }>('/api/companion/connection'), refetchInterval: 30_000 });
   const username = connection.data?.organizer_bot_username;
   const privateUrl = username && /^[A-Za-z0-9_]{5,32}$/.test(username) ? `https://t.me/${username}` : null;
   const groupUrl = board.data?.connection?.group_url;
   const update = board.data?.latest_update;
-  const privateLabel = copy('Private companion chat', 'שיחה פרטית עם העוזר');
+  const privateLabel = words.privateChat;
+  const noticeText = (key: Exclude<Notice, ''>) => key === 'no-command' ? words.noCommand
+    : key === 'copied' ? copy('Copied. Paste it into the trip’s Telegram group.', 'הועתק. הדביקו בקבוצת הטלגרם של הטיול.') : copy('Could not copy the command. Try again.', 'לא ניתן להעתיק את הפקודה. נסו שוב.');
   const stamp = (value: string) => new Date(value).toLocaleString(lang === 'he' ? 'he-IL' : 'en-GB', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   const copyCommand = async () => {
     try {
       // Fetch again so a command that expired while the page was open is not copied.
       const current = await api<{ binding_command: string | null }>('/api/companion/connection');
-      if (!current.binding_command) { setNotice(copy('No active connection command. Ask the companion privately for a new one.', 'אין פקודת חיבור פעילה. בקשו מהעוזר בפרטי פקודה חדשה.')); return; }
+      if (!current.binding_command) { setNotice('no-command'); return; }
       await navigator.clipboard.writeText(current.binding_command);
-      setNotice(copy('Copied. Paste it into the trip’s Telegram group.', 'הועתק. הדביקו בקבוצת הטלגרם של הטיול.'));
-    } catch { setNotice(copy('Could not copy the command. Try again.', 'לא ניתן להעתיק את הפקודה. נסו שוב.')); }
+      setNotice('copied');
+    } catch { setNotice('copy-failed'); }
   };
   return (
     <section className="organizer-tools companion-organizer-tools" aria-labelledby={headingId}>
-      <h3 id={headingId}>{copy('Companion and Telegram', 'העוזר וטלגרם')}</h3>
-      <CompanionTasks lang={lang} />
+      <h3 id={headingId}>{words.heading}</h3>
+      <CompanionTasks bot={bot} lang={lang} />
       {board.isError && <p role="alert">{copy('Could not load the Telegram group details.', 'לא ניתן לטעון את פרטי קבוצת הטלגרם.')} <button type="button" onClick={() => board.refetch()}>{copy('Try again', 'ניסיון נוסף')}</button></p>}
       <div className="bot-actions">
         {groupUrl
@@ -54,9 +62,9 @@ export function CompanionOrganizerTools({ lang, headingId }: { lang: 'he' | 'en'
         <button type="button" className="secondary-action" disabled={!connection.data?.binding_command} onClick={copyCommand}><Copy size={17} />{copy('Copy command', 'העתקת פקודה')}</button>
       </div>
       {board.data && !groupUrl && <p>{copy('No Telegram group is connected to this trip yet.', 'עדיין לא מחוברת קבוצת טלגרם לטיול הזה.')}</p>}
-      {privateUrl && connection.data && !connection.data.binding_command && <p>{copy('To get a new group connection command, open the private companion chat and send', 'לקבלת פקודת חיבור חדשה לקבוצה, פתחו את השיחה הפרטית עם העוזר ושלחו')} <code dir="ltr">/group</code>. {copy('The bot returns the trip-specific command to paste into your group.', 'הבוט יחזיר את הפקודה של הטיול להדבקה בקבוצה.')}</p>}
+      {privateUrl && connection.data && !connection.data.binding_command && <p>{words.groupCommandOpen} <code dir="ltr">/group</code>. {words.groupCommandReturns}</p>}
       {update && <div className="companion-latest"><strong>{copy('Latest group update', 'העדכון האחרון לקבוצה')}</strong><p>{update.text}</p><time dateTime={update.created_at}>{stamp(update.created_at)}</time></div>}
-      {notice && <p role="status">{notice}</p>}
+      {notice && <p role="status">{noticeText(notice)}</p>}
     </section>
   );
 }
