@@ -345,11 +345,18 @@ export class InterimNotices {
    * Ends ONLY the turn this reply names: its notice, its retire timer and its cap, and its place in the chat's ticker (the ticker itself
    * runs on while another turn is on it). For a reply about a message Hermes REFUSED while another turn runs: that message will never be
    * answered, so its "checking" must not fire after the running turn is answered, and the turn that is running is not the one named. A
-   * reply that names no turn the relay holds ends nothing.
+   * reply that names a turn the relay does not hold ends nothing. A reply that names NO turn (Telegram forum topics carry no reply_to)
+   * ends the chat's NEWEST armed turn - the refused message came after the one that is running - and only when the chat has two or more:
+   * with one it cannot say whether that one is the refused message or the running turn, so nothing is ended.
    */
   async settleNamed(chatId: string, replyTo?: string): Promise<void> {
-    const named = replyTo !== undefined ? this.entries.get(InterimNotices.keyOf(chatId, replyTo)) : undefined;
-    if (named) await this.finish(named, "settled");
+    if (replyTo !== undefined) {
+      const named = this.entries.get(InterimNotices.keyOf(chatId, replyTo));
+      if (named) await this.finish(named, "settled");
+      return;
+    }
+    const ofChat = [...this.entries.values()].filter((entry) => entry.turn.chatId === chatId);
+    if (ofChat.length >= 2) await this.finish(ofChat[ofChat.length - 1]!, "settled");
   }
 
   /** The chat's ticker stops now, whatever turns of the chat are still held; their notices and caps are untouched. */

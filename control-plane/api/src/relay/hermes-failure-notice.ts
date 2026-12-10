@@ -30,7 +30,7 @@
  * text that does not look like a notice at all is delivered as before (open), and text that opens a line with a warning or timer
  * emoji, or with "No reply:", is treated as a notice (closed): a matcher fault must not be how an operator notice reaches a family.
  */
-import { HERMES_NOTICES } from "./hermes-notice-copy.js";
+import { HERMES_NOTICES, HERMES_PROVIDER_LABELS } from "./hermes-notice-copy.js";
 
 /** The relay's own words, said in place of a notice to someone who needs to know the companion did not answer (a private chat, the web room). */
 export const HERMES_NOTICE_REPLACEMENT: Readonly<Record<"he" | "en", string>> = {
@@ -64,8 +64,8 @@ type Anchor = { key: string; refused: boolean; tail: boolean; test: (line: strin
 const PLACEHOLDER = /\{[A-Za-z_]+(?::[^}]*)?\}/;
 
 const MARKDOWN_V2_ESCAPE = /\\([_*[\]()~`>#+\-=|{}.!\\])/g;
-/** Variation selectors, zero-width space and joiners' marks, direction marks and the word joiner: invisible, and not reliably present. */
-const INVISIBLE = /[\u200B\u200E\u200F\u2060\uFE0E\uFE0F]/g;
+/** Variation selectors, zero-width space and joiner, soft hyphen, direction marks and the word joiner: invisible, and not reliably present. */
+const INVISIBLE = /[\u00AD\u200B\u200D\u200E\u200F\u2060\uFE0E\uFE0F]/g;
 const CURLY_APOSTROPHE = /[\u2018\u2019\u02BC]/g;
 
 /** A line longer than this (raw, before the escapes are undone) is not looked at: no catalogue line is anywhere near it. */
@@ -80,9 +80,16 @@ function normaliseLine(line: string): string {
   return line.replace(MARKDOWN_V2_ESCAPE, "$1").replace(INVISIBLE, "").replace(CURLY_APOSTROPHE, "'").replace(/\s+/g, " ").trim();
 }
 
-/** What a leading placeholder may stand for: a provider or model name, not a sentence ("The bot said OpenRouter" is not a label). */
+const KNOWN_LABELS: ReadonlySet<string> = new Set(HERMES_PROVIDER_LABELS.map(normaliseLine));
+/** A provider slug or a model id: one token. Hermes labels a provider by its raw id when it has no label, and names models this way. */
+const ONE_TOKEN = /^[A-Za-z0-9._:/@+-]{1,80}$/;
+
+/**
+ * What a leading placeholder may stand for: a provider label Hermes ships, EXACTLY, or one token (a slug or a model id). Not a count of
+ * words: "ChatGPT or Codex Subscription" is four, and a sentence ("The bot said OpenRouter") is neither a label nor a token.
+ */
 function isName(text: string): boolean {
-  return text.length <= 40 && !/[,;:]/.test(text) && text.trim().split(" ").length <= 3;
+  return KNOWN_LABELS.has(text) || ONE_TOKEN.test(text);
 }
 
 /** A catalogue line as a linear matcher: its literal pieces, in order, between the placeholders. */

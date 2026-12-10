@@ -23,7 +23,7 @@
  * because it opens like a notice is the worse failure, so nothing here matches on a lead-in alone.
  *
  * ENTRY SHAPE. Every entry is the text of ONE LINE, `{placeholders}` standing for any text on that line (a leading placeholder - a
- * provider or model name - is limited to a name's length). A message line is a notice only when it matches an entry IN FULL.
+ * provider or model name - matches only a known provider label or a single token: see HERMES_PROVIDER_LABELS). A message line is a notice only when it matches an entry IN FULL.
  * A Hermes string of several lines gives one entry per line: the first line, which may start a notice, and `tail: true` lines
  * (the later lines, "Provider said: ...", a file-mutation bullet), which may only follow one. `refused: true` - the notice answers a
  * message Hermes did NOT take (it was refused while another turn runs, or while the gateway drains): the person has to send it again, and
@@ -1472,3 +1472,69 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
 };
+
+/**
+ * The provider labels Hermes writes in front of a failure line (`provider_label()` in its model catalogue: the canonical providers, the
+ * plugin providers, "Custom endpoint", "Auto"). A catalogue line that OPENS with a placeholder ("{label} rejected your API key...") is a notice
+ * only when that opening is one of these exactly, or a single token with no spaces (a provider slug or model id, which is what Hermes falls
+ * back to when it has no label). A line that opens with anything else is not one of Hermes's, however it ends.
+ */
+export const HERMES_PROVIDER_LABELS: readonly string[] = [
+  "AWS Bedrock",
+  "Actual Computer",
+  "Alibaba Cloud (Coding Plan)",
+  "Alibaba Cloud (Coding Plan, China)",
+  "Alibaba Cloud (Token Plan)",
+  "Alibaba Cloud (Token Plan, China)",
+  "Alibaba Cloud DashScope (China)",
+  "Anthropic",
+  "Arcee AI",
+  "Auto",
+  "Azure Foundry",
+  "ChatGPT or Codex Subscription",
+  "CommandCode",
+  "CommandCode (Anthropic)",
+  "Custom endpoint",
+  "DeepInfra",
+  "DeepSeek",
+  "Fireworks AI",
+  "GMI Cloud",
+  "GitHub Copilot",
+  "GitHub Copilot ACP",
+  "Google AI Studio",
+  "Google Vertex AI",
+  "Hugging Face",
+  "HuggingFace",
+  "Kilo Code",
+  "Kimi / Kimi Coding Plan",
+  "Kimi / Moonshot (China)",
+  "LM Studio",
+  "Meta Model API",
+  "MiniMax",
+  "MiniMax (China)",
+  "MiniMax (OAuth)",
+  "Mixture of Agents",
+  "NVIDIA NIM",
+  "Nebius Token Factory",
+  "Nous Portal",
+  "Nous Research",
+  "NovitaAI",
+  "Ollama Cloud",
+  "OpenAI API",
+  "OpenCode Go",
+  "OpenCode Zen",
+  "OpenRouter",
+  "Qwen Cloud",
+  "Qwen OAuth (Portal)",
+  "Ramp Router",
+  "StepFun Step Plan",
+  "Tencent TokenHub",
+  "Tencent TokenPlan",
+  "Upstage Solar",
+  "Vercel AI Gateway",
+  "Xiaomi MiMo",
+  "Z.AI (GLM)",
+  "Z.AI / GLM",
+  "xAI",
+  "xAI Grok OAuth (SuperGrok / Premium+)",
+];

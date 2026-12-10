@@ -881,6 +881,9 @@ export class RelayConnector {
         // The web room is a group by `chatKind` but is decided here on its own: one member is waiting in front of it for this turn.
         const notice = route.kind === "companion" && isAnswer ? this.hermesNotice(content) : NO_NOTICE;
         let keepsRoomTurn = false;
+        // The claim on this turn's one relay line (below): given back when the send fails, so the gateway's retry is not swallowed.
+        let noticeLineKey: string | undefined;
+        const releaseNoticeLine = (): void => { if (noticeLineKey !== undefined) this.noticeLines.delete(noticeLineKey); };
         if (notice.kind === "notice") {
           const group = !web && chatKind(action.chat_id) !== "private";
           const base = { op: action.op, platform, chat_kind: chatKind(action.chat_id), key: notice.key, trip_id: tripId };
@@ -898,11 +901,14 @@ export class RelayConnector {
             this.noteHermesNotice(notice.refused ? "dropped" : "suppressed", base);
             this.options.assistantEvents?.replySent(action.chat_id, "suppressed", content.length, action.reply_to);
             return { success: true };
-          } else if (this.replacementAlreadySent(action.chat_id, action.reply_to, notice.refused)) {
-            // A failed turn can arrive as two notice-only sends (the explainer, then the failed-turn line): one line to the person, not two.
-            this.noteHermesNotice("deduped", base);
-            return { success: true };
           } else {
+            // A failed turn can arrive as two notice-only sends (the explainer, then the failed-turn line): one line to the person, not two.
+            const claimed = this.claimNoticeLine(action.chat_id, action.reply_to, notice.refused);
+            if (claimed === "duplicate") {
+              this.noteHermesNotice("deduped", base);
+              return { success: true };
+            }
+            noticeLineKey = claimed;
             const language = await this.options.languageOf?.(tripId).catch(() => "en" as const) ?? "en";
             const words = notice.refused ? HERMES_NOTICE_NOT_TAKEN : HERMES_NOTICE_REPLACEMENT;
             content = words[language] ?? words.en;
@@ -980,11 +986,13 @@ export class RelayConnector {
         // WhatsApp transport (chosen from the row above) converts its own dialect.
         const sent = web
           ? await webPort!.send(action.chat_id, tripId, content, action.reply_to).catch((error: unknown) => {
+              releaseNoticeLine();
               this.options.assistantEvents?.replySent(action.chat_id, "failed", content.length, action.reply_to);
               throw error;
             })
           : whatsapp
           ? await this.whatsapp!.send(action.chat_id, tripId, content, action.reply_to).catch((error: unknown) => {
+              releaseNoticeLine();
               this.options.assistantEvents?.replySent(action.chat_id, "failed", content.length, action.reply_to);
               throw error;
             })
@@ -1017,9 +1025,11 @@ export class RelayConnector {
           parseMode: "MarkdownV2",
           ...(guarded?.replyMarkup ? { replyMarkup: guarded.replyMarkup } : {}),
         }).catch((error: unknown) => {
+          releaseNoticeLine();
           this.options.assistantEvents?.replySent(action.chat_id, "failed", content.length, action.reply_to);
           throw error;
         });
+        if (!sent.ok) releaseNoticeLine();
         this.options.assistantEvents?.replySent(
           action.chat_id, sent.ok ? "delivered" : "failed", content.length, action.reply_to,
         );
@@ -1343,20 +1353,24 @@ export class RelayConnector {
     this.log(structuredLog("warn", "relay.hermes_failure_notice", { action, ...fields, trip_day_total: total }));
   }
 
-  /** The relay's own line for a notice goes out once per turn: true when this chat and turn already had it (and records it when not). Bounded. */
-  private replacementAlreadySent(chatId: string, replyTo: string | undefined, notTaken: boolean): boolean {
+  /**
+   * The relay's own line for a notice goes out once per turn. "duplicate" when this chat and turn already had it; otherwise the key it is now
+   * claimed under (the caller gives it back if the send fails), or undefined when the send names no turn: two sends with no reply_to cannot be
+   * told to be one turn's, so each gets its line. Bounded.
+   */
+  private claimNoticeLine(chatId: string, replyTo: string | undefined, notTaken: boolean): "duplicate" | string | undefined {
+    if (!replyTo) return undefined;
     const now = (this.options.now ?? Date.now)();
-    const key = `${chatId}\n${replyTo ?? ""}\n${notTaken ? "n" : "f"}`;
-    const ttl = replyTo ? 120_000 : 30_000;
+    const key = `${chatId}\n${replyTo}\n${notTaken ? "n" : "f"}`;
     const at = this.noticeLines.get(key);
-    if (at !== undefined && now - at < ttl) return true;
+    if (at !== undefined && now - at < 120_000) return "duplicate";
     this.noticeLines.set(key, now);
     while (this.noticeLines.size > 200) {
       const oldest = this.noticeLines.keys().next();
       if (oldest.done) break;
       this.noticeLines.delete(oldest.value);
     }
-    return false;
+    return key;
   }
 
   get pendingInterims(): number { return this.interim.pending; }

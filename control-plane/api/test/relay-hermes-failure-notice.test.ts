@@ -17,7 +17,7 @@ import { describe, test } from "node:test";
 import { WebSocket } from "ws";
 import type { ReplyObserver } from "../src/analytics/emitter.js";
 import { RelayConnector } from "../src/relay/connector.js";
-import { HERMES_NOTICES } from "../src/relay/hermes-notice-copy.js";
+import { HERMES_NOTICES, HERMES_PROVIDER_LABELS } from "../src/relay/hermes-notice-copy.js";
 import { classifyHermesNotice, HERMES_NOTICE_NOT_TAKEN, HERMES_NOTICE_REPLACEMENT, matchHermesNotice, type NoticeVerdict } from "../src/relay/hermes-failure-notice.js";
 import { INTERIM_DELAY_MS, INTERIM_RETIRE_MS, WORKING_CAP_MS, WORKING_RENEW_MS, type InterimScheduler } from "../src/relay/interim.js";
 import type { ScopeRoute } from "../src/relay/outbound-scope.js";
@@ -61,7 +61,13 @@ class FakeTelegram implements TelegramClient {
   readonly sent: Array<{ chatId: string; text: string; replyTo?: string }> = [];
   readonly edits: Array<{ chatId: string; messageId: string; text: string }> = [];
   readonly actions: string[] = [];
-  async sendMessage(p: { chatId: string; text: string; replyTo?: string }): Promise<SendResult> { this.sent.push(p); return { ok: true, messageId: "555" }; }
+  /** The next this-many sends are refused by Telegram. */
+  failNext = 0;
+  async sendMessage(p: { chatId: string; text: string; replyTo?: string }): Promise<SendResult> {
+    if (this.failNext > 0) { this.failNext -= 1; return { ok: false, error: "TELEGRAM_REFUSED" } as SendResult; }
+    this.sent.push(p);
+    return { ok: true, messageId: "555" };
+  }
   async deleteMessage(): Promise<boolean> { return true; }
   async editMessageText(p: { chatId: string; messageId: string; text: string }): Promise<SendResult> { this.edits.push(p); return { ok: true }; }
   async sendChatAction(p: { chatId: string }): Promise<void> { this.actions.push(p.chatId); }
@@ -294,6 +300,29 @@ describe("the matcher: every notice Hermes ships is recognised, and ordinary tex
     })) assert.deepEqual(matchHermesNotice(text), { kind: "none" }, name);
   });
 
+  test("a leading {label} is exact: EVERY provider label Hermes ships, in every template that opens with one, is a notice (the 4-word 'ChatGPT or Codex Subscription' included); an unknown label is not", () => {
+    const leading = Object.entries(HERMES_NOTICES).filter(([, e]) => !e.tail).flatMap(([key, e]) => (e.text.en ?? []).filter((t) => t.startsWith("{")).map((t) => ({ key, t })));
+    assert.ok(leading.length >= 12, `templates that open with a placeholder (${leading.length})`);
+    assert.ok(HERMES_PROVIDER_LABELS.length >= 50 && HERMES_PROVIDER_LABELS.includes("ChatGPT or Codex Subscription"), String(HERMES_PROVIDER_LABELS.length));
+    for (const label of HERMES_PROVIDER_LABELS) {
+      for (const { key, t } of leading) {
+        const line = t.replace(/^\{[A-Za-z_]+(?::[^}]*)?\}/, label).replace(/\{[A-Za-z_]+(?::[^}]*)?\}/g, "3");
+        assert.equal(matchHermesNotice(line).kind, "notice", `${key} / ${label}`);
+      }
+    }
+    for (const stranger of ["Hotel Bristol", "The bot said OpenRouter", "Our travel agent", "A provider, sadly"]) {
+      assert.deepEqual(matchHermesNotice(`${stranger} rejected your API key, so the model can't be reached. Update it in Settings → Providers, or run \`hermes setup\` in a terminal.`), { kind: "none" }, stranger);
+    }
+    // a model id or a provider slug (Hermes falls back to the raw id when it has no label) is one token
+    assert.equal(matchHermesNotice("my-gateway/custom:v2 rejected your API key, so the model can't be reached. Update it in Settings → Providers, or run `hermes setup` in a terminal.").kind, "notice");
+  });
+
+  test("zero-width joiner, soft hyphen and every curly apostrophe are ignored when matching", () => {
+    assert.equal(matchHermesNotice(REPORTED.replace("kept failing", "kept\u200D fail\u00ADing").replace("⚠️", "⚠\u200D️")).kind, "notice");
+    assert.equal(matchHermesNotice("⚠️ Something went wrong and I couldn\u02BCt finish this reply. Use /retry to try again, or /new to start a fresh conversation. Technical details are in the gateway log (`hermes logs`).").kind, "notice");
+    assert.equal(matchHermesNotice(firstText("gateway.errors.generic_failed").replace("couldn't", "couldn\u2018t")).kind, "notice");
+  });
+
   test("text before a real tail notice is always kept, even a few words", () => {
     assert.equal((matchHermesNotice(`Let me che\n\n${REPORTED}`) as { keep: string }).keep, "Let me che");
     assert.equal((matchHermesNotice(`Landing at 5.\n\n${REPORTED}`) as { keep: string }).keep, "Landing at 5.");
@@ -488,6 +517,43 @@ describe("a group chat: the notice is not delivered, and the turn is settled as 
     });
   });
 
+  test("the provider the companion itself runs on (the 4-word codex label): exhausted, auth and content-policy notices are suppressed in Telegram AND WhatsApp groups, profile name and all", async () => {
+    const codex = "ChatGPT or Codex Subscription";
+    const lines = [
+      `${codex} rate-limited every one of 3 attempts — it looks temporarily unavailable. Wait a minute and send /retry, or switch models with /model. To avoid this in future, add a backup provider with \`hermes fallback add\`.\n\nProvider said: 429`,
+      `${codex} rejected your sign-in, so the model can't be reached. Sign in again: \`hermes -p companion-colmar auth add openai-codex --type oauth\`.`,
+      `${codex}'s safety filter refused this request, so the model didn't answer. Try rewording your message or removing sensitive attachments, or switch to another model with /model.\n\nProvider said: blocked`,
+      "⚠️ Something went wrong and I couldn't finish this reply. Your sign-in to the AI model service has expired or the API key is wrong. Use /login here, or run `hermes -p companion-colmar auth add openai-codex --type oauth` on the host.\nUse /retry to try again, or /new to start a fresh conversation. Technical details are in the gateway log (`hermes logs`).",
+    ];
+    await withRig(async (rig) => {
+      for (const text of lines) {
+        assert.deepEqual(await rig.reply(TG_GROUP, text, "5151"), { success: true });
+        assert.deepEqual(await rig.reply(WA_GROUP, text), { success: true });
+      }
+      assert.deepEqual(rig.telegram.sent, []);
+      assert.deepEqual(rig.whatsapp.calls.filter((c) => c.op === "send"), []);
+      assert.equal(noticeLines(rig).length, 8, "every one counted");
+      assert.ok(!rig.lines.join("\n").includes("companion-colmar"), "the profile name is never logged");
+      console.log(`EVIDENCE codex label: 4 notices x 2 groups -> telegram.sent=${JSON.stringify(rig.telegram.sent)}, bridge sends=${rig.whatsapp.calls.filter((c) => c.op === "send").length}, notice log lines=${noticeLines(rig).length}`);
+    });
+  });
+
+  test("a refused message whose notice names no turn (a forum-topic group): when two turns of the chat are armed, the NEWEST (the refused one) is ended and the running one is not", async () => {
+    await withRig(async (rig) => {
+      rig.arm(TG_GROUP, "5151");
+      rig.arm(TG_GROUP, "5152");
+      await until(() => rig.scheduler.delays().includes(WORKING_RENEW_MS.telegram!), "indicator up");
+      assert.deepEqual(await rig.reply(TG_GROUP, BUSY_NOTICE), { success: true });
+      assert.equal(rig.connector.pendingInterims, 1);
+      assert.equal(rig.scheduler.delays().includes(WORKING_RENEW_MS.telegram!), true, "the running turn's indicator goes on");
+      // with ONE turn armed the notice cannot say which it is about: nothing is ended
+      await rig.reply(TG_GROUP, "Landing at 5.", "5151");
+      rig.arm(TG_GROUP, "5153");
+      assert.deepEqual(await rig.reply(TG_GROUP, BUSY_NOTICE), { success: true });
+      assert.equal(rig.connector.pendingInterims, 1);
+    });
+  });
+
   test("the same refusal in a WhatsApp group: silent, and the running turn's typing is not switched off", async () => {
     await withRig(async (rig) => {
       rig.arm(WA_GROUP, "WAIN1");
@@ -601,6 +667,19 @@ describe("a private chat and the web room: the relay's own short line, in the tr
       assert.deepEqual(rig.telegram.sent, []);
       await rig.reply(TG_DM, drain, "4142");
       assert.deepEqual(rig.telegram.sent.map((s) => s.text), [HERMES_NOTICE_NOT_TAKEN.en]);
+    });
+  });
+
+  test("a failed send does not swallow the gateway's retry, and two different turns with no reply_to each get their line", async () => {
+    await withRig(async (rig) => {
+      rig.telegram.failNext = 1;
+      await rig.reply(TG_DM, REPORTED, "4141").catch(() => undefined);
+      assert.deepEqual(rig.telegram.sent, [], "Telegram refused the first line");
+      await rig.reply(TG_DM, REPORTED, "4141");
+      assert.deepEqual(rig.telegram.sent.map((s) => s.text), [HERMES_NOTICE_REPLACEMENT.en], "the retry is delivered");
+      await rig.reply(TG_DM, REPORTED);
+      await rig.reply(TG_DM, FAILED_TURN);
+      assert.equal(rig.telegram.sent.length, 3, "with no reply_to nothing says which turn it is, so each send is its own turn's line");
     });
   });
 
