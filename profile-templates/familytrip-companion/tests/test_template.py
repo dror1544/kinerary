@@ -119,7 +119,7 @@ class Tests(unittest.TestCase):
   td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
   overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
   fb=overlay['fallback_providers']
-  self.assertEqual(fb,[{'provider':'openrouter','model':'minimax/minimax-m3'},{'provider':'openrouter','model':'nvidia/nemotron-3-super-120b-a12b'},{'provider':'openai-codex','model':'gpt-6.1-terra'}],'the chain: paid OpenRouter slugs first (the Codex pool is shared), terra last, no :free or ollama entries')
+  self.assertEqual(fb,[{'provider':'anthropic','model':'claude-haiku-5-5'},{'provider':'openrouter','model':'anthropic/claude-haiku-5.5'},{'provider':'openrouter','model':'minimax/minimax-m3'}],'the chain, in the owner\'s order: Haiku, OpenRouter Haiku, minimax last; no :free, ollama or terra entries')
   self.assertEqual(overlay['model'],{'default':'gpt-6.2-astra','provider':'openai-codex'})
   self.assertEqual(len({(f['provider'],f['model']) for f in fb}),len(fb),'a fallback listed twice')
   # Nothing stale: no Claude entry older than the families' current versions.

@@ -23,23 +23,24 @@
 # round trip per turn and nothing else. The `claude` CLI is this host's working
 # Claude path, and that is the interview's runner, not a Hermes provider.
 #
-# Fallbacks (owner, 2026-12-10): the Codex login is ONE pool for every companion, and
-# its usage limit (HTTP 429, a cooldown of about two hours) is the account's, so a second
-# Codex model cannot rescue a turn that hit it. The paid OpenRouter slugs come first and
-# terra last (it helps once the cooldown is over). The `:free` slugs answer 404 and
-# ollama-cloud has no credit, so they are gone. The rule for this list: always the latest
-# version of a model family; none of the entries below is a Claude model, so there is no
-# Claude version to bump here.
+# Fallbacks (owner, 2026-12-10, in his order): Claude Haiku on the Anthropic provider, then
+# the same Haiku through OpenRouter, then minimax-m3 last. The Codex login is ONE pool for every
+# companion and its usage limit (HTTP 429, a cooldown of about two hours) is the account's, so a
+# second Codex model cannot rescue a turn that hit it, which is why terra left the chain. The
+# Anthropic entry fails fast with a billing refusal while its credit is empty and then the next
+# entry answers; the OpenRouter slug is `anthropic/claude-haiku-5.5` (a dot, as the catalogue
+# spells it). The `:free` slugs answer 404 and ollama-cloud has no credit, so they are gone.
+# Rule for the list: always the latest version of a model family.
 model:
   default: gpt-6.2-astra
   provider: openai-codex
 fallback_providers:
+  - provider: anthropic
+    model: claude-haiku-5-5
+  - provider: openrouter
+    model: anthropic/claude-haiku-5.5
   - provider: openrouter
     model: minimax/minimax-m3
-  - provider: openrouter
-    model: nvidia/nemotron-3-super-120b-a12b
-  - provider: openai-codex
-    model: gpt-6.1-terra
 # Final answers only. Hermes's Telegram default sends every interim assistant
 # line as its own message, so on 2026-10-29 a staging organizer asking a new
 # companion to plan the trip got "I'll start by reading the trip…", "I need to
