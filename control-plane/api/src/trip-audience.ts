@@ -74,6 +74,8 @@ function deliverable(channel: AudienceChannel): boolean {
   if (!currentSystemSendPolicy().allows(channel)) return false;
   if (transports[channel]) return true;
   audienceNoTransport[channel] = (audienceNoTransport[channel] ?? 0) + 1;
+  // Said once per channel per process: a service the policy turned on that this process cannot reach is a half-made setting, and the counter alone is read by nobody.
+  if (audienceNoTransport[channel] === 1) process.stderr.write(`${structuredLog("warn", "audience.no_transport", { channel, effect: "the policy allows this service but this process has no transport for it: nothing is sent to it" })}\n`);
   return false;
 }
 

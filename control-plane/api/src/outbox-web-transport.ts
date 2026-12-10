@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { HttpWebRoomClient, REQUEST_ID, type WebRoomClient } from "./relay/web/client.js";
 import { featureEnabled } from "./feature-switches.js";
 import type pg from "pg";
@@ -17,8 +18,32 @@ import { splitForWeb } from "./relay/web/text.js";
  * - The trip's `web_chat` switch is read at send time (unreadable is off): a trip that switched the chat off gets nothing.
  */
 export interface OutboxWebTransport {
-  /** Whether the text reached the room (or was already there). False means the dispatcher may retry. */
-  send(tripId: string, text: string, rowId: string): Promise<{ ok: true } | { ok: false; retry: boolean }>;
+  /**
+   * Whether the text reached the room (or was already there). `retry` means a later pass may succeed; `defer` means this pass's time for web
+   * sends is spent and the row was not tried at all (it stays pending and does not use up an attempt).
+   */
+  send(tripId: string, text: string, rowId: string): Promise<{ ok: true } | { ok: false; retry: boolean; defer?: boolean }>;
+  /** The dispatcher calls this at the start of each pass: web sends get a fixed share of it, so a hanging gateway cannot hold every other kind of notice. */
+  beginPass?(): void;
+}
+
+/** The notification types the web room accepts (x-system-send-channels.md, S2): the flight and plan-change lines, and nothing else a row could be worded as. */
+export const WEB_OUTBOX_TYPES: ReadonlySet<string> = new Set(["trip_flight_changed", "trip_plan_changed"]);
+/** How long web sends may take in one dispatcher pass (the gateway gives one send 15 s). */
+export const WEB_PASS_BUDGET_MS = 20_000;
+
+/**
+ * The room parses `[[...]]` in a companion row into interactive blocks (a button that navigates, calls, opens a confirmation); a plan title an organizer
+ * typed must stay words. `[[` is broken, and the private-use and tag characters the relay uses as its own marks are dropped, as on the relay's path.
+ */
+export function plainRoomText(text: string): string {
+  return text.replace(/[\uE000-\uF8FF\u{E0000}-\u{E007F}]/gu, "").replace(/\[\[/g, "[ [");
+}
+
+/** `ob:<row id>:<part>`; a row id that would make it too long or not a valid id is hashed, so two parts never share an id. */
+export function outboxRequestId(rowId: string, part: number): string {
+  const plain = `ob:${rowId}:${part}`;
+  return REQUEST_ID.test(plain) ? plain : `ob:${createHash("sha256").update(`${rowId}:${part}`).digest("hex").slice(0, 40)}`;
 }
 
 export interface OutboxWebTransportOptions {
@@ -33,16 +58,18 @@ export interface OutboxWebTransportOptions {
 export function createOutboxWebTransport(options: OutboxWebTransportOptions): OutboxWebTransport {
   const log = options.log ?? (() => {});
   const client = options.client ?? new HttpWebRoomClient({ runtimeOrigin: options.runtimeOrigin, exchangeKey: options.exchangeKey, ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}), log });
+  let passStartedAt = 0;
   return {
+    beginPass() { passStartedAt = Date.now(); },
     async send(tripId, text, rowId) {
+      if (passStartedAt !== 0 && Date.now() - passStartedAt > WEB_PASS_BUDGET_MS) return { ok: false, retry: true, defer: true };
       if (!(await featureEnabled(options.db, tripId, "web_chat", log))) {
         log(structuredLog("info", "outbox.web_switched_off", { notification_id: rowId }));
         return { ok: false, retry: false };
       }
-      const parts = splitForWeb(scrubLocation(text, LOCATION_HIDDEN_EN).text);
+      const parts = splitForWeb(plainRoomText(scrubLocation(text, LOCATION_HIDDEN_EN).text));
       for (let i = 0; i < parts.length; i++) {
-        const requestId = `ob:${rowId}:${i}`.slice(0, 64);
-        if (!REQUEST_ID.test(requestId)) return { ok: false, retry: false };
+        const requestId = outboxRequestId(rowId, i);
         const call = await client.send(tripId, { text: parts[i]!, requestId });
         if (call.kind === "ok") continue;
         // `feature_off`, `absent` and `refused` cannot change by asking again; a timeout or a 5xx may.

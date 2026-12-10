@@ -8,7 +8,7 @@ import { SIGN_IN_NOTICE_TYPE, signInNoticeText } from "./telegram-mini-app.js";
 import { CONNECTION_NOTICE_TYPE, whatsappConnectionNoticeText } from "./chat-binding-codes.js";
 import { IDENTITY_NOTICE_TYPE, WHATSAPP_IDENTITY_NOTICE_TYPE, identityClaimNoticeText, whatsappIdentityNoticeText } from "./identity-link-notice.js";
 import { confirmAudience, skippedLine } from "./trip-audience.js";
-import type { OutboxWebTransport } from "./outbox-web-transport.js";
+import { WEB_OUTBOX_TYPES, type OutboxWebTransport } from "./outbox-web-transport.js";
 import { renderPlanChangeLine, type PlanChange } from "./plan-change-line.js";
 import { FLIGHT_CHANGE_KINDS, renderFlightChangeLine, type FlightChangeKind, type FlightLineChange } from "./flight-change-line.js";
 import type { GroupPhotoApi } from "./adapters/telegram.js";
@@ -300,6 +300,7 @@ export async function dispatchPendingTripNotifications(
   );
 
   let dispatched = 0;
+  options?.webOutbox?.beginPass?.(); // web sends get a fixed share of this pass
   for (const row of rows) {
     // A row addressed to a ROLE of the trip, not to a chat. Its `recipient` is never read (the database refuses one
     // beside a target): the chat is the trip's own open binding, re-read now. Everything else below is the path every
@@ -444,9 +445,11 @@ async function dispatchTargetedRow(
   try {
     if (audience.channel === "web") {
       // A room is never reached through Telegram: no web transport in this process is a skipped row, not a send.
-      if (!options?.webOutbox || !row.trip_id) return skip("no_audience");
+      // Only the lines the room is for (a row of any other type that somehow names a room is not posted), and only through the web transport.
+      if (!options?.webOutbox || !row.trip_id || !WEB_OUTBOX_TYPES.has(row.notification_type)) return skip("no_audience");
       const sent = await options.webOutbox.send(row.trip_id, text, row.id);
       if (!sent.ok) {
+        if (sent.defer) return false; // this pass's web time is spent: left pending, no attempt used
         if (!sent.retry) return skip("no_audience");
         throw new Error("WEB_SEND_FAILED");
       }

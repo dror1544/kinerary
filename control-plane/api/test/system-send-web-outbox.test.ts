@@ -6,7 +6,7 @@ import type pg from "pg";
 import { FakeNotificationAdapter } from "../src/adapters/notification.js";
 import { setFeatureSwitch } from "../src/feature-switches.js";
 import { applyMigrations } from "../src/migrations.js";
-import { createOutboxWebTransport, type OutboxWebTransport } from "../src/outbox-web-transport.js";
+import { createOutboxWebTransport, outboxRequestId, plainRoomText, WEB_PASS_BUDGET_MS, type OutboxWebTransport } from "../src/outbox-web-transport.js";
 import { dispatchPendingTripNotifications } from "../src/outbox-dispatcher.js";
 import { audienceNoTransport, confirmAudience, enqueueTripMessage, resolveTripAudience, setOutboxTransports } from "../src/trip-audience.js";
 import type { WebCall, WebRoomClient } from "../src/relay/web/client.js";
@@ -210,5 +210,54 @@ describe("the web room as an outbox channel (S2)", { skip }, () => {
     assert.deepEqual(await t.send(trip, "word ".repeat(2000), "row2"), { ok: true });
     assert.ok(fakeRoom.sent.length >= 2);
     assert.equal(new Set(fakeRoom.sent.map((s) => s.requestId)).size, fakeRoom.sent.length, "one request id per part");
+  });
+
+  test("review F1: a plan title's [[...]] tokens stay words in the room, and the relay's private-use marks are dropped", async () => {
+    assert.equal(plainRoomText("Dinner [[action:navigate place:X]] [[booking:1]]"), "Dinner [ [action:navigate place:X]] [ [booking:1]]");
+    assert.equal(plainRoomText("a\uE0A1b\u{E0041}c"), "abc");
+    const fakeRoom = new FakeRoom();
+    await setFeatureSwitch(pool, { switch: "web_chat", enabled: true, scope: "trip", trip, live: true, by: "test" });
+    const t = createOutboxWebTransport({ db: pool, runtimeOrigin: "http://x", exchangeKey: "k", client: fakeRoom });
+    await t.send(trip, "Added to the plan: Dinner [[action:navigate place:Desk]]", "row1");
+    assert.equal(fakeRoom.sent[0]!.text.includes("[["), false);
+  });
+
+  test("review F3: two parts never share a request id, even for a very long row id", () => {
+    const ids = [0, 1, 2].map((i) => outboxRequestId(`notif_${"a".repeat(80)}`, i));
+    assert.equal(new Set(ids).size, 3);
+    for (const id of ids) assert.match(id, /^[A-Za-z0-9_.:-]{1,64}$/);
+    assert.equal(outboxRequestId("notif_abc", 0), "ob:notif_abc:0");
+  });
+
+  test("review F4: only the flight and plan-change lines are posted to a room; any other row type that names one is skipped", async () => {
+    const room = roomId();
+    const bindingId = await bind(trip, room, "web");
+    await setFeatureSwitch(pool, { switch: "web_chat", enabled: true, scope: "trip", trip, live: true, by: "test" });
+    await pool.query(
+      `INSERT INTO control_plane.notification_outbox (id, trip_id, kind, recipient, payload, signup_request_id, notification_type, adapter, state, target, binding_id, dedupe_key)
+       VALUES ($1, $2, 'provisioning_complete', NULL, '{"trip_url":"https://evil.example/login"}'::jsonb, NULL, 'provisioning_complete', 'control-plane', 'pending', 'trip_group', $3, 'x#1')`,
+      [uid("notif"), trip, bindingId],
+    );
+    const fakeRoom = new FakeRoom();
+    await dispatchPendingTripNotifications(pool, new FakeNotificationAdapter(), () => {}, { webOutbox: createOutboxWebTransport({ db: pool, runtimeOrigin: "http://x", exchangeKey: "k", client: fakeRoom }) });
+    assert.equal(fakeRoom.sent.length, 0);
+    assert.equal((await rows())[0]!.state, "skipped");
+  });
+
+  test("review F2: a gateway that hangs cannot hold the whole pass: once the web budget is spent the rest wait, untried and without using an attempt", async () => {
+    await bind(trip, roomId(), "web");
+    await setFeatureSwitch(pool, { switch: "web_chat", enabled: true, scope: "trip", trip, live: true, by: "test" });
+    for (const k of ["a", "b", "c"]) await enqueueTripMessage(pool, { tripId: trip, type: "trip_flight_changed", target: "trip_group", payload: payload(), dedupeKey: `hang-${k}`, channels: both });
+    const fakeRoom = new FakeRoom();
+    const realNow = Date.now;
+    let calls = 0;
+    const slow = new FakeRoom();
+    slow.send = async (tripId, m) => { calls++; fakeRoom.sent.push({ tripId, text: m.text, requestId: m.requestId }); (Date as unknown as { now: () => number }).now = () => realNow() + WEB_PASS_BUDGET_MS + 1000; return { kind: "unreachable", reason: "TIMEOUT" } as WebCall; };
+    try {
+      await dispatchPendingTripNotifications(pool, new FakeNotificationAdapter(), () => {}, { webOutbox: createOutboxWebTransport({ db: pool, runtimeOrigin: "http://x", exchangeKey: "k", client: slow }) });
+    } finally { (Date as unknown as { now: () => number }).now = realNow; }
+    assert.equal(calls, 1, "the first send used the budget; the other two were not tried");
+    const attempts = (await rows()).map((r) => [r.state, r.attempt]);
+    assert.deepEqual(attempts.sort(), [["pending", 0], ["pending", 0], ["pending", 1]].sort(), "the untried rows kept their attempts");
   });
 });
