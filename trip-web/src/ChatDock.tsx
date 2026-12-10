@@ -515,7 +515,10 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
   const writing = copy(lang, `${enName(bot, true)} is writing…`, `${heName(bot)} ${heBot(bot, "כותב", "כותבת")}…`);
   const line = (row: ChatRow) => {
     if (row.author_kind !== "member" || row.author !== me) return null;
-    if (!row.addressed) return <span className="chat-state">{offState(lang, behavior, bot)}</span>;
+    // A switch-off row the relay forwarded (judge YES, quiet named) is `delivered` while the companion works on it: it says so, like a turn.
+    // Every other state of an unaddressed row (local, answered, unanswered) keeps the off line: the member never asked, so there is no
+    // "No answer yet · Send again" for it.
+    if (!row.addressed && row.relay_state !== "delivered") return <span className="chat-state">{offState(lang, behavior, bot)}</span>;
     switch (row.relay_state) {
       case "pending": return <span className="chat-state">{copy(lang, `Waiting for ${enName(bot)}…`, `ממתין ${heTo(bot)}…`)}</span>;
       case "delivered": return <span className="chat-state">{checking

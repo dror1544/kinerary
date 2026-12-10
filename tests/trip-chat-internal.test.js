@@ -5,7 +5,8 @@
  *
  *   GET   /api/internal/control-plane/chat/pending?after&wait   long-poll for member rows
  *   POST  /api/internal/control-plane/chat/ack                  an addressed pending row was delivered
- *   POST  /api/internal/control-plane/chat/state                delivered -> answered|unanswered, pending -> expired
+ *   POST  /api/internal/control-plane/chat/state                delivered -> answered|unanswered, pending -> expired, local -> delivered (an
+ *                                                               unaddressed row the relay forwarded: D11, AC-54)
  *   POST  /api/internal/control-plane/chat/messages             the companion writes into the room
  *   PATCH /api/internal/control-plane/chat/messages/<seq>       the companion edits its own message
  *   POST  /api/internal/control-plane/chat/typing               "the companion is writing"
@@ -403,14 +404,15 @@ describe('web_chat ON', () => {
     const ladder = async (from, to) => {
       const d = t.db();
       try {
-        const row = insertMember(d, 'bob', `${from} to ${to}`, { state: from });
+        // A `local` member row is one nobody addressed to the companion (addressed 0): that is the only kind the site ever stores as local.
+        const row = insertMember(d, 'bob', `${from} to ${to}`, { state: from, addressed: from === 'local' ? 0 : 1 });
         const res = await t.state(row, to);
         return { res, now: stateOf(d, row) };
       } finally { d.close(); }
     };
 
-    test('the allowed moves: delivered to answered or unanswered, a late answer unanswered to answered, pending to expired', async () => {
-      for (const [from, to] of [['delivered', 'answered'], ['delivered', 'unanswered'], ['unanswered', 'answered'], ['pending', 'expired']]) {
+    test('the allowed moves: delivered to answered or unanswered, a late answer unanswered to answered, pending to expired, a forwarded local row to delivered', async () => {
+      for (const [from, to] of [['delivered', 'answered'], ['delivered', 'unanswered'], ['unanswered', 'answered'], ['pending', 'expired'], ['local', 'delivered']]) {
         const { res, now } = await ladder(from, to);
         assert.equal(res.status, 200, `${from} -> ${to}`); assert.equal(res.body.relay_state, to); assert.equal(now, to);
       }
@@ -418,7 +420,7 @@ describe('web_chat ON', () => {
 
     test('the same state again is a no-op 200 (a retried call); every other move is 409 and changes nothing', async () => {
       const states = ['pending', 'delivered', 'answered', 'unanswered', 'expired', 'local'];
-      const allowed = new Set(['delivered>answered', 'delivered>unanswered', 'unanswered>answered', 'pending>expired']);
+      const allowed = new Set(['delivered>answered', 'delivered>unanswered', 'unanswered>answered', 'pending>expired', 'local>delivered']);
       for (const from of states) {
         for (const to of states) {
           const { res, now } = await ladder(from, to);
@@ -428,6 +430,53 @@ describe('web_chat ON', () => {
           assert.equal(now, from, `${from} -> ${to} must change nothing`);
         }
       }
+    });
+
+    // D11 / AC-54: a switch-off row the relay forwarded (judge YES, quiet named) is moved local -> delivered by the relay's own state route, and by
+    // nothing else. The move is for a member row nobody addressed (addressed 0) and for the whole room; every other `local` row stays put.
+    test('local to delivered is for an unaddressed member row only: an addressed one (which the site never stores as local), an organizers-only row and a companion row are refused', async () => {
+      const d = t.db();
+      try {
+        const addressed = insertMember(d, 'bob', 'odd: addressed and local', { state: 'local', addressed: 1 });
+        const res = await t.state(addressed, 'delivered');
+        assert.equal(res.status, 409); assert.equal(res.body.error, 'transition_not_allowed');
+        assert.equal(stateOf(d, addressed), 'local');
+        const hidden = insertMember(d, 'bob', 'organizers only', { state: 'local', addressed: 0, audience: 'organizers' });
+        assert.equal((await t.state(hidden, 'delivered')).status, 404);
+        assert.equal(stateOf(d, hidden), 'local');
+        const companion = Number(d.prepare("INSERT INTO chat_messages (author_kind, text, audience, relay_state, created_at) VALUES ('companion', 'c', 'all', 'local', ?)").run(new Date().toISOString()).lastInsertRowid);
+        assert.equal((await t.state(companion, 'delivered')).status, 404);
+        assert.equal(stateOf(d, companion), 'local');
+        // The promoted row then walks the ordinary ladder, and cannot go back to local or be moved by /ack.
+        const ok = insertMember(d, 'bob', 'judged', { state: 'local', addressed: 0 });
+        assert.equal((await t.state(ok, 'delivered')).status, 200);
+        assert.equal((await t.ack(ok)).body.relay_state, 'delivered');
+        assert.equal((await t.state(ok, 'local')).status, 409);
+        assert.equal(stateOf(d, ok), 'delivered');
+        assert.equal((await t.state(ok, 'answered')).status, 200);
+        assert.equal((await t.state(ok, 'local')).status, 409);
+        assert.equal(stateOf(d, ok), 'answered');
+        // /ack never promotes a local row: it stays the addressed-pending route.
+        const stays = insertMember(d, 'bob', 'ack must not promote', { state: 'local', addressed: 0 });
+        assert.equal((await t.ack(stays)).body.relay_state, 'local');
+        assert.equal(stateOf(d, stays), 'local');
+      } finally { d.close(); }
+    });
+
+    test('a forwarded unaddressed row, once delivered, is answered by the companion\'s reply that names it, and a member reads the state as it reads any row (same fields, nothing added)', async () => {
+      const d = t.db();
+      try {
+        const row = insertMember(d, 'bob', 'anyone know a good place?', { state: 'local', addressed: 0 });
+        const before = (await t.memberRead('eve')).messages.find((m) => m.seq === row);
+        assert.equal((await t.state(row, 'delivered')).status, 200);
+        const mid = (await t.memberRead('eve')).messages.find((m) => m.seq === row);
+        assert.equal(mid.relay_state, 'delivered'); assert.equal(mid.addressed, 0);
+        assert.deepEqual(Object.keys(mid).sort(), Object.keys(before).sort(), 'a member sees no field it did not see before');
+        assert.equal((await t.say({ text: 'Try the place by the river.', request_id: 'local-reply-1', reply_to_seq: row })).status, 201);
+        assert.equal(stateOf(d, row), 'answered', 'the companion\'s reply is linked to the row');
+        const after = (await t.memberRead('eve')).messages.find((m) => m.seq === row);
+        assert.equal(after.relay_state, 'answered');
+      } finally { d.close(); }
     });
 
     test('unanswered back to pending is refused: the row sits below the relay\'s cursor and its age would expire it again', async () => {
@@ -1197,6 +1246,73 @@ describe('through the runtime gateway', () => {
       const woke = await waiting;
       assert.deepEqual(woke.body.messages.map((m) => m.text), ['And after?']);
       assert.ok(Date.now() - started < 1500, "woken by the insert, not by the fallback poll");
+    });
+  });
+
+  // D11 / AC-54: a forwarded switch-off row is promoted local -> delivered through the gateway, and settled. WEB_CHAT_EVIDENCE=1 prints each
+  // request and response (the handover's live evidence for the narrowed route).
+  test('a forwarded switch-off row through the gateway: local -> delivered on the exchange key, then answered; a member, the agent key and a wrong key cannot move it; nothing a member reads gains a field', async () => {
+    const EVIDENCE = process.env.WEB_CHAT_EVIDENCE === '1';
+    const show = (label, req, res) => { if (EVIDENCE) console.log(`EVIDENCE ${label}: ${req} => ${res.status} ${res.text || '(no body)'}`); };
+    await withGateway({ web_chat: true }, async (t) => {
+      const judged = (await t.memberPost('bob', { text: 'anyone know the wifi password?', addressed: false })).body;
+      const hidden = (() => { const d = t.db(); try { return insertMember(d, 'bob', 'organizers only', { addressed: 0, state: 'local', audience: 'organizers' }); } finally { d.close(); } })();
+      const memberBefore = (await t.memberRead('eve')).messages.find((m) => m.seq === judged.seq);
+      assert.equal(memberBefore.relay_state, 'local');
+      show('1 member eve reads the row first', 'GET /api/chat/messages', { status: 200, text: JSON.stringify(memberBefore) });
+
+      // who may NOT move it
+      const asMember = await t.call(t.asMember('bob'), `${BASE}/state`, { method: 'POST', body: JSON.stringify({ tripId: TRIP_ID, seq: judged.seq, relay_state: 'delivered' }) });
+      show('2 member session (bob, the author) -> site', `POST ${BASE}/state {seq:${judged.seq}, relay_state:'delivered'}`, asMember);
+      const viaMember = await t.via('POST', TRIP_ID, 'state', { body: { seq: judged.seq, relay_state: 'delivered' }, headers: t.asMember('bob') });
+      show('3 member session -> gateway', `POST /internal/t/${TRIP_ID}/chat/state`, viaMember);
+      const viaAgent = await t.via('POST', TRIP_ID, 'state', { body: { seq: judged.seq, relay_state: 'delivered' }, headers: { 'x-api-key': AGENT_KEY } });
+      show('4 agent key -> gateway', `POST /internal/t/${TRIP_ID}/chat/state`, viaAgent);
+      const viaWrong = await t.via('POST', TRIP_ID, 'state', { body: { seq: judged.seq, relay_state: 'delivered' }, headers: { 'x-api-key': 'not-the-key' } });
+      show('5 wrong key -> gateway', `POST /internal/t/${TRIP_ID}/chat/state`, viaWrong);
+      const memberRoute = await t.call(t.asMember('bob'), '/api/chat/state', { method: 'POST', body: JSON.stringify({ seq: judged.seq, relay_state: 'delivered' }) });
+      show('6 member route that does not exist', 'POST /api/chat/state', memberRoute);
+      for (const r of [asMember, viaMember, viaAgent, viaWrong]) assert.equal(r.status, 401, r.text);
+      assert.ok(memberRoute.status === 404 || memberRoute.status === 401, `${memberRoute.status}`);
+      const d0 = t.db();
+      try { assert.equal(d0.prepare('SELECT relay_state FROM chat_messages WHERE seq = ?').get(judged.seq).relay_state, 'local', 'nothing but the exchange key moved it'); } finally { d0.close(); }
+
+      // the exchange key may
+      const up = await t.via('POST', TRIP_ID, 'state', { body: { seq: judged.seq, relay_state: 'delivered' } });
+      show('7 exchange key: local -> delivered (through the gateway)', `POST /internal/t/${TRIP_ID}/chat/state {seq:${judged.seq}, relay_state:'delivered'}`, up);
+      assert.equal(up.status, 200); assert.deepEqual(up.body, { seq: judged.seq, relay_state: 'delivered' });
+      const memberMid = (await t.memberRead('eve')).messages.find((m) => m.seq === judged.seq);
+      show('8 member eve reads the row now', 'GET /api/chat/messages', { status: 200, text: JSON.stringify(memberMid) });
+      assert.equal(memberMid.relay_state, 'delivered');
+      assert.deepEqual(Object.keys(memberMid).sort(), Object.keys(memberBefore).sort(), 'the field set a member reads is unchanged');
+      const strip = await t.call(t.asMember('alice'), '/api/chat/organizer');
+      assert.ok(!strip.body.items.some((i) => i.kind === 'unanswered' && i.seq === judged.seq), 'delivered is not on the strip: it is being worked on');
+
+      // refused moves
+      const hiddenUp = await t.via('POST', TRIP_ID, 'state', { body: { seq: hidden, relay_state: 'delivered' } });
+      show('9 exchange key: an organizers-only unaddressed row', `POST /internal/t/${TRIP_ID}/chat/state {seq:${hidden}, relay_state:'delivered'}`, hiddenUp);
+      assert.equal(hiddenUp.status, 404);
+      const ok = await t.via('POST', TRIP_ID, 'state', { body: { seq: judged.seq, relay_state: 'answered' } });
+      assert.equal(ok.status, 200);
+      const back = await t.via('POST', TRIP_ID, 'state', { body: { seq: judged.seq, relay_state: 'local' } });
+      show('10 exchange key: answered -> local', `POST /internal/t/${TRIP_ID}/chat/state {seq:${judged.seq}, relay_state:'local'}`, back);
+      assert.equal(back.status, 409); assert.equal(back.body.relay_state, 'answered');
+      const addressed = (await t.memberPost('bob', { text: 'Victor, where is dinner?' })).body;
+      const pend = await t.via('POST', TRIP_ID, 'state', { body: { seq: addressed.seq, relay_state: 'delivered' } });
+      show('11 exchange key: an addressed pending row via /state (that is /ack\'s move)', `POST /internal/t/${TRIP_ID}/chat/state {seq:${addressed.seq}, relay_state:'delivered'}`, pend);
+      assert.equal(pend.status, 409);
+
+      // unanswered ends on the organizer strip; answered does not
+      const second = (await t.memberPost('bob', { text: 'and the pool hours?', addressed: false })).body;
+      assert.equal((await t.via('POST', TRIP_ID, 'state', { body: { seq: second.seq, relay_state: 'delivered' } })).status, 200);
+      assert.equal((await t.via('POST', TRIP_ID, 'state', { body: { seq: second.seq, relay_state: 'unanswered' } })).status, 200);
+      const strip2 = await t.call(t.asMember('alice'), '/api/chat/organizer');
+      const listed = strip2.body.items.filter((i) => i.kind === 'unanswered');
+      show('12 organizer alice: GET /api/chat/organizer (unanswered items)', 'GET /api/chat/organizer', { status: strip2.status, text: JSON.stringify(listed) });
+      assert.deepEqual(listed.map((i) => i.seq), [second.seq]);
+      const memberStrip = await t.call(t.asMember('bob'), '/api/chat/organizer');
+      show('13 member bob: GET /api/chat/organizer', 'GET /api/chat/organizer', memberStrip);
+      assert.equal(memberStrip.status, 403);
     });
   });
 

@@ -6,7 +6,8 @@
  *
  *   GET   <runtimeOrigin>/internal/t/<trip>/chat/pending?after&wait   the long-poll (up to 25 s)
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/ack                  {seq, read_attachments?}
- *   POST  <runtimeOrigin>/internal/t/<trip>/chat/state                {seq, relay_state}
+ *   POST  <runtimeOrigin>/internal/t/<trip>/chat/state                {seq, relay_state}  expired | answered | unanswered, and `delivered` for a
+ *                                                                      forwarded switch-off row only (local -> delivered, D11)
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/messages             {text, request_id, reply_to_seq?}
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/images               {request_id, png_base64, reply_to_seq?}  a companion picture
  *   PATCH <runtimeOrigin>/internal/t/<trip>/chat/messages/<seq>       {text}
@@ -15,7 +16,7 @@
  *   GET   <runtimeOrigin>/internal/t/<trip>/chat/media/<id>           one attachment's bytes (S7), binary, at most 25 MB
  *
  * The routes are the site's (`server/trip-chat.js`, `registerInternalRoutes`) behind the gateway's `tripChatRoute`; this file
- * does not change them. Every answer is CLASSIFIED, never thrown:
+ * does not change them (the gateway passes `relay_state` through unchecked: it allow-lists the fields, not the values). Every answer is CLASSIFIED, never thrown:
  *
  *   ok           2xx with a JSON object
  *   feature_off  409 `feature_off`: the site says the switch is off for this trip
@@ -55,7 +56,7 @@ export interface WebRoomClient {
   /** `readAttachments`: the ids of the files this relay took in for the row; sent only when there are some (a site from before S7 refuses an unknown field). */
   ack(tripId: string, seq: number, readAttachments?: readonly string[]): Promise<WebCall>;
   media(tripId: string, id: string, maxBytes: number): Promise<WebMedia>;
-  state(tripId: string, seq: number, relayState: "expired" | "answered" | "unanswered"): Promise<WebCall>;
+  state(tripId: string, seq: number, relayState: "expired" | "answered" | "unanswered" | "delivered"): Promise<WebCall>;
   send(tripId: string, message: { text: string; requestId: string; replyToSeq?: number }): Promise<WebCall>;
   /** A picture the companion made (the map snapshot), as its own companion row. Optional: a test fake from before it may leave it out. */
   image?(tripId: string, picture: { png: Buffer; requestId: string; replyToSeq?: number }): Promise<WebCall>;
@@ -231,7 +232,7 @@ export class HttpWebRoomClient implements WebRoomClient {
     }
   }
 
-  state(tripId: string, seq: number, relayState: "expired" | "answered" | "unanswered"): Promise<WebCall> {
+  state(tripId: string, seq: number, relayState: "expired" | "answered" | "unanswered" | "delivered"): Promise<WebCall> {
     return this.call(tripId, "state", { method: "POST", body: { seq, relay_state: relayState }, timeoutMs: SMALL_TIMEOUT_MS, answerMax: SMALL_ANSWER_MAX_BYTES });
   }
 
