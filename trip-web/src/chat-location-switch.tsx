@@ -8,6 +8,7 @@
 // the browser never asks (AC-38), and nothing is called when the dock opens: the fix is taken when the message is posted, never before.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MapPin } from "lucide-react";
+import { botWho, enName, heTo, type BotWho } from "./chat-bot-copy";
 import type { ChatFix } from "./chat-api";
 import { failureText, isTransient, locationEnabled, locationSupported, softNote, storeLocationEnabled, takeFix, type OffReason } from "./chat-location";
 
@@ -69,9 +70,9 @@ export function useLocationSwitch(lang: Lang) {
 }
 
 /** An icon and nothing else (the words are its name for a screen reader and its tooltip): the message line keeps the room. The refusal notice is `state.notice`, drawn by the dock where the message is written. */
-export function LocationSwitch({ lang, state }: { lang: Lang; state: ReturnType<typeof useLocationSwitch> }) {
+export function LocationSwitch({ lang, state, bot = botWho(undefined) }: { lang: Lang; state: ReturnType<typeof useLocationSwitch>; bot?: BotWho }) {
   if (!state.supported) return null;
-  const label = copy(lang, "Let the companion use my location", "לאפשר לעוזר להשתמש במיקום שלי");
+  const label = copy(lang, `Let ${enName(bot)} use my location`, `לאפשר ${heTo(bot)} להשתמש במיקום שלי`);
   return (
     <button type="button" role="switch" aria-checked={state.on} aria-busy={state.asking} aria-label={label} title={label}
       className={`chat-tool chat-loc-switch${state.on ? " is-on" : ""}`} onClick={() => void state.toggle()}>

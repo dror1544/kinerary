@@ -119,8 +119,9 @@ class Tests(unittest.TestCase):
   td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
   overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
   fb=overlay['fallback_providers']
-  self.assertEqual(fb[0],{'provider':'openai-codex','model':'gpt-6.1-terra'})
-  self.assertEqual(overlay['model'],{'default':'gpt-6.1-terra','provider':'openai-codex'})
+  self.assertEqual(fb[0],{'provider':'openai-codex','model':'gpt-6.2-astra'})
+  self.assertEqual(fb[1],{'provider':'openai-codex','model':'gpt-6.1-terra'})
+  self.assertEqual(overlay['model'],{'default':'gpt-6.2-astra','provider':'openai-codex'})
   self.assertGreater(len(fb),1,'the other fallbacks stay after it')
   self.assertEqual(len({(f['provider'],f['model']) for f in fb}),len(fb),'a fallback listed twice')
   # Nothing stale: no Claude entry older than the families' current versions.
@@ -140,7 +141,7 @@ class Tests(unittest.TestCase):
   # Added to the deny list, not swapped for something already on it.
   for ts in ('terminal','code_execution','computer_use','browser','connections'): self.assertIn(ts,disabled)
   self.assertEqual(len(disabled),len(set(disabled)),'a toolset listed twice')
-  self.assertEqual(overlay['delegation'],{'model':'gpt-6.1-terra','provider':'openai-codex'},'the delegation model block is not part of this change')
+  self.assertEqual(overlay['delegation'],{'model':'gpt-6.2-astra','provider':'openai-codex'},'the delegation model block is not part of this change')
  HERMES_PY=Path.home()/'.hermes'/'hermes-agent'/'venv'/'bin'/'python'
  @unittest.skipUnless(HERMES_PY.exists(),'no Hermes install on this machine (CI): config-level assertions above still run')
  def test_rendered_overlay_resolves_to_no_desktop_browser_or_connector_tool_in_hermes(self):

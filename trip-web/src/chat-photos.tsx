@@ -68,7 +68,7 @@ export function ChatPhotosSettings({ lang, autosaveOn, momentsOn }: { lang: "en"
               {MOMENT_MODES.map((mode) => <option key={mode} value={mode}>{LABELS[mode][lang]}</option>)}
             </select>
           </label>
-          <small>{he ? "מה קורה לרגע שהעוזר מנסח מתמונות ומהשיחה." : "What happens to a moment the assistant drafts from photos and the chat."}</small>
+          <small>{he ? "מה קורה לרגע שהבוט מנסח מתמונות ומהשיחה." : "What happens to a moment the assistant drafts from photos and the chat."}</small>
         </div>
       ) : null}
       {save.isError ? <p role="alert">{he ? "השמירה נכשלה. נסו שוב." : "Could not save. Please try again."}</p> : null}

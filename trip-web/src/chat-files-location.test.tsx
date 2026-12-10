@@ -144,7 +144,7 @@ const pick = (files: File[]) => {
 };
 const write = (text: string) => fireEvent.change(within(dock()).getByRole("textbox", { name: "Message" }), { target: { value: text } });
 const send = () => fireEvent.click(within(dock()).getByRole("button", { name: "Send" }));
-const locationSwitch = () => within(dock()).queryByRole("switch", { name: /Let the companion use my location|לאפשר לעוזר/ });
+const locationSwitch = () => within(dock()).queryByRole("switch", { name: /Let Victor use my location|לאפשר ל-Victor/ });
 
 describe("S7: files in the composer (AC-25)", () => {
   it("a file over 25 MB is refused in the chip with the reason and no upload starts; a refused file does not stop the next", async () => {
@@ -227,7 +227,7 @@ describe("S7: files on a message (AC-27)", () => {
     { id: PDF_ID, filename: "ticket.pdf", mime: "application/pdf", size: 123456, read: false },
   ];
 
-  it("an image shows as a thumbnail fetched through the member route, any other file as a chip; 'Read by the companion' only on a file the relay read", async () => {
+  it("an image shows as a thumbnail fetched through the member route, any other file as a chip; 'Read by Victor' only on a file the relay read", async () => {
     const server = chatServer({ rows: [row(1, "avi", "the hotel and the ticket", { attachments: files })] });
     renderTrip();
     await openDock();
@@ -239,7 +239,7 @@ describe("S7: files on a message (AC-27)", () => {
     const chip = within(message as HTMLElement).getByRole("button", { name: "Open ticket.pdf" });
     expect(chip).toHaveTextContent("ticket.pdf");
     expect(chip).toHaveTextContent("121 KB");
-    expect(within(message as HTMLElement).getAllByText("Read by the companion")).toHaveLength(1);
+    expect(within(message as HTMLElement).getAllByText("Read by Victor")).toHaveLength(1);
     expect(message.querySelector(".chat-file-item:last-child .chat-file-read")).toBeNull();
   });
 
@@ -249,7 +249,7 @@ describe("S7: files on a message (AC-27)", () => {
     renderTrip();
     fireEvent.click(await screen.findByRole("button", { name: /^צ'אט הטיול/ }));
     const dockEl = screen.getByRole("dialog", { name: "צ'אט הטיול" });
-    expect(await within(dockEl).findByText("נקרא על ידי העוזר")).toBeInTheDocument();
+    expect(await within(dockEl).findByText("נקרא על ידי Victor")).toBeInTheDocument();
     expect(within(dockEl).getByRole("button", { name: "צירוף קבצים" })).toBeInTheDocument();
   });
 
@@ -337,7 +337,7 @@ describe("S11: the phone's location (AC-38, AC-39)", () => {
     fireEvent.click(locationSwitch()!);
     await waitFor(() => expect(locationSwitch()).toHaveAttribute("aria-checked", "true"));
     const asked = geo.calls.length;
-    fireEvent.click(within(dock()).getByRole("switch", { name: "Ask the companion" }));
+    fireEvent.click(within(dock()).getByRole("switch", { name: "Ask Victor" }));
     write("lunch at one?");
     send();
     await waitFor(() => expect(posts(server)).toHaveLength(1));
@@ -510,7 +510,7 @@ describe("S11: the phone's location (AC-38, AC-39)", () => {
     localStorage.setItem("tripLang", "he");
     renderTrip();
     fireEvent.click(await screen.findByRole("button", { name: /^צ'אט הטיול/ }));
-    expect(locationSwitch()).toHaveAccessibleName("לאפשר לעוזר להשתמש במיקום שלי");
+    expect(locationSwitch()).toHaveAccessibleName("לאפשר ל-Victor להשתמש במיקום שלי");
     expect(locationSwitch()!.textContent).toBe(""); // an icon, no words: the message line keeps the room
   });
 });

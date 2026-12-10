@@ -10,6 +10,7 @@ import { Check, FileText, Plus, RotateCcw, X } from "lucide-react";
 import { fetchChatAttachment, type ChatAttachment } from "./chat-api";
 import type { UploadJob, UploadQueue } from "./chat-outbox";
 import { previewFor } from "./chat-previews";
+import { botWho, enName, heName, type BotWho } from "./chat-bot-copy";
 
 type Lang = "he" | "en";
 const copy = (lang: Lang, en: string, he: string) => (lang === "he" ? he : en);
@@ -143,7 +144,7 @@ export function ComposerFiles({ lang, items, onRemove }: { lang: Lang; items: Co
 }
 
 /** One file on a message. An image shows as a thumbnail; anything else as a chip that downloads. */
-function MessageFile({ file, lang }: { file: ChatAttachment; lang: Lang }) {
+function MessageFile({ file, lang, bot }: { file: ChatAttachment; lang: Lang; bot: BotWho }) {
   const image = INLINE_IMAGES.has(file.mime) && typeof URL.createObjectURL === "function";
   // A picture this browser sent shows from its own copy (chat-previews.ts); any other is fetched through the member route.
   const [thumb, setThumb] = useState<string | null>(() => (image ? previewFor(file.id) : null));
@@ -185,15 +186,15 @@ function MessageFile({ file, lang }: { file: ChatAttachment; lang: Lang }) {
           : <><FileText size={16} aria-hidden="true" /><span className="chat-file-name" dir="auto">{file.filename}</span><small><bdi dir="ltr">{readableSize(file.size)}</bdi></small></>}
       </button>
       {failed ? <small className="chat-file-note is-error">{copy(lang, "Could not load the file", "לא ניתן לטעון את הקובץ")}</small> : null}
-      {file.read ? <small className="chat-file-read"><Check size={12} aria-hidden="true" />{copy(lang, "Read by the companion", "נקרא על ידי העוזר")}</small> : null}
+      {file.read ? <small className="chat-file-read"><Check size={12} aria-hidden="true" />{copy(lang, `Read by ${enName(bot)}`, `נקרא על ידי ${heName(bot)}`)}</small> : null}
     </li>
   );
 }
 
 /** The files of a message, under its text. */
-export function MessageFiles({ files, lang }: { files: ChatAttachment[]; lang: Lang }) {
+export function MessageFiles({ files, lang, bot = botWho(undefined) }: { files: ChatAttachment[]; lang: Lang; bot?: BotWho }) {
   if (!files.length) return null;
-  return <ul className="chat-files">{files.map((file) => <MessageFile key={file.id} file={file} lang={lang} />)}</ul>;
+  return <ul className="chat-files">{files.map((file) => <MessageFile key={file.id} file={file} lang={lang} bot={bot} />)}</ul>;
 }
 
 /**

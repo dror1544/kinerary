@@ -19,7 +19,8 @@ const { createControlPlaneAuth } = require('./control-plane-auth');
 const { NEED_TYPES, NEED_SEVERITIES, VISIBILITIES, normalizeSeverity, normalizeVisibility } = require('../shared/needs-schema');
 const { AGENT_TONES, AGENT_GENDERS, PROACTIVE_KEYS, normalizeInstructionVisibility, normalizeTone, normalizeGender, normalizeOrganizers } = require('../shared/agent-schema');
 const { repairDayStamp, stampRest } = require('../shared/day-stamp');
-const { projectConfig, publicConfig, publicPart, featureEntries, makeFeatureOn } = require('../shared/config-visibility');
+const { projectConfig, publicConfig, publicPart, featureEntries, makeFeatureOn, applyFeatureOverlay } = require('../shared/config-visibility');
+const { createFeaturePush } = require('./feature-push');
 const { publicUser } = require('./public-user');
 const textRules = require('./text-rules');
 const { readPhotoMeta, createPlaceLookup } = require('./photo-meta');
@@ -192,10 +193,19 @@ try {
 // raw block is read; every server-side gate asks `featureOn('<name>')`, which is on
 // only for a name the registry (shared/feature-switches.js) holds whose value in the
 // file is the literal `true`. Never read the raw block anywhere else — that
-// would skip the registry check. The site reads the file once at boot, so a change
-// reaches a running site at the next rollout.
+// would skip the registry check. The site reads the file once at boot. A running site is
+// told a change by the control plane instead (docs/specs/sprint-9/567-feature-switches.md S3,
+// server/feature-push.js): the last value it was PUSHED is kept in this site's own SQLite and
+// wins over the file, for `featureOn` and for the `features` node GET /api/config serves. A
+// trip with no pushed value (never pushed, or a standalone site with no control-plane
+// identity) is answered by the file alone, as before.
+const featurePush = createFeaturePush({ log: console });
 const FEATURES_IN_FILE = TRIP_CONFIG.features;
-const featureOn = makeFeatureOn(FEATURES_IN_FILE, console);
+const featureOn = makeFeatureOn(FEATURES_IN_FILE, console, undefined, featurePush.read);
+// What is served as `features` is the file's block with the pushed values laid over it, BEFORE the
+// allow-list (sanitizeConfig stays an allow-list; the node's closed set and memberVisible rule decide
+// what a member is told). Applied in the two places that serve the effective config.
+const withPushedFeatures = (cfg) => applyFeatureOverlay(cfg, featurePush.snapshot());
 // #699 S2: with the switch `photo_library` on, this trip's photos reach the owner's photo library through the control plane (the
 // poller holds the credential; server/photo-library.js is the site's half) and the site's own IMMICH_* path does NOT run for it:
 // one upload, never two. With it off nothing below changes. Every call to Immich in this file is behind `!photoLibraryOn()`.
@@ -938,6 +948,10 @@ async function initData() {
 const dataReady = initData();
 dataReady.catch(console.error);
 const controlPlaneAuth = createControlPlaneAuth({ app, db, tripDir: TRIP_DIR, config: () => TRIP_CONFIG, ready: dataReady, jwtSecret: JWT_SECRET });
+// The control plane's pushed switch values (server/feature-push.js): loaded only for a site that HAS a control-plane identity, from
+// its own table, and told by one route behind the same exchange-key gate as every other /api/internal/control-plane/* route.
+featurePush.attach({ db, tripId: controlPlaneAuth.tripId() });
+featurePush.registerRoutes(app, { internal: controlPlaneAuth.internal });
 
 // ── HELPERS ───────────────────────────────────────────────────────────────────
 // The caller's OWN record, whole minus the password hash — /api/auth/me and
@@ -1046,7 +1060,7 @@ app.get('/api/config', authRequired, (_req, res) => {
   // result exactly as it applies to the file (server/trip-structure.js).
   // A hotel the stop layer wrote is resolved to its map and Waze links first
   // (server/hotel-place.js); the allow-list then applies to the result as ever.
-  const safe = sanitizeConfig(hotelPlaces.hydrateConfig(effectiveConfig()));
+  const safe = sanitizeConfig(withPushedFeatures(hotelPlaces.hydrateConfig(effectiveConfig())));
   safe.trivia_available = TRIVIA_QUESTIONS.length > 0;
   // Every reload must see this deploy's config, not a stale copy some
   // intermediary (browser, Cloudflare, a reverse proxy in front of it)
@@ -1540,7 +1554,7 @@ try { require('./trip-mcp').registerTripMcp({
   userExists: username => Boolean(getUser(username)) && (TRIP_CONFIG.participants || []).some(p => p.username === username),
   // Never the raw config: whatever the connector says about the trip is what
   // /api/config already says to a signed-in member — the trip as it is now.
-  getPublicConfig: () => sanitizeConfig(hotelPlaces.hydrateConfig(effectiveConfig())),
+  getPublicConfig: () => sanitizeConfig(withPushedFeatures(hotelPlaces.hydrateConfig(effectiveConfig()))),
   authRequired,
   listenPort: process.env.PORT || 3000,
   listenHost: process.env.HOST,

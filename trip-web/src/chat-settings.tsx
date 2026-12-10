@@ -3,7 +3,7 @@
 // changed lives in here.
 //
 // The panel is a LIST of preference sections, so one more is a new entry in `SettingsPanel` and nothing else moves:
-//   1. Bot behavior (spec D11): how the companion takes part in the room. One value for the whole room, held by the site: every member
+//   1. Bot behavior (spec D11): how the bot takes part in the room. One value for the whole room, held by the site: every member
 //      reads it, only an organizer changes it (the site refuses anyone else; the page just does not offer the control).
 //   2. Voice: the dictation settings (language, when it stops, the dictation log; voice-controls.tsx) while the trip's `web_chat_dictation`
 //      switch is on. With the switch off (everywhere, by default) a disabled "Voice" row that says it is coming, so the place is kept.
@@ -12,6 +12,7 @@
 // and that would fight the controls in here.
 import { Settings2 } from "lucide-react";
 import { BOT_BEHAVIORS, type BotBehavior } from "./chat-api";
+import { askLabel, botWho, enName, heBot, heName, type BotWho } from "./chat-bot-copy";
 import { SETTINGS_ID, VoiceSettings, type VoiceSettingsProps } from "./voice-controls";
 
 type Lang = "he" | "en";
@@ -28,25 +29,30 @@ export function SettingsButton({ lang, open, onToggle }: { lang: Lang; open: boo
 }
 
 /**
- * What each Bot behavior is called and what it does, in the words a family reads. Hebrew is flagged for a native review before a release
- * (docs/specs/sprint-9/x-web-group-chat.md, D11).
+ * What each Bot behavior is called and what it does, in the words a family reads. The bot is named (or "the companion" / "הבוט" when
+ * it has no name) and Hebrew is inflected by its gender; both are arguments, so nothing here holds a copy that could go stale. Hebrew is
+ * flagged for a native review before a release (docs/specs/sprint-9/x-web-group-chat.md, D11).
  */
-export function behaviorCopy(lang: Lang, value: BotBehavior): { title: string; hint: string } {
+export function behaviorCopy(lang: Lang, value: BotBehavior, who: BotWho): { title: string; hint: string } {
+  const en = enName(who, true);
+  const he = heName(who);
+  const them = who.name ? "them" : "it";
+  const q = lang === "he" ? `‏„${askLabel("he", who)}”` : `“${askLabel("en", who)}”`;
   switch (value) {
     case "judge": return {
-      title: copy(lang, "Joins in", "מצטרף לשיחה"),
-      hint: copy(lang, "“Ask the companion” starts off. The companion also reads messages sent with it off, and joins in when one is meant for it.",
-        "‏„לשאול את העוזר” כבוי מראש. העוזר קורא גם הודעות שנשלחו כשהוא כבוי, ומצטרף כשהודעה מיועדת לו."),
+      title: copy(lang, "Joins in", heBot(who, "מצטרף לשיחה", "מצטרפת לשיחה")),
+      hint: copy(lang, `${q} starts off. ${en} also sees messages sent with the switch off, and joins in when one is meant for ${them}.`,
+        `${q} כבוי מראש. ${he} רואה גם הודעות שנשלחו כשהמתג כבוי, ${heBot(who, "ומצטרף", "ומצטרפת")} כשהודעה מיועדת ${heBot(who, "לו", "לה")}.`),
     };
     case "quiet": return {
-      title: copy(lang, "Only when called", "רק כשקוראים לו"),
-      hint: copy(lang, "“Ask the companion” starts off. The companion answers only when you turn it on for a message, or call it by name.",
-        "‏„לשאול את העוזר” כבוי מראש. העוזר עונה רק כשמפעילים אותו להודעה, או כשפונים אליו בשם."),
+      title: copy(lang, "Only when called", heBot(who, "רק כשקוראים לו", "רק כשקוראים לה")),
+      hint: copy(lang, `${q} starts off. ${en} answers only when you turn the switch on for a message, or call ${them} by name.`,
+        `${q} כבוי מראש. ${he} עונה רק כשמפעילים את המתג להודעה, או כשפונים ${heBot(who, "אליו", "אליה")} בשם.`),
     };
     default: return {
       title: copy(lang, "Default", "ברירת מחדל"),
-      hint: copy(lang, "“Ask the companion” starts on. A message sent with it on gets an answer; sent with it off it is for the family only.",
-        "‏„לשאול את העוזר” מופעל מראש. הודעה שנשלחת כשהוא פעיל מקבלת מענה; כשהוא כבוי היא למשפחה בלבד."),
+      hint: copy(lang, `${q} starts on. A message sent with the switch on gets an answer; sent with it off it is for the family only.`,
+        `${q} מופעל מראש. הודעה שנשלחת כשהמתג פעיל מקבלת מענה; כשהמתג כבוי היא למשפחה בלבד.`),
     };
   }
 }
@@ -61,16 +67,16 @@ export type BotBehaviorProps = {
   onChange: (value: BotBehavior) => void;
 };
 
-export function BotBehaviorSection({ lang, behavior, canEdit, saving, failed, onChange }: BotBehaviorProps & { lang: Lang }) {
-  const title = copy(lang, "Bot behavior", "התנהגות העוזר");
-  const current = behaviorCopy(lang, behavior);
+export function BotBehaviorSection({ lang, behavior, canEdit, saving, failed, onChange, who = botWho(undefined) }: BotBehaviorProps & { lang: Lang; who?: BotWho }) {
+  const title = copy(lang, "Bot behavior", "התנהגות הבוט");
+  const current = behaviorCopy(lang, behavior, who);
   return (
     <section className="chat-settings-group chat-pref" aria-label={title}>
       <h3>{title}</h3>
       {canEdit ? (
         <div role="radiogroup" aria-label={title} className="chat-pref-options">
           {BOT_BEHAVIORS.map((value) => {
-            const text = behaviorCopy(lang, value);
+            const text = behaviorCopy(lang, value, who);
             const on = value === behavior;
             return (
               <label key={value} className={`chat-pref-option${on ? " is-on" : ""}`}>
@@ -84,7 +90,7 @@ export function BotBehaviorSection({ lang, behavior, canEdit, saving, failed, on
       ) : (
         <>
           <p className="chat-pref-current"><strong>{current.title}</strong><small>{current.hint}</small></p>
-          <small className="chat-pref-note">{copy(lang, "Only organizers can change this.", "רק מארגנים יכולים לשנות את זה.")}</small>
+          <small className="chat-pref-note">{copy(lang, "Only organizers can change this.", "רק מארגנים יכולים לשנות זאת.")}</small>
         </>
       )}
       {failed ? <p className="chat-notice" role="alert">{copy(lang, "That was not saved. Try again.", "השינוי לא נשמר. נסו שוב.")}</p> : null}
@@ -108,12 +114,14 @@ export type SettingsPanelProps = {
   bot: BotBehaviorProps;
   /** The dictation settings, or null while dictation is switched off. */
   voice: Omit<VoiceSettingsProps, "lang"> | null;
+  /** The bot's name and gender, for the words that speak about it. Omitted: "the companion" / "הבוט". */
+  botCopy?: BotWho;
 };
 
-export function SettingsPanel({ lang, bot, voice }: SettingsPanelProps) {
+export function SettingsPanel({ lang, bot, voice, botCopy }: SettingsPanelProps) {
   return (
     <div id={SETTINGS_ID} className="chat-settings" role="region" aria-label={copy(lang, "Preferences", "העדפות")}>
-      <BotBehaviorSection lang={lang} {...bot} />
+      <BotBehaviorSection lang={lang} {...bot} who={botCopy} />
       {voice ? <VoiceSettings lang={lang} {...voice} /> : <VoiceComingSoon lang={lang} />}
     </div>
   );
