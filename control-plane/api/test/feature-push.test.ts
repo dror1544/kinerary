@@ -155,6 +155,18 @@ describe("the feature-switch push to running sites", { skip: SKIP }, () => {
     assert.equal(posts(after)[0]!.body.switches!.web_chat_dictation, true);
   });
 
+  test("a RETIRED trip keeps a ready route but is never pushed to: no request, no failure line (34 retired trips logged feature_push.failed every tick)", async () => {
+    const live = await trip();
+    const retired = await trip();
+    await pool.query("UPDATE control_plane.trips SET slug = 'retired-' || slug WHERE id = $1", [retired]);
+    const summary = await createFeaturePusher(deps()).tick();
+    assert.deepEqual(summary, { trips: 1, pushed: 1, failed: 0, unavailable: 0 });
+    assert.equal(posts(retired).length, 0);
+    assert.equal(posts(live).length, 1);
+    assert.equal(logs.some((l) => l.includes("feature_push.failed")), false);
+    assert.equal((await createFeaturePusher(deps()).tick(retired)).trips, 0, "asked for by id, a retired trip is still not pushed to");
+  });
+
   test("a trip with no ready route is not pushed to, and an unreadable resolution pushes NOTHING (never an explicit off)", async () => {
     const tripId = await trip();
     await pool.query("INSERT INTO control_plane.trips(id, slug, lifecycle_state) VALUES ('trip_noroute01', 'no-route', 'draft')");
