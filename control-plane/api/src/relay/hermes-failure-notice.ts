@@ -9,15 +9,22 @@
  * user_id), so the words are the only handle there is. They name the model, a provider, a command a family cannot run.
  *
  * WHAT MATCHES, AND WHY IT IS NARROW. The strings are Hermes's own, from its locale tables (hermes-notice-copy.ts, the one source).
- * A LINE of the message is a notice only when it equals a known notice line in full (`{placeholders}` aside), or, for the explainer,
- * when it STARTS with Hermes's "No reply" lead-in. Never a substring anywhere: a model answer that says "there was no reply from the
- * hotel" or quotes the word "failed" is not touched, because it neither starts a line with the lead-in nor equals a notice.
- * Hermes appends its notices LAST, as separate paragraphs (and stacks them: explainer, then the failed-turn line), so everything
- * from the first notice line to the end of the message is the notice; what precedes it is the companion's own text.
+ *   - A LINE is a notice line only when it equals a catalogue line IN FULL (`{placeholders}` aside). Never a substring, and never a
+ *     lead-in alone: "⚠️ No reply: the hotel has not answered" is not a notice, because the text after the lead-in is not one of
+ *     Hermes's exit texts. A notice this table does not know is DELIVERED; that is accepted over dropping a real answer.
+ *   - A NOTICE is a TAIL: Hermes appends its notices last, as separate paragraphs, and stacks them (explainer, then the failed-turn
+ *     line). So the notice is the longest run of notice lines that reaches the END of the message and starts with a line that may start
+ *     one. If ANY other line follows a notice line - a model explaining the notice it quotes, a plan that continues - the message is not
+ *     a notice and is delivered whole. What precedes the run is the companion's own text and is always kept.
  *
  * TEXT IS COMPARED THE WAY IT ARRIVES. The relay advertises MarkdownV2, so Hermes escapes reserved characters ("File\-mutation",
- * "edit\(s\)", "processed\."): the comparison undoes the escapes, drops the emoji variation selector (Hermes is not consistent about
- * U+FE0F) and folds whitespace runs (French and CJK locales use no-break spaces). Same reading `leakVerdictFor` gives the web room.
+ * "edit\(s\)", "processed\."): the comparison undoes the escapes, drops the emoji and text variation selectors and the zero-width and
+ * direction marks (Hermes is not consistent about U+FE0F), folds curly apostrophes and whitespace runs (French and CJK locales use no-break
+ * spaces). Same reading `leakVerdictFor` gives the web room.
+ *
+ * COST IS BOUNDED. The matching is linear: a catalogue line is split at its placeholders and its literal pieces are found in order with
+ * indexOf, never a backtracking pattern, and a line longer than any catalogue line is not looked at (the longest is about 700
+ * characters). A message is read from its END, at most MAX_REGION_LINES lines. A 100 000-character line costs a length check.
  *
  * FAILING. This module is pure and does not throw on any string; `classifyHermesNotice` still guards it. If the matcher DID throw,
  * text that does not look like a notice at all is delivered as before (open), and text that opens a line with a warning or timer
@@ -33,31 +40,74 @@ export const HERMES_NOTICE_REPLACEMENT: Readonly<Record<"he" | "en", string>> = 
   en: "Sorry, I couldn't answer that just now. Please try again in a moment.",
 };
 
+/** Said in place of a notice that a message was NOT TAKEN (refused while another turn runs, or while the gateway drains): the person has to send it again. */
+export const HERMES_NOTICE_NOT_TAKEN: Readonly<Record<"he" | "en", string>> = {
+  he: "ההודעה לא נקלטה. אפשר לשלוח אותה שוב בעוד רגע.",
+  en: "That message didn't go through. Please send it again in a moment.",
+};
+
 export type NoticeVerdict =
   | { kind: "none" }
   | {
       kind: "notice";
-      /** The catalogue key of the matched notice (`explainer.no_reply_prefix`, `gateway.errors.generic_failed`, ...): for the count, never the text. */
+      /** The catalogue key of the matched notice (`explainer.exit.budget_exhausted`, `gateway.errors.generic_failed`, ...): for the count, never the text. */
       key: string;
-      /** False for a notice about a message Hermes did not take while another turn runs: dropping it changes nothing about that turn. */
-      settles: boolean;
+      /** True for a notice about a message Hermes did not take: the turn that is running is not the one it names. */
+      refused: boolean;
       /** The companion's own text that came BEFORE the notice, already trimmed; "" when the message was only the notice. */
       keep: string;
     };
 
-type Anchor = { key: string; settles: boolean; explainer: boolean; suffix: boolean; test: (line: string) => boolean };
+type Anchor = { key: string; refused: boolean; tail: boolean; test: (line: string) => boolean };
 
 /** `{label}`, `{attempts}`, `{tokens:,}`: a placeholder in a Hermes string, with or without a format spec. */
 const PLACEHOLDER = /\{[A-Za-z_]+(?::[^}]*)?\}/;
 
 const MARKDOWN_V2_ESCAPE = /\\([_*[\]()~`>#+\-=|{}.!\\])/g;
+/** Variation selectors, zero-width space and joiners' marks, direction marks and the word joiner: invisible, and not reliably present. */
+const INVISIBLE = /[\u200B\u200E\u200F\u2060\uFE0E\uFE0F]/g;
+const CURLY_APOSTROPHE = /[\u2018\u2019\u02BC]/g;
 
-/** One line as it is compared: escapes undone, variation selectors dropped, whitespace folded, ends trimmed. */
+/** A line longer than this (raw, before the escapes are undone) is not looked at: no catalogue line is anywhere near it. */
+const MAX_RAW_LINE = 3_000;
+/** Longer than this once normalised: not a catalogue line (the longest is about 700 characters). */
+const MAX_LINE = 1_600;
+/** A notice is a few lines (a file-mutation footer is at most a dozen); a longer run is not read. */
+const MAX_REGION_LINES = 60;
+
+/** One line as it is compared: escapes undone, invisible marks dropped, apostrophes and whitespace folded, ends trimmed. */
 function normaliseLine(line: string): string {
-  return line.replace(MARKDOWN_V2_ESCAPE, "$1").replace(/\uFE0F/g, "").replace(/\s+/g, " ").trim();
+  return line.replace(MARKDOWN_V2_ESCAPE, "$1").replace(INVISIBLE, "").replace(CURLY_APOSTROPHE, "'").replace(/\s+/g, " ").trim();
 }
 
-const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** What a leading placeholder may stand for: a provider or model name, not a sentence ("The bot said OpenRouter" is not a label). */
+function isName(text: string): boolean {
+  return text.length <= 40 && !/[,;:]/.test(text) && text.trim().split(" ").length <= 3;
+}
+
+/** A catalogue line as a linear matcher: its literal pieces, in order, between the placeholders. */
+function lineMatcher(template: string): (line: string) => boolean {
+  const pieces = template.split(PLACEHOLDER);
+  const last = pieces.length - 1;
+  const first = pieces[0]!;
+  const final = pieces[last]!;
+  if (last === 0) return (line) => line === first;
+  const leading = first === "";
+  return (line) => {
+    if (!line.startsWith(first) || !line.endsWith(final)) return false;
+    const end = line.length - final.length;
+    let pos = first.length;
+    if (pos > end) return false;
+    for (let i = 1; i < last; i += 1) {
+      const piece = pieces[i]!;
+      const at = line.indexOf(piece, pos);
+      if (at < 0 || at + piece.length > end) return false;
+      if (i === 1 && leading && !isName(line.slice(0, at))) return false;
+      pos = at + piece.length;
+    }
+    return !(leading && last === 1) || isName(line.slice(0, end));
+  };
+}
 
 function buildAnchors(): Anchor[] {
   const anchors: Anchor[] = [];
@@ -67,12 +117,7 @@ function buildAnchors(): Anchor[] {
         const text = normaliseLine(raw);
         // A degenerate entry would match far too much (an empty line, a lone emoji): refused at load, loudly, not skipped.
         if (text.length < 5) throw new Error(`hermes-notice-copy: entry for ${key} is too short to anchor on`);
-        if (entry.mode === "prefix") {
-          anchors.push({ key, settles: entry.settles, explainer: true, suffix: entry.suffix === true, test: (line) => line.startsWith(text) });
-        } else {
-          const pattern = new RegExp(`^${text.split(PLACEHOLDER).map(escapeRegExp).join("[^\\n]*?")}$`, "u");
-          anchors.push({ key, settles: entry.settles, explainer: false, suffix: entry.suffix === true, test: (line) => pattern.test(line) });
-        }
+        anchors.push({ key, refused: entry.refused === true, tail: entry.tail === true, test: lineMatcher(text) });
       }
     }
   }
@@ -81,26 +126,28 @@ function buildAnchors(): Anchor[] {
 
 const ANCHORS: readonly Anchor[] = buildAnchors();
 
-/** Hermes only wraps its "No reply" explainer around an EMPTY reply or a short unfinished fragment; such a fragment is not an answer. */
-const FRAGMENT_MAX = 24;
-const SENTENCE_END = /[.!?…。！？)\]"'”»]$/u;
-const isFragment = (text: string): boolean => text.length <= FRAGMENT_MAX && !SENTENCE_END.test(text);
-
 /** The matcher itself. Pure; never throws on a string. */
 export function matchHermesNotice(text: string): NoticeVerdict {
   if (typeof text !== "string" || text.length === 0) return { kind: "none" };
   const lines = text.split("\n");
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = normaliseLine(lines[i]!);
+  // From the END: the notice is a tail. `run` is the notice lines of the longest all-notice run that reaches the end, last line first.
+  const run: Array<{ index: number; anchor: Anchor }> = [];
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const raw = lines[i]!;
+    if (raw.length > MAX_RAW_LINE) break;
+    const line = normaliseLine(raw);
     if (line === "") continue;
-    const hit = ANCHORS.find((anchor) => anchor.test(line));
-    if (!hit) continue;
-    const before = lines.slice(0, i).join("\n").trim();
-    // What precedes a notice is the companion's answer, with two exceptions. A SUFFIX notice (the failed-turn line, "Provider said:") follows
-    // Hermes's own failure copy, so what precedes it is Hermes's too. The "No reply" explainer is wrapped around an empty reply or a short
-    // unfinished fragment, which is not an answer either; a short answer ahead of any other notice ("Done") is the companion's own words.
-    const notAnAnswer = hit.suffix || (hit.explainer && isFragment(before));
-    return { kind: "notice", key: hit.key, settles: hit.settles, keep: notAnAnswer ? "" : before };
+    if (line.length > MAX_LINE) break;
+    const anchor = ANCHORS.find((candidate) => candidate.test(line));
+    if (!anchor) break;
+    run.push({ index: i, anchor });
+    if (run.length > MAX_REGION_LINES) return { kind: "none" };
+  }
+  // The notice starts at the first line of the run that may start one; tail-only lines ahead of it belong to the companion's own text.
+  for (let r = run.length - 1; r >= 0; r -= 1) {
+    const { index, anchor } = run[r]!;
+    if (anchor.tail) continue;
+    return { kind: "notice", key: anchor.key, refused: anchor.refused, keep: lines.slice(0, index).join("\n").trim() };
   }
   return { kind: "none" };
 }
@@ -114,7 +161,7 @@ export function classifyHermesNotice(text: string, matcher: (text: string) => No
     return matcher(text);
   } catch {
     return typeof text === "string" && LOOKS_LIKE_NOTICE.test(text)
-      ? { kind: "notice", key: "matcher_error", settles: true, keep: "" }
+      ? { kind: "notice", key: "matcher_error", refused: false, keep: "" }
       : { kind: "none" };
   }
 }

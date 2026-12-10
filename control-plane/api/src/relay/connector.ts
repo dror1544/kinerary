@@ -32,7 +32,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import type { InlineKeyboard } from "../chat-router.js";
 import { chatKind, chatPlatformOf, digestTelegramId } from "../identity.js";
 import { structuredLog } from "../redaction.js";
-import { classifyHermesNotice, HERMES_NOTICE_REPLACEMENT, type NoticeVerdict } from "./hermes-failure-notice.js";
+import { classifyHermesNotice, HERMES_NOTICE_NOT_TAKEN, HERMES_NOTICE_REPLACEMENT, type NoticeVerdict } from "./hermes-failure-notice.js";
 import { detectInternalLeak, type LeakVerdict } from "./internal-leak.js";
 import {
   CHAT_NOT_IN_SCOPE,
@@ -380,6 +380,8 @@ export class RelayConnector {
    * else: no text, no chat id. The same event is a `relay.hermes_failure_notice` log line, which is what survives a restart.
    */
   readonly hermesNoticeCounts = new Map<string, number>();
+  /** When the relay last said its own line in place of a notice, per chat and turn (hermes-failure-notice.ts): once per turn. */
+  private readonly noticeLines = new Map<string, number>();
   /**
    * `/new` messages handed to a gateway whose Hermes reset banner has not come back yet (start-fresh.ts, `PendingResets`).
    * Public for tests, which read it; nothing outside this class writes to it.
@@ -804,12 +806,15 @@ export class RelayConnector {
         // forget to. Fire and forget: the notice's removal never delays or fails the answer.
         // Except a Hermes gateway NOTICE ("Redirected current run", "/sethome", the "⏳ Working" heartbeat): the turn is still running,
         // so its notice stays (#807). Decided exactly as the notice branch below decides it, raw text and the room's text alike.
-        // A Hermes FAILURE notice (hermes-failure-notice.ts) is the opposite: the turn it reports is over, so it settles like any send - unless it
-        // is about a message Hermes refused while another turn runs, which changes nothing about that turn. Its verdict wins over the gateway-notice
-        // stems above: a failure notice that happens to carry one of them still ends the turn.
+        // A Hermes FAILURE notice (hermes-failure-notice.ts) is the opposite: the turn it reports is over, so it settles like any send. Its verdict
+        // wins over the gateway-notice stems above: a failure notice that happens to carry one of them still ends the turn. One kind is about a
+        // message Hermes REFUSED (another turn running, the gateway draining): the reply names the refused message, so only that turn's notice and
+        // cap go - never the chat's ticker, and never the turn that is running (it is still being worked on and will be answered).
         const earlyNotice = route.kind === "companion" ? this.hermesNotice(action.content) : NO_NOTICE;
-        const turnStillRunning = earlyNotice.kind === "notice" ? !earlyNotice.settles && earlyNotice.keep === "" : isGatewayNoticeOnly(action.content, web);
-        if (!turnStillRunning) void this.interim.settle(action.chat_id, action.reply_to);
+        if (earlyNotice.kind === "notice") {
+          if (earlyNotice.refused && earlyNotice.keep === "") void this.interim.settleNamed(action.chat_id, action.reply_to);
+          else void this.interim.settle(action.chat_id, action.reply_to);
+        } else if (!isGatewayNoticeOnly(action.content, web)) void this.interim.settle(action.chat_id, action.reply_to);
 
         // The companion chose not to answer a message in the conversation
         // window that was not meant for it (stay-silent.ts). Nothing goes to
@@ -870,30 +875,40 @@ export class RelayConnector {
         //       settles it (the interim and the indicator went above; the group's exchange is closed, WhatsApp typing is switched off);
         //   a notice by itself, in a private chat or the web room -> the relay's own short line instead, so the person who asked is not left
         //       waiting on nothing (the reset-banner precedent: never an answer, never opens the reply window);
-        //   a notice about a message Hermes refused while another turn runs -> dropped, that turn is left alone, as a gateway notice is.
+        //   a notice about a message Hermes REFUSED (another turn running, gateway draining) -> only that message's interim and cap went above; in a
+        //       group nothing is said, in a private chat or the room the relay's own "send it again" line is, and the room's slot is not freed
+        //       (the turn that is running still holds it).
         // The web room is a group by `chatKind` but is decided here on its own: one member is waiting in front of it for this turn.
         const notice = route.kind === "companion" && isAnswer ? this.hermesNotice(content) : NO_NOTICE;
+        let keepsRoomTurn = false;
         if (notice.kind === "notice") {
           const group = !web && chatKind(action.chat_id) !== "private";
           const base = { op: action.op, platform, chat_kind: chatKind(action.chat_id), key: notice.key, trip_id: tripId };
           if (notice.keep !== "") {
             content = notice.keep;
             this.noteHermesNotice("stripped", base);
-          } else if (!notice.settles) {
-            if (group) this.groupExchanges.noticed(action.chat_id, tripId, action.reply_to);
-            this.noteHermesNotice("dropped", { ...base, settles: false });
-            return { success: true };
           } else if (group) {
-            this.groupExchanges.closed(action.chat_id, tripId, action.reply_to);
-            this.noteHermesNotice("suppressed", base);
-            if (whatsapp) await this.whatsapp!.typing(action.chat_id, tripId, "paused").catch(() => undefined);
+            // WhatsApp typing is the chat's, and for a refused message the running turn still owns it: only a failed turn switches it off.
+            if (notice.refused) {
+              if (action.reply_to) this.groupExchanges.closed(action.chat_id, tripId, action.reply_to);
+            } else {
+              this.groupExchanges.closed(action.chat_id, tripId, action.reply_to);
+              if (whatsapp) await this.whatsapp!.typing(action.chat_id, tripId, "paused").catch(() => undefined);
+            }
+            this.noteHermesNotice(notice.refused ? "dropped" : "suppressed", base);
             this.options.assistantEvents?.replySent(action.chat_id, "suppressed", content.length, action.reply_to);
+            return { success: true };
+          } else if (this.replacementAlreadySent(action.chat_id, action.reply_to, notice.refused)) {
+            // A failed turn can arrive as two notice-only sends (the explainer, then the failed-turn line): one line to the person, not two.
+            this.noteHermesNotice("deduped", base);
             return { success: true };
           } else {
             const language = await this.options.languageOf?.(tripId).catch(() => "en" as const) ?? "en";
-            content = HERMES_NOTICE_REPLACEMENT[language] ?? HERMES_NOTICE_REPLACEMENT.en;
+            const words = notice.refused ? HERMES_NOTICE_NOT_TAKEN : HERMES_NOTICE_REPLACEMENT;
+            content = words[language] ?? words.en;
             expectsReply = false;
             isAnswer = false;
+            keepsRoomTurn = notice.refused;
             this.noteHermesNotice("replaced", { ...base, language });
           }
         }
@@ -1009,7 +1024,7 @@ export class RelayConnector {
           action.chat_id, sent.ok ? "delivered" : "failed", content.length, action.reply_to,
         );
         // The companion's answer reached the room: the turn in flight is done and the next addressed message may be forwarded.
-        if (web && sent.ok) webPort!.replied(action.chat_id, "sent");
+        if (web && sent.ok && !keepsRoomTurn) webPort!.replied(action.chat_id, "sent");
         // The words the group actually received, remembered for the next member who talks to the companion (group-exchange.ts).
         // Here and not earlier: after the silence verdict, the moment guard, the leak guard and the link rewrite, and only for a
         // send that was delivered. Never the web room (one shared session there), and never an interview chat (returned above).
@@ -1315,7 +1330,7 @@ export class RelayConnector {
    * id) and a per-trip-per-day counter. `stripped` is a real answer delivered without its footer; `suppressed` and `replaced` are a notice that
    * stood alone (nothing sent / the relay's own line sent); `dropped` is a notice about a refused message, with the running turn left alone.
    */
-  private noteHermesNotice(action: "stripped" | "suppressed" | "replaced" | "dropped", fields: Record<string, unknown>): void {
+  private noteHermesNotice(action: "stripped" | "suppressed" | "replaced" | "dropped" | "deduped", fields: Record<string, unknown>): void {
     const day = new Date((this.options.now ?? Date.now)()).toISOString().slice(0, 10);
     const key = `${String(fields.trip_id ?? "")}|${day}`;
     const total = (this.hermesNoticeCounts.get(key) ?? 0) + 1;
@@ -1326,6 +1341,22 @@ export class RelayConnector {
       this.hermesNoticeCounts.delete(oldest.value);
     }
     this.log(structuredLog("warn", "relay.hermes_failure_notice", { action, ...fields, trip_day_total: total }));
+  }
+
+  /** The relay's own line for a notice goes out once per turn: true when this chat and turn already had it (and records it when not). Bounded. */
+  private replacementAlreadySent(chatId: string, replyTo: string | undefined, notTaken: boolean): boolean {
+    const now = (this.options.now ?? Date.now)();
+    const key = `${chatId}\n${replyTo ?? ""}\n${notTaken ? "n" : "f"}`;
+    const ttl = replyTo ? 120_000 : 30_000;
+    const at = this.noticeLines.get(key);
+    if (at !== undefined && now - at < ttl) return true;
+    this.noticeLines.set(key, now);
+    while (this.noticeLines.size > 200) {
+      const oldest = this.noticeLines.keys().next();
+      if (oldest.done) break;
+      this.noticeLines.delete(oldest.value);
+    }
+    return false;
   }
 
   get pendingInterims(): number { return this.interim.pending; }

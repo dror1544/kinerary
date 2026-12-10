@@ -341,6 +341,17 @@ export class InterimNotices {
     ]);
   }
 
+  /**
+   * Ends ONLY the turn this reply names: its notice, its retire timer and its cap, and its place in the chat's ticker (the ticker itself
+   * runs on while another turn is on it). For a reply about a message Hermes REFUSED while another turn runs: that message will never be
+   * answered, so its "checking" must not fire after the running turn is answered, and the turn that is running is not the one named. A
+   * reply that names no turn the relay holds ends nothing.
+   */
+  async settleNamed(chatId: string, replyTo?: string): Promise<void> {
+    const named = replyTo !== undefined ? this.entries.get(InterimNotices.keyOf(chatId, replyTo)) : undefined;
+    if (named) await this.finish(named, "settled");
+  }
+
   /** The chat's ticker stops now, whatever turns of the chat are still held; their notices and caps are untouched. */
   private async dropTicker(chatId: string, reason: WorkingStop): Promise<void> {
     const work = this.works.get(chatId);

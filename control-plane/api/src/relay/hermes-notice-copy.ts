@@ -9,33 +9,34 @@
  *
  * WHERE THE STRINGS COME FROM (captured 2026-12-10). Hermes `locales/<locale>.yaml` - 17 locales, and Hermes ships NO Hebrew one, so a
  * Hebrew trip's companion still writes these in English unless its profile sets another `display.language` - keys
- * `explainer.no_reply_prefix`, `explainer.file_mutation.header`, `explainer.empty_response` (inside the gateway's "(empty)" rewrite),
- * `gateway.errors.*` that open with a warning or timer emoji, and four `gateway.busy.*` "your message was not taken" notices; plus the
- * English chat copy that lives in Hermes SOURCE, not in a locale (`agent/turn_failure_copy.py`: the exhausted-retries, rejected-request,
- * auth, content-policy and loop-exit copies, FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE; `agent/turn_finalizer.py`'s pending-tool
- * fallback). Two Hermes revisions are merged for English, because the wording moved between them: 4097709b0c (the revision
- * test/fixtures/hermes-mirror.json pins; every other locale comes from it) and the newer English copy the live companions run. After a
- * Hermes bump, re-extract these keys and replace this table; a notice missing here is one the relay does not know, and it reaches the
- * group as it did before this file existed.
+ * `explainer.exit.*`, `explainer.persistence.*` and `explainer.empty_response` (each written out WITH the locale's "No reply" lead-in in
+ * front, because that is the line Hermes sends), `explainer.file_mutation.*`, the gateway's "(empty)" rewrite, `gateway.errors.*` that
+ * open with a warning or timer emoji, and four `gateway.busy.*` "your message was not taken" notices; plus the English chat copy that
+ * lives in Hermes SOURCE, not in a locale (`agent/turn_failure_copy.py`: the exhausted-retries, rejected-request, auth, content-policy and
+ * loop-exit copies, FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE; `agent/turn_finalizer.py`'s pending-tool fallback). Two Hermes
+ * revisions are merged for English, because the wording moved between them: 4097709b0c (the revision test/fixtures/hermes-mirror.json
+ * pins; every other locale comes from it) and the newer English copy the live companions run. After a Hermes bump, re-extract these
+ * keys and replace this table.
  *
- * ENTRY SHAPE. `mode: "line"` - each string is the FIRST line of a Hermes string, `{placeholders}` standing for any text on that line,
- * and a message line must match it IN FULL. `mode: "prefix"` - the line must START with the string (used where the body that follows
- * varies: the explainer's "⚠️ No reply: " lead-in, and the hard-coded pending-tool fallback).
- * `settles: false` - the notice is about a message Hermes did not take WHILE ANOTHER TURN IS STILL RUNNING, so dropping it must leave
- * that turn alone (the rule for a gateway notice, internal-leak.ts); every other entry ends a turn.
- * `suffix: true` - Hermes only ever puts this AFTER its own failure copy ("Your request was not processed..."),
- * so whatever precedes it is Hermes's copy too, never the companion's answer, and nothing is kept.
+ * A NOTICE THIS TABLE DOES NOT KNOW IS DELIVERED. That is a decision (2026-12-10), not a gap: reworded or new Hermes copy, a "No reply:"
+ * line whose text is not one of the catalogue exit texts, reaches the group as it did before this file existed. Dropping a real answer
+ * because it opens like a notice is the worse failure, so nothing here matches on a lead-in alone.
+ *
+ * ENTRY SHAPE. Every entry is the text of ONE LINE, `{placeholders}` standing for any text on that line (a leading placeholder - a
+ * provider or model name - is limited to a name's length). A message line is a notice only when it matches an entry IN FULL.
+ * A Hermes string of several lines gives one entry per line: the first line, which may start a notice, and `tail: true` lines
+ * (the later lines, "Provider said: ...", a file-mutation bullet), which may only follow one. `refused: true` - the notice answers a
+ * message Hermes did NOT take (it was refused while another turn runs, or while the gateway drains): the person has to send it again, and
+ * the turn that is running is not the one the notice is about.
  */
 export interface HermesNoticeEntry {
-  readonly mode: "line" | "prefix";
-  readonly settles: boolean;
-  readonly suffix?: boolean;
+  readonly refused?: boolean;
+  readonly tail?: boolean;
   readonly text: Readonly<Record<string, readonly string[]>>;
 }
 
 export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
   "gateway.errors.rate_limited": {
-    mode: "line", settles: true,
     text: {
       af: ["⏱️ Die KI-modeldiens beperk tans die tempo van versoeke. Wag 'n oomblik en gebruik dan /retry."],
       ar: ["⏱️ خدمة نموذج الذكاء الاصطناعي تحدّ من معدّل الطلبات. انتظر قليلًا، ثم استخدم /retry."],
@@ -57,7 +58,6 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.errors.auth_failed": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ Aanmelding by die KI-modeldiens het misluk. Gebruik /login om weer aan te meld, of vra die persoon wat hierdie bot bedryf om `hermes doctor` op die gasheer uit te voer."],
       ar: ["⚠️ فشل تسجيل الدخول إلى خدمة نموذج الذكاء الاصطناعي. استخدم /login لتسجيل الدخول مجددًا، أو اطلب ممّن يدير هذا البوت تشغيل `hermes doctor` على المضيف."],
@@ -79,7 +79,6 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.errors.bad_request": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ Die KI-modeldiens het hierdie versoek verwerp. Probeer jou boodskap anders formuleer, of gebruik /model om modelle te wissel."],
       ar: ["⚠️ رفضت خدمة نموذج الذكاء الاصطناعي هذا الطلب. جرّب إعادة صياغة رسالتك، أو استخدم /model لتبديل النموذج."],
@@ -101,7 +100,6 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.errors.connection_interrupted": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ Die verbinding met die KI-modeldiens is halfpad deur die versoek onderbreek — gewoonlik tydelik. Gebruik /retry om weer te probeer; as dit aanhou gebeur, voer `hermes doctor` op die gasheer uit."],
       ar: ["⚠️ انقطع الاتصال بخدمة نموذج الذكاء الاصطناعي أثناء الطلب — وهو أمر عابر عادةً. استخدم /retry لإعادة المحاولة؛ وإن تكرّر، شغّل `hermes doctor` على المضيف."],
@@ -123,7 +121,6 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.errors.unreachable": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ Die KI-modeldiens is tans nie bereikbaar nie — die opgestelde model-eindpunt loop nie of is onbereikbaar. Wag 'n oomblik en gebruik /retry; as dit voortduur, voer `hermes doctor` op die gasheer uit."],
       ar: ["⚠️ لا يمكن الوصول إلى خدمة نموذج الذكاء الاصطناعي الآن — نقطة نهاية النموذج المُعدّة غير مشغّلة أو غير قابلة للوصول. انتظر قليلًا واستخدم /retry؛ وإن استمرّ الأمر، شغّل `hermes doctor` على المضيف."],
@@ -145,7 +142,6 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.errors.connection_unknown": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ Hermes kon nie die KI-modeldiens bereik nie (geen verdere besonderhede van die SDK nie). Gebruik /retry om weer te probeer; as dit voortduur, voer `hermes doctor` op die gasheer uit."],
       ar: ["⚠️ تعذّر على Hermes الوصول إلى خدمة نموذج الذكاء الاصطناعي (لا تفاصيل إضافية من SDK). استخدم /retry لإعادة المحاولة؛ وإن استمرّ الأمر، شغّل `hermes doctor` على المضيف."],
@@ -167,7 +163,6 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.errors.context_overflow": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ Hierdie gesprek het te lank geword om alles op een slag te lees. Gebruik /compress om die geskiedenis te verkort, of /new om 'n vars gesprek te begin."],
       ar: ["⚠️ أصبحت هذه المحادثة أطول من أن أقرأها كاملةً في مرة واحدة. استخدم /compress لتقليص السجل، أو /new لبدء محادثة جديدة."],
@@ -189,7 +184,6 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.errors.usage_limit_resets": {
-    mode: "line", settles: true,
     text: {
       af: ["⏱️ Die KI-modeldiens se gebruikslimiet is bereik; dit word oor {window} teruggestel. Gebruik /retry daarna, of /model om modelle te wissel."],
       ar: ["⏱️ تم الوصول إلى حد استخدام خدمة نموذج الذكاء الاصطناعي؛ يُعاد تعيينه خلال {window}. استخدم /retry بعد ذلك، أو /model لتبديل النموذج."],
@@ -211,7 +205,6 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.errors.provider_kept_failing": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ Die KI-modeldiens het aanhou misluk. Gebruik /retry om weer te probeer, of /model om modelle te wissel. Besonderhede is in die gateway-log (`hermes logs`)."],
       ar: ["⚠️ استمرّ فشل خدمة نموذج الذكاء الاصطناعي. استخدم /retry لإعادة المحاولة، أو /model لتبديل النموذج. التفاصيل في سجل البوّابة (`hermes logs`)."],
@@ -233,7 +226,6 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.errors.session_storage_unavailable_disk": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ Sessie-opslag was tydelik onbeskikbaar, so hierdie beurt is gestop om jou gesprekgeskiedenis te beskerm. Kontroleer asseblief die beskikbare skyfspasie en stuur dan jou boodskap weer."],
       ar: ["⚠️ كان تخزين الجلسة غير متاح مؤقتًا، فأُوقف هذا الدور لحماية سجل محادثتك. يُرجى التحقق من مساحة القرص المتاحة، ثم إرسال رسالتك مجددًا."],
@@ -255,7 +247,6 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.errors.session_storage_unavailable": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ Sessie-opslag was tydelik onbeskikbaar, so hierdie beurt is gestop om jou gesprekgeskiedenis te beskerm. Jou boodskap behoort reeds gestoor te wees — stuur dit asseblief oor 'n oomblik weer."],
       ar: ["⚠️ كان تخزين الجلسة غير متاح مؤقتًا، فأُوقف هذا الدور لحماية سجل محادثتك. من المفترض أن رسالتك محفوظة بالفعل — يُرجى إرسالها مجددًا بعد لحظات."],
@@ -277,7 +268,6 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.errors.generic_failed": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ Iets het verkeerd geloop en ek kon hierdie antwoord nie voltooi nie. Gebruik /retry om weer te probeer, of /new om 'n vars gesprek te begin. Tegniese besonderhede is in die gateway-log (`hermes logs`)."],
       ar: ["⚠️ حدث خطأ ما ولم أستطع إكمال هذا الرد. استخدم /retry لإعادة المحاولة، أو /new لبدء محادثة جديدة. التفاصيل التقنية في سجل البوّابة (`hermes logs`)."],
@@ -299,7 +289,6 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.errors.interrupted_before_start": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ Jou boodskap is onderbreek voordat verwerking begin het (waarskynlik deur 'n onlangse /stop). Stuur dit asseblief weer."],
       ar: ["⚠️ قُطعت رسالتك قبل بدء معالجتها (غالبًا بسبب /stop حديث). يُرجى إرسالها مجددًا."],
@@ -321,7 +310,6 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.errors.stopped_before_finishing": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ Ek moes stop voordat ek klaar was{reason}. Gebruik /retry om weer te probeer, of /compress as hierdie gesprek baie lank geword het."],
       ar: ["⚠️ اضطررت إلى التوقف قبل الانتهاء{reason}. استخدم /retry لإعادة المحاولة، أو /compress إن كانت هذه المحادثة قد طالت كثيرًا."],
@@ -343,7 +331,6 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.errors.no_response": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ Verwerking is voltooi, maar geen antwoord is gegenereer nie. Dit kan 'n tydelike fout wees — probeer jou boodskap weer stuur."],
       ar: ["⚠️ اكتملت المعالجة لكن لم يُولَّد أي رد. قد يكون هذا خطأ عابرًا — جرّب إرسال رسالتك مجددًا."],
@@ -365,7 +352,6 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.errors.previous_turn_cleanup": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ Jou boodskap is nie verwerk nie (die vorige beurt was nog besig om opgeruim te word). Stuur dit asseblief weer."],
       ar: ["⚠️ لم تُعالج رسالتك (كان الدور السابق لا يزال قيد التنظيف). يُرجى إرسالها مجددًا."],
@@ -387,7 +373,6 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.errors.unexpected_silence": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ Die model het slegs 'n stilte-merker teruggestuur vir 'n boodskap wat 'n antwoord nodig gehad het. Probeer weer of herformuleer."],
       ar: ["⚠️ أعاد النموذج علامة صمت فقط لرسالة كانت تحتاج إلى رد. حاول مجددًا أو أعد الصياغة."],
@@ -409,13 +394,13 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.errors.generic_failed_with_hint": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ Iets het verkeerd geloop en ek kon hierdie antwoord nie voltooi nie.{hint}"],
       ar: ["⚠️ حدث خطأ ما ولم أستطع إكمال هذا الرد.{hint}"],
       de: ["⚠️ Etwas ist schiefgelaufen und ich konnte diese Antwort nicht fertigstellen.{hint}"],
       en: ["⚠️ Something went wrong and I couldn't finish this reply.{hint}"],
       es: ["⚠️ Algo salió mal y no pude terminar esta respuesta.{hint}"],
+      fr: ["⚠️ Une erreur s'est produite et je n'ai pas pu terminer cette réponse.{hint}"],
       ga: ["⚠️ Chuaigh rud éigin amú agus níorbh fhéidir liom an freagra seo a chríochnú.{hint}"],
       hu: ["⚠️ Hiba történt, és nem tudtam befejezni ezt a választ.{hint}"],
       it: ["⚠️ Qualcosa è andato storto e non sono riuscito a completare questa risposta.{hint}"],
@@ -429,8 +414,28 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
       "zh-hant": ["⚠️ 發生錯誤，我無法完成這則回覆。{hint}"],
     },
   },
+  "gateway.errors.generic_failed_with_hint#2": {
+    tail: true, text: {
+      af: ["Gebruik /retry om weer te probeer, of /new om 'n vars gesprek te begin. Tegniese besonderhede is in die gateway-log (`hermes logs`)."],
+      ar: ["استخدم /retry لإعادة المحاولة، أو /new لبدء محادثة جديدة. التفاصيل التقنية في سجل البوّابة (`hermes logs`)."],
+      de: ["Versuchen Sie es mit /retry erneut oder starten Sie mit /new eine neue Konversation. Technische Details stehen im Gateway-Log (`hermes logs`)."],
+      en: ["Use /retry to try again, or /new to start a fresh conversation. Technical details are in the gateway log (`hermes logs`)."],
+      es: ["Usa /retry para intentarlo de nuevo o /new para empezar una conversación nueva. Los detalles técnicos están en el registro del gateway (`hermes logs`)."],
+      fr: ["Utilisez /retry pour réessayer, ou /new pour démarrer une nouvelle conversation. Les détails techniques sont dans le journal du gateway (`hermes logs`)."],
+      ga: ["Úsáid /retry le triail eile a bhaint as, nó /new chun comhrá úr a thosú. Tá na sonraí teicniúla i log an gateway (`hermes logs`)."],
+      hu: ["Próbáld újra a /retry paranccsal, vagy kezdj új beszélgetést a /new paranccsal. A technikai részletek az átjáró naplójában vannak (`hermes logs`)."],
+      it: ["Usa /retry per riprovare, oppure /new per iniziare una nuova conversazione. I dettagli tecnici sono nel log del gateway (`hermes logs`)."],
+      ja: ["/retry で再試行するか、/new で新しい会話を始めてください。技術的な詳細はゲートウェイのログ (`hermes logs`) にあります。"],
+      ko: ["/retry로 다시 시도하거나, /new로 새 대화를 시작하세요. 기술적인 세부 정보는 게이트웨이 로그(`hermes logs`)에 있어요."],
+      pt: ["Use /retry para tentar novamente ou /new para iniciar uma nova conversa. Os detalhes técnicos estão no log do gateway (`hermes logs`)."],
+      ru: ["Используйте /retry, чтобы повторить, или /new, чтобы начать новый разговор. Технические подробности — в журнале шлюза (`hermes logs`)."],
+      tr: ["Yeniden denemek için /retry, yeni bir konuşma başlatmak için /new kullanın. Teknik ayrıntılar gateway günlüğünde (`hermes logs`)."],
+      uk: ["Скористайтеся /retry, щоб повторити, або /new, щоб почати нову розмову. Технічні подробиці — в журналі шлюзу (`hermes logs`)."],
+      zh: ["使用 /retry 重试，或用 /new 开始新对话。技术细节见网关日志（`hermes logs`）。"],
+      "zh-hant": ["請使用 /retry 重試，或使用 /new 開始新的對話。技術細節請見閘道日誌（`hermes logs`）。"],
+    },
+  },
   "gateway.errors.history_unavailable": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ Hierdie sessie se geskiedenis is tydelik onbeskikbaar, so hierdie boodskap is nie verwerk nie. Vra die operateur om state.db na te gaan en stuur dit weer sodra dit gesond is. Gebruik /reset slegs as jy doelbewus 'n nuwe gesprek wil begin."],
       ar: ["⚠️ سجل هذه الجلسة غير متاح مؤقتًا، لذا لم تُعالج هذه الرسالة. اطلب من المشغّل فحص state.db، ثم أعد الإرسال بعد أن يعود سليمًا. استخدم /reset فقط إن كنت تريد فعلًا بدء محادثة جديدة."],
@@ -452,7 +457,6 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.errors.no_credentials": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ Ek kon nie met die KI-modeldiens verbind nie, so hierdie boodskap is nie verwerk nie. Gebruik /login om weer aan te meld, of /model om 'n ander model te kies. As dit aanhou misluk, voer `hermes doctor` op die gasheer uit."],
       ar: ["⚠️ تعذّر الاتصال بخدمة نموذج الذكاء الاصطناعي، لذا لم تُعالج هذه الرسالة. استخدم /login لتسجيل الدخول مجددًا، أو /model لاختيار نموذج آخر. إن استمرّ الفشل، شغّل `hermes doctor` على المضيف."],
@@ -474,8 +478,7 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.busy.drain_rejected": {
-    mode: "line", settles: true,
-    text: {
+    refused: true, text: {
       af: ["⏳ Gateway is {action} en aanvaar nie nou nog 'n beurt nie."],
       ar: ["⏳ البوّابة {action} ولا تقبل دورًا آخر الآن."],
       de: ["⏳ Gateway {action} und nimmt gerade keinen weiteren Zug an."],
@@ -496,8 +499,7 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.busy.drain_rejected_new_work": {
-    mode: "line", settles: true,
-    text: {
+    refused: true, text: {
       af: ["⏳ Gateway is {action} en aanvaar nie nou nuwe werk nie."],
       ar: ["⏳ البوّابة {action} ولا تقبل عملًا جديدًا الآن."],
       de: ["⏳ Gateway {action} und nimmt gerade keine neue Arbeit an."],
@@ -518,8 +520,7 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.busy.draining_maintenance": {
-    mode: "line", settles: true,
-    text: {
+    refused: true, text: {
       af: ["⏳ Hierdie agent word vir 'n onderhoudsaksie gedreineer en aanvaar nie nou nuwe beurte nie. Dit sal oor 'n oomblik terug wees — stuur asseblief binnekort weer."],
       ar: ["⏳ هذا الوكيل يُنهي عمله تحضيرًا لإجراء صيانة ولا يقبل أدوارًا جديدة الآن. سيعود بعد لحظات — يُرجى إعادة الإرسال بعد قليل."],
       de: ["⏳ Dieser Agent wird für eine Wartungsaktion geleert und nimmt gerade keine neuen Züge an. Er ist gleich wieder da — bitte senden Sie in Kürze erneut."],
@@ -540,8 +541,7 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
     },
   },
   "gateway.busy.another_turn_running": {
-    mode: "line", settles: false,
-    text: {
+    refused: true, text: {
       af: ["⏳ Nog 'n beurt loop steeds op hierdie sessie. Om die transkripsie te beskerm, is hierdie boodskap nie verwerk nie. Wag tot die aktiewe beurt klaar is en stuur dit dan weer."],
       ar: ["⏳ لا يزال دور آخر قيد التشغيل في هذه الجلسة. لحماية نص المحادثة، لم تُعالج هذه الرسالة. انتظر انتهاء الدور النشط، ثم أعد إرسالها."],
       de: ["⏳ In dieser Sitzung läuft noch ein anderer Zug. Zum Schutz des Transkripts wurde diese Nachricht nicht verarbeitet. Warten Sie, bis der aktive Zug abgeschlossen ist, und senden Sie sie dann erneut."],
@@ -561,30 +561,658 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
       "zh-hant": ["⏳ 此工作階段仍有另一輪在執行中。為保護對話紀錄，這則訊息未被處理。請等目前這一輪結束後再重新傳送。"],
     },
   },
-  "explainer.no_reply_prefix": {
-    mode: "prefix", settles: true,
+  "explainer.empty_response": {
     text: {
-      af: ["⚠️ Geen antwoord:"],
-      ar: ["⚠️ لا رد:"],
-      de: ["⚠️ Keine Antwort:"],
-      en: ["⚠️ No reply:"],
-      es: ["⚠️ Sin respuesta:"],
-      fr: ["⚠️ Pas de réponse :"],
-      ga: ["⚠️ Gan freagra:"],
-      hu: ["⚠️ Nincs válasz:"],
-      it: ["⚠️ Nessuna risposta:"],
-      ja: ["⚠️ 応答なし:"],
-      ko: ["⚠️ 응답 없음:"],
-      pt: ["⚠️ Sem resposta:"],
-      ru: ["⚠️ Нет ответа:"],
-      tr: ["⚠️ Yanıt yok:"],
-      uk: ["⚠️ Немає відповіді:"],
-      zh: ["⚠️ 无回复："],
-      "zh-hant": ["⚠️ 沒有回覆："],
+      af: ["⚠️ Geen antwoord: {model} het hierdie keer geen antwoord gelewer nie, selfs na herpogings. Stuur `continue` om weer te probeer, of verander modelle met /model."],
+      ar: ["⚠️ لا رد: لم ينتج {model} ردًا هذه المرة، حتى بعد إعادة المحاولات. أرسل `continue` للمحاولة مجددًا، أو بدّل النموذج عبر /model."],
+      de: ["⚠️ Keine Antwort: {model} hat diesmal auch nach mehreren Versuchen keine Antwort erzeugt. Senden Sie `continue`, um es erneut zu versuchen, oder wechseln Sie das Modell mit /model."],
+      en: ["⚠️ No reply: {model} didn't produce a reply this time, even after retries. Send `continue` to try again, or switch models with /model."],
+      es: ["⚠️ Sin respuesta: {model} no produjo una respuesta esta vez, ni siquiera tras los reintentos. Envía `continue` para intentarlo de nuevo, o cambia de modelo con /model."],
+      fr: ["⚠️ Pas de réponse : {model} n'a produit aucune réponse cette fois, même après plusieurs tentatives. Envoyez `continue` pour réessayer, ou changez de modèle avec /model."],
+      ga: ["⚠️ Gan freagra: Níor thug {model} freagra an uair seo, fiú tar éis atrialacha. Seol `continue` chun triail eile a bhaint as, nó athraigh an tsamhail le /model."],
+      hu: ["⚠️ Nincs válasz: A(z) {model} ezúttal az újrapróbálkozások után sem adott választ. Küldj egy `continue` üzenetet az újrapróbáláshoz, vagy válts modellt a /model paranccsal."],
+      it: ["⚠️ Nessuna risposta: {model} non ha prodotto una risposta questa volta, nemmeno dopo i tentativi ripetuti. Invia `continue` per riprovare, oppure cambia modello con /model."],
+      ja: ["⚠️ 応答なし: {model} は再試行後も応答を生成しませんでした。`continue` を送信して再試行するか、/model でモデルを切り替えてください。"],
+      ko: ["⚠️ 응답 없음: {model}이(가) 다시 시도했지만 이번에는 답변을 만들지 못했어요. `continue`를 보내 다시 시도하거나 /model로 모델을 바꿔 보세요."],
+      pt: ["⚠️ Sem resposta: {model} não produziu uma resposta desta vez, mesmo após novas tentativas. Envie `continue` para tentar novamente ou troque de modelo com /model."],
+      ru: ["⚠️ Нет ответа: {model} в этот раз не дала ответа даже после повторных попыток. Отправьте `continue`, чтобы попробовать ещё раз, или смените модель через /model."],
+      tr: ["⚠️ Yanıt yok: {model} bu kez, yeniden denemelere rağmen bir yanıt üretmedi. Tekrar denemek için `continue` gönderin veya /model ile model değiştirin."],
+      uk: ["⚠️ Немає відповіді: {model} цього разу не дала відповіді навіть після повторних спроб. Надішліть `continue`, щоб спробувати ще раз, або змініть модель через /model."],
+      zh: ["⚠️ 无回复：{model} 这次即使重试后也没有生成回复。发送 `continue` 重试，或用 /model 切换模型。"],
+      "zh-hant": ["⚠️ 沒有回覆： {model} 這次沒有產生回覆，重試後仍然如此。傳送 `continue` 再試一次，或用 /model 切換模型。"],
+    },
+  },
+  "explainer.exit.all_retries_exhausted_no_response": {
+    text: {
+      af: ["⚠️ Geen antwoord: die modelverskaffer het na al die herpogings nie geantwoord nie. Stuur /retry, of verander modelle met /model."],
+      ar: ["⚠️ لا رد: لم يجب مزوّد النموذج بعد استنفاد كل المحاولات. أرسل /retry، أو بدّل النموذج عبر /model."],
+      de: ["⚠️ Keine Antwort: der Modellanbieter hat nach allen Wiederholungsversuchen nicht geantwortet. Senden Sie /retry oder wechseln Sie das Modell mit /model."],
+      en: ["⚠️ No reply: the model provider didn't answer after all retries. Send /retry, or switch models with /model."],
+      es: ["⚠️ Sin respuesta: el proveedor del modelo no respondió tras agotar todos los reintentos. Envía /retry, o cambia de modelo con /model."],
+      fr: ["⚠️ Pas de réponse : le fournisseur de modèle n'a pas répondu malgré toutes les tentatives. Envoyez /retry, ou changez de modèle avec /model."],
+      ga: ["⚠️ Gan freagra: níor fhreagair soláthraí na samhla tar éis na n-atrialacha uile. Seol /retry, nó athraigh an tsamhail le /model."],
+      hu: ["⚠️ Nincs válasz: a modellszolgáltató egyik újrapróbálkozásra sem válaszolt. Küldd el a /retry parancsot, vagy válts modellt a /model paranccsal."],
+      it: ["⚠️ Nessuna risposta: il provider del modello non ha risposto dopo tutti i tentativi. Invia /retry, oppure cambia modello con /model."],
+      ja: ["⚠️ 応答なし: モデルプロバイダーはすべての再試行後も応答しませんでした。/retry を送信するか、/model でモデルを切り替えてください。"],
+      ko: ["⚠️ 응답 없음: 모델 제공자가 모든 재시도 후에도 응답하지 않았어요. /retry를 보내거나 /model로 모델을 바꿔 보세요."],
+      pt: ["⚠️ Sem resposta: o fornecedor do modelo não respondeu após todas as tentativas. Envie /retry ou troque de modelo com /model."],
+      ru: ["⚠️ Нет ответа: провайдер модели не ответил после всех повторных попыток. Отправьте /retry или смените модель через /model."],
+      tr: ["⚠️ Yanıt yok: model sağlayıcısı tüm yeniden denemelere rağmen yanıt vermedi. /retry gönderin veya /model ile model değiştirin."],
+      uk: ["⚠️ Немає відповіді: провайдер моделі не відповів після всіх повторних спроб. Надішліть /retry або змініть модель через /model."],
+      zh: ["⚠️ 无回复：模型提供方在所有重试后仍未响应。发送 /retry，或用 /model 切换模型。"],
+      "zh-hant": ["⚠️ 沒有回覆： 模型提供方在所有重試後仍未回應。請傳送 /retry，或用 /model 切換模型。"],
+    },
+  },
+  "explainer.exit.partial_stream_recovery": {
+    text: {
+      af: ["⚠️ Geen antwoord: die stroom het vroeg gestop en slegs 'n gedeeltelike antwoord is herwin. Stuur `continue` om voort te gaan waar dit gestop het."],
+      ar: ["⚠️ لا رد: توقّف البث مبكرًا ولم يُسترجع سوى رد جزئي. أرسل `continue` للاستئناف من حيث توقّف."],
+      de: ["⚠️ Keine Antwort: das Streaming wurde vorzeitig beendet und nur eine Teilantwort konnte wiederhergestellt werden. Senden Sie `continue`, um an der Abbruchstelle fortzufahren."],
+      en: ["⚠️ No reply: streaming stopped early and only a partial response was recovered. Send `continue` to resume from where it stopped."],
+      es: ["⚠️ Sin respuesta: la transmisión se detuvo antes de tiempo y solo se recuperó una respuesta parcial. Envía `continue` para reanudar desde donde se detuvo."],
+      fr: ["⚠️ Pas de réponse : la diffusion en continu s'est arrêtée prématurément et seule une réponse partielle a pu être récupérée. Envoyez `continue` pour reprendre là où elle s'est arrêtée."],
+      ga: ["⚠️ Gan freagra: stop an sruthú go luath agus níor aisghabhadh ach freagra páirteach. Seol `continue` chun leanúint ar aghaidh ón áit ar stop sé."],
+      hu: ["⚠️ Nincs válasz: a streamelés korán megszakadt, és csak részleges válasz került helyreállításra. Küldj `continue` üzenetet, hogy onnan folytassa, ahol megállt."],
+      it: ["⚠️ Nessuna risposta: lo streaming si è interrotto in anticipo ed è stata recuperata solo una risposta parziale. Invia `continue` per riprendere dal punto in cui si è fermato."],
+      ja: ["⚠️ 応答なし: ストリーミングが途中で停止し、部分的な応答のみ復元できました。`continue` を送信すると停止した箇所から再開します。"],
+      ko: ["⚠️ 응답 없음: 스트리밍이 일찍 중단되어 일부 응답만 복구됐어요. `continue`를 보내면 멈춘 지점부터 이어서 진행해요."],
+      pt: ["⚠️ Sem resposta: o streaming parou antes do fim e apenas uma resposta parcial foi recuperada. Envie `continue` para retomar de onde parou."],
+      ru: ["⚠️ Нет ответа: потоковый вывод прервался раньше времени, удалось восстановить только часть ответа. Отправьте `continue`, чтобы продолжить с места остановки."],
+      tr: ["⚠️ Yanıt yok: akış erken kesildi ve yalnızca kısmi bir yanıt kurtarılabildi. Kaldığı yerden devam etmesi için `continue` gönderin."],
+      uk: ["⚠️ Немає відповіді: потокове виведення зупинилося зарано, і вдалося відновити лише частину відповіді. Надішліть `continue`, щоб продовжити з місця зупинки."],
+      zh: ["⚠️ 无回复：流式输出提前中止，只恢复了部分回复。发送 `continue` 从中断处继续。"],
+      "zh-hant": ["⚠️ 沒有回覆： 串流提前中止，只復原了部分回應。傳送 `continue` 可從中斷處繼續。"],
+    },
+  },
+  "explainer.exit.fallback_prior_turn_content": {
+    text: {
+      af: ["⚠️ Geen antwoord: geen nuwe inhoud is in hierdie beurt gelewer nie; herwinde vorige konteks word gewys. Stuur `continue` om weer te probeer."],
+      ar: ["⚠️ لا رد: لم يُنتَج محتوى جديد في هذا الدور؛ يُعرض السياق السابق المسترجَع. أرسل `continue` لإعادة المحاولة."],
+      de: ["⚠️ Keine Antwort: in diesem Zug wurde kein neuer Inhalt erzeugt; angezeigt wird wiederhergestellter vorheriger Kontext. Senden Sie `continue`, um es erneut zu versuchen."],
+      en: ["⚠️ No reply: no new content was produced this turn; showing recovered prior context. Send `continue` to retry."],
+      es: ["⚠️ Sin respuesta: no se produjo contenido nuevo en este turno; se muestra el contexto previo recuperado. Envía `continue` para reintentar."],
+      fr: ["⚠️ Pas de réponse : aucun nouveau contenu n'a été produit ce tour ; affichage du contexte précédent récupéré. Envoyez `continue` pour réessayer."],
+      ga: ["⚠️ Gan freagra: níor táirgeadh aon inneachar nua sa seal seo; á thaispeáint comhthéacs roimhe seo a aisghabhadh. Seol `continue` chun triail eile a bhaint as."],
+      hu: ["⚠️ Nincs válasz: ebben a körben nem született új tartalom; a helyreállított korábbi kontextus látható. Küldj `continue` üzenetet az újrapróbáláshoz."],
+      it: ["⚠️ Nessuna risposta: in questo turno non è stato prodotto nuovo contenuto; viene mostrato il contesto precedente recuperato. Invia `continue` per riprovare."],
+      ja: ["⚠️ 応答なし: このターンでは新しい内容が生成されなかったため、復元した以前のコンテキストを表示しています。`continue` を送信して再試行してください。"],
+      ko: ["⚠️ 응답 없음: 이번 턴에 새로운 내용이 생성되지 않아 복구된 이전 컨텍스트를 보여 드려요. `continue`를 보내 다시 시도하세요."],
+      pt: ["⚠️ Sem resposta: nenhum conteúdo novo foi produzido neste turno; exibindo o contexto anterior recuperado. Envie `continue` para tentar novamente."],
+      ru: ["⚠️ Нет ответа: в этом ходе не было создано нового содержимого; показан восстановленный предыдущий контекст. Отправьте `continue`, чтобы повторить."],
+      tr: ["⚠️ Yanıt yok: bu turda yeni içerik üretilmedi; kurtarılan önceki bağlam gösteriliyor. Yeniden denemek için `continue` gönderin."],
+      uk: ["⚠️ Немає відповіді: на цьому ході нового вмісту не створено; показано відновлений попередній контекст. Надішліть `continue`, щоб повторити."],
+      zh: ["⚠️ 无回复：本回合没有生成新内容；显示的是恢复出的先前上下文。发送 `continue` 重试。"],
+      "zh-hant": ["⚠️ 沒有回覆： 這一輪沒有產生新內容；顯示的是復原的先前上下文。傳送 `continue` 重試。"],
+    },
+  },
+  "explainer.exit.redirect_restart_limit_exceeded": {
+    text: {
+      af: ["⚠️ Geen antwoord: die versoek is by elke poging deur 'n nuwe korreksie gekanselleer, so die beurt het gestop in plaas van om eindeloos te herprobeer. Jou laaste korreksie is as die volgende boodskap in die tou geplaas."],
+      ar: ["⚠️ لا رد: أُلغي الطلب بتصحيح جديد في كل محاولة، فتوقّف الدور بدلًا من إعادة المحاولة إلى ما لا نهاية. تصحيحك الأخير في قائمة الانتظار كرسالتك التالية."],
+      de: ["⚠️ Keine Antwort: die Anfrage wurde bei jedem Versuch durch eine neue Korrektur abgebrochen, daher wurde der Zug beendet, statt endlos zu wiederholen. Ihre letzte Korrektur ist als nächste Nachricht eingereiht."],
+      en: ["⚠️ No reply: the request was cancelled by a new correction on every attempt, so the turn stopped instead of retrying forever. Your last correction is queued as the next message."],
+      es: ["⚠️ Sin respuesta: una nueva corrección canceló la solicitud en cada intento, así que el turno se detuvo en lugar de reintentar indefinidamente. Tu última corrección quedó en cola como el siguiente mensaje."],
+      fr: ["⚠️ Pas de réponse : la requête a été annulée par une nouvelle correction à chaque tentative, le tour s'est donc arrêté au lieu de réessayer indéfiniment. Votre dernière correction est mise en file comme prochain message."],
+      ga: ["⚠️ Gan freagra: cealaíodh an t-iarratas le ceartúchán nua ar gach iarracht, mar sin stop an seal in ionad atriail a dhéanamh go deo. Tá do cheartúchán is déanaí i scuaine mar an chéad teachtaireacht eile."],
+      hu: ["⚠️ Nincs válasz: a kérést minden próbálkozásnál megszakította egy új korrekció, így a kör leállt, hogy ne próbálkozzon a végtelenségig. Az utolsó korrekciód a következő üzenetként vár a sorban."],
+      it: ["⚠️ Nessuna risposta: la richiesta è stata annullata da una nuova correzione a ogni tentativo, quindi il turno si è fermato invece di riprovare all'infinito. La tua ultima correzione è in coda come prossimo messaggio."],
+      ja: ["⚠️ 応答なし: 毎回の試行が新しい修正指示によってキャンセルされたため、無限に再試行せずにターンを停止しました。最後の修正指示は次のメッセージとしてキューに入っています。"],
+      ko: ["⚠️ 응답 없음: 매번 시도할 때마다 새 수정 지시로 요청이 취소되어, 무한히 재시도하지 않고 턴을 멈췄어요. 마지막 수정 지시는 다음 메시지로 대기 중이에요."],
+      pt: ["⚠️ Sem resposta: a solicitação foi cancelada por uma nova correção em todas as tentativas, então o turno foi encerrado em vez de tentar novamente para sempre. Sua última correção está na fila como a próxima mensagem."],
+      ru: ["⚠️ Нет ответа: запрос отменялся новой корректировкой при каждой попытке, поэтому ход остановлен вместо бесконечных повторов. Ваша последняя корректировка поставлена в очередь как следующее сообщение."],
+      tr: ["⚠️ Yanıt yok: istek her denemede yeni bir düzeltmeyle iptal edildiği için tur, sonsuza dek yeniden denemek yerine durduruldu. Son düzeltmeniz bir sonraki mesaj olarak kuyruğa alındı."],
+      uk: ["⚠️ Немає відповіді: запит скасовувався новим виправленням на кожній спробі, тому хід зупинено замість нескінченних повторів. Ваше останнє виправлення поставлено в чергу як наступне повідомлення."],
+      zh: ["⚠️ 无回复：每次尝试都被新的更正打断而取消，因此本回合已停止，不再无限重试。你最后一条更正已排为下一条消息。"],
+      "zh-hant": ["⚠️ 沒有回覆： 每次嘗試都被新的修正訊息取消，因此這一輪已停止，不再無限重試。你最後一則修正已排入佇列，將作為下一則訊息。"],
+    },
+  },
+  "explainer.exit.rebuilt_restart_limit_exceeded": {
+    text: {
+      af: ["⚠️ Geen antwoord: elke verskaffer in die terugvalketting het bly oorskakel, so die beurt het gestop in plaas van om eindeloos te herprobeer. Stuur `continue` of verander verskaffer."],
+      ar: ["⚠️ لا رد: ظلّ كل مزوّد في سلسلة الاحتياط يتحوّل إلى البديل، فتوقّف الدور بدلًا من إعادة المحاولة إلى ما لا نهاية. أرسل `continue` أو بدّل المزوّد."],
+      de: ["⚠️ Keine Antwort: jeder Anbieter in der Fallback-Kette ist immer wieder auf den nächsten umgeschwenkt, daher wurde der Zug beendet, statt endlos zu wiederholen. Senden Sie `continue` oder wechseln Sie den Anbieter."],
+      en: ["⚠️ No reply: every provider in the fallback chain kept failing over, so the turn stopped instead of retrying forever. Send `continue` or switch provider."],
+      es: ["⚠️ Sin respuesta: todos los proveedores de la cadena de respaldo siguieron fallando, así que el turno se detuvo en lugar de reintentar indefinidamente. Envía `continue` o cambia de proveedor."],
+      fr: ["⚠️ Pas de réponse : chaque fournisseur de la chaîne de repli a basculé en échec à son tour, le tour s'est donc arrêté au lieu de réessayer indéfiniment. Envoyez `continue` ou changez de fournisseur."],
+      ga: ["⚠️ Gan freagra: lean gach soláthraí sa slabhra titime siar ag titim ar aghaidh chuig an gcéad cheann eile, mar sin stop an seal in ionad atriail a dhéanamh go deo. Seol `continue` nó athraigh an soláthraí."],
+      hu: ["⚠️ Nincs válasz: a tartaléklánc minden szolgáltatója folyton átadta a stafétát, így a kör leállt, hogy ne próbálkozzon a végtelenségig. Küldj `continue` üzenetet, vagy válts szolgáltatót."],
+      it: ["⚠️ Nessuna risposta: ogni provider della catena di fallback ha continuato a cedere il passo al successivo, quindi il turno si è fermato invece di riprovare all'infinito. Invia `continue` oppure cambia provider."],
+      ja: ["⚠️ 応答なし: フォールバックチェーン内のすべてのプロバイダーがフェイルオーバーを繰り返したため、無限に再試行せずにターンを停止しました。`continue` を送信するか、プロバイダーを切り替えてください。"],
+      ko: ["⚠️ 응답 없음: 폴백 체인의 모든 제공자가 계속 장애 조치를 반복해서, 무한히 재시도하지 않고 턴을 멈췄어요. `continue`를 보내거나 제공자를 바꿔 보세요."],
+      pt: ["⚠️ Sem resposta: todos os fornecedores da cadeia de fallback continuaram falhando em sequência, então o turno foi encerrado em vez de tentar novamente para sempre. Envie `continue` ou troque de fornecedor."],
+      ru: ["⚠️ Нет ответа: каждый провайдер в цепочке резервных постоянно переключался на следующий, поэтому ход остановлен вместо бесконечных повторов. Отправьте `continue` или смените провайдера."],
+      tr: ["⚠️ Yanıt yok: yedek zincirindeki her sağlayıcı sürekli bir sonrakine devrettiği için tur, sonsuza dek yeniden denemek yerine durduruldu. `continue` gönderin veya sağlayıcı değiştirin."],
+      uk: ["⚠️ Немає відповіді: кожен провайдер у ланцюжку резервування раз за разом перемикався далі, тому хід зупинено замість нескінченних повторів. Надішліть `continue` або змініть провайдера."],
+      zh: ["⚠️ 无回复：故障转移链中的每个提供方都持续失败并转移，因此本回合已停止，不再无限重试。发送 `continue` 或切换提供方。"],
+      "zh-hant": ["⚠️ 沒有回覆： 備援鏈中的每個提供方都持續故障轉移，因此這一輪已停止，不再無限重試。傳送 `continue` 或切換提供方。"],
+    },
+  },
+  "explainer.exit.budget_exhausted": {
+    text: {
+      af: ["⚠️ Geen antwoord: die iterasie-/kostebegroting per beurt is opgebruik voor 'n finale antwoord. Stuur `continue` om voort te gaan."],
+      ar: ["⚠️ لا رد: استُنفدت ميزانية التكرار/التكلفة لهذا الدور قبل الوصول إلى إجابة نهائية. أرسل `continue` للمتابعة."],
+      de: ["⚠️ Keine Antwort: das Iterations-/Kostenbudget pro Zug war vor einer endgültigen Antwort aufgebraucht. Senden Sie `continue`, um weiterzumachen."],
+      en: ["⚠️ No reply: the per-turn iteration/cost budget was exhausted before a final answer. Send `continue` to keep going."],
+      es: ["⚠️ Sin respuesta: el presupuesto de iteraciones/costo por turno se agotó antes de llegar a una respuesta final. Envía `continue` para seguir."],
+      fr: ["⚠️ Pas de réponse : le budget d'itérations/de coût par tour a été épuisé avant d'obtenir une réponse finale. Envoyez `continue` pour poursuivre."],
+      ga: ["⚠️ Gan freagra: ídíodh buiséad atriallta/costais an tseala roimh fhreagra deiridh. Seol `continue` chun leanúint ar aghaidh."],
+      hu: ["⚠️ Nincs válasz: a körre jutó iterációs/költségkeret még a végső válasz előtt elfogyott. Küldj `continue` üzenetet a folytatáshoz."],
+      it: ["⚠️ Nessuna risposta: il budget di iterazioni/costo per turno si è esaurito prima di una risposta finale. Invia `continue` per proseguire."],
+      ja: ["⚠️ 応答なし: 最終回答の前に、ターンあたりのイテレーション/コスト予算を使い切りました。`continue` を送信すると続行します。"],
+      ko: ["⚠️ 응답 없음: 최종 답변 전에 턴당 반복/비용 예산을 모두 사용했어요. `continue`를 보내면 계속 진행해요."],
+      pt: ["⚠️ Sem resposta: o orçamento de iterações/custo por turno se esgotou antes de uma resposta final. Envie `continue` para prosseguir."],
+      ru: ["⚠️ Нет ответа: бюджет итераций/стоимости на ход исчерпан до получения окончательного ответа. Отправьте `continue`, чтобы продолжить."],
+      tr: ["⚠️ Yanıt yok: tur başına yineleme/maliyet bütçesi nihai bir yanıt üretilmeden tükendi. Devam etmek için `continue` gönderin."],
+      uk: ["⚠️ Немає відповіді: бюджет ітерацій/вартості на хід вичерпано до отримання остаточної відповіді. Надішліть `continue`, щоб продовжити."],
+      zh: ["⚠️ 无回复：在得出最终答案之前，本回合的迭代/成本预算已用尽。发送 `continue` 继续。"],
+      "zh-hant": ["⚠️ 沒有回覆： 在得出最終答案前，本輪的迭代／費用預算已耗盡。傳送 `continue` 繼續。"],
+    },
+  },
+  "explainer.exit.ollama_runtime_context_too_small": {
+    text: {
+      af: ["⚠️ Geen antwoord: die plaaslike model se konteksvenster was te klein om klaar te maak. Vergroot die konteksgrootte of gebruik 'n groter model."],
+      ar: ["⚠️ لا رد: نافذة سياق النموذج المحلي أصغر من أن تكفي لإتمام العمل. زِد حجم السياق أو استخدم نموذجًا أكبر."],
+      de: ["⚠️ Keine Antwort: das Kontextfenster des lokalen Modells war zu klein, um fertig zu werden. Erhöhen Sie die Kontextgröße oder verwenden Sie ein größeres Modell."],
+      en: ["⚠️ No reply: the local model's context window was too small to finish. Increase the context size or use a larger model."],
+      es: ["⚠️ Sin respuesta: la ventana de contexto del modelo local era demasiado pequeña para terminar. Aumenta el tamaño del contexto o usa un modelo más grande."],
+      fr: ["⚠️ Pas de réponse : la fenêtre de contexte du modèle local était trop petite pour terminer. Augmentez la taille du contexte ou utilisez un modèle plus grand."],
+      ga: ["⚠️ Gan freagra: bhí fuinneog chomhthéacs na samhla áitiúla róbheag le críochnú. Méadaigh méid an chomhthéacs nó úsáid samhail níos mó."],
+      hu: ["⚠️ Nincs válasz: a helyi modell kontextusablaka túl kicsi volt a befejezéshez. Növeld a kontextusméretet, vagy használj nagyobb modellt."],
+      it: ["⚠️ Nessuna risposta: la finestra di contesto del modello locale era troppo piccola per finire. Aumenta la dimensione del contesto o usa un modello più grande."],
+      ja: ["⚠️ 応答なし: ローカルモデルのコンテキストウィンドウが小さすぎて完了できませんでした。コンテキストサイズを増やすか、より大きなモデルを使用してください。"],
+      ko: ["⚠️ 응답 없음: 로컬 모델의 컨텍스트 창이 너무 작아 작업을 끝낼 수 없었어요. 컨텍스트 크기를 늘리거나 더 큰 모델을 사용하세요."],
+      pt: ["⚠️ Sem resposta: a janela de contexto do modelo local era pequena demais para concluir. Aumente o tamanho do contexto ou use um modelo maior."],
+      ru: ["⚠️ Нет ответа: окно контекста локальной модели оказалось слишком маленьким, чтобы завершить работу. Увеличьте размер контекста или используйте более крупную модель."],
+      tr: ["⚠️ Yanıt yok: yerel modelin bağlam penceresi işi bitirmek için çok küçüktü. Bağlam boyutunu artırın veya daha büyük bir model kullanın."],
+      uk: ["⚠️ Немає відповіді: контекстне вікно локальної моделі виявилося надто малим, щоб завершити. Збільште розмір контексту або скористайтеся більшою моделлю."],
+      zh: ["⚠️ 无回复：本地模型的上下文窗口太小，无法完成。请增大上下文长度或使用更大的模型。"],
+      "zh-hant": ["⚠️ 沒有回覆： 本機模型的上下文視窗太小，無法完成。請加大上下文大小或改用更大的模型。"],
+    },
+  },
+  "explainer.exit.pending_tool_result": {
+    text: {
+      af: ["⚠️ Geen antwoord: die beurt het gestop terwyl 'n gereedskapsresultaat nog hangende was en die model geen opvolgteks gelewer het nie. Stuur `continue` om dit te laat opsom."],
+      ar: ["⚠️ لا رد: توقّف الدور بينما كانت نتيجة أداة لا تزال قيد الانتظار، ولم ينتج النموذج أي نص لاحق. أرسل `continue` ليقوم بالتلخيص."],
+      de: ["⚠️ Keine Antwort: der Zug wurde beendet, während noch ein Tool-Ergebnis ausstand, und das Modell hat keinen Folgetext erzeugt. Senden Sie `continue`, damit es zusammenfasst."],
+      en: ["⚠️ No reply: the turn stopped while a tool result was still pending and the model produced no follow-up text. Send `continue` to let it summarize."],
+      es: ["⚠️ Sin respuesta: el turno se detuvo con un resultado de herramienta aún pendiente y el modelo no produjo texto de seguimiento. Envía `continue` para que lo resuma."],
+      fr: ["⚠️ Pas de réponse : le tour s'est arrêté alors qu'un résultat d'outil était encore en attente et le modèle n'a produit aucun texte de suite. Envoyez `continue` pour le laisser résumer."],
+      ga: ["⚠️ Gan freagra: stop an seal fad a bhí toradh uirlise fós ar feitheamh agus níor thug an tsamhail aon téacs leantach. Seol `continue` chun ligean dó achoimre a dhéanamh."],
+      hu: ["⚠️ Nincs válasz: a kör úgy állt le, hogy egy eszköz eredménye még függőben volt, és a modell nem írt hozzá folytatást. Küldj `continue` üzenetet, hogy összefoglalja."],
+      it: ["⚠️ Nessuna risposta: il turno si è fermato mentre il risultato di uno strumento era ancora in attesa e il modello non ha prodotto altro testo. Invia `continue` per farglielo riassumere."],
+      ja: ["⚠️ 応答なし: ツール結果が保留中のままターンが停止し、モデルは後続のテキストを生成しませんでした。`continue` を送信すると要約させることができます。"],
+      ko: ["⚠️ 응답 없음: 도구 결과가 아직 대기 중인 상태에서 턴이 멈췄고 모델이 후속 텍스트를 만들지 않았어요. `continue`를 보내면 요약해 드려요."],
+      pt: ["⚠️ Sem resposta: o turno foi encerrado enquanto um resultado de ferramenta ainda estava pendente e o modelo não produziu texto de continuação. Envie `continue` para que ele resuma."],
+      ru: ["⚠️ Нет ответа: ход остановлен, пока результат инструмента ещё ожидался, а модель не выдала продолжения. Отправьте `continue`, чтобы она подвела итог."],
+      tr: ["⚠️ Yanıt yok: tur, bir araç sonucu hâlâ beklenirken durdu ve model devam metni üretmedi. Özetlemesi için `continue` gönderin."],
+      uk: ["⚠️ Немає відповіді: хід зупинився, коли результат інструмента ще очікувався, а модель не створила подальшого тексту. Надішліть `continue`, щоб вона підсумувала."],
+      zh: ["⚠️ 无回复：本回合在工具结果仍待处理时停止，模型没有生成后续文本。发送 `continue` 让它进行总结。"],
+      "zh-hant": ["⚠️ 沒有回覆： 這一輪在工具結果仍待處理時停止，且模型沒有產生後續文字。傳送 `continue` 讓它做總結。"],
+    },
+  },
+  "explainer.exit.interrupted_during_api_call": {
+    text: {
+      af: ["⚠️ Geen antwoord: die versoek is middel in die oproep onderbreek voordat 'n antwoord ontvang is. Stuur `continue` om weer te probeer."],
+      ar: ["⚠️ لا رد: قُطع الطلب أثناء الاستدعاء قبل تلقّي رد. أرسل `continue` لإعادة المحاولة."],
+      de: ["⚠️ Keine Antwort: die Anfrage wurde mitten im Aufruf unterbrochen, bevor eine Antwort eintraf. Senden Sie `continue`, um es erneut zu versuchen."],
+      en: ["⚠️ No reply: the request was interrupted mid-call before a reply was received. Send `continue` to retry."],
+      es: ["⚠️ Sin respuesta: la solicitud se interrumpió a mitad de la llamada, antes de recibir una respuesta. Envía `continue` para reintentar."],
+      fr: ["⚠️ Pas de réponse : la requête a été interrompue en cours d'appel avant de recevoir une réponse. Envoyez `continue` pour réessayer."],
+      ga: ["⚠️ Gan freagra: cuireadh isteach ar an iarratas i lár glao roimh fhreagra a fháil. Seol `continue` chun triail eile a bhaint as."],
+      hu: ["⚠️ Nincs válasz: a kérés a hívás közepén, a válasz megérkezése előtt megszakadt. Küldj `continue` üzenetet az újrapróbáláshoz."],
+      it: ["⚠️ Nessuna risposta: la richiesta è stata interrotta a metà chiamata prima di ricevere una risposta. Invia `continue` per riprovare."],
+      ja: ["⚠️ 応答なし: 応答を受信する前に、リクエストが呼び出し中に中断されました。`continue` を送信して再試行してください。"],
+      ko: ["⚠️ 응답 없음: 응답을 받기 전에 요청이 호출 도중 중단됐어요. `continue`를 보내 다시 시도하세요."],
+      pt: ["⚠️ Sem resposta: a solicitação foi interrompida no meio da chamada, antes de uma resposta ser recebida. Envie `continue` para tentar novamente."],
+      ru: ["⚠️ Нет ответа: запрос был прерван во время вызова до получения ответа. Отправьте `continue`, чтобы повторить."],
+      tr: ["⚠️ Yanıt yok: istek, yanıt alınamadan çağrının ortasında kesildi. Yeniden denemek için `continue` gönderin."],
+      uk: ["⚠️ Немає відповіді: запит було перервано посеред виклику, перш ніж надійшла відповідь. Надішліть `continue`, щоб повторити."],
+      zh: ["⚠️ 无回复：请求在调用中途被中断，尚未收到回复。发送 `continue` 重试。"],
+      "zh-hant": ["⚠️ 沒有回覆： 請求在呼叫途中被中斷，尚未收到回覆。傳送 `continue` 重試。"],
+    },
+  },
+  "explainer.exit.max_iterations_reached": {
+    text: {
+      af: ["⚠️ Geen antwoord: die maksimum gereedskapsiterasie-limiet is bereik voor 'n finale antwoord. Stuur `continue` om voort te gaan, of verhoog `max_iterations`."],
+      ar: ["⚠️ لا رد: بلغ الحد الأقصى لتكرارات الأدوات قبل الوصول إلى إجابة نهائية. أرسل `continue` للمتابعة، أو ارفع قيمة `max_iterations`."],
+      de: ["⚠️ Keine Antwort: die maximale Anzahl an Tool-Iterationen wurde vor einer endgültigen Antwort erreicht. Senden Sie `continue`, um weiterzumachen, oder erhöhen Sie `max_iterations`."],
+      en: ["⚠️ No reply: the maximum tool-iteration limit was reached before a final answer. Send `continue` to keep going, or raise `max_iterations`."],
+      es: ["⚠️ Sin respuesta: se alcanzó el límite máximo de iteraciones de herramientas antes de una respuesta final. Envía `continue` para seguir, o aumenta `max_iterations`."],
+      fr: ["⚠️ Pas de réponse : la limite maximale d'itérations d'outils a été atteinte avant d'obtenir une réponse finale. Envoyez `continue` pour poursuivre, ou augmentez `max_iterations`."],
+      ga: ["⚠️ Gan freagra: sroicheadh uasteorainn atriallta na n-uirlisí roimh fhreagra deiridh. Seol `continue` chun leanúint ar aghaidh, nó ardaigh `max_iterations`."],
+      hu: ["⚠️ Nincs válasz: az eszköziterációk maximális száma még a végső válasz előtt elérve. Küldj `continue` üzenetet a folytatáshoz, vagy emeld meg a `max_iterations` értékét."],
+      it: ["⚠️ Nessuna risposta: è stato raggiunto il limite massimo di iterazioni degli strumenti prima di una risposta finale. Invia `continue` per proseguire, oppure aumenta `max_iterations`."],
+      ja: ["⚠️ 応答なし: 最終回答の前に、ツールイテレーションの上限に達しました。`continue` を送信して続行するか、`max_iterations` を引き上げてください。"],
+      ko: ["⚠️ 응답 없음: 최종 답변 전에 도구 반복 최대 한도에 도달했어요. `continue`를 보내 계속 진행하거나 `max_iterations`를 늘려 보세요."],
+      pt: ["⚠️ Sem resposta: o limite máximo de iterações de ferramenta foi atingido antes de uma resposta final. Envie `continue` para prosseguir ou aumente `max_iterations`."],
+      ru: ["⚠️ Нет ответа: достигнут лимит итераций инструментов до получения окончательного ответа. Отправьте `continue`, чтобы продолжить, или увеличьте `max_iterations`."],
+      tr: ["⚠️ Yanıt yok: nihai bir yanıt üretilmeden azami araç yineleme sınırına ulaşıldı. Devam etmek için `continue` gönderin veya `max_iterations` değerini yükseltin."],
+      uk: ["⚠️ Немає відповіді: досягнуто максимальну кількість ітерацій інструментів до отримання остаточної відповіді. Надішліть `continue`, щоб продовжити, або збільште `max_iterations`."],
+      zh: ["⚠️ 无回复：在得出最终答案之前已达到工具迭代次数上限。发送 `continue` 继续，或提高 `max_iterations`。"],
+      "zh-hant": ["⚠️ 沒有回覆： 在得出最終答案前已達到工具迭代次數上限。傳送 `continue` 繼續，或調高 `max_iterations`。"],
+    },
+  },
+  "explainer.exit.error_near_max_iterations": {
+    text: {
+      af: ["⚠️ Geen antwoord: 'n fout het naby die iterasielimiet voorgekom voor 'n finale antwoord. Kyk na die gereedskapsuitvoer hierbo en stuur dan `continue`."],
+      ar: ["⚠️ لا رد: حدث خطأ قرب حد التكرارات قبل الوصول إلى إجابة نهائية. راجع مخرجات الأداة أعلاه، ثم أرسل `continue`."],
+      de: ["⚠️ Keine Antwort: kurz vor dem Iterationslimit ist vor einer endgültigen Antwort ein Fehler aufgetreten. Prüfen Sie die Tool-Ausgabe oben und senden Sie dann `continue`."],
+      en: ["⚠️ No reply: an error occurred near the iteration limit before a final answer. Check the tool output above, then send `continue`."],
+      es: ["⚠️ Sin respuesta: ocurrió un error cerca del límite de iteraciones antes de una respuesta final. Revisa la salida de la herramienta arriba y luego envía `continue`."],
+      fr: ["⚠️ Pas de réponse : une erreur s'est produite près de la limite d'itérations avant d'obtenir une réponse finale. Vérifiez la sortie de l'outil ci-dessus, puis envoyez `continue`."],
+      ga: ["⚠️ Gan freagra: tharla earráid gar don teorainn atriallta roimh fhreagra deiridh. Seiceáil aschur na huirlise thuas, ansin seol `continue`."],
+      hu: ["⚠️ Nincs válasz: az iterációs limit közelében hiba történt, még a végső válasz előtt. Nézd meg a fenti eszközkimenetet, majd küldj `continue` üzenetet."],
+      it: ["⚠️ Nessuna risposta: si è verificato un errore vicino al limite di iterazioni prima di una risposta finale. Controlla l'output dello strumento qui sopra, poi invia `continue`."],
+      ja: ["⚠️ 応答なし: 最終回答の前、イテレーション上限の付近でエラーが発生しました。上のツール出力を確認してから、`continue` を送信してください。"],
+      ko: ["⚠️ 응답 없음: 최종 답변 전에 반복 한도 근처에서 오류가 발생했어요. 위의 도구 출력을 확인한 뒤 `continue`를 보내세요."],
+      pt: ["⚠️ Sem resposta: ocorreu um erro perto do limite de iterações, antes de uma resposta final. Verifique a saída da ferramenta acima e então envie `continue`."],
+      ru: ["⚠️ Нет ответа: возникла ошибка вблизи лимита итераций до получения окончательного ответа. Проверьте вывод инструмента выше, затем отправьте `continue`."],
+      tr: ["⚠️ Yanıt yok: nihai bir yanıt üretilmeden, yineleme sınırına yakın bir noktada hata oluştu. Yukarıdaki araç çıktısını kontrol edin, ardından `continue` gönderin."],
+      uk: ["⚠️ Немає відповіді: поблизу ліміту ітерацій сталася помилка до отримання остаточної відповіді. Перегляньте вивід інструмента вище, а потім надішліть `continue`."],
+      zh: ["⚠️ 无回复：在接近迭代上限时出错，尚未得出最终答案。请查看上方的工具输出，然后发送 `continue`。"],
+      "zh-hant": ["⚠️ 沒有回覆： 在接近迭代上限、尚未得出最終答案時發生錯誤。請檢查上方的工具輸出，然後傳送 `continue`。"],
+    },
+  },
+  "explainer.exit.repeated_outer_errors": {
+    text: {
+      af: ["⚠️ Geen antwoord: die beurt het met herhaalde foute bly misluk en is vroeg gestop in plaas van om eindeloos te herprobeer. Kyk na die foute hierbo en stuur dan `continue` om weer te probeer."],
+      ar: ["⚠️ لا رد: ظلّ الدور يفشل بأخطاء متكررة فأُوقف مبكرًا بدلًا من إعادة المحاولة إلى ما لا نهاية. راجع الأخطاء أعلاه، ثم أرسل `continue` لإعادة المحاولة."],
+      de: ["⚠️ Keine Antwort: der Zug schlug wiederholt mit denselben Fehlern fehl und wurde vorzeitig beendet, statt endlos zu wiederholen. Prüfen Sie die Fehler oben und senden Sie dann `continue`, um es erneut zu versuchen."],
+      en: ["⚠️ No reply: the turn kept failing with repeated errors and was stopped early instead of retrying forever. Check the errors above, then send `continue` to retry."],
+      es: ["⚠️ Sin respuesta: el turno siguió fallando con errores repetidos y se detuvo antes de tiempo en lugar de reintentar indefinidamente. Revisa los errores arriba y luego envía `continue` para reintentar."],
+      fr: ["⚠️ Pas de réponse : le tour échouait sans cesse avec des erreurs répétées et a été arrêté prématurément au lieu de réessayer indéfiniment. Vérifiez les erreurs ci-dessus, puis envoyez `continue` pour réessayer."],
+      ga: ["⚠️ Gan freagra: lean an seal ag teip le hearráidí arís agus arís eile agus stopadh é go luath in ionad atriail a dhéanamh go deo. Seiceáil na hearráidí thuas, ansin seol `continue` chun triail eile a bhaint as."],
+      hu: ["⚠️ Nincs válasz: a kör ismétlődő hibákkal folyton elakadt, ezért idő előtt leállt, hogy ne próbálkozzon a végtelenségig. Nézd meg a fenti hibákat, majd küldj `continue` üzenetet az újrapróbáláshoz."],
+      it: ["⚠️ Nessuna risposta: il turno ha continuato a fallire con errori ripetuti ed è stato fermato in anticipo invece di riprovare all'infinito. Controlla gli errori qui sopra, poi invia `continue` per riprovare."],
+      ja: ["⚠️ 応答なし: 繰り返しエラーでターンが失敗し続けたため、無限に再試行せずに早期停止しました。上のエラーを確認してから、`continue` を送信して再試行してください。"],
+      ko: ["⚠️ 응답 없음: 턴이 반복되는 오류로 계속 실패해서 무한히 재시도하지 않고 일찍 멈췄어요. 위의 오류를 확인한 뒤 `continue`를 보내 다시 시도하세요."],
+      pt: ["⚠️ Sem resposta: o turno continuou falhando com erros repetidos e foi encerrado antecipadamente em vez de tentar novamente para sempre. Verifique os erros acima e então envie `continue` para tentar de novo."],
+      ru: ["⚠️ Нет ответа: ход раз за разом завершался ошибками и был остановлен досрочно вместо бесконечных повторов. Проверьте ошибки выше, затем отправьте `continue`, чтобы повторить."],
+      tr: ["⚠️ Yanıt yok: tur tekrarlanan hatalarla sürekli başarısız olduğu için sonsuza dek yeniden denemek yerine erken durduruldu. Yukarıdaki hataları kontrol edin, ardından yeniden denemek için `continue` gönderin."],
+      uk: ["⚠️ Немає відповіді: хід раз за разом завершувався повторюваними помилками і був зупинений завчасно замість нескінченних повторів. Перегляньте помилки вище, а потім надішліть `continue`, щоб повторити."],
+      zh: ["⚠️ 无回复：本回合反复出错，已提前停止，不再无限重试。请查看上方的错误，然后发送 `continue` 重试。"],
+      "zh-hant": ["⚠️ 沒有回覆： 這一輪持續出現重複錯誤，已提前停止，不再無限重試。請檢查上方的錯誤，然後傳送 `continue` 重試。"],
+    },
+  },
+  "explainer.persistence.compression": {
+    text: {
+      af: ["⚠️ Geen antwoord: die beurt is gestop omdat 'n ander proses hierdie sessie besig was om saam te pers. Jou boodskap behoort reeds gestoor te wees — stuur dit asseblief weer nadat die kompressie voltooi is."],
+      ar: ["⚠️ لا رد: أُوقف الدور لأن عملية أخرى كانت تضغط هذه الجلسة. من المفترض أن رسالتك محفوظة بالفعل — يُرجى إرسالها مجددًا بعد انتهاء الضغط."],
+      de: ["⚠️ Keine Antwort: der Zug wurde beendet, weil ein anderer Prozess diese Sitzung gerade komprimiert hat. Ihre Nachricht sollte bereits gespeichert sein — bitte senden Sie sie erneut, sobald die Komprimierung abgeschlossen ist."],
+      en: ["⚠️ No reply: the turn was stopped because another process was compressing this session. Your message should already be saved — please send it again after compression completes."],
+      es: ["⚠️ Sin respuesta: el turno se detuvo porque otro proceso estaba comprimiendo esta sesión. Tu mensaje ya debería estar guardado — vuelve a enviarlo cuando termine la compresión."],
+      fr: ["⚠️ Pas de réponse : le tour a été arrêté car un autre processus compressait cette session. Votre message devrait déjà être enregistré — renvoyez-le une fois la compression terminée."],
+      ga: ["⚠️ Gan freagra: stopadh an seal mar go raibh próiseas eile ag dlúthú an tseisiúin seo. Ba cheart go mbeadh do theachtaireacht sábháilte cheana — seol í arís le do thoil tar éis an dlúthú a bheith críochnaithe."],
+      hu: ["⚠️ Nincs válasz: a kör leállt, mert egy másik folyamat éppen tömörítette ezt a munkamenetet. Az üzeneted valószínűleg már mentve van — kérlek, küldd el újra, amint a tömörítés befejeződött."],
+      it: ["⚠️ Nessuna risposta: il turno è stato fermato perché un altro processo stava comprimendo questa sessione. Il tuo messaggio dovrebbe essere già salvato — invialo di nuovo al termine della compressione."],
+      ja: ["⚠️ 応答なし: 別のプロセスがこのセッションを圧縮中だったため、ターンを停止しました。メッセージはすでに保存されているはずです — 圧縮が完了してからもう一度送信してください。"],
+      ko: ["⚠️ 응답 없음: 다른 프로세스가 이 세션을 압축하고 있어서 턴을 멈췄어요. 메시지는 이미 저장되어 있을 거예요 — 압축이 끝난 뒤 다시 보내 주세요."],
+      pt: ["⚠️ Sem resposta: o turno foi encerrado porque outro processo estava comprimindo esta sessão. Sua mensagem já deve estar salva — envie-a novamente quando a compressão terminar."],
+      ru: ["⚠️ Нет ответа: ход остановлен, потому что другой процесс сжимал этот сеанс. Ваше сообщение уже должно быть сохранено — отправьте его ещё раз после завершения сжатия."],
+      tr: ["⚠️ Yanıt yok: tur durduruldu çünkü başka bir süreç bu oturumu sıkıştırıyordu. Mesajınız zaten kaydedilmiş olmalı — sıkıştırma tamamlandıktan sonra lütfen yeniden gönderin."],
+      uk: ["⚠️ Немає відповіді: хід зупинено, бо інший процес стискав цей сеанс. Ваше повідомлення вже має бути збережене — надішліть його ще раз після завершення стиснення."],
+      zh: ["⚠️ 无回复：本回合已停止，因为另一个进程正在压缩此会话。你的消息应已保存——请在压缩完成后重新发送。"],
+      "zh-hant": ["⚠️ 沒有回覆： 這一輪已停止，因為另一個程序正在壓縮此工作階段。你的訊息應該已經儲存 — 請在壓縮完成後再傳送一次。"],
+    },
+  },
+  "explainer.persistence.compression_closed": {
+    text: {
+      af: ["⚠️ Geen antwoord: die beurt is gestop omdat hierdie sessie deur kontekskompressie geroteer is en sy lewendige voortsetting nie oorgeneem kon word nie. Die berging self is gesond — verfris die kliënt (of begin 'n nuwe beurt) sodat dit die nuwe sessie-ID oppik, en stuur dan jou boodskap weer."],
+      ar: ["⚠️ لا رد: أُوقف الدور لأن هذه الجلسة جرى تدويرها بضغط السياق ولم يُمكن اعتماد استمرارها الحيّ. التخزين نفسه سليم — حدّث العميل (أو ابدأ دورًا جديدًا) ليلتقط معرّف الجلسة الجديد، ثم أرسل رسالتك مجددًا."],
+      de: ["⚠️ Keine Antwort: der Zug wurde beendet, weil diese Sitzung durch Kontextkomprimierung rotiert wurde und ihre laufende Fortsetzung nicht übernommen werden konnte. Der Speicher selbst ist in Ordnung — laden Sie den Client neu (oder starten Sie einen neuen Zug), damit er die neue Sitzungs-ID übernimmt, und senden Sie Ihre Nachricht dann erneut."],
+      en: ["⚠️ No reply: the turn was stopped because this session was rotated by context compression and its live continuation could not be adopted. The storage itself is healthy — refresh the client (or start a new turn) so it picks up the new session id, then send your message again."],
+      es: ["⚠️ Sin respuesta: el turno se detuvo porque la compresión de contexto rotó esta sesión y no se pudo adoptar su continuación activa. El almacenamiento está en buen estado — actualiza el cliente (o inicia un nuevo turno) para que tome el nuevo id de sesión y vuelve a enviar tu mensaje."],
+      fr: ["⚠️ Pas de réponse : le tour a été arrêté car cette session a été renouvelée par la compression du contexte et sa continuation en cours n'a pas pu être reprise. Le stockage lui-même est sain — actualisez le client (ou démarrez un nouveau tour) pour qu'il récupère le nouvel identifiant de session, puis renvoyez votre message."],
+      ga: ["⚠️ Gan freagra: stopadh an seal mar gur rothlaíodh an seisiún seo trí dhlúthú comhthéacs agus níorbh fhéidir glacadh lena leanúint bheo. Tá an stóras féin sláintiúil — athnuaigh an cliant (nó tosaigh seal nua) ionas go nglacfaidh sé le ID an tseisiúin nua, ansin seol do theachtaireacht arís."],
+      hu: ["⚠️ Nincs válasz: a kör leállt, mert a kontextustömörítés lecserélte ezt a munkamenetet, és az élő folytatását nem lehetett átvenni. A tároló maga rendben van — frissítsd a klienst (vagy kezdj új kört), hogy felvegye az új munkamenet-azonosítót, majd küldd el újra az üzenetedet."],
+      it: ["⚠️ Nessuna risposta: il turno è stato fermato perché questa sessione è stata ruotata dalla compressione del contesto e la sua continuazione attiva non ha potuto essere adottata. Lo storage è integro — aggiorna il client (o avvia un nuovo turno) così da usare il nuovo id di sessione, poi invia di nuovo il messaggio."],
+      ja: ["⚠️ 応答なし: このセッションがコンテキスト圧縮によってローテーションされ、その継続セッションを引き継げなかったため、ターンを停止しました。ストレージ自体は正常です — クライアントを更新（または新しいターンを開始）して新しいセッション ID を反映させてから、メッセージをもう一度送信してください。"],
+      ko: ["⚠️ 응답 없음: 컨텍스트 압축으로 이 세션이 교체되었고 실시간 이어받기를 할 수 없어서 턴을 멈췄어요. 저장소 자체는 정상이에요 — 클라이언트를 새로 고치거나 새 턴을 시작해 새 세션 ID를 받은 뒤 메시지를 다시 보내 주세요."],
+      pt: ["⚠️ Sem resposta: o turno foi encerrado porque esta sessão foi rotacionada pela compressão de contexto e sua continuação ativa não pôde ser adotada. O armazenamento em si está íntegro — atualize o cliente (ou inicie um novo turno) para que ele use o novo id de sessão e então envie sua mensagem novamente."],
+      ru: ["⚠️ Нет ответа: ход остановлен, потому что этот сеанс был ротирован сжатием контекста, а его живое продолжение не удалось подхватить. Само хранилище в порядке — обновите клиент (или начните новый ход), чтобы он подхватил новый id сеанса, затем отправьте сообщение ещё раз."],
+      tr: ["⚠️ Yanıt yok: tur durduruldu çünkü bu oturum bağlam sıkıştırmasıyla döndürüldü ve canlı devamı devralınamadı. Depolamanın kendisi sağlam — yeni oturum kimliğini alması için istemciyi yenileyin (veya yeni bir tur başlatın), sonra mesajınızı yeniden gönderin."],
+      uk: ["⚠️ Немає відповіді: хід зупинено, бо цей сеанс було замінено новим через стиснення контексту, а його активне продовження не вдалося підхопити. Саме сховище справне — оновіть клієнт (або почніть новий хід), щоб він отримав новий ідентифікатор сеансу, і надішліть повідомлення ще раз."],
+      zh: ["⚠️ 无回复：本回合已停止，因为此会话已被上下文压缩轮换，且无法接管其实时后续会话。存储本身没有问题——请刷新客户端（或开始新回合）以获取新的会话 ID，然后重新发送你的消息。"],
+      "zh-hant": ["⚠️ 沒有回覆： 這一輪已停止，因為此工作階段已因上下文壓縮而輪替，且無法接手其進行中的後續工作階段。儲存空間本身正常 — 請重新整理客戶端（或開始新的一輪），讓它取得新的工作階段 ID，然後再傳送一次訊息。"],
+    },
+  },
+  "explainer.persistence.turn_lease": {
+    text: {
+      af: ["⚠️ Geen antwoord: die beurt is gestop omdat 'n ander Hermes-proses hierdie sessie oorgeneem het. Jou antwoord is nie gestoor nie — wag totdat die ander proses klaar is, en stuur dan jou boodskap weer."],
+      ar: ["⚠️ لا رد: أُوقف الدور لأن عملية Hermes أخرى استولت على هذه الجلسة. لم يُحفظ ردّك — انتظر انتهاء العملية الأخرى، ثم أرسل رسالتك مجددًا."],
+      de: ["⚠️ Keine Antwort: der Zug wurde beendet, weil ein anderer Hermes-Prozess diese Sitzung übernommen hat. Ihre Antwort wurde nicht gespeichert — warten Sie, bis der andere Prozess fertig ist, und senden Sie Ihre Nachricht dann erneut."],
+      en: ["⚠️ No reply: the turn was stopped because another Hermes process took over this session. Your reply was not saved — wait for the other process to finish, then send your message again."],
+      es: ["⚠️ Sin respuesta: el turno se detuvo porque otro proceso de Hermes tomó el control de esta sesión. Tu respuesta no se guardó — espera a que el otro proceso termine y vuelve a enviar tu mensaje."],
+      fr: ["⚠️ Pas de réponse : le tour a été arrêté car un autre processus Hermes a pris le contrôle de cette session. Votre réponse n'a pas été enregistrée — attendez que l'autre processus termine, puis renvoyez votre message."],
+      ga: ["⚠️ Gan freagra: stopadh an seal mar gur ghlac próiseas Hermes eile seilbh ar an seisiún seo. Níor sábháladh do fhreagra — fan go gcríochnóidh an próiseas eile, ansin seol do theachtaireacht arís."],
+      hu: ["⚠️ Nincs válasz: a kör leállt, mert egy másik Hermes-folyamat átvette ezt a munkamenetet. A válaszod nem lett mentve — várd meg, amíg a másik folyamat befejezi, majd küldd el újra az üzenetedet."],
+      it: ["⚠️ Nessuna risposta: il turno è stato fermato perché un altro processo Hermes ha preso il controllo di questa sessione. La tua risposta non è stata salvata — attendi che l'altro processo finisca, poi invia di nuovo il messaggio."],
+      ja: ["⚠️ 応答なし: 別の Hermes プロセスがこのセッションを引き継いだため、ターンを停止しました。返信は保存されていません — もう一方のプロセスが終了するのを待ってから、メッセージをもう一度送信してください。"],
+      ko: ["⚠️ 응답 없음: 다른 Hermes 프로세스가 이 세션을 넘겨받아서 턴을 멈췄어요. 답변은 저장되지 않았어요 — 다른 프로세스가 끝나길 기다린 뒤 메시지를 다시 보내 주세요."],
+      pt: ["⚠️ Sem resposta: o turno foi encerrado porque outro processo do Hermes assumiu esta sessão. Sua resposta não foi salva — aguarde o outro processo terminar e então envie sua mensagem novamente."],
+      ru: ["⚠️ Нет ответа: ход остановлен, потому что другой процесс Hermes перехватил этот сеанс. Ваш ответ не был сохранён — дождитесь завершения другого процесса, затем отправьте сообщение ещё раз."],
+      tr: ["⚠️ Yanıt yok: tur durduruldu çünkü başka bir Hermes süreci bu oturumu devraldı. Yanıtınız kaydedilmedi — diğer sürecin bitmesini bekleyin, sonra mesajınızı yeniden gönderin."],
+      uk: ["⚠️ Немає відповіді: хід зупинено, бо інший процес Hermes перебрав цей сеанс. Вашу відповідь не збережено — дочекайтеся, поки інший процес завершить роботу, і надішліть повідомлення ще раз."],
+      zh: ["⚠️ 无回复：本回合已停止，因为另一个 Hermes 进程接管了此会话。你的回复未保存——请等待另一个进程完成后重新发送。"],
+      "zh-hant": ["⚠️ 沒有回覆： 這一輪已停止，因為另一個 Hermes 程序接管了此工作階段。你的回覆未儲存 — 請等另一個程序完成後再傳送一次訊息。"],
+    },
+  },
+  "explainer.persistence.session_row_missing": {
+    text: {
+      af: ["⚠️ Geen antwoord: hierdie sessie is uit die berging verwyder terwyl die klets nog oop was, en Hermes kon dit nie herskep nie, so hierdie boodskap is nie gestoor nie. Stuur jou boodskap weer; as dit bly misluk, voer `hermes {profile_arg}doctor` uit."],
+      ar: ["⚠️ لا رد: حُذفت هذه الجلسة من التخزين بينما كانت المحادثة لا تزال مفتوحة، ولم يستطع Hermes إعادة إنشائها، فلم تُحفظ هذه الرسالة. أرسل رسالتك مجددًا؛ وإن استمر الفشل، شغّل `hermes {profile_arg}doctor`."],
+      de: ["⚠️ Keine Antwort: diese Sitzung wurde aus dem Speicher gelöscht, während der Chat noch geöffnet war, und Hermes konnte sie nicht neu anlegen, daher wurde diese Nachricht nicht gespeichert. Senden Sie Ihre Nachricht erneut; falls es weiterhin fehlschlägt, führen Sie `hermes {profile_arg}doctor` aus."],
+      en: ["⚠️ No reply: this session was deleted from storage while the chat was still open, and Hermes could not recreate it, so this message was not saved. Send your message again; if it keeps failing, run `hermes {profile_arg}doctor`."],
+      es: ["⚠️ Sin respuesta: esta sesión se eliminó del almacenamiento mientras el chat seguía abierto y Hermes no pudo recrearla, así que este mensaje no se guardó. Vuelve a enviarlo; si sigue fallando, ejecuta `hermes {profile_arg}doctor`."],
+      fr: ["⚠️ Pas de réponse : cette session a été supprimée du stockage alors que la discussion était encore ouverte, et Hermes n'a pas pu la recréer ; ce message n'a donc pas été enregistré. Renvoyez votre message ; si l'échec persiste, lancez `hermes {profile_arg}doctor`."],
+      ga: ["⚠️ Gan freagra: scriosadh an seisiún seo ón stóras fad a bhí an comhrá fós ar oscailt, agus níorbh fhéidir le Hermes é a athchruthú, mar sin níor sábháladh an teachtaireacht seo. Seol do theachtaireacht arís; má leanann sé ag teip, rith `hermes {profile_arg}doctor`."],
+      hu: ["⚠️ Nincs válasz: ezt a munkamenetet a tárolóból törölték, miközben a csevegés még nyitva volt, és a Hermes nem tudta újra létrehozni, így ez az üzenet nem lett mentve. Küldd el újra az üzenetedet; ha továbbra sem sikerül, futtasd a `hermes {profile_arg}doctor` parancsot."],
+      it: ["⚠️ Nessuna risposta: questa sessione è stata eliminata dallo storage mentre la chat era ancora aperta e Hermes non è riuscito a ricrearla, quindi questo messaggio non è stato salvato. Invia di nuovo il messaggio; se continua a fallire, esegui `hermes {profile_arg}doctor`."],
+      ja: ["⚠️ 応答なし: チャットを開いている間にこのセッションがストレージから削除され、Hermes が再作成できなかったため、このメッセージは保存されていません。メッセージをもう一度送信してください。失敗が続く場合は `hermes {profile_arg}doctor` を実行してください。"],
+      ko: ["⚠️ 응답 없음: 채팅이 열려 있는 동안 이 세션이 저장소에서 삭제되었고 Hermes가 다시 만들 수 없어서 이 메시지는 저장되지 않았어요. 메시지를 다시 보내 주세요. 계속 실패하면 `hermes {profile_arg}doctor`를 실행하세요."],
+      pt: ["⚠️ Sem resposta: esta sessão foi excluída do armazenamento enquanto o chat ainda estava aberto, e o Hermes não conseguiu recriá-la, então esta mensagem não foi salva. Envie sua mensagem novamente; se continuar falhando, execute `hermes {profile_arg}doctor`."],
+      ru: ["⚠️ Нет ответа: этот сеанс был удалён из хранилища, пока чат был ещё открыт, и Hermes не смог его пересоздать, поэтому это сообщение не сохранено. Отправьте сообщение ещё раз; если ошибка повторяется, запустите `hermes {profile_arg}doctor`."],
+      tr: ["⚠️ Yanıt yok: bu oturum sohbet hâlâ açıkken depolamadan silindi ve Hermes onu yeniden oluşturamadı; bu nedenle bu mesaj kaydedilmedi. Mesajınızı yeniden gönderin; sorun sürerse `hermes {profile_arg}doctor` çalıştırın."],
+      uk: ["⚠️ Немає відповіді: цей сеанс було видалено зі сховища, поки чат ще був відкритий, і Hermes не зміг відтворити його, тому це повідомлення не збережено. Надішліть повідомлення ще раз; якщо помилка повторюється, виконайте `hermes {profile_arg}doctor`."],
+      zh: ["⚠️ 无回复：此会话在聊天仍打开时被从存储中删除，且 Hermes 无法重新创建它，因此这条消息未保存。请重新发送；如果持续失败，请运行 `hermes {profile_arg}doctor`。"],
+      "zh-hant": ["⚠️ 沒有回覆： 此工作階段在聊天仍開啟時已從儲存空間中刪除，且 Hermes 無法重新建立它，因此這則訊息未儲存。請再傳送一次訊息；若持續失敗，請執行 `hermes {profile_arg}doctor`。"],
+    },
+  },
+  "explainer.persistence.locked": {
+    text: {
+      af: ["⚠️ Geen antwoord: die beurt is gestop omdat die sessieberging besig was ('n ander Hermes-proses het na die toestand-databasis geskryf). Jou boodskap behoort reeds gestoor te wees — stuur dit asseblief oor 'n oomblik weer."],
+      ar: ["⚠️ لا رد: أُوقف الدور لأن تخزين الجلسة كان مشغولًا (عملية Hermes أخرى كانت تكتب في قاعدة بيانات الحالة). من المفترض أن رسالتك محفوظة بالفعل — يُرجى إرسالها مجددًا بعد لحظات."],
+      de: ["⚠️ Keine Antwort: der Zug wurde beendet, weil der Sitzungsspeicher belegt war (ein anderer Hermes-Prozess hat in die Zustandsdatenbank geschrieben). Ihre Nachricht sollte bereits gespeichert sein — bitte senden Sie sie gleich noch einmal."],
+      en: ["⚠️ No reply: the turn was stopped because session storage was busy (another Hermes process was writing to the state database). Your message should already be saved — please send it again in a moment."],
+      es: ["⚠️ Sin respuesta: el turno se detuvo porque el almacenamiento de sesiones estaba ocupado (otro proceso de Hermes estaba escribiendo en la base de datos de estado). Tu mensaje ya debería estar guardado — vuelve a enviarlo en un momento."],
+      fr: ["⚠️ Pas de réponse : le tour a été arrêté car le stockage de session était occupé (un autre processus Hermes écrivait dans la base d'état). Votre message devrait déjà être enregistré — renvoyez-le dans un instant."],
+      ga: ["⚠️ Gan freagra: stopadh an seal mar go raibh stóras an tseisiúin gnóthach (bhí próiseas Hermes eile ag scríobh chuig an mbunachar sonraí staide). Ba cheart go mbeadh do theachtaireacht sábháilte cheana — seol í arís i gceann nóiméid le do thoil."],
+      hu: ["⚠️ Nincs válasz: a kör leállt, mert a munkamenet-tároló foglalt volt (egy másik Hermes-folyamat írt az állapot-adatbázisba). Az üzeneted valószínűleg már mentve van — kérlek, küldd el újra egy pillanat múlva."],
+      it: ["⚠️ Nessuna risposta: il turno è stato fermato perché lo storage della sessione era occupato (un altro processo Hermes stava scrivendo nel database di stato). Il tuo messaggio dovrebbe essere già salvato — invialo di nuovo tra un momento."],
+      ja: ["⚠️ 応答なし: セッションストレージが使用中だったため（別の Hermes プロセスが状態データベースに書き込み中）、ターンを停止しました。メッセージはすでに保存されているはずです — 少し待ってからもう一度送信してください。"],
+      ko: ["⚠️ 응답 없음: 세션 저장소가 사용 중이어서(다른 Hermes 프로세스가 상태 데이터베이스에 쓰고 있었어요) 턴을 멈췄어요. 메시지는 이미 저장되어 있을 거예요 — 잠시 후 다시 보내 주세요."],
+      pt: ["⚠️ Sem resposta: o turno foi encerrado porque o armazenamento de sessões estava ocupado (outro processo do Hermes estava gravando no banco de dados de estado). Sua mensagem já deve estar salva — envie-a novamente em instantes."],
+      ru: ["⚠️ Нет ответа: ход остановлен, потому что хранилище сеансов было занято (другой процесс Hermes записывал в базу состояния). Ваше сообщение уже должно быть сохранено — отправьте его ещё раз чуть позже."],
+      tr: ["⚠️ Yanıt yok: tur durduruldu çünkü oturum depolaması meşguldü (başka bir Hermes süreci durum veritabanına yazıyordu). Mesajınız zaten kaydedilmiş olmalı — lütfen birazdan yeniden gönderin."],
+      uk: ["⚠️ Немає відповіді: хід зупинено, бо сховище сеансів було зайняте (інший процес Hermes записував у базу даних стану). Ваше повідомлення вже має бути збережене — надішліть його ще раз за хвилину."],
+      zh: ["⚠️ 无回复：本回合已停止，因为会话存储正忙（另一个 Hermes 进程正在写入状态数据库）。你的消息应已保存——请稍后重新发送。"],
+      "zh-hant": ["⚠️ 沒有回覆： 這一輪已停止，因為工作階段儲存空間忙碌中（另一個 Hermes 程序正在寫入狀態資料庫）。你的訊息應該已經儲存 — 請稍後再傳送一次。"],
+    },
+  },
+  "explainer.persistence.replaced": {
+    text: {
+      af: ["⚠️ Geen antwoord: die sessie-databasislêer is vervang terwyl Hermes geloop het, so hierdie boodskap is nie gestoor nie ('n kopie word in {home}/sessions/ bewaar). Stop Hermes (`hermes {profile_arg}gateway stop`), voer `hermes {profile_arg}doctor` uit — nie `hermes {profile_arg}doctor --fix` nie, wat die verkeerde lêer in plek sou herstel — begin dit dan weer en stuur jou boodskap nog 'n keer. Gevorderde herstelstappe is in die log."],
+      ar: ["⚠️ لا رد: استُبدل ملف قاعدة بيانات الجلسات أثناء تشغيل Hermes، فلم تُحفظ هذه الرسالة (تُحتفظ نسخة منها في {home}/sessions/). أوقف Hermes (`hermes {profile_arg}gateway stop`)، وشغّل `hermes {profile_arg}doctor` — وليس `hermes {profile_arg}doctor --fix`، لأنه سيُصلح الملف الخطأ في مكانه — ثم شغّله من جديد وأرسل رسالتك مرة أخرى. خطوات الاسترداد المتقدمة موجودة في السجل."],
+      de: ["⚠️ Keine Antwort: die Sitzungsdatenbank-Datei wurde ersetzt, während Hermes lief, daher wurde diese Nachricht nicht gespeichert (eine Kopie liegt unter {home}/sessions/). Stoppen Sie Hermes (`hermes {profile_arg}gateway stop`), führen Sie `hermes {profile_arg}doctor` aus — nicht `hermes {profile_arg}doctor --fix`, das würde die falsche Datei an Ort und Stelle reparieren —, starten Sie es dann neu und senden Sie Ihre Nachricht noch einmal. Erweiterte Wiederherstellungsschritte stehen im Log."],
+      en: ["⚠️ No reply: the session database file was replaced while Hermes was running, so this message was not saved (a copy is kept in {home}/sessions/). Stop Hermes (`hermes {profile_arg}gateway stop`), run `hermes {profile_arg}doctor` — not `hermes {profile_arg}doctor --fix`, which would repair the wrong file in place — then start it again and send your message once more. Advanced recovery steps are in the log."],
+      es: ["⚠️ Sin respuesta: el archivo de la base de datos de sesiones fue reemplazado mientras Hermes se ejecutaba, así que este mensaje no se guardó (se conserva una copia en {home}/sessions/). Detén Hermes (`hermes {profile_arg}gateway stop`), ejecuta `hermes {profile_arg}doctor` — no `hermes {profile_arg}doctor --fix`, que repararía el archivo equivocado en su lugar —, luego inícialo de nuevo y vuelve a enviar tu mensaje. Los pasos avanzados de recuperación están en el log."],
+      fr: ["⚠️ Pas de réponse : le fichier de base de données des sessions a été remplacé pendant que Hermes tournait, ce message n'a donc pas été enregistré (une copie est conservée dans {home}/sessions/). Arrêtez Hermes (`hermes {profile_arg}gateway stop`), lancez `hermes {profile_arg}doctor` — et non `hermes {profile_arg}doctor --fix`, qui réparerait le mauvais fichier sur place — puis redémarrez-le et renvoyez votre message. Les étapes de récupération avancées figurent dans le journal."],
+      ga: ["⚠️ Gan freagra: cuireadh comhad eile in ionad chomhad bhunachar sonraí na seisiún fad a bhí Hermes ag rith, mar sin níor sábháladh an teachtaireacht seo (coinnítear cóip in {home}/sessions/). Stop Hermes (`hermes {profile_arg}gateway stop`), rith `hermes {profile_arg}doctor` — ní `hermes {profile_arg}doctor --fix`, a dheiseodh an comhad mícheart san áit — ansin tosaigh é arís agus seol do theachtaireacht arís. Tá céimeanna athshlánaithe ardleibhéil sa loga."],
+      hu: ["⚠️ Nincs válasz: a munkamenet-adatbázis fájlját lecserélték, miközben a Hermes futott, így ez az üzenet nem lett mentve (egy másolat itt található: {home}/sessions/). Állítsd le a Hermest (`hermes {profile_arg}gateway stop`), futtasd a `hermes {profile_arg}doctor` parancsot — de NE a `hermes {profile_arg}doctor --fix` parancsot, mert az a rossz fájlt javítaná helyben —, majd indítsd újra, és küldd el még egyszer az üzenetedet. A haladó helyreállítási lépéseket a napló tartalmazza."],
+      it: ["⚠️ Nessuna risposta: il file del database delle sessioni è stato sostituito mentre Hermes era in esecuzione, quindi questo messaggio non è stato salvato (una copia è conservata in {home}/sessions/). Ferma Hermes (`hermes {profile_arg}gateway stop`), esegui `hermes {profile_arg}doctor` — non `hermes {profile_arg}doctor --fix`, che riparerebbe il file sbagliato sul posto — poi riavvialo e invia di nuovo il messaggio. I passaggi di recupero avanzati sono nel log."],
+      ja: ["⚠️ 応答なし: Hermes の実行中にセッションデータベースファイルが置き換えられたため、このメッセージは保存されていません（コピーは {home}/sessions/ に保持されています）。Hermes を停止（`hermes {profile_arg}gateway stop`）し、`hermes {profile_arg}doctor` を実行してください — `hermes {profile_arg}doctor --fix` は誤ったファイルをその場で修復してしまうため使わないでください — その後 Hermes を再起動し、メッセージをもう一度送信してください。高度な復旧手順はログに記載されています。"],
+      ko: ["⚠️ 응답 없음: Hermes가 실행되는 동안 세션 데이터베이스 파일이 교체되어 이 메시지는 저장되지 않았어요 (복사본은 {home}/sessions/에 보관돼요). Hermes를 중지하고(`hermes {profile_arg}gateway stop`), `hermes {profile_arg}doctor`를 실행한 뒤 — `hermes {profile_arg}doctor --fix`는 잘못된 파일을 그 자리에서 수리하니 사용하지 마세요 — 다시 시작하고 메시지를 한 번 더 보내 주세요. 고급 복구 절차는 로그에 있어요."],
+      pt: ["⚠️ Sem resposta: o arquivo do banco de dados de sessões foi substituído enquanto o Hermes estava em execução, então esta mensagem não foi salva (uma cópia fica guardada em {home}/sessions/). Pare o Hermes (`hermes {profile_arg}gateway stop`), execute `hermes {profile_arg}doctor` — não `hermes {profile_arg}doctor --fix`, que repararia o arquivo errado no lugar — depois inicie-o de novo e envie sua mensagem mais uma vez. Os passos avançados de recuperação estão no log."],
+      ru: ["⚠️ Нет ответа: файл базы данных сеансов был заменён во время работы Hermes, поэтому это сообщение не сохранено (копия хранится в {home}/sessions/). Остановите Hermes (`hermes {profile_arg}gateway stop`), запустите `hermes {profile_arg}doctor` — не `hermes {profile_arg}doctor --fix`, который починил бы не тот файл на месте, — затем запустите снова и отправьте сообщение ещё раз. Подробные шаги восстановления есть в логе."],
+      tr: ["⚠️ Yanıt yok: oturum veritabanı dosyası Hermes çalışırken değiştirildi; bu nedenle bu mesaj kaydedilmedi (bir kopyası {home}/sessions/ altında tutuluyor). Hermes'i durdurun (`hermes {profile_arg}gateway stop`), `hermes {profile_arg}doctor` çalıştırın — `hermes {profile_arg}doctor --fix` DEĞİL; o, yanlış dosyayı yerinde onarır — sonra yeniden başlatıp mesajınızı bir kez daha gönderin. İleri düzey kurtarma adımları günlükte."],
+      uk: ["⚠️ Немає відповіді: файл бази даних сеансів було замінено під час роботи Hermes, тому це повідомлення не збережено (копія зберігається в {home}/sessions/). Зупиніть Hermes (`hermes {profile_arg}gateway stop`), виконайте `hermes {profile_arg}doctor` — не `hermes {profile_arg}doctor --fix`, який виправив би на місці не той файл — потім запустіть його знову й надішліть повідомлення ще раз. Додаткові кроки відновлення є в журналі."],
+      zh: ["⚠️ 无回复：会话数据库文件在 Hermes 运行期间被替换，因此这条消息未保存（副本保留在 {home}/sessions/ 中）。请停止 Hermes（`hermes {profile_arg}gateway stop`），运行 `hermes {profile_arg}doctor`——不要运行 `hermes {profile_arg}doctor --fix`，那会就地修复错误的文件——然后重新启动并再次发送你的消息。高级恢复步骤见日志。"],
+      "zh-hant": ["⚠️ 沒有回覆： 工作階段資料庫檔案在 Hermes 執行期間被替換，因此這則訊息未儲存（副本保存在 {home}/sessions/）。請停止 Hermes（`hermes {profile_arg}gateway stop`），執行 `hermes {profile_arg}doctor` — 不要執行 `hermes {profile_arg}doctor --fix`，那會就地修復錯誤的檔案 — 然後重新啟動並再傳送一次訊息。進階復原步驟請見日誌。"],
+    },
+  },
+  "explainer.persistence.deleted_wal": {
+    text: {
+      af: ["⚠️ Geen antwoord: 'n ander Hermes-proses hou steeds 'n ou kopie van die sessie-databasis se write-ahead log vas, so Hermes het opgehou skryf om die lêer veilig te hou en hierdie boodskap is nie gestoor nie ('n kopie word in {home}/sessions/ bewaar). Niks is verlore nie. Sluit elke Hermes-proses op hierdie profiel af (Desktop-toep, `hermes {profile_arg}gateway stop`, dashboard, cron), voer `hermes {profile_arg}doctor` uit — dit noem enige proses wat die log nog vashou — begin Hermes dan weer en stuur jou boodskap nog 'n keer. Voer nie `doctor --fix` uit en vee geen state.db-lêers uit terwyl hulle loop nie. Gids: {recovery_docs}"],
+      ar: ["⚠️ لا رد: لا تزال عملية Hermes أخرى تحتفظ بنسخة قديمة من سجل الكتابة المسبقة لقاعدة بيانات الجلسات، فتوقّف Hermes عن الكتابة حفاظًا على سلامة الملف ولم تُحفظ هذه الرسالة (تُحتفظ نسخة منها في {home}/sessions/). لم يُفقد شيء. أنهِ كل عمليات Hermes على هذا الملف التعريفي (تطبيق سطح المكتب، `hermes {profile_arg}gateway stop`، لوحة التحكم، cron)، وشغّل `hermes {profile_arg}doctor` — فهو يسمّي أي عملية لا تزال تحتفظ بالسجل — ثم شغّل Hermes من جديد وأرسل رسالتك مرة أخرى. لا تشغّل `doctor --fix` ولا تحذف أي ملفات state.db أثناء تشغيلها. الدليل: {recovery_docs}"],
+      de: ["⚠️ Keine Antwort: ein anderer Hermes-Prozess hält noch eine alte Kopie des Write-Ahead-Logs der Sitzungsdatenbank, daher hat Hermes das Schreiben eingestellt, um die Datei zu schützen, und diese Nachricht wurde nicht gespeichert (eine Kopie liegt unter {home}/sessions/). Nichts ist verloren. Beenden Sie jeden Hermes-Prozess dieses Profils (Desktop-App, `hermes {profile_arg}gateway stop`, Dashboard, Cron), führen Sie `hermes {profile_arg}doctor` aus — es nennt jeden Prozess, der das Log noch hält —, starten Sie Hermes dann neu und senden Sie Ihre Nachricht noch einmal. Führen Sie nicht `doctor --fix` aus und löschen Sie keine state.db-Dateien, während sie laufen. Anleitung: {recovery_docs}"],
+      en: ["⚠️ No reply: another Hermes process still holds an old copy of the session database's write-ahead log, so Hermes stopped writing to keep the file safe and this message was not saved (a copy is kept in {home}/sessions/). Nothing is lost. Quit every Hermes process on this profile (Desktop app, `hermes {profile_arg}gateway stop`, dashboard, cron), run `hermes {profile_arg}doctor` — it names any process still holding the log — then start Hermes again and send your message once more. Do not run `doctor --fix` or delete any state.db files while they run. Guide: {recovery_docs}"],
+      es: ["⚠️ Sin respuesta: otro proceso de Hermes aún conserva una copia antigua del write-ahead log de la base de datos de sesiones, así que Hermes dejó de escribir para proteger el archivo y este mensaje no se guardó (se conserva una copia en {home}/sessions/). No se perdió nada. Cierra todos los procesos de Hermes de este perfil (app de escritorio, `hermes {profile_arg}gateway stop`, dashboard, cron), ejecuta `hermes {profile_arg}doctor` — indica qué proceso sigue reteniendo el log —, luego inicia Hermes de nuevo y vuelve a enviar tu mensaje. No ejecutes `doctor --fix` ni elimines archivos state.db mientras estén en ejecución. Guía: {recovery_docs}"],
+      fr: ["⚠️ Pas de réponse : un autre processus Hermes détient encore une ancienne copie du journal d'écriture anticipée (WAL) de la base de données des sessions ; Hermes a donc cessé d'écrire pour préserver le fichier et ce message n'a pas été enregistré (une copie est conservée dans {home}/sessions/). Rien n'est perdu. Quittez tous les processus Hermes de ce profil (application Desktop, `hermes {profile_arg}gateway stop`, tableau de bord, cron), lancez `hermes {profile_arg}doctor` — il indique tout processus qui détient encore le journal — puis redémarrez Hermes et renvoyez votre message. Ne lancez pas `doctor --fix` et ne supprimez aucun fichier state.db tant qu'ils tournent. Guide : {recovery_docs}"],
+      ga: ["⚠️ Gan freagra: tá seanchóip de loga réamhscríofa an bhunachair sonraí seisiún fós i seilbh próisis Hermes eile, mar sin stop Hermes ag scríobh chun an comhad a choinneáil slán agus níor sábháladh an teachtaireacht seo (coinnítear cóip in {home}/sessions/). Níl aon rud caillte. Scoir gach próiseas Hermes ar an bpróifíl seo (aip Desktop, `hermes {profile_arg}gateway stop`, deais, cron), rith `hermes {profile_arg}doctor` — ainmníonn sé aon phróiseas a bhfuil an loga fós ina sheilbh — ansin tosaigh Hermes arís agus seol do theachtaireacht arís. Ná rith `doctor --fix` agus ná scrios aon chomhad state.db fad a bhíonn siad ag rith. Treoir: {recovery_docs}"],
+      hu: ["⚠️ Nincs válasz: egy másik Hermes-folyamat még a munkamenet-adatbázis írásnaplójának (WAL) egy régi példányát tartja fogva, ezért a Hermes a fájl védelmében leállította az írást, és ez az üzenet nem lett mentve (egy másolat itt található: {home}/sessions/). Semmi nem veszett el. Lépj ki minden Hermes-folyamatból ezen a profilon (Desktop app, `hermes {profile_arg}gateway stop`, dashboard, cron), futtasd a `hermes {profile_arg}doctor` parancsot — ez megnevezi a naplót még fogva tartó folyamatokat —, majd indítsd újra a Hermest, és küldd el még egyszer az üzenetedet. Amíg futnak, ne futtasd a `doctor --fix` parancsot, és ne törölj state.db fájlokat. Útmutató: {recovery_docs}"],
+      it: ["⚠️ Nessuna risposta: un altro processo Hermes tiene ancora una vecchia copia del write-ahead log del database delle sessioni, quindi Hermes ha smesso di scrivere per proteggere il file e questo messaggio non è stato salvato (una copia è conservata in {home}/sessions/). Non è andato perso nulla. Chiudi ogni processo Hermes su questo profilo (app Desktop, `hermes {profile_arg}gateway stop`, dashboard, cron), esegui `hermes {profile_arg}doctor` — indica quale processo tiene ancora il log — poi riavvia Hermes e invia di nuovo il messaggio. Non eseguire `doctor --fix` né eliminare file state.db mentre sono in esecuzione. Guida: {recovery_docs}"],
+      ja: ["⚠️ 応答なし: 別の Hermes プロセスがセッションデータベースの write-ahead log の古いコピーをまだ保持しているため、ファイルを保護するために Hermes は書き込みを停止し、このメッセージは保存されていません（コピーは {home}/sessions/ に保持されています）。データは失われていません。このプロファイルのすべての Hermes プロセス（Desktop アプリ、`hermes {profile_arg}gateway stop`、ダッシュボード、cron）を終了し、`hermes {profile_arg}doctor` を実行してください — ログを保持しているプロセスが表示されます — その後 Hermes を再起動し、メッセージをもう一度送信してください。プロセスの実行中に `doctor --fix` を実行したり state.db ファイルを削除したりしないでください。ガイド: {recovery_docs}"],
+      ko: ["⚠️ 응답 없음: 다른 Hermes 프로세스가 세션 데이터베이스의 미리 쓰기 로그(WAL) 이전 복사본을 아직 잡고 있어서, 파일을 안전하게 지키기 위해 Hermes가 쓰기를 멈췄고 이 메시지는 저장되지 않았어요 (복사본은 {home}/sessions/에 보관돼요). 잃어버린 것은 없어요. 이 프로필의 모든 Hermes 프로세스(Desktop 앱, `hermes {profile_arg}gateway stop`, 대시보드, 크론)를 종료하고 `hermes {profile_arg}doctor`를 실행하세요 — 로그를 아직 잡고 있는 프로세스를 알려 줘요 — 그런 다음 Hermes를 다시 시작하고 메시지를 한 번 더 보내 주세요. 프로세스가 실행 중인 동안에는 `doctor --fix`를 실행하거나 state.db 파일을 삭제하지 마세요. 가이드: {recovery_docs}"],
+      pt: ["⚠️ Sem resposta: outro processo do Hermes ainda mantém uma cópia antiga do write-ahead log do banco de dados de sessões, então o Hermes parou de gravar para manter o arquivo seguro e esta mensagem não foi salva (uma cópia fica guardada em {home}/sessions/). Nada foi perdido. Encerre todos os processos do Hermes neste perfil (app Desktop, `hermes {profile_arg}gateway stop`, painel, cron), execute `hermes {profile_arg}doctor` — ele indica qualquer processo que ainda esteja segurando o log — depois inicie o Hermes de novo e envie sua mensagem mais uma vez. Não execute `doctor --fix` nem exclua arquivos state.db enquanto eles estiverem em execução. Guia: {recovery_docs}"],
+      ru: ["⚠️ Нет ответа: другой процесс Hermes всё ещё держит старую копию журнала упреждающей записи базы сеансов, поэтому Hermes прекратил запись ради сохранности файла, и это сообщение не сохранено (копия хранится в {home}/sessions/). Ничего не потеряно. Закройте все процессы Hermes этого профиля (приложение Desktop, `hermes {profile_arg}gateway stop`, панель управления, cron), запустите `hermes {profile_arg}doctor` — он назовёт процесс, который ещё держит журнал, — затем запустите Hermes снова и отправьте сообщение ещё раз. Не запускайте `doctor --fix` и не удаляйте файлы state.db, пока они работают. Руководство: {recovery_docs}"],
+      tr: ["⚠️ Yanıt yok: başka bir Hermes süreci oturum veritabanının önceden yazma günlüğünün (WAL) eski bir kopyasını hâlâ tutuyor; bu yüzden Hermes dosyayı korumak için yazmayı durdurdu ve bu mesaj kaydedilmedi (bir kopyası {home}/sessions/ altında tutuluyor). Hiçbir şey kaybolmadı. Bu profildeki her Hermes sürecinden çıkın (Masaüstü uygulaması, `hermes {profile_arg}gateway stop`, panel, cron), `hermes {profile_arg}doctor` çalıştırın — günlüğü hâlâ tutan süreçleri adıyla gösterir — sonra Hermes'i yeniden başlatıp mesajınızı bir kez daha gönderin. Süreçler çalışırken `doctor --fix` çalıştırmayın ve hiçbir state.db dosyasını silmeyin. Kılavuz: {recovery_docs}"],
+      uk: ["⚠️ Немає відповіді: інший процес Hermes досі тримає стару копію журналу випереджувального запису (WAL) бази даних сеансів, тому Hermes припинив запис, щоб не пошкодити файл, і це повідомлення не збережено (копія зберігається в {home}/sessions/). Нічого не втрачено. Закрийте всі процеси Hermes у цьому профілі (застосунок Desktop, `hermes {profile_arg}gateway stop`, панель керування, cron), виконайте `hermes {profile_arg}doctor` — він назве процес, який ще тримає журнал — потім знову запустіть Hermes і надішліть повідомлення ще раз. Не запускайте `doctor --fix` і не видаляйте файли state.db, поки вони працюють. Посібник: {recovery_docs}"],
+      zh: ["⚠️ 无回复：另一个 Hermes 进程仍持有会话数据库预写日志的旧副本，为保护文件安全，Hermes 已停止写入，因此这条消息未保存（副本保留在 {home}/sessions/ 中）。数据没有丢失。请退出此配置文件下的所有 Hermes 进程（桌面应用、`hermes {profile_arg}gateway stop`、控制台、定时任务），运行 `hermes {profile_arg}doctor`——它会列出仍持有日志的进程——然后重新启动 Hermes 并再次发送你的消息。在这些进程运行期间，不要运行 `doctor --fix` 或删除任何 state.db 文件。指南：{recovery_docs}"],
+      "zh-hant": ["⚠️ 沒有回覆： 另一個 Hermes 程序仍持有工作階段資料庫預寫日誌（WAL）的舊副本，因此 Hermes 為保護檔案已停止寫入，這則訊息未儲存（副本保存在 {home}/sessions/）。沒有任何資料遺失。請結束此設定檔下的所有 Hermes 程序（Desktop 應用程式、`hermes {profile_arg}gateway stop`、儀表板、排程任務），執行 `hermes {profile_arg}doctor` — 它會列出仍持有該日誌的程序 — 然後重新啟動 Hermes 並再傳送一次訊息。在這些程序執行期間，不要執行 `doctor --fix` 或刪除任何 state.db 檔案。指南：{recovery_docs}"],
+    },
+  },
+  "explainer.persistence.corrupt": {
+    text: {
+      af: ["⚠️ Geen antwoord: die beurt is gestop omdat die toestand-databasis strukturele korrupsie gerapporteer het (die transkripsie sou by herbegin verlore gegaan het). Om skyfspasie vry te maak sal nie help nie. Herstelopsies:"],
+      ar: ["⚠️ لا رد: أُوقف الدور لأن قاعدة بيانات الحالة أبلغت عن تلف بنيوي (كان النص الكامل سيُفقد عند إعادة التشغيل). لن يفيد تحرير مساحة على القرص. خيارات الاسترداد:"],
+      de: ["⚠️ Keine Antwort: der Zug wurde beendet, weil die Zustandsdatenbank strukturelle Beschädigung gemeldet hat (das Transkript wäre beim Neustart verloren gegangen). Speicherplatz freizugeben hilft hier nicht. Wiederherstellungsoptionen:"],
+      en: ["⚠️ No reply: the turn was stopped because the state database reported structural corruption (the transcript would have been lost on restart). Freeing disk space will not help. Recovery options:"],
+      es: ["⚠️ Sin respuesta: el turno se detuvo porque la base de datos de estado reportó corrupción estructural (la transcripción se habría perdido al reiniciar). Liberar espacio en disco no ayudará. Opciones de recuperación:"],
+      fr: ["⚠️ Pas de réponse : le tour a été arrêté car la base d'état a signalé une corruption structurelle (la transcription aurait été perdue au redémarrage). Libérer de l'espace disque ne servira à rien. Options de récupération :"],
+      ga: ["⚠️ Gan freagra: stopadh an seal mar gur thuairiscigh an bunachar sonraí staide truailliú struchtúrach (chaillfí an traschríbhinn ar atosú). Ní chabhróidh spás diosca a scaoileadh. Roghanna athshlánaithe:"],
+      hu: ["⚠️ Nincs válasz: a kör leállt, mert az állapot-adatbázis szerkezeti sérülést jelzett (az átirat újraindításkor elveszett volna). A lemezhely felszabadítása nem segít. Helyreállítási lehetőségek:"],
+      it: ["⚠️ Nessuna risposta: il turno è stato fermato perché il database di stato ha segnalato una corruzione strutturale (la trascrizione sarebbe andata perduta al riavvio). Liberare spazio su disco non servirà. Opzioni di recupero:"],
+      ja: ["⚠️ 応答なし: 状態データベースが構造的な破損を報告したため（再起動時に会話記録が失われるおそれがありました）、ターンを停止しました。ディスク容量を空けても解決しません。復旧の選択肢:"],
+      ko: ["⚠️ 응답 없음: 상태 데이터베이스에서 구조적 손상이 보고되어(재시작 시 대화 기록이 사라질 수 있어요) 턴을 멈췄어요. 디스크 공간을 확보해도 도움이 되지 않아요. 복구 방법:"],
+      pt: ["⚠️ Sem resposta: o turno foi encerrado porque o banco de dados de estado relatou corrupção estrutural (a transcrição teria sido perdida na reinicialização). Liberar espaço em disco não vai ajudar. Opções de recuperação:"],
+      ru: ["⚠️ Нет ответа: ход остановлен, потому что база состояния сообщила о структурном повреждении (транскрипт был бы утерян при перезапуске). Освобождение места на диске не поможет. Варианты восстановления:"],
+      tr: ["⚠️ Yanıt yok: tur durduruldu çünkü durum veritabanı yapısal bozulma bildirdi (yeniden başlatmada transkript kaybolacaktı). Disk alanı boşaltmak işe yaramaz. Kurtarma seçenekleri:"],
+      uk: ["⚠️ Немає відповіді: хід зупинено, бо база даних стану повідомила про структурне пошкодження (стенограму було б втрачено після перезапуску). Звільнення місця на диску не допоможе. Варіанти відновлення:"],
+      zh: ["⚠️ 无回复：本回合已停止，因为状态数据库报告了结构性损坏（重启后对话记录将会丢失）。释放磁盘空间无济于事。恢复选项："],
+      "zh-hant": ["⚠️ 沒有回覆： 這一輪已停止，因為狀態資料庫回報結構損毀（重新啟動後對話紀錄將會遺失）。釋放磁碟空間沒有幫助。復原選項："],
+    },
+  },
+  "explainer.persistence.corrupt#2": {
+    tail: true, text: {
+      af: ["1. Voer `hermes {profile_arg}doctor --fix` uit"],
+      ar: ["1. شغّل `hermes {profile_arg}doctor --fix`"],
+      de: ["1. Führen Sie `hermes {profile_arg}doctor --fix` aus"],
+      en: ["1. Run `hermes {profile_arg}doctor --fix`"],
+      es: ["1. Ejecuta `hermes {profile_arg}doctor --fix`"],
+      fr: ["1. Lancez `hermes {profile_arg}doctor --fix`"],
+      ga: ["1. Rith `hermes {profile_arg}doctor --fix`"],
+      hu: ["1. Futtasd a `hermes {profile_arg}doctor --fix` parancsot"],
+      it: ["1. Esegui `hermes {profile_arg}doctor --fix`"],
+      ja: ["1. `hermes {profile_arg}doctor --fix` を実行する"],
+      ko: ["1. `hermes {profile_arg}doctor --fix` 실행"],
+      pt: ["1. Execute `hermes {profile_arg}doctor --fix`"],
+      ru: ["1. Запустите `hermes {profile_arg}doctor --fix`"],
+      tr: ["1. `hermes {profile_arg}doctor --fix` çalıştırın"],
+      uk: ["1. Виконайте `hermes {profile_arg}doctor --fix`"],
+      zh: ["1. 运行 `hermes {profile_arg}doctor --fix`"],
+      "zh-hant": ["1. 執行 `hermes {profile_arg}doctor --fix`"],
+    },
+  },
+  "explainer.persistence.corrupt#3": {
+    tail: true, text: {
+      af: ["2. Stop die gateway en herstel dan met:"],
+      ar: ["2. أوقف البوّابة، ثم استردّ عبر:"],
+      de: ["2. Stoppen Sie das Gateway und stellen Sie dann wieder her mit:"],
+      en: ["2. Stop the gateway, then recover with:"],
+      es: ["2. Detén el gateway y luego recupera con:"],
+      fr: ["2. Arrêtez le gateway, puis récupérez avec :"],
+      ga: ["2. Stop an gateway, ansin athshlánaigh le:"],
+      hu: ["2. Állítsd le az átjárót, majd állítsd helyre így:"],
+      it: ["2. Ferma il gateway, poi recupera con:"],
+      ja: ["2. ゲートウェイを停止し、次のコマンドで復旧する:"],
+      ko: ["2. 게이트웨이를 중지한 뒤 다음으로 복구:"],
+      pt: ["2. Pare o gateway e então recupere com:"],
+      ru: ["2. Остановите шлюз, затем восстановите командой:"],
+      tr: ["2. Gateway'i durdurun, sonra şununla kurtarın:"],
+      uk: ["2. Зупиніть шлюз, потім відновіть командами:"],
+      zh: ["2. 停止网关，然后用以下命令恢复："],
+      "zh-hant": ["2. 停止閘道，然後用以下指令復原："],
+    },
+  },
+  "explainer.persistence.corrupt#4": {
+    tail: true, text: {
+      af: ["   hermes {profile_arg}sessions recover --source {db_path} --inspect-only"],
+      ar: ["   hermes {profile_arg}sessions recover --source {db_path} --inspect-only"],
+      de: ["   hermes {profile_arg}sessions recover --source {db_path} --inspect-only"],
+      en: ["   hermes {profile_arg}sessions recover --source {db_path} --inspect-only"],
+      es: ["   hermes {profile_arg}sessions recover --source {db_path} --inspect-only"],
+      fr: ["   hermes {profile_arg}sessions recover --source {db_path} --inspect-only"],
+      ga: ["   hermes {profile_arg}sessions recover --source {db_path} --inspect-only"],
+      hu: ["   hermes {profile_arg}sessions recover --source {db_path} --inspect-only"],
+      it: ["   hermes {profile_arg}sessions recover --source {db_path} --inspect-only"],
+      ja: ["   hermes {profile_arg}sessions recover --source {db_path} --inspect-only"],
+      ko: ["   hermes {profile_arg}sessions recover --source {db_path} --inspect-only"],
+      pt: ["   hermes {profile_arg}sessions recover --source {db_path} --inspect-only"],
+      ru: ["   hermes {profile_arg}sessions recover --source {db_path} --inspect-only"],
+      tr: ["   hermes {profile_arg}sessions recover --source {db_path} --inspect-only"],
+      uk: ["   hermes {profile_arg}sessions recover --source {db_path} --inspect-only"],
+      zh: ["   hermes {profile_arg}sessions recover --source {db_path} --inspect-only"],
+      "zh-hant": ["   hermes {profile_arg}sessions recover --source {db_path} --inspect-only"],
+    },
+  },
+  "explainer.persistence.corrupt#5": {
+    tail: true, text: {
+      af: ["   (as dit herwinbaar rapporteer) hermes {profile_arg}sessions recover --source {db_path} --output recovered-state.db"],
+      ar: ["   (إن أبلغ بأن الاسترداد ممكن) hermes {profile_arg}sessions recover --source {db_path} --output recovered-state.db"],
+      de: ["   (falls als wiederherstellbar gemeldet) hermes {profile_arg}sessions recover --source {db_path} --output recovered-state.db"],
+      en: ["   (if it reports recoverable) hermes {profile_arg}sessions recover --source {db_path} --output recovered-state.db"],
+      es: ["   (si indica que es recuperable) hermes {profile_arg}sessions recover --source {db_path} --output recovered-state.db"],
+      fr: ["   (s'il indique que la récupération est possible) hermes {profile_arg}sessions recover --source {db_path} --output recovered-state.db"],
+      ga: ["   (má thuairiscíonn sé gur féidir athshlánú) hermes {profile_arg}sessions recover --source {db_path} --output recovered-state.db"],
+      hu: ["   (ha helyreállíthatónak jelzi) hermes {profile_arg}sessions recover --source {db_path} --output recovered-state.db"],
+      it: ["   (se segnala che è recuperabile) hermes {profile_arg}sessions recover --source {db_path} --output recovered-state.db"],
+      ja: ["   （復旧可能と報告された場合）hermes {profile_arg}sessions recover --source {db_path} --output recovered-state.db"],
+      ko: ["   (복구 가능하다고 나오면) hermes {profile_arg}sessions recover --source {db_path} --output recovered-state.db"],
+      pt: ["   (se indicar que é recuperável) hermes {profile_arg}sessions recover --source {db_path} --output recovered-state.db"],
+      ru: ["   (если она сообщает, что восстановление возможно) hermes {profile_arg}sessions recover --source {db_path} --output recovered-state.db"],
+      tr: ["   (kurtarılabilir bildirirse) hermes {profile_arg}sessions recover --source {db_path} --output recovered-state.db"],
+      uk: ["   (якщо повідомляє, що відновлення можливе) hermes {profile_arg}sessions recover --source {db_path} --output recovered-state.db"],
+      zh: ["   （如果报告可恢复）hermes {profile_arg}sessions recover --source {db_path} --output recovered-state.db"],
+      "zh-hant": ["   （若回報可復原）hermes {profile_arg}sessions recover --source {db_path} --output recovered-state.db"],
+    },
+  },
+  "explainer.persistence.corrupt#6": {
+    tail: true, text: {
+      af: ["   — herstel neem eers 'n momentopname van die beskadigde lêer; voer NIE `sqlite3 ... \".recover\"` teen die lewendige state.db uit nie, 'n kwesbare sqlite3-CLI kan dit verder beskadig"],
+      ar: ["   — يأخذ الاسترداد لقطة من الملف المتضرر أولًا؛ لا تشغّل `sqlite3 ... \".recover\"` على state.db الحيّ، فقد يزيد sqlite3 CLI المعرّض للثغرات من تلفه"],
+      de: ["   — die Wiederherstellung erstellt zuerst einen Schnappschuss der beschädigten Datei; führen Sie NICHT `sqlite3 ... \".recover\"` gegen die laufende state.db aus, eine verwundbare sqlite3-CLI kann sie weiter beschädigen"],
+      en: ["   — recovery snapshots the damaged file first; do NOT run `sqlite3 ... \".recover\"` against the live state.db, a vulnerable sqlite3 CLI can corrupt it further"],
+      es: ["   — la recuperación toma primero una instantánea del archivo dañado; NO ejecutes `sqlite3 ... \".recover\"` contra el state.db activo, una CLI de sqlite3 vulnerable puede corromperlo aún más"],
+      fr: ["   — la récupération prend d'abord un instantané du fichier endommagé ; ne lancez PAS `sqlite3 ... \\\".recover\\\"` sur le state.db actif, une CLI sqlite3 vulnérable peut l'endommager davantage"],
+      ga: ["   — glacann an t-athshlánú roghchóip den chomhad damáistithe ar dtús; NÁ rith `sqlite3 ... \\\".recover\\\"` in aghaidh an state.db bheo, is féidir le CLI sqlite3 leochaileach é a thruailliú níos mó"],
+      hu: ["   — a helyreállítás először pillanatképet készít a sérült fájlról; NE futtass `sqlite3 ... \".recover\"` parancsot az élő state.db fájlon, egy sebezhető sqlite3 CLI tovább ronthatja"],
+      it: ["   — il recupero crea prima uno snapshot del file danneggiato; NON eseguire `sqlite3 ... \".recover\"` sullo state.db attivo, una CLI sqlite3 vulnerabile può corromperlo ulteriormente"],
+      ja: ["   — 復旧処理は先に破損ファイルのスナップショットを取ります。稼働中の state.db に対して `sqlite3 ... \".recover\"` を実行しないでください。脆弱な sqlite3 CLI はさらに破損させる可能性があります"],
+      ko: ["   — 복구 시 손상된 파일의 스냅샷을 먼저 만들어요. 실행 중인 state.db에 `sqlite3 ... \".recover\"`를 절대 실행하지 마세요. 취약한 sqlite3 CLI가 손상을 더 키울 수 있어요"],
+      pt: ["   — a recuperação cria um instantâneo do arquivo danificado antes; NÃO execute `sqlite3 ... \".recover\"` contra o state.db ativo, pois um CLI sqlite3 vulnerável pode corrompê-lo ainda mais"],
+      ru: ["   — восстановление сначала делает снимок повреждённого файла; НЕ запускайте `sqlite3 ... \".recover\"` на живом state.db: уязвимая версия sqlite3 CLI может повредить его ещё сильнее"],
+      tr: ["   — kurtarma önce hasarlı dosyanın anlık görüntüsünü alır; canlı state.db üzerinde `sqlite3 ... \\\".recover\\\"` ÇALIŞTIRMAYIN, güvenlik açığı olan bir sqlite3 CLI dosyayı daha da bozabilir"],
+      uk: ["   — відновлення спочатку робить знімок пошкодженого файлу; НЕ запускайте `sqlite3 ... \".recover\"` проти робочого state.db — вразливий CLI sqlite3 може пошкодити його ще більше"],
+      zh: ["   ——恢复前会先对受损文件做快照；切勿对正在使用的 state.db 运行 `sqlite3 ... \\\".recover\\\"`，有漏洞的 sqlite3 命令行可能使其进一步损坏"],
+      "zh-hant": ["   — 復原會先為損毀的檔案建立快照；切勿對執行中的 state.db 執行 `sqlite3 ... \".recover\"`，有漏洞的 sqlite3 CLI 可能使其損毀得更嚴重"],
+    },
+  },
+  "explainer.persistence.corrupt#7": {
+    tail: true, text: {
+      af: ["3. Herstel vanaf 'n rugsteun in {backups_dir}/"],
+      ar: ["3. استعد من نسخة احتياطية في {backups_dir}/"],
+      de: ["3. Stellen Sie ein Backup aus {backups_dir}/ wieder her"],
+      en: ["3. Restore from a backup in {backups_dir}/"],
+      es: ["3. Restaura una copia de seguridad desde {backups_dir}/"],
+      fr: ["3. Restaurez une sauvegarde depuis {backups_dir}/"],
+      ga: ["3. Aischuir ó chúltaca in {backups_dir}/"],
+      hu: ["3. Állítsd vissza egy biztonsági mentésből innen: {backups_dir}/"],
+      it: ["3. Ripristina da un backup in {backups_dir}/"],
+      ja: ["3. {backups_dir}/ のバックアップから復元する"],
+      ko: ["3. {backups_dir}/의 백업에서 복원"],
+      pt: ["3. Restaure a partir de um backup em {backups_dir}/"],
+      ru: ["3. Восстановите из резервной копии в {backups_dir}/"],
+      tr: ["3. {backups_dir}/ içindeki bir yedekten geri yükleyin"],
+      uk: ["3. Відновіть із резервної копії в {backups_dir}/"],
+      zh: ["3. 从 {backups_dir}/ 中的备份恢复"],
+      "zh-hant": ["3. 從 {backups_dir}/ 中的備份還原"],
+    },
+  },
+  "explainer.persistence.corrupt#8": {
+    tail: true, text: {
+      af: ["Stuur dan jou boodskap weer."],
+      ar: ["ثم أرسل رسالتك مجددًا."],
+      de: ["Senden Sie dann Ihre Nachricht erneut."],
+      en: ["Then send your message again."],
+      es: ["Después, vuelve a enviar tu mensaje."],
+      fr: ["Puis renvoyez votre message."],
+      ga: ["Ansin seol do theachtaireacht arís."],
+      hu: ["Ezután küldd el újra az üzenetedet."],
+      it: ["Poi invia di nuovo il messaggio."],
+      ja: ["その後、メッセージをもう一度送信してください。"],
+      ko: ["그런 다음 메시지를 다시 보내 주세요."],
+      pt: ["Depois envie sua mensagem novamente."],
+      ru: ["Затем отправьте сообщение ещё раз."],
+      tr: ["Ardından mesajınızı yeniden gönderin."],
+      uk: ["Потім надішліть повідомлення ще раз."],
+      zh: ["然后重新发送你的消息。"],
+      "zh-hant": ["然後再傳送一次訊息。"],
+    },
+  },
+  "explainer.persistence.fts_index": {
+    text: {
+      af: ["⚠️ Geen antwoord: die beurt is gestop omdat die sessie-soekindeks (FTS5) korrup is en nie losgemaak kon word nie, so hierdie boodskap is nie gestoor nie. Die boodskapberging self is nie beskadig nie: voer geen herstelgereedskap uit en herstel geen rugsteun nie. Voer `hermes {profile_arg}doctor --fix` uit (of herbegin Hermes, wat die indeks by opening herstel), en stuur dan jou boodskap weer."],
+      ar: ["⚠️ لا رد: أُوقف الدور لأن فهرس بحث الجلسات (FTS5) تالف ولم يُمكن فصله، فلم تُحفظ هذه الرسالة. مخزن الرسائل نفسه غير متضرر: لا تشغّل أدوات الاسترداد ولا تستعد نسخة احتياطية. شغّل `hermes {profile_arg}doctor --fix` (أو أعد تشغيل Hermes، فهو يُصلح الفهرس عند الفتح)، ثم أرسل رسالتك مجددًا."],
+      de: ["⚠️ Keine Antwort: der Zug wurde beendet, weil der Sitzungs-Suchindex (FTS5) beschädigt ist und nicht abgetrennt werden konnte, daher wurde diese Nachricht nicht gespeichert. Der Nachrichtenspeicher selbst ist nicht beschädigt: Führen Sie keine Wiederherstellungstools aus und stellen Sie kein Backup wieder her. Führen Sie `hermes {profile_arg}doctor --fix` aus (oder starten Sie Hermes neu, was den Index beim Öffnen repariert), und senden Sie Ihre Nachricht dann erneut."],
+      en: ["⚠️ No reply: the turn was stopped because the session search index (FTS5) is corrupt and could not be detached, so this message was not saved. The message store itself is not damaged: do not run recovery tools or restore a backup. Run `hermes {profile_arg}doctor --fix` (or restart Hermes, which repairs the index on open), then send your message again."],
+      es: ["⚠️ Sin respuesta: el turno se detuvo porque el índice de búsqueda de sesiones (FTS5) está corrupto y no se pudo desvincular, así que este mensaje no se guardó. El almacén de mensajes no está dañado: no ejecutes herramientas de recuperación ni restaures una copia de seguridad. Ejecuta `hermes {profile_arg}doctor --fix` (o reinicia Hermes, que repara el índice al abrir) y vuelve a enviar tu mensaje."],
+      fr: ["⚠️ Pas de réponse : le tour a été arrêté car l'index de recherche des sessions (FTS5) est corrompu et n'a pas pu être détaché ; ce message n'a donc pas été enregistré. Le stockage des messages lui-même n'est pas endommagé : ne lancez pas d'outils de récupération et ne restaurez pas de sauvegarde. Lancez `hermes {profile_arg}doctor --fix` (ou redémarrez Hermes, qui répare l'index à l'ouverture), puis renvoyez votre message."],
+      ga: ["⚠️ Gan freagra: stopadh an seal mar go bhfuil innéacs cuardaigh na seisiún (FTS5) truaillithe agus níorbh fhéidir é a dhícheangal, mar sin níor sábháladh an teachtaireacht seo. Níl stór na dteachtaireachtaí féin damáistithe: ná rith uirlisí athshlánaithe agus ná haischuir cúltaca. Rith `hermes {profile_arg}doctor --fix` (nó atosaigh Hermes, a dheisíonn an t-innéacs ag am oscailte), ansin seol do theachtaireacht arís."],
+      hu: ["⚠️ Nincs válasz: a kör leállt, mert a munkamenet-keresési index (FTS5) sérült, és nem lehetett leválasztani, így ez az üzenet nem lett mentve. Az üzenettároló maga nem sérült: ne futtass helyreállító eszközöket, és ne állíts vissza biztonsági mentést. Futtasd a `hermes {profile_arg}doctor --fix` parancsot (vagy indítsd újra a Hermest, ami megnyitáskor megjavítja az indexet), majd küldd el újra az üzenetedet."],
+      it: ["⚠️ Nessuna risposta: il turno è stato fermato perché l'indice di ricerca delle sessioni (FTS5) è corrotto e non ha potuto essere scollegato, quindi questo messaggio non è stato salvato. L'archivio dei messaggi non è danneggiato: non eseguire strumenti di recupero né ripristinare un backup. Esegui `hermes {profile_arg}doctor --fix` (o riavvia Hermes, che ripara l'indice all'apertura), poi invia di nuovo il messaggio."],
+      ja: ["⚠️ 応答なし: セッション検索インデックス（FTS5）が破損しており切り離せなかったため、ターンを停止し、このメッセージは保存されていません。メッセージストア自体は損傷していません。復旧ツールの実行やバックアップからの復元は行わないでください。`hermes {profile_arg}doctor --fix` を実行（または Hermes を再起動すると起動時にインデックスが修復されます）してから、メッセージをもう一度送信してください。"],
+      ko: ["⚠️ 응답 없음: 세션 검색 인덱스(FTS5)가 손상되었고 분리할 수 없어서 턴을 멈췄고 이 메시지는 저장되지 않았어요. 메시지 저장소 자체는 손상되지 않았으니 복구 도구를 실행하거나 백업을 복원하지 마세요. `hermes {profile_arg}doctor --fix`를 실행하거나(또는 Hermes를 재시작하면 열 때 인덱스를 수리해요) 메시지를 다시 보내 주세요."],
+      pt: ["⚠️ Sem resposta: o turno foi encerrado porque o índice de busca de sessões (FTS5) está corrompido e não pôde ser desanexado, então esta mensagem não foi salva. O armazenamento de mensagens em si não está danificado: não execute ferramentas de recuperação nem restaure um backup. Execute `hermes {profile_arg}doctor --fix` (ou reinicie o Hermes, que repara o índice ao abrir) e então envie sua mensagem novamente."],
+      ru: ["⚠️ Нет ответа: ход остановлен, потому что индекс поиска по сеансам (FTS5) повреждён и его не удалось отключить, поэтому это сообщение не сохранено. Само хранилище сообщений не повреждено: не запускайте инструменты восстановления и не откатывайтесь на резервную копию. Запустите `hermes {profile_arg}doctor --fix` (или перезапустите Hermes — индекс восстанавливается при открытии), затем отправьте сообщение ещё раз."],
+      tr: ["⚠️ Yanıt yok: tur durduruldu çünkü oturum arama dizini (FTS5) bozuk ve ayrılamadı; bu nedenle bu mesaj kaydedilmedi. Mesaj deposunun kendisi hasarlı değil: kurtarma araçları çalıştırmayın ve yedek geri yüklemeyin. `hermes {profile_arg}doctor --fix` çalıştırın (veya Hermes'i yeniden başlatın; dizini açılışta onarır), sonra mesajınızı yeniden gönderin."],
+      uk: ["⚠️ Немає відповіді: хід зупинено, бо індекс пошуку сеансів (FTS5) пошкоджено і його не вдалося від'єднати, тому це повідомлення не збережено. Саме сховище повідомлень не пошкоджене: не запускайте інструменти відновлення й не відновлюйте резервну копію. Виконайте `hermes {profile_arg}doctor --fix` (або перезапустіть Hermes — він виправляє індекс під час відкриття), потім надішліть повідомлення ще раз."],
+      zh: ["⚠️ 无回复：本回合已停止，因为会话搜索索引（FTS5）已损坏且无法分离，因此这条消息未保存。消息存储本身没有损坏：不要运行恢复工具或还原备份。请运行 `hermes {profile_arg}doctor --fix`（或重启 Hermes，它会在打开时修复索引），然后重新发送你的消息。"],
+      "zh-hant": ["⚠️ 沒有回覆： 這一輪已停止，因為工作階段搜尋索引（FTS5）已損毀且無法卸離，因此這則訊息未儲存。訊息儲存區本身未受損：不要執行復原工具或還原備份。請執行 `hermes {profile_arg}doctor --fix`（或重新啟動 Hermes，開啟時會修復索引），然後再傳送一次訊息。"],
+    },
+  },
+  "explainer.persistence.disk": {
+    text: {
+      af: ["⚠️ Geen antwoord: Hermes kon hierdie gesprek nie na skyf stoor nie, so dit het eerder gestop as om jou boodskappe te verloor. Die skyf is waarskynlik vol: maak spasie vry (of herstel die toestemmings op {home}/state.db), en stuur dan jou boodskap weer."],
+      ar: ["⚠️ لا رد: تعذّر على Hermes حفظ هذه المحادثة على القرص، فتوقّف بدلًا من أن يفقد رسائلك. القرص ممتلئ على الأرجح: حرّر بعض المساحة (أو أصلح أذونات {home}/state.db)، ثم أرسل رسالتك مجددًا."],
+      de: ["⚠️ Keine Antwort: Hermes konnte diese Konversation nicht auf die Festplatte speichern und hat daher angehalten, statt Ihre Nachrichten zu verlieren. Die Festplatte ist wahrscheinlich voll: Geben Sie Speicherplatz frei (oder korrigieren Sie die Berechtigungen von {home}/state.db) und senden Sie Ihre Nachricht dann erneut."],
+      en: ["⚠️ No reply: Hermes couldn't save this conversation to disk, so it stopped rather than lose your messages. The disk is probably full: free some space (or fix the permissions on {home}/state.db), then send your message again."],
+      es: ["⚠️ Sin respuesta: Hermes no pudo guardar esta conversación en el disco, así que se detuvo en lugar de perder tus mensajes. Probablemente el disco está lleno: libera espacio (o corrige los permisos de {home}/state.db) y vuelve a enviar tu mensaje."],
+      fr: ["⚠️ Pas de réponse : Hermes n'a pas pu enregistrer cette conversation sur le disque et s'est donc arrêté plutôt que de perdre vos messages. Le disque est probablement plein : libérez de l'espace (ou corrigez les permissions de {home}/state.db), puis renvoyez votre message."],
+      ga: ["⚠️ Gan freagra: Níorbh fhéidir le Hermes an comhrá seo a shábháil ar an diosca, mar sin stop sé seachas do theachtaireachtaí a chailleadh. Is dócha go bhfuil an diosca lán: scaoil roinnt spáis (nó ceartaigh na ceadanna ar {home}/state.db), ansin seol do theachtaireacht arís."],
+      hu: ["⚠️ Nincs válasz: A Hermes nem tudta lemezre menteni ezt a beszélgetést, ezért inkább leállt, mint hogy elvesszenek az üzeneteid. A lemez valószínűleg megtelt: szabadíts fel helyet (vagy javítsd a {home}/state.db jogosultságait), majd küldd el újra az üzenetedet."],
+      it: ["⚠️ Nessuna risposta: Hermes non è riuscito a salvare questa conversazione su disco, quindi si è fermato piuttosto che perdere i tuoi messaggi. Il disco è probabilmente pieno: libera spazio (o correggi i permessi su {home}/state.db), poi invia di nuovo il messaggio."],
+      ja: ["⚠️ 応答なし: Hermes はこの会話をディスクに保存できなかったため、メッセージを失わないよう停止しました。ディスクが満杯の可能性があります。空き容量を確保（または {home}/state.db の権限を修正）してから、メッセージをもう一度送信してください。"],
+      ko: ["⚠️ 응답 없음: Hermes가 이 대화를 디스크에 저장할 수 없어서 메시지를 잃지 않도록 멈췄어요. 디스크가 가득 찼을 가능성이 커요. 공간을 확보하거나 {home}/state.db의 권한을 고친 뒤 메시지를 다시 보내 주세요."],
+      pt: ["⚠️ Sem resposta: o Hermes não conseguiu salvar esta conversa em disco, então parou em vez de perder suas mensagens. O disco provavelmente está cheio: libere espaço (ou corrija as permissões de {home}/state.db) e então envie sua mensagem novamente."],
+      ru: ["⚠️ Нет ответа: Hermes не смог сохранить этот разговор на диск и остановился, чтобы не потерять ваши сообщения. Скорее всего, диск переполнен: освободите место (или исправьте права доступа к {home}/state.db), затем отправьте сообщение ещё раз."],
+      tr: ["⚠️ Yanıt yok: Hermes bu konuşmayı diske kaydedemedi; mesajlarınızı kaybetmektense durdu. Disk büyük olasılıkla dolu: biraz yer açın (veya {home}/state.db dosyasının izinlerini düzeltin), sonra mesajınızı yeniden gönderin."],
+      uk: ["⚠️ Немає відповіді: Hermes не зміг зберегти цю розмову на диск, тому зупинився, щоб не втратити ваші повідомлення. Імовірно, диск переповнений: звільніть місце (або виправте права доступу до {home}/state.db), потім надішліть повідомлення ще раз."],
+      zh: ["⚠️ 无回复：Hermes 无法将此对话保存到磁盘，为避免丢失你的消息已停止。磁盘可能已满：请释放一些空间（或修复 {home}/state.db 的权限），然后重新发送你的消息。"],
+      "zh-hant": ["⚠️ 沒有回覆： Hermes 無法將此對話儲存到磁碟，為避免遺失你的訊息而停止。磁碟可能已滿：請釋放一些空間（或修正 {home}/state.db 的權限），然後再傳送一次訊息。"],
+    },
+  },
+  "explainer.persistence.default": {
+    text: {
+      af: ["⚠️ Geen antwoord: Hermes kon hierdie gesprek nie stoor nie, so dit het eerder gestop as om jou boodskappe te verloor. Moontlike oorsake: die skyf is vol, of 'n ander Hermes-proses hou die databasis vas. Sluit ander Hermes-vensters, voer `hermes {profile_arg}doctor` uit om die berging na te gaan, en stuur dan jou boodskap weer."],
+      ar: ["⚠️ لا رد: تعذّر على Hermes حفظ هذه المحادثة، فتوقّف بدلًا من أن يفقد رسائلك. الأسباب المحتملة: لم يتبقّ مكان على القرص، أو عملية Hermes أخرى تحتجز قاعدة البيانات. أغلق نوافذ Hermes الأخرى، وشغّل `hermes {profile_arg}doctor` للتحقق من التخزين، ثم أرسل رسالتك مجددًا."],
+      de: ["⚠️ Keine Antwort: Hermes konnte diese Konversation nicht speichern und hat daher angehalten, statt Ihre Nachrichten zu verlieren. Mögliche Ursachen: Das Laufwerk ist voll oder ein anderer Hermes-Prozess hält die Datenbank. Schließen Sie andere Hermes-Fenster, führen Sie `hermes {profile_arg}doctor` aus, um den Speicher zu prüfen, und senden Sie Ihre Nachricht dann erneut."],
+      en: ["⚠️ No reply: Hermes couldn't save this conversation, so it stopped rather than lose your messages. Possible causes: the drive is out of room, or another Hermes process is holding the database. Close other Hermes windows, run `hermes {profile_arg}doctor` to check storage, then send your message again."],
+      es: ["⚠️ Sin respuesta: Hermes no pudo guardar esta conversación, así que se detuvo en lugar de perder tus mensajes. Causas posibles: la unidad se quedó sin espacio, u otro proceso de Hermes está reteniendo la base de datos. Cierra las demás ventanas de Hermes, ejecuta `hermes {profile_arg}doctor` para revisar el almacenamiento y vuelve a enviar tu mensaje."],
+      fr: ["⚠️ Pas de réponse : Hermes n'a pas pu enregistrer cette conversation et s'est donc arrêté plutôt que de perdre vos messages. Causes possibles : le disque est plein, ou un autre processus Hermes détient la base de données. Fermez les autres fenêtres Hermes, lancez `hermes {profile_arg}doctor` pour vérifier le stockage, puis renvoyez votre message."],
+      ga: ["⚠️ Gan freagra: Níorbh fhéidir le Hermes an comhrá seo a shábháil, mar sin stop sé seachas do theachtaireachtaí a chailleadh. Cúiseanna féideartha: níl spás fágtha ar an tiomántán, nó tá próiseas Hermes eile ag coinneáil an bhunachair sonraí. Dún fuinneoga Hermes eile, rith `hermes {profile_arg}doctor` chun an stóras a sheiceáil, ansin seol do theachtaireacht arís."],
+      hu: ["⚠️ Nincs válasz: A Hermes nem tudta menteni ezt a beszélgetést, ezért inkább leállt, mint hogy elvesszenek az üzeneteid. Lehetséges okok: megtelt a meghajtó, vagy egy másik Hermes-folyamat tartja fogva az adatbázist. Zárd be a többi Hermes-ablakot, futtasd a `hermes {profile_arg}doctor` parancsot a tároló ellenőrzéséhez, majd küldd el újra az üzenetedet."],
+      it: ["⚠️ Nessuna risposta: Hermes non è riuscito a salvare questa conversazione, quindi si è fermato piuttosto che perdere i tuoi messaggi. Cause possibili: il disco è pieno, oppure un altro processo Hermes sta tenendo occupato il database. Chiudi le altre finestre di Hermes, esegui `hermes {profile_arg}doctor` per controllare lo storage, poi invia di nuovo il messaggio."],
+      ja: ["⚠️ 応答なし: Hermes はこの会話を保存できなかったため、メッセージを失わないよう停止しました。考えられる原因: ドライブの空き容量不足、または別の Hermes プロセスがデータベースを保持している。他の Hermes ウィンドウを閉じ、`hermes {profile_arg}doctor` でストレージを確認してから、メッセージをもう一度送信してください。"],
+      ko: ["⚠️ 응답 없음: Hermes가 이 대화를 저장할 수 없어서 메시지를 잃지 않도록 멈췄어요. 가능한 원인: 드라이브 공간 부족, 또는 다른 Hermes 프로세스가 데이터베이스를 잡고 있는 경우예요. 다른 Hermes 창을 닫고 `hermes {profile_arg}doctor`로 저장소를 확인한 뒤 메시지를 다시 보내 주세요."],
+      pt: ["⚠️ Sem resposta: o Hermes não conseguiu salvar esta conversa, então parou em vez de perder suas mensagens. Causas possíveis: o disco está sem espaço ou outro processo do Hermes está segurando o banco de dados. Feche outras janelas do Hermes, execute `hermes {profile_arg}doctor` para verificar o armazenamento e então envie sua mensagem novamente."],
+      ru: ["⚠️ Нет ответа: Hermes не смог сохранить этот разговор и остановился, чтобы не потерять ваши сообщения. Возможные причины: на диске закончилось место или базу данных держит другой процесс Hermes. Закройте другие окна Hermes, запустите `hermes {profile_arg}doctor` для проверки хранилища, затем отправьте сообщение ещё раз."],
+      tr: ["⚠️ Yanıt yok: Hermes bu konuşmayı kaydedemedi; mesajlarınızı kaybetmektense durdu. Olası nedenler: sürücüde yer kalmamış ya da başka bir Hermes süreci veritabanını tutuyor. Diğer Hermes pencerelerini kapatın, depolamayı kontrol etmek için `hermes {profile_arg}doctor` çalıştırın, sonra mesajınızı yeniden gönderin."],
+      uk: ["⚠️ Немає відповіді: Hermes не зміг зберегти цю розмову, тому зупинився, щоб не втратити ваші повідомлення. Можливі причини: на диску закінчилося місце або інший процес Hermes утримує базу даних. Закрийте інші вікна Hermes, виконайте `hermes {profile_arg}doctor`, щоб перевірити сховище, потім надішліть повідомлення ще раз."],
+      zh: ["⚠️ 无回复：Hermes 无法保存此对话，为避免丢失你的消息已停止。可能的原因：磁盘空间不足，或另一个 Hermes 进程正占用数据库。请关闭其他 Hermes 窗口，运行 `hermes {profile_arg}doctor` 检查存储，然后重新发送你的消息。"],
+      "zh-hant": ["⚠️ 沒有回覆： Hermes 無法儲存此對話，為避免遺失你的訊息而停止。可能原因：磁碟空間不足，或另一個 Hermes 程序正佔用資料庫。請關閉其他 Hermes 視窗，執行 `hermes {profile_arg}doctor` 檢查儲存狀態，然後再傳送一次訊息。"],
     },
   },
   "explainer.file_mutation.header": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ Lêerwysiging-verifieerder: {count} lêerwysiging(s) het in hierdie beurt MISLUK, ongeag enige bewoording hierbo wat anders mag suggereer. Voer `git status` of `read_file` uit om te bevestig wat werklik geland het."],
       ar: ["⚠️ مدقّق تعديل الملفات: فشل {count} من تعديلات الملفات في هذا الدور رغم أي صياغة أعلاه قد توحي بخلاف ذلك. شغّل `git status` أو `read_file` للتأكد ممّا طُبّق فعلًا."],
@@ -605,188 +1233,224 @@ export const HERMES_NOTICES: Readonly<Record<string, HermesNoticeEntry>> = {
       "zh-hant": ["⚠️ 檔案變更驗證器：本輪有 {count} 個檔案編輯失敗，無論上方文字如何描述皆以此為準。請執行 `git status` 或 `read_file` 確認實際寫入的內容。"],
     },
   },
-  "hermes.turn_finalizer.pending_tool_result_fallback": {
-    mode: "prefix", settles: true,
-    text: {
-      en: ["No reply: the turn stopped while a tool result was still pending"],
+  "explainer.file_mutation.entry": {
+    tail: true, text: {
+      af: ["  • `{path}` — [{tool}] {preview}"],
+      ar: ["  • `{path}` — [{tool}] {preview}"],
+      de: ["  • `{path}` — [{tool}] {preview}"],
+      en: ["  • `{path}` — [{tool}] {preview}"],
+      es: ["  • `{path}` — [{tool}] {preview}"],
+      fr: ["  • `{path}` — [{tool}] {preview}"],
+      ga: ["  • `{path}` — [{tool}] {preview}"],
+      hu: ["  • `{path}` — [{tool}] {preview}"],
+      it: ["  • `{path}` — [{tool}] {preview}"],
+      ja: ["  • `{path}` — [{tool}] {preview}"],
+      ko: ["  • `{path}` — [{tool}] {preview}"],
+      pt: ["  • `{path}` — [{tool}] {preview}"],
+      ru: ["  • `{path}` — [{tool}] {preview}"],
+      tr: ["  • `{path}` — [{tool}] {preview}"],
+      uk: ["  • `{path}` — [{tool}] {preview}"],
+      zh: ["  • `{path}`——[{tool}] {preview}"],
+      "zh-hant": ["  • `{path}` — [{tool}] {preview}"],
     },
   },
-  "hermes.turn_failure_copy.failed_turn_notice": {
-    mode: "line", settles: true, suffix: true,
-    text: {
-      en: ["Your request was not processed. Send it again if you still want me to carry it out."],
-    },
-  },
-  "hermes.turn_failure_copy.partial_failed_turn_notice": {
-    mode: "line", settles: true, suffix: true,
-    text: {
-      en: ["This turn did not complete. Some actions may already have run; verify their effects before resending."],
+  "explainer.shared.and_more": {
+    tail: true, text: {
+      af: ["  • … en nog {count}"],
+      ar: ["  • … و{count} أخرى"],
+      de: ["  • … und {count} weitere"],
+      en: ["  • … and {count} more"],
+      es: ["  • … y {count} más"],
+      fr: ["  • … et {count} de plus"],
+      ga: ["  • … agus {count} eile"],
+      hu: ["  • … és még {count}"],
+      it: ["  • … e altri {count}"],
+      ja: ["  • … 他 {count} 件"],
+      ko: ["  • … 외 {count}개 더"],
+      pt: ["  • … e {count} mais"],
+      ru: ["  • … и ещё {count}"],
+      tr: ["  • … ve {count} tane daha"],
+      uk: ["  • … і ще {count}"],
+      zh: ["  • ……还有 {count} 项"],
+      "zh-hant": ["  • … 還有 {count} 個"],
     },
   },
   "hermes.turn_failure_copy.exhausted_copy.temporarily_unavailable": {
-    mode: "line", settles: true,
     text: {
       en: ["{label} rate-limited every one of {attempts} attempts — it looks temporarily unavailable. Wait a minute and send /retry, or switch models with /model. To avoid this in future, add a backup provider with `hermes fallback add`.", "{label} reported it was overloaded on all {attempts} attempts — it looks temporarily unavailable. Wait a minute and send /retry, or switch models with /model. To avoid this in future, add a backup provider with `hermes fallback add`.", "{label} returned a server error on all {attempts} attempts — it looks temporarily unavailable. Wait a minute and send /retry, or switch models with /model. To avoid this in future, add a backup provider with `hermes fallback add`.", "{label} didn't respond in time on any of {attempts} attempts — it looks temporarily unavailable. Wait a minute and send /retry, or switch models with /model. To avoid this in future, add a backup provider with `hermes fallback add`.", "{label} didn't answer after {attempts} attempts — it looks temporarily unavailable. Wait a minute and send /retry, or switch models with /model. To avoid this in future, add a backup provider with `hermes fallback add`."],
     },
   },
   "hermes.turn_failure_copy.exhausted_copy.usage_limit_resets": {
-    mode: "line", settles: true,
     text: {
       en: ["{label} rate-limited every one of {attempts} attempts — its usage limit resets in {window}. Send /retry after that, or switch models with /model. To avoid this in future, add a backup provider with `hermes fallback add`.", "{label} reported it was overloaded on all {attempts} attempts — its usage limit resets in {window}. Send /retry after that, or switch models with /model. To avoid this in future, add a backup provider with `hermes fallback add`.", "{label} returned a server error on all {attempts} attempts — its usage limit resets in {window}. Send /retry after that, or switch models with /model. To avoid this in future, add a backup provider with `hermes fallback add`.", "{label} didn't respond in time on any of {attempts} attempts — its usage limit resets in {window}. Send /retry after that, or switch models with /model. To avoid this in future, add a backup provider with `hermes fallback add`.", "{label} didn't answer after {attempts} attempts — its usage limit resets in {window}. Send /retry after that, or switch models with /model. To avoid this in future, add a backup provider with `hermes fallback add`."],
     },
   },
   "hermes.turn_failure_copy.nonretryable_copy.model_not_found": {
-    mode: "line", settles: true,
     text: {
       en: ["Model '{model}' isn't available on {label}. Pick a different model with /model (or `hermes model` in a terminal).{prefix_hint}"],
     },
   },
   "hermes.turn_failure_copy.nonretryable_copy.format_error": {
-    mode: "line", settles: true,
     text: {
       en: ["{label} rejected this request as malformed, so the model didn't answer. Start a clean session with /new or switch models with /model; if it keeps happening, run `hermes doctor`."],
     },
   },
   "hermes.turn_failure_copy.nonretryable_copy.role_alternation": {
-    mode: "line", settles: true,
     text: {
       en: ["{label} requires user and assistant turns to strictly alternate and rejected this conversation's shape. Start a clean session with /new or switch models with /model."],
     },
   },
   "hermes.turn_failure_copy.nonretryable_copy.ssl_cert_verification": {
-    mode: "line", settles: true,
     text: {
       en: ["Hermes couldn't verify {label}'s security certificate, so the connection was refused. This is usually a corporate proxy or an outdated certificate store on this computer — see the terminal or `{home}/logs/agent.log` for the exact fix, or try another provider with /model."],
     },
   },
   "hermes.turn_failure_copy.nonretryable_copy.provider_policy_blocked": {
-    mode: "line", settles: true,
     text: {
       en: ["{label} refused this request because of a policy on your account (its data/privacy settings, or a block the model's upstream provider placed on the account), so the model didn't answer and retrying won't help. Check the account with the provider, or switch models with /model."],
     },
   },
   "hermes.turn_failure_copy.nonretryable_copy.upstream_blocked": {
-    mode: "line", settles: true,
     text: {
       en: ["A firewall/CDN in front of {label} blocked the request before it reached the model, so your key is probably fine. Set a custom User-Agent via the provider's extra_headers, check the proxy/WAF rules, or switch providers with /model."],
     },
   },
   "hermes.turn_failure_copy.nonretryable_copy.default": {
-    mode: "line", settles: true,
     text: {
       en: ["{label} rejected the request and retrying won't help. Pick another model with /model, or check the details in `{home}/logs/agent.log`."],
     },
   },
   "hermes.turn_failure_copy.auth_copy.oauth": {
-    mode: "line", settles: true,
     text: {
       en: ["{label} rejected your sign-in, so the model can't be reached. Sign in again: `{relogin}`."],
     },
   },
   "hermes.turn_failure_copy.auth_copy.api_key": {
-    mode: "line", settles: true,
     text: {
       en: ["{label} rejected your API key, so the model can't be reached. Update it in Settings → Providers, or run `hermes setup` in a terminal."],
     },
   },
   "hermes.turn_failure_copy.content_policy_copy": {
-    mode: "line", settles: true,
     text: {
       en: ["{label}'s safety filter refused this request, so the model didn't answer. Try rewording your message or removing sensitive attachments, or switch to another model with /model."],
     },
   },
   "hermes.turn_failure_copy.failure_code_copy.context_overflow": {
-    mode: "line", settles: true,
     text: {
       en: ["This conversation has grown too long for {model} to read, and Hermes couldn't shrink it enough automatically. Start a new session with /new (your history is kept), or try /compress once more. Switching to a model with a bigger context window also works."],
     },
   },
   "hermes.turn_failure_copy.failure_code_copy.truncated": {
-    mode: "line", settles: true,
     text: {
       en: ["The model's reply was cut off before it finished (it hit its output length limit), so Hermes didn't run the incomplete action. Nothing was changed. Send `continue`, ask for the work in smaller steps, or raise max_tokens for this model."],
     },
   },
   "hermes.turn_failure_copy.failure_code_copy.invalid_response": {
-    mode: "line", settles: true,
     text: {
       en: ["{label} sent back an empty or broken reply {attempts} times — it is probably overloaded or rate-limiting you. Wait a minute and send /retry, or switch models with /model."],
     },
   },
+  "hermes.turn_failure_copy.failure_code_copy.invalid_response#2": {
+    tail: true, text: {
+      en: ["Details: {detail}"],
+    },
+  },
   "hermes.turn_failure_copy.failure_code_copy.loop_error": {
-    mode: "line", settles: true,
     text: {
       en: ["Hermes hit repeated errors and stopped this turn so it wouldn't keep retrying. Your message is saved. Send `continue` to try again, or start a new session with /new. If it happens again, run `hermes doctor` and share the error details."],
     },
   },
+  "hermes.turn_failure_copy.failure_code_copy.loop_error#2": {
+    tail: true, text: {
+      en: ["Details: {detail}"],
+    },
+  },
   "hermes.turn_failure_copy.failure_code_copy.interpreter_shutdown": {
-    mode: "line", settles: true,
     text: {
       en: ["Hermes was shutting down and stopped this turn. Your conversation is saved — reopen it{resume} and send your message again."],
     },
   },
   "hermes.turn_failure_copy.one_off_copy.payload_too_large": {
-    mode: "line", settles: true,
     text: {
       en: ["This conversation (including attachments) has grown too large to send to {model}, and Hermes couldn't shrink it enough automatically. Start a new session with /new (your history is kept), or try /compress once more."],
     },
   },
   "hermes.turn_failure_copy.one_off_copy.compression_disabled": {
-    mode: "line", settles: true,
     text: {
       en: ["This conversation is too long for {model} and automatic shrinking is turned off in your settings (compression.enabled). Run /compress to shrink it now, /new to start fresh, or pick a model with a bigger context window."],
     },
   },
   "hermes.turn_failure_copy.one_off_copy.server_context_rejection": {
-    mode: "line", settles: true,
     text: {
       en: ["The model server rejected this request as too large, but this conversation is only about {tokens:,} tokens — well under the {window:,}-token window Hermes knows for {model} — so shrinking it would not help. Another request on the same server (for example a background memory review from an earlier session) was probably holding its capacity, or the server runs {model} with a smaller window than Hermes assumes. Wait a moment and send /retry; if it keeps happening, check the server's context setting."],
     },
   },
   "hermes.turn_failure_copy.one_off_copy.truncated_unreported": {
-    mode: "line", settles: true,
     text: {
       en: ["The model's action arrived cut off partway through, so Hermes didn't run it. Nothing was changed. The model didn't report hitting its output limit, so this was most likely a dropped connection or a provider/router cutting the reply short. Send /retry; if it keeps happening, ask for the work in smaller steps."],
     },
   },
   "hermes.turn_failure_copy.one_off_copy.stream_dropped_tool_call": {
-    mode: "line", settles: true,
     text: {
       en: ["The connection to {label} kept dropping while the model was writing a large action, so nothing was run. Check your network and send /retry; asking for the file in smaller pieces also helps."],
     },
   },
   "hermes.turn_failure_copy.one_off_copy.stream_closed_tool_call": {
-    mode: "line", settles: true,
     text: {
       en: ["{label} kept closing the stream before the model finished writing its action, without reporting an error, so nothing was run. This is usually the provider or a proxy in front of it cutting long replies short. Send /retry; asking for the work in smaller steps also helps."],
     },
   },
   "hermes.turn_failure_copy.one_off_copy.local_processing_error": {
-    mode: "line", settles: true,
     text: {
       en: ["Hermes hit an internal error while handling the model's reply and stopped this turn. Your message is saved. Send `continue` to try again, or start a new session with /new. If it happens again, run `hermes doctor` and share the error details."],
     },
   },
+  "hermes.turn_failure_copy.one_off_copy.local_processing_error#2": {
+    tail: true, text: {
+      en: ["Details: {detail}"],
+    },
+  },
   "hermes.turn_failure_copy.one_off_copy.reasoning_only": {
-    mode: "line", settles: true,
     text: {
       en: ["⚠️ {model} spent all of its output budget thinking and never wrote an answer. Lower its reasoning effort with `/reasoning low`, or switch to a different model with /model. Its last thoughts, which may contain the answer:"],
     },
   },
   "hermes.turn_failure_copy.one_off_copy.max_iterations_no_summary": {
-    mode: "line", settles: true,
     text: {
       en: ["I ran out of steps for this turn ({limit} tool calls) before finishing, and couldn't produce a summary. Send `continue` to keep going, or raise `max_iterations` in your config."],
     },
   },
   "hermes.turn_failure_copy.one_off_copy.nous_rate_limit": {
-    mode: "line", settles: true,
     text: {
       en: ["Wait for the reset and send /retry, or switch models with /model. To avoid waits, add a backup provider with `hermes fallback add`."],
     },
   },
+  "hermes.turn_failure_copy.provider_said_line": {
+    tail: true, text: {
+      en: ["Provider said: {summary}"],
+    },
+  },
+  "hermes.turn_failure_copy.details_line": {
+    tail: true, text: {
+      en: ["Details: {detail}"],
+    },
+  },
+  "hermes.turn_failure_copy.failed_turn_notice": {
+    text: {
+      en: ["Your request was not processed. Send it again if you still want me to carry it out."],
+    },
+  },
+  "hermes.turn_failure_copy.partial_failed_turn_notice": {
+    text: {
+      en: ["This turn did not complete. Some actions may already have run; verify their effects before resending."],
+    },
+  },
+  "hermes.turn_finalizer.pending_tool_result_fallback": {
+    text: {
+      en: ["No reply: the turn stopped while a tool result was still pending. Send `continue` to let the model summarize."],
+    },
+  },
   "gateway.shared.warn_passthrough+empty_response": {
-    mode: "line", settles: true,
     text: {
       af: ["⚠️ {model} het hierdie keer geen antwoord gelewer nie, selfs na herpogings. Stuur `continue` om weer te probeer, of verander modelle met /model."],
       ar: ["⚠️ لم ينتج {model} ردًا هذه المرة، حتى بعد إعادة المحاولات. أرسل `continue` للمحاولة مجددًا، أو بدّل النموذج عبر /model."],

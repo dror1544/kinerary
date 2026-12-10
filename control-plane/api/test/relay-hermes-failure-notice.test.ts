@@ -18,7 +18,7 @@ import { WebSocket } from "ws";
 import type { ReplyObserver } from "../src/analytics/emitter.js";
 import { RelayConnector } from "../src/relay/connector.js";
 import { HERMES_NOTICES } from "../src/relay/hermes-notice-copy.js";
-import { classifyHermesNotice, HERMES_NOTICE_REPLACEMENT, matchHermesNotice, type NoticeVerdict } from "../src/relay/hermes-failure-notice.js";
+import { classifyHermesNotice, HERMES_NOTICE_NOT_TAKEN, HERMES_NOTICE_REPLACEMENT, matchHermesNotice, type NoticeVerdict } from "../src/relay/hermes-failure-notice.js";
 import { INTERIM_DELAY_MS, INTERIM_RETIRE_MS, WORKING_CAP_MS, WORKING_RENEW_MS, type InterimScheduler } from "../src/relay/interim.js";
 import type { ScopeRoute } from "../src/relay/outbound-scope.js";
 import { makeUpgradeToken, type WireMessageEvent } from "../src/relay/protocol.js";
@@ -47,6 +47,14 @@ class ManualScheduler implements InterimScheduler {
   get live(): number { return this.timers.size; }
   get noticeLive(): number { return [...this.timers.values()].filter((t) => t.ms === INTERIM_DELAY_MS || t.ms === INTERIM_RETIRE_MS).length; }
   delays(): number[] { return [...this.timers.values()].map((t) => t.ms); }
+  /** Runs the timer set for `ms` that is still live; false when there is none (it was cleared). */
+  fire(ms: number): boolean {
+    const hit = [...this.timers.entries()].find(([, t]) => t.ms === ms);
+    if (!hit) return false;
+    this.timers.delete(hit[0]);
+    hit[1].fn();
+    return true;
+  }
 }
 
 class FakeTelegram implements TelegramClient {
@@ -169,42 +177,48 @@ async function withRig(
   }
 }
 
+/** The notice Hermes returns for a message it refused while another turn runs (gateway.busy.another_turn_running). */
+const BUSY_NOTICE = "⏳ Another turn is still running on this session. To protect the transcript, this message was not processed. Wait for the active turn to finish, then resend it.";
+
 const noticeLines = (rig: Rig) => rig.lines.filter((l) => l.includes("relay.hermes_failure_notice")).map((l) => JSON.parse(l) as Record<string, unknown>);
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 describe("the matcher: every notice Hermes ships is recognised, and ordinary text is not", () => {
-  /** A Hermes string as it is sent: placeholders filled, and (prefix entries) a body after the lead-in. */
-  const render = (template: string, mode: "line" | "prefix"): string => {
-    const filled = template.replace(/\{[A-Za-z_]+(?::[^}]*)?\}/g, "3");
-    return mode === "prefix" ? `${filled} the model provider did not answer after all retries.` : filled;
-  };
+  /** A catalogue line as it is sent: placeholders filled. */
+  const render = (template: string): string => template.replace(/\{[A-Za-z_]+(?::[^}]*)?\}/g, "3");
+  const firstText = (key: string, locale = "en"): string => HERMES_NOTICES[key]!.text[locale]![0]!;
 
-  test("every entry of the data file, in every locale, rendered: a notice, with nothing kept, and `settles` as the table says", () => {
+  test("every entry of the data file, in every locale, rendered: a notice, with nothing kept, and `refused` as the table says (a tail line follows a starter)", () => {
     let count = 0;
     for (const [key, entry] of Object.entries(HERMES_NOTICES)) {
       for (const [locale, texts] of Object.entries(entry.text)) {
         for (const template of texts) {
-          const verdict = matchHermesNotice(render(template, entry.mode));
+          const line = render(template);
+          const verdict = matchHermesNotice(entry.tail ? `${REPORTED}\n${line}` : line);
           assert.equal(verdict.kind, "notice", `${key}/${locale}: ${template}`);
           if (verdict.kind !== "notice") continue;
           assert.equal(verdict.keep, "", `${key}/${locale}`);
-          assert.equal(verdict.settles, entry.settles, `${key}/${locale}`);
+          if (!entry.tail) assert.equal(verdict.refused, entry.refused === true, `${key}/${locale}`);
+          // a tail line alone is not a notice: it can only follow one
+          if (entry.tail) assert.deepEqual(matchHermesNotice(line), { kind: "none" }, `${key}/${locale} alone`);
           count += 1;
         }
       }
     }
-    assert.ok(count > 400, `the table is not empty (${count})`);
+    assert.ok(count > 900, `the table is not empty (${count})`);
   });
 
-  test("the same strings arrive MarkdownV2-escaped, without the emoji variation selector, and with no-break spaces: still recognised", () => {
+  test("the same strings arrive MarkdownV2-escaped, without the emoji variation selector, with no-break spaces, zero-width marks and curly apostrophes: still recognised", () => {
     const escaped = (s: string) => s.replace(/([_*[\]()~`>#+\-=|{}.!\\])/g, "\\$1");
     const escapedNotice = escaped("⚠️ File-mutation verifier: 2 file edit(s) FAILED this turn despite any wording above that may suggest otherwise. Run `git status` or `read_file` to confirm what actually landed.");
     assert.equal(matchHermesNotice(escapedNotice).kind, "notice");
     assert.equal(matchHermesNotice(escaped(FAILED_TURN)).kind, "notice");
     assert.equal(matchHermesNotice(REPORTED.replace("⚠️", "⚠")).kind, "notice");
-    assert.equal(matchHermesNotice("⚠️ Pas de réponse : le fournisseur n'a pas répondu.").kind, "notice", "French, no-break spaces");
-    assert.equal(matchHermesNotice("⚠️ Нет ответа: поставщик модели не ответил.").kind, "notice", "Russian");
-    assert.equal(matchHermesNotice("⚠️ 无回复：模型提供方没有应答。").kind, "notice", "Chinese, full-width colon and no space");
+    assert.equal(matchHermesNotice(REPORTED.replace("⚠️", "⚠︎")).kind, "notice", "text variation selector");
+    assert.equal(matchHermesNotice(REPORTED.replace("No reply", "No​ reply‏").replace("⚠️", "‎⚠️")).kind, "notice", "zero-width and direction marks");
+    assert.equal(matchHermesNotice(firstText("gateway.errors.generic_failed").replace("couldn't", "couldn’t")).kind, "notice", "curly apostrophe");
+    for (const locale of ["fr", "ru", "zh", "ja", "de"]) assert.equal(matchHermesNotice(firstText("explainer.exit.budget_exhausted", locale)).kind, "notice", locale);
+    assert.equal(matchHermesNotice(firstText("explainer.exit.budget_exhausted", "fr").replace(/ /g, " ")).kind, "notice", "French, no-break spaces");
   });
 
   test("no entry can become a match-anything line: the text OUTSIDE the placeholders is long enough, in every locale", () => {
@@ -212,25 +226,29 @@ describe("the matcher: every notice Hermes ships is recognised, and ordinary tex
       for (const [locale, texts] of Object.entries(entry.text)) {
         for (const template of texts) {
           const literal = template.split(/\{[A-Za-z_]+(?::[^}]*)?\}/).join("").trim();
-          // the explainer lead-ins of CJK and Arabic are a handful of characters but always open with the warning emoji and end in a colon
-          const lead = entry.mode === "prefix" && /^⚠/u.test(literal) && /[:：]$/.test(literal);
-          // a CJK sentence is a third of the characters of the same sentence in English
-          const floor = ["ja", "ko", "zh", "zh-hant"].includes(locale) ? 10 : 30;
-          assert.ok(lead || literal.length >= floor, `${key}/${locale}: "${literal}"`);
+          // a CJK sentence is a third of the characters of the same sentence in English; a tail line is only ever read after a starter
+          const floor = entry.tail ? 8 : ["ja", "ko", "zh", "zh-hant"].includes(locale) ? 10 : 30;
+          assert.ok(literal.length >= floor, `${key}/${locale}: "${literal}"`);
         }
       }
     }
   });
 
-  test("Hermes's own failure copy before the failed-turn line is not an answer: the exhausted-retries copy, 'Provider said', the '(empty)' rewrite", () => {
+  test("Hermes's own failure copy: exhausted retries with its 'Provider said' line, with the failed-turn line after it, the '(empty)' rewrite, the content-policy copy", () => {
     const exhausted = "OpenRouter rate-limited every one of 3 attempts — it looks temporarily unavailable. Wait a minute and send /retry, or switch models with /model. To avoid this in future, add a backup provider with `hermes fallback add`.\n\nProvider said: 429 too many requests";
     for (const text of [
       exhausted,
       `${exhausted}\n\n${FAILED_TURN}`,
-      `An unknown provider paragraph Hermes wrote that this table has not seen.\n\n${FAILED_TURN}`,
       "⚠️ gpt-5.4 didn't produce a reply this time, even after retries. Send `continue` to try again, or switch models with /model.",
       "OpenRouter's safety filter refused this request, so the model didn't answer. Try rewording your message or removing sensitive attachments, or switch to another model with /model.\n\nProvider said: blocked",
-    ]) assert.deepEqual({ ...matchHermesNotice(text), key: "" }, { kind: "notice", key: "", settles: true, keep: "" }, text);
+    ]) assert.deepEqual({ ...matchHermesNotice(text), key: "" }, { kind: "notice", key: "", refused: false, keep: "" }, text);
+  });
+
+  test("a Hermes paragraph this table has not seen, ahead of the failed-turn line, is the companion's text as far as the relay can tell: it is kept (a leak accepted over a dropped answer)", () => {
+    assert.deepEqual(
+      matchHermesNotice(`An unknown provider paragraph Hermes wrote that this table has not seen.\n\n${FAILED_TURN}`),
+      { kind: "notice", key: "hermes.turn_failure_copy.failed_turn_notice", refused: false, keep: "An unknown provider paragraph Hermes wrote that this table has not seen." },
+    );
   });
 
   test("Hermes ships no Hebrew locale: the table has none, and says so rather than inventing one", () => {
@@ -241,7 +259,7 @@ describe("the matcher: every notice Hermes ships is recognised, and ordinary tex
 
   test("stacked: an answer, the explainer, then the failed-turn line - only the answer is kept", () => {
     const verdict = matchHermesNotice(`Landing at 5, gate B12.\n\n${REPORTED}\n\n${FAILED_TURN}`);
-    assert.deepEqual(verdict, { kind: "notice", key: "explainer.no_reply_prefix", settles: true, keep: "Landing at 5, gate B12." });
+    assert.deepEqual(verdict, { kind: "notice", key: "explainer.exit.rebuilt_restart_limit_exceeded", refused: false, keep: "Landing at 5, gate B12." });
   });
 
   test("the hard-coded fallback with no emoji (the older Hermes), and the generic failure with its second line", () => {
@@ -264,14 +282,25 @@ describe("the matcher: every notice Hermes ships is recognised, and ordinary tex
     ]) assert.deepEqual(matchHermesNotice(text), { kind: "none" }, text);
   });
 
-  test("a short unfinished fragment ahead of an explainer is not an answer; a sentence is", () => {
-    assert.deepEqual(matchHermesNotice(`Let me che\n\n${REPORTED}`), { kind: "notice", key: "explainer.no_reply_prefix", settles: true, keep: "" });
-    assert.equal((matchHermesNotice(`Landing at 5.\n\n${REPORTED}`) as { keep: string }).keep, "Landing at 5.");
+  test("a real answer is delivered WHOLE when a notice-looking line is not the tail of the message (boundary review, 2026-12-10)", () => {
+    for (const [name, text] of Object.entries({
+      "a notice quoted mid-answer, then explained": `The bot sent me this:\n${FAILED_TURN}\nIt only means the bot hit an error; nothing is wrong with your booking.`,
+      "a heading, then the model's own No reply line": "Hotel status\n⚠️ No reply: the hotel hasn't answered our email yet, so I will call them tomorrow.",
+      "a plan with a No reply line in the middle": "Day 1: museum\n⚠️ No reply: the restaurant has not confirmed yet\nDay 3: the market, then the train",
+      "a line that ends like a notice but starts with a sentence": "The bot said OpenRouter rejected your API key, so the model can't be reached. Update it in Settings → Providers, or run `hermes setup` in a terminal.",
+      "a companion's own lead-in in German": "⚠️ Keine Antwort: das Hotel hat noch nicht geantwortet.",
+      "a companion's own lead-in in Spanish": "⚠️ Sin respuesta: el hotel aún no contestó.",
+      "a lead-in with free text after it": "⚠️ No reply: the hotel has not answered, so I will ring them.",
+    })) assert.deepEqual(matchHermesNotice(text), { kind: "none" }, name);
   });
 
-  test("a short answer ahead of a non-explainer notice is the companion's own words and is kept", () => {
-    const footer = "⚠️ File-mutation verifier: 1 file edit(s) FAILED this turn despite any wording above that may suggest otherwise. Run `git status` or `read_file` to confirm what actually landed.";
+  test("text before a real tail notice is always kept, even a few words", () => {
+    assert.equal((matchHermesNotice(`Let me che\n\n${REPORTED}`) as { keep: string }).keep, "Let me che");
+    assert.equal((matchHermesNotice(`Landing at 5.\n\n${REPORTED}`) as { keep: string }).keep, "Landing at 5.");
+    const footer = "⚠️ File-mutation verifier: 1 file edit(s) FAILED this turn despite any wording above that may suggest otherwise. Run `git status` or `read_file` to confirm what actually landed.\n  • `/x/notes.md` — [patch] failed";
     assert.equal((matchHermesNotice(`Done\n\n${footer}`) as { keep: string }).keep, "Done");
+    // answer text that merely looks like a footer line, ahead of the real footer, stays with the answer
+    assert.equal((matchHermesNotice(`Plan:\n  • \`a\` — [b] c\n\n${footer}`) as { keep: string }).keep, "Plan:\n  • `a` — [b] c");
   });
 
   test("a matcher that throws: plain text goes through (open), a notice-looking line is held (closed)", () => {
@@ -282,14 +311,53 @@ describe("the matcher: every notice Hermes ships is recognised, and ordinary tex
     assert.equal(classifyHermesNotice("answer\n⏱ rate limited", boom).kind, "notice");
   });
 
-  test("the relay's own replacement line names no tool, provider, model or command, and the Hebrew carries no gendered verb", () => {
-    for (const language of ["he", "en"] as const) {
-      const text = HERMES_NOTICE_REPLACEMENT[language];
-      assert.ok(text.length <= 80, text);
-      assert.ok(!/[`_\d[\]/]/.test(text), text);
-      assert.ok(!/model|provider|retry|continue|hermes|tool|\/|מודל|ספק/i.test(text), text);
+  test("the relay's own lines name no tool, provider, model or command, and the Hebrew carries no gendered verb", () => {
+    for (const words of [HERMES_NOTICE_REPLACEMENT, HERMES_NOTICE_NOT_TAKEN]) {
+      for (const language of ["he", "en"] as const) {
+        const text = words[language];
+        assert.ok(text.length <= 80, text);
+        assert.ok(!/[`_\d[\]/]/.test(text), text);
+        assert.ok(!/model|provider|retry|continue|hermes|tool|\/|מודל|ספק/i.test(text), text);
+        assert.ok(!/בודק(?!ים)|בודקת|מחפש|מחפשת|עובד|עובדת|מצטער|מצטערת/u.test(text), text);
+      }
     }
-    assert.ok(!/בודק(?!ים)|בודקת|מחפש|מחפשת|עובד|עובדת|מצטער|מצטערת/u.test(HERMES_NOTICE_REPLACEMENT.he), HERMES_NOTICE_REPLACEMENT.he);
+    assert.notEqual(HERMES_NOTICE_NOT_TAKEN.en, HERMES_NOTICE_REPLACEMENT.en);
+    assert.match(HERMES_NOTICE_NOT_TAKEN.en, /send it again/);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+describe("the matcher costs a few milliseconds whatever it is handed (boundary review: a 30 000-character line stalled the relay 7 s)", () => {
+  /** Near-misses of every entry with two or more placeholders: its pieces, over and over, never closing the line. */
+  const adversarial = (chars: number): string[] => {
+    const lines: string[] = [];
+    for (const entry of Object.values(HERMES_NOTICES)) {
+      for (const texts of Object.values(entry.text)) {
+        for (const template of texts) {
+          const pieces = template.split(/\{[A-Za-z_]+(?::[^}]*)?\}/);
+          if (pieces.length < 3) continue;
+          const body = pieces.slice(1, -1).join(" x ");
+          lines.push(`${pieces[0]}${(` ${body} `).repeat(Math.ceil(chars / (body.length + 2)))}`.slice(0, chars));
+        }
+      }
+    }
+    return lines;
+  };
+
+  test("100 000-character near-miss lines of every multi-placeholder entry, 1 500-character ones, and a 100 000-character message of many lines", () => {
+    const hugeLines = adversarial(100_000).slice(0, 8);
+    const longLines = adversarial(1_500);
+    const manyLines = Array.from({ length: 2_500 }, (_v, i) => `⚠️ Something went wrong and I couldn't finish this reply. variant ${i}`).join("\n");
+    assert.ok(hugeLines.length >= 3 && longLines.length >= 20 && manyLines.length >= 100_000 - 2_000);
+    const started = performance.now();
+    for (const line of hugeLines) matchHermesNotice(line);
+    for (const line of longLines) matchHermesNotice(`Landing at 5.\n${line}`);
+    matchHermesNotice(manyLines);
+    matchHermesNotice(`${"x".repeat(100_000)}\n${REPORTED}`);
+    matchHermesNotice(Array.from({ length: 5_000 }, () => REPORTED).join("\n"));
+    const elapsed = performance.now() - started;
+    console.log(`TIMING near-miss lines: ${hugeLines.length} x 100000 chars + ${longLines.length} x 1500 chars + a 100000-char message of ${2_500} lines: ${elapsed.toFixed(1)} ms`);
+    assert.ok(elapsed < 250, `took ${elapsed.toFixed(0)} ms`);
   });
 });
 
@@ -337,25 +405,26 @@ describe("a group chat: the notice is not delivered, and the turn is settled as 
 
   test("a notice in another locale and the older English fallback are held back in a group too", async () => {
     await withRig(async (rig) => {
-      for (const text of ["⚠️ Keine Antwort: der Modellanbieter hat nicht geantwortet.", "⚠️ 无回复：模型提供方没有应答。", "No reply: the turn stopped while a tool result was still pending. Send `continue` to let the model summarize.", FAILED_TURN]) {
+      const de = HERMES_NOTICES["explainer.exit.budget_exhausted"]!.text.de![0]!;
+      const zh = HERMES_NOTICES["explainer.exit.budget_exhausted"]!.text.zh![0]!;
+      for (const text of [de, zh, "No reply: the turn stopped while a tool result was still pending. Send `continue` to let the model summarize.", FAILED_TURN]) {
         assert.deepEqual(await rig.reply(TG_GROUP, text, "5151"), { success: true });
       }
       assert.deepEqual(rig.telegram.sent, []);
     });
   });
 
-  test("every entry of the data file, sent by the gateway into a Telegram group: nothing is delivered, and no entry is taken for a gateway notice (the turn is settled)", async () => {
+  test("every starting line of the data file, sent by the gateway into a Telegram group: nothing is delivered, and none is taken for a gateway notice (its turn is settled)", async () => {
     await withRig(async (rig) => {
       let sends = 0;
       for (const [key, entry] of Object.entries(HERMES_NOTICES)) {
+        if (entry.tail) continue;
         const [first] = Object.values(entry.text).flat();
-        const text = (first ?? "").replace(/\{[A-Za-z_]+(?::[^}]*)?\}/g, "3") + (entry.mode === "prefix" ? " body text of the notice." : "");
+        const text = (first ?? "").replace(/\{[A-Za-z_]+(?::[^}]*)?\}/g, "3");
         rig.arm(TG_GROUP, `7${sends}`);
         assert.equal(rig.scheduler.noticeLive, 2, key);
         assert.deepEqual(await rig.reply(TG_GROUP, text, `7${sends}`), { success: true }, key);
-        // an entry that is about a refused message (settles: false) leaves the running turn alone; every other one settles it
-        assert.equal(rig.scheduler.noticeLive, entry.settles ? 0 : 2, key);
-        if (!entry.settles) { await rig.reply(TG_GROUP, "Landing at 5.", `7${sends}`); sends += 1; rig.telegram.sent.pop(); continue; }
+        assert.equal(rig.scheduler.noticeLive, 0, key);
         sends += 1;
       }
       assert.deepEqual(rig.telegram.sent, [], "not one notice reached the group");
@@ -395,18 +464,39 @@ describe("a group chat: the notice is not delivered, and the turn is settled as 
     });
   });
 
-  test("a notice about a message Hermes did not take while another turn runs is dropped, and that turn's notice and indicator are LEFT ALONE", async () => {
+  test("a message Hermes REFUSED while another turn runs (A1 running, B2 refused, A1 answered): nothing is said in the group, B2's own interim and cap go, A1's stay until A1 is answered", async () => {
     await withRig(async (rig) => {
       rig.arm(TG_GROUP, "5151");
+      rig.arm(TG_GROUP, "5152");
       await until(() => rig.scheduler.delays().includes(WORKING_RENEW_MS.telegram!), "indicator up");
-      const busy = "⏳ Another turn is still running on this session. To protect the transcript, this message was not processed. Wait for the active turn to finish, then resend it.";
-      assert.deepEqual(await rig.reply(TG_GROUP, busy, "5152"), { success: true });
-      assert.deepEqual(rig.telegram.sent, []);
-      assert.equal(rig.scheduler.noticeLive, 2, "the running turn is still armed");
-      assert.equal(rig.scheduler.delays().includes(WORKING_RENEW_MS.telegram!), true, "and its indicator still ticks");
-      assert.equal(noticeLines(rig)[0]!.settles, false);
+      assert.equal(rig.connector.pendingInterims, 2);
+      assert.equal(rig.scheduler.noticeLive, 4);
+      const capsBefore = rig.scheduler.delays().filter((ms) => ms === WORKING_CAP_MS).length;
+      assert.equal(capsBefore, 2);
+      assert.deepEqual(await rig.reply(TG_GROUP, BUSY_NOTICE, "5152"), { success: true });
+      assert.deepEqual(rig.telegram.sent, [], "nothing in the group");
+      assert.equal(rig.connector.pendingInterims, 1, "only the running turn is still held");
+      assert.equal(rig.scheduler.noticeLive, 2, "A1's notice timers are untouched");
+      assert.equal(rig.scheduler.delays().filter((ms) => ms === WORKING_CAP_MS).length, 1, "B2's cap timer is gone: no stray 300 s timer");
+      assert.equal(rig.scheduler.delays().includes(WORKING_RENEW_MS.telegram!), true, "and A1's indicator still ticks");
+      assert.equal(noticeLines(rig)[0]!.action, "dropped");
       await rig.reply(TG_GROUP, "Landing at 5.", "5151");
-      assert.equal(rig.scheduler.live, 0);
+      assert.equal(rig.connector.pendingInterims, 0);
+      assert.equal(rig.scheduler.live, 0, "no timer is left behind");
+      assert.equal(rig.scheduler.fire(INTERIM_DELAY_MS), false, "the 12 s timer for B2 never fires");
+      assert.deepEqual(rig.telegram.sent.map((s) => s.text), ["Landing at 5."], "no 'checking' for a message that will never be answered");
+    });
+  });
+
+  test("the same refusal in a WhatsApp group: silent, and the running turn's typing is not switched off", async () => {
+    await withRig(async (rig) => {
+      rig.arm(WA_GROUP, "WAIN1");
+      rig.arm(WA_GROUP, "WAIN2");
+      await until(() => rig.whatsapp.calls.some((c) => c.op === "typing"), "indicator up");
+      assert.deepEqual(await rig.reply(WA_GROUP, BUSY_NOTICE, "WAIN2"), { success: true });
+      assert.deepEqual(rig.whatsapp.calls.filter((c) => c.op === "send"), []);
+      assert.equal(rig.whatsapp.calls.some((c) => c.state === "paused"), false);
+      assert.equal(rig.connector.pendingInterims, 1);
     });
   });
 
@@ -418,7 +508,7 @@ describe("a group chat: the notice is not delivered, and the turn is settled as 
       assert.equal(lines.length, 2);
       assert.deepEqual(
         lines.map((l) => [l.action, l.platform, l.chat_kind, l.key, l.trip_id]),
-        [["suppressed", "telegram", "group", "explainer.no_reply_prefix", "trip-1"], ["suppressed", "whatsapp", "group", "hermes.turn_failure_copy.failed_turn_notice", "trip-1"]],
+        [["suppressed", "telegram", "group", "explainer.exit.rebuilt_restart_limit_exceeded", "trip-1"], ["suppressed", "whatsapp", "group", "hermes.turn_failure_copy.failed_turn_notice", "trip-1"]],
       );
       const everything = rig.lines.filter((l) => l.includes("relay.hermes_failure_notice")).join("\n");
       assert.ok(!/continue|provider|retry|not processed|1001234567|wa_a/i.test(everything), everything);
@@ -475,10 +565,54 @@ describe("a private chat and the web room: the relay's own short line, in the tr
     });
   });
 
-  test("a message Hermes did not take because another turn is running says nothing in a private chat either: the running turn will answer", async () => {
+  test("a message Hermes REFUSED, in a private chat: the relay says so in its own words (so the person sends it again), in the trip's language, and the running turn is left alone", async () => {
     await withRig(async (rig) => {
-      await rig.reply(TG_DM, "⏳ Another turn is still running on this session. To protect the transcript, this message was not processed. Wait for the active turn to finish, then resend it.", "4142");
+      rig.arm(TG_DM, "4141");
+      rig.arm(TG_DM, "4142");
+      await until(() => rig.scheduler.delays().includes(WORKING_RENEW_MS.telegram!), "indicator up");
+      assert.equal((await rig.reply(TG_DM, BUSY_NOTICE, "4142")).success, true);
+      assert.deepEqual(rig.telegram.sent.map((s) => s.text), [HERMES_NOTICE_NOT_TAKEN.en]);
+      assert.equal(rig.connector.pendingInterims, 1, "the refused message's interim is gone, the running turn's is not");
+      assert.equal(rig.scheduler.delays().includes(WORKING_RENEW_MS.telegram!), true);
+      assert.deepEqual(rig.calls.expects, [false]);
+      await rig.reply(TG_DM, "Landing at 5.", "4141");
+      assert.equal(rig.scheduler.live, 0);
+      assert.equal(rig.scheduler.fire(INTERIM_DELAY_MS), false);
+      assert.deepEqual(rig.telegram.sent.map((s) => s.text), [HERMES_NOTICE_NOT_TAKEN.en, "Landing at 5."]);
+    });
+    await withRig(async (rig) => {
+      await rig.reply(TG_DM, BUSY_NOTICE, "4142");
+      assert.deepEqual(rig.telegram.sent.map((s) => s.text), [HERMES_NOTICE_NOT_TAKEN.he]);
+    }, { language: "he" });
+  });
+
+  test("a message Hermes REFUSED, in the web room: the line is shown, and the room's slot stays with the turn that is running", async () => {
+    await withRig(async (rig) => {
+      await rig.reply(WEB_ROOM, BUSY_NOTICE, "w2");
+      assert.deepEqual(rig.web.sent, [HERMES_NOTICE_NOT_TAKEN.en]);
+      assert.deepEqual(rig.web.repliedKinds, [], "the running turn's slot is not freed");
+    });
+  });
+
+  test("the other 'not taken' notices (the gateway draining) are treated the same: silent in a group, a resend line in a private chat", async () => {
+    const drain = HERMES_NOTICES["gateway.busy.draining_maintenance"]!.text.en![0]!;
+    await withRig(async (rig) => {
+      assert.deepEqual(await rig.reply(TG_GROUP, drain, "5152"), { success: true });
       assert.deepEqual(rig.telegram.sent, []);
+      await rig.reply(TG_DM, drain, "4142");
+      assert.deepEqual(rig.telegram.sent.map((s) => s.text), [HERMES_NOTICE_NOT_TAKEN.en]);
+    });
+  });
+
+  test("a failed turn that arrives as two notice-only sends (the explainer, then the failed-turn line) gets ONE line in a private chat", async () => {
+    await withRig(async (rig) => {
+      rig.arm(TG_DM, "4141");
+      await rig.reply(TG_DM, REPORTED, "4141");
+      await rig.reply(TG_DM, FAILED_TURN, "4141");
+      assert.deepEqual(rig.telegram.sent.map((s) => s.text), [HERMES_NOTICE_REPLACEMENT.en]);
+      assert.deepEqual(noticeLines(rig).map((l) => l.action), ["replaced", "deduped"]);
+      await rig.reply(TG_DM, REPORTED, "4143");
+      assert.equal(rig.telegram.sent.length, 2, "another turn gets its own line");
     });
   });
 });
