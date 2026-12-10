@@ -15,8 +15,8 @@
 # reach tools it could not see is what a free overloaded model does under
 # pressure; the model chain is the reason it was under pressure.
 #
-# `gpt-6.1-terra` is the primary since 2026-11-21 (owner's choice; before it,
-# `gpt-5.6-terra`). It is verified against this deployment's own Codex login (a
+# `gpt-6.2-astra` is the primary since 2026-12-10 (owner: "Astra plain"; before it
+# `gpt-6.1-terra` since 2026-11-21, and `gpt-5.6-terra` before that). It is verified against this deployment's own Codex login (a
 # one-word prompt, exit 0). Anthropic is NOT in the chain: the credential lists
 # in `hermes auth list` and still does not resolve in the agent runtime — on the
 # VM root profile as well as in a companion — so an entry for it buys a failed
@@ -31,9 +31,11 @@
 # for this list: always the latest version of a model family; none of the
 # entries below is a Claude model, so there is no Claude version to bump here.
 model:
-  default: gpt-6.1-terra
+  default: gpt-6.2-astra
   provider: openai-codex
 fallback_providers:
+  - provider: openai-codex
+    model: gpt-6.2-astra
   - provider: openai-codex
     model: gpt-6.1-terra
   - provider: ollama-cloud
@@ -69,7 +71,7 @@ context_file_max_chars: 120000
 # Same account, same reason as the chain above: a delegation configured onto a
 # provider with no working credential fails at the moment it is needed.
 delegation:
-  model: gpt-6.1-terra
+  model: gpt-6.2-astra
   provider: openai-codex
 mcp_servers:
   $SITE_CONNECTION_NAME:
