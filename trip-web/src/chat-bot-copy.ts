@@ -35,6 +35,12 @@ export function heTo(who: BotWho): string {
   return /^[֐-׿]/.test(who.name) ? `ל${who.name}` : `ל-${who.name}`;
 }
 
+/** "From the bot": מ before a Hebrew name, מ- before a Latin one, "מהבוט" when it has no name. */
+export function heFrom(who: BotWho): string {
+  if (!who.name) return "מהבוט";
+  return /^[֐-׿]/.test(who.name) ? `מ${who.name}` : `מ-${who.name}`;
+}
+
 /** The bot in an English sentence: its name, or "the companion" ("The companion" at the start of a sentence). */
 export const enName = (who: BotWho, sentenceStart = false): string => who.name || (sentenceStart ? "The companion" : "the companion");
 
