@@ -75,7 +75,7 @@ import { TelegramIdentityLink, httpIdentitySite } from "./telegram-identity.js";
 import { findSwitch } from "../../../../shared/feature-switches.js";
 import { HttpWebRoomClient } from "./web/client.js";
 import { WebOutbound } from "./web/outbound.js";
-import { storedMapPng } from "./map-tokens.js";
+import { storedMapPlaces, storedMapPng } from "./map-tokens.js";
 import { startWebLoop, webChatSwitchOn, WEB_CHAT_SWITCH } from "./web/poller.js";
 import { WebRooms } from "./web/rooms.js";
 import { WebChatConfigError, webChatRuntimeConfig, type WebChatRuntimeConfig } from "./web/runtime.js";
@@ -576,6 +576,8 @@ async function main(): Promise<void> {
       language: async (tripId) => (runtime.db ? tripLanguage(runtime.db, tripId) : "en"),
       // A map picture the companion stored (render_map), only when it is this trip's.
       mapImage: async (tripId, id) => (runtime.db ? storedMapPng(runtime.db, tripId, id) : null),
+      // The places behind it (#879), by the same (id, trip): posted with the picture, so the trip's chat can draw the interactive card.
+      mapPlaces: async (tripId, id) => (runtime.db ? storedMapPlaces(runtime.db, tripId, id) : null),
     });
   }
 

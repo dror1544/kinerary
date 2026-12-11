@@ -122,7 +122,7 @@ describe('web_chat OFF (AC-6, AC-10)', () => {
     } finally { db.close(); }
   });
 
-  test('the shipped migrations: a database created at version 1 gains the companion request index as version 2 (the attachment and location tables as version 3, the status line of the room as version 4, the room\'s Bot behavior as version 5)', () => {
+  test('the shipped migrations: a database created at version 1 gains the companion request index as version 2 (the attachment and location tables as version 3, the status line of the room as version 4, the room\'s Bot behavior as version 5, the places behind a companion map picture as version 6)', () => {
     const { createSchema } = require('../server/trip-chat.js');
     const db = new Database(':memory:');
     try {
@@ -130,13 +130,17 @@ describe('web_chat OFF (AC-6, AC-10)', () => {
       assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name = 'chat_messages_companion_request'").get().n, 0);
       createSchema(db); // this release
       assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name = 'chat_messages_companion_request'").get().n, 1);
-      assert.deepEqual(db.prepare('SELECT version FROM chat_schema_version').all(), [{ version: 5 }]);
+      assert.deepEqual(db.prepare('SELECT version FROM chat_schema_version').all(), [{ version: 6 }]);
       assert.deepEqual(db.prepare('PRAGMA table_info(chat_room_state)').all().map((c) => c.name).filter((n) => n.startsWith('status')), ['status', 'status_until']);
       // v5: one nullable column, no default: a room nobody has set reads NULL, which is `default` (existing trips are unchanged)
       const behavior = db.prepare('PRAGMA table_info(chat_room_state)').all().find((c) => c.name === 'bot_behavior');
       assert.ok(behavior, 'bot_behavior exists');
       assert.equal(behavior.notnull, 0); assert.equal(behavior.dflt_value, null);
       assert.equal(db.prepare('SELECT bot_behavior FROM chat_room_state WHERE id = 1').get().bot_behavior, null);
+      // v6 (#879): the places behind a companion map picture, one nullable column with no default and no CHECK; every row from before reads NULL
+      const map = db.prepare('PRAGMA table_info(chat_messages)').all().find((c) => c.name === 'map');
+      assert.ok(map, 'chat_messages.map exists');
+      assert.equal(map.notnull, 0); assert.equal(map.dflt_value, null);
     } finally { db.close(); }
   });
 

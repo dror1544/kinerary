@@ -500,3 +500,45 @@ export const reportIssue = (input: { title: string; detail?: string; phase_id?: 
 export const getConfirmations = () => api<{ items: Array<{ id: number; type: string; name: string; state: string; next_action?: string | null }> }>("/api/confirmations/summary");
 export const getFlightStatus = () => api<{ statuses: Array<{ facts: { id: number; name: string; identifier: string | null }; source: string; stale?: boolean; checked_at?: string | null; status: unknown; changes?: FlightChangeRow[] }> }>("/api/operations/flights");
 export const getWeather = (lat: number, lon: number, date: string) => api<{ source: string; date: string; forecast_dates?: string[]; stale?: boolean; fetched_at?: string | null; temperature_max?: number | null; temperature_min?: number | null; precipitation_probability?: number | null }>(`/api/operations/weather?lat=${lat}&lon=${lon}&date=${date}`);
+
+// ── The map a companion message may carry (docs/specs/sprint-10/879-chat-interactive-map.md) ─────────────────────────────────
+// The site stores it with the picture and returns it on the chat's member endpoints: `{ places: [{ n, name, kind?, address?, lat, lng }] }`
+// and nothing else (no bounds, no links: the browser fits the view from the places and builds every link from coordinates). It came from a
+// geocoder and a model, so it is data from outside: this reader keeps only what is exactly this shape, drops control and bidi characters,
+// and caps each string. Anything that does not parse is NOT a map (null) and the message shows its picture as it always did.
+export type ChatMapPlace = { n: number; name: string; kind?: string; address?: string; lat: number; lng: number };
+export type ChatMapData = { places: ChatMapPlace[] };
+export const MAP_MAX_PLACES = 8;
+export const MAP_NAME_MAX = 90;
+export const MAP_KIND_MAX = 60;
+export const MAP_ADDRESS_MAX = 160;
+
+/** A string from outside as one line of plain text: no control, format or bidi characters, whitespace collapsed, cut to `max` characters. */
+export function cleanMapText(value: unknown, max: number): string | null {
+  if (typeof value !== "string") return null;
+  const text = value.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+  if (!text) return null;
+  const chars = [...text];
+  return chars.length > max ? `${chars.slice(0, max - 1).join("").trimEnd()}…` : text;
+}
+
+export function readChatMap(raw: unknown): ChatMapData | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const list = (raw as Record<string, unknown>).places;
+  if (!Array.isArray(list) || list.length < 1 || list.length > MAP_MAX_PLACES) return null;
+  const places: ChatMapPlace[] = [];
+  for (const [index, entry] of list.entries()) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+    const p = entry as Record<string, unknown>;
+    const name = cleanMapText(p.name, MAP_NAME_MAX);
+    const lat = p.lat;
+    const lng = p.lng;
+    if (!name || typeof lat !== "number" || typeof lng !== "number" || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+    const kind = cleanMapText(p.kind, MAP_KIND_MAX);
+    const address = cleanMapText(p.address, MAP_ADDRESS_MAX);
+    // A pin's number is the order of the places; the payload's own `n` is kept only when it is a small whole number.
+    const n = typeof p.n === "number" && Number.isSafeInteger(p.n) && p.n >= 1 && p.n <= 99 ? p.n : index + 1;
+    places.push({ n, name, ...(kind ? { kind } : {}), ...(address ? { address } : {}), lat, lng });
+  }
+  return { places };
+}

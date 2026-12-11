@@ -8,7 +8,7 @@
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/ack                  {seq, read_attachments?}
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/state                {seq, relay_state}
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/messages             {text, request_id, reply_to_seq?}
- *   POST  <runtimeOrigin>/internal/t/<trip>/chat/images               {request_id, png_base64, reply_to_seq?}  a companion picture
+ *   POST  <runtimeOrigin>/internal/t/<trip>/chat/images               {request_id, png_base64, reply_to_seq?, map?}  a companion picture, and the places behind it (#879)
  *   PATCH <runtimeOrigin>/internal/t/<trip>/chat/messages/<seq>       {text}
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/typing               {seconds}
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/status               {key: "checking", seconds} | {key: null}  the room's status line
@@ -27,6 +27,7 @@
  * messages" would advance a cursor past rows nobody saw.
  */
 import { structuredLog } from "../../redaction.js";
+import type { MapPlace } from "../../map-snapshot.js";
 
 /** The request ids the site accepts (`NONCE_PATTERN` in server/trip-chat.js). */
 export const REQUEST_ID = /^[A-Za-z0-9_.:-]{1,64}$/;
@@ -58,7 +59,7 @@ export interface WebRoomClient {
   state(tripId: string, seq: number, relayState: "expired" | "answered" | "unanswered"): Promise<WebCall>;
   send(tripId: string, message: { text: string; requestId: string; replyToSeq?: number }): Promise<WebCall>;
   /** A picture the companion made (the map snapshot), as its own companion row. Optional: a test fake from before it may leave it out. */
-  image?(tripId: string, picture: { png: Buffer; requestId: string; replyToSeq?: number }): Promise<WebCall>;
+  image?(tripId: string, picture: { png: Buffer; requestId: string; replyToSeq?: number; map?: { places: readonly MapPlace[] } }): Promise<WebCall>;
   edit(tripId: string, seq: number, text: string): Promise<WebCall>;
   typing(tripId: string, seconds: number): Promise<WebCall>;
   /**
@@ -248,14 +249,14 @@ export class HttpWebRoomClient implements WebRoomClient {
     });
   }
 
-  image(tripId: string, picture: { png: Buffer; requestId: string; replyToSeq?: number }): Promise<WebCall> {
+  image(tripId: string, picture: { png: Buffer; requestId: string; replyToSeq?: number; map?: { places: readonly MapPlace[] } }): Promise<WebCall> {
     if (!REQUEST_ID.test(picture.requestId) || picture.png.length > COMPANION_IMAGE_MAX_BYTES) {
       this.log(structuredLog("error", "relay.web_chat_bad_image", {}));
       return Promise.resolve({ kind: "refused", status: 400, error: "invalid_request", body: {} });
     }
     return this.call(tripId, "images", {
       method: "POST",
-      body: { request_id: picture.requestId, png_base64: picture.png.toString("base64"), ...(picture.replyToSeq ? { reply_to_seq: picture.replyToSeq } : {}) },
+      body: { request_id: picture.requestId, png_base64: picture.png.toString("base64"), ...(picture.replyToSeq ? { reply_to_seq: picture.replyToSeq } : {}), ...(picture.map ? { map: picture.map } : {}) },
       timeoutMs: SEND_TIMEOUT_MS,
       answerMax: SMALL_ANSWER_MAX_BYTES,
     });

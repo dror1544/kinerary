@@ -5,7 +5,11 @@
  *
  * The picture is looked up by (id, trip) and nothing else: a token naming another trip's map, a map that failed or is past its days,
  * and a made-up id all read as no picture. Nothing about a map ever comes from the text but its id.
+ *
+ * The places behind the pins (#879) are read the same way, by (id, trip) and the same guards, and posted with the picture: the trip's
+ * site checks them again and serves them to the members of that trip's chat only.
  */
+import type { MapPlace } from "../map-snapshot.js";
 
 /** The ids `render_map` makes. Markdown-escaped brackets or underscore (`\[\[map:map\_…\]\]`) are the same token: escaped, it must still never reach a chat as text. */
 const MAP_TOKEN = /\\?\[\\?\[map:map\\?_([0-9a-f]{24})\\?\]\\?\]/g;
@@ -44,6 +48,40 @@ export async function storedMapPng(db: MapStore, tripId: string, id: string): Pr
     );
     const png = result.rows[0]?.png;
     return Buffer.isBuffer(png) && png.length > 0 ? png : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The caps the site holds (`cleanMap` in server/trip-chat.js); a place over one of them is dropped here, not sent to be refused there. */
+const PLACE_LIMITS = { places: 8, name: 90, address: 160 };
+const text = (v: unknown, max: number): v is string => typeof v === "string" && v.length > 0 && [...v].length <= max && !/\p{Cc}/u.test(v);
+
+/** The places of a stored map, rebuilt to the contract (only its keys), or null when anything is not as the producer made it. */
+export function cleanStoredPlaces(raw: unknown): MapPlace[] | null {
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > PLACE_LIMITS.places) return null;
+  const out: MapPlace[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const p = item as Record<string, unknown>;
+    if (typeof p.n !== "number" || !Number.isInteger(p.n) || p.n < 1 || p.n > PLACE_LIMITS.places) return null;
+    if (!text(p.name, PLACE_LIMITS.name)) return null;
+    if (typeof p.lat !== "number" || typeof p.lng !== "number" || !Number.isFinite(p.lat) || !Number.isFinite(p.lng) || Math.abs(p.lat) > 90 || Math.abs(p.lng) > 180) return null;
+    if (p.address !== undefined && !text(p.address, PLACE_LIMITS.address)) return null;
+    out.push({ n: p.n, name: p.name, ...(p.address !== undefined ? { address: p.address as string } : {}), lat: p.lat, lng: p.lng });
+  }
+  return out;
+}
+
+/** The stored places of map `id`, only when it is this trip's, rendered, and not past its days (the guards of `storedMapPng`). Anything else, or an error, is null: the picture then goes alone. */
+export async function storedMapPlaces(db: MapStore, tripId: string, id: string): Promise<MapPlace[] | null> {
+  if (!/^map_[0-9a-f]{24}$/.test(id)) return null;
+  try {
+    const result = await db.query<{ places: unknown }>(
+      "SELECT places FROM control_plane.map_snapshots WHERE id = $1 AND trip_id = $2 AND status = 'ok' AND png IS NOT NULL AND expires_at > now()",
+      [id, tripId],
+    );
+    return cleanStoredPlaces(result.rows[0]?.places);
   } catch {
     return null;
   }

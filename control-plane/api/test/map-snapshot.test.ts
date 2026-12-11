@@ -668,6 +668,65 @@ describe("renderMap", () => {
   });
 });
 
+describe("renderMap places (#879): the places behind the picture, for the chat's interactive card", () => {
+  test("one entry per pin in pin order: n, name, the geocoder's label as address, the place's own position; no distance, no asker, no kind", async () => {
+    const net = fakeNetwork(nominatim(PLACES));
+    const origin = { lat: 48.85891234, lng: 2.34691234 };
+    const result = await renderMap({ places: ["Eiffel Tower", "Louvre", "Notre-Dame"], origin, mode: "walk" }, net.deps);
+    assert.ok(result.ok);
+    if (!result.ok) return;
+    assert.deepEqual(result.places.map((p) => p.n), [1, 2, 3]);
+    assert.deepEqual(result.places.map((p) => p.name), result.order.map((o) => o.name), "the same order as the pins");
+    for (const place of result.places) {
+      assert.deepEqual(Object.keys(place).sort(), ["address", "lat", "lng", "n", "name"]);
+      assert.equal(place.address, "Somewhere, Somewhere");
+    }
+    const louvre = result.places.find((p) => p.name === "Louvre")!;
+    assert.deepEqual([louvre.lat, louvre.lng], PLACES.Louvre);
+    const dump = JSON.stringify(result.places);
+    assert.ok(!/48\.8589|2\.3469|"km"/.test(dump), "nothing of the asker's position or the legs");
+  });
+
+  test("a place keeps exactly the position the geocoder gave it (not the position of the pin on the picture)", async () => {
+    const a = await renderMap({ places: ["Louvre", "Notre-Dame"], mode: "walk" }, fakeNetwork(nominatim(PLACES)).deps);
+    assert.ok(a.ok);
+    if (!a.ok) return;
+    assert.deepEqual(a.places.map((p) => [p.lat, p.lng]), [PLACES.Louvre, PLACES["Notre-Dame"]]);
+  });
+
+  test("a label cut inside a surrogate pair (the geocoder's 120-unit cut) is made well-formed, so no store can refuse it", async () => {
+    const label = `${"x".repeat(119)}\u{20BB7}tail`; // the cut at 120 UTF-16 units leaves half of the pair
+    const net = fakeNetwork((url) => url.host === "nominatim.openstreetmap.org"
+      ? new Response(JSON.stringify([{ lat: "48.86", lon: "2.33", display_name: label }]), { status: 200 })
+      : nominatim({})(url));
+    const result = await renderMap({ places: ["Louvre"], mode: "walk" }, net.deps);
+    assert.ok(result.ok);
+    if (!result.ok) return;
+    const address = result.places[0]!.address!;
+    assert.ok(!/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(address), "no unpaired surrogate");
+    assert.ok(address.includes("\ufffd"), "the cut half became the replacement character");
+    assert.doesNotThrow(() => JSON.parse(JSON.stringify(result.places)));
+  });
+
+  test("a label over the site's cap is cut by the producer so the site never has to refuse a valid render; an empty label is no address", async () => {
+    const long = "x".repeat(300);
+    const net = fakeNetwork((url) => url.host === "nominatim.openstreetmap.org"
+      ? new Response(JSON.stringify([{ lat: "48.86", lon: "2.33", display_name: long }]), { status: 200 })
+      : nominatim({})(url));
+    const result = await renderMap({ places: ["Louvre"], mode: "walk" }, net.deps);
+    assert.ok(result.ok);
+    if (!result.ok) return;
+    assert.ok((result.places[0]!.address ?? "").length <= 160);
+    const bare = fakeNetwork((url) => url.host === "nominatim.openstreetmap.org"
+      ? new Response(JSON.stringify([{ lat: "48.86", lon: "2.33" }]), { status: 200 })
+      : nominatim({})(url));
+    const r2 = await renderMap({ places: ["Louvre"], mode: "walk" }, bare.deps);
+    assert.ok(r2.ok);
+    if (!r2.ok) return;
+    assert.ok(!("address" in r2.places[0]!), "omitted, not blank");
+  });
+});
+
 describe("what the picture and the tile requests reveal about the asker", () => {
   const louvre = nominatim({ Louvre: [48.8606, 2.3376] });
   const tileUrls = (net: ReturnType<typeof fakeNetwork>) => net.calls.map((c) => c.url).filter((u) => u.includes("tile.openstreetmap.org"));

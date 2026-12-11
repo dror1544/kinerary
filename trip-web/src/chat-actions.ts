@@ -173,6 +173,38 @@ export function dayIsReadable(data: ChatData, date: string): boolean {
   return data.days.some((day) => day.date === date) || data.items.some((item) => item.date === date);
 }
 
+// ── links to a place the map card shows (docs/specs/sprint-10/879-chat-interactive-map.md) ────────────────────────────────────────
+// Built from COORDINATES, never from a string the payload carried: a number is the only thing a place contributes to an address, and
+// each is checked to be a real latitude and longitude, printed with a fixed precision.
+
+const coordinate = (value: number) => value.toFixed(6);
+const okLatLng = (place: { lat: number; lng: number }) => Number.isFinite(place.lat) && Number.isFinite(place.lng) && Math.abs(place.lat) <= 90 && Math.abs(place.lng) <= 180;
+
+/** Navigate to one place, in the viewer's own navigation app. Null for coordinates that are not a place on Earth. */
+export function placeNavUrl(place: { lat: number; lng: number }, app: NavApp): string | null {
+  if (!okLatLng(place)) return null;
+  const ll = `${coordinate(place.lat)},${coordinate(place.lng)}`;
+  return safeExternalUrl(app === "waze"
+    ? `https://waze.com/ul?ll=${encodeURIComponent(ll)}&navigate=yes`
+    : `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(ll)}`) || null;
+}
+
+/** The whole route in the viewer's navigation app: Google Maps takes every stop; Waze has no stops, so it starts at the first place. */
+export function routeNavUrl(places: ReadonlyArray<{ lat: number; lng: number }>, app: NavApp): string | null {
+  const valid = places.filter(okLatLng);
+  if (!valid.length || valid.length !== places.length) return null;
+  if (app === "waze" || valid.length === 1) return placeNavUrl(valid[0]!, app);
+  const ll = (place: { lat: number; lng: number }) => `${coordinate(place.lat)},${coordinate(place.lng)}`;
+  const last = valid[valid.length - 1]!;
+  const stops = valid.slice(0, -1);
+  const url = new URL("https://www.google.com/maps/dir/");
+  url.searchParams.set("api", "1");
+  url.searchParams.set("origin", ll(stops[0]!));
+  url.searchParams.set("destination", ll(last));
+  if (stops.length > 1) url.searchParams.set("waypoints", stops.slice(1).map(ll).join("|"));
+  return safeExternalUrl(url.toString()) || null;
+}
+
 const bilingual = (value: unknown, lang: Lang): string => {
   if (!value) return "";
   if (typeof value === "string") return value;

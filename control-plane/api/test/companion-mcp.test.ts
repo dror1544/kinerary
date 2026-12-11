@@ -393,6 +393,57 @@ describe("render_map: a picture for the caller's own trip, stored, limited, and 
     });
   });
 
+  test("#879: the places behind the pins are stored with the picture, as the geocoder gave them; the answer to the model is unchanged and carries none of it", async () => {
+    await withDb(async (pool) => {
+      const mine = await trip(pool, ["Liv"]);
+      await bind(pool, mine, "alsace");
+      const answer = await renderMapForCompanion(pool, "alsace", { places: ["Louvre", "Notre-Dame"], mode: "walk", origin_lat: 48.86013, origin_lng: 2.33071 }, fakeMaps().deps);
+      assert.equal(answer.ok, true);
+      if (!answer.ok) return;
+      assert.deepEqual(Object.keys(answer).sort(), ["links", "mapId", "missing", "note", "ok", "order", "token"], "the result the model reads has no new field");
+      const stored = await pool.query("SELECT places FROM control_plane.map_snapshots WHERE id = $1 AND trip_id = $2", [answer.mapId, mine]);
+      const places = stored.rows[0].places as Array<Record<string, unknown>>;
+      assert.deepEqual(places.map((p) => [p.n, p.name]), answer.order.map((o) => [o.n, o.name]));
+      assert.deepEqual(places.map((p) => [p.lat, p.lng]), answer.order.map((o) => (o.name === "Louvre" ? [48.8606, 2.3376] : [48.853, 2.3499])));
+      assert.ok(places.every((p) => Object.keys(p).every((k) => ["n", "name", "address", "lat", "lng"].includes(k))));
+      const dump = JSON.stringify(stored.rows);
+      assert.ok(!/48\.86013|2\.33071|"km"/.test(dump), "no position of the asker, no distance");
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM control_plane.map_snapshots WHERE places IS NOT NULL")).rows[0].n, 1);
+    });
+  });
+
+  test("#879: if the database refuses the places (a schema from before the column, a string it cannot hold) the picture is stored without them and a fixed word is logged", async () => {
+    await withDb(async (pool) => {
+      const mine = await trip(pool, ["Liv"]);
+      await bind(pool, mine, "alsace");
+      const refusing = new Proxy(pool, {
+        get(target, prop, receiver) {
+          if (prop === "query") return (sql: string, ...rest: unknown[]) => (String(sql).includes("places = $4") ? Promise.reject(new Error("refused")) : (target.query as (...a: unknown[]) => unknown)(sql, ...rest));
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }) as pg.Pool;
+      const answer = await renderMapForCompanion(refusing, "alsace", { places: ["Louvre"] }, fakeMaps().deps);
+      assert.equal(answer.ok, true);
+      if (!answer.ok) return;
+      const row = await pool.query("SELECT status, png IS NOT NULL AS has_png, places FROM control_plane.map_snapshots WHERE id = $1", [answer.mapId]);
+      assert.deepEqual(row.rows[0], { status: "ok", has_png: true, places: null });
+    });
+  });
+
+  test("#879: a map that failed stores no places, and the database refuses more than eight or a non-array", async () => {
+    await withDb(async (pool) => {
+      const mine = await trip(pool, ["Liv"]);
+      await bind(pool, mine, "alsace");
+      assert.deepEqual(await renderMapForCompanion(pool, "alsace", { places: ["Atlantis"] }, fakeMaps().deps), { ok: false, error: "NO_PLACES_FOUND" });
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM control_plane.map_snapshots WHERE places IS NOT NULL")).rows[0].n, 0);
+      const insert = (id: string, places: unknown) => pool.query("INSERT INTO control_plane.map_snapshots (id, trip_id, png, places, expires_at) VALUES ($1, $2, '\\x00', $3::jsonb, now())", [id, mine, JSON.stringify(places)]);
+      await assert.rejects(insert(`map_${"1".repeat(24)}`, Array.from({ length: 9 }, (_, i) => ({ n: i + 1 }))));
+      await assert.rejects(insert(`map_${"2".repeat(24)}`, { n: 1 }));
+      await insert(`map_${"3".repeat(24)}`, [{ n: 1 }]);
+    });
+  });
+
   test("a profile bound to nothing, or to two trips, gets nothing and asks nobody", async () => {
     await withDb(async (pool) => {
       const maps = fakeMaps();

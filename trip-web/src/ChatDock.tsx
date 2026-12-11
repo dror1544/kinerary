@@ -14,8 +14,9 @@ import { useQuery } from "@tanstack/react-query";
 import { getMe } from "./api";
 import type { BotBehavior, ChatRow } from "./chat-api";
 import { useBotBehavior } from "./chat-behavior";
-import { AttachButton, ComposerFiles, MessageFiles, PendingFiles, useComposerFiles, useQueueVersion } from "./chat-attachments";
+import { AttachButton, ComposerFiles, MessageFiles, PendingFiles, hasMedia, isInlineImage, useComposerFiles, useQueueVersion } from "./chat-attachments";
 import { ChatBlocks, PlacedBlocks } from "./chat-blocks";
+import { ChatMapBubble, useChatMapSwitch } from "./chat-map";
 import { placeBlocks } from "./chat-actions";
 import { outboxTrip } from "./chat-outbox-store";
 import { ChatText } from "./chat-text";
@@ -146,6 +147,8 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
   const { behavior, change: changeBehavior, saving: savingBehavior, failed: behaviorFailed } = useBotBehavior();
   const account = useQuery({ queryKey: ["me"], queryFn: getMe, staleTime: Infinity });
   const isOrganizer = account.data?.is_organizer === true;
+  // The `chat_interactive_map` switch (default off; anything but the literal true is off): off, a map message is its picture as it always was.
+  const mapOn = useChatMapSwitch();
   const state = room.state;
   const present = Boolean(state);
   useEffect(() => { onPresent?.(present); return () => onPresent?.(false); }, [present, onPresent]);
@@ -369,6 +372,22 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
     body.style.overflow = "hidden";
     html.style.overscrollBehavior = "none";
     let startY = 0;
+    let startX = 0;
+    // A horizontal swipe on something that scrolls sideways (the map card's strip) is that thing's own; only the vertical axis is the sheet's to guard.
+    const scrollableAcross = (node: Element | null, toLeft: boolean): boolean => {
+      for (let el = node; el && el !== document.body; el = el.parentElement) {
+        const style = window.getComputedStyle(el);
+        if ((style.overflowX === "auto" || style.overflowX === "scroll") && el.scrollWidth > el.clientWidth) {
+          const max = el.scrollWidth - el.clientWidth;
+          const at = Math.abs(el.scrollLeft);
+          // Fingers moving left bring in what lies further along; the other way, what lies behind. In both writing directions `at` is the distance from the start.
+          const rtl = style.direction === "rtl";
+          if ((toLeft !== rtl) ? at < max - 1 : at > 0) return true;
+        }
+        if (el === panel.current) break;
+      }
+      return false;
+    };
     const scrollableUp = (node: Element | null, down: boolean): boolean => {
       for (let el = node; el && el !== document.body; el = el.parentElement) {
         const style = window.getComputedStyle(el);
@@ -379,12 +398,16 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
       }
       return false;
     };
-    const onStart = (event: TouchEvent) => { startY = event.touches[0]?.clientY ?? 0; };
+    const onStart = (event: TouchEvent) => { startY = event.touches[0]?.clientY ?? 0; startX = event.touches[0]?.clientX ?? 0; };
     const onMove = (event: TouchEvent) => {
       if (!event.cancelable) return;
       const y = event.touches[0]?.clientY ?? startY;
+      const x = event.touches[0]?.clientX ?? startX;
       const target = event.target instanceof Element ? event.target : null;
       const inside = Boolean(target && panel.current?.contains(target));
+      // The photo viewer is drawn on the body, outside the sheet, over the page: its swipe is its own as well.
+      const inViewer = Boolean(target?.closest(".chat-viewer"));
+      if ((inside || inViewer) && Math.abs(x - startX) > Math.abs(y - startY) && scrollableAcross(target, x < startX)) return;
       // down = the finger moves down = the content moves down = it shows what is above.
       if (!inside || !scrollableUp(target, y > startY)) event.preventDefault();
     };
@@ -539,24 +562,41 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
     const name = companion ? companionName : nameOf(row.author);
     // A companion message that recommends several places draws each place's links under that place's text (null: as always).
     const placed = companion && row.text && row.blocks.length > 1 ? placeBlocks(row.text, row.blocks) : null;
+    // A companion's map is the card (switch on, the places parsed, its picture there); otherwise its picture is drawn as it always was.
+    const poster = companion && mapOn && row.map ? row.attachments.find(isInlineImage) : undefined;
+    // A media message is pictures a member sent, or the card: it leaves the text cap and puts its caption under the picture.
+    const media = Boolean(poster) || (!companion && !system && hasMedia(row.attachments));
     return (
       <li key={`m${row.seq}`} id={`chat-msg-${row.seq}`}
-        className={`chat-msg${mine ? " is-me" : ""}${companion ? " is-companion" : ""}${system ? " is-system" : ""}${linked === row.seq ? " is-linked" : ""}`}>
+        className={`chat-msg${mine ? " is-me" : ""}${companion ? " is-companion" : ""}${system ? " is-system" : ""}${media ? " is-media" : ""}${linked === row.seq ? " is-linked" : ""}`}>
         {stamp.day && stamp.day !== prevDay ? <time className="chat-day" dateTime={row.created_at}>{dayLabel(row.created_at, lang)}</time> : null}
         <div className="chat-row">
           {!mine && !system ? <span className={`chat-av ${companion ? "bot" : tone(row.author ?? "")}`} aria-hidden="true">{initials(name || "?")}</span> : null}
-          <div className="chat-bubble">
+          <div className={`chat-bubble${media ? " is-media" : ""}`}>
             {!mine && !system && name ? <small className="chat-from">{name}</small> : null}
             {row.audience && row.audience !== "all" ? <small className="chat-from chat-organizers">{copy(lang, "Only organizers see this", "רק מארגנים רואים את זה")}</small> : null}
-            {placed ? (
+            {poster && row.map ? (
+              <>
+                <ChatMapBubble map={row.map} poster={poster} lang={lang} onOpen={(link) => openPlace(link, row)} />
+                {row.text ? <ChatText text={row.text} lang={lang} /> : null}
+                <MessageFiles files={row.attachments.filter((file) => file !== poster)} lang={lang} bot={bot} media={false} />
+                {row.blocks.length ? <ChatBlocks blocks={row.blocks} lang={lang} onOpen={(link) => openPlace(link, row)} /> : null}
+              </>
+            ) : placed ? (
               <>
                 <PlacedBlocks text={row.text} segments={placed.segments} tail={placed.tail} lang={lang} onOpen={(link) => openPlace(link, row)} />
+                <MessageFiles files={row.attachments} lang={lang} bot={bot} media={!companion} />
+              </>
+            ) : media ? (
+              <>
                 <MessageFiles files={row.attachments} lang={lang} bot={bot} />
+                {row.text ? <ChatText text={row.text} lang={lang} /> : null}
+                {row.blocks.length ? <ChatBlocks blocks={row.blocks} lang={lang} onOpen={(link) => openPlace(link, row)} /> : null}
               </>
             ) : (
               <>
                 {row.text ? <ChatText text={row.text} lang={lang} /> : null}
-                <MessageFiles files={row.attachments} lang={lang} bot={bot} />
+                <MessageFiles files={row.attachments} lang={lang} bot={bot} media={!companion} />
                 {row.blocks.length ? <ChatBlocks blocks={row.blocks} lang={lang} onOpen={(link) => openPlace(link, row)} /> : null}
               </>
             )}
@@ -591,7 +631,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
             {entry.jobs.length
               ? <PendingFiles lang={lang} queue={room.uploads} jobs={entry.jobs}
                 onRetry={(key) => room.uploads.retry(key)} onRemove={(key) => room.removeFile(entry.nonce, key)} />
-              : entry.files.length ? <MessageFiles lang={lang} bot={bot} files={entry.files.map((file) => ({ ...file, read: false }))} /> : null}
+              : entry.files.length ? <MessageFiles lang={lang} bot={bot} media={false} files={entry.files.map((file) => ({ ...file, read: false }))} /> : null}
             {stamp.time ? <span className="chat-time"><bdi dir="ltr">{stamp.time}</bdi></span> : null}
           </div>
         </div>
