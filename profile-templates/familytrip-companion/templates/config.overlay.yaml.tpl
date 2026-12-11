@@ -23,31 +23,24 @@
 # round trip per turn and nothing else. The `claude` CLI is this host's working
 # Claude path, and that is the interview's runner, not a Hermes provider.
 #
-# The FIRST fallback is the same Codex model again (owner, 2026-12-04): a turn
-# that fails on the primary (a transient 5xx, a dropped stream) is retried on
-# the account that is known to work before anything reaches a free tier. The
-# free tiers stay as LAST resorts rather than second choices: a slow answer
-# from a real model beats a fast one from an overloaded free endpoint. The rule
-# for this list: always the latest version of a model family; none of the
-# entries below is a Claude model, so there is no Claude version to bump here.
+# Fallbacks (owner, 2026-12-10, in his order): Claude Haiku on the Anthropic provider, then
+# the same Haiku through OpenRouter, then minimax-m3 last. The Codex login is ONE pool for every
+# companion and its usage limit (HTTP 429, a cooldown of about two hours) is the account's, so a
+# second Codex model cannot rescue a turn that hit it, which is why terra left the chain. The
+# Anthropic entry fails fast with a billing refusal while its credit is empty and then the next
+# entry answers; the OpenRouter slug is `anthropic/claude-haiku-5.5` (a dot, as the catalogue
+# spells it). The `:free` slugs answer 404 and ollama-cloud has no credit, so they are gone.
+# Rule for the list: always the latest version of a model family.
 model:
   default: gpt-6.2-astra
   provider: openai-codex
 fallback_providers:
-  - provider: openai-codex
-    model: gpt-6.2-astra
-  - provider: openai-codex
-    model: gpt-6.1-terra
-  - provider: ollama-cloud
-    model: gpt-oss:120b
+  - provider: anthropic
+    model: claude-haiku-5-5
   - provider: openrouter
-    model: minimax/minimax-m3:free
+    model: anthropic/claude-haiku-5.5
   - provider: openrouter
-    model: nvidia/nemotron-3-super-120b-a12b:free
-  - provider: openrouter
-    model: nvidia/nemotron-3-ultra-550b-a55b:free
-  - provider: openrouter
-    model: dots-studio/dots-3-note-preview:free
+    model: minimax/minimax-m3
 # Final answers only. Hermes's Telegram default sends every interim assistant
 # line as its own message, so on 2026-10-29 a staging organizer asking a new
 # companion to plan the trip got "I'll start by reading the trip…", "I need to
@@ -61,6 +54,10 @@ display:
   show_cost: true
   interim_assistant_messages: false
   suppress_warning_notifications: true
+  # Hermes's own failure explainers ("No reply: every provider in the fallback chain kept
+  # failing over...") and file-write footers must not reach a family chat (owner, 2026-12-10).
+  turn_completion_explainer: false
+  file_mutation_verifier: false
 # SOUL.md is ~52K characters. Unpinned, Hermes caps a context file at 6% of the
 # model's window, which is 48K on a 200K-window model (Claude Haiku, which an
 # organizer can pick with /model). Over the cap it keeps the head and tail and
