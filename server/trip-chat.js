@@ -127,7 +127,7 @@ const MAP_PLACES_MAX = 8;
 const MAP_NAME_MAX = 90;
 const MAP_ADDRESS_MAX = 160;
 const MAP_KIND_MAX = 40;
-const mapText = (v, max) => typeof v === 'string' && v.length > 0 && [...v].length <= max && !/\p{Cc}/u.test(v);
+const mapText = (v, max) => typeof v === 'string' && v.length > 0 && [...v].length <= max && !/[\p{Cc}<>\u202A-\u202E\u2066-\u2069]/u.test(v);
 function cleanMap(raw) {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw) || !Array.isArray(raw.places)) return null;
   const places = raw.places;

@@ -822,6 +822,9 @@ describe('web_chat ON', () => {
     const refusedMaps = (extra = {}) => ({
       'more than 8 places': { places: Array.from({ length: 9 }, (_, i) => ({ n: i + 1, name: `Stop ${i}`, lat: 48 + i / 100, lng: 7 })) },
       'no places': { places: [] },
+      'markup in a name': { places: [{ n: 1, name: '<img src=x onerror=alert(1)>', lat: 48, lng: 7 }] },
+      'markup in an address': { places: [{ n: 1, name: 'A place', address: '"><script>alert(1)</script>', lat: 48, lng: 7 }] },
+      'a bidi override in a name': { places: [{ n: 1, name: 'Caf\u202Eeoj.exe', lat: 48, lng: 7 }] },
       'places not an array': { places: { n: 1 } },
       'a place that is not an object': { places: ['Petite Venise'] },
       'latitude out of range': { places: [{ n: 1, name: 'A place', lat: 91, lng: 7 }] },

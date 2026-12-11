@@ -897,7 +897,7 @@ async function renderMapNow(request: MapRequest, deps: MapDeps): Promise<MapResu
     const missing: string[] = [];
     for (const name of names) {
       const hit = await geocode(name, deps);
-      if (hit) found.push({ name, lat: hit.lat, lng: hit.lng, ...(hit.label && !/\p{Cc}/u.test(hit.label) ? { address: [...wellFormed(hit.label)].slice(0, MAP_ADDRESS_MAX).join("") } : {}) });
+      if (hit) found.push({ name, lat: hit.lat, lng: hit.lng, ...(hit.label && !/[\p{Cc}<>\u202A-\u202E\u2066-\u2069]/u.test(hit.label) ? { address: [...wellFormed(hit.label)].slice(0, MAP_ADDRESS_MAX).join("") } : {}) });
       else missing.push(name);
     }
     if (found.length === 0) return { ok: false, error: "NO_PLACES_FOUND" };

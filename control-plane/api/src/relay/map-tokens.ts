@@ -55,7 +55,7 @@ export async function storedMapPng(db: MapStore, tripId: string, id: string): Pr
 
 /** The caps the site holds (`cleanMap` in server/trip-chat.js); a place over one of them is dropped here, not sent to be refused there. */
 const PLACE_LIMITS = { places: 8, name: 90, address: 160 };
-const text = (v: unknown, max: number): v is string => typeof v === "string" && v.length > 0 && [...v].length <= max && !/\p{Cc}/u.test(v);
+const text = (v: unknown, max: number): v is string => typeof v === "string" && v.length > 0 && [...v].length <= max && !/[\p{Cc}<>\u202A-\u202E\u2066-\u2069]/u.test(v);
 
 /** The places of a stored map, rebuilt to the contract (only its keys), or null when anything is not as the producer made it. */
 export function cleanStoredPlaces(raw: unknown): MapPlace[] | null {
