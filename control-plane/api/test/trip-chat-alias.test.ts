@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { resolveTripChatAlias } from "../src/relay/trip-chat-alias.js";
 
-const db = (ids: string[]) => ({
-  query: async (_sql: string, params: unknown[]) => ({ rows: params[0] === "companion-colmar" ? ids.map((chat_id) => ({ chat_id })) : [] }),
+const db = (ids: string[], tripOf: (id: string) => string = () => "t1") => ({
+  query: async (_sql: string, params: unknown[]) => ({ rows: params[0] === "companion-colmar" ? ids.map((chat_id) => ({ chat_id, trip_id: tripOf(chat_id) })) : [] }),
 }) as never;
 const ROOM = `web_${"a".repeat(32)}@r`;
 
@@ -20,6 +20,10 @@ describe("resolveTripChatAlias", () => {
   });
   test("two groups is a guess, so null", async () => {
     assert.equal(await resolveTripChatAlias(db(["-1001", "-1002"]), "companion-colmar", "trip-group"), null);
+  });
+  test("a profile that serves two trips is a guess too: the word names nothing (review F2)", async () => {
+    const d = db(["-1001", "5551"], (id) => (id === "-1001" ? "t1" : "t2"));
+    assert.equal(await resolveTripChatAlias(d, "companion-colmar", "trip-group"), null);
   });
   test("another profile, an empty profile or an unknown word gets nothing", async () => {
     const d = db(["-1001"]);

@@ -717,16 +717,29 @@ export class RelayConnector {
     // so everything below treats it as the id the gateway had sent. An unresolved word is refused like any chat out of scope.
     if (action.op === "send" && isTripChatAlias(action.chat_id)) {
       let resolved: string | null = null;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        resolved = (await this.options.resolveChatAlias?.(gatewayId, action.chat_id)) ?? null;
-      } catch {
+        // Bounded like the scope lookup that follows it: a database that never answers is a refusal, not a hung gateway.
+        const timedOut = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new ScopeLookupTimeout()), this.options.scopeLookupTimeoutMs ?? SCOPE_LOOKUP_TIMEOUT_MS);
+        });
+        resolved = (await Promise.race([Promise.resolve(this.options.resolveChatAlias?.(gatewayId, action.chat_id) ?? null), timedOut])) ?? null;
+      } catch (error) {
+        if (error instanceof ScopeLookupTimeout) {
+          this.log(structuredLog("warn", "relay.chat_alias_unresolved", { op: action.op, gateway_id: gatewayId, alias: action.chat_id, reason: "lookup_timeout" }));
+          return { success: false, error: SCOPE_CHECK_FAILED };
+        }
         resolved = null;
+      } finally {
+        clearTimeout(timer);
       }
       if (!resolved) {
         this.log(structuredLog("warn", "relay.chat_alias_unresolved", { op: action.op, gateway_id: gatewayId, alias: action.chat_id }));
         return { success: false, error: CHAT_NOT_IN_SCOPE };
       }
-      action = { ...action, chat_id: resolved };
+      // The send comes from another chat: its reply_to names a message there, and must not pass for an answer in this one.
+      const { reply_to: _dropped, ...rest } = action;
+      action = { ...rest, chat_id: resolved };
     }
     const scope = await this.checkScope(action, gatewayId);
     if (!scope.ok) return scope.result;

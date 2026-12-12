@@ -223,6 +223,20 @@ describe("outbound scope against the real route lookup", { skip }, () => {
     assert.deepEqual(telegram.calls, []);
   });
 
+  test("a profile shared by two trips, or a retired trip's old binding, never resolves the word (review F2)", async () => {
+    const sharedA = id("trip"), sharedB = id("trip"), retired = id("trip");
+    await pool.query("INSERT INTO control_plane.trips(id, slug, lifecycle_state) VALUES ($1, $2, 'draft'), ($3, $4, 'draft'), ($5, $6, 'draft')",
+      [sharedA, "shared-a-" + sharedA.slice(-8), sharedB, "shared-b-" + sharedB.slice(-8), retired, "retired-old-" + retired.slice(-8)]);
+    const bind = (chat: string, trip: string, profile: string) => pool.query(
+      "INSERT INTO control_plane.telegram_chat_bindings(id, chat_id, trip_id, hermes_profile) VALUES ($1, $2, $3, $4)", [id("tcb"), chat, trip, profile]);
+    await bind("-100710", sharedA, "sharedprof"); await bind("7110", sharedB, "sharedprof");
+    await bind("-100720", retired, "retiredprof");
+    telegram.calls.length = 0;
+    assert.deepEqual(await ask("sharedprof", send("trip-group")), refused);
+    assert.deepEqual(await ask("retiredprof", send("trip-group")), refused);
+    assert.deepEqual(telegram.calls, []);
+  });
+
   test("a binding closed after it was open refuses the next action; no cache", async () => {
     const chat = "-100777001";
     await pool.query(
