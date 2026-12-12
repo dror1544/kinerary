@@ -115,6 +115,15 @@ A trip's travellers reach the companion through Telegram or WhatsApp. The site's
   `GET /api/companion/group-link` (`authRequired`; answers `{ group_url }` and nothing else, a stored value that is not a `https://t.me` link
   reads `null`). The binding command, the private chat with the bot and the scheduled tasks stay with organizers (`/api/companion/connection`
   and `/tasks` refuse a member). The option list "B" was chosen from is not in this spec.
+- **D14 The bot has a seat in the people row; a switch-off message carries no line** (Dror, 2026-12-12, after trying judge mode on a live
+  trip: the line under the message "is not needed and need to be removed ... on the list of users displayed on the chat I would add the bot and
+  color it differently"; "remove the lines on all three modes"). A message sent with "Ask {name}" off shows nothing under it in any Bot
+  behavior (the three lines "Family only · ...", "Not asked of {name} · may still join in" are gone). What they said stays as the switch's
+  tooltip (`offHint`) and in Preferences. The header's people row starts with the bot's seat: a circle in its own colour (`--go-chip-bg`) with
+  the sparkle, a ring that breathes while the companion works on any message (the same rows and the same cap as the dots, `chat-working.ts`;
+  still for `prefers-reduced-motion`), dimmed when the room is `quiet`. On a narrow phone (400 px and less) the people go and the seat stays.
+  The row is decoration (`aria-hidden`): the "writing" line and the typing bubble stay the accessible state. More on the drawn people is
+  planned by the owner and is not in this decision. The page does not know whether the bot is available, so the seat does not show that.
 
 ## Behaviour
 
@@ -141,7 +150,7 @@ A trip's travellers reach the companion through Telegram or WhatsApp. The site's
   dictation settings are when the switch is on.) The location switch stays in the header. The switch is member-visible (the browser reads `features.web_chat_dictation` as it reads
   `features.web_chat`), only the literal `true` turns it on, and it changes no route, role or visibility.
 - A message shows its state: sending, the companion is writing (an addressed message, or a switch-off one the relay forwarded, AC-54), no answer yet (with "Send
-  again"), the companion is offline.
+  again"), the companion is offline. A message sent with the switch off shows no state line (D14).
 - The companion's answer may name a day, a plan item or a booking. The site shows it as its
   own card (the same rows as the Plan page) and a tap opens that place in the site. On a
   phone the chat folds to a small bar so the place is visible; a tap on the bar returns to
@@ -411,7 +420,7 @@ S12 (D11: Bot behavior)
   `local` and was written after its loop began; one an earlier process delivered is let go as `unanswered` after the hold, as an explicit one is.
   A site from before this change answers 409 to the promotion: the row stays `local` as it did, the relay asks for no later move on it, and
   says so once per trip (`relay.web_chat_local_not_promoted`). Unknown or odd values stay fail-safe: an unknown state is no status line. The
-  trip-web line for a switch-off row that is `delivered` is the turn's "writing" line; for `unanswered` and `answered` it stays the off line, with
+  trip-web line for a switch-off row that is `delivered` is the turn's "writing" line; for `unanswered` and `answered` it shows no line (D14; until 2026-12-12 the off line), and
   no "Send again" (the member never asked). Shown as a live request and response, through the runtime gateway too.
 
 ## Contracts

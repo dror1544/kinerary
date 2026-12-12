@@ -1564,6 +1564,17 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .chat-av.c3 { color: var(--kit-ink); background: var(--kit-sun); }
 .video-layout .chat-av.more { color: var(--kit-ink); background: #e3ebe9; }
 .video-layout .chat-av.bot { background: var(--kit-ink); }
+/* The bot's seat in the header's people row (D14): its own colour, a ring that breathes while it writes, dimmed in a quiet room. */
+.video-layout .chat-av.seat-bot { color: #fff; background: var(--go-chip-bg, #0b6f68); }
+.video-layout .chat-av.seat-bot.is-quiet { opacity: .5; }
+.video-layout .chat-av.seat-bot.is-writing { animation: chat-seat-writing 1.4s ease-in-out infinite; }
+@keyframes chat-seat-writing {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(11, 111, 104, .55); }
+  50% { box-shadow: 0 0 0 6px rgba(11, 111, 104, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .video-layout .chat-av.seat-bot.is-writing { animation: none; box-shadow: 0 0 0 3px rgba(11, 111, 104, .4); }
+}
 
 /* The thread. */
 .video-layout .chat-thread {
@@ -1874,10 +1885,10 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .chat-loc-note { margin: 6px 0 0; color: #b42318; font-size: 12px; font-weight: 700; }
 /* A failure that may pass (the phone could not say where it is just now): a note, not a warning; the switch stays on. */
 .video-layout .chat-loc-note.is-soft { color: var(--kit-ink-soft); }
-/* A narrow phone (320-360 px): the header keeps the title, the three switches and close; the people are only decoration. */
+/* A narrow phone (320-360 px): the header keeps the bot's seat, the three switches and close; the people are only decoration. */
 @media (max-width: 400px) {
   .video-layout .chat-head { gap: 6px; padding-inline: 10px; }
-  .video-layout .chat-head .chat-avs { display: none; }
+  .video-layout .chat-head .chat-avs .chat-av:not(.seat-bot) { display: none; }
   .video-layout .chat-tools { gap: 4px; }
   .video-layout .chat-tool { width: 34px; height: 34px; }
   .video-layout .chat-composer { padding-inline: 8px; }

@@ -413,7 +413,7 @@ describe("AC-13: Hebrew mirrors", () => {
     expect(within(panel).getByRole("switch", { name: "שאל את Victor" })).toBeInTheDocument();
     expect(within(panel).getByRole("textbox", { name: "הודעה" })).toHaveAttribute("placeholder", "הודעה למשפחה…");
     expect(await within(panel).findByText("מתי יוצאים מחר?")).toHaveAttribute("dir", "auto");
-    expect(within(panel).getByText("למשפחה בלבד · Victor לא עונה")).toBeInTheDocument();
+    expect(panel.querySelector(".chat-state")).toBeNull(); // D14: a family-only message carries no line under it
     for (const time of panel.querySelectorAll(".chat-time bdi")) expect(time).toHaveAttribute("dir", "ltr");
   });
 });
@@ -454,7 +454,9 @@ describe("the composer", () => {
     fireEvent.change(within(dock()).getByRole("textbox", { name: "Message" }), { target: { value: "Who has the charger?" } });
     fireEvent.click(within(dock()).getByRole("button", { name: "Send" }));
     await waitFor(() => expect(posts(server)[0]?.body).toMatchObject({ text: "Who has the charger?", addressed: false }));
-    expect(await within(dock()).findByText("Family only · Victor does not answer")).toBeInTheDocument();
+    await within(dock()).findByText("Who has the charger?");
+    await waitFor(() => expect(dock().querySelector(".chat-msg.is-me:not(.is-outgoing) .chat-state, #chat-msg-1 .chat-state")).toBeNull()); // D14: no line under a switch-off message
+    expect(within(dock()).queryByText(/Family only/)).toBeNull();
   });
 
   it("Enter sends, Shift+Enter does not, and an empty message cannot be sent", async () => {
@@ -1071,7 +1073,8 @@ describe("dictation in the composer (voice.ts): the microphone inside the messag
     // (by setting the wrapper's `direction`, so the microphone's logical inset-inline-end lands at that end: still no left/right in the sheet)
     expect(chatCss).toMatch(/\.chat-input-wrap:has\(\.chat-input:dir\(ltr\)\)\s*\{\s*direction:\s*ltr/);
     expect(chatCss).toMatch(/\.chat-input-wrap:has\(\.chat-input:dir\(rtl\)\)\s*\{\s*direction:\s*rtl/);
-    expect(chatCss).toMatch(/@media \(max-width: 400px\)\s*\{[^@]*\.chat-head \.chat-avs\s*\{\s*display:\s*none/);
+    // a narrow phone drops the people and keeps the bot's seat (D14)
+    expect(chatCss).toMatch(/@media \(max-width: 400px\)\s*\{[^@]*\.chat-head \.chat-avs \.chat-av:not\(\.seat-bot\)\s*\{\s*display:\s*none/);
     expect(chatCss).toMatch(/\.chat-settings\s*\{[^}]*max-block-size:/); // a short screen scrolls the panel instead of losing the message line
   });
 
@@ -1576,7 +1579,8 @@ describe("Bot behavior (spec D11): how the companion takes part in the room, a p
     expect(toggle()).toHaveAttribute("title", "Not asked: Victor sees it and may join in");
     type("Anyone know the wifi password?"); send();
     await waitFor(() => expect(posts(server)[0]?.body).toMatchObject({ text: "Anyone know the wifi password?", addressed: false }));
-    expect(await within(dock()).findByText("Not asked of Victor · may still join in")).toBeInTheDocument();
+    await within(dock()).findByText("Anyone know the wifi password?");
+    expect(within(dock()).queryByText(/may still join in/)).toBeNull(); // D14: no line under it
     expect(within(dock()).queryByText(/does not answer/)).toBeNull();
     fireEvent.click(toggle());
     expect(toggle()).toHaveAttribute("aria-checked", "true");
@@ -1585,20 +1589,23 @@ describe("Bot behavior (spec D11): how the companion takes part in the room, a p
   });
 
   // D11 / AC-54: a switch-off row the relay forwarded is delivered at the site, and the room shows it like a turn's.
-  it("judge: a switch-off row the companion has taken says it is writing (my own line, and the typing bubble when it is someone else's); answered or let go, it goes back to the off line, never 'Send again'", async () => {
-    const server = chatServer({ rows: [row(1, "avi", "anyone know the wifi password?", { addressed: 0, relay_state: "delivered" })], behavior: "judge" });
+  it("judge: a switch-off row the companion has taken says it is writing (my own line, and the typing bubble when it is someone else's); answered or let go, it says nothing (D14), never 'Send again'", async () => {
+    // a fresh row: the seat is alive for as long as the dots are (chat-working.ts cap), not for a row left `delivered` long ago
+    const server = chatServer({ rows: [row(1, "avi", "anyone know the wifi password?", { addressed: 0, relay_state: "delivered", created_at: new Date().toISOString() })], behavior: "judge" });
     renderTrip();
     await openDock();
     expect(await within(dock()).findByText("Victor is writing…")).toBeInTheDocument();
-    expect(within(dock()).queryByText("Not asked of Victor · may still join in")).toBeNull();
+    expect(dock().querySelector(".chat-av.seat-bot")).toHaveClass("is-writing"); // D14: the bot's seat is alive while it works
     server.rows = [row(1, "avi", "anyone know the wifi password?", { addressed: 0, relay_state: "unanswered", change_seq: 2 })];
     await server.emit(2);
-    expect(await within(dock()).findByText("Not asked of Victor · may still join in")).toBeInTheDocument();
+    await waitFor(() => expect(within(dock()).queryByText("Victor is writing…")).toBeNull());
+    expect(dock().querySelector(".chat-state")).toBeNull();
+    expect(dock().querySelector(".chat-av.seat-bot")).not.toHaveClass("is-writing");
     expect(within(dock()).queryByText(/No answer yet/)).toBeNull();
     expect(within(dock()).queryByRole("button", { name: "Send again" })).toBeNull();
     server.rows = [row(1, "avi", "anyone know the wifi password?", { addressed: 0, relay_state: "answered", change_seq: 3 })];
     await server.emit(3);
-    expect(await within(dock()).findByText("Not asked of Victor · may still join in")).toBeInTheDocument();
+    await waitFor(() => expect(dock().querySelector(".chat-state")).toBeNull());
   });
 
   it("judge: somebody else's forwarded switch-off row shows everyone else the typing bubble, and no message row of its own", async () => {
@@ -1610,22 +1617,32 @@ describe("Bot behavior (spec D11): how the companion takes part in the room, a p
     expect(dock().querySelectorAll(".chat-msg")).toHaveLength(1);
   });
 
-  it("judge: a switch-off row nobody forwarded (local) keeps the off line and no working state", async () => {
+  it("judge: a switch-off row nobody forwarded (local) has no line under it and no working state", async () => {
     chatServer({ rows: [row(1, "avi", "should we leave at nine?", { addressed: 0, relay_state: "local" })], behavior: "judge" });
     renderTrip();
     await openDock();
-    expect(await within(dock()).findByText("Not asked of Victor · may still join in")).toBeInTheDocument();
+    await within(dock()).findByText("should we leave at nine?");
+    expect(dock().querySelector(".chat-state")).toBeNull();
     expect(within(dock()).queryByText("Victor is writing…")).toBeNull();
+    // D14: the bot sits first in the header's people row, in its own colour; at rest in a judge room
+    const seat = dock().querySelector(".chat-avs")!.firstElementChild!;
+    expect(seat).toHaveClass("chat-av", "seat-bot");
+    expect(seat).not.toHaveClass("is-writing");
+    expect(seat).not.toHaveClass("is-quiet");
+    expect(seat).toHaveAttribute("title", "Victor");
   });
 
-  it("quiet: the switch starts OFF and the family-only line says it answers only when named", async () => {
+  it("quiet: the switch starts OFF, its tooltip says the bot answers only when named, and the bot's seat is dimmed", async () => {
     const server = chatServer({ rows: [], behavior: "quiet" });
     renderTrip();
     await openDock();
     await waitFor(() => expect(toggle()).toHaveAttribute("aria-checked", "false"));
     type("Who has the charger?"); send();
     await waitFor(() => expect(posts(server)[0]?.body).toMatchObject({ addressed: false }));
-    expect(await within(dock()).findByText("Family only · Victor answers only if called by name")).toBeInTheDocument();
+    await within(dock()).findByText("Who has the charger?");
+    expect(within(dock()).queryByText(/Family only ·/)).toBeNull(); // D14
+    expect(toggle()).toHaveAttribute("title", "Family only: Victor answers only if called by name");
+    expect(dock().querySelector(".chat-av.seat-bot")).toHaveClass("is-quiet");
   });
 
   it("FAIL SAFE: a value the page does not know is quiet (OFF), never default", async () => {
