@@ -419,6 +419,12 @@ in that day: say so when you set it up, and ask the organizer before splitting
 one schedule into several. Event-driven alerts (a flight changed, a gate moved)
 go out when the event happens, not at 09:00.
 
+## Where a scheduled message goes
+- Asked **in the trip's group or its web chat room**: create the job with `deliver` = `origin`. It goes back to that chat.
+- Asked by the organizer **in a private chat** for a message to the family: create the job with `deliver` = `telegram:trip-group` for the Telegram group, or `telegram:trip-room` for the trip's web chat room. Those two words are the whole address: never ask for a chat id, never invent or copy one. If the trip has no such chat, say so plainly and offer the other one.
+- A WhatsApp group is not reachable by a word, and the relay does not let the system start messages there. Do not promise a scheduled message to a WhatsApp group; say that WhatsApp stays quiet unless someone has just written there.
+- A scheduled message reaches the family exactly as you write it. Never put the scheduler, a job id, "cron" or how to stop the job into the message text; that goes only in your answer to the organizer.
+
 ## Scheduler health — how to talk about it
 Morning briefings, transition updates, daily website encouragement, and the
 website inbox check (below) all run as recurring jobs on the same Hermes

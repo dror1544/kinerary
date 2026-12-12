@@ -1607,7 +1607,7 @@ describe("RelayConnector — WhatsApp and Telegram chats never cross (#625 AC-20
   async function withWhatsAppConnector(
     routes: Record<string, ChatRoute>,
     fn: (h: { port: number; telegram: FakeTelegram; whatsapp: RecordingWhatsApp; lines: string[]; connector: RelayConnector }) => Promise<void>,
-    options: { client?: boolean; systemSends?: ReturnType<typeof systemSendPolicy>; now?: () => number } = {},
+    options: { client?: boolean; systemSends?: ReturnType<typeof systemSendPolicy>; now?: () => number; scopeLookupTimeoutMs?: number; resolveChatAlias?: (gatewayId: string, alias: string) => Promise<string | null> } = {},
   ): Promise<void> {
     const telegram = new FakeTelegram();
     const whatsapp = new RecordingWhatsApp();
@@ -1621,6 +1621,8 @@ describe("RelayConnector — WhatsApp and Telegram chats never cross (#625 AC-20
       // These tests exercise the WhatsApp transport and the scope check, not the system-send policy (system-sends.test.ts): every service is on here.
       systemSends: options.systemSends ?? systemSendPolicy({ telegram: true, web: true, whatsapp: true }),
       ...(options.now ? { now: options.now } : {}),
+      ...(options.resolveChatAlias ? { resolveChatAlias: options.resolveChatAlias } : {}),
+      ...(options.scopeLookupTimeoutMs ? { scopeLookupTimeoutMs: options.scopeLookupTimeoutMs } : {}),
       ...(options.client === false ? {} : { whatsapp: whatsapp as never, whatsappAddressOf: async (alias: string) => (alias === WA_GROUP ? REAL_GROUP : alias === WA_PRIVATE ? "100000000000001@lid" : null) }),
     });
     await connector.listen();
@@ -1638,6 +1640,74 @@ describe("RelayConnector — WhatsApp and Telegram chats never cross (#625 AC-20
     ws.close();
     return reply.result as Record<string, unknown>;
   }
+
+  // ── A trip chat named by word, for a scheduled message made from a private chat (x-system-send-channels.md, S3b) ──
+  describe("trip chat aliases", () => {
+    const aliasTo = (target: string | null, seen: string[] = []) => async (gatewayId: string, alias: string) => { seen.push(`${gatewayId}:${alias}`); return target; };
+
+    test("`trip-group` is replaced by the gateway's own group and the message goes there", async () => {
+      const seen: string[] = [];
+      await withWhatsAppConnector({ [TG_GROUP]: tgRoute }, async (h) => {
+        assert.equal((await askAs(h.port, GW, { op: "send", chat_id: "trip-group", content: "good morning" })).success, true);
+        assert.equal(h.telegram.sent.length, 1);
+        assert.deepEqual(seen, [`${GW}:trip-group`], "asked for the AUTHENTICATED gateway, never a frame field");
+      }, { resolveChatAlias: aliasTo(TG_GROUP, seen), systemSends: systemSendPolicy(undefined) });
+    });
+
+    test("a word that names no chat of the trip (none, or two) is refused and nothing is sent", async () => {
+      await withWhatsAppConnector({ [TG_GROUP]: tgRoute }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: "trip-group", content: "hi" }), { success: false, error: "CHAT_NOT_IN_SCOPE" });
+        assert.equal(telegramCalls(h.telegram), 0);
+        assert.ok(h.lines.find((l) => l.includes("relay.chat_alias_unresolved")));
+      }, { resolveChatAlias: aliasTo(null) });
+      // No resolver at all (a relay without a database) is the same refusal.
+      await withWhatsAppConnector({ [TG_GROUP]: tgRoute }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: "trip-room", content: "hi" }), { success: false, error: "CHAT_NOT_IN_SCOPE" });
+      });
+    });
+
+    test("a resolver that throws is a refusal, not a crash", async () => {
+      await withWhatsAppConnector({ [TG_GROUP]: tgRoute }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: "trip-group", content: "hi" }), { success: false, error: "CHAT_NOT_IN_SCOPE" });
+      }, { resolveChatAlias: async () => { throw new Error("db down"); } });
+    });
+
+    test("the word does not get around the policy: a service that is off still refuses (WhatsApp stays quiet)", async () => {
+      await withWhatsAppConnector({ [WA_GROUP]: waRoute }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: "trip-group", content: "reminder" }), { success: false, error: "SYSTEM_SEND_NOT_ALLOWED" });
+        assert.equal(h.whatsapp.calls.length, 0);
+      }, { resolveChatAlias: aliasTo(WA_GROUP), systemSends: systemSendPolicy(undefined) });
+    });
+
+    test("a resolver that never answers is bounded: SCOPE_CHECK_FAILED within the scope timeout, nothing sent (review F1)", async () => {
+      await withWhatsAppConnector({ [TG_GROUP]: tgRoute }, async (h) => {
+        const started = Date.now();
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: "trip-group", content: "hi" }), { success: false, error: "SCOPE_CHECK_FAILED" });
+        assert.ok(Date.now() - started < 3000);
+        assert.equal(telegramCalls(h.telegram), 0);
+      }, { resolveChatAlias: () => new Promise<string | null>(() => {}), scopeLookupTimeoutMs: 200 });
+    });
+
+    test("a reply_to from the other chat is dropped: it cannot pass an aliased send off as an answer (review F3)", async () => {
+      await withWhatsAppConnector({ [TG_GROUP]: tgRoute }, async (h) => {
+        assert.equal((await askAs(h.port, GW, { op: "send", chat_id: "trip-group", content: "hi", reply_to: "42" })).success, true);
+        assert.equal(h.telegram.sent[0]!.replyTo, undefined);
+      }, { resolveChatAlias: aliasTo(TG_GROUP) });
+      // Telegram's system sends off, a group message 42 delivered earlier: the reply_to must not open the door.
+      await withWhatsAppConnector({ [TG_GROUP]: tgRoute }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: "trip-group", content: "hi", reply_to: "42" }), { success: false, error: "SYSTEM_SEND_NOT_ALLOWED" });
+      }, { resolveChatAlias: aliasTo(TG_GROUP), systemSends: systemSendPolicy({ telegram: false, web: true, whatsapp: false }) });
+    });
+
+    test("only `send` takes the word: an edit or typing naming it is out of scope", async () => {
+      await withWhatsAppConnector({ [TG_GROUP]: tgRoute }, async (h) => {
+        for (const op of OPS.filter((o) => o.name !== "send")) {
+          assert.equal((await askAs(h.port, GW, op.action("trip-group"))).success, false, op.name);
+        }
+        assert.equal(telegramCalls(h.telegram), 0);
+      }, { resolveChatAlias: aliasTo(TG_GROUP) });
+    });
+  });
 
   // ── Which services may receive what the system starts (x-system-send-channels.md, C-2 to C-4, C-6) ──
   describe("the system-send policy", () => {
