@@ -400,7 +400,9 @@ describe("owner dashboard S6: announcements", { skip: skip ? "no CONTROL_PLANE_T
       const id = await create(app, owner, body); await send(app, owner, id);
       await worker();
       assert.equal(telegramSent.length, 0);
-      clock += 8 * 86_400_000;
+      // created_at is the database's real now(), while the worker's clock is faked: advance from the real time, not from NOON,
+      // or this passes only while the real date is within seven days of NOON's.
+      clock = Date.now() + 8 * 86_400_000;
       await worker();
       assert.equal(telegramSent.length, 0);
       assert.equal((await pool.query("SELECT count(*)::int AS n FROM control_plane.announcement_deliveries WHERE result = 'expired'")).rows[0].n, 3);
