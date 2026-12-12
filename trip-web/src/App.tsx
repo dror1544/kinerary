@@ -31,7 +31,7 @@ import { PhotoShareActions } from "./photo-share";
 import { GroupLineToggle } from "./group-line";
 import { ChatPhotosSettings } from "./chat-photos";
 import { ROOM_KEY } from "./chat-room";
-import { botWho } from "./chat-bot-copy";
+import { botWho, type BotWho } from "./chat-bot-copy";
 import { coordinatesFromLocationUrl, hasGoChip, mapUrlFor, navUrlFor, wazeUrlFor } from "./nav-links";
 import { useNavApp } from "./trip-settings";
 import { WeatherFlightsCard } from "./today-cards";
@@ -3054,7 +3054,8 @@ export function AccountPage({ config, currentUser, lang }: { config?: TripConfig
  * each under its own title. Organizer-only at the server too (`PATCH /api/settings`, `POST /api/ui-settings/hero`,
  * the password routes); this page only decides where the controls are.
  */
-export function OrganizerSettings({ config, isOrganizer, lang }: { config?: TripConfig; isOrganizer?: boolean; lang: Lang }) {
+/** `bot` is the one the chat uses (built once in App); without it the page speaks of "the companion" / "הבוט". */
+export function OrganizerSettings({ config, isOrganizer, lang, bot = botWho("") }: { config?: TripConfig; isOrganizer?: boolean; lang: Lang; bot?: BotWho }) {
   if (!isOrganizer) return <p>{copy(lang,"Organizer access required.","נדרשת הרשאת מארגן.")}</p>;
   return (
     <section className="more-layout organizer-settings">
@@ -3084,7 +3085,7 @@ export function OrganizerSettings({ config, isOrganizer, lang }: { config?: Trip
         </section>
       ) : null}
       {/* With the chat on, the old "Trip conversation" page is not reachable (S10, AC-36): what lived there besides the board is here. */}
-      {featureOn(config, "web_chat") ? <CompanionOrganizerTools lang={lang} headingId="os-companion" /> : null}
+      {featureOn(config, "web_chat") ? <CompanionOrganizerTools bot={bot} lang={lang} headingId="os-companion" /> : null}
       <section className="organizer-tools" aria-labelledby="os-look">
         <h3 id="os-look">{copy(lang,"Trip look","מראה הטיול")}</h3>
         <HeroPictureControl lang={lang} />
@@ -3549,8 +3550,8 @@ export default function App() {
     activities: <GroupActivities config={config.data} currentUser={me.data} lang={lang}/>,
     lostfound: <LostFound lang={lang}/>,
     trivia: <Trivia config={config.data} currentUser={me.data} lang={lang}/>,
-    companion: <CompanionPanel name={companionName} isOrganizer={me.data?.is_organizer} lang={lang} />,
-    "organizer-settings": <OrganizerSettings config={config.data} isOrganizer={me.data?.is_organizer} lang={lang} />,
+    companion: <CompanionPanel name={companionName} bot={chatBot} isOrganizer={me.data?.is_organizer} lang={lang} />,
+    "organizer-settings": <OrganizerSettings config={config.data} isOrganizer={me.data?.is_organizer} lang={lang} bot={chatBot} />,
     "plan-tools": me.data?.is_organizer ? <PlanTools isOrganizer config={config.data} itinerary={itinerary.data} lang={lang}/> : <p>{copy(lang,"Organizer access required.","נדרשת הרשאת מארגן.")}</p>,
   }[shownModule] : null;
   const content = moduleContent || tabContent;

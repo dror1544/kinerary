@@ -1,3 +1,4 @@
+import { NOT_RETIRED_SQL } from "./trip-retirement.js";
 import type pg from "pg";
 import { FEATURE_SWITCHES } from "../../../shared/feature-switches.js";
 import { readCapped } from "./plan-change-poller.js";
@@ -220,8 +221,9 @@ export function createFeaturePusher(deps: FeaturePusherDeps): FeaturePusher {
     let ids: string[];
     try {
       const candidates = only === undefined
-        ? await deps.db.query<{ trip_id: string }>("SELECT trip_id FROM control_plane.runtime_routes WHERE state = 'ready' ORDER BY trip_id")
-        : await deps.db.query<{ trip_id: string }>("SELECT trip_id FROM control_plane.runtime_routes WHERE state = 'ready' AND trip_id = $1", [only]);
+        // A retired trip keeps a ready route but its site is gone: it is not pushed to (it answered 503 every pass, 34 trips, a log line each).
+        ? await deps.db.query<{ trip_id: string }>(`SELECT r.trip_id FROM control_plane.runtime_routes r JOIN control_plane.trips t ON t.id = r.trip_id AND ${NOT_RETIRED_SQL} WHERE r.state = 'ready' ORDER BY r.trip_id`)
+        : await deps.db.query<{ trip_id: string }>(`SELECT r.trip_id FROM control_plane.runtime_routes r JOIN control_plane.trips t ON t.id = r.trip_id AND ${NOT_RETIRED_SQL} WHERE r.state = 'ready' AND r.trip_id = $1`, [only]);
       ids = candidates.rows.map((row) => row.trip_id);
     } catch (error) {
       log(structuredLog("error", "feature_push.tick_failed", { sqlstate: sqlstate(error) }));

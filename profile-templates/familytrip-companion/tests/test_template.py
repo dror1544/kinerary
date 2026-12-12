@@ -119,10 +119,8 @@ class Tests(unittest.TestCase):
   td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
   overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
   fb=overlay['fallback_providers']
-  self.assertEqual(fb[0],{'provider':'openai-codex','model':'gpt-6.2-astra'})
-  self.assertEqual(fb[1],{'provider':'openai-codex','model':'gpt-6.1-terra'})
+  self.assertEqual(fb,[{'provider':'anthropic','model':'claude-haiku-5-5'},{'provider':'openrouter','model':'anthropic/claude-haiku-5.5'},{'provider':'openrouter','model':'minimax/minimax-m3'}],'the chain, in the owner\'s order: Haiku, OpenRouter Haiku, minimax last; no :free, ollama or terra entries')
   self.assertEqual(overlay['model'],{'default':'gpt-6.2-astra','provider':'openai-codex'})
-  self.assertGreater(len(fb),1,'the other fallbacks stay after it')
   self.assertEqual(len({(f['provider'],f['model']) for f in fb}),len(fb),'a fallback listed twice')
   # Nothing stale: no Claude entry older than the families' current versions.
   for f in fb: self.assertNotRegex(f['model'],r'claude-(sonnet-[0-4]|haiku-[0-4])',f)
@@ -201,6 +199,8 @@ class Tests(unittest.TestCase):
   overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
   self.assertIs(overlay['display']['interim_assistant_messages'],False)
   self.assertIs(overlay['display']['suppress_warning_notifications'],True)
+  self.assertIs(overlay['display']['turn_completion_explainer'],False,'Hermes failure explainers stay out of family chats')
+  self.assertIs(overlay['display']['file_mutation_verifier'],False)
   soul=(o/'SOUL.md').read_text()
   self.assertLess(len(soul),overlay['context_file_max_chars'],'SOUL.md outgrew the pinned context_file_max_chars: raise it in config.overlay.yaml.tpl or trim the file')
  # Issue #418. The companion promised "I'll handle it with you privately" in the

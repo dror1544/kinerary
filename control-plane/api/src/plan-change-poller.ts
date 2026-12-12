@@ -1,3 +1,4 @@
+import { outboxGroupChatSql } from "./trip-audience.js";
 import type pg from "pg";
 import { z } from "zod";
 import { findSwitch } from "../../../shared/feature-switches.js";
@@ -333,6 +334,7 @@ async function pollTrip(deps: PlanChangePollerDeps, tripId: string, now: Date, l
         tripId,
         type: PLAN_CHANGED_TYPE,
         target: "trip_group",
+        channels: ["telegram", "web"],
         dedupeKey: `plan-change:${tripId}:${plan.active_revision_id}`,
         payload: {
           language: plan.language,
@@ -398,11 +400,12 @@ export async function pollPlanChangesOnce(deps: PlanChangePollerDeps): Promise<P
   const summary: PollSummary = { polled: 0, enqueued: 0, failed: 0 };
   const eligible: string[] = [];
   try {
-    // Telegram groups only: `^-[0-9]{1,20}$` does not match a WhatsApp group's alias (`wa_<hex>@g`), so a trip whose only group
-    // is a WhatsApp one has nothing to post to and is not polled (spec 625; pinned by whatsapp-exclusions.test.ts).
+    // A trip with a Telegram group or a web chat room (`outboxGroupChatSql()`; the audience itself still follows the policy and the transports):
+    // a WhatsApp group's alias (`wa_<hex>@g`) matches neither, so a trip whose only group is one has nothing to post to and is not polled
+    // (spec 625; pinned by whatsapp-exclusions.test.ts).
     const candidates = await deps.db.query<{ trip_id: string }>(
       `SELECT DISTINCT trip_id FROM control_plane.telegram_chat_bindings
-       WHERE closed_at IS NULL AND chat_id ~ '^-[0-9]{1,20}$'
+       WHERE closed_at IS NULL AND ${outboxGroupChatSql()}
        ORDER BY trip_id`,
     );
     let everyReadSucceeded = true;

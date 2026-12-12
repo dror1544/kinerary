@@ -1,6 +1,6 @@
 # Live group chat in the trip site
 
-Status: approved (2026-11-29, by Dror: "approved, go ahead"); D11 and S12 (Bot behavior) added 2026-12-06 on Dror's decision · Issue: none yet · Track: companion · Size: L (twelve slices) · Tier: High
+Status: approved (2026-11-29, by Dror: "approved, go ahead"); D11 and S12 (Bot behavior) added 2026-12-06 on Dror's decision; AC-54 (a forwarded switch-off message is delivered, answered or unanswered like a turn) added 2026-12-10 · Issue: none yet · Track: companion · Size: L (twelve slices) · Tier: High
 Security path: yes (`server/server.js` auth, the internal routes behind `server/control-plane-auth.js`, organizer-only rows, the relay's outbound scope) · Migration: yes · Live-trip behaviour: no, until the `web_chat` switch is turned on for a trip
 
 ## Problem
@@ -101,6 +101,20 @@ A trip's travellers reach the companion through Telegram or WhatsApp. The site's
   - **Judge**: "{Name} also sees messages sent with the switch off, and joins in when one is meant for them" (not "reads").
   - **Hebrew wording fixed with it:** the section is "התנהגות הבוט" (it was "התנהגות העוזר") and a member's note reads "רק מארגנים יכולים
     לשנות זאת." Hebrew here, the gender forms included, is flagged for a native review.
+  - **The old async pages speak the same way** (Dror, 2026-12-10: "make same as others"): the Companion page (`CompanionPanel`), the organizer
+    page's "Companion and Telegram" section (`CompanionOrganizerTools`) and the scheduled-updates gear (`CompanionTasks`) take the same `bot`
+    that `App.tsx` builds for the chat (`botWho(...)`), and draw every sentence about the bot from it in render (`trip-web/src/companion-copy.ts`):
+    the name where the sentence can carry one, otherwise "הבוט" / "the companion" (never "העוזר"), and the Hebrew verbs about the bot by gender
+    (the inbox sentence: אינו בודק / אינה בודקת, יחזור / תחזור; the `/group` sentence: יחזיר / תחזיר). With no name the English words stay exactly
+    as they were. A sentence where the page is the subject is an infinitive or impersonal form, not a plural imperative (Dror, 2026-12-07:
+    one reader, singular, no slash forms): "ממתין ל…", "אפשר לבקש מ…", "יש לפתוח … ולשלוח". "חיבור עוזר AI" (the assistant-connect page's
+    product term) and the chat's photo copy are not part of this.
+- **D13 Members keep the Telegram group link** (Dror, "Go on B", month recorded by the lead as 2026-12; the code that does it landed 2026-11-30,
+  commit `78e44c18`, which cites an owner decision of that date): with `web_chat` on, every signed-in member, not only an organizer, finds the
+  trip's Telegram group in the app menu ("Also on Telegram" / "גם בטלגרם"), as the old Trip conversation page showed it. It is read from
+  `GET /api/companion/group-link` (`authRequired`; answers `{ group_url }` and nothing else, a stored value that is not a `https://t.me` link
+  reads `null`). The binding command, the private chat with the bot and the scheduled tasks stay with organizers (`/api/companion/connection`
+  and `/tasks` refuse a member). The option list "B" was chosen from is not in this spec.
 
 ## Behaviour
 
@@ -126,7 +140,7 @@ A trip's travellers reach the companion through Telegram or WhatsApp. The site's
   (The Preferences gear itself is always in the header since D11: it holds Bot behavior, and a disabled "Voice" row where the
   dictation settings are when the switch is on.) The location switch stays in the header. The switch is member-visible (the browser reads `features.web_chat_dictation` as it reads
   `features.web_chat`), only the literal `true` turns it on, and it changes no route, role or visibility.
-- A message shows its state: sending, the companion is writing, no answer yet (with "Send
+- A message shows its state: sending, the companion is writing (an addressed message, or a switch-off one the relay forwarded, AC-54), no answer yet (with "Send
   again"), the companion is offline.
 - The companion's answer may name a day, a plan item or a booking. The site shows it as its
   own card (the same rows as the Plan page) and a tap opens that place in the site. On a
@@ -314,7 +328,9 @@ S9
 S10
 
 - AC-36 With the switch on, `#companion` opens the chat; scheduled tasks, the group link and
-  the binding command are reachable from the organizer menu.
+  the binding command are reachable from the organizer menu. Every signed-in member, not only an organizer, also has the group link in the
+  app menu ("Also on Telegram", D13); the binding command and the tasks stay organizer-only
+  (`trip-web/src/group-link.test.tsx`, `chat-board-retired.test.tsx`).
 - AC-37 The board's question and reply routes, its two MCP tools and its SOUL paragraphs are
   removed only after the switch is on for every trip.
 
@@ -353,14 +369,16 @@ S12 (D11: Bot behavior)
   secret and no new column on the control plane.
 - AC-47 `judge`: a message with "Ask {name}" off, written after the room's loop began, is put to the group judge (`group-judge.ts`: the
   same model, confidence threshold, rate limit and fail-closed outcomes, and the trip's reply-capture opt-out). A YES is forwarded with the
-  conversation mark; a NO or any fallback is held as overheard context and nothing else happens. The row stays `local` at the site: it is
-  never acknowledged and never moved, and the companion's reply to it frees the room's one turn slot (AC-24a). With no judge model bound
+  conversation mark; a NO or any fallback is held as overheard context and nothing else happens: that row stays `local` at the site,
+  untouched. A YES row is moved `local -> delivered` once the gateway has taken it (AC-54), and the companion's reply to it frees the room's
+  one turn slot (AC-24a). With no judge model bound
   the relay says so once (`relay.web_chat_judge_unavailable`) and nothing is judged: the name, the "?" window and the conversation window
   still apply, as in a group at level 3 whose judge is off. A trip that opted out of reply capture is never judged, as in a group.
 - AC-48 `quiet`: a message with the switch off reaches the companion only when `isAddressedToAssistant` says it names or @mentions the
   assistant; the judge and both windows are never reached. Every other such message is overheard context.
 - AC-49 A message with the switch off written before the room's loop began is context only in every mode (a restart re-reads the room, and
-  a `local` row carries no state that says it was already judged); one that has waited two minutes in the queue is held as context and
+  a row still `local` is the only kind the relay ever judges, and a row an earlier process forwarded is `delivered` or later, which is what
+  keeps it from being forwarded again); one that has waited two minutes in the queue is held as context and
   not judged. A message that is not forwarded is logged by its reason code only, never by its text or its author.
 - AC-50 The composer starts with "Ask {name}" ON in `default` and OFF in `judge` and `quiet`; a member's own choice stays until the room's
   setting changes, which an open dock sees with the room's revision. The family-only line and the switch's hint say what off means in the
@@ -373,6 +391,28 @@ S12 (D11: Bot behavior)
   `agent.gender` `female` only: `male`, `neutral`, an unknown value, a non-string and a missing one are masculine, and a config with such a
   value still loads. The Bot behavior section is "התנהגות הבוט", the judge line says the bot "sees" (רואה) messages, and a member's note
   reads "רק מארגנים יכולים לשנות זאת." (`trip-web/src/chat-bot-copy.test.tsx`.)
+- AC-53 (D12, 2026-12-10) The Companion page, the organizer page's Telegram section and the scheduled-updates gear name the bot like the chat:
+  "Send to {name}" / "שליחה ל{name}", "{name} and Telegram" / "{name} וטלגרם", "Private chat with {name}", "{name} settings" / "הגדרות {name}";
+  with no name, "Send to companion", "Companion and Telegram", "Private companion chat", "Companion settings" in English and "הבוט" in
+  Hebrew, never "העוזר". The inbox and `/group` sentences are feminine for a named `female` bot only. The name is the app's own bot (config name,
+  then the status name), passed down as a prop, so a name that changes changes every label on the next render, notices included
+  (`trip-web/src/companion-pages-bot-copy.test.tsx`).
+- AC-54 (D11, 2026-12-10) A message with "Ask {name}" off that the relay FORWARDS to the companion (a `judge` YES, or a `quiet` message that
+  names or @mentions it) is a turn in every respect but how it started: once the gateway has taken it, the relay moves the row
+  `local -> delivered` through `POST /internal/t/<trip>/chat/state` (never `/ack`), and it then ends `answered` (the companion's reply names
+  it, or the relay settles it after the reply) or `unanswered` (a silence, the sentinel or the 120 s hold), exactly as an explicit turn does.
+  So (a) the room shows "{name} is writing…" on it, for the asker and, as the dots, for everyone else; (b) the organizer strip lists it as
+  unanswered when it ends so (`addressed = 0 AND relay_state = 'unanswered'`; a `local` or `delivered` or `answered` one is never listed);
+  (c) the companion's reply is linked to the row. A message the judge says NO to, one held as context, one that was too old, and one the
+  gateway refused stay `local`, untouched: the relay asks the site for nothing. The site's change is the narrowest there is: the state route
+  accepts `local -> delivered` for a member row of audience `all` that is NOT addressed (`addressed = 0`), and for nothing else; every other move
+  is as before (the same-state no-op, 409 for any other move, 404 for an organizers-only row or a companion row); the route is the exchange
+  key's alone (a member session is 401, the agent key 401). A restart never forwards a row again: the relay judges only a row that is still
+  `local` and was written after its loop began; one an earlier process delivered is let go as `unanswered` after the hold, as an explicit one is.
+  A site from before this change answers 409 to the promotion: the row stays `local` as it did, the relay asks for no later move on it, and
+  says so once per trip (`relay.web_chat_local_not_promoted`). Unknown or odd values stay fail-safe: an unknown state is no status line. The
+  trip-web line for a switch-off row that is `delivered` is the turn's "writing" line; for `unanswered` and `answered` it stays the off line, with
+  no "Send again" (the member never asked). Shown as a live request and response, through the runtime gateway too.
 
 ## Contracts
 
@@ -403,6 +443,11 @@ pending|delivered|answered|unanswered|expired|local, `change_seq`, `created_at`)
 `PUT /api/chat/settings` (`{bot_behavior}`; the write is an organizer's, D11).
 
 **Relay poll page.** `{messages, cursor, has_more, bot_behavior}`; `bot_behavior` is the resolved room setting on every page (D11).
+
+**Relay state route.** `POST /internal/t/<trip>/chat/state {seq, relay_state}` makes only these moves: `delivered -> answered|unanswered`,
+`unanswered -> answered`, `pending -> expired`, and (AC-54) `local -> delivered` for an unaddressed member row of audience `all`; the same
+state again is a 200 no-op, any other move is 409 `transition_not_allowed`. `pending -> delivered` is `/ack`'s alone. The runtime gateway
+passes `relay_state` through (it allow-lists the body's fields, not their values).
 
 **Wire event.** `platform` carries the primary platform stamp, as WhatsApp's does
 (`relay/whatsapp/poller.ts`, spec 625 AC-0); `chat_id` is the room's own binding;
@@ -512,11 +557,19 @@ container: the same three code paths are present at the same lines (`session.py:
 
 ## Open questions
 
+**D12/D13, for Dror:** (1) The decision list for the old pages' wording (D12, last bullet) is the lead's reading of "make same as others": if the
+second decision meant to be recorded was a different one, say which. (2) "Go on B" is recorded without its option list (D13), and its date is
+the lead's ("2026-12"); the code carrying it cites 2026-11-30. (3) The "Private chat with {name}" link opens the shared organizer bot (the
+site hard-codes its username), which may not be the trip bot the name belongs to; the label follows the brief, the target is unchanged.
+(4) The new Hebrew forms of the old pages (שליחה ל{name}, ממתין ל{name}, {name} אינה בודקת, אפשר לבקש מ{name}, יש לפתוח … ולשלוח,
+{name} וטלגרם, הגדרות {name}, שיחה פרטית עם {name}) are drafted, not reviewed by a native speaker.
+
 **D11 (Bot behavior), for Dror:** (1) the Hebrew copy (the gear "העדפות", "התנהגות הבוט", the three option names and lines, "קול / בקרוב", the
 two family-only lines, and the name and gender forms of D12: "שאל את {name}", מצטרף/מצטרפת, מחובר/מחוברת, לא ענה/לא ענתה, "כשקוראים לו/לה")
-is drafted, not reviewed by a native speaker; (2) a message the judge forwards stays `local` at the site, so the
-room shows no "the companion is writing" on it and the organizer strip's "no answer yet" never counts it: promoting such a row to
-`delivered`/`answered` would widen the relay's routes and is left for a decision; (3) the judge's YES turn carries the conversation mark but
+is drafted, not reviewed by a native speaker; (2) RESOLVED 2026-12-10 (AC-54): a message the judge forwards is now moved to `delivered` and ends `answered`/`unanswered`, so the room shows
+"the companion is writing" on it and the organizer strip counts it. Left for Dror: a judged message the companion deliberately answers with
+the stay-silent sentinel ends `unanswered` and so also lands on the organizer strip, as a silent explicit turn already does; judge mode will
+produce more of these than an explicit turn does; (3) the judge's YES turn carries the conversation mark but
 not the web room's own wording (`addressedMark(…, "web")` goes only on explicit turns), so the companion may answer it in Markdown;
 (4) the setting is one value per room, not per member.
 

@@ -7,7 +7,9 @@
  *   - `feature_off` (409) when the room's switch is off; an unknown route is a bodiless 404 (the gateway's own)
  *   - `pending` serves MEMBER rows after the cursor in seq order (addressed or not, whatever their state), holds up to `wait` seconds
  *     for a new row, and answers rows older than ten minutes as `expired` (the site's sweep)
- *   - `ack` moves an addressed pending row to delivered (or reports its state), `state` makes only the moves the site allows
+ *   - `ack` moves an addressed pending row to delivered (or reports its state), `state` makes only the moves the site allows (D11: and
+ *     `local -> delivered` for an UNADDRESSED row, which is how the relay says it forwarded a judged or named switch-off message;
+ *     `predatesPromotion` makes the site refuse that one move, as a release from before it does)
  *   - `messages` is idempotent on `request_id`, marks the replied-to delivered row answered; `PATCH messages/<seq>` edits companion rows only
  *   - `typing` takes 0..10
  *   - `status` takes {key: "checking", seconds 1..180} or {key: null}; `noStatusRoute` makes it a bodiless 404 (a site from before it)
@@ -70,6 +72,8 @@ export class FakeWebChatSite {
   readonly mediaFails = new Set<string>();
   /** The site predates S7: its ack refuses a field it does not know (400), as the real one did before this slice. */
   oldAck = false;
+  /** The site predates D11's promotion: `state` refuses `local -> delivered` (409 `transition_not_allowed`), as the real route did before it. */
+  predatesPromotion = false;
   /** A misbehaving site that serves a location on rows it should not (the relay must not use it). */
   serveLocationAlways = false;
   private nextSeq = 1;
@@ -188,8 +192,9 @@ export class FakeWebChatSite {
       const row = this.rows.find((r) => r.seq === seq && r.author_kind === "member");
       if (!row) return finish(404, { error: "not_found" });
       if (row.relay_state === target) return finish(200, { seq, relay_state: target });
-      const allowed: Record<string, string[]> = { delivered: ["answered", "unanswered"], pending: ["expired"] };
-      if (!(allowed[row.relay_state] ?? []).includes(String(target))) return finish(409, { error: "transition_not_allowed", relay_state: row.relay_state });
+      const allowed: Record<string, string[]> = { delivered: ["answered", "unanswered"], unanswered: ["answered"], pending: ["expired"], ...(this.predatesPromotion ? {} : { local: ["delivered"] }) };
+      const wrongKind = row.relay_state === "local" && row.addressed !== 0; // the site's own guard: only an unaddressed row is promoted
+      if (wrongKind || !(allowed[row.relay_state] ?? []).includes(String(target))) return finish(409, { error: "transition_not_allowed", relay_state: row.relay_state });
       row.relay_state = target as SiteRow["relay_state"];
       return finish(200, { seq, relay_state: target });
     }
@@ -201,7 +206,7 @@ export class FakeWebChatSite {
       const replyTo = body.reply_to_seq === undefined ? null : Number(body.reply_to_seq);
       const target = replyTo === null ? null : this.rows.find((r) => r.seq === replyTo && r.author_kind === "member");
       if (replyTo !== null && !target) return finish(404, { error: "reply_to_not_found" });
-      if (target?.relay_state === "delivered") target.relay_state = "answered";
+      if (target?.relay_state === "delivered" || target?.relay_state === "unanswered") target.relay_state = "answered";
       const row: SiteRow = { seq: this.nextSeq++, author_kind: "companion", author: null, display_name: "", text: body.text, addressed: 1, relay_state: "local", created_at: new Date().toISOString(), request_id: id, reply_to: replyTo };
       this.rows.push(row);
       this.status = null; // a companion row clears the status line, as the real site does in the same write

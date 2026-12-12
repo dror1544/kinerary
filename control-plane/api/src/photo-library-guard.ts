@@ -6,8 +6,11 @@
  * its own database. So, on EVERY call, not only when the connection is made:
  *
  *   - http and https only, and no username or password in the address;
- *   - the host is resolved HERE, every address it resolves to is checked, and the connection is made to the address
- *     that was checked (a `lookup` that answers with it): there is no second resolution a rebinding name could win;
+ *   - the host is resolved HERE, every address it resolves to is checked, and the connection is made to an address
+ *     that was checked (a `lookup` that answers with it): there is no second resolution a rebinding name could win.
+ *     The vetted addresses are tried in order, IPv4 first and then IPv6 (each in the resolver's own order), and only a
+ *     connection that could not be made moves on to the next one: a host with no IPv6 route does not fail a name whose
+ *     IPv4 address is fine. A name with ANY refused address is refused whole, before anything is tried;
  *   - loopback, link-local, the metadata address, the private ranges, unspecified, multicast and reserved space are
  *     refused, in every spelling (IPv4-mapped and IPv4-embedding IPv6 forms are judged as the IPv4 address they carry),
  *     unless the deployment's `photo_library.allowed_private_hosts` names the host. The metadata address, unspecified
@@ -235,10 +238,13 @@ export function libraryAddressString(url: URL): string {
 }
 
 /**
- * Resolves the URL's host and checks every address it gets. Returns the address to connect to (the first one; all of
- * them passed). A literal IP host is checked as it is and never resolved.
+ * Resolves the URL's host and checks every address it gets. Returns ALL of them, once they have all passed, in the order
+ * they are to be tried: IPv4 first, then IPv6, each group in the order the resolver gave (a stable sort). IPv4 first
+ * because a host with no IPv6 route (ours) fails an IPv6 connect at once with ENETUNREACH while a v4-less client is rare,
+ * and the c-ares resolver above already lists IPv4 first; any other resolver is put in the same order here. A literal IP
+ * host is checked as it is and never resolved.
  */
-export async function vetHost(url: URL, options: GuardOptions & { resolve: Resolver }): Promise<{ address: string; family: 4 | 6 }> {
+export async function vetHost(url: URL, options: GuardOptions & { resolve: Resolver }): Promise<Array<{ address: string; family: 4 | 6 }>> {
   const host = bareHost(url.hostname);
   const allowed = (options.allowedPrivateHosts ?? []).map(bareHost).includes(host);
   let answers: Array<{ address: string; family: 4 | 6 }>;
@@ -258,7 +264,7 @@ export async function vetHost(url: URL, options: GuardOptions & { resolve: Resol
     if (allowed && !NEVER_ALLOWED.has(kind)) continue;
     throw new PhotoLibraryGuardError("address_not_allowed");
   }
-  return answers[0]!;
+  return [...answers.filter((answer) => answer.family === 4), ...answers.filter((answer) => answer.family !== 4)];
 }
 
 export interface GuardedResponse {
@@ -297,75 +303,110 @@ export async function guardedFetch(
   });
   const vetting = vetHost(url, { ...options, resolve: options.resolve ?? system!.resolve });
   vetting.catch(() => {}); // a lookup that loses the race may still settle later; that is not an unhandled rejection
-  let target: { address: string; family: 4 | 6 };
+  let targets: Array<{ address: string; family: 4 | 6 }>;
   try {
-    target = await Promise.race([vetting, lookupExpired]);
+    targets = await Promise.race([vetting, lookupExpired]);
   } finally {
     clearTimeout(lookupTimer);
   }
   const remaining = expiresAt - Date.now();
   if (remaining <= 0) throw new PhotoLibraryGuardError("timeout");
-  // The connection goes to the address checked above, whatever the system resolver would say now.
-  const pinned: LookupFunction = (_hostname, lookupOptions, callback) => {
-    if ((lookupOptions as { all?: boolean } | undefined)?.all) {
-      (callback as unknown as (error: null, addresses: Array<{ address: string; family: number }>) => void)(null, [{ address: target.address, family: target.family }]);
-    } else {
-      callback(null, target.address, target.family);
-    }
-  };
   const send = url.protocol === "https:" ? httpsRequest : httpRequest;
   return new Promise<GuardedResponse>((resolve, reject) => {
     let settled = false;
     let response: IncomingMessage | undefined;
+    let request: ReturnType<typeof httpRequest> | undefined;
     const finish = (error: PhotoLibraryGuardError | null, value?: GuardedResponse) => {
       if (settled) return;
       settled = true;
       clearTimeout(deadline);
       if (error) {
         response?.destroy();
-        request.destroy();
+        request?.destroy();
         reject(error);
       } else {
         resolve(value!);
       }
     };
-    let request: ReturnType<typeof httpRequest>;
-    try {
-      request = send({
-        protocol: url.protocol,
-        hostname: bareHost(url.hostname),
-        port: url.port || undefined,
-        path: `${url.pathname}${url.search}`,
-        method,
-        headers: { ...(init.headers ?? {}), host: url.host },
-        agent: false,
-        lookup: pinned,
-      });
-    } catch {
-      // An invalid header value (a key with a line break, say) throws here, before anything is sent.
-      reject(new PhotoLibraryGuardError("invalid_address"));
-      return;
-    }
     const deadline = setTimeout(() => finish(new PhotoLibraryGuardError("timeout")), remaining);
-    request.on("error", () => finish(new PhotoLibraryGuardError("unreachable")));
-    request.on("response", (incoming) => {
-      response = incoming;
-      const status = incoming.statusCode ?? 0;
-      if (status >= 300 && status < 400) { finish(new PhotoLibraryGuardError("redirect_refused")); return; }
-      const announced = Number(incoming.headers["content-length"]);
-      if (Number.isFinite(announced) && announced > maxBytes) { finish(new PhotoLibraryGuardError("response_too_large")); return; }
-      const chunks: Buffer[] = [];
-      let received = 0;
-      incoming.on("data", (chunk: Buffer) => {
-        received += chunk.length;
-        if (received > maxBytes) { finish(new PhotoLibraryGuardError("response_too_large")); return; }
-        chunks.push(chunk);
+    // One attempt per vetted address, in order. Each connects ONLY to the address it was given (the `lookup` answers with
+    // it and nothing else), so a name is never resolved again between the vetting and the connection. An attempt moves on
+    // to the next address only if its TCP connection was never made; once connected, whatever happens is the answer, and
+    // a request is never replayed to another address.
+    const attempt = (index: number): void => {
+      const target = targets[index]!;
+      const last = index === targets.length - 1;
+      const pinned: LookupFunction = (_hostname, lookupOptions, callback) => {
+        if ((lookupOptions as { all?: boolean } | undefined)?.all) {
+          (callback as unknown as (error: null, addresses: Array<{ address: string; family: number }>) => void)(null, [{ address: target.address, family: target.family }]);
+        } else {
+          callback(null, target.address, target.family);
+        }
+      };
+      let current: ReturnType<typeof httpRequest>;
+      try {
+        current = send({
+          protocol: url.protocol,
+          hostname: bareHost(url.hostname),
+          port: url.port || undefined,
+          path: `${url.pathname}${url.search}`,
+          method,
+          headers: { ...(init.headers ?? {}), host: url.host },
+          agent: false,
+          lookup: pinned,
+        });
+      } catch {
+        // An invalid header value (a key with a line break, say) throws here, before anything is sent.
+        if (!settled) { settled = true; clearTimeout(deadline); reject(new PhotoLibraryGuardError("invalid_address")); }
+        return;
+      }
+      request = current;
+      let connected = false;
+      let abandoned = false;
+      let connectTimer: NodeJS.Timeout | undefined;
+      const next = () => {
+        if (settled || abandoned) return;
+        abandoned = true;
+        clearTimeout(connectTimer);
+        current.destroy();
+        if (last) finish(new PhotoLibraryGuardError("unreachable"));
+        else attempt(index + 1);
+      };
+      if (!last) {
+        // An address that swallows the connection (a blackholed route) must not spend the whole deadline: each attempt
+        // gets an even share of what is left, for the connection only. The last address has all that remains.
+        connectTimer = setTimeout(next, Math.max(1, Math.floor((expiresAt - Date.now()) / (targets.length - index))));
+      }
+      current.on("socket", (socket) => {
+        if (!socket.connecting) { connected = true; clearTimeout(connectTimer); return; }
+        socket.once("connect", () => { connected = true; clearTimeout(connectTimer); });
       });
-      incoming.on("end", () => finish(null, { status, headers: incoming.headers, body: Buffer.concat(chunks) }));
-      incoming.on("error", () => finish(new PhotoLibraryGuardError("unreachable")));
-      incoming.on("aborted", () => finish(new PhotoLibraryGuardError("unreachable")));
-    });
-    if (init.body !== undefined) request.write(init.body);
-    request.end();
+      current.on("error", () => {
+        if (settled || abandoned) return;
+        if (!connected) next();
+        else finish(new PhotoLibraryGuardError("unreachable"));
+      });
+      current.on("response", (incoming) => {
+        if (abandoned) { incoming.destroy(); return; }
+        response = incoming;
+        const status = incoming.statusCode ?? 0;
+        if (status >= 300 && status < 400) { finish(new PhotoLibraryGuardError("redirect_refused")); return; }
+        const announced = Number(incoming.headers["content-length"]);
+        if (Number.isFinite(announced) && announced > maxBytes) { finish(new PhotoLibraryGuardError("response_too_large")); return; }
+        const chunks: Buffer[] = [];
+        let received = 0;
+        incoming.on("data", (chunk: Buffer) => {
+          received += chunk.length;
+          if (received > maxBytes) { finish(new PhotoLibraryGuardError("response_too_large")); return; }
+          chunks.push(chunk);
+        });
+        incoming.on("end", () => finish(null, { status, headers: incoming.headers, body: Buffer.concat(chunks) }));
+        incoming.on("error", () => finish(new PhotoLibraryGuardError("unreachable")));
+        incoming.on("aborted", () => finish(new PhotoLibraryGuardError("unreachable")));
+      });
+      if (init.body !== undefined) current.write(init.body);
+      current.end();
+    };
+    attempt(0);
   });
 }
