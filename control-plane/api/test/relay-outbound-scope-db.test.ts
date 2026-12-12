@@ -211,6 +211,18 @@ describe("outbound scope against the real route lookup", { skip }, () => {
     assert.deepEqual(await ask(JAPAN, send(GROUP)), refused, "and the other trip's gateway is refused in Colmar's group");
   });
 
+  test("`trip-group` is the CALLING gateway's own group: Colmar's goes to Colmar's chat, Japan's to Japan's, and a trip with no room is refused", async () => {
+    telegram.calls.length = 0;
+    assert.equal((await ask(COLMAR, send("trip-group"))).success, true);
+    assert.deepEqual(telegram.calls, [`send:${GROUP}`]);
+    telegram.calls.length = 0;
+    assert.equal((await ask(JAPAN, send("trip-group"))).success, true);
+    assert.deepEqual(telegram.calls, [`send:${JAPAN_GROUP}`], "never another trip's chat");
+    telegram.calls.length = 0;
+    assert.deepEqual(await ask(COLMAR, send("trip-room")), refused, "no web room is bound to the trip");
+    assert.deepEqual(telegram.calls, []);
+  });
+
   test("a binding closed after it was open refuses the next action; no cache", async () => {
     const chat = "-100777001";
     await pool.query(

@@ -1,0 +1,39 @@
+/**
+ * The trip's own chats by name, for a scheduled message made from a private chat
+ * (docs/specs/sprint-9/x-system-send-channels.md, S3b).
+ *
+ * A companion in a private chat does not know the group's chat id, and must not be handed one to copy. Hermes carries a cron job's
+ * delivery target as a string and passes an unknown word through to the adapter as written, so the companion writes
+ * `telegram:trip-group` (the trip's Telegram group) or `telegram:trip-room` (its web chat room) and THIS module turns the word into
+ * the real chat id at send time, from the calling gateway's own open bindings. Nothing else changes: the id it returns goes through
+ * the same scope check and the same system-send policy as any chat id the gateway sent, so WhatsApp stays refused, an off service
+ * stays off, and a gateway can only reach its own trip's chats.
+ *
+ * Fail safe: no match, or more than one (two groups would be a guess), resolves to null and the send is refused.
+ */
+import type pg from "pg";
+import { isPrivateChatId, WEB_ROOM_CHAT_ID } from "../identity.js";
+
+export const TRIP_GROUP_ALIAS = "trip-group";
+export const TRIP_ROOM_ALIAS = "trip-room";
+
+export function isTripChatAlias(chatId: string): boolean {
+  return chatId === TRIP_GROUP_ALIAS || chatId === TRIP_ROOM_ALIAS;
+}
+
+/** The chat id the alias names for the trip bound to `profile`, or null. */
+export async function resolveTripChatAlias(
+  db: Pick<pg.Pool, "query">,
+  profile: string,
+  alias: string,
+): Promise<string | null> {
+  if (!isTripChatAlias(alias) || !profile) return null;
+  const rows = await db.query<{ chat_id: string }>(
+    "SELECT chat_id FROM control_plane.telegram_chat_bindings WHERE hermes_profile = $1 AND closed_at IS NULL ORDER BY created_at, id",
+    [profile],
+  );
+  const wanted = rows.rows
+    .map((row) => row.chat_id)
+    .filter((id) => !isPrivateChatId(id) && (alias === TRIP_ROOM_ALIAS ? WEB_ROOM_CHAT_ID.test(id) : /^-\d{1,20}$/.test(id)));
+  return wanted.length === 1 ? wanted[0]! : null;
+}

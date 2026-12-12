@@ -75,6 +75,13 @@ class Tests(unittest.TestCase):
   td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
   overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
   self.assertIs(overlay['cron']['wrap_response'],False)
+ def test_soul_names_the_trip_chat_words_for_a_schedule_from_a_private_chat(self):
+  # Live check S3a (2026-12-11): from a private chat the companion declined to schedule a group message because it
+  # had no address for the group. The relay turns these two words into the trip's own chats (relay/trip-chat-alias.ts).
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  soul=(o/'SOUL.md').read_text()
+  self.assertIn('telegram:trip-group',soul); self.assertIn('telegram:trip-room',soul)
+  self.assertIn('never ask for a chat id',soul)
  def test_rendered_overlay_exposes_no_desktop_or_browser_control(self):
   # #547 (2026-11-12, Sprint 8 staging): a tester pasted a Terminal command into a
   # companion's private chat; it called `computer_use`. Resolving the pre-#547
