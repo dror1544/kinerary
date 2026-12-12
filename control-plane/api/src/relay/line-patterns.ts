@@ -102,13 +102,42 @@ export function headingText(line: string): string | null {
   return LINE_TERMINATOR.test(line) ? null : headingCapture(line);
 }
 
+/** Where the line that holds `from` ends: the first `\n`, `\r`, U+2028 or U+2029 at or after it, or the end of the text. */
+export function lineEnd(text: string, from: number): number {
+  const terminator = /[\n\r\u2028\u2029]/g;
+  terminator.lastIndex = from;
+  const found = terminator.exec(text);
+  return found ? found.index : text.length;
+}
+
+/**
+ * The heading on the line that STARTS at `from` (and runs to its terminator), as `findHeading` would take it if `from` began the
+ * text; null when that line is not one. The cheap tests come first and read only the hashes: a line that is plainly not a heading
+ * costs a few characters, however long the line is, so a caller that asks at every entity of a long line stays linear.
+ */
+export function headingAtLineStart(text: string, from: number): { index: number; 0: string; 1: string } | null {
+  const n = text.length;
+  let i = from;
+  while (i < n && isBlank(text[i])) i += 1;
+  let hashes = 0;
+  while (i < n && text[i] === "#" && hashes < 6) {
+    i += 1;
+    hashes += 1;
+  }
+  if (hashes === 0 || !isBlank(text[i])) return null;
+  const line = text.slice(from, lineEnd(text, i));
+  const capture = headingCapture(line);
+  return capture === null ? null : { index: from, 0: line, 1: capture };
+}
+
 /**
  * The first heading in a text, as the same pattern with the `m` flag found it: `{ index, 0, 1 }` like a RegExp match. Each line
- * (up to a `\n`, `\r`, U+2028 or U+2029) is tried once.
+ * (up to a `\n`, `\r`, U+2028 or U+2029) is tried once. `from` is where the text starts: that position counts as the start of a
+ * line (as `^` does for the first character of a string) and `index` is in the whole text; the default reads all of it.
  */
-export function findHeading(text: string): { index: number; 0: string; 1: string } | null {
+export function findHeading(text: string, from = 0): { index: number; 0: string; 1: string } | null {
   const terminator = /[\n\r\u2028\u2029]/g;
-  let start = 0;
+  let start = from;
   while (start <= text.length) {
     terminator.lastIndex = start;
     const found = terminator.exec(text);

@@ -236,3 +236,107 @@ describe('at is the one optional key a block may carry', () => {
     assert.deepEqual(canonicalBlocks([{ ...item, at: 6 }]), [{ ...item, at: 6 }], 'with no length given, only the shape is checked');
   });
 });
+
+// Issue #893 (B1): parseBlocks took the trailing blanks off `out` with a pattern, once per token, and read the whole string again to ask
+// whether there were any. 7 500 characters took 7.8 s in the site server's chat route. The loop below is the one it replaced.
+describe('parseBlocks is linear in the text (#893)', () => {
+  const { scanTokens } = require('../shared/chat-blocks.js');
+
+  function oldTidyText(out, positions) {
+    const map = new Array(out.length + 1);
+    let collapsed = '';
+    for (let i = 0; i < out.length;) {
+      if (out[i] !== '\n') { map[i] = collapsed.length; collapsed += out[i]; i += 1; continue; }
+      let end = i;
+      while (end < out.length && out[end] === '\n') end += 1;
+      const keep = Math.min(end - i, end - i >= 3 ? 2 : end - i);
+      for (let k = 0; k < end - i; k += 1) map[i + k] = collapsed.length + Math.min(k, keep);
+      collapsed += '\n'.repeat(keep);
+      i = end;
+    }
+    map[out.length] = collapsed.length;
+    const lead = collapsed.length - collapsed.trimStart().length;
+    const text = collapsed.trim();
+    return { text, positions: positions.map((p) => Math.min(Math.max(map[p] - lead, 0), text.length)) };
+  }
+
+  function oldParseBlocks(text) {
+    const found = scanTokens(text);
+    if (!found.length) return { text, blocks: [] };
+    let out = '';
+    let last = 0;
+    const stood = [];
+    for (const token of found) {
+      out += text.slice(last, token.start);
+      last = token.end;
+      const spaceBefore = /[ \t]$/.test(out);
+      out = out.replace(/[ \t]+$/, '');
+      stood.push(out.length);
+      const spaceAfter = /^[ \t]*/.exec(text.slice(last))[0].length;
+      last += spaceAfter;
+      const prev = out[out.length - 1];
+      const next = text[last];
+      const edge = prev === undefined || prev === '\n' || next === undefined || next === '\n' || /[.,;:!?)\]]/.test(next);
+      if (!edge && (spaceBefore || spaceAfter)) out += ' ';
+    }
+    out += text.slice(last);
+    const tidy = oldTidyText(out, stood);
+    const blocks = [];
+    found.forEach((token, i) => { if (!token.repeat) blocks.push({ ...token.block, at: tidy.positions[i] }); });
+    return { text: tidy.text, blocks };
+  }
+
+  // A seeded generator: a failure reproduces.
+  function generator(seed, pieces) {
+    let state = seed;
+    const next = (bound) => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return (state >>> 8) % bound;
+    };
+    return (maxPieces) => {
+      let text = '';
+      for (let count = next(maxPieces + 1); count > 0; count -= 1) text += pieces[next(pieces.length)];
+      return text;
+    };
+  }
+
+  const repeat = (unit, characters) => unit.repeat(Math.ceil(characters / unit.length)).slice(0, characters);
+
+  test('gives the old answer, text and every block and its at, on 30 000 random texts', () => {
+    const pieces = [
+      ' ', ' ', '\t', '\n', '\n\n\n', '\r', 'a', 'b c', '.', ',', ')', ']', '!', ' ', '[', ']]', '[[item:a]]', '[[item:a]]', '[[item:b]]',
+      '[[booking:7]]', '[[day:2026-12-03]]', '[[action:navigate item:a]]', '[[action:call booking:7]]', '[[nope:1]]', '[[item:c1]]',
+      '[[item:c2]]', '[[item:c3]]', '[[item:c4]]', '[[item:c5]]', '[[item:c6]]', '[[item:c7]]', '[[item:c8]]', '[[item:c9]]',
+    ];
+    const make = generator(893, pieces);
+    let withBlocks = 0;
+    for (let i = 0; i < 30_000; i += 1) {
+      const text = make(20);
+      const got = parseBlocks(text);
+      if (got.blocks.length) withBlocks += 1;
+      assert.deepEqual(got, oldParseBlocks(text), JSON.stringify(text));
+    }
+    assert.ok(withBlocks > 10_000, `the sample must hold tokens (${withBlocks})`);
+  });
+
+  // The old loop is slow on these (seconds), so the bound is far from what it did and a busy runner still meets it.
+  const BOUND_MS = 500;
+  const shapes = (n) => [
+    ['a long run of spaces then many tokens', repeat(' ', n / 2) + 'x' + repeat(' [[item:a]]', n / 2)],
+    ['a long run of spaces and tabs then many tokens', 'a' + repeat(' \t', n / 2) + repeat('[[item:a]] ', n / 2)],
+    ['many tokens with text between them', repeat('hello [[item:a]] world ', n)],
+    ['many tokens with nothing between them', repeat('[[item:a]]', n)],
+    ['many repeated tokens separated by spaces', repeat('[[booking:7]]  ', n)],
+    ['many lines of blanks and a token', repeat(repeat(' ', 200) + '[[item:a]]\n', n / 200)],
+    ['a long run of newlines and tokens', repeat('\n\n\n\n[[item:a]]', n)],
+  ];
+  for (const [shape, text] of shapes(60_000)) {
+    test(`${shape}, ${text.length} characters, is milliseconds`, () => {
+      const started = performance.now();
+      const out = parseBlocks(text);
+      const ms = performance.now() - started;
+      assert.ok(out.blocks.length >= 1);
+      assert.ok(ms < BOUND_MS, `${ms.toFixed(0)} ms`);
+    });
+  }
+});

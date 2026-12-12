@@ -156,24 +156,46 @@ function parseBlocks(text) {
   const found = scanTokens(text);
   if (!found.length) return { text, blocks: [] };
 
-  let out = '';
+  // `out` as pieces and a length. Its trailing blanks come off once per token, and a pattern for that (`/[ \t]+$/`, with `/[ \t]$/` to
+  // ask whether there were any) is tried from every blank of a run and read the whole string each time: 7 500 characters took 7.8 s
+  // (#893). Here each token costs the blanks it removes, and `out` is not joined, or its last character read, until the end.
+  const parts = [];
+  let length = 0;
+  const push = (piece) => { if (piece) { parts.push(piece); length += piece.length; } };
+  const isBlank = (ch) => ch === ' ' || ch === '\t';
+  /** Takes the trailing blanks off `out`; true when there were any. */
+  const trimEnd = () => {
+    let trimmed = false;
+    while (parts.length) {
+      const piece = parts[parts.length - 1];
+      let end = piece.length;
+      while (end > 0 && isBlank(piece[end - 1])) end -= 1;
+      if (end === piece.length) break;
+      trimmed = true;
+      length -= piece.length - end;
+      if (end > 0) { parts[parts.length - 1] = piece.slice(0, end); break; }
+      parts.pop();
+    }
+    return trimmed;
+  };
   let last = 0;
   const stood = []; // where each token stood in `out`, before the final tidy
   for (const token of found) {
-    out += text.slice(last, token.start);
+    push(text.slice(last, token.start));
     last = token.end;
-    const spaceBefore = /[ \t]$/.test(out);
-    out = out.replace(/[ \t]+$/, '');
-    stood.push(out.length);
-    const spaceAfter = /^[ \t]*/.exec(text.slice(last))[0].length;
+    const spaceBefore = trimEnd();
+    stood.push(length);
+    let spaceAfter = 0;
+    while (isBlank(text[last + spaceAfter])) spaceAfter += 1;
     last += spaceAfter;
-    const prev = out[out.length - 1];
+    const before = parts[parts.length - 1];
+    const prev = before === undefined ? undefined : before[before.length - 1];
     const next = text[last];
     const edge = prev === undefined || prev === '\n' || next === undefined || next === '\n' || /[.,;:!?)\]]/.test(next);
-    if (!edge && (spaceBefore || spaceAfter)) out += ' ';
+    if (!edge && (spaceBefore || spaceAfter)) push(' ');
   }
-  out += text.slice(last);
-  const tidy = tidyText(out, stood);
+  push(text.slice(last));
+  const tidy = tidyText(parts.join(''), stood);
   const blocks = [];
   found.forEach((token, i) => { if (!token.repeat) blocks.push({ ...token.block, at: tidy.positions[i] }); });
   return { text: tidy.text, blocks };
