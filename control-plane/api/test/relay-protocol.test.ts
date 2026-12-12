@@ -15,6 +15,7 @@ import {
   encodeFrame,
   gatewayKeyMasterProblem,
   type GatewayKeyMode,
+  looksLikeAQuestion,
   makeUpgradeToken,
   parseOutboundAction,
   splitFrames,
@@ -519,6 +520,110 @@ describe("parseOutboundAction", () => {
 });
 
 // ── Telegram mapping ─────────────────────────────────────────────────────────
+
+describe("looksLikeAQuestion costs time in proportion to the text (#878)", () => {
+  // A companion reply is untrusted text on the relay's one event loop. The trailing-marks regex this function used was quadratic:
+  // 28 000 characters cost 7.5 s and stalled every chat on the relay. The bound is generous (a linear scan of 100 000 characters is
+  // a few milliseconds); the old function takes 15 s or more on the first dozen of these.
+  const BOUND_MS = 100;
+  const repeat = (unit: string, characters: number) => unit.repeat(Math.ceil(characters / unit.length)).slice(0, characters);
+  const N = 100_000;
+  const adversarial: Array<[string, string, boolean]> = [
+    ["100k spaces", repeat(" ", N), false],
+    ["100k newlines", repeat("\n", N), false],
+    ["100k alternating space and newline", repeat(" \n", N), false],
+    ["100k ellipses", repeat("\u2026", N), false],
+    ["100k mixed trailing marks and whitespace, all of them", repeat(" \u200f\ud83d\ude42\n\u200d", N), false],
+    ["a mark, a run of spaces, then a letter", "x?" + repeat(" ", N) + "y", true], // rule (b): the mark ends a sentence mid-reply
+    ["a run of spaces, then a letter", repeat(" ", N) + "y", false],
+    ["a mark, a run of closing quotes, then a letter", "x?" + repeat(")", N) + "y", false],
+    ["a run of spaces between two words", "a" + repeat(" ", N) + "b", false],
+    ["a run of newlines between two words", "a" + repeat("\n", N) + "b", false],
+    ["a run of alternating spaces and newlines between two words", "a" + repeat(" \n", N) + "b", false],
+    ["a run of ellipses and spaces between two words", "a" + repeat("\u2026 ", N) + "b", false],
+    ["a run of emoji and spaces then a letter", repeat("\ud83d\ude42 ", N) + "z", false],
+    ["a 100k line ending in a question mark", repeat("a", N) + "?", true],
+    ["a 100k line of spaces ending in a question mark", repeat(" ", N) + "?", true],
+    ["a question mark followed by 100k emoji", "Ready?" + repeat("\ud83d\ude42", N), true],
+    ["a question mark followed by 100k mixed marks and whitespace", "Ready?" + repeat(" \u200f\ud83d\ude42\n", N), true],
+    ["100k question marks", repeat("?", N), true],
+    ["100k lines of 'a?' with spaces", repeat("a? \n", N), true],
+  ];
+  for (const [name, input, expected] of adversarial) {
+    test(`${name}: answered in milliseconds`, () => {
+      const started = performance.now();
+      const answer = looksLikeAQuestion(input);
+      const elapsed = performance.now() - started;
+      assert.equal(answer, expected);
+      assert.ok(elapsed < BOUND_MS, `${elapsed.toFixed(0)} ms for ${input.length} characters`);
+    });
+  }
+
+  test("a real question with trailing spaces, newlines and ellipses is a question where it was one", () => {
+    assert.equal(looksLikeAQuestion("Ready to go?"), true);
+    assert.equal(looksLikeAQuestion("Ready to go?   "), true);
+    assert.equal(looksLikeAQuestion("Ready to go?\n\n\n"), true);
+    assert.equal(looksLikeAQuestion("Ready to go? \u2026"), true, "rule (b): the mark is followed by a space, so it ended a sentence");
+    assert.equal(looksLikeAQuestion("Ready to go?\u2026"), false, "an ellipsis is not one of the marks that may follow the question mark");
+    assert.equal(looksLikeAQuestion("Ready to go? \ud83d\ude42 \n \u200f"), true);
+    assert.equal(looksLikeAQuestion("Ready to go \u2026"), false);
+    assert.equal(looksLikeAQuestion("\u061f"), true);
+    assert.equal(looksLikeAQuestion("\uff1f "), true);
+    assert.equal(looksLikeAQuestion(""), false);
+    assert.equal(looksLikeAQuestion("   \n "), false);
+    assert.equal(looksLikeAQuestion("\ud83d\ude42\ud83d\ude42"), false, "nothing but trailing marks: no question mark in it");
+    assert.equal(looksLikeAQuestion("lone half \ud83d"), false);
+    assert.equal(looksLikeAQuestion("lone half?\ud83d"), false, "a lone surrogate is not a mark that may follow the question mark");
+  });
+
+  // The function as it was before #878, kept here so the new one is held to its answers on ordinary text.
+  const OLD_TRAILING_AFTER_THE_MARK =
+    /[\s\u200e\u200f\u202a-\u202e\u2066-\u2069"'\u201d\u2019)\]\u200d\ufe0e\ufe0f\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\p{So}\p{Sk}]+$/u;
+  const OLD_SENTENCE_ENDING_QUESTION_MARK =
+    /[?\u061f\uff1f][\s\u200e\u200f\u202a-\u202e\u2066-\u2069"'\u201d\u2019)\]\u200d\ufe0e\ufe0f\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\p{So}\p{Sk}]*(?:\s|$)/u;
+  function oldLooksLikeAQuestion(content: string): boolean {
+    const trimmed = content.trimEnd();
+    if (!trimmed) return false;
+    const last = trimmed.replace(OLD_TRAILING_AFTER_THE_MARK, "").slice(-1);
+    if (last === "?" || last === "\u061f" || last === "\uff1f") return true;
+    const paragraphs = trimmed.split(/\n[ \t\u200e\u200f]*\n/u);
+    const lastParagraph = (paragraphs[paragraphs.length - 1] ?? "").replace(/(?:https?:\/\/|www\.)\S+/giu, " ");
+    return OLD_SENTENCE_ENDING_QUESTION_MARK.test(lastParagraph);
+  }
+
+  test("agrees with the old function on 60 000 random strings of up to 20 pieces, and on 300 of up to 1 500", () => {
+    // Pieces chosen to hit every member of the trailing class, the three question marks, both halves of a surrogate pair,
+    // a skin-tone emoji, a flag, a URL and paragraph breaks. A seeded generator: a failure reproduces.
+    const pieces = [
+      "?", "?", "?", "\u061f", "\uff1f", " ", " ", " ", "\n", "\n\n", "\t", "\u00a0", "\u200e", "\u200f", "\u202b", "\u2067", "\u200d",
+      "\ufe0f", "\ufe0e", '"', "'", "\u201d", "\u2019", ")", "]", "(", "[", "a", "b", "Ready", ".", "!", ",", "\u2026", "\u05e9",
+      "\ud83d\ude42", "\ud83d\udc4d\ud83c\udffd", "\ud83c\uddeb\ud83c\uddf7", "\u2764\ufe0f", "\u2764", "\u00a9", "\u02c6", "\ud83d", "\ude42",
+      "https://example.test/a?b=1", "www.example.test/x?y", "\n \n", "\u2028",
+    ];
+    let seed = 878;
+    const next = (bound: number) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return (seed >>> 8) % bound;
+    };
+    const build = (maxPieces: number) => {
+      let text = "";
+      for (let count = 1 + next(maxPieces); count > 0; count -= 1) text += pieces[next(pieces.length)]!;
+      return text;
+    };
+    let questions = 0;
+    for (let i = 0; i < 60_000; i += 1) {
+      const text = build(20);
+      const expected = oldLooksLikeAQuestion(text);
+      if (expected) questions += 1;
+      assert.equal(looksLikeAQuestion(text), expected, JSON.stringify(text));
+    }
+    for (let i = 0; i < 300; i += 1) {
+      const text = build(1500);
+      assert.equal(looksLikeAQuestion(text), oldLooksLikeAQuestion(text), JSON.stringify(text.slice(-80)));
+    }
+    assert.ok(questions > 5_000 && questions < 55_000, `the sample must contain both answers (${questions} questions)`);
+  });
+});
 
 describe("mapChatType", () => {
   test("maps Telegram's vocabulary onto the contract's", () => {

@@ -340,6 +340,47 @@ describe("the matcher: every notice Hermes ships is recognised, and ordinary tex
     assert.equal(classifyHermesNotice("answer\n⏱ rate limited", boom).kind, "notice");
   });
 
+  test("the fallback reads a long run of whitespace in milliseconds, not seconds (#878)", () => {
+    // The matcher never throws, so this is the path only a fault would open. It was /(?:^|\n)\s*(?:...)/u, quadratic on newlines:
+    // 5.7 s on 60 000. The bound is generous; a linear pass over 100 000 characters is a few milliseconds.
+    const boom = () => { throw new Error("matcher fault"); };
+    const repeat = (unit: string, characters: number) => unit.repeat(Math.ceil(characters / unit.length)).slice(0, characters);
+    for (const [name, text, kind] of [
+      ["newlines", repeat("\n", 100_000), "none"],
+      ["spaces and newlines", repeat(" \n", 100_000), "none"],
+      ["tabs and newlines", repeat("\t\n", 100_000), "none"],
+      ["newlines, then a notice line", repeat("\n", 100_000) + "\u26a0\ufe0f x", "notice"],
+      ["spaces, then a notice line", repeat(" ", 100_000) + "No reply: x", "notice"],
+      ["newlines, then plain text", repeat("\n", 100_000) + "Landing at 5.", "none"],
+    ] as const) {
+      const started = performance.now();
+      const verdict = classifyHermesNotice(text, boom);
+      const elapsed = performance.now() - started;
+      assert.equal(verdict.kind, kind, name);
+      assert.ok(elapsed < 100, `${name}: ${elapsed.toFixed(0)} ms`);
+    }
+  });
+
+  test("the fallback agrees with the pattern it replaced on 40 000 random strings", () => {
+    const OLD = /(?:^|\n)\s*(?:[\u26a0\u23f1\u23f3]|No reply:)/u;
+    const boom = () => { throw new Error("matcher fault"); };
+    const pieces = ["\n", "\n", " ", " ", "\t", "\r", "\u00a0", "\u2028", "\u3000", "\u200b", "a", "x", ".", "\u26a0", "\u26a0\ufe0f", "\u23f1", "\u23f3", "\u23f2", "No reply:", "No reply", "no reply:", "\ud83d\ude42", ":"];
+    let seed = 878;
+    const next = (bound: number) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return (seed >>> 8) % bound;
+    };
+    let notices = 0;
+    for (let i = 0; i < 40_000; i += 1) {
+      let text = "";
+      for (let count = 1 + next(14); count > 0; count -= 1) text += pieces[next(pieces.length)]!;
+      const expected = OLD.test(text);
+      if (expected) notices += 1;
+      assert.equal(classifyHermesNotice(text, boom).kind === "notice", expected, JSON.stringify(text));
+    }
+    assert.ok(notices > 4_000 && notices < 36_000, `the sample must contain both answers (${notices} notices)`);
+  });
+
   test("the relay's own lines name no tool, provider, model or command, and the Hebrew carries no gendered verb", () => {
     for (const words of [HERMES_NOTICE_REPLACEMENT, HERMES_NOTICE_NOT_TAKEN]) {
       for (const language of ["he", "en"] as const) {
@@ -736,4 +777,31 @@ describe("the constants this relies on", () => {
     assert.equal(INTERIM_RETIRE_MS, 120_000);
     assert.equal(WORKING_CAP_MS, 5 * 60_000);
   });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+describe("a send frame with a long run of blanks does not hold the relay's loop (#878)", () => {
+  // Through the real connector, on every platform. Before #878 each of these held the loop for 8 to 50 seconds
+  // (looksLikeAQuestion on "x?" and spaces; the heading and table patterns of the web and WhatsApp converters).
+  const spaces = (n: number) => " ".repeat(n);
+  const frames: Array<[string, string]> = [
+    ["a question mark, 100 000 spaces, a letter", `x?${spaces(100_000)}y`],
+    ["a heading with 3 000 spaces inside it", `# a${spaces(3_000)}x`],
+    ["a table row with two runs of 3 000 spaces", `|${spaces(3_000)}-${spaces(3_000)}x`],
+    ["60 000 characters of spaces and a letter", `${spaces(60_000)}x`],
+    ["60 000 newlines then a notice-looking line", `${"\n".repeat(60_000)}⚠️ x`],
+  ];
+  for (const [name, content] of frames) {
+    test(name, async () => {
+      await withRig(async (rig) => {
+        for (const chat of [TG_DM, WA_DM, WEB_ROOM]) {
+          const started = performance.now();
+          await rig.reply(chat, content);
+          const elapsed = performance.now() - started;
+          console.log(`EVIDENCE send frame (${name}) to ${chat.slice(0, 6)}: round trip ${elapsed.toFixed(0)} ms`);
+          assert.ok(elapsed < 1500, `${chat.slice(0, 6)}: ${elapsed.toFixed(0)} ms`);
+        }
+      });
+    });
+  }
 });
