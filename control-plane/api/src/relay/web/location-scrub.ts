@@ -29,7 +29,16 @@ const SUFFIX = `(?:${SP}*\\u00b0)?(?:${SP}*[NSEWnsew](?![A-Za-z]))?`;
 const PAIR = new RegExp(`(?<![\\d.])(${NUM})${SUFFIX}(?:${SP}*,${SP}*|${SP}+)(${NUM})${SUFFIX}(?!\\d|\\.\\d)`, "gu");
 const LOCATION_LINE = /^[ \t\u00a0\ue000-\uf8ff\u200b-\u200d\u2060\ufeff]*[[\uff3b]\s*location\s+of\b.*$/gimu;
 const URL_CANDIDATE = /https?:\/\/[^\s<>"'«»]+/giu;
-const URL_TRAILING = /[).,;:!?\]}’”]+$/u;
+// The punctuation a URL may end in without it being the URL's own (`/[).,;:!?\]}’”]+$/u`): taken off by `trailingPunctuation` below, because as a
+// pattern it was tried from every character of a long run of `)` and scanned to the end of the match each time (1.4 s at 30 000, #893).
+const TRAILING_PUNCTUATION = new Set([")", ".", ",", ";", ":", "!", "?", "]", "}", "’", "”"]);
+
+/** The longest run of the punctuation above at the end of `text`, or "". */
+function trailingPunctuation(text: string): string {
+  let start = text.length;
+  while (start > 0 && TRAILING_PUNCTUATION.has(text[start - 1]!)) start -= 1;
+  return start === text.length ? "" : text.slice(start);
+}
 
 const inRange = (a: number, b: number): boolean => (Math.abs(a) <= 90 && Math.abs(b) <= 180) || (Math.abs(b) <= 90 && Math.abs(a) <= 180);
 const toNumber = (s: string): number => Number(s.replace("\u2212", "-"));
@@ -91,7 +100,7 @@ export function scrubLocation(input: string, replacement: string): Scrubbed {
   try {
     let text = input.replace(LOCATION_LINE, () => { kinds.add("line"); return replacement; });
     text = text.replace(URL_CANDIDATE, (match) => {
-      const tail = URL_TRAILING.exec(match)?.[0] ?? "";
+      const tail = trailingPunctuation(match);
       const url = tail ? match.slice(0, -tail.length) : match;
       if (!urlCarriesPair(url)) return match;
       kinds.add("url");

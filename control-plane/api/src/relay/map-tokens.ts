@@ -11,6 +11,8 @@
  */
 import type { MapPlace } from "../map-snapshot.js";
 
+import { trimTrailingBlanks } from "./line-patterns.js";
+
 /** The ids `render_map` makes. Markdown-escaped brackets or underscore (`\[\[map:map\_…\]\]`) are the same token: escaped, it must still never reach a chat as text. */
 const MAP_TOKEN = /\\?\[\\?\[map:map\\?_([0-9a-f]{24})\\?\]\\?\]/g;
 /** A token still being written at the end of a streamed message: it is removed until it is whole. */
@@ -31,7 +33,11 @@ export function extractMapTokens(text: string): MapTokens {
   });
   out = out.replace(PARTIAL_AT_END, (partial) => (partial.length >= 2 ? "" : partial));
   if (out === text) return { text, ids };
-  return { text: out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim(), ids };
+  // The blanks before each line break come off line by line: `/[ \t]+\n/g` was tried from every blank of a long run and scanned to its end each
+  // time (5.4 s at 60 000 spaces, #893). The last line has no break after it and keeps its blanks, as the pattern left them.
+  const lines = out.split("\n");
+  const tidy = lines.map((line, i) => (i < lines.length - 1 ? trimTrailingBlanks(line) : line)).join("\n");
+  return { text: tidy.replace(/\n{3,}/g, "\n\n").trim(), ids };
 }
 
 export interface MapStore {
