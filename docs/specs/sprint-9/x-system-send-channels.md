@@ -72,6 +72,16 @@ On the live trips (a Telegram group, a web room, a WhatsApp group) a schedule as
 
 **Decision point to revisit (owner, 2026-12-12): WhatsApp.** The group accepted and delivered because a person had just written (the reply window). The owner would like the organizer's request to work there too, but leaves WhatsApp as it is for now: the system still starts nothing on WhatsApp outside the reply window. Options when revisited: an organizer-requested exception, or a per-trip opt-in.
 
+## S3b: the trip's chats by word (PR #895)
+
+A cron job made in a private chat names the trip's chat by word: `deliver` = `telegram:trip-group` (the trip's Telegram group) or `telegram:trip-room` (its web chat room). Hermes passes an unknown word through to the adapter as written. The relay (`relay/trip-chat-alias.ts`) replaces the word in a `send` with the real chat id, from the calling gateway's open bindings, **before** the scope check and the system-send policy.
+
+- **Fails closed, resolving to nothing:** no match, more than one chat, a profile that serves more than one trip, a retired trip, a private chat or a WhatsApp group. The send is refused `CHAT_NOT_IN_SCOPE`; a lookup that does not answer within the scope timeout is `SCOPE_CHECK_FAILED`.
+- **Only `send`** takes the word; an edit, typing or chat-info naming it is out of scope. The match is exact (no case or space variants).
+- **`reply_to` is dropped** on a substituted send: it names a message in another chat and must not pass for an answer in this one.
+- **The policy still applies:** WhatsApp is unreachable by a word and stays refused; the web room still needs the `web_chat` switch.
+- **Known limits:** who may ask is the companion's instruction (organizer, private chat), not something the relay can tell; a companion served through a declared multiplex gateway never resolves the word (it fails closed).
+
 ## Implementation plan — after S1 (PR #874)
 
 Order matters: each slice ships behind the policy, so nothing here changes what a deployment does until its profile says so (the default stays Telegram and web on, WhatsApp off). Every slice is its own branch and PR, test first, boundary review (the relay's outbound path, the outbox and the site routes are boundary paths), a regression plan where it adds a migration or changes relay behaviour, and no deploy without the owner's approval.
