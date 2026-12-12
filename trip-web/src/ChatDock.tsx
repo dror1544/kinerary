@@ -89,13 +89,7 @@ function isDesktop(): boolean | null {
   return typeof window.matchMedia === "function" ? window.matchMedia("(min-width: 881px)").matches : null;
 }
 
-/** What a message sent with the "Ask <bot>" switch off is, by the room's Bot behavior (D11). Hebrew: native review, gender forms included. */
-function offState(lang: Lang, behavior: BotBehavior, who: BotWho): string {
-  const en = enName(who);
-  if (behavior === "judge") return copy(lang, `Not asked of ${en} · may still join in`, `לא נשלח ${heTo(who)} · ${heBot(who, "הוא עשוי", "היא עשויה")} להצטרף`);
-  if (behavior === "quiet") return copy(lang, `Family only · ${en} answers only if called by name`, `למשפחה בלבד · ${heName(who)} עונה רק אם פונים ${heBot(who, "אליו", "אליה")} בשם`);
-  return copy(lang, `Family only · ${en} does not answer`, `למשפחה בלבד · ${heName(who)} לא עונה`);
-}
+/** What the "Ask <bot>" switch says when it is off, by the room's Bot behavior (D11): the switch's tooltip. Hebrew: native review, gender forms included. */
 function offHint(lang: Lang, behavior: BotBehavior, who: BotWho): string {
   const en = enName(who);
   if (behavior === "judge") return copy(lang, `Not asked: ${en} sees it and may join in`, `לא נשאל: ${heName(who)} רואה ${heBot(who, "ועשוי", "ועשויה")} להצטרף`);
@@ -515,10 +509,9 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
   const writing = copy(lang, `${enName(bot, true)} is writing…`, `${heName(bot)} ${heBot(bot, "כותב", "כותבת")}…`);
   const line = (row: ChatRow) => {
     if (row.author_kind !== "member" || row.author !== me) return null;
-    // A switch-off row the relay forwarded (judge YES, quiet named) is `delivered` while the companion works on it: it says so, like a turn.
-    // Every other state of an unaddressed row (local, answered, unanswered) keeps the off line: the member never asked, so there is no
-    // "No answer yet · Send again" for it.
-    if (!row.addressed && row.relay_state !== "delivered") return <span className="chat-state">{offState(lang, behavior, bot)}</span>;
+    // A switch-off row says nothing under it (D14): the bot's seat in the header carries the room's state. Only one the relay forwarded
+    // (judge YES, quiet named) is `delivered` while the companion works on it, and that says so, like a turn.
+    if (!row.addressed && row.relay_state !== "delivered") return null;
     switch (row.relay_state) {
       case "pending": return <span className="chat-state">{copy(lang, `Waiting for ${enName(bot)}…`, `ממתין ${heTo(bot)}…`)}</span>;
       case "delivered": return <span className="chat-state">{checking
@@ -635,6 +628,8 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
             <header className="chat-head" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={endPull} onPointerCancel={endPull}>
               <button type="button" className="chat-grab" aria-label={copy(lang, "Resize the chat: drag, or tap to switch between whole screen, three quarters and only the message line", "שינוי גודל הצ'אט: גוררים, או לוחצים כדי לעבור בין מסך מלא, שלושה רבעים ושורת ההודעה בלבד")} />
               <span className="chat-avs" aria-hidden="true">
+                {/* The bot's seat (D14): first, in its own colour, alive while it works on a message and dimmed in a quiet room. */}
+                <span className={`chat-av seat-bot${working.working.length ? " is-writing" : ""}${behavior === "quiet" ? " is-quiet" : ""}`} title={companionName || undefined}><Sparkles size={15} aria-hidden="true" /></span>
                 {others.map((person, index) => <span key={person.username} className={`chat-av ${(["", "c2", "c3"] as const)[index % 3]}`}>{initials(personName(person, person.username, lang))}</span>)}
                 {participants.length > others.length ? <span className="chat-av more" dir="ltr">+{participants.length - others.length}</span> : null}
               </span>

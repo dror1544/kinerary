@@ -233,7 +233,7 @@ describe("the state line under my own message speaks of the bot by name and gend
     expect(await within(dock).findByText("דנה כותבת…")).toBeInTheDocument();
     expect(within(dock).getByText("דנה לא קיבלה את ההודעה")).toBeInTheDocument();
     expect(within(dock).getByText("ממתין לדנה…")).toBeInTheDocument();
-    expect(within(dock).getByText("לא נשלח לדנה · היא עשויה להצטרף")).toBeInTheDocument();
+    expect(within(dock).queryByText(/היא עשויה להצטרף/)).toBeNull(); // D14: no line under a switch-off message
   });
 
   it("Hebrew masculine and neutral: the masculine forms", async () => {
@@ -243,7 +243,7 @@ describe("the state line under my own message speaks of the bot by name and gend
     const dock = await openDock();
     expect(await within(dock).findByText("אלי כותב…")).toBeInTheDocument();
     expect(within(dock).getByText("אלי לא קיבל את ההודעה")).toBeInTheDocument();
-    expect(within(dock).getByText("למשפחה בלבד · אלי לא עונה")).toBeInTheDocument();
+    expect(within(dock).queryByText(/למשפחה בלבד ·/)).toBeNull(); // D14: no line under a family-only message
   });
 
   it("English, named and unnamed", async () => {
