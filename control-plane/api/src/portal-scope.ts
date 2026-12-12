@@ -192,6 +192,8 @@ export const PORTAL_SCOPE_POLICY: Readonly<Record<string, RouteScope>> = Object.
   "DELETE /v1/trips/:id/site-invites/:inviteId": "account",
   "DELETE /v1/trips/:id/members/:membershipId": "account",
   "POST /v1/trips/:id/launch": "trip",
+  // The trip's own web chat on or off: one trip switch, written by the trip's organizer; takes nothing away from anyone else.
+  "PUT /v1/trips/:id/web-chat": "trip",
 });
 
 /** Boot-time guard: a portal route with no row above is a bug that would otherwise fail only for scoped sessions. */

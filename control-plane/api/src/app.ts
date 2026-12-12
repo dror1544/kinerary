@@ -2168,7 +2168,7 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
     });
   });
 
-  if (dependencies.portal) { app.get("/v1/auth/telegram", async (_request, reply) => reply.code(410).send({ error: "TELEGRAM_WEB_AUTH_RETIRED" })); registerPortalRoutes(app, dependencies.portal); }
+  if (dependencies.portal) { app.get("/v1/auth/telegram", async (_request, reply) => reply.code(410).send({ error: "TELEGRAM_WEB_AUTH_RETIRED" })); registerPortalRoutes(app, { ...dependencies.portal, onFeatureChanged: (tripId: string) => dependencies.featurePush?.kick(tripId) }); }
 
   // The owner dashboard (slice S1). After the portal on purpose: the portal's boot check classifies every route registered while it
   // runs, and these are not portal routes (they have their own host, session and key rules).

@@ -17,7 +17,7 @@ import { RETIRED_SLUG_PREFIX } from "./trip-retirement.js";
 import { issueApproval } from "./plan-approval.js";
 import { removeMember } from "./member-removal.js";
 import { issueChatBindingCode, listWhatsAppConnections, removeWhatsAppConnection, tripEntitlement, WHATSAPP_SWITCH } from "./chat-binding-codes.js";
-import { featureEnabled } from "./feature-switches.js";
+import { featureEnabled, setFeatureSwitch } from "./feature-switches.js";
 import { groupAddUrl } from "./companion-intro.js";
 import { readCompanionStatus, unreadableCompanionStatus, type CompanionStatus } from "./companion-status.js";
 import { getRenamePolicy, isRenamePolicy, parseAssistantNames, setAssistantNames, setRenamePolicy, type RenamePolicy } from "./assistant-names.js";
@@ -438,6 +438,8 @@ export interface PortalDependencies {
    * the new look. ABSENT is false. Reported to the web app as `ui.dashboardV2` on `GET /v1/me`; it changes no route or role.
    */
   dashboardV2?: boolean;
+  /** Told, without being waited for, that a trip's feature switch changed (the running site is pushed at once). Absent in unit tests. */
+  onFeatureChanged?: (tripId: string) => void;
   /**
    * Carries the verification and password-reset messages. ABSENT means email is
    * not configured: `POST /v1/auth/sign-up` and `/v1/auth/password/forgot` answer
@@ -481,6 +483,7 @@ async function readSessionScope(deps: PortalDependencies, userId: string, telegr
 
 /** The trip switch for the organizer dashboard's new trip page (docs/specs/sprint-9/x-dashboard-user-pages.md, D9). A layout only. */
 const DASHBOARD_V2_SWITCH = "dashboard_v2";
+const WEB_CHAT_SWITCH = "web_chat";
 /** Owner or organizer: the roles that run a trip (a member never does, whatever their dashboard access). */
 const isOrganizerRole = (role: string) => role === "owner" || role === "organizer";
 /** The route whose policy decides whether a session may OPEN a trip: the launch that produced the trip session. */
@@ -1969,9 +1972,29 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       // The trip's public address (S2), for the same audience and ONLY while the switch is on; absent when the trip has no ready
       // route with a public host. Its own query, selecting that one column: the upstream URL is never in scope here.
       const siteUrl = dashboardV2 ? await tripSiteUrl(deps, tripId) : null;
-      return { ...detail, ui: { dashboardV2 }, ...(siteUrl ? { siteUrl } : {}) };
+      // Whether the trip's web chat is on (the organizer's own on/off, PUT /v1/trips/:id/web-chat). Told to every organizer-side viewer,
+      // whichever look the page takes; unreadable is off, as for every switch.
+      const webChat = await featureEnabled(deps.db, tripId, WEB_CHAT_SWITCH, deps.emailAuthLog);
+      return { ...detail, ui: { dashboardV2, webChat }, ...(siteUrl ? { siteUrl } : {}) };
     }
     return detail;
+  });
+
+  // The trip's web chat, on or off, by the trip's own organizer (owner or organizer with dashboard access; anybody else gets the same 404 the trip
+  // routes give). One switch for the trip (`web_chat`, scope trip), written the way the operator's command writes it, so `feature show` and
+  // the history say who changed it and the running site is told at once (`onFeatureChanged`). It changes nothing but this trip's switch.
+  app.put("/v1/trips/:id/web-chat", async (request, reply) => {
+    const user = await requireMutation(request, reply, deps);
+    if (!user) return;
+    const tripId = (request.params as { id?: string }).id ?? "";
+    const member = await membership(deps, tripId, user.id);
+    if (!member || !["owner", "organizer"].includes(member.role) || !member.dashboard_access) return reply.code(404).send({ error: "NOT_FOUND" });
+    const enabled = (request.body as Record<string, unknown> | null)?.enabled;
+    if (typeof enabled !== "boolean") return reply.code(400).send({ error: "INVALID_REQUEST" });
+    const result = await setFeatureSwitch(deps.db, { switch: WEB_CHAT_SWITCH, enabled, scope: "trip", trip: tripId, live: true, by: `organizer:${user.id}` });
+    if (!result.ok) return reply.code(result.reason === "TRIP_NOT_FOUND" ? 404 : 409).send({ error: "SWITCH_FAILED" });
+    try { deps.onFeatureChanged?.(tripId); } catch { /* the switch is written; the schedule pushes it */ }
+    return reply.code(200).send({ enabled: result.enabled });
   });
 
   // The trip site's hero photo for the trip page's header (S2). The same audience as `ui` (an owner or organizer with dashboard

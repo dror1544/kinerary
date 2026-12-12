@@ -12,6 +12,7 @@ import { SecondaryOrganizersPanel } from "../SecondaryOrganizersPanel";
 import { TripPhotoLibrary } from "../TripPhotoLibrary";
 import { TripTelegramCard } from "../TripTelegram";
 import { TripWhatsApp } from "../TripWhatsApp";
+import { TripWebChat } from "../TripWebChat";
 import { COMPANION_KEY, CompanionPanel, companionState, companionStatusPill } from "./CompanionPanel";
 import { EditTripPanel } from "./EditTripPanel";
 import { PEOPLE_KEY, PeoplePanel, peopleTileLine } from "./PeoplePanel";
@@ -221,7 +222,7 @@ export function TripPageV2({ trip, scoped, setup, people }: { trip: TripSummary;
       {open === "telegram" && <SidePanel title="Telegram" returnFocusTo={opener} onClose={() => setOpen(null)}><TripTelegramCard trip={trip} /></SidePanel>}
       {open === "whatsapp" && <SidePanel title="WhatsApp" returnFocusTo={opener} onClose={() => setOpen(null)}><TripWhatsApp trip={trip} /></SidePanel>}
       {open === "photos" && <SidePanel title="Photos" returnFocusTo={opener} onClose={() => setOpen(null)}><TripPhotoLibrary trip={trip} /></SidePanel>}
-      {open === "companion" && <SidePanel title="Companion" returnFocusTo={opener} onClose={() => setOpen(null)}><CompanionPanel tripId={trip.id} owner={trip.permissions.role === "owner"} /></SidePanel>}
+      {open === "companion" && <SidePanel title="Companion" returnFocusTo={opener} onClose={() => setOpen(null)}><CompanionPanel tripId={trip.id} owner={trip.permissions.role === "owner"} /><TripWebChat trip={trip} /></SidePanel>}
       {open === "people" && (
         <SidePanel title="People" returnFocusTo={opener} onClose={() => setOpen(null)}>
           {organizerSide && !scoped && peopleRead.data && <PeoplePanel tripId={trip.id} />}

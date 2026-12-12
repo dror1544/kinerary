@@ -161,7 +161,7 @@ describe("dashboard_v2: the trip address and the cover photo", { skip: SKIP }, (
       const r = await get(f.owner, `/v1/trips/${f.tripId}`);
       assert.equal(r.statusCode, 200);
       assert.ok(!("siteUrl" in r.json()));
-      assert.deepEqual(r.json().ui, { dashboardV2: false });
+      assert.deepEqual(r.json().ui, { dashboardV2: false, webChat: false });
       assert.ok(!r.body.includes("alsace-off"));
     });
 
