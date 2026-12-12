@@ -61,6 +61,17 @@ relay:
 - **Can a cron job target a web room?** To be read off a staging companion before C-7 is promised (spec 625 did the same for WhatsApp in its S4).
 - **Production WhatsApp stays a separate decision** (625: the unofficial client can be banned; a dedicated number is a later decision). This spec only guarantees the system does not start conversations there.
 
+## Live check S3a (owner, 2026-12-11) and decision point
+
+On the live trips (a Telegram group, a web room, a WhatsApp group) a schedule asked for **inside the group** was accepted and delivered on all three; asked for **in a private chat** to be sent to the group, the companion declined (Telegram and WhatsApp). Findings:
+
+1. A scheduled message reached the group wrapped in Hermes's cron framing: fixed by `cron.wrap_response: false` in the companion overlay (PR #892).
+2. Private chat to group: the organizer's request must work. Open: S3b.
+3. The web-room message was accepted but did not appear on the trip site: a cron job needs a web-room delivery target. Open: S3b/S3c.
+4. Web chat on by default, with a switch on the trip dashboard: a separate task.
+
+**Decision point to revisit (owner, 2026-12-12): WhatsApp.** The group accepted and delivered because a person had just written (the reply window). The owner would like the organizer's request to work there too, but leaves WhatsApp as it is for now: the system still starts nothing on WhatsApp outside the reply window. Options when revisited: an organizer-requested exception, or a per-trip opt-in.
+
 ## Implementation plan — after S1 (PR #874)
 
 Order matters: each slice ships behind the policy, so nothing here changes what a deployment does until its profile says so (the default stays Telegram and web on, WhatsApp off). Every slice is its own branch and PR, test first, boundary review (the relay's outbound path, the outbox and the site routes are boundary paths), a regression plan where it adds a migration or changes relay behaviour, and no deploy without the owner's approval.
