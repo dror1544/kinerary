@@ -116,7 +116,7 @@ function captureTimers() {
 }
 const strip = (container: HTMLElement) => container.querySelector<HTMLElement>(".chat-map-strip")!;
 const activePlace = (container: HTMLElement) => container.querySelector<HTMLElement>(".chat-map-place.is-active")!;
-const pinOf = (index: number) => mocks.markers[index].element as HTMLButtonElement;
+const pinOf = (index: number) => (mocks.markers[index].element as HTMLElement).querySelector("button") as HTMLButtonElement;
 function sizeStrip(el: HTMLElement, width = 300) {
   Object.defineProperty(el, "clientWidth", { configurable: true, value: width });
   el.scrollTo = vi.fn() as never;
@@ -356,6 +356,9 @@ describe("AC-12: Hebrew", () => {
     await goLive();
     expect(screen.getByRole("group", { name: "מפה, 3 מקומות" })).toBeInTheDocument();
     expect(strip(container)).toHaveAttribute("dir", "rtl");
+    // The arrows are placed by inline-start/end, which read the direction of their own parent: the wrapper has to be right to left too, or
+    // "previous" sits on the left with a right-pointing arrow (found on a phone, 2026-12-12).
+    expect(strip(container).parentElement).toHaveAttribute("dir", "rtl");
     const heading = within(activePlace(container)).getByRole("heading").querySelector("[dir=auto]")!;
     expect(heading).toHaveTextContent("Maison Pfister");
     const next = screen.getByRole("button", { name: "המקום הבא" });
@@ -555,5 +558,27 @@ describe("AC-26: reduced motion", () => {
     fireEvent.click(screen.getByRole("button", { name: "Next place" }));
     expect(live.easeTo).toHaveBeenCalledWith(expect.objectContaining({ duration: 500 }));
     expect(strip(container).scrollTo).toHaveBeenCalledWith(expect.objectContaining({ behavior: "smooth" }));
+  });
+});
+
+describe("the pins are anchored to the map, not floating over it", () => {
+  it("MapLibre's marker element is a bare holder; the look (scale, transition) belongs to the button inside it", async () => {
+    renderCard();
+    await goLive();
+    for (const marker of mocks.markers) {
+      const holder = marker.element as HTMLElement;
+      expect(holder.tagName).toBe("DIV");
+      expect(holder).toHaveClass("chat-map-pinholder");
+      expect(holder.children).toHaveLength(1);
+      expect(holder.firstElementChild).toHaveClass("chat-map-pin");
+    }
+  });
+
+  it("no rule in the stylesheet gives the marker holder a transition or a transform (it would trail the map while dragging)", async () => {
+    const { readFileSync } = await import("node:fs");
+    const css = readFileSync(`${process.cwd()}/src/styles.css`, "utf8");
+    const rules = [...css.matchAll(/([^{}]*chat-map-pinholder[^{}]*)\{([^}]*)\}/g)];
+    expect(rules.length).toBeGreaterThan(0);
+    for (const [, , body] of rules) expect(body).not.toMatch(/transition|transform/);
   });
 });

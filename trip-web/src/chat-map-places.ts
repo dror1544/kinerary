@@ -90,3 +90,21 @@ export function detailsFor(place: ChatMapPlace, data: ChatData, ratings: Ratings
   }
   return out;
 }
+
+/**
+ * The line under a place's name: where it is, in a few words. The geocoder's label is a full postal chain
+ * ("Wat Arun, 158, Thanon Wang Doem, Bangkok Yai, Bangkok, 10600, Thailand"), too long for a card and mostly noise. Keep the first
+ * parts that name a place: drop the part that repeats the name, anything that is mostly digits (house numbers, postcodes), and the
+ * country at the end, then take up to three.
+ */
+export function shortPlaceLine(name: string, address: string | undefined): string {
+  if (!address) return "";
+  const parts = address.split(",").map((part) => part.trim()).filter(Boolean);
+  const mine = normalizeName(name);
+  const kept = parts.filter((part, index) => {
+    if (normalizeName(part) === mine) return false;
+    if ((part.match(/\d/g) ?? []).length * 2 >= part.length) return false;
+    return !(index === parts.length - 1 && parts.length > 2);
+  });
+  return kept.slice(0, 3).join(", ");
+}

@@ -1,7 +1,7 @@
 // What the map card matches to the viewer's own plan (docs/specs/sprint-10/879-chat-interactive-map.md, section 5; AC-10).
 import { describe, expect, it } from "vitest";
 import type { ChatMapPlace } from "./api";
-import { distanceMeters, familyRating, matchItem, normalizeName } from "./chat-map-places";
+import { distanceMeters, familyRating, matchItem, normalizeName, shortPlaceLine } from "./chat-map-places";
 import { item } from "./test/video-fixtures";
 
 const place = (name: string, lat = 48.0801, lng = 7.359): ChatMapPlace => ({ n: 1, name, lat, lng });
@@ -61,5 +61,17 @@ describe("helpers", () => {
   it("normalizeName and distanceMeters", () => {
     expect(normalizeName("  Café  de-la Poste! ")).toBe("cafe de la poste");
     expect(Math.round(distanceMeters({ lat: 48, lng: 7 }, { lat: 48.001, lng: 7 }))).toBe(111);
+  });
+});
+
+describe("shortPlaceLine: the caption says where, in a few words", () => {
+  it("drops the repeated name, house numbers, the postcode and the country, and keeps up to three parts", () => {
+    expect(shortPlaceLine("Wat Arun", "Wat Arun, 158, Thanon Wang Doem, Bangkok Yai, Bangkok, 10600, Thailand")).toBe("Thanon Wang Doem, Bangkok Yai, Bangkok");
+    expect(shortPlaceLine("Petite Venise", "Petite Venise, Colmar, Haut-Rhin, Grand Est, France")).toBe("Colmar, Haut-Rhin, Grand Est");
+  });
+  it("keeps a two-part label whole, and says nothing when there is no label or nothing left", () => {
+    expect(shortPlaceLine("Colmar", "Colmar, France")).toBe("France");
+    expect(shortPlaceLine("A", undefined)).toBe("");
+    expect(shortPlaceLine("A", "12, 68000")).toBe("");
   });
 });

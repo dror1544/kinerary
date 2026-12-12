@@ -19,7 +19,7 @@ import { placeNavUrl, routeNavUrl, type ChatData } from "./chat-actions";
 import type { ChatAttachment } from "./chat-api";
 import { useAttachmentImage } from "./chat-attachments";
 import { useChatData } from "./chat-blocks";
-import { detailsFor, type PlaceDetails, type Ratings } from "./chat-map-places";
+import { detailsFor, shortPlaceLine, type PlaceDetails, type Ratings } from "./chat-map-places";
 import type { DeepLink } from "./deep-link";
 import { featureOn } from "./features";
 import { boundsOf, freeMapStyle, loadMapLibre } from "./map-engine";
@@ -250,7 +250,12 @@ export function ChatMapCard({ map, poster, data, ratings, onOpen }: {
         pin.textContent = String(place.n);
         pin.addEventListener("click", () => selectRef.current(index, "pin"));
         pinEls.current[index] = pin;
-        markers.push(new maplibregl.Marker({ element: pin, anchor: "center" }).setLngLat([place.lng, place.lat]).addTo(live));
+        // MapLibre moves the marker's own element with an inline transform on every frame. A transition or a scale on that element makes the
+        // pin trail the map while it is dragged, so the pin is wrapped: the wrapper is MapLibre's and nothing else touches it; the look is the button's.
+        const holder = document.createElement("div");
+        holder.className = "chat-map-pinholder";
+        holder.appendChild(pin);
+        markers.push(new maplibregl.Marker({ element: holder, anchor: "center" }).setLngLat([place.lng, place.lat]).addTo(live));
       });
       paintPins();
       live.on("moveend", () => {
@@ -372,7 +377,7 @@ export function ChatMapCard({ map, poster, data, ratings, onOpen }: {
           <a className="chat-map-open" href={routeUrl} target="_blank" rel="noopener noreferrer">{copy(lang, "Open in Maps", "פתיחה במפות")}</a>
         ) : null}
       </div>
-      <div className="chat-map-stripwrap">
+      <div className="chat-map-stripwrap" dir={rtl ? "rtl" : "ltr"}>
         {expanded && hasMore(currentDetails) ? (
           <div className="chat-map-more" id={moreId} role="region" aria-label={copy(lang, `More about ${current.name}`, `עוד על ${current.name}`)}
             onTouchStart={(event) => { swipeDown.current = event.touches[0]?.clientY ?? null; }}
@@ -414,7 +419,7 @@ function PlaceSlide({ place, details, lang, navApp, active, expanded, moreId, on
   onOpenPlan: (link: DeepLink) => void;
 }) {
   const navigate = placeNavUrl(place, navApp);
-  const sub = [place.kind, place.address].filter(Boolean).join(" · ");
+  const sub = [place.kind, shortPlaceLine(place.name, place.address)].filter(Boolean).join(" · ");
   const more = hasMore(details);
   return (
     <div className={`chat-map-place${active ? " is-active" : ""}`} data-index={place.n} inert={!active}
