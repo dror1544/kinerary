@@ -74,6 +74,8 @@ services:
   api:
     <<: *api-image
     environment:
+      # The revision this release runs, served by GET /v1/version so the status board's production monitor can show the live commit.
+      KINERARY_REV: ${KINERARY_REV:?set KINERARY_REV in vm.env}
       # Owner dashboard S2 (docs/specs/sprint-10/x-owner-dashboard.md): "1" records each model call in model_usage_events.
       USAGE_LEDGER_ENABLED: ${USAGE_LEDGER_ENABLED:-}
       # Owner dashboard S4 (docs/specs/sprint-10/x-owner-dashboard.md, section C): "1" mounts the live view (api) and starts the relay's heartbeat

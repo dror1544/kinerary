@@ -410,6 +410,7 @@ const featurePush = portal?.runtimeExchangeKey
   : undefined;
 
 const app = buildApp(profile, {
+  revision: process.env.KINERARY_REV,
   readiness: withMiniAppReadiness(() => databaseReadiness(pool), miniAppStatus),
   close: () => pool.end(),
   signup,
