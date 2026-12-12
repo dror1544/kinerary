@@ -19,6 +19,9 @@
  *   and the stored picture is posted after the text as its own companion row, once per (room, map): its request id is the same on
  *   every send and edit that names it, so a streamed answer that is edited many times posts the picture once. A picture that cannot be
  *   found or posted is logged by a fixed word and dropped; the words have already gone, and they carry the order and the links.
+ *   The places behind the pins (#879) ride the same call as `map: {places}`. A site, or a gateway, from before the field refuses it with a
+ *   400: the picture is then posted again WITHOUT it (the same request id, so the site keeps one row) and a fixed word is logged. A site
+ *   that took the picture but kept no places (it checks them again) says so in its answer, and a fixed word is logged too.
  * - `typing`: eight seconds of "the companion is writing", at most once every TYPING_GAP_MS per room.
  * - `status`: the room's status line ("the companion is checking", interim.ts): a key from a closed set, never words. Set once and cleared
  *   once per turn, so the room's `chat` revision moves twice and not on every tick.
@@ -32,6 +35,7 @@ import type { WebRooms } from "./rooms.js";
 import { LOCATION_HIDDEN_EN, LOCATION_HIDDEN_HE, scrubLocation } from "./location-scrub.js";
 import { splitForWeb, toWebText } from "./text.js";
 import { extractMapTokens, MAP_PICTURES_PER_MESSAGE } from "../map-tokens.js";
+import type { MapPlace } from "../../map-snapshot.js";
 
 /** No web transport on this relay (no `relay.web_chat` block, or one that cannot work), and the chat's binding is a web room. */
 export const WEB_PLATFORM_UNAVAILABLE = "PLATFORM_UNAVAILABLE";
@@ -72,6 +76,8 @@ export interface WebOutboundDeps {
   now?: () => number;
   /** A map picture the companion stored (`[[map:<id>]]`), only when it is this trip's: `storedMapPng` (map-tokens.ts). Absent: none. */
   mapImage?(tripId: string, id: string): Promise<Buffer | null>;
+  /** The places behind a stored map (#879): `storedMapPlaces` (map-tokens.ts), by (id, trip). Absent: the picture goes alone, and one fixed word says so. */
+  mapPlaces?(tripId: string, id: string): Promise<MapPlace[] | null>;
 }
 
 const SEQ = /^[1-9]\d{0,14}$/;
@@ -89,6 +95,8 @@ export class WebOutbound implements WebRoomPort {
   private readonly statusAbsentSaid = new Set<string>();
   /** (room, map) pairs already posted: a streamed answer repeats the token in every edit, and the picture is read and sent once. */
   private readonly postedMaps = new Set<string>();
+  /** Said once per process: this relay was built without a places reader, so maps reach the chat as pictures only. */
+  private placesUnwiredSaid = false;
   private readonly log: (line: string) => void;
   private readonly now: () => number;
 
@@ -164,9 +172,31 @@ export class WebOutbound implements WebRoomPort {
       try { png = await this.deps.mapImage(tripId, id); } catch { png = null; }
       if (!png) { this.log(structuredLog("warn", "relay.web_chat_map_dropped", { reason: "not_found" })); continue; }
       const requestId = `m-${createHash("sha256").update(`${chatId}\n${id}`).digest("hex").slice(0, 40)}`;
-      let call = await this.deps.client.image(tripId, { png, requestId, ...(replySeq ? { replyToSeq: replySeq } : {}) });
-      if (call.kind === "refused" && call.error === "reply_to_not_found" && replySeq) call = await this.deps.client.image(tripId, { png, requestId });
+      let places: MapPlace[] | null = null;
+      if (this.deps.mapPlaces) {
+        try { places = await this.deps.mapPlaces(tripId, id); } catch { places = null; }
+      } else if (!this.placesUnwiredSaid) {
+        this.placesUnwiredSaid = true;
+        this.log(structuredLog("warn", "relay.web_chat_map_places_unwired", {}));
+      }
+      let map: { places: readonly MapPlace[] } | undefined = places ? { places } : undefined;
+      let reply = replySeq;
+      let call: WebCall = { kind: "unreachable", reason: "NETWORK" };
+      // At most two retries: the reply target the site does not know, and the places a site from before the field refuses. Each is dropped
+      // alone; the picture is never given up for either.
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        call = await this.deps.client.image(tripId, { png, requestId, ...(reply ? { replyToSeq: reply } : {}), ...(map ? { map } : {}) });
+        if (call.kind === "refused" && call.error === "reply_to_not_found" && reply) { reply = undefined; continue; }
+        // A site from before the field says `invalid_request` (its own words), a gateway from before it `INVALID_REQUEST`; a refusal of the picture itself is another word.
+        if (call.kind === "refused" && call.status === 400 && map && call.error.toLowerCase() === "invalid_request") {
+          map = undefined;
+          this.log(structuredLog("warn", "relay.web_chat_map_dropped", { reason: "site_refused_map" }));
+          continue;
+        }
+        break;
+      }
       if (call.kind !== "ok") { this.failure("image", call); continue; }
+      if (map && call.body.map_stored === false) this.log(structuredLog("warn", "relay.web_chat_map_dropped", { reason: "site_did_not_store_map" }));
       this.postedMaps.add(key);
       if (this.postedMaps.size > 1000) this.postedMaps.delete(this.postedMaps.values().next().value as string);
       this.log(structuredLog("info", "relay.web_chat_map_posted", { bytes: png.length }));

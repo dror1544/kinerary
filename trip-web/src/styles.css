@@ -1946,3 +1946,109 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .photo-open { display: block; }
 .video-layout .chat-file-item .chat-chip-progress { display: block; inline-size: 100%; max-inline-size: 220px; block-size: 6px; margin-block-start: 4px; }
 .video-layout .chat-file-item.is-failed .chat-file-thumb { opacity: 0.55; }
+
+/* Media in the chat, and the companion's map card (docs/specs/sprint-10/879-chat-interactive-map.md, issue #879).
+   A media message (pictures a member sent, or the map card) leaves the 292px text cap: the column wide, up to 520px, 3px of padding, the
+   caption under it. On a 390px phone the thread's 14px each side leaves a 362px column, which the bubble takes whole. */
+.video-layout .chat-bubble.is-media {
+  max-width: min(100%, 520px);
+  width: min(100%, 520px);
+  padding: 3px;
+  overflow: hidden;
+}
+.video-layout .chat-msg.is-media .chat-av { display: none; }
+.video-layout .chat-msg.is-media .chat-row { gap: 0; }
+.video-layout .chat-bubble.is-media > .chat-from { padding: 4px 9px 3px; }
+.video-layout .chat-bubble.is-media > .chat-text { padding: 5px 9px 0; }
+.video-layout .chat-bubble.is-media > .chat-time { padding: 0 9px 3px; }
+.video-layout .chat-bubble.is-media > .chat-blocks { margin: 6px 6px 3px; }
+
+.video-layout .chat-media-grid {
+  display: grid;
+  inline-size: 100%;
+  gap: 2px;
+  border-radius: 15px;
+  overflow: hidden;
+  aspect-ratio: var(--ratio, 4 / 3);
+  background: #dfe6e4;
+}
+.video-layout .chat-media-grid.is-2 { aspect-ratio: 2 / 1; grid-template-columns: 1fr 1fr; }
+.video-layout .chat-media-grid.is-3 { aspect-ratio: 4 / 3; grid-template-columns: 2fr 1fr; grid-template-rows: 1fr 1fr; }
+.video-layout .chat-media-grid.is-3 .chat-media-cell:first-child { grid-row: span 2; }
+.video-layout .chat-media-grid.is-4 { aspect-ratio: 1 / 1; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; }
+.video-layout .chat-media-cell { position: relative; min-inline-size: 0; min-block-size: 0; padding: 0; border: 0; overflow: hidden; background: #dfe6e4; cursor: pointer; }
+.video-layout .chat-media-cell img { position: absolute; inset: 0; display: block; inline-size: 100%; block-size: 100%; object-fit: cover; }
+.video-layout .chat-media-cell:focus-visible { outline: 0; box-shadow: inset 0 0 0 3px var(--chat-deep); }
+.video-layout .chat-media-more { position: absolute; inset: 0; display: grid; place-items: center; color: #fff; background: rgba(10, 20, 20, .5); font-size: 24px; font-weight: 800; }
+.video-layout .chat-media-failed { position: absolute; inset: 0; display: grid; place-items: center; padding: 8px; color: var(--kit-ink-soft); font-size: 12px; font-weight: 700; text-align: center; }
+.video-layout .chat-media-read { margin: 3px 9px 0; }
+
+/* The photo viewer: every picture of the message, swiped or stepped through. */
+.chat-viewer { position: fixed; inset: 0; z-index: 80; display: flex; flex-direction: column; background: rgba(8, 14, 14, .94); color: #fff; }
+.chat-viewer-track { flex: 1; min-block-size: 0; display: flex; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; touch-action: pan-x pan-y; }
+.chat-viewer-track::-webkit-scrollbar { display: none; }
+.chat-viewer-slide { flex: 0 0 100%; display: grid; place-items: center; scroll-snap-align: center; padding: 56px 8px 40px; }
+.chat-viewer-slide img { max-inline-size: 100%; max-block-size: 100%; object-fit: contain; }
+.chat-viewer-close, .chat-viewer-nav { position: absolute; display: grid; place-items: center; inline-size: 40px; block-size: 40px; border: 0; border-radius: 50%; color: #fff; background: rgba(255, 255, 255, .16); font-size: 24px; cursor: pointer; }
+.chat-viewer-close { inset-block-start: max(12px, env(safe-area-inset-top)); inset-inline-end: 12px; }
+.chat-viewer-nav { inset-block-start: 50%; transform: translateY(-50%); }
+.chat-viewer-nav.is-prev { inset-inline-start: 8px; }
+.chat-viewer-nav.is-next { inset-inline-end: 8px; }
+.chat-viewer-nav:disabled { opacity: .25; cursor: default; }
+.chat-viewer-close:focus-visible, .chat-viewer-nav:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+.chat-viewer-count { position: absolute; inset-block-end: max(12px, env(safe-area-inset-bottom)); inset-inline: 0; margin: 0; text-align: center; font-size: 13px; font-weight: 700; }
+
+/* The map card. The picture is under the live map until it has loaded; the card's height never changes (poster, live, expanded). */
+.video-layout .chat-map { position: relative; display: flex; flex-direction: column; border-radius: 15px; overflow: hidden; color: var(--kit-ink); background: #fff; }
+.video-layout .chat-map-view { position: relative; aspect-ratio: 4 / 3; overflow: hidden; background: #e8ece4; }
+.video-layout .chat-map-poster { position: absolute; inset: 0; display: block; inline-size: 100%; block-size: 100%; object-fit: cover; }
+.video-layout .chat-map-canvas { position: absolute; inset: 0; opacity: 0; transition: opacity .25s ease; touch-action: pan-y; }
+.video-layout .chat-map.is-live .chat-map-canvas { opacity: 1; }
+/* One finger scrolls the chat; two move the map. MapLibre's own cooperative-gestures hint is replaced by ours (once per map, silent for screen readers). */
+.video-layout .chat-map-canvas,
+.video-layout .chat-map-canvas .maplibregl-canvas-container,
+.video-layout .chat-map-canvas .maplibregl-canvas { touch-action: pan-y !important; }
+.video-layout .chat-map .maplibregl-cooperative-gesture-screen { display: none !important; }
+.video-layout .chat-map .maplibregl-ctrl-attrib { font-size: 10px; }
+.video-layout .chat-map-zoom { position: absolute; inset-block-start: 8px; inset-inline-end: 8px; z-index: 2; display: flex; flex-direction: column; gap: 6px; }
+.video-layout .chat-map-btn { display: grid; place-items: center; inline-size: 36px; block-size: 36px; padding: 0; border: 0; border-radius: 10px; color: var(--kit-ink); background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, .3); font-size: 20px; font-weight: 700; line-height: 1; cursor: pointer; }
+.video-layout .chat-map-btn.is-fit { font-size: 16px; }
+.video-layout .chat-map-btn:disabled { opacity: .45; cursor: default; }
+.video-layout .chat-map-btn:focus-visible, .video-layout .chat-map-nav:focus-visible, .video-layout .chat-map-act:focus-visible,
+.video-layout .chat-map-expand:focus-visible, .video-layout .chat-map-open:focus-visible, .video-layout .chat-map-strip:focus-visible, .video-layout .chat-map-pin:focus-visible { outline: 3px solid var(--chat-deep); outline-offset: 2px; }
+.video-layout .chat-map-hint { position: absolute; inset: 0; z-index: 3; display: grid; place-items: center; padding: 20px; color: #fff; background: rgba(10, 20, 20, .55); font-size: 14px; font-weight: 700; text-align: center; opacity: 0; pointer-events: none; transition: opacity .25s ease; }
+.video-layout .chat-map-hint.is-on { opacity: 1; }
+.video-layout .chat-map-open { position: absolute; inset-inline: 8px; inset-block-end: 8px; z-index: 2; justify-self: start; inline-size: max-content; max-inline-size: calc(100% - 16px); padding: 8px 14px; border-radius: 999px; color: #fff; background: var(--chat-deep); font-size: 13px; font-weight: 800; text-decoration: none; }
+.video-layout .chat-map-pin { display: grid; place-items: center; inline-size: 24px; block-size: 24px; padding: 0; border: 2px solid #fff; border-radius: 50%; color: #fff; background: #8a3a58; box-shadow: 0 1px 4px rgba(0, 0, 0, .4); font-size: 12px; font-weight: 800; line-height: 1; cursor: pointer; transition: transform .2s ease, background-color .2s ease; }
+.video-layout .chat-map-pin.is-selected { z-index: 1; transform: scale(1.3); background: #d1356b; }
+
+.video-layout .chat-map-stripwrap { position: relative; border-block-start: 1px solid var(--kit-line); }
+.video-layout .chat-map-strip { display: flex; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; align-items: flex-start; touch-action: pan-x pan-y; }
+.video-layout .chat-map-strip::-webkit-scrollbar { display: none; }
+.video-layout .chat-map-place { flex: 0 0 100%; min-inline-size: 0; min-block-size: 112px; box-sizing: border-box; padding: 10px 44px 4px; scroll-snap-align: center; cursor: default; }
+.video-layout .chat-map-name { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 15px; line-height: 1.25; }
+.video-layout .chat-map-name > [dir="auto"] { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.video-layout .chat-map-badge { flex: none; display: grid; place-items: center; inline-size: 22px; block-size: 22px; border-radius: 50%; color: #fff; background: #d1356b; font-size: 12px; font-weight: 800; }
+.video-layout .chat-map-expand { flex: none; margin-inline-start: auto; padding: 0 6px; border: 0; color: var(--kit-ink-soft); background: none; font-size: 16px; line-height: 1; cursor: pointer; }
+.video-layout .chat-map-sub { margin: 2px 0 0; overflow: hidden; color: var(--kit-ink-soft); font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
+.video-layout .chat-map-meta { margin: 6px 0 0; }
+.video-layout .chat-map-rating { display: inline-block; padding: 2px 9px; border-radius: 999px; color: var(--kit-ink); background: #d9efec; font-size: 12px; font-weight: 700; }
+.video-layout .chat-map-acts { display: flex; gap: 8px; margin: 8px 0 2px; }
+.video-layout .chat-map-act { flex: 1; display: grid; place-items: center; min-block-size: 36px; padding: 0 10px; border: 1px solid var(--kit-line); border-radius: 10px; color: var(--kit-ink); background: #fff; font: inherit; font-size: 13px; font-weight: 800; text-decoration: none; cursor: pointer; }
+.video-layout .chat-map-act.is-primary { border-color: var(--chat-deep); color: #fff; background: var(--chat-deep); }
+.video-layout .chat-map-nav { position: absolute; inset-block-start: 12px; z-index: 2; display: grid; place-items: center; inline-size: 34px; block-size: 34px; padding: 0; border: 1px solid var(--kit-line); border-radius: 50%; color: var(--kit-ink); background: #fff; font-size: 18px; line-height: 1; cursor: pointer; }
+.video-layout .chat-map-nav.is-prev { inset-inline-start: 5px; }
+.video-layout .chat-map-nav.is-next { inset-inline-end: 5px; }
+.video-layout .chat-map-nav:disabled { opacity: .3; cursor: default; }
+.video-layout .chat-map-dots { display: flex; justify-content: center; gap: 6px; padding: 2px 0 8px; }
+.video-layout .chat-map-dots i { inline-size: 6px; block-size: 6px; border-radius: 50%; background: var(--kit-line); }
+.video-layout .chat-map-dots i.is-on { background: #d1356b; }
+/* The expanded place grows upward over the map, to 40% of the card at most; the card itself does not grow, and nothing covers the chat. */
+.video-layout .chat-map-more { position: absolute; inset-inline: 0; inset-block-end: 100%; z-index: 4; max-block-size: 40%; overflow-y: auto; padding: 10px 14px; border-block-start: 1px solid var(--kit-line); background: rgba(255, 255, 255, .97); font-size: 13px; line-height: 1.4; }
+.video-layout .chat-map-more p { margin: 0 0 6px; overflow-wrap: anywhere; }
+.video-layout .chat-map-more-when { color: var(--kit-ink-soft); }
+.video-layout .chat-map-notes { margin: 4px 0 0; padding-inline-start: 18px; color: var(--kit-ink-soft); overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: reduce) {
+  .video-layout .chat-map-canvas, .video-layout .chat-map-hint, .video-layout .chat-map-pin { transition: none; }
+  .video-layout .chat-map-strip { scroll-behavior: auto; }
+}

@@ -182,6 +182,17 @@ const FEATURE_SWITCHES = Object.freeze([
     surfaces: Object.freeze(['relay', 'control_plane']),
     memberVisible: false,
   }),
+  // The trip chat's interactive map card (docs/specs/sprint-10/879-chat-interactive-map.md): a companion's map picture becomes a card
+  // with the live map and one place's details at a time. OFF everywhere until an operator turns it on; off, the chat shows the picture
+  // as before and the new code path is not entered. memberVisible because every member's browser reads features.chat_interactive_map,
+  // as it reads features.web_chat; the places themselves reach the browser only through the member-authenticated chat routes, whatever
+  // this switch says (the switch is for the card, not for the data's visibility). An unknown or non-`true` value is off.
+  Object.freeze({
+    name: 'chat_interactive_map',
+    summary: 'The trip chat shows a companion\'s map as an interactive card: a live map and one place\'s details at a time (off: the picture alone, as before)',
+    surfaces: Object.freeze(['site']),
+    memberVisible: true,
+  }),
 ]);
 
 // Fail loud at load: a malformed registry is a code bug, not a runtime state.

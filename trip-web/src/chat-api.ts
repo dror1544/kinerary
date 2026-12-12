@@ -5,14 +5,18 @@
 // without checking again: text is a string (and is only ever drawn as text), an author kind or delivery state
 // it does not know is read as the most restrained one, and `blocks` (the companion's cards and actions, slice S8) are kept only
 // on a companion row and only when each is exactly what the closed registry (chat-actions.ts) knows.
-import { ApiError, api, runtimeUrl, tokenStore } from "./api";
+import { ApiError, api, readChatMap, runtimeUrl, tokenStore, type ChatMapData } from "./api";
 import { readBlocks, type ChatBlock } from "./chat-actions";
 
 export type ChatAuthorKind = "member" | "companion" | "system";
 export type ChatRelayState = "pending" | "delivered" | "answered" | "unanswered" | "expired" | "local";
 
 /** A file on a message (S7): the descriptor only; the bytes come from `fetchChatAttachment` (the member route applies the audience rule). */
-export type ChatAttachment = { id: string; filename: string; mime: string; size: number; read: boolean };
+export type ChatAttachment = {
+  id: string; filename: string; mime: string; size: number; read: boolean;
+  /** The picture's stored size in pixels, when the site sends it (it reserves the space before the image loads). Absent for older rows. */
+  width?: number; height?: number;
+};
 /** What the server answers to an upload. */
 export type UploadedFile = { id: string; filename: string; mime: string; size: number };
 /** The phone's location as a message carries it (S11): 3 decimals, a fix at most two minutes old. Never read back from the server. */
@@ -34,6 +38,8 @@ export type ChatRow = {
   blocks: ChatBlock[];
   /** The files a member attached (S7). Empty for a row from a site that predates attachments. */
   attachments: ChatAttachment[];
+  /** The places of a companion's map message (#879), next to its picture. Only on a companion row and only when it parses; otherwise the picture is all there is. */
+  map?: ChatMapData;
   /** Present only in an organizer's responses; anything but "all" is for organizers alone. */
   audience?: string;
 };
@@ -63,6 +69,8 @@ const STATES: readonly string[] = ["pending", "delivered", "answered", "unanswer
 
 const wholeNumber = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
+const dimension = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= 20000;
+
 /** The files a row names: only well-formed ones, so an id is always safe to put in a route. */
 export function readAttachments(raw: unknown): ChatAttachment[] {
   if (!Array.isArray(raw)) return [];
@@ -76,6 +84,7 @@ export function readAttachments(raw: unknown): ChatAttachment[] {
       mime: typeof a.mime === "string" ? a.mime : "application/octet-stream",
       size: wholeNumber(a.size) ? a.size as number : 0,
       read: a.read === true,
+      ...(dimension(a.width) && dimension(a.height) ? { width: a.width as number, height: a.height as number } : {}),
     }];
   });
 }
@@ -100,6 +109,7 @@ export function readRow(raw: unknown): ChatRow | null {
     created_at: typeof row.created_at === "string" ? row.created_at : "",
     blocks: readBlocks(row.blocks, author_kind),
     attachments: readAttachments(row.attachments),
+    ...(author_kind === "companion" && readChatMap(row.map) ? { map: readChatMap(row.map)! } : {}),
     ...(typeof row.audience === "string" ? { audience: row.audience } : {}),
   };
 }
