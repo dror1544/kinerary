@@ -14,6 +14,7 @@ import { TripTelegram, TripTelegramCard } from "./TripTelegram";
 import { MembersPanel } from "./MembersPanel";
 import { SecondaryOrganizersPanel } from "./SecondaryOrganizersPanel";
 import { TripWhatsApp, TripWhatsAppMenu } from "./TripWhatsApp";
+import { TripWebChat } from "./TripWebChat";
 import { PhotoLibrary } from "./PhotoLibrary";
 import { TripPhotoLibrary } from "./TripPhotoLibrary";
 import { DateInput, nextDay } from "../components/DateInput";
@@ -215,7 +216,7 @@ function TripSetup() {
       ? <Notice>We couldn't finish building your trip site. This is usually temporary.{trip.permissions.role === "owner" && <> <button className="button button-small" onClick={() => retry.mutate()} disabled={retry.isPending}>{retry.isPending ? "Trying again…" : "Try again"}</button></>}{retry.isError && <> We couldn't start it again just now — please wait a moment and try once more.</>}</Notice>
       : trip.provisioning?.safeErrorCode && <Notice>Setup needs attention: {humanize(trip.provisioning.safeErrorCode)}</Notice>}{(interview.isError || replaceLink.isError || linkState.isError || provision.isError) && <Notice>{(replaceLink.error || linkState.error || interview.error || provision.error)?.message}</Notice>}</section>;
   if (newLook) return <TripPageV2 trip={trip} scoped={scoped} setup={setupSection} people={<InvitePanel trip={trip} />} />;
-  return <main className="dashboard-main"><Link className="back-link" to="/trips">← My trips</Link><div className="page-title"><div><p className="eyebrow">Trip setup</p><h1>{trip.title}</h1><p>{trip.destination}</p><p>{trip.startDate || "Start date to confirm"} → {trip.endDate || "End date to confirm"} · {humanize(trip.tripType)} trip</p></div>{trip.runtimeReady && <Link className="button" to={`/trips/${trip.id}/app`}>Open trip</Link>}</div><div className="setup-layout">{setupSection}<InvitePanel trip={trip} /><MembersPanel trip={trip} /><SecondaryOrganizersPanel trip={trip} /><div className="chat-cards"><TripTelegramCard trip={trip} /><TripWhatsApp trip={trip} /></div><TripPhotoLibrary trip={trip} /></div></main>;
+  return <main className="dashboard-main"><Link className="back-link" to="/trips">← My trips</Link><div className="page-title"><div><p className="eyebrow">Trip setup</p><h1>{trip.title}</h1><p>{trip.destination}</p><p>{trip.startDate || "Start date to confirm"} → {trip.endDate || "End date to confirm"} · {humanize(trip.tripType)} trip</p></div>{trip.runtimeReady && <Link className="button" to={`/trips/${trip.id}/app`}>Open trip</Link>}</div><div className="setup-layout">{setupSection}<InvitePanel trip={trip} /><MembersPanel trip={trip} /><SecondaryOrganizersPanel trip={trip} /><div className="chat-cards"><TripTelegramCard trip={trip} /><TripWhatsApp trip={trip} /><TripWebChat trip={trip} /></div><TripPhotoLibrary trip={trip} /></div></main>;
 }
 
 function PlanReview({ trip, tripId }: { trip: TripSummary; tripId: string }) {

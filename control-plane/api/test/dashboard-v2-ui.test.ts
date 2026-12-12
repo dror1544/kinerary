@@ -95,21 +95,21 @@ describe("dashboard_v2 ui flags", { skip: SKIP }, () => {
     const off = await get(f.owner, `/v1/trips/${f.tripId}`);
     evidence("owner, switch off, GET /v1/trips/:id", off);
     assert.equal(off.statusCode, 200);
-    assert.deepEqual(off.json().ui, { dashboardV2: false });
+    assert.deepEqual(off.json().ui, { dashboardV2: false, webChat: false });
     await setSwitch(f.tripId, true);
     const on = await get(f.owner, `/v1/trips/${f.tripId}`);
     evidence("owner, switch on, GET /v1/trips/:id", on);
-    assert.deepEqual(on.json().ui, { dashboardV2: true });
+    assert.deepEqual(on.json().ui, { dashboardV2: true, webChat: false });
     await setSwitch(f.tripId, false);
-    assert.deepEqual((await get(f.owner, `/v1/trips/${f.tripId}`)).json().ui, { dashboardV2: false });
+    assert.deepEqual((await get(f.owner, `/v1/trips/${f.tripId}`)).json().ui, { dashboardV2: false, webChat: false });
   });
 
   test("a second organizer (dashboard access) is told too; the switch is per trip, so another trip stays false", async () => {
     const f = await fixture();
     const other = await fixture();
     await setSwitch(f.tripId, true);
-    assert.deepEqual((await get(f.organizer, `/v1/trips/${f.tripId}`)).json().ui, { dashboardV2: true });
-    assert.deepEqual((await get(other.owner, `/v1/trips/${other.tripId}`)).json().ui, { dashboardV2: false });
+    assert.deepEqual((await get(f.organizer, `/v1/trips/${f.tripId}`)).json().ui, { dashboardV2: true, webChat: false });
+    assert.deepEqual((await get(other.owner, `/v1/trips/${other.tripId}`)).json().ui, { dashboardV2: false, webChat: false });
   });
 
   test("a Telegram-minted (scoped) organizer session is told too: the layout is the same, only the locks differ", async () => {
@@ -119,7 +119,7 @@ describe("dashboard_v2 ui flags", { skip: SKIP }, () => {
     const r = await get(scoped, `/v1/trips/${f.tripId}`);
     evidence("scoped Telegram session, switch on, GET /v1/trips/:id", r);
     assert.equal(r.statusCode, 200);
-    assert.deepEqual(r.json().ui, { dashboardV2: true });
+    assert.deepEqual(r.json().ui, { dashboardV2: true, webChat: false });
   });
 
   test("a MEMBER's payload has no ui field: the member route answers 404, the member's list has no ui, even with the switch on", async () => {
@@ -171,7 +171,7 @@ describe("dashboard_v2 ui flags", { skip: SKIP }, () => {
       const r = await get(f.owner, `/v1/trips/${f.tripId}`, flaky);
       evidence("owner, switch read throws, GET /v1/trips/:id", r);
       assert.equal(r.statusCode, 200);
-      assert.deepEqual(r.json().ui, { dashboardV2: false });
+      assert.deepEqual(r.json().ui, { dashboardV2: false, webChat: false });
       assert.ok(!r.body.includes("secret"));
     } finally { await flaky.close(); }
   });

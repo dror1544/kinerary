@@ -64,7 +64,7 @@ export type TripSummary = {
    * Which look this trip's page takes (D9): the trip switch `dashboard_v2`. Present only for an organizer-side viewer with dashboard
    * access; a member's payload has none. Anything but `dashboardV2: true` is today's page, so an unknown or failed read is safe.
    */
-  ui?: { dashboardV2: boolean };
+  ui?: { dashboardV2: boolean; webChat?: boolean };
   /**
    * The trip's public address, `https://<public host>` (x-dashboard-user-pages S2, D6): present only for an organizer-side viewer
    * while the trip switch is on and the trip has a ready route with a public host. Never an upstream or LAN address.
@@ -186,7 +186,7 @@ const tripSchema: z.ZodType<TripSummary> = z.object({
   secondaryOrganizers: z.array(z.object({ id: z.string(), name: z.string().nullable(), username: z.string().nullable(), joinedAt: z.string() })).optional(),
   whatsapp: z.object({ number: z.string(), owner: z.boolean() }).optional(),
   // Tolerant on purpose: a `ui` of a shape this page does not know is "no ui" (the old page), never a failed trip load.
-  ui: z.object({ dashboardV2: z.boolean() }).optional().catch(undefined),
+  ui: z.object({ dashboardV2: z.boolean(), webChat: z.boolean().optional() }).optional().catch(undefined),
   siteUrl: z.string().optional().catch(undefined),
 });
 // What a member WITHOUT dashboard access gets in their list: name, place, dates, their own
@@ -306,6 +306,10 @@ export const removeSecondaryOrganizer = (tripId: string, secondaryId: string) =>
 const whatsappCodeSchema = z.object({ link: z.string().regex(/^https:\/\/wa\.me\/[0-9]*\?text=[^\s]+$/), expiresAt: z.string() });
 export type WhatsAppCode = z.infer<typeof whatsappCodeSchema>;
 /** `me` binds the sender's own WhatsApp to the trip as the signed-in person; `group` (the trip's owner only) binds a group. */
+/** The trip's own web chat, on or off (an organizer's switch; the server refuses anyone else with a 404). */
+export const setTripWebChat = (tripId: string, enabled: boolean) =>
+  api<{ enabled: boolean }>(`/v1/trips/${encodeURIComponent(tripId)}/web-chat`, { method: "PUT", body: JSON.stringify({ enabled }) });
+
 export const issueWhatsAppCode = (tripId: string, kind: "me" | "group", language?: "he" | "en") =>
   api<unknown>(`/v1/trips/${encodeURIComponent(tripId)}/whatsapp-codes`, { method: "POST", body: JSON.stringify({ kind, ...(language ? { language } : {}) }) })
     .then((value) => whatsappCodeSchema.parse(value));
