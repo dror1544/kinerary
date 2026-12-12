@@ -58,6 +58,11 @@ display:
   # failing over...") and file-write footers must not reach a family chat (owner, 2026-12-10).
   turn_completion_explainer: false
   file_mutation_verifier: false
+# A scheduled message reaches the family exactly as written. Hermes's default wraps each cron
+# delivery in a "Cronjob Response ... To stop or manage this job" frame; a traveller never sees the
+# scheduler (owner, 2026-12-11, after the live check of a scheduled group message).
+cron:
+  wrap_response: false
 # SOUL.md is ~52K characters. Unpinned, Hermes caps a context file at 6% of the
 # model's window, which is 48K on a 200K-window model (Claude Haiku, which an
 # organizer can pick with /model). Over the cap it keeps the head and tail and
