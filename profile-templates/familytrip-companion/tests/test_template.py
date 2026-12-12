@@ -68,6 +68,13 @@ class Tests(unittest.TestCase):
   disabled=overlay['agent']['disabled_toolsets']
   # #547: the toolsets this change adds must not take the ones the companion needs with them.
   for keep in ('file','memory','cronjob','skills','web'): self.assertNotIn(keep,disabled)
+ def test_rendered_overlay_delivers_scheduled_messages_clean(self):
+  # Owner, 2026-12-11 (live check S3a): a scheduled message reached the family group wrapped in
+  # Hermes's cron framing ("Cronjob Response ... To stop or manage this job"). A traveller must never
+  # see the scheduler; `cron.wrap_response` is per profile and true by default.
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
+  self.assertIs(overlay['cron']['wrap_response'],False)
  def test_rendered_overlay_exposes_no_desktop_or_browser_control(self):
   # #547 (2026-11-12, Sprint 8 staging): a tester pasted a Terminal command into a
   # companion's private chat; it called `computer_use`. Resolving the pre-#547
