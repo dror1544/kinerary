@@ -4,10 +4,11 @@
  */
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { extractMapTokens, storedMapPng, MAP_PICTURES_PER_MESSAGE } from "../src/relay/map-tokens.js";
+import { extractMapTokens, storedMapPng, storedMapPlaces, MAP_PICTURES_PER_MESSAGE } from "../src/relay/map-tokens.js";
+import type { MapPlace } from "../src/map-snapshot.js";
 import { WebOutbound } from "../src/relay/web/outbound.js";
 import { WebRooms } from "../src/relay/web/rooms.js";
-import type { WebCall, WebRoomClient } from "../src/relay/web/client.js";
+import { HttpWebRoomClient, type WebCall, type WebRoomClient } from "../src/relay/web/client.js";
 
 const A = `map_${"a1".repeat(12)}`;
 const B = `map_${"b2".repeat(12)}`;
@@ -155,5 +156,151 @@ describe("WebOutbound: a map token becomes a picture row, once per room and map"
     const refused = harness({ imageAnswer: { kind: "refused", status: 400, error: "invalid_image", body: {} } });
     const r = await refused.out.send("web_x@r", "trip-1", `Here [[map:${A}]]`);
     assert.deepEqual(r, { ok: true, messageId: "7" });
+  });
+});
+
+/* ------------------------------------------------------------- #879: the places */
+
+const PLACES: MapPlace[] = [
+  { n: 1, name: "Petite Venise", address: "Petite Venise, Colmar, France", lat: 48.0735, lng: 7.3552 },
+  { n: 2, name: "Café de la Poste", lat: 48.0791, lng: 7.3588 },
+];
+
+describe("storedMapPlaces", () => {
+  const dbReturning = (value: unknown, asked: unknown[][] = []) => ({ async query<R>(sql: string, values: unknown[]) { asked.push([sql, ...values]); return { rows: [{ places: value }] as unknown as R[] }; } });
+
+  test("asks for exactly (id, trip), rendered and in date, the same guards as the picture; a bad id never reaches the database", async () => {
+    const asked: unknown[][] = [];
+    assert.deepEqual(await storedMapPlaces(dbReturning(PLACES, asked), "trip-1", A), PLACES);
+    assert.deepEqual(asked[0]!.slice(1), [A, "trip-1"]);
+    const sql = String(asked[0]![0]);
+    assert.match(sql, /WHERE id = \$1 AND trip_id = \$2 AND status = 'ok' AND png IS NOT NULL AND expires_at > now\(\)/);
+    assert.equal(await storedMapPlaces(dbReturning(PLACES, asked), "trip-1", "map_../../x"), null);
+    assert.equal(asked.length, 1);
+  });
+
+  test("a row with no places (a PNG-only map), no row, an error, or anything malformed is null: the picture goes alone", async () => {
+    assert.equal(await storedMapPlaces(dbReturning(null), "trip-1", A), null);
+    assert.equal(await storedMapPlaces({ async query<R>() { return { rows: [] as R[] }; } }, "trip-1", A), null);
+    assert.equal(await storedMapPlaces({ async query(): Promise<never> { throw new Error("db down"); } }, "trip-1", A), null);
+    for (const bad of ["x", {}, [], [{ n: 1, name: "A", lat: 91, lng: 0 }], [{ n: 1, name: "A", lat: "1", lng: 0 }], Array.from({ length: 9 }, (_, i) => ({ n: i + 1, name: "A", lat: 1, lng: 1 })), [{ n: 1, name: "x".repeat(91), lat: 1, lng: 1 }]]) {
+      assert.equal(await storedMapPlaces(dbReturning(bad), "trip-1", A), null, JSON.stringify(bad).slice(0, 50));
+    }
+  });
+
+  test("only the contract's keys come back", async () => {
+    const got = await storedMapPlaces(dbReturning([{ ...PLACES[0], km: 3, origin: { lat: 1, lng: 1 }, href: "javascript:x" }]), "trip-1", A);
+    assert.deepEqual(got, [PLACES[0]]);
+  });
+});
+
+describe("HttpWebRoomClient.image: the places ride the picture's call", () => {
+  const seen: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const client = (answer: { status: number; body: unknown } = { status: 201, body: { seq: 5 } }) => new HttpWebRoomClient({
+    runtimeOrigin: "https://gw.example.test", exchangeKey: "k",
+    fetchImpl: (async (url: string, init: { body: string }) => { seen.push({ url, body: JSON.parse(init.body) }); return new Response(JSON.stringify(answer.body), { status: answer.status, headers: { "content-type": "application/json" } }); }) as unknown as typeof fetch,
+  });
+
+  test("with places: one call to /chat/images carrying png_base64 and map {places}, nothing else new; without: the body is exactly what it was", async () => {
+    seen.length = 0;
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+    assert.equal((await client().image("t1", { png, requestId: "m-1", replyToSeq: 4, map: { places: PLACES } })).kind, "ok");
+    assert.equal(seen[0]!.url, "https://gw.example.test/internal/t/t1/chat/images");
+    assert.deepEqual(seen[0]!.body, { request_id: "m-1", png_base64: png.toString("base64"), reply_to_seq: 4, map: { places: PLACES } });
+    await client().image("t1", { png, requestId: "m-2" });
+    assert.deepEqual(seen[1]!.body, { request_id: "m-2", png_base64: png.toString("base64") });
+  });
+});
+
+describe("WebOutbound: the picture and its places", () => {
+  type Posted = { requestId: string; replyToSeq?: number; map?: { places: readonly MapPlace[] } };
+  function harness(opts: { places?: MapPlace[] | null; wired?: boolean; answers?: WebCall[] } = {}) {
+    const posted: Posted[] = [];
+    const logs: string[] = [];
+    const answers = [...(opts.answers ?? [])];
+    const ok: WebCall = { kind: "ok", status: 201, body: { seq: 7, map_stored: true } };
+    const client = {
+      async send() { return { kind: "ok", status: 201, body: { seq: 7 } } as WebCall; },
+      async edit() { return ok; },
+      async image(_t: string, p: Posted & { png: Buffer }) {
+        posted.push({ requestId: p.requestId, ...(p.replyToSeq ? { replyToSeq: p.replyToSeq } : {}), ...(p.map ? { map: p.map } : {}) });
+        return answers.shift() ?? ok;
+      },
+    } as unknown as WebRoomClient;
+    const asked: Array<[string, string]> = [];
+    const out = new WebOutbound({
+      client, rooms: new WebRooms(), switchOn: async () => true, log: (l) => logs.push(l),
+      mapImage: async (trip, id) => (trip === "trip-1" && id === A ? Buffer.alloc(10, 1) : null),
+      ...(opts.wired === false ? {} : { mapPlaces: async (trip: string, id: string) => { asked.push([trip, id]); return opts.places === undefined ? PLACES : opts.places; } }),
+    });
+    return { out, posted, logs, asked };
+  }
+  const say = (h: ReturnType<typeof harness>) => h.out.send("web_x@r", "trip-1", `The walk:\n[[map:${A}]]`, "41");
+
+  test("the picture goes with its places in the same call, replying to the same row; the words and the room are as before", async () => {
+    const h = harness();
+    assert.deepEqual(await say(h), { ok: true, messageId: "7" });
+    assert.equal(h.posted.length, 1);
+    assert.deepEqual(h.posted[0]!.map, { places: PLACES });
+    assert.equal(h.posted[0]!.replyToSeq, 41);
+    assert.deepEqual(h.asked, [["trip-1", A]], "looked up by this trip and this id");
+    assert.ok(!h.logs.some((l) => l.includes("Petite Venise") || l.includes(A)), "no place name, no id in the log");
+  });
+
+  test("a PNG-only map (no stored places) posts the picture exactly as before", async () => {
+    const h = harness({ places: null });
+    await say(h);
+    assert.equal(h.posted.length, 1);
+    assert.ok(!("map" in h.posted[0]!));
+  });
+
+  test("an old site or an old gateway that refuses `map` (400): the picture is posted again WITHOUT it, once, and the fixed word is logged", async () => {
+    for (const refusal of [{ kind: "refused", status: 400, error: "invalid_request", body: {} }, { kind: "refused", status: 400, error: "INVALID_REQUEST", body: {} }] as WebCall[]) {
+      const h = harness({ answers: [refusal] });
+      assert.deepEqual(await say(h), { ok: true, messageId: "7" });
+      assert.equal(h.posted.length, 2);
+      assert.ok("map" in h.posted[0]! && !("map" in h.posted[1]!));
+      assert.equal(h.posted[0]!.requestId, h.posted[1]!.requestId, "the same request id, so the site keeps one row");
+      assert.equal(h.posted[1]!.replyToSeq, 41, "the reply target is kept");
+      assert.ok(h.logs.some((l) => l.includes("relay.web_chat_map_dropped") && l.includes("site_refused_map")));
+    }
+    // the picture counts as posted: the next edit does not post it again
+    const h = harness({ answers: [{ kind: "refused", status: 400, error: "invalid_request", body: {} }] });
+    await say(h);
+    await h.out.edit("web_x@r", "trip-1", "7", `The walk:\n[[map:${A}]] more`);
+    assert.equal(h.posted.length, 2);
+  });
+
+  test("a refusal about the reply target keeps the places; both refusals in a row are both handled", async () => {
+    const h = harness({ answers: [{ kind: "refused", status: 404, error: "reply_to_not_found", body: {} }] });
+    await say(h);
+    assert.equal(h.posted.length, 2);
+    assert.ok(h.posted[1]!.map && !h.posted[1]!.replyToSeq);
+    const both = harness({ answers: [{ kind: "refused", status: 404, error: "reply_to_not_found", body: {} }, { kind: "refused", status: 400, error: "invalid_request", body: {} }] });
+    assert.equal((await say(both)).ok, true);
+    assert.equal(both.posted.length, 3);
+    assert.ok(!("map" in both.posted[2]!) && !both.posted[2]!.replyToSeq);
+  });
+
+  test("a picture the site refuses for another reason is not retried without the places (it is not the places' fault)", async () => {
+    const h = harness({ answers: [{ kind: "refused", status: 400, error: "invalid_image", body: {} }] });
+    await say(h);
+    assert.equal(h.posted.length, 1);
+  });
+
+  test("the site took the picture but not the places (map_stored false): a fixed word, and the picture is not posted again", async () => {
+    const h = harness({ answers: [{ kind: "ok", status: 201, body: { seq: 7, map_stored: false } }] });
+    await say(h);
+    assert.equal(h.posted.length, 1);
+    assert.ok(h.logs.some((l) => l.includes("relay.web_chat_map_dropped") && l.includes("site_did_not_store_map")));
+  });
+
+  test("no places reader wired: the picture goes alone and a fixed word says the places are off, once", async () => {
+    const h = harness({ wired: false });
+    await say(h);
+    await h.out.send("web_y@r", "trip-1", `[[map:${A}]]`);
+    assert.equal(h.posted.length, 2);
+    assert.ok(h.posted.every((p) => !("map" in p)));
+    assert.equal(h.logs.filter((l) => l.includes("relay.web_chat_map_places_unwired")).length, 1);
   });
 });

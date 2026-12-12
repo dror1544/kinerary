@@ -140,6 +140,7 @@ test("fresh and upgrade migrations succeed on PostgreSQL", { skip: !databaseUrl 
     "20261208100000_flight_provider_usage.sql",
     "20261209100000_flight_provider_status.sql",
     "20261210100000_flight_provider_per_provider.sql",
+    "20261210120000_map_snapshot_places.sql",
     ]);
     assert.deepEqual(await applyMigrations(client, migrationsDir), []);
     const tables = await client.query("SELECT count(*)::int AS count FROM information_schema.tables WHERE table_schema = 'control_plane'");
@@ -260,6 +261,7 @@ test("fresh and upgrade migrations succeed on PostgreSQL", { skip: !databaseUrl 
     "20261208100000_flight_provider_usage.sql",
     "20261209100000_flight_provider_status.sql",
     "20261210100000_flight_provider_per_provider.sql",
+    "20261210120000_map_snapshot_places.sql",
     ]);
   } finally {
     await reset(client);
@@ -822,6 +824,33 @@ test("20261201100000 gives every trip that exists the policy `organizers`, a fre
       await assert.rejects(client.query("UPDATE control_plane.trips SET companion_rename_policy = $1 WHERE id = 'trip_bbbbbbbb'", [bad]), /companion_rename_policy_check/, JSON.stringify(bad));
     }
     await assert.rejects(client.query("UPDATE control_plane.trips SET companion_rename_policy = NULL WHERE id = 'trip_bbbbbbbb'"), /not-null|null value/i);
+  } finally {
+    await reset(client);
+    client.release();
+    await pool.end();
+  }
+});
+
+test("20261210120000 adds map_snapshots.places: a picture from before reads NULL (a PNG-only map), the column holds an array of at most eight, and the header says compatible", { skip: !databaseUrl }, async () => {
+  const header = (await readFile(`${migrationsDir}/20261210120000_map_snapshot_places.sql`, "utf8")).split("\n")[0]!;
+  assert.match(header, /^-- rollback: compatible — /);
+  const pool = testPool();
+  const client = await pool.connect();
+  try {
+    await reset(client);
+    assert.ok((await applyMigrations(client, migrationsDir)).includes("20261210120000_map_snapshot_places.sql"));
+    // Un-apply it, so the row below is a map as it was stored BEFORE the column existed.
+    await client.query("ALTER TABLE control_plane.map_snapshots DROP COLUMN places");
+    await client.query("DELETE FROM public.control_plane_schema_migrations WHERE version = '20261210120000_map_snapshot_places.sql'");
+    await client.query("INSERT INTO control_plane.trips(id, slug, lifecycle_state) VALUES ('trip_mapplaces1','map-places','ready_private')");
+    await client.query("INSERT INTO control_plane.map_snapshots(id, trip_id, png, status, expires_at) VALUES ($1, 'trip_mapplaces1', '\\x89504e47', 'ok', now() + interval '1 day')", [`map_${"a".repeat(24)}`]);
+    assert.deepEqual(await applyMigrations(client, migrationsDir), ["20261210120000_map_snapshot_places.sql"]);
+    const before = await client.query("SELECT places FROM control_plane.map_snapshots");
+    assert.equal(before.rows[0].places, null);
+    const insert = (id: string, places: unknown) => client.query("INSERT INTO control_plane.map_snapshots(id, trip_id, png, places, expires_at) VALUES ($1, 'trip_mapplaces1', '\\x00', $2::jsonb, now())", [id, JSON.stringify(places)]);
+    await insert(`map_${"b".repeat(24)}`, [{ n: 1, name: "A", lat: 1, lng: 2 }]);
+    await assert.rejects(insert(`map_${"c".repeat(24)}`, Array.from({ length: 9 }, (_, i) => ({ n: i }))), /map_snapshots_places_check/);
+    await assert.rejects(insert(`map_${"d".repeat(24)}`, { n: 1 }), /map_snapshots_places_check/);
   } finally {
     await reset(client);
     client.release();

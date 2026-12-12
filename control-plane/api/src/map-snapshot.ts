@@ -302,7 +302,7 @@ export function haversineKm(a: LatLng, b: LatLng): number {
   return 2 * EARTH_KM * Math.asin(Math.min(1, Math.sqrt(h)));
 }
 
-export type Stop = LatLng & { name: string };
+export type Stop = LatLng & { name: string; address?: string };
 export type OrderedStop = Stop & { n: number; km: number };
 
 /**
@@ -823,11 +823,20 @@ export type MapRequest = { places: readonly string[]; origin?: LatLng; mode: Mod
 
 export type MapError = "INVALID_REQUEST" | "TOO_MANY" | "INVALID_PLACE" | "NO_PLACES_FOUND" | "TOO_FAR_APART" | "RENDER_FAILED" | "BUSY";
 
+/** One pin's place as the chat card shows it. The caps are the site's (`cleanMap` in server/trip-chat.js): a render is never refused there for length. */
+export type MapPlace = { n: number; name: string; address?: string; lat: number; lng: number };
+export const MAP_ADDRESS_MAX = 160;
+/** The text with each unpaired surrogate (the geocoder cuts its label at 120 UTF-16 units) made U+FFFD: a store may refuse such a string. */
+const wellFormed = (text: string) => text.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "\ufffd");
+const round6 = (v: number) => Math.round(v * 1e6) / 1e6;
+
 export type MapResult =
   | {
       ok: true;
       png: Buffer;
       order: Array<{ n: number; name: string; km: number }>;
+      /** The places behind the pins, for the trip chat's interactive card (#879). Never the asker's position, never a distance. */
+      places: MapPlace[];
       links: NavLinks;
       missing: string[];
       tilesFailed: number;
@@ -888,7 +897,7 @@ async function renderMapNow(request: MapRequest, deps: MapDeps): Promise<MapResu
     const missing: string[] = [];
     for (const name of names) {
       const hit = await geocode(name, deps);
-      if (hit) found.push({ name, lat: hit.lat, lng: hit.lng });
+      if (hit) found.push({ name, lat: hit.lat, lng: hit.lng, ...(hit.label && !/[\p{Cc}<>\u202A-\u202E\u2066-\u2069]/u.test(hit.label) ? { address: [...wellFormed(hit.label)].slice(0, MAP_ADDRESS_MAX).join("") } : {}) });
       else missing.push(name);
     }
     if (found.length === 0) return { ok: false, error: "NO_PLACES_FOUND" };
@@ -908,6 +917,8 @@ async function renderMapNow(request: MapRequest, deps: MapDeps): Promise<MapResu
       png: encodePng(rgba),
       // The first leg from the asker is given to the nearest half kilometre: an exact distance to a known place helps locate them.
       order: ordered.map((s) => ({ n: s.n, name: s.name, km: origin && s.n === 1 ? Math.round(s.km * 2) / 2 : Math.round(s.km * 10) / 10 })),
+      // What the pins mean, from the geocoder alone: the label it gave is the address. The asker's position and the legs are not in it.
+      places: ordered.map((s) => ({ n: s.n, name: s.name, ...(s.address ? { address: s.address } : {}), lat: round6(s.lat), lng: round6(s.lng) })),
       links: buildNavLinks(ordered, origin, request.mode),
       missing,
       tilesFailed,

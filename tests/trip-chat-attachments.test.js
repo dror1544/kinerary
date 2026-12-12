@@ -135,7 +135,7 @@ describe('S7 attachments', () => {
   });
   after(() => stop());
 
-  test('the schema is at version 5 and a database made at version 2 gains the owner column and the locations table', () => {
+  test('the schema is at version 6 and a database made at version 2 gains the owner column and the locations table', () => {
     const db = new Database(':memory:');
     try {
       chat.createSchema(db, { migrations: chat.CHAT_MIGRATIONS.filter((m) => m.version <= 2) });
@@ -143,7 +143,7 @@ describe('S7 attachments', () => {
       assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name = 'chat_locations'").get().n, 0);
       db.prepare("INSERT INTO chat_attachments (id, message_seq, filename, mime, size, created_at) VALUES ('old', NULL, 'x', 'image/png', 1, 'now')").run();
       chat.createSchema(db);
-      assert.deepEqual(db.prepare('SELECT version FROM chat_schema_version').all(), [{ version: 5 }]);
+      assert.deepEqual(db.prepare('SELECT version FROM chat_schema_version').all(), [{ version: 6 }]);
       assert.ok(db.prepare('PRAGMA table_info(chat_attachments)').all().some((c) => c.name === 'owner'));
       assert.ok(db.prepare('PRAGMA table_info(chat_locations)').all().map((c) => c.name).includes('taken_at'));
       assert.equal(db.prepare("SELECT id FROM chat_attachments").get().id, 'old', 'a row from before survives');

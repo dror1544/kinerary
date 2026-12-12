@@ -59,6 +59,7 @@ REGISTERED_SWITCHES: tuple[str, ...] = (
     "telegram_identity_link",
     "whatsapp_identity_link",
     "whatsapp_identity_prompt",
+    "chat_interactive_map",
 )
 
 # The subset of REGISTERED_SWITCHES whose registry entry says `memberVisible: true`:
@@ -76,6 +77,7 @@ MEMBER_VISIBLE_SWITCHES: tuple[str, ...] = (
     "web_chat",
     "flight_status_watch",
     "web_chat_dictation",
+    "chat_interactive_map",
 )
 
 FEATURES_KEY = "features"

@@ -728,7 +728,9 @@ const CHAT_ROUTES = {
   messages: { method: "POST", fields: ["text", "request_id", "reply_to_seq"], bodyLimit: 32 * 1024, timeoutMs: CHAT_SEND_TIMEOUT_MS },
   edit: { method: "PATCH", fields: ["text"], bodyLimit: 32 * 1024, timeoutMs: CHAT_SEND_TIMEOUT_MS },
   // A picture the companion made (the relay's map snapshot): a PNG of at most 2 MB, as base64, which the site checks by its own bytes.
-  images: { method: "POST", fields: ["request_id", "png_base64", "reply_to_seq"], bodyLimit: 3 * 1024 * 1024, timeoutMs: CHAT_SEND_TIMEOUT_MS },
+  // `map` (#879): the places behind the picture, `{places: [...]}`. Passed as given: the SITE validates and caps it, and a site from before
+  // it answers 400, on which the relay posts the picture alone.
+  images: { method: "POST", fields: ["request_id", "png_base64", "reply_to_seq", "map"], bodyLimit: 3 * 1024 * 1024, timeoutMs: CHAT_SEND_TIMEOUT_MS },
   typing: { method: "POST", fields: ["seconds"], bodyLimit: 1024 },
   status: { method: "POST", fields: ["key", "seconds"], bodyLimit: 1024 },
 };

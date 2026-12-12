@@ -860,6 +860,123 @@ describe('web_chat ON', () => {
         assert.equal(count(d), before);
       } finally { d.close(); }
     });
+
+    // #879 slice A. The places behind the picture ride the same call, are validated and capped by the site, and come back only through
+    // the chat's member-authenticated message endpoints (AC-27, AC-28).
+    const PLACES = [
+      { n: 1, name: 'Petite Venise', address: 'Petite Venise, Colmar, Haut-Rhin, France', lat: 48.0735, lng: 7.3552 },
+      { n: 2, name: 'Café de la Poste', kind: 'cafe', lat: 48.0791, lng: 7.3588 },
+    ];
+    const mapOf = async (seq, name = 'eve') => (await t.memberRead(name)).messages.find((m) => m.seq === seq);
+    const refusedMaps = (extra = {}) => ({
+      'more than 8 places': { places: Array.from({ length: 9 }, (_, i) => ({ n: i + 1, name: `Stop ${i}`, lat: 48 + i / 100, lng: 7 })) },
+      'no places': { places: [] },
+      'markup in a name': { places: [{ n: 1, name: '<img src=x onerror=alert(1)>', lat: 48, lng: 7 }] },
+      'markup in an address': { places: [{ n: 1, name: 'A place', address: '"><script>alert(1)</script>', lat: 48, lng: 7 }] },
+      'a bidi override in a name': { places: [{ n: 1, name: 'Caf\u202Eeoj.exe', lat: 48, lng: 7 }] },
+      'places not an array': { places: { n: 1 } },
+      'a place that is not an object': { places: ['Petite Venise'] },
+      'latitude out of range': { places: [{ n: 1, name: 'A place', lat: 91, lng: 7 }] },
+      'longitude out of range': { places: [{ n: 1, name: 'A place', lat: 48, lng: -181 }] },
+      'latitude as a string': { places: [{ n: 1, name: 'A place', lat: '48.07', lng: 7.35 }] },
+      'latitude not finite': { places: [{ n: 1, name: 'A place', lat: null, lng: 7.35 }] },
+      'name over 90': { places: [{ n: 1, name: 'x'.repeat(91), lat: 48, lng: 7 }] },
+      'address over 160': { places: [{ n: 1, name: 'A place', address: 'y'.repeat(161), lat: 48, lng: 7 }] },
+      'kind over 40': { places: [{ n: 1, name: 'A place', kind: 'k'.repeat(41), lat: 48, lng: 7 }] },
+      'name not a string': { places: [{ n: 1, name: 42, lat: 48, lng: 7 }] },
+      'address not a string': { places: [{ n: 1, name: 'A place', address: { a: 1 }, lat: 48, lng: 7 }] },
+      'name missing': { places: [{ n: 1, lat: 48, lng: 7 }] },
+      'n missing': { places: [{ name: 'A place', lat: 48, lng: 7 }] },
+      'n repeated': { places: [{ n: 1, name: 'A', lat: 48, lng: 7 }, { n: 1, name: 'B', lat: 48, lng: 7 }] },
+      'a control character': { places: [{ n: 1, name: 'A\u0000place', lat: 48, lng: 7 }] },
+      'map is a string': 'places',
+      'map is an array': [PLACES[0]],
+      'map is null': null,
+      ...extra,
+    });
+
+    test('AC-27: a well-formed map is stored with the row and the member sees it; unknown keys are dropped, optional fields stay optional', async () => {
+      const posted = await picture({ request_id: 'map-ok-1', png_base64: PNG, map: { places: [{ ...PLACES[0], rating: 5, href: 'javascript:alert(1)' }, PLACES[1]], bbox: [1, 2, 3, 4], route_links: { route: 'https://evil.example/' } } });
+      assert.equal(posted.status, 201);
+      assert.deepEqual(posted.body, { seq: posted.body.seq, map_stored: true });
+      const seen = await mapOf(posted.body.seq);
+      assert.deepEqual(seen.map, { places: PLACES });
+      assert.equal(seen.attachments.length, 1, 'the picture is still there');
+      const raw = JSON.stringify(seen);
+      assert.ok(!/evil\.example|javascript:|bbox|route_links|rating/.test(raw), 'nothing outside the contract is served');
+      const again = await picture({ request_id: 'map-ok-1', png_base64: PNG, map: { places: PLACES } });
+      assert.equal(again.status, 200);
+      assert.equal(again.body.seq, posted.body.seq);
+    });
+
+    test('AC-27: a map at the caps is accepted (8 places, name 90, address 160, kind 40, coordinates on the edge)', async () => {
+      const places = Array.from({ length: 8 }, (_, i) => ({ n: i + 1, name: 'n'.repeat(90), address: 'a'.repeat(160), kind: 'k'.repeat(40), lat: i % 2 ? -90 : 90, lng: i % 2 ? 180 : -180 }));
+      const r = await picture({ request_id: 'map-caps-1', png_base64: PNG, map: { places } });
+      assert.equal(r.status, 201);
+      assert.equal(r.body.map_stored, true);
+      assert.equal((await mapOf(r.body.seq)).map.places.length, 8);
+    });
+
+    test('AC-27: a malformed map is refused and nothing of it is stored, but the picture is still posted; the answer says so', async () => {
+      const d = t.db();
+      try {
+        let i = 0;
+        for (const [why, map] of Object.entries(refusedMaps())) {
+          i += 1;
+          const r = await picture({ request_id: `map-bad-${i}`, png_base64: PNG, map });
+          assert.equal(r.status, 201, why);
+          assert.deepEqual(r.body, { seq: r.body.seq, map_stored: false }, why);
+          assert.equal(d.prepare('SELECT map FROM chat_messages WHERE seq = ?').get(r.body.seq).map, null, `${why}: nothing stored`);
+          assert.equal(d.prepare('SELECT count(*) n FROM chat_attachments WHERE message_seq = ?').get(r.body.seq).n, 1, `${why}: the picture is there`);
+          const seen = await mapOf(r.body.seq);
+          assert.ok(seen && !('map' in seen), `${why}: no map served`);
+        }
+      } finally { d.close(); }
+    });
+
+    test('a picture without a map keeps its answer and its row exactly as before', async () => {
+      const r = await picture({ request_id: 'map-none-1', png_base64: PNG });
+      assert.deepEqual(r.body, { seq: r.body.seq });
+      const seen = await mapOf(r.body.seq);
+      assert.ok(!('map' in seen));
+    });
+
+    test('AC-27: a value that reached the column some other way is re-checked on the way out and never served', async () => {
+      const r = await picture({ request_id: 'map-tamper-1', png_base64: PNG, map: { places: PLACES } });
+      const d = t.db();
+      try {
+        d.prepare('UPDATE chat_messages SET map = ? WHERE seq = ?').run(JSON.stringify({ places: [{ n: 1, name: '<img src=x onerror=alert(1)>'.padEnd(200, 'z'), lat: 48, lng: 7 }] }), r.body.seq);
+        assert.ok(!('map' in (await mapOf(r.body.seq))), 'over-long name: dropped');
+        d.prepare('UPDATE chat_messages SET map = ? WHERE seq = ?').run('{not json', r.body.seq);
+        assert.ok(!('map' in (await mapOf(r.body.seq))), 'not JSON: dropped');
+        d.prepare('UPDATE chat_messages SET map = ? WHERE seq = ?').run(JSON.stringify({ places: [{ n: 1, name: 'Fine', lat: 48, lng: 7, secret: 'x' }], extra: 1 }), r.body.seq);
+        assert.deepEqual((await mapOf(r.body.seq)).map, { places: [{ n: 1, name: 'Fine', lat: 48, lng: 7 }] }, 'unknown keys never leave');
+        // a member row never carries a map, whatever the column says
+        const memberSeq = insertMember(d, 'bob', 'hello', {});
+        d.prepare('UPDATE chat_messages SET map = ? WHERE seq = ?').run(JSON.stringify({ places: PLACES }), memberSeq);
+        assert.ok(!('map' in (await mapOf(memberSeq))));
+      } finally { d.close(); }
+    });
+
+    test('AC-28: without the viewer\'s session the chat endpoints answer 401 and no place appears; another trip\'s session gets nothing; the relay never gets it back', async () => {
+      const r = await picture({ request_id: 'map-auth-1', png_base64: PNG, map: { places: PLACES } });
+      assert.equal(r.body.map_stored, true);
+      const jwt = require('../server/node_modules/jsonwebtoken');
+      const foreign = jwt.sign({ username: 'bob' }, 'another-trips-secret-000', { expiresIn: '1h' });
+      for (const [label, headers] of [['no session', {}], ['garbage token', { Authorization: 'Bearer nope' }], ['a session of another trip', { Authorization: `Bearer ${foreign}` }]]) {
+        for (const path of ['/api/chat/messages', '/api/chat/changes?after=0', `/api/chat/messages?before=${r.body.seq + 1}`]) {
+          const res = await t.call(headers, path);
+          assert.equal(res.status, 401, `${label} ${path}`);
+          assert.ok(!/Petite Venise|"places"|48\.0735/.test(res.text), `${label} ${path}: no place detail`);
+        }
+      }
+      // the exchange key is not a member session
+      const viaKey = await t.call({ 'x-api-key': EXCHANGE_KEY }, '/api/chat/messages');
+      assert.equal(viaKey.status, 401);
+      // the relay's long-poll serves member rows only: no companion picture, and so no map
+      const pulled = await t.pending('?after=0');
+      assert.ok(!/places|Petite Venise/.test(JSON.stringify(pulled.body)));
+    });
   });
 
   describe('typing', () => {
@@ -1313,6 +1430,21 @@ describe('through the runtime gateway', () => {
       const memberStrip = await t.call(t.asMember('bob'), '/api/chat/organizer');
       show('13 member bob: GET /api/chat/organizer', 'GET /api/chat/organizer', memberStrip);
       assert.equal(memberStrip.status, 403);
+    });
+  });
+
+  test('#879: a map picture through the gateway carries its places to the site, which stores them with the row; a malformed map still posts the picture', async () => {
+    await withGateway({ web_chat: true }, async (t) => {
+      const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+      const places = [{ n: 1, name: 'Petite Venise', address: 'Colmar, France', lat: 48.0735, lng: 7.3552 }];
+      const good = await t.via('POST', TRIP_ID, 'images', { body: { request_id: 'gw-mapp-1', png_base64: PNG, map: { places } } });
+      assert.deepEqual(good.body, { seq: good.body.seq, map_stored: true });
+      const bad = await t.via('POST', TRIP_ID, 'images', { body: { request_id: 'gw-mapp-2', png_base64: PNG, map: { places: [{ n: 1, name: 'x', lat: 200, lng: 0 }] } } });
+      assert.deepEqual(bad.body, { seq: bad.body.seq, map_stored: false });
+      const seen = (await t.memberRead('eve')).messages;
+      assert.deepEqual(seen.find((m) => m.seq === good.body.seq).map, { places });
+      assert.ok(!('map' in seen.find((m) => m.seq === bad.body.seq)));
+      assert.equal(seen.find((m) => m.seq === bad.body.seq).attachments.length, 1);
     });
   });
 
