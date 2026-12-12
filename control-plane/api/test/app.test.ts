@@ -58,3 +58,22 @@ test("readiness reflects the database and fails closed without leaking an error"
   assert.match(lines[0], /READINESS_UNCONFIGURED/);
   await unconfigured.close();
 });
+
+test("/v1/version tells which commit is running, and nothing else, with no sign-in", async () => {
+  const sha = "25951ca4";
+  const known = buildApp(profile, { revision: sha });
+  const response = await known.inject({ method: "GET", url: "/v1/version" });
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.json(), { commit: sha }, "the commit and no other field");
+  assert.match(String(response.headers["cache-control"]), /no-store/);
+  await known.close();
+
+  // Anything that is not a plain hex revision is not served: the value comes from the container's environment.
+  for (const bad of [undefined, "", "main", "25951ca4; rm -rf /", "<script>", "XYZ12345", "abc", "a".repeat(41)]) {
+    const app = buildApp(profile, { revision: bad });
+    const r = await app.inject({ method: "GET", url: "/v1/version" });
+    assert.equal(r.statusCode, 200, `unknown revision ${JSON.stringify(bad)} answers, it does not error`);
+    assert.deepEqual(r.json(), { commit: null }, `${JSON.stringify(bad)} is not echoed`);
+    await app.close();
+  }
+});

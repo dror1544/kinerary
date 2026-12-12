@@ -189,6 +189,9 @@ export interface AssistantEventsIngestDependencies {
 
 export interface AppDependencies {
   readiness?: () => Promise<Record<string, unknown>>;
+  /** The git revision this container was built from (the release's KINERARY_REV), served by GET /v1/version. Anything that is not
+   *  a plain hex revision is treated as unknown, because the value comes from an environment variable and the route is public. */
+  revision?: string;
   close?: () => Promise<void>;
   log?: (line: string) => void;
   /** Optional: mount signup routes. Absent in Sprint 0 deployments and unit tests. */
@@ -251,6 +254,12 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
   }));
 
   app.get("/healthz", async () => ({ status: "ok", service: "control-plane-api" }));
+
+  // Which commit is running, for the status board's production monitor. Public on purpose and as small as it can be: the commit of
+  // a public repository, and no other field (no version string, host, build time or environment). It is under /v1/ because the
+  // portal's nginx proxies only /v1/ to this API; /healthz is not reachable from outside.
+  const revision = /^[0-9a-f]{7,40}$/.test(dependencies.revision ?? "") ? dependencies.revision! : null;
+  app.get("/v1/version", async (_request, reply) => reply.header("cache-control", "no-store").send({ commit: revision }));
 
   app.get("/readyz", async (_request, reply) => {
     if (!dependencies.readiness) {
