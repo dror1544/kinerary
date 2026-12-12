@@ -159,15 +159,36 @@ export function matchHermesNotice(text: string): NoticeVerdict {
   return { kind: "none" };
 }
 
-/** Text that reads like an operator notice whether or not the table knows it: a line opening with a warning or timer emoji, or with "No reply:". */
-const LOOKS_LIKE_NOTICE = /(?:^|\n)\s*(?:[\u26A0\u23F1\u23F3]|No reply:)/u;
+/**
+ * Text that reads like an operator notice whether or not the table knows it: a line opening with a warning or timer emoji, or with
+ * "No reply:". One pass, no backtracking (it was `/(?:^|\n)\s*(?:[\u26A0\u23F1\u23F3]|No reply:)/u`, quadratic on a run of newlines:
+ * 5.7 s on 60 000, #878). A line "opens" with the mark when only whitespace stands between the mark and the previous line break
+ * or the start of the text, which is what `\s*` after `(?:^|\n)` meant.
+ */
+function looksLikeNotice(text: string): boolean {
+  let lineStart = true;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 0x0a) {
+      lineStart = true;
+    } else if (NOTICE_WHITESPACE.test(text[i]!)) {
+      // still before the first real character of the line
+    } else {
+      if (lineStart && (code === 0x26a0 || code === 0x23f1 || code === 0x23f3 || text.startsWith("No reply:", i))) return true;
+      lineStart = false;
+    }
+  }
+  return false;
+}
+/** `\s`, one character at a time (the same set the old pattern skipped). */
+const NOTICE_WHITESPACE = /^\s$/u;
 
 /** The matcher behind a guard: a throw is a notice if the text looks like one, and plain text otherwise. See the file's header. */
 export function classifyHermesNotice(text: string, matcher: (text: string) => NoticeVerdict = matchHermesNotice): NoticeVerdict {
   try {
     return matcher(text);
   } catch {
-    return typeof text === "string" && LOOKS_LIKE_NOTICE.test(text)
+    return typeof text === "string" && looksLikeNotice(text)
       ? { kind: "notice", key: "matcher_error", refused: false, keep: "" }
       : { kind: "none" };
   }

@@ -24,6 +24,8 @@
  * Telegram means by "entity".
  */
 
+import { findHeading } from "./line-patterns.js";
+
 /** Every character MarkdownV2 reserves outside an entity. */
 const SPECIALS = "_*[]()~`>#+-=|{}.!\\";
 
@@ -63,7 +65,8 @@ const LINK = /\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\)/;
  * are dropped with the opening ones; a hash that is not followed by a space
  * ("#1 priority") is not a heading and is left as prose.
  */
-const HEADING = /^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/m;
+// The heading is found by a linear scan, `findHeading` (line-patterns.ts), which answers as /^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/m did:
+// that pattern took 15 s on "# a", 3 000 spaces and a letter (#878).
 const BOLD = /\*\*([^*\n]+)\*\*/;
 const ITALIC = /(?<![*\w])\*([^*\n]+)\*(?!\w)/;
 
@@ -74,7 +77,8 @@ const ITALIC = /(?<![*\w])\*([^*\n]+)\*(?!\w)/;
 export function toTelegramMarkdownV2(text: string): string {
   if (!text) return "";
 
-  const patterns: { re: RegExp; render: (m: RegExpExecArray) => string }[] = [
+  type Found = { index: number; 0: string; 1?: string; 2?: string };
+  const patterns: { re: { exec(text: string): Found | null }; render: (m: Found) => string }[] = [
     { re: FENCE, render: (m) => "```" + escapeCode(m[1] ?? "") + "```" },
     { re: INLINE_CODE, render: (m) => "`" + escapeCode(m[1] ?? "") + "`" },
     // A link's LABEL is prose and escapes as prose; its URL escapes by the
@@ -92,7 +96,7 @@ export function toTelegramMarkdownV2(text: string): string {
     },
     // Before BOLD, and it does not matter which wins a tie: a heading is a whole
     // line and bold is inside one.
-    { re: HEADING, render: (m) => `*${escapeMarkdownV2(m[1] ?? "")}*` },
+    { re: { exec: findHeading }, render: (m) => `*${escapeMarkdownV2(m[1] ?? "")}*` },
     { re: BOLD, render: (m) => `*${escapeMarkdownV2(m[1] ?? "")}*` },
     { re: ITALIC, render: (m) => `_${escapeMarkdownV2(m[1] ?? "")}_` },
   ];

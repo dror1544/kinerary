@@ -317,7 +317,7 @@ export function looksLikeAQuestion(content: string): boolean {
   if (!trimmed) return false;
   // (a) "?" Latin/Hebrew, U+061F Arabic, U+FF1F full-width. Hebrew writes "?" but the sentence runs right-to-left, so a trailing
   // marker may sit after an invisible direction mark; a chat message ends in an emoji as often as in a full stop.
-  const last = trimmed.replace(TRAILING_AFTER_THE_MARK, "").slice(-1);
+  const last = lastCharacterBeforeTrailingMarks(trimmed);
   if (last === "?" || last === "\u061f" || last === "\uff1f") return true;
   // (b) the last paragraph only, with links taken out first: "menu?day=1" is a query string, not a question.
   const paragraphs = trimmed.split(/\n[ \t\u200e\u200f]*\n/u);
@@ -327,11 +327,32 @@ export function looksLikeAQuestion(content: string): boolean {
 
 /**
  * What may stand after a question mark without hiding it: whitespace, invisible direction marks, closing quotes and brackets,
- * and emoji (with their skin-tone modifiers, variation selectors, joiners and flags) and other symbols. Two literals, not one
- * string built into two regexes: a regex written as a literal can be read.
+ * and emoji (with their skin-tone modifiers, variation selectors, joiners and flags) and other symbols. One code point is tested
+ * at a time (the class is written out again in the sentence-ending pattern below: keep the two in step).
  */
-const TRAILING_AFTER_THE_MARK =
-  /[\s\u200e\u200f\u202a-\u202e\u2066-\u2069"'\u201d\u2019)\]\u200d\ufe0e\ufe0f\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\p{So}\p{Sk}]+$/u;
+const MAY_FOLLOW_THE_MARK =
+  /^[\s\u200e\u200f\u202a-\u202e\u2066-\u2069"'\u201d\u2019)\]\u200d\ufe0e\ufe0f\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\p{So}\p{Sk}]$/u;
+
+/**
+ * The last character that is not part of the trailing run of {@link MAY_FOLLOW_THE_MARK} characters ("" when the whole string is
+ * such a run). A scan from the END, one code point at a time: this used to be `replace(/[...]+$/u, "")`, which retries the match
+ * from every start of a long run and is quadratic (28 000 spaces cost 7.5 s of relay CPU, #878). The scan is linear in the
+ * length of the run, and the run is not capped: a cap would have to say what a message ending in 2 000 symbols and a question
+ * mark means, and the scan of 100 000 of them costs milliseconds.
+ */
+function lastCharacterBeforeTrailingMarks(text: string): string {
+  let end = text.length;
+  while (end > 0) {
+    // A trailing surrogate with a leading one in front of it is one code point (an emoji); a lone half is its own.
+    const low = text.charCodeAt(end - 1);
+    const start = low >= 0xdc00 && low <= 0xdfff && end >= 2 && text.charCodeAt(end - 2) >= 0xd800 && text.charCodeAt(end - 2) <= 0xdbff ? end - 2 : end - 1;
+    const character = text.slice(start, end);
+    if (!MAY_FOLLOW_THE_MARK.test(character)) return character.slice(-1);
+    end = start;
+  }
+  return "";
+}
+
 /** A question mark, then only what may follow one, then a space or the end of the paragraph: the mark ended a sentence. */
 const SENTENCE_ENDING_QUESTION_MARK =
   /[?\u061f\uff1f][\s\u200e\u200f\u202a-\u202e\u2066-\u2069"'\u201d\u2019)\]\u200d\ufe0e\ufe0f\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\p{So}\p{Sk}]*(?:\s|$)/u;

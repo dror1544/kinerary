@@ -27,6 +27,8 @@
  *    so a Hebrew word next to an asterisk would otherwise be read as punctuation.
  */
 
+import { headingText, isBlankOrFenceLine, isTableSeparator, trimTrailingBlanks } from "../line-patterns.js";
+
 // Private-use sentinels. Stripped from the input first, so a message cannot forge one.
 const PUA = /[-]/g;
 const SLOT_OPEN = "";
@@ -62,18 +64,17 @@ const IMAGE = /!\[([^\]\n]{0,500})\]\(\s*(https?:\/\/[^\s)]{1,2000})(?:\s[^)]{0,
 const LINK = /\[([^\]\n]{0,500})\]\(\s*(https?:\/\/[^\s)]{1,2000})(?:\s[^)]{0,300})?\)/g;
 // Trailing punctuation is not part of a bare URL.
 const BARE_URL = /https?:\/\/[^\s<>()\[\]]{1,2000}[^\s<>()\[\].,;:!?'"»”’)]/g;
-const HEADING = /^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/;
 const RULE = /^[ \t]*([-*_])([ \t]*\1){2,}[ \t]*$/;
-const TABLE_SEPARATOR = /^[ \t]*\|?[ \t]*:?-+:?[ \t]*(\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
+// HEADING and TABLE_SEPARATOR are linear scans (../line-patterns.ts): as patterns they backtracked without limit on a long run of spaces (#878).
 const BULLET = /^([ \t]*)[*+-][ \t]+/;
 
 function convertLine(line: string): string {
-  const heading = HEADING.exec(line);
+  const heading = headingText(line);
   // A heading is a bold line; markers inside it would nest, so they are dropped.
-  if (heading) return `${B}${(heading[1] ?? "").replace(/\*\*|__/g, "")}${B}`;
+  if (heading !== null) return `${B}${heading.replace(/\*\*|__/g, "")}${B}`;
   if (RULE.test(line)) return "";
   if (line.trimStart().startsWith("|") && line.includes("|")) {
-    if (TABLE_SEPARATOR.test(line)) return "";
+    if (isTableSeparator(line)) return "";
     const cells = line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
     return cells.join(" | ");
   }
@@ -138,7 +139,7 @@ export function toWhatsAppText(markdown: string): string {
     text = restore(text, slots);
     return text
       .split("\n")
-      .map((line) => line.replace(/[ \t]+$/g, ""))
+      .map((line) => trimTrailingBlanks(line))
       .join("\n")
       .replace(/\n{3,}/g, "\n\n")
       .trim();
@@ -209,7 +210,7 @@ export function splitForWhatsApp(text: string, max: number = WHATSAPP_CHUNK_LIMI
 
   function flush(lines: string[], endsInFence: boolean) {
     // A message that is only a reopened fence has nothing in it.
-    if (lines.every((l) => /^[ \t]*(```)?[ \t]*$/.test(l))) return;
+    if (lines.every((l) => isBlankOrFenceLine(l))) return;
     const body = lines.join("\n").trimEnd();
     if (!body.trim()) return;
     chunks.push(endsInFence ? `${body}\n\`\`\`` : body);
