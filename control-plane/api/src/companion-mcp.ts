@@ -321,7 +321,15 @@ export async function renderMapForCompanion(
     return { ok: false, error: result.error };
   }
   try {
-    await db.query("UPDATE control_plane.map_snapshots SET png = $2, status = 'ok' WHERE id = $1 AND trip_id = $3", [id, result.png, trip.tripId]);
+    // The places behind the pins ride with the picture (#879): what the trip chat's card lists. Never the asker's position or a distance.
+    // They are the one part that may be refused by the database (an old schema before the column, a string it cannot hold): the picture
+    // is stored without them rather than lost, and one fixed word says so.
+    try {
+      await db.query("UPDATE control_plane.map_snapshots SET png = $2, places = $4::jsonb, status = 'ok' WHERE id = $1 AND trip_id = $3", [id, result.png, trip.tripId, JSON.stringify(result.places)]);
+    } catch {
+      log(structuredLog("warn", "companion_mcp.map_places_not_stored", { profile }));
+      await db.query("UPDATE control_plane.map_snapshots SET png = $2, status = 'ok' WHERE id = $1 AND trip_id = $3", [id, result.png, trip.tripId]);
+    }
   } catch {
     return { ok: false, error: "STORE_FAILED" };
   }

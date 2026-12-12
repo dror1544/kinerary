@@ -76,6 +76,7 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { boundsOf, freeMapStyle, loadMapLibre, rasterMapStyle, validCoordinates } from "./map-engine";
 import brandLogo from "./assets/brand/logo.svg";
 import brandMark from "./assets/brand/mark.svg";
 import { ApiError, assignPhotoSender, getPhotoSenders, ignorePhotoSender, unassignPhotoSender,
@@ -1998,25 +1999,6 @@ type MapPin = {
   kind: "stay" | "stop";
 };
 
-function rasterMapStyle(tileUrl: string, attribution: string) {
-  return {
-    version: 8,
-    sources: {
-      raster: {
-        type: "raster",
-        tiles: [tileUrl],
-        tileSize: 256,
-        attribution,
-      },
-    },
-    layers: [{ id: "raster", type: "raster", source: "raster" }],
-  } satisfies import("maplibre-gl").StyleSpecification;
-}
-
-const freeMapStyle = rasterMapStyle(
-  "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-  "© OpenStreetMap contributors",
-);
 const satelliteTileUrl = import.meta.env.VITE_SATELLITE_TILE_URL?.trim() || "";
 const satelliteAttribution = import.meta.env.VITE_SATELLITE_ATTRIBUTION?.trim() || "";
 const satelliteMapStyle = satelliteTileUrl && satelliteAttribution
@@ -2029,10 +2011,6 @@ const satelliteMapStyle = satelliteTileUrl && satelliteAttribution
  * sent to an unreviewed third party merely because a map screen is opened.
  */
 const mapModes = satelliteMapStyle ? (["raster", "3d", "satellite"] as const) : (["raster", "3d"] as const);
-
-function validCoordinates(lat: number, lng: number) {
-  return Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
-}
 
 // The reading lives in nav-links.ts (the chat's `ride` action uses it too); re-exported so every importer keeps its address.
 export { coordinatesFromLocationUrl };
@@ -2123,11 +2101,8 @@ export function InteractiveMap({
     let disposed = false;
     let buildingTimeout: ReturnType<typeof setTimeout> | undefined;
     let map: import("maplibre-gl").Map | undefined;
-    void Promise.all([import("maplibre-gl"), import("maplibre-gl/dist/maplibre-gl.css"), import("maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url")]).then(([maplibregl, , worker]) => {
+    void loadMapLibre().then((maplibregl) => {
       if (disposed) return;
-      // v6's worker must go through Vite's worker pipeline, including its
-      // shared imports. Auto-detection points at a missing file after bundling.
-      maplibregl.setWorkerUrl(worker.default);
       const instance = new maplibregl.Map({
         container,
         style: mapMode === "3d" ? "https://tiles.openfreemap.org/styles/bright" : mapMode === "satellite" && satelliteMapStyle ? satelliteMapStyle : freeMapStyle,
@@ -2248,11 +2223,7 @@ export function InteractiveMap({
       map.flyTo({ center: [pins[0].lng, pins[0].lat], zoom: 16, pitch: mapMode === "3d" ? 50 : 0, duration: 1100 });
       return;
     }
-    const west = Math.min(...pins.map((pin) => pin.lng));
-    const east = Math.max(...pins.map((pin) => pin.lng));
-    const south = Math.min(...pins.map((pin) => pin.lat));
-    const north = Math.max(...pins.map((pin) => pin.lat));
-    map.fitBounds([[west, south], [east, north]], { padding: 54, maxZoom: 5, pitch: 0, bearing: 0, duration: 1100 });
+    map.fitBounds(boundsOf(pins), { padding: 54, maxZoom: 5, pitch: 0, bearing: 0, duration: 1100 });
   }
 
   return (

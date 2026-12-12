@@ -216,6 +216,28 @@ test("only a closed set of fields goes upstream: an unknown field is a 400 and r
   assert.equal(trips[TRIP_D].seen[0].url, "/api/internal/control-plane/chat/pending?after=0&wait=0");
 });
 
+test("#879: the picture route passes the places behind a map picture (`map`) upstream as given and nothing else; the 3 MiB cap is unchanged", async () => {
+  const gw = await startGateway(); reset();
+  const map = { places: [{ n: 1, name: "Petite Venise", lat: 48.07, lng: 7.35 }] };
+  const ok = await call(gw, "POST", TRIP_D, "images", { request_id: "m-1", png_base64: "iVBORw0KGgo=", reply_to_seq: 3, map });
+  assert.equal(ok.status, 200);
+  const sent = JSON.parse(trips[TRIP_D].seen[0].body);
+  assert.deepEqual(sent.map, map);
+  assert.equal(sent.request_id, "m-1");
+  assert.equal(sent.tripId, TRIP_D, "the body still carries the path's trip id");
+  reset();
+  // an unknown field next to it is still a 400 that reaches no trip
+  assert.equal((await call(gw, "POST", TRIP_D, "images", { request_id: "m-2", png_base64: "iVBORw0KGgo=", map, mime: "text/html" })).status, 400);
+  // `map` is not a field of any other route
+  assert.equal((await call(gw, "POST", TRIP_D, "messages", { text: "x", request_id: "m-3", map })).status, 400);
+  assert.equal(trips[TRIP_D].seen.length, 0);
+  // the cap: a 2 MB picture (about 2.8 MB of base64) with a map fits; over 3 MiB is 413
+  assert.equal((await call(gw, "POST", TRIP_D, "images", { request_id: "m-4", png_base64: "A".repeat(2_796_204), map })).status, 200);
+  reset();
+  assert.equal((await call(gw, "POST", TRIP_D, "images", { request_id: "m-5", png_base64: "A".repeat(3 * 1024 * 1024 + 10), map })).status, 413);
+  assert.equal(trips[TRIP_D].seen.length, 0);
+});
+
 test("AC-17: each route has its own body cap: 32 KB for a message and an edit, 1 KB for the rest (an ack, which may name its read files, 2 KB); over it is 413 and reaches no trip", async () => {
   const gw = await startGateway(); reset();
   const fits = await call(gw, "POST", TRIP_D, "messages", { text: "a".repeat(30 * 1024), request_id: "r1" });

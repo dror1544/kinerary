@@ -117,7 +117,40 @@ const CHAT_MIGRATIONS = Object.freeze([
   // that exists keeps the behaviour it has. No default and no CHECK on purpose: a value written by a later version, then a rollback, must
   // still be readable here, and it reads `quiet` (resolveBotBehavior).
   Object.freeze({ version: 5, up: (db) => db.exec('ALTER TABLE chat_room_state ADD COLUMN bot_behavior TEXT') }),
+  // v6 (#879): the places behind a companion's map picture, as JSON on the picture's own row (`cleanMap` is the one writer and the one
+  // reader). NULL on every row from before and on every row that is not a map picture. No default and no CHECK on purpose: what is in
+  // the column is never trusted, `toRow` checks it again on the way out.
+  Object.freeze({ version: 6, up: (db) => db.exec('ALTER TABLE chat_messages ADD COLUMN map TEXT') }),
 ]);
+
+// The places behind a map picture (#879). The relay posts `map: {places}` with the picture; the site checks it HERE, before it is stored,
+// and again in `toRow` before it is served. All or nothing: a value over a cap is refused whole, never cut, and a key outside the contract
+// (the relay may be a newer build than this site) is dropped. What a geocoder or a model wrote is text: no markup rule is needed because
+// the browser draws it as text, but no control character gets in and every length has a cap.
+const MAP_PLACES_MAX = 8;
+const MAP_NAME_MAX = 90;
+const MAP_ADDRESS_MAX = 160;
+const MAP_KIND_MAX = 40;
+const mapText = (v, max) => typeof v === 'string' && v.length > 0 && [...v].length <= max && !/[\p{Cc}<>\u202A-\u202E\u2066-\u2069]/u.test(v);
+function cleanMap(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw) || !Array.isArray(raw.places)) return null;
+  const places = raw.places;
+  if (places.length < 1 || places.length > MAP_PLACES_MAX) return null;
+  const seen = new Set();
+  const out = [];
+  for (const item of places) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) return null;
+    const { n, name, kind, address, lat, lng } = item;
+    if (!Number.isInteger(n) || n < 1 || n > MAP_PLACES_MAX || seen.has(n)) return null;
+    seen.add(n);
+    if (!mapText(name, MAP_NAME_MAX)) return null;
+    if (typeof lat !== 'number' || typeof lng !== 'number' || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+    if (kind !== undefined && !mapText(kind, MAP_KIND_MAX)) return null;
+    if (address !== undefined && !mapText(address, MAP_ADDRESS_MAX)) return null;
+    out.push({ n, name, ...(kind !== undefined ? { kind } : {}), ...(address !== undefined ? { address } : {}), lat, lng });
+  }
+  return { places: out };
+}
 
 // How the companion takes part in the web room (spec D11; the relay's copy is control-plane/api/src/relay/web/behavior.ts, the browser's
 // is trip-web/src/chat-api.ts, and a test pins each). `default`: "Ask companion" on is a turn, off is overheard context. `judge`: off goes
@@ -508,6 +541,11 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
       blocks, addressed: row.addressed, relay_state: row.relay_state, created_at: row.created_at,
     };
     if (organizer) out.audience = row.audience;
+    // #879: the places behind a companion's map picture, checked again here. Only a companion row can carry them, and only a valid
+    // value is ever served: absent otherwise, so a client that does not know the field sees nothing different.
+    if (row.map && row.author_kind === 'companion') {
+      try { const map = cleanMap(JSON.parse(row.map)); if (map) out.map = map; } catch { /* not served */ }
+    }
     out.attachments = attachmentsOf(row.seq); // S7: descriptors only; the bytes are behind GET /attachments/:id
     return out;
   }
@@ -971,18 +1009,22 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
     res.json({ seq });
   });
 
-  // POST /images {request_id, png_base64, reply_to_seq?}   a picture the companion made (the relay's map snapshot): a companion row with
+  // POST /images {request_id, png_base64, reply_to_seq?, map?}   a picture the companion made (the relay's map snapshot): a companion row with
   //                    no text and one PNG attachment, for the whole room. Only a PNG, by its own bytes, at most COMPANION_IMAGE_MAX_BYTES.
   //                    request_id is idempotent like /messages: a re-send of the same picture returns the row it made, and writes nothing.
   router.post('/images', (req, res) => {
     if (!attachmentsReady()) return res.status(503).json({ error: 'attachments_unavailable' });
-    const body = exactBody(req.body, ['request_id', 'png_base64', 'reply_to_seq']);
+    const body = exactBody(req.body, ['request_id', 'png_base64', 'reply_to_seq', 'map']);
     const id = body?.request_id;
     if (!body || typeof id !== 'string' || id.length < 1 || id.length > REQUEST_ID_MAX || !NONCE_PATTERN.test(id)) return bad(res);
     const encoded = body.png_base64;
     if (typeof encoded !== 'string' || encoded.length > Math.ceil(COMPANION_IMAGE_MAX_BYTES / 3) * 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) return bad(res);
     let replyTo = null;
     if (body.reply_to_seq !== undefined) { replyTo = positiveInt(body.reply_to_seq); if (!replyTo) return bad(res); }
+    // The places (#879): checked whole. A map that is not valid is not stored, and the picture is posted without it; the answer says which.
+    const mapSent = body.map !== undefined;
+    const map = mapSent ? cleanMap(body.map) : null;
+    if (mapSent && !map) console.error('trip-chat: companion map places refused (the picture is posted without them)');
     const stored = () => db.prepare("SELECT seq FROM chat_messages WHERE author_kind = 'companion' AND client_nonce = ?").get(id);
     const again = stored();
     if (again) return res.status(200).json({ seq: again.seq });
@@ -1001,8 +1043,8 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
         const target = replyTo === null ? null : memberRow(replyTo);
         if (replyTo !== null && !target) return null;
         const now = new Date().toISOString();
-        const seq = Number(db.prepare(`INSERT INTO chat_messages (author_kind, author, text, blocks, addressed, audience, client_nonce, relay_state, created_at)
-          VALUES ('companion', NULL, '', NULL, 1, 'all', ?, 'local', ?)`).run(id, now).lastInsertRowid);
+        const seq = Number(db.prepare(`INSERT INTO chat_messages (author_kind, author, text, blocks, addressed, audience, client_nonce, relay_state, created_at, map)
+          VALUES ('companion', NULL, '', NULL, 1, 'all', ?, 'local', ?, ?)`).run(id, now, map ? JSON.stringify(map) : null).lastInsertRowid);
         db.prepare('INSERT INTO chat_attachments (id, message_seq, filename, mime, size, read_at, created_at, owner) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL)')
           .run(fileId, seq, 'map.png', 'image/png', bytes.length, now);
         clearStatus.run();
@@ -1014,7 +1056,7 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
       throw err;
     }
     if (!result) { try { fs.unlinkSync(file); } catch { /* already gone */ } return res.status(404).json({ error: 'reply_to_not_found' }); }
-    res.status(201).json(result);
+    res.status(201).json(mapSent ? { ...result, map_stored: map !== null } : result);
   });
 
   // POST /status {key, seconds} | {key: null}   the room's status line: `key` from STATUS_KEYS (the browser owns the wording), live for
@@ -1163,5 +1205,5 @@ function registerOrganizerRoute(router, { db, isOrganizer }) {
 }
 
 module.exports = {
-  BOT_BEHAVIORS, resolveBotBehavior, registerOrganizerRoute, pulseOf, COMPANION_FRESH_MS, COMPANION_GRACE_MS, companionStatus, CHAT_MIGRATIONS, createSchema, registerRoutes, TEXT_MAX, COMPANION_TEXT_MAX, PENDING_MAX_BYTES, PENDING_MAX_HELD, PAGE_MAX, CHANGES_MAX, POST_LIMIT, inflightGate, UPLOAD_INFLIGHT_PER_MEMBER, UPLOAD_INFLIGHT_PER_SITE, sweepChat, sweepLocations, sweepUploads, sniffAttachment, cleanFilename, readLocation, ATTACHMENT_MAX_BYTES, ATTACHMENT_CLAIM_WINDOW_MS, ATTACHMENT_ORPHAN_AGE_MS, UPLOAD_UNCLAIMED_MAX, LOCATION_KEEP_MS,
+  cleanMap, BOT_BEHAVIORS, resolveBotBehavior, registerOrganizerRoute, pulseOf, COMPANION_FRESH_MS, COMPANION_GRACE_MS, companionStatus, CHAT_MIGRATIONS, createSchema, registerRoutes, TEXT_MAX, COMPANION_TEXT_MAX, PENDING_MAX_BYTES, PENDING_MAX_HELD, PAGE_MAX, CHANGES_MAX, POST_LIMIT, inflightGate, UPLOAD_INFLIGHT_PER_MEMBER, UPLOAD_INFLIGHT_PER_SITE, sweepChat, sweepLocations, sweepUploads, sniffAttachment, cleanFilename, readLocation, ATTACHMENT_MAX_BYTES, ATTACHMENT_CLAIM_WINDOW_MS, ATTACHMENT_ORPHAN_AGE_MS, UPLOAD_UNCLAIMED_MAX, LOCATION_KEEP_MS,
 };
