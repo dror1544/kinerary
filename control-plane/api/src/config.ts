@@ -620,6 +620,7 @@ export const architectureProfileSchema = z.preprocess((raw) => setAsideInvalidPh
      * are not typed here on purpose: a malformed entry is OFF for that service, never a refusal of the whole profile (systemSendPolicy).
      */
     system_sends: z.record(z.string(), z.unknown()).optional(),
+    private_chat_reroute: z.unknown().optional(),
     /** How long after a person wrote in a chat a message to it is an ANSWER, not system-started (seconds; default 900). */
     reply_window_seconds: z.number().int().min(60).max(86400).optional(),
     /** NOT A PROFILE KEY: the loader's note that a `web_chat` block was present and refused (`setAsideInvalidWebChat`). */

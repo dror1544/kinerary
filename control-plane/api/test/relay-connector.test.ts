@@ -1607,7 +1607,7 @@ describe("RelayConnector — WhatsApp and Telegram chats never cross (#625 AC-20
   async function withWhatsAppConnector(
     routes: Record<string, ChatRoute>,
     fn: (h: { port: number; telegram: FakeTelegram; whatsapp: RecordingWhatsApp; lines: string[]; connector: RelayConnector }) => Promise<void>,
-    options: { client?: boolean; systemSends?: ReturnType<typeof systemSendPolicy>; now?: () => number; scopeLookupTimeoutMs?: number; resolveChatAlias?: (gatewayId: string, alias: string) => Promise<string | null> } = {},
+    options: { client?: boolean; systemSends?: ReturnType<typeof systemSendPolicy>; now?: () => number; scopeLookupTimeoutMs?: number; resolveChatAlias?: (gatewayId: string, alias: string) => Promise<string | null>; resolvePrivateReminder?: (gatewayId: string, chatId: string) => Promise<{ chatId: string; sourcePlatform: string } | null> } = {},
   ): Promise<void> {
     const telegram = new FakeTelegram();
     const whatsapp = new RecordingWhatsApp();
@@ -1622,6 +1622,7 @@ describe("RelayConnector — WhatsApp and Telegram chats never cross (#625 AC-20
       systemSends: options.systemSends ?? systemSendPolicy({ telegram: true, web: true, whatsapp: true }),
       ...(options.now ? { now: options.now } : {}),
       ...(options.resolveChatAlias ? { resolveChatAlias: options.resolveChatAlias } : {}),
+      ...(options.resolvePrivateReminder ? { resolvePrivateReminder: options.resolvePrivateReminder } : {}),
       ...(options.scopeLookupTimeoutMs ? { scopeLookupTimeoutMs: options.scopeLookupTimeoutMs } : {}),
       ...(options.client === false ? {} : { whatsapp: whatsapp as never, whatsappAddressOf: async (alias: string) => (alias === WA_GROUP ? REAL_GROUP : alias === WA_PRIVATE ? "100000000000001@lid" : null) }),
     });
@@ -1706,6 +1707,78 @@ describe("RelayConnector — WhatsApp and Telegram chats never cross (#625 AC-20
         }
         assert.equal(telegramCalls(h.telegram), 0);
       }, { resolveChatAlias: aliasTo(TG_GROUP) });
+    });
+  });
+
+  // ── A reminder aimed at a private chat that now belongs to another trip goes to the sender's own trip chat ──
+  describe("private-chat reminder reroute", () => {
+    const DM = "4242";
+    const dmOfOtherTrip: ChatRoute = { kind: "companion", tripId: "t-dolomites", hermesProfile: "companion-dolomites", assistantNames: [], platform: "telegram" };
+    const fallbackTo = (chatId: string | null, sourcePlatform = "telegram", seen: string[] = []) => async (gatewayId: string, chat: string) => { seen.push(`${gatewayId}:${chat}`); return chatId ? { chatId, sourcePlatform } : null; };
+
+    test("the reminder lands in the trip's own group, asked for the authenticated gateway and the chat it named", async () => {
+      const seen: string[] = [];
+      await withWhatsAppConnector({ [DM]: dmOfOtherTrip, [TG_GROUP]: tgRoute }, async (h) => {
+        assert.equal((await askAs(h.port, GW, { op: "send", chat_id: DM, content: "pack the passports", reply_to: "7" })).success, true);
+        assert.equal(h.telegram.sent.length, 1);
+        assert.equal(h.telegram.sent[0]!.replyTo, undefined, "reply_to names a message in the other chat and is dropped");
+        assert.ok(h.lines.find((l) => l.includes("relay.private_reminder_rerouted")));
+        assert.deepEqual(seen, [`${GW}:${DM}`]);
+      }, { resolvePrivateReminder: fallbackTo(TG_GROUP, "telegram", seen), systemSends: systemSendPolicy(undefined) });
+    });
+
+    test("no own chat to fall back to: refused as before, nothing sent", async () => {
+      await withWhatsAppConnector({ [DM]: dmOfOtherTrip }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: DM, content: "x" }), { success: false, error: "CHAT_NOT_IN_SCOPE" });
+        assert.equal(telegramCalls(h.telegram), 0);
+      }, { resolvePrivateReminder: fallbackTo(null) });
+      // A resolver that throws is the same refusal.
+      await withWhatsAppConnector({ [DM]: dmOfOtherTrip }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: DM, content: "x" }), { success: false, error: "CHAT_NOT_IN_SCOPE" });
+      }, { resolvePrivateReminder: async () => { throw new Error("db down"); } });
+    });
+
+    test("the reroute switch is per service: off for WhatsApp refuses a WhatsApp private chat, Telegram still works", async () => {
+      const policy = systemSendPolicy(undefined, undefined, { telegram: true, whatsapp: false });
+      assert.equal(policy.reroutesPrivate("telegram"), true);
+      assert.equal(policy.reroutesPrivate("whatsapp"), false);
+      await withWhatsAppConnector({ [WA_PRIVATE]: { ...otherTrip } , [TG_GROUP]: tgRoute }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: WA_PRIVATE, content: "x" }), { success: false, error: "CHAT_NOT_IN_SCOPE" });
+        assert.equal(telegramCalls(h.telegram), 0);
+      }, { resolvePrivateReminder: fallbackTo(TG_GROUP, "whatsapp"), systemSends: policy });
+      await withWhatsAppConnector({ [DM]: dmOfOtherTrip, [TG_GROUP]: tgRoute }, async (h) => {
+        assert.equal((await askAs(h.port, GW, { op: "send", chat_id: DM, content: "x" })).success, true);
+      }, { resolvePrivateReminder: fallbackTo(TG_GROUP, "telegram"), systemSends: policy });
+    });
+
+    test("a lookup that never answers is bounded: SCOPE_CHECK_FAILED, nothing sent, even if it answers later (review F3)", async () => {
+      await withWhatsAppConnector({ [DM]: dmOfOtherTrip, [TG_GROUP]: tgRoute }, async (h) => {
+        const started = Date.now();
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: DM, content: "x" }), { success: false, error: "SCOPE_CHECK_FAILED" });
+        assert.ok(Date.now() - started < 3000);
+        assert.equal(telegramCalls(h.telegram), 0);
+      }, { resolvePrivateReminder: () => new Promise(() => {}), scopeLookupTimeoutMs: 200 });
+    });
+
+    test("defaults: both services on; a block names what it allows and the rest is off", () => {
+      assert.equal(systemSendPolicy(undefined).reroutesPrivate("whatsapp"), true);
+      assert.equal(systemSendPolicy(undefined, undefined, {}).reroutesPrivate("telegram"), false);
+      assert.equal(systemSendPolicy(undefined, undefined, { telegram: "yes" }).reroutesPrivate("telegram"), false);
+      assert.equal(systemSendPolicy(undefined).reroutesPrivate("web"), false);
+      for (const bad of [false, "off", [], 0]) assert.equal(systemSendPolicy(undefined, undefined, bad).reroutesPrivate("whatsapp"), false, String(bad));
+    });
+
+    test("only `send` is rerouted: edit, typing and chat info to the other trip's chat stay out of scope", async () => {
+      await withWhatsAppConnector({ [DM]: dmOfOtherTrip, [TG_GROUP]: tgRoute }, async (h) => {
+        for (const op of OPS.filter((o) => o.name !== "send")) assert.equal((await askAs(h.port, GW, op.action(DM))).success, false, op.name);
+        assert.equal(telegramCalls(h.telegram), 0);
+      }, { resolvePrivateReminder: fallbackTo(TG_GROUP) });
+    });
+
+    test("the destination still meets the policy: Telegram system sends off refuses the rerouted reminder", async () => {
+      await withWhatsAppConnector({ [DM]: dmOfOtherTrip, [TG_GROUP]: tgRoute }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: DM, content: "x" }), { success: false, error: "SYSTEM_SEND_NOT_ALLOWED" });
+      }, { resolvePrivateReminder: fallbackTo(TG_GROUP), systemSends: systemSendPolicy({ telegram: false, web: true, whatsapp: false }, undefined, { telegram: true }) });
     });
   });
 

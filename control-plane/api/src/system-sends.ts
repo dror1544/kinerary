@@ -24,6 +24,8 @@ export interface SystemSendPolicy {
   allows(service: string | null | undefined): boolean;
   /** How long after a person wrote in a chat a message to it counts as an answer. */
   readonly replyWindowMs: number;
+  /** Whether a reminder aimed at a private chat of this service that no longer belongs to the sender may go to the trip's own chat (`relay.private_chat_reroute`). Unknown is false. */
+  reroutesPrivate(service: string | null | undefined): boolean;
   /** The services, as the policy reads them, for the start-up line and the owner dashboard. */
   readonly services: Readonly<Record<SystemSendService, boolean>>;
   /** Names in the profile this code does not know (each is off); a count, never the names. */
@@ -31,7 +33,7 @@ export interface SystemSendPolicy {
 }
 
 /** Reads the profile's `relay.system_sends` and `relay.reply_window_seconds`. Never throws: anything unreadable is the default's opposite, off. */
-export function systemSendPolicy(raw: unknown, replyWindowSeconds?: unknown): SystemSendPolicy {
+export function systemSendPolicy(raw: unknown, replyWindowSeconds?: unknown, reroute?: unknown): SystemSendPolicy {
   const block = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
   const services = { ...DEFAULT_SYSTEM_SENDS } as Record<SystemSendService, boolean>;
   let unknownNames = 0;
@@ -42,7 +44,14 @@ export function systemSendPolicy(raw: unknown, replyWindowSeconds?: unknown): Sy
   }
   const seconds = typeof replyWindowSeconds === "number" && Number.isInteger(replyWindowSeconds) && replyWindowSeconds >= 60 && replyWindowSeconds <= 86_400
     ? replyWindowSeconds : DEFAULT_REPLY_WINDOW_SECONDS;
+  // The private-chat reroute: absent block = Telegram and WhatsApp on (aligned); a block says everything, an unnamed service or a value that is not `true` is off.
+  const rerouteBlock = reroute && typeof reroute === "object" && !Array.isArray(reroute) ? (reroute as Record<string, unknown>) : null;
+  const reroutes: Record<string, boolean> = { telegram: true, whatsapp: true };
+  // Present but not a block (false, "off", a list): off, never the default. Only an ABSENT setting is the default.
+  if (reroute !== undefined && reroute !== null && !rerouteBlock) for (const key of Object.keys(reroutes)) reroutes[key] = false;
+  if (rerouteBlock) for (const key of Object.keys(reroutes)) reroutes[key] = rerouteBlock[key] === true;
   return {
+    reroutesPrivate: (service) => typeof service === "string" && Object.prototype.hasOwnProperty.call(reroutes, service) && reroutes[service] === true,
     allows: (service) => typeof service === "string" && (SYSTEM_SEND_SERVICES as readonly string[]).includes(service) && services[service as SystemSendService] === true,
     replyWindowMs: seconds * 1000,
     services,
