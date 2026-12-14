@@ -178,6 +178,25 @@ describe("B2: the location scrub", () => {
     });
   }
 
+  // #900 L1: a lat/lon value is read from its start, whatever follows it; the reading must not scan a long run more than once.
+  const COORD_SHAPES = (n: number): Array<[string, string, boolean]> => [
+    ["a lat/lon URL and a long run of full-width )", "https://x.test/?lat=48.123&lon=7.456" + repeat("）", n), true],
+    ["a lat/lon URL and a long run of *", "https://x.test/?lat=48.123&lon=7.456" + repeat("*", n), true],
+    ["a lat/lon URL and a long run of _ and ~", "https://x.test/?lat=48.123&lon=7.456" + repeat("_~", n), true],
+    ["a lat/lon URL and a long run of CJK text", "https://x.test/?lat=48.123&lon=7.456" + repeat("です。", n), true],
+    ["a value that is a long run of digits", "https://x.test/?lat=48." + repeat("1", n) + "x&lon=7.456", false],
+    ["a value that is a long run of digits and a point", "https://x.test/?lat=" + repeat("9", n) + ".5&lon=7.456", false],
+    ["thousands of lat= values, each followed by a full-width )", "https://x.test/?" + repeat("&lat=48.079）", n), false],
+    ["thousands of lat= and lon= values out of range", "https://x.test/?" + repeat("&lat=95.079&lon=190.079", n), false],
+  ];
+  for (const [shape, text, hides] of COORD_SHAPES(60_000)) {
+    test(`${shape}, ${text.length} characters`, () => {
+      const { value, ms } = timed(() => scrubLocation(text, "(hidden)"));
+      assert.ok(ms < BOUND_MS, `${ms.toFixed(0)} ms`);
+      if (hides) assert.equal(value.text, "(hidden)", "a pair that is there is hidden");
+    });
+  }
+
   test("a coordinate URL is hidden whole and its trailing punctuation kept, as before", () => {
     const url = "https://maps.example/?q=48.123456,7.654321";
     for (const tail of ["", ")", ").", ")))", ".,;:!?]}’”", "’”)"]) {

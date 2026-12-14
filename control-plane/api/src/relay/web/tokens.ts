@@ -17,7 +17,7 @@
  * Pure; never throws.
  */
 import { trimTrailingBlanks } from "../line-patterns.js";
-import { hashFor,placeSearchUrl, scanTokens, type ChatBlock } from "../../../../../shared/chat-blocks.js";
+import { hashFor, placeSearchUrl, scanTokens, type ChatBlock } from "../../../../../shared/chat-blocks.js";
 
 export type TokenLanguage = "en" | "he";
 
