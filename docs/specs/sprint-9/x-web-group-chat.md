@@ -121,7 +121,8 @@ A trip's travellers reach the companion through Telegram or WhatsApp. The site's
   behavior (the three lines "Family only · ...", "Not asked of {name} · may still join in" are gone). What they said stays as the switch's
   tooltip (`offHint`) and in Preferences. The header's people row starts with the bot's seat: a circle in its own colour (`--go-chip-bg`) with
   the sparkle, a ring that breathes while the companion works on any message (the same rows and the same cap as the dots, `chat-working.ts`;
-  still for `prefers-reduced-motion`), dimmed when the room is `quiet`. On a narrow phone (400 px and less) the people go and the seat stays.
+  still for `prefers-reduced-motion`). Each Bot behavior has its own look (Dror, 2026-12-15: the seat was "not changing on different
+  options"): `default` solid teal, `judge` white with a teal ring and a teal sparkle, `quiet` grey with the sparkle faded. On a narrow phone (400 px and less) the people go and the seat stays.
   The row is decoration (`aria-hidden`): the "writing" line and the typing bubble stay the accessible state. More on the drawn people is
   planned by the owner and is not in this decision. The page does not know whether the bot is available, so the seat does not show that.
 

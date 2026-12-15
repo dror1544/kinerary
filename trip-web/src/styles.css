@@ -1564,9 +1564,11 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .chat-av.c3 { color: var(--kit-ink); background: var(--kit-sun); }
 .video-layout .chat-av.more { color: var(--kit-ink); background: #e3ebe9; }
 .video-layout .chat-av.bot { background: var(--kit-ink); }
-/* The bot's seat in the header's people row (D14): its own colour, a ring that breathes while it writes, dimmed in a quiet room. */
+/* The bot's seat in the header's people row (D14): its own colour, a ring that breathes while it writes. */
 .video-layout .chat-av.seat-bot { color: #fff; background: var(--go-chip-bg, #0b6f68); }
-.video-layout .chat-av.seat-bot.is-quiet { opacity: .5; }
+/* One look per Bot behavior, so the seat tells the mode at a glance: default solid, judge white with a teal ring, quiet grey. */
+.video-layout .chat-av.seat-bot.is-judge { color: var(--go-chip-bg, #0b6f68); background: #fff; border-color: var(--go-chip-bg, #0b6f68); }
+.video-layout .chat-av.seat-bot.is-quiet { color: #8a989f; background: #dfe5e7; }
 .video-layout .chat-av.seat-bot.is-writing { animation: chat-seat-writing 1.4s ease-in-out infinite; }
 @keyframes chat-seat-writing {
   0%, 100% { box-shadow: 0 0 0 0 rgba(11, 111, 104, .55); }
