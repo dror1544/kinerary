@@ -214,6 +214,20 @@ describe("the web room as an outbox channel (S2)", { skip }, () => {
     }
     assert.equal(fakeRoom.sent.length, 4);
     for (const s of fakeRoom.sent) assert.equal(/48\.123|7\.456|x\.test/.test(s.text), false, s.text);
+    // #903: OpenStreetMap, Bing and the other separators, in English, Hebrew and Japanese text and inside Markdown, on the outbox path too.
+    fakeRoom.sent = [];
+    const shapes903 = [
+      "Gate B12 https://www.openstreetmap.org/#map=17/48.12345/7.45678", "\u05e9\u05e2\u05e8 **https://www.openstreetmap.org/?mlat=48.123&mlon=7.456#map=17/48.123/7.456**", "\u8a73\u7d30\u306f [map](https://www.bing.com/maps?cp=48.123~7.456&lvl=15)\u3002",
+      "Gate https://www.bing.com/maps?cp=48.123%7E7.456", "https://www.bing.com/maps?sp=point.48.123_7.456_Hotel", "\u05d4\u05e0\u05d4 https://x.test/?q=48.123;7.456 \u05d5\u05d2\u05dd", "Gate https://x.test/?q=48.123|7.456\u3002",
+      "https://x.test/place/48.123/7.456", "Gate 48.123;7.456 B12", "\u73fe\u5728\u5730\u306f48.123\uff0c7.456\u3067\u3059\u3002", "\u6211\u5728 **48.123\u30017.456**", "Gate 48.123 | 7.456",
+    ];
+    for (const [i, text] of shapes903.entries()) assert.deepEqual(await t.send(trip, text, `row-903-${i}`), { ok: true });
+    assert.equal(fakeRoom.sent.length, shapes903.length);
+    for (const s of fakeRoom.sent) assert.equal(/48\.123|7\.456|48\.12345|7\.45678|x\.test|openstreetmap|bing\.com/.test(s.text), false, s.text);
+    fakeRoom.sent = [];
+    const plain903 = "Fares 12.50; 13.75 | 9.90, build 1.234.567, https://www.openstreetmap.org/way/123456789";
+    assert.deepEqual(await t.send(trip, plain903, "row-903-clean"), { ok: true });
+    assert.equal(fakeRoom.sent[0]!.text, plain903, "ordinary text is not mangled");
     fakeRoom.sent = [];
     assert.deepEqual(await t.send(trip, "word ".repeat(2000), "row2"), { ok: true });
     assert.ok(fakeRoom.sent.length >= 2);

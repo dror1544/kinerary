@@ -5,8 +5,14 @@
  *
  *   - a latitude/longitude pair, both numbers with at least three decimals and in range, in either order, separated by a comma
  *     and/or spaces (with an optional degree sign and hemisphere letter on each);
+ *   - the same pair when a semicolon, a vertical bar, a full-width comma or semicolon or bar, or an ideographic comma stands between
+ *     the two numbers (#903). A run of numbers joined that way, with commas and spaces among them, is hidden whole when any two
+ *     neighbours in it are in range, so no third number of "1.234; 48.079; 7.358" is left behind. A slash or a tilde between two
+ *     numbers in a sentence is a ratio or a range, and is not read;
  *   - a URL that carries such a pair in its path or query (`?q=`, `/@lat,lng,17z`, `ll=`, `query=`, `daddr=`, `lat=&lon=`,
- *     `!3d!4d`), judged on its percent-decoded form and replaced WHOLE. Whatever follows the last coordinate in the URL's token (a
+ *     `!3d!4d`; OpenStreetMap's `?mlat=&mlon=` and `#map=zoom/lat/lon`; Bing's `cp=lat~lon`, `sp=point.lat_lon_title`,
+ *     `rtp=pos.lat_lon_name`), judged on its percent-decoded form and replaced WHOLE; inside a URL a slash, a tilde and the separators
+ *     above are all read between the two numbers. Whatever follows the last coordinate in the URL's token (a
  *     full-width or CJK closing mark, a Markdown mark, the next word of unspaced text) is not read: it does not keep the URL from being
  *     hidden (#900 L1);
  *   - a line that starts with `[location of`: the shape of the relay's own location line (poller.ts `locationLine`), which the model
@@ -14,7 +20,8 @@
  *
  * What is left alone on purpose: a number with fewer than three decimals (prices, times, versions), a number with more than three
  * integer digits, a pair that is out of range both ways. The cost of that choice is that two unrelated three-decimal numbers that
- * happen to sit side by side and in range ("1.234, 2.345") are hidden too; the other way round, a coordinate gets through.
+ * happen to sit side by side and in range ("1.234, 2.345", a table row "| 1.234 | 2.345 |") are hidden too; the other way round, a
+ * coordinate gets through.
  *
  * Pure. Never throws. Never logs, and never returns the value it found: `kinds` is a set of fixed words.
  */
@@ -29,6 +36,21 @@ const SP = "[^\\S\\r\\n]"; // whitespace that is not a line break
 const NUM = "[-\\u2212+]?\\d{1,3}\\.\\d{3,}";
 const SUFFIX = `(?:${SP}*\\u00b0)?(?:${SP}*[NSEWnsew](?![A-Za-z]))?`;
 const PAIR = new RegExp(`(?<![\\d.])(${NUM})${SUFFIX}(?:${SP}*,${SP}*|${SP}+)(${NUM})${SUFFIX}(?!\\d|\\.\\d)`, "gu");
+// #903: the separators a person or a map service puts between the two numbers besides a comma and spaces: `;` `|`, and their full-width
+// forms, the full-width comma and the ideographic comma. In a sentence these only; in a URL a slash and a tilde too (below).
+const FREE_SEP = "[;|\\uff0c\\u3001\\uff1b\\uff5c]";
+const ANY_SEP = `(?:${SP}*[,;|\\uff0c\\u3001\\uff1b\\uff5c]${SP}*|${SP}+)`;
+// A run of numbers joined by ANY_SEP, read before PAIR so that "1.234; 48.079, 7.358" is hidden whole and not stolen from by either pass.
+// Each repetition starts at an explicit separator, and a run is cut at a number that is not one (`1.234.567`), so it is linear.
+const RUN = new RegExp(`(?<![\\d.])${NUM}${SUFFIX}(?:${ANY_SEP}${NUM}${SUFFIX})+(?!\\d|\\.\\d)`, "gu");
+const RUN_NEW_SEP = new RegExp(FREE_SEP, "u");
+const NUM_G = new RegExp(NUM, "gu");
+// Inside a URL, after percent-decoding: `/` (`#map=17/48.123/7.456`, `/place/48.123/7.456`) and `~` (Bing's `cp=48.123~7.456`) as well. A look-ahead
+// takes the second number so that it also starts the next pair: `95.123/100.123/7.456` is judged on `100.123/7.456` too.
+const URL_SEP = "[,;|/~\\uff0c\\u3001\\uff1b\\uff5c\\uff5e]";
+const URL_PAIR = new RegExp(`(?<![\\d.])(${NUM})${SUFFIX}(?:${SP}*${URL_SEP}${SP}*|${SP}+)(?=(${NUM})${SUFFIX}(?!\\d|\\.\\d))`, "gu");
+// Bing's `sp=point.lat_lon_title`, `rtp=pos.lat_lon_name`, `sp=Polyline.lat_lon_...`: an underscore is read only straight after those words, not as a separator in general.
+const BING_POINT = new RegExp(`(?<![A-Za-z])(?:point|pos|polyline|polygon)\\.(${NUM})_(?=(${NUM})(?!\\d|\\.\\d))`, "giu");
 const LOCATION_LINE = /^[ \t\u00a0\ue000-\uf8ff\u200b-\u200d\u2060\ufeff]*[[\uff3b]\s*location\s+of\b.*$/gimu;
 const URL_CANDIDATE = /https?:\/\/[^\s<>"'«»]+/giu;
 // The punctuation a URL may end in without it being the URL's own (`/[).,;:!?\]}’”]+$/u`): taken off by `trailingPunctuation` below, because as a
@@ -54,6 +76,16 @@ function hasPair(text: string): boolean {
   return false;
 }
 
+/** Any two neighbours in `text` (numbers read with NUM, overlapping) in range? */
+function anyNeighboursInRange(re: RegExp, text: string): boolean {
+  re.lastIndex = 0;
+  for (let m = re.exec(text); m; m = re.exec(text)) {
+    if (inRange(toNumber(m[1]!), toNumber(m[2]!))) { re.lastIndex = 0; return true; }
+  }
+  re.lastIndex = 0;
+  return false;
+}
+
 /** The URL as a person's browser would read it: percent-decoded (twice at most), `+` a space. */
 function decoded(url: string): string {
   let out = url;
@@ -69,8 +101,8 @@ function decoded(url: string): string {
 
 const THREE_D = /!3d(-?\d{1,3}\.\d{3,})!4d(-?\d{1,3}\.\d{3,})/iu;
 const COORD = /-?\d{1,3}\.\d{3,}/y;
-const LAT_KEYS = new Set(["lat", "latitude"]);
-const LNG_KEYS = new Set(["lng", "lon", "long", "longitude"]);
+const LAT_KEYS = new Set(["lat", "latitude", "mlat"]);
+const LNG_KEYS = new Set(["lng", "lon", "long", "longitude", "mlon"]);
 
 /**
  * A query value that STARTS with a coordinate (`-?\d{1,3}\.\d{3,}`) and whose number then ends. What comes after is not the coordinate's
@@ -114,7 +146,7 @@ function paramsCarryPair(text: string): boolean {
 
 function urlCarriesPair(url: string): boolean {
   const text = decoded(url);
-  if (hasPair(text) || paramsCarryPair(text)) return true;
+  if (hasPair(text) || paramsCarryPair(text) || anyNeighboursInRange(URL_PAIR, text) || anyNeighboursInRange(BING_POINT, text)) return true;
   const m = THREE_D.exec(text);
   return m !== null && inRange(Number(m[1]), Number(m[2]));
 }
@@ -130,6 +162,14 @@ export function scrubLocation(input: string, replacement: string): Scrubbed {
       if (!urlCarriesPair(url)) return match;
       kinds.add("url");
       return `${replacement}${tail}`;
+    });
+    text = text.replace(RUN, (match) => {
+      if (!RUN_NEW_SEP.test(match)) return match; // only commas and spaces: PAIR reads it below, exactly as before
+      const numbers = match.match(NUM_G) ?? [];
+      for (let i = 0; i + 1 < numbers.length; i += 1) {
+        if (inRange(toNumber(numbers[i]!), toNumber(numbers[i + 1]!))) { kinds.add("pair"); return replacement; }
+      }
+      return match;
     });
     text = text.replace(PAIR, (match, a: string, b: string) => {
       if (!inRange(toNumber(a), toNumber(b))) return match;
