@@ -668,8 +668,8 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
             <header className="chat-head" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={endPull} onPointerCancel={endPull}>
               <button type="button" className="chat-grab" aria-label={copy(lang, "Resize the chat: drag, or tap to switch between whole screen, three quarters and only the message line", "שינוי גודל הצ'אט: גוררים, או לוחצים כדי לעבור בין מסך מלא, שלושה רבעים ושורת ההודעה בלבד")} />
               <span className="chat-avs" aria-hidden="true">
-                {/* The bot's seat (D14): first, in its own colour, alive while it works on a message and dimmed in a quiet room. */}
-                <span className={`chat-av seat-bot${working.working.length ? " is-writing" : ""}${behavior === "quiet" ? " is-quiet" : ""}`} title={companionName || undefined}><Sparkles size={15} aria-hidden="true" /></span>
+                {/* The bot's seat (D14): first, in its own colour, alive while it works on a message; each Bot behavior has its own look (solid, ringed for judge, grey for quiet). */}
+                <span className={`chat-av seat-bot${working.working.length ? " is-writing" : ""}${behavior === "quiet" ? " is-quiet" : behavior === "judge" ? " is-judge" : ""}`} title={companionName || undefined}><Sparkles size={15} aria-hidden="true" /></span>
                 {others.map((person, index) => <span key={person.username} className={`chat-av ${(["", "c2", "c3"] as const)[index % 3]}`}>{initials(personName(person, person.username, lang))}</span>)}
                 {participants.length > others.length ? <span className="chat-av more" dir="ltr">+{participants.length - others.length}</span> : null}
               </span>

@@ -1073,6 +1073,9 @@ describe("dictation in the composer (voice.ts): the microphone inside the messag
     // (by setting the wrapper's `direction`, so the microphone's logical inset-inline-end lands at that end: still no left/right in the sheet)
     expect(chatCss).toMatch(/\.chat-input-wrap:has\(\.chat-input:dir\(ltr\)\)\s*\{\s*direction:\s*ltr/);
     expect(chatCss).toMatch(/\.chat-input-wrap:has\(\.chat-input:dir\(rtl\)\)\s*\{\s*direction:\s*rtl/);
+    // the seat has one look per Bot behavior (D14): judge is the ringed one, quiet the grey one, and neither is only an opacity
+    expect(chatCss).toMatch(/\.chat-av\.seat-bot\.is-judge\s*\{[^}]*background:\s*#fff[^}]*border-color:/);
+    expect(chatCss).toMatch(/\.chat-av\.seat-bot\.is-quiet\s*\{[^}]*background:/);
     // a narrow phone drops the people and keeps the bot's seat (D14)
     expect(chatCss).toMatch(/@media \(max-width: 400px\)\s*\{[^@]*\.chat-head \.chat-avs \.chat-av:not\(\.seat-bot\)\s*\{\s*display:\s*none/);
     expect(chatCss).toMatch(/\.chat-settings\s*\{[^}]*max-block-size:/); // a short screen scrolls the panel instead of losing the message line
@@ -1629,6 +1632,7 @@ describe("Bot behavior (spec D11): how the companion takes part in the room, a p
     expect(seat).toHaveClass("chat-av", "seat-bot");
     expect(seat).not.toHaveClass("is-writing");
     expect(seat).not.toHaveClass("is-quiet");
+    expect(seat).toHaveClass("is-judge"); // each Bot behavior has its own look (D14)
     expect(seat).toHaveAttribute("title", "Victor");
   });
 
@@ -1643,6 +1647,7 @@ describe("Bot behavior (spec D11): how the companion takes part in the room, a p
     expect(within(dock()).queryByText(/Family only ·/)).toBeNull(); // D14
     expect(toggle()).toHaveAttribute("title", "Family only: Victor answers only if called by name");
     expect(dock().querySelector(".chat-av.seat-bot")).toHaveClass("is-quiet");
+    expect(dock().querySelector(".chat-av.seat-bot")).not.toHaveClass("is-judge");
   });
 
   it("FAIL SAFE: a value the page does not know is quiet (OFF), never default", async () => {
