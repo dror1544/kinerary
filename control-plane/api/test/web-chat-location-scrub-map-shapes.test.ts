@@ -239,3 +239,113 @@ describe("WebOutbound: the #903 shapes are scrubbed on a send and on an edit, in
     assert.deepEqual(h.logs, []);
   });
 });
+
+// Boundary review of PR #905, F1 and F2: an apostrophe or a raw space in front of the coordinates, and one malformed `%` anywhere in the URL.
+const D = /48\.0794|7\.3585|48\.123|7\.456/;
+const F1_URLS = [
+  "https://www.openstreetmap.org/search?query=L'Auberge#map=17/48.0794/7.3585",
+  "https://www.bing.com/maps?q=Chez l'Ami&cp=48.0794~7.3585",
+  "https://www.bing.com/maps?q=Chez Ami&cp=48.0794~7.3585",
+  "https://www.bing.com/maps?rtp=adr.Joe's~pos.48.0794_7.3585_X",
+  "https://www.bing.com/maps?q=Chez Ami&sp=point.48.0794_7.3585_X",
+  "https://www.bing.com/maps?q=Chez Ami&sp=Polyline.48.0794_7.3585_48.5_7.9_LINE",
+  "https://www.bing.com/maps?rtp=adr.Joe Bar~pos.48.0794_7.3585_X",
+  "https://www.openstreetmap.org/search?query=Chez Ami#map=17/48.0794/7.3585",
+  "https://www.openstreetmap.org/search?query=Chez Ami#map=17%2F48.0794%2F7.3585",
+  "https://www.openstreetmap.org/?query=Chez Ami&mlat=48.0794&mlon=7.3585",
+  "https://www.openstreetmap.org/?query=Chez Ami&mlon=7.3585&mlat=48.0794&zoom=15",
+  "https://www.bing.com/maps?q=Chez Ami&cp=48.0794%7E7.3585",
+  "https://www.bing.com/maps?q=Chez Ami&cp=48.0794%257E7.3585",
+  "https://www.bing.com/maps?q=Chez Ami&sp=point.48.0794_7.3585_X%20Y",
+  "https://www.bing.com/maps?q=l'Ami d'Alsace&cp=-33.0794~151.3585",
+];
+const F2_URLS = [
+  "https://www.bing.com/maps?cp=48.0794%7E7.3585&note=100%",
+  "https://www.openstreetmap.org/#map=17%2F48.0794%2F7.3585&x=%E3%8",
+  "https://maps.google.com/?q=48.0794%2C7.3585&n=100%",
+  "https://www.bing.com/maps?cp=48.0794%7E7.3585&q=%ZZ",
+  "https://x.test/?q=48.0794%3B7.3585&name=caf%E9",
+  "https://x.test/?q=48.0794%7C7.3585&n=%",
+  "https://x.test/?q=48.0794%EF%BC%8C7.3585&n=%C3",
+  "https://x.test/?q=48.0794%E3%80%817.3585&n=%E3%80",
+  "https://x.test/?q=48.0794%252C7.3585&n=%",
+  "https://x.test/?q=48.0794%2C7.3585&n=%%%%%25%",
+  "https://x.test/?%=1&q=48.0794%2C7.3585",
+  "https://www.bing.com/maps?sp=point.48.0794_7.3585_caf%E9",
+];
+
+describe("scrubLocation: an apostrophe or a space before the coordinates, and a malformed escape elsewhere (PR #905 review F1, F2)", () => {
+  test("F1 and F2: every reported URL loses its coordinates, on its own and in English, Hebrew and Japanese sentences and Markdown", () => {
+    const wraps: Array<[string, string]> = [["See ", " for the way."], ["", ""], ["(", ")."], ["**", "**"], ["[map](", ")"], ["הנה ", " וגם"], ["地図は ", "です。"], ["'", "'"]];
+    for (const url of [...F1_URLS, ...F2_URLS]) {
+      for (const [before, after] of wraps) {
+        const out = scrubLocation(`${before}${url}${after}`, HIDE);
+        assert.ok(!D.test(out.text), JSON.stringify([before, url, after, out.text]));
+        assert.ok(out.text.includes(HIDE) && out.scrubbed, JSON.stringify([before, url, after, out.text]));
+      }
+    }
+  });
+
+  test("an apostrophe is part of a URL: it does not end the token, and a URL in single quotes keeps its quotes", () => {
+    assert.equal(scrub("see https://www.openstreetmap.org/search?query=L'Auberge#map=17/48.0794/7.3585 ok"), `see ${HIDE} ok`);
+    assert.equal(scrub("see 'https://maps.google.com/?q=48.0794,7.3585' ok"), `see '${HIDE}' ok`);
+    assert.equal(scrub("see https://www.bing.com/maps?rtp=adr.Joe's~pos.48.0794_7.3585_X ok"), `see ${HIDE} ok`);
+  });
+
+  test("after a raw space only the key-anchored shapes are read, and the text around them stays", () => {
+    assert.equal(scrub("https://www.bing.com/maps?q=Chez Ami&cp=48.0794~7.3585 ok"), `https://www.bing.com/maps?q=Chez Ami&${HIDE} ok`);
+    assert.equal(scrub("a #map=17/48.0794/7.3585 b"), `a #${HIDE} b`);
+  });
+
+  test("a malformed escape decodes every other escape on its own: the lone % stays a %, a bad UTF-8 run stays as it was", () => {
+    for (const url of F2_URLS) assert.ok(!D.test(scrub(url)), url);
+    assert.equal(scrub("a https://x.test/?q=48.0794%2C7.3585&n=100% b"), `a ${HIDE} b`);
+  });
+
+  test("look-alikes after an apostrophe, a space or a malformed escape are left alone", () => {
+    for (const text of [
+      "https://www.bing.com/maps?q=Chez Ami&cp=48.07~7.35", "https://www.bing.com/maps?q=Chez Ami&cp=48.0794abc~7.3585", "https://www.bing.com/maps?q=Chez Ami&cp=a~b", "https://www.bing.com/maps?q=Chez Ami&sp=point.48.07_7.35_X",
+      "https://www.openstreetmap.org/search?query=Chez Ami#map=17/48.07/7.35", "https://www.openstreetmap.org/search?query=Chez Ami#map=17/123.4567/234.5678", "https://www.openstreetmap.org/search?query=Chez Ami#map=17", "https://www.openstreetmap.org/search?query=Chez Ami&mlat=48.0794",
+      "https://www.openstreetmap.org/?query=Chez Ami&mlat=123.0794&mlon=234.3585", "https://www.openstreetmap.org/?query=Chez Ami&mlat=48.0794abc&mlon=7.3585abc", "https://www.openstreetmap.org/?query=Chez Ami&mlon=7.3585",
+      "https://www.openstreetmap.org/way/123456789?x=100%", "https://x.test/?q=it's 100% sure", "https://x.test/?q=100%25&r=%E3%8", "https://x.test/?q=48.07%2C7.35&n=100%", "https://x.test/?q=48.0794abc%2C7.3585&n=100%",
+      "L'Auberge 12.50 and l'Ami 13.75", "It's 100% sure, map=17 and cp=3, point.of.sale, pos.1.5_2.5", "Chez l'Ami: 48.07, 7.35", "the map=3/1.5/2.5 and cp=1.5~2.5", "5 % off, 100%, 9.99%",
+    ]) assert.equal(scrub(text), text, text);
+  });
+
+  test("hostile long runs of ' and % and the new keys are read in linear time (60,000 characters)", () => {
+    const n = 60_000;
+    const shapes = [
+      "https://x/?q=" + "'".repeat(n), "'".repeat(n), "https://x/" + "'".repeat(n) + "#map=17/48.0794/7.3585", "https://x/?q=" + "L'".repeat(n / 2) + "&cp=48.0794~7.3585",
+      "https://x/?q=" + "%".repeat(n), "https://x/?q=" + "%E3".repeat(n / 3), "https://x/?q=" + "%E3%80".repeat(n / 6), "https://x/?q=" + "%F0%9F%98".repeat(n / 9), "https://x/?q=" + "%25".repeat(n / 3), "https://x/?q=" + "%2525".repeat(n / 5),
+      "https://x/?q=" + "%C3%".repeat(n / 4) + "48.0794%2C7.3585", "https://x/?q=48.0794%2C7.3585&n=" + "%".repeat(n), "%7E".repeat(n / 3), "%252525".repeat(n / 8),
+      "x cp=".repeat(n / 5), "cp=48.0794".repeat(n / 10), "cp=48.0794~".repeat(n / 11), "map=17/48.0794/".repeat(n / 15), "map=".repeat(n / 4), "x mlat=48.0794 ".repeat(n / 15), "mlat=48.0794&mlon=7.3585&".repeat(n / 26),
+      "mlat=" + "1".repeat(n), "cp=48." + "1".repeat(n), "sp=point." + "1.234_".repeat(n / 6), "pos.48.0794_".repeat(n / 12), "q= ".repeat(n / 3) + "cp=48.0794~7.3585", "https://x/?q=" + "a b ".repeat(n / 4) + "cp=48.0794~7.3585",
+    ];
+    for (const shape of shapes) {
+      const t0 = Date.now();
+      scrubLocation(shape, HIDE);
+      assert.ok(Date.now() - t0 < 500, `${shape.slice(0, 40)}: ${Date.now() - t0} ms`);
+    }
+  });
+});
+
+describe("WebOutbound: the PR #905 review shapes on a send and on an edit", () => {
+  test("an apostrophe, a raw space and a malformed escape never put the coordinates in the room", async () => {
+    const sent: string[] = [];
+    const edited: string[] = [];
+    const ok: WebCall = { kind: "ok", status: 201, body: { seq: 7 } };
+    const client = {
+      async send(_t: string, m: { text: string }) { sent.push(m.text); return ok; },
+      async edit(_t: string, _s: number, text: string) { edited.push(text); return ok; },
+    } as unknown as WebRoomClient;
+    const out = new WebOutbound({ client, rooms: new WebRooms(), switchOn: async () => true, log: () => {} });
+    const texts = [...F1_URLS, ...F2_URLS].map((u, i) => (i % 3 === 0 ? `**${u}**` : i % 3 === 1 ? `地図は ${u}です。` : `הנה ${u} וגם`));
+    for (const text of texts) {
+      assert.equal((await out.send("web_x@r", "trip-1", text)).ok, true);
+      await out.edit("web_x@r", "trip-1", "7", text);
+    }
+    for (const shown of [...sent, ...edited]) assert.ok(!D.test(shown) && shown.includes(HIDE), shown);
+    assert.equal(sent.length, texts.length);
+    assert.equal(edited.length, texts.length);
+  });
+});

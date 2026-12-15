@@ -224,6 +224,16 @@ describe("the web room as an outbox channel (S2)", { skip }, () => {
     for (const [i, text] of shapes903.entries()) assert.deepEqual(await t.send(trip, text, `row-903-${i}`), { ok: true });
     assert.equal(fakeRoom.sent.length, shapes903.length);
     for (const s of fakeRoom.sent) assert.equal(/48\.123|7\.456|48\.12345|7\.45678|x\.test|openstreetmap|bing\.com/.test(s.text), false, s.text);
+    // PR #905 review F1, F2: an apostrophe or a raw space before the coordinates, and a malformed escape elsewhere in the link.
+    fakeRoom.sent = [];
+    const review905 = [
+      "Gate https://www.openstreetmap.org/search?query=L'Auberge#map=17/48.0794/7.3585", "Gate https://www.bing.com/maps?q=Chez l'Ami&cp=48.0794~7.3585", "Gate https://www.bing.com/maps?q=Chez Ami&cp=48.0794~7.3585",
+      "Gate https://www.bing.com/maps?rtp=adr.Joe's~pos.48.0794_7.3585_X", "Gate https://www.bing.com/maps?cp=48.0794%7E7.3585&note=100%", "Gate https://www.openstreetmap.org/#map=17%2F48.0794%2F7.3585&x=%E3%8",
+      "Gate https://maps.google.com/?q=48.0794%2C7.3585&n=100%", "Gate https://www.bing.com/maps?cp=48.0794%7E7.3585&q=%ZZ",
+    ];
+    for (const [i, text] of review905.entries()) assert.deepEqual(await t.send(trip, text, `row-905-${i}`), { ok: true });
+    assert.equal(fakeRoom.sent.length, review905.length);
+    for (const s of fakeRoom.sent) assert.equal(/48\.0794|7\.3585/.test(s.text), false, s.text);
     fakeRoom.sent = [];
     const plain903 = "Fares 12.50; 13.75 | 9.90, build 1.234.567, https://www.openstreetmap.org/way/123456789";
     assert.deepEqual(await t.send(trip, plain903, "row-903-clean"), { ok: true });
