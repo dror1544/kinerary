@@ -84,6 +84,96 @@ describe("scrubLocation: what is replaced", () => {
   });
 });
 
+// #900 L1: a `lat=..&lon=..` URL is judged on its coordinates, not on what the text happens to put after the last one.
+const LEAK_URLS = [
+  "https://x.test/?lat=48.123&lon=7.456",
+  "https://x.test/?lon=7.456&lat=48.123",
+  "https://x.test/m?latitude=48.123&longitude=7.456",
+  "https://x.test/m?a=1&lat=-33.869&b=2&long=151.209",
+  "https://x.test/m#lat=48.123&lng=7.456",
+  "https://x.test/m?lat=48.123;lon=7.456",
+  "https://x.test/m?lat=48.123&lon=7.456&lat=10.000",
+];
+const NOT_URL_TAILS = [
+  "\uff09", "\u3002", "\u3001", "\uff0c", "\uff1b", "\uff1a", "\uff01", "\uff1f", "\u300d", "\u300f", "\u3011", "\u3009", "\u300b", "\u3015", "\uff3d", "\uff5d",
+  "*", "**", "_", "__", "~", "~~", "`", "|", "\\", "^", "\u2026", "\u2014", "\u200f", "\u200b", "\u05d5\u05d2\u05dd", "\u3067\u3059\u3002", "\u3068\u3001", "\u3002**", ")**", ")_", "\u300d\u3002",
+];
+const coordsOf = /48\.123|7\.456|33\.869|151\.209/;
+
+describe("scrubLocation: a coordinate URL followed by a character that is not part of a URL (#900 L1)", () => {
+  test("the four reported shapes, and the full-width, CJK, Markdown and Hebrew tails around every lat/lon shape, are hidden", () => {
+    for (const url of LEAK_URLS) {
+      for (const tail of NOT_URL_TAILS) {
+        const out = scrubLocation(`see ${url}${tail} ok`, HIDE);
+        assert.ok(!coordsOf.test(out.text), JSON.stringify([url, tail, out.text]));
+        assert.ok(out.text.includes(HIDE) && out.kinds.has("url"), JSON.stringify([url, tail, out.text]));
+        assert.equal(out.text, `see ${HIDE} ok`, "the whole token is replaced, the way a `?q=` URL with the same tail is");
+      }
+    }
+  });
+
+  test("in English, Hebrew, Japanese and Chinese sentences, with and without a space before the URL, and inside the marks people wrap a link in", () => {
+    const url = "https://x.test/?lat=48.123&lon=7.456";
+    const wraps: Array<[string, string]> = [
+      ["See ", "\uff09 for the way."], ["Open (", "\uff09"], ["", "\u3002"],
+      ["\u05d4\u05e0\u05d4 ", "\u05d5\u05d2\u05dd \u05d4\u05d1\u05d0."], ["\u05d4\u05de\u05e7\u05d5\u05dd: ", "\u3002"],
+      ["\u5730\u56f3\u306f", "\u3067\u3059\u3002\u6b21\u3078"], ["\u8a73\u7d30\u306f ", "\u3002"], ["\u5730\u5740\uff1a", "\uff0c\u8bf7\u67e5\u770b"], ["\u8bf7\u6253\u5f00 ", "\uff09\u3002"],
+      ["**", "**"], ["__", "__"], ["_", "_"], ["*", "*"], ["~~", "~~"], ["`", "`"], ["(", ")"], ["(", ")."], ["\u300c", "\u300d"], ["\u300e", "\u300f"], ["\u3010", "\u3011"], ["\u3008", "\u3009"], ["\u300a", "\u300b"], ["\uff08", "\uff09"], ["[map](", ")**"], ["> ", "\u3002"],
+    ];
+    for (const [before, after] of wraps) {
+      const out = scrubLocation(`${before}${url}${after}`, HIDE).text;
+      assert.ok(!coordsOf.test(out) && !out.includes("x.test"), JSON.stringify([before, after, out]));
+      assert.ok(out.startsWith(before) && out.includes(HIDE), JSON.stringify([before, after, out]));
+    }
+    assert.equal(scrub("\u5730\u56f3\u306f https://x.test/?lat=48.123&lon=7.456\u3002\u6b21\u306e\u884c"), `\u5730\u56f3\u306f ${HIDE}`, "what follows without a space is part of the token, as it is for a ?q= URL");
+  });
+
+  test("the character may sit in the middle of the query, or arrive percent-encoded", () => {
+    for (const url of ["https://x.test/?lat=48.123%EF%BC%89&lon=7.456", "https://x.test/?lat=48.123*&lon=7.456", "https://x.test/?lat=48.123&lon=7.456%EF%BC%89", "https://x.test/?lat=48.123&lon=7.456%E3%80%82", "https://x.test/?lat=48.123&lon=7.456%2A%2A", "https://x.test/?lat=48.123%E3%80%82&lon=7.456%E3%80%82"]) {
+      assert.equal(scrub(`a ${url} b`), `a ${HIDE} b`, url);
+    }
+  });
+
+  test("the same URL on every shape the scrubber handles is hidden with those tails (?q=, /@, ll=, query=, daddr=, !3d!4d, a place path)", () => {
+    const shapes = [
+      "https://www.google.com/maps?q=48.123,7.456", "https://www.google.com/maps/@48.123,7.456,17z", "https://maps.apple.com/?ll=48.123,7.456", "https://www.google.com/maps/search/?api=1&query=48.123,7.456",
+      "https://www.google.com/maps/dir/?api=1&daddr=48.123,7.456", "https://example.org/?q=48.123%2C7.456", "https://example.org/place/48.123,7.456/x", "https://www.google.com/maps/place/Colmar/data=!3d48.123!4d7.456",
+    ];
+    for (const url of shapes) for (const tail of NOT_URL_TAILS) assert.equal(scrub(`a ${url}${tail} b`), `a ${HIDE} b`, JSON.stringify([url, tail]));
+  });
+
+  test("a value that is not a coordinate, or is not a pair, is still left alone, with or without such a tail", () => {
+    for (const text of [
+      "https://x.test/?lat=48.07&lon=7.45\uff09", "https://x.test/?lat=48.123&z=3\uff09", "https://x.test/?lat=48.123\u3002", "https://x.test/?lon=7.456*", "https://x.test/?lat=48.123&lat=48.124\uff09",
+      "https://x.test/?lat=48.123.5&lon=7.456.7\uff09", "https://x.test/?lat=48.1234567890x&lon=7.456y\uff09", "https://x.test/?lat=1234.567&lon=7.456\uff09", "https://x.test/?lat=95.123&lon=190.456\uff09",
+      "https://x.test/?lat=48.123abc&lon=7.456abc", "https://x.test/?foo=48.123&bar=7.456\uff09", "https://x.test/a_b?z=3.5**", "\uff08https://example.org/a_b\uff09",
+    ]) assert.equal(scrub(text), text, text);
+  });
+
+  test("two lat= or lon= values: any in-range combination hides, whichever comes first", () => {
+    assert.equal(scrub("a https://x.test/?lat=95.123&lon=170.123&lat=10.000\uff09 b"), `a ${HIDE} b`);
+    assert.equal(scrub("a https://x.test/?lat=95.123x&lat=10.000&lon=170.123 b"), `a ${HIDE} b`);
+    assert.equal(scrub("a https://x.test/?lon=7.456&lon=190.123&lat=95.123\uff09 b"), `a ${HIDE} b`, "latitude 95 is a longitude when the other is within 90");
+  });
+
+  test("4,000 random tails: none leaves the coordinates of a lat/lon URL, unless it continues the last number (a letter, a digit, a point and a digit)", () => {
+    const pieces = [...NOT_URL_TAILS, " ", ")", ".", ",", "]", "x", "-", "/"];
+    let seed = 9001;
+    const next = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed; };
+    let hidden = 0;
+    for (let i = 0; i < 4000; i += 1) {
+      let tail = "";
+      for (let k = next() % 4; k > 0; k -= 1) tail += pieces[next() % pieces.length];
+      const url = LEAK_URLS[next() % LEAK_URLS.length]!;
+      const out = scrubLocation(`${url}${tail}`, HIDE).text;
+      if (/^[A-Za-z0-9]/.test(tail) || /^\.\d/.test(tail)) continue;
+      hidden += 1;
+      assert.ok(!coordsOf.test(out), JSON.stringify([url, tail, out]));
+    }
+    assert.ok(hidden > 3000, `the sample must hold tails (${hidden})`);
+  });
+});
+
 describe("scrubLocation: what is left alone", () => {
   test("prices, times, dates, versions, a pair with two decimals, a number with a longer integer part", () => {
     for (const text of [
@@ -149,6 +239,21 @@ describe("WebOutbound: the scrub sits in front of the site, on a send, an edit a
     await h.out.edit("web_x@r", "trip-1", "7", big);
     assert.ok(h.sent.length >= 1 && h.sent.every((t) => !t.includes("48.079")), "no overflow message carries the pair");
     assert.ok(!h.edited[1]!.includes("48.079"));
+  });
+
+  test("a lat/lon URL followed by a full-width mark, a CJK stop or a Markdown mark is scrubbed on a send and on an edit (#900 L1)", async () => {
+    const h = harness();
+    const url = "https://x.test/?lat=48.123&lon=7.456";
+    const texts = [`See ${url}）`, `詳細は ${url}。`, `**${url}**`, `_${url}_`, `「${url}」`, `הנה (${url}וגם)`];
+    for (const text of texts) {
+      assert.equal((await h.out.send("web_x@r", "trip-1", text)).ok, true);
+      await h.out.edit("web_x@r", "trip-1", "7", text);
+    }
+    assert.equal(h.sent.length, texts.length);
+    assert.equal(h.edited.length, texts.length);
+    for (const shown of [...h.sent, ...h.edited]) assert.ok(!/48\.123|7\.456|x\.test/.test(shown) && shown.includes(HIDE), shown);
+    assert.equal(h.logs.length, texts.length * 2, "one fixed-word line each");
+    for (const line of h.logs) for (const needle of ["48.123", "7.456", "x.test"]) assert.ok(!line.includes(needle), `the log carries ${needle}`);
   });
 
   test("a pair that the split would have cut in two is scrubbed before the cut", async () => {

@@ -6,7 +6,9 @@
  *   - a latitude/longitude pair, both numbers with at least three decimals and in range, in either order, separated by a comma
  *     and/or spaces (with an optional degree sign and hemisphere letter on each);
  *   - a URL that carries such a pair in its path or query (`?q=`, `/@lat,lng,17z`, `ll=`, `query=`, `daddr=`, `lat=&lon=`,
- *     `!3d!4d`), judged on its percent-decoded form and replaced WHOLE;
+ *     `!3d!4d`), judged on its percent-decoded form and replaced WHOLE. Whatever follows the last coordinate in the URL's token (a
+ *     full-width or CJK closing mark, a Markdown mark, the next word of unspaced text) is not read: it does not keep the URL from being
+ *     hidden (#900 L1);
  *   - a line that starts with `[location of`: the shape of the relay's own location line (poller.ts `locationLine`), which the model
  *     must not repeat, whatever its numbers.
  *
@@ -66,25 +68,48 @@ function decoded(url: string): string {
 }
 
 const THREE_D = /!3d(-?\d{1,3}\.\d{3,})!4d(-?\d{1,3}\.\d{3,})/iu;
-const COORD = /^-?\d{1,3}\.\d{3,}$/;
+const COORD = /-?\d{1,3}\.\d{3,}/y;
 const LAT_KEYS = new Set(["lat", "latitude"]);
 const LNG_KEYS = new Set(["lng", "lon", "long", "longitude"]);
 
-/** `lat=..&lon=..` (either order, anything between) read by splitting the query once: linear however long the URL is. */
+/**
+ * A query value that STARTS with a coordinate (`-?\d{1,3}\.\d{3,}`) and whose number then ends. What comes after is not the coordinate's
+ * business: a URL in a sentence is read to the next blank, so its last value carries whatever the sentence put next to it (`7.456）`,
+ * `7.456。`, `7.456**`, `7.456_`, `7.456です`), and a value that counted only when it was the whole of the text let every one of
+ * those through (#900 L1). The number is continued by a digit, an ASCII letter or a `.` and a digit (`48.123abc` and `48.123.5` are
+ * not coordinates); any other character ends it, however odd: when unsure, hide. One sticky match from the start and one look at the next
+ * character, so it is linear however long the value is.
+ */
+function coordinateAtStart(value: string): number | undefined {
+  COORD.lastIndex = 0;
+  const m = COORD.exec(value);
+  if (!m) return undefined;
+  const next = value.charAt(m[0].length);
+  if (/[0-9A-Za-z]/.test(next)) return undefined;
+  if (next === "." && /\d/.test(value.charAt(m[0].length + 1))) return undefined;
+  return Number(m[0]);
+}
+
+/**
+ * `lat=..&lon=..` (either order, anything between) read by splitting the query once: linear however long the URL is. A key may come more
+ * than once; the pair is judged on the value of each nearest the origin, so that an out-of-range `lat=` before an in-range one does not
+ * hide the second from the answer, and the answer does not depend on the order.
+ */
 function paramsCarryPair(text: string): boolean {
-  let lat: number | undefined;
-  let lng: number | undefined;
+  let lat = Infinity;
+  let lng = Infinity;
   for (const part of text.split(/[?&;#]/u)) {
     const eq = part.indexOf("=");
     if (eq <= 0) continue;
     const key = part.slice(0, eq).toLowerCase();
-    const value = part.slice(eq + 1);
-    if (!COORD.test(value)) continue;
-    if (lat === undefined && LAT_KEYS.has(key)) lat = Number(value);
-    else if (lng === undefined && LNG_KEYS.has(key)) lng = Number(value);
-    if (lat !== undefined && lng !== undefined) return inRange(lat, lng);
+    const isLat = LAT_KEYS.has(key);
+    if (!isLat && !LNG_KEYS.has(key)) continue;
+    const value = coordinateAtStart(part.slice(eq + 1));
+    if (value === undefined) continue;
+    if (isLat) lat = Math.min(lat, Math.abs(value));
+    else lng = Math.min(lng, Math.abs(value));
   }
-  return false;
+  return lat !== Infinity && lng !== Infinity && inRange(lat, lng);
 }
 
 function urlCarriesPair(url: string): boolean {

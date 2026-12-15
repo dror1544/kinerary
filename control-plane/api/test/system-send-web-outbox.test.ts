@@ -206,6 +206,14 @@ describe("the web room as an outbox channel (S2)", { skip }, () => {
     const t = createOutboxWebTransport({ db: pool, runtimeOrigin: "http://x", exchangeKey: "k", client: fakeRoom });
     assert.deepEqual(await t.send(trip, "Gate B12. 32.0114, 34.8867 is the airport", "row1"), { ok: true });
     assert.equal(/32\.0114/.test(fakeRoom.sent[0]!.text), false);
+    // #900 L1: a lat/lon link followed by a full-width mark, a CJK stop or a Markdown mark is a coordinate too.
+    fakeRoom.sent = [];
+    const link = "https://x.test/?lat=48.123&lon=7.456";
+    for (const [i, text] of [`Gate B12 ${link}）`, `詳細は ${link}。`, `**${link}**`, `_${link}_`].entries()) {
+      assert.deepEqual(await t.send(trip, text, `row-l1-${i}`), { ok: true });
+    }
+    assert.equal(fakeRoom.sent.length, 4);
+    for (const s of fakeRoom.sent) assert.equal(/48\.123|7\.456|x\.test/.test(s.text), false, s.text);
     fakeRoom.sent = [];
     assert.deepEqual(await t.send(trip, "word ".repeat(2000), "row2"), { ok: true });
     assert.ok(fakeRoom.sent.length >= 2);
