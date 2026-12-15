@@ -1,4 +1,39 @@
 /**
+ * The sender's trip username, as one fenced line on the text of an inbound message (the only field that reaches the model, #122).
+ *
+ * Why. The wire carries the sender's DISPLAY name (`user_name`) on every channel, never the participant username the site knows
+ * them by, and `add_moment` takes `author` = that username (a name that is not a participant is refused). Without it the companion
+ * guessed an author from a display name that the sender wrote themself. The line is put on a turn ONLY when the control plane's own
+ * record resolves the sender (resolveTripPerson / resolveWhatsAppPerson, or the trip site's authenticated username on the web
+ * room), never invented: an unresolved sender has no line.
+ *
+ * The username is the one thing it carries. No sender id, phone number, `wa_` alias or display name rides in it: a value that could
+ * not sit inside the brackets as written (a space, a bracket, a quote, a control character, over 64 characters) gives NO line,
+ * never a repaired one. Starts with `[sender's trip username:` - the companion's skills name that exact prefix, so the two change
+ * together (tests/trip-moments-skill.test.js).
+ */
+export function senderUsernameLine(username: string | null | undefined): string | null {
+  if (typeof username !== "string" || !USERNAME_IN_A_LINE.test(username)) return null;
+  return `[sender's trip username: ${username}]`;
+}
+/** The trip site's own rule for a username (server/server.js PARTICIPANT_NAME_PATTERN, and the /^[A-Za-z0-9._-]{1,64}$/ its routes accept), so a real one always fits. */
+const USERNAME_IN_A_LINE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/**
+ * Words a member typed that look like the line above, with the opening bracket turned into a parenthesis: so the one
+ * `[sender's trip username: ...]` line a companion can see is the relay's, and nobody can write a moment in someone else's name by
+ * typing it. Any opening bracket (Ps), full-width and CJK included, followed by optional space and `sender`. Everything else is left exactly as typed.
+ *
+ * ITS LIMIT, stated so nobody mistakes it for a wall: a zero-width character or a look-alike letter INSIDE the word "sender" slips past
+ * a pattern. That costs little: the companion is told to take the author only from the line the relay puts directly above the words
+ * (a forged one sits above nothing the relay wrote), and a sender the relay could not place can already say "I am Ben" when asked
+ * who they are. Never a reason to widen what this rewrites.
+ */
+export function neutraliseSenderLine(text: string): string {
+  return text.replace(/\p{Ps}(?=[\s\p{Cf}]*sender)/giu, "(");
+}
+
+/**
  * Letting the companion stay silent on a message that was not addressed to it.
  *
  * The per-person conversation window forwards a member's untagged messages to

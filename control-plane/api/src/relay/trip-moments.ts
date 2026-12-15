@@ -162,7 +162,11 @@ export interface SaveTap {
 const WHATSAPP_ALIAS_PREFIX = "wa_";
 
 /**
- * Trip photos and moments are Telegram's (the photos spec puts WhatsApp out of scope). Read the turn's OWN platform field, never
+ * The relay's own moment machinery - the burst of group photos, the moment turn, the Save button - is Telegram's (WhatsApp's photos are
+ * saved to the album by the paths below, and go no further). A moment someone ASKS the companion for is not this relay's: it is the
+ * companion's `add_moment`, channel-neutral (Telegram, WhatsApp, web chat), and the relay answers none of it (photo-requests.ts reads only requests to save photos); its author is
+ * the sender's username, from the line the gate puts on the turn (companion-gate.ts, `senderUsernameLine`).
+ * Read the turn's OWN platform field, never
  * `event.source.platform`: that one is stamped "telegram" on WhatsApp events (spec 625, AC-0). Anything that is not exactly
  * "telegram" - an unknown value included - is refused, and so is a turn whose chat or sender id is a WhatsApp alias.
  */
@@ -377,7 +381,8 @@ export class TripMoments implements MomentsPort {
   // ── The gate's questions ─────────────────────────────────────────────────────
 
   async unaddressed(turn: InboundTurn, route: RoutedCompanionRoute): Promise<{ reply?: string }> {
-    // Telegram only (#670). Refused exactly as an absent port is: no hold, no fetch, no save, no notice.
+    // Telegram, and WhatsApp groups when WhatsApp senders can be resolved (isWhatsAppGroupTurn, 2026-12-02); a web room and anything else is
+    // refused exactly as an absent port is: no hold, no fetch, no save, no notice.
     if (!isTelegramTurn(turn) && !(this.deps.resolveWhatsAppPerson && isWhatsAppGroupTurn(turn))) return {};
     if (turn.chatType === "dm") return {};
     const cfg = await this.config(route.tripId);
@@ -669,7 +674,8 @@ export class TripMoments implements MomentsPort {
     this.rememberSavedPhoto(job.chatId, job.messageId, job.tripId, photoId);
     const cfg = await this.config(job.tripId);
     // A burst is for a moment, and a moment needs its own switch.
-    // Moments (drafted from a burst of photos) are Telegram's: a WhatsApp photo is saved to the album and goes no further.
+    // The BURST (and so the moment turn) is Telegram's: a WhatsApp photo is saved to the album and starts none. A moment a person asks the
+    // companion for, on WhatsApp or anywhere, is its own `add_moment` and never passes here.
     if (job.platform === "whatsapp") return;
     if (!cfg?.moments || !job.profile || !job.group) return;
     this.bursts.add(job.chatId, job.tripId, job.profile, { photoId, senderId: job.sender, sentAtMs: job.sentAtMs });

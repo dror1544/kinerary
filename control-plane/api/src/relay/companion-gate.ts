@@ -49,7 +49,7 @@ import type { GroupJudge, JudgeOutcome } from "./group-judge.js";
 import { MEDIA_MAX_BYTES, type MediaKind } from "./media-store.js";
 import type { AttachmentRef, HeldAttachment, PendingAttachments } from "./pending-attachments.js";
 import { looksLikeAQuestion, type ChatType, type WireMessageEvent } from "./protocol.js";
-import { addressedMark, conversationMark, reactionAnswerMark, whatsappMark, windowAnswerMark } from "./stay-silent.js";
+import { addressedMark, conversationMark, neutraliseSenderLine, reactionAnswerMark, senderUsernameLine, whatsappMark, windowAnswerMark } from "./stay-silent.js";
 
 export type { AttachmentRef, HeldAttachment };
 
@@ -111,6 +111,13 @@ export interface InboundTurn {
    * row whose switch was on; a message with the switch OFF never reaches the gate at all (relay/web/poller.ts).
    */
   explicitAddress?: true;
+  /**
+   * Web room only: the trip site's own username for the member who wrote this row (`req.user.username` there, taken from the session
+   * and never from the request body). The web loop resolves nobody through `resolvePerson` (the site names its own members), so this is
+   * how the gate learns the username for the sender line. Never on the wire as a field, never logged. Telegram and WhatsApp leave it off:
+   * their senders are resolved from the control plane's person links.
+   */
+  participantUsername?: string;
 }
 
 /** A person the trip knows, by the control plane's own link record. */
@@ -535,9 +542,14 @@ async function eventTurn<Extra>(
   // their family calls them, and the alternative is a blank where a person
   // should be.
   let senderLinkRole: string | null = null;
+  // The sender's trip username, for the one line that tells the companion who wrote this (stay-silent.ts `senderUsernameLine`).
+  // From the control plane's own record, or (web room only) the trip site's authenticated username; never from anything the
+  // sender wrote, and never invented. Absent: the turn carries no line.
+  let senderUsername: string | null = null;
   if (senderId) {
     const person = await deps.resolvePerson(outcome.route.tripId, senderId);
     senderLinkRole = person?.role ?? null;
+    senderUsername = person?.username || turn.participantUsername || null;
     if (person?.displayName) {
       outcome.event.source.user_name = person.displayName;
       log(structuredLog("info", "trip_bot.sender_identified", { role: person.role }));
@@ -576,7 +588,16 @@ async function eventTurn<Extra>(
   // album id the relay holds for it (or the plain fact that there is none yet), instead of "which photo?". After the same checks as the
   // quote, for the same reason, and one photo per turn.
   const repliedPhoto = await repliedPhotoFor(turn, outcome.route.tripId, senderId, inGroup, deps);
-  const lead = [quote, repliedPhoto?.line].filter(Boolean).join("\n");
+  // Words a member typed that look like the sender line are defanged first (the quote and the exchanges are bracket-free already; the
+  // overheard block below is neutralised where it is built), so the one line the companion sees is the relay's own. Put innermost,
+  // right above the words, so it is the line about THIS message: a web room is one shared session, and an earlier turn's line is not this one's.
+  outcome.event.text = neutraliseSenderLine(outcome.event.text);
+  // The sender line is the LAST of the lines above the words, so "directly above the words" is literally true: the quote and the replied photo come first.
+  const senderLine = senderUsernameLine(senderUsername);
+  // A sender the record or the site DID name, whose username cannot ride in the line (it breaks the site's own username rule): no line,
+  // and this is where it shows. The role only: never the username, the name or an id.
+  if (senderUsername && !senderLine) log(structuredLog("warn", "trip_bot.sender_username_unusable", { role: senderLinkRole ?? "none" }));
+  const lead = [quote, repliedPhoto?.line, senderLine].filter(Boolean).join("\n");
   if (lead) outcome.event.text = `${lead}\n${outcome.event.text}`.trimEnd();
   // WhatsApp only (S3, spec Behaviour 8): a forwarded turn that the WhatsApp addressed mark below will not carry (a
   // private turn; a group turn let in by a window or the judge) says it is on WhatsApp and to answer in plain text.
@@ -642,7 +663,7 @@ async function eventTurn<Extra>(
   if (deps.groupContext && outcome.event.source.chat_type !== "dm") {
     const overheard = deps.groupContext.take(chatId);
     if (overheard.length) {
-      const lines = overheard.map((m) => `${m.sender}: ${m.text}`).join("\n");
+      const lines = overheard.map((m) => neutraliseSenderLine(`${m.sender}: ${m.text}`)).join("\n");
       outcome.event.text =
         `[overheard in the group since you last spoke — background only, not addressed to you]\n` +
         `${lines}\n[end of overheard]\n\n${outcome.event.text}`;

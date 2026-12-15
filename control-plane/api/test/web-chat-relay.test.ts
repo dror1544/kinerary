@@ -173,14 +173,16 @@ describe("the relay's web loop and web transport", { skip: SKIP }, () => {
     assert.equal(source.chat_id, s.chatId);
     assert.equal(source.profile, s.profile, "the profile is the binding row's");
     assert.equal(source.user_id, s.senderOf("maya"));
-    assert.ok(!JSON.stringify(event).includes('"maya"'), "the username is never on the wire");
+    assert.ok(!JSON.stringify(event).includes('"maya"'), "the username is no wire field: it is not a value of any key");
+    assert.ok(!JSON.stringify(event.source).includes("maya"), "nor anywhere in the source block");
     assert.equal(source.user_name, "Maya Cohen");
     assert.equal(event.message_id, String(row.seq));
     // it went through the gate: the addressed mark leads, the member's words follow, and the room's wording is the web's
     const text = String(event.text);
     assert.ok(text.startsWith("[addressed to you directly"), text);
     assert.match(text, /website's chat room/);
-    assert.ok(text.endsWith("where is the hotel?"));
+    assert.ok(text.endsWith("[sender's trip username: maya]\nwhere is the hotel?"), "the site's username rides as the one sender line above the words, so the companion can name the author of a moment");
+    assert.equal(text.match(/\[sender's trip username:/g)?.length, 1);
     await wait(50);
     assert.deepEqual(other.inbound, [], "another gateway sees nothing");
     assert.equal(s.telegram.calls.length, 0, "no Telegram call");

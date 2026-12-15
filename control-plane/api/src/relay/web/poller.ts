@@ -37,7 +37,8 @@
  * organizer-only actions. `thread_id` is the constant "room": Hermes then keys the session by the room and not by the sender, so
  * every member shares ONE session, with each message prefixed by its sender's name (spike lever 1). `user_id` is an opaque id
  * derived from the trip and the member's username under the room key; `user_name` is the site's display name. A member's role is
- * not put on the wire.
+ * not put on the wire. The member's username is no wire field either; it reaches the companion only as the gate's
+ * `[sender's trip username: ...]` line on the text (the companion needs it as `add_moment`'s `author`).
  *
  * ATTACHMENTS (S7). A row may carry files (id, name, type, size). Their BYTES are fetched in the gate, through the gateway's media route,
  * for a turn the gate FORWARDS and for no other row: an overheard row (toggle off) and a turn the gate refuses never fetch (AC-26). The
@@ -657,6 +658,9 @@ class TripLoop {
       attachment: null,
       repliedToAttachment: null,
       sentAtMs: row.createdAtMs,
+      // The site's own username for the author (taken from the session there): the gate puts it on the sender line, as text, so the
+      // companion can write a moment in this member's name. Not a wire field, and never logged.
+      participantUsername: row.author,
       // The member's own "Ask companion" switch: explicit addressing, like a name. A message with the switch off never claims it.
       ...(explicit ? { explicitAddress: true as const } : {}),
     };
