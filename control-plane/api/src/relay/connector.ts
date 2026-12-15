@@ -235,6 +235,12 @@ export interface ConnectorOptions {
    */
   resolveChatAlias?: (gatewayId: string, alias: string) => Promise<string | null>;
   /**
+   * A reminder aimed at a private chat that once belonged to this gateway's profile and now belongs to another trip's companion is
+   * refused CHAT_NOT_IN_SCOPE; with this set (and `relay.private_chat_reroute` allowing the chat's service) a system-started `send` goes to
+   * the profile's own trip chat instead (trip-chat-alias.ts). Absent: no reroute.
+   */
+  resolvePrivateReminder?: (gatewayId: string, chatId: string) => Promise<{ chatId: string; sourcePlatform: string } | null>;
+  /**
    * `relay.interviewer_profile`: the id the interviewer's gateway may
    * authenticate under, allowed on interview chats alongside the declared
    * `fallbackGatewayId`. Unset, interview chats belong to the fallback gateway
@@ -741,7 +747,28 @@ export class RelayConnector {
       const { reply_to: _dropped, ...rest } = action;
       action = { ...rest, chat_id: resolved };
     }
-    const scope = await this.checkScope(action, gatewayId);
+    let scope = await this.checkScope(action, gatewayId);
+    // A system-started reminder to a private chat this profile no longer owns: the trip's own chat gets it (never the private chat).
+    if (!scope.ok && scope.result.error === CHAT_NOT_IN_SCOPE && action.op === "send" && this.options.resolvePrivateReminder
+      && !this.inboundClock.recent(action.chat_id, this.systemSends.replyWindowMs)
+      && !this.inboundClock.answers(action.chat_id, action.reply_to)) {
+      let fallback: { chatId: string; sourcePlatform: string } | null = null;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        // Bounded like the alias lookup: a database that never answers is a refusal, not a hung gateway or a late send.
+        const timedOut = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new ScopeLookupTimeout()), this.options.scopeLookupTimeoutMs ?? SCOPE_LOOKUP_TIMEOUT_MS); });
+        fallback = (await Promise.race([Promise.resolve(this.options.resolvePrivateReminder(gatewayId, action.chat_id)), timedOut])) ?? null;
+      } catch (error) {
+        if (error instanceof ScopeLookupTimeout) return { success: false, error: SCOPE_CHECK_FAILED };
+        fallback = null;
+      } finally { clearTimeout(timer); }
+      if (fallback && this.systemSends.reroutesPrivate(fallback.sourcePlatform)) {
+        this.log(structuredLog("info", "relay.private_reminder_rerouted", { gateway_id: gatewayId, source_platform: fallback.sourcePlatform }));
+        const { reply_to: _dropped, ...rest } = action;
+        action = { ...rest, chat_id: fallback.chatId };
+        scope = await this.checkScope(action, gatewayId);
+      }
+    }
     if (!scope.ok) return scope.result;
     const route = scope.route;
     const telegram = this.options.telegram;

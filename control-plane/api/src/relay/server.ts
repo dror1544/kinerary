@@ -428,7 +428,7 @@ async function serveRuntime(path: string): Promise<Runtime> {
     tripApp,
     interviewerProfile: relay.interviewer_profile,
     multiplexGatewayId: relay.multiplex_gateway_id,
-    systemSends: systemSendPolicy(relay.system_sends, relay.reply_window_seconds),
+    systemSends: systemSendPolicy(relay.system_sends, relay.reply_window_seconds, relay.private_chat_reroute),
     approvals,
     ...(whatsapp ? { whatsapp } : {}),
     ...(tripPhotos ? { tripPhotos } : {}),

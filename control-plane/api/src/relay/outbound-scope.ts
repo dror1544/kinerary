@@ -16,7 +16,7 @@ import type pg from "pg";
 import { resolveChatRoute, type ChatRoute } from "../chat-router.js";
 import { featureEnabled } from "../feature-switches.js";
 import { whatsappAddressOf } from "./whatsapp/bindings.js";
-import { resolveTripChatAlias } from "./trip-chat-alias.js";
+import { resolvePrivateReminderFallback, resolveTripChatAlias } from "./trip-chat-alias.js";
 
 /** The refusal words. Neither is a timeout or retryable to the gateway's classifier (hermes-mirror.test.ts). */
 export const CHAT_NOT_IN_SCOPE = "CHAT_NOT_IN_SCOPE";
@@ -156,6 +156,7 @@ export function outboundScopeOptions(
   profileHasOpenBinding?: (profile: string) => Promise<boolean>;
   whatsappAddressOf?: (alias: string, tripId: string) => Promise<string | null>;
   resolveChatAlias?: (gatewayId: string, alias: string) => Promise<string | null>;
+  resolvePrivateReminder?: (gatewayId: string, chatId: string) => Promise<{ chatId: string; sourcePlatform: string } | null>;
 } {
   if (!db) return {};
   return {
@@ -168,6 +169,7 @@ export function outboundScopeOptions(
     },
     resolveRoute: (chatId: string) => resolveOutboundRoute(db, chatId, log),
     resolveChatAlias: (gatewayId: string, alias: string) => resolveTripChatAlias(db, gatewayId, alias),
+    resolvePrivateReminder: (gatewayId: string, chatId: string) => resolvePrivateReminderFallback(db, gatewayId, chatId),
     // The real address of a WhatsApp chat, read off its OPEN binding for each action and
     // asked only for a WhatsApp route (the connector's transport choice). Never logged.
     whatsappAddressOf: (alias: string, tripId: string) => whatsappAddressOf(db, alias, tripId),
