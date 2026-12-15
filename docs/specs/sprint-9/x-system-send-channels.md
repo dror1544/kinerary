@@ -82,6 +82,17 @@ A cron job made in a private chat names the trip's chat by word: `deliver` = `te
 - **The policy still applies:** WhatsApp is unreachable by a word and stays refused; the web room still needs the `web_chat` switch.
 - **Known limits:** who may ask is the companion's instruction (organizer, private chat), not something the relay can tell; a companion served through a declared multiplex gateway never resolves the word (it fails closed).
 
+## S3c: a reminder from an older trip, aimed at a private chat that moved on (PR #901)
+
+A private chat belongs to one trip at a time (the newest). When the organizer switched to a newer trip, a reminder an older trip's companion had scheduled there was refused `CHAT_NOT_IN_SCOPE` (the Alsace case, owner 2026-12-15: "aligned with others, but add ability to disable it on WhatsApp"). The relay now sends it to that older trip's **own** chat instead (`resolvePrivateReminderFallback` in `relay/trip-chat-alias.ts`, called from `performAction`): the trip's Telegram group, else its web room. WhatsApp is never a destination.
+
+- **When it applies, all of:** a system-started `send` (no person wrote in that chat within the reply window, no `reply_to` answer); this profile's binding on the chat was closed by an organizer **switch** (`organizer_switch`); the chat is open for another trip; this profile has no open binding on it; the group or room belongs to the **same trip** as the switched-away binding.
+- **When it does not:** an unlink, a removal, a membership end, a destroyed trip or an operator clear (the person said no, so their text does not go to a group); a chat the profile never owned; a profile serving two live trips (a guess, so none); no group or room of its own; `edit`, `typing` and chat-info (only a `send` is rerouted).
+- **What still holds:** the destination goes through the scope check again with the authenticated gateway id, the `web_chat` switch and the system-send policy of its own service. `reply_to` is dropped. The lookup is bounded by the scope timeout (`SCOPE_CHECK_FAILED`, nothing sent).
+- **The switch:** `relay.private_chat_reroute: {telegram, whatsapp}` in the relay profile, keyed by the service of the chat the reminder was aimed at. Absent: both on. A block names what is on and the rest is off; a value that is not a block turns both off. `whatsapp: false` disables it for WhatsApp private chats.
+- **Boundary review (2026-12-15):** found a cross-trip destination on a shared profile, a reroute after an unlink or removal, an unbounded lookup, and a non-block setting reading as on. All four fixed before merge.
+- **Known limits:** the "system-started" test uses the in-memory inbound clock, so a reply still in flight across a relay restart and a binding switch could look system-started; a successful reroute still logs the original refusal at warn level.
+
 ## Implementation plan — after S1 (PR #874)
 
 Order matters: each slice ships behind the policy, so nothing here changes what a deployment does until its profile says so (the default stays Telegram and web on, WhatsApp off). Every slice is its own branch and PR, test first, boundary review (the relay's outbound path, the outbox and the site routes are boundary paths), a regression plan where it adds a migration or changes relay behaviour, and no deploy without the owner's approval.
