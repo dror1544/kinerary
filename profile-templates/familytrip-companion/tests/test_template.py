@@ -325,7 +325,12 @@ class Tests(unittest.TestCase):
   self.assertIn('`author`',sec)
   self.assertIn('from the line on the message they asked in',sec)
   self.assertIn('Never take the author from the display name you see',sec)
-  self.assertIn('ask "who are you?" and offer the participant names from `get_config`',sec)
+  self.assertIn('do not write the moment as anyone, and do not accept a name they type',sec)
+  self.assertIn('they need to be linked with the trip first',sec)
+  self.assertNotIn('who are you',sec)
+  self.assertIn('A later "yes" does not change the author',sec)
+  self.assertIn('ask the asker to confirm',sec)
+  self.assertIn('never promise to attach a photo you cannot name',sec)
   self.assertIn('Never write a moment for someone the sender is not',sec)
   # The rules that were there before are intact.
   for kept in ('**Read the mode** with `get_photo_settings`','**Nothing worth a moment, nothing posted.**','**Quote only what the turn carries**','**Children read the site.**','**A joke or story with no photo** becomes a moment only when someone asks'):

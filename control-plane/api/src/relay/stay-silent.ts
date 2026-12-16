@@ -16,21 +16,49 @@ export function senderUsernameLine(username: string | null | undefined): string 
   if (typeof username !== "string" || !USERNAME_IN_A_LINE.test(username)) return null;
   return `[sender's trip username: ${username}]`;
 }
-/** The trip site's own rule for a username (server/server.js PARTICIPANT_NAME_PATTERN, and the /^[A-Za-z0-9._-]{1,64}$/ its routes accept), so a real one always fits. */
-const USERNAME_IN_A_LINE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/**
+ * What a username may be inside the line: the broadest rule the trip site itself accepts (server/server.js: participants are made
+ * with /^[a-z0-9_-]+$/, and the sender routes take /^[A-Za-z0-9._-]{1,64}$/, a leading `.`, `_` or `-` included), so a real one
+ * always fits. Nothing else: no space, bracket, quote or control character.
+ */
+const USERNAME_IN_A_LINE = /^[A-Za-z0-9._-]{1,64}$/;
 
 /**
- * Words a member typed that look like the line above, with the opening bracket turned into a parenthesis: so the one
- * `[sender's trip username: ...]` line a companion can see is the relay's, and nobody can write a moment in someone else's name by
- * typing it. Any opening bracket (Ps), full-width and CJK included, followed by optional space and `sender`. Everything else is left exactly as typed.
- *
- * ITS LIMIT, stated so nobody mistakes it for a wall: a zero-width character or a look-alike letter INSIDE the word "sender" slips past
- * a pattern. That costs little: the companion is told to take the author only from the line the relay puts directly above the words
- * (a forged one sits above nothing the relay wrote), and a sender the relay could not place can already say "I am Ben" when asked
- * who they are. Never a reason to widen what this rewrites.
+ * AUTHORITY IS POSITIONAL. The one sender line a companion may trust is the first line of the member's block: nothing a member typed
+ * precedes it, because every line of member-typed text that STARTS with an opening bracket or angle is turned into a parenthesis here,
+ * whatever word follows (so there is no wording to get around: `[sender's ...]`, `<sender's ...>`, `[trip username of the sender: x]`,
+ * a Cyrillic look-alike letter, a zero-width character inside a word all end up as "(" text, never as a line). Leading blanks, format
+ * and combining characters are looked through, and the first real character is compared after Unicode NFKC folding, so full-width
+ * `［` `＜` and the CJK brackets count. Only the opening character changes; the rest of the line is left exactly as typed.
+ * Line breaks are \n, \r, \v, \f, NEL, LS and PS.
+ */
+export function defuseMemberLines(text: string): string {
+  return text.split(/(\r\n|[\n\r\v\f\u0085\u2028\u2029])/).map((part, index) => (index % 2 === 1 ? part : defuseLineStart(part))).join("");
+}
+const IGNORABLE_BEFORE_A_LINE = /^[\p{Z}\p{C}\p{M}]$/u;
+const OPENING_CHARACTER = /^[\p{Ps}<\u2039\u00ab\u2329\u3008\u300a]/u;
+function defuseLineStart(line: string): string {
+  let at = 0;
+  for (const ch of line) {
+    if (IGNORABLE_BEFORE_A_LINE.test(ch)) { at += ch.length; continue; }
+    return OPENING_CHARACTER.test(ch.normalize("NFKC")) ? `${line.slice(0, at)}(${line.slice(at + ch.length)}` : line;
+  }
+  return line;
+}
+
+/**
+ * The older, wording-based guard, kept as a second fence for a look-alike in the MIDDLE of a line (where it is no line at all, but a
+ * reader might still take it for one): an opening bracket followed by optional space and `sender` becomes "(". The positional rule above
+ * is what carries authority; this one is not a wall (a zero-width character or a look-alike letter inside "sender" slips past it) and
+ * must not be widened.
  */
 export function neutraliseSenderLine(text: string): string {
   return text.replace(/\p{Ps}(?=[\s\p{Cf}]*sender)/giu, "(");
+}
+
+/** Everything a member typed, before it is put under the relay's own lines: positional first, then the wording guard. */
+export function defuseMemberText(text: string): string {
+  return neutraliseSenderLine(defuseMemberLines(text));
 }
 
 /**
