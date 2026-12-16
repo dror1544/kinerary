@@ -170,6 +170,34 @@ describe('the features node (shared/config-visibility.js)', () => {
     }
   });
 
+  // single-message-identity PR 1 (owner decisions 2026-12-16): the name is registered, nothing reads it yet. Off unless the literal true;
+  // withheld from members; the Telegram-last-seen half has its own switch.
+  test('single_identity and single_identity_telegram_seen are registered, NOT member-visible, off by default, and never served in /api/config', () => {
+    for (const [name, surfaces] of [['single_identity', ['control_plane', 'relay', 'site']], ['single_identity_telegram_seen', ['control_plane', 'relay']]]) {
+      const entry = FEATURE_SWITCHES.find((s) => s.name === name);
+      assert.ok(entry, `${name} must be in shared/feature-switches.js`);
+      assert.equal(entry.memberVisible, false);
+      assert.deepEqual([...entry.surfaces].sort(), surfaces.sort());
+      assert.ok(entry.summary.length > 10 && !entry.summary.includes('\n'));
+      for (const value of [true, false, 'true', 1]) {
+        assert.ok(!('features' in publicConfig(withFeatures({ [name]: value }))), `${name} ${JSON.stringify(value)}`);
+      }
+      // Off by default: no block, an empty block and a block that never names it all answer off; so does every value but the literal true.
+      assert.equal(makeFeatureOn(undefined, { warn() {} })(name), false, `${name}: no features block`);
+      assert.equal(makeFeatureOn({}, { warn() {} })(name), false, `${name}: empty block`);
+      assert.equal(makeFeatureOn({ delivery_probe: true }, { warn() {} })(name), false, `${name}: block that does not name it`);
+      for (const bad of [false, 'true', 1, null, 'yes', {}, []]) {
+        assert.equal(makeFeatureOn({ [name]: bad }, { warn() {} })(name), false, `${name} ${JSON.stringify(bad)}`);
+      }
+      assert.equal(makeFeatureOn({ [name]: true }, { warn() {} })(name), true, `${name}: the literal true is the only on`);
+    }
+    // A near-miss name is off and loud, never on.
+    const log = [];
+    const on = makeFeatureOn({ single_identity: true }, { warn: (m) => log.push(m) });
+    assert.equal(on('single_identities'), false);
+    assert.equal(log.length, 1);
+  });
+
   test('absent, empty and all-off blocks serve no features key at all', () => {
     for (const features of [undefined, {}]) {
       const served = publicConfig(withFeatures(features));

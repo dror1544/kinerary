@@ -60,6 +60,8 @@ REGISTERED_SWITCHES: tuple[str, ...] = (
     "whatsapp_identity_link",
     "whatsapp_identity_prompt",
     "chat_interactive_map",
+    "single_identity",
+    "single_identity_telegram_seen",
 )
 
 # The subset of REGISTERED_SWITCHES whose registry entry says `memberVisible: true`:
