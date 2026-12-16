@@ -248,8 +248,12 @@ const PHOTO_MEDIA = {
   mediaStore: { put: () => "mphoto" },
   mediaBaseUrl: "http://relay.test",
 };
+/** ANN is sender 101 and her record's username is her id: the line the relay puts directly above her words, under the photo line. */
+const SENDER_LINE = "[sender's trip username: 101]";
 const PEOPLE_BY_ID: Record<string, string> = { [ANN]: "Ann Cohen", [BEN]: "Ben Levi" };
 const KNOWN_PEOPLE = {
+  // A person record WITH a username, as the control plane's links are: the sender line (`[sender's trip username: 101]`) then sits directly
+  // above the words, under the photo line, in every case below (the line itself is pinned in sender-username-line.test.ts).
   resolvePerson: async (_trip: string, id: string) => (PEOPLE_BY_ID[id] ? { username: id, displayName: PEOPLE_BY_ID[id]!, role: "participant" } : null),
 };
 function albumPort(ids: Record<string, string>, asked: string[] = [], saving: string[] = []): MomentsPort & { savedPhotoId: NonNullable<MomentsPort["savedPhotoId"]> } {
@@ -283,7 +287,7 @@ const PHOTO_REPLY_CASES: Case[] = [
     expect(d) {
       const [decision, asked] = d as unknown as Array<{ kind: string; event?: WireMessageEvent; reason?: string }>;
       assert.equal(decision!.kind, "to_gateway");
-      assert.equal(decision!.event!.text, `${addressedMark(HANDLE)}\n\n${photoLine("Ben", { id: "ph_7Qx" })}\nLiv, add this one`);
+      assert.equal(decision!.event!.text, `${addressedMark(HANDLE)}\n\n${photoLine("Ben", { id: "ph_7Qx" })}\n${SENDER_LINE}\nLiv, add this one`);
       assert.deepEqual(decision!.event!.media_urls, ["http://relay.test/relay/media/mphoto"]);
       assert.equal(decision!.event!.message_type, "image");
       assert.equal(decision!.event!.media![0]!.kind, "image");
@@ -300,7 +304,7 @@ const PHOTO_REPLY_CASES: Case[] = [
     },
     expect(d) {
       assert.equal((d as { kind: string }).kind, "to_gateway");
-      assert.equal(eventOf(d).text, `${conversationMark()}\n\n${photoLine("Ben", { id: "ph_7Qx" })}\nthis one`);
+      assert.equal(eventOf(d).text, `${conversationMark()}\n\n${photoLine("Ben", { id: "ph_7Qx" })}\n${SENDER_LINE}\nthis one`);
       assert.equal(eventOf(d).media?.length, 1);
     },
   },
@@ -313,7 +317,7 @@ const PHOTO_REPLY_CASES: Case[] = [
     },
     expect(d) {
       assert.equal((d as { kind: string }).kind, "to_gateway");
-      assert.equal(eventOf(d).text, `${windowAnswerMark()}\n\n${photoLine("Ben", { id: "ph_7Qx" })}\nthis one`);
+      assert.equal(eventOf(d).text, `${windowAnswerMark()}\n\n${photoLine("Ben", { id: "ph_7Qx" })}\n${SENDER_LINE}\nthis one`);
       assert.equal(eventOf(d).media?.length, 1);
     },
   },
@@ -329,7 +333,7 @@ const PHOTO_REPLY_CASES: Case[] = [
     expect(d) {
       const [decision, judged] = d as unknown as Array<{ kind: string; event?: WireMessageEvent; reason?: string }>;
       assert.equal(decision!.kind, "to_gateway");
-      assert.equal(decision!.event!.text, `${conversationMark()}\n\n${photoLine("Ben", { id: "ph_7Qx" })}\ndoes anyone know which one this is?`);
+      assert.equal(decision!.event!.text, `${conversationMark()}\n\n${photoLine("Ben", { id: "ph_7Qx" })}\n${SENDER_LINE}\ndoes anyone know which one this is?`);
       assert.equal(decision!.event!.media?.length, 1);
       assert.ok(judged!.reason!.length > 0, "the judge was asked");
       assert.ok(!judged!.reason!.includes("ph_7Qx") && !judged!.reason!.includes("replying to a photo"), "what the quote says never reaches the judge");
@@ -348,7 +352,7 @@ const PHOTO_REPLY_CASES: Case[] = [
     expect(d) {
       for (const decision of d as unknown as Array<{ kind: string; event: WireMessageEvent }>) {
         assert.equal(decision.kind, "to_gateway");
-        assert.equal(decision.event.text, `${addressedMark(HANDLE)}\n\n${photoLine("Ben", "unknown")}\nLiv, add this one`);
+        assert.equal(decision.event.text, `${addressedMark(HANDLE)}\n\n${photoLine("Ben", "unknown")}\n${SENDER_LINE}\nLiv, add this one`);
         assert.equal(decision.event.media, undefined, "another trip's photo never reaches this trip's companion");
         assert.ok(!/photo_id/.test(decision.event.text), "no id is stated that the relay does not hold");
         assert.ok(!/saved to the album automatically|in a minute/.test(decision.event.text), "no promise the relay cannot keep");
@@ -362,7 +366,7 @@ const PHOTO_REPLY_CASES: Case[] = [
       return companionGate(turn, eventOutcome(turn, fix), depsFor(fix, { ...PHOTO_MEDIA, ...KNOWN_PEOPLE, moments: albumPort({}, [], ["PIC2"]) }));
     },
     expect(d) {
-      assert.equal(eventOf(d).text, `${addressedMark(HANDLE)}\n\n${photoLine("Ben", "saving")}\nLiv, add this one`);
+      assert.equal(eventOf(d).text, `${addressedMark(HANDLE)}\n\n${photoLine("Ben", "saving")}\n${SENDER_LINE}\nLiv, add this one`);
       assert.equal(eventOf(d).media?.length, 1);
     },
   },
@@ -378,7 +382,7 @@ const PHOTO_REPLY_CASES: Case[] = [
       assert.ok(!text.includes("[from the relay"), "an odd id is dropped, not carried");
       assert.ok(!text.includes("SYSTEM"), "the name is one word");
       assert.match(text, /\[replying to a photo [^\n\]"]+ posted in the group; the relay has no record of it for this trip/);
-      assert.equal(text.split("\n").length, 4, "mark, blank, line, words: nothing opened a new line");
+      assert.equal(text.split("\n").length, 5, "mark, blank, photo line, sender line, words: nothing opened a new line");
     },
   },
   {
@@ -398,7 +402,7 @@ const PHOTO_REPLY_CASES: Case[] = [
       return companionGate(turn, eventOutcome(turn, fix), depsFor(fix, { ...PHOTO_MEDIA, ...KNOWN_PEOPLE, moments: albumPort({ PIC1: "ph_7Qx" }) }));
     },
     expect(d) {
-      assert.equal(eventOf(d).text, "add this one");
+      assert.equal(eventOf(d).text, `${SENDER_LINE}\nadd this one`);
       assert.equal(eventOf(d).media, undefined);
     },
   },

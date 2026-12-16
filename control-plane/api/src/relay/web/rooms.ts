@@ -56,7 +56,7 @@ export interface RoomLocation { lat: number; lng: number; accuracyM: number; tak
 
 export interface RoomRow {
   seq: number;
-  /** The site's username for the author: never put on the wire. */
+  /** The site's username for the author: never a wire field. Its only way out is the gate's `[sender's trip username: ...]` line on the turn's text. */
   author: string;
   displayName: string | null;
   text: string;

@@ -1,3 +1,79 @@
+import { RELAY_LOCATION_LINE } from "./location.js";
+
+/**
+ * The sender's trip username, as one fenced line on the text of an inbound message (the only field that reaches the model, #122).
+ *
+ * Why. The wire carries the sender's DISPLAY name (`user_name`) on every channel, never the participant username the site knows
+ * them by, and `add_moment` takes `author` = that username (a name that is not a participant is refused). Without it the companion
+ * guessed an author from a display name that the sender wrote themself. The line is put on a turn ONLY when the control plane's own
+ * record resolves the sender (resolveTripPerson / resolveWhatsAppPerson, or the trip site's authenticated username on the web
+ * room), never invented: an unresolved sender has no line.
+ *
+ * The username is the one thing it carries. No sender id, phone number, `wa_` alias or display name rides in it: a value that could
+ * not sit inside the brackets as written (a space, a bracket, a quote, a control character, over 64 characters) gives NO line,
+ * never a repaired one. Starts with `[sender's trip username:` - the companion's skills name that exact prefix, so the two change
+ * together (tests/trip-moments-skill.test.js).
+ */
+export function senderUsernameLine(username: string | null | undefined): string | null {
+  if (typeof username !== "string" || !USERNAME_IN_A_LINE.test(username)) return null;
+  return `[sender's trip username: ${username}]`;
+}
+/**
+ * What a username may be inside the line: the broadest rule the trip site itself accepts (server/server.js: participants are made
+ * with /^[a-z0-9_-]+$/, and the sender routes take /^[A-Za-z0-9._-]{1,64}$/, a leading `.`, `_` or `-` included), so a real one
+ * always fits. Nothing else: no space, bracket, quote or control character.
+ */
+const USERNAME_IN_A_LINE = /^[A-Za-z0-9._-]{1,64}$/;
+
+/**
+ * AUTHORITY IS POSITIONAL. The one sender line a companion may trust is the first line of the member's block: nothing a member typed
+ * precedes it, because every line of member-typed text that STARTS with an opening bracket or angle is turned into a parenthesis here,
+ * whatever word follows: `[sender's ...]`, `<sender's ...>`, `[trip username of the sender: x]`, a Cyrillic look-alike letter or a
+ * zero-width character inside a word all end up as "(" text, never as a line, because the word is never read.
+ *
+ * What IS read is "where does the line start". Before the first real character the scan looks through everything that draws nothing:
+ * blanks (Z), controls and format characters (C), combining marks (M), every Default_Ignorable_Code_Point, and the blank-drawing letters
+ * and symbols that none of those classes holds - the Hangul fillers U+115F, U+1160, U+3164, U+FFA0 and the Braille blank U+2800 (all
+ * Lo/So). The first real character is compared after Unicode NFKC folding, so full-width `［` `＜` and the CJK brackets count.
+ *
+ * THE LIMIT, stated so it is not read as a wall: the rule is only as good as that list of what draws nothing. A character that draws
+ * nothing in some font and is in none of those classes would still let a bracket be a line start; the wording fence below catches only
+ * `[sender...` spelled in plain letters. Adding to the list is the fix, so the list is the thing to keep complete. A bracket that follows
+ * a VISIBLE character is no line start at all and is left alone. Only the opening character changes; the rest of the line is left exactly
+ * as typed. Line breaks are \n, \r, \v, \f, NEL, LS and PS. The relay's own shared-location line (location.ts) is relay text and is kept.
+ */
+export function defuseMemberLines(text: string): string {
+  return text.split(/(\r\n|[\n\r\v\f\u0085\u2028\u2029])/).map((part, index) => (index % 2 === 1 ? part : defuseLineStart(part))).join("");
+}
+const DRAWS_NOTHING = /^[\p{Z}\p{C}\p{M}\p{Default_Ignorable_Code_Point}\p{White_Space}\u2800\u115F\u1160\u3164\uFFA0]$/u;
+/** Draws nothing, also after NFKC folding (U+FFA0 folds to U+1160, other compatibility characters to a space). */
+const drawsNothing = (ch: string): boolean => DRAWS_NOTHING.test(ch) || [...ch.normalize("NFKC")].every((folded) => DRAWS_NOTHING.test(folded));
+const OPENING_CHARACTER = /^[\p{Ps}<\u2039\u00ab\u2329\u3008\u300a]/u;
+function defuseLineStart(line: string): string {
+  if (RELAY_LOCATION_LINE.test(line)) return line;
+  let at = 0;
+  for (const ch of line) {
+    if (drawsNothing(ch)) { at += ch.length; continue; }
+    return OPENING_CHARACTER.test(ch.normalize("NFKC")) ? `${line.slice(0, at)}(${line.slice(at + ch.length)}` : line;
+  }
+  return line;
+}
+
+/**
+ * The older, wording-based guard, kept as a second fence for a look-alike in the MIDDLE of a line (where it is no line at all, but a
+ * reader might still take it for one): an opening bracket followed by optional space and `sender` becomes "(". The positional rule above
+ * is what carries authority; this one is not a wall (a zero-width character or a look-alike letter inside "sender" slips past it) and
+ * must not be widened.
+ */
+export function neutraliseSenderLine(text: string): string {
+  return text.replace(/\p{Ps}(?=[\s\p{Cf}]*sender)/giu, "(");
+}
+
+/** Everything a member typed, before it is put under the relay's own lines: positional first, then the wording guard. */
+export function defuseMemberText(text: string): string {
+  return neutraliseSenderLine(defuseMemberLines(text));
+}
+
 /**
  * Letting the companion stay silent on a message that was not addressed to it.
  *

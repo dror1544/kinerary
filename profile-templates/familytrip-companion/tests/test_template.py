@@ -302,6 +302,39 @@ class Tests(unittest.TestCase):
    t=f.read_text(); self.assertNotIn('$PROFILE_SKILLS_DIR',t,str(f)); self.assertNotIn('/Users/',t,str(f))
   td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
   self.assertTrue(list(o.rglob('trip-kml-export/scripts/trip_kml_export.py')),'the rendered profile must still ship the export script')
+ def test_moments_work_on_every_channel_and_the_author_is_the_sender(self):
+  # The bug this covers: a companion told a WhatsApp user "moments are not available there, only in Telegram", because the carried
+  # skill said "Telegram only" - while add_moment is channel-neutral. And with no sender username on the turn it guessed the
+  # `author` from a display name. Pinned on the RENDERED bundle, the file a profile is actually given.
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  skill=(o/'skills/travel/familytrip-companion-operations/SKILL.md').read_text()
+  sec=skill.split('## Trip photos and moments',1)[1].split('\n## ',1)[0]
+  # The old refusal is gone, whole.
+  self.assertNotIn('**Telegram only.**',sec)
+  self.assertNotIn('WhatsApp is out of scope',sec)
+  self.assertNotIn('photos and moments are not available there',sec)
+  self.assertNotIn('applies only in a Telegram chat',sec)
+  # Moments are said to work on all three channels, under the one switch.
+  self.assertIn('works the same in a Telegram chat, a WhatsApp chat and the web chat room',sec)
+  self.assertIn('`trip_moments_capture`',sec)
+  # What stays Telegram's is the relay's own turn and Save button, not the request.
+  self.assertIn('only in a Telegram group does it hand you a `[trip-moment turn` and put a Save button on a draft',sec)
+  self.assertIn('wait for a typed yes',sec)
+  # The author: the username on the line, from THIS message; no line -> ask who they are, from the participant names; never someone else.
+  self.assertIn("[sender's trip username: <username>]",sec)
+  self.assertIn('`author`',sec)
+  self.assertIn('from the line on the message they asked in',sec)
+  self.assertIn('Never take the author from the display name you see',sec)
+  self.assertIn('do not write the moment as anyone, and do not accept a name they type',sec)
+  self.assertIn('they need to be linked with the trip first',sec)
+  self.assertNotIn('who are you',sec)
+  self.assertIn('A later "yes" does not change the author',sec)
+  self.assertIn('ask the asker to confirm',sec)
+  self.assertIn('never promise to attach a photo you cannot name',sec)
+  self.assertIn('Never write a moment for someone the sender is not',sec)
+  # The rules that were there before are intact.
+  for kept in ('**Read the mode** with `get_photo_settings`','**Nothing worth a moment, nothing posted.**','**Quote only what the turn carries**','**Children read the site.**','**A joke or story with no photo** becomes a moment only when someone asks'):
+   self.assertIn(kept,sec)
 
 # ── #240: no example person, and no example need, reaches a companion ─────────
 # SOUL.md.tpl said, as its worked example of a group-visible need, "the ramen

@@ -281,7 +281,7 @@ export async function resolveTripPerson(
   db: Queryable,
   tripId: string,
   telegramUserId: string,
-): Promise<{ username: string; displayName: string | null; role: string } | null> {
+): Promise<{ username: string; displayName: string | null; role: string; unlinked?: true } | null> {
   if (!tripId || !telegramUserId) return null;
   // A WhatsApp sender's role is DERIVED from the account's membership (resolveWhatsAppPerson, chat-binding-codes.ts) and
   // never read from the stored column: this Telegram lookup must not answer for one.
@@ -291,6 +291,7 @@ export async function resolveTripPerson(
     participant_username: string;
     display_name: string | null;
     role: string;
+    unlinked: boolean;
   }>(
     `SELECT p.participant_username, p.display_name,
             CASE WHEN p.role = 'organizer' AND $3::text IS NOT NULL
@@ -298,7 +299,17 @@ export async function resolveTripPerson(
                                    WHERE r.trip_id = p.trip_id AND r.telegram_subject_digest = $3 AND r.revoked_at IS NOT NULL)
                       AND NOT EXISTS (SELECT 1 FROM control_plane.telegram_organizer_trip_links l
                                        WHERE l.trip_id = p.trip_id AND l.telegram_subject_digest = $3 AND l.revoked_at IS NULL)
-                 THEN 'participant' ELSE p.role END AS role
+                 THEN 'participant' ELSE p.role END AS role,
+            -- The link no longer stands: an unlink or the end of a membership demoted it (it carries the marker), or the override above
+            -- read it as demoted. Read through to_jsonb so a database from before the marker column (20261023120000) still answers.
+            -- Only a row that is STILL demoted: a re-provision upsert sets the role back to 'organizer' and leaves the marker, so a marker on an
+            -- organizer row is stale (migration 20261023120000) and says nothing about it.
+            ((p.role = 'participant' AND to_jsonb(p) ->> 'demoted_from_role' IS NOT NULL)
+             OR (p.role = 'organizer' AND $3::text IS NOT NULL
+                 AND EXISTS (SELECT 1 FROM control_plane.telegram_organizer_trip_links r
+                              WHERE r.trip_id = p.trip_id AND r.telegram_subject_digest = $3 AND r.revoked_at IS NOT NULL)
+                 AND NOT EXISTS (SELECT 1 FROM control_plane.telegram_organizer_trip_links l
+                                  WHERE l.trip_id = p.trip_id AND l.telegram_subject_digest = $3 AND l.revoked_at IS NULL))) AS unlinked
        FROM control_plane.trip_person_links p
       WHERE p.trip_id = $1 AND p.telegram_user_id = $2
       LIMIT 1`,
@@ -320,11 +331,12 @@ export async function resolveTripPerson(
         username: row?.participant_username ?? "",
         displayName: row?.display_name ?? secondary.displayName,
         role: SECONDARY_ORGANIZER_ROLE,
+        ...(row?.unlinked ? { unlinked: true as const } : {}),
       };
     }
   }
   return row
-    ? { username: row.participant_username, displayName: row.display_name, role: row.role }
+    ? { username: row.participant_username, displayName: row.display_name, role: row.role, ...(row.unlinked ? { unlinked: true as const } : {}) }
     : null;
 }
 
