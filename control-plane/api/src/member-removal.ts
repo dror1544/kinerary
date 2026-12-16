@@ -86,6 +86,20 @@ export async function removeMember(
                   SELECT runtime_username FROM control_plane.web_password_credentials WHERE trip_id = $1 AND user_id = $2)`,
         [input.tripId, input.targetUserId],
       );
+      // The WhatsApp links made from the group (`group_membership`, `organizer_confirmed`: no account) name the same traveller, and
+      // `closeEndedMembershipBindings` below ends only the links that name this ACCOUNT. Without this, a removed member's WhatsApp number
+      // still resolves to their username and the companion would write moments in their name. Same trip, same traveller (the
+      // runtime username of the invite or the trip password this account used), read BEFORE those are revoked below; deleted, as
+      // every other link of a removed member is.
+      await client.query(
+        `DELETE FROM control_plane.trip_person_links
+          WHERE trip_id = $1 AND platform = 'whatsapp' AND (account_user_id IS NULL OR account_user_id = $2)
+            AND participant_username IN (
+                  SELECT runtime_username FROM control_plane.site_invites WHERE trip_id = $1 AND redeemed_by = $2 AND state = 'redeemed'
+                  UNION
+                  SELECT runtime_username FROM control_plane.web_password_credentials WHERE trip_id = $1 AND user_id = $2)`,
+        [input.tripId, input.targetUserId],
+      );
       await client.query("RELEASE SAVEPOINT self_made_links");
     } catch (error) {
       if ((error as { code?: string } | null)?.code !== "42703") throw error; // undefined_column: the old schema

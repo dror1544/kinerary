@@ -17,6 +17,15 @@ export interface SharedLocation {
 
 const fixed = (n: number): string => n.toFixed(5);
 
+/**
+ * The shape `formatLocationText` produces, as one line: relay text, which the sender-line defusing (stay-silent.ts `defuseMemberLines`)
+ * keeps as it is. Matched whole - the fixed head, one line of label and coordinates, the fixed tail - so a typed line that only starts
+ * like it, or smuggles a second line after it, is not exempt and is defused like any other words. A forged one that DOES match exactly is
+ * still a line that says where the sender is, and carries no authority over who wrote a moment.
+ */
+export const RELAY_LOCATION_LINE =
+  /^\[Shared (?:a location|a live location \(its current position\)): [^\n\r]*\. This is where the sender is: use it for what they ask next, or suggest what is useful nearby\.\]$/;
+
 export function formatLocationText(location: SharedLocation): string {
   const label = [location.name, location.address].filter((part): part is string => Boolean(part && part.trim())).join(", ");
   const where = `${fixed(location.latitude)}, ${fixed(location.longitude)}`;

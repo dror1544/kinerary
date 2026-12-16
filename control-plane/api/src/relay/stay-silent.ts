@@ -1,3 +1,5 @@
+import { RELAY_LOCATION_LINE } from "./location.js";
+
 /**
  * The sender's trip username, as one fenced line on the text of an inbound message (the only field that reaches the model, #122).
  *
@@ -26,21 +28,32 @@ const USERNAME_IN_A_LINE = /^[A-Za-z0-9._-]{1,64}$/;
 /**
  * AUTHORITY IS POSITIONAL. The one sender line a companion may trust is the first line of the member's block: nothing a member typed
  * precedes it, because every line of member-typed text that STARTS with an opening bracket or angle is turned into a parenthesis here,
- * whatever word follows (so there is no wording to get around: `[sender's ...]`, `<sender's ...>`, `[trip username of the sender: x]`,
- * a Cyrillic look-alike letter, a zero-width character inside a word all end up as "(" text, never as a line). Leading blanks, format
- * and combining characters are looked through, and the first real character is compared after Unicode NFKC folding, so full-width
- * `［` `＜` and the CJK brackets count. Only the opening character changes; the rest of the line is left exactly as typed.
- * Line breaks are \n, \r, \v, \f, NEL, LS and PS.
+ * whatever word follows: `[sender's ...]`, `<sender's ...>`, `[trip username of the sender: x]`, a Cyrillic look-alike letter or a
+ * zero-width character inside a word all end up as "(" text, never as a line, because the word is never read.
+ *
+ * What IS read is "where does the line start". Before the first real character the scan looks through everything that draws nothing:
+ * blanks (Z), controls and format characters (C), combining marks (M), every Default_Ignorable_Code_Point, and the blank-drawing letters
+ * and symbols that none of those classes holds - the Hangul fillers U+115F, U+1160, U+3164, U+FFA0 and the Braille blank U+2800 (all
+ * Lo/So). The first real character is compared after Unicode NFKC folding, so full-width `［` `＜` and the CJK brackets count.
+ *
+ * THE LIMIT, stated so it is not read as a wall: the rule is only as good as that list of what draws nothing. A character that draws
+ * nothing in some font and is in none of those classes would still let a bracket be a line start; the wording fence below catches only
+ * `[sender...` spelled in plain letters. Adding to the list is the fix, so the list is the thing to keep complete. A bracket that follows
+ * a VISIBLE character is no line start at all and is left alone. Only the opening character changes; the rest of the line is left exactly
+ * as typed. Line breaks are \n, \r, \v, \f, NEL, LS and PS. The relay's own shared-location line (location.ts) is relay text and is kept.
  */
 export function defuseMemberLines(text: string): string {
   return text.split(/(\r\n|[\n\r\v\f\u0085\u2028\u2029])/).map((part, index) => (index % 2 === 1 ? part : defuseLineStart(part))).join("");
 }
-const IGNORABLE_BEFORE_A_LINE = /^[\p{Z}\p{C}\p{M}]$/u;
+const DRAWS_NOTHING = /^[\p{Z}\p{C}\p{M}\p{Default_Ignorable_Code_Point}\p{White_Space}\u2800\u115F\u1160\u3164\uFFA0]$/u;
+/** Draws nothing, also after NFKC folding (U+FFA0 folds to U+1160, other compatibility characters to a space). */
+const drawsNothing = (ch: string): boolean => DRAWS_NOTHING.test(ch) || [...ch.normalize("NFKC")].every((folded) => DRAWS_NOTHING.test(folded));
 const OPENING_CHARACTER = /^[\p{Ps}<\u2039\u00ab\u2329\u3008\u300a]/u;
 function defuseLineStart(line: string): string {
+  if (RELAY_LOCATION_LINE.test(line)) return line;
   let at = 0;
   for (const ch of line) {
-    if (IGNORABLE_BEFORE_A_LINE.test(ch)) { at += ch.length; continue; }
+    if (drawsNothing(ch)) { at += ch.length; continue; }
     return OPENING_CHARACTER.test(ch.normalize("NFKC")) ? `${line.slice(0, at)}(${line.slice(at + ch.length)}` : line;
   }
   return line;

@@ -302,7 +302,9 @@ export async function resolveTripPerson(
                  THEN 'participant' ELSE p.role END AS role,
             -- The link no longer stands: an unlink or the end of a membership demoted it (it carries the marker), or the override above
             -- read it as demoted. Read through to_jsonb so a database from before the marker column (20261023120000) still answers.
-            (to_jsonb(p) ->> 'demoted_from_role' IS NOT NULL
+            -- Only a row that is STILL demoted: a re-provision upsert sets the role back to 'organizer' and leaves the marker, so a marker on an
+            -- organizer row is stale (migration 20261023120000) and says nothing about it.
+            ((p.role = 'participant' AND to_jsonb(p) ->> 'demoted_from_role' IS NOT NULL)
              OR (p.role = 'organizer' AND $3::text IS NOT NULL
                  AND EXISTS (SELECT 1 FROM control_plane.telegram_organizer_trip_links r
                               WHERE r.trip_id = p.trip_id AND r.telegram_subject_digest = $3 AND r.revoked_at IS NOT NULL)
