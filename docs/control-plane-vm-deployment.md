@@ -224,6 +224,15 @@ is its only credential, and losing it made every interpret call `FAILED`.
 - **Relay env:** `INTERPRET_PATH_DEFAULT=1`, `INTERPRET_RUNNER`,
   `EXTRACT_RUNNER` set *inside* the container (compose fails `up` without
   them, on purpose).
+  The interview reader's backup (`INTERPRET_FALLBACK_RUNNER`, `_MODEL`, `_TIMEOUT_MS`;
+  `docs/specs/sprint-10/x-interview-reader-faults.md`) is the same shape and the same
+  trap: it must be listed in the relay block to arrive, it is used once and only when the
+  primary answers RATE_LIMITED (a quota, or the claude CLI's "Credit balance is too low"),
+  and no model is chosen for you - a runner named without a model is not wired and the
+  relay logs `model_runner.interpret_fallback_unusable`. Check with `$C exec relay printenv
+  | grep INTERPRET_FALLBACK` after the relay is recreated (a restart does not re-read the env); a
+  hop logs `model_runner.quota_fallback` and the call's result carries `usedFallback`. A `/model interpret` override
+  replaces the whole binding and so has no backup.
   The document-reading fallback (`EXTRACT_FALLBACK_*`, and the per-task
   `EXTRACT_INTAKE_FALLBACK_*` / `EXTRACT_ITINERARY_FALLBACK_*`: runner, model,
   timeout) must be listed in `compose.vm.yml`'s relay block to reach it; a value
