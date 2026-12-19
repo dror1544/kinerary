@@ -257,13 +257,15 @@ export const USAGE_SOURCES = [
 
 export interface UsageCoverage {
   range: { from: string; to: string };
-  filters: { trip: string | null };
+  filters: { trip: string | null; user: string | null };
   /** The calls of the range with no cost, by why. The three add up to `total`, which is the usage report's `unpricedCalls`. */
   noCost: { total: number; noPrice: number; deferred: number; noTokens: number };
   companions: {
-    /** When the sweep last had an answer about any companion; null when it never has. */
+    /** When the sweep last had an answer about ANY companion (never narrowed by the trip filter); null when it never has. */
     lastCheckedAt: string | null;
     stale: boolean;
+    /** With a trip filter: whether the sweep knows a companion for that trip at all. Without one: true. */
+    known: boolean;
     read: number;
     /** One per trip. The Hermes profile's own name is never served: it is an internal identifier. */
     notRead: { tripId: string; slug: string | null; reason: CompanionNotReadReason; since: string; checkedAt: string }[];
@@ -273,7 +275,7 @@ export interface UsageCoverage {
   sources: { id: string; label: string; how: string }[];
 }
 
-export async function usageCoverage(db: pg.Pool, q: Pick<UsageQuery, "from" | "until" | "tripId">, now: Date): Promise<UsageCoverage> {
+export async function usageCoverage(db: pg.Pool, q: Pick<UsageQuery, "from" | "until" | "tripId" | "userId">, now: Date): Promise<UsageCoverage> {
   const split = await db.query<{ total: string; deferred: string; no_tokens: string; no_price: string }>(
     `WITH priced AS (${PRICED_SQL})
      SELECT coalesce(sum(calls), 0)::bigint AS total,
@@ -281,7 +283,8 @@ export async function usageCoverage(db: pg.Pool, q: Pick<UsageQuery, "from" | "u
             coalesce(sum(calls) FILTER (WHERE cost_source IS DISTINCT FROM 'deferred' AND (input_tokens IS NULL OR output_tokens IS NULL)), 0)::bigint AS no_tokens,
             coalesce(sum(calls) FILTER (WHERE cost_source IS DISTINCT FROM 'deferred' AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL), 0)::bigint AS no_price
        FROM priced WHERE cost IS NULL`,
-    [q.from, q.until, q.tripId, null, null],
+    // The page's own filters, so the split is over exactly the calls its totals are over.
+    [q.from, q.until, q.tripId, q.userId, null],
   );
   const reads = await db.query<{ trip_id: string | null; slug: string | null; status: string; checked_at: Date; changed_at: Date }>(
     `SELECT r.trip_id, t.slug, r.status, r.checked_at, r.changed_at
@@ -291,16 +294,20 @@ export async function usageCoverage(db: pg.Pool, q: Pick<UsageQuery, "from" | "u
       ORDER BY r.changed_at, r.trip_id`,
     [q.tripId],
   );
-  const lastChecked = reads.rows.reduce<Date | null>((latest, row) => (!latest || row.checked_at > latest ? row.checked_at : latest), null);
+  // Whether the sweep is alive is a fact about the sweep, not about one trip: a trip with no companion must not read as
+  // "nothing has ever been checked".
+  const last = await db.query<{ last: Date | null }>("SELECT max(checked_at) AS last FROM control_plane.companion_usage_reads");
+  const lastChecked = last.rows[0]?.last ?? null;
   const notRead = reads.rows.filter((row) => (COMPANION_NOT_READ_REASONS as readonly string[]).includes(row.status));
   const row = split.rows[0]!;
   return {
     range: { from: q.from.toISOString().slice(0, 10), to: new Date(q.until.getTime() - DAY_MS).toISOString().slice(0, 10) },
-    filters: { trip: q.tripId },
+    filters: { trip: q.tripId, user: q.userId },
     noCost: { total: Number(row.total), noPrice: Number(row.no_price), deferred: Number(row.deferred), noTokens: Number(row.no_tokens) },
     companions: {
       lastCheckedAt: lastChecked ? lastChecked.toISOString() : null,
       stale: !lastChecked || now.getTime() - lastChecked.getTime() > COMPANION_CHECK_STALE_MS,
+      known: q.tripId === null || reads.rows.length > 0,
       read: reads.rows.filter((r) => r.status === "ok").length,
       notRead: notRead.filter((r) => r.trip_id !== null).map((r) => ({
         tripId: r.trip_id!, slug: r.slug, reason: r.status as CompanionNotReadReason, since: r.changed_at.toISOString(), checkedAt: r.checked_at.toISOString(),

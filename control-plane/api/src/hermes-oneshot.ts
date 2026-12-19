@@ -24,8 +24,11 @@ export const HERMES_ONESHOT_USAGE_SETTING = "HERMES_ONESHOT_USAGE";
 
 export interface HermesOneShotUsage {
   model: string | null;
+  /** The ledger's convention (the Claude adapter's, and the companion sweep's): input INCLUDES the cached prompt. */
   inputTokens: number;
   outputTokens: number;
+  /** The share of the input that was read from the cache. */
+  cachedTokens: number;
   totalTokens: number;
 }
 
@@ -94,12 +97,18 @@ export function parseHermesStreamJson(stdout: string): { text: string; usage?: H
   const input = tokenCount(tokens.input);
   const output = tokenCount(tokens.output);
   if (input === null || output === null || (input === 0 && output === 0)) return base;
+  // Hermes reports the cache buckets beside `input`, and its `total` is all of them. The ledger's convention is that input
+  // includes the cached prompt (companion_usage.py writes its rows the same way from the same counters), so they are added back:
+  // a price per input token then prices a one-shot and a companion turn of the same model alike.
+  const cacheRead = tokenCount(tokens.cache_read) ?? 0;
+  const cacheWrite = tokenCount(tokens.cache_write) ?? 0;
+  const inputAll = input + cacheRead + cacheWrite;
   const reported = tokenCount(tokens.total);
-  const total = reported !== null && reported >= input + output ? reported : input + output;
+  const total = reported !== null && reported >= inputAll + output ? reported : inputAll + output;
   // The bound holds for the total too (two counts under it can add up over it): a row the report route would refuse whole is
   // recorded with no counts instead.
   if (total > MAX_TOKENS) return base;
-  return { ...base, usage: { model, inputTokens: input, outputTokens: output, totalTokens: total } };
+  return { ...base, usage: { model, inputTokens: inputAll, outputTokens: output, cachedTokens: cacheRead, totalTokens: total } };
 }
 
 /** argparse's own words for an argument it does not know, about this argument: the one failure that means "run it the old way". */
@@ -110,9 +119,12 @@ const FORMAT_REFUSED = /(unrecognized arguments|invalid choice|no such option|un
  * own (callers match on its words: `isRateLimited`, "hermes timed out", "hermes CLI not found"); the two extra fields are read
  * only here.
  */
-export interface HermesExecError extends Error { hermesStdout?: string; hermesStderr?: string }
-export function hermesExecError(message: string, stdout: unknown, stderr: unknown): HermesExecError {
+export interface HermesExecError extends Error { hermesStdout?: string; hermesStderr?: string; hermesExit?: number | null }
+/** `failure` is Node's own error for the child: its exit code when it EXITED, nothing when it was killed or never started. */
+export function hermesExecError(message: string, stdout: unknown, stderr: unknown, failure?: { code?: unknown; killed?: boolean; signal?: unknown } | null): HermesExecError {
   const error: HermesExecError = new Error(message);
+  const exited = failure && !failure.killed && !failure.signal && typeof failure.code === "number" ? failure.code : null;
+  Object.defineProperty(error, "hermesExit", { value: exited, enumerable: false });
   // Not enumerable, and removed again before an error leaves `runHermesOneShot` (`asThrown`): they hold the child's WHOLE output,
   // which no caller ever had, so nothing that serialises or logs an error object may find them on it.
   Object.defineProperty(error, "hermesStdout", { value: String(stdout ?? ""), enumerable: false });
@@ -123,7 +135,7 @@ export function hermesExecError(message: string, stdout: unknown, stderr: unknow
 /** The error as callers have always had it: the site's message and nothing else. */
 function asThrown(error: unknown): unknown {
   const e = error as HermesExecError | null;
-  return e && (typeof e.hermesStdout === "string" || typeof e.hermesStderr === "string") ? new Error(e.message) : error;
+  return e && (typeof e.hermesStdout === "string" || typeof e.hermesStderr === "string" || "hermesExit" in e) ? new Error(e.message) : error;
 }
 
 /**
@@ -133,9 +145,10 @@ function asThrown(error: unknown): unknown {
  */
 function formatRefused_(error: unknown): boolean {
   const e = error as HermesExecError | null;
-  // And argparse EXITS: a child that was killed or timed out did not refuse anything, whatever is on its stderr.
+  // And argparse EXITS, with 2: a child that was killed or timed out did not refuse anything, whatever is on its stderr. Read
+  // from how the child ended, not from the site's message (one of the three sites words every failure the same way).
   return Boolean(e && typeof e.hermesStderr === "string" && typeof e.hermesStdout === "string"
-    && e.hermesStdout.trim() === "" && !/timed out|killed by/.test(e.message) && FORMAT_REFUSED.test(e.hermesStderr));
+    && e.hermesStdout.trim() === "" && e.hermesExit === 2 && FORMAT_REFUSED.test(e.hermesStderr));
 }
 
 /**

@@ -1,6 +1,6 @@
 # Owner dashboard F1: the cost ledger says what it covers
 
-Status: in build. Dror, 2026-12-20: "merge 916 and start F1" (slice F1 of `x-owner-dashboard-full.md`). Two scoping choices below are the lead's and are marked · Issue: (to file) · Track: T-owner · Size: M · Tier: High
+Status: in build (PR #925). Dror, 2026-12-20: "merge 916 and start F1" (slice F1 of `x-owner-dashboard-full.md`). Two scoping choices below are the lead's and are marked · Issue: (to file) · Track: T-owner · Size: M · Tier: High
 Security path: yes (owner routes; a companion profile name must not leave the control plane) · Migration: yes (compatible) · Live-trip behaviour: no
 
 ## Problem
@@ -51,6 +51,9 @@ table like any other call. This stays (lead's choice; the full spec had listed i
   leaves the row as today (no tokens) and never changes the call's outcome.
 - AC-6 A Hermes that rejects the format falls back to the text format for that call and for the rest of the process,
   with one log line; the call still succeeds or fails on its own merits.
+- AC-8 The coverage is over the page's own filters: inside one trip or one user its split equals that view's count of
+  calls with no cost. Whether the companions are being checked at all is never narrowed by a filter, and a trip with no
+  companion is said to have none.
 - AC-7 The page shows the Coverage section from that route, and says "all companions were read" when none is listed.
 
 From the boundary review (2026-12-20), now part of the contract for the switch-on path: a call that fails in the JSON
@@ -61,7 +64,13 @@ route's bound (2,000,000) records the call with no counts; records with no answe
 records. A failure carries the provider's own error from the result record (this format prints it nowhere else), so a
 rate limit is still read as one; a run cut short carries none of the text it had streamed, and a finished run with an
 empty answer is an empty answer. The bound on counts holds for their total. The model recorded is the one the profile is set to: a call answered by a fallback inside Hermes is booked under
-the first model's name (Hermes prints the model before it chooses), and the page says so.
+the first model's name (Hermes prints the model before it chooses), and the page says so. Token counts follow the
+ledger's convention, as the companion sweep's rows do: input includes the cached prompt.
+
+Of the full spec's four F1 items: the unread-companion listing and the no-cost statement are built; one-shot tokens and
+model are built behind the switch; a cost figure for interview calls is declined (above); and cost-source labels on real
+traffic were looked at once on a live deployment (they are arriving on relay and companion rows) but not turned into a
+check.
 
 ## Contracts
 

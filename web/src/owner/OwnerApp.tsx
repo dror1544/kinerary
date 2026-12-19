@@ -461,7 +461,7 @@ function CostPage() {
           {data.truncated && <p className="subtle">Only the first rows are shown; the totals above cover every group.</p>}
         </>
       )}
-      <CoverageSection from={from} to={to} trip={trip?.id ?? null} />
+      <CoverageSection from={from} to={to} trip={trip?.id ?? null} user={user?.id ?? null} />
       <h2>Prices</h2>
       <p className="subtle">
         The cost a provider reports on a call (OpenRouter and the Claude CLI do) is used as it is, and always wins. This table is only for

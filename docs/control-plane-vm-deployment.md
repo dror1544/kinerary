@@ -1524,6 +1524,9 @@ never message text.
    - **Hermes one-shot calls** (the document fallback, the web searches) are recorded with no token counts unless
      `HERMES_ONESHOT_USAGE=1` is set for the api, the relay and the interview service. It needs a Hermes that knows
      `chat --format stream-json`; an older one is detected on the first call and that process stays on the old format.
+     Their rows are recorded under the provider `hermes` with the model the profile is set to, so a price for them is entered
+     as `hermes` / that model, not under the model's own provider. Before relying on those costs, compare the recorded model
+     with the profile's agent log on one real call: a call a fallback inside Hermes answered is booked under the first model.
 
 7. **Announcements to users** (optional; `docs/specs/sprint-10/x-owner-dashboard.md`, S6). The page and `/v1/owner/announcements/*` exist
    with the owner block, but a channel sends only when its settings are in the profile, and each one that is missing is said once in the

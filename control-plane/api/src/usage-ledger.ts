@@ -352,7 +352,7 @@ export async function recordHermesCall<T>(
     try {
       ledger.record({
         service: labelled, provider: "hermes", model: usage?.model ?? null, tripId: attribution.tripId ?? null, userId: attribution.userId ?? null,
-        ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, totalTokens: usage.totalTokens } : {}),
+        ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cachedTokens: usage.cachedTokens, totalTokens: usage.totalTokens } : {}),
         latencyMs: Date.now() - started, outcome,
       });
     } catch { /* recording never changes a call */ }

@@ -309,12 +309,12 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
     });
 
     // What those totals leave out (owner dashboard F1): the companions the sweep could not read, and the no-cost calls by why.
-    // The same range and trip filter as the report; a `by` is not needed and is ignored.
+    // The same range, trip and user filters as the report, so its split is over the same calls; a `by` is not needed and is ignored.
     scope.get("/v1/owner/usage/coverage", async (request, reply) => {
       const who = await guard(request, reply, "read", false);
       if (!who) return reply;
       const raw = (request.query ?? {}) as Record<string, unknown>;
-      const parsed = parseUsageQuery({ from: raw.from, to: raw.to, trip: raw.trip, by: "service" }, new Date(now()));
+      const parsed = parseUsageQuery({ from: raw.from, to: raw.to, trip: raw.trip, user: raw.user, by: "service" }, new Date(now()));
       if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
       await auditRead(who, "owner.read.usage", "usage_coverage");
       return usageCoverage(deps.db, parsed.query, new Date(now()));

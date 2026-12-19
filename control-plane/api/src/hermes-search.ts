@@ -103,7 +103,7 @@ function execHermesWebSearch(args: string[], timeoutMs: number): Promise<string>
             ? `killed by ${signal} (not a timeout; the ${timeoutMs}ms limit was not reached)`
             : `exit ${(err as NodeJS.ErrnoException).code}`;
         const tail = `${String(stderr ?? "").trim()} ${String(stdout ?? "").trim()}`.trim().slice(-250);
-        reject(hermesExecError(`hermes ${why}${tail ? ` — ${tail}` : ""}`, stdout, stderr));
+        reject(hermesExecError(`hermes ${why}${tail ? ` — ${tail}` : ""}`, stdout, stderr, err));
       },
     );
   });

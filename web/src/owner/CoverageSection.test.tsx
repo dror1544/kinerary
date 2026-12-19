@@ -10,13 +10,13 @@ const base = () => ({
   companions: { lastCheckedAt: new Date(Date.now() - 180_000).toISOString(), stale: false, read: 3, notRead: [] as unknown[], notReadUnassigned: 0 },
   sources: [{ id: "relay", label: "Relay tasks and plan review", how: "Recorded as each call ends." }],
 });
-function show(body: unknown, status = 200, props: { trip?: string | null } = {}) {
+function show(body: unknown, status = 200, props: { trip?: string | null; user?: string | null } = {}) {
   const calls: string[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     calls.push(String(input));
     return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
   }));
-  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><CoverageSection from="2026-12-01" to="2026-12-10" trip={props.trip ?? null} /></QueryClientProvider>);
+  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><CoverageSection from="2026-12-01" to="2026-12-10" trip={props.trip ?? null} user={props.user ?? null} /></QueryClientProvider>);
   return calls;
 }
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
@@ -26,6 +26,22 @@ describe("the Cost page's coverage section", () => {
     const calls = show(base(), 200, { trip: "trip_abcdefgh" });
     await screen.findByText(/All 3 companions were read/);
     expect(calls).toEqual(["/v1/owner/usage/coverage?from=2026-12-01&to=2026-12-10&trip=trip_abcdefgh"]);
+  });
+
+  it("asks with the page's user filter too, so its split is over the same calls as the totals", async () => {
+    const calls = show(base(), 200, { user: "user_abcdefgh" });
+    await screen.findByText(/All 3 companions were read/);
+    expect(calls).toEqual(["/v1/owner/usage/coverage?from=2026-12-01&to=2026-12-10&user=user_abcdefgh"]);
+  });
+
+  it("a trip with no companion is said to have none, with no alarm", async () => {
+    const body = base();
+    (body.companions as { known?: boolean }).known = false;
+    body.companions.read = 0;
+    show(body, 200, { trip: "trip_abcdefgh" });
+    expect(await screen.findByText(/This trip has no companion the usage reading knows of/)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/companions were read/)).toBeNull();
   });
 
   it("says all companions were read, and that every call has a cost, when nothing is left out", async () => {

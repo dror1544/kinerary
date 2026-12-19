@@ -139,6 +139,32 @@ describe("owner dashboard F1: usage coverage", { skip: skip ? "no CONTROL_PLANE_
     assert.deepEqual([body.companions.notReadUnassigned, body.companions.read], [0, 0]);
   });
 
+  test("inside one user the split is over that user's calls, as the page's totals are", async () => {
+    const U = `user_${suffix}${randomBytes(6).toString("hex")}`;
+    await pool.query("INSERT INTO control_plane.users(id,status,display_name) VALUES ($1,'active','Coverage Person') ON CONFLICT DO NOTHING", [U]);
+    await recordUsageEvent(pool, { service: "relay.interpret", outcome: "ok", provider: "claude", model: "no-price-model", occurredAt: D("2026-12-05"), tripId: T1, userId: U, inputTokens: 10, outputTokens: 1 });
+    await recordUsageEvent(pool, { service: "enrichment", outcome: "ok", provider: "hermes", model: null, occurredAt: D("2026-12-05"), tripId: T1, userId: U });
+    const body = (await get(`/v1/owner/usage/coverage?${RANGE}&user=${U}`, bearer())).json() as { noCost: Record<string, number>; filters: unknown };
+    assert.deepEqual(body.filters, { trip: null, user: U });
+    assert.deepEqual(body.noCost, { total: 2, noPrice: 1, deferred: 0, noTokens: 1 });
+    const parsed = parseUsageQuery({ by: "service", from: "2026-12-01", to: "2026-12-10", user: U }, new Date(NOW));
+    assert.ok(parsed.ok);
+    if (parsed.ok) assert.equal((await usageReport(pool, parsed.query)).totals.unpricedCalls, body.noCost.total);
+    assert.equal((await get(`/v1/owner/usage/coverage?${RANGE}&user=not-a-user`, bearer())).statusCode, 400);
+  });
+
+  test("a trip with no companion is said to have none; it is never read as 'nothing has been checked'", async () => {
+    const lonely = `trip_${suffix}${randomBytes(6).toString("hex")}`;
+    await pool.query("INSERT INTO control_plane.trips(id,slug,lifecycle_state,title) VALUES ($1,$2,'active','t')", [lonely, `cov-lonely-${suffix}`]);
+    const body = (await get(`/v1/owner/usage/coverage?${RANGE}&trip=${lonely}`, bearer())).json() as { companions: { known: boolean; stale: boolean; lastCheckedAt: string | null; read: number; notRead: unknown[] } };
+    assert.deepEqual([body.companions.known, body.companions.stale, body.companions.read, body.companions.notRead.length], [false, false, 0, 0]);
+    assert.equal(body.companions.lastCheckedAt, new Date(NOW - 3 * 60_000).toISOString(), "the last check is the sweep's, not this trip's");
+    const all = (await get(`/v1/owner/usage/coverage?${RANGE}`, bearer())).json() as { companions: { known: boolean } };
+    assert.equal(all.companions.known, true);
+    const withOne = (await get(`/v1/owner/usage/coverage?${RANGE}&trip=${T2}`, bearer())).json() as { companions: { known: boolean } };
+    assert.equal(withOne.companions.known, true);
+  });
+
   test("a check that is old, or was never made, is said to be stale", async () => {
     await pool.query("UPDATE control_plane.companion_usage_reads SET checked_at = $1", [new Date(NOW - 31 * 60_000)]);
     assert.equal(((await get(`/v1/owner/usage/coverage?${RANGE}`, bearer())).json() as { companions: { stale: boolean } }).companions.stale, true);
@@ -170,7 +196,7 @@ describe("owner dashboard F1: usage coverage", { skip: skip ? "no CONTROL_PLANE_
   test("the query alone: nothing recorded and nothing swept is an empty, stale answer, never an error", async () => {
     await pool.query("DELETE FROM control_plane.model_usage_events");
     await pool.query("DELETE FROM control_plane.companion_usage_reads");
-    const out = await usageCoverage(pool, { from: D("2026-12-01"), until: D("2026-12-11"), tripId: null }, new Date(NOW));
+    const out = await usageCoverage(pool, { from: D("2026-12-01"), until: D("2026-12-11"), tripId: null, userId: null }, new Date(NOW));
     assert.deepEqual(out.noCost, { total: 0, noPrice: 0, deferred: 0, noTokens: 0 });
     assert.deepEqual([out.companions.read, out.companions.notRead.length, out.companions.stale], [0, 0, true]);
   });

@@ -21,7 +21,7 @@ const execWith = (bin: string, seen: string[][]) => (args: string[]): Promise<st
   seen.push(args);
   execFile(bin, args, { timeout: 20_000 }, (err, stdout, stderr) => {
     if (!err) return resolve(String(stdout));
-    reject(hermesExecError(`hermes exit ${(err as NodeJS.ErrnoException).code} — ${`${String(stderr).trim()} ${String(stdout).trim()}`.trim().slice(-250)}`, stdout, stderr));
+    reject(hermesExecError(`hermes exit ${(err as NodeJS.ErrnoException).code} — ${`${String(stderr).trim()} ${String(stdout).trim()}`.trim().slice(-250)}`, stdout, stderr, err));
   });
 });
 
@@ -72,7 +72,8 @@ describe("on (AC-5)", () => {
       const { value, usage } = await captureHermesUsage(() => runHermesOneShot(BASE, execWith(bin, seen), ON));
       assert.deepEqual(seen, [[...BASE, "--format", "stream-json"]]);
       assert.equal(value, ANSWER);
-      assert.deepEqual(usage, { model: "gpt-6.2-astra", inputTokens: 1200, outputTokens: 80, totalTokens: 1300 });
+      // The ledger's convention: input includes the cached prompt (1200 + 20 read from the cache), as a companion's row does.
+      assert.deepEqual(usage, { model: "gpt-6.2-astra", inputTokens: 1220, outputTokens: 80, cachedTokens: 20, totalTokens: 1300 });
     });
   });
 
@@ -87,7 +88,7 @@ describe("on (AC-5)", () => {
       }
       const shape = (e: UsageEvent) => ({ service: e.service, provider: e.provider, model: e.model, in: e.inputTokens, out: e.outputTokens, total: e.totalTokens, outcome: e.outcome, trip: e.tripId });
       assert.deepEqual(events.map(shape), [
-        { service: "enrichment", provider: "hermes", model: "gpt-6.2-astra", in: 1200, out: 80, total: 1300, outcome: "ok", trip: "trip_abcdefgh" },
+        { service: "enrichment", provider: "hermes", model: "gpt-6.2-astra", in: 1220, out: 80, total: 1300, outcome: "ok", trip: "trip_abcdefgh" },
         { service: "enrichment", provider: "hermes", model: null, in: undefined, out: undefined, total: undefined, outcome: "ok", trip: "trip_abcdefgh" },
       ]);
     });
@@ -121,12 +122,15 @@ describe("on (AC-5)", () => {
     const stdout = '{"type":"text","text":"let me look {\\"a\\":1}"}\n{"type":"result","exit_code":0,"text":"","tokens":{"input":5,"output":5,"total":10}}\n';
     const { value, usage } = await captureHermesUsage(() => runHermesOneShot(BASE, async () => stdout, ON));
     assert.equal(value, "");
-    assert.deepEqual(usage, { model: null, inputTokens: 5, outputTokens: 5, totalTokens: 10 });
+    assert.deepEqual(usage, { model: null, inputTokens: 5, outputTokens: 5, cachedTokens: 0, totalTokens: 10 });
   });
 
   test("a model name that is not shaped like one is dropped, the counts are kept; a total below the parts is recomputed", () => {
     const parsed = parseHermesStreamJson('{"type":"system","subtype":"init","model":"<script>"}\n{"type":"result","exit_code":0,"text":"a","tokens":{"input":7,"output":3,"total":1}}\n');
-    assert.deepEqual(parsed, { text: "a", finished: true, usage: { model: null, inputTokens: 7, outputTokens: 3, totalTokens: 10 } });
+    assert.deepEqual(parsed, { text: "a", finished: true, usage: { model: null, inputTokens: 7, outputTokens: 3, cachedTokens: 0, totalTokens: 10 } });
+    // What the real CLI printed for a one-word call on 2026-12-20: its total is input + output + the cache read.
+    const real = parseHermesStreamJson('{"type":"result","exit_code":0,"text":"ok","tokens":{"input":20917,"output":5,"total":24634,"cache_read":3712,"cache_write":0}}\n');
+    assert.deepEqual(real?.usage, { model: null, inputTokens: 24629, outputTokens: 5, cachedTokens: 3712, totalTokens: 24634 });
   });
 
   test("a call that fails still fails with the call site's own message, and nothing is captured", async () => {
@@ -204,6 +208,7 @@ describe("a call that fails in the JSON format says no more than it did in the t
         if (env !== ON) assert.ok(failure.message.endsWith("Partial plan: day one") && failure.message.length <= "hermes exit 1 — ".length + 250);
         assert.equal(failure.hermesStdout, undefined);
         assert.equal(failure.hermesStderr, undefined);
+        assert.equal(failure.hermesExit, undefined);
         assert.deepEqual(Object.getOwnPropertyNames(failure).sort(), ["message", "stack"]);
       }
     });
@@ -265,9 +270,24 @@ describe("a Hermes that does not know the format (AC-6)", () => {
 
   test("a child that printed the refusal words and was then killed by the timeout did not refuse anything", async () => {
     const seen: string[][] = [];
-    const exec = async (args: string[]): Promise<string> => { seen.push(args); throw hermesExecError("hermes timed out (1500ms)", "", "hermes chat: error: unrecognized arguments: --format stream-json"); };
-    await assert.rejects(runHermesOneShot(BASE, exec, ON), /timed out/);
-    assert.equal(seen.length, 1);
+    const words = "hermes chat: error: unrecognized arguments: --format stream-json";
+    // Read from how the child ended, not from the message: the venue search words a timeout like any other failure.
+    for (const [message, failure] of [
+      ["hermes timed out (1500ms)", { killed: true, signal: "SIGTERM", code: null }],
+      ["hermes venue-link search failed", { killed: true, signal: "SIGTERM", code: null }],
+      ["hermes venue-link search failed", { killed: false, signal: "SIGKILL", code: null }],
+      ["hermes venue-link search failed", { code: 1 }],
+      ["hermes exit ENOENT", { code: "ENOENT" }],
+    ] as const) {
+      resetHermesOneShotFormat();
+      const exec = async (args: string[]): Promise<string> => { seen.push(args); throw hermesExecError(message, "", words, failure); };
+      await assert.rejects(runHermesOneShot(BASE, exec, ON), (e: Error) => e.message.startsWith(message), `${message} ${JSON.stringify(failure)}`);
+    }
+    assert.equal(seen.length, 5, "none of them was run a second time");
+    // The one thing that IS a refusal: argparse's exit 2, its words on stderr, nothing on stdout.
+    resetHermesOneShotFormat();
+    const refused = async (args: string[]): Promise<string> => { if (args.includes("--format")) throw hermesExecError("hermes venue-link search failed", "", words, { code: 2 }); return "fine"; };
+    assert.equal(await runHermesOneShot(BASE, refused, ON, () => {}), "fine");
   });
 
   test("an error with no record of what the child printed is never taken for a refusal", async () => {

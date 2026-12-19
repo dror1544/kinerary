@@ -10,8 +10,9 @@ const days = (iso: string) => {
   return n <= 0 ? "since today" : n === 1 ? "for 1 day" : `for ${n} days`;
 };
 
-export function CoverageSection({ from, to, trip }: { from: string; to: string; trip: string | null }) {
-  const coverage = useQuery({ queryKey: ["owner-usage-coverage", from, to, trip], queryFn: () => coverageApi.coverage({ from, to, trip }), retry: false });
+export function CoverageSection({ from, to, trip, user = null }: { from: string; to: string; trip: string | null; user?: string | null }) {
+  // The page's own filters, so the split below is over exactly the calls its totals are over.
+  const coverage = useQuery({ queryKey: ["owner-usage-coverage", from, to, trip, user], queryFn: () => coverageApi.coverage({ from, to, trip, user }), retry: false });
   const data = coverage.data;
   return (
     <section aria-label="Coverage">
@@ -30,8 +31,10 @@ export function CoverageSection({ from, to, trip }: { from: string; to: string; 
               {data.companions.stale && (
                 <p className="notice" role="alert">The companions were last checked {when(data.companions.lastCheckedAt)}. They are read every few minutes, so the worker is not running its usage sweep or cannot reach the companion host. Calls since then are missing from the totals.</p>
               )}
-              {data.companions.notRead.length === 0 && data.companions.notReadUnassigned === 0 ? (
-                <p>All {count(data.companions.read)} companions were read. Last checked {when(data.companions.lastCheckedAt)}.</p>
+              {data.companions.known === false ? (
+                <p>This trip has no companion the usage reading knows of, so there are no companion calls to count for it.</p>
+              ) : data.companions.notRead.length === 0 && data.companions.notReadUnassigned === 0 ? (
+                <p>{data.companions.read === 1 ? "The companion was read." : `All ${count(data.companions.read)} companions were read.`} Last checked {when(data.companions.lastCheckedAt)}.</p>
               ) : (
                 <>
                   <p>{count(data.companions.read)} read, {count(data.companions.notRead.length + data.companions.notReadUnassigned)} not read. Calls made by a companion that is not read are not in the totals. Last checked {when(data.companions.lastCheckedAt)}.</p>

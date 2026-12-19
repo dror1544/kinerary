@@ -402,7 +402,7 @@ function execExtract(args: string[]): Promise<string> {
         }
         const why = err.killed || err.signal ? `timed out (${EXTRACT_TIMEOUT_MS}ms)` : `exit ${(err as NodeJS.ErrnoException).code}`;
         const tail = `${String(stderr ?? "").trim()} ${String(stdout ?? "").trim()}`.trim().slice(-250);
-        reject(hermesExecError(`hermes ${why}${tail ? ` — ${tail}` : ""}`, stdout, stderr));
+        reject(hermesExecError(`hermes ${why}${tail ? ` — ${tail}` : ""}`, stdout, stderr, err));
       },
     );
   });
@@ -441,7 +441,7 @@ function execVenueLinkSearch(args: string[]): Promise<string> {
         // Keep stdout too — a rate-limit notice often comes back as model text,
         // not on stderr — so isRateLimited() upstream can see it.
         const detail = `${String(stderr ?? "").trim()} ${String(stdout ?? "").trim()}`.trim().slice(-300);
-        reject(hermesExecError(`hermes venue-link search failed${detail ? ` — ${detail}` : ""}`, stdout, stderr));
+        reject(hermesExecError(`hermes venue-link search failed${detail ? ` — ${detail}` : ""}`, stdout, stderr, err));
       },
     );
   });
