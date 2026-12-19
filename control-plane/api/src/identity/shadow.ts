@@ -1,0 +1,176 @@
+/**
+ * THE SHADOW OF THE OLD WRITERS AND THE DUAL READ (single-message-identity project, PR 3 of 8; spec section 7 step 3).
+ *
+ * The old write sites (the presence note, the two claim writers, Release, "not a member", the site sync, the roster clean-ups) still do
+ * exactly what they did. After each one has finished, they hand the same fact to this module, which writes it to `trip_identities` through
+ * `write.ts` ONLY when the trip's `single_identity` switch is on. The old resolvers still answer; where they are wired (dispatch, the relay
+ * server, the WhatsApp poller) `wrapResolver` returns the OLD answer unchanged and, with the switch on, ALSO asks the new resolver and logs
+ * the difference, by kind only.
+ *
+ * THE PROMISE TO THE OLD PATH. Nothing here throws, and nothing here is awaited by an old path: every method starts one background task
+ * and returns. A failure in the new path (a missing table, a unique violation, a refused CHECK, a switch that cannot be read) is one log
+ * line of FIXED WORDS (an operation name, an outcome kind, a SQLSTATE) and nothing else: never a sender key, a username, a name or a
+ * driver message (a 23505 detail prints the key). The old path's result is the same whether this module works, fails or does not exist.
+ * Always called AFTER the old path's own COMMIT and on the pool, never on the old transaction's client: a database error on that client
+ * would abort the old transaction, and a second connection taking the per-trip lock inside it would wait on it.
+ *
+ * SWITCH OFF costs one cached switch read per trip per 30 seconds (the cache `presence.ts` already uses for its own switch), and writes and
+ * reads nothing else. The cache is per pool, so two databases never share an answer; the price is that a switch takes up to half a minute to
+ * reach a running relay.
+ */
+import type pg from "pg";
+import { featureEnabled } from "../feature-switches.js";
+import { structuredLog } from "../redaction.js";
+import {
+  SENDER_KEY_SHAPES, SINGLE_IDENTITY_SWITCH, shadowCompare, shadowLogLine,
+  type DecidedBy, type IdentityChannel, type OldResolverPerson,
+} from "./resolve.js";
+import {
+  followSiteDecision, ignoreSender, markLeft, reconcileRoster, recordSighting, setIdentity,
+  type SetInput, type WriteOptions, type WriteOutcome,
+} from "./write.js";
+
+export const SHADOW_SWITCH_CACHE_MS = 30_000;
+/** A difference already logged for the same sender is not logged again for this long (a chatty group would repeat it on every message). */
+export const SHADOW_DIFF_REPEAT_MS = 10 * 60_000;
+const MAX_REMEMBERED = 5000;
+
+export interface ShadowContext {
+  log?: (line: string) => void;
+  now?: () => number;
+}
+
+const switchCaches = new WeakMap<object, Map<string, { on: boolean; until: number }>>();
+const diffLogged = new Map<string, number>();
+const inFlight = new Set<Promise<void>>();
+
+/** Waits for every background shadow task started so far (tests; the relay never waits). */
+export async function shadowSettled(): Promise<void> {
+  while (inFlight.size > 0) await Promise.allSettled([...inFlight]);
+}
+
+/** Forgets the remembered switch answers of one pool and the repeat-suppression of the diff log (a test, a switch change). */
+export function resetShadowCaches(db?: object): void {
+  if (db) switchCaches.delete(db);
+  diffLogged.clear();
+}
+
+const errorCode = (error: unknown): string => {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) return code;
+  return error instanceof Error && /^[A-Za-z]{1,40}$/.test(error.name) ? error.name : "UNKNOWN";
+};
+
+export class IdentityShadow {
+  private readonly log: (line: string) => void;
+  private readonly now: () => number;
+
+  constructor(private readonly db: pg.Pool, ctx: ShadowContext = {}) {
+    this.log = ctx.log ?? (() => {});
+    this.now = ctx.now ?? Date.now;
+  }
+
+  /** Whether a switch is on for a trip, remembered for half a minute. Never throws; anything unreadable is off. */
+  async switchOn(tripId: string, name: string): Promise<boolean> {
+    let cache = switchCaches.get(this.db);
+    if (!cache) { cache = new Map(); switchCaches.set(this.db, cache); }
+    const key = `${tripId}\u0000${name}`;
+    const at = this.now();
+    const hit = cache.get(key);
+    if (hit && hit.until > at) return hit.on;
+    let on = false;
+    try { on = await featureEnabled(this.db, tripId, name, this.log); } catch { on = false; }
+    cache.set(key, { on, until: at + SHADOW_SWITCH_CACHE_MS });
+    while (cache.size > MAX_REMEMBERED) cache.delete(cache.keys().next().value as string);
+    return on;
+  }
+
+  private options(): WriteOptions {
+    return { log: this.log, switchOn: (tripId, name) => this.switchOn(tripId, name) };
+  }
+
+  /** Starts one background write; its outcome and any failure become one fixed line. Returns at once (the old path never waits for it). */
+  private background(op: string, task: () => Promise<WriteOutcome | number | void>): void {
+    const running: Promise<void> = (async () => {
+      try {
+        // Not in the caller's own tick: the old path returns its answer first, and ours never starts inside its synchronous run.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const out = await task();
+        if (out && typeof out === "object" && (out.kind === "taken" || out.kind === "rejected")) {
+          this.log(structuredLog("warn", "identity.shadow_write_refused", { op, outcome: out.kind, ...(out.kind === "rejected" ? { reason: out.reason } : {}) }));
+        }
+      } catch (error) {
+        this.log(structuredLog("warn", "identity.shadow_write_failed", { op, safe_error_code: errorCode(error) }));
+      }
+    })().finally(() => { inFlight.delete(running); });
+    inFlight.add(running);
+  }
+
+  // ── the writes (each is the shadow of one old write site) ────────────────────────────────────────────────────────────
+
+  sighting(tripId: string, channel: IdentityChannel, senderKey: string, input: { at: Date; displayName?: string | null; photo?: boolean }): void {
+    this.background("sighting", () => recordSighting(this.db, tripId, channel, senderKey, input, this.options()));
+  }
+
+  left(tripId: string, channel: IdentityChannel, senderKey: string): void {
+    this.background("left", () => markLeft(this.db, tripId, channel, senderKey, this.options()));
+  }
+
+  /** A claim, an assign or (`username: null`) a Release / an unblock. */
+  set(tripId: string, channel: IdentityChannel, senderKey: string, input: SetInput): void {
+    this.background("set", () => setIdentity(this.db, tripId, channel, senderKey, input, this.options()));
+  }
+
+  ignore(tripId: string, channel: IdentityChannel, senderKey: string, decidedBy: DecidedBy, at: Date = new Date(this.now())): void {
+    this.background("ignore", () => ignoreSender(this.db, tripId, channel, senderKey, { decidedBy, at }, this.options()));
+  }
+
+  /** What the trip site's Photo senders page says about one WhatsApp sender (the sweep, and the organizer opening the list). */
+  siteSender(tripId: string, sender: { ref: string; username: string | null; ignored: boolean }): void {
+    this.background("site", () => followSiteDecision(this.db, tripId, sender.ref, { username: sender.username, ignored: sender.ignored }, new Date(this.now()), this.options()));
+  }
+
+  /** A traveller no longer on the site's roster. */
+  reconcile(tripId: string, channel: IdentityChannel, vias: readonly string[], roster: readonly string[]): void {
+    this.background("reconcile", () => reconcileRoster(this.db, tripId, channel, vias, roster, this.options()));
+  }
+
+  // ── the dual read ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  /**
+   * Wraps an OLD resolver. The caller gets the old answer, exactly as the old resolver gave it, and an old resolver that throws throws the same
+   * error (nothing is caught for it). With the switch on, the new resolver is ALSO asked, in the background, for the same sender, and a difference
+   * is logged by kind only (`shadowLogLine`). A sender id whose shape does not belong to `channel` is not compared (a Telegram resolver is asked
+   * about `wa_` ids and answers nobody by design).
+   */
+  wrapResolver<T extends OldResolverPerson>(
+    channel: IdentityChannel,
+    old: (tripId: string, senderId: string) => Promise<T | null>,
+  ): (tripId: string, senderId: string) => Promise<T | null> {
+    return async (tripId, senderId) => {
+      const answer = await old(tripId, senderId);
+      this.compare(channel, tripId, senderId, answer);
+      return answer;
+    };
+  }
+
+  private compare(channel: IdentityChannel, tripId: string, senderId: string, answer: OldResolverPerson | null): void {
+    if (typeof senderId !== "string" || !SENDER_KEY_SHAPES[channel].test(senderId)) return;
+    this.background("compare", async () => {
+      if (!(await this.switchOn(tripId, SINGLE_IDENTITY_SWITCH))) return;
+      const diff = await shadowCompare(this.db, tripId, channel, senderId, answer, { log: this.log });
+      const line = shadowLogLine(diff);
+      if (!line) return;
+      const key = `${tripId}\u0000${senderId}\u0000${diff.kinds.join(",")}\u0000${diff.newReason ?? ""}`;
+      const at = this.now();
+      const last = diffLogged.get(key);
+      if (last !== undefined && at - last < SHADOW_DIFF_REPEAT_MS) return;
+      diffLogged.delete(key);
+      diffLogged.set(key, at);
+      while (diffLogged.size > MAX_REMEMBERED) diffLogged.delete(diffLogged.keys().next().value as string);
+      this.log(line);
+    });
+  }
+}
+
+export const identityShadow = (db: pg.Pool, ctx: ShadowContext = {}): IdentityShadow => new IdentityShadow(db, ctx);

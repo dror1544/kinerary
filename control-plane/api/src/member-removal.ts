@@ -30,6 +30,8 @@
  */
 import type pg from "pg";
 import { closeEndedMembershipBindings } from "./chat-binding-codes.js";
+import { clearForRemoval } from "./identity/write.js";
+import { structuredLog } from "./redaction.js";
 
 export type RemoveMemberOutcome =
   | { ok: true }
@@ -104,6 +106,24 @@ export async function removeMember(
     } catch (error) {
       if ((error as { code?: string } | null)?.code !== "42703") throw error; // undefined_column: the old schema
       await client.query("ROLLBACK TO SAVEPOINT self_made_links");
+    }
+    // The new identity record (single_identity): every channel's rows for this person end with the membership, so the resolver answers nobody for
+    // their numbers and ids at once. NOT gated on the switch (a row that outlived an off/on cycle would be #908 again), and in a savepoint of its
+    // own: it is best effort for the removal, which never fails or changes because of it; a failure is one fixed line (and an old database with no
+    // such table is silent). The usernames are read here, before the invite and the credential below are revoked.
+    await client.query("SAVEPOINT identity_rows");
+    try {
+      const names = await client.query<{ runtime_username: string | null }>(
+        `SELECT runtime_username FROM control_plane.site_invites WHERE trip_id = $1 AND redeemed_by = $2 AND state = 'redeemed'
+          UNION SELECT runtime_username FROM control_plane.web_password_credentials WHERE trip_id = $1 AND user_id = $2`,
+        [input.tripId, input.targetUserId],
+      );
+      await clearForRemoval(client, input.tripId, { usernames: names.rows.map((row) => row.runtime_username ?? ""), accountUserId: input.targetUserId });
+      await client.query("RELEASE SAVEPOINT identity_rows");
+    } catch (error) {
+      await client.query("ROLLBACK TO SAVEPOINT identity_rows");
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code !== "42P01") process.stderr.write(`${structuredLog("warn", "identity.removal_clear_failed", { safe_error_code: typeof code === "string" ? code : "UNKNOWN" })}\n`);
     }
     await client.query(
       "UPDATE control_plane.trip_memberships SET status = 'revoked' WHERE trip_id = $1 AND user_id = $2",

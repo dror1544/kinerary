@@ -33,6 +33,7 @@ import { isTripOrganizer, resolveChatRoute, resolveTripPerson, tripLanguage, typ
 import { featureEnabled } from "../feature-switches.js";
 import { telegramDisplayName } from "../identity.js";
 import { IDENTITY_NOTICE_TYPE } from "../identity-link-notice.js";
+import { identityShadow } from "../identity/shadow.js";
 import { fetchTripRoster, type RosterPerson } from "../people.js";
 import { structuredLog } from "../redaction.js";
 import type { TelegramUpdate, TelegramMessage } from "./normalize.js";
@@ -233,9 +234,13 @@ export async function claimTraveller(
   const identical = (rows: Array<{ id: string; participant_username: string; telegram_user_id: string; verified_via: string; role: string }>) =>
     rows.find((row) => row.participant_username === input.username && row.telegram_user_id === input.telegramUserId && row.verified_via === "group_chat_claim" && row.role === "participant");
   // A cheap answer before the site is touched: an identical link is success; any other link on this traveller or this account is "taken".
+  // The same fact for the new identity record, after the old path has decided (single_identity; background, never changes the answer).
+  const mirror = () => identityShadow(db, { log }).set(input.tripId, "telegram", input.telegramUserId, {
+    username: input.username, decidedBy: "self", verifiedVia: "group_chat_claim", at, displayName: input.displayName,
+  });
   const before = await clashes(db);
   const sameBefore = identical(before.rows);
-  if (sameBefore) return { ok: true, linkId: sameBefore.id, already: true };
+  if (sameBefore) { mirror(); return { ok: true, linkId: sameBefore.id, already: true }; }
   if (before.rows.length > 0) return { ok: false, reason: "taken" };
 
   // Who the site holds this account's id for, when it can say. The same traveller (an id set by the interview or the agent key, which the
@@ -289,6 +294,7 @@ export async function claimTraveller(
     if (sameAgain) {
       // A concurrent call of the same account for the same traveller got here first: the claim stands, and it is theirs to keep.
       await client.query("ROLLBACK");
+      mirror();
       return { ok: true, linkId: sameAgain.id, already: true };
     }
     if (again.rows.length > 0) {
@@ -309,6 +315,7 @@ export async function claimTraveller(
       );
     }
     await client.query("COMMIT");
+    mirror();
     return { ok: true, linkId };
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);
@@ -396,6 +403,8 @@ export async function releaseSelfLink(
       [opaque("tip"), input.tripId, link.telegram_user_id, sha256(randomBytes(16).toString("hex")), at],
     );
     await client.query("COMMIT");
+    // An organizer's Release, for the new identity record: unassigned, and the organizer's decision stands (a later claim of their own does not undo it).
+    identityShadow(db, deps.log ? { log: deps.log } : {}).set(input.tripId, "telegram", link.telegram_user_id, { username: null, decidedBy: "organizer", at });
     return { ok: true };
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);
@@ -418,6 +427,9 @@ export async function reconcileSelfLinks(db: pg.Pool, tripId: string, roster: Ro
       WHERE trip_id = $1 AND platform = 'telegram' AND verified_via = 'group_chat_claim' AND role = 'participant' AND NOT (participant_username = ANY($2::text[]))`,
     [tripId, roster.map((person) => person.username)],
   );
+  // NOT shadowed for the new identity record, on purpose: this runs before every claim and tap, on the hot path of a race the claim already
+  // has to win. A traveller the site's roster no longer lists is cleared from the new record by `removeMember` (control-plane removals) and by
+  // the backfill (PR 4); see the handover.
   return result.rowCount ?? 0;
 }
 

@@ -63,6 +63,7 @@ import {
 } from "../../chat-binding-codes.js";
 import { featureEnabled } from "../../feature-switches.js";
 import { chatKind, isAcceptedWhatsAppGroupId, whatsappChatAlias, whatsappOpaqueId } from "../../identity.js";
+import { identityShadow } from "../../identity/shadow.js";
 import { structuredLog } from "../../redaction.js";
 import type { InboundFacts } from "../../analytics/relay-facts.js";
 import { isAddressedToAssistant } from "../addressing.js";
@@ -709,7 +710,8 @@ class WhatsAppEventHandler {
     return {
       db,
       log: this.log,
-      resolvePerson: (tripId, senderId) => resolveWhatsAppPerson(db, tripId, senderId),
+      // Dual read (single_identity): the OLD answer, always; with the switch on the new resolver is also asked and a difference is logged by kind.
+      resolvePerson: identityShadow(db, { log: this.log }).wrapResolver("whatsapp", (tripId, senderId) => resolveWhatsAppPerson(db, tripId, senderId)),
       // Only ever called by the gate's re-host, which runs only for a turn that is going
       // to the companion (AC-26). The reference is the message id in THIS chat.
       fetchAttachment: async (ref, maxBytes) => {

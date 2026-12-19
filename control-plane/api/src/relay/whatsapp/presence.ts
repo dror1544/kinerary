@@ -18,6 +18,7 @@
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import { featureEnabled } from "../../feature-switches.js";
+import { identityShadow } from "../../identity/shadow.js";
 import { structuredLog } from "../../redaction.js";
 import { RETIRED_SLUG_PREFIX } from "../../trip-retirement.js";
 
@@ -101,6 +102,11 @@ export class WhatsAppPresence {
       })
       .finally(() => { this.pending.delete(running); });
     this.pending.add(running);
+    // The same fact for the new identity record (single_identity, PR 3): started on its own, never part of `running`, so the old write's
+    // success, failure and un-remembered throttle key are exactly as before. Nothing happens for a trip whose switch is off.
+    identityShadow(this.deps.db, { log: this.log, now: this.now }).sighting(input.tripId, "whatsapp", input.senderId, {
+      at: new Date(at), displayName: input.displayName, photo: input.kind === "photo",
+    });
     return running;
   }
 
@@ -149,6 +155,7 @@ export class WhatsAppPresence {
       })
       .finally(() => { this.pending.delete(running); });
     this.pending.add(running);
+    identityShadow(this.deps.db, { log: this.log, now: this.now }).left(input.tripId, "whatsapp", input.senderId);
   }
 
 }
