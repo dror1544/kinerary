@@ -280,9 +280,9 @@ describe("a choice's Other button", () => {
           const value = req.parse({
             proposals: [{
               questionId: "trip_type",
-              value: { kind: "choice_other", otherText: "extended family reunion" },
+              value: { kind: "choice_other", otherText: "a reunion with the cousins" },
               confidence: 1,
-              evidence: "extended family reunion",
+              evidence: "a reunion with the cousins",
             }],
             unclear: [],
           });
@@ -290,10 +290,12 @@ describe("a choice's Other button", () => {
           return { ok: true, value, attempts: 1, ms: 0 };
         },
       };
-      await turn(fix, msg(chatId, "extended family reunion"), reviewer);
+      // Not "extended family reunion": words that name one of the options are that option since the Other path resolves
+      // them (AC-3, docs/specs/sprint-10/x-interview-solo-and-backpacking.md, relay-other-text-db.test.ts).
+      await turn(fix, msg(chatId, "a reunion with the cousins"), reviewer);
       const answers = await answersForChat(fix.pool, chatId);
       assert.equal(answers?.answers.trip_type?.kind, "choice_other");
-      assert.equal(answers?.answers.trip_type?.other_text, "extended family reunion");
+      assert.equal(answers?.answers.trip_type?.other_text, "a reunion with the cousins");
       const recorded = await getSessionForChat(fix.pool, chatId);
       assert.ok(recorded.ok);
       assert.equal(recorded.view.otherPending, null, "the custom-text state clears after it is recorded");

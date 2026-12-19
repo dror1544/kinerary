@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import { normalizeIdentity, resolveOrganizer, rosterChoices, rosterChoicesFor, type OrganizerMatch, type RosterChoice } from "./organizer-identity.js";
+import { namedTravellerCount, normalizeIdentity, resolveOrganizer, rosterChoices, rosterChoicesFor, soleTravellerName, type OrganizerMatch, type RosterChoice } from "./organizer-identity.js";
+import { featureEnabled } from "./feature-switches.js";
 import { LIVE_INTAKE_SESSION_PREDICATE } from "./organizer-trips.js";
 import type pg from "pg";
 import { assertCanonicalRecordSafe, UnsafeCanonicalRecordError } from "./canonical.js";
@@ -215,7 +216,7 @@ export interface IntakeQuestion {
    * REQUIRED question that does not apply would be a contradiction, since
    * confirmation is gated on the required set being answered.
    */
-  applies?: (answers: AnswerStore) => boolean;
+  applies?: (answers: AnswerStore, ui?: InterviewUiState) => boolean;
   /**
    * A second, distinct question from "is this the right shape" (`dataShape`,
    * checked before this ever runs): "does this actually establish what the
@@ -335,6 +336,84 @@ export interface IntakeQuestion {
    * person's allergy was recorded against the whole family.
    */
   neverPassedOver?: boolean;
+  /**
+   * The per-trip feature switch this question lives behind (`shared/feature-switches.js`). With the switch off the
+   * question does not exist for the session: never asked, never outstanding, never nominated, never proposed by the
+   * reader. See `questionOffered`; a name `questionOffered` does not know is OFF, so a typo fails closed.
+   */
+  switch?: string;
+  /**
+   * A question that only makes sense for a group. With exactly one traveller on the roster it is neither asked nor
+   * outstanding (`questionOffered`); with two or more, or no roster yet, nothing changes.
+   */
+  groupOnly?: boolean;
+  /**
+   * An OPTIONAL question asked in the essentials walk right after the named question is answered, instead of
+   * waiting for the optional walk (`nextUnansweredQuestion`). It never blocks confirmation (`required` stays false)
+   * and the person may skip it like any optional question.
+   */
+  askAfter?: string;
+  /**
+   * Set ONLY on the copy of a question the session view hands the router when the trip is for one person
+   * (`soloWording`): `askText` and `unsettledText` read it and use the one-person copy. The question list itself
+   * never carries it, so every other trip's questions are the same objects they always were.
+   */
+  solo?: boolean;
+}
+
+/** The asks that have one-person copy (`intake-copy.ts` `askSolo`). */
+const SOLO_WORDED_QUESTIONS: ReadonlySet<string> = new Set(["travelers", "return_date", "bot_name", "constraints"]);
+
+/** The question as the router draws it for this trip: worded for one person where there is copy for it. */
+function worded(question: IntakeQuestion | null, solo: boolean): IntakeQuestion | null {
+  return question !== null && solo && SOLO_WORDED_QUESTIONS.has(question.id) ? { ...question, solo: true } : question;
+}
+
+/** The switch that gates the travel-style and daily-budget questions. */
+export const BACKPACKER_SWITCH = "backpacker_trips";
+
+/**
+ * Whether a question is part of THIS interview at all, given what is recorded and what the session was started with.
+ *
+ * ONE function for "does it exist for them", read by the next-question walk, the optional walk, a nomination, and the
+ * outstanding set the reader is given (`partitionQuestions`). A switch the session was not started with reads as off,
+ * and so does an unknown switch name (CLAUDE.md "Faster delivery": a switch nobody recognises is OFF).
+ */
+export function questionOffered(question: IntakeQuestion, answers: AnswerStore, ui: InterviewUiState = {}): boolean {
+  if (question.switch !== undefined && !(question.switch === BACKPACKER_SWITCH && ui.backpackerTrips === true)) return false;
+  if (question.groupOnly && singleTraveller(answers)) return false;
+  // A switched question that does not apply (a daily budget for a trip that is not Backpacking) does not exist either:
+  // the reader is not offered it before the style is known. Unswitched questions keep `applies` as the asking rule only.
+  if (question.switch !== undefined && question.applies && !question.applies(answers, ui)) return false;
+  return true;
+}
+
+function rosterOf(answers: AnswerStore): unknown {
+  const travelers = answers.travelers;
+  return travelers?.kind === "structured" ? travelers.data : undefined;
+}
+
+/** The roster names exactly one person. */
+export function singleTraveller(answers: AnswerStore): boolean {
+  return namedTravellerCount(rosterOf(answers)) === 1;
+}
+
+/**
+ * The wording is for one person: the roster names exactly one traveller or, while the roster is not known yet, the trip
+ * type is Solo. Once the roster says who is travelling it decides, so a "solo" trip that turns out to have two people
+ * is asked as a group.
+ */
+export function soloWording(answers: AnswerStore): boolean {
+  const named = namedTravellerCount(rosterOf(answers));
+  if (named > 0) return named === 1;
+  const tripType = answers.trip_type;
+  return tripType?.kind === "choice" && tripType.option_id === "solo";
+}
+
+/** The travel style on record is Backpacking. */
+function isBackpacking(answers: AnswerStore): boolean {
+  const style = answers.trip_style;
+  return style?.kind === "choice" && style.option_id === "backpacking";
 }
 
 /** "Everyone on the trip", as a dietary scope answers it. */
@@ -689,15 +768,34 @@ export const INTAKE_QUESTIONS: readonly IntakeQuestion[] = [
       { id: "family", label: "Family" },
       { id: "group_of_families", label: "Group of families" },
       { id: "couple", label: "Couple" },
+      { id: "friends", label: "Friends" },
+      { id: "solo", label: "Solo" },
     ],
     allowsOther: true,
     otherPrompt: "Describe the trip type briefly (max 120 chars):",
     maxLength: 120,
     required: true,
-    // Fixed three options (plus a free-text escape hatch that is itself just
+    // Fixed five options (plus a free-text escape hatch that is itself just
     // recorded verbatim, no interpretation) — asking which applies needs no
     // context from the rest of the conversation. See `routerOwned` above.
     routerOwned: true,
+  },
+  {
+    // Behind the per-trip switch `backpacker_trips` (docs/specs/sprint-10/x-interview-solo-and-backpacking.md). Optional and
+    // router-owned, but asked right after the trip type (`askAfter`) because what it says shapes the rest: a Backpacking
+    // trip is not asked its pace, and gets a daily budget question. When the person has already said it in any message the
+    // reader records it and the question is never put.
+    id: "trip_style",
+    type: "choice",
+    prompt: "What kind of travel is it?",
+    options: [
+      { id: "planned", label: "Planned — dates and bookings mostly set" },
+      { id: "backpacking", label: "Backpacking — open route, decide on the way" },
+    ],
+    required: false,
+    routerOwned: true,
+    switch: BACKPACKER_SWITCH,
+    askAfter: "trip_type",
   },
   {
     id: "destination",
@@ -780,7 +878,7 @@ export const INTAKE_QUESTIONS: readonly IntakeQuestion[] = [
     // otherwise. A Hebrew interview confirmed two travellers in English letters
     // (off the tickets) and two in Hebrew with no name_en — a roster in two
     // scripts and two site logins with no Latin form to be derived from.
-    prompt: "Who's coming? List each person's name, age, and family/household group. Every person gets two names: \"name\" in the language of this interview, in its own script (a name given in Latin letters is rewritten in that script — a transliteration, never a translation), and \"name_en\" in Latin letters — copied exactly as printed when a document spelled it (a ticket's spelling is the passport's), otherwise transliterated YOURSELF. Show the organizer the spellings you chose so they can correct any you got wrong, and never ask them to write the names out a second time.",
+    prompt: "Who's coming? List each person's name, age, and family/household group. Every person gets two names: \"name\" in the language of this interview, in its own script (a name given in Latin letters is rewritten in that script — a transliteration, never a translation), and \"name_en\" in Latin letters — copied exactly as printed when a document spelled it (a ticket's spelling is the passport's), otherwise transliterated YOURSELF. Show the organizer the spellings you chose so they can correct any you got wrong, and never ask them to write the names out a second time. One person with only a name is a complete answer: age and family are optional, never asked for a lone traveller.",
     dataShape: "array",
     dataExample: "[{\"name\": \"נועה ברק\", \"name_en\": \"Noa Barak\", \"age\": 12, \"family\": \"Barak\"}]",
     required: true,
@@ -886,6 +984,17 @@ export const INTAKE_QUESTIONS: readonly IntakeQuestion[] = [
   // ever be in the one language the organizer typed. Anything off-menu belongs
   // in bot_limits, which is structured and bilingual by construction.
   {
+    // A Backpacking trip's daily budget, in the person's own words and currency ("about 40 dollars a day, hostels included").
+    // Optional, behind the same switch, and only for Backpacking: the companion quotes it back (transformer.py).
+    id: "daily_budget",
+    type: "text",
+    prompt: "About how much per day, and in which currency? (optional) Keep the person's own words.",
+    maxLength: 120,
+    required: false,
+    switch: BACKPACKER_SWITCH,
+    applies: (answers) => isBackpacking(answers),
+  },
+  {
     id: "trip_pace",
     type: "choice",
     prompt: "What pace suits this group?",
@@ -895,6 +1004,9 @@ export const INTAKE_QUESTIONS: readonly IntakeQuestion[] = [
       { id: "intense", label: "Intense — early starts, pack it in" },
     ],
     required: false,
+    // A Backpacking trip is loose on purpose: no pace question, and the build adds no pace instruction. Read only with the
+    // switch on: a stored Backpacking answer under a switch that is off must not take the pace question away.
+    applies: (answers, ui) => !(ui?.backpackerTrips === true && isBackpacking(answers)),
   },
   {
     id: "dietary",
@@ -935,6 +1047,8 @@ export const INTAKE_QUESTIONS: readonly IntakeQuestion[] = [
       return [{ id: "all", label: "", value: SCOPE_EVERYONE }, ...rosterChoices(roster)];
     },
     neverPassedOver: true,
+    // Whose need it is has one possible answer on a one-person trip.
+    groupOnly: true,
     // "For each thing ticked above" — so there has to be something ticked, and
     // "none of these" is the one tick that means there is not.
     applies: (answers) => {
@@ -953,6 +1067,8 @@ export const INTAKE_QUESTIONS: readonly IntakeQuestion[] = [
       { id: "organizer", label: "Only me (the organizer)" },
     ],
     required: false,
+    // Sharing a food need "with everyone" means nothing on a one-person trip.
+    groupOnly: true,
     applies: (answers) => {
       const dietary = answers.dietary;
       if (!dietary || dietary.kind !== "multi_choice") return false;
@@ -984,9 +1100,17 @@ export const INTAKE_QUESTIONS: readonly IntakeQuestion[] = [
     // organizer-identity.ts has the matching rules; the worker applies the same
     // ones at build time.
     satisfiedBy: (answers) => organizerMatch(answers).kind === "matched",
+    // A roster of ONE person is not asked who the organizer is: there is nobody else it can be. Recorded in the roster's
+    // own spelling the moment the roster exists (`derive`), and followed to the new name if the roster later changes to
+    // another single name (`canonicalize`). With two or more travellers neither does anything.
+    derive: (answers) => soleTravellerName(rosterOf(answers)),
     canonicalize: (answers) => {
-      const match = organizerMatch(answers);
       const current = answers.organizer_identity;
+      const sole = soleTravellerName(rosterOf(answers));
+      if (sole !== null) {
+        return current?.kind === "text" && current.text === sole ? null : { kind: "text", schema_version: INTAKE_SCHEMA_VERSION, text: sole };
+      }
+      const match = organizerMatch(answers);
       if (match.kind !== "matched" || (current?.kind === "text" && current.text === match.name)) return null;
       return { kind: "text", schema_version: INTAKE_SCHEMA_VERSION, text: match.name };
     },
@@ -1899,11 +2023,19 @@ export function interpretPathDefault(env: NodeJS.ProcessEnv = process.env): bool
 export function partitionQuestions(
   answers: AnswerStore,
   questions: readonly IntakeQuestion[] = INTAKE_QUESTIONS,
+  /**
+   * What the session was started with. Without it every switched question is off, so a caller that does not know
+   * (a correction of a confirmed intake) never offers the reader a question the interview does not have.
+   */
+  ui: InterviewUiState = {},
 ): { outstanding: string[]; answered: string[] } {
   const outstanding: string[] = [];
   const answered: string[] = [];
   for (const q of questions) {
     if (RETIRED_QUESTION_IDS.has(q.id)) continue;
+    // A question that does not exist for this interview is neither outstanding nor answered: the reader is never told
+    // about it, and a proposal for it is refused as not outstanding.
+    if (!isAnswered(q, answers) && !questionOffered(q, answers, ui)) continue;
     if (!isAnswered(q, answers)) outstanding.push(q.id);
     else answered.push(q.id);
   }
@@ -1915,14 +2047,14 @@ export async function questionStateForChat(
   db: pg.Pool,
   chatId: string,
 ): Promise<{ outstanding: string[]; answered: string[] } | null> {
-  const rows = await db.query<{ answers: AnswerStore }>(
-    `SELECT answers FROM control_plane.intake_sessions
+  const rows = await db.query<{ answers: AnswerStore; ui_state: unknown }>(
+    `SELECT answers, ui_state FROM control_plane.intake_sessions
       WHERE telegram_chat_id = $1 AND state <> 'confirmed' AND expired_at IS NULL`,
     [chatId],
   );
   const answers = rows.rows[0]?.answers;
   if (!answers) return null;
-  return partitionQuestions(answers);
+  return partitionQuestions(answers, INTAKE_QUESTIONS, parseUiState(rows.rows[0]?.ui_state));
 }
 
 export function computeIntakeDigest(tripId: string, answers: AnswerStore): string {
@@ -2152,6 +2284,13 @@ export interface SessionView {
   /** Document answers waiting on "is this right?", by question id. */
   suggestions: Record<string, SuggestedAnswer>;
   /**
+   * The asks are worded for one person (`soloWording`): the router draws `travelers`, `return_date`, `bot_name` and
+   * `constraints` with their solo copy. Absent on a confirmed session, where nothing is asked.
+   */
+  solo?: boolean;
+  /** The Other text for the pending question was already refused once (`InterviewUiState.otherRefused`). */
+  otherRefusedOnce?: boolean;
+  /**
    * The destination and both dates are on record, so the stops question is asked for more detail on the trip - the
    * stops in order, the flights, where they stay - and never for the place and the dates again (#438, AC-12; and the
    * 2026-11-25 staging run, where a destination in Hebrew script could not be offered as "the only stop" and the plain
@@ -2271,6 +2410,19 @@ export interface InterviewUiState {
   multiPending?: string;
   /** A choice's Other button was tapped; the next typed message is its value. */
   otherPending?: string;
+  /**
+   * The Other text for this question was refused ONCE ("I didn't catch what kind of trip this is"). The second
+   * time the person types words for it they are recorded as they are: a person is asked at most once. Cleared the moment
+   * the question is answered, and never carried to a successor session.
+   */
+  otherRefused?: string;
+  /**
+   * The per-trip switch `backpacker_trips` was ON for this trip when the session started (`startSessionInTx`, through
+   * `featureEnabled`: any doubt is off). Absent is off. Resolved ONCE, at the start, so the question list cannot change
+   * under a person mid-interview; a resumed session resolves it again. Like `interpretPath` it decides which questions
+   * exist, and unlike it is stored with the rest of the ui state.
+   */
+  backpackerTrips?: boolean;
   /**
    * A document is being READ right now — not queued, being read.
    *
@@ -2484,6 +2636,9 @@ function parseUiState(raw: unknown, interpretPath?: boolean): InterviewUiState {
     ...(isInterviewPhase(record.pending_entry) ? { pendingEntry: record.pending_entry } : {}),
     ...(typeof record.multi_pending === "string" ? { multiPending: record.multi_pending } : {}),
     ...(typeof record.other_pending === "string" ? { otherPending: record.other_pending } : {}),
+    ...(typeof record.other_refused === "string" ? { otherRefused: record.other_refused } : {}),
+    // The literal true only: anything else is off.
+    ...(record.backpacker_trips === true ? { backpackerTrips: true } : {}),
     ...((suggestions) => (suggestions ? { suggestions } : {}))(parseSuggestions(record.suggestions)),
     ...(typeof record.reading_document_since === "string" ? { readingDocumentSince: record.reading_document_since } : {}),
     ...(typeof record.recap_marker === "string" && DOCUMENT_RECAP_MARKER.test(record.recap_marker) ? { recapMarker: record.recap_marker } : {}),
@@ -2512,6 +2667,8 @@ function serializeUiState(ui: InterviewUiState): string {
     ...(ui.pendingEntry ? { pending_entry: ui.pendingEntry } : {}),
     ...(ui.multiPending ? { multi_pending: ui.multiPending } : {}),
     ...(ui.otherPending ? { other_pending: ui.otherPending } : {}),
+    ...(ui.otherRefused ? { other_refused: ui.otherRefused } : {}),
+    ...(ui.backpackerTrips === true ? { backpacker_trips: true } : {}),
     ...(ui.suggestions && Object.keys(ui.suggestions).length > 0 ? { suggestions: ui.suggestions } : {}),
     ...(ui.readingDocumentSince ? { reading_document_since: ui.readingDocumentSince } : {}),
     ...(ui.recapMarker ? { recap_marker: ui.recapMarker } : {}),
@@ -2547,6 +2704,8 @@ function serializeUiState(ui: InterviewUiState): string {
  *   suggestions            built from documents and the roster per read; a stale confirm would be asked against old data
  *   recapMarker            "the recap is what they just read": alive for one message, never a state to resume from
  *   otherPending           an Other button tapped before the pause; its next message is long gone
+ *   otherRefused           the same: the once-only refusal belongs to that Other button
+ *   backpackerTrips        resolved again when the successor starts, never copied: a switch turned off since must be off
  *   readingDocumentSince   a read that was running when the session closed is not running now
  *   deferred               required questions stepped aside to stop repeating; after a pause they are simply asked
  *   openingDone            set by the caller: the opening is over by definition
@@ -2604,9 +2763,22 @@ function nextUnansweredQuestion(
 ): IntakeQuestion | null {
   const deferred = new Set(ui.deferred ?? []);
   const unanswered = questions.filter(
-    (q) => q.required && (!isAnswered(q, answers) || ui.multiPending === q.id),
+    (q) => (q.required || askedEarly(q, answers, ui)) && (!isAnswered(q, answers) || ui.multiPending === q.id),
   );
   return unanswered.find((q) => !deferred.has(q.id)) ?? null;
+}
+
+/**
+ * An optional question that is asked in the essentials walk (`IntakeQuestion.askAfter`): its predecessor is answered,
+ * it is offered to this session, and the person has not passed it over. Never required, so it never blocks the summary.
+ */
+function askedEarly(question: IntakeQuestion, answers: AnswerStore, ui: InterviewUiState): boolean {
+  if (question.required || !question.askAfter) return false;
+  const before = INTAKE_QUESTIONS.find((q) => q.id === question.askAfter);
+  return Boolean(before && isAnswered(before, answers))
+    && questionOffered(question, answers, ui)
+    && !isSkipped(ui, question.id)
+    && ui.finishRequested !== true;
 }
 
 /**
@@ -2813,7 +2985,8 @@ function pendingAskQuestion(
   // A nomination cannot revive a question that does not apply: the agent reads
   // `optionalRemaining`, which already excludes it, but nothing stopped it
   // naming one anyway.
-  if (question.applies && !question.applies(answers)) return null;
+  if (question.applies && !question.applies(answers, ui)) return null;
+  if (!questionOffered(question, answers, ui)) return null;
   return question;
 }
 
@@ -2832,7 +3005,8 @@ function unansweredOptionalQuestions(
       !RETIRED_QUESTION_IDS.has(q.id) &&
       (!isAnswered(q, answers) || ui.multiPending === q.id) &&
       !isSkipped(ui, q.id) &&
-      (q.applies?.(answers) ?? true),
+      (q.applies?.(answers, ui) ?? true) &&
+      questionOffered(q, answers, ui),
   );
 }
 
@@ -3228,6 +3402,23 @@ export async function startSession(
 }
 
 /**
+ * Is `backpacker_trips` on for this trip, read the way every relay caller reads a switch (`featureEnabled`: the registry
+ * first, then the one SQL resolver; a failed read is off).
+ *
+ * Read inside the caller's transaction, so a failing read must not leave it aborted: it runs inside a savepoint that is
+ * always rolled back to (nothing was written in it), which also clears an error state the resolver swallowed.
+ */
+async function backpackerSwitchOn(client: pg.PoolClient, tripId: string): Promise<boolean> {
+  await client.query("SAVEPOINT backpacker_switch");
+  try {
+    return await featureEnabled(client, tripId, BACKPACKER_SWITCH);
+  } finally {
+    await client.query("ROLLBACK TO SAVEPOINT backpacker_switch");
+    await client.query("RELEASE SAVEPOINT backpacker_switch");
+  }
+}
+
+/**
  * Everything `startSession` does once the enrollment is held, inside the CALLER's transaction: the caller consumed the
  * enrollment (by token, or -- for an approved replacement -- by id), and commits or rolls back on the result. Log lines
  * are returned, not written, so none is emitted for a start that is then rolled back.
@@ -3403,8 +3594,10 @@ export async function startSessionInTx(
       organizerName = named.rows[0]?.given_name?.trim() || telegramName?.firstName?.trim() || null;
     }
     const carriedUi = prior ? carriedUiState(parseUiState(prior.ui_state)) : {};
+    const backpackerTrips = await backpackerSwitchOn(client, enrollment.tripId);
     const uiState: InterviewUiState = {
       ...carriedUi,
+      ...(backpackerTrips ? { backpackerTrips: true } : {}),
       ...(interpretPathDefault() ? { interpretPath: true } : {}),
       ...(organizerName && !carriedUi.organizerName ? { organizerName } : {}),
       // The opening of a resumed interview is over before it begins: the document offer is not made twice.
@@ -4227,7 +4420,7 @@ function withKnownStopSuggestion(
   return known ? { ...stored, phases: known } : stored;
 }
 
-function buildSessionView(
+export function buildSessionView(
   sessionId: string,
   tripId: string,
   storedState: SessionState,
@@ -4257,17 +4450,18 @@ function buildSessionView(
   // remove — a session whose `state` and `ui_state` disagreed is how run 2's
   // recap re-fired and run 6's confirmation became unreachable.
   const state = stateForPhase(phase);
+  const solo = soloWording(answers);
   return {
     sessionId,
     tripId,
     state,
-    nextQuestion: state === "interviewing" ? nextUnansweredQuestion(answers, INTAKE_QUESTIONS, ui) : null,
-    pendingAsk: state === "interviewing" ? pendingAskQuestion(answers, INTAKE_QUESTIONS, ui) : null,
+    nextQuestion: worded(state === "interviewing" ? nextUnansweredQuestion(answers, INTAKE_QUESTIONS, ui) : null, solo),
+    pendingAsk: worded(state === "interviewing" ? pendingAskQuestion(answers, INTAKE_QUESTIONS, ui) : null, solo),
     // Listed in both states, unlike nextQuestion/recap: an optional question is
     // still worth offering once the required ones are done, and in practice
     // that's when the good answers arrive — the organizer is warmed up and the
     // roster is already on the table.
-    optionalRemaining: unansweredOptionalQuestions(answers, INTAKE_QUESTIONS, ui),
+    optionalRemaining: unansweredOptionalQuestions(answers, INTAKE_QUESTIONS, ui).map((q) => worded(q, solo)!),
     recap: state === "awaiting_confirmation" ? buildRecap(answers, INTAKE_QUESTIONS, language) : null,
     selections: currentSelections(answers),
     language,
@@ -4288,7 +4482,9 @@ function buildSessionView(
     choices: recordChoices(answers),
     subjects: recordSubjects(answers),
     unsettled: unsettledAnswers(answers),
+    solo,
     otherPending: ui.otherPending ? INTAKE_QUESTIONS.find((q) => q.id === ui.otherPending) ?? null : null,
+    otherRefusedOnce: Boolean(ui.otherPending) && ui.otherRefused === ui.otherPending,
   };
 }
 
@@ -4883,6 +5079,11 @@ export async function nominateQuestionForChat(
   // the class of duplicate-ask bug this session kept finding.
   if (question.routerOwned) return { ok: false, reason: "ROUTER_OWNED" };
 
+  // A question that does not exist for this interview (its switch is off, or it is a group question on a one-person
+  // trip) is not nominated, however the agent came to name it.
+  const held = await answersForChat(db, chatId);
+  if (held && !questionOffered(question, held.answers, held.ui)) return { ok: false, reason: "NOT_FOUND" };
+
   // Never put a question the record already answers. Run 7: a tapped
   // `bot_gender` was asked again in prose, and a destination the document had
   // supplied was asked for outright. The interviewer's picture of the record is
@@ -5230,7 +5431,19 @@ export async function beginOtherAnswerForChat(
 ): Promise<GetSessionResult> {
   const question = INTAKE_QUESTIONS.find((q) => q.id === questionId);
   if (!question?.allowsOther || question.type !== "choice") return { ok: false, reason: "NOT_FOUND" };
-  return updateUiStateForChat(db, chatId, (ui) => ({ ...ui, otherPending: questionId }));
+  // A new Other tap is a new try: the once-only refusal starts over.
+  return updateUiStateForChat(db, chatId, (ui) => {
+    const { otherRefused: _drop, ...rest } = ui;
+    return { ...rest, otherPending: questionId };
+  });
+}
+
+/**
+ * The Other text for `questionId` was refused once. Remembered so the second try is recorded as typed
+ * (`otherRefusedOnce`); written only while that question's Other is still pending.
+ */
+export async function markOtherRefusedForChat(db: pg.Pool, chatId: string, questionId: string): Promise<GetSessionResult> {
+  return updateUiStateForChat(db, chatId, (ui) => (ui.otherPending === questionId ? { ...ui, otherRefused: questionId } : ui));
 }
 
 /** Records the literal text requested by an Other button, only for that button. */
@@ -5342,8 +5555,8 @@ async function submitAnswerVia(
     // and a finished answer on the question being ticked ends the ticking.
     // Any answer to a question, a tick included, is the organizer answering it
     // themselves — a suggestion for it has nothing left to ask.
-    const withoutOther = stored.otherPending === questionId
-      ? (({ otherPending: _drop, ...rest }) => rest)(stored)
+    const withoutOther = stored.otherPending === questionId || stored.otherRefused === questionId
+      ? (({ otherPending: _drop, otherRefused: _refused, ...rest }) => rest)(stored)
       : stored;
     const ui: InterviewUiState = withoutSuggestion(ticking
       ? { ...withoutOther, multiPending: questionId }

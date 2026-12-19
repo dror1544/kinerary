@@ -57,6 +57,7 @@ import {
   setLanguageForChat,
   scopeWithChoice,
   submitPendingOtherForChat,
+  markOtherRefusedForChat,
   type SessionView,
   type IntakeQuestion,
   askForMoreForChat,
@@ -147,6 +148,7 @@ import {
   type ProposedValue,
   type StoredOutcomes,
 } from "../interpret.js";
+import { resolveTypedOption } from "../choice-aliases.js";
 import { modelRunnerFromEnv, type StructuredModelRunner } from "../model-runner.js";
 import {
   approveCorrection,
@@ -679,63 +681,83 @@ export async function applyDecision(
       // interview_text doc in dispatch.ts.
       const session = await getSessionForChat(deps.db, decision.chatId);
       if (session.ok && session.view.otherPending) {
-        // A custom choice is deliberately not treated like an ordinary text
-        // field. The organizer pressed Other because none of the known values
-        // fit, so the interviewer must verify that their words actually answer
-        // THIS question before they can become companion context.
-        if (!deps.modelRunner) {
-          await deps.telegram.sendMessage({
-            chatId: decision.chatId,
-            text: uiString("otherNeedsReview", session.view.language),
-          });
-          return;
-        }
+        // The person pressed Other and typed what the trip is. Their words are the answer: a reader that cannot be reached,
+        // or that words it differently, never takes it from them (docs/specs/sprint-10/x-interview-solo-and-backpacking.md).
+        // The reader is asked ONLY whether the words describe something this question could be about, and only its
+        // yes or no is used: what it proposes is never stored, so the trip descriptor stays exactly what was written.
         const question = session.view.otherPending;
-        const reviewed = await interpretBurst(deps.modelRunner, {
-          sourceText: decision.text,
-          outstanding: [question.id],
-          language: session.view.language,
-          onScreen: question.id,
-          tripId: session.view.tripId,
-          ...(await interviewSessionIdentity(deps.db, session.view.sessionId)),
-        });
+        const typed = decision.text.trim();
+        const language = session.view.language;
+        // The one refusal: the question's own buttons beside the "I didn't catch that", so a person is never left
+        // with only the text box.
+        const refuse = async () => {
+          await deps.telegram.sendMessage({
+            chatId: decision.chatId,
+            text: uiString("otherDoesntFit", language),
+            replyMarkup: renderQuestion(question, [], language, null, {}).replyMarkup ?? undefined,
+          });
+        };
+        const recordTyped = async () => {
+          const result = await submitPendingOtherForChat(deps.db, decision.chatId, typed);
+          if (!result.ok) {
+            await deps.telegram.sendMessage({ chatId: decision.chatId, text: "I couldn't record that — try again." });
+            return;
+          }
+          await sendNextStep(result.view, decision.chatId, deps, strings);
+        };
+        // Too long, or hardly any letters: refused as it always was, and it does not use up the one re-ask below.
+        const letters = (typed.match(/\p{L}/gu) ?? []).length;
+        if (letters < 2 || typed.length > (question.maxLength ?? 500)) {
+          await refuse();
+          return;
+        }
+        // No reader to ask, or it failed for any reason: the person's words stand.
+        if (!deps.modelRunner) {
+          await recordTyped();
+          return;
+        }
+        let reviewed: Awaited<ReturnType<typeof interpretBurst>>;
+        try {
+          reviewed = await interpretBurst(deps.modelRunner, {
+            sourceText: decision.text,
+            outstanding: [question.id],
+            language,
+            onScreen: question.id,
+            tripId: session.view.tripId,
+            ...(await interviewSessionIdentity(deps.db, session.view.sessionId)),
+          });
+        } catch {
+          await recordTyped();
+          return;
+        }
         if (!reviewed.ok) {
-          await deps.telegram.sendMessage({
-            chatId: decision.chatId,
-            text: uiString("otherNeedsReview", session.view.language),
-          });
+          await recordTyped();
           return;
         }
-        const decisions = applyProposals(reviewed.payload.proposals, {
-          sourceText: decision.text,
-          outstanding: [question.id],
-          answered: [],
-          pendingQuestionId: question.id,
-          // They pressed Other: free text is what they chose, so the
-          // typed-choice safety net must not turn it into an option.
-          literalOther: true,
-        });
-        // Preserve exactly what the organizer wrote. The model validates the
-        // meaning; it is not allowed to paraphrase a personal trip descriptor
-        // on the way into the companion's context.
-        const accepted = decisions.accepted.find((entry) =>
-          entry.questionId === question.id
-          && entry.answer.kind === "choice_other"
-          && entry.answer.other_text === decision.text.trim(),
-        );
-        if (!accepted) {
-          await deps.telegram.sendMessage({
-            chatId: decision.chatId,
-            text: uiString("otherDoesntFit", session.view.language),
-          });
+        // The reader answered. Words that name exactly one of the question's own options are that option, by the alias
+        // table (no model); otherwise any proposal for this question, of any kind and in any wording, means the words
+        // are about it and they are recorded as typed.
+        const optionId = resolveTypedOption(question.id, typed, (question.options ?? []).map((o) => o.id));
+        if (optionId) {
+          const result = await submitAnswerForChat(deps.db, decision.chatId, question.id, optionId);
+          if (!result.ok) {
+            await deps.telegram.sendMessage({ chatId: decision.chatId, text: "I couldn't record that — try again." });
+            return;
+          }
+          await sendNextStep(result.view, decision.chatId, deps, strings);
           return;
         }
-        const result = await submitPendingOtherForChat(deps.db, decision.chatId, decision.text);
-        if (!result.ok) {
-          await deps.telegram.sendMessage({ chatId: decision.chatId, text: "I couldn't record that — try again." });
+        if (reviewed.payload.proposals.some((proposal) => proposal.questionId === question.id)) {
+          await recordTyped();
           return;
         }
-        await sendNextStep(result.view, decision.chatId, deps, strings);
+        // The reader found nothing that describes a trip: ask ONCE more, then keep what they wrote.
+        if (session.view.otherRefusedOnce) {
+          await recordTyped();
+          return;
+        }
+        await markOtherRefusedForChat(deps.db, decision.chatId, question.id);
+        await refuse();
         return;
       }
       const pending = session.ok ? session.view.nextQuestion : null;
