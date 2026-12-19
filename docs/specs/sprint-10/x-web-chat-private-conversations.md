@@ -1,6 +1,6 @@
 # Private conversations inside the trip's web chat
 
-Status: draft (2026-12-19), not approved. Six decisions wait for Dror (see "Decisions needed") · Issue: to file with this draft · Track: companion · Size: L (five slices) · Tier: High
+Status: draft (2026-12-19), not approved. Six decisions wait for Dror (see "Decisions needed") · Issue: #915 · Track: companion · Size: L (five slices) · Tier: High
 Security path: yes (per-viewer message visibility in `server/trip-chat.js`, the relay's internal chat routes, the companion's session and memory) · Migration: yes (site SQLite, chat schema; compatible) · Live-trip behaviour: no, until a new switch is turned on for a trip
 
 Builds on `docs/specs/sprint-9/x-web-group-chat.md` (the room, D1 to D14) and touches
