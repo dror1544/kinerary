@@ -9,7 +9,7 @@ import { startFromDeepLink } from "../src/chat-router.js";
 import { uiString } from "../src/intake-copy.js";
 import { dispatchUpdate, DEFAULT_STRINGS, type DispatchDecision } from "../src/relay/dispatch.js";
 import { GroupContext } from "../src/relay/group-context.js";
-import { addressedMark } from "../src/relay/stay-silent.js";
+import { addressedMark, senderNotLinkedLine } from "../src/relay/stay-silent.js";
 import type { TelegramUpdate } from "../src/relay/normalize.js";
 import { testDatabaseUrl, testPool } from "./support/test-database.js";
 
@@ -180,7 +180,7 @@ describe("the plain words for it - a closed list, addressed to the assistant", {
       await bind(fix.pool, "700000912", fix.tripId);
       for (const words of ["מההתחלה", "go through the plan from the beginning", "I want to start a new conversation with the hotel", "forget it"]) {
         const decision = await dispatch(fix.pool, say("700000912", words, { type: "private" }));
-        assert.equal(wireText(decision), words, words);
+        assert.equal(wireText(decision), `${senderNotLinkedLine()}\n${words}`, words);
       }
     });
   });

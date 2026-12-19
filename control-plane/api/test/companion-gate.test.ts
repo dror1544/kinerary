@@ -36,7 +36,7 @@ import { GroupContext } from "../src/relay/group-context.js";
 import type { GroupJudge, JudgeOutcome } from "../src/relay/group-judge.js";
 import { PendingAttachments } from "../src/relay/pending-attachments.js";
 import type { WireMessageEvent } from "../src/relay/protocol.js";
-import { addressedMark, conversationMark, reactionAnswerMark, windowAnswerMark } from "../src/relay/stay-silent.js";
+import { addressedMark, conversationMark, reactionAnswerMark, senderNotLinkedLine, windowAnswerMark } from "../src/relay/stay-silent.js";
 import { testDatabaseUrl, testPool } from "./support/test-database.js";
 
 const databaseUrl = testDatabaseUrl();
@@ -46,6 +46,8 @@ const migrationsDir = fileURLToPath(new URL("../../db/migrations/", import.meta.
 const PLATFORMS = ["telegram", "whatsapp"] as const;
 type Platform = (typeof PLATFORMS)[number];
 
+/** A sender with no record is said so, in the relay's own line directly above the words (F3); these cases resolve nobody. */
+const NOT_LINKED = senderNotLinkedLine();
 const NAMES = ["Liv"];
 const HANDLE = "KinneryBot";
 const PROFILE = "companion-colmar";
@@ -472,7 +474,7 @@ const CASES: Case[] = [
     },
     expect(d) {
       assert.equal((d as { kind: string }).kind, "to_gateway");
-      assert.equal(eventOf(d).text, "what time is check-in?");
+      assert.equal(eventOf(d).text, `${NOT_LINKED}\nwhat time is check-in?`);
       assert.equal((d as { explicit?: boolean }).explicit, undefined);
     },
   },
@@ -525,7 +527,7 @@ const CASES: Case[] = [
       assert.equal(
         second!.event!.text,
         `${addressedMark(HANDLE)}\n\n`.replace(/^/, "[overheard in the group since you last spoke — background only, not addressed to you]\nAnn: I am so tired\n[end of overheard]\n\n")
-          + "Liv, where is the hotel?",
+          + `${NOT_LINKED}\nLiv, where is the hotel?`,
       );
     },
   },
@@ -538,7 +540,7 @@ const CASES: Case[] = [
     expect(d) {
       assert.equal((d as { kind: string }).kind, "to_gateway");
       assert.equal((d as { explicit?: boolean }).explicit, true);
-      assert.equal(eventOf(d).text, `${addressedMark(HANDLE)}\n\nLiv, where is the hotel?`);
+      assert.equal(eventOf(d).text, `${addressedMark(HANDLE)}\n\n${NOT_LINKED}\nLiv, where is the hotel?`);
     },
   },
   {
@@ -559,7 +561,7 @@ const CASES: Case[] = [
     },
     expect(d) {
       assert.equal((d as { explicit?: boolean }).explicit, true);
-      assert.equal(eventOf(d).text, `${addressedMark(HANDLE)}\n\nok thanks`);
+      assert.equal(eventOf(d).text, `${addressedMark(HANDLE)}\n\n${NOT_LINKED}\nok thanks`);
     },
   },
   {
@@ -576,7 +578,7 @@ const CASES: Case[] = [
       const [first, second] = d as unknown as Array<{ kind: string; explicit?: boolean; event?: WireMessageEvent; reason?: string }>;
       assert.equal(first!.kind, "to_gateway");
       assert.equal(first!.explicit, undefined);
-      assert.equal(first!.event!.text, `${windowAnswerMark()}\n\nyes please`);
+      assert.equal(first!.event!.text, `${windowAnswerMark()}\n\n${NOT_LINKED}\nyes please`);
       assert.deepEqual(second, { kind: "drop", reason: "NOT_ADDRESSED" });
     },
   },
@@ -595,7 +597,7 @@ const CASES: Case[] = [
     expect(d) {
       const [follow, other] = d as unknown as Array<{ kind: string; event?: WireMessageEvent; reason?: string }>;
       assert.equal(follow!.kind, "to_gateway");
-      assert.equal(follow!.event!.text, `${conversationMark()}\n\nand what about dinner?`);
+      assert.equal(follow!.event!.text, `${conversationMark()}\n\n${NOT_LINKED}\nand what about dinner?`);
       assert.deepEqual(other, { kind: "drop", reason: "NOT_ADDRESSED" });
     },
   },
@@ -639,7 +641,7 @@ const CASES: Case[] = [
     expect(d) {
       const [forwarded, refused] = d as unknown as Array<{ kind: string; event?: WireMessageEvent }>;
       assert.equal(forwarded!.kind, "to_gateway");
-      assert.equal(forwarded!.event!.text, `${conversationMark()}\n\ndoes anyone know the wifi password?`);
+      assert.equal(forwarded!.event!.text, `${conversationMark()}\n\n${NOT_LINKED}\ndoes anyone know the wifi password?`);
       assert.deepEqual(refused, { kind: "drop", reason: "NOT_ADDRESSED" });
     },
   },
@@ -663,7 +665,7 @@ const CASES: Case[] = [
       const [pending, second] = d as unknown as Array<{ chatId?: string; kind: string; event?: WireMessageEvent }>;
       assert.equal(pending!.chatId, "<GROUP>");
       assert.equal(second!.kind, "to_gateway");
-      assert.equal(second!.event!.text, `${conversationMark()}\n\ndoes anyone know the wifi password?`);
+      assert.equal(second!.event!.text, `${conversationMark()}\n\n${NOT_LINKED}\ndoes anyone know the wifi password?`);
     },
   },
   {
@@ -746,7 +748,7 @@ const CASES: Case[] = [
     },
     expect(d) {
       assert.equal((d as { kind: string }).kind, "to_gateway");
-      assert.equal(eventOf(d).text, `${addressedMark(HANDLE)}\n\nLiv, add this`);
+      assert.equal(eventOf(d).text, `${addressedMark(HANDLE)}\n\n${NOT_LINKED}\nLiv, add this`);
     },
   },
   {

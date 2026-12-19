@@ -13,7 +13,10 @@ import { INTERIM_WORDS } from "../src/relay/interim.js";
 import { TripMoments } from "../src/relay/trip-moments.js";
 import { fetchWhatsAppPhoto } from "../src/relay/whatsapp/photo-fetch.js";
 import { buildJudgePrompt } from "../src/relay/group-judge.js";
-import { SILENCE_SENTINEL, addressedMark, conversationMark, whatsappMark, windowAnswerMark } from "../src/relay/stay-silent.js";
+import { SILENCE_SENTINEL, addressedMark, conversationMark, senderNotLinkedLine, whatsappMark, windowAnswerMark } from "../src/relay/stay-silent.js";
+
+/** A GROUP sender these scenes never link: the forwarded turn says so in the relay's own line above the words (F3). A private chat is bound with a person link and carries no such line. */
+const NOT_LINKED = senderNotLinkedLine();
 import { DEFAULT_STRINGS } from "../src/relay/dispatch.js";
 import { WHATSAPP_WIRE_PLATFORM, rewriteMentions, whatsappSenderName } from "../src/relay/whatsapp/poller.js";
 import { WhatsAppConfigError, whatsappRuntimeConfig } from "../src/relay/whatsapp/runtime.js";
@@ -201,7 +204,7 @@ describe("the WhatsApp loop, end to end on the stand-in", { skip: SKIP }, () => 
       assert.equal(event.source.platform, "telegram");
       assert.ok(event.text.startsWith("[overheard in the group since you last spoke"), "the overheard block leads, as on Telegram");
       assert.ok(event.text.includes("Bob: I am so tired after the drive"));
-      assert.ok(event.text.includes(`${addressedMark(undefined, "whatsapp")}\n\nLiv, when is check-in?`));
+      assert.ok(event.text.includes(`${addressedMark(undefined, "whatsapp")}\n\n${NOT_LINKED}\nLiv, when is check-in?`));
 
       const result = await gateway.act({ op: "send", chat_id: alias.group(NEW_GROUP), content: "Check-in is at 15:00." });
       assert.equal(result.success, true);

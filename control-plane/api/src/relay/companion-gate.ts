@@ -49,7 +49,7 @@ import type { GroupJudge, JudgeOutcome } from "./group-judge.js";
 import { MEDIA_MAX_BYTES, type MediaKind } from "./media-store.js";
 import type { AttachmentRef, HeldAttachment, PendingAttachments } from "./pending-attachments.js";
 import { looksLikeAQuestion, type ChatType, type WireMessageEvent } from "./protocol.js";
-import { addressedMark, conversationMark, defuseMemberText, reactionAnswerMark, senderUsernameLine, whatsappMark, windowAnswerMark } from "./stay-silent.js";
+import { addressedMark, conversationMark, defuseMemberText, reactionAnswerMark, senderNotLinkedLine, senderUsernameLine, whatsappMark, windowAnswerMark } from "./stay-silent.js";
 
 export type { AttachmentRef, HeldAttachment };
 
@@ -556,10 +556,14 @@ async function eventTurn<Extra>(
   let senderLinkRole: string | null = null;
   // The sender's trip username, for the one line that tells the companion who wrote this (stay-silent.ts `senderUsernameLine`).
   // From the control plane's own record, or (web room only) the trip site's authenticated username; never from anything the
-  // sender wrote, and never invented. Absent: the turn carries no line.
+  // sender wrote, and never invented. Absent: the turn carries no username line, and the "not linked" line when nobody places the sender.
   let senderUsername: string | null = null;
+  // Whether the control plane PLACES this sender on the trip (a resolved person, not an unlinked one), whether or not they have a username
+  // that can ride in a line: an owner connected with no traveller, a secondary organizer. Only a sender nobody places gets the "not linked" line.
+  let senderPlaced = false;
   if (senderId) {
     const person = await deps.resolvePerson(outcome.route.tripId, senderId);
+    senderPlaced = Boolean(person && !person.unlinked);
     senderLinkRole = person?.role ?? null;
     senderUsername = person?.unlinked ? null : (person?.username || turn.participantUsername || null);
     if (person?.displayName) {
@@ -611,7 +615,10 @@ async function eventTurn<Extra>(
   // A sender the record or the site DID name, whose username cannot ride in the line (it breaks the site's own username rule): no line,
   // and this is where it shows. The role only: never the username, the name or an id.
   if (senderUsername && !senderLine) log(structuredLog("warn", "trip_bot.sender_username_unusable", { role: senderLinkRole ?? "none" }));
-  outcome.event.text = `${relayBlock}${senderLine ? `${senderLine}\n` : ""}${memberWords}`;
+  // A sender nobody places on the trip says so in the relay's own line, so an absent line is never the only signal (stay-silent.ts
+  // `senderNotLinkedLine`). A placed sender whose username cannot be a line (none, or unusable) keeps carrying no line, as before.
+  const identityLine = senderLine ?? (senderPlaced || senderUsername ? null : senderNotLinkedLine());
+  outcome.event.text = `${relayBlock}${identityLine ? `${identityLine}\n` : ""}${memberWords}`;
   const lead = [quote, repliedPhoto?.line].filter(Boolean).join("\n");
   if (lead) outcome.event.text = `${lead}\n${outcome.event.text}`.trimEnd();
   // WhatsApp only (S3, spec Behaviour 8): a forwarded turn that the WhatsApp addressed mark below will not carry (a
