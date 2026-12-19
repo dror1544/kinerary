@@ -78,6 +78,9 @@ services:
       KINERARY_REV: ${KINERARY_REV:?set KINERARY_REV in vm.env}
       # Owner dashboard S2 (docs/specs/sprint-10/x-owner-dashboard.md): "1" records each model call in model_usage_events.
       USAGE_LEDGER_ENABLED: ${USAGE_LEDGER_ENABLED:-}
+      # Token counts for Hermes one-shot calls (docs/specs/sprint-10/x-owner-f1-ledger-coverage.md). "1" starts them in the CLI's JSON
+      # format so the cost ledger gets the model and the tokens; anything else leaves them exactly as they were. Needs the ledger on.
+      HERMES_ONESHOT_USAGE: ${HERMES_ONESHOT_USAGE:-}
       # Owner dashboard S4 (docs/specs/sprint-10/x-owner-dashboard.md, section C): "1" mounts the live view (api) and starts the relay's heartbeat
       # (relay). Unset is off. The view's messages are the assistant events, so ASSISTANT_EVENTS_ENABLED must also be 1 on the relay.
       OWNER_LIVE_ENABLED: ${OWNER_LIVE_ENABLED:-}
@@ -405,6 +408,9 @@ services:
     environment:
       # Owner dashboard S2 (docs/specs/sprint-10/x-owner-dashboard.md): "1" records each model call in model_usage_events.
       USAGE_LEDGER_ENABLED: ${USAGE_LEDGER_ENABLED:-}
+      # Token counts for Hermes one-shot calls (docs/specs/sprint-10/x-owner-f1-ledger-coverage.md). "1" starts them in the CLI's JSON
+      # format so the cost ledger gets the model and the tokens; anything else leaves them exactly as they were. Needs the ledger on.
+      HERMES_ONESHOT_USAGE: ${HERMES_ONESHOT_USAGE:-}
       # Owner dashboard S4 (docs/specs/sprint-10/x-owner-dashboard.md, section C): "1" mounts the live view (api) and starts the relay's heartbeat
       # (relay). Unset is off. The view's messages are the assistant events, so ASSISTANT_EVENTS_ENABLED must also be 1 on the relay.
       OWNER_LIVE_ENABLED: ${OWNER_LIVE_ENABLED:-}
@@ -606,6 +612,9 @@ services:
       EXTRACT_MODEL: ${EXTRACT_MODEL:-}
       # The owner's cost ledger: this sidecar has no database and reports each model call to the API (usage-ledger.ts). Off unless 1.
       USAGE_LEDGER_ENABLED: ${USAGE_LEDGER_ENABLED:-}
+      # Token counts for Hermes one-shot calls (docs/specs/sprint-10/x-owner-f1-ledger-coverage.md). "1" starts them in the CLI's JSON
+      # format so the cost ledger gets the model and the tokens; anything else leaves them exactly as they were. Needs the ledger on.
+      HERMES_ONESHOT_USAGE: ${HERMES_ONESHOT_USAGE:-}
       CODEX_HOME: /codex
       CLAUDE_CONFIG_DIR: /home/node/.claude-config
     env_file:

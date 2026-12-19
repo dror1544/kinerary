@@ -214,6 +214,8 @@ class SweepTests(unittest.TestCase):
             k = CompanionUsageSweep.series_key(salt, host_hash)
             c.execute("DELETE FROM control_plane.model_usage_events WHERE source_key LIKE %s", (f"cmp:{k}:%",))
             c.execute("DELETE FROM control_plane.companion_usage_cursors WHERE series_key = %s", (k,))
+        for profile in self.profiles:
+            c.execute("DELETE FROM control_plane.companion_usage_reads WHERE profile = %s", (profile,))
         for trip_id in self.trips:
             c.execute("DELETE FROM control_plane.model_usage_events WHERE trip_id = %s", (trip_id,))
             c.execute("DELETE FROM control_plane.trips WHERE id = %s", (trip_id,))
@@ -606,6 +608,47 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(self.rows(trip_id), [])
         counts = [line for line in logs.output if "companion_usage.sweep " in line]
         self.assertTrue(all("not_read=" in line for line in counts) and any("not_read=1" in line for line in counts))
+
+    def reads(self, profile: str) -> dict[str, Any] | None:
+        return self.conn.execute("SELECT * FROM control_plane.companion_usage_reads WHERE profile = %s", (profile,)).fetchone()
+
+    def test_F1_what_the_host_said_about_a_profile_is_kept_for_the_cost_page_with_since_when(self) -> None:
+        profile = self.profile()
+        trip_id = self.trip(profile)
+        self.only_this_profile(profile)
+        t0, t1, t2, t3 = (NOW + timedelta(minutes=5 * i) for i in range(4))
+        self.host.answers.append(self.answer(profile, status="refused"))
+        self.sweep(t0).run()
+        self.assertEqual({k: self.reads(profile)[k] for k in ("trip_id", "status", "checked_at", "changed_at")},
+                         {"trip_id": trip_id, "status": "refused", "checked_at": t0, "changed_at": t0})
+        # Still refused: checked again, and "since" does not move.
+        self.host.answers.append(self.answer(profile, status="refused"))
+        self.sweep(t1).run()
+        self.assertEqual((self.reads(profile)["checked_at"], self.reads(profile)["changed_at"]), (t1, t0))
+        # Read now: the status and its "since" both move.
+        self.host.answers.append(self.answer(profile, status="ok"))
+        self.sweep(t2).run()
+        self.assertEqual((self.reads(profile)["status"], self.reads(profile)["changed_at"]), ("ok", t2))
+        # A host that cannot be asked leaves the last answer and its time standing: the page reads that age.
+        self.host.answers.append(GatewayHostError("usage read over ssh exited 255"))
+        self.sweep(t3).run()
+        self.assertEqual((self.reads(profile)["status"], self.reads(profile)["checked_at"]), ("ok", t2))
+
+    def test_F1_a_profile_with_no_single_trip_is_kept_with_no_trip_and_one_no_longer_known_loses_its_row(self) -> None:
+        shared, gone = self.profile(), self.profile()
+        self.trip(shared), self.trip(shared)
+        gone_trip = self.trip(gone)
+        real = self.host.usage
+        self.host.usage = lambda profiles, since: real([p for p in profiles if p in (shared, gone)], since)  # type: ignore[method-assign]
+        self.host.answers.append(UsageRead({shared: "unreadable", gone: "absent"}, []))
+        self.sweep().run()
+        self.assertEqual((self.reads(shared)["trip_id"], self.reads(shared)["status"]), (None, "unreadable"))
+        self.assertEqual(self.reads(gone)["status"], "absent")
+        self.conn.execute("UPDATE control_plane.trips SET hermes_profile = NULL WHERE id = %s", (gone_trip,))
+        self.host.answers.append(UsageRead({shared: "unreadable"}, []))
+        self.sweep().run()
+        self.assertIsNone(self.reads(gone))
+        self.assertIsNotNone(self.reads(shared))
 
     def test_a_host_that_cannot_be_asked_records_nothing_and_says_why(self) -> None:
         profile = self.profile()

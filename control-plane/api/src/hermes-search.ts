@@ -28,6 +28,7 @@ import { execFile } from "node:child_process";
 export { firstJsonObject } from "./model-runner.js";
 import { hermesChildEnv } from "./model-runner.js";
 import { recordHermesCall } from "./usage-ledger.js";
+import { runHermesOneShot } from "./hermes-oneshot.js";
 
 const HERMES_BIN = process.env.HERMES_BIN || "hermes";
 
@@ -74,10 +75,14 @@ export function runHermesWebSearch(args: HermesSearchArgs): Promise<string> {
 }
 
 function runHermesWebSearchUnrecorded({ profile, prompt, timeoutMs }: HermesSearchArgs): Promise<string> {
+  return runHermesOneShot(["-p", profile, "chat", "-q", prompt, "-Q", "--ignore-rules", "-t", "web"], (args) => execHermesWebSearch(args, timeoutMs));
+}
+
+function execHermesWebSearch(args: string[], timeoutMs: number): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
       HERMES_BIN,
-      ["-p", profile, "chat", "-q", prompt, "-Q", "--ignore-rules", "-t", "web"],
+      args,
       { timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, env: hermesChildEnv() },
       (err, stdout, stderr) => {
         if (!err) return resolve(String(stdout));

@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { CoverageSection } from "./CoverageSection";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Navigate, NavLink, Route, Routes, useNavigate, useParams } from "react-router-dom";
 import kineraryLogo from "../assets/brand/logo.svg";
@@ -460,6 +461,7 @@ function CostPage() {
           {data.truncated && <p className="subtle">Only the first rows are shown; the totals above cover every group.</p>}
         </>
       )}
+      <CoverageSection from={from} to={to} trip={trip?.id ?? null} />
       <h2>Prices</h2>
       <p className="subtle">
         The cost a provider reports on a call (OpenRouter and the Claude CLI do) is used as it is, and always wins. This table is only for

@@ -31,7 +31,7 @@ import {
   type KeyScope, type OwnerAccount, type OwnerAuditAction, type OwnerSession,
 } from "./owner-auth.js";
 import { getAccount, listAccounts, listTrips, pageOf } from "./owner-queries.js";
-import { parseUsageQuery, usageReport } from "./owner-usage-queries.js";
+import { parseUsageQuery, usageCoverage, usageReport } from "./owner-usage-queries.js";
 import { USAGE_CSV_MAX_GROUPS, usageCsv, usageCsvFilename } from "./owner-usage-csv.js";
 import { findPrice, insertPrice, listPrices, parsePriceInput } from "./usage-ledger.js";
 import { registerAnnouncementRoutes, type AnnouncementDeps } from "./announcement-routes.js";
@@ -306,6 +306,18 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
       if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
       await auditRead(who, "owner.read.usage", `usage_by_${parsed.query.by}`);
       return usageReport(deps.db, parsed.query);
+    });
+
+    // What those totals leave out (owner dashboard F1): the companions the sweep could not read, and the no-cost calls by why.
+    // The same range and trip filter as the report; a `by` is not needed and is ignored.
+    scope.get("/v1/owner/usage/coverage", async (request, reply) => {
+      const who = await guard(request, reply, "read", false);
+      if (!who) return reply;
+      const raw = (request.query ?? {}) as Record<string, unknown>;
+      const parsed = parseUsageQuery({ from: raw.from, to: raw.to, trip: raw.trip, by: "service" }, new Date(now()));
+      if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+      await auditRead(who, "owner.read.usage", "usage_coverage");
+      return usageCoverage(deps.db, parsed.query, new Date(now()));
     });
 
     // The same report as a file (AC-8: what the page's Download button does is an API action too). `read` scope, the same query
