@@ -82,6 +82,27 @@ class Tests(unittest.TestCase):
   soul=(o/'SOUL.md').read_text()
   self.assertIn('telegram:trip-group',soul); self.assertIn('telegram:trip-room',soul)
   self.assertIn('never ask for a chat id',soul)
+ def test_soul_never_says_a_scheduled_message_goes_to_the_group_when_it_goes_to_telegram(self):
+  # Live, 2026-12-18: asked in a WhatsApp private chat to "send a scheduled message to the group in 2 minutes", the
+  # companion made the job with deliver=telegram:trip-group and answered that it was scheduled "to the group". It
+  # went to the Telegram group; the person watched the WhatsApp group and took it for a failure. WhatsApp receives
+  # nothing the system starts (owner, 2026-12-09), so the answer has to name where the message really goes.
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  soul=(o/'SOUL.md').read_text()
+  section=soul.split('## Where a scheduled message goes')[1].split('\n## ')[0]
+  # How the companion knows it is on WhatsApp: the words the relay's two WhatsApp turn lines share.
+  self.assertIn('chat is on WhatsApp',section)
+  relay=(ROOT.parents[1]/'control-plane'/'api'/'src'/'relay'/'stay-silent.ts').read_text()
+  self.assertGreaterEqual(relay.count('chat is on WhatsApp'),2,'the SOUL keys on words the relay no longer writes')
+  # Never WhatsApp, group or private; never `origin` from there; say it, offer the other places, schedule only on a yes.
+  self.assertIn('never goes to WhatsApp',section)
+  self.assertIn('never `origin`',section)
+  self.assertIn('only after they say yes',section)
+  # The answer names the place. "The group" alone is what misled the person.
+  self.assertIn('"the Telegram group"',section); self.assertIn('"the website\'s chat room"',section)
+  self.assertIn('Never write just "the group"',section)
+  # The old exception promised what a scheduled message cannot rely on (the 15-minute answer window).
+  self.assertNotIn('unless someone has just written there',section)
  def test_rendered_overlay_exposes_no_desktop_or_browser_control(self):
   # #547 (2026-11-12, Sprint 8 staging): a tester pasted a Terminal command into a
   # companion's private chat; it called `computer_use`. Resolving the pre-#547

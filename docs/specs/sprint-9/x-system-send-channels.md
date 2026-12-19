@@ -93,6 +93,15 @@ A private chat belongs to one trip at a time (the newest). When the organizer sw
 - **Boundary review (2026-12-15):** found a cross-trip destination on a shared profile, a reroute after an unlink or removal, an unbounded lookup, and a non-block setting reading as on. All four fixed before merge.
 - **Known limits:** the "system-started" test uses the in-memory inbound clock, so a reply still in flight across a relay restart and a binding switch could look system-started; a successful reroute still logs the original refusal at warn level.
 
+## S3d: the companion names where a scheduled message goes (live finding, 2026-12-18)
+
+Asked in a WhatsApp private chat to "send a scheduled message to the group in 2 minutes", the companion made the job with `deliver` = `telegram:trip-group` and answered that it was scheduled "to the group". It was delivered to the Telegram group, as the policy intends; the person watched the WhatsApp group and took it for a failure. The relay was right and the answer was wrong, so the change is in the companion's SOUL ("Where a scheduled message goes"), not in the relay:
+
+- **A request from any WhatsApp chat, group or private** (the turn line says `chat is on WhatsApp`): no `origin`, no job yet. The companion says that a scheduled message never goes to WhatsApp, offers the trip's Telegram group or the website's chat room, and creates the job only on a yes.
+- **Every confirmation names the place**: "the Telegram group" or "the website's chat room", never "the group" alone. The companion is not told which service the family's group is on, so this rule is what covers a request made on Telegram by a family whose group is on WhatsApp.
+- **What this changes from S3a:** a schedule asked for inside a WhatsApp group was until now created with `origin` and delivered only when a person had written there within the reply window. The companion no longer creates it. The relay's reply window itself is unchanged.
+- **Known limit:** this is an instruction to a model, pinned by a string test on the rendered SOUL (`test_template.py`), not by a model run.
+
 ## Implementation plan — after S1 (PR #874)
 
 Order matters: each slice ships behind the policy, so nothing here changes what a deployment does until its profile says so (the default stays Telegram and web on, WhatsApp off). Every slice is its own branch and PR, test first, boundary review (the relay's outbound path, the outbox and the site routes are boundary paths), a regression plan where it adds a migration or changes relay behaviour, and no deploy without the owner's approval.
