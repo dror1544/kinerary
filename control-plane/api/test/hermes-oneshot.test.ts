@@ -156,10 +156,17 @@ describe("a call that fails in the JSON format says no more than it did in the t
     });
   });
 
-  test("with the switch off the same failure is the site's own message, untouched", async () => {
+  test("with the switch off the same failure is the site's own message, untouched, and carries nothing more than the message", async () => {
     await withFakeBinDir("kinerary-fake-hermes-", async (dir) => {
-      const bin = await writeFakeBin(dir, "hermes", ["process.stdout.write('Partial plan: day one'); process.stderr.write('boom\\n'); process.exit(1);"]);
-      await assert.rejects(runHermesOneShot(BASE, execWith(bin, []), {}), (e: Error) => e.message === "hermes exit 1 — boom Partial plan: day one");
+      const bin = await writeFakeBin(dir, "hermes", [`process.stdout.write('FULL_OUTPUT_MARKER '.repeat(40) + 'Partial plan: day one'); process.stderr.write('boom\\n'); process.exit(1);`]);
+      for (const env of [{}, ON]) {
+        const failure = await runHermesOneShot(BASE, execWith(bin, []), env).then(() => null, (e: Error & Record<string, unknown>) => e);
+        assert.ok(failure);
+        if (env !== ON) assert.ok(failure.message.endsWith("Partial plan: day one") && failure.message.length <= "hermes exit 1 — ".length + 250);
+        assert.equal(failure.hermesStdout, undefined);
+        assert.equal(failure.hermesStderr, undefined);
+        assert.deepEqual(Object.getOwnPropertyNames(failure).sort(), ["message", "stack"]);
+      }
     });
   });
 

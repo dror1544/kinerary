@@ -101,7 +101,18 @@ const FORMAT_REFUSED = /(unrecognized arguments|invalid choice|no such option|un
  */
 export interface HermesExecError extends Error { hermesStdout?: string; hermesStderr?: string }
 export function hermesExecError(message: string, stdout: unknown, stderr: unknown): HermesExecError {
-  return Object.assign(new Error(message), { hermesStdout: String(stdout ?? ""), hermesStderr: String(stderr ?? "") });
+  const error: HermesExecError = new Error(message);
+  // Not enumerable, and removed again before an error leaves `runHermesOneShot` (`asThrown`): they hold the child's WHOLE output,
+  // which no caller ever had, so nothing that serialises or logs an error object may find them on it.
+  Object.defineProperty(error, "hermesStdout", { value: String(stdout ?? ""), enumerable: false });
+  Object.defineProperty(error, "hermesStderr", { value: String(stderr ?? ""), enumerable: false });
+  return error;
+}
+
+/** The error as callers have always had it: the site's message and nothing else. */
+function asThrown(error: unknown): unknown {
+  const e = error as HermesExecError | null;
+  return e && (typeof e.hermesStdout === "string" || typeof e.hermesStderr === "string") ? new Error(e.message) : error;
 }
 
 /**
@@ -145,7 +156,8 @@ export async function runHermesOneShot(
   env: NodeJS.ProcessEnv = process.env,
   log: (line: string) => void = (line) => console.warn(line),
 ): Promise<string> {
-  if (!hermesOneShotUsageEnabled(env) || formatRefused) return exec([...args]);
+  const plain = (): Promise<string> => exec([...args]).catch((error) => { throw asThrown(error); });
+  if (!hermesOneShotUsageEnabled(env) || formatRefused) return plain();
   let stdout: string;
   try {
     stdout = await exec([...args, "--format", "stream-json"]);
@@ -156,7 +168,7 @@ export async function runHermesOneShot(
       effect: "this Hermes does not know --format stream-json: one-shot calls run in the text format for the rest of this process, with no token counts",
       fix: `update Hermes, or unset ${HERMES_ONESHOT_USAGE_SETTING}`,
     }));
-    return exec([...args]);
+    return plain();
   }
   const parsed = parseHermesStreamJson(stdout);
   if (!parsed) return stdout;
