@@ -11,7 +11,8 @@
 //   2. the `web_chat` switch   off -> 409 for everyone who got past 1, so a trip without the chat has no chat surface
 //   3. no agent                the agent key is a service account, not a person: 403 on every member route
 //   4. the audience filter     a member is served `audience = 'all'` rows and nothing else (an unknown value is
-//                              organizers-only: the filter is an allow-list of one, never a deny-list)
+//                              organizers-only: the filter is an allow-list of one, never a deny-list). A quote of the message a
+//                              reply answers (D-7, `quoteOf`) goes through the same filter, for the viewer it is served to.
 //
 // The relay's half (slice S5) is a second router, `/api/internal/control-plane/chat/*`, behind `controlPlaneAuth.internal` (the
 // dedicated exchange key and this trip's own id: never a member's session, never the agent key) and then the same switch. It is
@@ -70,6 +71,9 @@ const TYPING_MAX_SECONDS = 10;
 const STATUS_KEYS = Object.freeze(['checking']);
 const STATUS_MAX_SECONDS = 180;
 const REQUEST_ID_MAX = 64;
+// D-7 (reply to a message): a quote is the original's first non-empty line, cut by code points, never the whole text.
+const QUOTE_MAX = 140;
+const REPLY_SWITCH = 'web_chat_reply';
 // relay_state moves the relay may make. Anything else is refused, in particular unanswered -> pending: that row sits below the
 // relay's cursor (it would never be pulled again) and its age would expire it at the next sweep.
 // `unanswered -> answered` is allowed because a SLOW answer is still an answer: the relay marks a turn unanswered after two minutes of silence
@@ -121,6 +125,11 @@ const CHAT_MIGRATIONS = Object.freeze([
   // reader). NULL on every row from before and on every row that is not a map picture. No default and no CHECK on purpose: what is in
   // the column is never trusted, `toRow` checks it again on the way out.
   Object.freeze({ version: 6, up: (db) => db.exec('ALTER TABLE chat_messages ADD COLUMN map TEXT') }),
+  // v7 (S0 of x-web-chat-private-conversations.md, D-7): the message a member's message replies to, by seq. One nullable column: no default, no
+  // CHECK and no foreign key on purpose (an old build that never heard of it keeps working, and a value this build does not understand is
+  // read as "no quote", never trusted). No text is copied: the quote is built from the original at READ time (`quoteOf`). Only a member's own
+  // reply writes it; the companion's `reply_to_seq` on the relay routes still only marks the answered turn.
+  Object.freeze({ version: 7, up: (db) => db.exec('ALTER TABLE chat_messages ADD COLUMN reply_to_seq INTEGER') }),
 ]);
 
 // The places behind a map picture (#879). The relay posts `map: {places}` with the picture; the site checks it HERE, before it is stored,
@@ -541,6 +550,9 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
       blocks, addressed: row.addressed, relay_state: row.relay_state, created_at: row.created_at,
     };
     if (organizer) out.audience = row.audience;
+    // D-7: the quote of the message this one replies to, for THIS viewer (absent: not a reply, the switch is off, or the value is not one).
+    const quote = quoteOf(row, organizer);
+    if (quote) out.reply_to = quote;
     // #879: the places behind a companion's map picture, checked again here. Only a companion row can carry them, and only a valid
     // value is ever served: absent otherwise, so a client that does not know the field sees nothing different.
     if (row.map && row.author_kind === 'companion') {
@@ -548,6 +560,35 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     }
     out.attachments = attachmentsOf(row.seq); // S7: descriptors only; the bytes are behind GET /attachments/:id
     return out;
+  }
+  // D-7 (reply to a message). The quote is built here, at read time, from the original as it is now: no text is copied into the reply, so
+  // an edited or removed original is never quoted stale, and the audience rule is applied to the original FOR THIS VIEWER by the same
+  // VISIBLE the lists use. What comes back:
+  //   undefined                the switch is off, the row is not a reply, its stored value is not a seq it could point at, or the original
+  //                            EXISTS but this viewer may not read it (fail safe: no quote, and nothing that says why)
+  //   { unavailable: true }    the original is gone (no row at all). No seq in it, no author, no text
+  //   { seq, author_kind, author, text, attached? }   a readable original: its first non-empty line, at most QUOTE_MAX code points
+  // The API never writes a reply to a row its sender cannot read, so "exists but unreadable" is a belt for a row written some other way.
+  // `reply_to_seq` itself is never served, and the relay's pages select named columns, so it is never on /pending.
+  const originalStmt = db.prepare(`SELECT seq, author_kind, author, text, audience FROM chat_messages WHERE seq = @seq AND ${VISIBLE}`);
+  const existsStmt = db.prepare('SELECT 1 AS yes FROM chat_messages WHERE seq = ?');
+  const hasFilesStmt = db.prepare('SELECT 1 AS yes FROM chat_attachments WHERE message_seq = ? LIMIT 1');
+  function quoteOf(row, organizer) {
+    if (!featureOn(REPLY_SWITCH)) return undefined;
+    const target = row.reply_to_seq;
+    if (typeof target !== 'number' || !Number.isSafeInteger(target) || target < 1 || target >= row.seq) return undefined;
+    const original = originalStmt.get({ seq: target, organizer });
+    if (!original) return existsStmt.get(target) ? undefined : { unavailable: true };
+    const firstLine = (typeof original.text === 'string' ? original.text : '').split(/\r?\n/).find((part) => part.trim()) ?? '';
+    const letters = [...firstLine.trim()];
+    const quote = {
+      seq: original.seq,
+      author_kind: original.author_kind,
+      author: original.author_kind === 'member' ? original.author : null,
+      text: letters.length > QUOTE_MAX ? `${letters.slice(0, QUOTE_MAX).join('')}…` : letters.join(''),
+    };
+    if (hasFilesStmt.get(original.seq)) quote.attached = true;
+    return quote;
   }
   // S7. A member row's files as the member sees them. `read` is the companion having taken the file in (set by the relay's ack).
   const attachmentsStmt = db.prepare('SELECT id, filename, mime, size, read_at FROM chat_attachments WHERE message_seq = ? ORDER BY rowid');
@@ -619,6 +660,12 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     if ((!text && !attachmentIds.length) || text.length > TEXT_MAX || text.includes('\u0000')) return res.status(400).json({ error: 'invalid_message' });
     if (body.addressed !== undefined && typeof body.addressed !== 'boolean') return res.status(400).json({ error: 'invalid_addressed' });
     const addressed = body.addressed === false ? 0 : 1;
+    // D-7: the message this one answers, by seq. Only a positive integer is a seq; `null` is the same as not saying.
+    let replyTo = null;
+    if (body.reply_to_seq !== undefined && body.reply_to_seq !== null) {
+      replyTo = positiveInt(body.reply_to_seq);
+      if (!replyTo) return res.status(400).json({ error: 'invalid_reply_to' });
+    }
     // S11 (D9): the phone's location rides the member's own ADDRESSED message and nothing else. A family-only message that carries
     // one is refused, not quietly stripped: the client must never send it, and a bug that does should be loud.
     const location = body.location === undefined ? null : readLocation(body.location);
@@ -638,6 +685,17 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
       : res.status(409).json({ error: 'client_nonce_in_use' }));
     const existing = findByNonce();
     if (existing) return replay(existing);
+    // D-7: a reply is checked after the retry answer (a stored message is returned as it is) and before the limiter (a refused reply is not
+    // a message). The fixed codes: `reply_not_enabled` is about the switch alone; `invalid_reply_to` is the ONE answer for a seq that does not
+    // exist and for one this caller may not read (never confirming which); `reply_audience_wider` is reached only by a caller who can read the
+    // original and means its audience is narrower than the reply would have (a member's message is always for the whole room), so the reply is
+    // refused rather than quoted into a wider audience. Nothing is stored for a refusal.
+    if (replyTo !== null) {
+      if (!featureOn(REPLY_SWITCH)) return res.status(400).json({ error: 'reply_not_enabled' });
+      const original = originalStmt.get({ seq: replyTo, organizer });
+      if (!original) return res.status(400).json({ error: 'invalid_reply_to' });
+      if (original.audience !== 'all') return res.status(400).json({ error: 'reply_audience_wider' });
+    }
     const wait = rateLimited(username, Date.now());
     if (wait) { res.setHeader('Retry-After', String(wait)); return res.status(429).json({ error: 'rate_limited' }); }
     // The fix's age is judged on arrival, after a retry of a stored message was answered with the stored row.
@@ -649,9 +707,9 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
       // in a message, one that does not exist and one that is too old all fail the same way (the caller learns nothing about which).
       const claimAfter = new Date(Date.now() - ATTACHMENT_CLAIM_WINDOW_MS).toISOString();
       seq = db.transaction(() => {
-        const created = db.prepare(`INSERT INTO chat_messages (author_kind, author, text, addressed, audience, client_nonce, relay_state, created_at)
-          VALUES ('member', @author, @text, @addressed, 'all', @nonce, @state, @createdAt)`).run({
-          author: username, text, addressed, nonce: nonce === undefined ? null : nonce,
+        const created = db.prepare(`INSERT INTO chat_messages (author_kind, author, text, addressed, audience, client_nonce, relay_state, created_at, reply_to_seq)
+          VALUES ('member', @author, @text, @addressed, 'all', @nonce, @state, @createdAt, @replyTo)`).run({
+          author: username, text, addressed, nonce: nonce === undefined ? null : nonce, replyTo,
           state: addressed ? 'pending' : 'local', createdAt: new Date().toISOString(),
         }).lastInsertRowid;
         const claim = db.prepare('UPDATE chat_attachments SET message_seq = ? WHERE id = ? AND owner = ? AND message_seq IS NULL AND created_at >= ?');

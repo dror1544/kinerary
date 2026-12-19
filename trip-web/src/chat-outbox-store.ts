@@ -29,6 +29,8 @@ export type StoredFile = {
   order: number;
   text: string;
   addressed: boolean;
+  /** The seq of the message this one replies to (D-7), when it is a reply. */
+  replyTo?: number;
   createdAt: string;
   name: string;
   type: string;

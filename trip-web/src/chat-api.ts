@@ -25,6 +25,16 @@ export type ChatFix = { lat: number; lng: number; accuracy_m: number; taken_at: 
 export const ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024;
 const ATTACHMENT_ID = /^[0-9a-f]{32}$/;
 
+/**
+ * The message a reply answers, as the site serves it (D-7, `reply_to`). A quote of a message the viewer may not read, or one that is gone, is
+ * `{ unavailable: true }` with nothing else; a value this build does not understand is no quote at all (readQuote returns null).
+ */
+export type ChatQuote =
+  | { unavailable: true }
+  | { unavailable?: false; seq: number; author_kind: ChatAuthorKind; author: string | null; text: string; attached: boolean };
+/** How much of the original's line the page keeps: the site already cuts it, this is the page's own limit on what it was sent. */
+export const QUOTE_TEXT_MAX = 200;
+
 export type ChatRow = {
   seq: number;
   change_seq: number;
@@ -42,6 +52,8 @@ export type ChatRow = {
   map?: ChatMapData;
   /** Present only in an organizer's responses; anything but "all" is for organizers alone. */
   audience?: string;
+  /** Set when this message is a reply (D-7) and the site serves the quote: the original's first line, or "not available". */
+  replyTo?: ChatQuote;
 };
 
 /**
@@ -89,6 +101,21 @@ export function readAttachments(raw: unknown): ChatAttachment[] {
   });
 }
 
+/** The quote a row carries, or null: not a reply, or something this build does not understand (fail safe: no quote is drawn). */
+export function readQuote(raw: unknown): ChatQuote | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const quote = raw as Record<string, unknown>;
+  if (quote.unavailable === true) return { unavailable: true };
+  if (!wholeNumber(quote.seq) || (quote.seq as number) < 1 || typeof quote.text !== "string" || !KINDS.includes(quote.author_kind as string)) return null;
+  return {
+    seq: quote.seq as number,
+    author_kind: quote.author_kind as ChatAuthorKind,
+    author: typeof quote.author === "string" ? quote.author : null,
+    text: quote.text.slice(0, QUOTE_TEXT_MAX),
+    attached: quote.attached === true,
+  };
+}
+
 /** A row the page can draw, or null for something that is not a row at all. */
 export function readRow(raw: unknown): ChatRow | null {
   if (!raw || typeof raw !== "object") return null;
@@ -111,6 +138,7 @@ export function readRow(raw: unknown): ChatRow | null {
     attachments: readAttachments(row.attachments),
     ...(author_kind === "companion" && readChatMap(row.map) ? { map: readChatMap(row.map)! } : {}),
     ...(typeof row.audience === "string" ? { audience: row.audience } : {}),
+    ...(readQuote(row.reply_to) ? { replyTo: readQuote(row.reply_to)! } : {}),
   };
 }
 
@@ -144,7 +172,10 @@ export async function getChatChanges(after: number): Promise<ChatPage> {
   return readPage(await api<unknown>(`/api/chat/changes?after=${after}`), "changes");
 }
 
-export async function postChatMessage(input: { text: string; addressed: boolean; client_nonce: string; attachments?: string[]; location?: ChatFix }): Promise<ChatRow> {
+/** What the site answers when it refuses a reply (D-7): the message answered is not there for this member, or replies are not on. */
+export const REPLY_REFUSALS: readonly string[] = ["invalid_reply_to", "reply_not_enabled", "reply_audience_wider"];
+
+export async function postChatMessage(input: { text: string; addressed: boolean; client_nonce: string; attachments?: string[]; location?: ChatFix; reply_to_seq?: number }): Promise<ChatRow> {
   const row = readRow(await api<unknown>("/api/chat/messages", { method: "POST", body: JSON.stringify(input) }));
   if (!row) throw new Error("Unreadable chat message");
   return row;
