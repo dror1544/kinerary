@@ -193,6 +193,30 @@ const FEATURE_SWITCHES = Object.freeze([
     surfaces: Object.freeze(['site']),
     memberVisible: true,
   }),
+  // One identity record for every message service (single-message-identity project, owner decisions 2026-12-16). When built, the
+  // control plane's `trip_identities` table answers "which sender is which traveller on this trip, and when were they last seen" for
+  // Telegram, WhatsApp and the web chat, and the bot, the photo saver and the People tile all read it. This PR registers the NAME only:
+  // nothing reads it yet, so turning it on changes nothing. RECORDED EXCEPTION to "a switch never widens visibility or permission", as
+  // `telegram_identity_link` and `whatsapp_identity_link` are: once built it gates a NEW WAY TO WRITE AN IDENTITY FACT (who a sender is
+  // on a trip); it will change no allow-list and no auth middleware, grant no sign-in, and send nothing to WhatsApp (owner rule
+  // 2026-12-09). OFF by default; staging trip first, then one real trip the owner names, never `--all`. Not member-visible: the name of
+  // an unreleased feature is itself withheld. An unknown or non-`true` value is off.
+  Object.freeze({
+    name: 'single_identity',
+    summary: 'One identity record per sender across Telegram, WhatsApp and the web chat: the bot, the photo saver and the People tile read the same "who is who" and the same last seen',
+    surfaces: Object.freeze(['relay', 'control_plane', 'site']),
+    memberVisible: false,
+  }),
+  // The Telegram half of that record's last seen: with `single_identity` on, a Telegram message (private or group) is recorded as a
+  // sighting, at most once every 10 minutes per sender, so the People tile can show a Telegram last seen for the first time. It is NEW
+  // DATA COLLECTED ABOUT A PERSON (a time, never message text), so it has its own switch: a trip can have identity without it (owner
+  // decision 1, 2026-12-16). Needs `single_identity` as well. Same recorded exception and rollout as above.
+  Object.freeze({
+    name: 'single_identity_telegram_seen',
+    summary: 'With single_identity on: a Telegram message in the trip\'s chats is recorded as a sighting (a time, never message text, at most every 10 minutes per sender) so the People tile shows a Telegram last seen',
+    surfaces: Object.freeze(['relay', 'control_plane']),
+    memberVisible: false,
+  }),
 ]);
 
 // Fail loud at load: a malformed registry is a code bug, not a runtime state.
