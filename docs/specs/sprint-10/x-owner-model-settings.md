@@ -1,6 +1,6 @@
 # Owner dashboard: provider keys, model per functionality, fallback chains
 
-Status: draft (2026-12-19). Build authorised by Dror's task of 2026-12-19 on the recommended defaults below; the five decisions are still his to make · Issue: (to file) · Track: T-owner · Size: L · Tier: High
+Status: in build (PR #922), draft of 2026-12-19. Build authorised by Dror's task of 2026-12-19 on the recommended defaults below; the five decisions are still his to make · Issue: (to file) · Track: T-owner · Size: L · Tier: High
 Security path: yes (owner auth surface, stored provider credentials) · Migration: yes (compatible) · Live-trip behaviour: no, until the owner saves a key or a chain
 
 This is a first cut of slice S3 of `x-owner-dashboard.md` ("Model bindings in the DB; settings page"), narrowed to
@@ -102,7 +102,8 @@ body; a test of a saved key is limited to one per provider per ten seconds, and 
 From the boundary review (2026-12-19), now part of the contract: a credential the owner removes is not sent again, even
 when nothing is left to build a binding from (the task then answers "not configured" until a credential is saved or set);
 the Codex isolation check covers a Codex entry anywhere in a chain, not only first; a Hermes entry names a profile by a
-plain name, never a path; any variant of a router that picks the model itself is refused; a saved value is removed from
+plain name, never a path; the group judge takes one fallback, not three, because it waits for its first entry and one
+more; an entry that is out of credit ("credit balance is too low") counts as a limit, so the chain moves on; any variant of a router that picks the model itself is refused; a saved value is removed from
 a failed call's error text before it can be logged; what the relay reports is shown only where it is shaped like a
 runner and a model.
 

@@ -46,6 +46,10 @@ export interface ModelFunction {
   changedAt: string | null;
   lastServed: { provider: string; model: string; at: string; usedFallback: boolean } | null;
   warning: string | null;
+  /** This functionality's own limit on entries, when it is shorter than the page's. Optional: an older server sends none. */
+  maxChain?: number;
+  /** The last-served line counts several functionalities together. */
+  lastServedShared?: boolean;
 }
 export interface ModelFunctions { runners: ModelRunner[]; recommended: ChainEntry[]; maxChain: number; functions: ModelFunction[] }
 

@@ -221,7 +221,10 @@ export interface StructuredModelRunner {
  * transient limit into a permanent gap.
  */
 export function isRateLimitText(text: string): boolean {
-  return /\b429\b|rate[\s-]?limit|usage limit|too many requests|quota (?:exceeded|reached)|overloaded|capacity/i.test(
+  // "Credit balance is too low" is how a prepaid account that has run out answers through the Claude CLI. It is the same
+  // event as OpenRouter's 402, which the HTTP runner already reads as a limit (owner, 2026-11-27: "a fallback ... if credits
+  // are over"): without it a chain whose first entry is out of credit fails every call and never reaches its next entry.
+  return /\b429\b|rate[\s-]?limit|usage limit|too many requests|quota (?:exceeded|reached)|overloaded|capacity|credit balance is too low|insufficient credits?/i.test(
     String(text ?? ""),
   );
 }

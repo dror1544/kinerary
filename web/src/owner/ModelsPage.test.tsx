@@ -329,6 +329,16 @@ describe("the owner's Models page: functionalities", () => {
     expect(r.queryByRole("button", { name: "+ Add fallback" })).toBeNull();
   });
 
+  it("a functionality with its own shorter limit stops there, and a shared last-served line says so", async () => {
+    stub(() => undefined, { functions: FUNCTIONS([fn({ maxChain: 2, lastServedShared: true, lastServed: { provider: "claude", model: "haiku", at: new Date(Date.now() - 120_000).toISOString(), usedFallback: false } })]) });
+    renderPage();
+    const r = await row("Group chat: is this for the assistant");
+    for (let i = 0; i < 4; i += 1) { const add = r.queryByRole("button", { name: "+ Add fallback" }); if (add) fireEvent.click(add); }
+    expect(r.getAllByLabelText(/^Model for entry/)).toHaveLength(2);
+    expect(r.queryByRole("button", { name: "+ Add fallback" })).toBeNull();
+    expect(r.getByText(/^Last call of this kind was served by claude · haiku/)).toBeTruthy();
+  });
+
   it("'Use recommended chain' fills the recommended entries the row allows", async () => {
     const calls = stub(() => undefined);
     renderPage();

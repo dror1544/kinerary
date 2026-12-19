@@ -296,6 +296,23 @@ describe("a saved credential reaches the model child (AC-10)", () => {
   });
 });
 
+describe("an entry that is out of credit counts as a limit, so the chain moves on", () => {
+  test("the Claude CLI's 'Credit balance is too low' reaches the next entry; an ordinary failure does not", async () => {
+    await withFakeBinDir("kinerary-fake-claude-credit-", async (dir) => {
+      const broke = await writeFakeBin(dir, "claude-broke", ["process.stderr.write('API Error: Credit balance is too low\\n'); process.exit(1);"]);
+      const broken = await writeFakeBin(dir, "claude-broken", ["process.stderr.write('Invalid API key\\n'); process.exit(1);"]);
+      const env = { PATH: process.env.PATH, HOME: process.env.HOME, EXTRACT_EFFORT: "low" };
+      const next = scripted("next", ["ok", "ok"]);
+      for (const [bin, hops] of [[broke, true], [broken, false]] as const) {
+        const first = runnerForBinding("claude", "claude-sonnet-5-5", 20_000, "extract_intake", { ...env, CLAUDE_BIN: bin })!;
+        const result = await quotaChainRunner([{ runner: first }, { runner: next.runner }], "extract_intake").run(request);
+        assert.equal(result.ok, hops, `${bin}: ${JSON.stringify(result)}`);
+        assert.equal(result.usedFallback === true, hops);
+      }
+    });
+  });
+});
+
 describe("the codex check covers every entry of a chain (boundary review F2)", () => {
   test("codex as a fallback is probed, and a problem rules codex out, exactly as for a first entry", async () => {
     for (const binding of [
@@ -330,6 +347,7 @@ describe("validateChain (AC-6)", () => {
     ["an empty chain", "interpret", [], "empty"],
     ["something that is not a list", "interpret", { runner: "claude", model: "m" }, "empty"],
     ["a fifth entry", "interpret", ["a", "b", "c", "d", "e"].map((m) => ({ runner: "claude", model: m })), "too_long"],
+    ["a third entry for the group judge, which waits for one fallback only", "group_judge", [{ runner: "openrouter", model: "v/a" }, { runner: "claude", model: "haiku" }, { runner: "codex", model: "gpt-6-luna" }], "too_long"],
     ["an unknown runner", "interpret", [{ runner: "gemini", model: "m" }], "unknown_runner"],
     ["a runner that cannot take a file, for photos", "read_image", [{ runner: "codex", model: "gpt-6-luna" }], "unknown_runner"],
     ["an agent runtime as the group judge", "group_judge", [{ runner: "hermes", model: "profile" }], "unknown_runner"],

@@ -87,6 +87,8 @@ interface FunctionSpec {
   /** The usage ledger's `service` for this functionality, when it has one of its own. */
   service: string | null;
   allowedRunners?: readonly string[];
+  /** A shorter limit than `MAX_CHAIN` for this functionality. */
+  maxChain?: number;
   where?: string;
   warning?: string;
 }
@@ -111,7 +113,10 @@ export const MODEL_FUNCTIONS: readonly FunctionSpec[] = [
   },
   {
     task: "group_judge", label: "Group chat: is this for the assistant", group: "relay", service: "relay.judge", allowedRunners: [...JUDGE_RUNNERS],
-    description: "Decides whether an unaddressed group message is meant for the trip assistant. The chat waits on it, so each entry has a short time limit.",
+    // Two, not four: the judge (relay/group-judge.ts) holds the chat for its first entry's time limit plus ONE fallback's and
+    // then gives up, so a third entry could never answer in time.
+    maxChain: 2,
+    description: "Decides whether an unaddressed group message is meant for the trip assistant. The chat waits on it, so each entry has a short time limit and there is room for one fallback.",
   },
   {
     task: "plan_review", label: "Plan review", group: "control_plane", service: "plan_review",
@@ -164,7 +169,7 @@ export function validateChain(task: string, chain: unknown): { ok: true; task: S
   if (!spec) return { ok: false, reason: "unknown_task" };
   if (!editable(spec)) return { ok: false, reason: "not_editable" };
   if (!Array.isArray(chain) || chain.length === 0) return { ok: false, reason: "empty" };
-  if (chain.length > MAX_CHAIN) return { ok: false, reason: "too_long" };
+  if (chain.length > (spec.maxChain ?? MAX_CHAIN)) return { ok: false, reason: "too_long" };
   const entries: ChainEntry[] = [];
   const seen = new Set<string>();
   for (const item of chain) {
@@ -285,7 +290,9 @@ async function functionBodies(db: pg.Pool, deps: OwnerModelsDeps, only?: string)
     const last = spec.service ? servedByService.get(spec.service) : undefined;
     return {
       task: spec.task, label: spec.label, group: spec.group, description: spec.description,
-      editable: canEdit, where: spec.where ?? null, allowedRunners: canEdit ? [...spec.allowedRunners] : [],
+      editable: canEdit, where: spec.where ?? null, allowedRunners: canEdit ? [...spec.allowedRunners] : [], maxChain: spec.maxChain ?? MAX_CHAIN,
+      // Several functionalities can share one ledger service (the two document readings do): the line then says so.
+      lastServedShared: Boolean(last) && MODEL_FUNCTIONS.filter((other) => other.service === spec.service).length > 1,
       chain, source, changedAt: row ? row.changed_at.toISOString() : null,
       lastServed: last ? { provider: last.provider, model: last.model, at: last.occurred_at.toISOString(), usedFallback: last.used_fallback } : null,
       warning,

@@ -185,8 +185,10 @@ const chainText = (chain: ChainEntry[] | null) => (chain && chain.length > 0 ? c
 const sourcePill = (source: CredentialSource): { text: string; tone: "ok" | "neutral" | "off" } =>
   source === "saved" ? { text: "Saved here", tone: "ok" } : source === "environment" ? { text: "Environment default", tone: "neutral" } : { text: source === "none" ? "Not set" : "Not known", tone: "off" };
 
-function lastServedText(served: NonNullable<ModelFunction["lastServed"]>): string {
-  return `Last served by ${served.provider} · ${served.model}, ${ago(served.at)}${served.usedFallback ? " · fallback used" : ""}`;
+function lastServedText(served: NonNullable<ModelFunction["lastServed"]>, shared = false): string {
+  // Some jobs are counted together (the two document readings are): the line then says whose call it may have been.
+  const what = shared ? "Last call of this kind was served by" : "Last served by";
+  return `${what} ${served.provider} · ${served.model}, ${ago(served.at)}${served.usedFallback ? " · fallback used" : ""}`;
 }
 
 function FunctionRow({ fn, catalog, onChange }: { fn: ModelFunction; catalog: ModelFunctions; onChange: (next: ModelFunction) => void }) {
@@ -206,6 +208,8 @@ function FunctionRow({ fn, catalog, onChange }: { fn: ModelFunction; catalog: Mo
   // A row that is set somewhere else is not "unknown" in any alarming sense: say where it lives, neutrally.
   const pill = !fn.editable && !fn.chain ? { text: "Set elsewhere", tone: "neutral" as const } : sourcePill(fn.source);
   const chain = chainText(fn.chain);
+  // A functionality may allow fewer entries than the page's general limit (the group judge waits for one fallback only).
+  const limit = fn.maxChain ?? catalog.maxChain;
 
   const patch = (index: number, change: Partial<ChainEntry>) => setDraft((d) => d.map((entry, i) => (i === index ? { ...entry, ...change } : entry)));
   function changeRunner(index: number, runner: string) {
@@ -218,7 +222,7 @@ function FunctionRow({ fn, catalog, onChange }: { fn: ModelFunction; catalog: Mo
   }
   function add() {
     const runner = fn.allowedRunners[0] ?? "";
-    setDraft((d) => (d.length >= catalog.maxChain ? d : [...d, { runner, model: suggestions(runner)[0] ?? "" }]));
+    setDraft((d) => (d.length >= limit ? d : [...d, { runner, model: suggestions(runner)[0] ?? "" }]));
   }
   function move(index: number, by: -1 | 1) {
     setDraft((d) => {
@@ -234,7 +238,7 @@ function FunctionRow({ fn, catalog, onChange }: { fn: ModelFunction; catalog: Mo
     const picked = catalog.recommended
       .filter((entry) => fn.allowedRunners.includes(entry.runner))
       .filter((entry) => { const key = `${entry.runner}\u0000${entry.model}`; if (seen.has(key)) return false; seen.add(key); return true; })
-      .slice(0, catalog.maxChain);
+      .slice(0, limit);
     setDraft(picked);
     setMessage(null);
   }
@@ -301,7 +305,7 @@ function FunctionRow({ fn, catalog, onChange }: { fn: ModelFunction; catalog: Mo
           </ol>
           {draft.length === 0 ? <p className="subtle">No model is set for this yet.</p> : null}
           <div className="button-row">
-            {draft.length < catalog.maxChain ? <button className="button button-quiet" type="button" disabled={busy} onClick={add}>{draft.length === 0 ? "+ Add model" : "+ Add fallback"}</button> : null}
+            {draft.length < limit ? <button className="button button-quiet" type="button" disabled={busy} onClick={add}>{draft.length === 0 ? "+ Add model" : "+ Add fallback"}</button> : null}
             <button className="button button-quiet" type="button" disabled={busy || recommendedChoices.length === 0} onClick={useRecommended}>Use recommended chain</button>
             <button className="button" type="button" disabled={busy || !dirty || !complete} onClick={() => void run(() => modelsApi.saveChain(fn.task, tidy(draft)), "Saved. The relay uses it within 30 seconds.")}>Save</button>
             {fn.source === "saved" ? <button className="button button-quiet" type="button" disabled={busy} onClick={() => void run(() => modelsApi.clearChain(fn.task), "Back to the environment's default.")}>Back to default</button> : null}
@@ -309,7 +313,7 @@ function FunctionRow({ fn, catalog, onChange }: { fn: ModelFunction; catalog: Mo
           <p className="subtle">The first entry is tried first. The next one is tried only when the one before it has hit a usage limit.</p>
         </>
       )}
-      {fn.lastServed ? <p className="subtle">{lastServedText(fn.lastServed)}</p> : null}
+      {fn.lastServed ? <p className="subtle">{lastServedText(fn.lastServed, fn.lastServedShared === true)}</p> : null}
       <MessageLine message={message} />
     </section>
   );

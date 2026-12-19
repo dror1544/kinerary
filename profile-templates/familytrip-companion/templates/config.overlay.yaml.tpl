@@ -23,8 +23,8 @@
 #
 # What to know about each entry:
 #   - Anthropic first means a turn pays one failed round trip whenever that account has no credit (it fails fast with
-#     a billing refusal, then the next entry answers). Before 2026-12-10 the credential did not resolve in the agent
-#     runtime at all; verify a new companion's first turn in its agent log (`model=`).
+#     a billing refusal, then the next entry answers). NOT YET VERIFIED on a deployment: neither this entry nor the Luna
+#     entry has had a one-word run through Hermes. Check a new companion's first turn in its agent log (`model=`).
 #   - The Codex login is ONE pool for every companion and its usage limit (HTTP 429, a cooldown of about two hours) is
 #     the account's, so a second Codex model behind Luna could not rescue a turn that hit it: there is one Codex entry.
 #   - The OpenRouter slug is `anthropic/claude-haiku-5.5` (a dot, as the catalogue spells it). The `:free` slugs answer
