@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import type pg from "pg";
 import { applyMigrations } from "../src/migrations.js";
 import { startTripBotPoller } from "../src/relay/poller.js";
+import { RelayActivity } from "../src/relay/activity.js";
 import { inCompanionConversation } from "../src/chat-router.js";
 import { createGroupJudge, JudgeRateLimiter, JUDGE_TASK, type GroupJudge, type JudgeOutcome } from "../src/relay/group-judge.js";
 import { conversationMark } from "../src/relay/stay-silent.js";
@@ -162,6 +163,20 @@ describe("the judge does not stall the poll loop", { skip: SKIP }, () => {
       assert.ok(forwarded.text.startsWith(conversationMark()), "marked, as in the synchronous path");
       assert.ok(forwarded.text.endsWith("what time is check-in at the hotel?"));
       assert.equal(await inCompanionConversation(f.pool, X, "101"), true, "and the sender joined the conversation window");
+    });
+  });
+
+  test("a message parked on the judge is open work for the relay's self-restart until its verdict is applied (#753)", async () => {
+    await withFix(async (f) => {
+      const { judge, calls } = controlled();
+      const activity = new RelayActivity();
+      f.telegram.queued = [[group(X, "what time is check-in at the hotel?", 101, 1)]];
+      f.start(judge, { activity });
+      await until(() => calls.length === 1, "X reached the judge");
+      assert.equal(activity.busy(), true, "the poll loop has moved on, but the chat is still in progress");
+      calls[0]!.settle(YES);
+      await until(() => f.connector.pushed.length === 1, "X forwarded once the verdict arrived");
+      await until(() => !activity.busy(), "nothing open once it is forwarded");
     });
   });
 

@@ -17,12 +17,16 @@
  * took every family chat down with the share. The chats now stay up and the
  * guard moves to the write: `guardedDocumentStore` refuses each original while
  * the volume is missing, and the person is told it was not stored. The start-up
- * line therefore stays at error level when a required store is missing, because
- * nothing restarts the relay afterwards and the log is the only alarm.
+ * line therefore stays at error level when a required store is missing: it is the
+ * first alarm, and it says what happens next. A share that mounts later is not seen
+ * by a relay bound to the empty directory underneath it, so since #753 the relay
+ * restarts itself ONCE after a window (`store-self-heal.ts`); where that is switched
+ * off the log is the only alarm.
  *
  * Pure, so the outcomes can be asserted without a relay: the caller logs the line.
  */
 import type { DocumentStoreReadiness } from "../document-store.js";
+import { restartCanCure, selfHealConfig } from "./store-self-heal.js";
 
 export interface DocumentStoreNotice {
   level: "info" | "warn" | "error";
@@ -35,6 +39,7 @@ export function documentStoreNotice(readiness: DocumentStoreReadiness, env: Node
     return { level: "info", event: "relay.document_store_ready", fields: { keeps_originals: true } };
   }
   const required = env.DOCUMENT_STORE_REQUIRED === "1";
+  const heal = selfHealConfig(env).config;
   return {
     level: required ? "error" : "warn",
     event: "relay.document_store_not_ready",
@@ -43,7 +48,13 @@ export function documentStoreNotice(readiness: DocumentStoreReadiness, env: Node
       reason: readiness.reason,
       detail: readiness.detail,
       hint: required
-        ? "the document store is not the mounted volume: chats keep working, every original sent now is refused and the person is told it was not stored. Mount the share and restart the relay"
+        ? `the document store is not the mounted volume: chats keep working, every original sent now is refused and the person is told it was not stored. ${
+            !restartCanCure(readiness)
+              ? "A restart does not cure this reason: fix the store, then restart the relay"
+              : heal
+              ? `Mount the share: if it is still missing after ${heal.afterMs / 60_000} minutes and the chats are quiet the relay restarts itself once to pick it up; while it stays missing later restarts follow a back-off (at least ${heal.backoffMs / 60_000} minutes apart, then longer)`
+              : "Mount the share and restart the relay (the self-restart is switched off)"
+          }`
         : "running without keeping originals: documents are read, their files are dropped and no reservation will carry one",
     },
   };
