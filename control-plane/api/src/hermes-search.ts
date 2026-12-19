@@ -28,7 +28,7 @@ import { execFile } from "node:child_process";
 export { firstJsonObject } from "./model-runner.js";
 import { hermesChildEnv } from "./model-runner.js";
 import { recordHermesCall } from "./usage-ledger.js";
-import { runHermesOneShot } from "./hermes-oneshot.js";
+import { hermesExecError, runHermesOneShot } from "./hermes-oneshot.js";
 
 const HERMES_BIN = process.env.HERMES_BIN || "hermes";
 
@@ -103,7 +103,7 @@ function execHermesWebSearch(args: string[], timeoutMs: number): Promise<string>
             ? `killed by ${signal} (not a timeout; the ${timeoutMs}ms limit was not reached)`
             : `exit ${(err as NodeJS.ErrnoException).code}`;
         const tail = `${String(stderr ?? "").trim()} ${String(stdout ?? "").trim()}`.trim().slice(-250);
-        reject(new Error(`hermes ${why}${tail ? ` — ${tail}` : ""}`));
+        reject(hermesExecError(`hermes ${why}${tail ? ` — ${tail}` : ""}`, stdout, stderr));
       },
     );
   });

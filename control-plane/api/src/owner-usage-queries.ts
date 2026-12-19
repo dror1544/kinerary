@@ -252,7 +252,7 @@ export const USAGE_SOURCES = [
   { id: "relay", label: "Relay tasks and plan review", how: "Recorded as each call ends, with the tokens and the cost the provider reported." },
   { id: "companion", label: "Companions", how: "Read from each companion every few minutes: the calls, tokens and cost since the last reading." },
   { id: "interview", label: "Interview service", how: "Reported by the service with tokens and no cost figure; priced from the price table." },
-  { id: "one_shot", label: "Hermes one-shot calls (document fallback, web searches)", how: "Recorded as calls. Tokens and the model are recorded only where HERMES_ONESHOT_USAGE is switched on." },
+  { id: "one_shot", label: "Hermes one-shot calls (document fallback, web searches)", how: "Recorded as calls. Tokens and the model are recorded only where HERMES_ONESHOT_USAGE is switched on; the model is the one the profile is set to, so a call answered by a fallback inside Hermes is booked under the first model's name." },
 ] as const;
 
 export interface UsageCoverage {

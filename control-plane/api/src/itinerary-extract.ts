@@ -19,7 +19,7 @@
 import { execFile } from "node:child_process";
 import { attributionFor, hermesChildEnv, modelRunnerFromEnv, type StructuredModelRunner } from "./model-runner.js";
 import { recordHermesCall } from "./usage-ledger.js";
-import { runHermesOneShot } from "./hermes-oneshot.js";
+import { hermesExecError, runHermesOneShot } from "./hermes-oneshot.js";
 
 const HERMES_BIN = process.env.HERMES_BIN || "hermes";
 const HERMES_EXTRACT_PROFILE = process.env.HERMES_EXTRACT_PROFILE || "";
@@ -402,7 +402,7 @@ function execExtract(args: string[]): Promise<string> {
         }
         const why = err.killed || err.signal ? `timed out (${EXTRACT_TIMEOUT_MS}ms)` : `exit ${(err as NodeJS.ErrnoException).code}`;
         const tail = `${String(stderr ?? "").trim()} ${String(stdout ?? "").trim()}`.trim().slice(-250);
-        reject(new Error(`hermes ${why}${tail ? ` — ${tail}` : ""}`));
+        reject(hermesExecError(`hermes ${why}${tail ? ` — ${tail}` : ""}`, stdout, stderr));
       },
     );
   });
@@ -441,7 +441,7 @@ function execVenueLinkSearch(args: string[]): Promise<string> {
         // Keep stdout too — a rate-limit notice often comes back as model text,
         // not on stderr — so isRateLimited() upstream can see it.
         const detail = `${String(stderr ?? "").trim()} ${String(stdout ?? "").trim()}`.trim().slice(-300);
-        reject(new Error(`hermes venue-link search failed${detail ? ` — ${detail}` : ""}`));
+        reject(hermesExecError(`hermes venue-link search failed${detail ? ` — ${detail}` : ""}`, stdout, stderr));
       },
     );
   });

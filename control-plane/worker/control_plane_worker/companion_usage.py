@@ -271,6 +271,9 @@ class CompanionUsageSweep:
                 conn.commit()
                 summary["profiles"] = len(trips)
                 if not trips:
+                    # No profile is known any more: the rows of the ones that were go too, or the owner's page would go on
+                    # showing them and, as their last check ages, warn that the sweep has stopped.
+                    self._store_statuses(conn, {}, {})
                     return summary
                 since = int((self._now() - timedelta(days=self._lookback)).timestamp())
                 try:

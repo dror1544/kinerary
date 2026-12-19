@@ -650,6 +650,19 @@ class SweepTests(unittest.TestCase):
         self.assertIsNone(self.reads(gone))
         self.assertIsNotNone(self.reads(shared))
 
+    def test_F1_when_no_profile_is_known_any_more_the_old_rows_go_instead_of_ageing_into_a_false_warning(self) -> None:
+        profile = self.profile()
+        self.trip(profile)
+        self.only_this_profile(profile)
+        self.host.answers.append(self.answer(profile, status="ok"))
+        self.sweep().run()
+        self.assertIsNotNone(self.reads(profile))
+        with mock.patch.object(CompanionUsageSweep, "profile_trips", return_value={}):
+            summary = self.sweep().run()
+        self.assertEqual(summary["profiles"], 0)
+        self.assertIsNone(self.reads(profile))
+        self.assertEqual(len(self.host.asked), 1, "with nothing known the host is not asked")
+
     def test_a_host_that_cannot_be_asked_records_nothing_and_says_why(self) -> None:
         profile = self.profile()
         trip_id = self.trip(profile)

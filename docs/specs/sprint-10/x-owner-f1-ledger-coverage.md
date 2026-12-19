@@ -53,6 +53,14 @@ table like any other call. This stays (lead's choice; the full spec had listed i
   with one log line; the call still succeeds or fails on its own merits.
 - AC-7 The page shows the Coverage section from that route, and says "all companions were read" when none is listed.
 
+From the boundary review (2026-12-20), now part of the contract for the switch-on path: a call that fails in the JSON
+format carries in its error what the text format would have carried (stderr and the model's own text) and nothing from a
+tool record, because that error goes to the interviewer agent and the log; a refusal of the format is read from stderr
+alone and only when nothing was printed, so words on a web page cannot switch recording off; a count above the report
+route's bound (2,000,000) records the call with no counts; records with no answer are an empty answer, never the raw
+records. The model recorded is the one the profile is set to: a call answered by a fallback inside Hermes is booked under
+the first model's name (Hermes prints the model before it chooses), and the page says so.
+
 ## Contracts
 
 - Migration `20261220100000_companion_usage_reads.sql`, `-- rollback: compatible`:

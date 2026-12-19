@@ -30,7 +30,12 @@ export interface HermesOneShotUsage {
 }
 
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,99}$/;
-const MAX_TOKENS = 1_000_000_000;
+/**
+ * The bound the interview sidecar's report route puts on a count (`REPORTED_MAX_TOKENS`, usage-ledger.ts; not imported: that file
+ * imports this one). A one-shot that claims more is recorded with no counts at all, as before this file existed, and its row is
+ * then never one the report route refuses whole.
+ */
+const MAX_TOKENS = 2_000_000;
 const usageBox = new AsyncLocalStorage<{ usage?: HermesOneShotUsage }>();
 let formatRefused = false;
 
@@ -75,8 +80,8 @@ export function parseHermesStreamJson(stdout: string): { text: string; usage?: H
     else if (r.type === "result") result = r;
   }
   if (records === 0) return null;
+  // Records with no answer in them are an empty answer (what the text format would have printed), never the raw record stream.
   const text = result && typeof result.text === "string" && result.text !== "" ? result.text : deltas;
-  if (text === "") return null;
   if (!result || result.error !== undefined || (typeof result.exit_code === "number" && result.exit_code !== 0)) return { text };
   const tokens = (result.tokens && typeof result.tokens === "object" ? result.tokens : {}) as Record<string, unknown>;
   const input = tokenCount(tokens.input);
@@ -88,6 +93,46 @@ export function parseHermesStreamJson(stdout: string): { text: string; usage?: H
 
 /** argparse's own words for an argument it does not know, about this argument: the one failure that means "run it the old way". */
 const FORMAT_REFUSED = /(unrecognized arguments|invalid choice|no such option|unknown option)[^\n]{0,200}(--format|stream-json)/i;
+
+/**
+ * A call site's rejection, carrying what the child printed so this file can decide what may travel on. The MESSAGE is the site's
+ * own (callers match on its words: `isRateLimited`, "hermes timed out", "hermes CLI not found"); the two extra fields are read
+ * only here.
+ */
+export interface HermesExecError extends Error { hermesStdout?: string; hermesStderr?: string }
+export function hermesExecError(message: string, stdout: unknown, stderr: unknown): HermesExecError {
+  return Object.assign(new Error(message), { hermesStdout: String(stdout ?? ""), hermesStderr: String(stderr ?? "") });
+}
+
+/**
+ * A REFUSAL is argparse talking: its words on stderr and NOTHING on stdout (it exits before the agent starts). Read from stderr
+ * alone and never from the site's message, because that message ends in the tail of stdout, which in this format is the model's
+ * own text and the pages it read: words on a web page must not be able to switch usage recording off for the process.
+ */
+function formatRefused_(error: unknown): boolean {
+  const e = error as HermesExecError | null;
+  return Boolean(e && typeof e.hermesStderr === "string" && typeof e.hermesStdout === "string"
+    && e.hermesStdout.trim() === "" && FORMAT_REFUSED.test(e.hermesStderr));
+}
+
+/**
+ * The error a FAILED stream-json call may throw on. The site built its message from the tail of stdout, and in this format stdout
+ * is the whole record stream: tool inputs and tool outputs included, which is web content and file content that the text format
+ * never printed. Callers hand the message to an agent and to the log. So the tail is rebuilt to what the text format would have
+ * carried: stderr, then the model's own answer text (and the result's error word), nothing from a tool record.
+ */
+function withoutToolRecords(error: unknown): unknown {
+  const e = error as HermesExecError | null;
+  if (!e || typeof e.message !== "string") return error;
+  const cut = e.message.indexOf(" — ");
+  const head = cut === -1 ? e.message : e.message.slice(0, cut);
+  if (typeof e.hermesStdout !== "string" || typeof e.hermesStderr !== "string") return new Error(head);
+  const parsed = parseHermesStreamJson(e.hermesStdout);
+  // Not a record stream at all (the child died before printing one): its stdout is plain text, as in the text format.
+  const said = parsed ? parsed.text : e.hermesStdout.trim().startsWith("{") ? "" : e.hermesStdout.trim();
+  const tail = `${e.hermesStderr.trim()} ${said.trim()}`.trim().slice(-250);
+  return new Error(`${head}${tail ? ` — ${tail}` : ""}`);
+}
 
 /**
  * Runs one Hermes one-shot through `exec` (the call site's own `execFile` wrapper, which resolves stdout or rejects with its own
@@ -105,7 +150,7 @@ export async function runHermesOneShot(
   try {
     stdout = await exec([...args, "--format", "stream-json"]);
   } catch (error) {
-    if (!FORMAT_REFUSED.test(error instanceof Error ? error.message : "")) throw error;
+    if (!formatRefused_(error)) throw withoutToolRecords(error);
     formatRefused = true;
     log(structuredLog("warn", "hermes_oneshot.format_refused", {
       effect: "this Hermes does not know --format stream-json: one-shot calls run in the text format for the rest of this process, with no token counts",
