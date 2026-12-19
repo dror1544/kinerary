@@ -1923,11 +1923,91 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .chat-org-count { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 10px; width: 100%; min-height: 40px; margin-block-start: 6px; padding: 0; border: 0; color: inherit; background: none; text-align: start; cursor: pointer; }
 .video-layout .chat-org-count em { color: var(--chat-deep); font-size: 12px; font-style: normal; font-weight: 800; }
 
+/* Reply to a message (docs/specs/sprint-10/x-web-chat-private-conversations.md, S0, D-7): the swipe, the reply button, the quote above a
+   reply's text, and the bar above the composer. Logical properties only; the arrow is mirrored in Hebrew. */
+.video-layout .chat-swipe { position: relative; }
+.video-layout .chat-swipe.is-replyable { touch-action: pan-y; }
+.video-layout .chat-swipe > .chat-row { transition: transform .18s ease-out; }
+.video-layout .chat-swipe.is-swiping { overflow-x: clip; } /* a pulled bubble never makes the thread scroll sideways */
+.video-layout .chat-swipe.is-swiping > .chat-row { transition: none; }
+.video-layout .chat-swipe-hint {
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-start: 8px;
+  display: grid;
+  place-items: center;
+  inline-size: 30px;
+  block-size: 30px;
+  margin-block-start: -15px;
+  border-radius: 50%;
+  color: var(--chat-deep);
+  background: rgba(255, 255, 255, .9);
+  opacity: var(--swipe, 0);
+  transform: scale(calc(.6 + .4 * var(--swipe, 0)));
+  pointer-events: none;
+}
+.video-layout .chat-swipe.is-armed .chat-swipe-hint { color: #fff; background: var(--chat-deep); }
+.video-layout .chat-reply-btn {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  align-self: center;
+  inline-size: 28px;
+  block-size: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  color: var(--chat-deep);
+  background: rgba(255, 255, 255, .9);
+  opacity: 0;
+  cursor: pointer;
+}
+.video-layout .chat-msg.is-me .chat-reply-btn { order: -1; }
+.video-layout .chat-msg:hover .chat-reply-btn, .video-layout .chat-reply-btn:focus-visible { opacity: 1; }
+.video-layout .chat-reply-btn:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
+@media (hover: none) {
+  /* A phone has the swipe: the button takes no room, and is still there for a screen reader and for a keyboard (it shows on focus). */
+  .video-layout .chat-reply-btn:not(:focus-visible) { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip: rect(0 0 0 0); opacity: 0; pointer-events: none; }
+}
+[dir="rtl"] .video-layout .chat-reply-btn svg,
+[dir="rtl"] .video-layout .chat-swipe-hint svg,
+[dir="rtl"] .video-layout .chat-replybar-icon { transform: scaleX(-1); }
+.video-layout .chat-quote {
+  display: block;
+  inline-size: 100%;
+  margin: 0 0 6px;
+  padding: 5px 9px;
+  border: 0;
+  border-inline-start: 3px solid var(--chat-deep);
+  border-radius: 8px;
+  color: inherit;
+  background: rgba(11, 111, 104, .1);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.video-layout .chat-quote:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
+.video-layout .chat-quote-name { display: block; color: var(--chat-deep); font-size: 11px; font-weight: 800; }
+.video-layout .chat-quote-line { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: 13px; line-height: 1.35; overflow-wrap: anywhere; opacity: .88; }
+.video-layout .chat-quote.is-unavailable { cursor: default; font-style: italic; }
+.video-layout .chat-msg.is-me .chat-quote { border-inline-start-color: rgba(255, 255, 255, .85); background: rgba(255, 255, 255, .18); }
+.video-layout .chat-msg.is-me .chat-quote-name { color: #fff; }
+.video-layout .chat-bubble.is-media > .chat-quote { inline-size: auto; margin: 6px 6px 3px; }
+.video-layout .chat-replybar { display: flex; align-items: center; gap: 8px; margin-block-end: 8px; padding: 6px; padding-inline: 8px 6px; border-inline-start: 3px solid var(--chat-deep); border-radius: 10px; background: rgba(11, 111, 104, .08); }
+.video-layout .chat-replybar-icon { flex: none; color: var(--chat-deep); }
+.video-layout .chat-replybar-text { flex: 1; min-inline-size: 0; display: grid; }
+.video-layout .chat-replybar-text small { color: var(--chat-deep); font-size: 11px; font-weight: 800; }
+.video-layout .chat-replybar-text span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--kit-ink-soft); font-size: 13px; }
+.video-layout .chat-replybar-x { flex: none; display: grid; place-items: center; inline-size: 34px; block-size: 34px; padding: 0; border: 0; border-radius: 50%; color: var(--kit-ink-soft); background: none; cursor: pointer; }
+.video-layout .chat-replybar-x:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
+
 @media (prefers-reduced-motion: reduce) {
   .video-layout .chat-fab { transition: none; }
   .video-layout .chat-panel.is-folded { transition: none; }
   .video-layout .chat-panel { animation: none; }
   .video-layout .chat-msg.is-linked .chat-bubble { animation: none; }
+  .video-layout .chat-swipe > .chat-row { transition: none; }
+  .video-layout .chat-swipe-hint { transform: none; }
 }
 /* chat:end */
 

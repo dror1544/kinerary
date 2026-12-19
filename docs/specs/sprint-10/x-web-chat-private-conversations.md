@@ -140,6 +140,23 @@ This is the part that decides whether the feature is private in fact.
 
 0. **S0 Reply to a message** (D-7), in the room as it is today. It stands on its own and can ship first: it needs
    no private conversation and no new switch decision beyond its own.
+   **Built (2026-12-19), what was decided:** its own switch `web_chat_reply` (member-visible, off by default; off: no button,
+   no swipe, no bar, a POST naming a message is refused `reply_not_enabled` (400, never `feature_off`, which the browser reads
+   as the whole chat being off) and no row is served with a quote). Site: chat schema v7 adds `chat_messages.reply_to_seq`
+   (nullable, compatible); a member's POST takes `reply_to_seq`; each row of a reply carries `reply_to` built at read time
+   from the original, for the viewer, by the same read rule as the lists: the original's first non-empty line cut at 140
+   characters, with its author and `attached` for a file-only message. A seq that does not exist and one the caller may not
+   read are one answer (400 `invalid_reply_to`); an original that is not for everyone (an organizers-only row, which an
+   organizer can read) is refused `reply_audience_wider` (the stricter of the two choices: the reply is never wider than what
+   it quotes, and is not quoted at a narrower audience either). A reply whose original is gone is served with
+   `reply_to: { unavailable: true }` and nothing else (no seq, no author, no text); one whose original exists but that the
+   viewer may not read is served with no quote at all (the API never writes such a reply; this is the belt); a stored value
+   that is not a seq the row could point at is no quote. The companion's `reply_to_seq` on the
+   relay routes is not stored (it only marks the answered turn) and the relay is unchanged: it does not see the quote yet.
+   Browser: a send of several photos is several messages and each carries the reply (kept in the outbox record across a
+   reload); a refused reply is its own failure with "Send without the quote"; the jump reuses the deep link's search
+   (older pages are loaded) and says so when the original is not found; a swipe is touch only, in the reading direction
+   (mirrored in Hebrew), and the reply button is in the page for keyboard and screen reader on every device.
 1. **S1 Site model and visibility.** Tables, the read rule, routes to open and list conversations and to send to
    one; the room's read route serves each viewer their own mix; unread per viewer. No UI, no companion. Boundary
    review here.
@@ -211,7 +228,7 @@ To be fixed when the decisions are in. The shape expected:
 - **Schema** (site SQLite, chat schema next version, `-- rollback: compatible`): `chat_conversations`
   (`id`, `party_key` unique: the sorted parties, `with_bot`, `created_by`, `created_at`),
   `chat_conversation_parties` (`conversation_id`, `username`), and `chat_messages.conversation_id` (nullable;
-  null is the room), `chat_messages.reply_to_seq` for a member's reply (D-7; the companion's replies already carry one). `audience` gains no new value: a private row is read by its party list, and the existing
+  null is the room), `chat_messages.reply_to_seq` for a member's reply (D-7; built in S0 as chat schema v7: the companion's `reply_to_seq` on the relay routes was never stored, so the column is new). `audience` gains no new value: a private row is read by its party list, and the existing
   `organizers` rows are untouched. Per-viewer read state for unread counts.
 - **Member routes** under `/api/chat` (`authRequired`): open or find a conversation by its parties, list mine,
   read and send in one. The existing room routes do not change shape.

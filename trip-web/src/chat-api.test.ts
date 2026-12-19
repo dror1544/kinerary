@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "./api";
-import { BOT_BEHAVIORS, deleteChatAttachment, getBotBehavior, newNonce, postChatMessage, putBotBehavior, readRow, readStatus, resolveBotBehavior } from "./chat-api";
+import { BOT_BEHAVIORS, deleteChatAttachment, getBotBehavior, newNonce, postChatMessage, putBotBehavior, readQuote, readRow, readStatus, resolveBotBehavior } from "./chat-api";
 import { statusFrom } from "./chat-room";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -174,5 +174,39 @@ describe("the room's Bot behavior (spec D11): the browser's copy of the one rule
   it("a refused write (a member, 403) throws, so the page can say it was not saved", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "organizer_only" }), { status: 403, headers: { "content-type": "application/json" } })));
     await expect(putBotBehavior("quiet")).rejects.toMatchObject({ status: 403, message: "organizer_only" });
+  });
+});
+
+describe("D-7 reply: the quote a row carries", () => {
+  const quote = { seq: 3, author_kind: "member", author: "bat", text: "Dinner at 8" };
+
+  it("reads a quote of a readable original, and an unavailable one with nothing else", () => {
+    expect(readRow({ ...base, reply_to: quote })?.replyTo).toEqual({ seq: 3, author_kind: "member", author: "bat", text: "Dinner at 8", attached: false });
+    expect(readRow({ ...base, reply_to: { ...quote, author_kind: "companion", author: null, text: "", attached: true } })?.replyTo)
+      .toEqual({ seq: 3, author_kind: "companion", author: null, text: "", attached: true });
+    expect(readRow({ ...base, reply_to: { unavailable: true, seq: 99, text: "leaked" } })?.replyTo).toEqual({ unavailable: true }); // nothing but the marker is kept
+  });
+
+  it("fails safe: a value the page does not understand is no quote, and a row without one has no replyTo", () => {
+    for (const bad of [null, "x", 3, [], {}, { ...quote, seq: 0 }, { ...quote, seq: "3" }, { ...quote, text: 4 }, { ...quote, author_kind: "organizer-note" }, { unavailable: "true" }]) {
+      expect(readQuote(bad)).toBeNull();
+      expect(readRow({ ...base, reply_to: bad })).not.toHaveProperty("replyTo");
+    }
+    expect(readRow(base)).not.toHaveProperty("replyTo");
+  });
+
+  it("keeps at most 200 characters of the line, whatever it was sent", () => {
+    const long = readQuote({ ...quote, text: "x".repeat(900) });
+    expect(long && !long.unavailable ? long.text.length : 0).toBe(200);
+  });
+
+  it("postChatMessage sends reply_to_seq only when there is one", async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(base), { status: 201, headers: { "content-type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    await postChatMessage({ text: "a", addressed: true, client_nonce: "n1", reply_to_seq: 7 });
+    await postChatMessage({ text: "b", addressed: true, client_nonce: "n2" });
+    const bodies = fetchMock.mock.calls.map((call) => JSON.parse(String((call as unknown as [string, RequestInit])[1].body)));
+    expect(bodies[0]).toMatchObject({ reply_to_seq: 7 });
+    expect(bodies[1]).not.toHaveProperty("reply_to_seq");
   });
 });

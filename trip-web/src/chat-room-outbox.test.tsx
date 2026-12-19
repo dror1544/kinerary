@@ -17,7 +17,7 @@ import { clearOutbox, indexedDbBackend, MemoryBackend, OutboxStore, outboxScope,
 import { CLAIM_REFRESH_MS } from "./chat-outbox";
 
 type Held = { name: string; file: File; resolve: (file: UploadedFile) => void; reject: (error: unknown) => void; signal: AbortSignal; progress: (n: number) => void };
-type Body = { text: string; addressed: boolean; client_nonce: string; attachments?: string[]; location?: ChatFix };
+type Body = { text: string; addressed: boolean; client_nonce: string; attachments?: string[]; location?: ChatFix; reply_to_seq?: number };
 
 const server = vi.hoisted(() => ({
   uploads: [] as Array<unknown>, posts: [] as Array<unknown>, stored: new Map<string, unknown>(), deleted: [] as string[],
@@ -269,6 +269,37 @@ describe("what a reload or a killed app must not lose", () => {
     expect(bodies().map((body) => body.attachments?.[0])).toEqual([idFor("p1.png"), idFor("p2.png"), idFor("p3.png"), idFor("p4.png")]);
     expect([...server.stored.keys()].length, "four messages stored, none twice").toBe(4);
     expect(backend.records.size, "nothing is kept once it is posted").toBe(0);
+  });
+
+  it("a reply (D-7) rides with every message of a send: it is in each stored record, and after a reload each photo is posted with the same reply_to_seq", async () => {
+    const first = mount();
+    await ready(first);
+    server.post = () => new Promise(() => {}); // the app is killed with the first POST in the air
+    act(() => first.result.current.send("Look at these", true, { jobs: addJobs(first, ["p1.png", "p2.png"]), replyTo: 42 }));
+    await act(async () => {
+      held()[0]!.resolve({ id: idFor("p1.png"), filename: "p1.png", mime: "image/png", size: 20 });
+      held()[1]!.resolve({ id: idFor("p2.png"), filename: "p2.png", mime: "image/png", size: 20 });
+    });
+    await waitFor(() => expect(bodies()).toHaveLength(1));
+    expect(bodies()[0]).toMatchObject({ text: "Look at these", reply_to_seq: 42 });
+    await flush();
+    expect([...backend.records.values()].map((record) => record.replyTo), "each record keeps the reply").toEqual([42, 42]);
+    first.unmount();
+    server.post = null; server.uploads.length = 0; server.posts.length = 0;
+    const second = mount();
+    await ready(second);
+    await waitFor(() => expect(bodies()).toHaveLength(2));
+    expect(bodies().map((body) => body.reply_to_seq)).toEqual([42, 42]);
+    await waitFor(() => expect(outgoing(second)).toHaveLength(0));
+  });
+
+  it("a message that is not a reply stores no reply and posts none", async () => {
+    const hook = mount();
+    await ready(hook);
+    act(() => hook.result.current.send("plain", true, { jobs: addJobs(hook, ["p1.png"]) }));
+    await settleUploads();
+    await waitFor(() => expect(bodies()).toHaveLength(1));
+    expect(bodies()[0]).not.toHaveProperty("reply_to_seq");
   });
 
   it("the bytes of a photo are dropped from the phone in the same write that records its upload", async () => {
