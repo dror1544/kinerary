@@ -11,6 +11,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -119,7 +120,10 @@ describe("the relay entrypoint restarts itself once for a store that never mount
   });
 
   test("a store that is ready at start arms nothing and the relay stays up", async () => {
-    const store = path.join(work, "ready-store");
+    // On Linux the store check refuses a directory on the root filesystem (NOT_A_MOUNT: a CI runner's /tmp is one), so a store that must
+    // read as READY lives on /dev/shm, a real mount; elsewhere (macOS has no /proc/self/mountinfo) the temp directory does.
+    const readyRoot = existsSync("/dev/shm") ? await mkdtemp("/dev/shm/relay-self-heal-ready-") : work;
+    const store = path.join(readyRoot, "ready-store");
     await mkdir(store);
     await writeFile(path.join(store, DOCUMENT_STORE_MARKER), "");
     const relay = await boot({
@@ -136,6 +140,7 @@ describe("the relay entrypoint restarts itself once for a store that never mount
       assert.match(relay.stderr(), /relay\.document_store_ready/);
     } finally {
       await relay.stop();
+      if (readyRoot !== work) await rm(readyRoot, { recursive: true, force: true });
     }
   });
 });
