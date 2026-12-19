@@ -1,6 +1,6 @@
 # Private conversations inside the trip's web chat
 
-Status: draft (2026-12-19), not approved. Dror answered the six decisions and added reply-to-a-message on 2026-12-19 (see "Decisions"); three points of reading wait for him ("Open questions") · Issue: #915 · Track: companion · Size: L (six slices) · Tier: High
+Status: approved (2026-12-19, by Dror: "yes, live screen looking good", after the mockup of the five screens; D-2 amended and D-8 added in the same answer) · Issue: #915 · Track: companion · Size: L (six slices) · Tier: High
 Security path: yes (per-viewer message visibility in `server/trip-chat.js`, the relay's internal chat routes, the companion's session and memory) · Migration: yes (site SQLite, chat schema; compatible) · Live-trip behaviour: no, until a new switch is turned on for a trip
 
 Builds on `docs/specs/sprint-9/x-web-group-chat.md` (the room, D1 to D14) and touches
@@ -77,6 +77,10 @@ What is true when this is done, from a member's side:
 - What the companion does from a private conversation is what that member may do in the room, no more (D-5): a
   change to the plan or a booking is visible to everyone, and the reply says so. Where an organizer has forbidden
   members' changes, a private conversation does not get around it.
+- **An organizer can turn private conversations off for the trip** (D-8), on the trip's page in the dashboard.
+  It is on by default. Off: the people row is not a button, no new private conversation is opened and no private
+  message is sent; a conversation that exists stays readable to its parties, marked as closed by the organizer.
+  Turning it on again reopens them. The room is never affected.
 - It ships switched off (`web_chat_private`, member-visible so the browser knows whether to make the people row a
   button; only the literal `true` turns it on). With the switch off, every route below refuses and no private row
   is served.
@@ -86,7 +90,9 @@ What is true when this is done, from a member's side:
 The draft offered six questions; these are his answers, in his words, and one addition.
 
 - **D-1 Where private messages show:** "mixed into the room, marked differently (color, or other indication)".
-- **D-2 Organizers:** "not reading, but aware of the private chat existence".
+- **D-2 Organizers:** "not reading, but aware of the private chat existence". Amended after the mockup: an
+  organizer sees them "in the lower organizer bar as there is today that he can fold", in the card design of the
+  mockup's fifth screen ("I liked it better than the existing one").
 - **D-3 Leaving the bot out:** "Allowed".
 - **D-4 The companion's memory:** "it remember the public on the private but not the private on the public".
 - **D-5 The companion's actions:** "can change and the change is visible to everyone, unless organizer forbidden
@@ -94,6 +100,16 @@ The draft offered six questions; these are his answers, in his words, and one ad
 - **D-6 Files:** "photos and PDF are shown for the whole group".
 - **D-7 Reply to a message:** "allow a swipe reply to a message (like whatsapp/telegram) to make conversation
   more comprehensible".
+- **D-8 The organizer can forbid private chats:** "organizer should have the ability on the trip dashboard to
+  prevent private web chats (default allow)".
+
+The three readings that were open (D-5 "unless organizer forbidden other members changes", where a PDF is shown,
+how much an organizer sees) were shown in the mockup as below and approved with it: a private conversation gives a
+member nothing they lack in the room; a file is open to every member and its words stay private; an organizer
+sees the parties, the start and the last use.
+
+"Who saw a message" in the request is read, as in the mockup's third screen, as **who can read it**, from the
+lock on the message. Read receipts are not part of this.
 
 D-1 is not what the draft recommended (a separate thread), so the guard against a message going to the wrong
 people is in the composer: the audience is always written on it, it is tinted while it is private, and a reply
@@ -149,7 +165,10 @@ This is the part that decides whether the feature is private in fact.
 3. **S3 Relay and companion sessions**: `/pending` and the reply route carry the conversation; one session per
    conversation; Bot behavior rules. Boundary review here, through the runtime gateway.
 4. **S4 Files and memory**: files shown to the whole group with the notice (D-6); the memory rule (D-4).
-5. **S5 Organizer view and teardown**: the organizer layer lists that a conversation exists (D-2), and a
+5. **S5 Organizer view, the organizer's setting and teardown**: the organizer bar at the foot of the chat lists
+   that a conversation exists (D-2: the existing foldable bar, `ChatOrganizerStrip`, with a "Private
+   conversations" group in the mockup's card design); the trip's "private conversations" setting on the dashboard
+   (D-8); and a
    trip's teardown or archive removes private conversations with the rest of the chat (see #744).
 
 ## Acceptance criteria
@@ -184,7 +203,14 @@ This is the part that decides whether the feature is private in fact.
 - AC-16 (D-1) The room's thread shows a party the room's messages and their private ones in time order, each
   private one with the lock, the names and the tint; the composer names its audience whenever it is not everyone.
 - AC-17 (D-2) An organizer who is not a party is served, for each conversation, its parties, its start and its
-  last use, and nothing else: no text, no quote, no file name. A member who is neither is served nothing.
+  last use, and nothing else: no text, no quote, no file name. A member who is neither is served nothing. The
+  organizer bar at the foot of the chat shows them as a group of cards (lock, names, started, last used) that
+  folds with the rest of the bar.
+- AC-22 (D-8) The trip's page in the dashboard has a "Private conversations in the trip chat" setting for an
+  organizer, on unless set off. A member cannot change it (403). With it off: the people row is not a button,
+  opening a conversation and sending a private message are refused (409, `private_chats_off`), the parties still
+  read what exists, each such conversation says it was closed by the organizer, and the room works as before.
+  On again: they reopen. The setting changes no switch and no other trip.
 - AC-18 (D-4) In a private conversation the companion can answer from the trip's shared memory and the room's
   recent messages; after a private turn the shared memory holds nothing from it.
 - AC-19 (D-5) A change the member may not make in the room is refused the same way from a private conversation.
@@ -247,18 +273,8 @@ To be fixed when the decisions are in. The shape expected:
 
 ## Open questions
 
-For Dror, three readings of his answers that change what is built:
-
-1. **D-5, "unless organizer forbidden other members changes".** The site has no setting today by which an
-   organizer forbids members' changes through the companion. Read here as: a private conversation gives a member
-   nothing they do not have in the room. If a new organizer setting was meant, it is its own item.
-2. **D-6, where a PDF is "shown for the whole group".** Read here as: the file is open to every member and is
-   listed where the trip's files are; the words sent with it stay private. The other reading is that the whole
-   message, words included, becomes a room message.
-3. **D-2, how much an organizer sees.** Read here as: who is in it, when it started, when it was last used.
-
-Others:
-
+- Where the D-8 setting is stored and how the dashboard reaches the site (the chat's own state on the site,
+  written by the control plane through the runtime gateway, as other per-trip settings are): fixed in S5's brief.
 - How a member is told that a private conversation was opened with them when the chat is closed (the badge
   alone, or a line in the peek card).
 - Whether the phone's location (D9) may ride a private addressed message as it rides one in the room. Proposed:
