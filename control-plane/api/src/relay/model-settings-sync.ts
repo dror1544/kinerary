@@ -35,13 +35,34 @@ const UNCONFIGURED: StructuredModelRunner = {
   run: async () => ({ ok: false, reason: "NOT_CONFIGURED", detail: "no model binding can be built from the credentials this relay holds", attempts: 0, ms: 0 }),
 };
 
+const SCRUBBED = "[saved credential]";
+/** The shortest piece of a credential treated as one when it sits at a cut edge of the text. */
+const FRAGMENT = 8;
+
+/**
+ * `value` out of `text`: every whole occurrence, and a piece of it at either END of the text. The runners cut a child's output
+ * to its last 250 characters and a provider's error to its first 250 before anything here sees it (model-runner.ts), so a
+ * credential that straddles the cut arrives as its tail at the start of the text or its head at the end.
+ */
+export function scrubValue(text: string, value: string): string {
+  if (value.length < FRAGMENT) return text;
+  let out = text.split(value).join(SCRUBBED);
+  for (let n = value.length - 1; n >= FRAGMENT; n -= 1) {
+    if (out.startsWith(value.slice(value.length - n))) { out = SCRUBBED + out.slice(n); break; }
+  }
+  for (let n = value.length - 1; n >= FRAGMENT; n -= 1) {
+    if (out.endsWith(value.slice(0, n))) { out = out.slice(0, out.length - n) + SCRUBBED; break; }
+  }
+  return out;
+}
+
 /**
  * A failed call's `detail` is the CLI's or the provider's own words, and callers log it. Neither is known to echo a credential,
  * but a saved key is now one of the things such a child or provider holds, so every saved value is taken out of a result
  * before anything else sees it. Everything else on the runner is passed through, as `withUsageLedger` does.
  */
 export function withCredentialScrub<R extends StructuredModelRunner>(inner: R, values: () => readonly string[]): R {
-  const scrub = (text: string): string => values().reduce((out, value) => (value.length >= 8 ? out.split(value).join("[saved credential]") : out), text);
+  const scrub = (text: string): string => values().reduce((out, value) => scrubValue(out, value), text);
   return {
     ...inner,
     async run<T>(req: StructuredModelRequest<T>): Promise<RunnerResult<T>> {
@@ -58,6 +79,9 @@ export function modelSettingsSync(
   base: NodeJS.ProcessEnv = process.env,
 ): ModelSettingsSync {
   let overlay: Record<string, string> = {};
+  // Every saved value this process has held, not only the ones in force: a call that started before a key was removed or
+  // replaced can still fail with it afterwards, and its error text is scrubbed against the old value too.
+  const everHeld = new Set<string>();
   const signature = (o: Record<string, string>) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
   const env = (): NodeJS.ProcessEnv => ({ ...base, ...overlay });
   /** True when the overlay changed. */
@@ -72,19 +96,23 @@ export function modelSettingsSync(
     }
     if (signature(next) === signature(overlay)) return false;
     overlay = next;
+    for (const value of Object.values(next)) everHeld.add(value);
     // Which variables, never what is in them.
     log(structuredLog("info", "relay.model_credentials_applied", { saved: Object.keys(next).sort().join(",") || "none" }));
     return true;
   };
   return {
     env,
-    values: () => Object.values(overlay),
+    values: () => [...everHeld],
     async load() { await read(); },
     hooks(runner, rebuild) {
       return {
         async before() {
           if (!(await read())) return;
-          const rebuilt = rebuild(env());
+          // A rebuild that throws is treated as one that built nothing: the rebase below must happen whatever else does, or the
+          // next poll sees "no change" and the runners built under the old credentials stay for good.
+          let rebuilt: StructuredModelRunner | undefined;
+          try { rebuilt = rebuild(env()); } catch { rebuilt = undefined; }
           // ALWAYS rebase: every runner built under the old credentials is forgotten, so a key the owner removed (because it
           // leaked, say) is not sent again by a runner that was built while it was saved. When the new environment builds to
           // no runner at all (every binding lost its credential), the base becomes one that answers NOT_CONFIGURED: the same

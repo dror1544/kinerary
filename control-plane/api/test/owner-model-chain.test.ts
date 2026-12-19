@@ -15,7 +15,7 @@ import {
 } from "../src/model-runner.js";
 import { fallbacksFromJson, resetCodexProbeMemo, switchableRunner, verifyCodexOverrides, type TaskBinding } from "../src/model-task-settings.js";
 import { COMPANION_DEFAULT_CHAIN, RECOMMENDED_CHAIN, validateChain, verifyCredential } from "../src/owner-models.js";
-import { modelSettingsSync, withCredentialScrub } from "../src/relay/model-settings-sync.js";
+import { modelSettingsSync, scrubValue, withCredentialScrub } from "../src/relay/model-settings-sync.js";
 import { withFakeBinDir, writeFakeBin } from "./support/child-env-harness.js";
 
 type Outcome = "ok" | RunnerFailure;
@@ -232,6 +232,34 @@ describe("a saved credential reaches the model child (AC-10)", () => {
     assert.equal(typeof scrubbed.apply, "function", "everything else on the runner is passed through");
     const fine = await withCredentialScrub(scripted("a", ["ok"]).runner, () => [MARKER]).run(request);
     assert.equal(fine.ok && fine.value, "a");
+  });
+
+  test("the scrub also covers a key that was removed while a call was in flight, and a key cut at the edge of the text (boundary review round 2)", async () => {
+    let saved: Record<string, string> = { ANTHROPIC_API_KEY: MARKER };
+    const sync = modelSettingsSync(undefined, { overlay: async () => saved } as never, () => {}, {});
+    await sync.load();
+    saved = {};
+    await sync.load();
+    assert.equal(sync.env().ANTHROPIC_API_KEY, undefined);
+    assert.ok(sync.values().includes(MARKER), "a value once held is still scrubbed");
+    assert.equal(scrubValue(`${MARKER.slice(-14)} trailing words`, MARKER), "[saved credential] trailing words", "its tail at the start of a cut text");
+    assert.equal(scrubValue(`error: bad key ${MARKER.slice(0, 12)}`, MARKER), "error: bad key [saved credential]", "its head at the end of a cut text");
+    assert.equal(scrubValue(`x ${MARKER} y ${MARKER}`, MARKER), "x [saved credential] y [saved credential]");
+    assert.equal(scrubValue("nothing here", MARKER), "nothing here");
+    assert.equal(scrubValue("abc", "abc"), "abc", "too short to be a credential");
+  });
+
+  test("a rebuild that throws still drops the runners built under the old credentials", async () => {
+    let saved: Record<string, string> = { OPENROUTER_API_KEY: MARKER };
+    const sync = modelSettingsSync(undefined, { overlay: async () => saved } as never, () => {}, {});
+    await sync.load();
+    const keyed: StructuredModelRunner = { run: async <T>() => ({ ok: true as const, value: MARKER as unknown as T, attempts: 1, ms: 0 }) };
+    const runner = switchableRunner(keyed, () => undefined);
+    const hooks = sync.hooks(runner, () => { throw new Error("boom"); });
+    saved = {};
+    await hooks.before();
+    const result = await runner.run(request);
+    assert.equal(!result.ok && result.reason, "NOT_CONFIGURED");
   });
 
   test("a claude binding built under the overlay hands the key to the child as an environment variable, not an argument", async () => {

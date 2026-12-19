@@ -486,6 +486,13 @@ describe("owner model settings", { skip: skip ? "no CONTROL_PLANE_TEST_DATABASE_
       assert.ok(!shown.body.includes("<img") && !shown.body.includes("<script>"), shown.body.slice(0, 200));
       const providersShown = await send(app, "GET", "/v1/owner/models/providers", asSession(s));
       assert.ok(!providersShown.body.includes("<b>"));
+      // The same for a Hermes path in a report, and for a saved row the `/model` command (a looser check) could have written.
+      await pool.query("UPDATE control_plane.model_runtime_reports SET report = $1::jsonb", [JSON.stringify({ providers: {}, tasks: { extract_itinerary: { runner: "hermes", model: "a/../../HOSTILE", fallbacks: [], source: "environment" } } })]);
+      await pool.query("INSERT INTO control_plane.model_task_settings (task, runner, model, fallbacks, changed_by) VALUES ('read_image', 'claude', '<script>HOSTILE</script>', $1::jsonb, $2)", [JSON.stringify([{ runner: "hermes", model: "../../HOSTILE" }]), `sha256:${"c".repeat(64)}`]);
+      const shaped = await send(app, "GET", "/v1/owner/models/functions", asSession(s));
+      assert.ok(!shaped.body.includes("HOSTILE"), "an unshaped entry is not shown as it was written");
+      const image = (shaped.json() as { functions: Array<{ task: string; chain: unknown }> }).functions.find((f) => f.task === "read_image")!;
+      assert.deepEqual(image.chain, [{ runner: "claude", model: "unreadable" }, { runner: "hermes", model: "unreadable" }]);
       const running = JSON.stringify({ providers: {}, tasks: { interpret: { runner: "openrouter", model: "vendor/a", fallbacks: [], source: "saved" } } });
       await pool.query("UPDATE control_plane.model_runtime_reports SET report = $1::jsonb", [running]);
       assert.doesNotMatch(String(await read()), /not running this chain/);

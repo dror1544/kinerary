@@ -153,6 +153,10 @@ const MODEL_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,99}$/;
 
 const HERMES_PROFILE_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
+/** Whether an entry read back from a table may be shown: the shapes `validateChain` accepts on the way in. */
+const shownModel = (entry: ChainEntry): boolean =>
+  MODEL_SHAPE.test(entry.model) && (entry.runner !== "hermes" || HERMES_PROFILE_SHAPE.test(entry.model));
+
 export type ChainProblem = "unknown_task" | "not_editable" | "empty" | "too_long" | "unknown_runner" | "bad_model" | "forbidden_model" | "duplicate_entry";
 
 export function validateChain(task: string, chain: unknown): { ok: true; task: SwitchableTask; binding: TaskBinding } | { ok: false; reason: ChainProblem } {
@@ -254,14 +258,16 @@ async function functionBodies(db: pg.Pool, deps: OwnerModelsDeps, only?: string)
     // The report is the relay's own row, but it is read as data: a runner that is not one of ours or a model that is not
     // shaped like one is not shown at all.
     const reportedChain: ChainEntry[] | null = reported && typeof reported.runner === "string" && typeof reported.model === "string"
-      && ALL_RUNNERS.includes(reported.runner) && MODEL_SHAPE.test(reported.model)
-      ? [{ runner: reported.runner as RunnerKind, model: reported.model }, ...fallbacksFromJson(reported.fallbacks).filter((entry) => MODEL_SHAPE.test(entry.model))]
+      && ALL_RUNNERS.includes(reported.runner) && shownModel(reported as ChainEntry)
+      ? [{ runner: reported.runner as RunnerKind, model: reported.model }, ...fallbacksFromJson(reported.fallbacks).filter(shownModel)]
       : null;
     let chain: ChainEntry[] | null = null;
     let source: "saved" | "environment" | "none" | "unknown" = "unknown";
     let warning = spec.warning ?? null;
     if (row) {
-      chain = [{ runner: row.runner, model: row.model }, ...fallbacksFromJson(row.fallbacks)];
+      // A saved row can also have been written by the Telegram `/model` command, whose own check is looser than this page's:
+      // an entry that is not shaped like a model is shown as a placeholder, never as it was typed.
+      chain = [{ runner: row.runner, model: row.model }, ...fallbacksFromJson(row.fallbacks)].map((entry) => (shownModel(entry) ? entry : { runner: entry.runner, model: "unreadable" }));
       source = "saved";
       // The relay reports after each poll. A report made well after the save that still names another chain means an entry
       // of this one cannot be built there (no credential for its runner, or the runner refuses the task), so it is not in force.
