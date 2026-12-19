@@ -286,7 +286,7 @@ export function withUsageLedger<R extends StructuredModelRunner>(
       const result = await inner.run(req);
       try {
         if (!result.ok && result.reason === "NOT_CONFIGURED") return result;
-        const served = result.usedFallback && fallback ? fallback : primary;
+        const served = result.servedBy ?? (result.usedFallback && fallback ? fallback : primary);
         const usage = result.usage;
         ledger.record({
           tripId: req.attribution?.tripId ?? null,

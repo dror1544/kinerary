@@ -861,3 +861,113 @@ a.v2-row-title:hover { text-decoration: underline; }
   .v2-row .v2-row-action { flex: 1 1 100%; }
   .side-panel { padding: 16px; }
 }
+
+/* ── Owner dashboard (`/owner/*`) ─────────────────────────────────────────────
+   Everything below is scoped under `.owner-shell`, the class the owner's signed-in wrapper adds, so the organizer pages that share this
+   file are unchanged. It reuses the variables above (--ink, --teal, --coral, --line); there is no dark mode here because this file
+   defines none. */
+.owner-shell .product-header { flex-wrap: wrap; gap: 14px 28px; padding-block: 14px; }
+.owner-shell .owner-nav { flex: 1 1 auto; flex-wrap: wrap; justify-content: flex-end; gap: 10px 26px; }
+.owner-shell .owner-nav-group { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding-left: 14px; border-left: 1px solid var(--line); }
+.owner-shell .owner-nav-group:first-child { padding-left: 0; border-left: 0; }
+.owner-shell .owner-nav-label { margin-right: 6px; color: var(--ink-soft); font-size: 11px; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; opacity: .75; }
+.owner-shell .owner-nav a { padding: 7px 12px; border-radius: 999px; color: var(--ink-soft); transition: background 120ms ease, color 120ms ease; }
+.owner-shell .owner-nav a:hover { background: rgba(14, 143, 134, .09); color: var(--ink); }
+.owner-shell .owner-nav a.active { background: var(--ink); color: #fff; }
+.owner-shell .owner-nav-user { display: flex; align-items: center; gap: 8px; margin-left: auto; padding-left: 14px; border-left: 1px solid var(--line); }
+/* The organizer header hides its links and labels on a narrow screen (it has a menu elsewhere). The owner has only this nav, so here they stay. */
+.owner-shell .owner-nav a { display: inline-block; }
+.owner-shell .owner-nav span { display: inline; }
+.owner-shell .owner-nav-user span { max-width: 14ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.owner-shell a:focus-visible, .owner-shell button:focus-visible, .owner-shell input:focus-visible, .owner-shell select:focus-visible, .owner-shell textarea:focus-visible {
+  outline: 3px solid var(--teal); outline-offset: 2px;
+}
+.owner-shell .dashboard-main { padding-top: 40px; }
+.owner-shell .page-title { margin-bottom: 20px; }
+.owner-shell .page-title h1, .owner-shell .dashboard-main > h1 { font-size: clamp(30px, 4vw, 44px); }
+.owner-shell .eyebrow { margin-bottom: 10px; }
+.owner-shell .dashboard-main h2 { margin: 36px 0 6px; font: 800 24px/1.2 "Manrope", sans-serif; letter-spacing: -.02em; }
+.owner-shell .dashboard-main h3 { margin: 0; font: 800 18px/1.25 "Manrope", sans-serif; }
+.owner-shell .dashboard-main h4 { margin: 0; font: 700 16px/1.3 "Manrope", sans-serif; }
+.owner-shell .lede { max-width: 62ch; margin: 0 0 8px; font-size: 16px; line-height: 1.55; }
+.owner-shell .subtle { color: var(--ink-soft); line-height: 1.5; }
+.owner-shell .notice { margin: 12px 0; }
+.owner-shell .notice[role="note"] { background: #fff7e0; border-left-color: #d9a400; color: #5c4500; }
+
+/* Cards: the forms and panels of the owner pages. */
+.owner-shell .compact-form, .owner-shell .models-card, .owner-shell .models-fn {
+  padding: 20px; background: var(--white); border: 1px solid var(--line); border-radius: 16px; box-shadow: 0 8px 28px rgba(16, 38, 58, .05);
+}
+.owner-shell .compact-form { margin: 18px 0; }
+
+/* Status pills. */
+.owner-shell .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 800; line-height: 1.5; white-space: nowrap; background: #e9eef1; color: var(--ink-soft); }
+.owner-shell .pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.owner-shell .pill-ok { background: #dff5ee; color: #0b6b5f; }
+.owner-shell .pill-warn { background: #fff0cf; color: #7a5a00; }
+.owner-shell .pill-off { background: #fde4dc; color: #8a2f12; }
+.owner-shell .pill-neutral { background: #e9eef1; color: #4a5b68; }
+
+/* Tables: a sticky header, zebra rows, numbers on the right. */
+.owner-shell table { width: 100%; margin: 14px 0; border-collapse: separate; border-spacing: 0; background: var(--white); border: 1px solid var(--line); border-radius: 14px; font-size: 14px; }
+.owner-shell th, .owner-shell td { padding: 10px 14px; text-align: left; vertical-align: top; border-bottom: 1px solid rgba(16, 38, 58, .07); overflow-wrap: anywhere; }
+.owner-shell thead th { position: sticky; top: 0; z-index: 1; background: #eef3f4; color: var(--ink-soft); font-size: 12px; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; white-space: nowrap; }
+.owner-shell thead th:first-child { border-top-left-radius: 13px; }
+.owner-shell thead th:last-child { border-top-right-radius: 13px; }
+.owner-shell tbody tr:nth-child(even) td, .owner-shell tbody tr:nth-child(even) th { background: #f8faf9; }
+.owner-shell tbody tr:hover td, .owner-shell tbody tr:hover th { background: #eef7f5; }
+.owner-shell tbody tr:last-child td, .owner-shell tbody tr:last-child th { border-bottom: 0; }
+.owner-shell tbody th[scope="row"] { width: 34%; color: var(--ink-soft); font-weight: 700; }
+.owner-shell th.num, .owner-shell td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.owner-shell td a { color: var(--teal); font-weight: 700; }
+
+/* The Models page. */
+.owner-shell .models-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 16px; margin-top: 14px; }
+.owner-shell .models-card, .owner-shell .models-fn { display: grid; align-content: start; gap: 10px; }
+.owner-shell .models-card p, .owner-shell .models-fn p { margin: 0; }
+.owner-shell .models-card-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }
+.owner-shell .models-pills { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.owner-shell .models-facts { display: grid; gap: 6px; margin: 0; font-size: 14px; }
+.owner-shell .models-facts > div { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.owner-shell .models-facts dt { flex: 0 0 96px; color: var(--ink-soft); font-weight: 700; }
+.owner-shell .models-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.owner-shell .models-form { display: grid; gap: 8px; }
+.owner-shell .models-form label { font-size: 13px; font-weight: 700; }
+.owner-shell .models-group { margin-top: 24px; }
+.owner-shell .models-group > h3 { padding-bottom: 6px; border-bottom: 2px solid var(--line); }
+.owner-shell .models-group > .subtle { margin: 8px 0 0; }
+.owner-shell .models-list { display: grid; gap: 14px; margin-top: 14px; }
+.owner-shell .models-ok { color: #0b6b5f; font-size: 14px; font-weight: 700; }
+.owner-shell .models-confirm { padding: 14px; background: #fff0e9; border-left: 4px solid var(--coral); border-radius: 8px; }
+.owner-shell .models-confirm p { margin-bottom: 10px; color: #7d351d; }
+.owner-shell .models-chain { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.owner-shell .models-entry { display: grid; grid-template-columns: 96px minmax(120px, 180px) minmax(0, 1fr) auto; align-items: center; gap: 8px; }
+.owner-shell .models-entry-label { color: var(--ink-soft); font-size: 12px; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; }
+.owner-shell .models-entry-actions { display: inline-flex; gap: 4px; }
+.owner-shell select, .owner-shell .models-form input, .owner-shell .models-entry input { min-width: 0; width: 100%; padding: 10px 12px; border: 1px solid #ced8d9; border-radius: 10px; background: #fbfcfb; color: var(--ink); font: inherit; font-size: 14px; }
+.owner-shell input:disabled, .owner-shell select:disabled { background: #eef1f2; color: #6a7b86; cursor: not-allowed; }
+.owner-shell .icon-button { display: inline-grid; place-items: center; min-width: 36px; min-height: 36px; border: 1px solid var(--line); border-radius: 10px; background: var(--white); color: var(--ink); cursor: pointer; }
+.owner-shell .icon-button:hover:not(:disabled) { border-color: var(--teal); color: var(--teal); }
+.owner-shell .icon-button:disabled, .owner-shell .button:disabled { opacity: .45; cursor: not-allowed; box-shadow: none; transform: none; }
+.owner-shell .button-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.owner-shell .models-card .button, .owner-shell .models-fn .button, .owner-shell .models-confirm .button { min-height: 40px; padding-inline: 18px; font-size: 14px; }
+
+@media (max-width: 760px) {
+  .owner-shell .owner-nav { justify-content: flex-start; flex-basis: 100%; }
+  .owner-shell .owner-nav-user { margin-left: 0; }
+  .owner-shell .models-entry { grid-template-columns: minmax(0, 1fr) auto; }
+  .owner-shell .models-entry-label { grid-column: 1 / -1; }
+  .owner-shell .models-entry select, .owner-shell .models-entry input { grid-column: 1 / -1; }
+  .owner-shell .models-entry-actions { grid-column: 1 / -1; }
+}
+@media (max-width: 560px) {
+  .owner-shell .product-header { padding-inline: 14px; }
+  .owner-shell .owner-nav-group { width: 100%; padding-left: 0; border-left: 0; }
+  .owner-shell .owner-nav-label { flex: 0 0 74px; }
+  .owner-shell .dashboard-main { width: calc(100% - 28px); padding-top: 24px; }
+  .owner-shell .compact-form, .owner-shell .models-card, .owner-shell .models-fn { padding: 16px; }
+  .owner-shell .dashboard-main { overflow-x: auto; }
+  .owner-shell th, .owner-shell td { padding: 8px 10px; }
+  .owner-shell .models-facts dt { flex-basis: 100%; }
+}

@@ -14,7 +14,7 @@ module, not the design.
 
 | # | Decision | Recommended (built) | Alternative |
 |---|---|---|---|
-| D1 | **Where provider keys live** | In the control-plane database, sealed with AES-256-GCM under a key named by a secret reference in the architecture profile (the mechanism organizer addresses and photo-library credentials already use). A stored key wins over the environment's; with nothing stored the environment's key serves as today. | Keep keys only in the deployment's env files and make the page read-only status. No key ever passes through the browser, but replacing one still needs a shell. |
+| D1 | **Where provider keys live** | In the control-plane database, sealed with AES-256-GCM (the primitive organizer addresses and photo-library credentials already use) under a key named by a secret reference in `MODEL_CREDENTIAL_KEY_REF`. A stored key wins over the environment's; with nothing stored the environment's key serves as today. | Keep keys only in the deployment's env files and make the page read-only status. No key ever passes through the browser, but replacing one still needs a shell. |
 | D2 | **How a change reaches a companion (Hermes profile)** | Not built in this PR. Proposed: the chain is saved as desired state; the existing companion step of the rollout reads it and writes only `model` and `fallback_providers` into the profile, then restarts that gateway; the page shows "pending on N trips". It needs one change to the installer's merge (today the existing profile wins, so a template change never reaches a running companion). | The page restarts companions itself. Refused as a default: the API has no shell on the host, and restarting gateways under live conversations is a deploy. |
 | D3 | **Connecting Codex** | Status only. The page shows whether the relay holds a Codex login and names the existing device-login command. Codex's login rotates single-use refresh tokens, so pasting an `auth.json` copied from another machine locks one of the two holders out (already on record for this account). | Store an OpenAI API key and hand it to Codex: metered billing instead of the subscription. |
 | D4 | **When a chain moves to the next entry** | Only on a quota or rate limit, after the entry's own retry (decision 48's rule, unchanged). A broken or misconfigured entry still fails loudly. `interpret` may now be given a chain because this request asks for one per functionality, but it ships with none, and the page warns on it: a model swap in the middle of an interview is the 2026-09-07 failure. | Also move on "credential rejected" and "provider unavailable". More resilient; hides a broken first entry. |
@@ -94,18 +94,26 @@ route tree. Organizer pages do not change.
   autofill, and asks before removing.
 - AC-12 A new companion profile is rendered with the default chain named above.
 
+How the build answers three things the criteria leave open: a saved chain with an entry the relay cannot build (no
+credential for its runner) is not put in force at all, the task stays on the environment's binding, and the page says so
+once the relay has had two polls to pick it up; the saved-credential check reads only the provider's status code, never a
+body; a test of a saved key is limited to one per provider per ten seconds.
+
 ## Contracts
 
-**Profile.** Top-level `model_settings: { credential_key_secret_ref }` (32 random bytes, base64, the photo-library key's
-format). Absent: no credential is stored or read; the chain routes still work. The relay and the API both need the
-reference resolved, so the deployment mounts the secret into both. An invalid block is set aside, as the `owner` block is.
+**Configuration.** `MODEL_CREDENTIAL_KEY_REF`, a secret reference to 32 random bytes written base64 (the photo-library
+key's format), in the environment of the API and of the relay; both must resolve the same key. Unset: no credential is
+stored or read, and the chain routes still work. A reference that does not resolve to a key is also "off", said once in
+the log without the value. Environment and not the architecture profile, as the model runner's own settings are: an older
+release refuses a profile key it does not know, so a profile key would have to be removed before a rollback.
 
 **Migration** `20261219100000_owner_model_settings.sql`, `-- rollback: compatible`:
 
 - `model_provider_credentials (provider PK, kind, sealed, hint, changed_by, changed_at)`; `provider` and `kind` from
   closed lists; `hint` at most four characters.
-- `model_provider_status (provider, reporter, available, source, detail, checked_at)`, primary key
-  `(provider, reporter)`; `detail` from a closed list of words.
+- `model_runtime_reports (reporter PK, report jsonb, reported_at)`: what the relay last said about itself, once per
+  poll: per provider, whether it holds a credential and from where; per task, the binding in force. The API holds neither
+  the relay's environment nor its logins, so the page reads them here. Never a credential.
 - `model_task_settings` and `model_task_setting_history` gain `fallbacks jsonb NOT NULL DEFAULT '[]'`. One store, not two:
   the chain is the existing binding plus its fallbacks, so `/model`, the 30-second poll and the history keep working.
 
@@ -124,7 +132,7 @@ New audit actions: `owner.read.models`, `owner.model_credential.set`, `.removed`
 `owner-auth.ts` (audit union), `config.ts`, `model-task-settings.ts`, `model-runner.ts` (chain of quota hops; an
 environment overlay for credentials), `relay/server.ts`, new `model-credentials.ts` and `owner-models.ts`;
 `web/src/owner/` (new `ModelsPage.tsx`, client, styles); `profile-templates/familytrip-companion/` (default chain);
-`control-plane/deployment/` compose and example env (the key's secret, no value).
+`control-plane/deployment/` compose and example env (the two variables passed through, no value).
 
 ## How a change reaches each consumer
 
@@ -134,8 +142,8 @@ environment overlay for credentials), `relay/server.ts`, new `model-credentials.
 | Interview MCP sidecar, plan review (API process) | Environment, as today | Environment, as today |
 | Companions and other Hermes profiles | Not from this page yet (D2). Today: the profile's own `config.yaml`, which a rollout does not overwrite | Hermes' own credential store on the host, as today |
 
-The architecture profile is read once when a process starts, so adding `model_settings` to it needs the API and the relay
-recreated once. After that nothing on this page needs a restart.
+Switching the credential store on is an environment change (`MODEL_CREDENTIAL_KEY_REF` and its key), so the API and the
+relay are recreated once, as for any environment or profile change. After that nothing on this page needs a restart.
 
 ## Non-goals
 

@@ -148,14 +148,15 @@ class Tests(unittest.TestCase):
   td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
   soul=(o/'SOUL.md').read_text(); tz=json.loads((ROOT/'example.handoff.json').read_text())['trip']['timezone']
   self.assertIn('09:00',soul); self.assertIn(f'09:00 {tz} time',soul)
- def test_rendered_overlay_falls_back_to_codex_terra_first(self):
-  # Owner, 2026-12-04: a companion that fails on its primary tries OpenAI Codex gpt-6.1-terra before any other
-  # provider. Pinned as the FIRST entry so a re-render (a redeploy) cannot quietly put a free tier ahead of it.
+ def test_rendered_overlay_chain_is_sonnet_then_luna_then_openrouter_haiku(self):
+  # Owner, 2026-12-19: Claude Sonnet first, Luna second, Claude Haiku through OpenRouter last. Pinned whole and in
+  # order so a re-render (a redeploy) cannot quietly put another model ahead of it.
   td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
   overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
   fb=overlay['fallback_providers']
-  self.assertEqual(fb,[{'provider':'anthropic','model':'claude-haiku-5-5'},{'provider':'openrouter','model':'anthropic/claude-haiku-5.5'},{'provider':'openrouter','model':'minimax/minimax-m3'}],'the chain, in the owner\'s order: Haiku, OpenRouter Haiku, minimax last; no :free, ollama or terra entries')
-  self.assertEqual(overlay['model'],{'default':'gpt-6.2-astra','provider':'openai-codex'})
+  self.assertEqual(fb,[{'provider':'openai-codex','model':'gpt-6-luna'},{'provider':'openrouter','model':'anthropic/claude-haiku-5.5'}],'the fallbacks, in the owner\'s order: Luna, then OpenRouter Haiku last; no :free, ollama, astra or minimax entries')
+  self.assertEqual(overlay['model'],{'default':'claude-sonnet-5-5','provider':'anthropic'})
+  self.assertEqual(sum(1 for f in fb if f['provider']=='openai-codex'),1,'one Codex entry: the login is one pool, a second cannot rescue a turn that hit its limit')
   self.assertEqual(len({(f['provider'],f['model']) for f in fb}),len(fb),'a fallback listed twice')
   # Nothing stale: no Claude entry older than the families' current versions.
   for f in fb: self.assertNotRegex(f['model'],r'claude-(sonnet-[0-4]|haiku-[0-4])',f)

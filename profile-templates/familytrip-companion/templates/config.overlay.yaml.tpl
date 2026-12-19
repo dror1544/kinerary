@@ -15,32 +15,30 @@
 # reach tools it could not see is what a free overloaded model does under
 # pressure; the model chain is the reason it was under pressure.
 #
-# `gpt-6.2-astra` is the primary since 2026-12-10 (owner: "Astra plain"; before it
-# `gpt-6.1-terra` since 2026-11-21, and `gpt-5.6-terra` before that). It is verified against this deployment's own Codex login (a
-# one-word prompt, exit 0). Anthropic is NOT in the chain: the credential lists
-# in `hermes auth list` and still does not resolve in the agent runtime — on the
-# VM root profile as well as in a companion — so an entry for it buys a failed
-# round trip per turn and nothing else. The `claude` CLI is this host's working
-# Claude path, and that is the interview's runner, not a Hermes provider.
+# The chain (owner, 2026-12-19, in his order): Claude Sonnet first, on the Anthropic provider; then Luna on the
+# Codex login; then Claude Haiku through OpenRouter, last. It replaces `gpt-6.2-astra` first with Claude Haiku,
+# OpenRouter Haiku and minimax-m3 behind it (2026-12-10); those stay selectable, they are no longer the default.
+# docs/specs/sprint-10/x-owner-model-settings.md names the same three, and control-plane/api/test/owner-model-chain.test.ts
+# fails when this block and that list disagree.
 #
-# Fallbacks (owner, 2026-12-10, in his order): Claude Haiku on the Anthropic provider, then
-# the same Haiku through OpenRouter, then minimax-m3 last. The Codex login is ONE pool for every
-# companion and its usage limit (HTTP 429, a cooldown of about two hours) is the account's, so a
-# second Codex model cannot rescue a turn that hit it, which is why terra left the chain. The
-# Anthropic entry fails fast with a billing refusal while its credit is empty and then the next
-# entry answers; the OpenRouter slug is `anthropic/claude-haiku-5.5` (a dot, as the catalogue
-# spells it). The `:free` slugs answer 404 and ollama-cloud has no credit, so they are gone.
-# Rule for the list: always the latest version of a model family.
+# What to know about each entry:
+#   - Anthropic first means a turn pays one failed round trip whenever that account has no credit (it fails fast with
+#     a billing refusal, then the next entry answers). Before 2026-12-10 the credential did not resolve in the agent
+#     runtime at all; verify a new companion's first turn in its agent log (`model=`).
+#   - The Codex login is ONE pool for every companion and its usage limit (HTTP 429, a cooldown of about two hours) is
+#     the account's, so a second Codex model behind Luna could not rescue a turn that hit it: there is one Codex entry.
+#   - The OpenRouter slug is `anthropic/claude-haiku-5.5` (a dot, as the catalogue spells it). The `:free` slugs answer
+#     404 and ollama-cloud has no credit, so they are gone.
+# Rule for the list: always the latest version of a model family (`gpt-6-luna` is the newest Luna the Codex catalogue lists).
+# This reaches NEW companions only: an existing profile's own `model` block wins at a re-render (companion-install-host.sh).
 model:
-  default: gpt-6.2-astra
-  provider: openai-codex
+  default: claude-sonnet-5-5
+  provider: anthropic
 fallback_providers:
-  - provider: anthropic
-    model: claude-haiku-5-5
+  - provider: openai-codex
+    model: gpt-6-luna
   - provider: openrouter
     model: anthropic/claude-haiku-5.5
-  - provider: openrouter
-    model: minimax/minimax-m3
 # Final answers only. Hermes's Telegram default sends every interim assistant
 # line as its own message, so on 2026-10-29 a staging organizer asking a new
 # companion to plan the trip got "I'll start by reading the trip…", "I need to

@@ -70,10 +70,10 @@ function ProviderBlock({ provider, month }: { provider: OwnerFlightProvider; mon
       {used ? (
         provider.trips.length === 0 ? <p>No lookups through {name} this month.</p> : (
           <table aria-label={`${name} calls per trip`}>
-            <thead><tr><th>Trip</th><th>Calls</th><th>Share</th></tr></thead>
+            <thead><tr><th>Trip</th><th className="num">Calls</th><th>Share</th></tr></thead>
             <tbody>
               {provider.trips.map((trip) => (
-                <tr key={trip.slug}><td>{trip.slug}</td><td>{trip.calls}</td><td>{trip.spent ? `all ${trip.cap} used` : `of ${trip.cap}`}</td></tr>
+                <tr key={trip.slug}><td>{trip.slug}</td><td className="num">{trip.calls}</td><td>{trip.spent ? `all ${trip.cap} used` : `of ${trip.cap}`}</td></tr>
               ))}
             </tbody>
           </table>

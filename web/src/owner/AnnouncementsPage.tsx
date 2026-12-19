@@ -181,16 +181,16 @@ export default function AnnouncementsPage() {
       {list.isError && <div className="notice" role="alert">Could not load announcements.</div>}
       {list.data && (rows.length === 0 ? <p>No announcements yet.</p> : (
         <table>
-          <thead><tr><th>Created</th><th>Subject</th><th>State</th><th>Sent</th><th>Waiting</th><th>Not sent</th><th /></tr></thead>
+          <thead><tr><th>Created</th><th>Subject</th><th>State</th><th className="num">Sent</th><th className="num">Waiting</th><th className="num">Not sent</th><th /></tr></thead>
           <tbody>
             {rows.map((row) => (
               <tr key={row.id}>
                 <td>{stamp(row.createdAt)}</td>
                 <td>{row.subjectEn || row.subjectHe || "(no subject)"}</td>
                 <td>{row.state}</td>
-                <td>{total(row, "sent")}</td>
-                <td>{total(row, "queued") + total(row, "sending")}</td>
-                <td>{total(row, "failed") + total(row, "opted_out") + total(row, "no_address") + total(row, "no_chat") + total(row, "trip_running") + total(row, "not_configured") + total(row, "expired") + total(row, "skipped")}</td>
+                <td className="num">{total(row, "sent")}</td>
+                <td className="num">{total(row, "queued") + total(row, "sending")}</td>
+                <td className="num">{total(row, "failed") + total(row, "opted_out") + total(row, "no_address") + total(row, "no_chat") + total(row, "trip_running") + total(row, "not_configured") + total(row, "expired") + total(row, "skipped")}</td>
                 <td><button className="text-button" onClick={() => open(row)}>{row.state === "draft" ? "Edit" : "View"}</button></td>
               </tr>
             ))}

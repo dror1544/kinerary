@@ -39,6 +39,7 @@ import { registerNewsUnsubscribeRoutes } from "./news-unsubscribe-routes.js";
 import { registerLiveRoutes, type LiveDeps } from "./owner-live.js";
 import { flightServiceReport, type FlightServiceSetup } from "./owner-flight-service.js";
 import { timingSafeKeyMatch } from "./secure-compare.js";
+import { registerOwnerModelRoutes, type OwnerModelsDeps } from "./owner-models.js";
 
 export const OWNER_SESSION_COOKIE = "kit_owner_session";
 export const OWNER_CSRF_COOKIE = "kit_owner_csrf";
@@ -64,6 +65,8 @@ export interface OwnerDependencies {
   announcements?: AnnouncementDeps;
   /** The live view (slice S4). Absent (OWNER_LIVE_ENABLED is not 1): `/v1/owner/live*` is not mounted and answers the same 404 as any unknown path. */
   live?: LiveDeps;
+  /** Provider credentials and the model chain per functionality (owner-models.ts). Absent: the lists answer, and saving a credential answers 503. */
+  models?: OwnerModelsDeps;
   /** The shared flight status service (docs/specs/sprint-9/x-flight-status-service.md): what this process did at start. Absent: the page says the feed is disabled. */
   flightService?: FlightServiceSetup;
 }
@@ -358,6 +361,9 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
 
     // ── Live view (slice S4): its own file, on this plugin's guard. Read scope only: it has no action. ────────────────
     if (deps.live) registerLiveRoutes({ scope, db: deps.db, deps: deps.live, guard, audit, now, log, cookieName: OWNER_SESSION_COOKIE });
+
+    // ── Model settings: its own file, on this plugin's guard ─────────────────────────────────────────────────────
+    registerOwnerModelRoutes({ scope, db: deps.db, deps: deps.models ?? {}, guard, audit, now });
 
     // ── API keys ───────────────────────────────────────────────────────────────
     // Listing which keys exist is an `act` matter (a read key does not learn what other keys there are); making and revoking one is

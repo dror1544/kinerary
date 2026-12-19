@@ -185,7 +185,7 @@ function ActiveTrips({ trips, now }: { trips: LiveTripRow[]; now: number }) {
   return (
     <table aria-label="Active trips">
       <thead>
-        <tr><th>Trip</th><th>State</th><th>Release</th><th>Channel</th><th>Last in</th><th>Last out</th><th>In, 5 min</th><th>Out, 5 min</th><th>In, today</th><th>Out, today</th><th>Who wrote, today</th></tr>
+        <tr><th>Trip</th><th>State</th><th>Release</th><th>Channel</th><th>Last in</th><th>Last out</th><th className="num">In, 5 min</th><th className="num">Out, 5 min</th><th className="num">In, today</th><th className="num">Out, today</th><th>Who wrote, today</th></tr>
       </thead>
       <tbody>
         {trips.flatMap((trip) => {
@@ -202,7 +202,7 @@ function ActiveTrips({ trips, now }: { trips: LiveTripRow[]; now: number }) {
             <tr key={`${trip.id}-${c.channel}`}>
               {index === 0 ? head : <><td /><td /><td /></>}
               <td>{CHANNEL_LABEL[c.channel] ?? c.channel}</td><td>{ago(c.lastInAt, now)}</td><td>{ago(c.lastOutAt, now)}</td>
-              <td>{c.in5m}</td><td>{c.out5m}</td><td>{c.inToday}</td><td>{c.outToday}</td><td className="subtle">{byRole(c.inTodayByRole)}</td>
+              <td className="num">{c.in5m}</td><td className="num">{c.out5m}</td><td className="num">{c.inToday}</td><td className="num">{c.outToday}</td><td className="subtle">{byRole(c.inTodayByRole)}</td>
             </tr>
           ));
         })}
