@@ -62,6 +62,7 @@ REGISTERED_SWITCHES: tuple[str, ...] = (
     "chat_interactive_map",
     "single_identity",
     "single_identity_telegram_seen",
+    "web_chat_reply",
     "backpacker_trips",
 )
 
@@ -81,6 +82,7 @@ MEMBER_VISIBLE_SWITCHES: tuple[str, ...] = (
     "flight_status_watch",
     "web_chat_dictation",
     "chat_interactive_map",
+    "web_chat_reply",
 )
 
 FEATURES_KEY = "features"

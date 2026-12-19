@@ -29,6 +29,7 @@ import { MAX_TEXT, useDictation, useVoiceLang } from "./voice";
 import { MicButton, voiceStatus } from "./voice-controls";
 import { SettingsButton, SettingsPanel } from "./chat-settings";
 import { askLabel, botWho, enName, heBot, heName, heTo, type BotWho } from "./chat-bot-copy";
+import { QuoteView, REPLY_TEXT_ID, ReplyBar, ReplyButton, SwipeRow, canReplyTo, notFoundLabel, refusedLabel, sendWithoutLabel, targetOf, useChatReplySwitch, type ReplyTarget } from "./chat-reply";
 
 type Lang = "he" | "en";
 const copy = (lang: Lang, en: string, he: string) => (lang === "he" ? he : en);
@@ -143,6 +144,8 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
   const isOrganizer = account.data?.is_organizer === true;
   // The `chat_interactive_map` switch (default off; anything but the literal true is off): off, a map message is its picture as it always was.
   const mapOn = useChatMapSwitch();
+  // The `web_chat_reply` switch (default off; anything but the literal true is off): off, no reply button, no swipe, no quote bar.
+  const replyOn = useChatReplySwitch();
   const state = room.state;
   const present = Boolean(state);
   useEffect(() => { onPresent?.(present); return () => onPresent?.(false); }, [present, onPresent]);
@@ -240,15 +243,18 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
   // The settings panel (the gear in the header): Escape closes it first, and the chat on the next press.
   const [settingsOpen, setSettingsOpen] = useState(false);
   useEffect(() => { if (!open) setSettingsOpen(false); }, [open]);
+  // A reply being written (D-7): Escape cancels it before it closes anything else. It never outlives the switch.
+  const [replying, setReplying] = useState<ReplyTarget | null>(null);
+  useEffect(() => { if (!replyOn) setReplying(null); }, [replyOn]);
   useEffect(() => {
     if (!open) return;
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (event.key !== "Escape") return;
-      if (settingsOpen) setSettingsOpen(false); else close();
+      if (settingsOpen) setSettingsOpen(false); else if (replying) setReplying(null); else close();
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [open, close, settingsOpen]);
+  }, [open, close, settingsOpen, replying]);
   const toggleSettings = () => {
     if (!settingsOpen && size === "bar") chooseSize("three"); // the panel is drawn above the thread: not in the command-line-only size
     setSettingsOpen(!settingsOpen);
@@ -302,24 +308,45 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
     if (el) el.scrollTop = el.scrollHeight;
   };
 
-  // A link to one message (#/chat/m/<id>): find it, paging back if it is older than what is loaded.
+  // A link to one message (#/chat/m/<id>), or a tap on the quote of a reply (D-7): find it, paging back if it is older than what is loaded.
+  // One mechanism for both: `jump` (a quote was tapped; `n` makes a second tap on the same quote count) wins over the address's `focusSeq`.
   const [linked, setLinked] = useState<number | null>(null);
+  const [jump, setJump] = useState<{ seq: number; n: number } | null>(null);
+  const [jumpMissing, setJumpMissing] = useState(false);
   const focusPages = useRef(0);
   const focusDone = useRef<number | undefined>(undefined);
-  useEffect(() => { focusPages.current = 0; focusDone.current = undefined; setLinked(null); }, [focusSeq, open]);
+  const target = jump?.seq ?? focusSeq;
+  useEffect(() => { setJump(null); }, [focusSeq]);
+  useEffect(() => { if (!open) setJump(null); }, [open]); // a tapped quote is for that visit: opening the chat again starts at the end, not at the old quote
+  useEffect(() => { focusPages.current = 0; focusDone.current = undefined; setLinked(null); setJumpMissing(false); }, [target, jump?.n, open]);
   const { loadEarlier } = room;
   useEffect(() => {
-    if (!open || !focusSeq || !state || focusDone.current === focusSeq) return;
-    const el = document.getElementById(`chat-msg-${focusSeq}`);
+    if (!open || !target || !state || focusDone.current === target) return;
+    const el = document.getElementById(`chat-msg-${target}`);
     if (el) {
-      focusDone.current = focusSeq;
-      setLinked(focusSeq);
+      focusDone.current = target;
+      if (jump) window.requestAnimationFrame(() => setLinked(target)); // the highlight starts afresh on a second tap on the same quote
+      else setLinked(target);
       el.scrollIntoView({ block: "center" });
-    } else if (state.hasEarlier && oldest > focusSeq && focusPages.current < FOCUS_PAGES && !room.loadingEarlier) {
+    } else if (state.hasEarlier && oldest > target && focusPages.current < FOCUS_PAGES && !room.loadingEarlier) {
       focusPages.current += 1;
       void loadEarlier();
+    } else if (jump && !room.loadingEarlier) {
+      focusDone.current = target; // not there, and no older page will bring it: said, never silent
+      setJumpMissing(true);
     }
-  }, [open, focusSeq, state, oldest, room.loadingEarlier, loadEarlier]);
+  }, [open, target, jump, state, oldest, room.loadingEarlier, loadEarlier]);
+  useEffect(() => {
+    if (!jumpMissing) return;
+    const timer = setTimeout(() => setJumpMissing(false), 4000);
+    return () => clearTimeout(timer);
+  }, [jumpMissing]);
+  const jumpTo = useCallback((seq: number) => {
+    stick.current = false; // the end of the thread must not pull the view back down
+    setAtBottom(false);
+    setLinked(null);
+    setJump((current) => ({ seq, n: (current?.n ?? 0) + 1 }));
+  }, []);
 
   // The grabber (the whole header) sets how much of the screen the sheet takes: dragged up it grows, dragged down it shrinks, below the
   // command line it closes, and a tap on the grabber goes round the three sizes. A phone only: the desktop dock has no sheet to pull.
@@ -466,8 +493,9 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
     // fix is taken when the first message of the send is posted (after its file is up), because a fix is only good for two minutes.
     // The messages do not wait for their files: they show now (one per file, the words on the first), the files go on uploading, each
     // message is posted when its own file is up, and the composer is free.
-    room.send(text, ask, { jobs: files.sendable, ...(ask && where.on ? { fix: () => where.fixForSend() } : {}) });
+    room.send(text, ask, { jobs: files.sendable, ...(replying ? { replyTo: replying.seq } : {}), ...(ask && where.on ? { fix: () => where.fixForSend() } : {}) });
     setDraft("");
+    setReplying(null);
     files.clear();
   };
   // Dictation: the language comes from what was typed (voice.ts), the words are added after what is in the box, and a send pressed while
@@ -513,7 +541,13 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
   const sendAgain = (row: ChatRow) => {
     setResent((current) => new Set(current).add(row.seq));
     stick.current = true;
-    room.send(row.text, true, where.on ? { fix: where.fixForSend() } : {});
+    room.send(row.text, true, { ...(row.replyTo && !row.replyTo.unavailable ? { replyTo: row.replyTo.seq } : {}), ...(where.on ? { fix: where.fixForSend() } : {}) });
+  };
+  // D-7: who a message is from, for a quote or a reply: the companion by its name, a member by theirs, a system line by nobody.
+  const whoIs = (kind: ChatRow["author_kind"], author: string | null) => (kind === "companion" ? companionName : kind === "member" ? nameOf(author) : "");
+  const startReply = (row: ChatRow) => {
+    setReplying(targetOf(row, whoIs(row.author_kind, row.author)));
+    field.current?.focus();
   };
 
   if (!state || room.off) return null;
@@ -566,11 +600,13 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
       <li key={`m${row.seq}`} id={`chat-msg-${row.seq}`}
         className={`chat-msg${mine ? " is-me" : ""}${companion ? " is-companion" : ""}${system ? " is-system" : ""}${media ? " is-media" : ""}${linked === row.seq ? " is-linked" : ""}`}>
         {stamp.day && stamp.day !== prevDay ? <time className="chat-day" dateTime={row.created_at}>{dayLabel(row.created_at, lang)}</time> : null}
+        <SwipeRow enabled={replyOn && canReplyTo(row)} rtl={lang === "he"} onReply={() => startReply(row)}>
         <div className="chat-row">
           {!mine && !system ? <span className={`chat-av ${companion ? "bot" : tone(row.author ?? "")}`} aria-hidden="true">{initials(name || "?")}</span> : null}
           <div className={`chat-bubble${media ? " is-media" : ""}`}>
             {!mine && !system && name ? <small className="chat-from">{name}</small> : null}
             {row.audience && row.audience !== "all" ? <small className="chat-from chat-organizers">{copy(lang, "Only organizers see this", "רק מארגנים רואים את זה")}</small> : null}
+            {row.replyTo ? <QuoteView quote={row.replyTo} name={row.replyTo.unavailable ? "" : whoIs(row.replyTo.author_kind, row.replyTo.author)} lang={lang} onJump={jumpTo} /> : null}
             {poster && row.map ? (
               <>
                 <ChatMapBubble map={row.map} poster={poster} lang={lang} onOpen={(link) => openPlace(link, row)} />
@@ -598,7 +634,9 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
             )}
             {stamp.time ? <span className="chat-time"><bdi dir="ltr">{stamp.time}</bdi></span> : null}
           </div>
+          {replyOn && canReplyTo(row) ? <ReplyButton lang={lang} name={system ? "" : name} onClick={() => startReply(row)} /> : null}
         </div>
+        </SwipeRow>
         {line(row)}
       </li>
     );
@@ -617,12 +655,16 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
 
   const pending = (entry: Outgoing, previous: Shown | undefined) => {
     const stamp = when(entry.created_at, lang);
+    // A reply still on its way is shown with the quote of the message it answers, when that message is loaded.
+    const original = entry.replyTo ? rows.find((candidate) => candidate.seq === entry.replyTo) : undefined;
+    const quoted = original ? targetOf(original, "") : null;
     const prevDay = previous?.kind === "row" ? when(previous.row.created_at, lang).day : previous?.kind === "outgoing" ? when(previous.entry.created_at, lang).day : null;
     return (
       <li key={`o${entry.nonce}`} className={`chat-msg is-me is-outgoing${entry.status === "failed" ? " is-failed" : ""}`}>
         {stamp.day && stamp.day !== prevDay ? <time className="chat-day" dateTime={entry.created_at}>{dayLabel(entry.created_at, lang)}</time> : null}
         <div className="chat-row">
           <div className="chat-bubble">
+            {quoted ? <QuoteView quote={quoted} name={whoIs(quoted.author_kind, quoted.author)} lang={lang} onJump={jumpTo} /> : null}
             {entry.text ? <ChatText text={entry.text} lang={lang} /> : null}
             {entry.jobs.length
               ? <PendingFiles lang={lang} queue={room.uploads} jobs={entry.jobs}
@@ -636,9 +678,12 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
           : <span className="chat-state is-error">
             {entry.why === "rate" ? copy(lang, "Too many messages. Wait a moment and try again.", "יותר מדי הודעות. המתינו רגע ונסו שוב.")
               : entry.why === "upload" ? copy(lang, "Not sent: a file did not go up", "לא נשלחה: קובץ לא עלה")
+              : entry.why === "reply" ? refusedLabel(lang)
               : copy(lang, "Not sent", "לא נשלחה")}
             {" · "}
-            <button type="button" className="chat-link" onClick={() => room.retry(entry.nonce)}>{copy(lang, "Try again", "ניסיון חוזר")}</button>
+            {entry.why === "reply"
+              ? <button type="button" className="chat-link" onClick={() => room.dropReply(entry.nonce)}>{sendWithoutLabel(lang)}</button>
+              : <button type="button" className="chat-link" onClick={() => room.retry(entry.nonce)}>{copy(lang, "Try again", "ניסיון חוזר")}</button>}
             {" · "}
             <button type="button" className="chat-link" onClick={() => room.discard(entry.nonce)}>{copy(lang, "Remove", "הסרה")}</button>
           </span>}
@@ -724,13 +769,15 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
                 </p>
               ) : null}
               {slow ? <p className="chat-notice" role="status">{copy(lang, "Too many messages. Wait a moment and try again.", "יותר מדי הודעות. המתינו רגע ונסו שוב.")}</p> : null}
+              {jumpMissing ? <p className="chat-notice" role="status">{notFoundLabel(lang)}</p> : null}
+              {replyOn && replying ? <ReplyBar target={replying} lang={lang} onCancel={() => { setReplying(null); field.current?.focus(); }} /> : null}
               <ComposerFiles lang={lang} items={files.items} onRemove={files.remove} />
               <div className="chat-compose-row">
                 <AttachButton lang={lang} onPick={files.add} />
                 <div className="chat-input-wrap">
                   {/* Empty, the box takes the page's direction (a Hebrew page starts at the right); with text it follows the text itself. */}
                   <textarea ref={field} rows={1} maxLength={MAX_TEXT} value={draft} dir={draft ? "auto" : lang === "he" ? "rtl" : "ltr"} className={`chat-input${micShown ? " has-mic" : ""}`}
-                    aria-label={copy(lang, "Message", "הודעה")} placeholder={copy(lang, "Message the family…", "הודעה למשפחה…")}
+                    aria-label={copy(lang, "Message", "הודעה")} aria-describedby={replyOn && replying ? REPLY_TEXT_ID : undefined} placeholder={copy(lang, "Message the family…", "הודעה למשפחה…")}
                     onChange={onInput} onKeyDown={onKeyDown} onFocus={dictationOn ? prefetchLayout : undefined} />
                   {micShown
                     ? <MicButton lang={lang} phase={dictation.phase} silenceSec={dictation.silenceSec} unavailable={dictation.blocked}

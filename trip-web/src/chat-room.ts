@@ -18,7 +18,7 @@ import { CLAIM_REFRESH_MS, STALL_MS, UploadQueue, isRefusalCode, type UploadJob 
 import { KEEP_MS, outboxScope, outboxStore, type StoredFile } from "./chat-outbox-store";
 import { rememberPreview } from "./chat-previews";
 import {
-  deleteChatAttachment, getChatChanges, getEarlierMessages, getNewestMessages, newNonce, postChatMessage, postChatRead,
+  REPLY_REFUSALS, deleteChatAttachment, getChatChanges, getEarlierMessages, getNewestMessages, newNonce, postChatMessage, postChatRead,
   type ChatFix, type ChatPage, type ChatRow, type ChatStatus, type RoomStatusKey, type UploadedFile,
 } from "./chat-api";
 
@@ -41,8 +41,10 @@ export type Outgoing = {
   uploadedAt?: number;
   /** `uploading` while its files go up or an earlier message has not been posted yet, `sending` until the server answers; `failed` keeps the text for another try. */
   status: "uploading" | "sending" | "failed";
-  /** Why it failed: too many messages in a minute, the nonce was taken by another message, the network, a file that did not go up, or files the server no longer holds. */
-  why?: "rate" | "nonce" | "network" | "upload" | "attachments";
+  /** The message this one replies to (D-7), by seq. Every message of a send carries it (a send of three photos is three replies), so it survives the words moving between them, a retry and a reload. */
+  replyTo?: number;
+  /** Why it failed: too many messages in a minute, the nonce was taken by another message, the network, a file that did not go up, files the server no longer holds, or the message it replies to is not there for this member (`reply`: "Send without the quote" or remove). */
+  why?: "rate" | "nonce" | "network" | "upload" | "attachments" | "reply";
   /** The newest seq when it was written: a row of mine with this text and a later seq IS this message. */
   afterSeq: number;
   created_at: string;
@@ -241,7 +243,7 @@ export function useChatRoom({ enabled, me, tripKey }: { enabled: boolean; me?: s
   /** The record that keeps `entry` across a reload, or null when there is nothing to keep (words only; a photo the server refuses for what it is). */
   const recordOf = useCallback((entry: Outgoing, owner: string): StoredFile | null => {
     const job = entry.jobs.length === 1 ? uploads.get(entry.jobs[0]!) : undefined;
-    const base = { id: entry.nonce, trip: tripKey ?? "", scope: owner, group: entry.group, order: entry.order, text: entry.text, addressed: entry.addressed, createdAt: entry.created_at, savedAt: Date.now() };
+    const base = { id: entry.nonce, trip: tripKey ?? "", scope: owner, group: entry.group, order: entry.order, text: entry.text, addressed: entry.addressed, createdAt: entry.created_at, savedAt: Date.now(), ...(entry.replyTo ? { replyTo: entry.replyTo } : {}) };
     if (job) {
       if (job.status === "failed" && isRefusalCode(job.error)) return null; // too large, empty, the wrong kind: the same bytes get the same answer
       if (job.status === "done" && job.uploaded) return { ...base, name: job.name, type: job.file.type, size: job.size, uploaded: job.uploaded, uploadedAt: job.uploadedAt };
@@ -267,7 +269,7 @@ export function useChatRoom({ enabled, me, tripKey }: { enabled: boolean; me?: s
       const record = recordOf(entry, owner);
       if (!record) continue;
       live.add(entry.nonce);
-      const mark = `${record.text}|${record.addressed}|${record.group}|${record.order}|${record.uploaded?.id ?? "bytes"}|${record.uploadedAt ?? ""}`;
+      const mark = `${record.text}|${record.addressed}|${record.group}|${record.order}|${record.uploaded?.id ?? "bytes"}|${record.uploadedAt ?? ""}|${record.replyTo ?? ""}`;
       if (written.current.get(entry.nonce) === mark) continue;
       written.current.set(entry.nonce, mark);
       void store.put(record);
@@ -301,6 +303,7 @@ export function useChatRoom({ enabled, me, tripKey }: { enabled: boolean; me?: s
         text: entry.text, addressed: entry.addressed, client_nonce: entry.nonce,
         ...(entry.files.length ? { attachments: entry.files.map((file) => file.id) } : {}),
         ...(location ? { location } : {}),
+        ...(entry.replyTo ? { reply_to_seq: entry.replyTo } : {}),
       });
       sendingSince.current.delete(entry.nonce);
       rateWaits.current.delete(entry.nonce);
@@ -358,7 +361,9 @@ export function useChatRoom({ enabled, me, tripKey }: { enabled: boolean; me?: s
       }
       const why = error instanceof ApiError
         ? (error.status === 429 ? "rate" : error.status === 409 && error.message === "client_nonce_in_use" ? "nonce"
-          : error.status === 400 && error.message === "invalid_attachments" ? "attachments" : "network")
+          : error.status === 400 && error.message === "invalid_attachments" ? "attachments"
+          // The site will not take the reply (the message is not there for this member, or replies are off): trying again says the same, so it is its own failure.
+          : error.status === 400 && REPLY_REFUSALS.includes(error.message) ? "reply" : "network")
         : "network";
       setStatus(entry.nonce, { status: "failed", why });
       advanceRef.current();
@@ -418,7 +423,7 @@ export function useChatRoom({ enabled, me, tripKey }: { enabled: boolean; me?: s
    * is the words alone. `fix` is the location being asked for (S11): a function is called when the first of them is posted, and only an
    * addressed message ever uses it.
    */
-  const send = useCallback((text: string, addressed: boolean, extras: { files?: UploadedFile[]; jobs?: string[]; fix?: Promise<ChatFix | undefined> | (() => Promise<ChatFix | undefined>) } = {}) => {
+  const send = useCallback((text: string, addressed: boolean, extras: { files?: UploadedFile[]; jobs?: string[]; replyTo?: number; fix?: Promise<ChatFix | undefined> | (() => Promise<ChatFix | undefined>) } = {}) => {
     const state = client.getQueryData<RoomState>(ROOM_KEY);
     const files = extras.files ?? [];
     const jobs = extras.jobs ?? [];
@@ -430,6 +435,7 @@ export function useChatRoom({ enabled, me, tripKey }: { enabled: boolean; me?: s
     const parts: Array<Pick<Outgoing, "files" | "jobs">> = [...files.map((file) => ({ files: [file], jobs: [] as string[] })), ...jobs.map((key) => ({ files: [] as UploadedFile[], jobs: [key] }))];
     const entries: Outgoing[] = (parts.length ? parts : [{ files: [], jobs: [] }]).map((part, index) => ({
       nonce: newNonce(), text: index === 0 ? text : "", addressed, ...part, group, order: base + index, status: "uploading", afterSeq, created_at,
+      ...(extras.replyTo ? { replyTo: extras.replyTo } : {}),
     }));
     if (extras.fix) { const fix = extras.fix; fixes.current.set(group, typeof fix === "function" ? fix : () => fix); }
     patch((current) => ({ ...current, outgoing: [...current.outgoing, ...entries] }));
@@ -454,6 +460,18 @@ export function useChatRoom({ enabled, me, tripKey }: { enabled: boolean; me?: s
     syncRef.current();
     void deliver(next);
   }, [client, patch, deliver, advance, setStatus, uploads]);
+
+  /** A message whose reply the site refused: send it again as an ordinary message (the same nonce is safe: nothing was stored). */
+  const dropReply = useCallback((nonce: string) => {
+    const state = client.getQueryData<RoomState>(ROOM_KEY);
+    const entry = state?.outgoing.find((pending) => pending.nonce === nonce);
+    if (!entry) return;
+    const { replyTo: _dropped, ...rest } = entry;
+    const next: Outgoing = { ...rest, status: "sending", why: undefined };
+    patch((current) => ({ ...current, outgoing: current.outgoing.map((pending) => pending.nonce === nonce ? next : pending) }));
+    syncRef.current();
+    void deliver(next);
+  }, [client, patch, deliver]);
 
   const discard = useCallback((nonce: string) => {
     const entry = client.getQueryData<RoomState>(ROOM_KEY)?.outgoing.find((pending) => pending.nonce === nonce);
@@ -506,7 +524,7 @@ export function useChatRoom({ enabled, me, tripKey }: { enabled: boolean; me?: s
       for (const record of records) {
         if (known.has(record.id)) continue;
         if (posted.current.has(record.id)) { void store.remove(record.id); continue; }
-        const base = { nonce: record.id, text: record.text, addressed: record.addressed, group: record.group, order: record.order, status: "uploading" as const, afterSeq: 0, created_at: record.createdAt, resumed: true };
+        const base = { nonce: record.id, text: record.text, addressed: record.addressed, group: record.group, order: record.order, status: "uploading" as const, afterSeq: 0, created_at: record.createdAt, resumed: true, ...(record.replyTo ? { replyTo: record.replyTo } : {}) };
         if (now - record.savedAt > KEEP_MS) { dropped += 1; void store.remove(record.id); continue; }
         if (record.uploaded) {
           // Up, and only its id was kept. Older than the server's claim window it cannot be claimed and there are no bytes to send again.
@@ -550,7 +568,7 @@ export function useChatRoom({ enabled, me, tripKey }: { enabled: boolean; me?: s
 
   const dismissLost = useCallback(() => setLost(0), []);
 
-  return { state: off ? undefined : query.data, off, loadingEarlier, loadEarlier, markRead, send, retry, discard, removeFile, uploads, lost, dismissLost };
+  return { state: off ? undefined : query.data, off, loadingEarlier, loadEarlier, markRead, send, retry, dropReply, discard, removeFile, uploads, lost, dismissLost };
 }
 
 /** Photos in a burst can reach the server's limit on messages (30 a minute): wait it out this many times before it is the member's problem. */

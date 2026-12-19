@@ -357,7 +357,7 @@ export function ChatMapCard({ map, poster, data, ratings, onOpen }: {
   return (
     <div ref={root} className={`chat-map${status === "live" ? " is-live" : ""}${status === "failed" ? " is-failed" : ""}${expanded ? " is-expanded" : ""}`}
       role="group" aria-label={label} data-places={count}>
-      <div className="chat-map-view"
+      <div className="chat-map-view" data-no-swipe=""
         onTouchStart={(event) => { touchStart.current = event.touches.length === 1 ? { x: event.touches[0]!.clientX, y: event.touches[0]!.clientY } : null; }}
         onTouchMove={(event) => {
           const start = touchStart.current;

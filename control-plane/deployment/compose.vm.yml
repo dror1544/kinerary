@@ -431,6 +431,13 @@ services:
       # because a stack may choose not to read pictures; vm.env sets it.
       VISION_RUNNER: ${VISION_RUNNER:-}
       VISION_MODEL: ${VISION_MODEL:-}
+      # The interview reader's quota-only backup (docs/specs/sprint-10/x-interview-reader-faults.md): used once, only
+      # when the primary answers RATE_LIMITED - a quota, or "Credit balance is too low". Unset = no backup (a
+      # model is never chosen for you); a runner named without a model logs `model_runner.interpret_fallback_unusable`.
+      # Listed here because a variable this block does not name never reaches the relay.
+      INTERPRET_FALLBACK_RUNNER: ${INTERPRET_FALLBACK_RUNNER:-}
+      INTERPRET_FALLBACK_MODEL: ${INTERPRET_FALLBACK_MODEL:-}
+      INTERPRET_FALLBACK_TIMEOUT_MS: ${INTERPRET_FALLBACK_TIMEOUT_MS:-}
       # Empty = the effort in CLAUDE_CONFIG_DIR below, as before; set to pin it per task.
       INTERPRET_EFFORT: ${INTERPRET_EFFORT:-}
       EXTRACT_EFFORT: ${EXTRACT_EFFORT:-}

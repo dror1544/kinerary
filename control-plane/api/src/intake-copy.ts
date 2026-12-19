@@ -748,6 +748,12 @@ export const UI_STRINGS: Record<Language, Record<string, string>> = {
     // understand" by itself tells someone they failed without telling them
     // what would succeed.
     didNotFollow: "Sorry — I didn't quite follow that. Here's what I'm waiting for:",
+    // The reader (the model that reads typed answers) is down, which is OUR fault and not theirs: said instead of
+    // `didNotFollow`, never with a request to rephrase. `readerDown` leads the question, whose buttons come back
+    // under it; `readerStillDown` is said once, after two failures in a row, and promises what is true - what they
+    // wrote is kept (ui_state.reader_kept). docs/specs/sprint-10/x-interview-reader-faults.md.
+    readerDown: "I can't read typed answers right now. It's a problem on our side, not your answer. Tap an option if there is one, or try again in a few minutes.",
+    readerStillDown: "I still can't read typed answers. I kept what you wrote and will pick it up when this is fixed. No need to type it again.",
     // SAID AT THE SUMMARY when a typed message put nothing on record - and not
     // "I didn't follow". Live, 2026-10-15: an organizer asked to add the hotel
     // they were sleeping at, was told they were not followed, and confirmed
@@ -1095,6 +1101,8 @@ export const UI_STRINGS: Record<Language, Record<string, string>> = {
     expiringSoon:
       "אם לא אשמע מכם, אסגור את השיחה בעוד כ-10 דקות — שום דבר לא הולך לאיבוד, כל מה שסיפרתם שמור. שלחו משהו ונמשיך.",
     didNotFollow: "סליחה — לא הבנתי בדיוק. הנה מה שאני מחכה לו:",
+    readerDown: "כרגע אין לי אפשרות לקרוא תשובות מוקלדות. התקלה אצלנו, לא בתשובה. אפשר ללחוץ על אחת האפשרויות אם יש, או לנסות שוב בעוד כמה דקות.",
+    readerStillDown: "עדיין אין לי אפשרות לקרוא תשובות מוקלדות. שמרתי את מה שנכתב ואמשיך מזה כשהתקלה תתוקן. אין צורך לכתוב שוב.",
     recapNothingCaptured: "אפשר להוסיף או לשנות כאן — כתבו לי במשפט אחד מה ואיפה, למשל: \"נישן במלון X בקיוטו\" או \"רות בת 71\". אם הכול נכון, לחצו אישור.",
     couldNotPlace: "הבנתי שרציתם להוסיף משהו, אבל לא הצלחתי להבין לאן זה שייך. כתבו לי את זה במשפט אחד עם המקום, למשל: \"נישן במלון X בקיוטו\" — או בחרו למטה.",
     stillWaitingBeforeExpiry:
