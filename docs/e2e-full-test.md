@@ -67,7 +67,7 @@ with one row per scenario (`japan`, `multi`, `manual` → `green`) and
 | | |
 |---|---|
 | `--scenario japan\|multi\|manual\|own\|all` | `japan`: a booking PDF. `multi`: several documents and stops. `manual`: every answer typed. `own`: a person's real trip. |
-| `--scenario star` | a couples trip from ONE base with day trips, then a change of stops through the companion. Needs `--auto`; **not** part of `all` or the nightly (see "The `star` scenario"). |
+| `--scenario star` | a couples trip from ONE base with day trips, then a change of stops through the companion. Needs `--auto`; **not** part of `all` (see "The `star` scenario"). |
 | `--auto` | the automated organizer plays the person |
 | `--stop-after confirm` | stop at the confirmed intake: no plan, no job, Proxmox untouched |
 | `--teardown` / `--keep` | remove what the run created / leave it running |
@@ -114,7 +114,7 @@ value (`update_stop`), but `set_stop_from_booking` does not copy a room count fr
 booking, and where "two rooms" is meant to live is still a product decision nobody has
 recorded.
 
-`star` is deliberately outside `--scenario all` and the nightly: a scenario not yet
+`star` is deliberately outside `--scenario all`: a scenario not yet
 proven green on a live run has to be asked for by name. Bring it into `all` when the
 hard rows pass live.
 

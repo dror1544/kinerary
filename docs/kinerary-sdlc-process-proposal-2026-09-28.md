@@ -72,7 +72,7 @@ claims below are observations as of September 28, not continuing guarantees.
   data/validation defects in #275. These checks have demonstrated value.
 - [Process metrics](../scripts/process-metrics.py) and hook-decision logging
   already exist. The earlier baseline's statement that logging is only proposed
-  is historical. [Nightly e2e](../scripts/nightly-e2e.sh) exists too, but the
+  is historical. Nightly e2e (`scripts/nightly-e2e.sh`, removed 2026-12-19) exists too, but the
   tracks document says it is not scheduled; script existence is not proof of
   an operating automation.
 

@@ -335,8 +335,8 @@ The values are in `trips/<slug>/topology.yaml`; the profile is
 `trips.hermes_profile`. Two more things a Mac staging run needs that nothing
 starts for it: the companion-control MCP (`dist/companion-mcp.js` on `:4313`,
 the companion's `trip-control` connection — a container on the VM, absent from
-`bring-up.sh` on the Mac), and the relay and interview sidecar after the
-nightly redeploys staging. A lead session preparing a staging test checks all
+`bring-up.sh` on the Mac), and the relay and interview sidecar after
+staging is redeployed or moved to another branch. A lead session preparing a staging test checks all
 three and tells the tester before the run starts, not when the companion fails.
 The automatic fix is #541; when it lands, remove this paragraph.
 

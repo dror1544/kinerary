@@ -181,9 +181,8 @@ else about the process stays exactly as strict:
   own change quietly loses the one invariant the verifier exists for.
 - The work still happens on a `fix/`/`feat/`/`chore/` branch, in a worktree
   that is **not** the tree currently served to staging or production —
-  `docker inspect` says which checkout is live on a given day (the nightly
-  redeploys staging from `~/kinerary-nightly` every night at 02:00, so "not
-  live-served" moves; check, don't assume). The lead's own checkout has been
+  `docker inspect` says which checkout is live on a given day (staging can be
+  moved to any branch, so "not live-served" moves; check, don't assume). The lead's own checkout has been
   the served tree before; never write a Small-tier change there.
 - The one-sentence brief still goes on the issue first.
 - The PR body carries `Path: direct` (vs `developer`) and the `size:S` label —
