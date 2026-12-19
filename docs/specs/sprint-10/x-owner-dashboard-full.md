@@ -31,7 +31,7 @@ separate surface with its own login and its own API; every page action is an API
 | Criterion | State | What is missing |
 |---|---|---|
 | AC-1 host gate | Built | Known gap: on another host a 414 or 415 differs from an unknown path, which reveals only that an owner block exists. |
-| AC-3 every model call has a ledger row with tokens and a cost | Partly | Enrichment rows carry no tokens or model. Interview rows carry no provider-reported cost. Nine companion profiles are not read at all (absent, or refused for lacking the managed marker). On 2026-12-07 no row had a cost-source label yet. |
+| AC-3 every model call has a ledger row with tokens and a cost | Partly | Enrichment rows carry no tokens or model. Interview rows carry no provider-reported cost. A companion profile that is absent, or refused for lacking the managed marker, is not read at all, and nothing on the page says so. Whether rows carry a cost-source label on real traffic has not been confirmed. |
 | AC-5 a model change reaches the relay with no restart and the companion through the companion step | Half, in build | Relay: in build. Companion: not built, and the companion step cannot deliver it today, because an existing profile's `model` block wins over the template at a re-render. |
 | AC-6, AC-9 limits and strategy profiles | Not built | All of it. |
 | AC-10 helpfulness | Not built | All of it. |
@@ -62,7 +62,7 @@ regression plan where marked. Order is the recommended build order.
 
 | # | Slice | Closes | Size | Depends on | Blocked by a decision |
 |---|---|---|---|---|---|
-| F0 | Models, first cut: provider keys, chain per relay functionality, owner pages restyled | Half of AC-5; AC-16 to AC-18 | L | (in build) | No: built on recommended defaults; D1 to D5 of its own spec can still change a module each |
+| F0 | Models, first cut: provider keys, chain per relay functionality, owner pages restyled | Half of AC-5; AC-16 to AC-18 | L | (in build, PR #922) | No: built on recommended defaults; D1 to D5 of its own spec can still change a module each |
 | F1 | Ledger completeness | AC-3 | M | none | No |
 | F2 | Companion delivery: a saved chain reaches Hermes profiles through the companion step | Rest of AC-5; AC-19, AC-20 | L | F0 | Yes: N1, N2 |
 | F3 | Scoped bindings: a model chain per trip and per account; the account page | Scope 3; AC-21, AC-22 | L | F0, F1 | Yes: N3 |
@@ -96,7 +96,7 @@ Limits (F4), alerts (F6) and the account page (F3) all read the ledger. They are
 ### F2. Companion delivery
 
 Problem: a companion's model lives in its own Hermes profile. A template change never reaches a running companion (the
-existing profile wins at a re-render), every companion on the VM was last set by hand, and the API has no shell on the
+existing profile wins at a re-render), a running companion's model can today only be set by hand in its profile, and the API has no shell on the
 host.
 
 - The owner saves the companion chain (and the delegation model) as desired state, global first.
@@ -180,7 +180,7 @@ D3 connecting Codex, D4 when a chain moves on, D5 who may write a key. New:
 ## 6. Readiness
 
 - **Ready to build now, no decision needed:** F1.
-- **In build:** F0. Its PR carries tests, a verifier report, a boundary review and screenshots.
+- **In build:** F0, PR #922, with tests, two boundary-review rounds and screenshots.
 - **Ready once Dror answers:** F2 (N1, N2 and D2), F3 (N3), F6 (N6), F7 (N7).
 - **Needs F1 first:** F3's usage view, F4, F6's budget alerts.
 - **Each slice, before a developer is briefed:** its section here becomes an implementation spec file with contracts and a test plan; security-path slices (F0, F2, F3, F4, F7, F8) get the boundary review; a slice with a migration gets the `-- rollback:` header and a regression plan before its deploy.
