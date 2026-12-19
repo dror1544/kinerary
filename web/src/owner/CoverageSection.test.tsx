@@ -53,6 +53,13 @@ describe("the Cost page's coverage section", () => {
     expect(screen.getByText(/1 read, 4 not read\. Calls made by a companion that is not read are not in the totals\./)).toBeTruthy();
   });
 
+  it("one unassigned companion is said in the singular", async () => {
+    const body = base();
+    body.companions.notReadUnassigned = 1;
+    show(body);
+    expect(await screen.findByText("1 more that belongs to no single trip.")).toBeTruthy();
+  });
+
   it("warns when the companions have not been checked for a while, and when they never were", async () => {
     const stale = base();
     stale.companions.stale = true;

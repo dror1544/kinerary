@@ -40,7 +40,7 @@ export function CoverageSection({ from, to, trip }: { from: string; to: string; 
                       <li key={row.tripId}><strong>{row.slug ?? row.tripId}</strong>: {describeNotRead(row.reason)}, {days(row.since)}.</li>
                     ))}
                     {data.companions.notReadUnassigned > 0 && (
-                      <li>{count(data.companions.notReadUnassigned)} more that belong to no single trip.</li>
+                      <li>{count(data.companions.notReadUnassigned)} more that {data.companions.notReadUnassigned === 1 ? "belongs" : "belong"} to no single trip.</li>
                     )}
                   </ul>
                 </>
