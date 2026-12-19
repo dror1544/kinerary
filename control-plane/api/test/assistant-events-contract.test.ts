@@ -28,6 +28,7 @@ import {
   LENGTH_BUCKETS,
   lengthBucketOf,
   MEDIA_KINDS,
+  PLATFORMS,
   mediaKindOf,
   METADATA_FIELDS,
   OUTCOMES,
@@ -108,6 +109,7 @@ describe("the TypeScript contract is the JSON Schema", () => {
     assert.deepEqual(nonNull("outcome"), [...OUTCOMES].sort());
     assert.deepEqual(nonNull("message_length_bucket"), [...LENGTH_BUCKETS].sort());
     assert.deepEqual(nonNull("media_kind"), [...MEDIA_KINDS].sort());
+    assert.deepEqual(nonNull("platform"), [...PLATFORMS].sort());
     assert.deepEqual(Object.keys(schema.properties.metadata?.properties ?? {}).sort(), Object.keys(METADATA_FIELDS).sort());
   });
 
@@ -144,6 +146,13 @@ describe("the TypeScript contract is the JSON Schema", () => {
       valid({ event_type: "message_received" }),
       valid({ channel_type: "participant_dm" }),
       valid({ requester_role: "admin" }),
+      valid({ platform: "telegram" }),
+      valid({ platform: "whatsapp" }),
+      valid({ platform: "web" }),
+      valid({ platform: null }),
+      valid({ platform: "signal" }),
+      valid({ platform: "Telegram" }),
+      valid({ platform: 7 }),
       valid({ outcome: "answered" }),
       valid({ trip_id: "usa2026" }),
       valid({ trip_id: null }),

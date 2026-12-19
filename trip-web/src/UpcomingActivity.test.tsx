@@ -74,8 +74,17 @@ it("says so when the confirmation cannot be fetched, and opens nothing", async (
   expect(windowOpen).not.toHaveBeenCalled();
   expect(assign).not.toHaveBeenCalled();
 });
-it("omits absent confirmations and searches Maps when no location is stored", () => {
+it("omits absent confirmations, and shows no Maps button when the trip stores no location (nothing is searched for by title)", () => {
   render(<UpcomingActivity item={{ ...item, booking: null, location_url: null }} config={{ phases: [{ id: "kyoto", title: "Kyoto" }] }} lang="en" onOpenItinerary={vi.fn()} />);
   expect(screen.queryByRole("button", { name: "View confirmation" })).not.toBeInTheDocument();
-  expect(screen.getByRole("link", { name: "Google Maps" })).toHaveAttribute("href", "https://www.google.com/maps/search/?api=1&query=Temple%2C%20Kyoto");
+  expect(screen.queryByRole("link", { name: "Google Maps" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: "Waze" })).not.toBeInTheDocument();
+});
+it("takes the booking's stored location when the item has none, and offers Waze only from a stored Waze link", () => {
+  const { rerender } = render(<UpcomingActivity item={{ ...item, location_url: null, booking: { id: 2, type: "attraction", name: "Temple ticket", location_url: "https://maps.example/ticket" } }} lang="en" onOpenItinerary={vi.fn()} />);
+  expect(screen.getByRole("link", { name: "Google Maps" })).toHaveAttribute("href", "https://maps.example/ticket");
+  expect(screen.queryByRole("link", { name: "Waze" })).not.toBeInTheDocument();
+  rerender(<UpcomingActivity item={{ ...item, location_url: null, booking: null, waze_url: "https://waze.com/ul?q=temple" }} lang="en" onOpenItinerary={vi.fn()} />);
+  expect(screen.queryByRole("link", { name: "Google Maps" })).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Waze" })).toHaveAttribute("href", "https://waze.com/ul?q=temple");
 });

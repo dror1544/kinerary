@@ -91,7 +91,8 @@ opening hours, prices, travel rules, visa or health advice can be out of date or
 - Photos and comments on a trip site are visible to the trip's signed-in travellers. An album share link works
   for anyone who has it. It shows the trip's place and the season and year, not when or where each photo was
   taken, and photos cannot be downloaded from it. Links made before this change can still show each photo's
-  time and place until we update them.
+  time and place until we update them. A single photo shared by link follows the setting of the person who took it
+  ("Share where my photos were taken"): when it is on, the shared picture keeps its location, time and camera details.
 
 ## 9. Third-party services
 

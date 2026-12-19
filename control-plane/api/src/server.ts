@@ -1,11 +1,24 @@
 import { buildApp, type SignupDependencies, type InterviewDependencies, type PlannerDependencies, type ProvisionerDependencies, type ChatRoutingDependencies, type InterviewAgentDependencies, type OperatorDependencies, type AdminDependencies, type AssistantEventsIngestDependencies } from "./app.js";
 import { createNotificationAdapter } from "./adapters/notification.js";
-import { loadArchitectureProfile, photoLibraryPortalSettings, validateBeforeProvider, whatsappPortalSettings } from "./config.js";
+import { loadArchitectureProfile, ownerPortalSettings, photoLibraryPortalSettings, validateBeforeProvider, whatsappPortalSettings } from "./config.js";
 import { createDatabasePool, databaseReadiness } from "./database.js";
 import { dispatchPendingTripNotifications } from "./outbox-dispatcher.js";
-import { startPlanChangePoller } from "./plan-change-poller.js";
+import { readSite, startPlanChangePoller } from "./plan-change-poller.js";
+import { startAnnouncementWorker } from "./announcement-worker.js";
+import { organizerAddressStoreFromRef } from "./organizer-addresses.js";
+import type { AnnouncementDeps } from "./announcement-routes.js";
+import { announceOwnerLive, ownerLiveSetting } from "./owner-live-health.js";
+import type { LiveDeps } from "./owner-live.js";
 import { startFlightChangePoller } from "./flight-change-poller.js";
+import { startFlightFeedPoller } from "./flight-feed-poller.js";
+import type { FlightServiceSetup } from "./owner-flight-service.js";
+import { createFlightProvider } from "./flight-provider.js";
+import { flightProviderSettings } from "./flight-provider-config.js";
+import { setSystemSendPolicy, systemSendPolicy } from "./system-sends.js";
+import { createOutboxWebTransport } from "./outbox-web-transport.js";
+import { setOutboxTransports } from "./trip-audience.js";
 import { startGroupPhotoPoller } from "./group-photo-poller.js";
+import { createFeaturePusher } from "./feature-push.js";
 import { createPhotoLibraryReporter, startPhotoLibraryPoller } from "./photo-library-poller.js";
 import { GROUP_PHOTO_SWITCH, createGroupPhotoReporter } from "./group-photo.js";
 import { featureEnabled } from "./feature-switches.js";
@@ -17,6 +30,7 @@ import { destinationInfoSearchConfigured, refreshStaleDestinationInfo } from "./
 import { venueLinkSearchConfigured } from "./itinerary-extract.js";
 import { resolvePendingVenueLinks } from "./venue-links.js";
 import { modelRunnerFromEnv } from "./model-runner.js";
+import { databaseUsageLedger, setProcessUsageLedger, usageLedgerFromEnv, withUsageLedger } from "./usage-ledger.js";
 import { runPendingPlanReviews } from "./plan-review-store.js";
 import { structuredLog } from "./redaction.js";
 import { resolveSecretRef } from "./secrets.js";
@@ -96,12 +110,20 @@ if (profile.signup) {
 // from the signup block; a separate interview block would only be needed if the
 // TTL ever needs independent tuning.
 let interview: InterviewDependencies | undefined;
+// The owner's cost ledger for this process (usage-ledger.ts), built once: plan review and the interview sidecar's reports write to
+// it, and the Hermes one-shots (venue-link, consular, destination-info searches) the API runs itself record through it. Off unless
+// USAGE_LEDGER_ENABLED=1, and it says which, once.
+const usageLedger = usageLedgerFromEnv(process.env, pool, (line) => process.stderr.write(`${line}\n`), "api");
+setProcessUsageLedger(usageLedger);
 if (profile.signup) {
   interview = {
     db: pool,
     config: {
       enrollmentTtlSeconds: profile.signup.enrollment_ttl_seconds ?? 86400,
     },
+    // The sidecar's reports go through a queue of their own, one write at a time and 20 waiting (interview-usage.ts): a token holder
+    // who floods the route can lose their own rows, never plan review's or the relay's.
+    ...(usageLedger ? { usageLedger: databaseUsageLedger(pool, (line) => process.stderr.write(`${line}\n`), { concurrency: 1, maxPending: 20 }) } : {}),
   };
 }
 
@@ -219,6 +241,71 @@ if (portal) portal.photoLibrary = photoLibraryPortalSettings(profile);
 // The organizer dashboard's new My trips (x-dashboard-user-pages D9): `web.dashboard_v2`, reported on GET /v1/me as `ui.dashboardV2`.
 if (portal) portal.dashboardV2 = profile.web?.dashboard_v2 === true;
 
+// The owner dashboard (docs/specs/sprint-10/x-owner-dashboard.md, S1): `/v1/owner/*`, only when the profile has an `owner` block. Absent
+// or invalid (set aside, logged once by ownerPortalSettings) means the routes are not mounted at all and answer 404.
+const ownerSettings = ownerPortalSettings(profile);
+// Announcements to users (S6). Built here, completed below once the Telegram sender exists (the routes hold this one object). Every
+// channel that cannot work says why, once, in the boot log: an announcement that cannot be sent is refused 409 by the route, never queued to die.
+let announcements: AnnouncementDeps | undefined;
+if (ownerSettings) {
+  const a = ownerSettings.announcements ?? {};
+  announcements = {};
+  if (a.testEmail || a.testTelegramChatId) announcements.testDestination = { ...(a.testEmail ? { email: a.testEmail } : {}), ...(a.testTelegramChatId ? { telegramChatId: a.testTelegramChatId } : {}) };
+  // Organizers' addresses, encrypted, captured at their next sign-in (organizer-addresses.ts). Without a key nothing is stored, and the
+  // boot line says why (there is then no address for anyone: email recipients are all reported as no_address).
+  const addressStore = await organizerAddressStoreFromRef(pool, a.addressKeySecretRef);
+  if (addressStore) {
+    announcements.addressFor = (userId) => addressStore.addressFor(userId);
+    if (portal) portal.captureOrganizerAddress = (userId, email) => addressStore.capture(userId, email);
+  }
+  const realMailer = portal?.mailer && (!(portal.mailer instanceof LogMailer) || profile.environment === "development") ? portal.mailer : undefined;
+  if (!realMailer) process.stderr.write(`${structuredLog("warn", "announcements.email_off", { reason: "no mailer that delivers (web.email_provider unset or log-only)" })}\n`);
+  else if (!a.unsubscribeSecretRef || !portal) process.stderr.write(`${structuredLog("warn", "announcements.email_off", { reason: "owner.announcements.unsubscribe_secret_ref is not set: a bulk mail is never sent without its unsubscribe link" })}\n`);
+  else {
+    try {
+      announcements.unsubscribe = { secret: await resolveSecretRef(a.unsubscribeSecretRef), origin: portal.publicOrigin };
+      announcements.mailer = realMailer;
+    } catch (error) {
+      process.stderr.write(`${structuredLog("error", "announcements.email_off", { reason: "unsubscribe key unresolved", safe_error_code: error instanceof Error ? error.name : "UNKNOWN" })}\n`);
+    }
+  }
+}
+if (announcements) {
+  // The worker takes a trip's local time through the same gateway road the plan-change poller reads; without that road no zone can be
+  // read and every announcement waits (then expires after seven days), so it says so here. It is started whenever the owner surface
+  // exists, not inside the bot block below: its deps are read at each tick, so the Telegram sender set later is seen.
+  const live = announcements;
+  const runtime = portal?.runtimeExchangeKey ? { exchangeKey: portal.runtimeExchangeKey, runtimeOrigin: portal.runtimeOrigin, upstreamHostSuffixes: portal.runtimeUpstreamHostSuffixes, upstreamAllowedHosts: portal.runtimeUpstreamAllowedHosts } : null;
+  if (runtime) live.zoneFor = async (tripId) => {
+    const site = await readSite({ db: pool, ...runtime }, tripId, null);
+    return site.ok ? site.body.time_zone : null;
+  };
+  else process.stderr.write(`${structuredLog("warn", "announcements.zone_unreadable", { reason: "no web profile with runtime_exchange_key_secret_ref", effect: "announcements are queued but wait: no trip's local time is known" })}\n`);
+  startAnnouncementWorker(() => ({ db: pool, ...live, log: (line: string) => process.stderr.write(`${line}\n`) }));
+}
+// The live view (S4, owner-live.ts): mounted only with the owner surface AND OWNER_LIVE_ENABLED=1. Said either way, once, so a deployment that
+// forgot the variable does not get a silent 404 on the page's Live tab. Its messages are the relay's assistant events: the relay says, in its
+// own boot log, when the view is on and those are not recorded.
+let ownerLive: LiveDeps | undefined;
+if (ownerSettings) {
+  if (announceOwnerLive(process.env, (line) => process.stderr.write(`${line}\n`), "api")) ownerLive = {};
+} else if (ownerLiveSetting(process.env).enabled) {
+  process.stderr.write(`${structuredLog("warn", "owner_live.no_owner_block", { effect: "OWNER_LIVE_ENABLED is 1 but the profile has no valid owner block: there is no owner surface to mount the live view on" })}\n`);
+}
+// The shared flight service's setup, said to the owner dashboard (it is started further down, where the other pollers are).
+const flightSettings = flightProviderSettings(process.env);
+// What the system may start, and where (x-system-send-channels.md): the same profile block the relay reads, so the outbox audience and the relay agree.
+setSystemSendPolicy(systemSendPolicy(profile.relay?.system_sends, profile.relay?.reply_window_seconds, profile.relay?.private_chat_reroute));
+// `started` is set where the poller is actually started (below), never guessed from the settings: the poller sits inside the block that also
+// needs a notification bot, so a key and a web profile alone do not start it. The reason says which part is missing.
+const flightService: FlightServiceSetup = {
+  started: false,
+  reason: flightSettings.providers.length === 0 ? "no_key" : !portal?.runtimeExchangeKey ? "no_web_profile" : "no_notifications",
+  order: flightSettings.order,
+  providers: flightSettings.summary,
+};
+const owner = ownerSettings ? { db: pool, origin: ownerSettings.origin, host: ownerSettings.host, secureCookies: ownerSettings.secureCookies, sessionTtlSeconds: ownerSettings.sessionTtlSeconds, ...(announcements ? { announcements } : {}), ...(ownerLive ? { live: ownerLive } : {}), flightService } : undefined;
+
 // The interviewer agent's chat-addressed interview routes, which the MCP
 // sidecar forwards `get_interview_for_chat` / `submit_answer_for_chat` to.
 // Same tier and pattern as chatRouting above, and deliberately the SAME env
@@ -308,7 +395,22 @@ if (assistantEventsIngestKey) {
   }
 }
 
+// The dashboard's feature switch is the one control for a trip's site features: this pushes each trip's resolved site switches to its
+// running site through the runtime gateway (feature-push.ts). Needs the gateway road (the web profile's runtime exchange key); without
+// it the switches still resolve for the relay and the next rollout, and a site is not told: said once, loudly, below.
+const featurePush = portal?.runtimeExchangeKey
+  ? createFeaturePusher({
+      db: pool,
+      exchangeKey: portal.runtimeExchangeKey,
+      runtimeOrigin: portal.runtimeOrigin,
+      upstreamHostSuffixes: portal.runtimeUpstreamHostSuffixes,
+      upstreamAllowedHosts: portal.runtimeUpstreamAllowedHosts,
+      log: (line) => process.stderr.write(`${line}\n`),
+    })
+  : undefined;
+
 const app = buildApp(profile, {
+  revision: process.env.KINERARY_REV,
   readiness: withMiniAppReadiness(() => databaseReadiness(pool), miniAppStatus),
   close: () => pool.end(),
   signup,
@@ -321,6 +423,8 @@ const app = buildApp(profile, {
   operator,
   admin,
   assistantEventsIngest,
+  owner,
+  ...(featurePush ? { featurePush } : {}),
 });
 
 // Dispatches trip notifications (e.g. "your site is ready") that the worker
@@ -361,11 +465,20 @@ if (outboxNotification && outboxBotToken) {
       reason: !groupPhotoApi ? "the outbox does not send through the Telegram adapter" : "no web profile with runtime_exchange_key_secret_ref",
     })}\n`);
   }
+  // Announcements (S6): the same bot sends them, in a direct chat or a bound group (the worker itself is started above, once, whether
+  // or not this block exists: an email-only announcement needs no bot).
+  if (announcements) announcements.telegram = notification;
   const resolveBotUsername = createBotUsernameResolver({
     configured: profile.web?.telegram_bot_username ?? process.env.TELEGRAM_BOT_USERNAME ?? null,
     botToken: outboxBotToken,
     log: (line) => process.stderr.write(`${line}\n`),
   });
+  // The web chat room as a second channel for targeted rows (x-system-send-channels.md, S2): only where this process can reach the sites (the
+  // web profile's exchange key). Without it a room is never an audience, whatever the policy says (and the count says so).
+  const webOutbox = portal?.runtimeExchangeKey
+    ? createOutboxWebTransport({ db: pool, runtimeOrigin: portal.runtimeOrigin, exchangeKey: portal.runtimeExchangeKey, log: (line) => process.stderr.write(`${line}\n`) })
+    : undefined;
+  if (webOutbox) setOutboxTransports({ web: true });
   let dispatching = false;
   const OUTBOX_POLL_INTERVAL_MS = 10_000;
   const timer = setInterval(() => {
@@ -384,7 +497,7 @@ if (outboxNotification && outboxBotToken) {
       // nothing logged. The resolver prefers what the deployment states and
       // otherwise asks the bot itself (getMe on the signup token), cached.
       // `publicOrigin` is for the unlink link in the Mini App sign-in notice.
-      { resolveBotUsername, publicOrigin: portal?.publicOrigin ?? null, ...(operatorNoticesChatId ? { operatorNoticesChatId } : {}), ...(groupPhoto ? { groupPhoto } : {}) },
+      { resolveBotUsername, publicOrigin: portal?.publicOrigin ?? null, ...(operatorNoticesChatId ? { operatorNoticesChatId } : {}), ...(groupPhoto ? { groupPhoto } : {}), ...(webOutbox ? { webOutbox } : {}) },
     )
       .catch((error) => {
         process.stderr.write(`${structuredLog("error", "outbox.dispatch_loop_error", {
@@ -417,6 +530,29 @@ if (outboxNotification && outboxBotToken) {
       upstreamAllowedHosts: portal.runtimeUpstreamAllowedHosts,
       log: (line) => process.stderr.write(`${line}\n`),
     });
+    // The shared flight service: the one provider key lives here, never on a trip. Without it the sites that have a key of their own
+    // still work and the rest say "no provider" to their organizer.
+    if (flightSettings.unknownInOrder > 0) process.stderr.write(`${structuredLog("warn", "flight_feed.order_ignored", { count: flightSettings.unknownInOrder, hint: "FLIGHT_PROVIDER_ORDER names only aerodatabox and aviationstack" })}\n`);
+    for (const p of flightSettings.summary) {
+      if (p.configured && p.available && p.insecureBase) process.stderr.write(`${structuredLog("error", "flight_feed.insecure_base_url", { provider: p.id, effect: "not used: its base URL is not https, and a key would travel in clear text" })}\n`);
+      if (p.configured && !p.available) process.stderr.write(`${structuredLog("warn", "flight_feed.provider_unavailable", { provider: p.id, effect: "a key is set but this build has no adapter for it: it is not used" })}\n`);
+    }
+    if (flightSettings.providers.length > 0) {
+      startFlightFeedPoller({
+        db: pool,
+        exchangeKey: portal.runtimeExchangeKey,
+        runtimeOrigin: portal.runtimeOrigin,
+        upstreamHostSuffixes: portal.runtimeUpstreamHostSuffixes,
+        upstreamAllowedHosts: portal.runtimeUpstreamAllowedHosts,
+        provider: createFlightProvider({ db: pool, providers: flightSettings.providers, log: (line) => process.stderr.write(`${line}\n`) }),
+        log: (line) => process.stderr.write(`${line}\n`),
+      });
+      flightService.started = true;
+      flightService.reason = null;
+      process.stderr.write(`${structuredLog("info", "flight_feed.started", { providers: flightSettings.providers.map((p) => p.adapter.id).join(","), monthly_calls: flightSettings.providers.map((p) => `${p.adapter.id}:${p.monthlyCalls}`).join(",") })}\n`);
+    } else {
+      process.stderr.write(`${structuredLog("warn", "flight_feed.disabled", { reason: "no flight provider key is set in the API's environment (AERODATABOX_API_KEY): trips with the flight switch on get no flight updates from the shared service" })}\n`);
+    }
   } else {
     process.stderr.write(`${structuredLog("warn", "plan_change_poll.disabled", {
       reason: "no web profile with runtime_exchange_key_secret_ref: the group line cannot reach any trip site",
@@ -458,6 +594,16 @@ if (portal?.photoLibrary && portal.runtimeExchangeKey) {
   process.stderr.write(`${structuredLog("warn", "photo_library_poll.disabled", {
     reason: !portal ? "no web profile" : !portal.photoLibrary ? "no usable photo_library block with credential_key_secret_ref in the profile" : "no web profile with runtime_exchange_key_secret_ref",
     effect: "no trip's photos are copied to a photo library, whatever its photo_library switch says",
+  })}\n`);
+}
+
+// Starts the feature-switch push: a first pass at once (so a site that restarted or was down converges), then every PUSH_INTERVAL_MS.
+if (featurePush) {
+  featurePush.start();
+} else {
+  process.stderr.write(`${structuredLog("warn", "feature_push.disabled", {
+    reason: !portal ? "no web profile" : "no web profile with runtime_exchange_key_secret_ref",
+    effect: "a running trip site is not told when a feature switch changes: it learns the switch at its next rollout, whatever the dashboard says",
   })}\n`);
 }
 
@@ -593,12 +739,14 @@ if (destinationInfoSearchConfigured()) {
 {
   let reviewing = false;
   const PLAN_REVIEW_POLL_INTERVAL_MS = 5 * 60_000;
+  // The owner's cost ledger (usage-ledger.ts): plan review is the API process's one model call. Off unless USAGE_LEDGER_ENABLED=1.
   const planReviewRunner = modelRunnerFromEnv();
+  const recordedPlanReviewRunner = planReviewRunner ? withUsageLedger(planReviewRunner, usageLedger) : undefined;
   const timer = setInterval(() => {
     if (reviewing) return;
     reviewing = true;
     runPendingPlanReviews(pool, {
-      runner: planReviewRunner,
+      runner: recordedPlanReviewRunner,
       log: (line) => process.stderr.write(`${line}\n`),
     })
       .catch((error) => {

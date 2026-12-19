@@ -68,6 +68,20 @@ class Tests(unittest.TestCase):
   disabled=overlay['agent']['disabled_toolsets']
   # #547: the toolsets this change adds must not take the ones the companion needs with them.
   for keep in ('file','memory','cronjob','skills','web'): self.assertNotIn(keep,disabled)
+ def test_rendered_overlay_delivers_scheduled_messages_clean(self):
+  # Owner, 2026-12-11 (live check S3a): a scheduled message reached the family group wrapped in
+  # Hermes's cron framing ("Cronjob Response ... To stop or manage this job"). A traveller must never
+  # see the scheduler; `cron.wrap_response` is per profile and true by default.
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
+  self.assertIs(overlay['cron']['wrap_response'],False)
+ def test_soul_names_the_trip_chat_words_for_a_schedule_from_a_private_chat(self):
+  # Live check S3a (2026-12-11): from a private chat the companion declined to schedule a group message because it
+  # had no address for the group. The relay turns these two words into the trip's own chats (relay/trip-chat-alias.ts).
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  soul=(o/'SOUL.md').read_text()
+  self.assertIn('telegram:trip-group',soul); self.assertIn('telegram:trip-room',soul)
+  self.assertIn('never ask for a chat id',soul)
  def test_rendered_overlay_exposes_no_desktop_or_browser_control(self):
   # #547 (2026-11-12, Sprint 8 staging): a tester pasted a Terminal command into a
   # companion's private chat; it called `computer_use`. Resolving the pre-#547
@@ -113,6 +127,17 @@ class Tests(unittest.TestCase):
   td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
   soul=(o/'SOUL.md').read_text(); tz=json.loads((ROOT/'example.handoff.json').read_text())['trip']['timezone']
   self.assertIn('09:00',soul); self.assertIn(f'09:00 {tz} time',soul)
+ def test_rendered_overlay_falls_back_to_codex_terra_first(self):
+  # Owner, 2026-12-04: a companion that fails on its primary tries OpenAI Codex gpt-6.1-terra before any other
+  # provider. Pinned as the FIRST entry so a re-render (a redeploy) cannot quietly put a free tier ahead of it.
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
+  fb=overlay['fallback_providers']
+  self.assertEqual(fb,[{'provider':'anthropic','model':'claude-haiku-5-5'},{'provider':'openrouter','model':'anthropic/claude-haiku-5.5'},{'provider':'openrouter','model':'minimax/minimax-m3'}],'the chain, in the owner\'s order: Haiku, OpenRouter Haiku, minimax last; no :free, ollama or terra entries')
+  self.assertEqual(overlay['model'],{'default':'gpt-6.2-astra','provider':'openai-codex'})
+  self.assertEqual(len({(f['provider'],f['model']) for f in fb}),len(fb),'a fallback listed twice')
+  # Nothing stale: no Claude entry older than the families' current versions.
+  for f in fb: self.assertNotRegex(f['model'],r'claude-(sonnet-[0-4]|haiku-[0-4])',f)
  def test_rendered_overlay_has_no_delegation_toolset(self):
   # 2026-11-28: Hermes's async delegation result never reaches a chat behind the
   # Kinerary relay. On the VM, of 7 `async_delegations` rows across 3 companions, 5
@@ -128,7 +153,7 @@ class Tests(unittest.TestCase):
   # Added to the deny list, not swapped for something already on it.
   for ts in ('terminal','code_execution','computer_use','browser','connections'): self.assertIn(ts,disabled)
   self.assertEqual(len(disabled),len(set(disabled)),'a toolset listed twice')
-  self.assertEqual(overlay['delegation'],{'model':'gpt-6.1-terra','provider':'openai-codex'},'the delegation model block is not part of this change')
+  self.assertEqual(overlay['delegation'],{'model':'gpt-6.2-astra','provider':'openai-codex'},'the delegation model block is not part of this change')
  HERMES_PY=Path.home()/'.hermes'/'hermes-agent'/'venv'/'bin'/'python'
  @unittest.skipUnless(HERMES_PY.exists(),'no Hermes install on this machine (CI): config-level assertions above still run')
  def test_rendered_overlay_resolves_to_no_desktop_browser_or_connector_tool_in_hermes(self):
@@ -167,6 +192,19 @@ class Tests(unittest.TestCase):
   td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
   overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
   self.assertEqual(overlay['compression'],{'codex_gpt55_autoraise_notice':False})
+ def test_rendered_overlay_switches_off_the_hermes_still_working_heartbeat(self):
+  # Hermes sends "⏳ Working — 3 min — <tool>" every `agent.gateway_notify_interval` seconds
+  # (default 180; gateway/run_turn.py `_run_agent_notify_long_running`) through the relay's
+  # `send`, where it was taken for the companion's ANSWER. 0 is "off" (hermes_cli/config_defaults.py).
+  # The family's "one moment" is the relay's own (relay/interim.ts). It must be the integer 0:
+  # a string would be bridged to the environment as text and read as a number only by luck.
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
+  self.assertIs(type(overlay['agent']['gateway_notify_interval']),int)
+  self.assertEqual(overlay['agent']['gateway_notify_interval'],0)
+  # the agent block's other keys are untouched
+  self.assertEqual(overlay['agent']['max_turns'],30)
+  self.assertIn('terminal',overlay['agent']['disabled_toolsets'])
  def test_rendered_overlay_sends_final_answers_and_the_whole_soul(self):
   # 2026-10-29, staging: a new companion on Claude Haiku (200K window, so a
   # 48K default cap) had SOUL.md's middle dropped, told the chat so in a
@@ -175,6 +213,8 @@ class Tests(unittest.TestCase):
   overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
   self.assertIs(overlay['display']['interim_assistant_messages'],False)
   self.assertIs(overlay['display']['suppress_warning_notifications'],True)
+  self.assertIs(overlay['display']['turn_completion_explainer'],False,'Hermes failure explainers stay out of family chats')
+  self.assertIs(overlay['display']['file_mutation_verifier'],False)
   soul=(o/'SOUL.md').read_text()
   self.assertLess(len(soul),overlay['context_file_max_chars'],'SOUL.md outgrew the pinned context_file_max_chars: raise it in config.overlay.yaml.tpl or trim the file')
  # Issue #418. The companion promised "I'll handle it with you privately" in the
@@ -225,6 +265,18 @@ class Tests(unittest.TestCase):
   self.assertIn('The first clear yes from anyone there is the approval',skill)
   for stale in ('Only the organizer','can approve writing to the trip site','address the organizer','explicit organizer approval','after the organizer approves','group consensus alone','present a summary to the organizer'):
    self.assertNotIn(stale,skill,stale)
+ def test_album_plan_bookings_and_ratings_are_answered_by_a_tool_call(self):
+  # Trip memory S1 (2026-12-04). The Alsace companion said it could not caption album photos: the tool existed but sat
+  # behind Hermes' tool_search, and the model never searched. The SOUL names the four reads, says a call is how any
+  # answer about them is made (never memory, never an earlier turn), and says to search for a tool that is not listed
+  # before saying it cannot.
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  soul=' '.join((o/'SOUL.md').read_text().split())
+  src=soul.split('## Source of truth')[1].split('## ')[0]
+  self.assertIn('Anything about the album, the plan, bookings or ratings is answered by calling the tool in this turn',src)
+  for tool in ('get_photos','get_phase_plan','get_bookings','get_ratings'): self.assertIn('`%s`'%tool,src,tool)
+  self.assertIn('never from memory',src)
+  self.assertIn('look it up with `tool_search` before you tell anyone you cannot',src)
  def test_plan_items_are_added_on_a_day_and_never_reported_as_added_unseen(self):
   # An organizer asked for "dinner on the first day"; the companion called add_plan_item with no date, the item
   # landed on no day, and the companion said "added to day 1". The planning skill and the SOUL now say: pass the
@@ -250,6 +302,39 @@ class Tests(unittest.TestCase):
    t=f.read_text(); self.assertNotIn('$PROFILE_SKILLS_DIR',t,str(f)); self.assertNotIn('/Users/',t,str(f))
   td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
   self.assertTrue(list(o.rglob('trip-kml-export/scripts/trip_kml_export.py')),'the rendered profile must still ship the export script')
+ def test_moments_work_on_every_channel_and_the_author_is_the_sender(self):
+  # The bug this covers: a companion told a WhatsApp user "moments are not available there, only in Telegram", because the carried
+  # skill said "Telegram only" - while add_moment is channel-neutral. And with no sender username on the turn it guessed the
+  # `author` from a display name. Pinned on the RENDERED bundle, the file a profile is actually given.
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  skill=(o/'skills/travel/familytrip-companion-operations/SKILL.md').read_text()
+  sec=skill.split('## Trip photos and moments',1)[1].split('\n## ',1)[0]
+  # The old refusal is gone, whole.
+  self.assertNotIn('**Telegram only.**',sec)
+  self.assertNotIn('WhatsApp is out of scope',sec)
+  self.assertNotIn('photos and moments are not available there',sec)
+  self.assertNotIn('applies only in a Telegram chat',sec)
+  # Moments are said to work on all three channels, under the one switch.
+  self.assertIn('works the same in a Telegram chat, a WhatsApp chat and the web chat room',sec)
+  self.assertIn('`trip_moments_capture`',sec)
+  # What stays Telegram's is the relay's own turn and Save button, not the request.
+  self.assertIn('only in a Telegram group does it hand you a `[trip-moment turn` and put a Save button on a draft',sec)
+  self.assertIn('wait for a typed yes',sec)
+  # The author: the username on the line, from THIS message; no line -> ask who they are, from the participant names; never someone else.
+  self.assertIn("[sender's trip username: <username>]",sec)
+  self.assertIn('`author`',sec)
+  self.assertIn('from the line on the message they asked in',sec)
+  self.assertIn('Never take the author from the display name you see',sec)
+  self.assertIn('do not write the moment as anyone, and do not accept a name they type',sec)
+  self.assertIn('they need to be linked with the trip first',sec)
+  self.assertNotIn('who are you',sec)
+  self.assertIn('A later "yes" does not change the author',sec)
+  self.assertIn('ask the asker to confirm',sec)
+  self.assertIn('never promise to attach a photo you cannot name',sec)
+  self.assertIn('Never write a moment for someone the sender is not',sec)
+  # The rules that were there before are intact.
+  for kept in ('**Read the mode** with `get_photo_settings`','**Nothing worth a moment, nothing posted.**','**Quote only what the turn carries**','**Children read the site.**','**A joke or story with no photo** becomes a moment only when someone asks'):
+   self.assertIn(kept,sec)
 
 # ── #240: no example person, and no example need, reaches a companion ─────────
 # SOUL.md.tpl said, as its worked example of a group-visible need, "the ramen

@@ -7,10 +7,12 @@
  *
  * Everything the relay logs goes to `lines`, so a test can scan all of it.
  */
+import { setSystemSendPolicy, systemSendPolicy } from "../../src/system-sends.js";
 import type { MomentsPort } from "../../src/relay/companion-gate.js";
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import { WebSocket } from "ws";
+import { renewCompanionConversation, setCompanionExpectsReply } from "../../src/chat-router.js";
 import { CodeAttemptLimiter } from "../../src/chat-binding-codes.js";
 import { whatsappChatAlias, whatsappOpaqueId } from "../../src/identity.js";
 import { RelayConnector } from "../../src/relay/connector.js";
@@ -21,7 +23,8 @@ import { makeUpgradeToken } from "../../src/relay/protocol.js";
 import type { ChatInfo, SendResult, TelegramClient } from "../../src/relay/telegram-api.js";
 import { createHttpWhatsAppClient, type WhatsAppClient } from "../../src/relay/whatsapp/client.js";
 import type { ScopeRoute } from "../../src/relay/outbound-scope.js";
-import { startWhatsAppLoop, type WhatsAppLoop } from "../../src/relay/whatsapp/poller.js";
+import { startWhatsAppLoop, type WhatsAppLoop, type WhatsAppLoopDeps } from "../../src/relay/whatsapp/poller.js";
+import type { RelayAssistantEvents } from "../../src/analytics/emitter.js";
 import { BridgeStateTracker, WhatsAppMessageLedger } from "../../src/relay/whatsapp/state.js";
 import { startFakeWhatsApp, type FakeWhatsApp } from "../../tools/fake-whatsapp.js";
 import { mkMember, mkUser, mkWhatsappTrip, openBinding, uid } from "./whatsapp-fixture.js";
@@ -146,9 +149,19 @@ export interface RelayOptions {
   mediaTimeoutMs?: number;
   /** Trip photos for the album: built once the HTTP client exists, so its fetch can use it. */
   moments?: (client: WhatsAppClient) => MomentsPort;
+  /** The relay as server.ts builds it: a companion question opens the one-shot "?" window and a delivered send renews the conversation window. */
+  replyWindow?: boolean;
+  /** The "one moment, checking" notice's clock: tests give it a short delay (interim.ts). */
+  interim?: { delayMs: number; retireMs: number; capMs?: number; renewMs?: { whatsapp?: number } };
+  /** The relay's assistant-event emitter (#177), handed to BOTH the loop (inbound) and the connector (replies), as server.ts does. Absent: nothing is recorded. */
+  assistantEvents?: RelayAssistantEvents;
+  /** The WhatsApp identity link (x-whatsapp-identity-link): built once the client, state and ledger exist. Absent: the loop has none, as before. */
+  identity?: (parts: { pool: pg.Pool; client: WhatsAppClient; state: BridgeStateTracker; ledger: WhatsAppMessageLedger; log: (line: string) => void }) => WhatsAppLoopDeps["identity"];
 }
 
 export async function startRelay(pool: pg.Pool, options: RelayOptions = {}): Promise<Relay> {
+  // The poller's owner notices read the process's policy; this harness exercises the WhatsApp transport, so every service is on (the policy has its own tests).
+  setSystemSendPolicy(systemSendPolicy({ telegram: true, web: true, whatsapp: true }));
   const lines: string[] = [];
   const log = (line: string) => { lines.push(line); };
   const fake = await startFakeWhatsApp({ secret: BRIDGE_SECRET });
@@ -171,7 +184,17 @@ export async function startRelay(pool: pg.Pool, options: RelayOptions = {}): Pro
     mediaStore,
     log,
     ...scope,
+    ...(options.assistantEvents ? { assistantEvents: options.assistantEvents } : {}),
+    ...(options.interim ? { interim: options.interim } : {}),
+    // The harness exercises the WhatsApp transport; the system-send policy has its own tests (system-sends.test.ts): every service is on here.
+    systemSends: systemSendPolicy({ telegram: true, web: true, whatsapp: true }),
     ...(options.whatsappClient === false ? {} : { whatsapp: client, whatsappLedger: ledger, whatsappState: state }),
+    ...(options.replyWindow
+      ? {
+          setExpectsReply: async (chatId: string, expects: boolean) => { await setCompanionExpectsReply(pool, chatId, expects); },
+          renewConversation: async (chatId: string) => { await renewCompanionConversation(pool, chatId); },
+        }
+      : {}),
   });
   await connector.listen();
   const baseUrl = `http://127.0.0.1:${connector.address}`;
@@ -185,8 +208,10 @@ export async function startRelay(pool: pg.Pool, options: RelayOptions = {}): Pro
     codeLimiter: new CodeAttemptLimiter({ log, ...(options.codeAttemptsPerHour ? { perChatPerHour: options.codeAttemptsPerHour } : {}) }),
     log,
     groupJudge: judge,
+    ...(options.assistantEvents ? { assistantEvents: options.assistantEvents } : {}),
     media: { store: mediaStore, baseUrl, log },
     ...(options.moments ? { moments: options.moments(client) } : {}),
+    ...(options.identity ? { identity: options.identity({ pool, client, state, ledger, log }) } : {}),
   }, { waitMs: 150, minBackoffMs: 20, maxBackoffMs: 100 });
   if (options.waitReady !== false) await loop.ready;
   const parsed = () => lines.flatMap((l) => { try { return [JSON.parse(l) as Record<string, unknown>]; } catch { return []; } });

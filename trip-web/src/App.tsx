@@ -24,11 +24,14 @@ import { heroCandidates, useHeroPhoto } from "./hero-photo";
 import { useTripUpdates, useLiveEditGuard } from "./live-updates";
 import { featureOn } from "./features";
 import ChatDock from "./ChatDock";
+import { clearOutbox, outboxTrip, reopenOutbox } from "./chat-outbox-store";
 import { hrefFor, isValidDeepLink, parseDeepLink, type DeepLink } from "./deep-link";
 import { GroupPhotoControl } from "./group-photo";
+import { PhotoShareActions } from "./photo-share";
 import { GroupLineToggle } from "./group-line";
 import { ChatPhotosSettings } from "./chat-photos";
 import { ROOM_KEY } from "./chat-room";
+import { botWho, type BotWho } from "./chat-bot-copy";
 import { coordinatesFromLocationUrl, hasGoChip, mapUrlFor, navUrlFor, wazeUrlFor } from "./nav-links";
 import { useNavApp } from "./trip-settings";
 import { WeatherFlightsCard } from "./today-cards";
@@ -73,9 +76,10 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { boundsOf, freeMapStyle, loadMapLibre, rasterMapStyle, validCoordinates } from "./map-engine";
 import brandLogo from "./assets/brand/logo.svg";
 import brandMark from "./assets/brand/mark.svg";
-import { assignPhotoSender, getPhotoSenders, ignorePhotoSender,
+import { ApiError, assignPhotoSender, getPhotoSenders, ignorePhotoSender, unassignPhotoSender,
   ActiveItinerary,
   Booking,
   BudgetItem,
@@ -256,10 +260,15 @@ export function preferredLang(): Lang {
   return languages.some((language) => language?.toLowerCase().startsWith("he") || language?.toLowerCase().startsWith("iw")) ? "he" : "en";
 }
 
-function botDisplayName(config?: TripConfig, hermesName?: string, lang: Lang = "en") {
+/** The bot's own name (the trip's config, then the status name), or "" when the trip has none: the chat then speaks of "the companion". */
+function botRealName(config?: TripConfig, hermesName?: string, lang: Lang = "en") {
   const configured = (lang === "en" ? config?.agent?.name_en : config?.agent?.name) || config?.agent?.name;
   const statusName = hermesName && hermesName.toLowerCase() !== "hermes" ? hermesName : "";
-  return configured || statusName || "Trip companion";
+  return configured || statusName || "";
+}
+
+function botDisplayName(config?: TripConfig, hermesName?: string, lang: Lang = "en") {
+  return botRealName(config, hermesName, lang) || "Trip companion";
 }
 
 function telegramUrl(username?: string | null, message?: string) {
@@ -454,7 +463,6 @@ function TimelineItem({
   telegramUsername,
   marks = false,
   fresh = false,
-  destination = "",
 }: {
   item: ItineraryItem;
   compact?: boolean;
@@ -468,7 +476,6 @@ function TimelineItem({
   marks?: boolean;
   /** The marker arrived while this page was open: play the short highlight. */
   fresh?: boolean;
-  destination?: string;
 }) {
   const [detailOpen, setDetailOpen] = useState(false);
   const [rsvpOpen, setRsvpOpen] = useState(false);
@@ -526,7 +533,7 @@ function TimelineItem({
         </div>
         {hasGoChip(item) ? (
           <div className="item-go-bar">
-            <GoChip item={item} title={title} destination={destination} lang={lang} />
+            <GoChip item={item} title={title} lang={lang} />
           </div>
         ) : null}
         {detailOpen ? (
@@ -630,16 +637,14 @@ export function TripClockPanel({
   );
 }
 
-export function UpcomingActivity({ item, config, lang, onOpenItinerary }: {
+export function UpcomingActivity({ item, lang, onOpenItinerary }: {
   item: ItineraryItem;
   config?: TripConfig;
   lang: Lang;
   onOpenItinerary: (focus: JourneyFocus) => void;
 }) {
   const title = itemTitle(item, lang);
-  const phase = config?.phases?.find((entry) => entry.id === item.phase_id);
-  const destination = text(phase?.title, lang);
-  const mapUrl = mapUrlFor(item, title, destination);
+  const mapUrl = mapUrlFor(item);
   const wazeUrl = wazeUrlFor(item);
   const confirmationUrl = safeFileUrl("/api/bookings/confirmation", item.booking?.conf_file);
   return <article className="timeline-item compact upcoming-activity">
@@ -649,7 +654,7 @@ export function UpcomingActivity({ item, config, lang, onOpenItinerary }: {
       <h3><button className="upcoming-plan-link" type="button" aria-label={copy(lang, `View ${title} in the plan`, `פתיחת ${title} בתוכנית`)} onClick={() => onOpenItinerary({ phaseId: item.phase_id, date: item.date || undefined, itemUid: item.item_uid })}>{title}</button></h3>
       <small className="upcoming-plan-hint">{copy(lang, "View in plan", "פתיחה בתוכנית")}</small>
       <div className="item-actions upcoming-actions">
-        <a className="item-action" href={mapUrl} target="_blank" rel="noreferrer"><MapPin size={15} />Google Maps</a>
+        {mapUrl && <a className="item-action" href={mapUrl} target="_blank" rel="noreferrer"><MapPin size={15} />Google Maps</a>}
         {wazeUrl && <a className="item-action" href={wazeUrl} target="_blank" rel="noreferrer"><Navigation size={15} />Waze</a>}
         {confirmationUrl && <AuthenticatedDocumentAction url={confirmationUrl} filename={item.booking!.conf_file!} label={<><ShieldCheck size={15} />{copy(lang, "View confirmation", "צפייה באישור")}</>} />}
       </div>
@@ -662,10 +667,12 @@ export function UpcomingActivity({ item, config, lang, onOpenItinerary }: {
 // The video layout: the Go chip, the day card and the header. (It had a switch, `site_video_layout`, until 2026-11-21.)
 
 /** The Go chip: opens the item's place in the navigation app the organizer chose for the trip (Google Maps by default). */
-export function GoChip({ item, title, destination, lang }: { item: ItineraryItem; title: string; destination?: string; lang: Lang }) {
+export function GoChip({ item, title, lang }: { item: ItineraryItem; title: string; lang: Lang }) {
   const navApp = useNavApp();
+  const href = navUrlFor(item, navApp);
+  if (!href) return null; // the trip stores no destination for this item: no chip, never a search on its caption
   return (
-    <a className="go-chip" href={navUrlFor(item, title, destination, navApp)} target="_blank" rel="noreferrer"
+    <a className="go-chip" href={href} target="_blank" rel="noreferrer"
       aria-label={copy(lang, `Go to ${title}`, `ניווט אל ${title}`)}>
       <Navigation size={14} aria-hidden="true" />{copy(lang, "Go", "ניווט")}
     </a>
@@ -682,7 +689,6 @@ export function DayRow({ item, config, lang, isNext, marks, fresh, onOpenItinera
   onOpenItinerary: (focus: JourneyFocus) => void;
 }) {
   const title = itemTitle(item, lang);
-  const destination = text(config?.phases?.find((entry) => entry.id === item.phase_id)?.title, lang);
   const change = marks ? changeOf(item) : undefined;
   const moved = movedFromLabel(change, lang);
   const previousTime = change?.fields.includes("time") && change.previous_time ? itineraryTimeLabel(change.previous_time, lang) : null;
@@ -701,7 +707,7 @@ export function DayRow({ item, config, lang, isNext, marks, fresh, onOpenItinera
         </span>
       </div>
       <div className="day-row-actions">
-        {hasGoChip(item) ? <GoChip item={item} title={title} destination={destination} lang={lang} /> : null}
+        {hasGoChip(item) ? <GoChip item={item} title={title} lang={lang} /> : null}
       </div>
     </li>
   );
@@ -1303,7 +1309,7 @@ export function JourneyView({
           {dayItems.length ? dayItems.map((item) => (
             <div className={item.item_uid === focus?.itemUid ? "timeline-item-wrap is-focused" : "timeline-item-wrap"} id={`itinerary-item-${encodeURIComponent(item.item_uid)}`} key={item.item_uid}>
               <TimelineItem item={item} {...activityLinks.get(item.item_uid)} username={username} lang={lang} botName={botName} telegramUsername={telegramUsername}
-                marks={marks} fresh={fresh.has(item.item_uid)} destination={activePhase?.title || ""} />
+                marks={marks} fresh={fresh.has(item.item_uid)} />
               {isOrganizer ? <SeedFlagNotice kind="item" id={item.item_uid} changed={item.seed_changed} removed={item.seed_removed} lang={lang} /> : null}
               {isOrganizer ? <PlanConflictNotice itemUid={item.item_uid} conflicts={item.plan_conflicts} lang={lang} /> : null}
               {isOrganizer ? <div className="timeline-editor-actions">
@@ -1330,7 +1336,6 @@ export function JourneyView({
           marks={marks}
           fresh={fresh}
           focusUid={focus?.itemUid}
-          destination={activePhase?.title || ""}
           onEdit={beginEdit}
         />
       </section>
@@ -1347,7 +1352,7 @@ export function JourneyView({
  * item on one of the phase's days. A member sees the list and nothing to press. With no such item it renders
  * nothing at all.
  */
-function UndatedPlanItems({ items, phaseId, dates, revision, isOrganizer, lang, activityLinks, username, botName, telegramUsername, marks, fresh, focusUid, destination, onEdit }: {
+function UndatedPlanItems({ items, phaseId, dates, revision, isOrganizer, lang, activityLinks, username, botName, telegramUsername, marks, fresh, focusUid, onEdit }: {
   items: ItineraryItem[];
   phaseId: string;
   dates: string[];
@@ -1362,7 +1367,6 @@ function UndatedPlanItems({ items, phaseId, dates, revision, isOrganizer, lang, 
   fresh: Set<string>;
   /** The item a link opened, marked as on the day list. */
   focusUid?: string;
-  destination: string;
   onEdit: (item: ItineraryItem) => void;
 }) {
   const queryClient = useQueryClient();
@@ -1383,7 +1387,7 @@ function UndatedPlanItems({ items, phaseId, dates, revision, isOrganizer, lang, 
         {items.map((item) => (
           <div className={item.item_uid === focusUid ? "timeline-item-wrap is-focused" : "timeline-item-wrap"} id={`itinerary-item-${encodeURIComponent(item.item_uid)}`} key={item.item_uid}>
             <TimelineItem item={item} {...activityLinks.get(item.item_uid)} username={username} lang={lang} botName={botName} telegramUsername={telegramUsername}
-              marks={marks} fresh={fresh.has(item.item_uid)} destination={destination} />
+              marks={marks} fresh={fresh.has(item.item_uid)} />
             {isOrganizer ? <div className="timeline-editor-actions plan-undated-actions">
               <label>
                 <MobileSelect
@@ -1995,25 +1999,6 @@ type MapPin = {
   kind: "stay" | "stop";
 };
 
-function rasterMapStyle(tileUrl: string, attribution: string) {
-  return {
-    version: 8,
-    sources: {
-      raster: {
-        type: "raster",
-        tiles: [tileUrl],
-        tileSize: 256,
-        attribution,
-      },
-    },
-    layers: [{ id: "raster", type: "raster", source: "raster" }],
-  } satisfies import("maplibre-gl").StyleSpecification;
-}
-
-const freeMapStyle = rasterMapStyle(
-  "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-  "© OpenStreetMap contributors",
-);
 const satelliteTileUrl = import.meta.env.VITE_SATELLITE_TILE_URL?.trim() || "";
 const satelliteAttribution = import.meta.env.VITE_SATELLITE_ATTRIBUTION?.trim() || "";
 const satelliteMapStyle = satelliteTileUrl && satelliteAttribution
@@ -2026,10 +2011,6 @@ const satelliteMapStyle = satelliteTileUrl && satelliteAttribution
  * sent to an unreviewed third party merely because a map screen is opened.
  */
 const mapModes = satelliteMapStyle ? (["raster", "3d", "satellite"] as const) : (["raster", "3d"] as const);
-
-function validCoordinates(lat: number, lng: number) {
-  return Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
-}
 
 // The reading lives in nav-links.ts (the chat's `ride` action uses it too); re-exported so every importer keeps its address.
 export { coordinatesFromLocationUrl };
@@ -2120,11 +2101,8 @@ export function InteractiveMap({
     let disposed = false;
     let buildingTimeout: ReturnType<typeof setTimeout> | undefined;
     let map: import("maplibre-gl").Map | undefined;
-    void Promise.all([import("maplibre-gl"), import("maplibre-gl/dist/maplibre-gl.css"), import("maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url")]).then(([maplibregl, , worker]) => {
+    void loadMapLibre().then((maplibregl) => {
       if (disposed) return;
-      // v6's worker must go through Vite's worker pipeline, including its
-      // shared imports. Auto-detection points at a missing file after bundling.
-      maplibregl.setWorkerUrl(worker.default);
       const instance = new maplibregl.Map({
         container,
         style: mapMode === "3d" ? "https://tiles.openfreemap.org/styles/bright" : mapMode === "satellite" && satelliteMapStyle ? satelliteMapStyle : freeMapStyle,
@@ -2245,11 +2223,7 @@ export function InteractiveMap({
       map.flyTo({ center: [pins[0].lng, pins[0].lat], zoom: 16, pitch: mapMode === "3d" ? 50 : 0, duration: 1100 });
       return;
     }
-    const west = Math.min(...pins.map((pin) => pin.lng));
-    const east = Math.max(...pins.map((pin) => pin.lng));
-    const south = Math.min(...pins.map((pin) => pin.lat));
-    const north = Math.max(...pins.map((pin) => pin.lat));
-    map.fitBounds([[west, south], [east, north]], { padding: 54, maxZoom: 5, pitch: 0, bearing: 0, duration: 1100 });
+    map.fitBounds(boundsOf(pins), { padding: 54, maxZoom: 5, pitch: 0, bearing: 0, duration: 1100 });
   }
 
   return (
@@ -2675,7 +2649,10 @@ export function PhotosView({ config, currentUser, lang }: { config?: TripConfig;
           const alt = photo.caption || copy(lang, `Photo by ${authorName}`, `תמונה מאת ${authorName}`);
           return (
             <article className="photo-card" key={photo.id}>
-              <img className="photo-image" src={photo.url ? runtimeUrl(photo.url) : safeFileUrl("/api/photos/file", photo.filename)} alt={alt} loading="lazy" />
+              {/* The picture opens at full size in its own tab, as a chat picture does. Only a signed link can be opened that way. */}
+              {photo.url
+                ? <a className="photo-open" href={runtimeUrl(photo.url)} target="_blank" rel="noopener noreferrer"><img className="photo-image" src={runtimeUrl(photo.url)} alt={alt} loading="lazy" /></a>
+                : <img className="photo-image" src={safeFileUrl("/api/photos/file", photo.filename)} alt={alt} loading="lazy" />}
               <div className="photo-card-body">
                 <div className="photo-author"><PersonAvatar username={photo.username} name={authorName} color={photo.user.color} size="small" /><div><strong>{authorName}</strong><small>{new Date(photo.uploadedAt).toLocaleDateString(lang === "he" ? "he-IL" : "en-US", { month: "short", day: "numeric", year: "numeric" })} · {budgetPhaseName(photo.phase, config, lang)}</small></div></div>
                 {photo.place ? <p className="photo-place"><MapPin size={13} aria-hidden="true" /> <span>{photo.place}</span></p> : null}
@@ -2694,6 +2671,7 @@ export function PhotosView({ config, currentUser, lang }: { config?: TripConfig;
                   )
                 ) : null}
                 {photo.caption ? <p className="photo-caption">{photo.caption}</p> : null}
+                <PhotoShareActions photo={photo} lang={lang} title={alt} />
                 <div className="photo-reactions">
                   {photoReactionEmojis.map((emoji) => {
                     const users = photoReactions[emoji] || [];
@@ -2737,7 +2715,10 @@ function PhotoSendersPanel({ lang, photos, onChanged }: { lang: Lang; photos: { 
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState("");
   const waiting = senders.data?.senders ?? [];
-  if (!senders.data || waiting.length === 0) return null;
+  const duplicates = senders.data?.duplicates ?? [];
+  const assigned = senders.data?.assigned ?? [];
+  const notMembers = senders.data?.notMembers ?? [];
+  if (!senders.data || (waiting.length === 0 && duplicates.length === 0 && assigned.length === 0 && notMembers.length === 0)) return null;
 
   async function act(id: string, run: () => Promise<unknown>) {
     setBusy(id);
@@ -2747,16 +2728,72 @@ function PhotoSendersPanel({ lang, photos, onChanged }: { lang: Lang; photos: { 
       await queryClient.invalidateQueries({ queryKey: ["photo-senders"] });
       await onChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : copy(lang, "Could not save.", "לא ניתן לשמור."));
+      // Not more than one WhatsApp number per person: the list was out of date (someone else just gave this member a number).
+      setError(err instanceof ApiError && err.message === "already_assigned"
+        ? copy(lang, "That member already has a WhatsApp number. Not more than one number per person.", "לחבר הזה כבר יש מספר וואטסאפ. לא יותר ממספר אחד לאדם.")
+        : err instanceof Error ? err.message : copy(lang, "Could not save.", "לא ניתן לשמור."));
+      await queryClient.invalidateQueries({ queryKey: ["photo-senders"] });
     } finally {
       setBusy(null);
     }
   }
 
+  // A member who already has a number cannot be given another; a row's own member stays choosable (it changes nothing).
+  const optionsFor = (ownUsername?: string) => senders.data!.members.map((member) => {
+    const blocked = member.taken && member.username !== ownUsername;
+    return (
+      <option key={member.username} value={member.username} disabled={blocked}>
+        {personName(member, lang)}{blocked ? ` (${copy(lang, "already has a number", "כבר יש מספר")})` : ""}
+      </option>
+    );
+  });
+  const memberOptions = optionsFor();
+  const thumbs = (ids: string[]) => ids.map((photoId) => {
+    const photo = photos.find((item) => item.id === photoId);
+    return photo ? <img key={photoId} src={photo.url ? runtimeUrl(photo.url) : safeFileUrl("/api/photos/file", photo.filename)} alt="" loading="lazy" /> : null;
+  });
+
   return (
     <section className="photo-senders-panel" aria-label={copy(lang, "Photo senders", "שולחי תמונות")}>
+      {duplicates.length ? (
+        <div className="photo-sender-duplicates" role="alert">
+          <strong>{copy(lang, "One member has more than one WhatsApp number", "לחבר אחד יש יותר ממספר וואטסאפ אחד")}</strong>
+          <p>{copy(lang, "Only one number per person is allowed. If one of these is not theirs, move it to the right member and its photos move with it.", "מותר מספר אחד לאדם. אם אחד מהם אינו שלו, מעבירים אותו לחבר הנכון והתמונות עוברות איתו.")}</p>
+          <ul>
+            {duplicates.flatMap((group) => {
+              const owner = senders.data!.members.find((member) => member.username === group.username);
+              const ownerName = owner ? personName(owner, lang) : group.username;
+              return group.senders.map((sender) => {
+                const choice = picked[sender.id] ?? "";
+                const chosenMember = senders.data!.members.find((member) => member.username === choice);
+                return (
+                  <li key={sender.id} className="photo-sender-row">
+                    <div className="photo-sender-who"><strong>{ownerName}</strong><small> · {copy(lang, `${sender.photoCount} photo(s)`, `${sender.photoCount} תמונות`)}</small></div>
+                    <div className="photo-sender-thumbs">
+                      {sender.photoIds.map((photoId) => {
+                        const photo = photos.find((item) => item.id === photoId);
+                        return photo ? <img key={photoId} src={photo.url ? runtimeUrl(photo.url) : safeFileUrl("/api/photos/file", photo.filename)} alt="" loading="lazy" /> : null;
+                      })}
+                    </div>
+                    <div className="photo-sender-actions">
+                      <label>{copy(lang, "Move to", "העברה אל")}
+                        <MobileSelect aria-label={`${copy(lang, "Move this number of", "העברת מספר של")} ${ownerName} (${sender.photoCount})`} value={choice} onChange={(event) => setPicked((current) => ({ ...current, [sender.id]: event.target.value }))}>
+                          <option value="">{copy(lang, "Choose…", "בחירה…")}</option>
+                          {memberOptions}
+                        </MobileSelect>
+                      </label>
+                      <button className="primary-action" type="button" disabled={!choice || busy === sender.id} onClick={() => act(sender.id, () => assignPhotoSender(sender.id, choice))}>{chosenMember ? copy(lang, `Move to ${personName(chosenMember, lang)}`, `העברה אל ${personName(chosenMember, lang)}`) : copy(lang, "Move to this member", "העברה לחבר")}</button>
+                    </div>
+                  </li>
+                );
+              });
+            })}
+          </ul>
+        </div>
+      ) : null}
+      {waiting.length ? <>
       <span className="panel-label"><Camera size={16} /> {copy(lang, "Who sent these photos?", "מי שלח את התמונות האלה?")}</span>
-      <p>{copy(lang, "These WhatsApp photos came from people the trip does not know yet. Pick the member once, and their earlier and later photos are credited to them.", "התמונות האלה מהווטסאפ הגיעו מאנשים שהטיול עדיין לא מכיר. בוחרים את החבר פעם אחת, והתמונות שלו, מאז ובהמשך, יירשמו על שמו.")}</p>
+      <p>{copy(lang, "These WhatsApp photos came from people the trip does not know yet. Pick the member once, and their earlier and later photos are credited to them. Each member can have one WhatsApp number.", "התמונות האלה מהווטסאפ הגיעו מאנשים שהטיול עדיין לא מכיר. בוחרים את החבר פעם אחת, והתמונות שלו, מאז ובהמשך, יירשמו על שמו. לכל חבר יכול להיות מספר וואטסאפ אחד.")}</p>
       <ul>
         {waiting.map((sender) => {
           const choice = picked[sender.id] ?? sender.suggested ?? "";
@@ -2776,7 +2813,7 @@ function PhotoSendersPanel({ lang, photos, onChanged }: { lang: Lang; photos: { 
                 <label>{copy(lang, "Member", "חבר")}
                   <MobileSelect aria-label={`${copy(lang, "Member for", "חבר עבור")} ${label}`} value={choice} onChange={(event) => setPicked((current) => ({ ...current, [sender.id]: event.target.value }))}>
                     <option value="">{copy(lang, "Choose…", "בחירה…")}</option>
-                    {senders.data!.members.map((member) => <option key={member.username} value={member.username}>{personName(member, lang)}</option>)}
+                    {memberOptions}
                   </MobileSelect>
                 </label>
                 {sender.suggested && !picked[sender.id] ? <small>{copy(lang, "Suggested: same name", "הצעה: אותו שם")}</small> : null}
@@ -2787,6 +2824,56 @@ function PhotoSendersPanel({ lang, photos, onChanged }: { lang: Lang; photos: { 
           );
         })}
       </ul>
+      </> : null}
+      {assigned.length || notMembers.length ? (
+        <div className="photo-sender-decided">
+          <span className="panel-label"><Camera size={16} /> {copy(lang, "Assigned numbers", "מספרים ששויכו")}</span>
+          <p>{copy(lang, "Wrong member? Change it here and the photos move with the number. To swap two members, unassign one first.", "חבר לא נכון? משנים כאן והתמונות עוברות עם המספר. כדי להחליף בין שני חברים, קודם מבטלים את השיוך של אחד מהם.")}</p>
+          <ul>
+            {assigned.map((sender) => {
+              const owner = senders.data!.members.find((member) => member.username === sender.username);
+              const ownerName = owner ? personName(owner, lang) : sender.username ?? "";
+              const choice = picked[sender.id] ?? "";
+              const chosenMember = senders.data!.members.find((member) => member.username === choice);
+              return (
+                <li key={sender.id} className="photo-sender-row">
+                  <div className="photo-sender-who"><strong>{ownerName}</strong><small> · {copy(lang, `${sender.photoCount} photo(s)`, `${sender.photoCount} תמונות`)}</small></div>
+                  <div className="photo-sender-thumbs">{thumbs(sender.photoIds)}</div>
+                  <div className="photo-sender-actions">
+                    <label>{copy(lang, "Change to", "שינוי אל")}
+                      <MobileSelect aria-label={`${copy(lang, "Change the member of this number, now", "שינוי החבר של מספר זה, כעת")} ${ownerName} (${sender.photoCount})`} value={choice} onChange={(event) => setPicked((current) => ({ ...current, [sender.id]: event.target.value }))}>
+                        <option value="">{copy(lang, "Choose…", "בחירה…")}</option>
+                        {optionsFor(sender.username)}
+                      </MobileSelect>
+                    </label>
+                    <button className="primary-action" type="button" disabled={!choice || choice === sender.username || busy === sender.id} onClick={() => act(sender.id, () => assignPhotoSender(sender.id, choice))}>{chosenMember ? copy(lang, `Change to ${personName(chosenMember, lang)}`, `שינוי אל ${personName(chosenMember, lang)}`) : copy(lang, "Change to this member", "שינוי לחבר")}</button>
+                    <button className="secondary-action" type="button" disabled={busy === sender.id} onClick={() => act(sender.id, () => unassignPhotoSender(sender.id))}>{copy(lang, `Unassign ${ownerName}`, `ביטול השיוך של ${ownerName}`)}</button>
+                  </div>
+                </li>
+              );
+            })}
+            {notMembers.map((sender) => {
+              const choice = picked[sender.id] ?? "";
+              const chosenMember = senders.data!.members.find((member) => member.username === choice);
+              return (
+                <li key={sender.id} className="photo-sender-row">
+                  <div className="photo-sender-who"><strong>{copy(lang, "Marked: not a member", "סומן: לא חבר בטיול")}</strong><small> · {copy(lang, `${sender.photoCount} photo(s)`, `${sender.photoCount} תמונות`)}</small></div>
+                  <div className="photo-sender-thumbs">{thumbs(sender.photoIds)}</div>
+                  <div className="photo-sender-actions">
+                    <label>{copy(lang, "Credit to", "רישום על שם")}
+                      <MobileSelect aria-label={`${copy(lang, "Member for a number marked not a member", "חבר עבור מספר שסומן כלא חבר")} (${sender.photoCount})`} value={choice} onChange={(event) => setPicked((current) => ({ ...current, [sender.id]: event.target.value }))}>
+                        <option value="">{copy(lang, "Choose…", "בחירה…")}</option>
+                        {memberOptions}
+                      </MobileSelect>
+                    </label>
+                    <button className="primary-action" type="button" disabled={!choice || busy === sender.id} onClick={() => act(sender.id, () => assignPhotoSender(sender.id, choice))}>{chosenMember ? copy(lang, `Credit to ${personName(chosenMember, lang)}`, `רישום על שם ${personName(chosenMember, lang)}`) : copy(lang, "Credit to this member", "רישום על שם החבר")}</button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ) : null}
       {error ? <p className="form-error" role="alert">{error}</p> : null}
     </section>
   );
@@ -2967,7 +3054,8 @@ export function AccountPage({ config, currentUser, lang }: { config?: TripConfig
  * each under its own title. Organizer-only at the server too (`PATCH /api/settings`, `POST /api/ui-settings/hero`,
  * the password routes); this page only decides where the controls are.
  */
-export function OrganizerSettings({ config, isOrganizer, lang }: { config?: TripConfig; isOrganizer?: boolean; lang: Lang }) {
+/** `bot` is the one the chat uses (built once in App); without it the page speaks of "the companion" / "הבוט". */
+export function OrganizerSettings({ config, isOrganizer, lang, bot = botWho("") }: { config?: TripConfig; isOrganizer?: boolean; lang: Lang; bot?: BotWho }) {
   if (!isOrganizer) return <p>{copy(lang,"Organizer access required.","נדרשת הרשאת מארגן.")}</p>;
   return (
     <section className="more-layout organizer-settings">
@@ -2997,7 +3085,7 @@ export function OrganizerSettings({ config, isOrganizer, lang }: { config?: Trip
         </section>
       ) : null}
       {/* With the chat on, the old "Trip conversation" page is not reachable (S10, AC-36): what lived there besides the board is here. */}
-      {featureOn(config, "web_chat") ? <CompanionOrganizerTools lang={lang} headingId="os-companion" /> : null}
+      {featureOn(config, "web_chat") ? <CompanionOrganizerTools bot={bot} lang={lang} headingId="os-companion" /> : null}
       <section className="organizer-tools" aria-labelledby="os-look">
         <h3 id="os-look">{copy(lang,"Trip look","מראה הטיול")}</h3>
         <HeroPictureControl lang={lang} />
@@ -3191,10 +3279,11 @@ export function AppMenu({
             type="button"
             className="danger-menu"
             onClick={async () => {
+              await clearOutbox(outboxTrip()); // photos waiting to be sent do not stay on this device after sign-out
               const logout = (window as unknown as { runtimeLogout?: () => Promise<void> }).runtimeLogout;
               if (logout) {
                 try { await logout(); }
-                catch { window.alert("Sign out failed. Please try again."); }
+                catch { reopenOutbox(outboxTrip()); window.alert("Sign out failed. Please try again."); }
                 return;
               }
               tokenStore.clear();
@@ -3277,7 +3366,14 @@ export default function App() {
   // around a dead session is what made the site look empty rather than closed.
   const [authed, setAuthed] = useState(() => Boolean(tokenStore.get()));
   useEffect(() => {
-    const ended = () => setAuthed(false);
+    const ended = () => {
+      setAuthed(false);
+      // The session ended (any 401 from this trip's API, whether or not the chat is on the page: a browser that arrives with a stale token gets
+      // its 401 before the chat mounts). What the browser kept for photos waiting to be sent is cleared and sealed, so a hostname that a later
+      // trip reuses with the same member name cannot post the earlier trip's photos, and nothing is written for the trip until the next sign-in
+      // (which reloads the page). Photos still waiting when a session expires have to be attached again.
+      void clearOutbox(outboxTrip());
+    };
     window.addEventListener(UNAUTHORIZED_EVENT, ended);
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, ended);
   }, []);
@@ -3436,6 +3532,8 @@ export default function App() {
     : shownModule ? null : activeTab === "today" ? "today" : activeTab === "journey" ? "plan" : null;
   const videoPageName = shownModule ? moduleLabel(shownModule, lang) : activeTab === "more" ? moduleLabel("account", lang) : videoTabLabel(activeTab === "journey" ? "plan" : "today", lang);
   const companionName = botDisplayName(config.data, hermes.data?.identity.name, lang);
+  // The chat names the bot and inflects Hebrew by its gender; both are read from here on every render, so a change in the config shows at once.
+  const chatBot = botWho(botRealName(config.data, hermes.data?.identity.name, lang), config.data?.agent?.gender);
   const tabContent = {
     today: <TodayView itinerary={itinerary.data} config={config.data} lang={lang} isOrganizer={me.data?.is_organizer} onOpenItinerary={openMapItinerary} onOpenBooking={openBooking} onOpenBookings={() => openVideoTab("bookings")} marks={marks} />,
     journey: <JourneyView username={me.data?.username} itinerary={itinerary.data} config={config.data} isOrganizer={me.data?.is_organizer} lang={lang} botName={companionName} telegramUsername={hermes.data?.telegram_username} focus={journeyFocus} today={today.data} marks={marks} />,
@@ -3452,8 +3550,8 @@ export default function App() {
     activities: <GroupActivities config={config.data} currentUser={me.data} lang={lang}/>,
     lostfound: <LostFound lang={lang}/>,
     trivia: <Trivia config={config.data} currentUser={me.data} lang={lang}/>,
-    companion: <CompanionPanel name={companionName} isOrganizer={me.data?.is_organizer} lang={lang} />,
-    "organizer-settings": <OrganizerSettings config={config.data} isOrganizer={me.data?.is_organizer} lang={lang} />,
+    companion: <CompanionPanel name={companionName} bot={chatBot} isOrganizer={me.data?.is_organizer} lang={lang} />,
+    "organizer-settings": <OrganizerSettings config={config.data} isOrganizer={me.data?.is_organizer} lang={lang} bot={chatBot} />,
     "plan-tools": me.data?.is_organizer ? <PlanTools isOrganizer config={config.data} itinerary={itinerary.data} lang={lang}/> : <p>{copy(lang,"Organizer access required.","נדרשת הרשאת מארגן.")}</p>,
   }[shownModule] : null;
   const content = moduleContent || tabContent;
@@ -3475,8 +3573,9 @@ export default function App() {
         })}
       </nav>
       {chatOn ? (
-        <ChatDock lang={lang} me={me.data?.username} participants={config.data?.participants} companionName={companionName}
-          open={chatOpen} onOpenChange={onChatOpenChange} focusSeq={chatLink?.messageId} onPresent={setChatPresent} onOpenPlace={openChatPlace} />
+        <ChatDock lang={lang} me={me.data?.username} participants={config.data?.participants} companionName={companionName} bot={chatBot}
+          open={chatOpen} onOpenChange={onChatOpenChange} focusSeq={chatLink?.messageId} onPresent={setChatPresent} onOpenPlace={openChatPlace}
+          dictation={featureOn(config.data, "web_chat_dictation")} />
       ) : null}
       {(config.isError || itinerary.isError) ? (
         <div className="toast"><RefreshCw size={16} /> Offline or stale data may be shown from the app cache.</div>

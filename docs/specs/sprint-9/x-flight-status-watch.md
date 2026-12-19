@@ -84,6 +84,8 @@ trip_settings  + flight_status_check INTEGER NOT NULL DEFAULT 1, + flight_group_
 
 **Provider** (`server/flight-watch.js`): FlightAware AeroAPI v4, `GET /flights/{ident}?ident_type=designator&start=<date_from>&end=<date_from + 2 days>` to find the instance, then `GET /flights/{fa_flight_id}?ident_type=fa_flight_id`. Base URL `FLIGHTAWARE_API_BASE_URL` (tests point it at a stand-in), key `FLIGHTAWARE_API_KEY`, 8-second timeout. How the key reaches a trip's `.env` is the deployment's (`kinerary-deploy`); the site only reads it.
 
+**Update 2026-12-08:** the provider key now lives once, on the control plane, which looks flights up for every trip and feeds the sites; see `x-flight-status-service.md`. The paragraph above describes the path a site with its own `FLIGHTAWARE_API_KEY` still takes.
+
 **Test hook.** `FLIGHT_WATCH_CADENCE_MS` (a number of milliseconds, 0 allowed) replaces the cadence above when set. It exists only so a test can look twice without waiting ten minutes; no deployment sets it.
 
 **Internal route** `GET /api/internal/control-plane/flight-changes[?since=<1..12 digits>]` →

@@ -44,11 +44,12 @@ import { structuredLog } from "../redaction.js";
 import { isAddressedToAssistant } from "./addressing.js";
 import { SESSION_RESET_WIRE_TEXT } from "./start-fresh.js";
 import type { GroupContext } from "./group-context.js";
+import { exchangeBlock, firstNameOf, quoteLine, type GroupExchanges } from "./group-exchange.js";
 import type { GroupJudge, JudgeOutcome } from "./group-judge.js";
 import { MEDIA_MAX_BYTES, type MediaKind } from "./media-store.js";
 import type { AttachmentRef, HeldAttachment, PendingAttachments } from "./pending-attachments.js";
 import { looksLikeAQuestion, type ChatType, type WireMessageEvent } from "./protocol.js";
-import { addressedMark, conversationMark, reactionAnswerMark, whatsappMark } from "./stay-silent.js";
+import { addressedMark, conversationMark, defuseMemberText, reactionAnswerMark, senderUsernameLine, whatsappMark, windowAnswerMark } from "./stay-silent.js";
 
 export type { AttachmentRef, HeldAttachment };
 
@@ -85,8 +86,10 @@ export interface InboundTurn {
   isReplyToAssistant: boolean;
   /** A replied-to document joins only for the same sender. */
   repliedToSenderId?: string;
-  /** For the reaction-answers-question rule. */
+  /** For the reaction-answers-question rule, and quoted ahead of the words that reply to it. */
   repliedToText?: string;
+  /** Who wrote the message replied to, by name, when the platform says; the gate also asks the trip's own record by `repliedToSenderId`. */
+  repliedToSenderName?: string;
   /** S1: today's attachment reference (with `fileId`). S3 changes the shape. */
   attachment: AttachmentRef | null;
   /** The attachment of the message replied to, with that message's caption. */
@@ -108,6 +111,13 @@ export interface InboundTurn {
    * row whose switch was on; a message with the switch OFF never reaches the gate at all (relay/web/poller.ts).
    */
   explicitAddress?: true;
+  /**
+   * Web room only: the trip site's own username for the member who wrote this row (`req.user.username` there, taken from the session
+   * and never from the request body). The web loop resolves nobody through `resolvePerson` (the site names its own members), so this is
+   * how the gate learns the username for the sender line. Never on the wire as a field, never logged. Telegram and WhatsApp leave it off:
+   * their senders are resolved from the control plane's person links.
+   */
+  participantUsername?: string;
 }
 
 /** A person the trip knows, by the control plane's own link record. */
@@ -115,6 +125,12 @@ export interface TripPerson {
   username: string;
   displayName: string | null;
   role: string;
+  /**
+   * True when the control plane's own record says this link no longer stands (the organizer link was demoted by an unlink or by the end
+   * of the membership, or its Telegram account's link is revoked): the person is still known by name, but what the link names is not
+   * theirs to write as, so the sender line is withheld. Absent for everyone else.
+   */
+  unlinked?: boolean;
 }
 
 /** A downloaded file, before it is re-hosted. */
@@ -195,6 +211,13 @@ export interface MomentsPort {
    * answer to); null leaves it to the companion, exactly as before.
    */
   addressed(turn: InboundTurn, route: RoutedCompanionRoute, how: { explicit: boolean }): Promise<{ reply: string } | { context: string } | { silent: true } | null>;
+  /**
+   * The album id the relay holds for the photo a turn replies to, in THIS chat and for THIS trip: null when it holds none (not saved
+   * yet, the save failed, expired, a restart). Optional: a port without it, or an absent port, means "no id", never a guess.
+   */
+  savedPhotoId?(chatId: string, tripId: string, messageId: string): string | null;
+  /** Whether the relay is saving this chat's photo to the album right now (queued, or being uploaded). Optional, like `savedPhotoId`. */
+  photoBeingSaved?(chatId: string, messageId: string, tripId: string): boolean;
 }
 
 export interface GateDeps<Extra = never> {
@@ -223,6 +246,11 @@ export interface GateDeps<Extra = never> {
   pendingAttachments?: PendingAttachments;
   /** What the family said while nobody addressed the assistant. */
   groupContext?: GroupContext;
+  /**
+   * What was asked of the companion in this group and what it answered (group-exchange.ts), carried to the next member who talks
+   * to it. The connector fills in the answers. Absent - the default - nothing is recorded or carried.
+   */
+  groupExchanges?: GroupExchanges;
   /** Photos from the trip's group, saved to the album and drafted into moments. Absent: nothing of it happens. */
   moments?: MomentsPort;
   groupJudge?: GroupJudge;
@@ -276,6 +304,8 @@ async function eventTurn<Extra>(
     return { kind: "drop", reason: "ROUTE_MISMATCH" };
   }
   const chatId = turn.chatId;
+  // The member's own words, before any block or mark of the gate's is put on them: what the exchange memory records.
+  const ownWords = outcome.event.text;
   // A request to start fresh is a COMMAND for the gateway, and Hermes reads a command only at the very start of the text:
   // every mark, overheard block or file this gate adds below would turn it into a sentence the model answers while the
   // conversation goes on. The platform loop has already decided it is for the assistant; nothing here may touch it.
@@ -396,6 +426,9 @@ async function eventTurn<Extra>(
   // Trip photos and moments (Part B). A message that IS for the assistant may be a request the relay answers itself - "@bot save
   // this" in reply to a photo, a private chat's photo - with no model turn. It runs before any window is written or mark is put on:
   // the relay answered, nobody was talked with. Never costs the message: a failure is logged and the turn goes on as it always did.
+  // The relay's own block ahead of the words (a draft the companion never saw, what became of the group's photos): remembered so the
+  // sender line can go BELOW it, directly above the person's words.
+  let momentContext: string | null = null;
   if (addressed && deps.moments && (turn.platform === "telegram" || turn.platform === "whatsapp")) {
     try {
       const answered = await deps.moments.addressed(turn, outcome.route, { explicit: explicitHere });
@@ -405,7 +438,10 @@ async function eventTurn<Extra>(
       // Handled with nothing to say (the later photos of a batch the first photo already answered): not the companion's, and no reply.
       if (answered && "silent" in answered) return { kind: "drop", reason: "PHOTO_SAVED" };
       // The companion's own session never saw the draft this may answer; the block goes ahead of the words, under the marks.
-      if (answered && "context" in answered) outcome.event.text = `${answered.context}\n\n${outcome.event.text}`;
+      if (answered && "context" in answered) {
+        momentContext = answered.context;
+        outcome.event.text = `${answered.context}\n\n${outcome.event.text}`;
+      }
     } catch (error) {
       log(structuredLog("warn", "relay.moments_failed", { stage: "addressed", safe_error_code: error instanceof Error ? error.name : "UNKNOWN" }));
     }
@@ -420,6 +456,7 @@ async function eventTurn<Extra>(
       tripId: routedTripId,
       // The platform's own type for the channel; the gate's mapped one for the trigger.
       telegramChatType: turn.rawChatType,
+      platform: turn.platform,
       trigger: classifyTrigger({
         addressed,
         capturedAsReply,
@@ -517,9 +554,14 @@ async function eventTurn<Extra>(
   // their family calls them, and the alternative is a blank where a person
   // should be.
   let senderLinkRole: string | null = null;
+  // The sender's trip username, for the one line that tells the companion who wrote this (stay-silent.ts `senderUsernameLine`).
+  // From the control plane's own record, or (web room only) the trip site's authenticated username; never from anything the
+  // sender wrote, and never invented. Absent: the turn carries no line.
+  let senderUsername: string | null = null;
   if (senderId) {
     const person = await deps.resolvePerson(outcome.route.tripId, senderId);
     senderLinkRole = person?.role ?? null;
+    senderUsername = person?.unlinked ? null : (person?.username || turn.participantUsername || null);
     if (person?.displayName) {
       outcome.event.source.user_name = person.displayName;
       log(structuredLog("info", "trip_bot.sender_identified", { role: person.role }));
@@ -549,9 +591,32 @@ async function eventTurn<Extra>(
   // The judge's yes is marked the same way, for the same reason: the companion
   // is told it was not addressed by name and may stay silent (the second guard
   // against a wrong yes).
+  // The message this one REPLIES TO, quoted ahead of the words (innermost, so every mark keeps its place at the front). Nothing of
+  // it reached the companion before: the quoted text was read only by the gate's own checks, and the companion's session for
+  // THIS sender may never have seen the message being replied to (sessions are per sender). After the judge and the address
+  // checks on purpose: what the quote says must never decide whether the turn is for the assistant, nor reach the judge's prompt.
+  const quote = await quoteLineFor(turn, outcome.route.tripId, deps);
+  // A reply to a PHOTO of this group (2026-12-04): the photo is in the shared album already, so it comes to the companion with the
+  // album id the relay holds for it (or the plain fact that there is none yet), instead of "which photo?". After the same checks as the
+  // quote, for the same reason, and one photo per turn.
+  const repliedPhoto = await repliedPhotoFor(turn, outcome.route.tripId, senderId, inGroup, deps);
+  // AUTHORITY IS POSITIONAL (stay-silent.ts `defuseMemberLines`). The member's block is [the relay's sender line] then their words, with
+  // nothing typed above the line: every line of their words that starts with an opening bracket or angle is defused, whatever word
+  // follows. The block goes directly UNDER everything the relay itself put ahead of the words (the quote, the replied photo, a draft or
+  // photo-note block), and it is the line about THIS message: a web room is one shared session, and an earlier turn's line is not this one's.
+  const contextLength = momentContext !== null && outcome.event.text.startsWith(`${momentContext}\n\n`) ? momentContext.length + 2 : 0;
+  const relayBlock = outcome.event.text.slice(0, contextLength);
+  const memberWords = defuseMemberText(outcome.event.text.slice(contextLength));
+  const senderLine = senderUsernameLine(senderUsername);
+  // A sender the record or the site DID name, whose username cannot ride in the line (it breaks the site's own username rule): no line,
+  // and this is where it shows. The role only: never the username, the name or an id.
+  if (senderUsername && !senderLine) log(structuredLog("warn", "trip_bot.sender_username_unusable", { role: senderLinkRole ?? "none" }));
+  outcome.event.text = `${relayBlock}${senderLine ? `${senderLine}\n` : ""}${memberWords}`;
+  const lead = [quote, repliedPhoto?.line].filter(Boolean).join("\n");
+  if (lead) outcome.event.text = `${lead}\n${outcome.event.text}`.trimEnd();
   // WhatsApp only (S3, spec Behaviour 8): a forwarded turn that the WhatsApp addressed mark below will not carry (a
   // private turn; a group turn let in by a window or the judge) says it is on WhatsApp and to answer in plain text.
-  // Innermost, so the conversation and reaction marks keep their place at the front. Absent wording: nothing changes.
+  // Innermost after the quote, so the conversation and reaction marks keep their place at the front. Absent wording: nothing changes.
   if (deps.platformWording === "whatsapp" && !(inGroup && explicitHere)) {
     outcome.event.text = `${whatsappMark()}\n\n${outcome.event.text}`.trimEnd();
   }
@@ -565,8 +630,7 @@ async function eventTurn<Extra>(
   // silence sentinel, twice. Said as a fenced line on the text (the only field
   // that reaches the model), carrying the bot's handle so the companion learns
   // it, and ordered exactly like the conversation mark. The "?" window is NOT
-  // explicit - the next message after a question may be anyone's remark - so it
-  // keeps today's unmarked form. A DM is addressed by construction, never marked.
+  // explicit - the next message after a question may be anyone's remark - so it gets the window-answer mark instead (stay-silent.ts, 2026-12-04; before that it was unmarked). A DM is addressed by construction, never marked.
   const explicit = inGroup && explicitHere;
   if (explicit) {
     const mark = deps.platformWording === "whatsapp" ? addressedMark(undefined, "whatsapp")
@@ -577,6 +641,12 @@ async function eventTurn<Extra>(
     // A reaction that took the "?" window: not addressed by name, so a silence
     // is allowed, but it is told what the bare emoji answers.
     outcome.event.text = `${reactionAnswerMark()}\n\n${outcome.event.text}`.trimEnd();
+  } else if (inGroup && capturedAsReply && !(turn.senderId !== null && deps.groupExchanges?.lastAnswered(turn.chatId, outcome.route.tripId) === turn.senderId)) {
+    // Any other message that took the "?" window: it may be the answer, or the family talking among themselves (the window
+    // opens on a question anywhere in the assistant's last paragraph). Marked, so a wrong capture costs a silent sentinel.
+    // The member the companion just answered is NOT marked: their next message is the expected answer to its question, and a
+    // mark leaning towards silence there would risk an unseen wrong silence (regression plan for #791).
+    outcome.event.text = `${windowAnswerMark()}\n\n${outcome.event.text}`.trimEnd();
   }
 
   // The turns this message is a reply INTO. Prefixed onto the text rather
@@ -586,10 +656,29 @@ async function eventTurn<Extra>(
   // overheard so it reads as background, never as something said to the
   // assistant or asked of it. Empty when there is nothing to carry, so a
   // quiet group's turns look exactly as they did before.
+  // What another member just asked the companion and what it answered (group-exchange.ts): this member's own session never saw
+  // it. A group on a platform with per-sender sessions only; a DM neither records nor reads. Put on BEFORE the overheard block,
+  // so that block still leads, and a block of its own - that one is what the family said, this is what the companion was asked.
+  const exchangesHere = deps.groupExchanges !== undefined && inGroup && (turn.platform === "telegram" || turn.platform === "whatsapp");
+  if (exchangesHere) {
+    const carried = deps.groupExchanges!.recent(chatId, routedTripId, senderId);
+    if (carried.length) {
+      outcome.event.text = `${exchangeBlock(carried)}\n\n${outcome.event.text}`;
+      // Counts only: never the words, never who.
+      log(structuredLog("info", "trip_bot.group_exchange_carried", { exchanges: carried.length }));
+    }
+    // This turn is now one the companion will answer: remember it, for the members who come after.
+    deps.groupExchanges!.asked(chatId, routedTripId, {
+      messageId: outcome.event.message_id,
+      senderId,
+      sender: outcome.event.source.user_name,
+      text: ownWords,
+    });
+  }
   if (deps.groupContext && outcome.event.source.chat_type !== "dm") {
     const overheard = deps.groupContext.take(chatId);
     if (overheard.length) {
-      const lines = overheard.map((m) => `${m.sender}: ${m.text}`).join("\n");
+      const lines = overheard.map((m) => defuseMemberText(`${m.sender}: ${m.text}`)).join("\n");
       outcome.event.text =
         `[overheard in the group since you last spoke — background only, not addressed to you]\n` +
         `${lines}\n[end of overheard]\n\n${outcome.event.text}`;
@@ -597,7 +686,7 @@ async function eventTurn<Extra>(
     }
   }
 
-  const attachments = attachmentsForAddressedTurn(turn, chatId, senderId, deps.pendingAttachments);
+  const attachments = attachmentsForAddressedTurn(turn, chatId, senderId, deps.pendingAttachments, repliedPhoto?.attachment ?? null);
   if (attachments.joined > 0) {
     log(structuredLog("info", "trip_bot.attachments_joined", {
       held: attachments.held,
@@ -615,6 +704,104 @@ async function eventTurn<Extra>(
       documents: (forwarded.media ?? []).filter((m) => m.kind === "document").length,
     }))),
   };
+}
+
+/**
+ * The line that quotes the message this turn replies to, or null: `[replying to your message: "…"]` when it is the assistant's,
+ * `[replying to Maya: "…"]` when the trip (or the platform) names who wrote it, `[replying to an earlier message: "…"]` otherwise.
+ * Bounded, one line, no brackets inside (group-exchange.ts `carriedText`), and null for text that carries a chat-binding code -
+ * whichever platform's loop built the turn, so the filter does not rest on that loop having applied its own.
+ */
+async function quoteLineFor<Extra>(turn: InboundTurn, tripId: string, deps: GateDeps<Extra>): Promise<string | null> {
+  // A reply to the companion: the quoted words come from the relay's OWN record of what it delivered, never from the quoting
+  // client (a WhatsApp client can claim any text and any author; boundary review of the pending-question fix, F1). A message the
+  // relay holds no record of - the group intro or a notice it posted itself, which may carry the site password (F2), or an
+  // expired reply - is named without its words.
+  if (turn.isReplyToAssistant) {
+    const recorded = deps.groupExchanges?.replyBySent(turn.chatId, tripId, turn.replyToMessageId) ?? null;
+    if (recorded) return quoteLine(recorded, "assistant");
+    return turn.repliedToText?.trim() ? "[replying to your earlier message]" : null;
+  }
+  const quoted = turn.repliedToText;
+  if (!quoted || !quoted.trim()) return null;
+  // Who wrote a member's message is the server's word on Telegram, but only the quoting client's claim on WhatsApp: there it is
+  // not named, so the relay never states an author it cannot vouch for.
+  if (turn.platform !== "telegram") return quoteLine(quoted, { name: null });
+  let name: string | null = turn.repliedToSenderName ?? null;
+  if (turn.repliedToSenderId) {
+    try {
+      name = (await deps.resolvePerson(tripId, turn.repliedToSenderId))?.displayName ?? name;
+    } catch {
+      // A lookup that fails costs the name, not the quote.
+    }
+  }
+  return quoteLine(quoted, { name });
+}
+
+/** What a site's photo id may look like to be carried in a line: one token, no bracket, quote or space. Anything else is "no id". */
+const CARRIED_PHOTO_ID = /^[A-Za-z0-9_.:-]{1,80}$/;
+
+/**
+ * The photo this turn replies to, when it is a member's photo in THIS group: the line that says so (with the album id the relay holds
+ * for it, when it holds one) and the photo itself, to be re-hosted like any attachment of the turn. Null for everything else:
+ *
+ *   - not a group: a DM's photo is not "posted in the group" and was never in the shared album under this rule;
+ *   - a reply to the assistant's own message: a picture the companion sent (a map) is nobody's photo and in no album;
+ *   - not `kind: "image"`: a photo sent as a FILE is a document and stays under the document rule (the same sender only);
+ *   - a sender the platform does not identify.
+ *
+ * Any member's photo qualifies, not only the replier's own: what is shared within the trip may be shared between its participants
+ * (owner, 2026-12-04), and the photo is the chat's own - the reference is a message of this chat on both platforms. The name comes from
+ * the trip's own record of the sender (on WhatsApp, the sender the relay itself recorded for that photo; on Telegram, the platform's
+ * word); a sender the trip does not know is "someone".
+ */
+async function repliedPhotoFor<Extra>(
+  turn: InboundTurn,
+  tripId: string,
+  senderId: string | null,
+  inGroup: boolean,
+  deps: GateDeps<Extra>,
+): Promise<{ line: string; attachment: HeldAttachment | null } | null> {
+  const replied = turn.repliedToAttachment;
+  if (!replied || replied.kind !== "image" || !inGroup || turn.isReplyToAssistant || !senderId) return null;
+  const messageId = turn.replyToMessageId;
+  if (!messageId) return null;
+  let name: string | null = turn.platform === "telegram" ? turn.repliedToSenderName ?? null : null;
+  if (turn.repliedToSenderId) {
+    try {
+      name = (await deps.resolvePerson(tripId, turn.repliedToSenderId))?.displayName ?? name;
+    } catch {
+      // A lookup that fails costs the name, not the photo.
+    }
+  }
+  let photoId: string | null = null;
+  let saving = false;
+  try {
+    photoId = deps.moments?.savedPhotoId?.(turn.chatId, tripId, messageId) ?? null;
+    saving = photoId === null && (deps.moments?.photoBeingSaved?.(turn.chatId, messageId, tripId) ?? false);
+  } catch {
+    // The same: no id is what the line then says.
+  }
+  if (photoId !== null && !CARRIED_PHOTO_ID.test(photoId)) photoId = null;
+  const who = firstNameOf(name);
+  // THIS TRIP's record only (boundary review of #798, F1). The photo itself joins only when the relay saved it, or is saving it, FOR
+  // THIS TRIP: a group can be moved to another trip, and the platform (and the WhatsApp ledger) still hand back a photo posted while
+  // it was the old trip's. With no such record the companion is told there is a photo, and gets neither the image nor an id.
+  if (!photoId && !saving) {
+    return {
+      line: `[replying to a photo ${who} posted in the group; the relay has no record of it for this trip, so it is not attached: if you need it, ask the member to send it again]`,
+      attachment: null,
+    };
+  }
+  // Only what the relay knows. With an id: it is in the album, do not upload it. Being saved: it will have one shortly. Neither: the
+  // relay cannot say whether it is in the album (a refused save, saving off, a restart, the hour passed), so it says that, promises
+  // nothing, and does not forbid what the companion may still need to do - it asks it to tell the member.
+  const line = photoId
+    ? `[replying to a photo ${who} posted in the group; it is already in the trip album as photo_id "${photoId}": use that id (add_moment photo_ids), do not upload it again]`
+    : `[replying to a photo ${who} posted in the group; the relay is saving it to the trip album right now and has no album id for it yet: do not upload it again and do not guess an id; if you need its id, ask the member to reply to the photo again in a minute]`;
+  // Another member's caption does not ride along unattributed (F3): the photo is what was asked about.
+  const { caption: _caption, ...bare } = replied;
+  return { line, attachment: bare };
 }
 
 /**
@@ -747,7 +934,7 @@ async function prepareGroupJudge(
   return async () => {
     // The platform rides along only for WhatsApp, so a Telegram judge input is what it always was.
     const judged = await judge.judge({
-      chatId, text, assistantNames: route.assistantNames, language,
+      chatId, text, assistantNames: route.assistantNames, language, tripId: route.tripId,
       ...(platformWording === "whatsapp" || platformWording === "web" ? { platform: platformWording } : {}),
     });
     log(structuredLog("info", "trip_bot.group_judged", {
@@ -839,6 +1026,7 @@ async function companionPendingFacts<Extra>(
   return inboundFacts({
     tripId: route.tripId,
     telegramChatType: turn.rawChatType,
+      platform: turn.platform,
     trigger: classifyTrigger({ addressed, capturedAsReply: false, ...gate }),
     linkRole: senderId ? (await deps.resolvePerson(route.tripId, senderId))?.role : null,
     attachmentKind: turn.attachment?.kind ?? null,
@@ -852,9 +1040,10 @@ async function companionPendingFacts<Extra>(
  *
  *   1. documents this sender left in this chat, unaddressed, within the window;
  *   2. the document this message replies to - only when the sender sent it;
- *   3. whatever this message carries itself.
+ *   3. the photo this message replies to in a group, from any member (`repliedPhotoFor`);
+ *   4. whatever this message carries itself.
  *
- * Every source is scoped to the sender. Another person's document is never
+ * Every source but that photo is scoped to the sender. Another person's document is never
  * attached to this request: not from the holding area, and not by replying to
  * it, since a reply is a gesture at a message, not a claim on someone else's
  * file. A sender the platform does not identify brings only their own attachment.
@@ -864,6 +1053,7 @@ function attachmentsForAddressedTurn(
   chatId: string,
   senderId: string | null,
   pending: PendingAttachments | undefined,
+  repliedPhoto: HeldAttachment | null,
 ): { list: HeldAttachment[]; held: number; replied: boolean; joined: number } {
   const list: HeldAttachment[] = [];
   const seen = new Set<string>();
@@ -889,6 +1079,8 @@ function attachmentsForAddressedTurn(
       add(repliedAttachment);
       replied = true;
     }
+    // A photo of this group replied to, from any member (`repliedPhotoFor` decided): the one exception to "the same sender only".
+    if (repliedPhoto && add(repliedPhoto)) replied = true;
   }
   if (turn.attachment) add({ ...turn.attachment, ...(turn.caption ? { caption: turn.caption } : {}) });
 
@@ -969,8 +1161,11 @@ export async function attachMediaWith(
 
   const urls: string[] = [];
   const descriptors: NonNullable<WireMessageEvent["media"]> = [];
+  // A caption is member-typed words that ride beside the file (a held document's caption joins a later instruction): defused like the
+  // words are, so nothing in it can pass for a line of the relay's (stay-silent.ts `defuseMemberLines`).
+  const captioned = attachments.map((a) => (a.caption ? { ...a, caption: defuseMemberText(a.caption) } : a));
   let firstKind: MediaKind | null = null;
-  for (const attachment of attachments) {
+  for (const attachment of captioned) {
     const file = await fetchAttachment(attachment.fileId, MEDIA_MAX_BYTES);
     if (!file) {
       // Degrade, never drop: the turn still goes over so the agent can say it

@@ -49,11 +49,48 @@ function solidPng(width: number, height: number, [r, g, b]: [number, number, num
 type Cover = "none" | "photo" | "white" | "external" | "external-broken";
 const EXTERNAL_PHOTO = "https://images.example.test/alsace.jpg?w=2400&q=80";
 const externalRequests: Array<{ url: string; referer: string | undefined }> = [];
-async function mockApi(page: Page, scope: "full" | "telegram" = "full", cover: Cover = "photo") {
+// x-dashboard-people-and-status P1: the companion's status as the control plane answers it (its sentences are literals there). Healthy by
+// default; `trip` is the wrong one, with its what-to-do sentence, so the 375 px layout is tested with the longest status text there is.
+type CompanionStatusMock = { state: string; line: string; asOf: string | null; rows: Array<{ key: string; title: string; mark: string; line: string; todo: string | null }> };
+const STATUS_ONLINE: CompanionStatusMock = {
+  state: "online", line: "Online · answered 12 min ago", asOf: "2026-12-04T10:51:00.000Z",
+  rows: [
+    { key: "awake", title: "Awake", mark: "ok", line: "Awake and ready", todo: null },
+    { key: "chats", title: "In your chats", mark: "ok", line: "Telegram linked · WhatsApp: unknown", todo: null },
+    { key: "trip", title: "Connected to the trip", mark: "ok", line: "Can read the trip", todo: null },
+  ],
+};
+const STATUS_TRIP: CompanionStatusMock = {
+  state: "trip", line: "Can't read the trip site", asOf: "2026-12-04T10:51:00.000Z",
+  rows: [
+    { key: "awake", title: "Awake", mark: "ok", line: "Awake and ready", todo: null },
+    { key: "chats", title: "In your chats", mark: "unknown", line: "WhatsApp set up · connection unknown", todo: null },
+    { key: "trip", title: "Connected to the trip", mark: "warn", line: "Can't read the trip site", todo: "This usually clears up on its own. If it is still like this in an hour, let us know." },
+  ],
+};
+// x-dashboard-people-and-status P3: who is on the trip, as the control plane answers it. "site" is the trip's own list (with a long name, to
+// test the 375 px layout at its worst); "old-site" is a trip site that cannot list its travellers yet, which gives the account-based list.
+type PeopleMock = "site" | "old-site";
+const longName = "Alexandra-Marguerite van der Westhuizen-Papadopoulos the Third";
+const seen = (at: string | null, state: "seen" | "invited" | "none" = at ? "seen" : "none") => ({ state, at });
+const PEOPLE_SITE = {
+  source: "site", count: 3, onSite: 1, inChats: 2, asOf: "2026-12-05T10:00:00.000Z",
+  people: [
+    { username: "dana", name: longName, role: "organizer", family: "a", site: seen("2026-12-04T10:00:00.000Z"), telegram: "in_group", whatsapp: "unknown" },
+    { username: "lee", name: "Lee", role: "member", family: "a", site: seen(null, "invited"), telegram: "unknown", whatsapp: "connected" },
+    { username: "avi", name: "Avi", role: "member", family: null, site: seen(null), telegram: "not_linked", whatsapp: "unknown" },
+  ],
+  accounts: [{ name: "Gil with a rather long account name", role: "member", site: seen(null) }], organizers: [{ name: "Sami" }],
+};
+const PEOPLE_ACCOUNTS = {
+  source: "accounts", count: 2, onSite: 1, inChats: null, asOf: "2026-12-05T10:00:00.000Z", people: [],
+  accounts: [{ name: "Dana", role: "owner", site: seen("2026-12-04T10:00:00.000Z") }, { name: "Noa", role: "member", site: seen(null) }], organizers: [],
+};
+async function mockApi(page: Page, scope: "full" | "telegram" = "full", cover: Cover = "photo", status: CompanionStatusMock = STATUS_ONLINE, people: PeopleMock = "site") {
   externalRequests.length = 0;
   // S5a: the companion, with a long name so the 375 px panel is tested at its worst; a PUT moves it the way the server would.
-  const companion: { name: string; names: string[]; level: 1 | 2 | 3; effectiveLevel: 1 | 2 | 3; groups: number; platforms: { telegram: number; whatsapp: number }; renamePolicy: "organizers" | "everyone" } = {
-    name: "Lumi the very friendly travel companion", names: ["Lumi the very friendly travel companion", "לומי"], level: 3, effectiveLevel: 3, groups: 3, platforms: { telegram: 1, whatsapp: 2 }, renamePolicy: "organizers",
+  const companion: { name: string; names: string[]; level: 1 | 2 | 3; effectiveLevel: 1 | 2 | 3; groups: number; platforms: { telegram: number; whatsapp: number }; renamePolicy: "organizers" | "everyone"; status: CompanionStatusMock } = {
+    name: "Lumi the very friendly travel companion", names: ["Lumi the very friendly travel companion", "לומי"], level: 3, effectiveLevel: 3, groups: 3, platforms: { telegram: 1, whatsapp: 2 }, renamePolicy: "organizers", status,
   };
   await page.route("https://images.example.test/**", async (route) => {
     externalRequests.push({ url: route.request().url(), referer: route.request().headers().referer });
@@ -74,6 +111,9 @@ async function mockApi(page: Page, scope: "full" | "telegram" = "full", cover: C
     if (path === "/v1/me") return ok({ id: "user_1", displayName: "Dana", scope, ui: { dashboardV2: true } });
     if (path === "/v1/trips") return ok({ trips: [live, planning, ended] });
     if (path === `/v1/trips/${live.id}`) return ok(live);
+    if (path === `/v1/trips/${live.id}/people`) return ok(people === "site" ? PEOPLE_SITE : PEOPLE_ACCOUNTS);
+    // x-telegram-identity-link: one person who linked themselves, with a long Telegram first name and handle (the 375 px layout at its worst).
+    if (path === `/v1/trips/${live.id}/telegram-identity-links` && method === "GET") return ok({ links: [{ id: "tpl_selflink1", username: "lee", name: "Lee", telegramFirstName: "Leopoldine-Maximiliane", telegramUsername: "leopoldine_maximiliane_the_traveller", linkedAt: "2026-12-06T10:00:00.000Z" }] });
     if (path === `/v1/trips/${live.id}/companion`) {
       if (method === "PUT") { const change = JSON.parse(route.request().postData() ?? "{}"); if (change.level) companion.level = companion.effectiveLevel = change.level; if (change.name) { companion.names = change.name.split(" / "); companion.name = companion.names[0]; } if (change.renamePolicy) companion.renamePolicy = change.renamePolicy; }
       return ok(companion);
@@ -171,12 +211,23 @@ test("the Companion panel at 375 px: the tile, the name field, the three levels 
   await mockApi(page);
   await page.goto(`/trips/${live.id}/setup`);
   const tile = page.getByRole("button", { name: /^Companion/ });
-  await expect(tile).toContainText("Joins in");
+  // P1: the tile says whether the companion is working, and its pill carries a WORD (the state is not the tint alone)
+  await expect(tile).toContainText("Online · answered 12 min ago");
+  await expect(tile.locator(".state-pill")).toHaveText("Online");
   await expectFits(page, "trip page with the Companion tile");
   await tile.click();
   const dialog = page.getByRole("dialog", { name: "Companion" });
   await expect(dialog).toBeVisible();
   await expect(dialog).toBeFocused();
+  // P1: the three rows, each with its mark as a word and a line; nothing wrong, so no what-to-do sentence
+  const statusRows = dialog.locator(".v2-companion-status-row");
+  await expect(statusRows).toHaveCount(3);
+  await expect(statusRows.nth(0)).toContainText("Awake: OK");
+  await expect(statusRows.nth(1)).toContainText("Telegram linked · WhatsApp: unknown");
+  await expect(statusRows.nth(2)).toContainText("Connected to the trip: OK");
+  await expect(dialog.locator(".v2-companion-status-todo")).toHaveCount(0);
+  await expect(dialog.getByText(/^As of /)).toBeVisible();
+  await expectFits(page, "Companion panel with the status rows");
   await expect(dialog.getByText("Coming later")).toBeVisible();
   await expect(dialog.getByRole("textbox", { name: "Name" })).toHaveValue("Lumi the very friendly travel companion / לומי");
   // S5a2: the count by app and the Telegram-only /proactive line wrap inside the panel
@@ -215,7 +266,65 @@ test("the Companion panel at 375 px: the tile, the name field, the three levels 
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
   await expect(tile).toBeFocused();
-  await expect(tile).toContainText("Waits to be called");
+  await expect(tile).toContainText("Online · answered 12 min ago");
+});
+
+test("the Companion status when something is wrong at 375 px: the tile and the panel say so in words, with what to do, and nothing overflows", async ({ page }) => {
+  await mockApi(page, "full", "photo", STATUS_TRIP);
+  await page.goto(`/trips/${live.id}/setup`);
+  const tile = page.getByRole("button", { name: /^Companion/ });
+  await expect(tile).toContainText("Can't read the trip site");
+  await expect(tile.locator(".state-pill")).toHaveText("Can't read trip");
+  await expectFits(page, "trip page with a Companion tile that needs attention");
+  await tile.click();
+  const dialog = page.getByRole("dialog", { name: "Companion" });
+  const wrong = dialog.locator(".v2-companion-status-row").nth(2);
+  await expect(wrong).toContainText("Connected to the trip: Needs attention");
+  await expect(wrong).toContainText("If it is still like this in an hour, let us know.");
+  await expect(dialog.locator(".v2-companion-status-row").nth(1)).toContainText("In your chats: Unknown");
+  await expectFits(page, "Companion panel with a status that needs attention");
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), "Companion panel scrolls sideways with a wrong status").toBe(true);
+});
+
+test("the People tile and panel at 375 px: the count line, a long name, every state in words, and nothing overflows", async ({ page }) => {
+  await mockApi(page);
+  await page.goto(`/trips/${live.id}/setup`);
+  const tile = page.getByRole("button", { name: /^People/ });
+  await expect(tile).toContainText("3 people · 1 on the site · 2 in the chats");
+  await expectFits(page, "trip page with the People tile");
+  await tile.click();
+  const dialog = page.getByRole("dialog", { name: "People" });
+  const rows = dialog.getByRole("list", { name: "Travellers" }).locator(".v2-people-row");
+  await expect(rows.first()).toContainText(longName);
+  await expect(rows.first()).toContainText("Telegram: In the group");
+  await expect(rows.nth(1)).toContainText("Invited, not opened yet");
+  await expect(rows.nth(1)).toContainText("Telegram: Couldn't check");
+  await expect(rows.nth(1)).toContainText("WhatsApp: Connected privately");
+  await expect(rows.nth(2)).toContainText("Hasn't logged in yet");
+  await expect(dialog).toContainText("Also organizing, not counted: Sami");
+  await expectFits(page, "People panel");
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), "People panel scrolls sideways").toBe(true);
+  // x-telegram-identity-link: "Linked by themselves · Release" on the one person who did, and its question, at 375 px.
+  await expect(rows.nth(1)).toContainText("Linked by themselves (Leopoldine-Maximiliane @leopoldine_maximiliane_the_traveller)");
+  await expect(rows.nth(0)).not.toContainText("Linked by themselves");
+  await rows.nth(1).getByRole("button", { name: "Release" }).click();
+  await expect(rows.nth(1)).toContainText("will not be asked again on this trip");
+  await expectFits(page, "People panel with the Release question");
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth), "People panel scrolls sideways with the Release question").toBe(true);
+});
+
+test("the People tile at 375 px on a trip site that cannot list its travellers yet: 'people with a login', never the headcount, no error text", async ({ page }) => {
+  await mockApi(page, "full", "photo", STATUS_ONLINE, "old-site");
+  await page.goto(`/trips/${live.id}/setup`);
+  const tile = page.getByRole("button", { name: /^People/ });
+  await expect(tile).toContainText("2 people with a login");
+  await expect(tile).not.toContainText("in the chats");
+  await expectFits(page, "trip page with the account-based People tile");
+  await tile.click();
+  const dialog = page.getByRole("dialog", { name: "People" });
+  await expect(dialog).toContainText("not the headcount");
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+  await expectFits(page, "account-based People panel");
 });
 
 test("a Telegram-scoped session at 375 px: one banner, Locked tiles, and still nothing overflows", async ({ page }) => {

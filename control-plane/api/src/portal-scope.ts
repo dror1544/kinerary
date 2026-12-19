@@ -143,6 +143,22 @@ export const PORTAL_SCOPE_POLICY: Readonly<Record<string, RouteScope>> = Object.
   "GET /v1/trips/:id/companion": "trip",
   // Changing it changes how a live companion answers a whole family group, and only the owner may: a password or Google sign-in only.
   "PUT /v1/trips/:id/companion": "account",
+  // The People tile (x-dashboard-people-and-status P3): who is on the trip and who is in which chat. It joins people to chat identities, so a
+  // Telegram-minted session (a forwardee's phone) may not read it: a password or Google sign-in only (spec Q2, recommended "no").
+  "GET /v1/trips/:id/people": "account",
+  // A group member's own Telegram links on the trip, and Release (x-telegram-identity-link AC-16/17): the first reads other people's chat
+  // identities and the second ends one, so a Telegram-minted session (a forwardee's phone) may do neither: a password or Google sign-in only.
+  "GET /v1/trips/:id/telegram-identity-links": "account",
+  "DELETE /v1/trips/:id/telegram-identity-links/:linkId": "account",
+  // The same for a WhatsApp sender (x-whatsapp-identity-link AC-16): the organizer's "who is who" list, Confirm, Confirm all, "Not a
+  // member", the links this feature made and Release. They read and write other people's chat identities: a password or Google sign-in only.
+  "GET /v1/trips/:id/whatsapp-people": "account",
+  "POST /v1/trips/:id/whatsapp-people/confirm-many": "account",
+  "POST /v1/trips/:id/whatsapp-people/:rowId/confirm": "account",
+  "POST /v1/trips/:id/whatsapp-people/:rowId/ignore": "account",
+  "POST /v1/trips/:id/whatsapp-people/:rowId/unignore": "account",
+  "GET /v1/trips/:id/whatsapp-identity-links": "account",
+  "DELETE /v1/trips/:id/whatsapp-identity-links/:linkId": "account",
   "GET /v1/trips/:id/interview-link": "trip",
   // These three MINT a way into the account: an interview link or a Telegram link redeemed by
   // another Telegram account becomes a link of its own, one that outlives the Unlink of the
@@ -176,6 +192,8 @@ export const PORTAL_SCOPE_POLICY: Readonly<Record<string, RouteScope>> = Object.
   "DELETE /v1/trips/:id/site-invites/:inviteId": "account",
   "DELETE /v1/trips/:id/members/:membershipId": "account",
   "POST /v1/trips/:id/launch": "trip",
+  // The trip's own web chat on or off: one trip switch, written by the trip's organizer; takes nothing away from anyone else.
+  "PUT /v1/trips/:id/web-chat": "trip",
 });
 
 /** Boot-time guard: a portal route with no row above is a bug that would otherwise fail only for scoped sessions. */

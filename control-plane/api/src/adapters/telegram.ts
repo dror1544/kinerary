@@ -43,6 +43,8 @@ export interface ChatMemberInfo {
   /** Telegram's: creator, administrator, member, restricted, left, kicked. `unavailable` is ours: Telegram refused the question (see getChatMember). */
   status: string;
   can_change_info?: boolean;
+  /** Telegram's, on a `restricted` member only: whether they are still in the chat (a restricted member can have left). */
+  is_member?: boolean;
   /** Telegram's description, when `status` is `unavailable`. */
   description?: string;
 }
@@ -231,11 +233,12 @@ export class TelegramNotificationAdapter implements NotificationAdapter, GroupPh
    */
   async getChatMember(chatId: string, userId: number): Promise<ChatMemberInfo> {
     try {
-      const result = await this.call("getChatMember", { chat_id: chatId, user_id: userId }) as { status?: unknown; can_change_info?: unknown } | null;
+      const result = await this.call("getChatMember", { chat_id: chatId, user_id: userId }) as { status?: unknown; can_change_info?: unknown; is_member?: unknown } | null;
       const status = typeof result?.status === "string" ? result.status : "unavailable";
       return {
         status,
         ...(typeof result?.can_change_info === "boolean" ? { can_change_info: result.can_change_info } : {}),
+        ...(typeof result?.is_member === "boolean" ? { is_member: result.is_member } : {}),
       };
     } catch (error) {
       if (error instanceof TelegramApiError && (error.httpStatus === 400 || error.httpStatus === 403)) {

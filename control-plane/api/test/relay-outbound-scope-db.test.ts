@@ -211,6 +211,50 @@ describe("outbound scope against the real route lookup", { skip }, () => {
     assert.deepEqual(await ask(JAPAN, send(GROUP)), refused, "and the other trip's gateway is refused in Colmar's group");
   });
 
+  test("`trip-group` is the CALLING gateway's own group: Colmar's goes to Colmar's chat, Japan's to Japan's, and a trip with no room is refused", async () => {
+    telegram.calls.length = 0;
+    assert.equal((await ask(COLMAR, send("trip-group"))).success, true);
+    assert.deepEqual(telegram.calls, [`send:${GROUP}`]);
+    telegram.calls.length = 0;
+    assert.equal((await ask(JAPAN, send("trip-group"))).success, true);
+    assert.deepEqual(telegram.calls, [`send:${JAPAN_GROUP}`], "never another trip's chat");
+    telegram.calls.length = 0;
+    assert.deepEqual(await ask(COLMAR, send("trip-room")), refused, "no web room is bound to the trip");
+    assert.deepEqual(telegram.calls, []);
+  });
+
+  test("a profile shared by two trips, or a retired trip's old binding, never resolves the word (review F2)", async () => {
+    const sharedA = id("trip"), sharedB = id("trip"), retired = id("trip");
+    await pool.query("INSERT INTO control_plane.trips(id, slug, lifecycle_state) VALUES ($1, $2, 'draft'), ($3, $4, 'draft'), ($5, $6, 'draft')",
+      [sharedA, "shared-a-" + sharedA.slice(-8), sharedB, "shared-b-" + sharedB.slice(-8), retired, "retired-old-" + retired.slice(-8)]);
+    const bind = (chat: string, trip: string, profile: string) => pool.query(
+      "INSERT INTO control_plane.telegram_chat_bindings(id, chat_id, trip_id, hermes_profile) VALUES ($1, $2, $3, $4)", [id("tcb"), chat, trip, profile]);
+    await bind("-100710", sharedA, "sharedprof"); await bind("7110", sharedB, "sharedprof");
+    await bind("-100720", retired, "retiredprof");
+    telegram.calls.length = 0;
+    assert.deepEqual(await ask("sharedprof", send("trip-group")), refused);
+    assert.deepEqual(await ask("retiredprof", send("trip-group")), refused);
+    assert.deepEqual(telegram.calls, []);
+  });
+
+  test("a reminder aimed at a private chat Colmar once owned goes to Colmar's group; a private chat it never owned stays refused", async () => {
+    const past = "7002", neverMine = "7003";
+    await pool.query("INSERT INTO control_plane.telegram_chat_bindings(id, chat_id, trip_id, hermes_profile, closed_at, closed_reason) VALUES ($1, $2, $3, $4, now(), 'organizer_switch')", [id("tcb"), past, colmarTrip, COLMAR]);
+    await pool.query("INSERT INTO control_plane.telegram_chat_bindings(id, chat_id, trip_id, hermes_profile) VALUES ($1, $2, $3, $4), ($5, $6, $7, $8)",
+      [id("tcb"), past, japanTrip, JAPAN, id("tcb"), neverMine, japanTrip, JAPAN]);
+    telegram.calls.length = 0;
+    assert.equal((await ask(COLMAR, send(past))).success, true);
+    assert.deepEqual(telegram.calls, [`send:${GROUP}`], "the reminder went to the trip's own group, not to the private chat");
+    telegram.calls.length = 0;
+    assert.deepEqual(await ask(COLMAR, send(neverMine)), refused);
+    assert.deepEqual(await ask(COLMAR, { op: "edit", chat_id: past, message_id: "9", content: "x" }), refused, "only a send is rerouted");
+    assert.deepEqual(telegram.calls, []);
+    // A person who unlinked the chat said no: the same chat, closed for another reason, is not rerouted.
+    await pool.query("UPDATE control_plane.telegram_chat_bindings SET closed_reason = 'telegram_unlinked' WHERE chat_id = $1 AND hermes_profile = $2", [past, COLMAR]);
+    assert.deepEqual(await ask(COLMAR, send(past)), refused);
+    assert.deepEqual(telegram.calls, []);
+  });
+
   test("a binding closed after it was open refuses the next action; no cache", async () => {
     const chat = "-100777001";
     await pool.query(

@@ -23,6 +23,35 @@ def deploy_class(command: str) -> str:
                           text=True).stdout.strip()
 
 
+def confirmed(command: str) -> str:
+    return subprocess.run([sys.executable, str(SCRIPT), "--confirmed"], input=command, capture_output=True,
+                          text=True).stdout.strip()
+
+
+class TheOwnersAnswerMarker(unittest.TestCase):
+    """`# owner-confirmed: <his words>` counts only as a trailing shell comment on the last
+    line. PR #835's own assessment (F3b): matched anywhere, a commit MESSAGE that mentioned
+    the marker unlocked what the marker is for."""
+
+    def test_a_trailing_comment_is_the_marker(self):
+        for command in ("git push origin main  # owner-confirmed: yes, go ahead",
+                        "git push --force origin fix/a # owner-confirmed: yes it's fine, don't wait",
+                        "cd x && docker compose down\t#owner-confirmed: ok",
+                        "git commit -m 'unlock' # owner-confirmed: \"do it\""):
+            self.assertEqual(confirmed(command), "yes", command)
+
+    def test_the_phrase_anywhere_else_is_not(self):
+        for command in ('git commit -m "docs: explain the # owner-confirmed: marker"',
+                        "git commit -m 'note about # owner-confirmed: markers'",
+                        "git commit -F - <<'EOF'\nexplain # owner-confirmed: yes\nEOF",
+                        "echo # owner-confirmed: yes\ngit push origin main",
+                        "git push origin main  # owner-confirmed:",
+                        "git push origin main  # owner-confirmed:   ",
+                        "git push origin main#owner-confirmed: yes",
+                        "git push origin main  # not owner-confirmed: yes"):
+            self.assertEqual(confirmed(command), "no", command)
+
+
 class Classify(unittest.TestCase):
     def test_commits(self):
         self.assertEqual(classify("git commit -m 'x'"), "commit")
@@ -114,6 +143,31 @@ class Classify(unittest.TestCase):
             "git am patches.mbox",
         ):
             self.assertEqual(classify(command), "merge", command)
+
+    def test_a_merge_through_the_rest_api_is_a_merge(self):
+        # 2026-12-06: a cloud session has no `gh pr merge`, only `gh api`, and every one
+        # of these classified as `none`: the merge prompt could be walked around.
+        for command in (
+            "gh api -X PUT repos/o/r/pulls/5/merge",
+            "gh api --method PUT \"repos/o/r/pulls/5/merge\" -f merge_method=squash",
+            "gh api repos/o/r/pulls/5/merge -XPUT",
+            "cd x && gh api -X put /repos/o/r/pulls/5/merge",
+            "gh api repos/o/r/pulls/5/ccr/auto_merge -X PUT -f merge_method=squash",
+            "gh api -X POST repos/o/r/merges -f base=main -f head=feat/x",
+            "gh api /repos/o/r/merges -f base=main -f head=feat/x",
+        ):
+            self.assertEqual(classify(command), "merge", command)
+            self.assertEqual(deploy_class("scripts/preflight-deploy.sh --deploy && " + command), "asks", command)
+
+    def test_reading_through_the_rest_api_does_not_prompt(self):
+        for command in (
+            "gh api repos/o/r/pulls/5/merge",          # GET: "is it merged?"
+            "gh api repos/o/r/pulls/5",
+            "gh api repos/o/r/pulls/5/files",
+            "gh api repos/o/r/commits/abc/check-runs",
+            "cat > notes.md <<'EOF'\ngh api -X PUT repos/o/r/pulls/5/merge\nEOF",
+        ):
+            self.assertEqual(classify(command), "none", command)
 
     def test_read_only_merge_relatives_and_undo_do_not_prompt(self):
         for command in (

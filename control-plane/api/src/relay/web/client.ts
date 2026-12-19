@@ -6,14 +6,17 @@
  *
  *   GET   <runtimeOrigin>/internal/t/<trip>/chat/pending?after&wait   the long-poll (up to 25 s)
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/ack                  {seq, read_attachments?}
- *   POST  <runtimeOrigin>/internal/t/<trip>/chat/state                {seq, relay_state}
+ *   POST  <runtimeOrigin>/internal/t/<trip>/chat/state                {seq, relay_state}  expired | answered | unanswered, and `delivered` for a
+ *                                                                      forwarded switch-off row only (local -> delivered, D11)
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/messages             {text, request_id, reply_to_seq?}
+ *   POST  <runtimeOrigin>/internal/t/<trip>/chat/images               {request_id, png_base64, reply_to_seq?, map?}  a companion picture, and the places behind it (#879)
  *   PATCH <runtimeOrigin>/internal/t/<trip>/chat/messages/<seq>       {text}
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/typing               {seconds}
+ *   POST  <runtimeOrigin>/internal/t/<trip>/chat/status               {key: "checking", seconds} | {key: null}  the room's status line
  *   GET   <runtimeOrigin>/internal/t/<trip>/chat/media/<id>           one attachment's bytes (S7), binary, at most 25 MB
  *
  * The routes are the site's (`server/trip-chat.js`, `registerInternalRoutes`) behind the gateway's `tripChatRoute`; this file
- * does not change them. Every answer is CLASSIFIED, never thrown:
+ * does not change them (the gateway passes `relay_state` through unchecked: it allow-lists the fields, not the values). Every answer is CLASSIFIED, never thrown:
  *
  *   ok           2xx with a JSON object
  *   feature_off  409 `feature_off`: the site says the switch is off for this trip
@@ -25,6 +28,7 @@
  * messages" would advance a cursor past rows nobody saw.
  */
 import { structuredLog } from "../../redaction.js";
+import type { MapPlace } from "../../map-snapshot.js";
 
 /** The request ids the site accepts (`NONCE_PATTERN` in server/trip-chat.js). */
 export const REQUEST_ID = /^[A-Za-z0-9_.:-]{1,64}$/;
@@ -43,6 +47,8 @@ export type WebMedia =
 
 /** The ids the site gives a file (`ATTACHMENT_ID` in server/trip-chat.js). */
 export const ATTACHMENT_ID = /^[0-9a-f]{32}$/;
+/** The most a companion picture may be (`COMPANION_IMAGE_MAX_BYTES` in server/trip-chat.js). */
+export const COMPANION_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 /** The site's upload cap, and so the most a media answer can be. */
 export const MEDIA_MAX_BYTES = 25 * 1024 * 1024;
 
@@ -51,10 +57,17 @@ export interface WebRoomClient {
   /** `readAttachments`: the ids of the files this relay took in for the row; sent only when there are some (a site from before S7 refuses an unknown field). */
   ack(tripId: string, seq: number, readAttachments?: readonly string[]): Promise<WebCall>;
   media(tripId: string, id: string, maxBytes: number): Promise<WebMedia>;
-  state(tripId: string, seq: number, relayState: "expired" | "answered" | "unanswered"): Promise<WebCall>;
+  state(tripId: string, seq: number, relayState: "expired" | "answered" | "unanswered" | "delivered"): Promise<WebCall>;
   send(tripId: string, message: { text: string; requestId: string; replyToSeq?: number }): Promise<WebCall>;
+  /** A picture the companion made (the map snapshot), as its own companion row. Optional: a test fake from before it may leave it out. */
+  image?(tripId: string, picture: { png: Buffer; requestId: string; replyToSeq?: number; map?: { places: readonly MapPlace[] } }): Promise<WebCall>;
   edit(tripId: string, seq: number, text: string): Promise<WebCall>;
   typing(tripId: string, seconds: number): Promise<WebCall>;
+  /**
+   * The room's status line ("the companion is checking"): `key` null clears it. Optional: a test fake from before it may leave it out,
+   * and a site from before it answers `absent`, which the relay treats as "no status line here", never as a failed turn.
+   */
+  status?(tripId: string, key: "checking" | null, seconds?: number): Promise<WebCall>;
 }
 
 /** The gateway holds a long-poll for the wait plus its own grace (10 s); this outlives both, so the gateway's answer is what ends it. */
@@ -220,7 +233,7 @@ export class HttpWebRoomClient implements WebRoomClient {
     }
   }
 
-  state(tripId: string, seq: number, relayState: "expired" | "answered" | "unanswered"): Promise<WebCall> {
+  state(tripId: string, seq: number, relayState: "expired" | "answered" | "unanswered" | "delivered"): Promise<WebCall> {
     return this.call(tripId, "state", { method: "POST", body: { seq, relay_state: relayState }, timeoutMs: SMALL_TIMEOUT_MS, answerMax: SMALL_ANSWER_MAX_BYTES });
   }
 
@@ -237,11 +250,29 @@ export class HttpWebRoomClient implements WebRoomClient {
     });
   }
 
+  image(tripId: string, picture: { png: Buffer; requestId: string; replyToSeq?: number; map?: { places: readonly MapPlace[] } }): Promise<WebCall> {
+    if (!REQUEST_ID.test(picture.requestId) || picture.png.length > COMPANION_IMAGE_MAX_BYTES) {
+      this.log(structuredLog("error", "relay.web_chat_bad_image", {}));
+      return Promise.resolve({ kind: "refused", status: 400, error: "invalid_request", body: {} });
+    }
+    return this.call(tripId, "images", {
+      method: "POST",
+      body: { request_id: picture.requestId, png_base64: picture.png.toString("base64"), ...(picture.replyToSeq ? { reply_to_seq: picture.replyToSeq } : {}), ...(picture.map ? { map: picture.map } : {}) },
+      timeoutMs: SEND_TIMEOUT_MS,
+      answerMax: SMALL_ANSWER_MAX_BYTES,
+    });
+  }
+
   edit(tripId: string, seq: number, text: string): Promise<WebCall> {
     return this.call(tripId, `messages/${Math.trunc(seq)}`, { method: "PATCH", body: { text }, timeoutMs: SEND_TIMEOUT_MS, answerMax: SMALL_ANSWER_MAX_BYTES });
   }
 
   typing(tripId: string, seconds: number): Promise<WebCall> {
     return this.call(tripId, "typing", { method: "POST", body: { seconds: Math.max(0, Math.min(10, Math.trunc(seconds))) }, timeoutMs: SMALL_TIMEOUT_MS, answerMax: SMALL_ANSWER_MAX_BYTES });
+  }
+
+  status(tripId: string, key: "checking" | null, seconds?: number): Promise<WebCall> {
+    const body = key === null ? { key: null } : { key, seconds: Math.max(1, Math.min(180, Math.trunc(seconds ?? 60))) };
+    return this.call(tripId, "status", { method: "POST", body, timeoutMs: SMALL_TIMEOUT_MS, answerMax: SMALL_ANSWER_MAX_BYTES });
   }
 }

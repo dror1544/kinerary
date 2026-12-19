@@ -204,8 +204,10 @@ import type { MediaDeps } from "./normalize.js";
 import type { RelayActivity } from "./activity.js";
 import { PendingAttachments } from "./pending-attachments.js";
 import { GroupContext } from "./group-context.js";
+import type { GroupExchanges } from "./group-exchange.js";
 import { photoText } from "./photo-copy.js";
 import type { TripMoments } from "./trip-moments.js";
+import type { TelegramIdentityLink } from "./telegram-identity.js";
 import {
   askText, askTextKnownConfirmed, DEFAULT_LANGUAGE, optionLabel, readableDate, recapLabel, UI_STRINGS, uiString, writtenLanguage,
   type Language,
@@ -222,11 +224,14 @@ import { toWireEvent, type TelegramUpdate } from "./normalize.js";
 import { isOurOpenTripMessage, type OpenTripMessage } from "./open-trip.js";
 import { agentTextIsInLanguage } from "./internal-leak.js";
 import type { WireMessageEvent } from "./protocol.js";
+import { interviewSessionIdentity } from "../interview-usage.js";
 import { isPermanentRefusal, type SendResult, type TelegramClient } from "./telegram-api.js";
 
 /** Just the part of RelayConnector this needs, so tests need no socket. */
 export interface InboundSink {
   pushInbound(event: WireMessageEvent, turn?: { explicit?: boolean }): boolean;
+  /** The connector's memory of what was asked of the companion in a group and what it answered (group-exchange.ts). A test double leaves it off: nothing is carried. */
+  readonly groupExchanges?: GroupExchanges;
   /**
    * Whether a turn for this trip would reach a running companion.
    *
@@ -278,6 +283,13 @@ export interface TripBotPollerDeps {
    * gateway client and the key; the poller hands it to dispatch, runs its burst timer and answers a Save tap.
    */
   moments?: TripMoments;
+  /**
+   * A Telegram group member says who they are on the trip (telegram-identity.ts, docs/specs/sprint-9/x-telegram-identity-link.md).
+   * Absent - the default - the relay does none of it. Asked FIRST on every update: it consumes only what is its own (an `idl:` tap,
+   * `/start ident_<token>`, a typed name from a person with an open question) and, for a group message, starts its trigger on its own
+   * promise and returns false, so the update is dispatched exactly as before. Per-trip switch `telegram_identity_link`, off by default.
+   */
+  identityLink?: TelegramIdentityLink;
   /**
    * The bounded-call runner behind the interpret path
    * (docs/interview-without-an-agent.md). Absent, `interpret_path` sessions
@@ -684,6 +696,8 @@ export async function applyDecision(
           outstanding: [question.id],
           language: session.view.language,
           onScreen: question.id,
+          tripId: session.view.tripId,
+          ...(await interviewSessionIdentity(deps.db, session.view.sessionId)),
         });
         if (!reviewed.ok) {
           await deps.telegram.sendMessage({
@@ -3744,6 +3758,10 @@ async function runInterpretPath(
       language,
       onScreen,
       messageIds,
+      // For the owner's cost ledger only: which trip this reading is for.
+      ...(session.ok ? { tripId: session.view.tripId } : {}),
+      // The interview session names its own person (intake_sessions.user_id); a failed lookup leaves the call unattributed.
+      ...(await interviewSessionIdentity(deps.db, burst.sessionId)),
       heldLists: held,
       // A change waits for their yes or no: the reader is told what it would do, so "no, it stays 17 May" - which
       // restates the HELD value and so changes nothing against it - comes back as the operation that cancels it (#666).
@@ -4682,6 +4700,8 @@ export async function foldItineraryFromDocument(
       })),
       travelers,
       documentText,
+      // For the owner's cost ledger only: the trip and the person this interview session names (null when the lookup fails).
+      attribution: await interviewSessionIdentity(deps.db, burst.sessionId),
     // The relay's own runner, so a super admin's override for the day-by-day
     // task applies here too. Left to its default this would build a runner
     // from the environment and silently ignore the override.
@@ -5140,6 +5160,7 @@ async function settleBoundary(
     language: view.language,
     captured: args.captured,
     pendingConfirmation: screen.pendingConfirmation,
+    tripId: view.tripId,
   });
   if (!read.ok) {
     log(structuredLog("warn", "interview.boundary_read_failed", {
@@ -6073,11 +6094,15 @@ export function startTripBotPoller(
   async function handleUpdate(update: TelegramUpdate, defer: boolean): Promise<void> {
     const endActivity = deps.activity?.begin();
     try {
+      // The identity link first: its own taps, start links and typed names end here; a group message only starts its trigger.
+      if (deps.identityLink && (await deps.identityLink.handle(update))) return;
       const options = {
         interviewerProfile: deps.interviewerProfile,
         media: deps.media,
         pendingAttachments,
         groupContext,
+        // The connector's own store, so the answers it records are the ones this gate reads.
+        ...(deps.connector.groupExchanges ? { groupExchanges: deps.connector.groupExchanges } : {}),
         ...(deps.moments ? { moments: deps.moments } : {}),
         ...(deps.superAdminSubjectDigest ? { superAdminSubjectDigest: deps.superAdminSubjectDigest } : {}),
         ...(deps.opsChatId ? { opsChatId: deps.opsChatId } : {}),

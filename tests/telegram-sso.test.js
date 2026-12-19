@@ -12,7 +12,9 @@ import { mkdtempSync, rmSync, cpSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
+import { createRequire } from 'module';
 
+const Database = createRequire(new URL('../server/package.json', import.meta.url))('better-sqlite3');
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = join(HERE, 'fixtures');
 const SERVER_JS = join(HERE, '..', 'server', 'server.js');
@@ -125,6 +127,12 @@ describe('Telegram Login SSO', () => {
     rmSync(tripDir, { recursive: true, force: true });
   });
 
+  // The site's own database, opened beside the running server, to read what a login recorded.
+  function lastLoginOf(username) {
+    const db = new Database(join(dataDir, 'trip.db'), { readonly: true });
+    try { return db.prepare('SELECT last_login_at AS at FROM users WHERE username = ?').get(username)?.at ?? null; } finally { db.close(); }
+  }
+
   async function telegramLogin(payload) {
     return fetch(`http://localhost:${PORT}/api/auth/telegram-login`, {
       method: 'POST',
@@ -165,6 +173,7 @@ describe('Telegram Login SSO', () => {
     membership = { status: 'left' };
     const res = await telegramLogin(signedPayload());
     assert.equal(res.status, 403);
+    assert.equal(lastLoginOf('alice'), null, 'a refused Telegram login records no time');
   });
 
   test('accepts a signed active member and returns the existing JWT-compatible session', async () => {
@@ -174,6 +183,8 @@ describe('Telegram Login SSO', () => {
     const { token, user } = await res.json();
     assert.equal(user.username, 'alice');
     assert.ok(typeof token === 'string' && token.length > 20);
+    assert.ok(!('last_login_at' in user), 'the time of the last login is recorded for the organizer dashboard, never served to the person');
+    assert.match(lastLoginOf('alice'), /^\d{4}-\d{2}-\d{2}T/, 'an accepted Telegram login records the time (x-dashboard-people-and-status P2)');
 
     const configRes = await fetch(`http://localhost:${PORT}/api/config`, {
       headers: { Authorization: `Bearer ${token}` },

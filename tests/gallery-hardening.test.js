@@ -131,10 +131,18 @@ describe('the gallery, share links, uploads and trivia', () => {
       assert.match(sharePath(photoA), new RegExp(`^/photo/${photoA.id}\\?s=[0-9a-f]{64}$`));
       assert.match(photoA.shareUrl, new RegExp(`^/photo/${photoA.id}\\?s=[0-9a-f]{64}$`));
     });
-    test('with the signature: 200, and the page mints a signed image link', async () => {
+    test('with the signature: 200, and the page names its own picture route, signed like the page (never the album\'s member-grade file link)', async () => {
       const res = await get(sharePath(photoA));
       assert.equal(res.status, 200);
-      assert.match(await res.text(), /\/api\/photos\/file\/[^"?]+\?exp=\d+&amp;sig=[0-9a-f]{64}/);
+      const page = await res.text();
+      assert.match(page, new RegExp(`/photo/${photoA.id}/image\\?s=[0-9a-f]{64}`));
+      assert.doesNotMatch(page, /\/api\/photos\/file\//);
+      const picture = await get(`/photo/${photoA.id}/image?s=${new URL(sharePath(photoA), BASE).searchParams.get('s')}`);
+      // Its uploader shares photo places (the default), so the public picture is served as stored, like it is to members (owner's
+      // decision 2026-12-06). A private member's unreadable picture is withheld: tests/photo-location-serving.test.js.
+      assert.equal(picture.status, 200, 'a sharer\'s picture is served to the public as stored');
+      assert.equal((await get(`/photo/${photoA.id}/image?s=${'0'.repeat(64)}`)).status, 404);
+      assert.equal((await get(`/photo/${photoA.id}/image`)).status, 404);
     });
     test('no signature, empty, wrong, or another photo\'s signature: 404', async () => {
       const sigB = new URL(sharePath(photoB), BASE).searchParams.get('s');

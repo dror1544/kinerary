@@ -19,10 +19,12 @@ const { createControlPlaneAuth } = require('./control-plane-auth');
 const { NEED_TYPES, NEED_SEVERITIES, VISIBILITIES, normalizeSeverity, normalizeVisibility } = require('../shared/needs-schema');
 const { AGENT_TONES, AGENT_GENDERS, PROACTIVE_KEYS, normalizeInstructionVisibility, normalizeTone, normalizeGender, normalizeOrganizers } = require('../shared/agent-schema');
 const { repairDayStamp, stampRest } = require('../shared/day-stamp');
-const { projectConfig, publicConfig, publicPart, featureEntries, makeFeatureOn } = require('../shared/config-visibility');
+const { projectConfig, publicConfig, publicPart, featureEntries, makeFeatureOn, applyFeatureOverlay } = require('../shared/config-visibility');
+const { createFeaturePush } = require('./feature-push');
 const { publicUser } = require('./public-user');
 const textRules = require('./text-rules');
-const { readPhotoMeta, createPlaceLookup, stripJpegLocation } = require('./photo-meta');
+const { readPhotoMeta, createPlaceLookup } = require('./photo-meta');
+const { createPhotoGate, sniffImage, mimeOf } = require('./photo-strip');
 const { rateLimitKey } = require('./client-address');
 const { createFileTokens, createShareTokens } = require('./file-token');
 
@@ -191,10 +193,19 @@ try {
 // raw block is read; every server-side gate asks `featureOn('<name>')`, which is on
 // only for a name the registry (shared/feature-switches.js) holds whose value in the
 // file is the literal `true`. Never read the raw block anywhere else — that
-// would skip the registry check. The site reads the file once at boot, so a change
-// reaches a running site at the next rollout.
+// would skip the registry check. The site reads the file once at boot. A running site is
+// told a change by the control plane instead (docs/specs/sprint-9/567-feature-switches.md S3,
+// server/feature-push.js): the last value it was PUSHED is kept in this site's own SQLite and
+// wins over the file, for `featureOn` and for the `features` node GET /api/config serves. A
+// trip with no pushed value (never pushed, or a standalone site with no control-plane
+// identity) is answered by the file alone, as before.
+const featurePush = createFeaturePush({ log: console });
 const FEATURES_IN_FILE = TRIP_CONFIG.features;
-const featureOn = makeFeatureOn(FEATURES_IN_FILE, console);
+const featureOn = makeFeatureOn(FEATURES_IN_FILE, console, undefined, featurePush.read);
+// What is served as `features` is the file's block with the pushed values laid over it, BEFORE the
+// allow-list (sanitizeConfig stays an allow-list; the node's closed set and memberVisible rule decide
+// what a member is told). Applied in the two places that serve the effective config.
+const withPushedFeatures = (cfg) => applyFeatureOverlay(cfg, featurePush.snapshot());
 // #699 S2: with the switch `photo_library` on, this trip's photos reach the owner's photo library through the control plane (the
 // poller holds the credential; server/photo-library.js is the site's half) and the site's own IMMICH_* path does NOT run for it:
 // one upload, never two. With it off nothing below changes. Every call to Immich in this file is behind `!photoLibraryOn()`.
@@ -477,11 +488,16 @@ const SEED_USERS = (TRIP_CONFIG.participants || []).filter((p) => {
 }).map(p => ({
   username: p.username, name: p.name, name_en: p.name_en,
   telegram_id: p.telegram_id ? String(p.telegram_id) : null,
+  // A Telegram id the person CLAIMED from the group (x-telegram-identity-link): attribution only, never a login key (D9).
+  telegram_claim_id: p.telegram_claim_id ? String(p.telegram_claim_id) : null,
   age: p.age, family: p.family, color: p.color,
 }));
 
 // ── SCHEMA MIGRATIONS ─────────────────────────────────────────────────────────
 try { db.exec('ALTER TABLE photos ADD COLUMN immich_id TEXT'); } catch {}
+// The member a photo is FOR when the agent key saved it with `uploaded_for` while the album switch was off (the row is then the agent's):
+// whose choice about the place applies. NULL = the row's own username.
+try { db.exec('ALTER TABLE photos ADD COLUMN privacy_owner TEXT'); } catch {}
 // Where a photo came from: 'site' (the album's own upload), 'chat' (saved from the trip's group) or 'connector' (a member's Claude or
 // ChatGPT upload page). Nullable: a photo from before this column reads as 'site'.
 try { db.exec('ALTER TABLE photos ADD COLUMN source TEXT'); } catch (err) {
@@ -565,6 +581,11 @@ try { db.exec('ALTER TABLE users ADD COLUMN google_email TEXT'); } catch {}
 try { db.exec('ALTER TABLE users ADD COLUMN google_picture TEXT'); } catch {}
 try { db.exec('ALTER TABLE users ADD COLUMN telegram_id TEXT'); } catch {}
 try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_id ON users(telegram_id) WHERE telegram_id IS NOT NULL'); } catch {}
+// A Telegram id a group member CLAIMED themselves (x-telegram-identity-link). A different column from `telegram_id` on purpose: `telegram_id`
+// is a LOGIN key (POST /api/auth/telegram-login), and a self-made claim grants no sign-in (D9). This one is read only for photo attribution,
+// the roster's `telegramLinked` and the relay's list of who is a participant; telegram-login never looks at it.
+try { db.exec('ALTER TABLE users ADD COLUMN telegram_claim_id TEXT'); } catch {}
+try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_claim_id ON users(telegram_claim_id) WHERE telegram_claim_id IS NOT NULL'); } catch {}
 // #279: DELETE /api/agent/participants/:username revokes access (scrambles
 // the password, clears telegram_id) but never deletes the users row —
 // photos/bookings/ratings reference the username by text, so a hard delete
@@ -577,6 +598,11 @@ try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_id ON users(
 try { db.exec('ALTER TABLE users ADD COLUMN removed_at TEXT'); } catch {}
 // A person's choice about the place their photos carry: NULL or 1 shares it (the default), 0 keeps every photo of theirs without one.
 try { db.exec('ALTER TABLE users ADD COLUMN share_photo_location INTEGER'); } catch {}
+// When the person last signed in on this site (an ISO time), for the organizer dashboard's People list
+// (docs/specs/sprint-9/x-dashboard-people-and-status.md, P2). Additive: NULL until their next login after this release. Written by
+// controlPlaneAuth.recordLogin (a login) and recordSeen (any verified request), at most once an hour per person, and by the boot backfill
+// (server/last-seen-backfill.js) only where it is NULL; never served to a user (getUser and the login responses drop it).
+try { db.exec('ALTER TABLE users ADD COLUMN last_login_at TEXT'); } catch {}
 try { db.exec(`CREATE TABLE IF NOT EXISTS phase_plan_items (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   phase_id     TEXT NOT NULL,
@@ -713,6 +739,20 @@ for (const u of SEED_USERS) {
     console.error(`Skipped telegram_id sync for ${u.username}: ${e.message}`);
   }
 }
+// The claimed id is kept in the config the same way, so a restart does not undo a claim. It runs here for a database that already has
+// its users, AND again from initData() right after the first seed: on a fresh data directory the table is empty at this point, so this
+// run updates nothing and the claim would only appear at the second boot (boundary review 2026-12-06, F2). The seed INSERTs do not
+// name the column, so the seed is where the claim has to be loaded. A claim two participants both hold keeps the first and logs.
+function syncTelegramClaims() {
+  for (const u of SEED_USERS) {
+    try {
+      db.prepare('UPDATE users SET telegram_claim_id = ? WHERE username = ?').run(u.telegram_claim_id, u.username);
+    } catch (e) {
+      console.error(`Skipped telegram_claim_id sync for ${u.username}: ${e.message}`);
+    }
+  }
+}
+syncTelegramClaims();
 
 // Inserts one brand-new participant's row — used by POST /api/agent/participants
 // to add someone to an already-running trip without a restart. Deliberately
@@ -823,6 +863,7 @@ async function initData() {
       });
       tx();
     }
+    syncTelegramClaims(); // the rows only exist now (see the sync above)
     console.log('Users ready.');
   }
 
@@ -907,6 +948,10 @@ async function initData() {
 const dataReady = initData();
 dataReady.catch(console.error);
 const controlPlaneAuth = createControlPlaneAuth({ app, db, tripDir: TRIP_DIR, config: () => TRIP_CONFIG, ready: dataReady, jwtSecret: JWT_SECRET });
+// The control plane's pushed switch values (server/feature-push.js): loaded only for a site that HAS a control-plane identity, from
+// its own table, and told by one route behind the same exchange-key gate as every other /api/internal/control-plane/* route.
+featurePush.attach({ db, tripId: controlPlaneAuth.tripId() });
+featurePush.registerRoutes(app, { internal: controlPlaneAuth.internal });
 
 // ── HELPERS ───────────────────────────────────────────────────────────────────
 // The caller's OWN record, whole minus the password hash — /api/auth/me and
@@ -915,7 +960,7 @@ const controlPlaneAuth = createControlPlaneAuth({ app, db, tripDir: TRIP_DIR, co
 function getUser(username) {
   const u = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
   if (!u) return null;
-  const { password: _p, ...safe } = u;
+  const { password: _p, last_login_at: _l, telegram_claim_id: _tc, ...safe } = u;
   return safe;
 }
 
@@ -940,6 +985,9 @@ function authRequired(req, res, next) {
     // #523: a SECONDARY organizer (added by the main organizer with a trip link) is an organizer of THIS trip only. The mark
     // exists only on a verified managed session whose binding is on file for this trip; it is read, never taken from a request.
     if (controlPlaneAuth.isSecondaryOrganizerPayload(payload)) req.user.secondaryOrganizer = true;
+    // A verified session of a person is "seen" (x-dashboard-people-and-status.md, Amendment 2026-12-06). Not reached by the agent key
+    // (returned above) or by a token that failed verification; never throws; at most one indexed read per request inside the hour.
+    controlPlaneAuth.recordSeen(payload.username);
     next();
   } catch {
     return res.status(401).json({ error: 'invalid_token' });
@@ -1012,7 +1060,7 @@ app.get('/api/config', authRequired, (_req, res) => {
   // result exactly as it applies to the file (server/trip-structure.js).
   // A hotel the stop layer wrote is resolved to its map and Waze links first
   // (server/hotel-place.js); the allow-list then applies to the result as ever.
-  const safe = sanitizeConfig(hotelPlaces.hydrateConfig(effectiveConfig()));
+  const safe = sanitizeConfig(withPushedFeatures(hotelPlaces.hydrateConfig(effectiveConfig())));
   safe.trivia_available = TRIVIA_QUESTIONS.length > 0;
   // Every reload must see this deploy's config, not a stale copy some
   // intermediary (browser, Cloudflare, a reverse proxy in front of it)
@@ -1200,6 +1248,7 @@ function organizerOrAgentRequired(req, res, next) {
   if (who.agent) { req.user = AGENT_USER; return next(); }
   if (!who.main && !who.secondary) return res.status(403).json({ error: 'organizer_only' });
   req.user = { username: who.username, ...(who.secondary && !who.main ? { secondaryOrganizer: true } : {}) };
+  controlPlaneAuth.recordSeen(who.username); // a second verify path (it never goes through authRequired): the same rule, after admission
   next();
 }
 function mainOrganizerOrAgentRequired(req, res, next) {
@@ -1208,6 +1257,7 @@ function mainOrganizerOrAgentRequired(req, res, next) {
   if (who.agent) { req.user = AGENT_USER; return next(); }
   if (!who.main) return res.status(403).json({ error: 'organizer_only' });
   req.user = { username: who.username };
+  controlPlaneAuth.recordSeen(who.username);
   next();
 }
 
@@ -1428,6 +1478,31 @@ app.delete('/api/ui-settings/logo', organizerOrAgentRequired, tripLogoSwitchOn, 
 require('./group-photo').create({ db, effectiveLogo, featureOn })
   .registerRoutes(app, { organizerOrAgentRequired, internal: controlPlaneAuth.internal });
 
+// ── Where a photo was taken: ONE gate on every road that carries a photo's bytes to somebody (server/photo-strip.js) ───────────────
+// Whether a member lets their photos carry the place they were taken at (default yes; a guest has no choice to make: shared).
+const sharesPhotoLocation = (username) => {
+  const row = username ? db.prepare('SELECT share_photo_location AS v FROM users WHERE username = ?').get(username) : null;
+  return !row || row.v !== 0;
+};
+// Decided at the moment the bytes leave, from the owner's CURRENT choice: nothing on disk is ever rewritten, so a later choice reaches
+// old photos too, and no route depends on an album row, a switch, a size or a dedup. Every place the server reads a stored photo to send
+// it goes through `photoGate.decide` (tests/photo-location-serving.test.js fails when one does not).
+// The gate asks a STRICTER question than the metadata does: only a member who exists and has not turned places off shares them. A name with
+// no `users` row (the agent key's `hermes`, the WhatsApp guest `_guest`, a typo, a deleted account) is nobody who chose to share, so its
+// photos go to other members and to the public without their position. (The agent key itself is still served what it saved: it is the
+// owner of its own rows. Metadata keeps the older rule: a guest's photo is still named by its place.)
+const sharesPlaceExplicitly = (username) => {
+  const row = username ? db.prepare('SELECT share_photo_location AS v FROM users WHERE username = ?').get(username) : null;
+  return Boolean(row) && row.v !== 0;
+};
+const photoGate = createPhotoGate({ sharesLocation: sharesPlaceExplicitly });
+// Whose choice decides a stored album file, by its name: the member the photo is for, else the row's username; null when no row names it
+// (then it is treated as private).
+const ownerOfAlbumFile = (filename) => {
+  const row = db.prepare('SELECT username, privacy_owner FROM photos WHERE filename = ?').get(String(filename));
+  return row ? (row.privacy_owner || row.username) : null;
+};
+
 // ── The photo library per user (docs/specs/sprint-9/699-user-photo-library.md, S2) ─────────────────────────────────────
 // The site only keeps the queue and hands it to the control plane on request; it never holds a library credential. server/photo-library.js.
 const photoLibrary = require('./photo-library').create({
@@ -1440,6 +1515,9 @@ const photoLibrary = require('./photo-library').create({
   dayAt: (date) => journey.dayAt(date),
   authorName: (username) => (username === GUEST_USERNAME ? 'a guest' : (() => { const u = getUser(username); return u ? (u.name_en || u.name || null) : null; })()),
   secrets: [process.env.HERMES_API_KEY, JWT_SECRET, process.env.CONTROL_PLANE_EXCHANGE_KEY, IMMICH_KEY],
+  // The control plane puts the photo in the trip OWNER's library, which is another person's: a member who keeps places private is sent
+  // without them (a lossless cut; null = cannot be done, and the job ends `failed`). Anyone else's photo goes as stored.
+  photoBytes: ({ owner, bytes }) => (photoGate.decide({ owner, viewer: null, audience: 'trip' }) === 'original' ? bytes : photoGate.stripLossless(bytes)),
 });
 
 journey.registerRoutes(app, { authRequired, organizerOrAgentRequired, internal: controlPlaneAuth.internal, onMomentChanged: (photoIds) => photoLibrary.momentChanged(photoIds) });
@@ -1451,9 +1529,16 @@ require('./companion-conversation').registerCompanionConversation({ app, db, aut
 // The live group chat (members only; the agent key is refused inside). An organizer is whoever organizerSession() admits:
 // a configured main organizer, or a secondary one authRequired already marked from the same verified session payload.
 tripChat.registerRoutes(app, {
-  db, authRequired, featureOn, internal: controlPlaneAuth.internal,
+  db, authRequired, featureOn, internal: controlPlaneAuth.internal, recordSeen: controlPlaneAuth.recordSeen,
   attachmentsDir: path.join(DATA_DIR, 'chat-attachments'),
   onMessageFiles: (info) => savePhotosFromWebChat(info),
+  // A picture in the chat goes to a viewer through the photo gate: a member who keeps places private is seen without them by anyone else.
+  // A picture with no owner (the one the companion drew) is nobody's photo.
+  servedImage: async ({ row, viewer, read }) => {
+    if (!row.owner || photoGate.decide({ owner: row.owner, viewer, audience: 'member' }) === 'original') return null;
+    const clean = await photoGate.strip(read());
+    return clean ? { bytes: clean } : { withheld: true };
+  },
   isOrganizer: (req) => !req.user?.isAgent && (req.user?.secondaryOrganizer === true || normalizeOrganizers(TRIP_CONFIG.agent).includes(req.user?.username)),
 });
 require('./companion-control').registerCompanionControl({ app, authRequired, organizerOrAgentRequired, fetchImpl: fetch });
@@ -1469,7 +1554,7 @@ try { require('./trip-mcp').registerTripMcp({
   userExists: username => Boolean(getUser(username)) && (TRIP_CONFIG.participants || []).some(p => p.username === username),
   // Never the raw config: whatever the connector says about the trip is what
   // /api/config already says to a signed-in member — the trip as it is now.
-  getPublicConfig: () => sanitizeConfig(hotelPlaces.hydrateConfig(effectiveConfig())),
+  getPublicConfig: () => sanitizeConfig(withPushedFeatures(hotelPlaces.hydrateConfig(effectiveConfig()))),
   authRequired,
   listenPort: process.env.PORT || 3000,
   listenHost: process.env.HOST,
@@ -1592,7 +1677,8 @@ app.post('/api/agent/participants', mainOrganizerOrAgentRequired, async (req, re
     return res.status(409).json({ error: 'username_taken' });
   }
   const tgId = telegram_id ? String(telegram_id) : null;
-  if (tgId && db.prepare('SELECT 1 FROM users WHERE telegram_id = ?').get(tgId)) {
+  // An id held as ANOTHER traveller's self-made claim (x-telegram-identity-link) is held too: it must not also become a login id.
+  if (tgId && db.prepare('SELECT 1 FROM users WHERE telegram_id = ? OR telegram_claim_id = ?').get(tgId, tgId)) {
     return res.status(409).json({ error: 'telegram_id_taken' });
   }
 
@@ -1713,7 +1799,8 @@ app.patch('/api/agent/participants/:username/telegram', mainOrganizerOrAgentRequ
   if (agentActingOnOrganizer(req, uname)) {
     return res.status(403).json({ error: 'organizer_credential_not_agent_resettable' });
   }
-  const conflict = db.prepare('SELECT username FROM users WHERE telegram_id = ? AND username != ?').get(tgId, uname);
+  // As above: another traveller's claim counts. This traveller's OWN claim of the same id is no conflict (an organizer confirming it).
+  const conflict = db.prepare('SELECT username FROM users WHERE (telegram_id = ? OR telegram_claim_id = ?) AND username != ?').get(tgId, tgId, uname);
   if (conflict) return res.status(409).json({ error: 'telegram_id_taken' });
 
   participant.telegram_id = tgId;
@@ -1750,7 +1837,7 @@ app.delete('/api/agent/participants/:username', mainOrganizerOrAgentRequired, as
   // #279: removed_at is what makes this revocation survive a later
   // reset-password — see the ALTER TABLE comment above. Set unconditionally;
   // there is no un-remove route, so this never needs to be cleared back.
-  db.prepare("UPDATE users SET telegram_id = NULL, password = ?, removed_at = datetime('now') WHERE username = ?").run(randomPasswordHash, uname);
+  db.prepare("UPDATE users SET telegram_id = NULL, telegram_claim_id = NULL, password = ?, removed_at = datetime('now') WHERE username = ?").run(randomPasswordHash, uname);
 
   res.json({
     ok: true, username: uname,
@@ -1860,7 +1947,8 @@ app.post('/api/auth/login', async (req, res) => {
   if (!ok) return res.status(401).json({ error: 'wrong_credentials' });
 
   const token = jwt.sign({ username: user.username }, JWT_SECRET, { expiresIn: '30d' });
-  const { password: _p, ...safeUser } = user;
+  controlPlaneAuth.recordLogin(user.username);
+  const { password: _p, last_login_at: _l, telegram_claim_id: _tc, ...safeUser } = user;
   res.json({ token, user: safeUser });
 });
 
@@ -1875,7 +1963,8 @@ app.post('/api/auth/telegram-login', async (req, res) => {
   const user = db.prepare('SELECT * FROM users WHERE telegram_id = ?').get(String(req.body.id));
   if (!user) return res.status(403).json({ error: 'telegram_account_not_linked' });
   const token = jwt.sign({ username: user.username }, JWT_SECRET, { expiresIn: '30d' });
-  const { password: _p, telegram_id: _tid, ...safeUser } = user;
+  controlPlaneAuth.recordLogin(user.username);
+  const { password: _p, telegram_id: _tid, last_login_at: _l, telegram_claim_id: _tc, ...safeUser } = user;
   res.json({ token, user: safeUser });
 });
 
@@ -1930,22 +2019,15 @@ app.delete('/api/auth/avatar', authRequired, (req, res) => {
 });
 
 // Whether the photos this person uploads carry the place they were taken at (default yes). Turning it off also takes the place off the
-// photos they already have: the stored point and town name go, and a JPEG's own position is cut out of its file.
+// photos they already have: the stored point and town name go. The files are not rewritten: the position inside a stored file is cut out
+// whenever the file is SENT to anyone but its owner (photoGate), so this choice, and a later change of mind, reach every old photo at once.
 app.put('/api/auth/photo-location', authRequired, (req, res) => {
   if (req.user.isAgent) return res.status(403).json({ error: 'forbidden' });
   const share = req.body && req.body.share;
   if (typeof share !== 'boolean') return res.status(400).json({ error: 'invalid_share' });
   db.prepare('UPDATE users SET share_photo_location = ? WHERE username = ?').run(share ? 1 : 0, req.user.username);
   if (!share) {
-    for (const row of db.prepare('SELECT id, filename FROM photos WHERE username = ?').all(req.user.username)) {
-      try {
-        const file = path.join(UPLOADS_DIR, row.filename);
-        const original = fs.readFileSync(file);
-        const kept = stripJpegLocation(original);
-        if (kept.stripped && kept.bytes.length !== original.length) fs.writeFileSync(file, kept.bytes);
-      } catch { /* a file that is gone or unreadable is left */ }
-    }
-    db.prepare("UPDATE photos SET lat = NULL, lng = NULL, place = NULL, place_source = NULL, exif_checked_at = COALESCE(exif_checked_at, datetime('now')) WHERE username = ?").run(req.user.username);
+    db.prepare("UPDATE photos SET lat = NULL, lng = NULL, place = NULL, place_source = NULL, exif_checked_at = COALESCE(exif_checked_at, datetime('now')) WHERE username = ? OR privacy_owner = ?").run(req.user.username, req.user.username); // also the photos the agent key saved FOR this member (their row is the agent's)
   }
   res.json({ ok: true, share });
 });
@@ -2003,7 +2085,8 @@ app.post('/api/auth/google-login', async (req, res) => {
   }
 
   const token = jwt.sign({ username: user.username }, JWT_SECRET, { expiresIn: '30d' });
-  const { password: _p, ...safeUser } = user;
+  controlPlaneAuth.recordLogin(user.username);
+  const { password: _p, last_login_at: _l, telegram_claim_id: _tc, ...safeUser } = user;
   res.json({ token, user: safeUser });
 });
 
@@ -2131,18 +2214,21 @@ app.post('/api/photos/upload', authRequired, photoUpload.single('photo'), async 
     if (!target || target.removed_at) return refuse(400, 'unknown_participant');
     owner = target.username;
   }
+  // Whose choice about the place applies: the member the agent key says the photo is for, even when the album switch is off and the row
+  // stays the agent's (an `uploaded_for` that names nobody valid changes nothing).
+  let privacyOwner = owner;
+  if (req.user.isAgent && typeof req.body?.uploaded_for === 'string') {
+    const target = getUser(req.body.uploaded_for);
+    if (target && !target.removed_at) privacyOwner = target.username;
+  }
   const now = new Date().toISOString();
   // The photo's own GPS and day (a JPEG's EXIF block) and its hash, from the file multer just wrote. The same image again (the companion's
   // add_photo after the site already took it, a retry, a second phone) is not saved twice: the photo already there is the answer.
   let meta = {};
   try {
-    const original = fs.readFileSync(req.file.path);
-    meta = readPhotoMeta(original);
-    if (!sharesPhotoLocation(req.user.isAgent && typeof req.body?.uploaded_for === 'string' ? req.body.uploaded_for : req.user.username)) {
-      const kept = withoutPhotoLocation(original, meta);
-      if (kept.bytes !== original) fs.writeFileSync(req.file.path, kept.bytes);
-      meta = kept.meta;
-    }
+    meta = readPhotoMeta(fs.readFileSync(req.file.path));
+    // A member who keeps places private has no point or town on the row (the file itself keeps what was uploaded: it is cut when sent).
+    if (!sharesPhotoLocation(privacyOwner)) meta = withoutPhotoLocation(meta);
   } catch { /* an unreadable file is saved without them */ }
   const sameBytes = meta.sha256 ? photoWithSameBytes(meta.sha256, req.user.isAgent ? null : req.user.username) : null;
   if (sameBytes) {
@@ -2159,9 +2245,10 @@ app.post('/api/photos/upload', authRequired, photoUpload.single('photo'), async 
   try {
     db.transaction(() => {
       db.prepare(
-        'INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source, lat, lng, taken_at, content_sha256, exif_checked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)'
+        'INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source, lat, lng, taken_at, content_sha256, exif_checked_at, privacy_owner) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
       ).run(id, req.file.filename, req.file.originalname, albumPhase, caption || '', owner, now, source,
-        Number.isFinite(meta.lat) ? meta.lat : null, Number.isFinite(meta.lng) ? meta.lng : null, meta.takenAt || null, meta.sha256 || null, now);
+        Number.isFinite(meta.lat) ? meta.lat : null, Number.isFinite(meta.lng) ? meta.lng : null, meta.takenAt || null, meta.sha256 || null, now,
+        privacyOwner !== owner ? privacyOwner : null);
       photoLibrary.enqueueUpload(id, albumPhase);
     })();
   } catch (error) {
@@ -2175,28 +2262,39 @@ app.post('/api/photos/upload', authRequired, photoUpload.single('photo'), async 
   res.json({ ok: true, photo: { id, filename: req.file.filename, originalName: req.file.originalname, phase: albumPhase, caption: caption || '', username: owner, uploadedAt: now, source, url: photoFileUrl(req.file.filename), shareUrl: photoShareUrl(id), user: safeUser } });
 
   // Push to Immich in background (non-blocking)
-  pushPhotoToImmich({ filePath: req.file.path, originalName: req.file.originalname, mime: req.file.mimetype, size: req.file.size, id, phase, now });
+  pushPhotoToImmich({ filePath: req.file.path, originalName: req.file.originalname, mime: req.file.mimetype, size: req.file.size, id, phase, now, owner: privacyOwner });
 });
 
 // The background push of one saved photo to Immich (non-blocking, never fails the save). Shared by the album's own upload and the
 // relay's photos from the trip's group, so a photo reaches Immich the same way whichever door it came through.
-function pushPhotoToImmich({ filePath, originalName, mime, size, id, phase, now }) {
+// The library is somebody else's to see (the trip's family, and a shared link that can be forwarded), so a photo whose OWNER keeps places
+// private is sent without them; a sharer's photo is sent as stored. `owner` is the username that took it.
+function pushPhotoToImmich({ filePath, originalName, mime, size, id, phase, now, owner }) {
   if (!(IMMICH_URL && IMMICH_KEY)) return;
   if (photoLibraryOn()) return; // the control plane sends it to the owner's library instead (#699): one upload, never two
   (async () => {
     try {
       const form = new FormData();
-      const source = fs.createReadStream(filePath);
       const cancel = new AbortController();
-      // The background push must never take the process down: an unreadable upload ends this push, not the site.
-      source.on('error', (error) => {
-        console.error(`Immich push: cannot read ${path.basename(filePath)} (${error.code || 'error'})`);
-        cancel.abort();
-      });
+      let source;
+      let length = size;
+      if (photoGate.decide({ owner, viewer: null, audience: 'trip' }) === 'strip') {
+        const clean = await photoGate.strip(fs.readFileSync(filePath));
+        if (!clean) { console.error(`Immich push: ${path.basename(filePath)} withheld (its position cannot be removed)`); return; }
+        source = clean;
+        length = clean.length;
+      } else {
+        source = fs.createReadStream(filePath);
+        // The background push must never take the process down: an unreadable upload ends this push, not the site.
+        source.on('error', (error) => {
+          console.error(`Immich push: cannot read ${path.basename(filePath)} (${error.code || 'error'})`);
+          cancel.abort();
+        });
+      }
       form.append('assetData', source, {
         filename: originalName,
         contentType: mime,
-        knownLength: size,
+        knownLength: length,
       });
       form.append('deviceAssetId', `${originalName}-${id}`);
       form.append('deviceId', 'trip-website');
@@ -2267,12 +2365,180 @@ app.get('/api/internal/control-plane/photo-settings', controlPlaneAuth.internal,
     // save, whose words may be quoted) and the album agree on who is a participant. Only participants whose id is bound and who
     // have not been removed; names are the display names the family already sees. The internal key is the only way here.
     participants: photos || featureOn('trip_moments_capture')
-      ? db.prepare('SELECT username, name, name_en, telegram_id FROM users WHERE telegram_id IS NOT NULL AND removed_at IS NULL ORDER BY username').all()
+      ? db.prepare('SELECT username, name, name_en, COALESCE(telegram_id, telegram_claim_id) AS telegram_id FROM users WHERE (telegram_id IS NOT NULL OR telegram_claim_id IS NOT NULL) AND removed_at IS NULL ORDER BY username').all()
           .map((u) => ({ telegram_id: String(u.telegram_id), username: u.username, name: u.name || null, name_en: u.name_en || null }))
       : [],
   });
 });
 
+// ── A TELEGRAM GROUP MEMBER SAYS WHO THEY ARE (docs/specs/sprint-9/x-telegram-identity-link.md) ──────────────────────────────────────
+// Three internal routes the control plane's relay reaches through the runtime gateway (control-plane-auth.js `internal`: the dedicated
+// key, this trip's id in the body, the owner mapping). Nobody else can: not a member, not the agent key, not the organizer's bearer.
+//   PUT    .../participants/:username/telegram  { tripId, telegramId }  set the id ONLY where it is empty (the claim's first write)
+//   DELETE .../participants/:username/telegram  { tripId, telegramId }  clear it ONLY if it still equals that id (Release, and the undo)
+//   POST   .../photos/credit                    { tripId, username, photoIds }  move guest photos to the person who just claimed
+// The id is stored in its OWN column, `telegram_claim_id`, which POST /api/auth/telegram-login never reads (D9: a claim grants no sign-in),
+// and lands only on a configured, non-removed MEMBER, never an organizer or a secondary organizer.
+// The write is persisted into the config, because the boot sync overwrites `users.telegram_claim_id` from it on every start.
+// PUT and credit answer 409 `feature_off` while `telegram_identity_link` is not exactly true; DELETE never does (an undo must always work).
+const TELEGRAM_ID_PATTERN = /^[0-9]{1,20}$/;
+const PARTICIPANT_NAME_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const identityLinkOn = (_req, res, next) => (featureOn('telegram_identity_link') ? next() : res.status(409).json({ error: 'feature_off' }));
+const claimableMember = (uname) => {
+  if (!PARTICIPANT_NAME_PATTERN.test(uname) || uname === GUEST_USERNAME) return null;
+  const participant = (TRIP_CONFIG.participants || []).find((p) => p.username === uname);
+  const user = db.prepare('SELECT username, telegram_id, telegram_claim_id FROM users WHERE username = ? AND removed_at IS NULL').get(uname);
+  return participant && user ? { participant, user } : null;
+};
+// The claim is written to `telegram_claim_id`, NEVER to `telegram_id` (D9): `telegram_id` is what POST /api/auth/telegram-login finds a user
+// by, and a self-made claim grants no sign-in. The claimed id is read only for photo attribution, the roster's `telegramLinked` and the
+// relay's list of who is a participant. A traveller who already has a login id (an organizer's own binding) is "already linked".
+app.put('/api/internal/control-plane/participants/:username/telegram', controlPlaneAuth.internal, identityLinkOn, (req, res) => {
+  const uname = String(req.params.username);
+  const tgId = req.body && req.body.telegramId;
+  if (typeof tgId !== 'string' || !TELEGRAM_ID_PATTERN.test(tgId)) return res.status(400).json({ error: 'invalid_telegram_id' });
+  const found = claimableMember(uname);
+  if (!found) return res.status(404).json({ error: 'user_not_found' });
+  if (normalizeOrganizers(TRIP_CONFIG.agent).includes(uname) || controlPlaneAuth.isSecondaryUsername(uname)) {
+    return res.status(403).json({ error: 'organizer_not_claimable' });
+  }
+  if (found.user.telegram_claim_id === tgId) return res.json({ ok: true, unchanged: true });
+  // Another traveller holds this id, as a login id or as a claim: nobody is written. (The site is one process and these statements run
+  // without an await between them, so no second request can interleave.)
+  if (db.prepare('SELECT 1 FROM users WHERE username != ? AND removed_at IS NULL AND (telegram_id = ? OR telegram_claim_id = ?)').get(uname, tgId, tgId)) {
+    return res.status(409).json({ error: 'telegram_id_taken' });
+  }
+  let changes = 0;
+  try {
+    // One statement: the claim is written only while the traveller has neither a login id nor a claim.
+    changes = db.prepare('UPDATE users SET telegram_claim_id = ? WHERE username = ? AND telegram_id IS NULL AND telegram_claim_id IS NULL AND removed_at IS NULL').run(tgId, uname).changes;
+  } catch { return res.status(409).json({ error: 'telegram_id_taken' }); }
+  if (changes === 0) return res.status(409).json({ error: 'already_linked' });
+  found.participant.telegram_claim_id = tgId;
+  try { persistConfigChange(); } catch (error) {
+    // Not kept: a claim the config cannot hold would be undone by the next boot, which is worse than no claim.
+    db.prepare('UPDATE users SET telegram_claim_id = NULL WHERE username = ? AND telegram_claim_id = ?').run(uname, tgId);
+    delete found.participant.telegram_claim_id;
+    console.error(`telegram_identity.persist_failed: ${error && error.code ? error.code : 'unknown'}`);
+    return res.status(500).json({ error: 'persist_failed' });
+  }
+  res.json({ ok: true });
+});
+// Clears the CLAIM only, and only if it still equals the id sent, for any traveller (a claimed traveller promoted to organizer since
+// included). A login id (`telegram_id`) is never touched here, so a Release can never undo an organizer's own binding.
+app.delete('/api/internal/control-plane/participants/:username/telegram', controlPlaneAuth.internal, (req, res) => {
+  const uname = String(req.params.username);
+  const tgId = req.body && req.body.telegramId;
+  if (typeof tgId !== 'string' || !TELEGRAM_ID_PATTERN.test(tgId)) return res.status(400).json({ error: 'invalid_telegram_id' });
+  if (!PARTICIPANT_NAME_PATTERN.test(uname)) return res.status(404).json({ error: 'user_not_found' });
+  const participant = (TRIP_CONFIG.participants || []).find((p) => p.username === uname);
+  const user = db.prepare('SELECT username FROM users WHERE username = ?').get(uname);
+  if (!participant && !user) return res.status(404).json({ error: 'user_not_found' });
+  // NO organizer refusal here, unlike PUT: a traveller who was claimed and then made an organizer must still be releasable, or the claim
+  // would be stranded on them. What protects an organizer is that this clears `telegram_claim_id` and nothing else: their login
+  // `telegram_id` is never written by this route, whoever the target is, and the id must still equal the claim.
+  const cleared = db.prepare('UPDATE users SET telegram_claim_id = NULL WHERE username = ? AND telegram_claim_id = ?').run(uname, tgId).changes;
+  const inConfig = Boolean(participant) && String(participant.telegram_claim_id || '') === tgId;
+  if (inConfig) delete participant.telegram_claim_id;
+  if (cleared > 0 || inConfig) {
+    try { persistConfigChange(); } catch (error) {
+      // As PUT: not half done. A Release that the config cannot hold would be undone by the next boot (the boot sync reads the config), so
+      // the row and the in-memory field go back as they were and the caller is told, and the two stores keep agreeing.
+      if (cleared > 0) db.prepare('UPDATE users SET telegram_claim_id = ? WHERE username = ? AND telegram_claim_id IS NULL').run(tgId, uname);
+      if (inConfig) participant.telegram_claim_id = tgId;
+      console.error(`telegram_identity.persist_failed: ${error && error.code ? error.code : 'unknown'}`);
+      return res.status(500).json({ error: 'persist_failed' });
+    }
+  }
+  res.json({ ok: true, cleared: cleared > 0 });
+});
+// Photos a person sent before they said who they are: ONLY photos the guest owns and the chat saved move, and only to an active,
+// non-secondary participant. The relay names the ids it remembers; the site cannot tell whose photo a guest photo is, so what it
+// guarantees is that nothing but a guest chat photo can ever be moved by this route.
+app.post('/api/internal/control-plane/photos/credit', controlPlaneAuth.internal, identityLinkOn, (req, res) => {
+  const body = req.body || {};
+  const uname = body.username;
+  const ids = body.photoIds;
+  if (typeof uname !== 'string' || !PARTICIPANT_NAME_PATTERN.test(uname)) return res.status(400).json({ error: 'invalid_username' });
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > 50 || !ids.every((id) => typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id))) {
+    return res.status(400).json({ error: 'invalid_photo_ids' });
+  }
+  if (!claimableMember(uname) || controlPlaneAuth.isSecondaryUsername(uname)) return res.status(404).json({ error: 'user_not_found' });
+  const move = db.prepare("UPDATE photos SET username = ? WHERE id = ? AND username = ? AND source = 'chat'");
+  const hide = db.prepare('UPDATE photos SET lat = NULL, lng = NULL, place = NULL, place_source = NULL WHERE id = ? AND username = ?');
+  let credited = 0;
+  db.transaction(() => {
+    for (const id of new Set(ids)) {
+      const changed = move.run(uname, id, GUEST_USERNAME).changes;
+      credited += changed;
+      // As for a WhatsApp sender an organizer identifies: a member who keeps places private owns no place from the moment they own the photo.
+      if (changed && !sharesPhotoLocation(uname)) hide.run(id, uname);
+    }
+  })();
+  res.json({ ok: true, credited });
+});
+
+// ── A WHATSAPP GROUP MEMBER IS RECOGNISED AS A TRAVELLER (docs/specs/sprint-9/x-whatsapp-identity-link.md) ─────────────────────────────
+// Three internal routes the control plane's relay and portal reach through the runtime gateway (control-plane-auth.js `internal`: the
+// dedicated key, this trip's id in the header or the body, the owner mapping). Nobody else can: not a member, not the agent key, not an
+// organizer's bearer. They are the SAME decisions as the organizer's Photo senders page, made by one function (`assignSenderToMember`),
+// keyed by the exchange key instead of an organizer session:
+//   GET    .../whatsapp-senders        the site's photo senders, from a CLOSED list of eight fields, NEVER the phone number (AC-5)
+//   PUT    .../whatsapp-senders/:ref   { tripId, username }  this sender IS this member: only where the member has no number and the
+//                                      sender no other member; re-credits earlier guest photos; creates the sender if the site never saw it
+//   DELETE .../whatsapp-senders/:ref   { tripId, username }  clear ONLY while the sender still names that member (Release, and the undo of a
+//                                      claim whose control-plane half failed); photos credited through it go back to the guest
+// GET and PUT answer 409 `feature_off` while `whatsapp_identity_link` is not exactly true; DELETE never does (an undo must always work).
+// Whether the caller is a member claiming themselves or an organizer confirming is the CONTROL PLANE's decision (it re-reads the roster
+// to enforce "members only" for a self-claim); this site cannot tell the two apart and does not pretend to.
+const whatsappIdentityOn = (_req, res, next) => (featureOn('whatsapp_identity_link') ? next() : res.status(409).json({ error: 'feature_off' }));
+const isoOrNull = (value) => {
+  if (typeof value !== 'string' || !value) return null;
+  const at = Date.parse(value.includes('T') ? value : `${value.replace(' ', 'T')}Z`);
+  return Number.isFinite(at) ? new Date(at).toISOString() : null;
+};
+app.get('/api/internal/control-plane/whatsapp-senders', controlPlaneAuth.internal, whatsappIdentityOn, (_req, res) => {
+  const members = new Set(activeMembers().map((m) => m.username));
+  const rows = db.prepare(`SELECT s.sender_ref, s.name, s.username, s.ignored, s.first_seen, s.last_seen,
+      (SELECT MAX(p.uploaded_at) FROM photos p WHERE p.sender_ref = s.sender_ref) AS last_photo_at,
+      (SELECT COUNT(*) FROM photos p WHERE p.sender_ref = s.sender_ref) AS photo_count
+    FROM whatsapp_senders s ORDER BY s.last_seen DESC LIMIT 500`).all();
+  const name = (value) => (typeof value === 'string' && value.trim() ? textRules.cleanText(value, { kind: 'line', max: 80 }) || null : null);
+  res.json({
+    senders: rows.map((r) => ({
+      ref: r.sender_ref,
+      name: name(r.name),
+      firstSeen: isoOrNull(r.first_seen),
+      lastSeen: isoOrNull(r.last_seen),
+      lastPhotoAt: isoOrNull(r.last_photo_at),
+      photoCount: Number(r.photo_count) || 0,
+      // An assignment to a member who has since been removed is not an assignment.
+      username: r.username && members.has(r.username) ? r.username : null,
+      ignored: r.ignored === 1,
+    })),
+  });
+});
+app.put('/api/internal/control-plane/whatsapp-senders/:ref', controlPlaneAuth.internal, whatsappIdentityOn, (req, res) => {
+  const ref = String(req.params.ref);
+  const username = req.body && req.body.username;
+  if (!SENDER_REF.test(ref)) return res.status(400).json({ error: 'invalid_sender' });
+  if (typeof username !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(username)) return res.status(400).json({ error: 'invalid_username' });
+  if (!activeMembers().some((m) => m.username === username)) return res.status(404).json({ error: 'user_not_found' });
+  const { outcome, recredited } = assignSenderToMember(ref, username, 'control-plane', { create: true, free: true });
+  if (outcome === 'unchanged') return res.json({ ok: true, unchanged: true, recredited: 0 });
+  if (outcome === 'already_assigned') return res.status(409).json({ error: 'already_linked' });
+  if (outcome === 'sender_taken') return res.status(409).json({ error: 'sender_taken' });
+  if (outcome === 'sender_ignored') return res.status(409).json({ error: 'sender_ignored' });
+  res.json({ ok: true, recredited });
+});
+app.delete('/api/internal/control-plane/whatsapp-senders/:ref', controlPlaneAuth.internal, (req, res) => {
+  const ref = String(req.params.ref);
+  const username = req.body && req.body.username;
+  if (!SENDER_REF.test(ref)) return res.status(400).json({ error: 'invalid_sender' });
+  if (typeof username !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(username)) return res.status(400).json({ error: 'invalid_username' });
+  const { cleared, returned } = unassignSender(ref, 'control-plane', { onlyUsername: username });
+  res.json({ ok: true, cleared, returned });
+});
 // A caption said AFTER a photo was saved ("here are five photos" ... "Sunset at the market"): put on the chat photos it names, only where
 // they have none, so an organizer's or the sender's own caption is never overwritten. Same cleaning as a caption sent with the photo.
 app.post('/api/internal/control-plane/photo-captions', controlPlaneAuth.internal, chatPhotosOn, (req, res) => {
@@ -2318,19 +2584,19 @@ function stopForPhoto({ lat, lng, takenDay, fallbackMs }) {
 }
 function notePhotoPlace(id, lat, lng) {
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
-  placeLookup(lat, lng).then((name) => { if (name) db.prepare('UPDATE photos SET place = ? WHERE id = ? AND place IS NULL').run(name, id); }).catch(() => {});
+  placeLookup(lat, lng).then((name) => {
+    if (!name) return;
+    // The lookup is slow: the member may have turned places off since it was asked. Their choice, read now, wins.
+    const row = db.prepare('SELECT username, privacy_owner FROM photos WHERE id = ?').get(id);
+    if (!row || !sharesPhotoLocation(row.privacy_owner || row.username)) return;
+    db.prepare('UPDATE photos SET place = ? WHERE id = ? AND place IS NULL').run(name, id);
+  }).catch(() => {});
 }
-// Whether this person lets their photos carry the place they were taken at. A guest (no account) has no choice to make: shared.
-const sharesPhotoLocation = (username) => {
-  const row = username ? db.prepare('SELECT share_photo_location AS v FROM users WHERE username = ?').get(username) : null;
-  return !row || row.v !== 0;
-};
-// For a person who keeps their photos' place to themselves: the photo loses its position, its place name and any use of the point shared
-// with its message. Its day stays. Returns the bytes to save and what is left of the metadata.
-function withoutPhotoLocation(bytes, meta) {
-  const { bytes: clean } = stripJpegLocation(bytes);
+// For a person who keeps their photos' place to themselves: the photo row keeps no position, no place name and no use of the point shared
+// with its message. Its day stays. (The FILE is not touched: what a viewer receives is decided when it is sent, by `photoGate`.)
+function withoutPhotoLocation(meta) {
   const { lat, lng, ...rest } = meta || {};
-  return { bytes: clean, meta: rest };
+  return rest;
 }
 // With `username` only that person's own copy counts: one member's upload never swallows another's (their caption, album and delete right).
 const photoWithSameBytes = (sha, username) => (username
@@ -2341,9 +2607,9 @@ const photoWithSameBytes = (sha, username) => (username
 // and name the places a second apart. A photo whose file is gone or unreadable is marked checked and left as it is.
 async function backfillPhotoMeta() {
   try {
-    const rows = db.prepare('SELECT id, filename, username FROM photos WHERE exif_checked_at IS NULL ORDER BY uploaded_at DESC LIMIT 500').all();
+    const rows = db.prepare('SELECT id, filename, username, privacy_owner FROM photos WHERE exif_checked_at IS NULL ORDER BY uploaded_at DESC LIMIT 500').all();
     for (const row of rows) {
-      if (!sharesPhotoLocation(row.username)) { db.prepare("UPDATE photos SET exif_checked_at = datetime('now') WHERE id = ?").run(row.id); continue; }
+      if (!sharesPhotoLocation(row.privacy_owner || row.username)) { db.prepare("UPDATE photos SET exif_checked_at = datetime('now') WHERE id = ?").run(row.id); continue; }
       let meta = null;
       try { meta = readPhotoMeta(fs.readFileSync(path.join(UPLOADS_DIR, row.filename))); } catch { meta = null; }
       db.prepare(`UPDATE photos SET exif_checked_at = datetime('now'),
@@ -2377,10 +2643,31 @@ function nearestStopTo(point) {
   }
   return best && best.km <= WEB_PHOTO_NEAREST_STOP_KM ? best.id : null;
 }
+// ONE copy of a photo attached in the web chat (owner's request, 2026-12-05). The chat keeps the file at DATA_DIR/chat-attachments/<id>;
+// the album's entry is a second NAME for that same file (a hard link in UPLOADS_DIR), so the bytes are on disk once and both routes
+// keep their own rules: the album serves `uploads/<name>` with its signed links, the chat serves `chat-attachments/<id>` by the message's
+// audience. Because they are two names for one file, deleting one never touches the other, and the disk gives the bytes back when the
+// last name goes: the album's delete unlinks its name, the chat sweep unlinks the other. Nothing here rewrites either name: the bytes on
+// disk are what the member sent, and what a viewer receives is decided when it is sent (photoGate), so the two names cannot part.
+// A volume that cannot link (another device, a share that forbids it) gets a copy instead, and says so in the log.
+function linkOrCopyPhoto(source, destination, bytes) {
+  try {
+    fs.linkSync(source, destination);
+    return 'linked';
+  } catch (error) {
+    if (error && error.code === 'EEXIST') throw error;
+    console.error(`chat_photo.link_failed: ${error && error.code ? error.code : 'unknown'}; a separate copy was written`);
+    fs.writeFileSync(destination, bytes, { flag: 'wx' });
+    return 'copied';
+  }
+}
+// Whether a photo of this member's will reach the album when its message is sent: the same gate savePhotosFromWebChat applies first.
+// The file is stored exactly as the member sent it and is never rewritten: a member who keeps places private has the position cut out of
+// every copy that is SENT to anyone else (photoGate, whichever name they ask by), and a later change of mind reaches old photos too.
+const webChatPhotosReachAlbum = (username) => featureOn('chat_photos_to_album') && journey.tripSettings().group_photo_autosave === true
+  && Boolean(db.prepare('SELECT 1 FROM users WHERE username = ? AND removed_at IS NULL').get(username));
 function savePhotosFromWebChat({ username, text, addressed, createdAt, files, location }) {
-  if (!featureOn('chat_photos_to_album')) return;
-  if (journey.tripSettings().group_photo_autosave !== true) return;
-  if (!db.prepare('SELECT 1 FROM users WHERE username = ? AND removed_at IS NULL').get(username)) return;
+  if (!webChatPhotosReachAlbum(username)) return;
   const caption = !addressed && text ? (textRules.cleanText(text, { kind: 'multiline', max: 500 }) || '') : '';
   const sentMs = Number.isFinite(Date.parse(createdAt)) ? Date.parse(createdAt) : Date.now();
   const sentAt = new Date(sentMs).toISOString();
@@ -2390,23 +2677,23 @@ function savePhotosFromWebChat({ username, text, addressed, createdAt, files, lo
       const messageKey = `web:${file.id}`;
       if (db.prepare('SELECT 1 FROM photos WHERE source_ref = ?').get(messageKey)) continue;
       if (!(file.size > 0 && file.size <= CHAT_PHOTO_MAX_BYTES)) continue;
-      let bytes = fs.readFileSync(file.path);
+      const bytes = fs.readFileSync(file.path);
       const extension = chatPhotoExtension(bytes); // sniffed from the bytes, as for every chat photo: a PDF or a video is not one
       if (!extension) continue;
       let meta = readPhotoMeta(bytes);
       const shares = sharesPhotoLocation(username);
-      if (!shares) { const kept = withoutPhotoLocation(bytes, meta); bytes = kept.bytes; meta = kept.meta; }
+      if (!shares) meta = withoutPhotoLocation(meta);
       if (photoWithSameBytes(meta.sha256, username)) continue; // the companion, a retry or another chat already put this very image in the album
       // The photo's own GPS beats the point the member shared with the message, which beats the day.
       // The photo's own point (its EXIF data) is its location. Only when it has none, the member's current location sent with the message stands in for it (owner's decision, 2026-12-03). Never served as coordinates, only as a town name.
       const where = location && Number.isFinite(location.lat) && Number.isFinite(location.lng) ? { lat: location.lat, lng: location.lng } : null;
-  const own = Number.isFinite(meta.lat) ? { lat: meta.lat, lng: meta.lng } : (shares ? where : null);
+      const own = Number.isFinite(meta.lat) ? { lat: meta.lat, lng: meta.lng } : (shares ? where : null);
       const phase = stopForPhoto({ ...(own || {}), takenDay: plausibleDay(meta.takenDay), fallbackMs: sentMs });
       const filename = `${Date.now()}-${Math.random().toString(36).slice(2)}${extension}`;
       const filePath = path.join(UPLOADS_DIR, filename);
       const originalName = `chat-photo${extension}`;
       const id = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-      fs.writeFileSync(filePath, bytes, { flag: 'wx' });
+      linkOrCopyPhoto(file.path, filePath, bytes);
       try {
         db.transaction(() => {
           db.prepare('INSERT INTO photos (id, filename, original_name, phase, caption, username, uploaded_at, source, source_ref, lat, lng, taken_at, content_sha256, exif_checked_at, place_source) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
@@ -2414,12 +2701,12 @@ function savePhotosFromWebChat({ username, text, addressed, createdAt, files, lo
           photoLibrary.enqueueUpload(id, phase);
         })();
       } catch (error) {
-        try { fs.unlinkSync(filePath); } catch {}
+        try { fs.unlinkSync(filePath); } catch {} // the album's name only: the chat's own file is never removed here
         throw error;
       }
       first = false;
       notePhotoPlace(id, own ? own.lat : NaN, own ? own.lng : NaN);
-      pushPhotoToImmich({ filePath, originalName, mime: { '.jpg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp', '.heic': 'image/heic' }[extension], size: bytes.length, id, phase, now: sentAt });
+      pushPhotoToImmich({ filePath, originalName, mime: { '.jpg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp', '.heic': 'image/heic' }[extension], size: bytes.length, id, phase, now: sentAt, owner: username });
     } catch (error) {
       console.error(`chat_photo.web_save_failed: ${error && error.code ? error.code : 'unknown'}`);
     }
@@ -2493,7 +2780,9 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
   let meta = readPhotoMeta(bytes);
 
   const participant = sender
-    ? db.prepare('SELECT username FROM users WHERE telegram_id = ? AND removed_at IS NULL').get(sender)
+    // A login id first, then an id the person claimed from the group (x-telegram-identity-link): both name the same traveller for a photo.
+    ? (db.prepare('SELECT username FROM users WHERE telegram_id = ? AND removed_at IS NULL').get(sender)
+      || db.prepare('SELECT username FROM users WHERE telegram_claim_id = ? AND removed_at IS NULL').get(sender))
     // A secondary organizer's local name (org-<hash>, derived from an internal id) is never attributable by name: it is a guest here.
     : senderUsername && !controlPlaneAuth.isSecondaryUsername(senderUsername)
       ? db.prepare('SELECT username FROM users WHERE username = ? AND removed_at IS NULL').get(senderUsername)
@@ -2511,7 +2800,7 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
   if (lapsed) db.prepare('UPDATE whatsapp_senders SET username = NULL, assigned_by = NULL, assigned_at = NULL WHERE sender_ref = ?').run(senderRef);
   if (!credited && settings.group_photo_autosave !== true) return res.status(403).json({ error: 'guest_requires_autosave' });
   const owner = credited ? credited.username : GUEST_USERNAME;
-  if (!sharesPhotoLocation(owner)) { const kept = withoutPhotoLocation(bytes, meta); bytes = kept.bytes; meta = kept.meta; }
+  if (!sharesPhotoLocation(owner)) meta = withoutPhotoLocation(meta);
   const sameBytes = photoWithSameBytes(meta.sha256, owner);
   if (sameBytes) return res.json({ ok: true, duplicate: true, photo: { id: sameBytes.id, phase: sameBytes.phase, username: sameBytes.username, guest: sameBytes.username === GUEST_USERNAME } });
 
@@ -2548,7 +2837,7 @@ app.post('/api/internal/control-plane/photos', controlPlaneAuth.internal, chatPh
     return res.status(500).json({ error: 'save_failed' });
   }
   notePhotoPlace(id, meta.lat, meta.lng);
-  pushPhotoToImmich({ filePath, originalName, mime: { '.jpg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp', '.heic': 'image/heic' }[extension], size: bytes.length, id, phase, now: sentAt });
+  pushPhotoToImmich({ filePath, originalName, mime: { '.jpg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp', '.heic': 'image/heic' }[extension], size: bytes.length, id, phase, now: sentAt, owner });
   res.json({ ok: true, duplicate: false, photo: { id, phase, username: owner, guest: !credited } });
 });
 
@@ -2572,9 +2861,22 @@ app.get('/api/photo-senders', organizerSessionOnly, (req, res) => {
       FROM whatsapp_senders s WHERE s.username IS NULL ${includeIgnored ? '' : 'AND s.ignored = 0'}
     ) WHERE photo_count > 0 OR ? = 1 ORDER BY last_seen DESC LIMIT 200`).all(GUEST_USERNAME, includeIgnored ? 1 : 0);
   const members = activeMembers();
+  // Not more than one WhatsApp number per person: who already has one, and (for data made before that rule) who has several.
+  const held = db.prepare('SELECT sender_ref, username, last_seen FROM whatsapp_senders WHERE username IS NOT NULL AND ignored = 0 ORDER BY last_seen DESC').all();
+  const takenBy = new Set(held.map((h) => h.username));
+  const duplicates = members.filter((m) => held.filter((h) => h.username === m.username).length > 1).map((m) => ({
+    username: m.username,
+    senders: held.filter((h) => h.username === m.username).map((h) => ({
+      id: h.sender_ref,
+      lastSeen: h.last_seen,
+      photoCount: db.prepare('SELECT COUNT(*) AS n FROM photos WHERE sender_ref = ? AND username = ?').get(h.sender_ref, m.username).n,
+      photoIds: db.prepare('SELECT id FROM photos WHERE sender_ref = ? AND username = ? ORDER BY uploaded_at DESC LIMIT 4').all(h.sender_ref, m.username).map((p) => p.id),
+    })),
+  }));
   const senders = rows.map((s) => {
     const wanted = foldName(s.name);
-    const matches = wanted ? members.filter((m) => foldName(m.name) === wanted || foldName(m.name_en) === wanted) : [];
+    // A member who already has a number is never suggested: the suggestion would only lead to the refusal on assign.
+    const matches = wanted ? members.filter((m) => !takenBy.has(m.username) && (foldName(m.name) === wanted || foldName(m.name_en) === wanted)) : [];
     return {
       id: s.sender_ref,
       name: s.name,
@@ -2587,9 +2889,81 @@ app.get('/api/photo-senders', organizerSessionOnly, (req, res) => {
       suggested: matches.length === 1 ? matches[0].username : null,
     };
   });
+  // The numbers an organizer has already decided: who each is credited to, and the ones marked "not a member". Their name and number were
+  // erased when they were decided, so a row is told apart by the member and the photos. Listed so a mistake can be seen and fixed.
+  const memberNames = new Set(members.map((m) => m.username));
+  const assigned = held.filter((h) => memberNames.has(h.username)).map((h) => ({
+    id: h.sender_ref,
+    username: h.username,
+    lastSeen: h.last_seen,
+    photoCount: db.prepare('SELECT COUNT(*) AS n FROM photos WHERE sender_ref = ? AND username = ?').get(h.sender_ref, h.username).n,
+    photoIds: db.prepare('SELECT id FROM photos WHERE sender_ref = ? AND username = ? ORDER BY uploaded_at DESC LIMIT 4').all(h.sender_ref, h.username).map((p) => p.id),
+  }));
+  const notMembers = db.prepare('SELECT sender_ref, last_seen FROM whatsapp_senders WHERE ignored = 1 ORDER BY last_seen DESC LIMIT 100').all().map((r) => ({
+    id: r.sender_ref,
+    lastSeen: r.last_seen,
+    photoCount: db.prepare('SELECT COUNT(*) AS n FROM photos WHERE sender_ref = ?').get(r.sender_ref).n,
+    photoIds: db.prepare('SELECT id FROM photos WHERE sender_ref = ? ORDER BY uploaded_at DESC LIMIT 4').all(r.sender_ref).map((p) => p.id),
+  })).filter((r) => r.photoCount > 0);
   res.set('Cache-Control', 'no-store');
-  res.json({ senders, members: members.map((m) => ({ username: m.username, name: m.name || null, name_en: m.name_en || null })) });
+  res.json({ senders, duplicates, assigned, notMembers, members: members.map((m) => ({ username: m.username, name: m.name || null, name_en: m.name_en || null, taken: takenBy.has(m.username) })) });
 });
+
+// ONE FUNCTION for "this sender is this member", used by the organizer's page below AND by the control plane's WhatsApp identity link
+// (x-whatsapp-identity-link: the `PUT /api/internal/control-plane/whatsapp-senders/:ref` route), so the two cannot diverge: one member, one
+// number, the re-credit of earlier guest photos, and a member's choice to keep photo places private all live here and nowhere else.
+// Returns { outcome, recredited }; outcome is 'assigned' | 'unchanged' | 'already_assigned' | 'sender_not_found' | 'sender_taken' | 'sender_ignored'.
+//   create  the control plane's claim may name a sender the site has never seen (a person who only wrote text): the row is made here.
+//   free    refuse (`sender_taken`) a sender that already holds a DIFFERENT member, and (`sender_ignored`) one an organizer marked "not a member":
+//           the organizer's page may move or restore a sender, a claim may not.
+// The caller has already checked the username is an active member (`activeMembers()`). Checked and written in one transaction (the driver
+// is synchronous, so no second request runs between the two).
+function assignSenderToMember(ref, username, by, { create = false, free = false } = {}) {
+  let recredited = 0;
+  let outcome = 'assigned';
+  db.transaction(() => {
+    let current = db.prepare('SELECT username, ignored FROM whatsapp_senders WHERE sender_ref = ?').get(ref);
+    if (!current) {
+      if (!create) { outcome = 'sender_not_found'; return; }
+      const now = new Date().toISOString();
+      db.prepare('INSERT INTO whatsapp_senders (sender_ref, first_seen, last_seen) VALUES (?,?,?)').run(ref, now, now);
+      current = { username: null };
+    }
+    // The control plane's claim never overrides an organizer's "not a member" (x-whatsapp-identity-link F1): only the organizer's own page may.
+    if (free && current.ignored === 1) { outcome = 'sender_ignored'; return; }
+    if (current.username === username) { outcome = 'unchanged'; return; }
+    if (free && current.username) { outcome = 'sender_taken'; return; }
+    // Not more than one WhatsApp number per person (owner's decision, 2026-12-05): a member another sender already holds is refused.
+    // The same sender again is a no-op, and is decided first so a duplicate made before this rule can still be fixed from its own row.
+    if (db.prepare('SELECT 1 FROM whatsapp_senders WHERE username = ? AND ignored = 0 AND sender_ref != ?').get(username, ref)) { outcome = 'already_assigned'; return; }
+    // Photos the sender sent while credited to the previous member move with the sender; so do those still filed as the guest. A photo
+    // credited to anyone else (an organizer's own correction) is left alone. A sender with no previous member has only guest photos.
+    recredited = db.prepare('UPDATE photos SET username = ? WHERE sender_ref = ? AND (username = ? OR username = ?)').run(username, ref, GUEST_USERNAME, current.username || GUEST_USERNAME).changes;
+    // The photos now belong to a member who may keep places private: what the row still holds of where they were taken goes at once.
+    if (!sharesPhotoLocation(username)) db.prepare("UPDATE photos SET lat = NULL, lng = NULL, place = NULL, place_source = NULL WHERE sender_ref = ? AND username = ?").run(ref, username);
+    db.prepare("UPDATE whatsapp_senders SET username = ?, ignored = 0, name = NULL, phone = NULL, assigned_by = ?, assigned_at = datetime('now') WHERE sender_ref = ?").run(username, by, ref);
+  })();
+  return { outcome, recredited };
+}
+
+// The other half: the sender waits for an organizer again and the photos credited through it to that member go back to the guest, so the
+// next assign moves them on. Another member's photos from the same sender (an organizer's own correction) stay. `onlyUsername` (the
+// control plane's undo and Release) clears ONLY while the sender still names that member. Returns { found, returned, cleared }.
+function unassignSender(ref, by, { onlyUsername = null } = {}) {
+  let returned = 0;
+  let found = true;
+  let cleared = false;
+  db.transaction(() => {
+    const current = db.prepare('SELECT username FROM whatsapp_senders WHERE sender_ref = ?').get(ref);
+    if (!current) { found = false; return; }
+    if (!current.username) return;
+    if (onlyUsername !== null && current.username !== onlyUsername) return;
+    returned = db.prepare('UPDATE photos SET username = ? WHERE sender_ref = ? AND username = ?').run(GUEST_USERNAME, ref, current.username).changes;
+    db.prepare("UPDATE whatsapp_senders SET username = NULL, assigned_by = ?, assigned_at = datetime('now') WHERE sender_ref = ?").run(by, ref);
+    cleared = true;
+  })();
+  return { found, returned, cleared };
+}
 
 app.post('/api/photo-senders/:ref/assign', organizerSessionOnly, (req, res) => {
   const ref = req.params.ref;
@@ -2599,12 +2973,21 @@ app.post('/api/photo-senders/:ref/assign', organizerSessionOnly, (req, res) => {
   if (!db.prepare('SELECT 1 FROM whatsapp_senders WHERE sender_ref = ?').get(ref)) return res.status(404).json({ error: 'sender_not_found' });
   if (!activeMembers().some((m) => m.username === username)) return res.status(400).json({ error: 'invalid_username' });
   const by = req.user.isAgent ? 'agent' : req.user.username;
-  let recredited = 0;
-  db.transaction(() => {
-    recredited = db.prepare('UPDATE photos SET username = ? WHERE sender_ref = ? AND username = ?').run(username, ref, GUEST_USERNAME).changes;
-    db.prepare("UPDATE whatsapp_senders SET username = ?, ignored = 0, name = NULL, phone = NULL, assigned_by = ?, assigned_at = datetime('now') WHERE sender_ref = ?").run(username, by, ref);
-  })();
+  const { outcome, recredited } = assignSenderToMember(ref, username, by);
+  // Nothing about the other sender is said: its name and number were erased when it was assigned, and its id is not the caller's to learn here.
+  if (outcome === 'already_assigned') return res.status(409).json({ error: 'already_assigned' });
   res.json({ ok: true, recredited });
+});
+
+// Undo an assignment (the organizer's page): see `unassignSender` above. This is what makes a swap possible (unassign one, move the
+// other, assign the first), because a member can hold only one number at a time.
+app.post('/api/photo-senders/:ref/unassign', organizerSessionOnly, (req, res) => {
+  const ref = req.params.ref;
+  if (!SENDER_REF.test(ref)) return res.status(400).json({ error: 'invalid_sender' });
+  const by = req.user.isAgent ? 'agent' : req.user.username;
+  const { found, returned } = unassignSender(ref, by);
+  if (!found) return res.status(404).json({ error: 'sender_not_found' });
+  res.json({ ok: true, returned });
 });
 
 app.post('/api/photo-senders/:ref/ignore', organizerSessionOnly, (req, res) => {
@@ -2654,14 +3037,62 @@ function photoJson(p) {
   };
 }
 
+// The day a photo belongs to, for the album's `date` filter: the day it was taken, else the day it was uploaded, on the trip's clock.
+// A camera's own time (EXIF, "2026-12-03T08:15:00") carries no zone and is already local: its first ten characters ARE the day, and
+// converting it would move it. A time with a zone (a location fix's ISO string) and an upload time are instants, so they go through
+// the trip's time zone. SQLite's own "YYYY-MM-DD HH:MM:SS" (rows from before ISO strings) is UTC. A time that cannot be read counts
+// as no day at all: such a photo matches no `date`, rather than every one.
+function photoDay(p) {
+  const instantDay = (value) => {
+    const text = String(value).trim().replace(/^(\d{4}-\d{2}-\d{2}) /, '$1T');
+    const ms = Date.parse(/(Z|[+-]\d{2}:?\d{2})$/.test(text) ? text : `${text}Z`);
+    return Number.isFinite(ms) ? journey.dayAt(new Date(ms)) : null;
+  };
+  if (p.taken_at) {
+    const local = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.exec(String(p.taken_at).trim());
+    return local ? local[1] : instantDay(p.taken_at);
+  }
+  return p.uploaded_at ? instantDay(p.uploaded_at) : null;
+}
+
+// What the companion's `get_photos` asks for (`fields=slim`): the few fields that answer "which photo is it", never the whole row.
+// Named one by one, never spread from the row: the point, the sender reference and the share link are not part of it.
+function photoSlim(p) {
+  return {
+    id: p.id, caption: p.caption || '', place: p.place || null, phase: p.phase || null, taken_at: p.taken_at || null,
+    uploaded_at: p.uploaded_at || null, username: p.username, url: photoFileUrl(p.filename),
+  };
+}
+
+// GET /api/photos: with no parameter the whole album in its full shape (the site's gallery reads that). Optional, all of them narrowing:
+//   phase, place (part of the town name), date (YYYY-MM-DD), uploader (a username), caption_contains (part of the caption);
+//   text matches ignore case and are compared as characters (no wildcard), and `fields=slim` swaps the shape for the short one.
+// A value this route cannot honour is a 400, never a silent "everything": an answer that ignored `date=yesterday` would read as a
+// whole album of that day.
 app.get('/api/photos', authRequired, (req, res) => {
-  const { phase } = req.query;
-  const rows = phase
+  const { phase, place, date, uploader, caption_contains: captionContains, fields } = req.query;
+  for (const [name, value] of Object.entries({ phase, place, date, uploader, caption_contains: captionContains, fields })) {
+    if (value !== undefined && typeof value !== 'string') return res.status(400).json({ error: `invalid_${name}` });
+  }
+  // An empty new filter is a 400, never the whole album read as a filtered answer. (An empty phase keeps meaning "all", as before.)
+  for (const [name, value] of Object.entries({ place, uploader, caption_contains: captionContains })) {
+    if (value !== undefined && value.trim() === '') return res.status(400).json({ error: `invalid_${name}` });
+  }
+  if (fields !== undefined && fields !== 'slim') return res.status(400).json({ error: 'invalid_fields' });
+  // A real calendar day: the shape alone would let 2026-13-45 through, and a date that rolls over (Feb 30) is not what was asked.
+  const realDay = (text) => { const ms = Date.parse(`${text}T00:00:00Z`); return Number.isFinite(ms) && new Date(ms).toISOString().startsWith(text); };
+  if (date !== undefined && !(/^\d{4}-\d{2}-\d{2}$/.test(date) && realDay(date))) return res.status(400).json({ error: 'invalid_date' });
+  let rows = phase
     ? db.prepare('SELECT * FROM photos WHERE phase = ? ORDER BY uploaded_at DESC').all(phase)
     : db.prepare('SELECT * FROM photos ORDER BY uploaded_at DESC').all();
 
-  const photos = rows.map(photoJson);
-  res.json(photos);
+  const fold = (value) => String(value ?? '').toLowerCase();
+  if (place) rows = rows.filter((p) => fold(p.place).includes(fold(place)));
+  if (uploader) rows = rows.filter((p) => fold(p.username) === fold(uploader));
+  if (captionContains) rows = rows.filter((p) => fold(p.caption).includes(fold(captionContains)));
+  if (date) rows = rows.filter((p) => photoDay(p) === date);
+
+  res.json(rows.map(fields === 'slim' ? photoSlim : photoJson));
 });
 
 // Credential is EITHER a valid signed link (exp+sig, from the listing above) OR
@@ -2683,23 +3114,36 @@ function photoFileAccess(req, res, next) {
 // were filtered may still carry these names; they are never sent with a
 // renderable type.
 const ACTIVE_CONTENT_EXTENSIONS = new Set(['.html', '.htm', '.xhtml', '.svg', '.xml', '.js', '.mjs']);
+// What the public share page may be sent: the upload allow-list (PHOTO_EXTENSIONS, the one source) plus .avif, which the gate below
+// already types although no upload writes it.
+const PUBLIC_PICTURE_EXTENSIONS = new Set([...PHOTO_EXTENSIONS, '.avif']);
 
-app.get('/api/photos/file/:filename', photoFileAccess, (req, res) => {
-  // The name is never trusted as a path: it must be a bare filename, and the
-  // resolved file must still sit inside UPLOADS_DIR after symlinks are followed.
-  const name = req.params.filename;
-  if (!name || name !== path.basename(name)) return res.status(404).json({ error: 'not_found' });
-  let filePath;
+// The stored file for a bare name, or null: never trusted as a path, and the resolved file must still sit inside UPLOADS_DIR after symlinks.
+function resolveUploadedPhoto(name) {
+  if (!name || name !== path.basename(name)) return null;
   try {
     // The uploads directory is written by whoever fills the trip store: if it is itself a link, whatever it points at is served.
     if (!documentGuard.rootIsPlainDirectory(UPLOADS_DIR)) {
       console.error(`photo refused (the uploads directory is a link): ${JSON.stringify(UPLOADS_DIR)}`);
-      return res.status(404).json({ error: 'not_found' });
+      return null;
     }
     const root = fs.realpathSync(UPLOADS_DIR);
-    filePath = fs.realpathSync(path.join(root, name));
-    if (!filePath.startsWith(root + path.sep)) return res.status(404).json({ error: 'not_found' });
-  } catch { return res.status(404).json({ error: 'not_found' }); }
+    const filePath = fs.realpathSync(path.join(root, name));
+    return filePath.startsWith(root + path.sep) ? filePath : null;
+  } catch { return null; }
+}
+
+// Sends one stored photo. `audience` 'public' is the share page's image (anyone with the link); otherwise the viewer is the signed-in
+// member, or nobody when the request came with a signed link. The bytes sent are what photoGate says: the file as stored, byte for byte
+// (sendFile, as ever), or a copy without its position (never a stored file rewritten, never a partial answer: the whole copy or a 404).
+async function sendStoredPhoto(res, args) {
+  try { return await sendStoredPhotoNow(res, args); } catch (error) {
+    // Whatever went wrong, nothing partial and nothing uncleaned is sent: the answer is the one for a file that is not there.
+    console.error(`photo.send_failed: ${error && error.code ? error.code : 'unknown'}`);
+    return res.headersSent ? res.destroy() : res.status(404).json({ error: 'not_found' });
+  }
+}
+async function sendStoredPhotoNow(res, { name, filePath, owner, viewer, audience }) {
   const safeName = name.replace(/[^A-Za-z0-9._-]/g, '_');
   const headers = {
     'X-Content-Type-Options': 'nosniff',
@@ -2707,8 +3151,35 @@ app.get('/api/photos/file/:filename', photoFileAccess, (req, res) => {
     'Content-Disposition': `inline; filename="${safeName}"`,
     'Cache-Control': 'private, max-age=300',
   };
-  if (ACTIVE_CONTENT_EXTENSIONS.has(path.extname(name).toLowerCase())) headers['Content-Type'] = 'application/octet-stream';
-  res.sendFile(filePath, { headers, cacheControl: false });
+  if (audience === 'public') headers['Cache-Control'] = 'public, max-age=300';
+  const active = ACTIVE_CONTENT_EXTENSIONS.has(path.extname(name).toLowerCase());
+  if (active) headers['Content-Type'] = 'application/octet-stream';
+  // The public is sent a stored file only when its name is a picture type the site accepts (an allow-list: a deny-list of active types
+  // let .xht, .shtml and .svgz through, review 2026-12-06 F1). Anything else, an active type or no extension at all, is a 404,
+  // whatever its owner shares. Members are not affected.
+  if (audience === 'public' && !PUBLIC_PICTURE_EXTENSIONS.has(path.extname(name).toLowerCase())) return res.status(404).json({ error: 'not_found' });
+  if (photoGate.decide({ owner, viewer, audience }) === 'original') return res.sendFile(filePath, { headers, cacheControl: false });
+  const stored = fs.readFileSync(filePath);
+  // A file no row names that is not a picture by its own bytes (a leftover of the days before uploads were filtered) has no position to
+  // guard, and goes as it always did (an active type sandboxed as a download). One that IS a picture is nobody's to share: stripped.
+  if (!owner && audience !== 'public' && !sniffImage(stored)) return res.sendFile(filePath, { headers, cacheControl: false });
+  let clean = null;
+  try { clean = await photoGate.strip(stored); } catch { clean = null; }
+  // An active type (svg, html) is never a photo; one that cannot be cleaned is not sent, and the answer is the same as for a missing file.
+  if (!clean || active) return res.status(404).json({ error: 'not_found' });
+  const type = mimeOf(clean, null) || { '.heic': 'image/heic', '.heif': 'image/heif', '.avif': 'image/avif' }[path.extname(name).toLowerCase()] || 'application/octet-stream';
+  for (const [key, value] of Object.entries({ ...headers, 'Content-Type': type, 'Content-Length': String(clean.length) })) res.setHeader(key, value);
+  return res.status(200).end(clean);
+}
+
+app.get('/api/photos/file/:filename', photoFileAccess, async (req, res) => {
+  const name = req.params.filename;
+  const filePath = resolveUploadedPhoto(name);
+  if (!filePath) return res.status(404).json({ error: 'not_found' });
+  // A request that came with a valid signed link has no identity (req.user is unset): it is "another person" to the photo's owner. The
+  // agent key is identified by its own username, so it is served what it saved itself and nothing more than another member is.
+  const viewer = req.user ? req.user.username : null;
+  return sendStoredPhoto(res, { name, filePath, owner: ownerOfAlbumFile(name), viewer, audience: 'trip' });
 });
 
 // The owner approves the place the site gave a photo, or changes it (the town and/or the album). A place taken from the member's current
@@ -2737,6 +3208,21 @@ app.patch('/api/photos/:id/place', authRequired, (req, res) => {
   // A changed place no longer matches the stored point, so the point goes; the person's word stands.
   db.prepare("UPDATE photos SET place = ?, phase = ?, place_source = 'confirmed', lat = CASE WHEN ? THEN NULL ELSE lat END, lng = CASE WHEN ? THEN NULL ELSE lng END WHERE id = ?")
     .run(place, phase, body.place !== undefined ? 1 : 0, body.place !== undefined ? 1 : 0, photo.id);
+  res.json({ ok: true, photo: photoJson(db.prepare('SELECT * FROM photos WHERE id = ?').get(photo.id)) });
+});
+
+// A photo's title, set or changed after it was saved ("call these the village photos"). Its owner may, and so may an organizer or the
+// companion acting for one (canReviewDrafts), for any photo in the album; a member never retitles someone else's photo. An empty
+// caption clears it. Same cleaning as a caption sent with the photo.
+app.patch('/api/photos/:id/caption', authRequired, (req, res) => {
+  const photo = db.prepare('SELECT * FROM photos WHERE id = ?').get(req.params.id);
+  if (!photo) return res.status(404).json({ error: 'not_found' });
+  if (!(photo.username === req.user.username || canReviewDrafts(req))) return res.status(403).json({ error: 'forbidden' });
+  const body = req.body || {};
+  if (typeof body.caption !== 'string') return res.status(400).json({ error: 'invalid_caption' });
+  const caption = body.caption.trim() === '' ? '' : textRules.cleanText(body.caption, { kind: 'multiline', max: 500 });
+  if (body.caption.trim() !== '' && !caption) return res.status(400).json({ error: 'invalid_caption' });
+  db.prepare('UPDATE photos SET caption = ? WHERE id = ?').run(caption, photo.id);
   res.json({ ok: true, photo: photoJson(db.prepare('SELECT * FROM photos WHERE id = ?').get(photo.id)) });
 });
 
@@ -3032,10 +3518,17 @@ app.post('/api/upload', authRequired, upload.array('files'), async (req, res) =>
   for (const file of files) {
     try {
       const form = new FormData();
-      form.append('assetData', file.buffer, {
+      // The uploader's own choice about the place: a member who keeps it private, and the agent key (no member, so nobody who chose to
+      // share), send the library a copy without it.
+      let body = file.buffer;
+      if (photoGate.decide({ owner: req.user.username, viewer: null, audience: 'trip' }) === 'strip') {
+        body = await photoGate.strip(file.buffer);
+        if (!body) { results.push({ name: file.originalname, ok: false, error: 'position_cannot_be_removed' }); continue; }
+      }
+      form.append('assetData', body, {
         filename: file.originalname,
         contentType: file.mimetype,
-        knownLength: file.size,
+        knownLength: body.length,
       });
       form.append('deviceAssetId', `${file.originalname}-${Date.now()}`);
       form.append('deviceId', 'trip-website');
@@ -3328,6 +3821,18 @@ app.patch('/api/lost-found/:id', authRequired, (req, res) => {
 });
 
 // ── PER-PHOTO SHARE PAGE (Open Graph tags for Facebook) ──────────────────────
+// The picture on this page is its own route, signed with the same share signature as the page. It follows the owner's "share where my
+// photos were taken" setting like every other route (owner's decision 2026-12-06): the original when they share places, without its
+// position (and time and camera) when they keep them private or nobody in particular owns it.
+const photoShareImageUrl = (id) => `/photo/${encodeURIComponent(id)}/image?s=${shareTokens.sign(String(id))}`;
+app.get('/photo/:id/image', async (req, res) => {
+  const photo = shareTokens.verify(req.params.id, req.query.s)
+    ? db.prepare('SELECT * FROM photos WHERE id = ?').get(req.params.id) : null;
+  const filePath = photo ? resolveUploadedPhoto(photo.filename) : null;
+  if (!filePath) return res.status(404).send('Not found');
+  // The same owner every other route judges by: a photo saved on someone's behalf is theirs to share or not (privacy_owner).
+  return sendStoredPhoto(res, { name: photo.filename, filePath, owner: photo.privacy_owner || photo.username, viewer: null, audience: 'public' });
+});
 app.get('/photo/:id', (req, res) => {
   // Capability link: the signature is the credential. Unknown id, no signature,
   // a bad one and another photo's all answer the same 404, so the page never
@@ -3337,8 +3842,7 @@ app.get('/photo/:id', (req, res) => {
   if (!photo) return res.status(404).send('Not found');
   const origin = process.env.PUBLIC_ORIGIN || `${req.protocol}://${req.get('host')}`;
   const esc = (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-  // Signed like the listing's links: the raw file route is no longer public.
-  const imgUrl = esc(`${origin}${photoFileUrl(photo.filename)}`);
+  const imgUrl = esc(`${origin}${photoShareImageUrl(photo.id)}`);
   const pageUrl = esc(`${origin}${photoShareUrl(photo.id)}`);
   const brand = esc(TRIP_CONFIG.meta?.brand || TRIP_CONFIG.meta?.title || 'Trip');
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -5802,5 +6306,9 @@ if (SEED_RECONCILE_MODE === 'dry-run') {
     process.exit(0);
   });
 } else {
+  // People who were on the site before the last-seen column existed read "Hasn't logged in yet" until their next request: give them the
+  // time of the last thing they did here (server/last-seen-backfill.js). Only where NULL, so it is idempotent; never fails the boot.
+  // Before listening, so no request races it. A rehearsal on a copy (dry-run, above) writes nothing.
+  try { require('./last-seen-backfill').backfillLastSeen(db); } catch (error) { console.warn(`last_seen_backfill: skipped (${error?.code || error?.name || 'error'})`); }
   app.listen(PORT, HOST, () => console.log(`Trip server running on ${HOST || '*'}:${PORT}`));
 }

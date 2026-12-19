@@ -113,6 +113,63 @@ describe('the features node (shared/config-visibility.js)', () => {
     assert.deepEqual(publicConfig(withFeatures({ web_chat: true })).features, { web_chat: true });
   });
 
+  // The chat dictation switch (owner, 2026-12-05): registered, member-visible (the dock reads it), off unless the literal true.
+  test('web_chat_dictation is registered for the site, member-visible, and served only when it is the literal true', () => {
+    const entry = FEATURE_SWITCHES.find((s) => s.name === 'web_chat_dictation');
+    assert.ok(entry, 'web_chat_dictation must be in shared/feature-switches.js');
+    assert.equal(entry.memberVisible, true);
+    assert.deepEqual([...entry.surfaces], ['site']);
+    assert.ok(!('features' in publicConfig(withFeatures({}))));
+    assert.deepEqual(publicConfig(withFeatures({ web_chat_dictation: true })).features, { web_chat_dictation: true });
+    for (const value of [false, 'true', 1, null, {}]) {
+      assert.ok(!('features' in publicConfig(withFeatures({ web_chat_dictation: value }))), JSON.stringify(value));
+    }
+    for (const name of ['web_chat_dictations', 'Web_Chat_Dictation', 'dictation']) {
+      assert.ok(!('features' in publicConfig(withFeatures({ [name]: true }))), name);
+    }
+  });
+
+  // #879: the chat's interactive map card. Registered for the site, member-visible (the dock reads it), off unless the literal true.
+  test('chat_interactive_map is registered for the site, member-visible, and served only when it is the literal true', () => {
+    const entry = FEATURE_SWITCHES.find((s) => s.name === 'chat_interactive_map');
+    assert.ok(entry, 'chat_interactive_map must be in shared/feature-switches.js');
+    assert.equal(entry.memberVisible, true);
+    assert.deepEqual([...entry.surfaces], ['site']);
+    assert.ok(!('features' in publicConfig(withFeatures({}))), 'unset is off');
+    assert.deepEqual(publicConfig(withFeatures({ chat_interactive_map: true })).features, { chat_interactive_map: true });
+    for (const value of [false, 'true', 1, null, {}]) {
+      assert.ok(!('features' in publicConfig(withFeatures({ chat_interactive_map: value }))), JSON.stringify(value));
+    }
+    for (const name of ['chat_interactive_maps', 'Chat_Interactive_Map', 'interactive_map']) {
+      assert.ok(!('features' in publicConfig(withFeatures({ [name]: true }))), name);
+    }
+  });
+
+  // docs/specs/sprint-9/x-telegram-identity-link.md: a switch for a new way to write an identity fact. Registered, never served to a
+  // member (the name of an unreleased feature is withheld), off for every trip that does not carry the literal true.
+  test('telegram_identity_link is registered for relay, control plane and site, is NOT member-visible, and is never served in /api/config', () => {
+    const entry = FEATURE_SWITCHES.find((s) => s.name === 'telegram_identity_link');
+    assert.ok(entry, 'telegram_identity_link must be in shared/feature-switches.js');
+    assert.equal(entry.memberVisible, false);
+    assert.deepEqual([...entry.surfaces].sort(), ['control_plane', 'relay', 'site']);
+    for (const value of [true, false, 'true', 1]) {
+      assert.ok(!('features' in publicConfig(withFeatures({ telegram_identity_link: value }))), JSON.stringify(value));
+    }
+  });
+
+  // docs/specs/sprint-9/x-whatsapp-identity-link.md (D4): two switches, both withheld from members and off unless the literal true.
+  test('whatsapp_identity_link and whatsapp_identity_prompt are registered, NOT member-visible, and never served in /api/config', () => {
+    for (const [name, surfaces] of [['whatsapp_identity_link', ['control_plane', 'relay', 'site']], ['whatsapp_identity_prompt', ['control_plane', 'relay']]]) {
+      const entry = FEATURE_SWITCHES.find((s) => s.name === name);
+      assert.ok(entry, `${name} must be in shared/feature-switches.js`);
+      assert.equal(entry.memberVisible, false);
+      assert.deepEqual([...entry.surfaces].sort(), surfaces.sort());
+      for (const value of [true, false, 'true', 1]) {
+        assert.ok(!('features' in publicConfig(withFeatures({ [name]: value }))), `${name} ${JSON.stringify(value)}`);
+      }
+    }
+  });
+
   test('absent, empty and all-off blocks serve no features key at all', () => {
     for (const features of [undefined, {}]) {
       const served = publicConfig(withFeatures(features));

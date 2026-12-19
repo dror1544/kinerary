@@ -14,7 +14,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import {
-  PhotoLibraryGuardError, classifyAddress, guardedFetch, parseLibraryAddress, systemResolver, type Resolver,
+  PhotoLibraryGuardError, classifyAddress, guardedFetch, parseLibraryAddress, systemResolver, vetHost, type Resolver,
 } from "../src/photo-library-guard.js";
 
 let server: Server;
@@ -245,4 +245,100 @@ test("a closed port reads as unreachable, and a guard error never carries the re
     assert.equal(error.code, "unreachable");
     assert.doesNotMatch(`${error.message} ${error.stack ?? ""} ${JSON.stringify(error)}`, new RegExp(secret));
   }
+});
+
+// ── every vetted address is tried, in order, until one connects ───────────────────────────────────────────────────────
+
+/** A stand-in on the IPv6 loopback, or null where the machine has none (the tests that need it then say so and stop). */
+async function listenOnV6Loopback(): Promise<{ server: Server; port: number } | null> {
+  const v6 = createServer((request, response) => { hits.push(`v6 ${request.method} ${request.url}`); response.end("from v6"); });
+  try {
+    await new Promise<void>((resolve, reject) => { v6.once("error", reject); v6.listen(0, "::1", () => resolve()); });
+  } catch { return null; }
+  return { server: v6, port: (v6.address() as AddressInfo).port };
+}
+
+test("vetHost returns every vetted address, IPv4 first and then IPv6, each group in the resolver's own order", async () => {
+  const answers: Resolver = async () => [
+    { address: "2606:4700::1111", family: 6 }, { address: "8.8.8.8", family: 4 },
+    { address: "2606:4700::1001", family: 6 }, { address: "1.1.1.1", family: 4 },
+  ];
+  const vetted = await vetHost(parseLibraryAddress("https://photos.example.test/"), { resolve: answers });
+  assert.deepEqual(vetted.map((entry) => entry.address), ["8.8.8.8", "1.1.1.1", "2606:4700::1111", "2606:4700::1001"]);
+  assert.deepEqual(vetted.map((entry) => entry.family), [4, 4, 6, 6]);
+});
+
+test("one refused address refuses the name, whichever family it is in and wherever it sits in the answer", async () => {
+  reset();
+  const url = parseLibraryAddress(`http://photos.example.test:${port}/`);
+  const cases: Array<[string, Array<{ address: string; family: 4 | 6 }>]> = [
+    ["public v6 then private v4", [{ address: "2606:4700::1111", family: 6 }, { address: "10.0.0.5", family: 4 }]],
+    ["public v4 then loopback v6", [{ address: "8.8.8.8", family: 4 }, { address: "::1", family: 6 }]],
+    ["public v4 then metadata v4", [{ address: "8.8.8.8", family: 4 }, { address: "169.254.169.254", family: 4 }]],
+    ["public v6 then link-local v6", [{ address: "2606:4700::1111", family: 6 }, { address: "fe80::1", family: 6 }]],
+  ];
+  for (const [label, list] of cases) {
+    assert.equal(await refusal(guardedFetch(url, {}, { resolve: async () => list })), "address_not_allowed", label);
+    await assert.rejects(vetHost(url, { resolve: async () => list }), (error: unknown) => error instanceof PhotoLibraryGuardError && error.code === "address_not_allowed", label);
+  }
+  assert.deepEqual(hits, []);
+  // The allow-list opens a private address for the named host only, and never the metadata address.
+  const mixedAllowed: Resolver = async () => [{ address: "2606:4700::1111", family: 6 }, { address: "169.254.169.254", family: 4 }];
+  assert.equal(await refusal(guardedFetch(url, {}, { resolve: mixedAllowed, allowedPrivateHosts: ["photos.example.test"] })), "address_not_allowed");
+});
+
+test("an address that cannot be connected to falls through to the next vetted one, with one resolution and one deadline", async () => {
+  reset();
+  const v6 = await listenOnV6Loopback();
+  if (!v6) { console.log("# no IPv6 loopback on this machine: fall-through test skipped"); return; }
+  try {
+    // Nothing listens on the IPv4 loopback at this port, so the first vetted address refuses the connection (an IPv6 with
+    // no route fails the same way, earlier, with ENETUNREACH: a connect error before any byte is sent).
+    let calls = 0;
+    const answers: Resolver = async () => { calls += 1; return [{ address: "127.0.0.1", family: 4 }, { address: "::1", family: 6 }]; };
+    const url = parseLibraryAddress(`http://immich.home.test:${v6.port}/x`);
+    const response = await guardedFetch(url, {}, { allowedPrivateHosts: ["immich.home.test"], resolve: answers });
+    assert.equal(response.body.toString(), "from v6");
+    assert.equal(calls, 1, "no second resolution between the check and the connect, whichever address is used");
+    assert.deepEqual(hits, ["v6 GET /x"]);
+    // A body is sent once, on the attempt that connected.
+    const posted = await guardedFetch(url, { method: "POST", body: "payload" }, { allowedPrivateHosts: ["immich.home.test"], resolve: answers });
+    assert.equal(posted.status, 200);
+  } finally {
+    v6.server.closeAllConnections();
+    await new Promise<void>((resolve) => v6.server.close(() => resolve()));
+  }
+});
+
+test("an IPv6 answer listed first does not stop an IPv4 address from connecting", async () => {
+  reset((_request, response) => { response.end("from v4"); });
+  // The resolver puts an IPv6 address first (here the loopback, which nothing listens on); the IPv4 one is where the server is.
+  const answers: Resolver = async () => [{ address: "::1", family: 6 }, { address: "127.0.0.1", family: 4 }];
+  const response = await guardedFetch(parseLibraryAddress(`http://immich.home.test:${port}/y`), {}, { allowedPrivateHosts: ["immich.home.test"], resolve: answers });
+  assert.equal(response.body.toString(), "from v4");
+  assert.deepEqual(hits, ["GET /y"]);
+});
+
+test("when every vetted address fails to connect the answer is unreachable, and the headers stay out of the error", async () => {
+  const closed = createServer();
+  await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
+  const closedPort = (closed.address() as AddressInfo).port;
+  await new Promise<void>((resolve) => closed.close(() => resolve()));
+  const secret = "header-secret-value-0987654321";
+  const answers: Resolver = async () => [{ address: "::1", family: 6 }, { address: "127.0.0.1", family: 4 }];
+  try {
+    await guardedFetch(parseLibraryAddress(`http://immich.home.test:${closedPort}/`), { headers: { "x-api-key": secret } }, { allowedPrivateHosts: ["immich.home.test"], resolve: answers });
+    assert.fail("expected unreachable");
+  } catch (error) {
+    assert.ok(error instanceof PhotoLibraryGuardError);
+    assert.equal(error.code, "unreachable");
+    assert.doesNotMatch(`${error.message} ${error.stack ?? ""} ${JSON.stringify(error)}`, new RegExp(secret));
+  }
+});
+
+test("a server that answers is not retried on another address: only a failed connect falls through", async () => {
+  reset((request) => { request.socket.destroy(); }); // connects, then drops the connection before any response
+  const answers: Resolver = async () => [{ address: "127.0.0.1", family: 4 }, { address: "::1", family: 6 }];
+  assert.equal(await refusal(guardedFetch(parseLibraryAddress(`http://immich.home.test:${port}/z`), { method: "POST", body: "once" }, { allowedPrivateHosts: ["immich.home.test"], resolve: answers })), "unreachable");
+  assert.deepEqual(hits, ["POST /z"], "the request reached the server once and was not replayed");
 });

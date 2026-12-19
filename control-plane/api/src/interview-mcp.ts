@@ -36,6 +36,9 @@ import { z } from "zod";
 import { extractItinerary } from "./itinerary-extract.js";
 import { lookupConsularContacts } from "./consular-lookup.js";
 import { answerParams } from "./interview-mcp-params.js";
+import { modelRunnerFromEnv } from "./model-runner.js";
+import { httpUsageLedger, runWithUsageLedger, usageLedgerSetting, withUsageLedger, type UsageLedger } from "./usage-ledger.js";
+import { structuredLog } from "./redaction.js";
 
 const API_BASE = (process.env.CONTROL_PLANE_API_BASE_URL || "http://127.0.0.1:4310").replace(/\/$/, "");
 const MCP_PORT = Number(process.env.INTERVIEW_MCP_PORT || "4311");
@@ -116,6 +119,20 @@ async function forward(path: string, method: "GET" | "POST", bearerToken: string
     throw new Error(`${method} ${path} → ${response.status}: ${JSON.stringify(parsed).slice(0, 300)}`);
   }
   return parsed;
+}
+
+const USAGE_LEDGER_ON = usageLedgerSetting(process.env).enabled;
+
+/**
+ * The owner's cost ledger for one interview session, or undefined when `USAGE_LEDGER_ENABLED` is not exactly 1. Each model call this
+ * sidecar makes becomes one report to the API on the session's own token (usage-ledger.ts `httpUsageLedger`).
+ */
+function sessionUsageLedger(sessionId: string, sessionToken: string): UsageLedger | undefined {
+  if (!USAGE_LEDGER_ON) return undefined;
+  return httpUsageLedger(
+    (body) => forward(`/v1/interview/${encodeURIComponent(sessionId)}/model-usage`, "POST", sessionToken, body),
+    (line) => process.stderr.write(`${line}\n`),
+  );
 }
 
 /**
@@ -238,7 +255,15 @@ function buildMcpServer() {
       documentName: z.string().optional().describe("The document's filename, if known"),
     },
     async ({ sessionId, sessionToken, destination, phases, travelers, documentText, documentName }) => {
-      const result = await extractItinerary({ destination, phases, travelers, documentText });
+      // The cost ledger: this sidecar has no database, so each call it makes is reported to the API under THIS session (the API
+      // takes the trip and the person from the session, never from the report). Off unless USAGE_LEDGER_ENABLED=1.
+      const ledger = sessionUsageLedger(sessionId, sessionToken);
+      const runner = modelRunnerFromEnv();
+      const result = await runWithUsageLedger(
+        ledger,
+        () => extractItinerary({ destination, phases, travelers, documentText }, runner ? withUsageLedger(runner, ledger, { service: "interview" }) : undefined),
+        { service: "interview" },
+      );
       // Keep the raw document for a later re-extraction. Best-effort — the
       // extraction above already used it, so a persistence failure is silent.
       if (documentText && documentText.trim()) {
@@ -293,7 +318,7 @@ function buildMcpServer() {
         // fall through to a live lookup — a read failure shouldn't block one
       }
 
-      const result = await lookupConsularContacts({ destination, homeCountry });
+      const result = await runWithUsageLedger(sessionUsageLedger(sessionId, sessionToken), () => lookupConsularContacts({ destination, homeCountry }), { service: "interview" });
       if (!result.ok) return ok(result);
 
       try {
@@ -495,4 +520,6 @@ app.post("/messages", express.json(), async (req: Request, res: Response) => {
 
 app.listen(MCP_PORT, "127.0.0.1", () => {
   process.stderr.write(`[interview-mcp] listening on 127.0.0.1:${MCP_PORT} → control-plane API: ${API_BASE}\n`);
+  // Like every process that can make a model call: say once whether its calls are recorded, so a forgotten variable is a line, not an empty page.
+  process.stderr.write(`${structuredLog(USAGE_LEDGER_ON ? "info" : "warn", USAGE_LEDGER_ON ? "usage_ledger.enabled" : "usage_ledger.disabled", { process: "interview-mcp" })}\n`);
 });

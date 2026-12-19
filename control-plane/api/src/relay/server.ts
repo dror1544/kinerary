@@ -23,9 +23,11 @@
  *     path is also set, so a typo'd profile can never silently degrade into a
  *     connector that answers handshakes and routes nothing.
  */
+import { systemSendPolicy, setSystemSendPolicy, type SystemSendPolicy } from "../system-sends.js";
 import { loadArchitectureProfile } from "../config.js";
 import { createDatabasePool } from "../database.js";
 import { modelRunnerFromEnv } from "../model-runner.js";
+import { setProcessUsageLedger, usageLedgerFromEnv, withUsageLedger } from "../usage-ledger.js";
 import { structuredLog } from "../redaction.js";
 import { resolveSecretRef } from "../secrets.js";
 import { resolveOperatorNoticesChatId } from "../operator-chats.js";
@@ -55,6 +57,7 @@ import { codexIsolationProblem, runnerForBinding, taskTimeoutMs } from "../model
 import { startTaskOverrideRefresh, switchableRunner } from "../model-task-settings.js";
 import { HttpTelegramClient, TELEGRAM_API_ROOT, telegramApiRoot, type TelegramClient } from "./telegram-api.js";
 import { assistantEventsFromEnv, assistantEventsSetting } from "../analytics/emitter.js";
+import { announceOwnerLive, startRelayHealthBeat } from "../owner-live-health.js";
 import { startAssistantEventsPurge } from "../analytics/purge-schedule.js";
 import { organizerDocumentRouteFromEnv } from "../document-correction.js";
 import { groupJudgeFromEnv } from "./group-judge.js";
@@ -62,13 +65,19 @@ import { OutageNoticeLimiter } from "./dispatch.js";
 import { resolveWhatsAppPerson } from "../chat-binding-codes.js";
 import { fetchWhatsAppPhoto } from "./whatsapp/photo-fetch.js";
 import { startWhatsAppLoop } from "./whatsapp/poller.js";
+import { httpSenderSite } from "./whatsapp/identity-claim.js";
+import { WhatsAppIdentityPrompt } from "./whatsapp/identity-prompt.js";
+import { WhatsAppPresence } from "./whatsapp/presence.js";
+import { startWhatsAppPresenceSweep } from "./whatsapp/presence-sweep.js";
 import { WhatsAppConfigError, createWhatsAppTransport, whatsappRuntimeConfig, type WhatsAppRuntimeConfig, type WhatsAppTransport } from "./whatsapp/runtime.js";
 import { GroupContext } from "./group-context.js";
 import { HttpTripPhotoGateway } from "./trip-photo-gateway.js";
 import { TripMoments } from "./trip-moments.js";
+import { TelegramIdentityLink, httpIdentitySite } from "./telegram-identity.js";
 import { findSwitch } from "../../../../shared/feature-switches.js";
 import { HttpWebRoomClient } from "./web/client.js";
 import { WebOutbound } from "./web/outbound.js";
+import { storedMapPlaces, storedMapPng } from "./map-tokens.js";
 import { startWebLoop, webChatSwitchOn, WEB_CHAT_SWITCH } from "./web/poller.js";
 import { WebRooms } from "./web/rooms.js";
 import { WebChatConfigError, webChatRuntimeConfig, type WebChatRuntimeConfig } from "./web/runtime.js";
@@ -158,6 +167,8 @@ interface Runtime {
    * served by somebody else's process.
    */
   multiplexGatewayId?: string;
+  /** From `relay.system_sends` and `relay.reply_window_seconds` (docs/specs/sprint-9/x-system-send-channels.md): which services may receive what the system starts. */
+  systemSends?: SystemSendPolicy;
   /**
    * Present only when this relay's bot IS the signup bot. Telegram gives each
    * update to exactly one getUpdates caller, so in that topology this loop has
@@ -424,6 +435,7 @@ async function serveRuntime(path: string): Promise<Runtime> {
     tripApp,
     interviewerProfile: relay.interviewer_profile,
     multiplexGatewayId: relay.multiplex_gateway_id,
+    systemSends: systemSendPolicy(relay.system_sends, relay.reply_window_seconds, relay.private_chat_reroute),
     approvals,
     ...(whatsapp ? { whatsapp } : {}),
     ...(tripPhotos ? { tripPhotos } : {}),
@@ -499,9 +511,14 @@ async function main(): Promise<void> {
     }
   }
   const envRunner = modelRunnerFromEnv();
+  // The owner's cost ledger (usage-ledger.ts): wrapped OUTSIDE the switchable runner so a `/model` override is recorded under the
+  // model that served it, and `apply`/`canServe`/`effective` still reach the switchable one. Off unless USAGE_LEDGER_ENABLED=1.
+  const usageLedger = usageLedgerFromEnv(process.env, runtime.db, log, "relay");
+  // The Hermes one-shots this process runs (the extraction fallback) have no runner to wrap: they record through the process's ledger.
+  setProcessUsageLedger(usageLedger);
   const modelRunner = envRunner
-    ? switchableRunner(envRunner, (task, binding) =>
-        runnerForBinding(binding.runner, binding.model, taskTimeoutMs(task), task))
+    ? withUsageLedger(switchableRunner(envRunner, (task, binding) =>
+        runnerForBinding(binding.runner, binding.model, taskTimeoutMs(task), task)), usageLedger)
     : undefined;
   // The group judge: asked, last of all, whether an unaddressed group message
   // is meant for the assistant. Its model is the `group_judge` task
@@ -564,6 +581,10 @@ async function main(): Promise<void> {
       client: webClient, rooms: webRooms, switchOn: webChatSwitchOn(runtime.db, log), log,
       // The phrase that replaces a scrubbed location, in the trip's language (S7/S11 review, M1).
       language: async (tripId) => (runtime.db ? tripLanguage(runtime.db, tripId) : "en"),
+      // A map picture the companion stored (render_map), only when it is this trip's.
+      mapImage: async (tripId, id) => (runtime.db ? storedMapPng(runtime.db, tripId, id) : null),
+      // The places behind it (#879), by the same (id, trip): posted with the picture, so the trip's chat can draw the interactive card.
+      mapPlaces: async (tripId, id) => (runtime.db ? storedMapPlaces(runtime.db, tripId, id) : null),
     });
   }
 
@@ -573,6 +594,15 @@ async function main(): Promise<void> {
   // What the relay is in the middle of, for the document store's self-restart to wait on (store-self-heal.ts, #753).
   const activity = new RelayActivity();
   activity.addProbe(documentCorrectionsInFlight);
+  let identityLink: TelegramIdentityLink | undefined;
+  const systemSends = runtime.systemSends ?? systemSendPolicy(undefined);
+  setSystemSendPolicy(systemSends);
+  log(structuredLog("info", "relay.system_sends", {
+    telegram: systemSends.services.telegram, web: systemSends.services.web, whatsapp: systemSends.services.whatsapp,
+    reply_window_seconds: systemSends.replyWindowMs / 1000,
+    effect: "a message the system starts (not an answer to a person who just wrote) is refused to a service that is off",
+    ...(systemSends.unknownNames > 0 ? { unknown_names_ignored: systemSends.unknownNames } : {}),
+  }));
   const connector = new RelayConnector({
     activity,
     outboundGuard: (chatId, replyTo, latestTurnId, content) => moments?.guard(chatId, replyTo, latestTurnId, content) ?? { kind: "deliver" },
@@ -586,6 +616,7 @@ async function main(): Promise<void> {
     log,
     ...(assistantEvents ? { assistantEvents } : {}),
     ...(runtime.multiplexGatewayId ? { fallbackGatewayId: runtime.multiplexGatewayId } : {}),
+    systemSends,
     // Outbound actions are scoped to the caller's own chats, and on an
     // interview chat the agent's words reach the organizer only through
     // `say_for_chat` / `ask_question_for_chat`, so the router keeps the
@@ -666,8 +697,10 @@ async function main(): Promise<void> {
   let stopSweeping: (() => void) | undefined;
   let stopOverrides: (() => void) | undefined;
   let stopEventsPurge: (() => void) | undefined;
+  let stopPresenceSweep: (() => void) | undefined;
   let stopWhatsApp: (() => void) | undefined;
   let stopWebChat: (() => void) | undefined;
+  let stopHealthBeat: (() => void) | undefined;
   if (runtime.db) {
     // …and poll only once the companions are back. Every restart (upgrade,
     // rollback, reboot, runner switch) otherwise answers the messages Telegram
@@ -714,11 +747,32 @@ async function main(): Promise<void> {
         log,
       });
       log(structuredLog("info", "relay.trip_moments", { enabled: true, hint: "inert for a trip until its chat_photos_to_album / trip_moments_capture switches are on" }));
+      // A group member says who they are on the trip (x-telegram-identity-link): inert for a trip until `telegram_identity_link` is on.
+      const siteGateway = new HttpTripPhotoGateway({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, exchangeKey: runtime.tripPhotos.exchangeKey, log });
+      identityLink = new TelegramIdentityLink({
+        db,
+        telegram: runtime.telegram,
+        site: httpIdentitySite({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, runtimeExchangeKey: runtime.tripPhotos.exchangeKey, gateway: siteGateway, log }),
+        botUsername: () => runtime.botIdentity?.username,
+        recentGuestPhotos: (tripId, senderId) => moments?.guestPhotosOf(tripId, senderId) ?? [],
+        dropTripConfig: (tripId) => moments?.dropTripConfig(tripId),
+        log,
+      });
     }
+    // One line, once, whichever way it went: the link is built only when the relay can reach the trip sites, and a link that was never
+    // built sees no group message at all (nothing downstream can then say why nobody was asked), so its absence is said here, loudly.
+    log(identityLink
+      ? structuredLog("info", "relay.identity_link.built", { built: true, reason: "trip_site_reachable" })
+      : structuredLog("warn", "relay.identity_link.built", {
+          built: false,
+          reason: "no_trip_site",
+          effect: "group members are NOT asked who they are, whatever a trip's telegram_identity_link switch says",
+        }));
     stopPolling = startTripBotPoller({
       db: runtime.db,
       groupContext,
       ...(moments ? { moments } : {}),
+      ...(identityLink ? { identityLink } : {}),
       telegram: runtime.telegram,
       connector,
       botIdentity: runtime.botIdentity,
@@ -746,6 +800,17 @@ async function main(): Promise<void> {
     // The WhatsApp loop (#625 S3), beside the Telegram one and independent of it: a
     // bridge that is down pauses WhatsApp and nothing else (AC-32).
     if (whatsapp) {
+      // A group sender is recognised as a traveller (x-whatsapp-identity-link): inert for a trip until `whatsapp_identity_link` is on, and
+      // the bot only speaks when `whatsapp_identity_prompt` is on as well. The prompt needs the trip site (the claim writes there too).
+      const presence = new WhatsAppPresence({ db: runtime.db, log });
+      const identityPrompt = runtime.tripPhotos
+        ? new WhatsAppIdentityPrompt({
+            db: runtime.db, client: whatsapp.client, state: whatsapp.state, ledger: whatsapp.ledger, presence,
+            site: httpSenderSite({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, runtimeExchangeKey: runtime.tripPhotos.exchangeKey, log }),
+            dropTripConfig: (tripId) => moments?.dropTripConfig(tripId),
+            log,
+          })
+        : undefined;
       const loop = startWhatsAppLoop({
         db: runtime.db,
         client: whatsapp.client,
@@ -760,6 +825,7 @@ async function main(): Promise<void> {
         ...(groupJudge ? { groupJudge } : {}),
         ...(assistantEvents ? { assistantEvents } : {}),
         outageNotices: new OutageNoticeLimiter(),
+        identity: { presence, ...(identityPrompt ? { prompt: identityPrompt } : {}) },
       });
       stopWhatsApp = () => loop.stop();
       activity.addProbe(() => loop.busy());
@@ -777,6 +843,9 @@ async function main(): Promise<void> {
         switchOn: webChatSwitchOn(runtime.db, log),
         // Files a member attaches reach the companion through the same media plane as WhatsApp and Telegram (S7).
         media: { store: mediaStore, baseUrl: mediaBaseUrl, log },
+        // The same judge the groups use: asked only in a room whose Bot behavior is `judge` (relay/web/behavior.ts).
+        ...(groupJudge ? { groupJudge } : {}),
+        ...(assistantEvents ? { assistantEvents } : {}),
         log,
       });
       stopWebChat = () => loop.stop();
@@ -788,6 +857,24 @@ async function main(): Promise<void> {
     // when recording is on (`ASSISTANT_EVENTS_ENABLED=1`) — otherwise no timer
     // exists. Undefined when off.
     stopEventsPurge = startAssistantEventsPurge(process.env, runtime.db, log);
+    // The WhatsApp identity link's two standing chores (x-whatsapp-identity-link; PR #841 follow-ups), started wherever there is a database and
+    // NOT only where WhatsApp is on: the 60-day purge of who-spoke rows must not wait for a presence write (a relay whose switches are all off
+    // writes none), and the trip site's "not a member" is followed here so a linked sender the organizer ruled out there stops being that
+    // traveller here. The site is read only for a trip whose `whatsapp_identity_link` switch is on; without a trip site only the purge runs.
+    stopPresenceSweep = startWhatsAppPresenceSweep({
+      db: runtime.db,
+      ...(runtime.tripPhotos ? { site: httpSenderSite({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, runtimeExchangeKey: runtime.tripPhotos.exchangeKey, log }) } : {}),
+      log,
+    });
+    // The owner dashboard's live view (S4): this relay's heartbeat and its WhatsApp bridge's state, for the API to read. OFF unless
+    // OWNER_LIVE_ENABLED=1, and said either way. The view's message feed is the assistant events above, so it is also said here when the
+    // two do not agree: a view switched on over events that are not recorded is empty, and nothing else would say why.
+    if (announceOwnerLive(process.env, log, "relay", { assistant_events: eventsSetting.enabled })) {
+      if (!eventsSetting.enabled) {
+        log(structuredLog("warn", "owner_live.no_events", { effect: "the live view has no messages to show: ASSISTANT_EVENTS_ENABLED is not 1 in this relay" }));
+      }
+      stopHealthBeat = startRelayHealthBeat(runtime.db, { whatsappBridge: () => whatsapp?.state.state ?? null }, log);
+    }
     // Keeps a super admin's `/model` override actually in force. Without this,
     // `/model` writes the override to the database and the switchable runner
     // never reads it back — the command reports success and changes nothing.
@@ -822,6 +909,8 @@ async function main(): Promise<void> {
     stopSweeping?.();
     stopOverrides?.();
     stopEventsPurge?.();
+    stopPresenceSweep?.();
+    stopHealthBeat?.();
     // A signal's shutdown is bounded by the container runtime's stop timeout; one the relay starts itself is not. If a close stalls the
     // relay would sit with every loop stopped and no exit, which is worse than the state the self-restart cures, so there is a deadline.
     setTimeout(() => process.exit(code === 0 ? 1 : code), SHUTDOWN_DEADLINE_MS + (code === 0 ? 0 : SELF_RESTART_DRAIN_MS)).unref();

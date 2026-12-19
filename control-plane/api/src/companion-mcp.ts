@@ -321,12 +321,20 @@ export async function renderMapForCompanion(
     return { ok: false, error: result.error };
   }
   try {
-    await db.query("UPDATE control_plane.map_snapshots SET png = $2, status = 'ok' WHERE id = $1 AND trip_id = $3", [id, result.png, trip.tripId]);
+    // The places behind the pins ride with the picture (#879): what the trip chat's card lists. Never the asker's position or a distance.
+    // They are the one part that may be refused by the database (an old schema before the column, a string it cannot hold): the picture
+    // is stored without them rather than lost, and one fixed word says so.
+    try {
+      await db.query("UPDATE control_plane.map_snapshots SET png = $2, places = $4::jsonb, status = 'ok' WHERE id = $1 AND trip_id = $3", [id, result.png, trip.tripId, JSON.stringify(result.places)]);
+    } catch {
+      log(structuredLog("warn", "companion_mcp.map_places_not_stored", { profile }));
+      await db.query("UPDATE control_plane.map_snapshots SET png = $2, status = 'ok' WHERE id = $1 AND trip_id = $3", [id, result.png, trip.tripId]);
+    }
   } catch {
     return { ok: false, error: "STORE_FAILED" };
   }
   // Counts and the id only: the place names are what a traveller asked about, the position is theirs.
-  log(structuredLog("info", "companion_mcp.map_rendered", { profile, id, stops: result.order.length, missing: result.missing.length, bytes: result.png.length, tilesFailed: result.tilesFailed }));
+  log(structuredLog("info", "companion_mcp.map_rendered", { profile, stops: result.order.length, missing: result.missing.length, bytes: result.png.length, tilesFailed: result.tilesFailed }));
   return {
     ok: true,
     mapId: id,
@@ -351,8 +359,8 @@ export function buildCompanionMcpServer(db: pg.Pool, profile: string): McpServer
   mcp.tool(
     "get_photo_saves",
     "Ask the relay what became of the photos posted in your trip's chats. Call this whenever anyone asks whether photos were " +
-      "uploaded, saved or added to the trip album. The relay saves group photos to the album itself and never passes them to you, so you " +
-      "never see them: this is how you know. It returns counts only (saved, refused, lost) for the last `minutes` (default 60), by " +
+      "uploaded, saved or added to the trip album. The relay saves group photos to the album itself and does not pass them to you (only a photo a member replies to comes with " +
+      "that reply), so you do not see them: this is how you know. It returns counts only (saved, refused, lost) for the last `minutes` (default 60), by " +
       "platform and group or private chat. Say what it says; do not say you did not receive the photos.",
     { minutes: z.number().int().min(1).max(1440).optional().describe("How far back, in minutes. Default 60.") },
     async ({ minutes }) => ok(await photoSavesForCompanion(db, profile, minutes)),
@@ -412,17 +420,18 @@ export function buildCompanionMcpServer(db: pg.Pool, profile: string): McpServer
     async (input) => ok(await reportBugFromCompanion(db, profile, input)),
   );
 
-  // Held back until the picture can be delivered into a chat (slices 2 and 3): a tool the companion can list but whose result nothing draws
-  // would only mislead it. Set MAP_SNAPSHOT_TOOL=1 in the companion-control service to offer it.
+  // Off unless MAP_SNAPSHOT_TOOL=1 in the companion-control service. The web chat draws the picture (relay/web/outbound.ts); Telegram and
+  // WhatsApp drop the token (relay/connector.ts) until slice 3 carries the picture there.
   if (process.env.MAP_SNAPSHOT_TOOL === "1") mcp.tool(
     "render_map",
     "Make a small map picture of places for the people in the chat: pins numbered in the order to visit them, a dashed route " +
       "line, and links that open the same route in a navigation app. Use it when someone asks to see where things are or how to get " +
       "between them (up to 8 places, named as a person would write them, with the city when it is not obvious). Pass `origin_lat` " +
       "and `origin_lng` ONLY when the person asking has shared their position in this conversation, never a guess and never a " +
-      "position from earlier or from someone else: the map then starts from them and shows a blue dot. The picture is stored and " +
-      "its `token` is for a later release that sends it to the chat: until your instructions say pictures are sent, do not put the " +
-      "token in a message and do not say a picture was sent; give the order and the links instead. The route is straight lines " +
+      "position from earlier or from someone else: the map then starts from them and shows a blue dot. Put the returned `token` " +
+      "on its own line in your reply, once. In the trip's web chat it becomes the picture, posted under your words; in Telegram and " +
+      "WhatsApp it is removed for now, so never rely on the picture: always give the numbered order and the links in words too, and " +
+      "do not write the token any other way or tell people to look for it. The route is straight lines " +
       "between the places, not roads, so say it is approximate. `missing` lists places that could not be found: tell them which, " +
       "and ask for a fuller name. `mode` (walk or drive) only changes the navigation links. A refusal is final for that call: say " +
       "so, and do not retry in a loop.",

@@ -1,9 +1,9 @@
 """scripts/regression-assessment-scope.sh — the regression-assessment
 pre-filter.
 
-.github/workflows/regression-assessment.yml pipes `gh pr diff --name-only`
-into this script before it spends an Opus run. Exit 0 means "every changed
-path is documentation, tests or stylesheets — skip the assessment". Exit 1
+It decides the Small tier (CLAUDE.md, "MVP phase", item 4); CI stopped
+calling it on 2026-12-06. Exit 0 means "every changed path is documentation,
+tests or stylesheets". Exit 1
 means "assess", including on empty input: a missed assessment is silent, a
 redundant one is merely noise, so the script fails toward assessing.
 """

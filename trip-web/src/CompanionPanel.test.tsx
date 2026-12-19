@@ -3,12 +3,13 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, expect, it, vi } from 'vitest';
 import { CompanionPanel } from './CompanionPanel';
 import { api } from './api';
+import { botWho } from './chat-bot-copy';
 vi.mock('./api', () => ({ api: vi.fn() }));
 vi.mock('./CompanionTasks', () => ({ CompanionTasks: () => <button aria-label="Companion settings" /> }));
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
 const empty = { connection: null, latest_update: null, messages: [] };
 function show(organizer = false, lang: 'en' | 'he' = 'en') {
-  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><CompanionPanel name="Trip friend" lang={lang} isOrganizer={organizer} /></QueryClientProvider>);
+  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><CompanionPanel name="Trip friend" bot={botWho('')} lang={lang} isOrganizer={organizer} /></QueryClientProvider>);
 }
 it('saves member questions and shows pending state without implying bot delivery', async () => {
   vi.mocked(api).mockResolvedValue(empty);
@@ -47,7 +48,7 @@ it('localizes shared visibility and does not show missing Telegram connections',
   expect(screen.getByText(/משותפות לכל משתתפי הטיול/)).toBeInTheDocument();
   expect(screen.queryByRole('link')).not.toBeInTheDocument();
   expect(screen.getByRole('button', { name: 'קישור לקבוצה' })).toBeDisabled();
-  await waitFor(() => expect(screen.getByRole('button', { name: 'שליחה לעוזר' })).toBeDisabled());
+  await waitFor(() => expect(screen.getByRole('button', { name: 'שליחה לבוט' })).toBeDisabled());
 });
 
 it('shows the shared bot only to organizers without a dedicated trip bot', async () => {

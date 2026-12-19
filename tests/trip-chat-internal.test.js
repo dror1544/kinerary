@@ -5,10 +5,12 @@
  *
  *   GET   /api/internal/control-plane/chat/pending?after&wait   long-poll for member rows
  *   POST  /api/internal/control-plane/chat/ack                  an addressed pending row was delivered
- *   POST  /api/internal/control-plane/chat/state                delivered -> answered|unanswered, pending -> expired
+ *   POST  /api/internal/control-plane/chat/state                delivered -> answered|unanswered, pending -> expired, local -> delivered (an
+ *                                                               unaddressed row the relay forwarded: D11, AC-54)
  *   POST  /api/internal/control-plane/chat/messages             the companion writes into the room
  *   PATCH /api/internal/control-plane/chat/messages/<seq>       the companion edits its own message
  *   POST  /api/internal/control-plane/chat/typing               "the companion is writing"
+ *   POST  /api/internal/control-plane/chat/status               the room's status line ("the companion is checking": a closed key, never words)
  *
  * Criteria pinned here: AC-16 (the site half: the exchange key and a matching trip id, else refused with no body), AC-21 (a
  * pending row older than ten minutes expires and is never delivered), AC-22 (an unaddressed row is still served, as context),
@@ -129,11 +131,13 @@ describe('web_chat OFF', () => {
     await withServer(undefined, async (t) => {
       const authed = [
         await t.pending(), await t.ack(1), await t.state(1, 'answered'), await t.say({ text: 'hi', request_id: 'r1' }),
-        await t.edit(1, { text: 'x' }), await t.typing(3),
+        await t.edit(1, { text: 'x' }), await t.typing(3), await t.send('POST', '/status', { key: 'checking', seconds: 5 }),
+        await t.send('POST', '/images', { request_id: 'off-1', png_base64: 'iVBORw0KGgo=' }),
       ];
       for (const res of authed) { assert.equal(res.status, 409); assert.deepEqual(res.body, { error: 'feature_off' }); }
       const refused = [
         await t.pending('', { key: null }), await t.ack(1, { key: 'nope' }), await t.say({ text: 'hi', request_id: 'r1' }, { key: AGENT_KEY }),
+        await t.send('POST', '/images', { request_id: 'off-2', png_base64: 'iVBORw0KGgo=' }, { key: AGENT_KEY }),
       ];
       for (const res of refused) { assert.equal(res.status, 401); assert.equal(res.text, ''); }
       const d = t.db();
@@ -158,6 +162,8 @@ describe('web_chat ON', () => {
     ['messages', (o) => t.say({ text: 'should never be stored', request_id: 'auth-probe' }, o)],
     ['messages/1', (o) => t.edit(1, { text: 'should never be stored' }, o)],
     ['typing', (o) => t.typing(5, o)],
+    ['status', (o) => t.send('POST', '/status', { key: 'checking', seconds: 5 }, o)],
+    ['images', (o) => t.send('POST', '/images', { request_id: 'auth-probe-img', png_base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' }, o)],
   ];
 
   test('AC-16: no exchange key, a wrong key, the agent key, a member session: 401 with no body, and nothing is stored', async () => {
@@ -195,7 +201,7 @@ describe('web_chat ON', () => {
         const got = [
           await t.pending('?after=0', { trip }),
           await t.ack(1, { trip }), await t.state(1, 'answered', { trip }), await t.say({ text: 'x', request_id: 'r' }, { trip }),
-          await t.edit(1, { text: 'x' }, { trip }), await t.typing(2, { trip }),
+          await t.edit(1, { text: 'x' }, { trip }), await t.typing(2, { trip }), await t.send('POST', '/status', { key: 'checking', seconds: 2 }, { trip }),
         ];
         for (const res of got) { assert.equal(res.status, 403, `trip ${JSON.stringify(trip)}`); assert.equal(res.text, ''); }
       }
@@ -298,7 +304,7 @@ describe('web_chat ON', () => {
       const res = await t.pending(`?after=${top}&wait=1`);
       const took = Date.now() - started;
       assert.equal(res.status, 200);
-      assert.deepEqual(res.body, { messages: [], cursor: top, has_more: false });
+      assert.deepEqual(res.body, { messages: [], cursor: top, has_more: false, bot_behavior: 'default' });
       assert.ok(took >= 900 && took < 2500, `held ${took} ms`);
     });
 
@@ -398,14 +404,15 @@ describe('web_chat ON', () => {
     const ladder = async (from, to) => {
       const d = t.db();
       try {
-        const row = insertMember(d, 'bob', `${from} to ${to}`, { state: from });
+        // A `local` member row is one nobody addressed to the companion (addressed 0): that is the only kind the site ever stores as local.
+        const row = insertMember(d, 'bob', `${from} to ${to}`, { state: from, addressed: from === 'local' ? 0 : 1 });
         const res = await t.state(row, to);
         return { res, now: stateOf(d, row) };
       } finally { d.close(); }
     };
 
-    test('the allowed moves: delivered to answered or unanswered, a late answer unanswered to answered, pending to expired', async () => {
-      for (const [from, to] of [['delivered', 'answered'], ['delivered', 'unanswered'], ['unanswered', 'answered'], ['pending', 'expired']]) {
+    test('the allowed moves: delivered to answered or unanswered, a late answer unanswered to answered, pending to expired, a forwarded local row to delivered', async () => {
+      for (const [from, to] of [['delivered', 'answered'], ['delivered', 'unanswered'], ['unanswered', 'answered'], ['pending', 'expired'], ['local', 'delivered']]) {
         const { res, now } = await ladder(from, to);
         assert.equal(res.status, 200, `${from} -> ${to}`); assert.equal(res.body.relay_state, to); assert.equal(now, to);
       }
@@ -413,7 +420,7 @@ describe('web_chat ON', () => {
 
     test('the same state again is a no-op 200 (a retried call); every other move is 409 and changes nothing', async () => {
       const states = ['pending', 'delivered', 'answered', 'unanswered', 'expired', 'local'];
-      const allowed = new Set(['delivered>answered', 'delivered>unanswered', 'unanswered>answered', 'pending>expired']);
+      const allowed = new Set(['delivered>answered', 'delivered>unanswered', 'unanswered>answered', 'pending>expired', 'local>delivered']);
       for (const from of states) {
         for (const to of states) {
           const { res, now } = await ladder(from, to);
@@ -423,6 +430,53 @@ describe('web_chat ON', () => {
           assert.equal(now, from, `${from} -> ${to} must change nothing`);
         }
       }
+    });
+
+    // D11 / AC-54: a switch-off row the relay forwarded (judge YES, quiet named) is moved local -> delivered by the relay's own state route, and by
+    // nothing else. The move is for a member row nobody addressed (addressed 0) and for the whole room; every other `local` row stays put.
+    test('local to delivered is for an unaddressed member row only: an addressed one (which the site never stores as local), an organizers-only row and a companion row are refused', async () => {
+      const d = t.db();
+      try {
+        const addressed = insertMember(d, 'bob', 'odd: addressed and local', { state: 'local', addressed: 1 });
+        const res = await t.state(addressed, 'delivered');
+        assert.equal(res.status, 409); assert.equal(res.body.error, 'transition_not_allowed');
+        assert.equal(stateOf(d, addressed), 'local');
+        const hidden = insertMember(d, 'bob', 'organizers only', { state: 'local', addressed: 0, audience: 'organizers' });
+        assert.equal((await t.state(hidden, 'delivered')).status, 404);
+        assert.equal(stateOf(d, hidden), 'local');
+        const companion = Number(d.prepare("INSERT INTO chat_messages (author_kind, text, audience, relay_state, created_at) VALUES ('companion', 'c', 'all', 'local', ?)").run(new Date().toISOString()).lastInsertRowid);
+        assert.equal((await t.state(companion, 'delivered')).status, 404);
+        assert.equal(stateOf(d, companion), 'local');
+        // The promoted row then walks the ordinary ladder, and cannot go back to local or be moved by /ack.
+        const ok = insertMember(d, 'bob', 'judged', { state: 'local', addressed: 0 });
+        assert.equal((await t.state(ok, 'delivered')).status, 200);
+        assert.equal((await t.ack(ok)).body.relay_state, 'delivered');
+        assert.equal((await t.state(ok, 'local')).status, 409);
+        assert.equal(stateOf(d, ok), 'delivered');
+        assert.equal((await t.state(ok, 'answered')).status, 200);
+        assert.equal((await t.state(ok, 'local')).status, 409);
+        assert.equal(stateOf(d, ok), 'answered');
+        // /ack never promotes a local row: it stays the addressed-pending route.
+        const stays = insertMember(d, 'bob', 'ack must not promote', { state: 'local', addressed: 0 });
+        assert.equal((await t.ack(stays)).body.relay_state, 'local');
+        assert.equal(stateOf(d, stays), 'local');
+      } finally { d.close(); }
+    });
+
+    test('a forwarded unaddressed row, once delivered, is answered by the companion\'s reply that names it, and a member reads the state as it reads any row (same fields, nothing added)', async () => {
+      const d = t.db();
+      try {
+        const row = insertMember(d, 'bob', 'anyone know a good place?', { state: 'local', addressed: 0 });
+        const before = (await t.memberRead('eve')).messages.find((m) => m.seq === row);
+        assert.equal((await t.state(row, 'delivered')).status, 200);
+        const mid = (await t.memberRead('eve')).messages.find((m) => m.seq === row);
+        assert.equal(mid.relay_state, 'delivered'); assert.equal(mid.addressed, 0);
+        assert.deepEqual(Object.keys(mid).sort(), Object.keys(before).sort(), 'a member sees no field it did not see before');
+        assert.equal((await t.say({ text: 'Try the place by the river.', request_id: 'local-reply-1', reply_to_seq: row })).status, 201);
+        assert.equal(stateOf(d, row), 'answered', 'the companion\'s reply is linked to the row');
+        const after = (await t.memberRead('eve')).messages.find((m) => m.seq === row);
+        assert.equal(after.relay_state, 'answered');
+      } finally { d.close(); }
     });
 
     test('unanswered back to pending is refused: the row sits below the relay\'s cursor and its age would expire it again', async () => {
@@ -606,9 +660,9 @@ describe('web_chat ON', () => {
       const res = await t.say({ text: 'Dinner is at 20:30. [[item:itm_8f2c]] [[action:navigate item:itm_8f2c]] [[booking:17]]', request_id: 'blk-1' });
       assert.equal(res.status, 201);
       const expected = [
-        { type: 'item', id: 'itm_8f2c' },
-        { type: 'action', action: 'navigate', id: 'itm_8f2c', target: { type: 'item', id: 'itm_8f2c' } },
-        { type: 'booking', id: '17' },
+        { type: 'item', id: 'itm_8f2c', at: 19 },
+        { type: 'action', action: 'navigate', id: 'itm_8f2c', target: { type: 'item', id: 'itm_8f2c' }, at: 19 },
+        { type: 'booking', id: '17', at: 19 },
       ];
       const d = t.db();
       try {
@@ -638,7 +692,7 @@ describe('web_chat ON', () => {
       const res = await t.say({ text: '[[day:2026-12-03]]', request_id: 'blk-3' });
       assert.equal(res.status, 201);
       const seen = await blockRow('bob', res.body.seq);
-      assert.equal(seen.text, ''); assert.deepEqual(seen.blocks, [{ type: 'day', id: '2026-12-03' }]);
+      assert.equal(seen.text, ''); assert.deepEqual(seen.blocks, [{ type: 'day', id: '2026-12-03', at: 0 }]);
       assert.equal((await t.say({ text: '   ', request_id: 'blk-3b' })).status, 400);
     });
 
@@ -646,12 +700,12 @@ describe('web_chat ON', () => {
       const a = await t.say({ text: 'Here [[item:itm_r1]]', request_id: 'blk-4' });
       const b = await t.say({ text: 'Here [[item:itm_r1]]', request_id: 'blk-4' });
       assert.equal(a.body.seq, b.body.seq);
-      assert.deepEqual((await blockRow('bob', a.body.seq)).blocks, [{ type: 'item', id: 'itm_r1' }]);
+      assert.deepEqual((await blockRow('bob', a.body.seq)).blocks, [{ type: 'item', id: 'itm_r1', at: 4 }]);
     });
 
     test('PATCH re-reads the blocks: tokens in the edit replace the old ones, an edit with none clears them, a half-written token is text', async () => {
       const made = await t.say({ text: 'draft [[booking:3]]', request_id: 'blk-5' });
-      assert.deepEqual((await blockRow('bob', made.body.seq)).blocks, [{ type: 'booking', id: '3' }]);
+      assert.deepEqual((await blockRow('bob', made.body.seq)).blocks, [{ type: 'booking', id: '3', at: 5 }]);
       assert.equal((await t.edit(made.body.seq, { text: 'draft [[item:itm_' })).status, 200);
       let seen = await blockRow('bob', made.body.seq);
       assert.equal(seen.text, 'draft [[item:itm_'); assert.equal(seen.blocks, null);
@@ -692,6 +746,237 @@ describe('web_chat ON', () => {
       } finally { d.close(); }
       assert.deepEqual((await blockRow('bob', made.body.seq)).blocks, [{ type: 'item', id: 'itm_ok' }]);
     });
+
+    // Position: each place's tokens stand where they were written, and the row hands that back to every member.
+    test('a two-place message round-trips `at`: stored with the block, served to members and in the change feed, each place\'s blocks at its own text', async () => {
+      const text = 'Cafe Lumiere is cosy.\n[[item:cafe1]]\n[[action:navigate item:cafe1]]\n\nBistro Aurore has fine soup.\n[[item:bistro2]]\n[[action:navigate item:bistro2]]';
+      const res = await t.say({ text, request_id: 'blk-at-1' });
+      assert.equal(res.status, 201);
+      const d = t.db();
+      let storedBlocks;
+      try { storedBlocks = JSON.parse(d.prepare('SELECT blocks FROM chat_messages WHERE seq = ?').get(res.body.seq).blocks); } finally { d.close(); }
+      assert.deepEqual(storedBlocks.map((b) => b.at), [22, 23, 51, 51]);
+      for (const who of ['bob', 'eve']) {
+        const seen = await blockRow(who, res.body.seq);
+        assert.equal(seen.text, 'Cafe Lumiere is cosy.\n\nBistro Aurore has fine soup.');
+        assert.deepEqual(seen.blocks, storedBlocks);
+        assert.ok(seen.text.slice(0, seen.blocks[0].at).trimEnd().endsWith('cosy.'));
+        assert.ok(seen.text.slice(0, seen.blocks[1].at).trimEnd().endsWith('cosy.'));
+        assert.equal(seen.blocks[2].at, seen.text.length); assert.equal(seen.blocks[3].at, seen.text.length);
+        const changes = await t.memberRead(who, '/api/chat/changes?after=0');
+        assert.deepEqual(changes.changes.find((m) => m.seq === res.body.seq).blocks, storedBlocks);
+      }
+    });
+
+    test('an `at` that is not a safe integer inside the text is left off the block (the block stays), and an old row without `at` is served as it was', async () => {
+      const made = await t.say({ text: 'plain words', request_id: 'blk-at-2' }); // 11 characters
+      const d = t.db();
+      const stash = (blocks) => d.prepare('UPDATE chat_messages SET blocks = ? WHERE seq = ?').run(JSON.stringify(blocks), made.body.seq);
+      try {
+        stash([{ type: 'item', id: 'a', at: 11 }, { type: 'item', id: 'b', at: 12 }, { type: 'item', id: 'c', at: -1 }, { type: 'item', id: 'd', at: 1.5 },
+          { type: 'item', id: 'e', at: '3' }, { type: 'item', id: 'f' }, { type: 'item', id: 'g', at: 0, url: 'javascript:x' },
+          { type: 'action', action: 'navigate', id: 'h', target: { type: 'item', id: 'h', at: 3 }, at: 4 }]);
+        assert.deepEqual((await blockRow('bob', made.body.seq)).blocks, [
+          { type: 'item', id: 'a', at: 11 }, { type: 'item', id: 'b' }, { type: 'item', id: 'c' }, { type: 'item', id: 'd' },
+          { type: 'item', id: 'e' }, { type: 'item', id: 'f' }, { type: 'item', id: 'g', at: 0 },
+          { type: 'action', action: 'navigate', id: 'h', target: { type: 'item', id: 'h' }, at: 4 },
+        ]);
+        stash([{ type: 'item', id: 'a', at: 2 }, { type: 'item', id: 'a', at: 5 }]);
+        assert.deepEqual((await blockRow('bob', made.body.seq)).blocks, [{ type: 'item', id: 'a', at: 2 }], 'one block, whatever its positions');
+      } finally { d.close(); }
+    });
+
+    test('PATCH re-reads the positions too: the edited text\'s tokens stand where the edit put them', async () => {
+      const made = await t.say({ text: 'one [[item:p1]]', request_id: 'blk-at-3' });
+      assert.equal((await t.edit(made.body.seq, { text: 'Alpha place.\n[[item:p1]]\n\nBeta place.\n[[item:p2]]' })).status, 200);
+      const seen = await blockRow('bob', made.body.seq);
+      assert.equal(seen.text, 'Alpha place.\n\nBeta place.');
+      assert.deepEqual(seen.blocks.map((b) => [b.id, seen.text.slice(0, b.at).trimEnd().split('\n').pop()]), [['p1', 'Alpha place.'], ['p2', 'Beta place.']]);
+    });
+  });
+
+  describe('images (the companion\'s map picture)', () => {
+    const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+    const picture = (fields, opts) => t.send('POST', '/images', fields, opts);
+
+    test('a PNG becomes a companion row for everyone with no text and one inline attachment a member can fetch; a retry stores nothing more', async () => {
+      const first = await picture({ request_id: 'map-req-1', png_base64: PNG });
+      assert.equal(first.status, 201);
+      const again = await picture({ request_id: 'map-req-1', png_base64: PNG });
+      assert.equal(again.status, 200);
+      assert.equal(again.body.seq, first.body.seq);
+      const d = t.db();
+      try {
+        const row = d.prepare('SELECT author_kind, author, audience, relay_state, text FROM chat_messages WHERE seq = ?').get(first.body.seq);
+        assert.deepEqual({ ...row }, { author_kind: 'companion', author: null, audience: 'all', relay_state: 'local', text: '' });
+        assert.equal(d.prepare('SELECT count(*) n FROM chat_attachments WHERE message_seq = ?').get(first.body.seq).n, 1, 'one file, even after the retry');
+      } finally { d.close(); }
+      const seen = (await t.memberRead('eve')).messages.find((m) => m.seq === first.body.seq);
+      assert.equal(seen.attachments.length, 1);
+      assert.deepEqual({ filename: seen.attachments[0].filename, mime: seen.attachments[0].mime }, { filename: 'map.png', mime: 'image/png' });
+      const file = await fetch(`${t.base}/api/chat/attachments/${seen.attachments[0].id}`, { headers: t.asMember('eve') });
+      assert.equal(file.status, 200);
+      assert.equal(file.headers.get('content-type'), 'image/png');
+      assert.deepEqual(Buffer.from(await file.arrayBuffer()), Buffer.from(PNG, 'base64'));
+      const pulled = await t.pending('?after=0');
+      assert.ok(!pulled.body.messages.some((m) => m.seq === first.body.seq), 'a companion picture is never pulled back to the relay');
+    });
+
+    test('only a PNG by its own bytes, only base64, at most 2 MB, no unknown field, a real reply target: else nothing is stored', async () => {
+      const d = t.db();
+      try {
+        const before = count(d);
+        const files = d.prepare('SELECT count(*) n FROM chat_attachments').get().n;
+        const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10]).toString('base64');
+        const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>').toString('base64');
+        const big = Buffer.concat([Buffer.from(PNG, 'base64'), Buffer.alloc(2 * 1024 * 1024)]).toString('base64');
+        for (const [fields, status] of [
+          [{ request_id: 'bad-1', png_base64: jpeg }, 400],
+          [{ request_id: 'bad-2', png_base64: svg }, 400],
+          [{ request_id: 'bad-3', png_base64: 'not base64!' }, 400],
+          [{ request_id: 'bad-4', png_base64: big }, 400],
+          [{ request_id: 'bad-5' }, 400],
+          [{ request_id: 'bad 6', png_base64: PNG }, 400],
+          [{ request_id: 'bad-7', png_base64: PNG, filename: 'x.html' }, 400],
+          [{ request_id: 'bad-8', png_base64: PNG, reply_to_seq: 999999 }, 404],
+        ]) {
+          const r = await picture(fields);
+          assert.equal(r.status, status, JSON.stringify(Object.keys(fields)));
+        }
+        assert.equal(count(d), before);
+        assert.equal(d.prepare('SELECT count(*) n FROM chat_attachments').get().n, files);
+      } finally { d.close(); }
+    });
+
+    test('the boundary: no key, a member session or another trip id is refused and stores nothing', async () => {
+      const d = t.db();
+      try {
+        const before = count(d);
+        assert.equal((await picture({ request_id: 'probe-1', png_base64: PNG }, { key: null })).status, 401);
+        assert.equal((await picture({ request_id: 'probe-2', png_base64: PNG }, { key: 'wrong' })).status, 401);
+        assert.equal((await picture({ request_id: 'probe-3', png_base64: PNG }, { trip: 'trip_anothertrip001' })).status, 403);
+        const member = await t.call(t.asMember('bob'), `${BASE}/images`, { method: 'POST', body: JSON.stringify({ tripId: TRIP_ID, request_id: 'probe-4', png_base64: PNG }) });
+        assert.equal(member.status, 401);
+        assert.equal(count(d), before);
+      } finally { d.close(); }
+    });
+
+    // #879 slice A. The places behind the picture ride the same call, are validated and capped by the site, and come back only through
+    // the chat's member-authenticated message endpoints (AC-27, AC-28).
+    const PLACES = [
+      { n: 1, name: 'Petite Venise', address: 'Petite Venise, Colmar, Haut-Rhin, France', lat: 48.0735, lng: 7.3552 },
+      { n: 2, name: 'Café de la Poste', kind: 'cafe', lat: 48.0791, lng: 7.3588 },
+    ];
+    const mapOf = async (seq, name = 'eve') => (await t.memberRead(name)).messages.find((m) => m.seq === seq);
+    const refusedMaps = (extra = {}) => ({
+      'more than 8 places': { places: Array.from({ length: 9 }, (_, i) => ({ n: i + 1, name: `Stop ${i}`, lat: 48 + i / 100, lng: 7 })) },
+      'no places': { places: [] },
+      'markup in a name': { places: [{ n: 1, name: '<img src=x onerror=alert(1)>', lat: 48, lng: 7 }] },
+      'markup in an address': { places: [{ n: 1, name: 'A place', address: '"><script>alert(1)</script>', lat: 48, lng: 7 }] },
+      'a bidi override in a name': { places: [{ n: 1, name: 'Caf\u202Eeoj.exe', lat: 48, lng: 7 }] },
+      'places not an array': { places: { n: 1 } },
+      'a place that is not an object': { places: ['Petite Venise'] },
+      'latitude out of range': { places: [{ n: 1, name: 'A place', lat: 91, lng: 7 }] },
+      'longitude out of range': { places: [{ n: 1, name: 'A place', lat: 48, lng: -181 }] },
+      'latitude as a string': { places: [{ n: 1, name: 'A place', lat: '48.07', lng: 7.35 }] },
+      'latitude not finite': { places: [{ n: 1, name: 'A place', lat: null, lng: 7.35 }] },
+      'name over 90': { places: [{ n: 1, name: 'x'.repeat(91), lat: 48, lng: 7 }] },
+      'address over 160': { places: [{ n: 1, name: 'A place', address: 'y'.repeat(161), lat: 48, lng: 7 }] },
+      'kind over 40': { places: [{ n: 1, name: 'A place', kind: 'k'.repeat(41), lat: 48, lng: 7 }] },
+      'name not a string': { places: [{ n: 1, name: 42, lat: 48, lng: 7 }] },
+      'address not a string': { places: [{ n: 1, name: 'A place', address: { a: 1 }, lat: 48, lng: 7 }] },
+      'name missing': { places: [{ n: 1, lat: 48, lng: 7 }] },
+      'n missing': { places: [{ name: 'A place', lat: 48, lng: 7 }] },
+      'n repeated': { places: [{ n: 1, name: 'A', lat: 48, lng: 7 }, { n: 1, name: 'B', lat: 48, lng: 7 }] },
+      'a control character': { places: [{ n: 1, name: 'A\u0000place', lat: 48, lng: 7 }] },
+      'map is a string': 'places',
+      'map is an array': [PLACES[0]],
+      'map is null': null,
+      ...extra,
+    });
+
+    test('AC-27: a well-formed map is stored with the row and the member sees it; unknown keys are dropped, optional fields stay optional', async () => {
+      const posted = await picture({ request_id: 'map-ok-1', png_base64: PNG, map: { places: [{ ...PLACES[0], rating: 5, href: 'javascript:alert(1)' }, PLACES[1]], bbox: [1, 2, 3, 4], route_links: { route: 'https://evil.example/' } } });
+      assert.equal(posted.status, 201);
+      assert.deepEqual(posted.body, { seq: posted.body.seq, map_stored: true });
+      const seen = await mapOf(posted.body.seq);
+      assert.deepEqual(seen.map, { places: PLACES });
+      assert.equal(seen.attachments.length, 1, 'the picture is still there');
+      const raw = JSON.stringify(seen);
+      assert.ok(!/evil\.example|javascript:|bbox|route_links|rating/.test(raw), 'nothing outside the contract is served');
+      const again = await picture({ request_id: 'map-ok-1', png_base64: PNG, map: { places: PLACES } });
+      assert.equal(again.status, 200);
+      assert.equal(again.body.seq, posted.body.seq);
+    });
+
+    test('AC-27: a map at the caps is accepted (8 places, name 90, address 160, kind 40, coordinates on the edge)', async () => {
+      const places = Array.from({ length: 8 }, (_, i) => ({ n: i + 1, name: 'n'.repeat(90), address: 'a'.repeat(160), kind: 'k'.repeat(40), lat: i % 2 ? -90 : 90, lng: i % 2 ? 180 : -180 }));
+      const r = await picture({ request_id: 'map-caps-1', png_base64: PNG, map: { places } });
+      assert.equal(r.status, 201);
+      assert.equal(r.body.map_stored, true);
+      assert.equal((await mapOf(r.body.seq)).map.places.length, 8);
+    });
+
+    test('AC-27: a malformed map is refused and nothing of it is stored, but the picture is still posted; the answer says so', async () => {
+      const d = t.db();
+      try {
+        let i = 0;
+        for (const [why, map] of Object.entries(refusedMaps())) {
+          i += 1;
+          const r = await picture({ request_id: `map-bad-${i}`, png_base64: PNG, map });
+          assert.equal(r.status, 201, why);
+          assert.deepEqual(r.body, { seq: r.body.seq, map_stored: false }, why);
+          assert.equal(d.prepare('SELECT map FROM chat_messages WHERE seq = ?').get(r.body.seq).map, null, `${why}: nothing stored`);
+          assert.equal(d.prepare('SELECT count(*) n FROM chat_attachments WHERE message_seq = ?').get(r.body.seq).n, 1, `${why}: the picture is there`);
+          const seen = await mapOf(r.body.seq);
+          assert.ok(seen && !('map' in seen), `${why}: no map served`);
+        }
+      } finally { d.close(); }
+    });
+
+    test('a picture without a map keeps its answer and its row exactly as before', async () => {
+      const r = await picture({ request_id: 'map-none-1', png_base64: PNG });
+      assert.deepEqual(r.body, { seq: r.body.seq });
+      const seen = await mapOf(r.body.seq);
+      assert.ok(!('map' in seen));
+    });
+
+    test('AC-27: a value that reached the column some other way is re-checked on the way out and never served', async () => {
+      const r = await picture({ request_id: 'map-tamper-1', png_base64: PNG, map: { places: PLACES } });
+      const d = t.db();
+      try {
+        d.prepare('UPDATE chat_messages SET map = ? WHERE seq = ?').run(JSON.stringify({ places: [{ n: 1, name: '<img src=x onerror=alert(1)>'.padEnd(200, 'z'), lat: 48, lng: 7 }] }), r.body.seq);
+        assert.ok(!('map' in (await mapOf(r.body.seq))), 'over-long name: dropped');
+        d.prepare('UPDATE chat_messages SET map = ? WHERE seq = ?').run('{not json', r.body.seq);
+        assert.ok(!('map' in (await mapOf(r.body.seq))), 'not JSON: dropped');
+        d.prepare('UPDATE chat_messages SET map = ? WHERE seq = ?').run(JSON.stringify({ places: [{ n: 1, name: 'Fine', lat: 48, lng: 7, secret: 'x' }], extra: 1 }), r.body.seq);
+        assert.deepEqual((await mapOf(r.body.seq)).map, { places: [{ n: 1, name: 'Fine', lat: 48, lng: 7 }] }, 'unknown keys never leave');
+        // a member row never carries a map, whatever the column says
+        const memberSeq = insertMember(d, 'bob', 'hello', {});
+        d.prepare('UPDATE chat_messages SET map = ? WHERE seq = ?').run(JSON.stringify({ places: PLACES }), memberSeq);
+        assert.ok(!('map' in (await mapOf(memberSeq))));
+      } finally { d.close(); }
+    });
+
+    test('AC-28: without the viewer\'s session the chat endpoints answer 401 and no place appears; another trip\'s session gets nothing; the relay never gets it back', async () => {
+      const r = await picture({ request_id: 'map-auth-1', png_base64: PNG, map: { places: PLACES } });
+      assert.equal(r.body.map_stored, true);
+      const jwt = require('../server/node_modules/jsonwebtoken');
+      const foreign = jwt.sign({ username: 'bob' }, 'another-trips-secret-000', { expiresIn: '1h' });
+      for (const [label, headers] of [['no session', {}], ['garbage token', { Authorization: 'Bearer nope' }], ['a session of another trip', { Authorization: `Bearer ${foreign}` }]]) {
+        for (const path of ['/api/chat/messages', '/api/chat/changes?after=0', `/api/chat/messages?before=${r.body.seq + 1}`]) {
+          const res = await t.call(headers, path);
+          assert.equal(res.status, 401, `${label} ${path}`);
+          assert.ok(!/Petite Venise|"places"|48\.0735/.test(res.text), `${label} ${path}: no place detail`);
+        }
+      }
+      // the exchange key is not a member session
+      const viaKey = await t.call({ 'x-api-key': EXCHANGE_KEY }, '/api/chat/messages');
+      assert.equal(viaKey.status, 401);
+      // the relay's long-poll serves member rows only: no companion picture, and so no map
+      const pulled = await t.pending('?after=0');
+      assert.ok(!/places|Petite Venise/.test(JSON.stringify(pulled.body)));
+    });
   });
 
   describe('typing', () => {
@@ -723,6 +1008,274 @@ describe('web_chat ON', () => {
         assert.equal((await t.send('POST', '/typing', { seconds: 3, who: 'bob' })).status, 400);
         assert.equal(d.prepare('SELECT typing_until FROM chat_room_state WHERE id = 1').get().typing_until, null);
       } finally { d.close(); }
+    });
+  });
+
+  describe('status', () => {
+    const roomStatus = (d) => d.prepare('SELECT status, status_until FROM chat_room_state WHERE id = 1').get();
+    const rev = (d) => d.prepare("SELECT revision FROM trip_resource_revisions WHERE resource = 'chat'").get().revision;
+    const asAgent = { 'x-api-key': AGENT_KEY };
+
+    test('a set stores a KEY and its end, moves the chat revision once, writes no message, and members read it from changes and messages', async () => {
+      const d = t.db();
+      try {
+        await t.send('POST', '/status', { key: null });
+        const rows = count(d);
+        const before = rev(d);
+        const res = await t.send('POST', '/status', { key: 'checking', seconds: 60 });
+        assert.equal(res.status, 200); assert.deepEqual(res.body, { ok: true });
+        assert.equal(roomStatus(d).status, 'checking');
+        const until = Date.parse(roomStatus(d).status_until);
+        assert.ok(until > Date.now() + 55_000 && until <= Date.now() + 61_000, 'it ends sixty seconds from now');
+        assert.ok(rev(d) > before, 'the chat revision moved, so open browsers refetch');
+        assert.equal(count(d), rows, 'a status line is never a chat row');
+        for (const name of ['bob', 'alice']) {
+          const changes = await t.call(t.asMember(name), '/api/chat/changes?after=999999');
+          assert.equal(changes.status, 200, name);
+          assert.deepEqual(Object.keys(changes.body.status).sort(), ['key', 'seconds_left']);
+          assert.equal(changes.body.status.key, 'checking');
+          assert.ok(changes.body.status.seconds_left > 50 && changes.body.status.seconds_left <= 60, String(changes.body.status.seconds_left));
+          assert.equal(changes.body.changes.length, 0, 'served even when no message changed');
+          const page = await t.call(t.asMember(name), '/api/chat/messages');
+          assert.equal(page.body.status.key, 'checking', `${name}: the first page carries it too`);
+        }
+        const again = rev(d);
+        await t.call(t.asMember('bob'), '/api/chat/changes?after=0');
+        assert.equal(rev(d), again, 'a read writes nothing');
+      } finally { d.close(); }
+    });
+
+    test('a clear removes it, and a clear of nothing writes nothing (the revision does not move)', async () => {
+      const d = t.db();
+      try {
+        await t.send('POST', '/status', { key: 'checking', seconds: 30 });
+        assert.equal((await t.send('POST', '/status', { key: null })).status, 200);
+        assert.deepEqual(roomStatus(d), { status: null, status_until: null });
+        assert.equal((await t.call(t.asMember('bob'), '/api/chat/changes?after=0')).body.status, null);
+        const before = rev(d);
+        assert.equal((await t.send('POST', '/status', { key: null })).status, 200);
+        assert.equal(rev(d), before, 'nothing changed, so nobody is woken');
+      } finally { d.close(); }
+    });
+
+    test('it expires by itself: after its seconds the page says null, and the read wrote nothing', async () => {
+      const d = t.db();
+      try {
+        await t.send('POST', '/status', { key: 'checking', seconds: 1 });
+        await sleep(1300);
+        const before = rev(d);
+        assert.equal((await t.call(t.asMember('bob'), '/api/chat/changes?after=0')).body.status, null);
+        assert.equal((await t.call(t.asMember('bob'), '/api/chat/messages')).body.status, null);
+        assert.equal(rev(d), before);
+        // and an unknown key already in the row (a later version, then a rollback) is no status either
+        d.prepare("UPDATE chat_room_state SET status = 'writing-a-novel', status_until = ? WHERE id = 1").run(new Date(Date.now() + 60_000).toISOString());
+        assert.equal((await t.call(t.asMember('bob'), '/api/chat/changes?after=0')).body.status, null);
+        await t.send('POST', '/status', { key: null });
+      } finally { d.close(); }
+    });
+
+    test('the companion\'s own row clears it in the same write (a message, and a picture)', async () => {
+      const d = t.db();
+      try {
+        await t.send('POST', '/status', { key: 'checking', seconds: 60 });
+        assert.equal((await t.say({ text: 'Dinner is at eight.', request_id: 'status-clear-1' })).status, 201);
+        assert.equal(roomStatus(d).status, null);
+        await t.send('POST', '/status', { key: 'checking', seconds: 60 });
+        const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+        assert.equal((await t.send('POST', '/images', { request_id: 'status-clear-img', png_base64: png })).status, 201);
+        assert.equal(roomStatus(d).status, null);
+      } finally { d.close(); }
+    });
+
+    test('only a key from the closed set and 1..180 whole seconds are accepted; anything else is 400 and changes nothing', async () => {
+      const d = t.db();
+      try {
+        await t.send('POST', '/status', { key: null });
+        const before = rev(d);
+        const bad = [
+          { key: 'writing', seconds: 5 }, { key: 'Checking', seconds: 5 }, { key: 'checking' }, { key: 'checking', seconds: 0 },
+          { key: 'checking', seconds: 181 }, { key: 'checking', seconds: 1.5 }, { key: 'checking', seconds: '5' }, { key: 'checking', seconds: null },
+          { key: null, seconds: 5 }, { seconds: 5 }, {}, { key: 'checking', seconds: 5, text: 'The companion is checking the Eiffel Tower' },
+          { key: ['checking'], seconds: 5 }, { key: { x: 1 }, seconds: 5 },
+        ];
+        for (const body of bad) assert.equal((await t.send('POST', '/status', body)).status, 400, JSON.stringify(body));
+        assert.deepEqual(roomStatus(d), { status: null, status_until: null });
+        assert.equal(rev(d), before);
+      } finally { d.close(); }
+    });
+
+    test('the route is the relay\'s alone: the agent key, a member and an organizer cannot set it; the member routes refuse the exchange key and the agent', async () => {
+      const d = t.db();
+      try {
+        await t.send('POST', '/status', { key: null });
+        for (const headers of [asAgent, t.asMember('bob'), t.asMember('alice'), { 'x-api-key': t.tokens.bob }, {}]) {
+          const res = await t.call({ ...headers, 'x-control-plane-trip-id': TRIP_ID }, `${BASE}/status`, { method: 'POST', body: JSON.stringify({ tripId: TRIP_ID, key: 'checking', seconds: 30 }) });
+          assert.equal(res.status, 401, JSON.stringify(Object.keys(headers)));
+          assert.equal(res.text, '');
+        }
+        assert.deepEqual(roomStatus(d), { status: null, status_until: null }, 'nothing was stored');
+        await t.send('POST', '/status', { key: 'checking', seconds: 30 });
+        // the line is served to a signed-in member and to nobody else: the agent key is a service account, the exchange key is not a member
+        assert.equal((await t.call(asAgent, '/api/chat/changes?after=0')).status, 403);
+        assert.equal((await t.call({ 'x-api-key': EXCHANGE_KEY }, '/api/chat/changes?after=0')).status, 401);
+        assert.equal((await t.call({}, '/api/chat/changes?after=0')).status, 401);
+        await t.send('POST', '/status', { key: null });
+      } finally { d.close(); }
+    });
+  });
+
+  // The web room's "Bot behavior" (spec D11): one three-way setting on the room's single state row, written by an organizer on the member
+  // router, read by every member there, and said on every page the relay pulls. NULL (never set) is `default`; a stored value this code
+  // does not know is `quiet`, the most restrictive.
+  describe('bot behavior (D11)', () => {
+    const stored = (d) => d.prepare('SELECT bot_behavior FROM chat_room_state WHERE id = 1').get().bot_behavior;
+    const rev = (d) => d.prepare("SELECT revision FROM trip_resource_revisions WHERE resource = 'chat'").get().revision;
+    const asAgent = { 'x-api-key': AGENT_KEY };
+    const put = (headers, body) => t.call(headers, '/api/chat/settings', { method: 'PUT', body: JSON.stringify(body) });
+    const read = (headers) => t.call(headers, '/api/chat/settings');
+    const reset = (d) => d.prepare('UPDATE chat_room_state SET bot_behavior = NULL WHERE id = 1').run();
+
+    test('a trip nobody has set is `default` for a member, an organizer and the relay: existing trips are unchanged', async () => {
+      const d = t.db();
+      try {
+        reset(d);
+        assert.equal(stored(d), null);
+        for (const name of ['bob', 'eve', 'alice']) {
+          const res = await read(t.asMember(name));
+          assert.equal(res.status, 200, name);
+          assert.deepEqual(res.body, { bot_behavior: 'default' }, name);
+        }
+        const page = await t.pending('?after=999999');
+        assert.equal(page.body.bot_behavior, 'default');
+      } finally { d.close(); }
+    });
+
+    test('an organizer sets each value; every member reads it back, and the read carries that one key and nothing else', async () => {
+      const d = t.db();
+      try {
+        reset(d);
+        for (const value of ['judge', 'quiet', 'default']) {
+          const res = await put(t.asMember('alice'), { bot_behavior: value });
+          assert.equal(res.status, 200, value);
+          assert.deepEqual(res.body, { bot_behavior: value });
+          assert.equal(stored(d), value);
+          for (const name of ['bob', 'alice']) {
+            const got = await read(t.asMember(name));
+            assert.deepEqual(got.body, { bot_behavior: value }, name);
+            assert.deepEqual(Object.keys(got.body), ['bot_behavior'], 'a member GET returns nothing else');
+            assert.equal(got.headers.get('cache-control'), 'no-store');
+          }
+        }
+      } finally { reset(d); d.close(); }
+    });
+
+    test('BOUNDARY: a member cannot write it (403 organizer_only), the agent key cannot (403), no session cannot (401), the exchange key is not a member credential (401); nothing is stored and the revision does not move', async () => {
+      const d = t.db();
+      try {
+        reset(d);
+        const before = rev(d);
+        const refused = [
+          [await put(t.asMember('bob'), { bot_behavior: 'judge' }), 403, { error: 'organizer_only' }],
+          [await put(t.asMember('eve'), { bot_behavior: 'quiet' }), 403, { error: 'organizer_only' }],
+          [await put(asAgent, { bot_behavior: 'judge' }), 403, { error: 'agent_not_allowed' }],
+          [await put({}, { bot_behavior: 'judge' }), 401, null],
+          [await put({ 'x-api-key': EXCHANGE_KEY }, { bot_behavior: 'judge' }), 401, null],
+          [await put({ 'x-api-key': t.tokens.bob }, { bot_behavior: 'judge' }), 401, null],
+        ];
+        for (const [res, status, body] of refused) {
+          assert.equal(res.status, status, res.text);
+          if (body) assert.deepEqual(res.body, body);
+        }
+        assert.equal(stored(d), null, 'nothing was stored');
+        assert.equal(rev(d), before, 'and nothing woke the open browsers');
+        // The read is the member's: the agent and anonymous callers do not get it either.
+        assert.equal((await read(asAgent)).status, 403);
+        assert.equal((await read({})).status, 401);
+        assert.equal((await read({ 'x-api-key': EXCHANGE_KEY })).status, 401);
+      } finally { d.close(); }
+    });
+
+    test('a write that is not exactly one of the three values is 400 and stores nothing: unknown values, other cases, other fields, other shapes', async () => {
+      const d = t.db();
+      try {
+        reset(d);
+        const bad = [
+          { bot_behavior: 'loud' }, { bot_behavior: 'Judge' }, { bot_behavior: ' judge' }, { bot_behavior: '' }, { bot_behavior: null },
+          { bot_behavior: 1 }, { bot_behavior: true }, { bot_behavior: ['judge'] }, { bot_behavior: { judge: true } },
+          {}, { behavior: 'judge' }, { bot_behavior: 'judge', extra: 1 }, { bot_behavior: 'judge', status: 'checking' },
+        ];
+        for (const body of bad) {
+          const res = await put(t.asMember('alice'), body);
+          assert.equal(res.status, 400, JSON.stringify(body));
+          assert.deepEqual(res.body, { error: 'invalid_settings' });
+        }
+        for (const raw of ['null', '[]', '"judge"', '7']) {
+          const res = await t.call(t.asMember('alice'), '/api/chat/settings', { method: 'PUT', body: raw });
+          assert.equal(res.status, 400, raw);
+        }
+        assert.equal(stored(d), null);
+      } finally { d.close(); }
+    });
+
+    test('FAIL SAFE: a stored value this code does not know is served as `quiet`, to members and to the relay; NULL is `default`', async () => {
+      const d = t.db();
+      try {
+        for (const garbage of ['chatty', 'JUDGE', '', 'judge ', '0']) {
+          d.prepare('UPDATE chat_room_state SET bot_behavior = ? WHERE id = 1').run(garbage);
+          assert.deepEqual((await read(t.asMember('bob'))).body, { bot_behavior: 'quiet' }, JSON.stringify(garbage));
+          assert.equal((await t.pending('?after=999999')).body.bot_behavior, 'quiet', JSON.stringify(garbage));
+        }
+        reset(d);
+        assert.deepEqual((await read(t.asMember('bob'))).body, { bot_behavior: 'default' });
+      } finally { reset(d); d.close(); }
+    });
+
+    test('the relay\'s pending page says the setting every time, an empty page too, and follows a write', async () => {
+      const d = t.db();
+      try {
+        reset(d);
+        const top = Number(d.prepare('SELECT COALESCE(MAX(seq),0) m FROM chat_messages').get().m);
+        assert.deepEqual((await t.pending(`?after=${top}`)).body, { messages: [], cursor: top, has_more: false, bot_behavior: 'default' });
+        await put(t.asMember('alice'), { bot_behavior: 'judge' });
+        const mine = insertMember(d, 'bob', 'where is the lobby?', { addressed: 0, state: 'local' });
+        const page = await t.pending(`?after=${top}`);
+        assert.equal(page.body.bot_behavior, 'judge');
+        assert.deepEqual(page.body.messages.map((m) => m.seq), [mine]);
+        assert.equal(page.body.messages[0].relay_state, 'local', 'the row itself is unchanged: still local');
+        await put(t.asMember('alice'), { bot_behavior: 'quiet' });
+        assert.equal((await t.pending(`?after=${top}&wait=1`)).body.bot_behavior, 'quiet');
+        // it is the relay's page only: a member's session and the agent key cannot read it
+        assert.equal((await t.call(t.asMember('bob'), `${BASE}/pending?after=0`)).status, 401);
+      } finally { reset(d); d.close(); }
+    });
+
+    test('a write moves the chat revision once (open browsers refetch), writes no chat row, and the same value again changes nothing', async () => {
+      const d = t.db();
+      try {
+        reset(d);
+        const rows = count(d);
+        const before = rev(d);
+        await put(t.asMember('alice'), { bot_behavior: 'judge' });
+        const after = rev(d);
+        assert.ok(after > before, 'the chat revision moved');
+        assert.equal(count(d), rows, 'a setting is never a chat row');
+        await put(t.asMember('alice'), { bot_behavior: 'judge' });
+        assert.equal(rev(d), after, 'the same value again writes nothing, so nothing is refetched');
+        await t.call(t.asMember('bob'), '/api/chat/settings');
+        assert.equal(rev(d), after, 'a read writes nothing');
+      } finally { reset(d); d.close(); }
+    });
+
+    test('it does not leak into the rows or the room feed: messages and changes carry no setting, and the settings route is not a way to read the status line or the typing clock', async () => {
+      const d = t.db();
+      try {
+        await put(t.asMember('alice'), { bot_behavior: 'judge' });
+        await t.send('POST', '/status', { key: 'checking', seconds: 30 });
+        const got = await read(t.asMember('bob'));
+        assert.deepEqual(got.body, { bot_behavior: 'judge' });
+        assert.ok(!got.text.includes('checking'));
+        await t.send('POST', '/status', { key: null });
+      } finally { reset(d); d.close(); }
     });
   });
 
@@ -798,8 +1351,11 @@ describe('through the runtime gateway', () => {
       } finally { d.close(); }
       const seen = await t.memberRead('eve');
       assert.ok(seen.messages.some((m) => m.author_kind === 'companion' && m.text === 'At seven, at the harbour.'), 'a member sees the companion\'s message');
+      assert.equal(got.body.bot_behavior, 'default', 'the room\'s Bot behavior reaches the relay through the gateway, resolved');
       const again = await t.via('GET', TRIP_ID, `pending?after=${got.body.cursor}&wait=0`);
       assert.deepEqual(again.body.messages, [], 'a companion row is never pulled back');
+      assert.equal((await t.call(t.asMember('alice'), '/api/chat/settings', { method: 'PUT', body: JSON.stringify({ bot_behavior: 'judge' }) })).status, 200);
+      assert.equal((await t.via('GET', TRIP_ID, `pending?after=${got.body.cursor}&wait=0`)).body.bot_behavior, 'judge', 'an organizer\'s change is on the next page, empty or not');
       // A long-poll through the gateway wakes on a member's message.
       const started = Date.now();
       const waiting = t.via('GET', TRIP_ID, `pending?after=${got.body.cursor}&wait=20`);
@@ -807,6 +1363,103 @@ describe('through the runtime gateway', () => {
       const woke = await waiting;
       assert.deepEqual(woke.body.messages.map((m) => m.text), ['And after?']);
       assert.ok(Date.now() - started < 1500, "woken by the insert, not by the fallback poll");
+    });
+  });
+
+  // D11 / AC-54: a forwarded switch-off row is promoted local -> delivered through the gateway, and settled. WEB_CHAT_EVIDENCE=1 prints each
+  // request and response (the handover's live evidence for the narrowed route).
+  test('a forwarded switch-off row through the gateway: local -> delivered on the exchange key, then answered; a member, the agent key and a wrong key cannot move it; nothing a member reads gains a field', async () => {
+    const EVIDENCE = process.env.WEB_CHAT_EVIDENCE === '1';
+    const show = (label, req, res) => { if (EVIDENCE) console.log(`EVIDENCE ${label}: ${req} => ${res.status} ${res.text || '(no body)'}`); };
+    await withGateway({ web_chat: true }, async (t) => {
+      const judged = (await t.memberPost('bob', { text: 'anyone know the wifi password?', addressed: false })).body;
+      const hidden = (() => { const d = t.db(); try { return insertMember(d, 'bob', 'organizers only', { addressed: 0, state: 'local', audience: 'organizers' }); } finally { d.close(); } })();
+      const memberBefore = (await t.memberRead('eve')).messages.find((m) => m.seq === judged.seq);
+      assert.equal(memberBefore.relay_state, 'local');
+      show('1 member eve reads the row first', 'GET /api/chat/messages', { status: 200, text: JSON.stringify(memberBefore) });
+
+      // who may NOT move it
+      const asMember = await t.call(t.asMember('bob'), `${BASE}/state`, { method: 'POST', body: JSON.stringify({ tripId: TRIP_ID, seq: judged.seq, relay_state: 'delivered' }) });
+      show('2 member session (bob, the author) -> site', `POST ${BASE}/state {seq:${judged.seq}, relay_state:'delivered'}`, asMember);
+      const viaMember = await t.via('POST', TRIP_ID, 'state', { body: { seq: judged.seq, relay_state: 'delivered' }, headers: t.asMember('bob') });
+      show('3 member session -> gateway', `POST /internal/t/${TRIP_ID}/chat/state`, viaMember);
+      const viaAgent = await t.via('POST', TRIP_ID, 'state', { body: { seq: judged.seq, relay_state: 'delivered' }, headers: { 'x-api-key': AGENT_KEY } });
+      show('4 agent key -> gateway', `POST /internal/t/${TRIP_ID}/chat/state`, viaAgent);
+      const viaWrong = await t.via('POST', TRIP_ID, 'state', { body: { seq: judged.seq, relay_state: 'delivered' }, headers: { 'x-api-key': 'not-the-key' } });
+      show('5 wrong key -> gateway', `POST /internal/t/${TRIP_ID}/chat/state`, viaWrong);
+      const memberRoute = await t.call(t.asMember('bob'), '/api/chat/state', { method: 'POST', body: JSON.stringify({ seq: judged.seq, relay_state: 'delivered' }) });
+      show('6 member route that does not exist', 'POST /api/chat/state', memberRoute);
+      for (const r of [asMember, viaMember, viaAgent, viaWrong]) assert.equal(r.status, 401, r.text);
+      assert.ok(memberRoute.status === 404 || memberRoute.status === 401, `${memberRoute.status}`);
+      const d0 = t.db();
+      try { assert.equal(d0.prepare('SELECT relay_state FROM chat_messages WHERE seq = ?').get(judged.seq).relay_state, 'local', 'nothing but the exchange key moved it'); } finally { d0.close(); }
+
+      // the exchange key may
+      const up = await t.via('POST', TRIP_ID, 'state', { body: { seq: judged.seq, relay_state: 'delivered' } });
+      show('7 exchange key: local -> delivered (through the gateway)', `POST /internal/t/${TRIP_ID}/chat/state {seq:${judged.seq}, relay_state:'delivered'}`, up);
+      assert.equal(up.status, 200); assert.deepEqual(up.body, { seq: judged.seq, relay_state: 'delivered' });
+      const memberMid = (await t.memberRead('eve')).messages.find((m) => m.seq === judged.seq);
+      show('8 member eve reads the row now', 'GET /api/chat/messages', { status: 200, text: JSON.stringify(memberMid) });
+      assert.equal(memberMid.relay_state, 'delivered');
+      assert.deepEqual(Object.keys(memberMid).sort(), Object.keys(memberBefore).sort(), 'the field set a member reads is unchanged');
+      const strip = await t.call(t.asMember('alice'), '/api/chat/organizer');
+      assert.ok(!strip.body.items.some((i) => i.kind === 'unanswered' && i.seq === judged.seq), 'delivered is not on the strip: it is being worked on');
+
+      // refused moves
+      const hiddenUp = await t.via('POST', TRIP_ID, 'state', { body: { seq: hidden, relay_state: 'delivered' } });
+      show('9 exchange key: an organizers-only unaddressed row', `POST /internal/t/${TRIP_ID}/chat/state {seq:${hidden}, relay_state:'delivered'}`, hiddenUp);
+      assert.equal(hiddenUp.status, 404);
+      const ok = await t.via('POST', TRIP_ID, 'state', { body: { seq: judged.seq, relay_state: 'answered' } });
+      assert.equal(ok.status, 200);
+      const back = await t.via('POST', TRIP_ID, 'state', { body: { seq: judged.seq, relay_state: 'local' } });
+      show('10 exchange key: answered -> local', `POST /internal/t/${TRIP_ID}/chat/state {seq:${judged.seq}, relay_state:'local'}`, back);
+      assert.equal(back.status, 409); assert.equal(back.body.relay_state, 'answered');
+      const addressed = (await t.memberPost('bob', { text: 'Victor, where is dinner?' })).body;
+      const pend = await t.via('POST', TRIP_ID, 'state', { body: { seq: addressed.seq, relay_state: 'delivered' } });
+      show('11 exchange key: an addressed pending row via /state (that is /ack\'s move)', `POST /internal/t/${TRIP_ID}/chat/state {seq:${addressed.seq}, relay_state:'delivered'}`, pend);
+      assert.equal(pend.status, 409);
+
+      // unanswered ends on the organizer strip; answered does not
+      const second = (await t.memberPost('bob', { text: 'and the pool hours?', addressed: false })).body;
+      assert.equal((await t.via('POST', TRIP_ID, 'state', { body: { seq: second.seq, relay_state: 'delivered' } })).status, 200);
+      assert.equal((await t.via('POST', TRIP_ID, 'state', { body: { seq: second.seq, relay_state: 'unanswered' } })).status, 200);
+      const strip2 = await t.call(t.asMember('alice'), '/api/chat/organizer');
+      const listed = strip2.body.items.filter((i) => i.kind === 'unanswered');
+      show('12 organizer alice: GET /api/chat/organizer (unanswered items)', 'GET /api/chat/organizer', { status: strip2.status, text: JSON.stringify(listed) });
+      assert.deepEqual(listed.map((i) => i.seq), [second.seq]);
+      const memberStrip = await t.call(t.asMember('bob'), '/api/chat/organizer');
+      show('13 member bob: GET /api/chat/organizer', 'GET /api/chat/organizer', memberStrip);
+      assert.equal(memberStrip.status, 403);
+    });
+  });
+
+  test('#879: a map picture through the gateway carries its places to the site, which stores them with the row; a malformed map still posts the picture', async () => {
+    await withGateway({ web_chat: true }, async (t) => {
+      const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+      const places = [{ n: 1, name: 'Petite Venise', address: 'Colmar, France', lat: 48.0735, lng: 7.3552 }];
+      const good = await t.via('POST', TRIP_ID, 'images', { body: { request_id: 'gw-mapp-1', png_base64: PNG, map: { places } } });
+      assert.deepEqual(good.body, { seq: good.body.seq, map_stored: true });
+      const bad = await t.via('POST', TRIP_ID, 'images', { body: { request_id: 'gw-mapp-2', png_base64: PNG, map: { places: [{ n: 1, name: 'x', lat: 200, lng: 0 }] } } });
+      assert.deepEqual(bad.body, { seq: bad.body.seq, map_stored: false });
+      const seen = (await t.memberRead('eve')).messages;
+      assert.deepEqual(seen.find((m) => m.seq === good.body.seq).map, { places });
+      assert.ok(!('map' in seen.find((m) => m.seq === bad.body.seq)));
+      assert.equal(seen.find((m) => m.seq === bad.body.seq).attachments.length, 1);
+    });
+  });
+
+  test('a companion picture through the gateway: stored as one row with its PNG; an unknown field is refused at the gateway', async () => {
+    await withGateway({ web_chat: true }, async (t) => {
+      const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+      const posted = await t.via('POST', TRIP_ID, 'images', { body: { request_id: 'gw-map-1', png_base64: PNG } });
+      assert.equal(posted.status, 201);
+      assert.equal((await t.via('POST', TRIP_ID, 'images', { body: { request_id: 'gw-map-2', png_base64: PNG, mime: 'text/html' } })).status, 400);
+      assert.equal((await t.via('POST', TRIP_ID, 'images', { body: { request_id: 'gw-map-3', png_base64: PNG }, headers: {} })).status, 401);
+      const d = t.db();
+      try {
+        assert.equal(d.prepare('SELECT count(*) n FROM chat_attachments WHERE message_seq = ?').get(posted.body.seq).n, 1);
+        assert.equal(d.prepare("SELECT count(*) n FROM chat_messages WHERE client_nonce LIKE 'gw-map-%'").get().n, 1);
+      } finally { d.close(); }
     });
   });
 

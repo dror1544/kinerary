@@ -47,9 +47,11 @@ def poll_loop(
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
     gateway_sweep: Any = None,
+    usage_sweep: Any = None,
 ) -> None:
     """The provisioner's loop: one job at a time; when there is none, the
-    bridge probe (if due), the gateway reconcile (if due), then a sleep.
+    bridge probe (if due), the gateway reconcile (if due), the companion usage
+    read (if due), then a sleep.
 
     The probe runs ONLY on an idle poll, in this same thread, so it can never
     race a provision re-wiring the same trip's bridge (issue #119). A failed
@@ -72,6 +74,13 @@ def poll_loop(
                         gateway_sweep.maybe_run(should_stop=is_stopping)
                     except Exception as exc:
                         print(json.dumps({"event": "provisioner.gateway_reconcile_failed",
+                                          "error": safe_failure_message(exc)}), flush=True)
+                if usage_sweep is not None:
+                    # Its own handler again: the owner's cost ledger must never be why a provision or a reconcile is skipped.
+                    try:
+                        usage_sweep.maybe_run(should_stop=is_stopping)
+                    except Exception as exc:
+                        print(json.dumps({"event": "provisioner.companion_usage_failed",
                                           "error": safe_failure_message(exc)}), flush=True)
                 end = monotonic() + poll_seconds
                 while not is_stopping() and monotonic() < end:
@@ -275,6 +284,18 @@ def _gateway_adapter(args: argparse.Namespace) -> Any:
     )
 
 
+def _usage_adapter(args: argparse.Namespace) -> Any:
+    """The adapter that reads the companions' token counters over the same forced-command key, or None (no companion SSH host)."""
+    if not (args.companion_ssh_host and args.companion_ssh_user and args.companion_ssh_key):
+        return None
+    from .companion_usage import SshUsageAdapter
+
+    return SshUsageAdapter(
+        host=args.companion_ssh_host, user=args.companion_ssh_user, key_path=args.companion_ssh_key,
+        known_hosts=args.companion_ssh_known_hosts,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """The CLI surface, separated from main() so the defaults are testable.
 
@@ -449,6 +470,11 @@ def build_parser() -> argparse.ArgumentParser:
                            help="how often the gateway reconcile sweeps when idle; a switch of an organizer's "
                                 "trip or a lost family message runs one sooner. 0 turns it off "
                                 "(GATEWAY_RECONCILE_MINUTES, default 5)")
+    provision.add_argument("--companion-usage-minutes", type=_non_negative_minutes,
+                           default=os.environ.get("COMPANION_USAGE_MINUTES") or "5",
+                           help="how often the worker reads the companions' Hermes token counters into the owner's usage ledger "
+                                "when idle; 0 turns it off. It also needs USAGE_LEDGER_ENABLED=1 and a companion SSH host, and "
+                                "says at startup which of them is missing (COMPANION_USAGE_MINUTES, default 5)")
     reconcile = subparsers.add_parser(
         "reconcile-gateways",
         help="operator: run one gateway reconcile sweep, show what it would do, or pin a gateway on/off")
@@ -869,6 +895,12 @@ def main(argv: list[str] | None = None) -> int:
                 mode=args.gateway_reconcile_mode, interval_minutes=args.gateway_reconcile_minutes,
             )
             print(gateway_sweep.describe(), flush=True)
+            # The owner's usage ledger, companion half (companion_usage.py): off, and said so, without USAGE_LEDGER_ENABLED=1.
+            from .companion_usage import CompanionUsageSweep
+            usage_sweep = CompanionUsageSweep(
+                db_url, _usage_adapter(args), interval_minutes=args.companion_usage_minutes,
+            )
+            print(usage_sweep.describe(), flush=True)
             import signal
             stopping = False
             def _stop(_sig: int, _frame: object) -> None:
@@ -876,7 +908,7 @@ def main(argv: list[str] | None = None) -> int:
                 stopping = True
             signal.signal(signal.SIGTERM, _stop)
             signal.signal(signal.SIGINT, _stop)
-            poll_loop(worker_obj, bridge_sweep, args.poll_seconds, lambda: stopping, gateway_sweep=gateway_sweep)
+            poll_loop(worker_obj, bridge_sweep, args.poll_seconds, lambda: stopping, gateway_sweep=gateway_sweep, usage_sweep=usage_sweep)
             return 0
         if args.command == "reconcile-gateways":
             from .gateway_reconcile import GatewayReconcileSweep, format_plan, set_pin

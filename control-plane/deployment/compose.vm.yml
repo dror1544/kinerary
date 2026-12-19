@@ -74,6 +74,13 @@ services:
   api:
     <<: *api-image
     environment:
+      # The revision this release runs, served by GET /v1/version so the status board's production monitor can show the live commit.
+      KINERARY_REV: ${KINERARY_REV:?set KINERARY_REV in vm.env}
+      # Owner dashboard S2 (docs/specs/sprint-10/x-owner-dashboard.md): "1" records each model call in model_usage_events.
+      USAGE_LEDGER_ENABLED: ${USAGE_LEDGER_ENABLED:-}
+      # Owner dashboard S4 (docs/specs/sprint-10/x-owner-dashboard.md, section C): "1" mounts the live view (api) and starts the relay's heartbeat
+      # (relay). Unset is off. The view's messages are the assistant events, so ASSISTANT_EVENTS_ENABLED must also be 1 on the relay.
+      OWNER_LIVE_ENABLED: ${OWNER_LIVE_ENABLED:-}
       CONTROL_PLANE_ARCHITECTURE_PROFILE: /run/config/architecture.json
       # Optional: the operator-notices chat (a group the bot sits in). Read only when the
       # architecture profile's signup.operator_notices_chat_id_secret_ref names it, e.g.
@@ -92,6 +99,23 @@ services:
       # line neither key ever reached this container, so every operator- and
       # admin-gated route 503'd on the VM regardless of vm.env.
       CONTROL_PLANE_OPERATOR_KEY: ${CONTROL_PLANE_OPERATOR_KEY:-}
+      # The shared flight status service (docs/specs/sprint-9/x-flight-status-service.md): the ONE provider key lives here, never on a trip.
+      # Empty/unset: the feed does not start, and the API says so once at start. A staging stack must not share the production key (it
+      # spends quota production cannot see): give it its own, or a small FLIGHT_PROVIDER_MONTHLY_CALLS.
+      AERODATABOX_API_KEY: ${AERODATABOX_API_KEY:-}
+      AERODATABOX_API_BASE_URL: ${AERODATABOX_API_BASE_URL:-}
+      AERODATABOX_AUTH_HEADER: ${AERODATABOX_AUTH_HEADER:-}
+      FLIGHT_PROVIDER_MONTHLY_CALLS: ${FLIGHT_PROVIDER_MONTHLY_CALLS:-}
+      FLIGHT_PROVIDER_TRIP_CALLS: ${FLIGHT_PROVIDER_TRIP_CALLS:-}
+      # Two providers, each with its own key and budget (S-11). FLIGHT_PROVIDER_ORDER: the primary first, e.g. aerodatabox,aviationstack.
+      # AERODATABOX_MONTHLY_CALLS / _TRIP_CALLS override the two FLIGHT_PROVIDER_* names above, which still mean AeroDataBox.
+      AERODATABOX_MONTHLY_CALLS: ${AERODATABOX_MONTHLY_CALLS:-}
+      AERODATABOX_TRIP_CALLS: ${AERODATABOX_TRIP_CALLS:-}
+      AVIATIONSTACK_API_KEY: ${AVIATIONSTACK_API_KEY:-}
+      AVIATIONSTACK_API_BASE_URL: ${AVIATIONSTACK_API_BASE_URL:-}
+      AVIATIONSTACK_MONTHLY_CALLS: ${AVIATIONSTACK_MONTHLY_CALLS:-}
+      AVIATIONSTACK_TRIP_CALLS: ${AVIATIONSTACK_TRIP_CALLS:-}
+      FLIGHT_PROVIDER_ORDER: ${FLIGHT_PROVIDER_ORDER:-}
       CONTROL_PLANE_ADMIN_KEY: ${CONTROL_PLANE_ADMIN_KEY:-}
       # Unlike compose.local.yml there is no default of 1 here: a deployment
       # only ever selects a manifest-backed, digest-verified release.
@@ -109,6 +133,10 @@ services:
       # portal that cannot sign anyone in. Google needs no variable: its OAuth client ID is a
       # public string in the profile (`web.google_client_id`) and there is no client secret.
       RUNTIME_EXCHANGE_KEY: ${RUNTIME_EXCHANGE_KEY:-}
+      # Owner dashboard S6: profile env:// refs for the announcement-email keys (owner.announcements.*_secret_ref). Optional:
+      # unset, the api has no email channel for announcements and stores no organizer address.
+      OWNER_UNSUBSCRIBE_KEY: ${OWNER_UNSUBSCRIBE_KEY:-}
+      OWNER_ADDRESS_KEY: ${OWNER_ADDRESS_KEY:-}
       # The email provider's API key for the portal's own sign-up and password reset
       # (profile `web.email_api_key_secret_ref: env://PORTAL_EMAIL_API_KEY`). Optional:
       # with no email block in the profile it is inert, and the sign-up routes answer 503.
@@ -161,6 +189,7 @@ services:
       dockerfile: web/Dockerfile
     profiles: [web]
     environment:
+      OWNER_HOST: ${OWNER_HOST:-owner.invalid}
       # Where the same-origin /v1 proxy goes: the api's service name on the
       # shared network (web/nginx.conf is a template; the nginx image renders it).
       CONTROL_PLANE_API_ORIGIN: http://api:4310
@@ -255,6 +284,10 @@ services:
       # above (not companion PROVISIONING) to see the host at all.
       GATEWAY_RECONCILE_MODE: ${GATEWAY_RECONCILE_MODE:-}
       GATEWAY_RECONCILE_MINUTES: ${GATEWAY_RECONCILE_MINUTES:-}
+      # Owner dashboard S2b: the companions' Hermes token counters, read into the usage ledger every COMPANION_USAGE_MINUTES (default 5).
+      # Needs USAGE_LEDGER_ENABLED=1 (exactly) and the companion SSH settings above; the worker says at startup which one is missing.
+      USAGE_LEDGER_ENABLED: ${USAGE_LEDGER_ENABLED:-}
+      COMPANION_USAGE_MINUTES: ${COMPANION_USAGE_MINUTES:-}
       # Companion host = this VM, reached from the container as
       # host.docker.internal (extra_hosts below). The key is VM-only — it never
       # authorizes into the Mac — and ~hermes/.ssh/authorized_keys pins it to one
@@ -370,6 +403,11 @@ services:
     command: ["node", "dist/relay/server.js"]
     network_mode: host
     environment:
+      # Owner dashboard S2 (docs/specs/sprint-10/x-owner-dashboard.md): "1" records each model call in model_usage_events.
+      USAGE_LEDGER_ENABLED: ${USAGE_LEDGER_ENABLED:-}
+      # Owner dashboard S4 (docs/specs/sprint-10/x-owner-dashboard.md, section C): "1" mounts the live view (api) and starts the relay's heartbeat
+      # (relay). Unset is off. The view's messages are the assistant events, so ASSISTANT_EVENTS_ENABLED must also be 1 on the relay.
+      OWNER_LIVE_ENABLED: ${OWNER_LIVE_ENABLED:-}
       CONTROL_PLANE_ARCHITECTURE_PROFILE: /run/config/architecture.json
       # Optional: the operator-notices chat the relay stays SILENT in (a group the bot sits in). Read only when the
       # architecture profile's signup.operator_notices_chat_id_secret_ref names it, e.g.
@@ -416,6 +454,20 @@ services:
       JUDGE_FALLBACK_MODEL: ${JUDGE_FALLBACK_MODEL:-}
       JUDGE_FALLBACK_EFFORT: ${JUDGE_FALLBACK_EFFORT:-}
       JUDGE_FALLBACK_TIMEOUT_MS: ${JUDGE_FALLBACK_TIMEOUT_MS:-}
+      # The document-reading tasks' quota-only fallback (decision 48; model-runner.ts): used once, only
+      # when the primary answers RATE_LIMITED. Unset = no fallback. The plain EXTRACT_FALLBACK_* binding
+      # is inherited by the intake and itinerary reads unless they name their own. Listed here because a
+      # variable this block does not name never reaches the relay: set in vm.env and silently inert until
+      # 2026-12-04 (the JUDGE_FALLBACK_* lines above were the only fallback that got through).
+      EXTRACT_FALLBACK_RUNNER: ${EXTRACT_FALLBACK_RUNNER:-}
+      EXTRACT_FALLBACK_MODEL: ${EXTRACT_FALLBACK_MODEL:-}
+      EXTRACT_FALLBACK_TIMEOUT_MS: ${EXTRACT_FALLBACK_TIMEOUT_MS:-}
+      EXTRACT_INTAKE_FALLBACK_RUNNER: ${EXTRACT_INTAKE_FALLBACK_RUNNER:-}
+      EXTRACT_INTAKE_FALLBACK_MODEL: ${EXTRACT_INTAKE_FALLBACK_MODEL:-}
+      EXTRACT_INTAKE_FALLBACK_TIMEOUT_MS: ${EXTRACT_INTAKE_FALLBACK_TIMEOUT_MS:-}
+      EXTRACT_ITINERARY_FALLBACK_RUNNER: ${EXTRACT_ITINERARY_FALLBACK_RUNNER:-}
+      EXTRACT_ITINERARY_FALLBACK_MODEL: ${EXTRACT_ITINERARY_FALLBACK_MODEL:-}
+      EXTRACT_ITINERARY_FALLBACK_TIMEOUT_MS: ${EXTRACT_ITINERARY_FALLBACK_TIMEOUT_MS:-}
       # Uploaded originals, on the trips' NFS export (see
       # docs/document-intake-operations.md). REQUIRED: the relay does NOT exit when
       # this is not a mounted, writable volume carrying the store's marker (the family
@@ -521,6 +573,7 @@ services:
       CONTROL_PLANE_ARCHITECTURE_PROFILE: /run/config/architecture.json
       COMPANION_MCP_PORT: "4313"
       RELAY_GATEWAY_KEY_MASTER: ${RELAY_GATEWAY_KEY_MASTER:-}  # #597 K1, as on the relay
+      MAP_SNAPSHOT_TOOL: ${MAP_SNAPSHOT_TOOL:-}  # render_map; off unless "1" (#786/#788)
     secrets:
       - source: control_plane_database_url_host
         target: control_plane_database_url
@@ -544,6 +597,8 @@ services:
       CONTROL_PLANE_INTERVIEW_AGENT_KEY: ${CONTROL_PLANE_INTERVIEW_AGENT_KEY:?CONTROL_PLANE_INTERVIEW_AGENT_KEY must be set}
       EXTRACT_RUNNER: ${EXTRACT_RUNNER:?EXTRACT_RUNNER must be set}
       EXTRACT_MODEL: ${EXTRACT_MODEL:-}
+      # The owner's cost ledger: this sidecar has no database and reports each model call to the API (usage-ledger.ts). Off unless 1.
+      USAGE_LEDGER_ENABLED: ${USAGE_LEDGER_ENABLED:-}
       CODEX_HOME: /codex
       CLAUDE_CONFIG_DIR: /home/node/.claude-config
     env_file:

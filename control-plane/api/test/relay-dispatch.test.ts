@@ -16,7 +16,7 @@ import { dispatchUpdate, DEFAULT_STRINGS, OutageNoticeLimiter } from "../src/rel
 import { uiString } from "../src/intake-copy.js";
 import { GroupContext } from "../src/relay/group-context.js";
 import { PendingAttachments } from "../src/relay/pending-attachments.js";
-import { addressedMark, conversationMark, reactionAnswerMark, SILENCE_SENTINEL } from "../src/relay/stay-silent.js";
+import { addressedMark, conversationMark, reactionAnswerMark, SILENCE_SENTINEL, windowAnswerMark } from "../src/relay/stay-silent.js";
 import { confirmIntakeForChat, getSessionForChat, submitAnswerForChat } from "../src/interview.js";
 import { issueGroupBindingToken } from "../src/group-binding.js";
 import { groupAddLinkLine, groupAddUrl, organizerIntroText } from "../src/companion-intro.js";
@@ -1620,7 +1620,7 @@ describe("companion conversation window through dispatchUpdate", { skip: SKIP },
     });
   });
 
-  test("only a window-only forward carries the not-addressed mark; named ones carry the addressed mark, '?' ones neither", async () => {
+  test("only a window-only forward carries the conversation mark; named ones carry the addressed mark, '?' ones the window-answer mark", async () => {
     await withFixture(async (fix) => {
       const chat = "-1003000014";
       await bindNamed(fix, chat);
@@ -1633,10 +1633,11 @@ describe("companion conversation window through dispatchUpdate", { skip: SKIP },
       assert.ok(text(windowOnly).startsWith(conversationMark()), "the window-only forward is marked");
       assert.ok(text(windowOnly).endsWith("and what about Saturday"), "and the message itself is intact");
       assert.ok(text(windowOnly).includes(SILENCE_SENTINEL), "and the mark names the way to stay silent");
-      // Answering a '?' is addressed by the router's own rule: unmarked.
+      // Answering a '?' is addressed by the router's own rule, but it may be the family talking: marked, not explicit.
       await setCompanionExpectsReply(fix.pool, chat, true);
       const answer = await dispatch(fix, from(chat, "Friday works", NOA));
-      assert.equal(text(answer), "Friday works", "a '?' window answer is not marked");
+      assert.equal(text(answer), `${windowAnswerMark()}\n\nFriday works`, "a '?' window answer carries the window-answer mark, not the addressed one");
+      assert.ok(!text(answer).includes("[addressed to you directly"), "and it is not an explicit address");
       // The overheard block still leads; the mark sits beside the message.
       const ctx = new GroupContext();
       ctx.hold(chat, "Someone", "we should leave early");
@@ -2077,7 +2078,7 @@ describe("explicit addressing and reactions through dispatchUpdate (staging run 
 
       await setCompanionExpectsReply(fix.pool, chat, true);
       const answer = await dispatch(fix, from(chat, "Friday works", NOA));
-      assert.equal(text(answer), "Friday works");
+      assert.equal(text(answer), `${windowAnswerMark()}\n\nFriday works`, "the '?' window answer is marked, but not as an explicit address");
       assert.equal(explicitOf(answer), false);
     });
   });

@@ -162,7 +162,8 @@ describe("AC-36: scheduled tasks, the group link and the binding command are on 
     const menu = await openMenu();
     fireEvent.click(within(menu).getByRole("button", { name: "Organizer settings" }));
     await pageHeading("Organizer settings");
-    return screen.findByRole("region", { name: "Companion and Telegram" });
+    // The fixture's status name is "Victor": the page names the bot the chat names (D12).
+    return screen.findByRole("region", { name: "Victor and Telegram" });
   }
 
   it("shows tasks, the group link, the private chat link, the binding command and the latest group update", async () => {
@@ -170,9 +171,9 @@ describe("AC-36: scheduled tasks, the group link and the binding command are on 
     const section = await organizerPage();
     await within(section).findByText("Meet at nine");
     expect(within(section).getByRole("link", { name: "Group link" })).toHaveAttribute("href", "https://t.me/+trip");
-    expect(within(section).getByRole("link", { name: "Private companion chat" })).toHaveAttribute("href", "https://t.me/Kinerary_bot");
+    expect(within(section).getByRole("link", { name: "Private chat with Victor" })).toHaveAttribute("href", "https://t.me/Kinerary_bot");
     await waitFor(() => expect(within(section).getByRole("button", { name: "Copy command" })).toBeEnabled());
-    fireEvent.click(within(section).getByRole("button", { name: "Companion settings" }));
+    fireEvent.click(within(section).getByRole("button", { name: "Victor settings" }));
     await within(section).findByRole("switch", { name: "Morning update" });
   });
 
@@ -210,7 +211,7 @@ describe("AC-36: scheduled tasks, the group link and the binding command are on 
     renderTrip();
     fireEvent.click(await screen.findByRole("button", { name: "עוד" }));
     fireEvent.click(await screen.findByRole("button", { name: "הגדרות מארגן" }));
-    const section = await screen.findByRole("region", { name: "העוזר וטלגרם" });
+    const section = await screen.findByRole("region", { name: "Victor וטלגרם" });
     expect(await within(section).findByRole("link", { name: "קישור לקבוצה" })).toHaveAttribute("href", "https://t.me/+trip");
   });
 });

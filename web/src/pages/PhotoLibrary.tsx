@@ -181,8 +181,8 @@ export function PhotoLibrary() {
             <Hint><p>
               Connect your own photo library and Kinerary adds your trips' photos to an album in it, with each photo's story
               written on it: its caption, the moment it belongs to, who took it, and where and when. Kinerary never deletes
-              anything in your library, not even a photo later removed from a trip, and it can create a share link for an album
-              so the family can open it.
+              anything in your library, not even a photo later removed from a trip. With Immich it can create a share link for an
+              album so the family can open it; Google Photos gives apps no way to make one.
             </p></Hint>
             {/* A load that failed by itself is a status, not an alert: the alert is kept for an answer to something the person did. */}
             {list.isError && <div className="notice" role="status">We could not load your photo libraries. Please retry.</div>}
@@ -245,7 +245,7 @@ function GoogleStep({ onBack }: { onBack: () => void }) {
         <ul>
           <li>adds each trip's photos to an album it makes in your Google Photos, with one album per trip;</li>
           <li>never reads or changes your own albums, and never deletes anything;</li>
-          <li>cannot always make a share link for the album, so you share the album from Google Photos yourself unless Kinerary can make a link.</li>
+          <li>makes no share link: Google does not let an app make one. The photos are copied into each trip's own album in your Google Photos, and you can share it from there.</li>
         </ul>
       </div>
       <div className="button-row">

@@ -17,12 +17,19 @@ import { RETIRED_SLUG_PREFIX } from "./trip-retirement.js";
 import { issueApproval } from "./plan-approval.js";
 import { removeMember } from "./member-removal.js";
 import { issueChatBindingCode, listWhatsAppConnections, removeWhatsAppConnection, tripEntitlement, WHATSAPP_SWITCH } from "./chat-binding-codes.js";
-import { featureEnabled } from "./feature-switches.js";
+import { featureEnabled, setFeatureSwitch } from "./feature-switches.js";
 import { groupAddUrl } from "./companion-intro.js";
+import { readCompanionStatus, unreadableCompanionStatus, type CompanionStatus } from "./companion-status.js";
 import { getRenamePolicy, isRenamePolicy, parseAssistantNames, setAssistantNames, setRenamePolicy, type RenamePolicy } from "./assistant-names.js";
 import { groupProactiveLevel, setGroupProactiveLevel, type ProactiveLevel } from "./chat-router.js";
 import { leaveClosedTelegramGroup, listTelegramGroups, ownerHasLiveTelegramLink, removeTelegramGroup } from "./telegram-group-codes.js";
 import { structuredLog } from "./redaction.js";
+import type { ChatMemberInfo } from "./adapters/telegram.js";
+import { buildPeopleView, ChatMembershipChecker, fetchTripRoster } from "./people.js";
+import { httpIdentitySite, IDENTITY_SWITCH, listSelfLinks, reconcileSelfLinks, releaseSelfLink } from "./relay/telegram-identity.js";
+import { confirmMany, confirmSender, httpSenderSite, listIdentityLinks, listWhatsAppPeople, reconcileIdentityLinks, releaseIdentityLink, setSenderIgnored } from "./relay/whatsapp/identity-claim.js";
+import { IDENTITY_LINK_SWITCH as WHATSAPP_IDENTITY_SWITCH } from "./relay/whatsapp/presence.js";
+import { HttpTripPhotoGateway } from "./relay/trip-photo-gateway.js";
 import {
   GOOGLE_NOT_CONFIGURED as PHOTO_GOOGLE_NOT_CONFIGURED, NOT_CONFIGURED as PHOTO_NOT_CONFIGURED, connectImmich, disconnectConnection, getTripPhotoLibrary, listConnections, setDefaultConnection,
   setTripPhotoLibrary, testConnection,
@@ -414,8 +421,13 @@ export interface PortalDependencies {
    * Telegram adapter (server.ts), the bot that is in the trip's bound group; the same credential path as the group photo, no new token.
    * Absent (a deployment whose outbox is not the real adapter): Unlink still closes the binding and logs that the bot stayed.
    */
-  telegramGroups?: { leaveChat(chatId: string): Promise<void> };
+  telegramGroups?: { leaveChat(chatId: string): Promise<void>; getChatMember?(chatId: string, userId: number): Promise<ChatMemberInfo> };
   /**
+   * Announcements (owner dashboard S6): called after a successful email or Google sign-in with the address the person just signed in with.
+   * Absent unless the profile supplies an address key. It stores the address (encrypted) only for an account that organizes a trip; it never
+   * throws, and the sign-in does not wait for it (organizer-addresses.ts).
+   */
+  captureOrganizerAddress?: (userId: string, email: string) => Promise<void>;  /**
    * A photo library per user (#699): `photo_library` from the profile (`photoLibraryPortalSettings`, config.ts). ABSENT
    * (no `photo_library.credential_key_secret_ref`) means every `/v1/photo-connections` route answers 503
    * `photo_library_not_configured` and stores nothing.
@@ -426,6 +438,8 @@ export interface PortalDependencies {
    * the new look. ABSENT is false. Reported to the web app as `ui.dashboardV2` on `GET /v1/me`; it changes no route or role.
    */
   dashboardV2?: boolean;
+  /** Told, without being waited for, that a trip's feature switch changed (the running site is pushed at once). Absent in unit tests. */
+  onFeatureChanged?: (tripId: string) => void;
   /**
    * Carries the verification and password-reset messages. ABSENT means email is
    * not configured: `POST /v1/auth/sign-up` and `/v1/auth/password/forgot` answer
@@ -469,6 +483,7 @@ async function readSessionScope(deps: PortalDependencies, userId: string, telegr
 
 /** The trip switch for the organizer dashboard's new trip page (docs/specs/sprint-9/x-dashboard-user-pages.md, D9). A layout only. */
 const DASHBOARD_V2_SWITCH = "dashboard_v2";
+const WEB_CHAT_SWITCH = "web_chat";
 /** Owner or organizer: the roles that run a trip (a member never does, whatever their dashboard access). */
 const isOrganizerRole = (role: string) => role === "owner" || role === "organizer";
 /** The route whose policy decides whether a session may OPEN a trip: the launch that produced the trip session. */
@@ -620,6 +635,8 @@ async function fetchTripCoverSource(deps: PortalDependencies, tripId: string): P
 // What is read here is what those functions do not give: which groups the trip has (a chat id is needed to call them). Chat ids stay
 // in this section; a response carries counts and levels only. The level the companion ACTS on is `groupProactiveLevel`'s answer
 // (it knows the trip's reply-capture opt-out), never a rule re-derived here.
+//   status  Is it working? (x-dashboard-people-and-status P1) Read-only, from the worker's and the relay's records, in companion-status.ts:
+//          literal sentences and an `asOf`, never a profile, reason code, failure count or host. Same viewers as the rest of this route.
 type CompanionLevel = ProactiveLevel | "mixed" | null;
 interface CompanionSettings {
   /** The first of the trip's assistant names: the one the companion introduces itself with. Null when the trip has none. */
@@ -635,6 +652,8 @@ interface CompanionSettings {
   renamePolicy: RenamePolicy;
   /** The same groups, by app. A count, never a chat id. */
   platforms: { telegram: number; whatsapp: number };
+  /** Is it working? (x-dashboard-people-and-status P1) Read from this database only, as of a time; see companion-status.ts. */
+  status: CompanionStatus;
 }
 const COMPANION_NO_GROUPS = "There is no group yet. Add the companion to a Telegram or WhatsApp group first, then you can choose how it behaves there.";
 const COMPANION_INVALID_LEVEL = "Choose one of the three: waits to be called, follows the chat, or joins in.";
@@ -683,7 +702,17 @@ async function readCompanionSettings(db: pg.Pool, tripId: string): Promise<Compa
   const acting = await Promise.all(groups.map((group) => groupProactiveLevel(db, group.chatId)));
   const platforms = { telegram: groups.filter((group) => group.platform === "telegram").length, whatsapp: groups.filter((group) => group.platform === "whatsapp").length };
   const renamePolicy = await getRenamePolicy(db, tripId);
-  return { name: names[0] ?? null, names, level: oneOrMixed(groups.map((group) => group.level)), effectiveLevel: oneOrMixed(acting), groups: groups.length, platforms, renamePolicy };
+  // The status is extra to the settings: a failed read (a table the role cannot see, a timeout) must not take the name and level with it, nor
+  // fail a PUT whose write has landed. It then reads "unavailable"; the log line carries the error class only, never a row.
+  const status = await Promise.race([
+    readCompanionStatus(db, tripId),
+    // A read blocked on a lock must not hold the response: after 3 s the status reads as unavailable.
+    new Promise<never>((_, reject) => { setTimeout(() => reject(Object.assign(new Error("timeout"), { name: "StatusReadTimeout" })), 3000).unref(); }),
+  ]).catch((error: unknown) => {
+    process.stderr.write(`companion_status.read_failed error=${error instanceof Error ? error.name : "unknown"} effect=the status reads as unavailable\n`);
+    return unreadableCompanionStatus();
+  });
+  return { name: names[0] ?? null, names, level: oneOrMixed(groups.map((group) => group.level)), effectiveLevel: oneOrMixed(acting), groups: groups.length, platforms, renamePolicy, status };
 }
 
 /** Validates a rename from the dashboard: a string, "Lumi / לומי" style. One plain sentence per refusal, never a code. */
@@ -1196,6 +1225,9 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       const session = await createWebSession(client, user.rows[0].id, deps.sessionTtlSeconds);
       await client.query("COMMIT");
       setWebSessionCookies(reply, deps, session, { embedded: embeddedRequest(body) });
+      // Announcements: remember the address this organizer just signed in with (encrypted; organizers only). Not awaited, and its
+      // failure is not the sign-in's.
+      if (deps.captureOrganizerAddress) { const capture = deps.captureOrganizerAddress; const who = String(user.rows[0].id); const address = body.email; void (async () => capture(who, address))().catch(() => {}); }
       return { appPath: validatedReturnTo(body.returnTo) };
     } catch (error) { await client.query("ROLLBACK"); throw error; }
     finally { client.release(); }
@@ -1609,6 +1641,7 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       await recordFunnelEvent(client, "google_auth", { outcome: "success", userId });
       await client.query("COMMIT");
       setWebSessionCookies(reply, deps, session, { embedded: embeddedRequest(body) });
+      if (deps.captureOrganizerAddress) { const capture = deps.captureOrganizerAddress; const who = userId; void (async () => capture(who, email))().catch(() => {}); }
       return { appPath: validatedReturnTo(body.returnTo) };
     } catch (error) {
       await client.query("ROLLBACK").catch(() => undefined);
@@ -1939,9 +1972,29 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       // The trip's public address (S2), for the same audience and ONLY while the switch is on; absent when the trip has no ready
       // route with a public host. Its own query, selecting that one column: the upstream URL is never in scope here.
       const siteUrl = dashboardV2 ? await tripSiteUrl(deps, tripId) : null;
-      return { ...detail, ui: { dashboardV2 }, ...(siteUrl ? { siteUrl } : {}) };
+      // Whether the trip's web chat is on (the organizer's own on/off, PUT /v1/trips/:id/web-chat). Told to every organizer-side viewer,
+      // whichever look the page takes; unreadable is off, as for every switch.
+      const webChat = await featureEnabled(deps.db, tripId, WEB_CHAT_SWITCH, deps.emailAuthLog);
+      return { ...detail, ui: { dashboardV2, webChat }, ...(siteUrl ? { siteUrl } : {}) };
     }
     return detail;
+  });
+
+  // The trip's web chat, on or off, by the trip's own organizer (owner or organizer with dashboard access; anybody else gets the same 404 the trip
+  // routes give). One switch for the trip (`web_chat`, scope trip), written the way the operator's command writes it, so `feature show` and
+  // the history say who changed it and the running site is told at once (`onFeatureChanged`). It changes nothing but this trip's switch.
+  app.put("/v1/trips/:id/web-chat", async (request, reply) => {
+    const user = await requireMutation(request, reply, deps);
+    if (!user) return;
+    const tripId = (request.params as { id?: string }).id ?? "";
+    const member = await membership(deps, tripId, user.id);
+    if (!member || !["owner", "organizer"].includes(member.role) || !member.dashboard_access) return reply.code(404).send({ error: "NOT_FOUND" });
+    const enabled = (request.body as Record<string, unknown> | null)?.enabled;
+    if (typeof enabled !== "boolean") return reply.code(400).send({ error: "INVALID_REQUEST" });
+    const result = await setFeatureSwitch(deps.db, { switch: WEB_CHAT_SWITCH, enabled, scope: "trip", trip: tripId, live: true, by: `organizer:${user.id}` });
+    if (!result.ok) return reply.code(result.reason === "TRIP_NOT_FOUND" ? 404 : 409).send({ error: "SWITCH_FAILED" });
+    try { deps.onFeatureChanged?.(tripId); } catch { /* the switch is written; the schedule pushes it */ }
+    return reply.code(200).send({ enabled: result.enabled });
   });
 
   // The trip site's hero photo for the trip page's header (S2). The same audience as `ui` (an owner or organizer with dashboard
@@ -2243,6 +2296,208 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       }
       // 4. The answer is read back, never echoed from the request: it is what the companion will act on.
       return readCompanionSettings(deps.db, tripId);
+    });
+  });
+
+  // THE PEOPLE TILE (x-dashboard-people-and-status P3): who is on the trip, whether each person has used the site, and whether they are
+  // in the chats (people.ts says where each fact comes from). A read, but of other people's presence, so policy "account": a Telegram-minted
+  // session is refused (403, before anything is read) and everyone else without the owner's or an organizer's dashboard access, a trip
+  // that is not theirs, and a trip whose switch `dashboard_v2` is off get ONE 404, BEFORE the trip site, the gateway or Telegram is asked.
+  // The body is names and states only: no Telegram id or digest, no phone digit, no chat title, no chat id.
+  const peopleReadAttempts: Attempts = new Map();
+  const chatMembership = new ChatMembershipChecker({
+    // Read at each question: `telegramGroups` is set after the app is built (server.ts). With no adapter every Telegram answer is "unknown".
+    getChatMember: (chatId, userId) => {
+      const api = deps.telegramGroups;
+      if (!api?.getChatMember) return Promise.reject(new Error("no Telegram adapter"));
+      return api.getChatMember(chatId, userId);
+    },
+  });
+  app.get("/v1/trips/:id/people", async (request, reply) => {
+    const user = await requireUser(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    const tripId = (request.params as { id?: string }).id ?? "";
+    return telegramGroupRoute(reply, "GET /v1/trips/:id/people", async () => {
+      const member = await membership(deps, tripId, user.id);
+      if (!member || !isOrganizerRole(member.role) || !member.dashboard_access) return reply.code(404).send({ error: "NOT_FOUND" });
+      if (!(await companionSwitchOn(tripId))) return reply.code(404).send({ error: "NOT_FOUND" });
+      if (!admitLogin(peopleReadAttempts, user.id, 30)) return reply.header("retry-after", "60").code(429).send({ error: "RATE_LIMITED" });
+      return buildPeopleView(deps, chatMembership, tripId);
+    });
+  });
+
+  // THE PEOPLE A GROUP MEMBER LINKED THEMSELVES AS (x-telegram-identity-link, AC-16 and AC-17): the organizer's list of self-made Telegram
+  // links and the control that ends one. Policy "account" (a Telegram-minted session is refused 403 before the handler, by the portal's
+  // default-deny scope), and the SAME viewers as the People panel: the owner or an organizer with dashboard access. A member, a secondary
+  // organizer (no dashboard access), another trip's owner and a trip whose switch `telegram_identity_link` is off get ONE 404, before the
+  // trip site, the gateway or Telegram is asked. The list is a traveller, the person's Telegram first name and @handle, and a date: never an
+  // id, a digest, a chat id or a group title. A Release clears the site's id only if it still equals the one the link held, deletes the link,
+  // and blocks that Telegram account from being asked again on this trip; nothing is sent to the released person.
+  const identityLinkAttempts: Attempts = new Map();
+  // The viewer is the People panel's: the owner or an organizer with dashboard access. The SWITCH is deliberately not part of it: a
+  // trip whose switch was turned off after people linked themselves must still be able to list and Release those links (the way
+  // back). With the switch off a trip WITH links answers; a trip with none is the same single 404 as a stranger.
+  const identityLinkViewer = async (tripId: string, userId: string): Promise<boolean> => {
+    const member = await membership(deps, tripId, userId);
+    return Boolean(member && isOrganizerRole(member.role) && member.dashboard_access);
+  };
+  app.get("/v1/trips/:id/telegram-identity-links", async (request, reply) => {
+    const user = await requireUser(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    const tripId = (request.params as { id?: string }).id ?? "";
+    return telegramGroupRoute(reply, "GET /v1/trips/:id/telegram-identity-links", async () => {
+      if (!(await identityLinkViewer(tripId, user.id))) return reply.code(404).send({ error: "NOT_FOUND" });
+      if (!admitLogin(identityLinkAttempts, user.id, 30)) return reply.header("retry-after", "60").code(429).send({ error: "RATE_LIMITED" });
+      const switchOn = await featureEnabled(deps.db, tripId, IDENTITY_SWITCH, deps.emailAuthLog);
+      // A link whose traveller the site no longer lists does not outlive them (AC-19): cleaned when the roster is next read. With the
+      // switch off the trip site is not asked at all: this is then only the way back to links that already exist.
+      if (switchOn) await reconcileSelfLinks(deps.db, tripId, await fetchTripRoster(deps, tripId)).catch(() => 0);
+      const links = await listSelfLinks(deps.db, tripId);
+      if (!switchOn && links.length === 0) return reply.code(404).send({ error: "NOT_FOUND" });
+      return { links };
+    });
+  });
+  app.delete("/v1/trips/:id/telegram-identity-links/:linkId", async (request, reply) => {
+    const user = await requireMutation(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    const params = request.params as { id?: string; linkId?: string };
+    const tripId = params.id ?? "";
+    return telegramGroupRoute(reply, "DELETE /v1/trips/:id/telegram-identity-links/:linkId", async () => {
+      if (!(await identityLinkViewer(tripId, user.id))) return reply.code(404).send({ error: "NOT_FOUND" });
+      if (!admitLogin(identityLinkAttempts, user.id, 30)) return reply.header("retry-after", "60").code(429).send({ error: "RATE_LIMITED" });
+      const site = httpIdentitySite({
+        runtimeOrigin: deps.runtimeOrigin, runtimeExchangeKey: deps.runtimeExchangeKey,
+        gateway: new HttpTripPhotoGateway({ runtimeOrigin: deps.runtimeOrigin, exchangeKey: deps.runtimeExchangeKey }),
+      });
+      const released = await releaseSelfLink(deps.db, { site, ...(deps.emailAuthLog ? { log: deps.emailAuthLog } : {}) }, { tripId, linkId: params.linkId ?? "" });
+      if (!released.ok) {
+        if (released.reason === "NOT_FOUND") return reply.code(404).send({ error: "NOT_FOUND" });
+        return reply.code(502).send({ error: "SITE_UNREACHABLE" });
+      }
+      return { status: "released" };
+    });
+  });
+
+  // A WHATSAPP GROUP MEMBER IS RECOGNISED AS A TRAVELLER (x-whatsapp-identity-link, AC-5 to AC-9, AC-15, AC-16, AC-18): the organizer's one-pass
+  // "who is who" list, Confirm, Confirm all, "Not a member", and the list of links this feature made with Release. All policy "account" (a
+  // Telegram-minted session is refused 403 before the handler), and the SAME viewers as the People panel: the owner or an organizer with
+  // dashboard access. A member, a secondary organizer (no dashboard access), another trip's owner, a trip whose switch is off and a trip that
+  // is not theirs get ONE 404 before the trip site, the gateway or the roster is asked. As on Telegram, the list of LINKS and Release stay
+  // reachable when the switch is off for a trip that HAS links (the way back); a trip that never had any is the same single 404.
+  // Bodies carry only opaque ids (`wip_`, `tpl_`) and names: never a `wa_` id, a digest, a number, a chat id or a group title.
+  const whatsappPeopleAttempts: Attempts = new Map();
+  const whatsappSenderSite = () => httpSenderSite({ runtimeOrigin: deps.runtimeOrigin, runtimeExchangeKey: deps.runtimeExchangeKey, ...(deps.emailAuthLog ? { log: deps.emailAuthLog } : {}) });
+  const whatsappPeopleGate = async (tripId: string, userId: string, reply: FastifyReply): Promise<boolean> => {
+    if (!(await identityLinkViewer(tripId, userId))) { reply.code(404).send({ error: "NOT_FOUND" }); return false; }
+    if (!(await featureEnabled(deps.db, tripId, WHATSAPP_IDENTITY_SWITCH, deps.emailAuthLog))) { reply.code(404).send({ error: "NOT_FOUND" }); return false; }
+    if (!admitLogin(whatsappPeopleAttempts, userId, 60)) { reply.header("retry-after", "60").code(429).send({ error: "RATE_LIMITED" }); return false; }
+    return true;
+  };
+  const TRAVELLER_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+  const confirmError = (reply: FastifyReply, reason: "NOT_FOUND" | "TRAVELLER_UNAVAILABLE" | "TAKEN" | "SITE_UNREACHABLE") => {
+    if (reason === "NOT_FOUND") return reply.code(404).send({ error: "NOT_FOUND" });
+    if (reason === "TAKEN") return reply.code(409).send({ error: "TAKEN" });
+    if (reason === "TRAVELLER_UNAVAILABLE") return reply.code(400).send({ error: "TRAVELLER_UNAVAILABLE" });
+    return reply.code(502).send({ error: "SITE_UNREACHABLE" });
+  };
+  app.get("/v1/trips/:id/whatsapp-people", async (request, reply) => {
+    const user = await requireUser(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    const tripId = (request.params as { id?: string }).id ?? "";
+    return telegramGroupRoute(reply, "GET /v1/trips/:id/whatsapp-people", async () => {
+      if (!(await whatsappPeopleGate(tripId, user.id, reply))) return reply;
+      const site = whatsappSenderSite();
+      // A link whose traveller the site no longer lists does not outlive them (AC-18), cleaned when the roster is read; a roster that
+      // fails deletes nothing.
+      await reconcileIdentityLinks(deps.db, tripId, await site.roster(tripId)).catch(() => 0);
+      return listWhatsAppPeople({ db: deps.db, site, ...(deps.emailAuthLog ? { log: deps.emailAuthLog } : {}) }, tripId);
+    });
+  });
+  app.post("/v1/trips/:id/whatsapp-people/:rowId/confirm", async (request, reply) => {
+    const user = await requireMutation(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    const params = request.params as { id?: string; rowId?: string };
+    const tripId = params.id ?? "";
+    return telegramGroupRoute(reply, "POST /v1/trips/:id/whatsapp-people/:rowId/confirm", async () => {
+      if (!(await whatsappPeopleGate(tripId, user.id, reply))) return reply;
+      const username = (request.body as { username?: unknown } | null)?.username;
+      if (typeof username !== "string" || !TRAVELLER_NAME.test(username)) return reply.code(400).send({ error: "INVALID_REQUEST" });
+      const done = await confirmSender({ db: deps.db, site: whatsappSenderSite(), ...(deps.emailAuthLog ? { log: deps.emailAuthLog } : {}) }, { tripId, rowId: params.rowId ?? "", username });
+      if (!done.ok) return confirmError(reply, done.reason);
+      return { status: "linked" };
+    });
+  });
+  app.post("/v1/trips/:id/whatsapp-people/confirm-many", async (request, reply) => {
+    const user = await requireMutation(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    const tripId = (request.params as { id?: string }).id ?? "";
+    return telegramGroupRoute(reply, "POST /v1/trips/:id/whatsapp-people/confirm-many", async () => {
+      if (!(await whatsappPeopleGate(tripId, user.id, reply))) return reply;
+      const pairs = (request.body as { pairs?: unknown } | null)?.pairs;
+      if (!Array.isArray(pairs) || pairs.length === 0 || pairs.length > 100) return reply.code(400).send({ error: "INVALID_REQUEST" });
+      const clean: Array<{ rowId: string; username: string }> = [];
+      for (const pair of pairs) {
+        const rowId = (pair as { rowId?: unknown } | null)?.rowId;
+        const username = (pair as { username?: unknown } | null)?.username;
+        if (typeof rowId !== "string" || typeof username !== "string" || !TRAVELLER_NAME.test(username)) return reply.code(400).send({ error: "INVALID_REQUEST" });
+        clean.push({ rowId, username });
+      }
+      return confirmMany({ db: deps.db, site: whatsappSenderSite(), ...(deps.emailAuthLog ? { log: deps.emailAuthLog } : {}) }, { tripId, pairs: clean });
+    });
+  });
+  const hideRoute = (action: "ignore" | "unignore") => async (request: FastifyRequest, reply: FastifyReply) => {
+    const user = await requireMutation(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    const params = request.params as { id?: string; rowId?: string };
+    const tripId = params.id ?? "";
+    return telegramGroupRoute(reply, `POST /v1/trips/:id/whatsapp-people/:rowId/${action}`, async () => {
+      if (!(await whatsappPeopleGate(tripId, user.id, reply))) return reply;
+      const done = await setSenderIgnored(deps.db, { tripId, rowId: params.rowId ?? "", ignored: action === "ignore" });
+      if (done === "NOT_FOUND") return reply.code(404).send({ error: "NOT_FOUND" });
+      if (done === "LINKED") return reply.code(409).send({ error: "LINKED" });
+      return { status: action === "ignore" ? "ignored" : "restored" };
+    });
+  };
+  app.post("/v1/trips/:id/whatsapp-people/:rowId/ignore", hideRoute("ignore"));
+  app.post("/v1/trips/:id/whatsapp-people/:rowId/unignore", hideRoute("unignore"));
+  app.get("/v1/trips/:id/whatsapp-identity-links", async (request, reply) => {
+    const user = await requireUser(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    const tripId = (request.params as { id?: string }).id ?? "";
+    return telegramGroupRoute(reply, "GET /v1/trips/:id/whatsapp-identity-links", async () => {
+      if (!(await identityLinkViewer(tripId, user.id))) return reply.code(404).send({ error: "NOT_FOUND" });
+      if (!admitLogin(whatsappPeopleAttempts, user.id, 60)) return reply.header("retry-after", "60").code(429).send({ error: "RATE_LIMITED" });
+      const switchOn = await featureEnabled(deps.db, tripId, WHATSAPP_IDENTITY_SWITCH, deps.emailAuthLog);
+      // With the switch off the trip site is not asked at all: this is then only the way back to links that already exist.
+      if (switchOn) await reconcileIdentityLinks(deps.db, tripId, await whatsappSenderSite().roster(tripId)).catch(() => 0);
+      const links = await listIdentityLinks(deps.db, tripId);
+      if (!switchOn && links.length === 0) return reply.code(404).send({ error: "NOT_FOUND" });
+      return { links };
+    });
+  });
+  app.delete("/v1/trips/:id/whatsapp-identity-links/:linkId", async (request, reply) => {
+    const user = await requireMutation(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    const params = request.params as { id?: string; linkId?: string };
+    const tripId = params.id ?? "";
+    return telegramGroupRoute(reply, "DELETE /v1/trips/:id/whatsapp-identity-links/:linkId", async () => {
+      if (!(await identityLinkViewer(tripId, user.id))) return reply.code(404).send({ error: "NOT_FOUND" });
+      if (!admitLogin(whatsappPeopleAttempts, user.id, 60)) return reply.header("retry-after", "60").code(429).send({ error: "RATE_LIMITED" });
+      const released = await releaseIdentityLink({ db: deps.db, site: whatsappSenderSite(), ...(deps.emailAuthLog ? { log: deps.emailAuthLog } : {}) }, { tripId, linkId: params.linkId ?? "" });
+      if (!released.ok) {
+        if (released.reason === "NOT_FOUND") return reply.code(404).send({ error: "NOT_FOUND" });
+        return reply.code(502).send({ error: "SITE_UNREACHABLE" });
+      }
+      return { status: "released" };
     });
   });
 

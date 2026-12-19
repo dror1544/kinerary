@@ -1631,6 +1631,8 @@ export interface ReviewPlanArgs {
   /** Absent means the deterministic half only, and `modelSkipped: NO_RUNNER`
    *  on the result — never a silent downgrade. */
   runner?: StructuredModelRunner;
+  /** For the owner's cost ledger only (never in a prompt): which trip this review is for. */
+  tripId?: string;
   now?: () => Date;
 }
 
@@ -1689,6 +1691,7 @@ export async function reviewPlan(args: ReviewPlanArgs): Promise<PlanReview> {
         prompt: buildPlanReviewPrompt(promptArgs),
         schema: PLAN_REVIEW_SCHEMA,
         parse: parsePlanReviewPayload,
+        ...(args.tripId ? { attribution: { tripId: args.tripId } } : {}),
       });
     } catch {
       lastFailure = "FAILED";

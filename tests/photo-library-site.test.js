@@ -399,7 +399,9 @@ describe('the switch on: photos go to the control plane, never to the site\'s ow
     const claimed = await claim();
     assert.equal(claimed.job.op, 'upload');
     assert.match(claimed.job.description, /Photo by a guest/);
-    assert.ok(Buffer.from(claimed.photo.base64, 'base64').equals(JPEG));
+    // A guest is nobody who chose to share where their photos were taken, so even the library gets the picture without any position: the
+    // lossless cut leaves every pixel byte and closes the stub (it had no end marker) properly.
+    assert.ok(Buffer.from(claimed.photo.base64, 'base64').equals(Buffer.concat([JPEG, Buffer.from([0xff, 0xd9])])));
     await result(claimed, 'done', { library_ref: 'chat-asset' });
     assert.deepEqual(immich.seen, [], 'the group\'s photo did not go to the site\'s own Immich either');
   });

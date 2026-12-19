@@ -90,6 +90,23 @@ export class WhatsAppOutbound {
   }
 
   /**
+   * The relay's own "one moment, checking" line (interim.ts): sent straight through the bridge, as a reply to the member's message in a
+   * group. NOT the companion's send: it is not put in the ledger's "the number sent this" set (so it is not an edit target), and the
+   * connector keeps it out of every piece of answer bookkeeping. A reply that quotes it still reads as a reply to the number, because
+   * the poller recognises the bridge's own id as well as the ledger. The bridge has no delete route, so the line stays; failures are
+   * swallowed into a fixed word, since a missing courtesy never fails a turn.
+   */
+  async interim(alias: string, tripId: string, text: string, replyTo?: string): Promise<DeliveryResult> {
+    const address = await this.address(alias, tripId);
+    if (!address) return { ok: false, error: "CHAT_NOT_IN_SCOPE" };
+    const quote = replyTo !== undefined && MESSAGE_ID.test(replyTo) && this.deps.ledger.knownHere(alias, replyTo) ? replyTo : undefined;
+    const sent = await this.deps.client.send({ chatId: address, text, ...(quote ? { replyTo: quote } : {}) });
+    if (!sent.ok) return this.failure("send", sent);
+    this.deps.state.observe("connected", "outbound");
+    return { ok: true, messageId: sent.value.messageId };
+  }
+
+  /**
    * Edits a message the number sent in this chat. Text that no longer fits one message
    * edits the first and sends the rest as new messages, so nothing the companion wrote
    * is lost.

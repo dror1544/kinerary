@@ -10,11 +10,10 @@
 #
 # The SAFE list is a positive list, not "everything else" — it grows only by
 # a recorded decision (docs/agent-team-plan.md Appendix B / a brief), never by
-# habit. .github/workflows/regression-assessment.yml is the only caller: it
-# pipes `gh pr diff --name-only` into this script before the Opus step and
-# reads the exit code. It never runs on `synchronize` (that path is handled
-# separately, already narrower) and never on a `labeled` event (the
-# `regression-assessment` label is the manual override and always assesses).
+# habit. Its caller is the Small-tier test (CLAUDE.md, "MVP phase", item 4:
+# `git diff --name-only <base>...HEAD | scripts/regression-assessment-scope.sh`).
+# CI stopped calling it on 2026-12-06, when the model assessment moved from
+# every PR to before the deploy (docs/agent-team-plan.md, decision 13).
 #
 # bash 3.2 compatible on purpose — this also has to parse under macOS's
 # /bin/bash (see tests/scripts/test_shell_scripts_parse.py): no `${var,,}`,

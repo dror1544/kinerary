@@ -3,7 +3,8 @@
  * (docs/specs/sprint-9/x-web-group-chat.md, slice S9, decision D4).
  *
  *   GET /api/chat/organizer     DERIVED, not stored: draft bookings, plan/booking changes the trip file made to something an
- *                               organizer edited, addressed questions the companion did not answer, and whether the relay is pulling.
+ *                               organizer edited, addressed questions the companion did not answer (and, D11/AC-54, a switch-off message the relay forwarded and nothing
+ *                               answered), and whether the relay is pulling.
  *
  * Criteria pinned here:
  *   AC-33  a member's /changes and /messages responses hold no row whose audience is not `all`
@@ -168,6 +169,20 @@ describe('web_chat ON: the organizer layer', () => {
     assert.equal((await t.call({ Authorization: 'Bearer not-a-token' }, '/api/chat/organizer')).status, 401);
   });
 
+  // D11 (Bot behavior): the write is an organizer's, and a secondary organizer is one.
+  test('the Bot behavior setting: the main and a secondary organizer may write it; a member, the agent key and no session may not; the member read is one key', async () => {
+    const put = (headers, body) => t.call(headers, '/api/chat/settings', { method: 'PUT', body: JSON.stringify(body) });
+    const refused = [[t.as('bob'), 403], [t.as('eve'), 403], [{ 'x-api-key': AGENT_KEY }, 403], [{}, 401]];
+    for (const [headers, status] of refused) assert.equal((await put(headers, { bot_behavior: 'judge' })).status, status, JSON.stringify(Object.keys(headers)));
+    assert.deepEqual((await t.call(t.as('bob'), '/api/chat/settings')).body, { bot_behavior: 'default' }, 'nothing was stored by the refused writes');
+    const second = await put(t.as('second'), { bot_behavior: 'quiet' });
+    assert.equal(second.status, 200); assert.deepEqual(second.body, { bot_behavior: 'quiet' });
+    assert.deepEqual((await t.call(t.as('bob'), '/api/chat/settings')).body, { bot_behavior: 'quiet' });
+    const main = await put(t.as('alice'), { bot_behavior: 'default' });
+    assert.equal(main.status, 200); assert.deepEqual(main.body, { bot_behavior: 'default' });
+    assert.deepEqual((await t.call(t.as('second'), '/api/chat/settings')).body, { bot_behavior: 'default' });
+  });
+
   test('the main and the secondary organizer are served the same items', async () => {
     const a = await organizerView('alice');
     const b = await organizerView('second');
@@ -193,7 +208,7 @@ describe('web_chat ON: the organizer layer', () => {
     }
   });
 
-  test('unanswered questions: addressed, for everyone, in the last 24 h, unanswered/expired/pending past ten minutes', async () => {
+  test('unanswered questions: addressed (or forwarded unaddressed), for everyone, in the last 24 h, unanswered/expired/pending past ten minutes', async () => {
     const d = t.db();
     let ids;
     try {
@@ -205,13 +220,21 @@ describe('web_chat ON: the organizer layer', () => {
         answered: insertMember(d, 'bob', 'Q-ANSWERED', { state: 'answered', createdAt: minutesAgo(30) }),
         family: insertMember(d, 'bob', 'Q-FAMILY-ONLY', { addressed: 0, state: 'local', createdAt: minutesAgo(30) }),
         old: insertMember(d, 'bob', 'Q-OLD', { state: 'unanswered', createdAt: minutesAgo(25 * 60) }),
+        // D11 / AC-54: a switch-off row the relay FORWARDED (judge YES, quiet named) and nothing answered is as unanswered as a turn; one still
+        // being worked on, one answered and one nobody forwarded are not listed, and neither is an expired or pending row nobody addressed.
+        judged: insertMember(d, 'bob', 'Q-JUDGED-UNANSWERED', { addressed: 0, state: 'unanswered', createdAt: minutesAgo(30) }),
+        judgedWorking: insertMember(d, 'bob', 'Q-JUDGED-WORKING', { addressed: 0, state: 'delivered', createdAt: minutesAgo(1) }),
+        judgedAnswered: insertMember(d, 'bob', 'Q-JUDGED-ANSWERED', { addressed: 0, state: 'answered', createdAt: minutesAgo(30) }),
+        judgedStale: insertMember(d, 'bob', 'Q-JUDGED-STALE', { addressed: 0, state: 'unanswered', createdAt: minutesAgo(25 * 60) }),
+        judgedHidden: insertMember(d, 'bob', 'Q-JUDGED-ORG-ONLY', { addressed: 0, state: 'unanswered', createdAt: minutesAgo(30), audience: 'organizers' }),
         hidden: insertMember(d, 'bob', 'Q-ORG-ONLY-ROW', { state: 'unanswered', createdAt: minutesAgo(30), audience: 'organizers' }),
       };
     } finally { d.close(); }
     const res = await organizerView('alice');
     const seqs = res.body.items.filter((i) => i.kind === 'unanswered').map((i) => i.seq);
-    for (const key of ['unanswered', 'expired', 'stale']) assert.ok(seqs.includes(ids[key]), `${key} is listed`);
-    for (const key of ['fresh', 'answered', 'family', 'old', 'hidden']) assert.ok(!seqs.includes(ids[key]), `${key} is not listed`);
+    for (const key of ['unanswered', 'expired', 'stale', 'judged']) assert.ok(seqs.includes(ids[key]), `${key} is listed`);
+    for (const key of ['fresh', 'answered', 'family', 'old', 'hidden', 'judgedWorking', 'judgedAnswered', 'judgedStale', 'judgedHidden']) assert.ok(!seqs.includes(ids[key]), `${key} is not listed`);
+    assert.equal(res.body.items.find((i) => i.seq === ids.judged).state, 'unanswered');
     const stale = res.body.items.find((i) => i.seq === ids.stale);
     assert.equal(stale.state, 'expired', 'a pending row past ten minutes is read as expired, with no write from a GET');
     assert.equal(stale.author, 'eve');

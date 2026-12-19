@@ -921,6 +921,12 @@ describe("getSession / submitAnswer / confirmIntake (DB)", () => {
     // next question — so the router waits for the writing to stop.
     const fix = await setupFixture(pool);
     try {
+      // claimDueRouterPrompts claims across the whole database, so a prompt an
+      // earlier test file left owing would be counted here. Which files run
+      // before this one depends on how the suite is sharded: clear them first,
+      // so the assertions below see only this session's writes.
+      await claimDueRouterPrompts(fix.pool, 1000, 0);
+
       const token = await issuedEnrollmentToken(fix);
       const started = await startSession(fix.pool, token, () => {}, undefined, CHAT_ID);
       if (!started.ok) throw new Error("unreachable");

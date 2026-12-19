@@ -24,6 +24,8 @@
  * Telegram means by "entity".
  */
 
+import { findHeading, headingAtLineStart, lineEnd } from "./line-patterns.js";
+
 /** Every character MarkdownV2 reserves outside an entity. */
 const SPECIALS = "_*[]()~`>#+-=|{}.!\\";
 
@@ -50,9 +52,9 @@ function escapeCode(code: string): string {
 
 // Ordered: a fenced block must win over inline code, and a link over emphasis,
 // or a URL containing an underscore would be read as italic.
-const FENCE = /```([\s\S]*?)```/;
-const INLINE_CODE = /`([^`\n]+)`/;
-const LINK = /\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\)/;
+// The links are found by a linear scan, `findLink` below. As one pattern,
+// /\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\)/, it rescanned the rest of the line from every `[` of a run of them (1.6 s at 30 000
+// characters, 15 s at 100 000) and the rest of the text from every `](https://` that had no closer (#893).
 /**
  * A markdown heading, which Telegram has no entity for.
  *
@@ -63,9 +65,105 @@ const LINK = /\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\)/;
  * are dropped with the opening ones; a hash that is not followed by a space
  * ("#1 priority") is not a heading and is left as prose.
  */
-const HEADING = /^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/m;
-const BOLD = /\*\*([^*\n]+)\*\*/;
-const ITALIC = /(?<![*\w])\*([^*\n]+)\*(?!\w)/;
+// The heading is found by a linear scan, `findHeading` (line-patterns.ts), which answers as /^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/m did:
+// that pattern took 15 s on "# a", 3 000 spaces and a letter (#878).
+
+const BLANK = /\s/;
+
+/** Where the url that starts at `from` stops: the first whitespace or `)` at or after it, or the end of the text. */
+function urlEnd(text: string, from: number): number {
+  let at = from;
+  while (at < text.length && text[at] !== ")" && !BLANK.test(text[at]!)) at += 1;
+  return at;
+}
+
+/** Where the url after `https://` or `http://` begins, when `text` has that at `at`; otherwise -1. */
+function afterScheme(text: string, at: number): number {
+  if (!text.startsWith("http", at)) return -1;
+  let i = at + 4;
+  if (text[i] === "s") i += 1;
+  return text.startsWith("://", i) ? i + 3 : -1;
+}
+
+/**
+ * The first link in `text` from `from` on, as /\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\)/ found it: `{ index, 0, 1: label, 2: url }`.
+ *
+ * A label cannot hold a `]` or a newline, so every `[` between one break (a `]`, a newline, or `from`) and the next `]` closes on
+ * that one `]`, and the first of them is where the match starts: if the `](url)` after it is not a link, none of them is. One pass,
+ * and the end of a url is looked for once per run of url characters, not once per `](`.
+ */
+function findLink(text: string, from: number): { index: number; 0: string; 1: string; 2: string } | null {
+  let open = -1; // the first `[` since the last break
+  let runStart = -1;
+  let runEnd = -1; // the first whitespace or `)` at or after runStart (the end of the text when there is none)
+  for (let i = from; i < text.length; i += 1) {
+    const c = text[i];
+    if (c === "[") {
+      if (open < 0) open = i;
+    } else if (c === "\n") {
+      open = -1;
+    } else if (c === "]") {
+      if (open >= 0 && text[i + 1] === "(") {
+        const url = afterScheme(text, i + 2);
+        if (url >= 0) {
+          if (url < runStart || url > runEnd) {
+            runStart = url;
+            runEnd = urlEnd(text, url);
+          }
+          if (runEnd > url && text[runEnd] === ")") {
+            return { index: open, 0: text.slice(open, runEnd + 1), 1: text.slice(open + 1, i), 2: text.slice(i + 2, runEnd) };
+          }
+        }
+      }
+      open = -1;
+    }
+  }
+  return null;
+}
+
+/** The longest input that is converted. A reply is a few thousand characters (Telegram takes 4 096); past this it goes out escaped, as text. */
+export const MAX_TELEGRAM_CONVERT_CHARS = 64_000;
+
+type Found = { index: number; 0: string; 1?: string; 2?: string };
+/** The earliest match at or after `pos`, found as /pattern/.exec(text.slice(pos)) would have found it. */
+type Scanner = (pos: number) => Found | null;
+
+/**
+ * A scanner for a pattern that reads nothing before the character it starts at (no look-behind, no `^`): its answer for one position
+ * holds for every later one, until the position passes the match. It is remembered, so each pattern scans the text about once however
+ * many entities there are, not once per entity (#893, A1).
+ */
+function scanner(search: (from: number) => Found | null): Scanner {
+  let cached: Found | null | undefined;
+  return (pos) => {
+    if (cached === null) return null; // nothing from an earlier position on, so nothing from this one
+    if (cached === undefined || cached.index < pos) cached = search(pos);
+    return cached;
+  };
+}
+
+/**
+ * A scanner for a pattern that does look back or anchor (the italic's `(?<![*\w])`, a heading's start of line). On the text that is
+ * left, the first character counts as the start of the text, so a match AT `pos` is asked with that reading (`atStart`) and one
+ * LATER than `pos` with the text's own (`after`), which is the same on the slice. Only the second is remembered.
+ */
+function contextScanner(atStart: (pos: number) => Found | null, after: (pos: number) => Found | null): Scanner {
+  let cached: Found | null | undefined;
+  return (pos) => {
+    const here = atStart(pos);
+    if (here) return here;
+    if (cached === null) return null;
+    if (cached === undefined || cached.index <= pos) cached = after(pos);
+    return cached;
+  };
+}
+
+/** `re` (global or sticky) run on `text` from `from`, as a `Found`. */
+const run = (re: RegExp, text: string) => (from: number): Found | null => {
+  re.lastIndex = from;
+  const m = re.exec(text);
+  return m ? { index: m.index, 0: m[0], 1: m[1], 2: m[2] } : null;
+};
 
 /**
  * Convert one message. Never throws and never returns something Telegram will
@@ -73,15 +171,33 @@ const ITALIC = /(?<![*\w])\*([^*\n]+)\*(?!\w)/;
  */
 export function toTelegramMarkdownV2(text: string): string {
   if (!text) return "";
+  // Too long to be worth reading for entities, and not one Telegram message either: the words, escaped, whole.
+  if (text.length > MAX_TELEGRAM_CONVERT_CHARS) return escapeMarkdownV2(text);
+  try {
+    return convert(text);
+  } catch {
+    // A reply is never lost to the formatting of it.
+    return escapeMarkdownV2(text);
+  }
+}
 
-  const patterns: { re: RegExp; render: (m: RegExpExecArray) => string }[] = [
-    { re: FENCE, render: (m) => "```" + escapeCode(m[1] ?? "") + "```" },
-    { re: INLINE_CODE, render: (m) => "`" + escapeCode(m[1] ?? "") + "`" },
+function convert(text: string): string {
+  // Ordered: a fenced block must win over inline code, and a link over emphasis, or a URL containing an underscore would be read as
+  // italic. The regular expressions are made for this text: they are global (or sticky) and `lastIndex` is theirs alone.
+  const fence = run(/```([\s\S]*?)```/g, text);
+  const inlineCode = run(/`([^`\n]+)`/g, text);
+  const bold = run(/\*\*([^*\n]+)\*\*/g, text);
+  const italicLater = run(/(?<![*\w])\*([^*\n]+)\*(?!\w)/g, text);
+  const italicAtStart = run(/\*([^*\n]+)\*(?!\w)/y, text);
+
+  const patterns: { find: Scanner; render: (m: Found) => string }[] = [
+    { find: scanner(fence), render: (m) => "```" + escapeCode(m[1] ?? "") + "```" },
+    { find: scanner(inlineCode), render: (m) => "`" + escapeCode(m[1] ?? "") + "`" },
     // A link's LABEL is prose and escapes as prose; its URL escapes by the
     // narrower rule above. An empty label would render as a bare `[](url)`,
     // so it falls back to showing the URL.
     {
-      re: LINK,
+      find: scanner((from) => findLink(text, from)),
       render: (m) => {
         const label = (m[1] ?? "").trim();
         const url = m[2] ?? "";
@@ -92,27 +208,35 @@ export function toTelegramMarkdownV2(text: string): string {
     },
     // Before BOLD, and it does not matter which wins a tie: a heading is a whole
     // line and bold is inside one.
-    { re: HEADING, render: (m) => `*${escapeMarkdownV2(m[1] ?? "")}*` },
-    { re: BOLD, render: (m) => `*${escapeMarkdownV2(m[1] ?? "")}*` },
-    { re: ITALIC, render: (m) => `_${escapeMarkdownV2(m[1] ?? "")}_` },
+    {
+      find: contextScanner((pos) => headingAtLineStart(text, pos), (pos) => findHeading(text, lineEnd(text, pos) + 1)),
+      render: (m) => `*${escapeMarkdownV2(m[1] ?? "")}*`,
+    },
+    { find: scanner(bold), render: (m) => `*${escapeMarkdownV2(m[1] ?? "")}*` },
+    {
+      find: contextScanner(italicAtStart, (pos) => italicLater(pos + 1)),
+      render: (m) => `_${escapeMarkdownV2(m[1] ?? "")}_`,
+    },
   ];
 
-  // Find the earliest entity, escape everything before it, render it, recurse
-  // on the rest. Linear, and it cannot nest an entity inside another entity's
-  // escaped text — which is what keeps a URL out of the emphasis parser.
-  let earliest: { index: number; length: number; rendered: string } | null = null;
-  for (const { re, render } of patterns) {
-    const m = re.exec(text);
-    if (!m) continue;
-    if (earliest === null || m.index < earliest.index) {
-      earliest = { index: m.index, length: m[0].length, rendered: render(m) };
+  // Find the earliest entity, escape everything before it, render it, go on with the rest. It cannot nest an entity inside another
+  // entity's escaped text, which is what keeps a URL out of the emphasis parser. A loop, not a recursion: one call per entity ran
+  // out of stack at about 5 000 of them, and the reply with it.
+  const out: string[] = [];
+  let pos = 0;
+  while (pos < text.length) {
+    let earliest: { found: Found; render: (m: Found) => string } | null = null;
+    for (const { find, render } of patterns) {
+      const m = find(pos);
+      if (!m) continue;
+      if (earliest === null || m.index < earliest.found.index) earliest = { found: m, render };
     }
+    if (!earliest || earliest.found[0].length === 0) {
+      out.push(escapeMarkdownV2(text.slice(pos)));
+      break;
+    }
+    out.push(escapeMarkdownV2(text.slice(pos, earliest.found.index)), earliest.render(earliest.found));
+    pos = earliest.found.index + earliest.found[0].length;
   }
-
-  if (!earliest) return escapeMarkdownV2(text);
-  return (
-    escapeMarkdownV2(text.slice(0, earliest.index))
-    + earliest.rendered
-    + toTelegramMarkdownV2(text.slice(earliest.index + earliest.length))
-  );
+  return out.join("");
 }

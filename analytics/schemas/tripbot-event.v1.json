@@ -124,6 +124,10 @@
         "import_plan_from_bookings", "get_assistant_names", "set_assistant_names", "report_bug",
         null
       ]
+    },
+    "platform": {
+      "description": "Which transport carried the conversation: the Telegram bot, the WhatsApp bridge or the trip site's chat room. Added for the owner dashboard's live view. A closed set; null where the source does not know it (rows written before the field existed, and every Hermes-sourced event). Not a chat id and not derivable from one.",
+      "enum": ["telegram", "whatsapp", "web", null]
     }
   },
   "allOf": [

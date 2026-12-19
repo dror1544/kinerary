@@ -23,7 +23,7 @@
  */
 import type { GroupContext } from "./group-context.js";
 import type { MomentMode } from "./trip-photo-gateway.js";
-import { SILENCE_SENTINEL } from "./stay-silent.js";
+import { neutraliseSenderLine, SILENCE_SENTINEL } from "./stay-silent.js";
 import type { WireMessageEvent } from "./protocol.js";
 
 export const BURST_QUIET_MS = 5 * 60_000;
@@ -84,7 +84,8 @@ export function firstNameOf(displayName: string | null | undefined): string | nu
 
 /** A held line with the fence-breaking words taken out: the line is somebody's text, never an instruction. */
 function sanitizedLine(text: string): string {
-  return text
+  // The relay's own sender line is never in a held line: a look-alike a member typed is turned into plain words (stay-silent.ts).
+  return neutraliseSenderLine(text)
     .split(SILENCE_SENTINEL).join("")
     .replace(/\[\s*(?:end of lines|trip-moment turn)[^\]]*\]/gi, "")
     .replace(/\s+/g, " ")

@@ -7,12 +7,17 @@
  *   - `feature_off` (409) when the room's switch is off; an unknown route is a bodiless 404 (the gateway's own)
  *   - `pending` serves MEMBER rows after the cursor in seq order (addressed or not, whatever their state), holds up to `wait` seconds
  *     for a new row, and answers rows older than ten minutes as `expired` (the site's sweep)
- *   - `ack` moves an addressed pending row to delivered (or reports its state), `state` makes only the moves the site allows
+ *   - `ack` moves an addressed pending row to delivered (or reports its state), `state` makes only the moves the site allows (D11: and
+ *     `local -> delivered` for an UNADDRESSED row, which is how the relay says it forwarded a judged or named switch-off message;
+ *     `predatesPromotion` makes the site refuse that one move, as a release from before it does)
  *   - `messages` is idempotent on `request_id`, marks the replied-to delivered row answered; `PATCH messages/<seq>` edits companion rows only
  *   - `typing` takes 0..10
+ *   - `status` takes {key: "checking", seconds 1..180} or {key: null}; `noStatusRoute` makes it a bodiless 404 (a site from before it)
  *   - S7: a row may carry `attachments` (descriptors, in `pending`) whose bytes are in `files`; `GET chat/media/<id>` serves a file of an
  *     ADDRESSED, still-PENDING member row and 404s anything else (as the site does); `ack` records the `read_attachments` it was told
  *   - S11: a row may carry a `location`, served by `pending` for an addressed pending row only
+ *   - Bot behavior (2026-12-06): `botBehavior` is what every `pending` page says the room's setting is, as the site serves it (already
+ *     resolved); left `undefined` it is omitted, as a site from before the setting does
  *
  * Every request is recorded (method, path, parsed body), so a test can say what the relay asked and what it did not.
  */
@@ -49,6 +54,14 @@ export class FakeWebChatSite {
   readonly trips = new Set<string>();
   featureOn = true;
   typingSeconds: number | null = null;
+  /** The room's status line as the site would hold it (null: none). */
+  status: { key: string; seconds: number } | null = null;
+  /** Every status set or clear in order: a key, or null for a clear. */
+  readonly statusLog: Array<string | null> = [];
+  /** The room's "Bot behavior" as the site's pending page says it; undefined: the field is absent (a site from before it). Any string may be set. */
+  botBehavior: string | null | undefined = undefined;
+  /** The site predates the status line: the route is a bodiless 404, as an older release's is. */
+  noStatusRoute = false;
   /** Make the next pending answers misbehave (cut short, not JSON, 5xx), to see what the relay does with a bad site. */
   pendingMisbehaviour: null | "truncated" | "not_json" | "server_error" | "no_routes" = null;
   /** Make `ack` answer `expired` for these seqs (the site's own sweep won the race). */
@@ -59,6 +72,8 @@ export class FakeWebChatSite {
   readonly mediaFails = new Set<string>();
   /** The site predates S7: its ack refuses a field it does not know (400), as the real one did before this slice. */
   oldAck = false;
+  /** The site predates D11's promotion: `state` refuses `local -> delivered` (409 `transition_not_allowed`), as the real route did before it. */
+  predatesPromotion = false;
   /** A misbehaving site that serves a location on rows it should not (the relay must not use it). */
   serveLocationAlways = false;
   private nextSeq = 1;
@@ -177,8 +192,9 @@ export class FakeWebChatSite {
       const row = this.rows.find((r) => r.seq === seq && r.author_kind === "member");
       if (!row) return finish(404, { error: "not_found" });
       if (row.relay_state === target) return finish(200, { seq, relay_state: target });
-      const allowed: Record<string, string[]> = { delivered: ["answered", "unanswered"], pending: ["expired"] };
-      if (!(allowed[row.relay_state] ?? []).includes(String(target))) return finish(409, { error: "transition_not_allowed", relay_state: row.relay_state });
+      const allowed: Record<string, string[]> = { delivered: ["answered", "unanswered"], unanswered: ["answered"], pending: ["expired"], ...(this.predatesPromotion ? {} : { local: ["delivered"] }) };
+      const wrongKind = row.relay_state === "local" && row.addressed !== 0; // the site's own guard: only an unaddressed row is promoted
+      if (wrongKind || !(allowed[row.relay_state] ?? []).includes(String(target))) return finish(409, { error: "transition_not_allowed", relay_state: row.relay_state });
       row.relay_state = target as SiteRow["relay_state"];
       return finish(200, { seq, relay_state: target });
     }
@@ -190,9 +206,10 @@ export class FakeWebChatSite {
       const replyTo = body.reply_to_seq === undefined ? null : Number(body.reply_to_seq);
       const target = replyTo === null ? null : this.rows.find((r) => r.seq === replyTo && r.author_kind === "member");
       if (replyTo !== null && !target) return finish(404, { error: "reply_to_not_found" });
-      if (target?.relay_state === "delivered") target.relay_state = "answered";
+      if (target?.relay_state === "delivered" || target?.relay_state === "unanswered") target.relay_state = "answered";
       const row: SiteRow = { seq: this.nextSeq++, author_kind: "companion", author: null, display_name: "", text: body.text, addressed: 1, relay_state: "local", created_at: new Date().toISOString(), request_id: id, reply_to: replyTo };
       this.rows.push(row);
+      this.status = null; // a companion row clears the status line, as the real site does in the same write
       return finish(201, { seq: row.seq });
     }
     const edit = req.method === "PATCH" && /^messages\/([1-9]\d{0,14})$/.exec(rest);
@@ -206,6 +223,15 @@ export class FakeWebChatSite {
       const seconds = body?.seconds;
       if (!Number.isInteger(seconds) || (seconds as number) < 0 || (seconds as number) > 10) return finish(400, { error: "invalid_request" });
       this.typingSeconds = seconds as number;
+      return finish(200, { ok: true });
+    }
+    if (req.method === "POST" && rest === "status") {
+      if (this.noStatusRoute) return finish(404);
+      if (body?.key === null) { this.status = null; this.statusLog.push(null); return finish(200, { ok: true }); }
+      const seconds = body?.seconds;
+      if (body?.key !== "checking" || !Number.isInteger(seconds) || (seconds as number) < 1 || (seconds as number) > 180) return finish(400, { error: "invalid_request" });
+      this.status = { key: "checking", seconds: seconds as number };
+      this.statusLog.push("checking");
       return finish(200, { ok: true });
     }
     return finish(404);
@@ -248,7 +274,7 @@ export class FakeWebChatSite {
           ...(r.attachments ? { attachments: r.attachments } : {}),
           ...(r.location && (this.serveLocationAlways || (r.addressed === 1 && r.relay_state === "pending")) ? { location: r.location } : {}),
         }));
-        finish(200, { messages, cursor: messages.length ? messages[messages.length - 1]!.seq : after, has_more: false });
+        finish(200, { messages, cursor: messages.length ? messages[messages.length - 1]!.seq : after, has_more: false, ...(this.botBehavior !== undefined ? { bot_behavior: this.botBehavior } : {}) });
       }
     };
     res.on("close", () => { done = true; this.waiters.delete(check); });

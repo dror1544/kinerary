@@ -137,6 +137,62 @@ const FEATURE_SWITCHES = Object.freeze([
     surfaces: Object.freeze(['site', 'control_plane']),
     memberVisible: true,
   }),
+  // The chat dock's own dictation: a microphone in the message line (the browser's SpeechRecognition), its settings gear and panel,
+  // the language tag and the dictation log (docs/specs/sprint-9/x-web-group-chat.md). OFF everywhere until an operator turns it
+  // on: dictation was unreliable on phones (Chrome opened a silent second session; the iPhone installed app cannot do it), and
+  // the owner chose the keyboard's own dictation instead (2026-12-05). Off, the dock draws none of it and never builds a
+  // recognition object, so no microphone permission can be asked. memberVisible because every member's browser reads
+  // features.web_chat_dictation, as it reads features.web_chat; this switch changes no route, role or visibility.
+  Object.freeze({
+    name: 'web_chat_dictation',
+    summary: 'The trip chat\'s own dictation on the website: a microphone in the message line and a dictation settings gear (off: the keyboard\'s own dictation is used)',
+    surfaces: Object.freeze(['site']),
+    memberVisible: true,
+  }),
+  // A Telegram group member says who they are on the trip with one tap (docs/specs/sprint-9/x-telegram-identity-link.md). RECORDED
+  // EXCEPTION to "a switch never widens visibility or permission", as `whatsapp` and `member_group_sign_in` are: this switch gates a NEW
+  // WAY TO WRITE AN IDENTITY FACT (who a Telegram account is on a trip, in the control plane's person links and on the site's traveller
+  // row). It changes no allow-list and no auth middleware, grants no sign-in (D9), and the site's `telegram-login` route is untouched.
+  // OFF by default; switched on one staging trip first, then one real trip, never `--all`. Not member-visible: the name of an
+  // unreleased feature is itself withheld.
+  Object.freeze({
+    name: 'telegram_identity_link',
+    summary: 'A person in the trip\'s Telegram group is asked once, privately, who they are on the trip; one tap links their Telegram account to that traveller (photos and messages carry their name); an organizer can Release it',
+    surfaces: Object.freeze(['relay', 'control_plane', 'site']),
+    memberVisible: false,
+  }),
+  // A WhatsApp group member is recognised as a traveller and shows as in the chat, with when they were last seen
+  // (docs/specs/sprint-9/x-whatsapp-identity-link.md, D4: two switches so the quiet part ships alone). RECORDED EXCEPTION to "a switch
+  // never widens visibility or permission", as `whatsapp` and `telegram_identity_link` are: this switch gates a NEW WAY TO WRITE AN
+  // IDENTITY FACT (who a WhatsApp sender IS on a trip: an organizer's confirmation in the control plane and on the site's photo-sender
+  // record) and a new metadata-only record of who was seen in a group. It changes no allow-list and no auth middleware, grants no
+  // sign-in (D6), and the site's `/api/photo-senders*` routes keep their organizer-session-only rule. OFF by default; staging trip
+  // first, then one real trip the owner names, never `--all`. Not member-visible: the name of an unreleased feature is withheld.
+  Object.freeze({
+    name: 'whatsapp_identity_link',
+    summary: 'Records who was seen in a trip\'s WhatsApp group (a time and a kind, never message text), shows "In the chat, last seen" on the People tile, and gives the organizer a one-pass "who is who" list that links each sender to a traveller; an organizer can Release a link',
+    surfaces: Object.freeze(['relay', 'control_plane', 'site']),
+    memberVisible: false,
+  }),
+  // The bot speaks in the group (spec D4): needs `whatsapp_identity_link` as well. One friendly reply-to-the-person prompt, with limits,
+  // asking which traveller they are; the answer is a numbered reply from their own account. Same recorded exception as above.
+  Object.freeze({
+    name: 'whatsapp_identity_prompt',
+    summary: 'With whatsapp_identity_link on: the bot asks a WhatsApp group member once, in the group and as a reply to their own message, which traveller they are; their own numbered reply links them (never silently)',
+    surfaces: Object.freeze(['relay', 'control_plane']),
+    memberVisible: false,
+  }),
+  // The trip chat's interactive map card (docs/specs/sprint-10/879-chat-interactive-map.md): a companion's map picture becomes a card
+  // with the live map and one place's details at a time. OFF everywhere until an operator turns it on; off, the chat shows the picture
+  // as before and the new code path is not entered. memberVisible because every member's browser reads features.chat_interactive_map,
+  // as it reads features.web_chat; the places themselves reach the browser only through the member-authenticated chat routes, whatever
+  // this switch says (the switch is for the card, not for the data's visibility). An unknown or non-`true` value is off.
+  Object.freeze({
+    name: 'chat_interactive_map',
+    summary: 'The trip chat shows a companion\'s map as an interactive card: a live map and one place\'s details at a time (off: the picture alone, as before)',
+    surfaces: Object.freeze(['site']),
+    memberVisible: true,
+  }),
 ]);
 
 // Fail loud at load: a malformed registry is a code bug, not a runtime state.

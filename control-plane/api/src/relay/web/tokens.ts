@@ -16,6 +16,7 @@
  *
  * Pure; never throws.
  */
+import { trimTrailingBlanks } from "../line-patterns.js";
 import { hashFor, placeSearchUrl, scanTokens, type ChatBlock } from "../../../../../shared/chat-blocks.js";
 
 export type TokenLanguage = "en" | "he";
@@ -96,36 +97,49 @@ export function rewriteChatTokens(raw: string, options: { siteUrl: string | null
   try { tokens = scanTokens(markdown); } catch { return { text: raw, linked: 0, stripped: 0 }; }
   if (!tokens.length) return { text: raw, linked: 0, stripped: 0 };
 
-  let out = "";
+  // The text so far, as pieces: the trailing blanks come off the last piece(s) once per stripped token, and a piece is not joined to
+  // the rest to do it. Taking them off the whole string with a pattern, `/[ \t]+$/`, was tried from every blank of a long run
+  // each time (a 4 000-character message took over a second, #893), and reading its last character flattened the string each time.
+  const parts: string[] = [];
+  const push = (piece: string) => { if (piece) parts.push(piece); };
+  const trimEnd = () => {
+    while (parts.length) {
+      const piece = parts[parts.length - 1]!;
+      const trimmed = trimTrailingBlanks(piece);
+      if (trimmed === piece) return;
+      if (trimmed) { parts[parts.length - 1] = trimmed; return; }
+      parts.pop();
+    }
+  };
   let last = 0;
   let linked = 0;
   let stripped = 0;
   for (const token of tokens) {
-    out += markdown.slice(last, token.start);
+    push(markdown.slice(last, token.start));
     last = token.end;
     // A place the trip does not store has no address in the site: its channel gets a map search link instead (no site needed).
     const search = token.repeat ? null : placeSearchUrl(token.block);
     if (search) {
-      out += `[${labelFor(token.block, language)}](${search})`;
+      push(`[${labelFor(token.block, language)}](${search})`);
       linked += 1;
       continue;
     }
     const hash = base && !token.repeat ? hashFor(token.block) : null;
     if (hash && base) {
-      out += `[${labelFor(token.block, language)}](${base}${hash})`;
+      push(`[${labelFor(token.block, language)}](${base}${hash})`);
       linked += 1;
       continue;
     }
     // A repeat or an unusable site: the token goes, and so does the space it leaves.
     if (!base && !(token.block.type === "action" && token.block.target.type === "place")) stripped += 1;
-    out = out.replace(/[ \t]+$/, "");
-    const spaceAfter = /^[ \t]*/.exec(markdown.slice(last))?.[0].length ?? 0;
-    last += spaceAfter;
-    const prev = out[out.length - 1];
+    trimEnd();
+    while (markdown[last] === " " || markdown[last] === "\t") last += 1;
+    const before = parts[parts.length - 1];
+    const prev = before === undefined ? undefined : before[before.length - 1];
     const next = markdown[last];
     const edge = prev === undefined || prev === "\n" || next === undefined || next === "\n" || /[.,;:!?)\]]/.test(next);
-    if (!edge) out += " ";
+    if (!edge) push(" ");
   }
-  out += markdown.slice(last);
-  return { text: out.replace(/\n{3,}/g, "\n\n").trim(), linked, stripped };
+  push(markdown.slice(last));
+  return { text: parts.join("").replace(/\n{3,}/g, "\n\n").trim(), linked, stripped };
 }

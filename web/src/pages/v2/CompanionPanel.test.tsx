@@ -20,7 +20,7 @@ const live = {
   permissions: { role: "owner", dashboard: true, runtime: true, invite: true, requestProvisioning: true },
   ui: { dashboardV2: true },
 };
-type Companion = { name: string | null; names: string[]; level: 1 | 2 | 3 | "mixed" | null; effectiveLevel: 1 | 2 | 3 | "mixed" | null; groups: number; platforms: { telegram: number; whatsapp: number }; renamePolicy: "organizers" | "everyone" };
+type Companion = { name: string | null; names: string[]; level: 1 | 2 | 3 | "mixed" | null; effectiveLevel: 1 | 2 | 3 | "mixed" | null; groups: number; platforms: { telegram: number; whatsapp: number }; renamePolicy: "organizers" | "everyone"; status?: unknown };
 const lumi: Companion = { name: "Lumi", names: ["Lumi", "לומי"], level: 3, effectiveLevel: 3, groups: 1, platforms: { telegram: 1, whatsapp: 0 }, renamePolicy: "organizers" };
 
 type Handler = (path: string, init?: RequestInit) => Response | undefined;
@@ -392,5 +392,84 @@ describe("the Companion panel", () => {
       const { dialog } = await openPanel();
       expect(await within(dialog).findByRole("checkbox", { name: "Only organizers can rename the companion" })).toBeInTheDocument();
     });
+  });
+});
+
+// Is the companion working? (x-dashboard-people-and-status P1.) The status comes from the control plane's own records, as of a time; the
+// server's sentences are shown as they come (they are literals there), and the pill's WORD carries the state, never its tint alone.
+describe("the Companion status", () => {
+  type Mark = "ok" | "warn" | "unknown";
+  const rows = (marks: Mark[], todo: string | null = null) => [
+    { key: "awake", title: "Awake", mark: marks[0], line: "Awake and ready", todo: null },
+    { key: "chats", title: "In your chats", mark: marks[1], line: "Telegram linked", todo: null },
+    { key: "trip", title: "Connected to the trip", mark: marks[2], line: todo ? "Can't read the trip site" : "Can read the trip", todo },
+  ];
+  const withStatus = (state: string, line: string, marks: Mark[] = ["ok", "ok", "ok"], todo: string | null = null): Companion =>
+    ({ ...lumi, status: { state, line, asOf: "2026-12-04T10:51:00.000Z", rows: rows(marks, todo) } });
+
+  it("an unknown status leaves the tile on its name and group line, with no pill", async () => {
+    mount({ companion: withStatus("unknown", "Status unavailable") });
+    const tile = await screen.findByRole("button", { name: /^Companion/ });
+    expect(tile).not.toHaveTextContent("Status unavailable");
+    expect(tile.querySelector(".state-pill")?.textContent).not.toBe("Unknown");
+  });
+
+  it.each([
+    ["online", "Online · answered 12 min ago", "Online"],
+    ["resting", "Resting · wakes when someone writes", "Resting"],
+    ["starting", "Starting up", "Starting"],
+    ["chat", "Waiting for the chat app", "Needs a chat"],
+    ["trip", "Can't read the trip site", "Can't read trip"],
+    ["offline", "Not answering · we're looking into it", "Not answering"],
+  ])("the tile for %s says its sentence and carries a pill with a word", async (state, line, word) => {
+    mount({ companion: withStatus(state, line) });
+    const tile = await screen.findByRole("button", { name: /^Companion/ });
+    expect(tile).toHaveTextContent(line);
+    expect(tile.querySelector(".state-pill")?.textContent).toBe(word);
+  });
+
+  it("resting is not an alert: its tile is not in the attention state; an offline one is", async () => {
+    mount({ companion: withStatus("resting", "Resting · wakes when someone writes") });
+    expect((await screen.findByRole("button", { name: /^Companion/ })).className).not.toContain("attention");
+  });
+
+  it("an offline companion's tile is in the attention state", async () => {
+    mount({ companion: withStatus("offline", "Not answering · we're looking into it") });
+    expect((await screen.findByRole("button", { name: /^Companion/ })).className).toContain("attention");
+  });
+
+  it("the panel shows the three rows, each with a word for its mark, and what to do when one is wrong", async () => {
+    mount({ companion: withStatus("trip", "Can't read the trip site", ["ok", "ok", "warn"], "This usually clears up on its own. If it is still like this in an hour, let us know.") });
+    const { dialog } = await openPanel();
+    const items = within(within(dialog).getByRole("list")).getAllByRole("listitem");
+    expect(items).toHaveLength(3);
+    expect(items[0]).toHaveTextContent("Awake: OK");
+    expect(items[1]).toHaveTextContent("In your chats: OK");
+    expect(items[2]).toHaveTextContent("Connected to the trip: Needs attention");
+    expect(items[2]).toHaveTextContent("This usually clears up on its own.");
+    expect(items[0]!.querySelector("svg")).not.toBeNull();
+    expect(within(dialog).getByText(/^As of \d{1,2}:\d{2}/)).toHaveTextContent("not live");
+  });
+
+  it("a dash row reads Unknown, and a missing asOf says it was not checked recently", async () => {
+    mount({ companion: { ...lumi, status: { state: "unknown", line: "Status unavailable", asOf: null, rows: rows(["unknown", "ok", "unknown"]) } } });
+    const { dialog } = await openPanel();
+    expect(within(dialog).getAllByRole("listitem")[0]).toHaveTextContent("Awake: Unknown");
+    expect(within(dialog).getByText("Not checked recently.")).toBeInTheDocument();
+  });
+
+  it("a control plane that answers without a status keeps the tile's old line and the panel has no status block", async () => {
+    mount();
+    expect(await screen.findByRole("button", { name: /^Companion.*Lumi · Joins in/ })).toBeInTheDocument();
+    const { dialog } = await openPanel();
+    expect(within(dialog).queryByRole("list")).toBeNull();
+  });
+
+  it("a save replaces what the panel holds with the answer, status included", async () => {
+    const handler: Handler = (path, init) => (path.endsWith("/companion") && init?.method === "PUT" ? json(withStatus("online", "Online · answered 3 min ago")) : undefined);
+    mount({ companion: withStatus("online", "Online · answered 12 min ago"), handler });
+    const { dialog } = await openPanel();
+    fireEvent.click(await within(dialog).findByRole("checkbox", { name: "Only organizers can rename Lumi" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Companion/ })).toHaveTextContent("answered 3 min ago"));
   });
 });

@@ -37,6 +37,7 @@ import { HeldPhotos, type HeldPhoto } from "./held-photos.js";
 import { photoLanguage, photoText, savingText, type PhotoLanguage } from "./photo-copy.js";
 import { PhotoBursts, type Burst, type TripPerson } from "./photo-burst.js";
 import { isNo, isYes, parseSaveRequest, plainRequestText } from "./photo-requests.js";
+import { SavedPhotoIds } from "./saved-photo-ids.js";
 import { recordPhotoOutcome, type PhotoOutcome, type PhotoOutcomeEntry } from "./photo-save-log.js";
 import { PhotoSaver, siteMessageKey, type SaveJob } from "./photo-saver.js";
 import type { MomentMode, SiteParticipant, TripPhotoGateway } from "./trip-photo-gateway.js";
@@ -161,7 +162,11 @@ export interface SaveTap {
 const WHATSAPP_ALIAS_PREFIX = "wa_";
 
 /**
- * Trip photos and moments are Telegram's (the photos spec puts WhatsApp out of scope). Read the turn's OWN platform field, never
+ * The relay's own moment machinery - the burst of group photos, the moment turn, the Save button - is Telegram's (WhatsApp's photos are
+ * saved to the album by the paths below, and go no further). A moment someone ASKS the companion for is not this relay's: it is the
+ * companion's `add_moment`, channel-neutral (Telegram, WhatsApp, web chat), and the relay answers none of it (photo-requests.ts reads only requests to save photos); its author is
+ * the sender's username, from the line the gate puts on the turn (companion-gate.ts, `senderUsernameLine`).
+ * Read the turn's OWN platform field, never
  * `event.source.platform`: that one is stamped "telegram" on WhatsApp events (spec 625, AC-0). Anything that is not exactly
  * "telegram" - an unknown value included - is refused, and so is a turn whose chat or sender id is a WhatsApp alias.
  */
@@ -228,6 +233,8 @@ function draftBlock(draft: { text: string; photoIds: string[] }, minutesAgo: num
 export class TripMoments implements MomentsPort {
   readonly held: HeldPhotos;
   readonly saver: PhotoSaver;
+  /** The album id the site gave each saved photo, by chat and message: what a reply to that photo is told (see `savedPhotoId`). */
+  private readonly savedIds: SavedPhotoIds;
   readonly bursts: PhotoBursts;
   private readonly now: () => number;
   private readonly cache = new Map<string, { at: number; ttl: number; value: MomentsConfig | null; failed: boolean }>();
@@ -243,6 +250,7 @@ export class TripMoments implements MomentsPort {
   constructor(private readonly deps: TripMomentsDeps) {
     this.now = deps.now ?? Date.now;
     this.held = new HeldPhotos(this.now);
+    this.savedIds = new SavedPhotoIds(this.now);
     this.saver = new PhotoSaver({
       gateway: deps.gateway,
       fetchAttachment: deps.fetchAttachment,
@@ -268,7 +276,7 @@ export class TripMoments implements MomentsPort {
       now: this.now,
       ...(deps.autoRunSaver === false ? { autoRun: false } : {}),
       onOutcome: (job, outcome) => this.recordOutcome(job, outcome),
-      onSaved: (job, outcome) => this.photoSaved(job, outcome.photoId),
+      onSaved: (job, outcome) => this.photoSaved(job, outcome.photoId, outcome.guest),
     });
     this.bursts = new PhotoBursts({
       groupContext: deps.groupContext,
@@ -373,7 +381,8 @@ export class TripMoments implements MomentsPort {
   // ── The gate's questions ─────────────────────────────────────────────────────
 
   async unaddressed(turn: InboundTurn, route: RoutedCompanionRoute): Promise<{ reply?: string }> {
-    // Telegram only (#670). Refused exactly as an absent port is: no hold, no fetch, no save, no notice.
+    // Telegram, and WhatsApp groups when WhatsApp senders can be resolved (isWhatsAppGroupTurn, 2026-12-02); a web room and anything else is
+    // refused exactly as an absent port is: no hold, no fetch, no save, no notice.
     if (!isTelegramTurn(turn) && !(this.deps.resolveWhatsAppPerson && isWhatsAppGroupTurn(turn))) return {};
     if (turn.chatType === "dm") return {};
     const cfg = await this.config(route.tripId);
@@ -432,7 +441,7 @@ export class TripMoments implements MomentsPort {
 
     // A group. An addressed photo is a photo posted in the group like any other: kept, and saved when automatic saving is on.
     if (isSavablePhoto(turn.attachment)) this.notePhoto(turn, route, cfg, "auto");
-    // The companion never receives a group's photos (the relay saves them itself), so it is told what became of them: otherwise "were
+    // The companion is not given a group's photos (the relay saves them itself; only a photo a member replies to comes with that reply), so it is told what became of them: otherwise "were
     // the photos uploaded?" is answered "I did not get them" (owner's report, 2026-12-03).
     const note = this.photoNote([turn.chatId], cfg.autosave);
     if (!how.explicit) return note ? { context: note } : null;
@@ -526,7 +535,7 @@ export class TripMoments implements MomentsPort {
 
   /**
    * What became of the photos posted in these group chats in the last half hour, as one block for the companion, or null when there were
-   * none. The relay saves a group's photos itself and never forwards them, so without this the companion answers "were they uploaded?"
+   * none. The relay saves a group's photos itself and does not forward them (bar one a member replies to), so without this the companion answers "were they uploaded?"
    * with "I did not receive them". Counts only: no name, number or file.
    */
   private photoNote(chats: string[], autosave: boolean): string | null {
@@ -545,7 +554,7 @@ export class TripMoments implements MomentsPort {
     if (saved) parts.push(`${saved} saved to the trip album`);
     if (saving) parts.push(`${saving} being saved right now`);
     if (waiting) parts.push(autosave ? `${waiting} that could not be saved` : `${waiting} not saved yet (automatic saving is off; a person can say "save the last photos")`);
-    return `[from the relay, not from a person: photos posted in the group in the last half hour: ${parts.join(", ")}. The relay saves a group's photos to the trip album itself and does not pass them to you, so you never see them; if asked whether the photos were uploaded or saved, answer from this line, and do not say you did not receive them.]`;
+    return `[from the relay, not from a person: photos posted in the group in the last half hour: ${parts.join(", ")}. The relay saves a group's photos to the trip album itself and does not pass them to you, so you do not see them unless a member replies to one (that reply carries the photo, and its album id when the relay holds one); if asked whether the photos were uploaded or saved, answer from this line, and do not say you did not receive them.]`;
   }
 
   /** The same, for a private chat with the companion: the trip's WhatsApp groups. */
@@ -657,11 +666,16 @@ export class TripMoments implements MomentsPort {
     });
   }
 
-  private async photoSaved(job: SaveJob, photoId: string): Promise<void> {
+  private async photoSaved(job: SaveJob, photoId: string, guest = false): Promise<void> {
     this.held.markSaved(job.chatId, job.messageId, photoId);
+    // A Telegram sender the site could not name: remembered (in memory, the media's hour) so a later "this is who I am" can credit it.
+    if (guest && job.platform !== "whatsapp" && job.sender && /^[0-9]{1,20}$/.test(job.sender)) this.savedIds.noteGuest(job.tripId, job.sender, photoId);
+    // Saved, or already there (a duplicate answer carries the existing id): either way this message's photo has that id in the album.
+    this.rememberSavedPhoto(job.chatId, job.messageId, job.tripId, photoId);
     const cfg = await this.config(job.tripId);
     // A burst is for a moment, and a moment needs its own switch.
-    // Moments (drafted from a burst of photos) are Telegram's: a WhatsApp photo is saved to the album and goes no further.
+    // The BURST (and so the moment turn) is Telegram's: a WhatsApp photo is saved to the album and starts none. A moment a person asks the
+    // companion for, on WhatsApp or anywhere, is its own `add_moment` and never passes here.
     if (job.platform === "whatsapp") return;
     if (!cfg?.moments || !job.profile || !job.group) return;
     this.bursts.add(job.chatId, job.tripId, job.profile, { photoId, senderId: job.sender, sentAtMs: job.sentAtMs });
@@ -798,9 +812,39 @@ export class TripMoments implements MomentsPort {
     return { text: photoText("tapSaved", language) };
   }
 
+  /** Remembers the album id the site gave this message's photo. Nothing is logged: an id is a reference to a family photo. */
+  rememberSavedPhoto(chatId: string, messageId: string, tripId: string, photoId: string): void {
+    this.savedIds.note(chatId, messageId, tripId, photoId);
+  }
+
+  /**
+   * The album id of the photo a member replied to, or null when the relay holds none for THIS chat and THIS trip (not saved yet, the
+   * save failed, the media's hour has passed, or the relay restarted). The gate's question when a reply to a photo is forwarded.
+   */
+  savedPhotoId(chatId: string, tripId: string, messageId: string): string | null {
+    return this.savedIds.find(chatId, messageId, tripId);
+  }
+
+  /** The guest photos a Telegram sender sent that the relay still remembers (x-telegram-identity-link: re-credit on a claim). */
+  guestPhotosOf(tripId: string, senderId: string): string[] {
+    return this.savedIds.guestPhotosOf(tripId, senderId);
+  }
+
+  /** Drops the cached site settings of a trip, so the next photo reads who the site now knows (a claim just changed that). */
+  dropTripConfig(tripId: string): void {
+    this.cache.delete(tripId);
+    this.refreshing.delete(tripId);
+  }
+
+  /** Whether this message's photo is waiting for, or in the middle of, its save (the gate's "no id yet, but it is on its way"). */
+  photoBeingSaved(chatId: string, messageId: string, tripId?: string): boolean {
+    return this.saver.has(chatId, messageId, tripId);
+  }
+
   /** The group moved to another trip: what was held for the old one is not the new one's. */
   clearChat(chatId: string): void {
     this.held.clearChat(chatId);
+    this.savedIds.clearChat(chatId);
     this.saver.clearChat(chatId);
     this.bursts.clearChat(chatId);
     this.dmQuestions.delete(chatId);

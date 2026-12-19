@@ -170,6 +170,12 @@ export interface TelegramClient {
   }): Promise<SendResult>;
   sendChatAction(params: { chatId: string; action?: string }): Promise<void>;
   /**
+   * The same call, but says whether Telegram took it, and never throws. The relay's own "typing..." keep-alive (interim.ts) needs to
+   * count failures to stop after a few; `sendChatAction` discards the answer. Optional like `deleteMessage`, so a fake that predates it
+   * is still a TelegramClient (the keep-alive then calls `sendChatAction` and counts only a throw).
+   */
+  sendChatActionChecked?(params: { chatId: string; action?: string }): Promise<boolean>;
+  /**
    * Pins a message. Needs the `can_pin_messages` admin right.
    *
    * Returns whether it worked, and never throws: an unpinned introduction is a
@@ -186,11 +192,25 @@ export interface TelegramClient {
   /** Unpins ONE message by id. Needs the pin right; returns whether it worked, never throws. */
   unpinChatMessage?(params: { chatId: string; messageId: string }): Promise<boolean>;
   /**
+   * Deletes ONE message by id: the relay's "one moment, checking" line once the turn it was for has ended (interim.ts). Returns
+   * whether it worked and never throws: a line that stays is a cosmetic loss, never a failed turn. Optional like `unpinChatMessage`,
+   * so a test fake that predates it is still a TelegramClient.
+   */
+  deleteMessage?(params: { chatId: string; messageId: string }): Promise<boolean>;
+  /**
    * The group's own invite link, or null when the bot cannot read one (it needs
    * `can_invite_users`, and the chat must not be a private one).
    */
   exportChatInviteLink?(chatId: string): Promise<string | null>;
   answerCallbackQuery(params: { callbackQueryId: string; text?: string }): Promise<void>;
+  /**
+   * Whether `userId` is in `chatId` right now, as Telegram says it (`getChatMember`): `in` for creator, administrator, member and a
+   * restricted member who is still in; `out` for left, kicked and a restricted member who is not; `unknown` for EVERYTHING else (an
+   * error, a timeout, a status this code does not know, a chat the bot cannot see). Never throws. The identity link
+   * (x-telegram-identity-link) writes nothing on `unknown`: only `in` lets a claim through, and only `out` says the person left.
+   * Optional so a client that predates it is still a TelegramClient (the identity link then does nothing).
+   */
+  getChatMemberState?(chatId: string, userId: string): Promise<"in" | "out" | "unknown">;
   getChatInfo(chatId: string): Promise<ChatInfo | null>;
   /**
    * The bot's own identity. Asked rather than configured: the group relevance
@@ -415,6 +435,11 @@ export class HttpTelegramClient implements TelegramClient {
     await this.post("sendChatAction", { chat_id: params.chatId, action: params.action ?? "typing" });
   }
 
+  async sendChatActionChecked(params: { chatId: string; action?: string }): Promise<boolean> {
+    const res = await this.post("sendChatAction", { chat_id: params.chatId, action: params.action ?? "typing" });
+    return res.ok;
+  }
+
   async pinChatMessage(params: { chatId: string; messageId: string }): Promise<boolean> {
     // `disable_notification` on purpose: the introduction has already been sent
     // to this chat as a message, and pinning it should not buzz everyone twice.
@@ -438,6 +463,16 @@ export class HttpTelegramClient implements TelegramClient {
       message_id: Number(params.messageId),
     });
     if (!res.ok) this.log(structuredLog("info", "telegram_api.unpin_unavailable", {}));
+    return res.ok;
+  }
+
+  async deleteMessage(params: { chatId: string; messageId: string }): Promise<boolean> {
+    const res = await this.post("deleteMessage", {
+      chat_id: params.chatId,
+      message_id: Number(params.messageId),
+    });
+    // Fixed words only: the method and the outcome, never the chat or the message.
+    if (!res.ok) this.log(structuredLog("info", "telegram_api.delete_unavailable", {}));
     return res.ok;
   }
 
@@ -478,6 +513,23 @@ export class HttpTelegramClient implements TelegramClient {
       text: params.text,
       show_alert: false,
     });
+  }
+
+  async getChatMemberState(chatId: string, userId: string): Promise<"in" | "out" | "unknown"> {
+    if (!/^-[0-9]{1,20}$/.test(chatId) || !/^[0-9]{1,20}$/.test(userId)) return "unknown";
+    try {
+      const res = await this.post("getChatMember", { chat_id: chatId, user_id: Number(userId) });
+      if (!res.ok) return "unknown";
+      const member = res.result as { status?: unknown; is_member?: unknown } | null;
+      const status = typeof member?.status === "string" ? member.status : "";
+      if (status === "creator" || status === "administrator" || status === "member") return "in";
+      if (status === "left" || status === "kicked") return "out";
+      // A restricted member is in the group only while `is_member` says so; without that field it is not known.
+      if (status === "restricted" && typeof member?.is_member === "boolean") return member.is_member ? "in" : "out";
+      return "unknown";
+    } catch {
+      return "unknown";
+    }
   }
 
   async getChatInfo(chatId: string): Promise<ChatInfo | null> {

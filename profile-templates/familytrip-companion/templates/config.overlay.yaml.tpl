@@ -15,30 +15,32 @@
 # reach tools it could not see is what a free overloaded model does under
 # pressure; the model chain is the reason it was under pressure.
 #
-# `gpt-6.1-terra` is the primary since 2026-11-21 (owner's choice; before it,
-# `gpt-5.6-terra`). It is verified against this deployment's own Codex login (a
+# `gpt-6.2-astra` is the primary since 2026-12-10 (owner: "Astra plain"; before it
+# `gpt-6.1-terra` since 2026-11-21, and `gpt-5.6-terra` before that). It is verified against this deployment's own Codex login (a
 # one-word prompt, exit 0). Anthropic is NOT in the chain: the credential lists
 # in `hermes auth list` and still does not resolve in the agent runtime — on the
 # VM root profile as well as in a companion — so an entry for it buys a failed
 # round trip per turn and nothing else. The `claude` CLI is this host's working
 # Claude path, and that is the interview's runner, not a Hermes provider.
 #
-# The free tiers stay as LAST resorts rather than second choices: a slow answer
-# from a real model beats a fast one from an overloaded free endpoint.
+# Fallbacks (owner, 2026-12-10, in his order): Claude Haiku on the Anthropic provider, then
+# the same Haiku through OpenRouter, then minimax-m3 last. The Codex login is ONE pool for every
+# companion and its usage limit (HTTP 429, a cooldown of about two hours) is the account's, so a
+# second Codex model cannot rescue a turn that hit it, which is why terra left the chain. The
+# Anthropic entry fails fast with a billing refusal while its credit is empty and then the next
+# entry answers; the OpenRouter slug is `anthropic/claude-haiku-5.5` (a dot, as the catalogue
+# spells it). The `:free` slugs answer 404 and ollama-cloud has no credit, so they are gone.
+# Rule for the list: always the latest version of a model family.
 model:
-  default: gpt-6.1-terra
+  default: gpt-6.2-astra
   provider: openai-codex
 fallback_providers:
-  - provider: ollama-cloud
-    model: gpt-oss:120b
+  - provider: anthropic
+    model: claude-haiku-5-5
   - provider: openrouter
-    model: minimax/minimax-m3:free
+    model: anthropic/claude-haiku-5.5
   - provider: openrouter
-    model: nvidia/nemotron-3-super-120b-a12b:free
-  - provider: openrouter
-    model: nvidia/nemotron-3-ultra-550b-a55b:free
-  - provider: openrouter
-    model: dots-studio/dots-3-note-preview:free
+    model: minimax/minimax-m3
 # Final answers only. Hermes's Telegram default sends every interim assistant
 # line as its own message, so on 2026-10-29 a staging organizer asking a new
 # companion to plan the trip got "I'll start by reading the trip…", "I need to
@@ -52,6 +54,15 @@ display:
   show_cost: true
   interim_assistant_messages: false
   suppress_warning_notifications: true
+  # Hermes's own failure explainers ("No reply: every provider in the fallback chain kept
+  # failing over...") and file-write footers must not reach a family chat (owner, 2026-12-10).
+  turn_completion_explainer: false
+  file_mutation_verifier: false
+# A scheduled message reaches the family exactly as written. Hermes's default wraps each cron
+# delivery in a "Cronjob Response ... To stop or manage this job" frame; a traveller never sees the
+# scheduler (owner, 2026-12-11, after the live check of a scheduled group message).
+cron:
+  wrap_response: false
 # SOUL.md is ~52K characters. Unpinned, Hermes caps a context file at 6% of the
 # model's window, which is 48K on a 200K-window model (Claude Haiku, which an
 # organizer can pick with /model). Over the cap it keeps the head and tail and
@@ -62,7 +73,7 @@ context_file_max_chars: 120000
 # Same account, same reason as the chain above: a delegation configured onto a
 # provider with no working credential fails at the moment it is needed.
 delegation:
-  model: gpt-6.1-terra
+  model: gpt-6.2-astra
   provider: openai-codex
 mcp_servers:
   $SITE_CONNECTION_NAME:
@@ -80,6 +91,19 @@ mcp_servers:
       Authorization: "Bearer $${COMPANION_CONTROL_TOKEN}"
 agent:
   max_turns: 30
+  # Hermes's periodic "still working" heartbeat OFF (0 = off). Every `gateway_notify_interval`
+  # seconds (default 180) a running turn posts "⏳ Working — 3 min — web_search"
+  # (gateway/run_turn.py `_run_agent_notify_long_running`, text from the locale key
+  # gateway.progress.working_heartbeat). It names a TOOL and is sent through the relay's `send`
+  # like an answer, so a slow turn would have shown it to the family AS the reply and closed the
+  # turn on it. The family's own "one moment, checking" is the relay's (relay/interim.ts, after
+  # 12 s) and does not depend on this. `display.long_running_notifications: false` switches the
+  # same heartbeat off and Hermes reads it, but it is not in Hermes's config defaults, so the
+  # overlay guard (hermes-mirror.test.ts AC-5, #493) refuses it; this key is, and the gateway
+  # bridges it to HERMES_AGENT_NOTIFY_INTERVAL (gateway/run.py `_AGENT_ENV_BRIDGE`).
+  # Fail-safe for profiles rendered before it (merge_overlay never fills a block a profile already
+  # has): the "⏳ working —" stem in control-plane/api/src/relay/internal-leak.ts.
+  gateway_notify_interval: 0
   # No shell, ever. A trip companion answers about a trip; it has never had a
   # reason to run a command, and on 2026-09-12 the reason it tried was that its
   # trip-mcp tools had not connected — so it improvised

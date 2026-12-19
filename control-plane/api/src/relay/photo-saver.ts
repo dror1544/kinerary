@@ -105,6 +105,8 @@ export class PhotoSaver {
   private readonly now: () => number;
   private readonly queueMax: number;
   private running = false;
+  /** The job being attempted this moment: out of the queue, not yet saved, retried or let go. */
+  private inFlight: QueuedJob | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly deps: PhotoSaverDeps) {
@@ -128,8 +130,11 @@ export class PhotoSaver {
   }
 
   /** Whether this message is already waiting to be saved (a request for a photo that is still in the queue adds nothing). */
-  has(chatId: string, messageId: string): boolean {
-    return this.queue.some((job) => job.chatId === chatId && job.messageId === messageId);
+  has(chatId: string, messageId: string, tripId?: string): boolean {
+    const match = (job: { chatId: string; messageId: string; tripId?: string }) =>
+      job.chatId === chatId && job.messageId === messageId && (tripId === undefined || job.tripId === tripId);
+    if (this.inFlight && match(this.inFlight)) return true;
+    return this.queue.some(match);
   }
 
   /** Queue one photo. False (and a logged loss) when the queue is full: the oldest wait is never extended past the cap. */
@@ -164,7 +169,12 @@ export class PhotoSaver {
         const job = this.queue.find((candidate) => candidate.nextAt <= this.now());
         if (!job) return;
         this.queue.splice(this.queue.indexOf(job), 1);
-        await this.attempt(job);
+        this.inFlight = job;
+        try {
+          await this.attempt(job);
+        } finally {
+          this.inFlight = null;
+        }
       }
     } finally {
       this.running = false;

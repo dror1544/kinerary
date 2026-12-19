@@ -46,6 +46,7 @@
  * the `wa_` alias through its own WhatsApp id canonicaliser, which raises and drops the
  * relay socket. The relay alone knows a chat is WhatsApp, from the binding row.
  */
+import { currentSystemSendPolicy, SYSTEM_SEND_NOT_ALLOWED } from "../../system-sends.js";
 import { formatLocationText } from "../location.js";
 import type pg from "pg";
 import { parseInbound } from "../../chat-router.js";
@@ -68,6 +69,7 @@ import { isAddressedToAssistant } from "../addressing.js";
 import { DEFAULT_STRINGS, OutageNoticeLimiter } from "../dispatch.js";
 import { companionGate, type GateDecision, type GateDeps, type GateOutcome, type InboundTurn, type MediaStore, type MomentsPort } from "../companion-gate.js";
 import { GroupContext } from "../group-context.js";
+import type { GroupExchanges } from "../group-exchange.js";
 import type { GroupJudge, JudgeOutcome } from "../group-judge.js";
 import { resolveInbound } from "../normalize.js";
 import { asksToStartFresh } from "../start-fresh.js";
@@ -89,6 +91,8 @@ import {
 import { sendFixedText } from "./outbound.js";
 import { rewriteMentions, whatsappChatTitle, whatsappFilename, whatsappSenderName } from "./text.js";
 import { BridgeStateTracker, WhatsAppMessageLedger } from "./state.js";
+import type { WhatsAppIdentityPrompt } from "./identity-prompt.js";
+import { IDENTITY_LINK_SWITCH, type WhatsAppPresence } from "./presence.js";
 
 /**
  * The platform the relay stamps on a WhatsApp turn: the gateway's PRIMARY one (AC-0).
@@ -99,6 +103,8 @@ export const WHATSAPP_WIRE_PLATFORM = "telegram";
 /** What the loop needs of the connector: the same two calls the Telegram poller uses. */
 export interface WhatsAppInboundSink {
   pushInbound(event: WireMessageEvent, turn?: { explicit?: boolean }): boolean;
+  /** The connector's memory of what was asked of the companion in a group and what it answered (group-exchange.ts). A test double leaves it off: nothing is carried. */
+  readonly groupExchanges?: GroupExchanges;
   canReachProfile?(profile: string): boolean;
 }
 
@@ -149,6 +155,12 @@ export interface WhatsAppLoopDeps {
   /** The line for a trip whose companion has not been announced as up: Telegram's own (DEFAULT_STRINGS) unless given. */
   companionPendingText?: string;
   unboundPrivateMessage?: UnboundPrivateMessageHook;
+  /**
+   * A group sender is recognised as a traveller (docs/specs/sprint-9/x-whatsapp-identity-link.md): who was SEEN in a bound group
+   * (`presence`, switch `whatsapp_identity_link`) and, behind its own second switch, the bot's one friendly question
+   * (`prompt`, `whatsapp_identity_prompt`). Absent, or both switches off for a trip: this loop does exactly what it did before.
+   */
+  identity?: { presence: WhatsAppPresence; prompt?: WhatsAppIdentityPrompt };
 }
 
 export interface WhatsAppLoopOptions {
@@ -415,7 +427,7 @@ class WhatsAppEventHandler {
           this.log(structuredLog("info", "whatsapp.group_title_changed", { bound: changed }));
           return;
         }
-        case "participant_left": return this.left(event);
+        case "participant_left": return await this.left(event);
       }
     } catch (error) {
       this.log(structuredLog("error", "whatsapp.event_failed", {
@@ -430,12 +442,30 @@ class WhatsAppEventHandler {
    * the binding ("Leaving the group is a later slice", Non-goals), so nothing is closed:
    * the state is logged for the operator. Anyone else is S3c's (AC-30).
    */
-  private left(event: BridgeParticipantLeft): void {
+  private left(event: BridgeParticipantLeft): Promise<void> {
     const self = this.ownIds.has(event.participantId);
     this.log(structuredLog(self ? "warn" : "info", "whatsapp.participant_left", {
       self,
       ...(self ? { effect: "binding left open; remove it on the trip's WhatsApp page" } : {}),
     }));
+    return self ? Promise.resolve() : this.noteLeft(event);
+  }
+
+  /**
+   * Someone else left a bound group: a sender who has a presence row is marked `left` (never deleted; a link they hold stays, AC-14).
+   * Only for a trip whose `whatsapp_identity_link` switch is on, and never throws or waits on anything but its own two reads.
+   */
+  private async noteLeft(event: BridgeParticipantLeft): Promise<void> {
+    const identity = this.deps.identity;
+    if (!identity || !isAcceptedWhatsAppGroupId(event.chatId) || !PERSON_REAL_ID.test(event.participantId)) return;
+    const { db, senderKey } = this.deps;
+    const alias = whatsappChatAlias(senderKey, event.chatId, "group");
+    const bound = await db.query<{ trip_id: string }>(
+      "SELECT trip_id FROM control_plane.telegram_chat_bindings WHERE chat_id = $1 AND platform = 'whatsapp' AND closed_at IS NULL LIMIT 1", [alias],
+    );
+    const tripId = bound.rows[0]?.trip_id;
+    if (!tripId || !(await identity.presence.switchOn(tripId, IDENTITY_LINK_SWITCH))) return;
+    identity.presence.noteLeft({ tripId, senderId: whatsappOpaqueId(senderKey, event.participantId) });
   }
 
   // ── added_to_group (AC-28) ──
@@ -547,6 +577,12 @@ class WhatsAppEventHandler {
     }
     if (!text.trim() && !attachment) return this.drop("NO_TEXT");
 
+    // 7b. Who was seen in this group, and the bot's one question (x-whatsapp-identity-link). Only a group's first pass of a message (a
+    // judged message comes through here twice), only with a switch on, and nothing here waits for a database before the turn goes on.
+    if (kind === "group" && pass.defer && this.deps.identity) {
+      if (await this.identityStep(m, alias, route.tripId, senderId, text, attachment)) return;
+    }
+
     // 8. The gate.
     const turn: InboundTurn = {
       ...this.turnOf(m, alias, kind === "group" ? "group" : "dm", senderId, text, quotedText, attachment),
@@ -566,6 +602,31 @@ class WhatsAppEventHandler {
         isReplyToAssistant: turn.isReplyToAssistant,
       }),
     });
+  }
+
+  /**
+   * The identity link's part of one group message. Returns true when the message was the person's ANSWER to the bot's question, so it
+   * ends here and the companion's gate never sees a bare "2". Never throws: a failure is the message handled exactly as without it.
+   */
+  private async identityStep(m: BridgeMessage, alias: string, tripId: string, senderId: string | null, text: string, attachment: AttachmentRef | null): Promise<boolean> {
+    const identity = this.deps.identity!;
+    try {
+      if (!(await identity.presence.switchOn(tripId, IDENTITY_LINK_SWITCH))) return false;
+      if (senderId === null) { identity.presence.noteUnresolved(); return false; }
+      const image = attachment?.kind === "image";
+      const written = identity.presence.note({ tripId, senderId, kind: image ? "photo" : "message", displayName: whatsappSenderName(m.senderName) });
+      if (!identity.prompt) return false;
+      const taken = await identity.prompt.consume({ tripId, alias, address: m.chatId, senderId, messageId: m.messageId, quotedMessageId: m.quotedMessageId, text });
+      if (taken) return true;
+      // The question is asked of a person who WROTE (text), not for a bare photo, and not for something that is itself a reply to the bot.
+      if (!image && text.trim() && !this.repliesToAssistant(m, alias)) {
+        identity.prompt.maybePrompt({ tripId, alias, address: m.chatId, senderId, messageId: m.messageId, displayName: whatsappSenderName(m.senderName), written });
+      }
+      return false;
+    } catch (error) {
+      this.log(structuredLog("warn", "whatsapp.identity_step_failed", { safe_error_code: error instanceof Error ? error.name : "UNKNOWN" }));
+      return false;
+    }
   }
 
   /** A reply to something the assistant itself sent: the number's own id was quoted, or the message is one this relay sent. */
@@ -590,7 +651,9 @@ class WhatsAppEventHandler {
     // Never stored with a code (see `message`); checked again here so no later change can let one through.
     const rememberedCaption = remembered?.caption !== undefined && extractChatBindingCode(remembered.caption) === null ? remembered.caption : undefined;
     // The relay's own record of who sent the photo wins over the quoting client's claim, which a modified client could forge.
-    const repliedToSenderId = remembered?.senderId ?? quotedBy ?? undefined;
+    // When the relay remembers the quoted media, its record decides who sent it, even when that record has no sender: the quoting
+    // client's claim is used only for a message the relay holds nothing of (boundary review of #798, F2 and P2c).
+    const repliedToSenderId = remembered ? remembered.senderId ?? undefined : quotedBy ?? undefined;
     return {
       platform: "whatsapp",
       chatId: alias,
@@ -660,6 +723,8 @@ class WhatsAppEventHandler {
       ...(media ? { mediaStore: media.store, mediaBaseUrl: media.baseUrl, ...(media.log ? { mediaLog: media.log } : {}) } : {}),
       pendingAttachments: this.pendingAttachments,
       groupContext: this.groupContext,
+      // The connector's own store, so the answers it records are the ones this gate reads.
+      ...(this.deps.connector.groupExchanges ? { groupExchanges: this.deps.connector.groupExchanges } : {}),
       ...(this.deps.moments ? { moments: this.deps.moments } : {}),
       ...(groupJudge ? { groupJudge } : {}),
       ...(pass.defer ? { deferJudge: true } : {}),
@@ -798,6 +863,8 @@ class WhatsAppEventHandler {
     const notices = await notifyOwnersOfNewBinding(db, {
       // To the owner's connected private chat, by alias; a failure throws so the notice falls back to Telegram.
       sendWhatsApp: async (chatAlias, text) => {
+        // A notice about a binding made in ANOTHER chat is system-started: when WhatsApp is quiet it is not sent (the throw is what moves it to Telegram or the dashboard).
+        if (!currentSystemSendPolicy().allows("whatsapp")) throw new Error(SYSTEM_SEND_NOT_ALLOWED);
         const address = await whatsappAddressOf(db, chatAlias);
         if (!address || !(await sendFixedText(client, state, ledger, { alias: chatAlias, address }, text))) {
           throw new Error("WHATSAPP_NOTICE_FAILED");
@@ -805,6 +872,7 @@ class WhatsAppEventHandler {
       },
       // To a chat whose binding has just closed: the address is in memory, for this one send. Never logged, never kept.
       sendWhatsAppToAddress: async (target, text) => {
+        if (!currentSystemSendPolicy().allows("whatsapp")) throw new Error(SYSTEM_SEND_NOT_ALLOWED);
         if (!(await sendFixedText(client, state, ledger, { alias: target.chatId, address: target.transportAddress }, text))) {
           throw new Error("WHATSAPP_NOTICE_FAILED");
         }

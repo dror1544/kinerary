@@ -25,7 +25,8 @@
 // Attachments (S7) and the phone's location (S11) are in the section marked S7/S11 at the end of this file and in the routes
 // marked the same way. A file is stored under DATA_DIR/chat-attachments/<id> and is served only through a route that applies the
 // message's audience; it stays as long as its message does (D7: no job removes it by age; only an upload no message ever claimed is
-// swept). A location lives in its own table, `chat_locations`, which no member query selects: the only reader is the relay's
+// swept). A photo that reaches the trip album is NOT copied there: the album gets a second name (a hard link) for this same file
+// (server.js, savePhotosFromWebChat), so deleting either name leaves the other, and a change to the bytes is made in place. A location lives in its own table, `chat_locations`, which no member query selects: the only reader is the relay's
 // `pending`, for the sender's own addressed row, and a sweep removes it 24 hours after it was taken (D9).
 //
 // The author of a message is `req.user.username`. Nothing else in a request body is trusted: not the author, the kind,
@@ -63,13 +64,22 @@ const PENDING_POLL_MS = 2000; // the fallback re-check while a long-poll is held
 // minutes ago would read as the companion ignoring what was said since.
 const PENDING_EXPIRES_MS = 10 * 60_000;
 const TYPING_MAX_SECONDS = 10;
+// The room's status line (the relay's "one moment, checking", control-plane/api/src/relay/interim.ts): a KEY from a closed set, never words, so
+// the site holds nothing the relay or a model wrote and the browser chooses the wording. It expires by itself, the longest being a little
+// over the relay's own two-minute hold on a turn; the relay clears it when the turn settles, and a companion row stored here clears it too.
+const STATUS_KEYS = Object.freeze(['checking']);
+const STATUS_MAX_SECONDS = 180;
 const REQUEST_ID_MAX = 64;
 // relay_state moves the relay may make. Anything else is refused, in particular unanswered -> pending: that row sits below the
 // relay's cursor (it would never be pulled again) and its age would expire it at the next sweep.
 // `unanswered -> answered` is allowed because a SLOW answer is still an answer: the relay marks a turn unanswered after two minutes of silence
 // to free the room, and the companion's reply that arrives later (a long tool run, a cold start) must not leave the organizer's strip saying
 // it never answered.
-const STATE_MOVES = { delivered: ['answered', 'unanswered'], unanswered: ['answered'], pending: ['expired'] };
+// `local -> delivered` (spec D11, AC-54) is the relay saying it FORWARDED a message nobody addressed to the companion (judge YES, quiet named): the row
+// then runs the ordinary ladder, so "the companion is writing", the strip and the reply link work for it as for an explicit turn. It is offered by
+// this route alone (never /ack, never a member route) and only for an unaddressed member row (`UNADDRESSED_MOVES`); every other `local` row stays put.
+const STATE_MOVES = { delivered: ['answered', 'unanswered'], unanswered: ['answered'], pending: ['expired'], local: ['delivered'] };
+const UNADDRESSED_MOVES = new Set(['local>delivered']);
 const RELAY_STATES = ['pending', 'delivered', 'answered', 'unanswered', 'expired', 'local'];
 
 
@@ -97,7 +107,60 @@ const CHAT_MIGRATIONS = Object.freeze([
       received_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS chat_locations_taken_at ON chat_locations (taken_at);`) }),
+  // v4: the room's status line. One key and the moment it stops being true, on the room's single state row. Writing it moves the `chat`
+  // revision (chat_room_state is on the live-update map), which is what makes open browsers refetch and see it; it is written twice a
+  // turn, set and cleared, and never on a tick.
+  Object.freeze({ version: 4, up: (db) => db.exec(`
+    ALTER TABLE chat_room_state ADD COLUMN status TEXT;
+    ALTER TABLE chat_room_state ADD COLUMN status_until TEXT;`) }),
+  // v5 (spec D11): the room's "Bot behavior", one of BOT_BEHAVIORS. NULL, the value of a room nobody has set, reads `default`: every trip
+  // that exists keeps the behaviour it has. No default and no CHECK on purpose: a value written by a later version, then a rollback, must
+  // still be readable here, and it reads `quiet` (resolveBotBehavior).
+  Object.freeze({ version: 5, up: (db) => db.exec('ALTER TABLE chat_room_state ADD COLUMN bot_behavior TEXT') }),
+  // v6 (#879): the places behind a companion's map picture, as JSON on the picture's own row (`cleanMap` is the one writer and the one
+  // reader). NULL on every row from before and on every row that is not a map picture. No default and no CHECK on purpose: what is in
+  // the column is never trusted, `toRow` checks it again on the way out.
+  Object.freeze({ version: 6, up: (db) => db.exec('ALTER TABLE chat_messages ADD COLUMN map TEXT') }),
 ]);
+
+// The places behind a map picture (#879). The relay posts `map: {places}` with the picture; the site checks it HERE, before it is stored,
+// and again in `toRow` before it is served. All or nothing: a value over a cap is refused whole, never cut, and a key outside the contract
+// (the relay may be a newer build than this site) is dropped. What a geocoder or a model wrote is text: no markup rule is needed because
+// the browser draws it as text, but no control character gets in and every length has a cap.
+const MAP_PLACES_MAX = 8;
+const MAP_NAME_MAX = 90;
+const MAP_ADDRESS_MAX = 160;
+const MAP_KIND_MAX = 40;
+const mapText = (v, max) => typeof v === 'string' && v.length > 0 && [...v].length <= max && !/[\p{Cc}<>\u202A-\u202E\u2066-\u2069]/u.test(v);
+function cleanMap(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw) || !Array.isArray(raw.places)) return null;
+  const places = raw.places;
+  if (places.length < 1 || places.length > MAP_PLACES_MAX) return null;
+  const seen = new Set();
+  const out = [];
+  for (const item of places) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) return null;
+    const { n, name, kind, address, lat, lng } = item;
+    if (!Number.isInteger(n) || n < 1 || n > MAP_PLACES_MAX || seen.has(n)) return null;
+    seen.add(n);
+    if (!mapText(name, MAP_NAME_MAX)) return null;
+    if (typeof lat !== 'number' || typeof lng !== 'number' || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+    if (kind !== undefined && !mapText(kind, MAP_KIND_MAX)) return null;
+    if (address !== undefined && !mapText(address, MAP_ADDRESS_MAX)) return null;
+    out.push({ n, name, ...(kind !== undefined ? { kind } : {}), ...(address !== undefined ? { address } : {}), lat, lng });
+  }
+  return { places: out };
+}
+
+// How the companion takes part in the web room (spec D11; the relay's copy is control-plane/api/src/relay/web/behavior.ts, the browser's
+// is trip-web/src/chat-api.ts, and a test pins each). `default`: "Ask companion" on is a turn, off is overheard context. `judge`: off goes
+// to the group judge. `quiet`: off reaches the companion only by its name. Only the three are ever WRITTEN; reading is fail-safe: NULL (never
+// set) is `default`, anything else this code does not know is `quiet`, the most restrictive, never `default` or `judge`.
+const BOT_BEHAVIORS = Object.freeze(['default', 'judge', 'quiet']);
+function resolveBotBehavior(value) {
+  if (value === undefined || value === null) return 'default';
+  return BOT_BEHAVIORS.includes(value) ? value : 'quiet';
+}
 
 function createSchema(db, { migrations = CHAT_MIGRATIONS } = {}) {
   createVersionOne(db);
@@ -177,17 +240,22 @@ function createVersionOne(db) {
 // ── S7/S11: attachments and the phone's location ──────────────────────────────────────────────────────────────────────────────
 const ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024; // AC-25, and the relay's MEDIA_MAX_BYTES
 const ATTACHMENTS_PER_MESSAGE = 10;
+// A picture the companion posts (POST /api/internal/control-plane/chat/images): the relay's map snapshot is a 600x400 PNG, well under this.
+const COMPANION_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 const ATTACHMENT_ID = /^[0-9a-f]{32}$/;
 const UPLOAD_LIMIT = 20; // per member per minute
-const UPLOAD_UNCLAIMED_MAX = 20; // uploads one member holds that no message has claimed yet
+const UPLOAD_UNCLAIMED_MAX = 20; // uploads one member holds that no message has claimed yet (counted whatever their age, until the sweep takes them)
 // Uploads being read at this moment (boundary review of PR #741, L2): a file is buffered in memory up to 25 MB, so what is allowed to
 // be in flight is bounded before a body is read, not only what is allowed per minute.
 const UPLOAD_INFLIGHT_PER_MEMBER = 2;
 const UPLOAD_INFLIGHT_PER_SITE = 8;
 // A message may claim an upload its own author made in this window. An upload nobody claimed is removed after ORPHAN_AGE_MS. That is
 // the ONLY thing the sweep removes (D7, AC-27a): a file a message holds is never touched by age.
-const ATTACHMENT_CLAIM_WINDOW_MS = 30 * 60_000;
-const ATTACHMENT_ORPHAN_AGE_MS = 60 * 60_000;
+// Both are a day, not minutes (2026-12-05): the browser keeps the id of a photo that is up and not yet posted (a phone that was locked or
+// killed mid-send comes back later) and posts it then. Orphan > claim stays true, so an upload that can still be claimed is never swept.
+// What an unclaimed upload costs on disk is bounded by UPLOAD_UNCLAIMED_MAX (counted over ORPHAN_AGE_MS, below), not by these.
+const ATTACHMENT_CLAIM_WINDOW_MS = 24 * 60 * 60_000;
+const ATTACHMENT_ORPHAN_AGE_MS = 25 * 60 * 60_000;
 // D9 / AC-39 / AC-42.
 const LOCATION_KEEP_MS = 24 * 60 * 60_000;
 const LOCATION_FIX_MAX_AGE_MS = 2 * 60_000 + 30_000; // two minutes, and the time a request takes to arrive
@@ -275,7 +343,7 @@ function sweepLocations(db, now = Date.now()) {
   return db.prepare('DELETE FROM chat_locations WHERE taken_at < ? OR received_at < ?').run(cut, cut).changes;
 }
 
-// The only removal by age in the chat: an upload that no message claimed within the hour (its sender never sent the message), and a
+// The only removal by age in the chat: an upload that no message claimed within ATTACHMENT_ORPHAN_AGE_MS (its sender never sent the message), and a
 // stored file with no row (a crash between the write and the insert). A file a message holds is not selected here (D7, AC-27a).
 function sweepUploads(db, dir, now = Date.now()) {
   const cut = new Date(now - ATTACHMENT_ORPHAN_AGE_MS).toISOString();
@@ -345,23 +413,44 @@ class AttachmentRefused extends Error {}
 // Streams a stored file. The path is the directory plus an id that came out of the table and matched ATTACHMENT_ID: no part of a
 // request is ever a path. The type is the one the bytes were sniffed as at upload; `nosniff` and a sandboxing CSP stop a browser from
 // reading it as anything else, and only a raster image is ever shown inline.
-function sendAttachment(res, dir, row) {
-  fs.stat(path.join(dir, row.id), (statError, stats) => {
+//
+// `servedImage(row, read)` is the site's one gate on a photo's position (server/photo-strip.js, wired in server.js). It is asked for every
+// picture, from every road that uses this function, and for nothing else. It answers `null` (send the stored file as it is, streamed),
+// `{ bytes }` (send this copy, which has no position; `read()` gives it the stored bytes) or `{ withheld: true }` (the position cannot be
+// removed, so nothing is sent). A gate that throws sends nothing either.
+function sendAttachment(res, dir, row, servedImage) {
+  const stored = path.join(dir, row.id);
+  fs.stat(stored, (statError, stats) => {
     if (statError || !stats.isFile()) return res.status(404).json({ error: 'not_found' });
     const fallback = String(row.filename || 'file').replace(/[^\x20-\x7e]|["\\;]/g, '_');
     // A name the table holds is encoded before anything is sent: a value that cannot be (a row written some other way) is a plain 'file'.
     let encoded;
     try { encoded = encodeURIComponent(String(row.filename || 'file')); } catch { encoded = 'file'; }
-    res.status(200);
-    res.setHeader('Content-Type', row.mime === 'text/plain' ? 'text/plain; charset=utf-8' : row.mime);
-    res.setHeader('Content-Length', String(stats.size));
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
-    res.setHeader('Content-Disposition', `${INLINE_MIMES.has(row.mime) ? 'inline' : 'attachment'}; filename="${fallback}"; filename*=UTF-8''${encoded}`);
-    const stream = fs.createReadStream(path.join(dir, row.id));
-    stream.on('error', () => res.destroy());
-    stream.pipe(res);
+    const headers = (length) => {
+      res.status(200);
+      res.setHeader('Content-Type', row.mime === 'text/plain' ? 'text/plain; charset=utf-8' : row.mime);
+      res.setHeader('Content-Length', String(length));
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+      res.setHeader('Content-Disposition', `${INLINE_MIMES.has(row.mime) ? 'inline' : 'attachment'}; filename="${fallback}"; filename*=UTF-8''${encoded}`);
+    };
+    const stream = () => {
+      headers(stats.size);
+      const body = fs.createReadStream(stored);
+      body.on('error', () => res.destroy());
+      body.pipe(res);
+    };
+    if (!servedImage || typeof row.mime !== 'string' || !row.mime.startsWith('image/')) return stream();
+    Promise.resolve()
+      .then(() => servedImage(row, () => fs.readFileSync(stored)))
+      .then((verdict) => {
+        if (!verdict) return stream();
+        if (verdict.withheld || !Buffer.isBuffer(verdict.bytes)) return res.status(404).json({ error: 'not_found' });
+        headers(verdict.bytes.length);
+        return res.end(verdict.bytes);
+      })
+      .catch(() => (res.headersSent ? res.destroy() : res.status(404).json({ error: 'not_found' })));
   });
 }
 
@@ -395,7 +484,7 @@ function refusingWithoutBody(internal) {
 
 // deps: db, authRequired, internal (controlPlaneAuth.internal), featureOn, isOrganizer(req) -> boolean (server.js builds it from
 // the logic organizerSession uses).
-function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganizer, attachmentsDir, onMessageFiles }) {
+function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganizer, attachmentsDir, onMessageFiles, servedImage, recordSeen }) {
   if (typeof internal !== 'function') throw new Error('trip-chat: the relay routes need controlPlaneAuth.internal');
   // S7: where uploaded files live. Not optional: without it a member could post a file nothing could store.
   if (typeof attachmentsDir !== 'string' || !path.isAbsolute(attachmentsDir)) throw new Error('trip-chat: attachments need an absolute attachmentsDir');
@@ -442,7 +531,8 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     if (row.blocks && row.author_kind === 'companion') {
       try {
         // Rebuilt, not passed through: only the registry's keys, each block once, at most MAX_BLOCKS (boundary review of S8, L1).
-        const valid = canonicalBlocks(JSON.parse(row.blocks));
+        // `at` (where in the text the token stood) is one of those keys, kept only while it points inside this row's text.
+        const valid = canonicalBlocks(JSON.parse(row.blocks), typeof row.text === 'string' ? row.text.length : 0);
         blocks = valid.length ? valid : null;
       } catch { blocks = null; }
     }
@@ -451,6 +541,11 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
       blocks, addressed: row.addressed, relay_state: row.relay_state, created_at: row.created_at,
     };
     if (organizer) out.audience = row.audience;
+    // #879: the places behind a companion's map picture, checked again here. Only a companion row can carry them, and only a valid
+    // value is ever served: absent otherwise, so a client that does not know the field sees nothing different.
+    if (row.map && row.author_kind === 'companion') {
+      try { const map = cleanMap(JSON.parse(row.map)); if (map) out.map = map; } catch { /* not served */ }
+    }
     out.attachments = attachmentsOf(row.seq); // S7: descriptors only; the bytes are behind GET /attachments/:id
     return out;
   }
@@ -464,6 +559,17 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     WHERE seq > COALESCE((SELECT last_seq FROM chat_read_state WHERE username = @username), 0)
       AND ${VISIBLE} AND NOT (author_kind = 'member' AND author = @username)`);
   const unread = (username, organizer) => unreadStmt.get({ username, organizer }).n;
+
+  // The room's status line, as a member reads it: the key and the whole seconds it has left, or null. A GET never writes, so expiry is
+  // judged here by the clock and the page says how long is left; the browser drops it at that moment without asking again. A key this
+  // code does not know (a row written by a later version, then a rollback) is no status: the allow-list is the only way in.
+  const statusStmt = db.prepare('SELECT status, status_until FROM chat_room_state WHERE id = 1');
+  function roomStatus() {
+    const row = statusStmt.get();
+    if (!row || !STATUS_KEYS.includes(row.status)) return null;
+    const left = Math.ceil((Date.parse(row.status_until) - Date.now()) / 1000);
+    return Number.isFinite(left) && left > 0 ? { key: row.status, seconds_left: Math.min(left, STATUS_MAX_SECONDS) } : null;
+  }
 
   const router = express.Router();
   router.use((req, res, next) => {
@@ -485,6 +591,7 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
       changes: page.map((r) => toRow(r, organizer)), has_more: hasMore,
       cursor: page.length ? page[page.length - 1].change_seq : after,
       unread: unread(req.user.username, organizer),
+      status: roomStatus(),
     });
   });
 
@@ -499,7 +606,7 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     const hasMore = rows.length > limit;
     const page = (hasMore ? rows.slice(0, limit) : rows).reverse(); // oldest first, for drawing
     const cursor = db.prepare(`SELECT COALESCE(MAX(change_seq), 0) AS c FROM chat_messages WHERE ${VISIBLE}`).get({ organizer }).c;
-    res.json({ messages: page.map((r) => toRow(r, organizer)), has_more: hasMore, cursor, unread: unread(req.user.username, organizer) });
+    res.json({ messages: page.map((r) => toRow(r, organizer)), has_more: hasMore, cursor, unread: unread(req.user.username, organizer), status: roomStatus() });
   });
 
   router.post('/messages', (req, res) => {
@@ -576,6 +683,10 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
       } catch (err) { console.error(`trip-chat: message files not passed on (${err && (err.code || err.name) || 'error'})`); }
     }
     wake();
+    // Someone who wrote in the web chat was certainly on the site: their time is recorded (the authenticated request has recorded it
+    // already; this is the chat's own statement of the same fact, so it holds even if the route's guard is ever changed). The same
+    // once-an-hour conditional write, never able to fail the send.
+    if (typeof recordSeen === 'function') recordSeen(username);
     res.status(201).json(toRow(db.prepare('SELECT * FROM chat_messages WHERE seq = ?').get(seq), organizer));
   });
 
@@ -600,8 +711,10 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
   const guardUpload = (req, res, next) => {
     if (!attachmentsReady()) return res.status(503).json({ error: 'attachments_unavailable' });
     const username = req.user.username;
-    const claimAfter = new Date(Date.now() - ATTACHMENT_CLAIM_WINDOW_MS).toISOString();
-    if (db.prepare('SELECT count(*) AS n FROM chat_attachments WHERE owner = ? AND message_seq IS NULL AND created_at >= ?').get(username, claimAfter).n >= UPLOAD_UNCLAIMED_MAX) {
+    // Every unclaimed upload of this member counts, whatever its age: one past ORPHAN_AGE_MS stays on the disk until the next sweep (every
+    // SWEEP_EVERY_MS), and counting only the younger ones would let a member hold twice the cap for that long. So what one member can hold
+    // on the disk is UPLOAD_UNCLAIMED_MAX files, at every moment.
+    if (db.prepare('SELECT count(*) AS n FROM chat_attachments WHERE owner = ? AND message_seq IS NULL').get(username).n >= UPLOAD_UNCLAIMED_MAX) {
       return refuseUpload(res, 429, 'too_many_unsent_files', 60);
     }
     const release = uploadsInFlight.acquire(username);
@@ -644,7 +757,21 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
       FROM chat_attachments a LEFT JOIN chat_messages m ON m.seq = a.message_seq WHERE a.id = ?`).get(id);
     const allowed = row && (row.message_seq === null ? row.owner === req.user.username : (isOrganizer(req) || row.audience === 'all'));
     if (!allowed) return res.status(404).json({ error: 'not_found' });
-    sendAttachment(res, attachmentsDir, row);
+    // The viewer is the signed-in member; the gate keeps another person from a private member's coordinates.
+    sendAttachment(res, attachmentsDir, row, servedImage && ((r, read) => servedImage({ row: r, viewer: req.user.username, read })));
+  });
+
+  // DELETE /attachments/:id   the uploader lets go of an upload no message holds (a photo taken off a pending message): the file and its row.
+  //                     Anything else (a file a message holds, someone else's, a missing id, not an id) is the same 404 as the GET's. Without it
+  //                     a member who removes photos would hold their slots (UPLOAD_UNCLAIMED_MAX) for the day the orphan lives.
+  router.delete('/attachments/:id', (req, res) => {
+    if (!attachmentsReady()) return res.status(503).json({ error: 'attachments_unavailable' });
+    const id = req.params.id;
+    if (!ATTACHMENT_ID.test(id)) return res.status(404).json({ error: 'not_found' });
+    const gone = db.prepare('DELETE FROM chat_attachments WHERE id = ? AND owner = ? AND message_seq IS NULL').run(id, req.user.username).changes;
+    if (gone !== 1) return res.status(404).json({ error: 'not_found' });
+    try { fs.unlinkSync(path.join(attachmentsDir, id)); } catch { /* already gone */ }
+    res.status(204).end();
   });
 
   router.post('/read', (req, res) => {
@@ -660,9 +787,29 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     res.json({ ok: true, unread: unread(username, organizer) });
   });
 
+  // The room's Bot behavior (spec D11). Every signed-in member reads it (GET: that one key and nothing else); only an organizer writes it.
+  // `authRequired` takes a member's session or the agent key and the router's gate above refuses the agent, so the organizer check here is
+  // what makes a write an organizer's: it comes BEFORE the body is looked at, so a member learns nothing about what would have been accepted.
+  const botBehaviorStmt = db.prepare('SELECT bot_behavior FROM chat_room_state WHERE id = 1');
+  router.get('/settings', (_req, res) => {
+    res.json({ bot_behavior: resolveBotBehavior(botBehaviorStmt.get()?.bot_behavior) });
+  });
+  router.put('/settings', (req, res) => {
+    if (!isOrganizer(req)) return res.status(403).json({ error: 'organizer_only' });
+    const body = req.body;
+    const keys = body !== null && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+    if (keys.length !== 1 || keys[0] !== 'bot_behavior' || typeof body.bot_behavior !== 'string' || !BOT_BEHAVIORS.includes(body.bot_behavior)) {
+      return res.status(400).json({ error: 'invalid_settings' });
+    }
+    // The same value again writes nothing: the write moves the `chat` revision, and every open browser refetches on it.
+    db.prepare('UPDATE chat_room_state SET bot_behavior = ?, updated_at = ? WHERE id = 1 AND bot_behavior IS NOT ?')
+      .run(body.bot_behavior, new Date().toISOString(), body.bot_behavior);
+    res.json({ bot_behavior: resolveBotBehavior(botBehaviorStmt.get()?.bot_behavior) });
+  });
+
   registerOrganizerRoute(router, { db, isOrganizer });
   app.use('/api/chat', authRequired, router);
-  registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir, attachmentsReady });
+  registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir, attachmentsReady, servedImage });
 }
 
 // The relay's routes (S5). `req.user` does not exist here: the caller is the control plane, proved by the exchange key.
@@ -673,13 +820,16 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
 //                               move its cursor past it and knows not to deliver it). cursor is the highest seq returned, or
 //                               `after` when there is none. Holds up to `wait` (0..25) seconds for a new row.
 //   POST  /ack {seq}            addressed pending -> delivered. Idempotent; any other state is left as it is and reported.
-//   POST  /state {seq, relay_state}   delivered -> answered|unanswered, pending -> expired; the same state again is a no-op; 409 else.
+//   POST  /state {seq, relay_state}   delivered -> answered|unanswered, pending -> expired, and local -> delivered for an unaddressed row the
+//                               relay forwarded (D11); the same state again is a no-op; 409 else.
 //   POST  /messages {text, request_id, reply_to_seq?}   the companion's message: audience 'all' (said here, the column's default
 //                               is the restrictive one), relay_state 'local' (never pulled back). request_id is idempotent.
 //                               Recognised tokens ([[item:<uid>]] ...) are lifted into `blocks` and leave the stored text (S8).
 //   PATCH /messages/<seq> {text}   edit a companion row (its blocks are re-read from the new text); any other row is 404.
 //   POST  /typing {seconds}     0..10; the room's typing_until moves (the `chat` live resource wakes); 0 clears.
-function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir, attachmentsReady }) {
+//   POST  /status {key, seconds} | {key: null}   the room's status line (a closed set of keys, 1..180 s, or cleared); served to members in
+//                               `changes` and `messages` as `status: {key, seconds_left} | null`. A companion row stored here clears it.
+function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir, attachmentsReady, servedImage }) {
   const router = express.Router();
   router.use((req, res, next) => {
     if (!featureOn('web_chat')) return res.status(409).json({ error: 'feature_off' });
@@ -693,10 +843,14 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
   // (boundary review of S5, F2: ack, state and reply_to_seq must not touch it or confirm that it exists).
   const memberRow = (seq) => db.prepare("SELECT * FROM chat_messages WHERE seq = ? AND author_kind = 'member' AND audience = 'all'").get(seq);
   const bad = (res, error = 'invalid_request') => res.status(400).json({ error });
+  // The companion has put a row in the room, so what it said it was checking has been said: the status line goes with it, in the same
+  // transaction as the row (the row's own writes already move the `chat` revision, so this adds no second wake-up).
+  const clearStatus = db.prepare('UPDATE chat_room_state SET status = NULL, status_until = NULL WHERE id = 1 AND status IS NOT NULL');
 
   // S7/S11: what a pending row carries beyond its text. The files are descriptors (the bytes come from /media/<id>). The location is
   // served for ONE kind of row only: the sender's own addressed row that is still waiting to be delivered, and only while it is under a
   // day old. After a restart the relay re-reads old rows from seq 0; none of those gets its location again.
+  const botBehaviorOf = db.prepare('SELECT bot_behavior FROM chat_room_state WHERE id = 1');
   const filesStmt = db.prepare('SELECT id, filename, mime, size FROM chat_attachments WHERE message_seq = ? ORDER BY rowid');
   const locationStmt = db.prepare('SELECT lat, lng, accuracy_m, taken_at FROM chat_locations WHERE message_seq = ? AND taken_at >= ? AND received_at >= ?');
 
@@ -726,7 +880,9 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
       bytes += size;
       messages.push(out);
     }
-    return { messages, cursor: messages.length ? messages[messages.length - 1].seq : after, has_more: truncated };
+    // The room's Bot behavior rides on EVERY page, an empty one too (resolved, never the stored string): the relay applies it to the rows
+    // of the page it came with, so a change reaches the next rows it reads without a second call or a secret of its own.
+    return { messages, cursor: messages.length ? messages[messages.length - 1].seq : after, has_more: truncated, bot_behavior: resolveBotBehavior(botBehaviorOf.get()?.bot_behavior) };
   }
 
   router.get('/pending', (req, res) => {
@@ -793,7 +949,8 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
       const row = memberRow(seq);
       if (!row) return { status: 404, body: { error: 'not_found' } };
       if (row.relay_state === target) return { status: 200, body: { seq, relay_state: target } };
-      if (!(STATE_MOVES[row.relay_state] || []).includes(target)) {
+      if (!(STATE_MOVES[row.relay_state] || []).includes(target)
+        || (UNADDRESSED_MOVES.has(`${row.relay_state}>${target}`) && row.addressed !== 0)) {
         return { status: 409, body: { error: 'transition_not_allowed', relay_state: row.relay_state } };
       }
       db.prepare('UPDATE chat_messages SET relay_state = ? WHERE seq = ? AND relay_state = ?').run(target, seq, row.relay_state);
@@ -825,6 +982,7 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
         const seq = db.prepare(`INSERT INTO chat_messages (author_kind, author, text, blocks, addressed, audience, client_nonce, relay_state, created_at)
           VALUES ('companion', NULL, @text, @blocks, 1, 'all', @id, 'local', @createdAt)`)
           .run({ text: parsed.text, blocks: blocksJson, id, createdAt: new Date().toISOString() }).lastInsertRowid;
+        clearStatus.run();
         if (target && (target.relay_state === 'delivered' || target.relay_state === 'unanswered')) {
           db.prepare("UPDATE chat_messages SET relay_state = 'answered' WHERE seq = ? AND relay_state IN ('delivered', 'unanswered')").run(replyTo);
         }
@@ -851,6 +1009,77 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
     res.json({ seq });
   });
 
+  // POST /images {request_id, png_base64, reply_to_seq?, map?}   a picture the companion made (the relay's map snapshot): a companion row with
+  //                    no text and one PNG attachment, for the whole room. Only a PNG, by its own bytes, at most COMPANION_IMAGE_MAX_BYTES.
+  //                    request_id is idempotent like /messages: a re-send of the same picture returns the row it made, and writes nothing.
+  router.post('/images', (req, res) => {
+    if (!attachmentsReady()) return res.status(503).json({ error: 'attachments_unavailable' });
+    const body = exactBody(req.body, ['request_id', 'png_base64', 'reply_to_seq', 'map']);
+    const id = body?.request_id;
+    if (!body || typeof id !== 'string' || id.length < 1 || id.length > REQUEST_ID_MAX || !NONCE_PATTERN.test(id)) return bad(res);
+    const encoded = body.png_base64;
+    if (typeof encoded !== 'string' || encoded.length > Math.ceil(COMPANION_IMAGE_MAX_BYTES / 3) * 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) return bad(res);
+    let replyTo = null;
+    if (body.reply_to_seq !== undefined) { replyTo = positiveInt(body.reply_to_seq); if (!replyTo) return bad(res); }
+    // The places (#879): checked whole. A map that is not valid is not stored, and the picture is posted without it; the answer says which.
+    const mapSent = body.map !== undefined;
+    const map = mapSent ? cleanMap(body.map) : null;
+    if (mapSent && !map) console.error('trip-chat: companion map places refused (the picture is posted without them)');
+    const stored = () => db.prepare("SELECT seq FROM chat_messages WHERE author_kind = 'companion' AND client_nonce = ?").get(id);
+    const again = stored();
+    if (again) return res.status(200).json({ seq: again.seq });
+    const bytes = Buffer.from(encoded, 'base64');
+    if (!bytes.length || bytes.length > COMPANION_IMAGE_MAX_BYTES || sniffAttachment(bytes, '.png') !== 'image/png') return bad(res, 'invalid_image');
+    const fileId = crypto.randomBytes(16).toString('hex');
+    const file = path.join(attachmentsDir, fileId);
+    try { fs.writeFileSync(file, bytes, { flag: 'wx', mode: 0o600 }); } catch (err) {
+      try { fs.unlinkSync(file); } catch { /* nothing was written */ }
+      console.error(`trip-chat: companion image not stored: ${err.code || err.name}`);
+      return res.status(500).json({ error: 'save_failed' });
+    }
+    let result;
+    try {
+      result = db.transaction(() => {
+        const target = replyTo === null ? null : memberRow(replyTo);
+        if (replyTo !== null && !target) return null;
+        const now = new Date().toISOString();
+        const seq = Number(db.prepare(`INSERT INTO chat_messages (author_kind, author, text, blocks, addressed, audience, client_nonce, relay_state, created_at, map)
+          VALUES ('companion', NULL, '', NULL, 1, 'all', ?, 'local', ?, ?)`).run(id, now, map ? JSON.stringify(map) : null).lastInsertRowid);
+        db.prepare('INSERT INTO chat_attachments (id, message_seq, filename, mime, size, read_at, created_at, owner) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL)')
+          .run(fileId, seq, 'map.png', 'image/png', bytes.length, now);
+        clearStatus.run();
+        return { seq };
+      })();
+    } catch (err) {
+      try { fs.unlinkSync(file); } catch { /* already gone */ }
+      if (err && String(err.code).startsWith('SQLITE_CONSTRAINT')) { const raced = stored(); if (raced) return res.status(200).json({ seq: raced.seq }); }
+      throw err;
+    }
+    if (!result) { try { fs.unlinkSync(file); } catch { /* already gone */ } return res.status(404).json({ error: 'reply_to_not_found' }); }
+    res.status(201).json(mapSent ? { ...result, map_stored: map !== null } : result);
+  });
+
+  // POST /status {key, seconds} | {key: null}   the room's status line: `key` from STATUS_KEYS (the browser owns the wording), live for
+  //                    1..STATUS_MAX_SECONDS seconds from now, or cleared with null. It is a line, never a row: nothing in chat_messages, no seq,
+  //                    no change_seq. A clear that changes nothing writes nothing, so a repeat does not wake every browser again.
+  router.post('/status', (req, res) => {
+    const body = exactBody(req.body, ['key', 'seconds']);
+    if (!body || !Object.prototype.hasOwnProperty.call(body, 'key')) return bad(res);
+    const now = Date.now();
+    if (body.key === null) {
+      if (body.seconds !== undefined) return bad(res);
+      db.prepare('UPDATE chat_room_state SET status = NULL, status_until = NULL, updated_at = ? WHERE id = 1 AND status IS NOT NULL')
+        .run(new Date(now).toISOString());
+      return res.json({ ok: true });
+    }
+    const seconds = body.seconds;
+    if (typeof body.key !== 'string' || !STATUS_KEYS.includes(body.key)) return bad(res);
+    if (!Number.isInteger(seconds) || seconds < 1 || seconds > STATUS_MAX_SECONDS) return bad(res);
+    db.prepare('UPDATE chat_room_state SET status = ?, status_until = ?, updated_at = ? WHERE id = 1')
+      .run(body.key, new Date(now + seconds * 1000).toISOString(), new Date(now).toISOString());
+    res.json({ ok: true });
+  });
+
   router.post('/typing', (req, res) => {
     const body = exactBody(req.body, ['seconds']);
     const seconds = body?.seconds;
@@ -868,10 +1097,11 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
     if (!attachmentsReady()) return res.status(503).json({ error: 'attachments_unavailable' });
     if (!ATTACHMENT_ID.test(req.params.id)) return res.status(404).json({ error: 'not_found' });
     sweepExpired();
-    const row = db.prepare(`SELECT a.id, a.filename, a.mime FROM chat_attachments a JOIN chat_messages m ON m.seq = a.message_seq
+    const row = db.prepare(`SELECT a.id, a.filename, a.mime, a.owner FROM chat_attachments a JOIN chat_messages m ON m.seq = a.message_seq
       WHERE a.id = ? AND m.author_kind = 'member' AND m.audience = 'all' AND m.addressed = 1 AND m.relay_state = 'pending'`).get(req.params.id);
     if (!row) return res.status(404).json({ error: 'not_found' });
-    sendAttachment(res, attachmentsDir, row);
+    // The relay carries it on to the companion: nobody is identified, so a private member's photo goes without its position.
+    sendAttachment(res, attachmentsDir, row, servedImage && ((r, read) => servedImage({ row: r, viewer: null, read })));
   });
 
   router.use((_req, res) => res.status(404).json({ error: 'not_found' }));
@@ -953,15 +1183,18 @@ function registerOrganizerRoute(router, { db, isOrganizer }) {
       if (fields.length) items.push({ kind: 'plan_change', target: 'booking', id: r.id, label: clip(r.name, LABEL_MAX), fields });
     }
 
-    // Addressed questions for the whole room, from the last 24 h, that the companion did not answer. A pending row past ten minutes
+    // Addressed questions for the whole room, from the last 24 h, that the companion did not answer. An unaddressed row (Ask companion off) counts
+    // only once the relay FORWARDED it (judge YES, quiet named: `local -> delivered`, D11) and nothing answered it: `unanswered` is a state only the
+    // relay's moves can give such a row, so a message nobody forwarded (`local`) is never listed. A pending row past ten minutes
     // is read as `expired` here: the relay's sweep only runs when it calls in, which is exactly when it is not there.
     // Read-only: a GET never updates a row (an update would move the `chat` revision).
     const now = Date.now();
     const stale = new Date(now - PENDING_EXPIRES_MS).toISOString();
     const since = new Date(now - UNANSWERED_WINDOW_MS).toISOString();
     for (const m of db.prepare(`SELECT seq, author, text, relay_state, created_at FROM chat_messages
-      WHERE author_kind = 'member' AND audience = 'all' AND addressed = 1 AND created_at >= @since
-        AND (relay_state IN ('unanswered', 'expired') OR (relay_state = 'pending' AND created_at < @stale))
+      WHERE author_kind = 'member' AND audience = 'all' AND created_at >= @since
+        AND ((addressed = 1 AND (relay_state IN ('unanswered', 'expired') OR (relay_state = 'pending' AND created_at < @stale)))
+          OR (addressed = 0 AND relay_state = 'unanswered'))
       ORDER BY seq DESC LIMIT ${ORGANIZER_LIST_MAX}`).all({ since, stale })) {
       items.push({ kind: 'unanswered', seq: m.seq, author: m.author, text: clip(m.text, TEXT_PREVIEW_MAX),
         state: m.relay_state === 'unanswered' ? 'unanswered' : 'expired', created_at: m.created_at });
@@ -972,5 +1205,5 @@ function registerOrganizerRoute(router, { db, isOrganizer }) {
 }
 
 module.exports = {
-  registerOrganizerRoute, pulseOf, COMPANION_FRESH_MS, COMPANION_GRACE_MS, companionStatus, CHAT_MIGRATIONS, createSchema, registerRoutes, TEXT_MAX, COMPANION_TEXT_MAX, PENDING_MAX_BYTES, PENDING_MAX_HELD, PAGE_MAX, CHANGES_MAX, POST_LIMIT, inflightGate, UPLOAD_INFLIGHT_PER_MEMBER, UPLOAD_INFLIGHT_PER_SITE, sweepChat, sweepLocations, sweepUploads, sniffAttachment, cleanFilename, readLocation, ATTACHMENT_MAX_BYTES, LOCATION_KEEP_MS,
+  cleanMap, BOT_BEHAVIORS, resolveBotBehavior, registerOrganizerRoute, pulseOf, COMPANION_FRESH_MS, COMPANION_GRACE_MS, companionStatus, CHAT_MIGRATIONS, createSchema, registerRoutes, TEXT_MAX, COMPANION_TEXT_MAX, PENDING_MAX_BYTES, PENDING_MAX_HELD, PAGE_MAX, CHANGES_MAX, POST_LIMIT, inflightGate, UPLOAD_INFLIGHT_PER_MEMBER, UPLOAD_INFLIGHT_PER_SITE, sweepChat, sweepLocations, sweepUploads, sniffAttachment, cleanFilename, readLocation, ATTACHMENT_MAX_BYTES, ATTACHMENT_CLAIM_WINDOW_MS, ATTACHMENT_ORPHAN_AGE_MS, UPLOAD_UNCLAIMED_MAX, LOCATION_KEEP_MS,
 };

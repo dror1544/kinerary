@@ -5,6 +5,7 @@ const MiniApp = lazy(() => import("./mini-app/MiniApp"));
 const LandingPage = lazy(() => import("./pages/LandingPage"));
 const ProductApp = lazy(() => import("./pages/ProductApp"));
 const AdminDashboardPage = lazy(() => import("./pages/AdminDashboardPage"));
+const OwnerApp = lazy(() => import("./owner/OwnerApp"));
 const NotFoundPage = lazy(() => import("./pages/NotFoundPage"));
 const SignUpPage = lazy(() => import("./pages/SignUpPage"));
 const VerifyEmailPage = lazy(() => import("./pages/VerifyEmailPage"));
@@ -63,6 +64,9 @@ export function App() {
               not the organizer cookie session every other /trips/* route
               uses. See admin-api.ts's module doc. */}
           <Route path="/admin" element={<AdminDashboardPage />} />
+          {/* The owner dashboard (docs/specs/sprint-10/x-owner-dashboard.md, S1). Not linked from anywhere; it asks the API
+              whether this is the owner host and renders the not-found page when it is not. */}
+          <Route path="/owner/*" element={<OwnerApp />} />
           <Route path="/new-trip" element={<Navigate to="/trips/new" replace />} />
           <Route path="*" element={<NotFoundPage />} />
         </Routes>

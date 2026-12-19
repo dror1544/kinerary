@@ -1,3 +1,4 @@
+import { systemSendPolicy } from "../src/system-sends.js";
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { WebSocket } from "ws";
@@ -110,6 +111,7 @@ async function withConnector(
     log?: (line: string) => void;
     assistantEvents?: ReplyObserver;
     activity?: RelayActivity;
+    outboundGuard?: ConstructorParameters<typeof RelayConnector>[0]["outboundGuard"];
   } = {},
 ): Promise<void> {
   const telegram = new FakeTelegram();
@@ -128,6 +130,7 @@ async function withConnector(
     ...(options.log ? { log: options.log } : {}),
     ...(options.assistantEvents ? { assistantEvents: options.assistantEvents } : {}),
     ...(options.activity ? { activity: options.activity } : {}),
+    ...(options.outboundGuard ? { outboundGuard: options.outboundGuard } : {}),
   });
   await connector.listen();
   const port = connector.address;
@@ -1650,8 +1653,8 @@ describe("RelayConnector — WhatsApp and Telegram chats never cross (#625 AC-20
 
   async function withWhatsAppConnector(
     routes: Record<string, ChatRoute>,
-    fn: (h: { port: number; telegram: FakeTelegram; whatsapp: RecordingWhatsApp; lines: string[] }) => Promise<void>,
-    options: { client?: boolean } = {},
+    fn: (h: { port: number; telegram: FakeTelegram; whatsapp: RecordingWhatsApp; lines: string[]; connector: RelayConnector }) => Promise<void>,
+    options: { client?: boolean; systemSends?: ReturnType<typeof systemSendPolicy>; now?: () => number; scopeLookupTimeoutMs?: number; resolveChatAlias?: (gatewayId: string, alias: string) => Promise<string | null>; resolvePrivateReminder?: (gatewayId: string, chatId: string) => Promise<{ chatId: string; sourcePlatform: string } | null> } = {},
   ): Promise<void> {
     const telegram = new FakeTelegram();
     const whatsapp = new RecordingWhatsApp();
@@ -1662,11 +1665,17 @@ describe("RelayConnector — WhatsApp and Telegram chats never cross (#625 AC-20
       port: 0,
       log: (l) => lines.push(l),
       resolveRoute: async (chatId) => routes[chatId] ?? { kind: "unbound" },
+      // These tests exercise the WhatsApp transport and the scope check, not the system-send policy (system-sends.test.ts): every service is on here.
+      systemSends: options.systemSends ?? systemSendPolicy({ telegram: true, web: true, whatsapp: true }),
+      ...(options.now ? { now: options.now } : {}),
+      ...(options.resolveChatAlias ? { resolveChatAlias: options.resolveChatAlias } : {}),
+      ...(options.resolvePrivateReminder ? { resolvePrivateReminder: options.resolvePrivateReminder } : {}),
+      ...(options.scopeLookupTimeoutMs ? { scopeLookupTimeoutMs: options.scopeLookupTimeoutMs } : {}),
       ...(options.client === false ? {} : { whatsapp: whatsapp as never, whatsappAddressOf: async (alias: string) => (alias === WA_GROUP ? REAL_GROUP : alias === WA_PRIVATE ? "100000000000001@lid" : null) }),
     });
     await connector.listen();
     try {
-      await fn({ port: connector.address!, telegram, whatsapp, lines });
+      await fn({ port: connector.address!, telegram, whatsapp, lines, connector });
     } finally {
       await connector.close();
     }
@@ -1679,6 +1688,248 @@ describe("RelayConnector — WhatsApp and Telegram chats never cross (#625 AC-20
     ws.close();
     return reply.result as Record<string, unknown>;
   }
+
+  // ── A trip chat named by word, for a scheduled message made from a private chat (x-system-send-channels.md, S3b) ──
+  describe("trip chat aliases", () => {
+    const aliasTo = (target: string | null, seen: string[] = []) => async (gatewayId: string, alias: string) => { seen.push(`${gatewayId}:${alias}`); return target; };
+
+    test("`trip-group` is replaced by the gateway's own group and the message goes there", async () => {
+      const seen: string[] = [];
+      await withWhatsAppConnector({ [TG_GROUP]: tgRoute }, async (h) => {
+        assert.equal((await askAs(h.port, GW, { op: "send", chat_id: "trip-group", content: "good morning" })).success, true);
+        assert.equal(h.telegram.sent.length, 1);
+        assert.deepEqual(seen, [`${GW}:trip-group`], "asked for the AUTHENTICATED gateway, never a frame field");
+      }, { resolveChatAlias: aliasTo(TG_GROUP, seen), systemSends: systemSendPolicy(undefined) });
+    });
+
+    test("a word that names no chat of the trip (none, or two) is refused and nothing is sent", async () => {
+      await withWhatsAppConnector({ [TG_GROUP]: tgRoute }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: "trip-group", content: "hi" }), { success: false, error: "CHAT_NOT_IN_SCOPE" });
+        assert.equal(telegramCalls(h.telegram), 0);
+        assert.ok(h.lines.find((l) => l.includes("relay.chat_alias_unresolved")));
+      }, { resolveChatAlias: aliasTo(null) });
+      // No resolver at all (a relay without a database) is the same refusal.
+      await withWhatsAppConnector({ [TG_GROUP]: tgRoute }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: "trip-room", content: "hi" }), { success: false, error: "CHAT_NOT_IN_SCOPE" });
+      });
+    });
+
+    test("a resolver that throws is a refusal, not a crash", async () => {
+      await withWhatsAppConnector({ [TG_GROUP]: tgRoute }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: "trip-group", content: "hi" }), { success: false, error: "CHAT_NOT_IN_SCOPE" });
+      }, { resolveChatAlias: async () => { throw new Error("db down"); } });
+    });
+
+    test("the word does not get around the policy: a service that is off still refuses (WhatsApp stays quiet)", async () => {
+      await withWhatsAppConnector({ [WA_GROUP]: waRoute }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: "trip-group", content: "reminder" }), { success: false, error: "SYSTEM_SEND_NOT_ALLOWED" });
+        assert.equal(h.whatsapp.calls.length, 0);
+      }, { resolveChatAlias: aliasTo(WA_GROUP), systemSends: systemSendPolicy(undefined) });
+    });
+
+    test("a resolver that never answers is bounded: SCOPE_CHECK_FAILED within the scope timeout, nothing sent (review F1)", async () => {
+      await withWhatsAppConnector({ [TG_GROUP]: tgRoute }, async (h) => {
+        const started = Date.now();
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: "trip-group", content: "hi" }), { success: false, error: "SCOPE_CHECK_FAILED" });
+        assert.ok(Date.now() - started < 3000);
+        assert.equal(telegramCalls(h.telegram), 0);
+      }, { resolveChatAlias: () => new Promise<string | null>(() => {}), scopeLookupTimeoutMs: 200 });
+    });
+
+    test("a reply_to from the other chat is dropped: it cannot pass an aliased send off as an answer (review F3)", async () => {
+      await withWhatsAppConnector({ [TG_GROUP]: tgRoute }, async (h) => {
+        assert.equal((await askAs(h.port, GW, { op: "send", chat_id: "trip-group", content: "hi", reply_to: "42" })).success, true);
+        assert.equal(h.telegram.sent[0]!.replyTo, undefined);
+      }, { resolveChatAlias: aliasTo(TG_GROUP) });
+      // Telegram's system sends off, a group message 42 delivered earlier: the reply_to must not open the door.
+      await withWhatsAppConnector({ [TG_GROUP]: tgRoute }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: "trip-group", content: "hi", reply_to: "42" }), { success: false, error: "SYSTEM_SEND_NOT_ALLOWED" });
+      }, { resolveChatAlias: aliasTo(TG_GROUP), systemSends: systemSendPolicy({ telegram: false, web: true, whatsapp: false }) });
+    });
+
+    test("only `send` takes the word: an edit or typing naming it is out of scope", async () => {
+      await withWhatsAppConnector({ [TG_GROUP]: tgRoute }, async (h) => {
+        for (const op of OPS.filter((o) => o.name !== "send")) {
+          assert.equal((await askAs(h.port, GW, op.action("trip-group"))).success, false, op.name);
+        }
+        assert.equal(telegramCalls(h.telegram), 0);
+      }, { resolveChatAlias: aliasTo(TG_GROUP) });
+    });
+  });
+
+  // ── A reminder aimed at a private chat that now belongs to another trip goes to the sender's own trip chat ──
+  describe("private-chat reminder reroute", () => {
+    const DM = "4242";
+    const dmOfOtherTrip: ChatRoute = { kind: "companion", tripId: "t-dolomites", hermesProfile: "companion-dolomites", assistantNames: [], platform: "telegram" };
+    const fallbackTo = (chatId: string | null, sourcePlatform = "telegram", seen: string[] = []) => async (gatewayId: string, chat: string) => { seen.push(`${gatewayId}:${chat}`); return chatId ? { chatId, sourcePlatform } : null; };
+
+    test("the reminder lands in the trip's own group, asked for the authenticated gateway and the chat it named", async () => {
+      const seen: string[] = [];
+      await withWhatsAppConnector({ [DM]: dmOfOtherTrip, [TG_GROUP]: tgRoute }, async (h) => {
+        assert.equal((await askAs(h.port, GW, { op: "send", chat_id: DM, content: "pack the passports", reply_to: "7" })).success, true);
+        assert.equal(h.telegram.sent.length, 1);
+        assert.equal(h.telegram.sent[0]!.replyTo, undefined, "reply_to names a message in the other chat and is dropped");
+        assert.ok(h.lines.find((l) => l.includes("relay.private_reminder_rerouted")));
+        assert.deepEqual(seen, [`${GW}:${DM}`]);
+      }, { resolvePrivateReminder: fallbackTo(TG_GROUP, "telegram", seen), systemSends: systemSendPolicy(undefined) });
+    });
+
+    test("no own chat to fall back to: refused as before, nothing sent", async () => {
+      await withWhatsAppConnector({ [DM]: dmOfOtherTrip }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: DM, content: "x" }), { success: false, error: "CHAT_NOT_IN_SCOPE" });
+        assert.equal(telegramCalls(h.telegram), 0);
+      }, { resolvePrivateReminder: fallbackTo(null) });
+      // A resolver that throws is the same refusal.
+      await withWhatsAppConnector({ [DM]: dmOfOtherTrip }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: DM, content: "x" }), { success: false, error: "CHAT_NOT_IN_SCOPE" });
+      }, { resolvePrivateReminder: async () => { throw new Error("db down"); } });
+    });
+
+    test("the reroute switch is per service: off for WhatsApp refuses a WhatsApp private chat, Telegram still works", async () => {
+      const policy = systemSendPolicy(undefined, undefined, { telegram: true, whatsapp: false });
+      assert.equal(policy.reroutesPrivate("telegram"), true);
+      assert.equal(policy.reroutesPrivate("whatsapp"), false);
+      await withWhatsAppConnector({ [WA_PRIVATE]: { ...otherTrip } , [TG_GROUP]: tgRoute }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: WA_PRIVATE, content: "x" }), { success: false, error: "CHAT_NOT_IN_SCOPE" });
+        assert.equal(telegramCalls(h.telegram), 0);
+      }, { resolvePrivateReminder: fallbackTo(TG_GROUP, "whatsapp"), systemSends: policy });
+      await withWhatsAppConnector({ [DM]: dmOfOtherTrip, [TG_GROUP]: tgRoute }, async (h) => {
+        assert.equal((await askAs(h.port, GW, { op: "send", chat_id: DM, content: "x" })).success, true);
+      }, { resolvePrivateReminder: fallbackTo(TG_GROUP, "telegram"), systemSends: policy });
+    });
+
+    test("a lookup that never answers is bounded: SCOPE_CHECK_FAILED, nothing sent, even if it answers later (review F3)", async () => {
+      await withWhatsAppConnector({ [DM]: dmOfOtherTrip, [TG_GROUP]: tgRoute }, async (h) => {
+        const started = Date.now();
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: DM, content: "x" }), { success: false, error: "SCOPE_CHECK_FAILED" });
+        assert.ok(Date.now() - started < 3000);
+        assert.equal(telegramCalls(h.telegram), 0);
+      }, { resolvePrivateReminder: () => new Promise(() => {}), scopeLookupTimeoutMs: 200 });
+    });
+
+    test("defaults: both services on; a block names what it allows and the rest is off", () => {
+      assert.equal(systemSendPolicy(undefined).reroutesPrivate("whatsapp"), true);
+      assert.equal(systemSendPolicy(undefined, undefined, {}).reroutesPrivate("telegram"), false);
+      assert.equal(systemSendPolicy(undefined, undefined, { telegram: "yes" }).reroutesPrivate("telegram"), false);
+      assert.equal(systemSendPolicy(undefined).reroutesPrivate("web"), false);
+      for (const bad of [false, "off", [], 0]) assert.equal(systemSendPolicy(undefined, undefined, bad).reroutesPrivate("whatsapp"), false, String(bad));
+    });
+
+    test("only `send` is rerouted: edit, typing and chat info to the other trip's chat stay out of scope", async () => {
+      await withWhatsAppConnector({ [DM]: dmOfOtherTrip, [TG_GROUP]: tgRoute }, async (h) => {
+        for (const op of OPS.filter((o) => o.name !== "send")) assert.equal((await askAs(h.port, GW, op.action(DM))).success, false, op.name);
+        assert.equal(telegramCalls(h.telegram), 0);
+      }, { resolvePrivateReminder: fallbackTo(TG_GROUP) });
+    });
+
+    test("the destination still meets the policy: Telegram system sends off refuses the rerouted reminder", async () => {
+      await withWhatsAppConnector({ [DM]: dmOfOtherTrip, [TG_GROUP]: tgRoute }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: DM, content: "x" }), { success: false, error: "SYSTEM_SEND_NOT_ALLOWED" });
+      }, { resolvePrivateReminder: fallbackTo(TG_GROUP), systemSends: systemSendPolicy({ telegram: false, web: true, whatsapp: false }, undefined, { telegram: true }) });
+    });
+  });
+
+  // ── Which services may receive what the system starts (x-system-send-channels.md, C-2 to C-4, C-6) ──
+  describe("the system-send policy", () => {
+    const REFUSED = "SYSTEM_SEND_NOT_ALLOWED";
+    const wa = (content: string, extra: Record<string, unknown> = {}) => ({ op: "send", chat_id: WA_GROUP, content, ...extra });
+    const inbound = (connector: RelayConnector, chatId: string) => connector.pushInbound({ source: { profile: GW, chat_id: chatId, chat_type: "group", user_id: "u1" }, message_id: "in1", text: "what is the plan today?" } as never);
+    const defaults = systemSendPolicy(undefined);
+
+    test("a system-started send to a service that is off is refused before any transport, with a closed line (C-2)", async () => {
+      await withWhatsAppConnector({ [WA_GROUP]: waRoute }, async (h) => {
+        const result = await askAs(h.port, GW, wa("good morning, today's plan"));
+        assert.deepEqual(result, { success: false, error: REFUSED });
+        assert.equal(h.whatsapp.calls.length, 0);
+        assert.equal(telegramCalls(h.telegram), 0);
+        const line = h.lines.find((l) => l.includes("relay.system_send_refused"))!;
+        assert.ok(line);
+        assert.equal(line.includes("good morning"), false, "never the text");
+        assert.equal(line.includes(WA_GROUP), false, "never the chat id");
+        assert.equal(h.connector.systemSendRefusals.whatsapp, 1);
+      }, { systemSends: defaults });
+    });
+
+    test("Telegram, which is on by default, still receives a system-started send", async () => {
+      await withWhatsAppConnector({ [TG_GROUP]: tgRoute }, async (h) => {
+        assert.equal((await askAs(h.port, GW, { op: "send", chat_id: TG_GROUP, content: "good morning" })).success, true);
+        assert.equal(h.telegram.sent.length, 1);
+      }, { systemSends: defaults });
+    });
+
+    test("an answer to a person who wrote in the chat within the window is delivered; after the window it is system-started again (C-2, C-4)", async () => {
+      let now = 5_000_000;
+      await withWhatsAppConnector({ [WA_GROUP]: waRoute }, async (h) => {
+        // The gateway is connected (a turn is only recorded when it reached a companion), a person writes, the companion answers.
+        const { ws, frames } = await dial(h.port, makeUpgradeToken(GW, SECRET, 300));
+        try {
+          assert.equal(inbound(h.connector, WA_GROUP), true);
+          sendFrame(ws, { type: "outbound", requestId: "ans1", action: wa("an answer") });
+          const answered = await waitFor(() => frames.find((f) => f.type === "outbound_result" && f.requestId === "ans1"));
+          assert.equal((answered.result as Record<string, unknown>).success, true);
+          now += 601_000;
+          sendFrame(ws, { type: "outbound", requestId: "rem1", action: wa("a reminder") });
+          const reminder = await waitFor(() => frames.find((f) => f.type === "outbound_result" && f.requestId === "rem1"));
+          assert.deepEqual(reminder.result, { success: false, error: REFUSED });
+        } finally { ws.close(); }
+      }, { systemSends: systemSendPolicy(undefined, 600), now: () => now });
+    });
+
+    test("a reply_to nobody issued does not turn a system-started send into an answer (C-3)", async () => {
+      await withWhatsAppConnector({ [WA_GROUP]: waRoute }, async (h) => {
+        assert.deepEqual(await askAs(h.port, GW, wa("a", { reply_to: "999" })), { success: false, error: REFUSED });
+      }, { systemSends: defaults });
+    });
+
+    test("typing and chat info are not messages and are not refused; an edit is held to the window, because it can start new messages (review F1)", async () => {
+      let now = 5_000_000;
+      await withWhatsAppConnector({ [WA_GROUP]: waRoute }, async (h) => {
+        for (const op of OPS.filter((o) => o.name === "typing" || o.name === "get_chat_info")) {
+          assert.notEqual((await askAs(h.port, GW, op.action(WA_GROUP))).error, REFUSED, op.name);
+        }
+        const edit = OPS.find((o) => o.name === "edit")!.action(WA_GROUP);
+        assert.deepEqual(await askAs(h.port, GW, edit), { success: false, error: REFUSED }, "no person wrote: an edit is system-started");
+        const { ws, frames } = await dial(h.port, makeUpgradeToken(GW, SECRET, 300));
+        try {
+          assert.equal(inbound(h.connector, WA_GROUP), true);
+          sendFrame(ws, { type: "outbound", requestId: "ed1", action: edit });
+          const inside = await waitFor(() => frames.find((f) => f.type === "outbound_result" && f.requestId === "ed1"));
+          assert.notEqual((inside.result as Record<string, unknown>).error, REFUSED, "inside the window an edit goes through the transport");
+          now += 901_000;
+          sendFrame(ws, { type: "outbound", requestId: "ed2", action: edit });
+          const after = await waitFor(() => frames.find((f) => f.type === "outbound_result" && f.requestId === "ed2"));
+          assert.deepEqual(after.result, { success: false, error: REFUSED });
+        } finally { ws.close(); }
+      }, { systemSends: systemSendPolicy(undefined, 900), now: () => now });
+    });
+
+    test("a slow turn's answer names the message it answers and is delivered after the window; a made-up or expired reply_to is not (C-3, C-4)", async () => {
+      let now = 5_000_000;
+      await withWhatsAppConnector({ [WA_GROUP]: waRoute }, async (h) => {
+        const { ws, frames } = await dial(h.port, makeUpgradeToken(GW, SECRET, 300));
+        const ask = async (id: string, action: Record<string, unknown>) => {
+          sendFrame(ws, { type: "outbound", requestId: id, action });
+          return (await waitFor(() => frames.find((f) => f.type === "outbound_result" && f.requestId === id))).result as Record<string, unknown>;
+        };
+        try {
+          assert.equal(inbound(h.connector, WA_GROUP), true); // message id "in1"
+          now += 20 * 60_000; // a 20-minute turn
+          assert.equal((await ask("a1", wa("the answer", { reply_to: "in1" }))).success, true);
+          assert.deepEqual(await ask("a2", wa("a reminder")), { success: false, error: REFUSED });
+          assert.deepEqual(await ask("a3", wa("a made-up", { reply_to: "in999" })), { success: false, error: REFUSED });
+          now += 2 * 60 * 60_000;
+          assert.deepEqual(await ask("a4", wa("too late", { reply_to: "in1" })), { success: false, error: REFUSED });
+        } finally { ws.close(); }
+      }, { systemSends: systemSendPolicy(undefined, 900), now: () => now });
+    });
+
+    test("a service the profile switches on, with a transport, is delivered to with no other change (C-6)", async () => {
+      await withWhatsAppConnector({ [WA_GROUP]: waRoute }, async (h) => {
+        assert.equal((await askAs(h.port, GW, wa("now allowed"))).success, true);
+        assert.ok(h.whatsapp.calls.length >= 1);
+      }, { systemSends: systemSendPolicy({ telegram: true, whatsapp: true }) });
+    });
+  });
 
   const telegramCalls = (t: FakeTelegram) => t.sent.length + t.edited.length + t.typing.length + t.infoCalls.length;
 
@@ -1760,5 +2011,189 @@ describe("RelayConnector — WhatsApp and Telegram chats never cross (#625 AC-20
       assert.equal(last.chatId, REAL_GROUP);
       assert.equal(last.replyTo, undefined, "a message of another chat is never quoted");
     });
+  });
+});
+
+describe("RelayConnector - recent exchanges (group-exchange.ts)", () => {
+  async function roundTrip(h: Harness, action: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const { ws, frames } = await dial(h.port, makeUpgradeToken("gw_1", SECRET, 300));
+    sendFrame(ws, { type: "outbound", requestId: "req_1", action });
+    const result = await waitFor(() => frames.find((f) => f.type === "outbound_result"));
+    ws.close();
+    return result.result as Record<string, unknown>;
+  }
+  /** The gate's half: the member's line that was forwarded to the companion. */
+  const asked = (h: Harness, chat = "901", trip = "trip-1") =>
+    h.connector.groupExchanges.asked(chat, trip, { messageId: "41", senderId: "maya", sender: "Maya", text: "is there a soup place nearby" });
+  const carried = (h: Harness, chat = "901", trip = "trip-1") => h.connector.groupExchanges.recent(chat, trip, "omer");
+
+  test("a delivered reply is recorded against the turn it answers", async () => {
+    await withConnector(async (h) => {
+      asked(h);
+      const result = await roundTrip(h, { op: "send", chat_id: "901", content: "Try the bakery on the square.", reply_to: "41" });
+      assert.equal(result.success, true);
+      assert.deepEqual(carried(h), [{ sender: "Maya", ask: "is there a soup place nearby", reply: "Try the bakery on the square." }]);
+    });
+  });
+
+  test("a silence, a leaking message and a failed send record nothing", async () => {
+    for (const [content, failSend] of [
+      [SILENCE_SENTINEL, false],
+      ["`bot_gender` is optionalRemaining", false],
+      ["Try the bakery.", true],
+    ] as const) {
+      await withConnector(async (h) => {
+        asked(h);
+        h.telegram.failSend = failSend;
+        await roundTrip(h, { op: "send", chat_id: "901", content, reply_to: "41" });
+        assert.deepEqual(carried(h), [], `nothing recorded for ${content.slice(0, 12)}`);
+      });
+    }
+  });
+
+  test("a silenced turn is closed, so a later send with no reply_to is not filed as its answer; a reply that fits no live turn is logged as a count", async () => {
+    const lines: string[] = [];
+    await withConnector(async (h) => {
+      asked(h);
+      await roundTrip(h, { op: "send", chat_id: "901", content: SILENCE_SENTINEL, reply_to: "41" });
+      await roundTrip(h, { op: "send", chat_id: "901", content: "A proactive post, sent an hour later with no reply_to." });
+      assert.deepEqual(carried(h), [], "the silenced turn did not take the later post as its answer");
+      const unpaired = lines.filter((l) => l.includes("relay.group_exchange_unpaired"));
+      assert.equal(unpaired.length, 1);
+      assert.ok(unpaired[0]!.includes('"reply_to_present":false'));
+      assert.ok(!unpaired[0]!.includes("proactive") && !unpaired[0]!.includes("soup"), "booleans only: no text in the line");
+    }, { log: (line) => { lines.push(line); } });
+  });
+
+  // 2026-12-05: Hermes sends its OWN notices through `send` while a turn is still running ("sethome" on a session's first message,
+  // "Redirected current run", a model fallback). The relay drops them, and a drop of that kind must change NOTHING about the turn:
+  // the group's pending question stays open for the companion's real answer.
+  const NOTICES = [
+    "\u{1F4EC} No home channel is set for telegram. Type /sethome to make this chat your home channel, or ignore to skip.",
+    "↪ Redirected current run. I'll adjust using your correction.",
+    "\u{1F504} Switched to fallback model: model-a via vendor-a → model-b via vendor-b",
+  ];
+
+  test("a gateway notice is dropped with no side effects: the pending question stays open and the real answer still pairs, whether the notice names the turn or not", async () => {
+    for (const noticeReplyTo of ["41", undefined]) {
+      const lines: string[] = [];
+      const effects: string[] = [];
+      let guardCalls = 0;
+      await withConnector(async (h) => {
+        asked(h);
+        for (const notice of NOTICES) {
+          const result = await roundTrip(h, { op: "send", chat_id: "901", content: notice, ...(noticeReplyTo ? { reply_to: noticeReplyTo } : {}) });
+          assert.deepEqual(result, { success: true }, "reported as delivered: the gateway's future resolves");
+        }
+        assert.deepEqual(h.telegram.sent, [], "a notice never reaches the chat");
+        assert.deepEqual(effects, [], "no reply event: it was never the reply");
+        assert.equal(guardCalls, 0, "the moments guard is not consulted: it would take a notice for the turn's draft");
+        const dropped = lines.filter((l) => l.includes("relay.internal_leak_suppressed"));
+        assert.equal(dropped.length, NOTICES.length, "still logged");
+        assert.ok(dropped.every((l) => l.includes('"notice":true')), dropped.join("\n"));
+        assert.ok(!dropped.some((l) => l.includes("model-a") || l.includes("ignore to skip") || l.includes("correction")), "the matched stem, never the message");
+        // The turn was not closed, and the real answer, a minute later, is the one that pairs.
+        await roundTrip(h, { op: "send", chat_id: "901", content: "Try the bakery on the square.", reply_to: "41" });
+        assert.deepEqual(carried(h), [{ sender: "Maya", ask: "is there a soup place nearby", reply: "Try the bakery on the square." }]);
+        assert.deepEqual(effects, ["delivered"], "only the real answer is a reply");
+      }, {
+        log: (line) => { lines.push(line); },
+        assistantEvents: { replySent: (_chat, delivery) => { effects.push(delivery); } },
+        outboundGuard: () => { guardCalls += 1; return { kind: "deliver" }; },
+      });
+    }
+  });
+
+  test("a notice that names the turn means the answer must name it too: a later send with NO reply_to is not filed as that member's answer, and the real answer with reply_to still is", async () => {
+    const lines: string[] = [];
+    await withConnector(async (h) => {
+      asked(h);
+      await roundTrip(h, { op: "send", chat_id: "901", content: NOTICES[0], reply_to: "41" });
+      // A proactive post (or any send that names nothing) while the turn is still running must not take the turn's place.
+      await roundTrip(h, { op: "send", chat_id: "901", content: "A proactive post: the bakery on the square opens at 8." });
+      assert.deepEqual(carried(h), [], "not carried to another member as Maya's answer");
+      assert.equal(lines.filter((l) => l.includes("relay.group_exchange_unpaired")).length, 1, "and counted, as any reply that fits no live turn is");
+      // The real answer names its turn and pairs.
+      await roundTrip(h, { op: "send", chat_id: "901", content: "Try the bakery on the square.", reply_to: "41" });
+      assert.deepEqual(carried(h), [{ sender: "Maya", ask: "is there a soup place nearby", reply: "Try the bakery on the square." }]);
+    }, { log: (line) => { lines.push(line); } });
+  });
+
+  test("a notice that names no turn changes nothing about pairing (it cannot say which turn it belongs to)", async () => {
+    await withConnector(async (h) => {
+      asked(h);
+      await roundTrip(h, { op: "send", chat_id: "901", content: NOTICES[0] });
+      await roundTrip(h, { op: "send", chat_id: "901", content: "Try the bakery on the square." });
+      assert.equal(carried(h)[0]?.reply, "Try the bakery on the square.");
+    });
+  });
+
+  test("the suppression log says which op and which platform, never the text", async () => {
+    const lines: string[] = [];
+    await withConnector(async (h) => {
+      await roundTrip(h, { op: "send", chat_id: "901", content: NOTICES[1] });
+      await roundTrip(h, { op: "send", chat_id: "901", content: "`bot_gender` is optionalRemaining" });
+      const dropped = lines.filter((l) => l.includes("relay.internal_leak_suppressed"));
+      assert.equal(dropped.length, 2);
+      for (const line of dropped) assert.ok(line.includes('"op":"send"') && line.includes('"platform":"telegram"'), line);
+    }, { log: (line) => { lines.push(line); } });
+  });
+
+  test("a content leak, a notice stem inside one, and an approval prompt (even one quoting a notice stem) still close the turn and count as a suppressed reply, exactly as before", async () => {
+    for (const content of [
+      "`bot_gender` is optionalRemaining",
+      "Run /sethome, then call submit_answer_for_chat",
+      "⚠️ Dangerous command requires approval:\nhermes config set compression.x false\nReply /approve to execute this one operation",
+      "⚠️ **Hermes wants to run a command that needs your OK**\nReply `/approve` to run it once, or `/deny` to cancel.",
+    ]) {
+      const lines: string[] = [];
+      const effects: string[] = [];
+      await withConnector(async (h) => {
+        asked(h);
+        await roundTrip(h, { op: "send", chat_id: "901", content, reply_to: "41" });
+        const dropped = lines.filter((l) => l.includes("relay.internal_leak_suppressed"));
+        assert.equal(dropped.length, 1, content);
+        assert.ok(!dropped[0]!.includes('"notice"'), `not marked a notice: ${content.slice(0, 20)}`);
+        assert.deepEqual(effects, ["suppressed"], "counted as a suppressed reply, as before");
+        // Closed: a later send with no reply_to is not filed as the answer to that turn.
+        await roundTrip(h, { op: "send", chat_id: "901", content: "A proactive post, sent later." });
+        assert.deepEqual(carried(h), [], content);
+      }, {
+        log: (line) => { lines.push(line); },
+        assistantEvents: { replySent: (_chat, delivery) => { effects.push(delivery); } },
+      });
+    }
+  });
+
+  test("a reply in a chat now bound to another trip is not filed under the old trip's turn", async () => {
+    await withConnector(async (h) => {
+      asked(h, "901", "trip-old");
+      await roundTrip(h, { op: "send", chat_id: "901", content: "Try the bakery.", reply_to: "41" });
+      assert.deepEqual(carried(h, "901", "trip-old"), []);
+      assert.deepEqual(carried(h, "901", "trip-1"), []);
+    });
+  });
+
+  test("a streamed reply finishing through an edit replaces what is recorded, unless the leak filter would have stopped it", async () => {
+    await withConnector(async (h) => {
+      asked(h);
+      await roundTrip(h, { op: "send", chat_id: "901", content: "Try the", reply_to: "41" });
+      const { ws, frames } = await dial(h.port, makeUpgradeToken("gw_1", SECRET, 300));
+      sendFrame(ws, { type: "outbound", requestId: "e1", action: { op: "edit", chat_id: "901", message_id: "555", content: "Try the bakery on the square." } });
+      await waitFor(() => frames.find((f) => f.requestId === "e1"));
+      assert.equal(carried(h)[0]!.reply, "Try the bakery on the square.");
+      sendFrame(ws, { type: "outbound", requestId: "e2", action: { op: "edit", chat_id: "901", message_id: "555", content: "`bot_gender` is optionalRemaining" } });
+      await waitFor(() => frames.find((f) => f.requestId === "e2"));
+      assert.equal(carried(h)[0]!.reply, "Try the bakery on the square.", "a leaking edit is not carried into another member's turn");
+      ws.close();
+    });
+  });
+
+  test("an interview chat records nothing", async () => {
+    await withConnector(async (h) => {
+      asked(h, "900");
+      await roundTrip(h, { op: "send", chat_id: "900", content: "Which dates work?", reply_to: "41" });
+      assert.deepEqual(carried(h, "900"), []);
+    }, { interviewChats: ["900"], interviewerProfile: "gw_1", interviewSay: async () => true });
   });
 });

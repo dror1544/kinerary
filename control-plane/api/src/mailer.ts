@@ -15,6 +15,8 @@ export interface MailMessage {
   subject: string;
   text: string;
   html: string;
+  /** Extra mail headers (a bulk mail's `List-Unsubscribe`). Absent for the portal's own one-off mail. */
+  headers?: Record<string, string>;
 }
 
 export interface Mailer {
@@ -46,7 +48,7 @@ export class ResendMailer implements Mailer {
       response = await this.fetchImpl(RESEND_URL, {
         method: "POST",
         headers: { authorization: `Bearer ${this.apiKey}`, "content-type": "application/json" },
-        body: JSON.stringify({ from: this.from, to: [message.to], subject: message.subject, text: message.text, html: message.html }),
+        body: JSON.stringify({ from: this.from, to: [message.to], subject: message.subject, text: message.text, html: message.html, ...(message.headers ? { headers: message.headers } : {}) }),
         signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
       });
     } catch {

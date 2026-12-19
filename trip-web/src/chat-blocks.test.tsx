@@ -20,7 +20,7 @@ function row(seq: number, author: string | null, text: string, extra: Row = {}):
 const act_ = (action: string, type: string, id: string) => ({ type: "action", action, id, target: { type, id } });
 
 const cfg = () => ({
-  ...baseConfig({ web_chat: true }),
+  ...baseConfig({ web_chat: true, web_chat_dictation: true }),
   phases: [{ id: "colmar", title: { en: "Colmar", he: "קולמר" }, dates: { start: "2026-12-02", end: "2026-12-06" }, accommodation: { name: "Hotel Le Marechal", phone: "+33 3 89 41 60 32" } }],
 });
 const items = () => [
@@ -102,9 +102,11 @@ describe("AC-28/AC-30/AC-31: cards and actions from the viewer's own data", () =
     serve([row(2, "companion", "Dinner.", { blocks: [{ type: "item", id: "dinner" }, act_("navigate", "item", "dinner"), act_("ride", "item", "dinner"), act_("call", "item", "dinner")] })]);
     renderTrip();
     await openDock();
-    const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelector(".chat-acts")).not.toBeNull(); return m; });
-    expect(within(msg).getAllByRole("link").map((a) => a.textContent)).toEqual(expect.not.arrayContaining(["Ride", "Call"]));
-    expect(within(msg).getByRole("link", { name: "Navigate" })).toBeInTheDocument();
+    const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelector(".chat-card")).not.toBeNull(); return m; }); // the dinner card is drawn
+    expect(within(msg).queryAllByRole("link").map((a) => a.textContent)).toEqual(expect.not.arrayContaining(["Ride", "Call"]));
+    // the dinner stores no place (only a caption), so Navigate is absent too: no search is made up from "Dinner at the Winstub"
+    expect(within(msg).queryByRole("link", { name: "Navigate" })).toBeNull();
+    expect(msg.querySelector(".chat-acts")).toBeNull(); // no action button at all: the item stores no place and no phone
   });
 
   it("AC-30: a block whose id the viewer cannot read renders nothing, not an empty card, not a button", async () => {
@@ -138,6 +140,123 @@ describe("AC-28/AC-30/AC-31: cards and actions from the viewer's own data", () =
   });
 });
 
+// Each place's links directly under that place's text, in the one bubble (owner's ask, 2026-12-06). The text of the two places is
+// invented; `at` is where the token stood in the cleaned text (shared/chat-blocks.js parseBlocks).
+describe("a message that recommends two places draws each place's links under its own text", () => {
+  const TWO = "Old town walk is lovely at this hour.\n\nBreakfast at the hotel is generous.";
+  const firstEnd = TWO.indexOf("\n\n");
+  const placed = (extra: Row = {}) => row(2, "companion", TWO, {
+    blocks: [
+      { type: "item", id: "walk", at: firstEnd }, { ...act_("navigate", "item", "walk"), at: firstEnd + 1 },
+      { type: "item", id: "breakfast", at: TWO.length }, { ...act_("navigate", "item", "breakfast"), at: TWO.length },
+    ],
+    ...extra,
+  });
+  /** The bubble's own children, as a short outline: a paragraph (its text) or a group of blocks (its card ids, then its buttons). */
+  const outline = (msg: HTMLElement) => [...(msg.querySelector(".chat-bubble") as HTMLElement).children]
+    .filter((el) => el.matches(".chat-text, .chat-blocks"))
+    .map((el) => (el.matches(".chat-text") ? `text:${el.textContent}` : `blocks:${el.querySelectorAll('[data-block="item"]').length}card+${el.querySelectorAll(".chat-acts li").length}button`));
+
+  it("the first place's card and Navigate sit between the two paragraphs; the second's follow the last; one bubble", async () => {
+    serve([row(1, "bat", "Where to?"), placed()]);
+    renderTrip();
+    await openDock();
+    const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelectorAll('[data-block="item"]').length).toBe(2); return m; });
+    expect(outline(msg)).toEqual([
+      "text:Old town walk is lovely at this hour.", "blocks:1card+1button",
+      "text:Breakfast at the hotel is generous.", "blocks:1card+1button",
+    ]);
+    expect(msg.querySelectorAll(".chat-bubble").length).toBe(1);
+    const groups = msg.querySelectorAll(".chat-blocks");
+    expect(within(groups[0] as HTMLElement).getByText("Old town walk")).toBeInTheDocument();
+    expect(within(groups[0] as HTMLElement).getByRole("link", { name: "Navigate" })).toHaveAttribute("href", expect.stringMatching(/^https:\/\/www\.google\.com\/maps\//));
+    expect(within(groups[1] as HTMLElement).getByText("Breakfast at the hotel", { selector: ".day-row *" })).toBeInTheDocument();
+    expect(within(groups[1] as HTMLElement).getByRole("link", { name: "Navigate" })).toBeInTheDocument();
+    // The text is still only text: nothing in a paragraph is an element but the page's own address links.
+    for (const p of msg.querySelectorAll(".chat-text")) expect(p.children.length).toBe(0);
+  });
+
+  it("a card comes before its own buttons, and blocks at one position keep their order", async () => {
+    serve([placed()]);
+    renderTrip();
+    await openDock();
+    const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelectorAll('[data-block="item"]').length).toBe(2); return m; });
+    const first = msg.querySelectorAll(".chat-blocks")[0] as HTMLElement;
+    expect([...first.children].map((el) => el.className)).toEqual(["chat-card", "chat-acts"]);
+  });
+
+  it("one place: the text, then its blocks, as it has always been", async () => {
+    const one = row(2, "companion", "Old town walk is lovely at this hour.", { blocks: [{ type: "item", id: "walk", at: 37 }, { ...act_("navigate", "item", "walk"), at: 37 }] });
+    serve([one]);
+    renderTrip();
+    await openDock();
+    const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelector('[data-block="item"]')).not.toBeNull(); return m; });
+    expect(outline(msg)).toEqual(["text:Old town walk is lovely at this hour.", "blocks:1card+1button"]);
+  });
+
+  it("two blocks, one position in the middle of the text: still drawn after the text, as before", async () => {
+    const text = "A walk, then breakfast, in one line.";
+    serve([row(2, "companion", text, { blocks: [{ type: "item", id: "walk", at: 6 }, { type: "item", id: "breakfast", at: 21 }] })]);
+    renderTrip();
+    await openDock();
+    const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelectorAll('[data-block="item"]').length).toBe(2); return m; });
+    expect(outline(msg)).toEqual([`text:${text}`, "blocks:2card+0button"]);
+  });
+
+  it("an old row (no `at`) and a row whose `at` is bad draw every block after the whole text, exactly as before", async () => {
+    const blocks = [{ type: "item", id: "walk" }, { ...act_("navigate", "item", "walk") }, { type: "item", id: "breakfast" }, { ...act_("navigate", "item", "breakfast") }];
+    for (const variant of [blocks, blocks.map((b) => ({ ...b, at: -4 })), blocks.map((b) => ({ ...b, at: "7" })), blocks.map((b) => ({ ...b, at: TWO.length + 50 }))]) {
+      cleanup();
+      serve([row(2, "companion", TWO, { blocks: variant })]);
+      renderTrip();
+      await openDock();
+      const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelectorAll('[data-block="item"]').length).toBe(2); return m; });
+      expect(outline(msg)).toEqual([`text:${TWO}`, "blocks:2card+2button"]);
+    }
+  });
+
+  it("a block at a bad position among placed ones is drawn last, after the text; none is lost", async () => {
+    serve([row(2, "companion", TWO, { blocks: [{ type: "item", id: "walk", at: firstEnd }, { type: "item", id: "breakfast", at: TWO.length }, { ...act_("navigate", "item", "walk"), at: -1 }] })]);
+    renderTrip();
+    await openDock();
+    const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelectorAll('[data-block="item"]').length).toBe(2); return m; });
+    expect(outline(msg)).toEqual(["text:Old town walk is lovely at this hour.", "blocks:1card+0button", "text:Breakfast at the hotel is generous.", "blocks:1card+0button", "blocks:0card+1button"]);
+  });
+
+  it("a member's row with the same blocks and positions still draws none", async () => {
+    serve([row(2, "bat", TWO, { blocks: placed().blocks })]);
+    renderTrip();
+    await openDock();
+    await screen.findByText(/Old town walk is lovely/);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); });
+    expect(dock().querySelector(".chat-blocks")).toBeNull();
+    expect(dock().querySelectorAll(".chat-text").length).toBeGreaterThan(0);
+  });
+
+  it("Hebrew: every paragraph takes the message's one direction, so a Latin place name does not flip its own paragraph", async () => {
+    localStorage.setItem("tripLang", "he");
+    const he = "מקום ראשון הוא מקסים.\n\nBreakfast at the hotel היא ארוחה טובה.";
+    const cut = he.indexOf("\n\n");
+    serve([row(2, "companion", he, { blocks: [{ type: "item", id: "walk", at: cut }, { type: "item", id: "breakfast", at: he.length }] })]);
+    renderTrip();
+    await openDock();
+    const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelectorAll('[data-block="item"]').length).toBe(2); return m; });
+    const paragraphs = [...msg.querySelectorAll(".chat-text")];
+    expect(paragraphs.length).toBe(2);
+    expect(paragraphs.map((p) => p.getAttribute("dir"))).toEqual(["rtl", "rtl"]);
+    expect(outline(msg).map((o) => o.split(":")[0])).toEqual(["text", "blocks", "text", "blocks"]);
+  });
+
+  it("a Latin message in a Hebrew page keeps its own left-to-right direction on every paragraph", async () => {
+    localStorage.setItem("tripLang", "he");
+    serve([placed()]);
+    renderTrip();
+    await openDock();
+    const msg = await waitFor(() => { const m = companionMsg(); expect(m.querySelectorAll('[data-block="item"]').length).toBe(2); return m; });
+    expect([...msg.querySelectorAll(".chat-text")].map((p) => p.getAttribute("dir"))).toEqual(["ltr", "ltr"]);
+  });
+});
+
 describe("AC-29: nothing from a message's text reaches an href or the DOM as markup", () => {
   it("tokens, URLs, phone numbers and HTML written into the text are text; every link in the dock is one the site built", async () => {
     const hostile = "Call +1 555 123 4567 or https://evil.test/x <img src=x onerror=alert(1)> [[item:<script>alert(1)</script>]] [[item:javascript:alert(1)]] [[action:call tel:+15551234567]] <a href=\"javascript:alert(1)\">x</a>";
@@ -150,10 +269,15 @@ describe("AC-29: nothing from a message's text reaches an href or the DOM as mar
     await waitFor(() => expect(companionMsg().querySelector('[data-block="item"]')).not.toBeNull());
     const text = companionMsg().querySelector(".chat-text") as HTMLElement;
     expect(text.textContent).toBe(hostile); // drawn verbatim, as text
-    expect(text.children.length).toBe(0);
+    // The one exception (owner, 2026-12-04): an http(s) address written in the text is a link whose text IS that address, so the
+    // reader sees exactly where it goes. Nothing else in the text becomes an element.
+    const textLinks = [...text.querySelectorAll("a[href]")];
+    expect(textLinks.map((a) => a.getAttribute("href"))).toEqual(["https://evil.test/x"]);
+    for (const a of textLinks) expect(a.textContent).toBe(a.getAttribute("href"));
+    expect([...text.children].every((c) => c.classList.contains("chat-link-wrap"))).toBe(true);
     expect(dock().querySelector("script, img, iframe, object, embed")).toBeNull();
-    // Every link and button target in the message is a hash address of the site, an https map/ride link built from the plan, or tel:.
-    for (const a of companionMsg().querySelectorAll("a[href]")) {
+    // Every OTHER link and button target in the message is a hash address of the site, an https map/ride link built from the plan, or tel:.
+    for (const a of companionMsg().querySelectorAll("a[href]:not(.chat-link)")) {
       const href = a.getAttribute("href")!;
       expect(href, href).toMatch(/^(#\/(plan|bookings)\/|https:\/\/(www\.google\.com\/maps\/|waze\.com\/|m\.uber\.com\/ul\/)|tel:\+?\d+$)/);
       expect(href).not.toMatch(/evil|javascript|alert|script|<|>|"/);
@@ -197,6 +321,30 @@ describe("the dock folds to a small bar on a phone, and stays open on desktop", 
     await waitFor(() => expect(scrolled.mock.contexts.some((el) => (el as HTMLElement | undefined)?.id === "chat-msg-2")).toBe(true));
     // Reopening wrote no chat address: the page keeps the place it was on.
     expect(window.location.hash).toBe("#/plan/item/walk");
+  });
+
+  it("a phone: folding the sheet to the bar stops a dictation in progress and keeps what was heard (the microphone never runs under a hidden composer)", async () => {
+    /* eslint-disable @typescript-eslint/no-explicit-any */
+    const sessions: any[] = [];
+    class Recognition {
+      onresult: ((event: any) => void) | null = null; onend: (() => void) | null = null; onerror: ((event: any) => void) | null = null;
+      start = vi.fn(() => { sessions.push(this); }); abort = vi.fn(); stop = vi.fn(() => { this.onend?.(); });
+    }
+    (window as any).SpeechRecognition = Recognition;
+    try {
+      phone(false);
+      serve([row(1, "bat", "What is happening today?"), COMPANION]);
+      renderTrip();
+      await openDock();
+      await waitFor(() => expect(companionMsg().querySelector('[data-block="item"]')).not.toBeNull());
+      fireEvent.click(within(dock()).getByRole("button", { name: "Dictate a message" }));
+      act(() => sessions[0].onresult?.({ results: [Object.assign([{ transcript: "running late" }], { isFinal: true })], resultIndex: 0 }));
+      fireEvent.click(within(companionMsg().querySelector('[data-block="item"]') as HTMLElement).getByRole("link", { name: "Open in the plan ›" }));
+      await waitFor(() => expect(document.querySelector(".chat-panel")).toHaveClass("is-folded"));
+      expect(sessions[0].stop).toHaveBeenCalled();
+      expect(sessions).toHaveLength(1);
+      expect(document.querySelector<HTMLTextAreaElement>("textarea.chat-input")).toHaveValue("running late");
+    } finally { delete (window as any).SpeechRecognition; }
   });
 
   it("a phone: a place action (Show the day) folds it too, and the bar's × closes the chat", async () => {

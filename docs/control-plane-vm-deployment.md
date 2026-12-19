@@ -224,6 +224,12 @@ is its only credential, and losing it made every interpret call `FAILED`.
 - **Relay env:** `INTERPRET_PATH_DEFAULT=1`, `INTERPRET_RUNNER`,
   `EXTRACT_RUNNER` set *inside* the container (compose fails `up` without
   them, on purpose).
+  The document-reading fallback (`EXTRACT_FALLBACK_*`, and the per-task
+  `EXTRACT_INTAKE_FALLBACK_*` / `EXTRACT_ITINERARY_FALLBACK_*`: runner, model,
+  timeout) must be listed in `compose.vm.yml`'s relay block to reach it; a value
+  in `vm.env` alone is inert. Check with `$C exec relay printenv | grep
+  EXTRACT_.*FALLBACK` after the relay is recreated (a restart does not re-read
+  the env).
 - **Gateway tools:** the same check as `interview-stack-deploy/deploy.sh` —
   extract the `*_for_chat` tool names from `interview-mcp.ts` and find each in
   the gateway's own `MCP server 'interview' … registered N tool(s):` line in
@@ -1410,6 +1416,131 @@ The trip site's live group chat reaches the relay through the runtime gateway
 Way back: switch `web_chat` off for the trip, rewrite its features block. To roll the VM back, remove the `relay.web_chat`
 block first. An empty `WEB_ROOM_ID_SECRET` with no block changes nothing.
 
+## Owner dashboard (optional, off unless configured)
+
+The owner (super admin) signs in on a host of its own, with a password and a code from an authenticator app, and sees every
+account with its trips, active trips and last activity; `/v1/owner/*` offers the same reads to a script with an owner API key
+(`docs/specs/sprint-10/x-owner-dashboard.md`, slice S1). It is a separate credential from an organizer's: an owner is not a
+`users` row, and neither side's session or key opens the other's routes. Read routes serve counts, ids, states and timestamps,
+never message text.
+
+1. **Give the portal container the owner host.** The portal image carries a second nginx server block of its own for the owner
+   host (`web/nginx.owner.conf`, rendered next to `web/nginx.conf`), chosen by the container's `OWNER_HOST` variable. On that host
+   it serves **only** `/owner` (the page), the hashed files under `/assets/`, and `/v1/owner/` proxied to the api; every other
+   path, the organizer app and the rest of `/v1/` included, answers 404, under a strict policy of its own (scripts from this origin
+   only, no framing, no other site named). The organizer server is unchanged and still answers every other host. `OWNER_HOST`
+   defaults to `owner.invalid` (no request carries it), so **until the portal service is given `OWNER_HOST: <owner host>` in its
+   `environment:` the owner block matches nobody**; the host name comes from the deployment, as `CONTROL_PLANE_API_ORIGIN` does.
+   Then point the ingress for `<owner host>` at the portal like any other host. The page is at `https://<owner host>/owner`; nothing
+   links to it. Check it from outside with `curl -s -o /dev/null -w '%{http_code}' -H 'Host: <owner host>' http://<portal>/trips`
+   (404) against `.../owner` (200).
+   **The api and the portal image ship together.** The owner block of the portal's nginx adds a request header
+   (`X-Kinerary-Owner-Vhost: 1`) and the organizer block blanks any client-sent copy; the api answers `/v1/owner/*` only for the
+   owner host **and** that header, and as an unknown path otherwise. So an api profile that names the owner origin while the portal's
+   `OWNER_HOST` is still `owner.invalid` serves nothing on the organizer site (the header never arrives), and a new api behind an
+   **older** portal image (no header) answers 404 on every `/v1/owner/` call, so `/owner` loads and then shows the not-found page. If
+   that happens after an upgrade, check that the portal image is the one released with the api.
+2. **Tell the api the host.** Add an `owner` block at the top level of the architecture profile and restart the api:
+   `"owner": { "origin": "https://<owner host>" }` (optional `"session_ttl_seconds"`, 900 to 43200, default 7200). The origin
+   is the one value that decides which `Host` the owner routes answer on, which `Origin` a sign-in or a change may carry, and
+   the cookie's `Secure` flag. **Without the block, every `/v1/owner/*` route answers 404, like any unknown path.**
+   A block the schema refuses (a typo, an `http` origin that is not localhost, the same origin as `web.public_origin`) is set
+   aside whole: the api boots, the owner dashboard stays off, and the boot log carries one `owner.disabled` line with the field
+   and the rule, never the value. Write the origin without a port (the default 443): the portal's nginx forwards `Host` without
+   one, and the api compares the whole header, so an origin with a port would never match behind it.
+   **The owner block also needs `public_api.trust_proxy`** (the proxy's address or CIDR, or a hop count): the sign-in limit is per
+   client address, and without it every caller behind the portal shares one budget. With an `owner` block and no `trust_proxy` the
+   dashboard is switched off the same way (one `owner.disabled` line, field `public_api.trust_proxy`, and every `/v1/owner/*`
+   route answers 404), so set it in the same edit. The list must cover every hop between the client and the api (an ingress in
+   front of the portal included): the boot check only catches "unset", not a list that is too short.
+3. **Create the first owner** with the command in the api image, the password piped in on stdin (never an argument):
+   `printf '%s\n' "$OWNER_PASSWORD" | docker compose -f compose.vm.yml exec -T api node dist/owner-cli.js create --username <name>`
+   (12 characters at least; the command finds the database through the profile the api container already mounts, as the server does).
+   It prints no secret except a **one-time enrolment code**: shown once, stored only as a digest, valid 24 hours.
+   `list`, `disable`, `enable`, `unlock` (end a lockout now), `set-password` and `reset-2fa` (the authenticator and every recovery
+   code are lost: forgets them, ends every session, revokes every API key and prints a new one-time enrolment code) take the same
+   shape. In a checkout, `npm run owner -- <command>` does the same through `tsx`.
+   `disable` **revokes** every session and API key of the account, for good: `enable` turns the account back on but brings none of
+   them back (the owner signs in again and makes new keys). `set-password --username <name>` reads the new password from stdin
+   (`printf '%s\n' "$NEW_PASSWORD" | ... owner-cli.js set-password --username <name>`; never an argument, and a `--password`
+   argument is ignored), ends every session and revokes every API key, and leaves the authenticator, the recovery codes and any
+   lockout as they are; it is audited as `owner.password_set` with no password in the row.
+4. **Enrol at the first sign-in.** Open `/owner` and choose **First time here? Set up your authenticator** (sign-in itself never
+   says whether an account has an authenticator: a right password on an account without one is refused with the same 401 as a
+   wrong password, and counts as a failed attempt). Enter the user name, the password and the enrolment code from step 3
+   (a password alone cannot start or confirm enrolment; without the code it is refused as a wrong password is), then the page shows a QR code
+   (and the key, to type by hand) and, after the first code is proved, ten one-time recovery codes. They are shown once, and
+   the enrolment code is spent. Do this straight after step 3.
+5. **Keys for scripts**: on the API keys page, make a key named for its use, scope `read` or `act`. It is shown once. Use it as
+   `Authorization: Bearer kok_...`. Making and revoking keys is for a person at the page; a key cannot do it to itself.
+
+6. **Cost (slice S2): switch the ledger on, then price the models.** The **Cost** page and `GET /v1/owner/usage` and
+   `/v1/owner/prices` (read scope) show calls, tokens and dollars by trip, service, user, model and day, over a period. They read
+   the usage ledger (`model_usage_events`), which the **relay and the api each fill only when their environment has
+   `USAGE_LEDGER_ENABLED=1`** (exactly `1`; unset or anything else is off). Each process logs one `usage_ledger.enabled` or
+   `usage_ledger.disabled` line at start; **off is the default**, so shipping this release changes nothing until the variable is
+   set on both. The ledger holds counts, closed words and ids, never a prompt, an answer or a message, and a call that carries no
+   trip is shown as "unattributed". It records what the control plane's own runners call (interpret, extract, vision, the
+   group judge, plan review, native names), the interview sidecar's extraction (it reports to the api over its own session, so the
+   sidecar also needs `USAGE_LEDGER_ENABLED=1`; service `interview`), and the companions (service `companion`, below). The Hermes
+   one-shots (extraction fallback, venue-link, consular and destination-info searches) are recorded as calls with **no token counts**,
+   so their cost reads **unknown**; the boot line says so. **Companions:** the worker reads each trip profile's Hermes token counters
+   (`session_model_usage` in its `state.db`, numbers only) every `COMPANION_USAGE_MINUTES` (default 5) over the existing companion SSH
+   forced command, and writes the difference since the last read as one row with `calls` = the calls it stands for. It needs
+   `USAGE_LEDGER_ENABLED=1` on the worker and the companion SSH settings, and **the host's `companion-install-host.sh` updated to this
+   release** (the new read-only `companion_usage_read` request; an older host refuses it and the worker logs `companion_usage.host_failed`).
+   The host reads only profiles that carry the `kinerary-managed` marker (like every other companion action; an unmarked one is `refused`, so run the gateway marker backfill first where it applies), and refuses outright if the protected-profiles list is empty. The interview sidecar's reports (`POST /v1/interview/:id/model-usage`) are bounded: a count over its limit is 400, a session may send 20 per 10 minutes (then 429), and they use a write queue of their own. A profile the host cannot read in full (`unsupported`, `unreadable`, `refused`) is logged and contributes nothing, never zero. A
+   companion row has no user (a conversation is not one person's). Export: `GET /v1/owner/usage.csv` (read scope) or the page's
+   Download CSV button; a TOTAL row closes the file and an unpriced cost is an empty cell.
+   Cost needs a price per model: `owner-cli.js price-set --provider <runner> --model <id> --input <usd>
+   --output <usd> [--from YYYY-MM-DD]` (dollars per million tokens, provider is the runner kind: claude, codex, openrouter,
+   hermes) and `price-list`. A price change adds a dated row and never rewrites what an earlier call cost; a model with no price,
+   and a call that reported no token counts, shows its cost as **unknown**, never as 0, and the page names the models to price.
+   The same is available as `POST /v1/owner/prices` (an `act` key, or the owner's session with its CSRF token; a `read` key
+   is refused 403) with a body of `provider`, `model`, `input`, `output` (decimal strings) and an optional `from` date. It only
+   ever adds a row: the same instant twice is a 409 and changes nothing. The Cost page has a form for it.
+   **A price cannot start in the past** (the route answers 400 `PRICE_IN_PAST` for a `from` earlier than now, with a minute of
+   clock slack; no `from` means now): cost is computed from the price in force at each call's own time, so a backdated price would
+   reprice calls already recorded. The operator command refuses the same, and only `price-set ... --backdate` does it on purpose
+   (it prints `BACKDATED` and the audit row says so). Dates are real days in 2000 to 2100.
+   **The ledger cannot starve the relay.** Its writes share the relay's database pool, so they run at most two at a time, each in
+   a transaction with a 2-second lock and statement timeout, queue up to 100, and drop what does not fit; one
+   `usage_ledger.dropped` line with the count is logged when the queue empties, and `usage_ledger.write_failed` carries the
+   SQLSTATE of a write that timed out. A dropped call has no ledger row, so a total can be low after such a line.
+
+7. **Announcements to users** (optional; `docs/specs/sprint-10/x-owner-dashboard.md`, S6). The page and `/v1/owner/announcements/*` exist
+   with the owner block, but a channel sends only when its settings are in the profile, and each one that is missing is said once in the
+   boot log. Add an `announcements` object inside the `owner` block:
+   - `unsubscribe_secret_ref`: a secret reference (`env://`, `file://` or `vault://`) for the key that signs the unsubscribe link in every
+     announcement email. Without it there is **no email channel** (a bulk mail is never sent without its link), and `web.email_provider`
+     must be a real one, not `log`. The link points at `web.public_origin` (`/v1/news/unsubscribe`, which the portal's nginx already
+     proxies under `/v1/`); changing the key retires every link already mailed.
+   - `address_key_secret_ref`: the key organizers' email addresses are **stored under, encrypted** (AES-256-GCM). Make it 32 random bytes
+     written base64 (`openssl rand -base64 32`), the same format as `photo_library.credential_key_secret_ref`. **Without it nothing is
+     stored** (boot log: `organizer_address.off`) and announcement email reaches nobody. Addresses are captured only for accounts that
+     organize a trip, at their next email or Google sign-in, and removed with the account. A changed key makes earlier addresses
+     unreadable until each organizer signs in again; keep the old key until they have.
+   - `test_email` and `test_telegram_chat_id` (digits only, a private chat): the owner's **own** destinations for "send test to me".
+     The request never names where a test goes; unset, the test is refused (409).
+   Telegram messages go out through the same bot as the trip groups, so a Telegram announcement needs no setting beyond the bot. Messages
+   leave only in each trip's local 09:00 to 20:00, which the api reads through the runtime gateway (`web.runtime_exchange_key_secret_ref`);
+   without it announcements queue and expire after seven days.
+   **Way back:** an api from before this release refuses a profile whose `owner` block has an `announcements` key (the block is set
+   aside whole), so remove `owner.announcements` before rolling back to a release without it (migrations `20261205120000` and
+   `20261205130000` are `rollback: compatible`).
+
+A successful sign-in ends that owner's other sessions. Five wrong attempts lock an account for 15 minutes, and each client address has its own budget of 20 sign-in requests a minute
+(without `public_api.trust_proxy`, every client behind the portal shares the proxy's address, and so one budget; the api therefore
+refuses to run the owner routes without it, see step 2). Sign-in, a lockout, a failed sign-in and every key made or revoked are
+written to `audit_events` (action `owner.*`; the actor is an owner id, never a user name or any secret).
+
+**Way back.** A feature switch is not the mechanism here: take the `owner` block out of the profile and restart the api, and the
+routes are gone (404). The four `owner_*` tables stay, harmless (migrations `20261204100000` and `20261204140000` are `rollback: compatible`).
+The ledger is switched off by unsetting `USAGE_LEDGER_ENABLED` and restarting; `model_usage_events` and `model_prices` stay, harmless
+(migrations `20261205100000` and `20261205150000` are `rollback: compatible`).
+**Before rolling the VM back to a release without the owner dashboard, remove the `owner` block first**: the profile's top level
+is strict, so an older api refuses a profile that carries it (the set-aside only protects this release from a bad block).
+
 ## Upgrades and rollback
 
 One VM, a snapshot before every upgrade, three ways back. A second standby VM
@@ -1427,6 +1558,20 @@ sudo kinerary-cp-release rollback [--restore-db] [--dry-run]
 sudo kinerary-cp-release verify
 sudo kinerary-cp-release prune --dry-run
 ```
+
+**The snapshot is a deployment setting** (owner decision, 2026-12-04):
+`KINERARY_RELEASE_SNAPSHOT` in `vm.env`. Unset or `on` keeps everything below
+as written. `off` skips the Proxmox snapshot, the host's preflight with its
+disk worst-case check, and the pruning of older release snapshots; the
+`pg_dump` is still taken, and `plan`, `upgrade --dry-run` and `upgrade` each
+say `snapshot: off (KINERARY_RELEASE_SNAPSHOT)`, with the upgrade's history row
+recording `off` in place of a snapshot name. Any other value (`false`, `0`, a
+typo) is **refused** before anything is fetched: it fails closed to "keep the
+snapshot", never to off. What switching it off costs: the third way back
+(`vm-restore-snapshot.sh`, the whole VM) does not exist for an upgrade made
+with it off. `rollback` is unchanged: `--keep-db` keeps the database, and
+`--restore-db` restores the pre-upgrade dump, which is a dump, not a snapshot,
+so it is still there; a rollback of such an upgrade says so in its output.
 
 **An upgrade**, in order:
 1. **Prepare.** Build the images (api, worker, agent-runtime; plus portal and

@@ -11,11 +11,11 @@
  *   (an `edit` may change only one of those, AC-24; a reply to one is a reply to the
  *   assistant), the inbound message ids seen (a `reply_to` quotes only a message of the
  *   same chat), and the recent inbound media (the bridge's quote carries no media, so a
- *   reply to a document can bring it only if the relay remembers it, AC-26).
+ *   reply to a document or a photo can bring it only if the relay remembers it, AC-26).
  *
  * Neither holds a real WhatsApp id or a phone number: keys are aliases, senders are
  * opaque ids, message ids are WhatsApp's own random tokens. A relay restart forgets
- * both, which costs at most an edit refused or a replied-to document not joined.
+ * both, which costs at most an edit refused or a replied-to document or photo not joined.
  */
 import type { MediaKind } from "../media-store.js";
 import { structuredLog } from "../../redaction.js";

@@ -5,14 +5,18 @@
 // without checking again: text is a string (and is only ever drawn as text), an author kind or delivery state
 // it does not know is read as the most restrained one, and `blocks` (the companion's cards and actions, slice S8) are kept only
 // on a companion row and only when each is exactly what the closed registry (chat-actions.ts) knows.
-import { ApiError, api, runtimeUrl, tokenStore } from "./api";
+import { ApiError, api, readChatMap, runtimeUrl, tokenStore, type ChatMapData } from "./api";
 import { readBlocks, type ChatBlock } from "./chat-actions";
 
 export type ChatAuthorKind = "member" | "companion" | "system";
 export type ChatRelayState = "pending" | "delivered" | "answered" | "unanswered" | "expired" | "local";
 
 /** A file on a message (S7): the descriptor only; the bytes come from `fetchChatAttachment` (the member route applies the audience rule). */
-export type ChatAttachment = { id: string; filename: string; mime: string; size: number; read: boolean };
+export type ChatAttachment = {
+  id: string; filename: string; mime: string; size: number; read: boolean;
+  /** The picture's stored size in pixels, when the site sends it (it reserves the space before the image loads). Absent for older rows. */
+  width?: number; height?: number;
+};
 /** What the server answers to an upload. */
 export type UploadedFile = { id: string; filename: string; mime: string; size: number };
 /** The phone's location as a message carries it (S11): 3 decimals, a fix at most two minutes old. Never read back from the server. */
@@ -34,16 +38,38 @@ export type ChatRow = {
   blocks: ChatBlock[];
   /** The files a member attached (S7). Empty for a row from a site that predates attachments. */
   attachments: ChatAttachment[];
+  /** The places of a companion's map message (#879), next to its picture. Only on a companion row and only when it parses; otherwise the picture is all there is. */
+  map?: ChatMapData;
   /** Present only in an organizer's responses; anything but "all" is for organizers alone. */
   audience?: string;
 };
 
-export type ChatPage = { rows: ChatRow[]; hasMore: boolean; cursor: number; unread: number };
+/**
+ * The room's status line (the relay's "one moment, checking", server/trip-chat.js `status`): a KEY from a closed set, never words, and
+ * how long it has left. The page chooses the wording. A key this build does not know is no status: it promises nothing to draw.
+ */
+export type RoomStatusKey = "checking";
+export type ChatStatus = { key: RoomStatusKey; secondsLeft: number } | null;
+const STATUS_KEYS: readonly string[] = ["checking"];
+const STATUS_MAX_SECONDS = 180;
+
+export function readStatus(raw: unknown): ChatStatus {
+  if (!raw || typeof raw !== "object") return null;
+  const status = raw as Record<string, unknown>;
+  if (typeof status.key !== "string" || !STATUS_KEYS.includes(status.key)) return null;
+  const left = status.seconds_left;
+  if (typeof left !== "number" || !Number.isFinite(left) || left < 1) return null;
+  return { key: status.key as RoomStatusKey, secondsLeft: Math.min(Math.trunc(left), STATUS_MAX_SECONDS) };
+}
+
+export type ChatPage = { rows: ChatRow[]; hasMore: boolean; cursor: number; unread: number; status: ChatStatus };
 
 const KINDS: readonly string[] = ["member", "companion", "system"];
 const STATES: readonly string[] = ["pending", "delivered", "answered", "unanswered", "expired", "local"];
 
 const wholeNumber = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+const dimension = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= 20000;
 
 /** The files a row names: only well-formed ones, so an id is always safe to put in a route. */
 export function readAttachments(raw: unknown): ChatAttachment[] {
@@ -58,6 +84,7 @@ export function readAttachments(raw: unknown): ChatAttachment[] {
       mime: typeof a.mime === "string" ? a.mime : "application/octet-stream",
       size: wholeNumber(a.size) ? a.size as number : 0,
       read: a.read === true,
+      ...(dimension(a.width) && dimension(a.height) ? { width: a.width as number, height: a.height as number } : {}),
     }];
   });
 }
@@ -82,6 +109,7 @@ export function readRow(raw: unknown): ChatRow | null {
     created_at: typeof row.created_at === "string" ? row.created_at : "",
     blocks: readBlocks(row.blocks, author_kind),
     attachments: readAttachments(row.attachments),
+    ...(author_kind === "companion" && readChatMap(row.map) ? { map: readChatMap(row.map)! } : {}),
     ...(typeof row.audience === "string" ? { audience: row.audience } : {}),
   };
 }
@@ -94,6 +122,8 @@ function readPage(payload: unknown, key: "changes" | "messages"): ChatPage {
     hasMore: body.has_more === true,
     cursor: wholeNumber(body.cursor) ? body.cursor as number : 0,
     unread: wholeNumber(body.unread) ? body.unread as number : 0,
+    // A site from before the status line sends none: that is no status.
+    status: readStatus(body.status),
   };
 }
 
@@ -123,6 +153,38 @@ export async function postChatMessage(input: { text: string; addressed: boolean;
 export async function postChatRead(seq: number): Promise<number | null> {
   const body = await api<{ unread?: unknown }>("/api/chat/read", { method: "POST", body: JSON.stringify({ seq }) });
   return wholeNumber(body?.unread) ? body.unread as number : null;
+}
+
+// ── The room's Bot behavior (spec D11) ───────────────────────────────────────────────────────────────────────────────────
+// One three-way setting for how the companion takes part in the room, held by the site and written by an organizer only. `default`:
+// "Ask companion" starts on (on is a turn, off is the family only). `judge`: it starts off, and a message sent with it off is read by the
+// companion's group judge, which may join in. `quiet`: it starts off, and the companion answers only when it is turned on or named.
+// FAIL SAFE, the same rule the site and the relay apply (server/trip-chat.js, control-plane/api/src/relay/web/behavior.ts): absent is
+// `default` (a site from before the setting), a value that is present and unknown is `quiet`, the most restrictive.
+export const BOT_BEHAVIORS = ["default", "judge", "quiet"] as const;
+export type BotBehavior = (typeof BOT_BEHAVIORS)[number];
+
+export function resolveBotBehavior(value: unknown): BotBehavior {
+  if (value === undefined || value === null) return "default";
+  return value === "default" || value === "judge" || value === "quiet" ? value : "quiet";
+}
+
+/**
+ * The room's setting. A read that FAILS throws: it is never turned into `default`. The dock keeps the last answer it had (a phone on a bad
+ * network that misses one refresh must not move a `quiet` room to ON), and only a dock that has never had an answer reads as `default`
+ * (chat-behavior.ts), which is what a site from before the setting, or one that cannot answer, has always been.
+ * What the companion DOES is decided by the relay from the site's own value, never by this read.
+ */
+export async function getBotBehavior(): Promise<BotBehavior> {
+  const body = await api<unknown>("/api/chat/settings");
+  return resolveBotBehavior(body && typeof body === "object" ? (body as Record<string, unknown>).bot_behavior : undefined);
+}
+
+/** Organizers only (the site answers a member 403 `organizer_only`, which throws here). Only one of the three values is ever sent. */
+export async function putBotBehavior(value: BotBehavior): Promise<BotBehavior> {
+  if (!BOT_BEHAVIORS.includes(value)) throw new Error("Unknown bot behavior");
+  const body = await api<unknown>("/api/chat/settings", { method: "PUT", body: JSON.stringify({ bot_behavior: value }) });
+  return resolveBotBehavior(body && typeof body === "object" ? (body as Record<string, unknown>).bot_behavior : undefined);
 }
 
 /** One nonce per message the person writes: the server stores a message once per author and nonce (AC-9). */
@@ -235,11 +297,20 @@ export function uploadChatAttachment(file: File, onProgress: (fraction: number) 
         });
         return;
       }
+      // A limit says how long to wait (Retry-After, in seconds): the queue (chat-outbox.ts) goes again after it.
+      const wait = typeof request.getResponseHeader === "function" ? Number(request.getResponseHeader("Retry-After")) : NaN;
+      if (request.status === 429 && Number.isFinite(wait) && wait > 0) body = { ...body, retry_after: wait };
       reject(new ApiError(typeof body.error === "string" ? body.error : `HTTP_${request.status}`, request.status, body));
     };
     signal?.addEventListener("abort", () => request.abort(), { once: true });
     request.send(form);
   });
+}
+
+/** The uploader lets go of an upload no message holds (a photo taken off a pending message). Best effort: the server's sweep takes it in any case. */
+export async function deleteChatAttachment(id: string): Promise<void> {
+  if (!ATTACHMENT_ID.test(id)) return;
+  await api<unknown>(`/api/chat/attachments/${id}`, { method: "DELETE" });
 }
 
 /** A file's bytes, through the member route (the Authorization header cannot ride an <img src>, so the page fetches and shows a blob). */

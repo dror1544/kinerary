@@ -6,12 +6,13 @@
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import type { Booking, ItineraryItem, TripConfig } from "./api";
-import { ACTIONS, readBlock, readBlocks, resolveAction, rideUrl, telUrl, type ChatBlock, type ChatData } from "./chat-actions";
+import { ACTIONS, placeBlocks, readBlock, readBlocks, resolveAction, rideUrl, telUrl, type ChatBlock, type ChatData } from "./chat-actions";
 import { hrefFor } from "./deep-link";
 import { linkOf } from "./chat-actions";
 
 const shared = createRequire(import.meta.url)("../../shared/chat-blocks.js") as {
   parseBlocks: (text: string) => { text: string; blocks: ChatBlock[] };
+  canonicalBlock: (block: unknown) => ChatBlock | null;
   hashFor: (block: unknown) => string | null;
   ACTIONS: Record<string, string[]>;
 };
@@ -82,6 +83,27 @@ describe("readBlock: the closed registry, re-validated in the browser (AC-28, AC
     }
   });
 
+  // `at`: where the token stood. The two registries hold the same accept/reject list for it (tests/chat-blocks.test.js).
+  it("`at` is one optional key, read the way the shared registry reads it: a valid one is kept, a bad one leaves the block without it", () => {
+    const base = { type: "item", id: "a" };
+    const action = { type: "action", action: "navigate", id: "a", target: { type: "item", id: "a" } };
+    for (const at of [0, 12, 5e6, undefined, -1, 1.5, "3", NaN, Infinity, 1e99, Number.MAX_SAFE_INTEGER + 2, null, {}, [], true]) {
+      for (const block of [base, action]) {
+        const sent = { ...block, at, html: "<b>" };
+        const local = readBlock(sent);
+        expect(local, String(at)).toEqual(shared.canonicalBlock(sent));
+        expect(local).not.toBeNull();
+        expect(Object.keys(local!)).not.toContain("html");
+      }
+    }
+    expect(readBlock({ ...action, target: { ...action.target, at: 4 } })).toEqual(action);
+    expect(readBlock({ type: "item", id: "<b>", at: 3 })).toBeNull();
+  });
+
+  it("a block is read once, whatever its `at`; the first position wins", () => {
+    expect(readBlocks([{ type: "item", id: "a", at: 2 }, { type: "item", id: "a", at: 9 }], "companion")).toEqual([{ type: "item", id: "a", at: 2 }]);
+  });
+
   it("the action table is the shared one", () => {
     expect(Object.fromEntries(Object.entries(ACTIONS).map(([k, v]) => [k, [...v]]))).toEqual(shared.ACTIONS);
   });
@@ -111,6 +133,21 @@ describe("resolveAction: built from the viewer's own data (AC-29, AC-30, AC-31)"
     const waze = resolveAction(act("navigate", "item", "wazeq"), data({ navApp: "waze" }));
     expect((waze as { href: string }).href).toBe("https://waze.com/ul?ll=48.2,7.5&navigate=yes");
     expect(resolveAction(act("navigate", "item", "free"), data())).toBeNull();
+  });
+
+  it("navigate to an item exists only when the trip stores its place: a bare caption gets no button in either app (never a search on its name)", () => {
+    for (const navApp of ["google", "waze"] as const) {
+      for (const id of ["bare", "hotel1", "hotel_paris"]) expect(resolveAction(act("navigate", "item", id), data({ navApp })), `${id} ${navApp}`).toBeNull();
+    }
+  });
+
+  it("navigate for Waze builds its target from what is stored: coordinates, an explicit address, the booking's link", () => {
+    const hrefOf = (id: string, navApp: "google" | "waze") => (resolveAction(act("navigate", "item", id), data({ navApp })) as { href: string } | null)?.href;
+    expect(hrefOf("coords", "waze")).toBe("https://waze.com/ul?ll=48.0794,7.3585&navigate=yes");
+    expect(hrefOf("atpath", "waze")).toBe("https://waze.com/ul?ll=48.1,7.4&navigate=yes");
+    expect(hrefOf("addr", "waze")).toBe("https://waze.com/ul?q=Rue%20du%20Vin%2012%20Colmar&navigate=yes");
+    expect(hrefOf("withbooking", "waze")).toBe("https://maps.example/winery"); // no coordinates, no address: the stored link itself
+    expect(hrefOf("withbooking", "google")).toBe("https://maps.example/winery");
   });
 
   it("navigate to a booking only when the booking stores a place; never a search made up from its name", () => {
@@ -218,5 +255,66 @@ describe("navigate to a place the trip does not store", () => {
     for (const id of ["%3Cscript%3E", "a%00b", "a%E2%80%AEb", "%E0%A4%A", "x"]) expect(readBlock(block(id))).toBeNull();
     expect(readBlock({ type: "action", action: "ride", id: ID, target: { type: "place", id: ID } })).toBeNull();
     expect(readBlock({ type: "place", id: ID })).toBeNull();
+  });
+});
+
+describe("placeBlocks: where each block is drawn in its message", () => {
+  const card = (id: string, at?: number): ChatBlock => ({ type: "item", id, ...(at === undefined ? {} : { at }) });
+  const nav = (id: string, at?: number): ChatBlock => ({ type: "action", action: "navigate", id, target: { type: "item", id }, ...(at === undefined ? {} : { at }) } as ChatBlock);
+  const two = "Cafe Lumiere is cosy.\n\nBistro Aurore has fine soup.";
+
+  it("two places: each place's blocks go under its own text, in their order, and the last text keeps its blocks too", () => {
+    const placed = placeBlocks(two, [card("a", 22), nav("a", 23), card("b", two.length), nav("b", two.length)]);
+    expect(placed).toEqual({
+      segments: [{ text: "Cafe Lumiere is cosy.", blocks: [card("a", 22), nav("a", 23)] }, { text: "Bistro Aurore has fine soup.", blocks: [card("b", two.length), nav("b", two.length)] }],
+      tail: [],
+    });
+  });
+
+  it("a position in the middle of a line is moved to the end of that line, so a button never lands inside a sentence", () => {
+    const text = "First line has Cafe A in it.\nSecond line has Cafe B in it.";
+    const placed = placeBlocks(text, [card("a", 10), card("b", 40)])!;
+    expect(placed.segments.map((s) => s.text)).toEqual(["First line has Cafe A in it.", "Second line has Cafe B in it."]);
+    expect(placed.segments.map((s) => s.blocks.map((b) => b.id))).toEqual([["a"], ["b"]]);
+  });
+
+  it("a token that stood at the start of a line belongs to the text above it; one at the very start belongs to the first line", () => {
+    const text = "Alpha spot.\n\nBeta spot.";
+    expect(placeBlocks(text, [card("a", 12), card("b", text.length)])!.segments.map((s) => s.text)).toEqual(["Alpha spot.", "Beta spot."]);
+    const lead = placeBlocks("Alpha spot.\nBeta spot.", [card("a", 0), card("b", 21)])!;
+    expect(lead.segments.map((s) => [s.text, s.blocks.map((b) => b.id)])).toEqual([["Alpha spot.", ["a"]], ["Beta spot.", ["b"]]]);
+  });
+
+  it("one place, or every block landing in the same spot, or no `at` at all: nothing is moved (null), as before", () => {
+    expect(placeBlocks(two, [card("a", two.length), nav("a", two.length)])).toBeNull();
+    expect(placeBlocks("One line only, two cafes.", [card("a", 5), card("b", 8)])).toBeNull(); // both snap to the line's end
+    expect(placeBlocks(two, [card("a"), nav("a")])).toBeNull();
+    expect(placeBlocks(two, [])).toBeNull();
+    expect(placeBlocks("", [card("a", 0), card("b", 0)])).toBeNull();
+  });
+
+  it("a block with no usable `at` (old row, bad value, past the text) is drawn after the text, after the placed ones", () => {
+    const placed = placeBlocks(two, [card("a", 22), card("b", two.length), card("old"), card("far", 9999)])!;
+    expect(placed.segments.map((s) => s.blocks.map((b) => b.id))).toEqual([["a"], ["b"]]);
+    expect(placed.tail.map((b) => b.id)).toEqual(["old", "far"]);
+  });
+
+  it("offsets that run backwards are still drawn by position; blocks at one position keep the order they came in", () => {
+    const placed = placeBlocks(two, [card("late", two.length), card("early", 22), nav("early", 22)])!;
+    expect(placed.segments.map((s) => s.blocks.map((b) => b.id))).toEqual([["early", "early"], ["late"]]);
+    expect(placed.segments[0].blocks.map((b) => b.type)).toEqual(["item", "action"]);
+  });
+
+  it("segment text never starts or ends with the blank lines it was cut at, and no segment is empty of both text and blocks", () => {
+    const text = "Alpha spot.\n\n\nBeta spot.\n";
+    const placed = placeBlocks(text, [card("a", 12), card("b", 5), card("c", text.length)])!;
+    for (const seg of placed.segments) expect(seg.text).toBe(seg.text.replace(/^\s*\n|\n\s*$/g, ""));
+    expect(placed.segments.every((s) => s.text !== "" || s.blocks.length > 0)).toBe(true);
+  });
+
+  it("every block of the input comes out exactly once", () => {
+    const blocks = [card("a", 22), nav("a", 23), card("b", two.length), card("c"), card("d", 9999)];
+    const placed = placeBlocks(two, blocks)!;
+    expect([...placed.segments.flatMap((s) => s.blocks), ...placed.tail].map((b) => JSON.stringify(b)).sort()).toEqual(blocks.map((b) => JSON.stringify(b)).sort());
   });
 });

@@ -50,7 +50,7 @@ including children. This policy explains what we collect, why, who sees it, and 
 | Traveller details: names, ages, family group, needs (dietary, allergy, medical, mobility) | The organizer | To plan for each traveller (for example suitable food or pace) | The organizer; medical and allergy needs are organizer-only unless the organizer shares them | As trip details |
 | Documents you upload: bookings, tickets, PDFs, photos of documents | You or a traveller, through the bot, the group or the site | To read dates, bookings and plans into the trip | The organizer; booking details are shown to signed-in travellers on the trip site | As trip details; originals are archived when the trip is taken down (section 8) |
 | Bookings: supplier, confirmation number, cost, passengers, door codes or PINs that you add | You, the companion, or read from documents | To show the family what is booked and when | The organizer; signed-in travellers on the trip site (drafts are organizer-only) | As trip details |
-| Photos and the information stored in them (when and where a photo was taken, from its location data, and the camera or phone) | Travellers uploading to the trip site | To show them on the trip site, sort them by day and place, and make content for that trip, such as albums, recaps, a journal or a route map | Signed-in travellers of that trip; an album share link works for anyone who has the link. It shows the trip's place and the season and year (for example "Kyoto, Autumn 2026"), not when or where each photo was taken, and photos cannot be downloaded from it. Links made before this change can still show each photo's time and place and allow downloads until we update them on every trip site. | As trip details |
+| Photos and the information stored in them (when and where a photo was taken, from its location data, and the camera or phone) | Travellers uploading to the trip site | To show them on the trip site, sort them by day and place, and make content for that trip, such as albums, recaps, a journal or a route map | Signed-in travellers of that trip; an album share link works for anyone who has the link. It shows the trip's place and the season and year (for example "Kyoto, Autumn 2026") and photos cannot be downloaded from it. A single photo shared by link follows the setting of the person who took it (section 9, "Share where my photos were taken"): when that setting is on, as it is by default, the shared picture keeps its location, time and camera details, so anyone with the link who opens the file can read them; when it is off, they are removed. Links made before this change can still show each photo's time and place and allow downloads until we update them on every trip site. | As trip details |
 | Comments, ratings, RSVPs, tasks, lost-and-found reports, trivia scores | Travellers using the trip site | To run the trip site's features | Signed-in travellers of that trip | As trip details |
 | Messages to the bot, and messages in a group where the companion is added | You and group members | To answer questions, run the interview, and update the trip | The AI models that process them (section 6); our operator | Conversation state: 90 days; the last state is kept in the trip's archive |
 | Companion memory: short notes about how the family likes to be helped (tone, language, preferences) | The companion, from conversations | To serve the family better | The organizer can ask to see or delete it; never shown on the trip site | With the trip, then in its archive (section 8) |
@@ -151,10 +151,23 @@ receive your IP address but no account data.
 To name the town where a photo was taken, the trip site sends OpenStreetMap's place service that photo's position (or, if the photo carries none, the position you shared with the message it came in),
 rounded to about one kilometre, and nothing else: no photo, no name, no trip. Only the town name is kept.
 
-This is your choice, per person: in your account settings, "Share where my photos were taken" is on by default. Turn it off and the
-photos you upload carry no place: the position and the town name are not kept, no place lookup is made for them, and a JPEG's
-own position is cut out of the file we store. Photos you already have are cleaned the same way. Copies already sent to a
-photo library or shared outside the trip site are not changed by this.
+This is your choice, per person: in your account settings, "Share where my photos were taken" is on by default. While it is on, the
+travellers of your trip, and anyone you or they share one of your photos with by link, receive the photo as you took it, with where
+and when it was taken. Turn it off and the photos you upload carry no place: the position and the town name are not kept, and no
+place lookup is made for them. Photos you already have lose their saved position and town name the same way. A position and town name removed this way cannot be recovered, even if you turn the setting back on.
+
+We do not change the file you uploaded. It stays as you sent it, and you always see it as it is. When a copy goes to anyone else, the
+position, time and camera details inside it are cut out of that copy, at that moment, so your choice, and a later change of mind,
+applies to all your photos at once. If they cannot be cut out cleanly, the photo is not sent. After you turn the setting off, a
+picture a browser or a link preview has already loaded can still show its place for up to 5 minutes. A copy that was already taken
+(downloaded, kept by a link-preview service, or sent to a photo library) cannot be recalled.
+
+If you are removed from a trip, what you published there stays, and your last choice about sharing where your photos were taken keeps applying, unless the organizer asks us to remove it.
+
+**Dictation in the trip chat**: the microphone button uses your browser's own speech-to-text. Depending on the browser, it may send
+what you say to the browser's maker (for example Google for Chrome, Apple for Safari) to turn it into text. We never receive the
+audio, only the words you choose to send. It listens only after you press the button, and your browser asks for microphone
+permission first.
 
 **AI assistants you connect yourself**: an organizer or traveller can connect their own Claude or ChatGPT to a
 trip. That assistant then reads trip data under your account with that company and its privacy policy. You
@@ -196,7 +209,9 @@ The portal (app.ara-united.store) sets only the cookies it needs to work. No adv
 
 The portal also keeps short-lived items in your browser tab's session storage (a draft trip form, a Telegram
 Mini App marker); they are gone when you close the tab. A trip website keeps your sign-in token (30 days) and
-your packing-list ticks in your browser's local storage.
+your packing-list ticks, and, only on a trip where voice dictation in the chat is switched on, the language (Hebrew or English) you last typed in the trip chat or chose for dictation, and your dictation settings, in your browser's local storage.
+
+A photo or file you send in the trip chat is kept in your browser's storage, on your own device, until it is uploaded, and the reference number of an uploaded one until its message is posted; it leaves your device only as the upload and the message you sent. A photo that has been uploaded but whose message has not been posted yet is kept on the trip's server for up to about a day, visible only to the person who uploaded it, and is then deleted.
 
 Third-party content: the Google sign-in button and Google Fonts (Google), and inside Telegram the Telegram
 Mini App script. These providers can see your IP address.

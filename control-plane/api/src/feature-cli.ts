@@ -141,7 +141,7 @@ async function cmdSet(positional: string[], flags: Map<string, string>): Promise
     const where = scope === "trip" ? `trip ${flags.get("trip")}` : scope === "all_trips" ? "every trip" : "trips created from now on";
     const was = result.previous === null ? "unset" : result.previous ? "on" : "off";
     process.stdout.write(`${name} is ${value} for ${where} (was ${was}). Recorded in the history.\n`);
-    process.stdout.write("Relay-side features read it on their next check.\n");
+    process.stdout.write("Relay-side features read it on their next check. A site-surface switch reaches the trip's running site when the control plane's API next pushes (within about a minute; a site that is down or older than the push is retried or waits for its rollout). This command holds no gateway key and pushes nothing itself.\n");
     return 0;
   } finally {
     await pool.end();

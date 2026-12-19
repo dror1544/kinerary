@@ -19,8 +19,13 @@ FROM nginx:stable-alpine
 #                             working as before; a deployment overrides it (compose does).
 #   NGINX_ENTRYPOINT_LOCAL_RESOLVERS  makes the entrypoint export NGINX_LOCAL_RESOLVERS from
 #                             /etc/resolv.conf, which the template's `resolver` line uses.
+#   OWNER_HOST                the host web/nginx.owner.conf answers for (the owner dashboard's own server block). The default is
+#                             a name no request carries, so a deployment that sets nothing has no owner host and the organizer
+#                             server answers everything, as before; a deployment overrides it (compose does).
 ENV CONTROL_PLANE_API_ORIGIN=http://control-plane-api:4310 \
+    OWNER_HOST=owner.invalid \
     NGINX_ENTRYPOINT_LOCAL_RESOLVERS=1 \
-    NGINX_ENVSUBST_FILTER='^(CONTROL_PLANE_API_ORIGIN|NGINX_LOCAL_RESOLVERS)$'
+    NGINX_ENVSUBST_FILTER='^(CONTROL_PLANE_API_ORIGIN|NGINX_LOCAL_RESOLVERS|OWNER_HOST)$'
 COPY web/nginx.conf /etc/nginx/templates/default.conf.template
+COPY web/nginx.owner.conf /etc/nginx/templates/owner.conf.template
 COPY --from=build /app/dist /usr/share/nginx/html

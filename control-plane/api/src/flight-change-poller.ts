@@ -1,3 +1,4 @@
+import { outboxGroupChatSql } from "./trip-audience.js";
 import type pg from "pg";
 import { z } from "zod";
 import { findSwitch } from "../../../shared/feature-switches.js";
@@ -194,6 +195,7 @@ async function pollTrip(deps: FlightChangePollerDeps, tripId: string, now: Date,
         tripId,
         type: FLIGHT_CHANGED_TYPE,
         target: "trip_group",
+        channels: ["telegram", "web"],
         dedupeKey: `flight-change:${tripId}:${flightKey}:${Math.max(...list.map((c) => c.id))}`,
         payload: {
           language: plan.language,
@@ -244,9 +246,9 @@ export async function pollFlightChangesOnce(deps: FlightChangePollerDeps): Promi
   const summary: FlightPollSummary = { polled: 0, enqueued: 0, failed: 0 };
   const eligible: string[] = [];
   try {
-    // Telegram groups only, as the plan-change line: a WhatsApp group's alias does not match, so a trip whose only group is one is not polled.
+    // A trip with a Telegram group or a web chat room (`outboxGroupChatSql()`; the audience itself still follows the policy and the transports): a WhatsApp group's alias matches neither, so a trip whose only group is one is not polled.
     const candidates = await deps.db.query<{ trip_id: string }>(
-      `SELECT DISTINCT trip_id FROM control_plane.telegram_chat_bindings WHERE closed_at IS NULL AND chat_id ~ '^-[0-9]{1,20}$' ORDER BY trip_id`,
+      `SELECT DISTINCT trip_id FROM control_plane.telegram_chat_bindings WHERE closed_at IS NULL AND ${outboxGroupChatSql()} ORDER BY trip_id`,
     );
     let everyReadSucceeded = true;
     for (const { trip_id: tripId } of candidates.rows) {

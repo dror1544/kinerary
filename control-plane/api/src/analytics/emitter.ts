@@ -41,6 +41,7 @@ import {
   type EventMetadata,
   type EventType,
   type Outcome,
+  type Platform,
 } from "./contract.js";
 import type { InboundFacts, JudgeFacts, LevelChangeFacts } from "./relay-facts.js";
 import { writeAssistantEvents, type WriteResult } from "./store.js";
@@ -124,6 +125,7 @@ interface OpenTurn {
 interface ChatContext {
   tripId: string;
   channelType: InboundFacts["channelType"];
+  platform: Platform | null;
 }
 
 const LOG_EVERY_MS = 60_000;
@@ -268,6 +270,8 @@ export class RelayAssistantEvents implements ReplyObserver {
         media_kind: null,
         metadata: { proactive_level: change.level },
         tool_name: null,
+        // The /proactive command carries no platform (LevelChangeFacts); a level change is not a message and the live view does not count it.
+        platform: null,
       });
     });
   }
@@ -352,7 +356,7 @@ export class RelayAssistantEvents implements ReplyObserver {
       }
 
       const context: ChatContext | undefined = turn
-        ? { tripId: turn.facts.tripId, channelType: turn.facts.channelType }
+        ? { tripId: turn.facts.tripId, channelType: turn.facts.channelType, platform: turn.facts.platform ?? null }
         : this.chats.get(chatKey);
       if (!context) {
         if (delivery === "delivered") this.counters.unattributedReplies += 1;
@@ -374,6 +378,7 @@ export class RelayAssistantEvents implements ReplyObserver {
         media_kind: null,
         metadata: flags?.silentOnAddressed === true && delivery === "suppressed" ? { silent_on_addressed: true } : {},
         tool_name: null,
+        platform: context.platform,
       });
     });
   }
@@ -527,6 +532,7 @@ export class RelayAssistantEvents implements ReplyObserver {
       media_kind: facts.mediaKind,
       metadata: extra.metadata ?? {},
       tool_name: null,
+      platform: facts.platform ?? null,
     });
   }
 
@@ -575,7 +581,7 @@ export class RelayAssistantEvents implements ReplyObserver {
   }
 
   private rememberChat(chatKey: string, facts: InboundFacts): void {
-    this.touch(this.chats, chatKey, { tripId: facts.tripId, channelType: facts.channelType });
+    this.touch(this.chats, chatKey, { tripId: facts.tripId, channelType: facts.channelType, platform: facts.platform ?? null });
   }
 
   /**

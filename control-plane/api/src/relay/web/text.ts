@@ -13,6 +13,7 @@
  */
 import { createHmac } from "node:crypto";
 import { WEB_ROOM_MIN_KEY_BYTES } from "../../identity.js";
+import { headingText, isTableSeparator, trimTrailingBlanks } from "../line-patterns.js";
 
 // Private-use sentinels, stripped from the input first so a message cannot forge one.
 const PUA = /[-]/g;
@@ -85,9 +86,8 @@ const INLINE_CODE = /`([^`\n]+)`/g;
 const IMAGE = /!\[([^\]\n]{0,500})\]\(\s*(https?:\/\/[^\s)]{1,2000})(?:\s[^)]{0,300})?\)/g;
 const LINK = /\[([^\]\n]{0,500})\]\(\s*(https?:\/\/[^\s)]{1,2000})(?:\s[^)]{0,300})?\)/g;
 const BARE_URL = /https?:\/\/[^\s<>()[\]]{1,2000}[^\s<>()[\].,;:!?'"»”’)]/g;
-const HEADING = /^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/;
 const RULE = /^[ \t]*([-*_])([ \t]*\1){2,}[ \t]*$/;
-const TABLE_SEPARATOR = /^[ \t]*\|?[ \t]*:?-+:?[ \t]*(\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
+// HEADING and TABLE_SEPARATOR are linear scans (../line-patterns.ts): as patterns they backtracked without limit on a long run of spaces (#878).
 const BULLET = /^([ \t]*)[*+-][ \t]+/;
 const LD = "\\p{L}\\p{N}";
 
@@ -113,11 +113,11 @@ function restore(text: string, slots: string[]): string {
 }
 
 function convertLine(line: string): string {
-  const heading = HEADING.exec(line);
-  if (heading) return heading[1] ?? "";
+  const heading = headingText(line);
+  if (heading !== null) return heading;
   if (RULE.test(line)) return "";
   if (line.trimStart().startsWith("|") && line.includes("|")) {
-    if (TABLE_SEPARATOR.test(line)) return "";
+    if (isTableSeparator(line)) return "";
     return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim()).join(" | ");
   }
   return line.replace(BULLET, "$1- ");
@@ -160,7 +160,7 @@ export function toWebText(markdown: string): string {
     text = unescapeMarkdownV2(stripEmphasis(text));
     return restore(text, slots)
       .split("\n")
-      .map((line) => line.replace(/[ \t]+$/g, ""))
+      .map((line) => trimTrailingBlanks(line))
       .join("\n")
       .replace(/\n{3,}/g, "\n\n")
       .trim();

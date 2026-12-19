@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { ArrowUpRight, Bot, CheckCircle2, ImagePlus, Pencil, Users } from "lucide-react";
-import { ApiError, getCompanion, getMe, getTripPhotoLibrary, getWhatsAppConnections, type TripSummary } from "../../api";
+import { ApiError, getCompanion, getMe, getPeople, getTripPhotoLibrary, getWhatsAppConnections, type TripSummary } from "../../api";
 import { ServiceTile } from "../../components/ServiceTile";
 import { SidePanel } from "../../components/SidePanel";
 import { ServiceMark } from "../chat-service";
@@ -12,8 +12,10 @@ import { SecondaryOrganizersPanel } from "../SecondaryOrganizersPanel";
 import { TripPhotoLibrary } from "../TripPhotoLibrary";
 import { TripTelegramCard } from "../TripTelegram";
 import { TripWhatsApp } from "../TripWhatsApp";
-import { COMPANION_KEY, CompanionPanel, companionState } from "./CompanionPanel";
+import { TripWebChat } from "../TripWebChat";
+import { COMPANION_KEY, CompanionPanel, companionState, companionStatusPill } from "./CompanionPanel";
 import { EditTripPanel } from "./EditTripPanel";
+import { PEOPLE_KEY, PeoplePanel, peopleTileLine } from "./PeoplePanel";
 import { dateRange, humanize, setupIsComplete, tripStage } from "./trip-stage";
 import { publicAddress, TripAddress, useTripCover } from "./TripCover";
 
@@ -82,7 +84,13 @@ export function TripPageV2({ trip, scoped, setup, people }: { trip: TripSummary;
     else if (!companion.data) companionTile = <ServiceTile mark={mark} name="Companion" line="Could not load" state="attention" onOpen={openPanel("companion")} />;
     else {
       const named = companion.data.name ?? "Not named yet";
-      companionTile = <ServiceTile mark={mark} name="Companion" line={`${named} · ${companionState(companion.data)}`} state="plain" onOpen={openPanel("companion")} />;
+      // With a status the tile says whether the companion is working, with a pill whose word carries the state; a control plane that
+      // predates it answers without one, and the tile keeps the name and group behaviour it had.
+      // An unknown status says nothing useful, so the tile keeps the name and group behaviour (the panel still shows the rows).
+      const pill = companion.data.status && companion.data.status.state !== "unknown" ? companionStatusPill(companion.data.status) : null;
+      companionTile = pill && companion.data.status
+        ? <ServiceTile mark={mark} name="Companion" line={companion.data.status.line} state={pill.state} label={pill.label} onOpen={openPanel("companion")} />
+        : <ServiceTile mark={mark} name="Companion" line={`${named} · ${companionState(companion.data)}`} state="plain" onOpen={openPanel("companion")} />;
     }
   }
 
@@ -128,11 +136,20 @@ export function TripPageV2({ trip, scoped, setup, people }: { trip: TripSummary;
     );
   }
 
+  // People (P3): who is on the trip, from the trip's own list; the tile says so only once the control plane has answered. A control plane
+  // that predates the route (404), a failure or a session that may not read it (a Telegram-minted one) leaves today's line: accounts.
+  const peopleRead = useQuery({
+    queryKey: PEOPLE_KEY(trip.id), queryFn: () => getPeople(trip.id), retry: false,
+    enabled: showPeople && organizerSide && me.isSuccess && !scoped,
+  });
+  const peopleLine = peopleRead.data
+    ? [peopleTileLine(peopleRead.data), invites > 0 ? `${plural(invites, "invite", "invites")} not opened` : ""].filter(Boolean).join(" · ")
+    : [peopleCount > 0 ? plural(peopleCount, "person", "people") : "", invites > 0 ? `${plural(invites, "invite", "invites")} not opened` : ""].filter(Boolean).join(" · ") || "Invite someone";
+
   const peopleTile = !showPeople ? null : scoped
     ? <ServiceTile mark={<Users size={22} aria-hidden="true" />} name="People" line="Invites and organizers" state="locked" />
     : <ServiceTile
-      mark={<Users size={22} aria-hidden="true" />} name="People" onOpen={openPanel("people")} state="plain"
-      line={[peopleCount > 0 ? plural(peopleCount, "person", "people") : "", invites > 0 ? `${plural(invites, "invite", "invites")} not opened` : ""].filter(Boolean).join(" · ") || "Invite someone"}
+      mark={<Users size={22} aria-hidden="true" />} name="People" onOpen={openPanel("people")} state="plain" line={peopleLine}
     />;
 
   const place = [trip.destination, dateRange(trip.startDate, trip.endDate), trip.tripType && trip.tripType !== "other" ? humanize(trip.tripType) : ""].filter(Boolean).join(" · ");
@@ -205,9 +222,10 @@ export function TripPageV2({ trip, scoped, setup, people }: { trip: TripSummary;
       {open === "telegram" && <SidePanel title="Telegram" returnFocusTo={opener} onClose={() => setOpen(null)}><TripTelegramCard trip={trip} /></SidePanel>}
       {open === "whatsapp" && <SidePanel title="WhatsApp" returnFocusTo={opener} onClose={() => setOpen(null)}><TripWhatsApp trip={trip} /></SidePanel>}
       {open === "photos" && <SidePanel title="Photos" returnFocusTo={opener} onClose={() => setOpen(null)}><TripPhotoLibrary trip={trip} /></SidePanel>}
-      {open === "companion" && <SidePanel title="Companion" returnFocusTo={opener} onClose={() => setOpen(null)}><CompanionPanel tripId={trip.id} owner={trip.permissions.role === "owner"} /></SidePanel>}
+      {open === "companion" && <SidePanel title="Companion" returnFocusTo={opener} onClose={() => setOpen(null)}><CompanionPanel tripId={trip.id} owner={trip.permissions.role === "owner"} /><TripWebChat trip={trip} /></SidePanel>}
       {open === "people" && (
         <SidePanel title="People" returnFocusTo={opener} onClose={() => setOpen(null)}>
+          {organizerSide && !scoped && peopleRead.data && <PeoplePanel tripId={trip.id} />}
           {people}
           <MembersPanel trip={trip} />
           <SecondaryOrganizersPanel trip={trip} />

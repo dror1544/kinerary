@@ -6,7 +6,7 @@ const { projectAgent } = require('../shared/agent-schema');
 const seedReconcile = require('./seed-reconcile');
 const documentGuard = require('./document-guard');
 const planConflicts = require('./plan-conflicts');
-const { createFlightWatch, flightIdentifier: watchFlightIdentifier } = require('./flight-watch');
+const { createFlightWatch, serviceActive, flightIdentifier: watchFlightIdentifier } = require('./flight-watch');
 const { recentChanges, diffPlanVersions, revisionCreatedAt, withRecentChange } = require('./recent-changes');
 // Every plan date a route below is SENT must be a day on the calendar, not
 // only the shape (second boundary re-check of PR #373); reads keep ISO_DATE_RE.
@@ -1166,7 +1166,7 @@ function tripSettings(db) {
     flight_status_check: flightFlag(row, 'flight_status_check'),
     flight_group_report: flightFlag(row, 'flight_group_report'),
     flight_gate_report: flightFlag(row, 'flight_gate_report'),
-    flight_status_provider: process.env.FLIGHTAWARE_API_KEY ? 'flightaware' : null,
+    flight_status_provider: process.env.FLIGHTAWARE_API_KEY ? 'flightaware' : serviceActive() ? 'control_plane' : null,
     updated_by: row?.updated_by || null,
     updated_at: row?.updated_at || null,
   };
@@ -2116,6 +2116,23 @@ function registerRoutes({ app, db, config, getConfig, hotelPlaces, raw, fetchImp
         today: clock.date,
         now_local: minutesToHHMM(clock.minutes),
       });
+    });
+
+    // The shared flight service (docs/specs/sprint-9/x-flight-status-service.md): what it is to look up, and what it found.
+    app.get('/api/internal/control-plane/flight-watch/wanted', internal, (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ flights: flightWatch.wanted() });
+    });
+    app.post('/api/internal/control-plane/flight-watch/observations', internal, (req, res) => {
+      const body = req.body;
+      if (!body || typeof body !== 'object' || Array.isArray(body)
+        || typeof body.identifier !== 'string' || !/^[A-Z0-9]{2,3}\d{1,4}$/.test(body.identifier)
+        || typeof body.date_from !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(body.date_from)
+        || (body.flights !== undefined && !Array.isArray(body.flights))) return res.status(400).json({ error: 'INVALID_REQUEST' });
+      const result = flightWatch.ingest(body);
+      if (!result.ok) return res.status(404).json({ error: result.code });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, recorded: result.recorded });
     });
   }
 

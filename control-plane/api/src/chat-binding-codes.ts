@@ -407,6 +407,38 @@ export async function redeemChatBindingCode(db: pg.Pool, input: RedeemInput): Pr
 
     // A `me` code: this private chat becomes the issuing account's connection to the trip.
     const traveller = await travellerOf(client, row.trip_id, row.issued_by_user_id);
+    // A link this sender made from the trip's group (x-whatsapp-identity-link, Behaviour 6): its own sender, no account, made by the sender's
+    // own reply or an organizer's confirmation. Connecting privately REPLACES it in this same transaction (the delete below), keeping the
+    // traveller it named when the account has none; a DIFFERENT traveller is a conflict, refused with the code still unspent, so one person
+    // cannot be two travellers and the organizer can Release the old link first.
+    const earlierIdentity = await client.query<{ participant_username: string | null; display_name: string | null }>(
+      `SELECT participant_username, display_name FROM control_plane.trip_person_links
+        WHERE trip_id = $1 AND platform = 'whatsapp' AND telegram_user_id = $2 AND account_user_id IS NULL
+          AND verified_via IN ('group_membership', 'organizer_confirmed')`,
+      [row.trip_id, input.senderId],
+    );
+    const earlier = earlierIdentity.rows[0] ?? null;
+    if (earlier?.participant_username && traveller && traveller.username !== earlier.participant_username) {
+      await rollback();
+      return { ok: false, reason: "CONFLICT", spent: false };
+    }
+    // A SUSPENDED link (x-whatsapp-identity-link §7): the trip site's organizer marked this very sender "not a member" (or moved or
+    // unassigned it) and the presence row says `ignored`. Replacing the link here would make an ACCOUNT link, which is never suspended,
+    // carrying the traveller the site ruled out (and the organizer role, under an owner's code). So the redemption is refused exactly as
+    // a different traveller's is: rolled back, the code unspent, the same fixed reply. It works again once the site restores the sender
+    // to the same traveller (the link is live), or the organizer Releases the link. No new line, and no role is granted either way.
+    if (earlier) {
+      const suspended = await client.query(
+        "SELECT 1 FROM control_plane.whatsapp_chat_presence WHERE trip_id = $1 AND sender_id = $2 AND state = 'ignored'",
+        [row.trip_id, input.senderId],
+      );
+      if ((suspended.rowCount ?? 0) > 0) {
+        await rollback();
+        return { ok: false, reason: "CONFLICT", spent: false };
+      }
+    }
+    const keptUsername = traveller?.username ?? earlier?.participant_username ?? null;
+    const keptName = traveller?.displayName ?? (earlier && (!traveller || traveller.username === earlier.participant_username) ? earlier.display_name : null);
     // Any other WhatsApp link of the trip that names the same account, or the same traveller (AC-9). A `me` connection
     // outranks a claim made from the group: it replaces a `group_membership` link naming the same traveller.
     const others = await client.query<{ telegram_user_id: string }>(
@@ -462,7 +494,7 @@ export async function redeemChatBindingCode(db: pg.Pool, input: RedeemInput): Pr
       `INSERT INTO control_plane.trip_person_links
          (id, trip_id, telegram_user_id, participant_username, display_name, role, verified_via, platform, account_user_id)
        VALUES ($1, $2, $3, $4, $5, 'participant', 'dashboard_code', 'whatsapp', $6)`,
-      [opaque("tpl"), row.trip_id, input.senderId, traveller?.username ?? null, traveller?.displayName ?? null, row.issued_by_user_id],
+      [opaque("tpl"), row.trip_id, input.senderId, keptUsername, keptName, row.issued_by_user_id],
     );
     await spend(bindingId);
     await client.query("COMMIT");
@@ -544,11 +576,18 @@ export interface WhatsAppPerson { username: string; displayName: string | null; 
  * id. The role is DERIVED NOW from the link's account and never read from the stored column (which is always
  * 'participant'): an active `owner` membership is `organizer`; an active `organizer` membership is
  * `secondary_organizer`; anything else, and every link with no account, is `participant`. A sender with no link is nobody.
+ *
+ * SUSPENDED LINKS. A link this feature made from the group (`group_membership` or `organizer_confirmed`, no account) is NOT honoured
+ * while the sender's presence row is `ignored`: the trip site's organizer marked the sender "not a member" there (or Unassigned it, or moved it to another traveller) and the control plane
+ * copied that decision (identity-claim.ts `markSiteIgnored`). The link row stays (Release is the organizer's, and restoring the sender on
+ * the site brings the link back); nobody is resolved through it meanwhile, so the gate, the people list and the photo saver treat the
+ * sender as nobody. A link with an account (a code redeemed in a private chat) is a different mechanism and is never suspended by this.
  */
 export async function resolveWhatsAppPerson(db: Queryable, tripId: string, senderId: string): Promise<WhatsAppPerson | null> {
   if (!tripId || !WHATSAPP_SENDER_ID.test(senderId ?? "")) return null;
-  const r = await db.query<{ participant_username: string | null; display_name: string | null; membership_role: string | null }>(
+  const r = await db.query<{ participant_username: string | null; display_name: string | null; membership_role: string | null; from_group: boolean }>(
     `SELECT l.participant_username, l.display_name,
+            (l.verified_via IN ('group_membership', 'organizer_confirmed') AND l.account_user_id IS NULL) AS from_group,
             (SELECT m.role FROM control_plane.trip_memberships m
               WHERE m.trip_id = l.trip_id AND m.user_id = l.account_user_id AND m.status = 'active'
               ORDER BY (m.role = 'owner') DESC, (m.role = 'organizer') DESC LIMIT 1) AS membership_role
@@ -559,6 +598,15 @@ export async function resolveWhatsAppPerson(db: Queryable, tripId: string, sende
   );
   const row = r.rows[0];
   if (!row) return null;
+  // A link made from the group is asked one more thing, and only then (a sender with an account's link, or none, costs no second read): is
+  // the sender suspended? A failure of this read is the caller's, exactly as a failure of the read above is: nobody is resolved on a guess.
+  if (row.from_group) {
+    const suspended = await db.query(
+      "SELECT 1 FROM control_plane.whatsapp_chat_presence WHERE trip_id = $1 AND sender_id = $2 AND state = 'ignored'",
+      [tripId, senderId],
+    );
+    if ((suspended.rowCount ?? 0) > 0) return null;
+  }
   const role = row.membership_role === "owner" ? "organizer" : row.membership_role === "organizer" ? SECONDARY_ORGANIZER_ROLE : "participant";
   return { username: row.participant_username ?? "", displayName: row.display_name, role };
 }
@@ -637,7 +685,7 @@ export async function closeIfMembershipEnded(db: pg.Pool, chatId: string): Promi
 
 // ── The dashboard's list, and Remove ────────────────────────────────────────────────────────────────────────────────
 
-export type ConnectionVia = "group_code" | "added_to_group" | "dashboard_code" | "group_membership";
+export type ConnectionVia = "group_code" | "added_to_group" | "dashboard_code" | "group_membership" | "organizer_confirmed";
 
 export interface WhatsAppConnection {
   bindingId: string;
@@ -682,7 +730,7 @@ export async function listWhatsAppConnections(db: Queryable, tripId: string): Pr
     }
     return {
       bindingId: row.id, kind: "person", name: cleanChatText(row.person_name),
-      via: row.verified_via === "group_membership" ? "group_membership" : "dashboard_code",
+      via: row.verified_via === "group_membership" ? "group_membership" : row.verified_via === "organizer_confirmed" ? "organizer_confirmed" : "dashboard_code",
       connectedAt: row.created_at.toISOString(),
       ...(row.phone_last4 ? { lastFour: row.phone_last4 } : {}),
     };

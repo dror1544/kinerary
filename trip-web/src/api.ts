@@ -71,7 +71,13 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
       tokenStore.clear();
       window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
     }
-    throw new ApiError(payload.error || "Request failed", response.status, payload && typeof payload === "object" ? payload : {});
+    const body: Record<string, unknown> = payload && typeof payload === "object" ? payload : {};
+    // A limit says how long to wait (Retry-After, seconds): a caller that goes again after it (the chat's photo messages) reads it here.
+    if (response.status === 429 && body.retry_after === undefined) {
+      const wait = Number(response.headers?.get?.("Retry-After"));
+      if (Number.isFinite(wait) && wait > 0) body.retry_after = wait;
+    }
+    throw new ApiError(payload.error || "Request failed", response.status, body);
   }
   return response.status === 204 ? (undefined as T) : response.json();
 }
@@ -120,6 +126,9 @@ export const configSchema = z.object({
     name: z.string().optional(),
     name_en: z.string().optional(),
     profile: z.string().optional(),
+    // "male" | "female" | "neutral" on the wire (shared/agent-schema.js). Read leniently: a value this build does not know must not
+    // fail the whole config, so it is a plain string here and chat-bot-copy.ts's normalizeBotGender decides what it means.
+    gender: z.string().optional().catch(undefined),
   }).optional(),
   participants: z.array(z.object({
     username: z.string(),
@@ -457,10 +466,15 @@ export type PhotoSender = {
   photoIds: string[];
   suggested: string | null;
 };
-export type PhotoSendersAnswer = { senders: PhotoSender[]; members: { username: string; name: string | null; name_en: string | null }[] };
+/** Not more than one WhatsApp number per person: `taken` marks a member who already has one; `duplicates` lists any member who has several (made before the rule). */
+export type PhotoSenderDuplicate = { username: string; senders: { id: string; lastSeen: string; photoCount: number; photoIds: string[] }[] };
+/** A number an organizer already decided: `username` is who it is credited to (absent for a "not a member" number). No name or number is kept. */
+export type DecidedPhotoSender = { id: string; username?: string; lastSeen: string; photoCount: number; photoIds: string[] };
+export type PhotoSendersAnswer = { senders: PhotoSender[]; duplicates?: PhotoSenderDuplicate[]; assigned?: DecidedPhotoSender[]; notMembers?: DecidedPhotoSender[]; members: { username: string; name: string | null; name_en: string | null; taken?: boolean }[] };
 export const getPhotoSenders = () => api<PhotoSendersAnswer>("/api/photo-senders");
 export const assignPhotoSender = (id: string, username: string) =>
   api<{ ok: true; recredited: number }>(`/api/photo-senders/${encodeURIComponent(id)}/assign`, { method: "POST", body: JSON.stringify({ username }) });
+export const unassignPhotoSender = (id: string) => api<{ ok: true; returned: number }>(`/api/photo-senders/${encodeURIComponent(id)}/unassign`, { method: "POST" });
 export const ignorePhotoSender = (id: string) => api<{ ok: true }>(`/api/photo-senders/${encodeURIComponent(id)}/ignore`, { method: "POST" });
 export const getPhotoReactions = () => api<PhotoReactions>("/api/reactions");
 export const getPhotoComments = () => api<unknown>("/api/comments/photo").then((value) => z.record(z.string(), z.array(photoCommentSchema)).parse(value));
@@ -486,3 +500,45 @@ export const reportIssue = (input: { title: string; detail?: string; phase_id?: 
 export const getConfirmations = () => api<{ items: Array<{ id: number; type: string; name: string; state: string; next_action?: string | null }> }>("/api/confirmations/summary");
 export const getFlightStatus = () => api<{ statuses: Array<{ facts: { id: number; name: string; identifier: string | null }; source: string; stale?: boolean; checked_at?: string | null; status: unknown; changes?: FlightChangeRow[] }> }>("/api/operations/flights");
 export const getWeather = (lat: number, lon: number, date: string) => api<{ source: string; date: string; forecast_dates?: string[]; stale?: boolean; fetched_at?: string | null; temperature_max?: number | null; temperature_min?: number | null; precipitation_probability?: number | null }>(`/api/operations/weather?lat=${lat}&lon=${lon}&date=${date}`);
+
+// ── The map a companion message may carry (docs/specs/sprint-10/879-chat-interactive-map.md) ─────────────────────────────────
+// The site stores it with the picture and returns it on the chat's member endpoints: `{ places: [{ n, name, kind?, address?, lat, lng }] }`
+// and nothing else (no bounds, no links: the browser fits the view from the places and builds every link from coordinates). It came from a
+// geocoder and a model, so it is data from outside: this reader keeps only what is exactly this shape, drops control and bidi characters,
+// and caps each string. Anything that does not parse is NOT a map (null) and the message shows its picture as it always did.
+export type ChatMapPlace = { n: number; name: string; kind?: string; address?: string; lat: number; lng: number };
+export type ChatMapData = { places: ChatMapPlace[] };
+export const MAP_MAX_PLACES = 8;
+export const MAP_NAME_MAX = 90;
+export const MAP_KIND_MAX = 60;
+export const MAP_ADDRESS_MAX = 160;
+
+/** A string from outside as one line of plain text: no control, format or bidi characters, whitespace collapsed, cut to `max` characters. */
+export function cleanMapText(value: unknown, max: number): string | null {
+  if (typeof value !== "string") return null;
+  const text = value.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+  if (!text) return null;
+  const chars = [...text];
+  return chars.length > max ? `${chars.slice(0, max - 1).join("").trimEnd()}…` : text;
+}
+
+export function readChatMap(raw: unknown): ChatMapData | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const list = (raw as Record<string, unknown>).places;
+  if (!Array.isArray(list) || list.length < 1 || list.length > MAP_MAX_PLACES) return null;
+  const places: ChatMapPlace[] = [];
+  for (const [index, entry] of list.entries()) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+    const p = entry as Record<string, unknown>;
+    const name = cleanMapText(p.name, MAP_NAME_MAX);
+    const lat = p.lat;
+    const lng = p.lng;
+    if (!name || typeof lat !== "number" || typeof lng !== "number" || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+    const kind = cleanMapText(p.kind, MAP_KIND_MAX);
+    const address = cleanMapText(p.address, MAP_ADDRESS_MAX);
+    // A pin's number is the order of the places; the payload's own `n` is kept only when it is a small whole number.
+    const n = typeof p.n === "number" && Number.isSafeInteger(p.n) && p.n >= 1 && p.n <= 99 ? p.n : index + 1;
+    places.push({ n, name, ...(kind ? { kind } : {}), ...(address ? { address } : {}), lat, lng });
+  }
+  return { places };
+}

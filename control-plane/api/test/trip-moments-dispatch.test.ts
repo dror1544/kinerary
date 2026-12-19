@@ -83,7 +83,7 @@ async function setSwitches(pool: pg.Pool, tripId: string, enabled: boolean): Pro
   }
 }
 
-function build(fix: Fixture, site: FakeSite, pushed: unknown[] = []) {
+function build(fix: Fixture, site: FakeSite, pushed: unknown[] = [], withMedia = false) {
   const clock = { t: T0_S * 1000 + 5_000 };
   const groupContext = new GroupContext(() => clock.t);
   const moments = new TripMoments({
@@ -104,7 +104,13 @@ function build(fix: Fixture, site: FakeSite, pushed: unknown[] = []) {
     DEFAULT_STRINGS,
     () => {},
     { username: HANDLE, id: "9000" },
-    { moments, groupContext },
+    {
+      moments,
+      groupContext,
+      ...(withMedia
+        ? { media: { telegram: { fetchFile: async (ref: string) => ({ bytes: Buffer.from(`bytes-${ref}`), mime: "image/jpeg" }) }, store: { put: () => "mphoto" }, baseUrl: "http://relay.test" } }
+        : {}),
+    },
   );
   return { moments, dispatch, clock, groupContext };
 }
@@ -165,6 +171,33 @@ describe("Telegram messages through the dispatcher, with trip moments on", () =>
       assert.equal(site.saved.length, 1);
       assert.equal(site.saved[0]!.sender, String(BEN));
       assert.equal(site.saved[0]!.mode, "requested");
+    });
+  });
+
+  test("a reply to ANOTHER member's photo, naming the companion, brings the photo and its album id (2026-12-04); a document another member sent still does not", { skip: SKIP }, async () => {
+    await withTrip(async (fix) => {
+      await setSwitches(fix.pool, fix.tripId, true);
+      const site = new FakeSite();
+      const { moments, dispatch } = build(fix, site, [], true);
+      const original = msg(DANA, { photo: photo("dana-photo") });
+      assert.deepEqual(await dispatch(original), { kind: "ignore", reason: "NOT_ADDRESSED" });
+      await moments.saver.runDue();
+      const reply = await dispatch(msg(BEN, { text: `@${HANDLE} this one`, reply_to_message: original }));
+      assert.equal(reply.kind, "to_gateway");
+      const event = (reply as Extract<DispatchDecision, { kind: "to_gateway" }>).event;
+      assert.ok(event.text.includes('[replying to a photo Dana posted in the group; it is already in the trip album as photo_id "photo-1": use that id (add_moment photo_ids), do not upload it again]'), event.text);
+      assert.equal(event.media?.length, 1);
+      assert.equal(event.media![0]!.kind, "image");
+      assert.equal(site.saved.length, 1, "nothing uploaded again");
+
+      // A document another member sent: as before, it does not join.
+      const doc = msg(DANA, { document: { file_id: "a-pdf", file_name: "plan.pdf", mime_type: "application/pdf" } });
+      await dispatch(doc);
+      const other = await dispatch(msg(BEN, { text: `@${HANDLE} read this`, reply_to_message: doc }));
+      assert.equal(other.kind, "to_gateway");
+      const otherEvent = (other as Extract<DispatchDecision, { kind: "to_gateway" }>).event;
+      assert.equal(otherEvent.media, undefined);
+      assert.ok(!otherEvent.text.includes("replying to a photo"));
     });
   });
 

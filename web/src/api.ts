@@ -64,7 +64,7 @@ export type TripSummary = {
    * Which look this trip's page takes (D9): the trip switch `dashboard_v2`. Present only for an organizer-side viewer with dashboard
    * access; a member's payload has none. Anything but `dashboardV2: true` is today's page, so an unknown or failed read is safe.
    */
-  ui?: { dashboardV2: boolean };
+  ui?: { dashboardV2: boolean; webChat?: boolean };
   /**
    * The trip's public address, `https://<public host>` (x-dashboard-user-pages S2, D6): present only for an organizer-side viewer
    * while the trip switch is on and the trip has a ready route with a public host. Never an upstream or LAN address.
@@ -186,7 +186,7 @@ const tripSchema: z.ZodType<TripSummary> = z.object({
   secondaryOrganizers: z.array(z.object({ id: z.string(), name: z.string().nullable(), username: z.string().nullable(), joinedAt: z.string() })).optional(),
   whatsapp: z.object({ number: z.string(), owner: z.boolean() }).optional(),
   // Tolerant on purpose: a `ui` of a shape this page does not know is "no ui" (the old page), never a failed trip load.
-  ui: z.object({ dashboardV2: z.boolean() }).optional().catch(undefined),
+  ui: z.object({ dashboardV2: z.boolean(), webChat: z.boolean().optional() }).optional().catch(undefined),
   siteUrl: z.string().optional().catch(undefined),
 });
 // What a member WITHOUT dashboard access gets in their list: name, place, dates, their own
@@ -306,17 +306,21 @@ export const removeSecondaryOrganizer = (tripId: string, secondaryId: string) =>
 const whatsappCodeSchema = z.object({ link: z.string().regex(/^https:\/\/wa\.me\/[0-9]*\?text=[^\s]+$/), expiresAt: z.string() });
 export type WhatsAppCode = z.infer<typeof whatsappCodeSchema>;
 /** `me` binds the sender's own WhatsApp to the trip as the signed-in person; `group` (the trip's owner only) binds a group. */
+/** The trip's own web chat, on or off (an organizer's switch; the server refuses anyone else with a 404). */
+export const setTripWebChat = (tripId: string, enabled: boolean) =>
+  api<{ enabled: boolean }>(`/v1/trips/${encodeURIComponent(tripId)}/web-chat`, { method: "PUT", body: JSON.stringify({ enabled }) });
+
 export const issueWhatsAppCode = (tripId: string, kind: "me" | "group", language?: "he" | "en") =>
   api<unknown>(`/v1/trips/${encodeURIComponent(tripId)}/whatsapp-codes`, { method: "POST", body: JSON.stringify({ kind, ...(language ? { language } : {}) }) })
     .then((value) => whatsappCodeSchema.parse(value));
 
 export type WhatsAppConnection = {
   bindingId: string; kind: "group" | "person"; name: string | null;
-  via: "group_code" | "added_to_group" | "dashboard_code" | "group_membership"; connectedAt: string; lastFour?: string;
+  via: "group_code" | "added_to_group" | "dashboard_code" | "group_membership" | "organizer_confirmed"; connectedAt: string; lastFour?: string;
 };
 const whatsappConnectionSchema: z.ZodType<WhatsAppConnection> = z.object({
   bindingId: z.string(), kind: z.enum(["group", "person"]), name: z.string().nullable(),
-  via: z.enum(["group_code", "added_to_group", "dashboard_code", "group_membership"]), connectedAt: z.string(), lastFour: z.string().regex(/^[0-9]{4}$/).optional(),
+  via: z.enum(["group_code", "added_to_group", "dashboard_code", "group_membership", "organizer_confirmed"]), connectedAt: z.string(), lastFour: z.string().regex(/^[0-9]{4}$/).optional(),
 });
 export const getWhatsAppConnections = (tripId: string) =>
   api<unknown>(`/v1/trips/${encodeURIComponent(tripId)}/whatsapp-connections`).then((value) => z.object({ connections: z.array(whatsappConnectionSchema) }).parse(value).connections);
@@ -394,20 +398,119 @@ export const setTripPhotoLibrary = (tripId: string, syncEnabled: boolean) =>
 export type CompanionLevel = 1 | 2 | 3;
 /** Who may rename the companion with `/name` on this trip (2026-12-01): the owner and organizers (the default), or anyone in its chats. */
 export type RenamePolicy = "organizers" | "everyone";
+/** Is the companion working? (x-dashboard-people-and-status P1.) Read from the control plane's own records, as of a time: never live. */
+export type CompanionStatusState = "online" | "resting" | "starting" | "chat" | "trip" | "offline" | "unknown";
+export type CompanionStatusRow = { key: "awake" | "chats" | "trip"; title: string; mark: "ok" | "warn" | "unknown"; line: string; todo: string | null };
+export type CompanionStatus = { state: CompanionStatusState; line: string; asOf: string | null; rows: CompanionStatusRow[] };
 export type Companion = {
   name: string | null; names: string[]; level: CompanionLevel | "mixed" | null; effectiveLevel: CompanionLevel | "mixed" | null; groups: number;
   platforms: { telegram: number; whatsapp: number }; renamePolicy: RenamePolicy;
+  /** Optional on purpose: a control plane released before the status existed answers without it, and the tile then keeps its old line. */
+  status?: CompanionStatus;
 };
+const companionStatusSchema: z.ZodType<CompanionStatus> = z.object({
+  state: z.enum(["online", "resting", "starting", "chat", "trip", "offline", "unknown"]), line: z.string(), asOf: z.string().nullable(),
+  rows: z.array(z.object({ key: z.enum(["awake", "chats", "trip"]), title: z.string(), mark: z.enum(["ok", "warn", "unknown"]), line: z.string(), todo: z.string().nullable() })),
+});
 const companionLevelSchema = z.union([z.literal(1), z.literal(2), z.literal(3), z.literal("mixed")]).nullable();
 const companionSchema: z.ZodType<Companion> = z.object({
   name: z.string().nullable(), names: z.array(z.string()), level: companionLevelSchema, effectiveLevel: companionLevelSchema, groups: z.number().int().min(0),
   platforms: z.object({ telegram: z.number().int().min(0), whatsapp: z.number().int().min(0) }),
   renamePolicy: z.union([z.literal("organizers"), z.literal("everyone")]),
+  status: companionStatusSchema.optional(),
 });
 const companionPath = (tripId: string) => `/v1/trips/${encodeURIComponent(tripId)}/companion`;
 export const getCompanion = (tripId: string) => api<unknown>(companionPath(tripId)).then((value) => companionSchema.parse(value));
 export const setCompanion = (tripId: string, change: { name?: string; level?: CompanionLevel; renamePolicy?: RenamePolicy }) =>
   api<unknown>(companionPath(tripId), { method: "PUT", body: JSON.stringify(change) }).then((value) => companionSchema.parse(value));
+
+/**
+ * Who is on the trip (x-dashboard-people-and-status P3). `source: "site"` is the trip's own traveller list; `"accounts"` is the fallback
+ * for a trip site that cannot list its travellers yet: people who made a login on the dashboard, said to be exactly that and never the
+ * headcount. Names and states only: no Telegram id, phone, chat title or group id is ever in it. `inChats` is null for `"accounts"`.
+ */
+export type PeopleSiteState = "seen" | "invited" | "none";
+export type PeopleTelegram = "in_group" | "not_in_group" | "not_linked" | "unknown" | "no_group";
+export type PeopleWhatsApp = "connected" | "unknown";
+export type PeopleSite = { state: PeopleSiteState; at: string | null };
+/** What the relay SAW of a person in the trip's WhatsApp group (x-whatsapp-identity-link). Present only with the trip's switch on; never "not in the chat". */
+export type PeopleWhatsAppChat = { state: "seen" | "left" | "none"; at: string | null };
+export type PersonRow = { username: string; name: string; role: "organizer" | "member"; family: string | null; site: PeopleSite; telegram: PeopleTelegram; whatsapp: PeopleWhatsApp; whatsappChat?: PeopleWhatsAppChat };
+export type AccountRow = { name: string; role: string; site: PeopleSite };
+export type People = { source: "site" | "accounts"; count: number; onSite: number; inChats: number | null; asOf: string; people: PersonRow[]; accounts: AccountRow[]; organizers: Array<{ name: string }> };
+const peopleSiteSchema = z.object({ state: z.enum(["seen", "invited", "none"]), at: z.string().nullable() });
+const peopleSchema: z.ZodType<People> = z.object({
+  source: z.enum(["site", "accounts"]), count: z.number().int().min(0), onSite: z.number().int().min(0), inChats: z.number().int().min(0).nullable(), asOf: z.string(),
+  people: z.array(z.object({
+    username: z.string(), name: z.string(), role: z.enum(["organizer", "member"]), family: z.string().nullable(), site: peopleSiteSchema,
+    telegram: z.enum(["in_group", "not_in_group", "not_linked", "unknown", "no_group"]), whatsapp: z.enum(["connected", "unknown"]),
+    whatsappChat: z.object({ state: z.enum(["seen", "left", "none"]), at: z.string().nullable() }).optional(),
+  })),
+  accounts: z.array(z.object({ name: z.string(), role: z.string(), site: peopleSiteSchema })),
+  organizers: z.array(z.object({ name: z.string() })),
+});
+export const getPeople = (tripId: string) => api<unknown>(`/v1/trips/${encodeURIComponent(tripId)}/people`).then((value) => peopleSchema.parse(value));
+
+/**
+ * The people who linked themselves as a traveller from the trip's Telegram group (x-telegram-identity-link, AC-16/17): the traveller's site
+ * username, name, the person's Telegram first name and @handle, and the date. Never an id. A trip with the switch off, or a viewer who may
+ * not see it, answers 404, which the panel reads as "none": the row simply shows no Release.
+ */
+export type SelfLink = { id: string; username: string; name: string | null; telegramFirstName: string | null; telegramUsername: string | null; linkedAt: string };
+const selfLinksSchema = z.object({
+  links: z.array(z.object({
+    id: z.string(), username: z.string(), name: z.string().nullable(), telegramFirstName: z.string().nullable(), telegramUsername: z.string().nullable(), linkedAt: z.string(),
+  })),
+});
+export const getSelfLinks = (tripId: string) =>
+  api<unknown>(`/v1/trips/${encodeURIComponent(tripId)}/telegram-identity-links`).then((value) => selfLinksSchema.parse(value).links);
+export const releaseSelfLink = (tripId: string, linkId: string) =>
+  api<{ status: string }>(`/v1/trips/${encodeURIComponent(tripId)}/telegram-identity-links/${encodeURIComponent(linkId)}`, { method: "DELETE" });
+
+/**
+ * A WhatsApp group member is recognised as a traveller (x-whatsapp-identity-link, AC-5 to AC-9, AC-15, AC-16): the organizer's one-pass list of
+ * the senders nobody has linked yet, each with at most ONE suggestion and what it is based on, the travellers still free to pick, and the
+ * links already made (with Release). A row is an opaque id and a display name WhatsApp gave (text, never acted on): no number, no id. A trip
+ * whose switch is off, or a viewer who may not see it, answers 404, which the panel reads as "no such section".
+ */
+export type WhatsAppSuggestionBasis = "site_assignment" | "exact_name" | "first_name";
+export type WhatsAppPeopleRow = {
+  id: string; displayName: string | null; firstSeen: string; lastSeen: string; lastPhoto: string | null; photoCount: number | null; state: "seen" | "left";
+  suggestion: { username: string; name: string; nameEn: string | null; basis: WhatsAppSuggestionBasis } | null;
+  /** Another sender carries the same suggestion: shown, never part of "Confirm all". */
+  contested: boolean;
+};
+export type WhatsAppPeople = {
+  rows: WhatsAppPeopleRow[]; hidden: Array<{ id: string; lastSeen: string }>; travellers: Array<{ username: string; name: string; nameEn: string | null }>; siteRead: boolean; rosterRead: boolean;
+};
+const whatsappPeopleSchema: z.ZodType<WhatsAppPeople> = z.object({
+  rows: z.array(z.object({
+    id: z.string(), displayName: z.string().nullable(), firstSeen: z.string(), lastSeen: z.string(), lastPhoto: z.string().nullable(), photoCount: z.number().int().nullable(), state: z.enum(["seen", "left"]),
+    suggestion: z.object({ username: z.string(), name: z.string(), nameEn: z.string().nullable(), basis: z.enum(["site_assignment", "exact_name", "first_name"]) }).nullable(),
+    contested: z.boolean(),
+  })),
+  hidden: z.array(z.object({ id: z.string(), lastSeen: z.string() })),
+  travellers: z.array(z.object({ username: z.string(), name: z.string(), nameEn: z.string().nullable() })),
+  siteRead: z.boolean(), rosterRead: z.boolean(),
+});
+export const getWhatsAppPeople = (tripId: string) =>
+  api<unknown>(`/v1/trips/${encodeURIComponent(tripId)}/whatsapp-people`).then((value) => whatsappPeopleSchema.parse(value));
+export const confirmWhatsAppPerson = (tripId: string, rowId: string, username: string) =>
+  api<{ status: string }>(`/v1/trips/${encodeURIComponent(tripId)}/whatsapp-people/${encodeURIComponent(rowId)}/confirm`, { method: "POST", body: JSON.stringify({ username }) });
+export type ConfirmManyResult = { applied: string[]; refused: Array<{ rowId: string; reason: string }> };
+export const confirmManyWhatsAppPeople = (tripId: string, pairs: Array<{ rowId: string; username: string }>) =>
+  api<ConfirmManyResult>(`/v1/trips/${encodeURIComponent(tripId)}/whatsapp-people/confirm-many`, { method: "POST", body: JSON.stringify({ pairs }) });
+export const setWhatsAppPersonHidden = (tripId: string, rowId: string, hidden: boolean) =>
+  api<{ status: string }>(`/v1/trips/${encodeURIComponent(tripId)}/whatsapp-people/${encodeURIComponent(rowId)}/${hidden ? "ignore" : "unignore"}`, { method: "POST", body: JSON.stringify({}) });
+/** `suspended`: the trip site's organizer marked this sender "not a member", so nobody is recognised through the link until it is restored there or released here. */
+export type WhatsAppIdentityLink = { id: string; username: string; name: string | null; via: "group_membership" | "organizer_confirmed"; linkedAt: string; lastSeen: string | null; suspended: boolean };
+const whatsappIdentityLinksSchema = z.object({
+  links: z.array(z.object({ id: z.string(), username: z.string(), name: z.string().nullable(), via: z.enum(["group_membership", "organizer_confirmed"]), linkedAt: z.string(), lastSeen: z.string().nullable(), suspended: z.boolean().default(false) })),
+});
+export const getWhatsAppIdentityLinks = (tripId: string) =>
+  api<unknown>(`/v1/trips/${encodeURIComponent(tripId)}/whatsapp-identity-links`).then((value) => whatsappIdentityLinksSchema.parse(value).links);
+export const releaseWhatsAppIdentityLink = (tripId: string, linkId: string) =>
+  api<{ status: string }>(`/v1/trips/${encodeURIComponent(tripId)}/whatsapp-identity-links/${encodeURIComponent(linkId)}`, { method: "DELETE" });
 
 /** Edit trip (S4, first slice): the owner changes the name, destination or type. The server's own sentences come back as the error message. */
 const tripDetailsSchema = z.object({ id: z.string(), title: z.string().nullable(), destination: z.string().nullable(), tripType: z.enum(["family", "couple", "group", "other"]) });

@@ -37,8 +37,11 @@ import { createOrVerifyPasswordIdentity, verifyPasswordLogin, resolveWebAuth } f
 import { generatePlan, getPlan, listAvailableReleases, retryProvision } from "./planner.js";
 import { structuredLog } from "./redaction.js";
 import { registerPortalRoutes, type PortalDependencies } from "./portal.js";
+import { registerOwnerRoutes, type OwnerDependencies } from "./owner-routes.js";
 import { ingestHermesToolOutcomes } from "./hermes-ingest.js";
 import { timingSafeKeyMatch } from "./secure-compare.js";
+import { reportInterviewUsage } from "./interview-usage.js";
+import type { UsageLedger } from "./usage-ledger.js";
 import { describeFeatureSwitches, findTrip, listFeatureSwitches, setFeatureSwitch, type SetFeatureSwitchFailure } from "./feature-switches.js";
 import {
   startSignup,
@@ -63,6 +66,8 @@ export interface SignupDependencies {
 export interface InterviewDependencies {
   db: pg.Pool;
   config: EnrollmentConfig;
+  /** The owner's cost ledger (usage-ledger.ts), when this process records one: what the interview sidecar's reports are written to. It is a ledger of its OWN (its own small queue), so sidecar traffic cannot crowd out any other writer. */
+  usageLedger?: UsageLedger;
 }
 
 export interface PlannerDependencies {
@@ -184,6 +189,9 @@ export interface AssistantEventsIngestDependencies {
 
 export interface AppDependencies {
   readiness?: () => Promise<Record<string, unknown>>;
+  /** The git revision this container was built from (the release's KINERARY_REV), served by GET /v1/version. Anything that is not
+   *  a plain hex revision is treated as unknown, because the value comes from an environment variable and the route is public. */
+  revision?: string;
   close?: () => Promise<void>;
   log?: (line: string) => void;
   /** Optional: mount signup routes. Absent in Sprint 0 deployments and unit tests. */
@@ -206,6 +214,13 @@ export interface AppDependencies {
   admin?: AdminDependencies;
   /** Optional: mount the Hermes tool-outcome ingest route. Off unless a key is set. */
   assistantEventsIngest?: AssistantEventsIngestDependencies;
+  /** Optional: mount the owner dashboard's `/v1/owner/*` routes (owner-routes.ts). Off unless the profile has an `owner` block. */
+  owner?: OwnerDependencies;
+  /**
+   * Optional: told, without being waited for, that a feature switch changed (feature-push.ts): `null` means every trip. Absent in unit
+   * tests and where the API has no gateway credentials; the scheduled push converges the sites either way.
+   */
+  featurePush?: { kick(tripId: string | null): void };
 }
 
 // A driver's message and stack routinely carry the connection string, so the
@@ -229,7 +244,8 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
   // drift, and this endpoint has no other consumer to break.
   const mountedRoutes = new Set<string>();
   app.addHook("onRoute", (route) => {
-    if (route.path !== "/") mountedRoutes.add(route.path);
+    // The owner API is not advertised on the organizer host: this list is served by GET / to anyone (owner-routes.ts, host gate).
+    if (route.path !== "/" && !route.path.startsWith("/v1/owner/")) mountedRoutes.add(route.path);
   });
 
   app.get("/", async () => ({
@@ -238,6 +254,12 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
   }));
 
   app.get("/healthz", async () => ({ status: "ok", service: "control-plane-api" }));
+
+  // Which commit is running, for the status board's production monitor. Public on purpose and as small as it can be: the commit of
+  // a public repository, and no other field (no version string, host, build time or environment). It is under /v1/ because the
+  // portal's nginx proxies only /v1/ to this API; /healthz is not reachable from outside.
+  const revision = /^[0-9a-f]{7,40}$/.test(dependencies.revision ?? "") ? dependencies.revision! : null;
+  app.get("/v1/version", async (_request, reply) => reply.header("cache-control", "no-store").send({ commit: revision }));
 
   app.get("/readyz", async (_request, reply) => {
     if (!dependencies.readiness) {
@@ -754,6 +776,23 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
       return reply.code(result.reason === "NOT_FOUND" ? 404 : 400).send({ error: result.reason });
     }
     return reply.code(200).send({ queued: result.queued });
+  });
+
+  // POST /v1/interview/:sessionId/model-usage — the interview sidecar reports ONE model call it made (service, model, counts,
+  // latency, outcome) for the owner's cost ledger. The trip and the person come from the session the token belongs to, never from the
+  // body. Best-effort: the sidecar does not wait on it. Header: Authorization: Bearer <session-token>.
+  app.post("/v1/interview/:sessionId/model-usage", async (request, reply) => {
+    if (!dependencies.interview) {
+      return reply.code(503).send({ error: "INTERVIEW_NOT_CONFIGURED" });
+    }
+    const authHeader = (request.headers as Record<string, unknown>)["authorization"];
+    const rawToken = typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+      ? authHeader.slice(7) : null;
+    if (!rawToken) return reply.code(401).send({ error: "AUTHENTICATION_REQUIRED" });
+    const sessionId = String((request.params as { sessionId?: unknown }).sessionId ?? "");
+    const result = await reportInterviewUsage(dependencies.interview.db, dependencies.interview.usageLedger, rawToken, sessionId, request.body);
+    if (!result.ok) return reply.code(result.reason === "NOT_FOUND" ? 404 : result.reason === "RATE_LIMITED" ? 429 : 400).send({ error: result.reason });
+    return reply.code(202).send({ accepted: result.accepted });
   });
 
   // GET /v1/interview/:sessionId/status — lifecycle status for the organizer status UI.
@@ -2057,6 +2096,9 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
     if (!result.ok) {
       return reply.code(FEATURE_SWITCH_STATUS[result.reason]).send({ error: result.reason, message: result.message });
     }
+    // The row is committed. Tell the running site(s) now rather than at the next scheduled push. Never awaited and never allowed to
+    // fail this answer: a push that does not get through is retried by the schedule (feature-push.ts).
+    try { dependencies.featurePush?.kick(result.tripId); } catch { /* the dashboard write stands */ }
     return reply.code(200).send({
       switch: result.switch,
       scope: result.scope,
@@ -2126,7 +2168,11 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
     });
   });
 
-  if (dependencies.portal) { app.get("/v1/auth/telegram", async (_request, reply) => reply.code(410).send({ error: "TELEGRAM_WEB_AUTH_RETIRED" })); registerPortalRoutes(app, dependencies.portal); }
+  if (dependencies.portal) { app.get("/v1/auth/telegram", async (_request, reply) => reply.code(410).send({ error: "TELEGRAM_WEB_AUTH_RETIRED" })); registerPortalRoutes(app, { ...dependencies.portal, onFeatureChanged: (tripId: string) => dependencies.featurePush?.kick(tripId) }); }
+
+  // The owner dashboard (slice S1). After the portal on purpose: the portal's boot check classifies every route registered while it
+  // runs, and these are not portal routes (they have their own host, session and key rules).
+  if (dependencies.owner) registerOwnerRoutes(app, dependencies.owner);
 
   if (dependencies.close) app.addHook("onClose", dependencies.close);
   return app;

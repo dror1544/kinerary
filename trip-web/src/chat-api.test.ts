@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { newNonce, readRow } from "./chat-api";
+import { ApiError } from "./api";
+import { BOT_BEHAVIORS, deleteChatAttachment, getBotBehavior, newNonce, postChatMessage, putBotBehavior, readRow, readStatus, resolveBotBehavior } from "./chat-api";
+import { statusFrom } from "./chat-room";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -85,5 +87,92 @@ describe("newNonce: the server's pattern, with or without crypto.randomUUID", ()
     expect(a).toMatch(pattern);
     expect(b).toMatch(pattern);
     expect(a).not.toBe(b);
+  });
+});
+
+describe("readStatus: the room's status line is a key from a closed set and a time left, or nothing", () => {
+  it("reads the one key this build knows, with whole seconds capped at the server's own limit", () => {
+    expect(readStatus({ key: "checking", seconds_left: 42 })).toEqual({ key: "checking", secondsLeft: 42 });
+    expect(readStatus({ key: "checking", seconds_left: 41.9 })).toEqual({ key: "checking", secondsLeft: 41 });
+    expect(readStatus({ key: "checking", seconds_left: 99999 })).toEqual({ key: "checking", secondsLeft: 180 });
+  });
+  it("fails safe: an unknown key, a missing or non-positive time, or a shape that is not a status is none (and words are never taken from it)", () => {
+    for (const bad of [null, undefined, "checking", 3, [], {}, { key: "typing", seconds_left: 5 }, { key: "checking" }, { key: "checking", seconds_left: 0 },
+      { key: "checking", seconds_left: -1 }, { key: "checking", seconds_left: "5" }, { key: "checking", seconds_left: NaN }, { key: ["checking"], seconds_left: 5 }]) {
+      expect(readStatus(bad)).toBeNull();
+    }
+    expect(readStatus({ key: "checking", seconds_left: 5, text: "<script>" })).toEqual({ key: "checking", secondsLeft: 5 });
+  });
+  it("is counted down by the browser's own clock from the moment it was read", () => {
+    expect(statusFrom({ key: "checking", secondsLeft: 30 }, 1_000)).toEqual({ key: "checking", until: 31_000 });
+    expect(statusFrom(null, 1_000)).toBeNull();
+  });
+});
+
+describe("the chat's own routes for photos that wait", () => {
+  it("a 429 on a message carries the server's Retry-After, so a photo's message waits as long as it was told", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "rate_limited" }), { status: 429, headers: { "content-type": "application/json", "Retry-After": "12" } })));
+    const error = await postChatMessage({ text: "", addressed: true, client_nonce: "w-1", attachments: ["a".repeat(32)] }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ status: 429, message: "rate_limited", payload: { retry_after: 12 } });
+  });
+
+  it("an upload is let go with DELETE, and only a well-formed id ever becomes a request", async () => {
+    const fetchMock = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    await deleteChatAttachment("../etc/passwd");
+    expect(fetchMock).not.toHaveBeenCalled();
+    await deleteChatAttachment("b".repeat(32));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(`/api/chat/attachments/${"b".repeat(32)}`);
+    expect(init.method).toBe("DELETE");
+  });
+});
+
+describe("the room's Bot behavior (spec D11): the browser's copy of the one rule", () => {
+  const ok = (body: unknown) => vi.fn(async () => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } }));
+
+  it("absent is default; the three values are themselves; anything else that IS there is quiet, the most restrictive", () => {
+    expect(resolveBotBehavior(undefined)).toBe("default");
+    expect(resolveBotBehavior(null)).toBe("default");
+    for (const value of BOT_BEHAVIORS) expect(resolveBotBehavior(value)).toBe(value);
+    for (const odd of ["", "Judge", " judge", "loud", 0, 1, true, {}, [], ["judge"]]) expect(resolveBotBehavior(odd)).toBe("quiet");
+  });
+
+  it("reads the value from the one key the route serves, and nothing else it might carry", async () => {
+    vi.stubGlobal("fetch", ok({ bot_behavior: "judge", status: { key: "checking" } }));
+    expect(await getBotBehavior()).toBe("judge");
+    vi.stubGlobal("fetch", ok({ bot_behavior: "chatty" }));
+    expect(await getBotBehavior()).toBe("quiet");
+    vi.stubGlobal("fetch", ok({}));
+    expect(await getBotBehavior()).toBe("default");
+  });
+
+  it("a read that fails THROWS (a 404 from a site before the setting, a refusal, no network): it is never turned into `default`, so a failed refresh cannot move a quiet room to ON", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>not found</html>", { status: 404 })));
+    await expect(getBotBehavior()).rejects.toMatchObject({ status: 404 });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "internal_error" }), { status: 500, headers: { "content-type": "application/json" } })));
+    await expect(getBotBehavior()).rejects.toMatchObject({ status: 500 });
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("offline"); }));
+    await expect(getBotBehavior()).rejects.toThrow();
+  });
+
+  it("a write is a PUT of exactly one key, and a value the page does not know is never sent", async () => {
+    const fetchMock = ok({ bot_behavior: "judge" });
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await putBotBehavior("judge")).toBe("judge");
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/chat/settings");
+    expect(init.method).toBe("PUT");
+    expect(JSON.parse(String(init.body))).toEqual({ bot_behavior: "judge" });
+    fetchMock.mockClear();
+    await expect(putBotBehavior("loud" as never)).rejects.toThrow();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("a refused write (a member, 403) throws, so the page can say it was not saved", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "organizer_only" }), { status: 403, headers: { "content-type": "application/json" } })));
+    await expect(putBotBehavior("quiet")).rejects.toMatchObject({ status: 403, message: "organizer_only" });
   });
 });

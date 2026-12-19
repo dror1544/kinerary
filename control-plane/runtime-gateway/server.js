@@ -406,6 +406,60 @@ async function flightChanges(req, res, tripId, searchParams) {
   res.end(payload);
 }
 
+// The shared flight service (docs/specs/sprint-9/x-flight-status-service.md): the control plane asks a trip's site which flights it
+// wants looked up, and posts what the provider said. Exactly as the routes above: the exchange key is checked, the trip is read
+// with ITS OWN key, a redirect or an oversized or non-JSON answer is a 502. The POST body is built HERE from the path's trip id and
+// a closed set of fields (the site's gate takes the trip id from a POST's body): a caller cannot name another trip or add a field.
+const FLIGHT_FEED_BODY_MAX_BYTES = 192 * 1024;
+const FLIGHT_FEED_IDENT_RE = /^[A-Z0-9]{2,3}\d{1,4}$/;
+const FLIGHT_FEED_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const FLIGHT_FEED_ERROR_RE = /^[A-Z0-9_]{1,40}$/;
+async function flightWatchFeed(req, res, tripId, action) {
+  if (!sameKey(req.headers["x-api-key"])) return json(res, 401, { error: "AUTHENTICATION_REQUIRED" });
+  if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return json(res, 404, { error: "NOT_FOUND" });
+  let body = null;
+  if (action === "observations") {
+    let given;
+    try { given = await readJson(req, FLIGHT_FEED_BODY_MAX_BYTES); }
+    catch (error) { return json(res, error?.message === "BODY_TOO_LARGE" ? 413 : 400, { error: error?.message === "BODY_TOO_LARGE" ? "BODY_TOO_LARGE" : "INVALID_REQUEST" }); }
+    if (!given || typeof given !== "object" || Array.isArray(given)
+      || typeof given.identifier !== "string" || !FLIGHT_FEED_IDENT_RE.test(given.identifier)
+      || typeof given.date_from !== "string" || !FLIGHT_FEED_DAY_RE.test(given.date_from)
+      || !(given.flights === undefined || (Array.isArray(given.flights) && given.flights.length <= 10 && given.flights.every((f) => f && typeof f === "object" && !Array.isArray(f))))
+      || !(given.error === undefined || (typeof given.error === "string" && FLIGHT_FEED_ERROR_RE.test(given.error)))) {
+      return json(res, 400, { error: "INVALID_REQUEST" });
+    }
+    body = { tripId, identifier: given.identifier, date_from: given.date_from, flights: given.flights ?? [], ...(given.error ? { error: given.error } : {}) };
+  } else {
+    req.resume(); // nothing is read from a GET
+  }
+  const route = await routeFor(tripId);
+  const key = tripKeyFor(tripId, route); // throws 503 before any request to the trip
+  const response = await timedFetch(`${route.upstreamOrigin}${route.upstreamBasePath}/api/internal/control-plane/flight-watch/${action}`, {
+    method: body ? "POST" : "GET", redirect: "manual",
+    headers: { "x-api-key": key, "x-control-plane-trip-id": tripId, accept: "application/json", ...(body ? { "content-type": "application/json" } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.flight_watch_redirect: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+  }
+  const payload = await readCapped(response, PLAN_CHANGES_MAX_BYTES);
+  if (payload === null) {
+    console.error(`runtime_gateway.flight_watch_body_too_large: trip=${tripId}`);
+    return json(res, 502, { error: "UPSTREAM_BODY_TOO_LARGE" });
+  }
+  let parsedOk = true;
+  try { JSON.parse(payload); } catch { parsedOk = false; }
+  if (!parsedOk) {
+    if (response.ok) return json(res, 502, { error: "UPSTREAM_NOT_JSON" });
+    return json(res, response.status, { error: "UPSTREAM_ERROR" });
+  }
+  res.writeHead(response.status, { "content-type": "application/json", "cache-control": "no-store" });
+  res.end(payload);
+}
+
 // The trip group's photo (docs/specs/sprint-9/x-trip-group-photo.md): the control plane CLAIMS the newest pending request
 // (and the logo as a PNG) and REPORTS how it ended. Two POSTs, both on the exchange key like the routes above; this
 // gateway reads the trip's own site with that trip's key (tripKeyFor) and nothing else is carried over. The site's gate
@@ -460,6 +514,68 @@ async function groupPhoto(req, res, tripId, action) {
   }
   res.writeHead(response.status, { "content-type": "application/json", "cache-control": "no-store" });
   res.end(payload);
+}
+
+// A trip's feature switches, pushed to its running site (docs/specs/sprint-9/567-feature-switches.md, S3; owner's decision 2026-12-09:
+// the dashboard's switch is the one control, and this is the ONE route a site gained for it). One POST on the exchange key, shaped like the
+// group photo's: the control plane sends the RESOLVED value of each site switch, this gateway reaches the trip's own site with the key the
+// ROUTE says that trip holds (tripKeyFor), and the body sent is built HERE from the path's trip id and a shape-checked map: a name that
+// matches the registry's pattern and a boolean value, at most FEATURE_PUSH_MAX entries, nothing else carried over. Whether a name is
+// REGISTERED is the site's check (it holds the registry; this package does not). The ANSWER is built here from a closed set: for 200 only
+// { ok, changed } (a count), otherwise one fixed word; a redirect is never followed (502).
+//   POST /internal/t/<trip>/features   { switches: { <name>: true|false, ... } }   200 { ok, changed } | 400 | 403 TRIP_MISMATCH | 404 | 503 | 502
+const FEATURE_PUSH_BODY_MAX_BYTES = 8192;
+const FEATURE_PUSH_ANSWER_MAX_BYTES = 4096;
+const FEATURE_PUSH_MAX = 100;
+const FEATURE_NAME = /^[a-z][a-z0-9_]{2,40}$/;
+async function tripFeaturesRoute(req, res, tripId) {
+  if (!sameKey(req.headers["x-api-key"])) return json(res, 401, { error: "AUTHENTICATION_REQUIRED" });
+  if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return json(res, 404, { error: "NOT_FOUND" });
+  let given;
+  try { given = await readJson(req, FEATURE_PUSH_BODY_MAX_BYTES); }
+  catch (error) { return json(res, error?.message === "BODY_TOO_LARGE" ? 413 : 400, { error: error?.message === "BODY_TOO_LARGE" ? "BODY_TOO_LARGE" : "INVALID_REQUEST" }); }
+  if (!given || typeof given !== "object" || Array.isArray(given)) return json(res, 400, { error: "INVALID_REQUEST" });
+  // The trip id may be in the body (optional); if it is there it must be the path's.
+  if (given.tripId !== undefined && given.tripId !== tripId) return json(res, 400, { error: "INVALID_REQUEST" });
+  const givenSwitches = given.switches;
+  if (!givenSwitches || typeof givenSwitches !== "object" || Array.isArray(givenSwitches)) return json(res, 400, { error: "INVALID_REQUEST" });
+  const names = Object.keys(givenSwitches);
+  if (names.length === 0 || names.length > FEATURE_PUSH_MAX) return json(res, 400, { error: "INVALID_REQUEST" });
+  const switches = {};
+  for (const name of names) {
+    if (!FEATURE_NAME.test(name) || typeof givenSwitches[name] !== "boolean") return json(res, 400, { error: "INVALID_REQUEST" });
+    switches[name] = givenSwitches[name];
+  }
+  const route = await routeFor(tripId);
+  const key = tripKeyFor(tripId, route); // throws 503 before any request to the trip
+  let response;
+  try {
+    response = await fetch(`${route.upstreamOrigin}${route.upstreamBasePath}/api/internal/control-plane/features`, {
+      method: "POST", redirect: "manual", signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      headers: { "content-type": "application/json", "x-api-key": key, accept: "application/json" },
+      body: JSON.stringify({ tripId, switches }),
+    });
+  } catch { return json(res, 502, { error: "UPSTREAM_ERROR" }); }
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.trip_features_redirect: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+  }
+  const type = String(response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  let small = null;
+  if (type === "application/json") small = await readCapped(response, FEATURE_PUSH_ANSWER_MAX_BYTES);
+  else await response.body?.cancel().catch(() => {});
+  let answer = null;
+  try { answer = JSON.parse(small ?? ""); } catch { answer = null; }
+  if (response.status === 200 && answer && typeof answer === "object" && answer.ok === true) {
+    return json(res, 200, { ok: true, changed: Number.isInteger(answer.changed) && answer.changed >= 0 && answer.changed <= FEATURE_PUSH_MAX ? answer.changed : 0 });
+  }
+  if (response.status === 404) return json(res, 404, { error: "NOT_FOUND" });
+  if (response.status === 403 && answer?.error === "TRIP_MISMATCH") return json(res, 403, { error: "TRIP_MISMATCH" });
+  if (response.status === 503 && answer?.error === "RUNTIME_IDENTITY_NOT_CONFIGURED") return json(res, 503, { error: "RUNTIME_IDENTITY_NOT_CONFIGURED" });
+  if (response.status === 400) return json(res, 400, { error: "INVALID_REQUEST" });
+  console.error(`runtime_gateway.trip_features_unusable: trip=${tripId} status=${response.status}`);
+  return json(res, 502, { error: "UPSTREAM_ERROR" });
 }
 
 // A trip's photos into its owner's photo library (docs/specs/sprint-9/699-user-photo-library.md, S2a). Two POSTs shaped like the
@@ -592,6 +708,7 @@ const HERO_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/avif
 //   POST  /internal/t/<trip>/chat/messages             {text, request_id, reply_to_seq?}
 //   PATCH /internal/t/<trip>/chat/messages/<seq>       {text}
 //   POST  /internal/t/<trip>/chat/typing               {seconds}
+//   POST  /internal/t/<trip>/chat/status               {key, seconds} | {key: null}   the room's status line (the relay's "one moment")
 //   GET   /internal/t/<trip>/chat/media/<id>           one attachment's bytes, binary (S7; see tripChatMedia below)
 // AC-16: a caller without the exchange key, a malformed or unknown trip id, a path or method
 // that is not one of the six, and a site that refuses the key or the trip id, are all refused with a status and NO body: nothing here
@@ -610,7 +727,12 @@ const CHAT_ROUTES = {
   state: { method: "POST", fields: ["seq", "relay_state"], bodyLimit: 1024 },
   messages: { method: "POST", fields: ["text", "request_id", "reply_to_seq"], bodyLimit: 32 * 1024, timeoutMs: CHAT_SEND_TIMEOUT_MS },
   edit: { method: "PATCH", fields: ["text"], bodyLimit: 32 * 1024, timeoutMs: CHAT_SEND_TIMEOUT_MS },
+  // A picture the companion made (the relay's map snapshot): a PNG of at most 2 MB, as base64, which the site checks by its own bytes.
+  // `map` (#879): the places behind the picture, `{places: [...]}`. Passed as given: the SITE validates and caps it, and a site from before
+  // it answers 400, on which the relay posts the picture alone.
+  images: { method: "POST", fields: ["request_id", "png_base64", "reply_to_seq", "map"], bodyLimit: 3 * 1024 * 1024, timeoutMs: CHAT_SEND_TIMEOUT_MS },
   typing: { method: "POST", fields: ["seconds"], bodyLimit: 1024 },
+  status: { method: "POST", fields: ["key", "seconds"], bodyLimit: 1024 },
 };
 
 function refuseWithoutBody(req, res, status) {
@@ -730,6 +852,227 @@ async function tripHeroSourceRoute(req, res, tripId) {
   return json(res, 200, { url });
 }
 
+// The trip's own traveller list for the organizer dashboard's People tile (docs/specs/sprint-9/x-dashboard-people-and-status.md, P2).
+//   GET /internal/t/<trip>/participants   { participants: [ { username, name, nameEn?, role, family, telegramLinked, lastLoginAt } ] } or 404
+// Shaped like hero-source (exchange key in, the trip's OWN key out, no redirect followed, a body cap) and, like it, never a pass-through:
+// the answer is parsed and rebuilt here from a CLOSED list of six fields (plus `nameEn`, kept ONLY when the site sent the key: its presence is
+// how the control plane knows the site has the self-link routes below, x-telegram-identity-link G3), each checked on its own, so a field the trip adds (age, a
+// Telegram id, a pin) cannot ride along and a malformed row makes the whole answer a 502 rather than a quietly smaller headcount. A site
+// that has no such route yet answers 404, passed on as 404 (the dashboard then shows the account-based list). The same path with POST is
+// the binding route above and is unchanged.
+const PARTICIPANTS_MAX_BYTES = 256 * 1024;
+const PARTICIPANTS_MAX_ROWS = 500;
+const PARTICIPANT_USERNAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+function cleanParticipant(row) {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+  const { username, name, role, family, telegramLinked, lastLoginAt } = row;
+  if (typeof username !== "string" || !PARTICIPANT_USERNAME.test(username)) return null;
+  if (typeof name !== "string" || name.trim() === "" || name.length > 120 || /[\u0000-\u001f\u007f]/.test(name)) return null;
+  // The English name: a string or null, kept only when the site sent the key at all (an older site does not).
+  const hasNameEn = Object.prototype.hasOwnProperty.call(row, "nameEn");
+  if (hasNameEn && row.nameEn !== null && (typeof row.nameEn !== "string" || row.nameEn.trim() === "" || row.nameEn.length > 120 || /[\u0000-\u001f\u007f]/.test(row.nameEn))) return null;
+  if (role !== "organizer" && role !== "member") return null;
+  if (family !== null && (typeof family !== "string" || family.length > 120 || /[\u0000-\u001f\u007f]/.test(family))) return null;
+  if (typeof telegramLinked !== "boolean") return null;
+  if (lastLoginAt !== null && (typeof lastLoginAt !== "string" || !ISO_INSTANT.test(lastLoginAt) || Number.isNaN(Date.parse(lastLoginAt)))) return null;
+  return { username, name, ...(hasNameEn ? { nameEn: row.nameEn } : {}), role, family, telegramLinked, lastLoginAt };
+}
+async function tripParticipantsRoute(req, res, tripId) {
+  if (!sameKey(req.headers["x-api-key"])) return json(res, 401, { error: "AUTHENTICATION_REQUIRED" });
+  if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return json(res, 404, { error: "NOT_FOUND" });
+  const route = await routeFor(tripId);
+  const key = tripKeyFor(tripId, route); // throws 503 before any request to the trip
+  const response = await fetch(`${route.upstreamOrigin}${route.upstreamBasePath}/api/internal/control-plane/participants`, {
+    method: "GET", redirect: "manual", signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    headers: { "x-api-key": key, "x-control-plane-trip-id": tripId, accept: "application/json" },
+  });
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.trip_participants_redirect: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+  }
+  // A site that has no such route yet (an older release) answers 404.
+  if (response.status === 404) { await response.body?.cancel().catch(() => {}); return json(res, 404, { error: "NOT_FOUND" }); }
+  const type = String(response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  let small = null;
+  if (response.status === 200 && type === "application/json") small = await readCapped(response, PARTICIPANTS_MAX_BYTES);
+  else await response.body?.cancel().catch(() => {});
+  let participants = null;
+  try {
+    const rows = JSON.parse(small ?? "")?.participants;
+    if (Array.isArray(rows) && rows.length <= PARTICIPANTS_MAX_ROWS) {
+      const clean = rows.map(cleanParticipant);
+      if (clean.every(Boolean) && new Set(clean.map((row) => row.username)).size === clean.length) participants = clean;
+    }
+  } catch { participants = null; }
+  if (!participants) {
+    console.error(`runtime_gateway.trip_participants_unusable: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_ERROR" });
+  }
+  return json(res, 200, { participants });
+}
+
+// A Telegram group member says who they are on the trip (docs/specs/sprint-9/x-telegram-identity-link.md). Three server-to-server routes on
+// the exchange key, shaped like the participants read above: this gateway reaches the trip with the key the ROUTE says it holds, a redirect
+// is never followed, and what is sent upstream is built HERE from the path's trip id and a closed set of validated fields, never from the raw
+// body. The ANSWER is built here too, from a closed set: a status the site may give and one fixed word; nothing else it said is forwarded.
+//   PUT    /internal/t/<trip>/participants/<username>/telegram  { telegramId }            200 { ok } | 404 | 403 | 409 { error }
+//   DELETE /internal/t/<trip>/participants/<username>/telegram  { telegramId }            200 { ok, cleared } | 404
+//   POST   /internal/t/<trip>/photos/credit                     { username, photoIds }    200 { ok, credited } | 404 | 409 { error }  (at most 50 ids)
+// The Telegram id rides the request body (never a path or query, which a proxy or log would keep) and is in NO answer and NO log line.
+const IDENTITY_BODY_MAX_BYTES = 8192;
+const IDENTITY_ANSWER_MAX_BYTES = 4096;
+const TELEGRAM_ID = /^[0-9]{1,20}$/;
+const PHOTO_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const IDENTITY_CONFLICTS = new Set(["feature_off", "already_linked", "telegram_id_taken"]);
+async function tripIdentityRoute(req, res, tripId, kind, username) {
+  if (!sameKey(req.headers["x-api-key"])) return json(res, 401, { error: "AUTHENTICATION_REQUIRED" });
+  if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return json(res, 404, { error: "NOT_FOUND" });
+  let body;
+  try { body = await readJson(req, IDENTITY_BODY_MAX_BYTES); }
+  catch (error) { return json(res, error?.message === "BODY_TOO_LARGE" ? 413 : 400, { error: error?.message === "BODY_TOO_LARGE" ? "BODY_TOO_LARGE" : "INVALID_REQUEST" }); }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return json(res, 400, { error: "INVALID_REQUEST" });
+  // The trip id may be in the body (optional); if it is there it must be the path's.
+  if (body.tripId !== undefined && body.tripId !== tripId) return json(res, 400, { error: "INVALID_REQUEST" });
+  let method;
+  let upstreamPath;
+  let upstreamBody;
+  if (kind === "credit") {
+    const ids = body.photoIds;
+    if (typeof body.username !== "string" || !PARTICIPANT_USERNAME.test(body.username)) return json(res, 400, { error: "INVALID_REQUEST" });
+    if (!Array.isArray(ids) || ids.length === 0 || ids.length > 50 || !ids.every((id) => typeof id === "string" && PHOTO_ID.test(id))) return json(res, 400, { error: "INVALID_REQUEST" });
+    method = "POST"; upstreamPath = "/api/internal/control-plane/photos/credit";
+    upstreamBody = { tripId, username: body.username, photoIds: ids };
+  } else {
+    if (!PARTICIPANT_USERNAME.test(username) || typeof body.telegramId !== "string" || !TELEGRAM_ID.test(body.telegramId)) return json(res, 400, { error: "INVALID_REQUEST" });
+    method = kind === "set" ? "PUT" : "DELETE";
+    upstreamPath = `/api/internal/control-plane/participants/${encodeURIComponent(username)}/telegram`;
+    upstreamBody = { tripId, telegramId: body.telegramId };
+  }
+  const route = await routeFor(tripId);
+  const key = tripKeyFor(tripId, route); // throws 503 before any request to the trip
+  let response;
+  try {
+    response = await fetch(`${route.upstreamOrigin}${route.upstreamBasePath}${upstreamPath}`, {
+      method, redirect: "manual", signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      headers: { "content-type": "application/json", "x-api-key": key, accept: "application/json" }, body: JSON.stringify(upstreamBody),
+    });
+  } catch { return json(res, 502, { error: "UPSTREAM_ERROR" }); }
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.trip_identity_redirect: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+  }
+  const type = String(response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  let small = null;
+  if (type === "application/json") small = await readCapped(response, IDENTITY_ANSWER_MAX_BYTES);
+  else await response.body?.cancel().catch(() => {});
+  let answer = null;
+  try { answer = JSON.parse(small ?? ""); } catch { answer = null; }
+  const word = answer && typeof answer === "object" && typeof answer.error === "string" ? answer.error : null;
+  if (response.status === 200 && answer && answer.ok === true) {
+    if (kind === "clear") return json(res, 200, { ok: true, cleared: answer.cleared === true });
+    if (kind === "credit") return json(res, 200, { ok: true, credited: Number.isInteger(answer.credited) && answer.credited >= 0 && answer.credited <= 50 ? answer.credited : 0 });
+    // `unchanged`: the site already held exactly this claim (a repeat of the same request). The caller must know, so that it never
+    // undoes a write another request made (x-telegram-identity-link, F3).
+    return json(res, 200, answer.unchanged === true ? { ok: true, unchanged: true } : { ok: true });
+  }
+  if (response.status === 404) return json(res, 404, { error: "NOT_FOUND" });
+  if (response.status === 403 && word === "organizer_not_claimable") return json(res, 403, { error: "organizer_not_claimable" });
+  if (response.status === 409 && IDENTITY_CONFLICTS.has(word)) return json(res, 409, { error: word });
+  if (response.status === 400) return json(res, 400, { error: "INVALID_REQUEST" });
+  console.error(`runtime_gateway.trip_identity_unusable: trip=${tripId} status=${response.status}`);
+  return json(res, 502, { error: "UPSTREAM_ERROR" });
+}
+
+// A WhatsApp group member is recognised as a traveller (docs/specs/sprint-9/x-whatsapp-identity-link.md, Contracts "Runtime gateway"). Three
+// server-to-server routes on the exchange key, shaped like the Telegram ones above and the participants read: the trip is reached with the
+// key the ROUTE says it holds, a redirect is never followed, the request is rebuilt HERE from the path's trip id and a closed set of
+// validated fields, and the ANSWER is built here from a closed set too. Never a phone number: the list's row is eight fields, `phone` is not
+// one of them, and a row that carries any other shape makes the whole answer a 502.
+//   GET    /internal/t/<trip>/whatsapp-senders        200 { senders: [ { ref, name, firstSeen, lastSeen, lastPhotoAt, photoCount, username, ignored } ] } | 404 | 409
+//   PUT    /internal/t/<trip>/whatsapp-senders/<ref>  { username }   200 { ok, unchanged?, recredited } | 404 | 409 { error }
+//   DELETE /internal/t/<trip>/whatsapp-senders/<ref>  { username }   200 { ok, cleared, returned } | 404
+// The sender's `ref` is the relay's keyed id (`wa_` + 32 hex). It rides a PATH segment here (never a query) and is in no log line.
+const WHATSAPP_SENDERS_MAX_BYTES = 512 * 1024;
+const WHATSAPP_SENDERS_MAX_ROWS = 500;
+const WHATSAPP_SENDER_REF = /^wa_[0-9a-f]{32}$/;
+const WHATSAPP_SENDER_CONFLICTS = new Set(["feature_off", "already_linked", "sender_taken", "sender_ignored"]);
+function cleanWhatsappSender(row) {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+  const { ref, name, firstSeen, lastSeen, lastPhotoAt, photoCount, username, ignored } = row;
+  if (typeof ref !== "string" || !WHATSAPP_SENDER_REF.test(ref)) return null;
+  if (name !== null && (typeof name !== "string" || name.length === 0 || name.length > 80 || /[\u0000-\u001f\u007f]/.test(name))) return null;
+  for (const at of [firstSeen, lastSeen, lastPhotoAt]) {
+    if (at !== null && (typeof at !== "string" || !ISO_INSTANT.test(at) || Number.isNaN(Date.parse(at)))) return null;
+  }
+  if (!Number.isInteger(photoCount) || photoCount < 0 || photoCount > 1_000_000) return null;
+  if (username !== null && (typeof username !== "string" || !PARTICIPANT_USERNAME.test(username))) return null;
+  if (typeof ignored !== "boolean") return null;
+  return { ref, name, firstSeen, lastSeen, lastPhotoAt, photoCount, username, ignored };
+}
+async function tripWhatsappSendersRoute(req, res, tripId, kind, ref) {
+  if (!sameKey(req.headers["x-api-key"])) return json(res, 401, { error: "AUTHENTICATION_REQUIRED" });
+  if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return json(res, 404, { error: "NOT_FOUND" });
+  let upstreamBody;
+  if (kind !== "list") {
+    if (!WHATSAPP_SENDER_REF.test(ref ?? "")) return json(res, 400, { error: "INVALID_REQUEST" });
+    let body;
+    try { body = await readJson(req, IDENTITY_BODY_MAX_BYTES); }
+    catch (error) { return json(res, error?.message === "BODY_TOO_LARGE" ? 413 : 400, { error: error?.message === "BODY_TOO_LARGE" ? "BODY_TOO_LARGE" : "INVALID_REQUEST" }); }
+    if (!body || typeof body !== "object" || Array.isArray(body)) return json(res, 400, { error: "INVALID_REQUEST" });
+    if (body.tripId !== undefined && body.tripId !== tripId) return json(res, 400, { error: "INVALID_REQUEST" });
+    if (typeof body.username !== "string" || !PARTICIPANT_USERNAME.test(body.username)) return json(res, 400, { error: "INVALID_REQUEST" });
+    upstreamBody = { tripId, username: body.username };
+  } else {
+    req.resume();
+  }
+  const route = await routeFor(tripId);
+  const key = tripKeyFor(tripId, route); // throws 503 before any request to the trip
+  const upstreamPath = kind === "list" ? "/api/internal/control-plane/whatsapp-senders" : `/api/internal/control-plane/whatsapp-senders/${ref}`;
+  let response;
+  try {
+    response = await fetch(`${route.upstreamOrigin}${route.upstreamBasePath}${upstreamPath}`, {
+      method: kind === "list" ? "GET" : kind === "set" ? "PUT" : "DELETE", redirect: "manual", signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      headers: kind === "list"
+        ? { "x-api-key": key, "x-control-plane-trip-id": tripId, accept: "application/json" }
+        : { "content-type": "application/json", "x-api-key": key, accept: "application/json" },
+      ...(kind === "list" ? {} : { body: JSON.stringify(upstreamBody) }),
+    });
+  } catch { return json(res, 502, { error: "UPSTREAM_ERROR" }); }
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.trip_whatsapp_senders_redirect: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+  }
+  // A site that has no such route yet (an older release) answers 404, passed on as 404.
+  if (response.status === 404) { await response.body?.cancel().catch(() => {}); return json(res, 404, { error: "NOT_FOUND" }); }
+  const type = String(response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  let small = null;
+  if (type === "application/json") small = await readCapped(response, kind === "list" ? WHATSAPP_SENDERS_MAX_BYTES : IDENTITY_ANSWER_MAX_BYTES);
+  else await response.body?.cancel().catch(() => {});
+  let answer = null;
+  try { answer = JSON.parse(small ?? ""); } catch { answer = null; }
+  const word = answer && typeof answer === "object" && typeof answer.error === "string" ? answer.error : null;
+  if (kind === "list") {
+    if (response.status === 409 && word === "feature_off") return json(res, 409, { error: "feature_off" });
+    const rows = response.status === 200 && answer && Array.isArray(answer.senders) && answer.senders.length <= WHATSAPP_SENDERS_MAX_ROWS ? answer.senders.map(cleanWhatsappSender) : null;
+    if (rows && rows.every(Boolean) && new Set(rows.map((row) => row.ref)).size === rows.length) return json(res, 200, { senders: rows });
+    console.error(`runtime_gateway.trip_whatsapp_senders_unusable: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_ERROR" });
+  }
+  if (response.status === 200 && answer && answer.ok === true) {
+    const count = (value) => (Number.isInteger(value) && value >= 0 && value <= 1_000_000 ? value : 0);
+    if (kind === "clear") return json(res, 200, { ok: true, cleared: answer.cleared === true, returned: count(answer.returned) });
+    return json(res, 200, answer.unchanged === true ? { ok: true, unchanged: true, recredited: 0 } : { ok: true, recredited: count(answer.recredited) });
+  }
+  if (response.status === 409 && WHATSAPP_SENDER_CONFLICTS.has(word)) return json(res, 409, { error: word });
+  if (response.status === 400) return json(res, 400, { error: "INVALID_REQUEST" });
+  console.error(`runtime_gateway.trip_whatsapp_senders_unusable: trip=${tripId} status=${response.status}`);
+  return json(res, 502, { error: "UPSTREAM_ERROR" });
+}
+
 async function tripChatMedia(req, res, tripId, mediaId) {
   req.resume();
   const abort = new AbortController();
@@ -806,7 +1149,7 @@ async function tripChatRoute(req, res, rawTrip, rawRest, searchParams) {
     upstreamPath = `/api/internal/control-plane/chat/pending?after=${after.length ? Number(after[0]) : 0}&wait=${waitSeconds}`;
     spec.timeoutMs = waitSeconds * 1000 + CHAT_POLL_GRACE_MS;
     spec.answerLimit = CHAT_POLL_ANSWER_MAX_BYTES;
-  } else if (req.method === "POST" && /^\/(ack|state|messages|typing)$/.test(rawRest || "")) {
+  } else if (req.method === "POST" && /^\/(ack|state|messages|images|typing|status)$/.test(rawRest || "")) {
     spec = CHAT_ROUTES[rawRest.slice(1)];
     upstreamPath = `/api/internal/control-plane/chat/${rawRest.slice(1)}`;
   } else {
@@ -1164,8 +1507,12 @@ export function createRuntimeGateway() {
       if (internalPlanChanges && req.method === "GET") return await planChanges(req, res, decodeURIComponent(internalPlanChanges[1]), url.searchParams);
       const internalFlightChanges = url.pathname.match(/^\/internal\/t\/([^/]+)\/flight-changes$/);
       if (internalFlightChanges && req.method === "GET") return await flightChanges(req, res, decodeURIComponent(internalFlightChanges[1]), url.searchParams);
+      const internalFlightWatch = url.pathname.match(/^\/internal\/t\/([^/]+)\/flight-watch\/(wanted|observations)$/);
+      if (internalFlightWatch && req.method === (internalFlightWatch[2] === "wanted" ? "GET" : "POST")) return await flightWatchFeed(req, res, decodeURIComponent(internalFlightWatch[1]), internalFlightWatch[2]);
       const internalGroupPhoto = url.pathname.match(/^\/internal\/t\/([^/]+)\/group-photo\/(claim|result)$/);
       if (internalGroupPhoto && req.method === "POST") return await groupPhoto(req, res, decodeURIComponent(internalGroupPhoto[1]), internalGroupPhoto[2]);
+      const internalFeatures = url.pathname.match(/^\/internal\/t\/([^/]+)\/features$/);
+      if (internalFeatures && req.method === "POST") return await tripFeaturesRoute(req, res, decodeURIComponent(internalFeatures[1]));
       const internalPhotoLibrary = url.pathname.match(/^\/internal\/t\/([^/]+)\/photo-library\/(claim|result)$/);
       if (internalPhotoLibrary && req.method === "POST") return await photoLibrary(req, res, decodeURIComponent(internalPhotoLibrary[1]), internalPhotoLibrary[2]);
       const internalPhotos = url.pathname.match(/^\/internal\/t\/([^/]+)\/(photos|photo-notice|photo-settings|photo-captions)$/);
@@ -1182,6 +1529,19 @@ export function createRuntimeGateway() {
       if (internalHero && req.method === "GET") return await tripHeroRoute(req, res, decodeURIComponent(internalHero[1]));
       const internalHeroSource = url.pathname.match(/^\/internal\/t\/([^/]+)\/hero-source$/);
       if (internalHeroSource && req.method === "GET") return await tripHeroSourceRoute(req, res, decodeURIComponent(internalHeroSource[1]));
+      if (internal && req.method === "GET") return await tripParticipantsRoute(req, res, decodeURIComponent(internal[1]));
+      const internalIdentity = url.pathname.match(/^\/internal\/t\/([^/]+)\/participants\/([^/]+)\/telegram$/);
+      if (internalIdentity && (req.method === "PUT" || req.method === "DELETE")) {
+        return await tripIdentityRoute(req, res, decodeURIComponent(internalIdentity[1]), req.method === "PUT" ? "set" : "clear", decodeURIComponent(internalIdentity[2]));
+      }
+      const internalWhatsappList = url.pathname.match(/^\/internal\/t\/([^/]+)\/whatsapp-senders$/);
+      if (internalWhatsappList && req.method === "GET") return await tripWhatsappSendersRoute(req, res, decodeURIComponent(internalWhatsappList[1]), "list", null);
+      const internalWhatsappSender = url.pathname.match(/^\/internal\/t\/([^/]+)\/whatsapp-senders\/([^/]+)$/);
+      if (internalWhatsappSender && (req.method === "PUT" || req.method === "DELETE")) {
+        return await tripWhatsappSendersRoute(req, res, decodeURIComponent(internalWhatsappSender[1]), req.method === "PUT" ? "set" : "clear", decodeURIComponent(internalWhatsappSender[2]));
+      }
+      const internalCredit = url.pathname.match(/^\/internal\/t\/([^/]+)\/photos\/credit$/);
+      if (internalCredit && req.method === "POST") return await tripIdentityRoute(req, res, decodeURIComponent(internalCredit[1]), "credit", null);
       const internalParticipant = url.pathname.match(/^\/internal\/t\/([^/]+)\/participants\/([^/]+)$/);
       if (internalParticipant && req.method === "GET") return await participantExists(req, res, decodeURIComponent(internalParticipant[1]), decodeURIComponent(internalParticipant[2]));
       const match = url.pathname.match(/^\/t\/([^/]+)(\/.*)?$/);

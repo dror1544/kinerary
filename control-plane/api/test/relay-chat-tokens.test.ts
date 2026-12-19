@@ -50,6 +50,17 @@ describe("rewriteChatTokens (AC-32)", () => {
     assert.deepEqual([out.linked, out.stripped], [5, 0]);
   });
 
+  // Telegram and WhatsApp keep each link where its token stood, so a message about two places reads place, its links, place, its
+  // links. The web room's rule (each place's blocks under its text) is the same order; this pins the other channels to it.
+  test("a message about two places: each place's links stay on the line the companion wrote them, directly after that place", () => {
+    const written = "Cafe Lumiere is cosy.\n[[item:cafe1]] [[action:navigate item:cafe1]]\n\nBistro Aurore has fine soup.\n[[item:bistro2]] [[action:navigate item:bistro2]]";
+    const out = rewriteChatTokens(written, { siteUrl: SITE, language: "en" });
+    assert.equal(out.text,
+      `Cafe Lumiere is cosy.\n[Open in the plan](${SITE}/#/plan/item/cafe1) [Navigate](${SITE}/#/plan/item/cafe1)\n\n`
+      + `Bistro Aurore has fine soup.\n[Open in the plan](${SITE}/#/plan/item/bistro2) [Navigate](${SITE}/#/plan/item/bistro2)`);
+    assert.deepEqual([out.linked, out.stripped], [4, 0]);
+  });
+
   test("Hebrew labels and a Hebrew weekday", () => {
     const out = rewriteChatTokens("[[item:a]] [[day:2026-12-03]] [[action:ride item:a]]", { siteUrl: SITE, language: "he" });
     assert.match(out.text, /\[פתיחה בתוכנית\]\(https:\/\/colmar\.trips\.example\/#\/plan\/item\/a\)/);
@@ -257,6 +268,19 @@ describe("the connector (AC-32)", () => {
     await withConnector({ siteUrlOf: async () => null }, async ({ telegram, send }) => {
       assert.equal((await send("[[item:itm_8f2c]]")).success, true);
       assert.equal(telegram.sent.length, 0);
+    });
+  });
+
+  test("a map token never reaches Telegram: it is removed and the words go; a reply of nothing but the token sends nothing", async () => {
+    await withConnector({}, async ({ telegram, send }) => {
+      const id = `map_${"ab".repeat(12)}`;
+      assert.equal((await send(`Here is the route:\n[[map:${id}]]\n1. Petite Venise\n[[item:itm_8f2c]]`)).success, true);
+      assert.equal(telegram.sent[0]!.text, `Here is the route:\n\n1. Petite Venise\n[Open in the plan](${SITE}/#/plan/item/itm_8f2c)`);
+      assert.equal((await send(`[[map:map\\_${"cd".repeat(12)}]]`)).success, true);
+      assert.equal(telegram.sent.length, 1);
+      assert.equal((await send(`Route: \\[\\[map:map\\_${"ef".repeat(12)}\\]\\]`)).success, true);
+      assert.equal(telegram.sent[1]!.text, "Route:");
+      assert.ok(!telegram.sent.some((m) => m.text.includes("map_") || m.text.includes("map:")));
     });
   });
 

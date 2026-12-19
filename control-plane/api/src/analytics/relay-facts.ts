@@ -21,6 +21,7 @@ import {
   requesterRoleOf,
   type ChannelType,
   type LengthBucket,
+  type Platform,
   type MediaKindClass,
   type JudgeFallbackReason,
   type RequesterRole,
@@ -58,6 +59,8 @@ export interface LevelChangeFacts {
 export interface InboundFacts {
   tripId: string;
   channelType: ChannelType;
+  /** Which transport carried it (the turn's own platform). Absent where a caller does not say: the event then carries null. */
+  platform?: Platform;
   triggerType: TriggerType;
   requesterRole: RequesterRole;
   mediaKind: MediaKindClass;
@@ -122,6 +125,8 @@ export function classifyTrigger(input: TriggerInput): TriggerType {
 
 export interface FactsInput {
   tripId: string;
+  /** The turn's platform, passed through to the event untouched. */
+  platform?: Platform;
   /** Telegram's own `chat.type` (`private`, `group`, `supergroup`, …), NOT the mapped wire type — see channelTypeOf. */
   telegramChatType: string | undefined;
   trigger: TriggerType;
@@ -138,6 +143,7 @@ export function inboundFacts(input: FactsInput): InboundFacts {
   return {
     tripId: input.tripId,
     channelType: channelTypeOf(input.telegramChatType, requesterRole),
+    ...(input.platform ? { platform: input.platform } : {}),
     triggerType: input.trigger,
     requesterRole,
     mediaKind: mediaKindOf(input.attachmentKind),

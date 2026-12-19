@@ -13,6 +13,7 @@ const HOW: Record<WhatsAppConnection["via"], string> = {
   added_to_group: "by adding the number to the group",
   dashboard_code: "with a code from this page",
   group_membership: "by messaging from the group",
+  organizer_confirmed: "confirmed by an organizer",
 };
 
 /**

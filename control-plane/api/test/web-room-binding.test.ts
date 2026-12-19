@@ -20,7 +20,7 @@ import {
 } from "../src/relay/outbound-scope.js";
 import { makeUpgradeToken } from "../src/relay/protocol.js";
 import type { ChatInfo, SendResult, TelegramClient } from "../src/relay/telegram-api.js";
-import { confirmAudience, enqueueTripMessage, resolveTripAudience } from "../src/trip-audience.js";
+import { confirmAudience, enqueueTripMessage, resolveTripAudience, setOutboxTransports } from "../src/trip-audience.js";
 import { ensureWebRoomBinding } from "../src/web-room.js";
 import { testDatabaseUrl } from "./support/test-database.js";
 import {
@@ -236,7 +236,7 @@ describe("web room binding against PostgreSQL", { skip: SKIP }, () => {
   });
 
   // AC-15
-  test("AC-15: a web room is never in the trip_group audience, never targeted by the outbox, never polled for plan changes", async () => {
+  test("AC-15: by default (no web transport, no channel named) a web room is never in the trip_group audience, never targeted by the outbox, never polled for plan changes", async () => {
     const trip = await mkTrip(pool);
     const tgGroup = await openBinding(pool, { tripId: trip, chatId: "-1001000000201" });
     await insertWeb(trip, roomId());
@@ -257,6 +257,21 @@ describe("web room binding against PostgreSQL", { skip: SKIP }, () => {
     await pollPlanChangesOnce({ db: pool, exchangeKey: "k", upstreamHostSuffixes: ["sites.example.invalid"], switchOn: async (tripId) => { polled.push(tripId); return false; } });
     assert.ok(polled.includes(trip), "the trip with a Telegram group is polled");
     assert.ok(!polled.includes(roomOnly), "a trip whose only binding is the room has no group to post to");
+  });
+
+  test("S2: with the web transport on and the policy allowing it, a caller that NAMES web reaches the room, and the pollers see a room-only trip; a caller that does not name it still does not", async () => {
+    const roomOnly = await mkTrip(pool);
+    const roomBinding = (await pool.query<{ id: string }>("INSERT INTO control_plane.telegram_chat_bindings (id, chat_id, trip_id, hermes_profile, platform) VALUES ($1,$2,$3,'gw-x','web') RETURNING id", [uid("tcb"), roomId(), roomOnly])).rows[0]!.id;
+    setOutboxTransports({ web: true });
+    try {
+      assert.deepEqual(await resolveTripAudience(pool, roomOnly, "trip_group"), [], "the default caller is Telegram only");
+      assert.deepEqual((await resolveTripAudience(pool, roomOnly, "trip_group", ["telegram", "web"])).map((a) => a.bindingId), [roomBinding]);
+      assert.equal(await enqueueTripMessage(pool, { tripId: roomOnly, type: "trip_plan_changed", target: "trip_group", payload: {}, dedupeKey: "web-room-s2", channels: ["telegram", "web"] }), 1);
+      assert.equal((await confirmAudience(pool, { trip_id: roomOnly, target: "trip_group", binding_id: roomBinding })).ok, true);
+      const polled: string[] = [];
+      await pollPlanChangesOnce({ db: pool, exchangeKey: "k", upstreamHostSuffixes: ["sites.example.invalid"], switchOn: async (tripId) => { polled.push(tripId); return false; } });
+      assert.ok(polled.includes(roomOnly), "a trip whose only binding is a deliverable room is polled");
+    } finally { setOutboxTransports({ web: false }); }
   });
 
   // teardown

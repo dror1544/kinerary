@@ -26,9 +26,10 @@ export const MAX_BLOCKS = 8;
 export type TargetType = "day" | "item" | "booking" | "place";
 export type ChatAction = "navigate" | "ride" | "call" | "open_booking" | "open_confirmation" | "show_day";
 
+/** `at`: the offset (UTF-16 units) in the message's text where the token stood. Optional, and only ever a hint for where to draw the block. */
 export type ChatBlock =
-  | { type: TargetType; id: string }
-  | { type: "action"; action: ChatAction; id: string; target: { type: TargetType; id: string } };
+  | { type: TargetType; id: string; at?: number }
+  | { type: "action"; action: ChatAction; id: string; target: { type: TargetType; id: string }; at?: number };
 
 /** The closed registry: each action and the kinds of target it may be aimed at (the same table as shared/chat-blocks.js). */
 export const ACTIONS: Readonly<Record<ChatAction, readonly TargetType[]>> = Object.freeze({
@@ -78,29 +79,79 @@ function readTarget(raw: unknown): { type: TargetType; id: string } | null {
   return linkOf({ type, id }) ? { type: type as TargetType, id } : null;
 }
 
-/** One block as the server sends it, or null: anything outside the closed registry is not drawn. */
+/** A usable `at`: a safe integer, zero or more (the same test as shared/chat-blocks.js). Where it falls in the text is `placeBlocks`'s to check. */
+const validAt = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+
+/** One block as the server sends it, or null: anything outside the closed registry is not drawn. A bad `at` is left off; the block stays. */
 export function readBlock(raw: unknown): ChatBlock | null {
   if (!raw || typeof raw !== "object") return null;
   const block = raw as Record<string, unknown>;
+  const at = validAt(block.at) ? { at: block.at } : {};
   if (block.type === "action") {
     const target = readTarget(block.target);
     if (!target || !own(ACTIONS, block.action) || !ACTIONS[block.action as ChatAction].includes(target.type)) return null;
-    return { type: "action", action: block.action as ChatAction, id: target.id, target };
+    return { type: "action", action: block.action as ChatAction, id: target.id, target, ...at };
   }
   const target = readTarget(block);
-  return target && target.type !== "place" ? { type: target.type, id: target.id } : null; // a place is only ever the target of an action
+  return target && target.type !== "place" ? { type: target.type, id: target.id, ...at } : null; // a place is only ever the target of an action
 }
 
-/** The blocks of a companion row, at most MAX_BLOCKS, each once. A row that is not the companion's has none (a member cannot make a card). */
+/** What makes two blocks the same block: everything but where in the text each stood. */
+const identity = (block: ChatBlock): string => JSON.stringify({ ...block, at: undefined });
+
+/** The blocks of a companion row, at most MAX_BLOCKS, each once (the first position wins). A row that is not the companion's has none (a member cannot make a card). */
 export function readBlocks(raw: unknown, authorKind: string): ChatBlock[] {
   if (authorKind !== "companion" || !Array.isArray(raw)) return [];
   const out: ChatBlock[] = [];
   for (const entry of raw) {
     const block = readBlock(entry);
-    if (block && !out.some((other) => JSON.stringify(other) === JSON.stringify(block))) out.push(block);
+    if (block && !out.some((other) => identity(other) === identity(block))) out.push(block);
     if (out.length >= MAX_BLOCKS) break;
   }
   return out;
+}
+
+// ── where each block is drawn ───────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Where a token stood (`at`, an offset into `text`) as the place a block is drawn: the end of a line, so a button never lands inside
+ * a sentence. A token with text before it on its line belongs to that line; one that began a line belongs to the text above it (the
+ * companion is told to write a place's tokens on the line after the place); one with nothing above it belongs to the first line.
+ */
+function snapOffset(text: string, at: number): number {
+  const lineStart = at === 0 ? 0 : text.lastIndexOf("\n", at - 1) + 1;
+  const endOfLine = (from: number) => { const nl = text.indexOf("\n", from); return nl < 0 ? text.length : nl; };
+  if (/\S/.test(text.slice(lineStart, at))) return endOfLine(at);
+  const above = text.slice(0, lineStart).trimEnd().length;
+  if (above > 0) return above;
+  const first = text.slice(at).search(/\S/);
+  return first < 0 ? text.length : endOfLine(at + first);
+}
+
+/** The blank lines at either end of a stretch of text taken away, so a cut leaves no empty line at the edge of a paragraph. */
+const trimBlankLines = (text: string) => text.replace(/^(?:[ \t]*\n)+/, "").replace(/(?:\n[ \t]*)+$/, "");
+
+export type PlacedSegment = { text: string; blocks: ChatBlock[] };
+
+/**
+ * A message's text cut where its blocks belong, each stretch followed by its own blocks (in the order they arrived), and then the
+ * blocks that have no usable position (an old row, a bad value, one past the text), which are drawn after the text as they always
+ * were. Null when nothing would move: no block has a position, or they all land in one spot (one place, or one line); the message
+ * is then drawn text first and every block after it, exactly as before.
+ */
+export function placeBlocks(text: string, blocks: ChatBlock[]): { segments: PlacedSegment[]; tail: ChatBlock[] } | null {
+  const spots = blocks.map((block) => (block.at !== undefined && validAt(block.at) && block.at <= text.length ? snapOffset(text, block.at) : null));
+  const cuts = [...new Set(spots.filter((spot): spot is number => spot !== null))].sort((a, b) => a - b);
+  if (cuts.length < 2) return null;
+  const segments: PlacedSegment[] = [];
+  let from = 0;
+  for (const cut of cuts) {
+    segments.push({ text: trimBlankLines(text.slice(from, cut)), blocks: blocks.filter((_, i) => spots[i] === cut) });
+    from = cut;
+  }
+  const rest = trimBlankLines(text.slice(from));
+  if (rest.trim()) segments.push({ text: rest, blocks: [] });
+  return { segments, tail: blocks.filter((_, i) => spots[i] === null) };
 }
 
 // ── the viewer's own data ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -120,6 +171,38 @@ export const findBooking = (data: ChatData, id: string) => data.bookings.find((b
 /** A day the viewer can read: the plan has a day for it, or an item on it. */
 export function dayIsReadable(data: ChatData, date: string): boolean {
   return data.days.some((day) => day.date === date) || data.items.some((item) => item.date === date);
+}
+
+// ── links to a place the map card shows (docs/specs/sprint-10/879-chat-interactive-map.md) ────────────────────────────────────────
+// Built from COORDINATES, never from a string the payload carried: a number is the only thing a place contributes to an address, and
+// each is checked to be a real latitude and longitude, printed with a fixed precision.
+
+const coordinate = (value: number) => value.toFixed(6);
+const okLatLng = (place: { lat: number; lng: number }) => Number.isFinite(place.lat) && Number.isFinite(place.lng) && Math.abs(place.lat) <= 90 && Math.abs(place.lng) <= 180;
+
+/** Navigate to one place, in the viewer's own navigation app. Null for coordinates that are not a place on Earth. */
+export function placeNavUrl(place: { lat: number; lng: number }, app: NavApp): string | null {
+  if (!okLatLng(place)) return null;
+  const ll = `${coordinate(place.lat)},${coordinate(place.lng)}`;
+  return safeExternalUrl(app === "waze"
+    ? `https://waze.com/ul?ll=${encodeURIComponent(ll)}&navigate=yes`
+    : `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(ll)}`) || null;
+}
+
+/** The whole route in the viewer's navigation app: Google Maps takes every stop; Waze has no stops, so it starts at the first place. */
+export function routeNavUrl(places: ReadonlyArray<{ lat: number; lng: number }>, app: NavApp): string | null {
+  const valid = places.filter(okLatLng);
+  if (!valid.length || valid.length !== places.length) return null;
+  if (app === "waze" || valid.length === 1) return placeNavUrl(valid[0]!, app);
+  const ll = (place: { lat: number; lng: number }) => `${coordinate(place.lat)},${coordinate(place.lng)}`;
+  const last = valid[valid.length - 1]!;
+  const stops = valid.slice(0, -1);
+  const url = new URL("https://www.google.com/maps/dir/");
+  url.searchParams.set("api", "1");
+  url.searchParams.set("origin", ll(stops[0]!));
+  url.searchParams.set("destination", ll(last));
+  if (stops.length > 1) url.searchParams.set("waypoints", stops.slice(1).map(ll).join("|"));
+  return safeExternalUrl(url.toString()) || null;
 }
 
 const bilingual = (value: unknown, lang: Lang): string => {
@@ -142,7 +225,7 @@ type Destination = { lat: number; lng: number } | { address: string };
 /**
  * Where the trip itself says a target is: coordinates from a stored link (`location_url`, `waze_url`, a booking's `place`), else
  * the text of a stored link's `query=`. A link that was DERIVED from the title at serve time (`location_derived`, `place.derived`)
- * still counts for its coordinates but never for its text, and `mapUrlFor`'s own title search is not consulted at all.
+ * still counts for its coordinates but never for its text, and no title search is ever built from an item (nav-links.ts builds none).
  */
 function destinationOf(target: { item?: ItineraryItem; booking?: Booking }): Destination | null {
   const links: Array<{ url: string | null | undefined; derived: boolean }> = [];
@@ -268,16 +351,16 @@ export function resolveAction(block: ChatBlock, data: ChatData): ResolvedAction 
   switch (action) {
     case "navigate": {
       if (item) {
+        // An item navigates only to a place the trip stores (hasGoChip): never a search made up from its name or its phase.
         if (!hasGoChip(item)) return null;
-        const destination = bilingual(phaseOf(data, item.phase_id)?.title, data.lang);
-        const href = navUrlFor(item, itemName(item, data.lang), destination, data.navApp);
+        const href = navUrlFor(item, data.navApp);
         return href ? { kind: "link", label, href, external: true } : null;
       }
       // A booking navigates only to a place it stores: its own link or its place's, never a search made up from its name.
       // The first stored link that is usable, so an unusable location_url does not hide a good place link (S8 review).
       const asItem: NavItem = { location_url: safeExternalUrl(booking!.location_url) || safeExternalUrl(booking!.place?.maps_url) || undefined, waze_url: booking!.place?.waze_url };
       if (!safeExternalUrl(asItem.location_url) && !safeExternalUrl(asItem.waze_url)) return null;
-      const href = navUrlFor(asItem, booking!.name, undefined, data.navApp);
+      const href = navUrlFor(asItem, data.navApp);
       return href ? { kind: "link", label, href, external: true } : null;
     }
     case "ride": {

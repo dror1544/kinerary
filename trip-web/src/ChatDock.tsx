@@ -3,20 +3,32 @@
 //
 // Mounted by App only for a signed-in member of a trip whose `web_chat` switch is on; it renders nothing until the room has
 // loaded, and nothing at all when the server says the switch is off (409 feature_off), so a failure is a missing button,
-// never a half-built one. A message's text is drawn as text and never as markup; the companion's `blocks` (cards, actions: chat-blocks.tsx, S8) are drawn from the
+// never a half-built one. A message's text is drawn as text and never as markup (only an http(s) address becomes a link, chat-text.tsx); the companion's `blocks` (cards, actions: chat-blocks.tsx, S8) are drawn from the
 // viewer's own data, and a card that opens a place folds the dock to a small bar on a phone.
 //
 // The button never hides the page (D6): the page reserves room under its last content for it (styles.css, `.has-chat`),
 // it shrinks and fades while the page scrolls and returns 600 ms after, and the new-message card goes away on scroll.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { ArrowDown, ArrowUp, MessageCircle, Sparkles, X } from "lucide-react";
-import type { ChatRow } from "./chat-api";
-import { AttachButton, ComposerFiles, MessageFiles, useComposerFiles } from "./chat-attachments";
-import { ChatBlocks } from "./chat-blocks";
+import { useQuery } from "@tanstack/react-query";
+import { getMe } from "./api";
+import type { BotBehavior, ChatRow } from "./chat-api";
+import { useBotBehavior } from "./chat-behavior";
+import { AttachButton, ComposerFiles, MessageFiles, PendingFiles, hasMedia, isInlineImage, useComposerFiles, useQueueVersion } from "./chat-attachments";
+import { ChatBlocks, PlacedBlocks } from "./chat-blocks";
+import { ChatMapBubble, useChatMapSwitch } from "./chat-map";
+import { placeBlocks } from "./chat-actions";
+import { outboxTrip } from "./chat-outbox-store";
+import { ChatText } from "./chat-text";
 import { LocationSwitch, useLocationSwitch } from "./chat-location-switch";
 import ChatOrganizerStrip from "./ChatOrganizerStrip";
 import type { DeepLink } from "./deep-link";
 import { useChatRoom, type Outgoing } from "./chat-room";
+import { useWorking } from "./chat-working";
+import { MAX_TEXT, useDictation, useVoiceLang } from "./voice";
+import { MicButton, voiceStatus } from "./voice-controls";
+import { SettingsButton, SettingsPanel } from "./chat-settings";
+import { askLabel, botWho, enName, heBot, heName, heTo, type BotWho } from "./chat-bot-copy";
 
 type Lang = "he" | "en";
 const copy = (lang: Lang, en: string, he: string) => (lang === "he" ? he : en);
@@ -28,6 +40,8 @@ export type ChatDockProps = {
   me?: string;
   participants?: ChatPerson[];
   companionName: string;
+  /** The bot as the chat speaks of it: its name (empty: none, so "the companion" / "הבוט") and its grammatical gender. Read fresh on every render. */
+  bot?: BotWho;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** `#/chat/m/<id>`: the message to scroll to once the dock is open and the message is loaded. */
@@ -36,6 +50,14 @@ export type ChatDockProps = {
   onPresent?: (present: boolean) => void;
   /** A card or action in a companion message asks to open a place in the site (App's own openers). On a phone the dock then folds. */
   onOpenPlace?: (link: DeepLink) => void;
+  /**
+   * The trip's `web_chat_dictation` switch (App passes `featureOn(config, "web_chat_dictation")`). Only the literal `true` turns the
+   * browser's dictation on: the microphone, the dictation settings in the Preferences panel (the gear and the panel are always there since
+   * D11, with Bot behavior in them and a disabled "Voice" row in place of these), the language tag, the dictation log and the status lines.
+   * Missing or anything else, none of them is drawn and no recognition object is made (owner, 2026-12-05: dictation was unreliable
+   * on phones, the keyboard's own microphone is used). The code stays; this is the one gate.
+   */
+  dictation?: boolean;
 };
 
 export const PEEK_MS = 5000;
@@ -45,6 +67,8 @@ const TOP_SLACK = 60; // px from the top at which the next older page is fetched
 const CLOSE_DRAG = 90; // px a sheet must be pulled down, from its smallest size, to close
 const STEP_DRAG = 40; // px a drag must travel to move the sheet one size
 const SIZE_KEY = "kinerary.chat.size";
+/** How tall the message box may grow, in px, before it scrolls. Keep in step with `.chat-input` in styles.css. */
+export const INPUT_MAX_HEIGHT = 168;
 
 /**
  * How much of a phone's screen the chat takes: the whole screen, three quarters (the default), or only the command line, the page
@@ -64,6 +88,14 @@ const FOCUS_PAGES = 10; // older pages followed to find a linked message
 /** true / false when the viewport says, null when it cannot (no matchMedia: a test, an old browser). */
 function isDesktop(): boolean | null {
   return typeof window.matchMedia === "function" ? window.matchMedia("(min-width: 881px)").matches : null;
+}
+
+/** What the "Ask <bot>" switch says when it is off, by the room's Bot behavior (D11): the switch's tooltip. Hebrew: native review, gender forms included. */
+function offHint(lang: Lang, behavior: BotBehavior, who: BotWho): string {
+  const en = enName(who);
+  if (behavior === "judge") return copy(lang, `Not asked: ${en} sees it and may join in`, `לא נשאל: ${heName(who)} רואה ${heBot(who, "ועשוי", "ועשויה")} להצטרף`);
+  if (behavior === "quiet") return copy(lang, `Family only: ${en} answers only if called by name`, `למשפחה בלבד: ${heName(who)} עונה רק אם פונים ${heBot(who, "אליו", "אליה")} בשם`);
+  return copy(lang, `Family only: ${en} does not answer`, `למשפחה בלבד: ${heName(who)} ${heBot(who, "לא יענה", "לא תענה")}`);
 }
 
 function personName(person: ChatPerson | undefined, username: string, lang: Lang) {
@@ -93,15 +125,43 @@ function dayLabel(value: string, lang: Lang) {
   return new Date(value).toLocaleDateString(lang === "he" ? "he-IL" : "en-GB", { weekday: "long", day: "numeric", month: "long" });
 }
 
+/** Three dots that rise in turn: the companion is on it. Still (all three, dimmed) under prefers-reduced-motion; invisible to a screen reader, which is told in words. */
+function WorkingDots() {
+  return <span className="chat-dots" aria-hidden="true"><i /><i /><i /></span>;
+}
+
 type Shown =
   | { key: string; kind: "row"; row: ChatRow }
   | { key: string; kind: "outgoing"; entry: Outgoing };
 
-export default function ChatDock({ lang, me, participants = [], companionName, open, onOpenChange, focusSeq, onPresent, onOpenPlace }: ChatDockProps) {
-  const room = useChatRoom({ enabled: true, me });
+export default function ChatDock({ lang, me, participants = [], companionName, bot = botWho(undefined), open, onOpenChange, focusSeq, onPresent, onOpenPlace, dictation: dictationSwitch }: ChatDockProps) {
+  const dictationOn = dictationSwitch === true; // off unless the literal true: a missing or odd value is off
+  const room = useChatRoom({ enabled: true, me, tripKey: outboxTrip() });
+  // The room's Bot behavior (D11): everyone reads it; only an organizer's control changes it (the site refuses anyone else as well).
+  const { behavior, change: changeBehavior, saving: savingBehavior, failed: behaviorFailed } = useBotBehavior();
+  const account = useQuery({ queryKey: ["me"], queryFn: getMe, staleTime: Infinity });
+  const isOrganizer = account.data?.is_organizer === true;
+  // The `chat_interactive_map` switch (default off; anything but the literal true is off): off, a map message is its picture as it always was.
+  const mapOn = useChatMapSwitch();
   const state = room.state;
   const present = Boolean(state);
   useEffect(() => { onPresent?.(present); return () => onPresent?.(false); }, [present, onPresent]);
+
+  // The room's status line ("the companion is checking", from the relay after a slow start): it expires by itself, and nothing moves the
+  // revision when it does, so the dock counts it down and draws again at that moment.
+  const [, redraw] = useState(0);
+  const statusUntil = state?.status?.until ?? 0;
+  useEffect(() => {
+    if (!statusUntil) return;
+    const left = statusUntil - Date.now();
+    if (left <= 0) return;
+    const timer = setTimeout(() => redraw((n) => n + 1), left + 25);
+    return () => clearTimeout(timer);
+  }, [statusUntil]);
+  const checking = state?.status?.key === "checking" && statusUntil > Date.now();
+  // The three animated dots (chat-working.ts): on the asker's own state line, and as a typing bubble at the foot of the thread for
+  // everyone else, for as long as the companion has a member's question and has not answered, to the cap.
+  const working = useWorking(state?.rows ?? []);
 
   const people = useMemo(() => new Map(participants.map((person) => [person.username, person])), [participants]);
   const nameOf = useCallback((username: string | null) => (username ? personName(people.get(username), username, lang) : ""), [people, lang]);
@@ -177,17 +237,29 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     // The focus belongs to the moment of opening, not to a later change of the linked message.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+  // The settings panel (the gear in the header): Escape closes it first, and the chat on the next press.
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  useEffect(() => { if (!open) setSettingsOpen(false); }, [open]);
   useEffect(() => {
     if (!open) return;
-    const onKey = (event: globalThis.KeyboardEvent) => { if (event.key === "Escape") close(); };
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (settingsOpen) setSettingsOpen(false); else close();
+    };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [open, close]);
+  }, [open, close, settingsOpen]);
+  const toggleSettings = () => {
+    if (!settingsOpen && size === "bar") chooseSize("three"); // the panel is drawn above the thread: not in the command-line-only size
+    setSettingsOpen(!settingsOpen);
+  };
 
   const rows = state?.rows ?? [];
   const outgoing = state?.outgoing ?? [];
   const newest = rows.length ? rows[rows.length - 1]!.seq : 0;
   const oldest = rows.length ? rows[0]!.seq : 0;
+  // Somebody else's question is being worked on: they see their own on their state line, so this is for the rest of the room.
+  const othersWorking = working.working.some((row) => row.author !== me);
 
   // The end of the thread follows new messages while the member is at it; reading older ones is left alone.
   useLayoutEffect(() => {
@@ -202,7 +274,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
       setBehind(true);
     }
     lastNewest.current = newest;
-  }, [open, newest, oldest, outgoing.length, Boolean(state)]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open, newest, oldest, outgoing.length, Boolean(state), othersWorking]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Read when the end is on screen.
   const { markRead } = room;
@@ -294,6 +366,22 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     body.style.overflow = "hidden";
     html.style.overscrollBehavior = "none";
     let startY = 0;
+    let startX = 0;
+    // A horizontal swipe on something that scrolls sideways (the map card's strip) is that thing's own; only the vertical axis is the sheet's to guard.
+    const scrollableAcross = (node: Element | null, toLeft: boolean): boolean => {
+      for (let el = node; el && el !== document.body; el = el.parentElement) {
+        const style = window.getComputedStyle(el);
+        if ((style.overflowX === "auto" || style.overflowX === "scroll") && el.scrollWidth > el.clientWidth) {
+          const max = el.scrollWidth - el.clientWidth;
+          const at = Math.abs(el.scrollLeft);
+          // Fingers moving left bring in what lies further along; the other way, what lies behind. In both writing directions `at` is the distance from the start.
+          const rtl = style.direction === "rtl";
+          if ((toLeft !== rtl) ? at < max - 1 : at > 0) return true;
+        }
+        if (el === panel.current) break;
+      }
+      return false;
+    };
     const scrollableUp = (node: Element | null, down: boolean): boolean => {
       for (let el = node; el && el !== document.body; el = el.parentElement) {
         const style = window.getComputedStyle(el);
@@ -304,12 +392,16 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
       }
       return false;
     };
-    const onStart = (event: TouchEvent) => { startY = event.touches[0]?.clientY ?? 0; };
+    const onStart = (event: TouchEvent) => { startY = event.touches[0]?.clientY ?? 0; startX = event.touches[0]?.clientX ?? 0; };
     const onMove = (event: TouchEvent) => {
       if (!event.cancelable) return;
       const y = event.touches[0]?.clientY ?? startY;
+      const x = event.touches[0]?.clientX ?? startX;
       const target = event.target instanceof Element ? event.target : null;
       const inside = Boolean(target && panel.current?.contains(target));
+      // The photo viewer is drawn on the body, outside the sheet, over the page: its swipe is its own as well.
+      const inViewer = Boolean(target?.closest(".chat-viewer"));
+      if ((inside || inViewer) && Math.abs(x - startX) > Math.abs(y - startY) && scrollableAcross(target, x < startX)) return;
       // down = the finger moves down = the content moves down = it shows what is above.
       if (!inside || !scrollableUp(target, y > startY)) event.preventDefault();
     };
@@ -347,29 +439,76 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
 
   // ── the composer ────────────────────────────────────────────────────────────────────────────────────────────
   const [draft, setDraft] = useState("");
-  const [ask, setAsk] = useState(true); // D3: starts on; off means the family only
+  // D3: "Ask companion" starts ON in the default room; off means the family only. D11: in a `judge` or `quiet` room it starts OFF (the
+  // companion joins in, or answers when named). The switch the member touches stays where they put it until the room's setting changes, and
+  // then it goes back to that setting's start: what a person chose for the old behavior says nothing about the new one.
+  const [touched, setTouched] = useState<boolean | null>(null);
+  const ask = touched ?? (behavior === "default");
+  const setAsk = (value: boolean) => setTouched(value);
+  useEffect(() => { setTouched(null); }, [behavior]);
   const [resent, setResent] = useState<Set<number>>(new Set());
-  const files = useComposerFiles(); // S7: the files being attached to the message being written
+  const files = useComposerFiles(room.uploads); // S7: the files being attached to the message being written; they go up in the background
+  useQueueVersion(room.uploads); // the pending rows say how far their files have gone
   const where = useLocationSwitch(lang); // S11: off until the member turns it on, per device
   useEffect(() => {
     const el = field.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+    // scrollHeight leaves out the border, and the box is border-box: without it a full box is two pixels short and scrolls by itself
+    const border = Math.max(0, el.offsetHeight - el.clientHeight);
+    el.style.height = `${Math.min(el.scrollHeight + border, INPUT_MAX_HEIGHT)}px`;
   }, [draft, open]);
-  const submit = () => {
-    const text = draft.trim();
-    if ((!text && !files.uploaded.length) || files.busy) return;
+  const submitText = (raw: string) => {
+    const text = raw.trim();
+    if (!text && !files.sendable.length) return;
     stick.current = true;
-    // S11: a location is taken only for an addressed message, and only when the switch is on; a family-only message never asks.
-    room.send(text, ask, { files: files.uploaded, ...(ask && where.on ? { fix: where.fixForSend() } : {}) });
+    // S11: a location is taken only for an addressed message, and only when the switch is on; a family-only message never asks. The
+    // fix is taken when the first message of the send is posted (after its file is up), because a fix is only good for two minutes.
+    // The messages do not wait for their files: they show now (one per file, the words on the first), the files go on uploading, each
+    // message is posted when its own file is up, and the composer is free.
+    room.send(text, ask, { jobs: files.sendable, ...(ask && where.on ? { fix: () => where.fixForSend() } : {}) });
     setDraft("");
     files.clear();
   };
+  // Dictation: the language comes from what was typed (voice.ts), the words are added after what is in the box, and a send pressed while
+  // listening stops first and sends what was heard. `submitRef` keeps the send current for the stop that arrives a moment later.
+  const submitRef = useRef(submitText);
+  submitRef.current = submitText;
+  const voiceLang = useVoiceLang(lang);
+  const dictation = useDictation({
+    uiLang: lang, getLang: voiceLang.current, text: draft, setText: setDraft, onSend: (text) => submitRef.current(text), enabled: dictationOn,
+  });
+  const submit = () => { dictation.clearError(); if (!dictationOn || !dictation.stopAndSend()) submitText(draft); };
+  // The microphone sits inside the message line. It goes away once the PERSON types (keyboard, paste) into the box, to give the writing
+  // the room, and comes back when the box is cleared or the message sent. Words the dictation itself put there do not hide it: after a
+  // silence stop the person can go on dictating. While listening it is the stop button, and after a pause the phone forced ("tap the
+  // microphone to continue") it stays for the note to point at.
+  const [typed, setTyped] = useState(false);
+  useEffect(() => { if (!draft) setTyped(false); }, [draft]);
+  const micShown = dictationOn && dictation.supported && (dictation.phase !== "idle" || dictation.paused || !typed);
+  // The microphone never outlives the composer: closing the dock or folding it to the bar stops it (what was heard stays in the box).
+  const stopDictation = dictation.stop;
+  const prefetchLayout = voiceLang.prefetch;
+  useEffect(() => {
+    // Switched off: the keyboard layout is not read; a dictation that was running (the switch changed under it) is stopped, and an idle one logs nothing.
+    if (!dictationOn) stopDictation("switched off");
+    else if (!open || folded) stopDictation("dock closed");
+    else prefetchLayout();
+  }, [open, folded, dictationOn]); // eslint-disable-line react-hooks/exhaustive-deps
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (dictationOn && event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) voiceLang.noteTyped(event.key);
     if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || isDesktop() === false) return;
     event.preventDefault();
     submit();
+  };
+  const onInput = (event: ChangeEvent<HTMLTextAreaElement>) => {
+    if (dictationOn) {
+      dictation.clearError();
+      dictation.interrupt(); // typing while listening ends the dictation: the box now holds the person's own text
+      voiceLang.noteTyped((event.nativeEvent as InputEvent).data);
+    }
+    setTyped(event.target.value !== ""); // this handler is the person's own input (typing, paste); dictation writes the box from code
+    setDraft(event.target.value);
   };
   const sendAgain = (row: ChatRow) => {
     setResent((current) => new Set(current).add(row.seq));
@@ -389,13 +528,19 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
   const slow = outgoing.some((entry) => entry.status === "failed" && entry.why === "rate");
   const others = participants.slice(0, 3);
 
+  // Derived on every render from `bot`: the name or the gender changing in the trip's config changes this line with it.
+  const writing = copy(lang, `${enName(bot, true)} is writing…`, `${heName(bot)} ${heBot(bot, "כותב", "כותבת")}…`);
   const line = (row: ChatRow) => {
     if (row.author_kind !== "member" || row.author !== me) return null;
-    if (!row.addressed) return <span className="chat-state">{copy(lang, "Family only · the companion does not answer", "למשפחה בלבד · העוזר לא עונה")}</span>;
+    // A switch-off row says nothing under it (D14): the bot's seat in the header carries the room's state. Only one the relay forwarded
+    // (judge YES, quiet named) is `delivered` while the companion works on it, and that says so, like a turn.
+    if (!row.addressed && row.relay_state !== "delivered") return null;
     switch (row.relay_state) {
-      case "pending": return <span className="chat-state">{copy(lang, "Waiting for the companion…", "ממתין לעוזר…")}</span>;
-      case "delivered": return <span className="chat-state">{copy(lang, "The companion is writing…", "העוזר כותב…")}</span>;
-      case "expired": return <span className="chat-state">{copy(lang, "The companion did not get this message", "העוזר לא קיבל את ההודעה")}</span>;
+      case "pending": return <span className="chat-state">{copy(lang, `Waiting for ${enName(bot)}…`, `ממתין ${heTo(bot)}…`)}</span>;
+      case "delivered": return <span className="chat-state">{checking
+        ? copy(lang, `${enName(bot, true)} is checking…`, `${heName(bot)} ${heBot(bot, "בודק", "בודקת")}…`)
+        : writing}{working.dotsFor(row.seq) ? <WorkingDots /> : null}</span>;
+      case "expired": return <span className="chat-state">{copy(lang, `${enName(bot, true)} did not get this message`, `${heName(bot)} ${heBot(bot, "לא קיבל", "לא קיבלה")} את ההודעה`)}</span>;
       case "unanswered": return row.attachments.length
         ? <span className="chat-state">{copy(lang, "No answer yet · attach the files again to ask again", "עדיין אין תשובה · צרפו את הקבצים שוב כדי לשאול שוב")}</span>
         : resent.has(row.seq)
@@ -411,24 +556,63 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
     const stamp = when(row.created_at, lang);
     const prevDay = previous?.kind === "row" ? when(previous.row.created_at, lang).day : previous?.kind === "outgoing" ? when(previous.entry.created_at, lang).day : null;
     const name = companion ? companionName : nameOf(row.author);
+    // A companion message that recommends several places draws each place's links under that place's text (null: as always).
+    const placed = companion && row.text && row.blocks.length > 1 ? placeBlocks(row.text, row.blocks) : null;
+    // A companion's map is the card (switch on, the places parsed, its picture there); otherwise its picture is drawn as it always was.
+    const poster = companion && mapOn && row.map ? row.attachments.find(isInlineImage) : undefined;
+    // A media message is pictures a member sent, or the card: it leaves the text cap and puts its caption under the picture.
+    const media = Boolean(poster) || (!companion && !system && hasMedia(row.attachments));
     return (
       <li key={`m${row.seq}`} id={`chat-msg-${row.seq}`}
-        className={`chat-msg${mine ? " is-me" : ""}${companion ? " is-companion" : ""}${system ? " is-system" : ""}${linked === row.seq ? " is-linked" : ""}`}>
+        className={`chat-msg${mine ? " is-me" : ""}${companion ? " is-companion" : ""}${system ? " is-system" : ""}${media ? " is-media" : ""}${linked === row.seq ? " is-linked" : ""}`}>
         {stamp.day && stamp.day !== prevDay ? <time className="chat-day" dateTime={row.created_at}>{dayLabel(row.created_at, lang)}</time> : null}
         <div className="chat-row">
           {!mine && !system ? <span className={`chat-av ${companion ? "bot" : tone(row.author ?? "")}`} aria-hidden="true">{initials(name || "?")}</span> : null}
-          <div className="chat-bubble">
+          <div className={`chat-bubble${media ? " is-media" : ""}`}>
             {!mine && !system && name ? <small className="chat-from">{name}</small> : null}
             {row.audience && row.audience !== "all" ? <small className="chat-from chat-organizers">{copy(lang, "Only organizers see this", "רק מארגנים רואים את זה")}</small> : null}
-            {row.text ? <p className="chat-text" dir="auto">{row.text}</p> : null}
-            <MessageFiles files={row.attachments} lang={lang} />
-            {row.blocks.length ? <ChatBlocks blocks={row.blocks} lang={lang} onOpen={(link) => openPlace(link, row)} /> : null}
+            {poster && row.map ? (
+              <>
+                <ChatMapBubble map={row.map} poster={poster} lang={lang} onOpen={(link) => openPlace(link, row)} />
+                {row.text ? <ChatText text={row.text} lang={lang} /> : null}
+                <MessageFiles files={row.attachments.filter((file) => file !== poster)} lang={lang} bot={bot} media={false} />
+                {row.blocks.length ? <ChatBlocks blocks={row.blocks} lang={lang} onOpen={(link) => openPlace(link, row)} /> : null}
+              </>
+            ) : placed ? (
+              <>
+                <PlacedBlocks text={row.text} segments={placed.segments} tail={placed.tail} lang={lang} onOpen={(link) => openPlace(link, row)} />
+                <MessageFiles files={row.attachments} lang={lang} bot={bot} media={!companion} />
+              </>
+            ) : media ? (
+              <>
+                <MessageFiles files={row.attachments} lang={lang} bot={bot} />
+                {row.text ? <ChatText text={row.text} lang={lang} /> : null}
+                {row.blocks.length ? <ChatBlocks blocks={row.blocks} lang={lang} onOpen={(link) => openPlace(link, row)} /> : null}
+              </>
+            ) : (
+              <>
+                {row.text ? <ChatText text={row.text} lang={lang} /> : null}
+                <MessageFiles files={row.attachments} lang={lang} bot={bot} media={!companion} />
+                {row.blocks.length ? <ChatBlocks blocks={row.blocks} lang={lang} onOpen={(link) => openPlace(link, row)} /> : null}
+              </>
+            )}
             {stamp.time ? <span className="chat-time"><bdi dir="ltr">{stamp.time}</bdi></span> : null}
           </div>
         </div>
         {line(row)}
       </li>
     );
+  };
+
+  /** Photos that came back from the browser's storage and have not been posted: "Resuming 5 photos…" on each of their rows. */
+  const resuming = outgoing.filter((entry) => entry.resumed && entry.status !== "failed").length;
+  /** "Uploading…" while its file goes up (the bar says how far); "Sending…" once it is up (or it has none). */
+  const uploadingLine = (entry: Outgoing) => {
+    const jobs = entry.jobs.flatMap((key) => { const job = room.uploads.get(key); return job ? [job] : []; });
+    if (entry.resumed && resuming) return resuming === 1 ? copy(lang, "Resuming 1 photo…", "ממשיך תמונה אחת…") : copy(lang, `Resuming ${resuming} photos…`, `ממשיך ${resuming} תמונות…`);
+    return entry.status === "uploading" && jobs.length && jobs.some((job) => job.status !== "done")
+      ? copy(lang, "Uploading…", "מעלה…")
+      : copy(lang, "Sending…", "שולח…");
   };
 
   const pending = (entry: Outgoing, previous: Shown | undefined) => {
@@ -439,15 +623,20 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
         {stamp.day && stamp.day !== prevDay ? <time className="chat-day" dateTime={entry.created_at}>{dayLabel(entry.created_at, lang)}</time> : null}
         <div className="chat-row">
           <div className="chat-bubble">
-            {entry.text ? <p className="chat-text" dir="auto">{entry.text}</p> : null}
-            {entry.files.length ? <ul className="chat-files">{entry.files.map((file) => <li key={file.id} className="chat-file-item"><span className="chat-file"><span className="chat-file-name" dir="auto">{file.filename}</span></span></li>)}</ul> : null}
+            {entry.text ? <ChatText text={entry.text} lang={lang} /> : null}
+            {entry.jobs.length
+              ? <PendingFiles lang={lang} queue={room.uploads} jobs={entry.jobs}
+                onRetry={(key) => room.uploads.retry(key)} onRemove={(key) => room.removeFile(entry.nonce, key)} />
+              : entry.files.length ? <MessageFiles lang={lang} bot={bot} media={false} files={entry.files.map((file) => ({ ...file, read: false }))} /> : null}
             {stamp.time ? <span className="chat-time"><bdi dir="ltr">{stamp.time}</bdi></span> : null}
           </div>
         </div>
-        {entry.status === "sending"
-          ? <span className="chat-state">{copy(lang, "Sending…", "שולח…")}</span>
+        {entry.status === "uploading" || entry.status === "sending"
+          ? <span className="chat-state" role="status">{uploadingLine(entry)}</span>
           : <span className="chat-state is-error">
-            {entry.why === "rate" ? copy(lang, "Too many messages. Wait a moment and try again.", "יותר מדי הודעות. המתינו רגע ונסו שוב.") : copy(lang, "Not sent", "לא נשלחה")}
+            {entry.why === "rate" ? copy(lang, "Too many messages. Wait a moment and try again.", "יותר מדי הודעות. המתינו רגע ונסו שוב.")
+              : entry.why === "upload" ? copy(lang, "Not sent: a file did not go up", "לא נשלחה: קובץ לא עלה")
+              : copy(lang, "Not sent", "לא נשלחה")}
             {" · "}
             <button type="button" className="chat-link" onClick={() => room.retry(entry.nonce)}>{copy(lang, "Try again", "ניסיון חוזר")}</button>
             {" · "}
@@ -478,21 +667,32 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
             style={liveHeight !== null ? { height: `${liveHeight}px`, transition: "none" } : undefined}>
             <header className="chat-head" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={endPull} onPointerCancel={endPull}>
               <button type="button" className="chat-grab" aria-label={copy(lang, "Resize the chat: drag, or tap to switch between whole screen, three quarters and only the message line", "שינוי גודל הצ'אט: גוררים, או לוחצים כדי לעבור בין מסך מלא, שלושה רבעים ושורת ההודעה בלבד")} />
-              <b className="chat-title">{label}</b>
               <span className="chat-avs" aria-hidden="true">
+                {/* The bot's seat (D14): first, in its own colour, alive while it works on a message; each Bot behavior has its own look (solid, ringed for judge, grey for quiet). */}
+                <span className={`chat-av seat-bot${working.working.length ? " is-writing" : ""}${behavior === "quiet" ? " is-quiet" : behavior === "judge" ? " is-judge" : ""}`} title={companionName || undefined}><Sparkles size={15} aria-hidden="true" /></span>
                 {others.map((person, index) => <span key={person.username} className={`chat-av ${(["", "c2", "c3"] as const)[index % 3]}`}>{initials(personName(person, person.username, lang))}</span>)}
                 {participants.length > others.length ? <span className="chat-av more" dir="ltr">+{participants.length - others.length}</span> : null}
               </span>
               <span className="chat-tools">
-                <LocationSwitch lang={lang} state={where} />
+                <LocationSwitch lang={lang} state={where} bot={bot} />
                 <button type="button" role="switch" aria-checked={ask} className={`chat-tool chat-ask${ask ? " is-on" : ""}`} onClick={() => setAsk(!ask)}
-                  aria-label={copy(lang, "Ask the companion", "לשאול את העוזר")}
-                  title={ask ? copy(lang, "The companion answers this message", "העוזר יענה להודעה") : copy(lang, "Family only: the companion does not answer", "למשפחה בלבד: העוזר לא יענה")}>
+                  aria-label={askLabel(lang, bot)}
+                  title={ask ? copy(lang, `${enName(bot, true)} answers this message`, `${heName(bot)} ${heBot(bot, "יענה", "תענה")} להודעה`) : offHint(lang, behavior, bot)}>
                   <Sparkles size={16} aria-hidden="true" />
                 </button>
+                <SettingsButton lang={lang} open={settingsOpen} onToggle={toggleSettings} />
               </span>
               <button type="button" className="chat-x" aria-label={copy(lang, "Close chat", "סגירת הצ'אט")} onClick={close}><X size={18} aria-hidden="true" /></button>
             </header>
+            {settingsOpen ? (
+              <SettingsPanel lang={lang} botCopy={bot}
+                bot={{ behavior, canEdit: isOrganizer, saving: savingBehavior, failed: behaviorFailed, onChange: changeBehavior }}
+                voice={dictationOn ? {
+                  silenceSec: dictation.silenceSec, onChangeSilence: dictation.chooseSilence,
+                  choice: voiceLang.choice, detected: voiceLang.detected, onChooseLang: voiceLang.choose,
+                  unavailable: !dictation.supported ? "unsupported" : dictation.blocked,
+                } : null} />
+            ) : null}
             <div ref={thread} className="chat-thread" role="log" aria-label={label} onScroll={onThreadScroll}>
               {state.hasEarlier ? (
                 <button type="button" className="chat-earlier" disabled={room.loadingEarlier} onClick={earlier}>
@@ -505,22 +705,46 @@ export default function ChatDock({ lang, me, participants = [], companionName, o
                   ? bubble(entry.row, entry.row.author_kind === "member" && entry.row.author === me, shown[index - 1])
                   : pending(entry.entry, shown[index - 1]))}
               </ol>
+              {othersWorking ? (
+                <div className="chat-typing" role="status">
+                  <span className="chat-av bot" aria-hidden="true">{initials(companionName || "?")}</span>
+                  <div className="chat-bubble"><WorkingDots /><span className="chat-sr">{writing}</span></div>
+                </div>
+              ) : null}
             </div>
             {behind && !atBottom ? (
               <button type="button" className="chat-jump" onClick={toEnd}><ArrowDown size={14} aria-hidden="true" />{copy(lang, "New messages", "הודעות חדשות")}</button>
             ) : null}
-            <ChatOrganizerStrip lang={lang} nameOf={nameOf} companionName={companionName} />
+            <ChatOrganizerStrip lang={lang} nameOf={nameOf} bot={bot} />
             <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); submit(); }}>
+              {room.lost ? (
+                <p className="chat-notice" role="status">
+                  {room.lost === 1 ? copy(lang, "1 photo could not be sent, please attach it again.", "תמונה אחת לא נשלחה, צרפו אותה שוב.") : copy(lang, `${room.lost} photos could not be sent, please attach them again.`, `${room.lost} תמונות לא נשלחו, צרפו אותן שוב.`)}
+                  {" "}<button type="button" className="chat-link" onClick={room.dismissLost}>{copy(lang, "Dismiss", "סגירה")}</button>
+                </p>
+              ) : null}
               {slow ? <p className="chat-notice" role="status">{copy(lang, "Too many messages. Wait a moment and try again.", "יותר מדי הודעות. המתינו רגע ונסו שוב.")}</p> : null}
               <ComposerFiles lang={lang} items={files.items} onRemove={files.remove} />
               <div className="chat-compose-row">
                 <AttachButton lang={lang} onPick={files.add} />
-                <textarea ref={field} rows={1} maxLength={4000} value={draft} dir="auto" className="chat-input"
-                  aria-label={copy(lang, "Message", "הודעה")} placeholder={copy(lang, "Message the family…", "הודעה למשפחה…")}
-                  onChange={(event) => setDraft(event.target.value)} onKeyDown={onKeyDown} />
-                <button type="submit" className="chat-send" aria-label={copy(lang, "Send", "שליחה")} disabled={(!draft.trim() && !files.uploaded.length) || files.busy}><ArrowUp size={18} aria-hidden="true" /></button>
+                <div className="chat-input-wrap">
+                  {/* Empty, the box takes the page's direction (a Hebrew page starts at the right); with text it follows the text itself. */}
+                  <textarea ref={field} rows={1} maxLength={MAX_TEXT} value={draft} dir={draft ? "auto" : lang === "he" ? "rtl" : "ltr"} className={`chat-input${micShown ? " has-mic" : ""}`}
+                    aria-label={copy(lang, "Message", "הודעה")} placeholder={copy(lang, "Message the family…", "הודעה למשפחה…")}
+                    onChange={onInput} onKeyDown={onKeyDown} onFocus={dictationOn ? prefetchLayout : undefined} />
+                  {micShown
+                    ? <MicButton lang={lang} phase={dictation.phase} silenceSec={dictation.silenceSec} unavailable={dictation.blocked}
+                      onMic={() => { if (dictation.phase !== "idle") dictation.stop(); else dictation.start(); }} />
+                    : null}
+                </div>
+                <button type="submit" className="chat-send" aria-label={copy(lang, "Send", "שליחה")}
+                  title={dictationOn && dictation.phase !== "idle" ? copy(lang, "Stop dictating and send", "עצירת ההכתבה ושליחה") : undefined}
+                  disabled={!draft.trim() && !files.sendable.length}><ArrowUp size={18} aria-hidden="true" /></button>
               </div>
-              {where.notice ? <p className="chat-loc-note" role="status">{where.notice}</p> : null}
+              {dictationOn && dictation.error ? <p className="chat-notice" role="alert">{dictation.error}</p> : null}
+              {dictationOn && dictation.notice ? <p className="chat-voice-note" role="status">{dictation.notice}</p> : null}
+              {dictationOn && dictation.phase !== "idle" ? <p className={dictation.hint || !dictation.listening ? "chat-voice-note" : "chat-sr"} role="status">{voiceStatus(lang, voiceLang.lang, dictation.hint, dictation.silenceSec, dictation.phase)}</p> : null}
+              {where.notice ? <p className={`chat-loc-note${where.noticeSoft ? " is-soft" : ""}`} role="status">{where.notice}</p> : null}
             </form>
           </section>
           {folded ? (

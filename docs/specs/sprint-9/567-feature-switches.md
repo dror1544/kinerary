@@ -18,7 +18,9 @@ only to trips created from now on.
   hand-set column (`trips.companion_reply_capture_enabled`, migration `0053`, which no
   code writes), and a per-group level (`telegram_chat_bindings.proactive_level`).
 - The site reads `trip.config.json` once at boot (`server/server.js:179-185`) and
-  nothing reloads it, so a value in that file changes only with a restart.
+  nothing reloads it, so a value in that file changes only with a restart. (Since S3,
+  below, the control plane also pushes the resolved values to a running site; the
+  pushed value wins over the file.)
 - The control plane is the only place that knows every trip, and the relay already
   reads it on every message (`control-plane/api/src/relay/chat-router.ts:377-423`).
 
@@ -49,7 +51,8 @@ Slices, each useful alone:
    running site at the next rollout (see `568-trip-rollout.md`).
 3. **S3: the site, live.** The control plane pushes a change to a running site, and
    open pages pick it up without a reload. Where a trip cannot be pushed to, the
-   operator command says the change is waiting for a rollout.
+   operator command says the change is waiting for a rollout. **BUILT** (on its branch,
+   not yet merged or deployed): see "S3 as built" below.
 
 ## Acceptance criteria
 
@@ -163,11 +166,63 @@ registry (closed set, literal `true` only, member-visible entries only);
 runtime gateway the way the participant routes are
 (`control-plane/runtime-gateway/server.js:218-258`); state kept in the site's SQLite
 and overlaid on the boot value; an SSE event so `trip-web/src/live-updates.ts`
-refetches `config`.
+refetches `config`. As built, the SSE event was left out: see "S3 as built".
 
 **Hooks** (`scripts/claude-hooks/match-command.py`, `pretooluse-bash.sh`): a
 `feature … set … --live` command classifies as a deploy; without `--live` it is
 silent. Tests in `tests/scripts/test_match_command.py`.
+
+## S3 as built (owner's decision 2026-12-09, Dror: "do Option C")
+
+Until S3 the dashboard switch (`POST /v1/admin/feature-switches`, `npm run feature`) wrote only the
+control-plane row: `web_chat` could be ON on the dashboard and OFF on the site, with nothing but a relay
+warning (`relay.web_chat_site_switch_off`) to say so. The owner chose Option C: **the dashboard switch is the
+one control**, and a running site is told. He lifted the "no new inbound route to a site" rule for this one
+route only; nothing else gained one.
+
+- **Site** (`server/feature-push.js`, wired in `server/server.js`): `POST /api/internal/control-plane/features`
+  with `{ tripId, switches: { <name>: true|false } }`, behind `internal()` (exchange key, then this trip's id:
+  401, 403 `TRIP_MISMATCH`, 503 `RUNTIME_IDENTITY_NOT_CONFIGURED`). All or nothing: every name must be registered
+  (`shared/feature-switches.js`) with the `site` surface, and every value a boolean, at most 100 entries, else 400 and not one row written.
+  The last pushed value is kept in the site's own SQLite (`feature_switches_pushed`, keyed by trip id and name;
+  the site process never writes `trip.config.json`). A row counts only if it is this trip's, registered, and 0 or 1.
+- **Overlay** (`shared/config-visibility.js`): `makeFeatureOn(raw, logger, registry, overlay)` answers a pushed
+  `true`/`false` first and falls back to the boot block otherwise, so every `featureOn` gate follows a push at
+  once. `applyFeatureOverlay(cfg, pushed)` lays the same values over the `features` block in `GET /api/config`
+  and `getPublicConfig`, **before** the allow-list: `sanitizeConfig()` is unchanged, so only member-visible names
+  are served and a pushed switch the registry marks hidden is acted on and never served.
+- **A standalone site** (no control-plane identity) loads nothing and refuses the route (503): the file stays its control.
+- **Gateway** (`control-plane/runtime-gateway/server.js`): `POST /internal/t/<trip>/features` on the exchange key.
+  The body sent to the site is built there from the path's trip id and a shape-checked map; the answer is a closed set
+  (`{ ok, changed }` or one fixed word). A redirect is a 502.
+- **Control plane** (`control-plane/api/src/feature-push.ts`, started in `server.ts`): pushes the **resolved** value of
+  every `site`-surface switch (from `control_plane.feature_enabled`, so it is what `feature show` and the dashboard
+  say) to each trip with a ready runtime route, container or not. When: the admin route kicks it after the row
+  commits (never awaited, never able to fail the write); a first pass when the API starts; then every 30 s. 
+  The whole map is sent on every pass (a few hundred bytes a trip, idempotent), so a site that was restored or rebuilt
+  converges within one pass; a pass that changes nothing logs nothing. An unreadable resolution sends nothing (an error is never an off). A failure is a counted, fixed-word
+  log line (`feature_push.failed` / `.tick` / `.read_failed`), retried on the next pass; a 404 (a site older than the
+  route) is logged once and asked again every 10 minutes, and it waits for its rollout. A site that refuses the whole
+  map (400: the control plane's registry holds a name the older site's does not) is sent the map one switch at a time,
+  so the names it knows still land (`feature_push.partial`, counts only). No log line carries a switch
+  name or value. With no gateway key the push is off and says so once (`feature_push.disabled`).
+- **The operator CLI** holds only a database URL, so it pushes nothing itself: its change is pushed by the API's next
+  pass (about a minute at most), and its closing line says so.
+- **The rollout's `switches` step is unchanged** and still writes the file block for container trips: it is the boot
+  value and the way back when nothing has been pushed. The pushed value wins when there is one.
+- **The relay's `relay.web_chat_site_switch_off` warning stays** as the safety net for the case the push has not
+  reached a site (down, older, or a push that failed).
+
+What S3 did not build: the SSE event. An open Modern page already refetches `config` on its 60-second poll and when
+it regains focus (`trip-web/src/live-updates.ts` runs `schedule()` over every resource, `config` among them), so AC-15's
+"without a reload" holds without a new event: the page lags the site by up to a minute, on top of the push delay
+(up to about 30 s on the schedule, immediate after a dashboard change). AC-17's `show` marker for a pending trip is not
+built either; the CLI's closing line and the log carry it for now. Neither needed a change to `trip-web`.
+
+**A push that disagrees with the file takes effect.** The first pass after the API starts converges every site to the
+control plane's resolved values: a switch that is ON in a site's `trip.config.json` but unset (off) in the control
+plane is turned OFF on that site. Read a trip's file against `npm run feature -- show --trip <slug>` before the
+control plane carrying this is deployed.
 
 ## Non-goals
 
@@ -218,7 +273,9 @@ Written first, from the criteria.
 - `control-plane/worker/tests/test_feature_block.py`: AC-11.
 - `tests/` (trip-site suite): AC-12, AC-13, including the member and agent-key
   responses the boundary review needs. `trip-web` unit test for AC-14.
-- S3: `tests/` for AC-15 and AC-16; `control-plane/api` for AC-17.
+- S3: `tests/` for AC-15 and AC-16 (`tests/feature-push-site.test.js`); `control-plane/api` for the push
+  (`test/feature-push.test.ts`); the gateway (`control-plane/runtime-gateway/test/trip-features.test.js`). AC-17's
+  pending marker is not built.
 - Staging check, by hand, once per slice: set `delivery_probe` for one staging trip
   and read it back at each surface.
 
@@ -236,7 +293,8 @@ Written first, from the criteria.
 1. **Member-visible by default: no.** A switch is served to members only when its
    registry entry says so.
 2. **S3 waits.** S1 and S2 are built first; S3 is decided after the first two
-   features have shipped behind switches.
+   features have shipped behind switches. *Superseded 2026-12-09 (Dror, "do Option C"): S3 is built, for the
+   reason in "S3 as built".*
 3. **The 30-day removal rule: adopted (2026-11-15).** A switch that has been on for
    every trip (scope `all_trips`) for 30 days is removed from the registry together
    with its off branch, in one PR. Reason: switches that outlive their rollout pile

@@ -30,7 +30,7 @@ before(async () => {
   process.env.CONTROL_PLANE_EXCHANGE_KEY = KEY;
   process.env.CONTROL_PLANE_IDENTITY_FILE = manifest;
   const db = new Database(':memory:');
-  db.exec('CREATE TABLE users (username TEXT PRIMARY KEY)');
+  db.exec('CREATE TABLE users (username TEXT PRIMARY KEY, last_login_at TEXT)'); // the real table has the login-time column (x-dashboard-people-and-status P2)
   for (const name of ['alice', 'carol', 'bob']) db.prepare('INSERT INTO users(username) VALUES (?)').run(name);
   config = { agent: { organizers: ['alice', 'carol'] }, participants: [{ username: 'alice' }, { username: 'carol' }, { username: 'bob' }] };
   const { createControlPlaneAuth } = requireFromServer('./control-plane-auth.js');
@@ -135,7 +135,7 @@ function authWith(portalOrigin, warnings = []) {
   const previous = process.env.CONTROL_PLANE_IDENTITY_FILE;
   process.env.CONTROL_PLANE_IDENTITY_FILE = file;
   const db = new Database(':memory:');
-  db.exec('CREATE TABLE users (username TEXT PRIMARY KEY)');
+  db.exec('CREATE TABLE users (username TEXT PRIMARY KEY, last_login_at TEXT)'); // the real table has the login-time column (x-dashboard-people-and-status P2)
   for (const name of ['alice', 'carol', 'bob']) db.prepare('INSERT INTO users(username) VALUES (?)').run(name);
   const original = console.warn;
   console.warn = (...args) => warnings.push(args.join(' '));

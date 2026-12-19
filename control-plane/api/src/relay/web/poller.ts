@@ -21,12 +21,15 @@
  * cursor: it waits in the queue (still `pending` at the site) until it is pushed or ten minutes old.
  *
  *   relay_state 'pending', addressed 1   a turn. Queued; created within ten minutes (AC-21), else never pushed.
- *   addressed 0                          "Ask companion" off (AC-22): overheard context, NEVER a turn. It does not go through the
- *                                        gate at all: the gate's other doors (a name, the "?" window, the conversation window, the
- *                                        group judge) would each be able to admit it, and the member said it is for the family.
- *                                        Held only if written within the overheard window (a restart re-reads from 0).
- *   'delivered' (read after a restart)   a turn a previous process forwarded and nothing answered: marked `unanswered` once it is
- *                                        two minutes old, so the site stops saying the companion is writing.
+ *   addressed 0                          "Ask companion" off (AC-22): overheard context, NEVER a turn in the `default` Bot behavior. It does
+ *                                        not go through the gate at all: the gate's other doors (a name, the "?" window, the conversation
+ *                                        window, the group judge) would each be able to admit it, and the member said it is for the family.
+ *                                        Held only if written within the overheard window (a restart re-reads from 0). In a `judge` or
+ *                                        `quiet` room (D11) a row that is still `local` and was written after this loop began is put to
+ *                                        the room's `gateLocal`; if it is forwarded it is promoted `local -> delivered` (AC-54).
+ *   'delivered' (read after a restart)   a turn a previous process forwarded and nothing answered, addressed or not (AC-54): marked
+ *                                        `unanswered` once it is two minutes old, so the site stops saying the companion is writing.
+ *                                        An unaddressed one is also read as context only, never forwarded again.
  *   anything else                        skipped.
  *
  * THE WIRE. `source.platform` is the gateway's PRIMARY platform ("telegram"), as WhatsApp's is (spec 625 AC-0; the relay alone
@@ -34,7 +37,8 @@
  * organizer-only actions. `thread_id` is the constant "room": Hermes then keys the session by the room and not by the sender, so
  * every member shares ONE session, with each message prefixed by its sender's name (spike lever 1). `user_id` is an opaque id
  * derived from the trip and the member's username under the room key; `user_name` is the site's display name. A member's role is
- * not put on the wire.
+ * not put on the wire. The member's username is no wire field either; it reaches the companion only as the gate's
+ * `[sender's trip username: ...]` line on the text (the companion needs it as `add_moment`'s `author`).
  *
  * ATTACHMENTS (S7). A row may carry files (id, name, type, size). Their BYTES are fetched in the gate, through the gateway's media route,
  * for a turn the gate FORWARDS and for no other row: an overheard row (toggle off) and a turn the gate refuses never fetch (AC-26). The
@@ -50,16 +54,20 @@
  */
 import type pg from "pg";
 import { featureEnabled } from "../../feature-switches.js";
+import type { InboundFacts } from "../../analytics/relay-facts.js";
 import { structuredLog } from "../../redaction.js";
 import { NOT_RETIRED_SQL } from "../../trip-retirement.js";
 import { ensureWebRoomBinding } from "../../web-room.js";
+import { isAddressedToAssistant } from "../addressing.js";
 import { attachMediaWith, companionGate, type GateDeps, type InboundTurn, type RehostDeps } from "../companion-gate.js";
 import { GROUP_CONTEXT_TTL_MS, type GroupContext } from "../group-context.js";
+import type { GroupJudge } from "../group-judge.js";
 import type { MediaKind, MediaStore } from "../media-store.js";
 import { resolveInbound } from "../normalize.js";
 import type { WireMessageEvent } from "../protocol.js";
 import { ATTACHMENT_ID, MEDIA_MAX_BYTES, type WebCall, type WebRoomClient } from "./client.js";
-import { HOLD_MS, MAX_AGE_MS, QUEUE_SOFT_CAP, WebRoom, type AckResult, type GateResult, type RoomAttachment, type RoomLocation, type RoomRow, type WebRooms } from "./rooms.js";
+import { resolveBotBehavior, type BotBehavior } from "./behavior.js";
+import { HOLD_MS, MAX_AGE_MS, QUEUE_SOFT_CAP, WebRoom, type AckResult, type GateResult, type LocalGateResult, type RoomAttachment, type RoomLocation, type RoomRow, type WebRooms } from "./rooms.js";
 import { defangLocation, LOCATION_MARK, webDisplayName, webSenderId } from "./text.js";
 
 /** The platform the relay stamps on a room's turn: the gateway's PRIMARY one (the same rule as WhatsApp's). A constant, so a test pins it. */
@@ -83,6 +91,11 @@ export interface WebInboundSink {
   canReachProfile(profile: string): boolean;
 }
 
+/** What the loop records for assistant events (#177), when recording is on: the same call the Telegram and WhatsApp loops make. */
+export interface WebAssistantEvents {
+  handedOff(chatKey: string, facts: InboundFacts, delivered: boolean, messageId?: string): void;
+}
+
 export interface WebLoopDeps {
   db: pg.Pool;
   client: WebRoomClient;
@@ -94,6 +107,18 @@ export interface WebLoopDeps {
   groupContext: GroupContext;
   /** The trip's `web_chat` switch. Unreadable must read as off. */
   switchOn(tripId: string): Promise<boolean>;
+  /**
+   * Assistant events (#177). Absent: nothing is recorded for the room, as before. Present: a turn the gate forwards is recorded
+   * once the gateway has taken it (a push that is refused is retried, not lost, so it is not recorded as a lost turn), and the
+   * companion's reply, which the connector reports against this room's chat id, finds its trip and platform from that record.
+   */
+  assistantEvents?: WebAssistantEvents;
+  /**
+   * The group judge, the same one the Telegram and WhatsApp loops hold. Only a room whose Bot behavior is `judge` ever asks it. Absent
+   * (or without a model bound right now), such a room judges nothing and says so once (`relay.web_chat_judge_unavailable`): never a
+   * room that silently behaves as `quiet` with nobody told.
+   */
+  groupJudge?: GroupJudge;
   /**
    * The media plane (S7), the same store the other platforms re-host into and the base URL the gateway fetches it from. Absent, a row's
    * files are not fetched: that is said once per trip (`relay.web_chat_media_unwired`), never silent.
@@ -112,6 +137,8 @@ export interface WebLoopOptions {
   holdMs?: number;
   maxAgeMs?: number;
   retryMs?: number;
+  /** Test hook: how old a switch-off row may be and still go to the judge (default LOCAL_MAX_AGE_MS). */
+  localMaxAgeMs?: number;
   /** Test hook: how long a loop waits after the site says its switch is off / the routes are absent. */
   offRecheckMs?: number;
   absentRecheckMs?: number;
@@ -201,10 +228,11 @@ function readRow(value: unknown, nowMs = Date.now()): RawRow | null {
   };
 }
 
-function readPage(body: Record<string, unknown>): { rows: unknown[]; cursor: number; hasMore: boolean } | null {
+function readPage(body: Record<string, unknown>): { rows: unknown[]; cursor: number; hasMore: boolean; behavior: BotBehavior } | null {
   if (!Array.isArray(body.messages)) return null;
   const cursor = typeof body.cursor === "number" && Number.isSafeInteger(body.cursor) && body.cursor >= 0 ? body.cursor : 0;
-  return { rows: body.messages, cursor, hasMore: body.has_more === true };
+  // The room's Bot behavior rides on every page, an empty one too. Absent is `default` (a site from before it); present and unknown is `quiet`.
+  return { rows: body.messages, cursor, hasMore: body.has_more === true, behavior: resolveBotBehavior(body.bot_behavior) };
 }
 
 /** A turn keeps its files and its location; a row held as overheard context keeps neither (nothing of it is fetched or told). */
@@ -340,6 +368,19 @@ class TripLoop {
   private cursor = 0;
   private lastState = "";
   private mediaUnwiredSaid = false;
+  /** The room's Bot behavior as the last page said it (behavior.ts); `default` until a page says otherwise. */
+  private behavior: BotBehavior = "default";
+  private judgeUnavailableSaid = false;
+  /** Why a promotion was refused or failed, each said once per loop: a site from before D11 refuses every one, and a line per row would bury it. */
+  private readonly promoteSaid = new Set<string>();
+  /**
+   * When this loop began. A switch-off row written BEFORE it is context only, in a judge or quiet room too: a restart re-reads the
+   * room from the top. A row is judged only while the site still says `local` (a forwarded one is `delivered` or later, AC-54, which is
+   * what keeps a restart from forwarding it again), and the clock is a second guard for a site from before the promotion, where a
+   * forwarded row stays `local` and carries no state that says it was already judged. Both clocks are in play (the row's is the site's); a site clock behind this
+   * one only makes a message context, which is the safe way for the error to fall.
+   */
+  private readonly startedAtMs: number;
 
   constructor(
     readonly tripId: string,
@@ -351,21 +392,30 @@ class TripLoop {
   ) {
     this.profile = profile;
     this.log = deps.log ?? (() => {});
+    this.startedAtMs = now();
     this.room = new WebRoom({
       chatId,
       tripId,
       canReach: () => this.profile !== null && deps.connector.canReachProfile(this.profile),
       enabled: () => this.enabled(),
       gate: (row) => this.gate(row),
+      gateLocal: (row, mode) => this.gateLocal(row, mode),
       hold: (row) => this.hold(row),
-      push: (event, turn) => deps.connector.pushInbound(event, turn),
+      push: (event, turn, analytics) => {
+        const taken = deps.connector.pushInbound(event, turn);
+        // Only a taken turn: a refused one stays pending and is pushed again, and recording each attempt would count one message many times.
+        if (taken && analytics) deps.assistantEvents?.handedOff(chatId, analytics, true, event.message_id);
+        return taken;
+      },
       ack: (seq, read) => this.ack(seq, read),
       mark: (seq, state) => this.mark(seq, state),
+      promote: (seq) => this.promote(seq),
       log: this.log,
       now,
       ...(options.holdMs !== undefined ? { holdMs: options.holdMs } : {}),
       ...(options.maxAgeMs !== undefined ? { maxAgeMs: options.maxAgeMs } : {}),
       ...(options.retryMs !== undefined ? { retryMs: options.retryMs } : {}),
+      ...(options.localMaxAgeMs !== undefined ? { localMaxAgeMs: options.localMaxAgeMs } : {}),
     });
     deps.rooms.set(this.room);
   }
@@ -432,6 +482,7 @@ class TripLoop {
         }
         backoff = 0;
         this.note("ok", () => structuredLog("info", "relay.web_chat_site_reachable", { trip_id: this.tripId }));
+        this.adoptBehavior(page.behavior);
         for (const raw of page.rows) {
           if (this.stopped) break;
           this.take(raw);
@@ -468,6 +519,23 @@ class TripLoop {
     return current === 0 ? min : Math.min(current * 2, max);
   }
 
+  /** The room's Bot behavior from this page: said when it changes, and a `judge` room with no judge to ask is said once, not silently quiet. */
+  private adoptBehavior(next: BotBehavior): void {
+    if (next !== this.behavior) {
+      this.behavior = next;
+      this.log(structuredLog("info", "relay.web_chat_bot_behavior", { trip_id: this.tripId, behavior: next }));
+    }
+    if (next !== "judge") { this.judgeUnavailableSaid = false; return; }
+    if (this.deps.groupJudge?.model()) { this.judgeUnavailableSaid = false; return; }
+    if (this.judgeUnavailableSaid) return;
+    this.judgeUnavailableSaid = true;
+    this.log(structuredLog("error", "relay.web_chat_judge_unavailable", {
+      trip_id: this.tripId,
+      reason: this.deps.groupJudge ? "no_model_bound" : "no_judge_wired",
+      effect: "this room's Bot behavior is judge and no judge can be asked: messages with Ask companion off are held as context and the companion answers only a turn",
+    }));
+  }
+
   /** Reads one row of a page and routes it by its state (see the header). */
   private take(value: unknown): void {
     const raw = readRow(value, this.now());
@@ -479,8 +547,16 @@ class TripLoop {
     this.cursor = raw.seq;
     const age = this.now() - raw.created_at;
     if (raw.addressed === 0) {
+      // A row an earlier process forwarded (D11: `delivered`) and nothing answered: let go as unanswered, as an addressed one is below, so
+      // the site stops saying the companion is writing. It is never forwarded again: it is read as context only.
+      if (raw.relay_state === "delivered") this.letGoAfterHold(raw);
       // "Ask companion" off: overheard context only, and only if it is recent (a restart re-reads from seq 0).
-      if (age <= GROUP_CONTEXT_TTL_MS) this.room.enqueue({ kind: "context", row: toRoomRow(raw) });
+      if (age > GROUP_CONTEXT_TTL_MS) return;
+      // Bot behavior: in a judge or quiet room a row written since this loop began AND still `local` (nobody has judged or forwarded it:
+      // the site's own state says so, not only the clock) is MAYBE a turn (the room decides, `gateLocal`).
+      // `default`, a row from before this loop and a row in any other state are overheard context, byte for byte as ever.
+      if (this.behavior !== "default" && raw.relay_state === "local" && raw.created_at >= this.startedAtMs) this.room.enqueue({ kind: "local", row: toRoomRow(raw), mode: this.behavior });
+      else this.room.enqueue({ kind: "context", row: toRoomRow(raw) });
       return;
     }
     if (raw.relay_state === "pending") {
@@ -492,17 +568,21 @@ class TripLoop {
       this.room.enqueue({ kind: "turn", row: toRoomRow(raw, true) });
       return;
     }
-    if (raw.relay_state === "delivered") {
-      // A turn an earlier process forwarded and nothing answered (this process reads each row once): `unanswered` once it has
-      // had as long as a turn is given, so the site stops saying the companion is writing. The site refuses the move for a row
-      // that was answered in the meantime, which is the right answer.
-      const hold = this.options.holdMs ?? HOLD_MS;
-      const wait = Math.max(0, hold - age);
-      const timer = setTimeout(() => { this.timers.delete(timer); void this.mark(raw.seq, "unanswered"); }, wait);
-      timer.unref?.();
-      this.timers.add(timer);
-    }
+    if (raw.relay_state === "delivered") this.letGoAfterHold(raw);
     // answered, unanswered, expired, local: nothing to do.
+  }
+
+  /**
+   * A turn an earlier process forwarded and nothing answered (this process reads each row once): `unanswered` once it has had as long as
+   * a turn is given, so the site stops saying the companion is writing. The site refuses the move for a row that was answered in the
+   * meantime, which is the right answer.
+   */
+  private letGoAfterHold(raw: RawRow): void {
+    const hold = this.options.holdMs ?? HOLD_MS;
+    const wait = Math.max(0, hold - (this.now() - raw.created_at));
+    const timer = setTimeout(() => { this.timers.delete(timer); void this.mark(raw.seq, "unanswered"); }, wait);
+    timer.unref?.();
+    this.timers.add(timer);
   }
 
   private hold(row: RoomRow): void {
@@ -511,8 +591,54 @@ class TripLoop {
 
   /** The gate for one addressed row: the room's route from the binding row, the turn, the shared gate. Called once per row. */
   private async gate(row: RoomRow): Promise<GateResult> {
-    const { db, roomKey } = this.deps;
     // No reachability check here: the room checked it before spending the gate, and `pushInbound` is the last word.
+    const prepared = await this.prepare(row, true);
+    if (prepared.kind === "refused") return prepared;
+    const { turn, event, route } = prepared;
+    const gateDeps = this.gateDeps(false);
+    const decision = await companionGate(turn, { kind: "event", event, route }, gateDeps);
+    if (decision.kind !== "to_gateway") return { kind: "refused", reason: decision.kind === "drop" ? decision.reason : decision.kind };
+    // The gate forwards this turn. Only now are its files fetched (AC-26) and its location written down (AC-41).
+    const rehosted = await this.rehost(decision.event, row);
+    let event2 = rehosted.event;
+    if (row.location) event2 = { ...event2, text: event2.text ? `${event2.text}\n\n${locationLine(row.displayName, row.location)}` : locationLine(row.displayName, row.location) };
+    return {
+      kind: "event", event: event2, explicit: decision.explicit === true,
+      ...(rehosted.read.length ? { readAttachments: rehosted.read } : {}),
+      ...(decision.analytics ? { analytics: decision.analytics } : {}),
+    };
+  }
+
+  /**
+   * The gate for one message with "Ask companion" OFF in a room whose Bot behavior is `judge` or `quiet` (behavior.ts). It is NOT the
+   * member's explicit address, so the gate's own doors decide, exactly as for a Telegram or WhatsApp group:
+   *
+   *   quiet  only the assistant's name or an @mention (`isAddressedToAssistant`, the gate's own rule, checked here BEFORE the gate so
+   *          that the gate's windows and its judge, which read the binding's level and not this room's setting, are never reached).
+   *          Anything else is context: `held`.
+   *   judge  the whole gate, with the group judge: name, the "?" window, the conversation window, then the judge. The judge still reads
+   *          the binding's level and the trip's reply-capture opt-out (`prepareGroupJudge`), so it fails closed as it does everywhere.
+   *
+   * The row is `local` at the site: no file is fetched for it (the media route serves a pending row only) and no location rides on it.
+   */
+  private async gateLocal(row: RoomRow, mode: "judge" | "quiet"): Promise<LocalGateResult> {
+    const prepared = await this.prepare(row, false);
+    if (prepared.kind === "refused") return { kind: "passed", reason: prepared.reason };
+    const { turn, event, route } = prepared;
+    if (mode === "quiet" && !isAddressedToAssistant({ chatType: "group", text: turn.text, assistantNames: route.assistantNames, isReplyToAssistant: false })) {
+      return { kind: "held" };
+    }
+    const decision = await companionGate(turn, { kind: "event", event, route }, this.gateDeps(mode === "judge"));
+    // A drop is the ordinary answer here, and the gate has already held the line as overheard context when it was not addressed.
+    if (decision.kind !== "to_gateway") return { kind: "passed", reason: decision.kind === "drop" ? decision.reason : decision.kind };
+    return { kind: "event", event: decision.event, explicit: decision.explicit === true, ...(decision.analytics ? { analytics: decision.analytics } : {}) };
+  }
+
+  /** The room's route (from the binding row, never from the message) and the turn and wire event the gate reads. `explicit`: the member's own switch was on. */
+  private async prepare(row: RoomRow, explicit: boolean): Promise<
+    { kind: "refused"; reason: string } | { kind: "ready"; turn: InboundTurn; event: WireMessageEvent; route: Extract<Awaited<ReturnType<typeof resolveInbound>>, { kind: "routed" }>["route"] }
+  > {
+    const { db, roomKey } = this.deps;
     const resolution = await resolveInbound(db, this.chatId);
     if (resolution.kind !== "routed") return { kind: "refused", reason: resolution.reason };
     const route = resolution.route;
@@ -532,8 +658,11 @@ class TripLoop {
       attachment: null,
       repliedToAttachment: null,
       sentAtMs: row.createdAtMs,
-      // The member's own "Ask companion" switch: explicit addressing, like a name.
-      explicitAddress: true,
+      // The site's own username for the author (taken from the session there): the gate puts it on the sender line, as text, so the
+      // companion can write a moment in this member's name. Not a wire field, and never logged.
+      participantUsername: row.author,
+      // The member's own "Ask companion" switch: explicit addressing, like a name. A message with the switch off never claims it.
+      ...(explicit ? { explicitAddress: true as const } : {}),
     };
     const event: WireMessageEvent = {
       text: defang(row.text),
@@ -551,8 +680,13 @@ class TripLoop {
       },
       message_id: String(row.seq),
     };
-    const gateDeps: GateDeps = {
-      db,
+    return { kind: "ready", turn, event, route };
+  }
+
+  /** The gate's dependencies. `judge`: the group judge is offered (only a `judge` room's switch-off rows); every other call has none. */
+  private gateDeps(judge: boolean): GateDeps {
+    return {
+      db: this.deps.db,
       log: this.log,
       // The site names its own members: the control plane has no link record for a room's opaque id.
       resolvePerson: async () => null,
@@ -560,14 +694,10 @@ class TripLoop {
       outageNotices: { allow: () => true },
       companionPendingText: "",
       platformWording: "web",
+      // Assistant events on: the gate describes the turn (platform "web"), and the loop records it when the push is taken.
+      ...(this.deps.assistantEvents ? { assistantEvents: true } : {}),
+      ...(judge && this.deps.groupJudge ? { groupJudge: this.deps.groupJudge } : {}),
     };
-    const decision = await companionGate(turn, { kind: "event", event, route }, gateDeps);
-    if (decision.kind !== "to_gateway") return { kind: "refused", reason: decision.kind === "drop" ? decision.reason : decision.kind };
-    // The gate forwards this turn. Only now are its files fetched (AC-26) and its location written down (AC-41).
-    const rehosted = await this.rehost(decision.event, row);
-    let event2 = rehosted.event;
-    if (row.location) event2 = { ...event2, text: event2.text ? `${event2.text}\n\n${locationLine(row.displayName, row.location)}` : locationLine(row.displayName, row.location) };
-    return { kind: "event", event: event2, explicit: decision.explicit === true, ...(rehosted.read.length ? { readAttachments: rehosted.read } : {}) };
   }
 
   /**
@@ -626,6 +756,25 @@ class TripLoop {
       if (call.kind !== "unreachable") return "failed";
     }
     return "failed";
+  }
+
+  /**
+   * A switch-off row this relay has just FORWARDED (judge YES, quiet named): `local -> delivered` at the site, so the room shows the
+   * companion writing and the row is settled like a turn (D11, AC-54). True when the site made the move. A site from before the move
+   * answers 409: the row stays `local`, as it did, and that is said once per loop, with the effect.
+   */
+  private async promote(seq: number): Promise<boolean> {
+    const call = await this.deps.client.state(this.tripId, seq, "delivered").catch(() => null);
+    if (call?.kind === "ok") return true;
+    const reason = !call ? "ERROR" : call.kind === "refused" ? (call.status === 409 ? "SITE_REFUSED_PROMOTION" : `HTTP_${call.status}`) : call.kind;
+    if (!this.promoteSaid.has(reason)) {
+      this.promoteSaid.add(reason);
+      this.log(structuredLog("warn", "relay.web_chat_local_not_promoted", {
+        trip_id: this.tripId, reason,
+        effect: "a message forwarded to the companion stays local at the site: the room shows no 'writing' for it and the organizer strip does not count it. A site built before the promotion does this until it is released",
+      }));
+    }
+    return false;
   }
 
   private async mark(seq: number, state: "expired" | "answered" | "unanswered"): Promise<void> {

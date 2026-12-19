@@ -1049,7 +1049,8 @@ describe("a relink restores the bot's organizer fact an unlink demoted (DB)", { 
   }
   const person = (pool: pg.Pool, tripId: string, chat: string, role = "organizer") => pool.query(
     `INSERT INTO control_plane.trip_person_links(id, trip_id, telegram_user_id, participant_username, display_name, role, verified_via)
-     VALUES ($1,$2,$3,'dana','Dana',$4,'interview_chat')`, [testId("tpl"), tripId, chat, role]);
+     VALUES ($1,$2,$3,'dana-' || $3,'Dana',$4,'interview_chat')`, [testId("tpl"), tripId, chat, role]);
+  // A traveller has ONE Telegram account per trip (migration 20261206120000, x-telegram-identity-link): each fixture account is its own traveller.
   const link = async (pool: pg.Pool, userId: string, tripId: string, chat: string) => {
     const client = await pool.connect();
     try { await linkTelegramOrganizerInTx(client, chat, userId, tripId); } finally { client.release(); }

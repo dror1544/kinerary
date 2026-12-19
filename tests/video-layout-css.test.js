@@ -26,8 +26,9 @@ const start = CSS.indexOf(MARK);
 // From the end of the banner comment that names the block.
 const BLOCK = CSS.slice(CSS.indexOf('*/', start) + 2);
 
-// Classes only the video layout renders (components in App.tsx / recent-change.tsx that mount behind the switch).
-const VIDEO_ONLY = /\.(video-layout|video-hero|video-hero-photo|video-hero-wash|video-hero-copy|skyline-motif|day-card|day-card-panel|day-card-head|day-card-starts|day-rows?|day-row-[a-z]+|next-marker|booked-tick|moved-from|go-chip|detail-toggle|item-go-bar|item-detail|provenance-note|change-[a-z-]+|updated-for-everyone|plan-video|plan-strip|plan-strip-group|plan-strip-days|plan-day|plan-day-label|date-col|day-date-col|is-fresh|is-updated|is-added|more-button)\b/;
+// Classes only the video layout renders (components in App.tsx / recent-change.tsx that mount behind the switch; chat-viewer is the
+// full-screen photo viewer the chat opens, a fixed overlay with no .video-layout ancestor in its rules).
+const VIDEO_ONLY = /\.(video-layout|video-hero|video-hero-photo|video-hero-wash|video-hero-copy|skyline-motif|day-card|day-card-panel|day-card-head|day-card-starts|day-rows?|day-row-[a-z]+|next-marker|booked-tick|moved-from|go-chip|detail-toggle|item-go-bar|item-detail|provenance-note|change-[a-z-]+|updated-for-everyone|plan-video|plan-strip|plan-strip-group|plan-strip-days|plan-day|plan-day-label|date-col|day-date-col|is-fresh|is-updated|is-added|more-button|chat-viewer(-[a-z]+)?)\b/;
 
 function rules(css) {
   // Top-level and one level of @media: selector text and body. Enough for this file's flat rules.

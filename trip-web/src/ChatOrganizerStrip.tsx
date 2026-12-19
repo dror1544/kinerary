@@ -14,6 +14,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { getMe } from "./api";
+import { botWho, enName, heBot, heName, type BotWho } from "./chat-bot-copy";
 import { approveOrganizerItem, getChatOrganizer, type OrganizerItem, type OrganizerState } from "./chat-api";
 
 type Lang = "he" | "en";
@@ -49,10 +50,11 @@ export type ChatOrganizerStripProps = {
   lang: Lang;
   /** A member's username as the room shows it. */
   nameOf: (username: string | null) => string;
-  companionName: string;
+  /** The bot's name and gender for the words that speak about it; omitted: "the companion" / "הבוט". */
+  bot?: BotWho;
 };
 
-export default function ChatOrganizerStrip({ lang, nameOf, companionName }: ChatOrganizerStripProps) {
+export default function ChatOrganizerStrip({ lang, nameOf, bot = botWho(undefined) }: ChatOrganizerStripProps) {
   const client = useQueryClient();
   const me = useQuery({ queryKey: ["me"], queryFn: getMe, staleTime: Infinity });
   const organizer = me.data?.is_organizer === true;
@@ -100,8 +102,8 @@ export default function ChatOrganizerStrip({ lang, nameOf, companionName }: Chat
       return copy(lang, `The trip file changed this ${what}${item.fields.length ? `: ${fieldList(item.fields)}` : ""}`, `קובץ הטיול שינה ${what}${item.fields.length ? `: ${fieldList(item.fields)}` : ""}`);
     }
     return item.state === "unanswered"
-      ? copy(lang, `${companionName} did not answer`, `${companionName} לא ענה`)
-      : copy(lang, `${companionName} never got this message`, `${companionName} לא קיבל את ההודעה`);
+      ? copy(lang, `${enName(bot, true)} did not answer`, `${heName(bot)} ${heBot(bot, "לא ענה", "לא ענתה")}`)
+      : copy(lang, `${enName(bot, true)} never got this message`, `${heName(bot)} ${heBot(bot, "לא קיבל", "לא קיבלה")} את ההודעה`);
   };
 
   const items = state.items;
@@ -110,9 +112,9 @@ export default function ChatOrganizerStrip({ lang, nameOf, companionName }: Chat
   const needsYou = items.length > 0 || status === "disconnected";
   const attention = `${items.map(keyOf).sort().join("|")}#${status === "disconnected" ? "down" : "up"}`;
   const enlarged = looking || (needsYou && reducedFor !== attention);
-  const statusText = status === "connected" ? copy(lang, `${companionName} is connected`, `${companionName} מחובר`)
-    : status === "unknown" ? copy(lang, `Checking ${companionName}…`, `בודק את ${companionName}…`)
-      : copy(lang, `${companionName} is not connected: messages wait`, `${companionName} לא מחובר: ההודעות ממתינות`);
+  const statusText = status === "connected" ? copy(lang, `${enName(bot, true)} is connected`, `${heName(bot)} ${heBot(bot, "מחובר", "מחוברת")}`)
+    : status === "unknown" ? copy(lang, `Checking ${enName(bot)}…`, `בודקים את ${heName(bot)}…`)
+      : copy(lang, `${enName(bot, true)} is not connected: messages wait`, `${heName(bot)} ${heBot(bot, "לא מחובר", "לא מחוברת")}: ההודעות ממתינות`);
 
   if (!enlarged) {
     return (

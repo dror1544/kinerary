@@ -67,6 +67,9 @@ def run_policy(name: str, payload: dict, deadline: float) -> dict:
     # (pretooluse-bash.sh, standing_deploy_ok): a Codex session started from that
     # session's shell would otherwise inherit it.
     env = {k: v for k, v in os.environ.items() if k != "KINERARY_STANDING_DEPLOY_APPROVAL"}
+    # The merge-on-green allowance (CLAUDE.md, "Merge on green", 2026-12-06) is the owner's
+    # to his lead Claude session, like the standing deploy approval: Codex keeps asking.
+    env["KINERARY_HOOK_CALLER"] = "codex"
     result = subprocess.run(
         ["bash", str(script)], input=json.dumps(payload), text=True,
         capture_output=True, cwd=Path.cwd(), timeout=remaining, env=env,

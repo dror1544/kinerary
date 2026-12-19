@@ -165,6 +165,21 @@ export interface StructuredModelRequest<T> {
    * indistinguishable from a real one.
    */
   attachments?: readonly ModelAttachment[];
+  /**
+   * Who the call is for, for the owner's cost ledger (usage-ledger.ts) and nothing else: no runner reads it, and it is never part
+   * of a prompt. Ids only. Absent means the call site did not have one at hand, and the ledger shows the call as unattributed.
+   */
+  attribution?: { tripId?: string; userId?: string };
+}
+
+/**
+ * The `attribution` field for a call site that may or may not know the trip and the person: `{}` when it knows neither, so the
+ * request carries no empty object. A `userId` is passed ONLY by a caller that resolved a person (an interview session's own user);
+ * it is never worked out from a chat or platform id here.
+ */
+export function attributionFor(who: { tripId?: string; userId?: string }): { attribution?: { tripId?: string; userId?: string } } {
+  const attribution = { ...(who.tripId ? { tripId: who.tripId } : {}), ...(who.userId ? { userId: who.userId } : {}) };
+  return Object.keys(attribution).length > 0 ? { attribution } : {};
 }
 
 export interface StructuredModelRunner {

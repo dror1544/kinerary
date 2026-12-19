@@ -57,6 +57,11 @@ services:
       context: ../..
       dockerfile: control-plane/api/Dockerfile
     environment:
+      # Owner dashboard S2 (docs/specs/sprint-10/x-owner-dashboard.md): "1" records each model call in model_usage_events.
+      USAGE_LEDGER_ENABLED: ${USAGE_LEDGER_ENABLED:-}
+      # Owner dashboard S4 (docs/specs/sprint-10/x-owner-dashboard.md, section C): "1" mounts the live view (api) and starts the relay's heartbeat
+      # (relay). Unset is off. The view's messages are the assistant events, so ASSISTANT_EVENTS_ENABLED must also be 1 on the relay.
+      OWNER_LIVE_ENABLED: ${OWNER_LIVE_ENABLED:-}
       CONTROL_PLANE_ARCHITECTURE_PROFILE: /run/config/architecture.json
       # Optional: the operator-notices chat (a group the bot sits in). Read only when the
       # architecture profile's signup.operator_notices_chat_id_secret_ref names it, e.g.
@@ -98,6 +103,23 @@ services:
       # like the admin key above: unset leaves the routes unmounted (503)
       # rather than failing startup.
       CONTROL_PLANE_OPERATOR_KEY: ${CONTROL_PLANE_OPERATOR_KEY:-}
+      # The shared flight status service (docs/specs/sprint-9/x-flight-status-service.md): the ONE provider key lives here, never on a trip.
+      # Empty/unset: the feed does not start, and the API says so once at start. A staging stack must not share the production key (it
+      # spends quota production cannot see): give it its own, or a small FLIGHT_PROVIDER_MONTHLY_CALLS.
+      AERODATABOX_API_KEY: ${AERODATABOX_API_KEY:-}
+      AERODATABOX_API_BASE_URL: ${AERODATABOX_API_BASE_URL:-}
+      AERODATABOX_AUTH_HEADER: ${AERODATABOX_AUTH_HEADER:-}
+      FLIGHT_PROVIDER_MONTHLY_CALLS: ${FLIGHT_PROVIDER_MONTHLY_CALLS:-}
+      FLIGHT_PROVIDER_TRIP_CALLS: ${FLIGHT_PROVIDER_TRIP_CALLS:-}
+      # Two providers, each with its own key and budget (S-11). FLIGHT_PROVIDER_ORDER: the primary first, e.g. aerodatabox,aviationstack.
+      # AERODATABOX_MONTHLY_CALLS / _TRIP_CALLS override the two FLIGHT_PROVIDER_* names above, which still mean AeroDataBox.
+      AERODATABOX_MONTHLY_CALLS: ${AERODATABOX_MONTHLY_CALLS:-}
+      AERODATABOX_TRIP_CALLS: ${AERODATABOX_TRIP_CALLS:-}
+      AVIATIONSTACK_API_KEY: ${AVIATIONSTACK_API_KEY:-}
+      AVIATIONSTACK_API_BASE_URL: ${AVIATIONSTACK_API_BASE_URL:-}
+      AVIATIONSTACK_MONTHLY_CALLS: ${AVIATIONSTACK_MONTHLY_CALLS:-}
+      AVIATIONSTACK_TRIP_CALLS: ${AVIATIONSTACK_TRIP_CALLS:-}
+      FLIGHT_PROVIDER_ORDER: ${FLIGHT_PROVIDER_ORDER:-}
     # The secret is still mounted: the profile's file:// database reference
     # resolves to this path.
     # trip_bot_creds is mounted so the stand-down check can resolve the relay's
@@ -187,6 +209,10 @@ services:
       # above (not companion PROVISIONING) to see the host at all.
       GATEWAY_RECONCILE_MODE: ${GATEWAY_RECONCILE_MODE:-}
       GATEWAY_RECONCILE_MINUTES: ${GATEWAY_RECONCILE_MINUTES:-}
+      # Owner dashboard S2b: the companions' Hermes token counters, read into the usage ledger every COMPANION_USAGE_MINUTES (default 5).
+      # Needs USAGE_LEDGER_ENABLED=1 (exactly) and the companion SSH settings above; the worker says at startup which one is missing.
+      USAGE_LEDGER_ENABLED: ${USAGE_LEDGER_ENABLED:-}
+      COMPANION_USAGE_MINUTES: ${COMPANION_USAGE_MINUTES:-}
       # ShellDeployAdapter's REPO_ROOT (site/server/shared come from here) —
       # deploy.sh's own default is a host macOS path that doesn't exist
       # inside this container, so this must be set (to /repo) whenever

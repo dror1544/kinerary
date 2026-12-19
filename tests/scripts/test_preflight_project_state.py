@@ -38,6 +38,7 @@ class Harness(unittest.TestCase):
         # Never the developer's own notes folder (a synced, slow share on some machines): the hook reads it on a deploy prompt.
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in ("KINERARY_NOTES_DIR", "KINERARY_STANDING_DEPLOY_APPROVAL")}
         self.env["HERMES_HOME"] = self.hermes.name
+        self.env["KINERARY_HOOK_PROMPTS"] = "1"  # CommitPrompt reads what the prompt SAYS
         self.py("scripts/sync-codex-agents.py")
         self.git("init", "-q", "-b", "integration/sprint-9")
         self.git("add", "-A")
