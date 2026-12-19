@@ -95,6 +95,9 @@ import {
   saveSuggestionsForChat,
   markDocumentRecap,
   clearDocumentRecap,
+  clearReaderFaultForChat,
+  keptReaderTextForChat,
+  recordReaderFaultForChat,
   dismissSuggestionForChat,
   suggestionLabel,
   type SuggestedAnswer,
@@ -131,6 +134,7 @@ import {
   burstKey,
   documentBurstKey,
   INTERPRET_SOURCE_BUDGET_CHARS,
+  INTERPRET_TASK,
   claimInterpretation,
   interpretBurst,
   isInterpretPath,
@@ -147,7 +151,8 @@ import {
   type ProposedValue,
   type StoredOutcomes,
 } from "../interpret.js";
-import { modelRunnerFromEnv, type StructuredModelRunner } from "../model-runner.js";
+import { isOutOfCreditText, modelRunnerFromEnv, type RunnerFailure, type StructuredModelRunner } from "../model-runner.js";
+import { queueReaderFaultNotice } from "../reader-fault-notice.js";
 import {
   approveCorrection,
   confirmedOrganizerChat,
@@ -3371,6 +3376,73 @@ async function reaskRequired(
   return true;
 }
 
+/**
+ * `typed`, preceded by what earlier failed reads of this session kept (AC-7): oldest first, then the message. Never
+ * longer than one read takes (`INTERPRET_SOURCE_BUDGET_CHARS`): when it would be, the OLDEST kept text goes, so the
+ * message in front of the person is always read in full.
+ */
+function withKeptReaderText(kept: readonly string[], typed: string): string {
+  if (kept.length === 0) return typed;
+  const room = INTERPRET_SOURCE_BUDGET_CHARS - typed.length;
+  const parts = [...kept];
+  const size = () => parts.reduce((sum, part) => sum + part.length + 2, 0);
+  while (parts.length > 0 && size() > room) parts.shift();
+  return [...parts, typed].join("\n\n");
+}
+
+/**
+ * A READ FAILED because the reader could not answer - a quota, a credit balance, a timeout, a refusal, an answer it
+ * could not parse - and not because the person's words were unclear. Three things follow, and none of them is
+ * restating the question as if they had failed to be understood (2026-12-19: six answers in a row, each met with
+ * "I didn't follow", while the model's balance was empty):
+ *
+ *  1. what they typed is kept on the session and read with their next message (`recordReaderFaultForChat`);
+ *  2. they are told it is on our side - `readerDown` with the question's buttons put back for the first two
+ *     failures, `readerStillDown` once on the third, nothing after that until a read succeeds;
+ *  3. the operator is told, once an hour per task and reason, with no content (`queueReaderFaultNotice`).
+ *
+ * The floor goes to the person on every path, the silent one included, or the periodic scan would speak for us.
+ * Returns false when the session is gone and there is nobody to tell (the caller then does what it always did).
+ */
+async function settleReaderFault(
+  deps: TripBotPollerDeps,
+  burst: { sessionId: string; chatId: string },
+  fault: { reason: RunnerFailure; detail?: string | undefined; typed: string },
+  log: (line: string) => void,
+): Promise<boolean> {
+  const recorded = await recordReaderFaultForChat(deps.db, burst.chatId, fault.typed);
+  if (!recorded) return false;
+  const session = await getSessionForChat(deps.db, burst.chatId);
+  if (!session.ok) return false;
+  const view = session.view;
+
+  if (recorded.action === "readerDown") {
+    await restateExpectation(view, burst.chatId, deps, "READER_DOWN", fault.reason);
+  } else if (await takeFloor(burst.chatId, view, deps)) {
+    if (recorded.action === "readerStillDown") {
+      log(structuredLog("info", "trip_bot.reader_unavailable_told", {
+        session_id: burst.sessionId, reason: fault.reason, repeat: true,
+      }));
+      await deps.telegram.sendMessage({ chatId: burst.chatId, text: uiString("readerStillDown", view.language) });
+    } else {
+      log(structuredLog("info", "trip_bot.reader_unavailable_quiet", {
+        session_id: burst.sessionId, reason: fault.reason, failures: recorded.failures,
+      }));
+    }
+  }
+
+  await queueReaderFaultNotice(
+    { db: deps.db, telegram: deps.telegram, opsChatId: deps.opsChatId, log },
+    {
+      task: INTERPRET_TASK,
+      runnerKind: deps.modelRunner?.describe?.(INTERPRET_TASK)?.provider ?? null,
+      reason: fault.reason,
+      outOfCredit: isOutOfCreditText(fault.detail ?? ""),
+    },
+  );
+  return true;
+}
+
 async function runInterpretPath(
   deps: TripBotPollerDeps,
   burst: { sessionId: string; chatId: string },
@@ -3589,6 +3661,9 @@ async function runInterpretPath(
 
   const interpretationId = claim.fresh ? claim.id : claim.row.id;
   let proposals: ProposedAnswer[];
+  // What the reader is shown, and what its proposals' evidence is checked against: the message, preceded by whatever
+  // earlier reads of this session failed to read (AC-7). The message alone everywhere else.
+  let readText = sourceText;
   let malformed = 0;
   let readerSaidNothing = false;
   let ops: Op[] | undefined;
@@ -3747,8 +3822,9 @@ async function runInterpretPath(
     // either comes back as operations and not as a list (#206). Those two
     // questions are not offered as plain corrections any more.
     const held = recorded ? heldRefLists(recorded.answers) : { stops: [], travellers: [] };
+    readText = withKeptReaderText(await keptReaderTextForChat(deps.db, burst.chatId), sourceText);
     const result = await interpretBurst(deps.modelRunner, {
-      sourceText,
+      sourceText: readText,
       // The rental-car question is the bookings question: the reader has to be shown it even when documents have
       // already filled the bookings, or a typed car would find nowhere to go (`state.outstanding` holds only what
       // is unanswered). What it proposes is merged into the bookings held, never over them (`applyProposals`).
@@ -3798,9 +3874,14 @@ async function runInterpretPath(
         durationMs: result.ms,
       });
       await markInterpretationCommitted(deps.db, interpretationId, { askAnyway: state.outstanding.slice(0, 1) });
-      await ask();
+      // THE READER IS DOWN, which is not the same as "I did not understand you": tell the truth, keep what they
+      // wrote, tell the operator. See `settleReaderFault`. The restatement `ask()` makes is for an answer that
+      // was read and found wanting, and is no longer made for one that was never read.
+      if (!(await settleReaderFault(deps, burst, { reason: result.reason, detail: result.detail, typed: sourceText }, log))) await ask();
       return;
     }
+    // Read, whatever it found: what earlier failed reads kept has now been read, and the reader has not failed.
+    await clearReaderFaultForChat(deps.db, burst.chatId);
     proposals = result.payload.proposals;
     malformed = result.payload.malformed;
     // Read without trouble, and said nothing at all: no answer, no operation, nothing unclear.
@@ -3859,7 +3940,7 @@ async function runInterpretPath(
   }
 
   const decisions = applyProposals(proposals, {
-    sourceText,
+    sourceText: readText,
     outstanding: state.outstanding,
     answered: state.answered,
     // What the organizer TYPES may correct what they already said — and a
@@ -4873,7 +4954,9 @@ async function restateExpectation(
   view: SessionView,
   chatId: string,
   deps: TripBotPollerDeps,
-  reason: "NOT_UNDERSTOOD" | "EXPIRING",
+  reason: "NOT_UNDERSTOOD" | "EXPIRING" | "READER_DOWN",
+  /** The failure reason code of the read, for the log of a READER_DOWN. Never content. */
+  readerFault?: string,
 ): Promise<boolean> {
   // What is outstanding, most specific first. The BOUNDARY is the case that
   // needed this: `state` is still `interviewing` there — everything required
@@ -4915,12 +4998,15 @@ async function restateExpectation(
   // follow: they are looking at everything and may well be adding to it. The lead
   // says how to (live, 2026-10-15: "I didn't follow" at the summary, twice, and the
   // hotel they were trying to add was never recorded).
-  const lead = skipLead
-    ? null
-    : uiString(
-      reason === "EXPIRING" ? "stillWaitingBeforeExpiry" : atSummary ? "recapNothingCaptured" : "didNotFollow",
-      view.language,
-    );
+  // THE READER IS DOWN: the lead says so, whatever is on screen, and never asks them to rephrase.
+  const lead = reason === "READER_DOWN"
+    ? uiString("readerDown", view.language)
+    : skipLead
+      ? null
+      : uiString(
+        reason === "EXPIRING" ? "stillWaitingBeforeExpiry" : atSummary ? "recapNothingCaptured" : "didNotFollow",
+        view.language,
+      );
 
   let rendered: RenderedQuestion;
   if (question) {
@@ -4934,19 +5020,24 @@ async function restateExpectation(
     );
   } else if (view.offeredMore) {
     rendered = renderEssentialsDone(view.language);
+  } else if (reason === "READER_DOWN") {
+    // Nothing is outstanding to put back, but the person is still owed the truth about their message.
+    rendered = { text: "", replyMarkup: null };
   } else {
     return false;
   }
 
   if (!(await takeFloor(chatId, view, deps))) return false;
-  (deps.log ?? (() => {}))(structuredLog("info", "trip_bot.expectation_restated", {
-    session_id: view.sessionId,
-    reason,
-    lead_skipped_for_unsettled_answer: skipLead,
-  }));
+  (deps.log ?? (() => {}))(reason === "READER_DOWN"
+    ? structuredLog("info", "trip_bot.reader_unavailable_told", { session_id: view.sessionId, reason: readerFault ?? "UNKNOWN" })
+    : structuredLog("info", "trip_bot.expectation_restated", {
+      session_id: view.sessionId,
+      reason,
+      lead_skipped_for_unsettled_answer: skipLead,
+    }));
   await deps.telegram.sendMessage({
     chatId,
-    text: lead ? `${lead}\n\n${rendered.text}` : rendered.text,
+    text: lead && rendered.text ? `${lead}\n\n${rendered.text}` : lead ?? rendered.text,
     replyMarkup: rendered.replyMarkup ?? undefined,
   });
   return true;

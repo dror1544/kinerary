@@ -2306,6 +2306,17 @@ export interface InterviewUiState {
    */
   recapMarker?: string;
   /**
+   * What was typed in answers the reader (the model) could not read, oldest first - at most `READER_KEPT_MAX_BURSTS`
+   * bursts and `READER_KEPT_MAX_CHARS` characters in all. The next read that runs for the session is given it before
+   * the new message, and it is cleared the moment a read succeeds. It is the organizer's own words: never logged, never
+   * carried to a resumed session (`carriedUiState`). docs/specs/sprint-10/x-interview-reader-faults.md, AC-7.
+   */
+  readerKept?: string[];
+  /** Reads that have failed in a row for this session; a successful read resets it (AC-8). */
+  readerFailures?: number;
+  /** `readerStillDown` has been said since the reader last worked: it is said once, then nothing (AC-8). */
+  readerStillDownTold?: boolean;
+  /**
    * The optional question the interviewer has asked the router to put next.
    *
    * Optional questions are not walked automatically when an interviewer is
@@ -2487,6 +2498,12 @@ function parseUiState(raw: unknown, interpretPath?: boolean): InterviewUiState {
     ...((suggestions) => (suggestions ? { suggestions } : {}))(parseSuggestions(record.suggestions)),
     ...(typeof record.reading_document_since === "string" ? { readingDocumentSince: record.reading_document_since } : {}),
     ...(typeof record.recap_marker === "string" && DOCUMENT_RECAP_MARKER.test(record.recap_marker) ? { recapMarker: record.recap_marker } : {}),
+    ...((kept) => (kept.length > 0 ? { readerKept: kept } : {}))(
+      Array.isArray(record.reader_kept) ? record.reader_kept.filter((t): t is string => typeof t === "string" && t.length > 0) : [],
+    ),
+    ...(typeof record.reader_failures === "number" && Number.isInteger(record.reader_failures) && record.reader_failures > 0
+      ? { readerFailures: record.reader_failures } : {}),
+    ...(record.reader_still_down_told === true ? { readerStillDownTold: true } : {}),
     ...(typeof record.organizer_name === "string" && record.organizer_name.length > 0 ? { organizerName: record.organizer_name } : {}),
     ...(record.organizer_name_declined === true ? { organizerNameDeclined: true } : {}),
     ...(record.known_stop_declined === true ? { knownStopDeclined: true } : {}),
@@ -2515,6 +2532,9 @@ function serializeUiState(ui: InterviewUiState): string {
     ...(ui.suggestions && Object.keys(ui.suggestions).length > 0 ? { suggestions: ui.suggestions } : {}),
     ...(ui.readingDocumentSince ? { reading_document_since: ui.readingDocumentSince } : {}),
     ...(ui.recapMarker ? { recap_marker: ui.recapMarker } : {}),
+    ...(ui.readerKept && ui.readerKept.length > 0 ? { reader_kept: ui.readerKept } : {}),
+    ...(ui.readerFailures ? { reader_failures: ui.readerFailures } : {}),
+    ...(ui.readerStillDownTold ? { reader_still_down_told: true } : {}),
     ...(ui.organizerName ? { organizer_name: ui.organizerName } : {}),
     ...(ui.organizerNameDeclined ? { organizer_name_declined: true } : {}),
     ...(ui.knownStopDeclined ? { known_stop_declined: true } : {}),
@@ -2548,6 +2568,8 @@ function serializeUiState(ui: InterviewUiState): string {
  *   recapMarker            "the recap is what they just read": alive for one message, never a state to resume from
  *   otherPending           an Other button tapped before the pause; its next message is long gone
  *   readingDocumentSince   a read that was running when the session closed is not running now
+ *   readerKept, readerFailures, readerStillDownTold   a reader fault belongs to the session it happened in: the
+ *     organizer's words stay in the session they were typed in, and a resumed one starts with a reader that has not failed
  *   deferred               required questions stepped aside to stop repeating; after a pause they are simply asked
  *   openingDone            set by the caller: the opening is over by definition
  */
@@ -4959,6 +4981,79 @@ export async function clearDocumentRecap(db: pg.Pool, chatId: string): Promise<v
   await updateUiStateForChat(db, chatId, (ui) => {
     if (!ui.recapMarker) return ui;
     const { recapMarker: _done, ...rest } = ui;
+    return rest;
+  }).catch(() => undefined);
+}
+
+/** At most this many failed bursts are kept, and at most this many characters between them (AC-7). */
+export const READER_KEPT_MAX_BURSTS = 5;
+export const READER_KEPT_MAX_CHARS = 4000;
+
+/**
+ * `kept` with one more failed burst on the end, within the bounds: oldest dropped first, and a single burst longer
+ * than the whole allowance cut to it (its start kept) rather than dropped, so the newest words are never lost
+ * outright. Nothing typed is nothing to keep. Pure.
+ */
+export function appendKeptReaderText(kept: readonly string[], text: string): string[] {
+  const added = text.trim();
+  if (!added) return [...kept];
+  const next = [...kept, added.slice(0, READER_KEPT_MAX_CHARS)];
+  const total = () => next.reduce((sum, entry) => sum + entry.length, 0);
+  while (next.length > READER_KEPT_MAX_BURSTS || (total() > READER_KEPT_MAX_CHARS && next.length > 1)) next.shift();
+  return next;
+}
+
+/** What failed reads of this session left, oldest first; empty when none. Never log what it returns. */
+export async function keptReaderTextForChat(db: pg.Pool, chatId: string): Promise<string[]> {
+  const row = await db.query<{ ui_state: unknown }>(
+    `SELECT ui_state FROM control_plane.intake_sessions
+      WHERE telegram_chat_id = $1 AND state <> 'confirmed' AND expired_at IS NULL AND ui_state ? 'reader_kept'
+      ORDER BY created_at DESC LIMIT 1`,
+    [chatId],
+  ).catch(() => null);
+  const ui = row?.rows[0] ? parseUiState(row.rows[0].ui_state) : null;
+  return ui?.readerKept ?? [];
+}
+
+/** What to say after a failed read: the first two failures say `readerDown`, the third `readerStillDown`, the rest nothing. */
+export type ReaderFaultAction = "readerDown" | "readerStillDown" | "silent";
+
+/**
+ * A read failed: keep what was typed, count it, and say what to tell the person - all in one locked write, so two
+ * failures racing cannot both be "the third". The count and the told-once flag live in `ui_state` beside the kept
+ * text (no migration). Null when the session is gone.
+ */
+export async function recordReaderFaultForChat(
+  db: pg.Pool,
+  chatId: string,
+  typed: string,
+): Promise<{ action: ReaderFaultAction; failures: number } | null> {
+  let outcome: { action: ReaderFaultAction; failures: number } | null = null;
+  const written = await updateUiStateForChat(db, chatId, (ui) => {
+    const failures = (ui.readerFailures ?? 0) + 1;
+    const action: ReaderFaultAction = failures <= 2 ? "readerDown" : ui.readerStillDownTold ? "silent" : "readerStillDown";
+    outcome = { action, failures };
+    return {
+      ...ui,
+      readerKept: appendKeptReaderText(ui.readerKept ?? [], typed),
+      readerFailures: failures,
+      ...(action === "readerStillDown" || ui.readerStillDownTold ? { readerStillDownTold: true } : {}),
+    };
+  }).catch(() => null);
+  return written && written.ok ? outcome : null;
+}
+
+/** A read succeeded: the kept text has been read, and the reader has not failed. Looks before it writes, as most reads have nothing to clear. */
+export async function clearReaderFaultForChat(db: pg.Pool, chatId: string): Promise<void> {
+  const marked = await db.query(
+    `SELECT 1 FROM control_plane.intake_sessions
+      WHERE telegram_chat_id = $1 AND state <> 'confirmed' AND expired_at IS NULL
+        AND (ui_state ? 'reader_kept' OR ui_state ? 'reader_failures' OR ui_state ? 'reader_still_down_told')`,
+    [chatId],
+  ).catch(() => null);
+  if (!marked || marked.rowCount === 0) return;
+  await updateUiStateForChat(db, chatId, (ui) => {
+    const { readerKept: _kept, readerFailures: _failures, readerStillDownTold: _told, ...rest } = ui;
     return rest;
   }).catch(() => undefined);
 }

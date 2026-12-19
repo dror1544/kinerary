@@ -172,24 +172,24 @@ describe("the quota-only fallback (decision 48)", () => {
     assert.equal(await countInvocations(), 2, "no extra hop happened — unset is unchanged, not default-on");
   });
 
-  test("interpret structurally cannot be given a fallback — the env scheme has no branch that reads *_FALLBACK_* for it", async () => {
+  // Until 2026-12-19 a test here said "interpret structurally cannot be given a fallback" and set INTERPRET_FALLBACK_*
+  // to prove it inert. That rule is withdrawn by docs/specs/sprint-10/x-interview-reader-faults.md (AC-1): the
+  // interview's reader may have one quota-only backup. Its tests are in interpret-fallback.test.ts. What stays true
+  // - and is asserted here - is that no OTHER task can be wired by spelling a `*_FALLBACK_*` name for it.
+  test("plan_review structurally cannot be given a fallback - no branch reads *_FALLBACK_* for it", async () => {
     const { bin, countInvocations } = await fakeRateLimitedClaudeBin();
     const runner = modelRunnerFromEnv({
       CLAUDE_BIN: bin,
-      INTERPRET_RUNNER: "claude",
-      INTERPRET_MODEL: "m",
-      // Misconfigured on purpose: interpret has no `*_FALLBACK_*` variable in
-      // the scheme at all (only EXTRACT_FALLBACK_*, EXTRACT_INTAKE_FALLBACK_*,
-      // EXTRACT_ITINERARY_FALLBACK_* and, since 2026-11-27, the group judge's
-      // JUDGE_FALLBACK_* are ever read), so this is inert rather than merely unused.
-      INTERPRET_FALLBACK_RUNNER: "claude",
-      INTERPRET_FALLBACK_MODEL: "m",
+      PLAN_REVIEW_RUNNER: "claude",
+      PLAN_REVIEW_MODEL: "m",
+      PLAN_REVIEW_FALLBACK_RUNNER: "claude",
+      PLAN_REVIEW_FALLBACK_MODEL: "m",
     });
     assert.ok(runner);
-    const result = await runner.run({ task: "interpret", prompt: "p", parse: identity });
+    const result = await runner.run({ task: "plan_review", prompt: "p", parse: identity });
     assert.equal(result.ok, false);
     assert.equal(result.ok === false && result.reason, "RATE_LIMITED");
-    assert.equal(await countInvocations(), 2, "exactly interpret's own maxAttempts — no fallback hop");
+    assert.equal(await countInvocations(), 2, "exactly plan_review's own maxAttempts - no fallback hop");
   });
 
   test("end to end: extract_intake escalates from a quota-limited OpenRouter primary to the Claude fallback inherited from EXTRACT_FALLBACK_*", async () => {
