@@ -58,7 +58,9 @@ format carries in its error what the text format would have carried (stderr and 
 tool record, because that error goes to the interviewer agent and the log; a refusal of the format is read from stderr
 alone and only when nothing was printed, so words on a web page cannot switch recording off; a count above the report
 route's bound (2,000,000) records the call with no counts; records with no answer are an empty answer, never the raw
-records. The model recorded is the one the profile is set to: a call answered by a fallback inside Hermes is booked under
+records. A failure carries the provider's own error from the result record (this format prints it nowhere else), so a
+rate limit is still read as one; a run cut short carries none of the text it had streamed, and a finished run with an
+empty answer is an empty answer. The bound on counts holds for their total. The model recorded is the one the profile is set to: a call answered by a fallback inside Hermes is booked under
 the first model's name (Hermes prints the model before it chooses), and the page says so.
 
 ## Contracts

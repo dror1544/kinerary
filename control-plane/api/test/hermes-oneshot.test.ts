@@ -95,6 +95,8 @@ describe("on (AC-5)", () => {
 
   const broken: Array<[string, string, string | null]> = [
     ["plain text, not JSON lines", `${ANSWER}\n`, null],
+    ["two counts under the bound that add up over it", '{"type":"result","exit_code":0,"text":"fine","tokens":{"input":1500000,"output":1500000}}\n', "fine"],
+    ["a reported total over the bound", '{"type":"result","exit_code":0,"text":"fine","tokens":{"input":2000000,"output":1,"total":2000001}}\n', "fine"],
     ["no result record: the answer is the text pieces, no usage", '{"type":"system","subtype":"init","model":"m"}\n{"type":"text","text":"he"}\n{"type":"text","text":"llo"}\n', "hello"],
     ["a result that reports an error", '{"type":"result","exit_code":0,"text":"partial","error":"provider failed","tokens":{"input":5,"output":5,"total":10}}\n', "partial"],
     ["a result with a non-zero exit code", '{"type":"result","exit_code":1,"text":"partial","tokens":{"input":5,"output":5,"total":10}}\n', "partial"],
@@ -115,9 +117,16 @@ describe("on (AC-5)", () => {
     });
   }
 
+  test("a finished run with an empty answer is an empty answer, not the narration streamed on the way; its tokens still count", async () => {
+    const stdout = '{"type":"text","text":"let me look {\\"a\\":1}"}\n{"type":"result","exit_code":0,"text":"","tokens":{"input":5,"output":5,"total":10}}\n';
+    const { value, usage } = await captureHermesUsage(() => runHermesOneShot(BASE, async () => stdout, ON));
+    assert.equal(value, "");
+    assert.deepEqual(usage, { model: null, inputTokens: 5, outputTokens: 5, totalTokens: 10 });
+  });
+
   test("a model name that is not shaped like one is dropped, the counts are kept; a total below the parts is recomputed", () => {
     const parsed = parseHermesStreamJson('{"type":"system","subtype":"init","model":"<script>"}\n{"type":"result","exit_code":0,"text":"a","tokens":{"input":7,"output":3,"total":1}}\n');
-    assert.deepEqual(parsed, { text: "a", usage: { model: null, inputTokens: 7, outputTokens: 3, totalTokens: 10 } });
+    assert.deepEqual(parsed, { text: "a", finished: true, usage: { model: null, inputTokens: 7, outputTokens: 3, totalTokens: 10 } });
   });
 
   test("a call that fails still fails with the call site's own message, and nothing is captured", async () => {
@@ -148,12 +157,42 @@ describe("a call that fails in the JSON format says no more than it did in the t
       const bin = await writeFakeBin(dir, "hermes", FAILING);
       const failure = await runHermesOneShot(BASE, execWith(bin, []), ON).then(() => null, (e: Error) => e);
       assert.ok(failure);
-      assert.equal(failure.message, "hermes exit 1 — provider error Partial answer, then the provider said: 429 rate limit exceeded");
+      // No result record: the run did not finish, so the pieces it streamed are not carried either (the text format prints its
+      // answer once, at the end).
+      assert.equal(failure.message, "hermes exit 1 — provider error");
       for (const marker of ["TOOLINPUT_MARKER", "WEBCONTENT_MARKER", "TOOLOUTPUT_MARKER", "tool_use", "tool_result", '{"type"']) {
         assert.ok(!failure.message.includes(marker), `${marker} is in the error a caller logs and hands to an agent`);
       }
       assert.ok(!JSON.stringify(Object.entries(failure)).includes("MARKER"), "and it is not riding along on the error object either");
     });
+  });
+
+  test("a rate limit is still a rate limit: the provider's error, which this format prints only in the result record, is carried (boundary review round 2)", async () => {
+    await withFakeBinDir("kinerary-fake-hermes-", async (dir) => {
+      // What real Hermes prints for a provider 429 in this format: the error in the result record, and only a session id on stderr.
+      const bin = await writeFakeBin(dir, "hermes", [
+        "const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');",
+        "out({ type: 'system', subtype: 'init', model: 'm', session_id: 's1' });",
+        "out({ type: 'tool_result', name: 'web', output: 'TOOLOUTPUT_MARKER' });",
+        "out({ type: 'text', text: 'I was looking at ' });",
+        "out({ type: 'result', session_id: 's1', exit_code: 1, text: '', error: 'HTTP 429: rate limit exceeded for model', tokens: { input: 0, output: 0, total: 0 } });",
+        "process.stderr.write('\\nsession_id: s1\\n'); process.exit(1);",
+      ]);
+      const failure = await runHermesOneShot(BASE, execWith(bin, []), ON).then(() => null, (e: Error) => e);
+      assert.ok(failure);
+      assert.equal(failure.message, "hermes exit 1 — session_id: s1 Error: HTTP 429: rate limit exceeded for model");
+      assert.match(failure.message, /rate[\s-]?limit/i);
+      assert.ok(!failure.message.includes("TOOLOUTPUT_MARKER") && !failure.message.includes("I was looking at"));
+    });
+  });
+
+  test("a run cut by a timeout carries none of the pieces it had streamed, and a half-parsed record stream is dropped whole", async () => {
+    const stream = '{"type":"system","subtype":"init","model":"m"}\n{"type":"text","text":"The page says SECRET_NARRATION"}\n';
+    const timedOut = async (): Promise<string> => { throw hermesExecError(`hermes timed out (1500ms) — ${stream.slice(-250)}`, stream, ""); };
+    await assert.rejects(runHermesOneShot(BASE, timedOut, ON), /^Error: hermes timed out \(1500ms\)$/);
+    const cut = 'starting up\n{"type":"tool_result","name":"web","output":"TOOLOUTPUT_MARKER secret';
+    const halfParsed = async (): Promise<string> => { throw hermesExecError(`hermes exit 1 — ${cut}`, cut, "boom"); };
+    await assert.rejects(runHermesOneShot(BASE, halfParsed, ON), /^Error: hermes exit 1 — boom$/);
   });
 
   test("with the switch off the same failure is the site's own message, untouched, and carries nothing more than the message", async () => {
@@ -222,6 +261,13 @@ describe("a Hermes that does not know the format (AC-6)", () => {
         assert.deepEqual(after, [[...BASE, "--format", "stream-json"]], `${name}: the next call still asks for the format`);
       }
     });
+  });
+
+  test("a child that printed the refusal words and was then killed by the timeout did not refuse anything", async () => {
+    const seen: string[][] = [];
+    const exec = async (args: string[]): Promise<string> => { seen.push(args); throw hermesExecError("hermes timed out (1500ms)", "", "hermes chat: error: unrecognized arguments: --format stream-json"); };
+    await assert.rejects(runHermesOneShot(BASE, exec, ON), /timed out/);
+    assert.equal(seen.length, 1);
   });
 
   test("an error with no record of what the child printed is never taken for a refusal", async () => {

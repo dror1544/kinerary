@@ -62,7 +62,7 @@ const tokenCount = (value: unknown): number | null =>
  * The answer and the usage out of a `stream-json` output, or null when the output is not one (so the caller hands it back as it
  * came). `usage` is absent when there is no result record, when the result reports an error, or when its counts are not counts.
  */
-export function parseHermesStreamJson(stdout: string): { text: string; usage?: HermesOneShotUsage } | null {
+export function parseHermesStreamJson(stdout: string): { text: string; usage?: HermesOneShotUsage; error?: string; finished: boolean } | null {
   let model: string | null = null;
   let result: Record<string, unknown> | null = null;
   let deltas = "";
@@ -80,15 +80,26 @@ export function parseHermesStreamJson(stdout: string): { text: string; usage?: H
     else if (r.type === "result") result = r;
   }
   if (records === 0) return null;
-  // Records with no answer in them are an empty answer (what the text format would have printed), never the raw record stream.
-  const text = result && typeof result.text === "string" && result.text !== "" ? result.text : deltas;
-  if (!result || result.error !== undefined || (typeof result.exit_code === "number" && result.exit_code !== 0)) return { text };
+  // The answer is the result record's, as the text format prints it: once, at the end. A result with an empty answer is an empty
+  // answer, never the pieces streamed on the way (interim narration the text format never printed). Only a stream with NO result
+  // record at all (a truncated last line) is read from its pieces. Never the raw record stream.
+  const finished = result !== null;
+  const text = result ? (typeof result.text === "string" ? result.text : "") : deltas;
+  // The provider's own error, which in this format is printed ONLY here (the text format prints it on stderr): callers read
+  // "rate limit" out of a failure's message, so a failure must be able to carry it. One line, bounded.
+  const error = result && typeof result.error === "string" ? result.error.replace(/\s+/g, " ").trim().slice(0, 200) : undefined;
+  const base = { text, finished, ...(error ? { error } : {}) };
+  if (!result || result.error !== undefined || (typeof result.exit_code === "number" && result.exit_code !== 0)) return base;
   const tokens = (result.tokens && typeof result.tokens === "object" ? result.tokens : {}) as Record<string, unknown>;
   const input = tokenCount(tokens.input);
   const output = tokenCount(tokens.output);
-  if (input === null || output === null || (input === 0 && output === 0)) return { text };
-  const total = tokenCount(tokens.total);
-  return { text, usage: { model, inputTokens: input, outputTokens: output, totalTokens: total !== null && total >= input + output ? total : input + output } };
+  if (input === null || output === null || (input === 0 && output === 0)) return base;
+  const reported = tokenCount(tokens.total);
+  const total = reported !== null && reported >= input + output ? reported : input + output;
+  // The bound holds for the total too (two counts under it can add up over it): a row the report route would refuse whole is
+  // recorded with no counts instead.
+  if (total > MAX_TOKENS) return base;
+  return { ...base, usage: { model, inputTokens: input, outputTokens: output, totalTokens: total } };
 }
 
 /** argparse's own words for an argument it does not know, about this argument: the one failure that means "run it the old way". */
@@ -122,8 +133,9 @@ function asThrown(error: unknown): unknown {
  */
 function formatRefused_(error: unknown): boolean {
   const e = error as HermesExecError | null;
+  // And argparse EXITS: a child that was killed or timed out did not refuse anything, whatever is on its stderr.
   return Boolean(e && typeof e.hermesStderr === "string" && typeof e.hermesStdout === "string"
-    && e.hermesStdout.trim() === "" && FORMAT_REFUSED.test(e.hermesStderr));
+    && e.hermesStdout.trim() === "" && !/timed out|killed by/.test(e.message) && FORMAT_REFUSED.test(e.hermesStderr));
 }
 
 /**
@@ -139,9 +151,12 @@ function withoutToolRecords(error: unknown): unknown {
   const head = cut === -1 ? e.message : e.message.slice(0, cut);
   if (typeof e.hermesStdout !== "string" || typeof e.hermesStderr !== "string") return new Error(head);
   const parsed = parseHermesStreamJson(e.hermesStdout);
-  // Not a record stream at all (the child died before printing one): its stdout is plain text, as in the text format.
-  const said = parsed ? parsed.text : e.hermesStdout.trim().startsWith("{") ? "" : e.hermesStdout.trim();
-  const tail = `${e.hermesStderr.trim()} ${said.trim()}`.trim().slice(-250);
+  // What the text format would have printed. The provider's error (there on stderr, here in the result record). The answer, but
+  // only of a run that FINISHED: the text format prints it once at the end, so a run cut by a timeout printed nothing, and the
+  // pieces streamed before the cut are narration of pages the model was reading. And stdout as it is only when it is not a
+  // record stream at all: anything that so much as looks like one is dropped whole rather than passed on half-parsed.
+  const said = parsed ? (parsed.finished ? parsed.text : "") : /"type"\s*:/.test(e.hermesStdout) ? "" : e.hermesStdout.trim();
+  const tail = `${e.hermesStderr.trim()} ${parsed?.error ? `Error: ${parsed.error}` : ""} ${said.trim()}`.replace(/\s+/g, " ").trim().slice(-250);
   return new Error(`${head}${tail ? ` — ${tail}` : ""}`);
 }
 
