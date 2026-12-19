@@ -299,7 +299,9 @@ export async function verifyCodexOverrides(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
   if (env.KINERARY_CODEX_ISOLATION_UNVERIFIED === "1") return;
-  if (![...overrides.values()].some((binding) => binding.runner === "codex")) return;
+  // Any entry, not only the first: a codex FALLBACK is built and called like any other codex binding (the owner's recommended
+  // chain has one second), so it needs the same check before it can serve.
+  if (![...overrides.values()].some((binding) => [binding, ...(binding.fallbacks ?? [])].some((entry) => entry.runner === "codex"))) return;
   const bin = env.CODEX_BIN || "codex";
   if (passedCodexProbes.has(bin)) return;
   const problem = await probe(bin, CODEX_PROBE_TIMEOUT_MS);

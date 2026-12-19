@@ -76,7 +76,7 @@ export function describeModelsError(error: unknown): string {
     case "SESSION_REQUIRED": return "Keys can only be changed while signed in with your password. An API key cannot do it.";
     case "INSUFFICIENT_SCOPE": return "This session cannot change model settings.";
     case "ORIGIN_INVALID": case "CSRF_INVALID": return "The page was out of date. Reload it and try again.";
-    case "TOO_SOON": return "This key was tested a moment ago. Wait ten seconds and try again.";
+    case "TOO_SOON": return "Too many tries in a short time. Wait a moment and try again.";
     case "INVALID_REQUEST": return reason ? describeChainReason(reason) : "That value is not valid.";
     default: return "The request could not be completed.";
   }

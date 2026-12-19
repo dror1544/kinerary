@@ -13,7 +13,7 @@
  */
 import type pg from "pg";
 import { providerReports, writeRuntimeReport, type ModelCredentialStore, type RuntimeReport, type TaskReport } from "../model-credentials.js";
-import type { StructuredModelRunner } from "../model-runner.js";
+import type { RunnerResult, StructuredModelRequest, StructuredModelRunner } from "../model-runner.js";
 import { SWITCHABLE_TASKS, type SwitchableRunner } from "../model-task-settings.js";
 import { structuredLog } from "../redaction.js";
 
@@ -22,9 +22,33 @@ export const RELAY_REPORTER = "relay";
 export interface ModelSettingsSync {
   /** The environment a binding is built under right now. */
   env(): NodeJS.ProcessEnv;
+  /** The saved values in force, for `withCredentialScrub`. */
+  values(): readonly string[];
   /** Read the saved credentials once (at boot, before the environment's runner is built). */
   load(): Promise<void>;
   hooks(runner: SwitchableRunner, rebuild: (env: NodeJS.ProcessEnv) => StructuredModelRunner | undefined): { before: () => Promise<void>; after: () => Promise<void> };
+}
+
+/** What serves when nothing can: no binding, said the way an unbound task has always said it. */
+const UNCONFIGURED: StructuredModelRunner = {
+  describe: () => null,
+  run: async () => ({ ok: false, reason: "NOT_CONFIGURED", detail: "no model binding can be built from the credentials this relay holds", attempts: 0, ms: 0 }),
+};
+
+/**
+ * A failed call's `detail` is the CLI's or the provider's own words, and callers log it. Neither is known to echo a credential,
+ * but a saved key is now one of the things such a child or provider holds, so every saved value is taken out of a result
+ * before anything else sees it. Everything else on the runner is passed through, as `withUsageLedger` does.
+ */
+export function withCredentialScrub<R extends StructuredModelRunner>(inner: R, values: () => readonly string[]): R {
+  const scrub = (text: string): string => values().reduce((out, value) => (value.length >= 8 ? out.split(value).join("[saved credential]") : out), text);
+  return {
+    ...inner,
+    async run<T>(req: StructuredModelRequest<T>): Promise<RunnerResult<T>> {
+      const result = await inner.run(req);
+      return !result.ok && result.detail ? { ...result, detail: scrub(result.detail) } : result;
+    },
+  } as R;
 }
 
 export function modelSettingsSync(
@@ -54,16 +78,19 @@ export function modelSettingsSync(
   };
   return {
     env,
+    values: () => Object.values(overlay),
     async load() { await read(); },
     hooks(runner, rebuild) {
       return {
         async before() {
           if (!(await read())) return;
           const rebuilt = rebuild(env());
-          // No runner at all from the new environment (every binding lost its credential): the old one stays, and each call
-          // on it fails as an unconfigured provider does. Dropping the runner would silently change which path the relay takes.
-          if (rebuilt) runner.rebase(rebuilt);
-          else log(structuredLog("warn", "relay.model_credentials_no_runner", { effect: "the environment's bindings build to nothing under the saved credentials; the previous runner stays" }));
+          // ALWAYS rebase: every runner built under the old credentials is forgotten, so a key the owner removed (because it
+          // leaked, say) is not sent again by a runner that was built while it was saved. When the new environment builds to
+          // no runner at all (every binding lost its credential), the base becomes one that answers NOT_CONFIGURED: the same
+          // answer a task with no binding has always had, instead of the old runner going on with the removed key.
+          runner.rebase(rebuilt ?? UNCONFIGURED);
+          if (!rebuilt) log(structuredLog("warn", "relay.model_credentials_no_runner", { effect: "the environment's bindings build to nothing without the removed credential; model calls answer NOT_CONFIGURED until one is saved or set" }));
         },
         async after() {
           const tasks: Record<string, TaskReport | null> = {};

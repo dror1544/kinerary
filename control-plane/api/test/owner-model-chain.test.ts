@@ -13,9 +13,9 @@ import {
   quotaChainRunner, runnerForBinding,
   type RunnerFailure, type RunnerResult, type StructuredModelRequest, type StructuredModelRunner,
 } from "../src/model-runner.js";
-import { fallbacksFromJson, switchableRunner, type TaskBinding } from "../src/model-task-settings.js";
+import { fallbacksFromJson, resetCodexProbeMemo, switchableRunner, verifyCodexOverrides, type TaskBinding } from "../src/model-task-settings.js";
 import { COMPANION_DEFAULT_CHAIN, RECOMMENDED_CHAIN, validateChain, verifyCredential } from "../src/owner-models.js";
-import { modelSettingsSync } from "../src/relay/model-settings-sync.js";
+import { modelSettingsSync, withCredentialScrub } from "../src/relay/model-settings-sync.js";
 import { withFakeBinDir, writeFakeBin } from "./support/child-env-harness.js";
 
 type Outcome = "ok" | RunnerFailure;
@@ -191,6 +191,49 @@ describe("a saved credential reaches the model child (AC-10)", () => {
     assert.ok(!lines.join("\n").includes(MARKER), "no log line carries the value");
   });
 
+  test("a removed credential is not sent again: with nothing left to build from, the runner answers NOT_CONFIGURED (boundary review F1)", async () => {
+    let saved: Record<string, string> = { OPENROUTER_API_KEY: MARKER };
+    const sync = modelSettingsSync(undefined, { overlay: async () => saved } as never, () => {}, {});
+    await sync.load();
+    // The environment's runner and an override, both built while the key was saved; each call says which key it would send.
+    const withKey = (key: string | undefined): StructuredModelRunner | undefined => (key ? {
+      describe: () => ({ provider: "openrouter", model: "m" }),
+      run: async <T>() => ({ ok: true as const, value: key as unknown as T, attempts: 1, ms: 0 }),
+    } : undefined);
+    const runner = switchableRunner(withKey(sync.env().OPENROUTER_API_KEY)!, () => withKey(sync.env().OPENROUTER_API_KEY));
+    runner.apply(new Map([["extract_intake", { runner: "openrouter", model: "override" } as TaskBinding]]));
+    const hooks = sync.hooks(runner, (env) => withKey(env.OPENROUTER_API_KEY));
+    for (const task of ["interpret", "extract_intake"]) {
+      const before = await runner.run({ ...request, task });
+      assert.equal(before.ok && before.value, MARKER, `${task} is served with the saved key`);
+    }
+    saved = {};
+    await hooks.before();
+    for (const task of ["interpret", "extract_intake"]) {
+      const after = await runner.run({ ...request, task });
+      assert.equal(after.ok, false, `${task} must not be served with the removed key`);
+      assert.equal(!after.ok && after.reason, "NOT_CONFIGURED");
+    }
+    // Saved again: served again, with no restart.
+    saved = { OPENROUTER_API_KEY: `${MARKER}-new` };
+    await hooks.before();
+    const again = await runner.run({ ...request, task: "interpret" });
+    assert.equal(again.ok && again.value, `${MARKER}-new`);
+  });
+
+  test("a saved value is taken out of a failed call's detail before anything can log it (boundary review F5)", async () => {
+    const leaky: StructuredModelRunner & { apply: () => void } = {
+      apply: () => {},
+      run: async () => ({ ok: false as const, reason: "FAILED" as const, detail: `fatal: auth failed for key ${MARKER} (and again ${MARKER})`, attempts: 1, ms: 0 }),
+    };
+    const scrubbed = withCredentialScrub(leaky, () => [MARKER, "short"]);
+    const result = await scrubbed.run(request);
+    assert.equal(!result.ok && result.detail, "fatal: auth failed for key [saved credential] (and again [saved credential])");
+    assert.equal(typeof scrubbed.apply, "function", "everything else on the runner is passed through");
+    const fine = await withCredentialScrub(scripted("a", ["ok"]).runner, () => [MARKER]).run(request);
+    assert.equal(fine.ok && fine.value, "a");
+  });
+
   test("a claude binding built under the overlay hands the key to the child as an environment variable, not an argument", async () => {
     await withFakeBinDir("kinerary-fake-claude-overlay-", async (dir) => {
       const bin = await writeFakeBin(dir, "claude", [
@@ -225,6 +268,26 @@ describe("a saved credential reaches the model child (AC-10)", () => {
   });
 });
 
+describe("the codex check covers every entry of a chain (boundary review F2)", () => {
+  test("codex as a fallback is probed, and a problem rules codex out, exactly as for a first entry", async () => {
+    for (const binding of [
+      { runner: "claude", model: "sonnet", fallbacks: [{ runner: "codex", model: "gpt-6-luna" }] },
+      { runner: "codex", model: "gpt-6-luna" },
+    ] as TaskBinding[]) {
+      resetCodexProbeMemo();
+      const env: NodeJS.ProcessEnv = {};
+      let probes = 0;
+      await verifyCodexOverrides(new Map([["extract_intake", binding]]), () => {}, async () => { probes += 1; return "codex does not know isolation feature(s): x"; }, env);
+      assert.equal(probes, 1, JSON.stringify(binding));
+      assert.equal(env.KINERARY_CODEX_ISOLATION_UNVERIFIED, "1");
+    }
+    resetCodexProbeMemo();
+    let probes = 0;
+    await verifyCodexOverrides(new Map([["extract_intake", { runner: "claude", model: "sonnet", fallbacks: [{ runner: "openrouter", model: "v/m" }] } as TaskBinding]]), () => {}, async () => { probes += 1; return null; }, {});
+    assert.equal(probes, 0, "no codex entry, no probe");
+  });
+});
+
 describe("validateChain (AC-6)", () => {
   const ok = (task: string, chain: unknown) => validateChain(task, chain);
   test("a valid chain becomes a first binding and its fallbacks", () => {
@@ -243,6 +306,10 @@ describe("validateChain (AC-6)", () => {
     ["a runner that cannot take a file, for photos", "read_image", [{ runner: "codex", model: "gpt-6-luna" }], "unknown_runner"],
     ["an agent runtime as the group judge", "group_judge", [{ runner: "hermes", model: "profile" }], "unknown_runner"],
     ["a model that picks models", "interpret", [{ runner: "openrouter", model: "openrouter/auto" }], "forbidden_model"],
+    ["a variant of the router that picks models", "interpret", [{ runner: "openrouter", model: "openrouter/auto:nitro" }], "forbidden_model"],
+    ["the same router in other letters", "interpret", [{ runner: "openrouter", model: "OpenRouter/Auto" }], "forbidden_model"],
+    ["a Hermes profile that is a path", "interpret", [{ runner: "hermes", model: "a/../../etc" }], "bad_model"],
+    ["a Hermes profile with a dot", "extract_intake", [{ runner: "claude", model: "sonnet" }, { runner: "hermes", model: "../x" }], "bad_model"],
     ["a model id with a space", "interpret", [{ runner: "claude", model: "claude sonnet" }], "bad_model"],
     ["a model id that is not text", "interpret", [{ runner: "claude", model: 5 }], "bad_model"],
     ["the same entry twice", "interpret", [{ runner: "claude", model: "m" }, { runner: "claude", model: "m" }], "duplicate_entry"],

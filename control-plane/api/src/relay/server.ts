@@ -56,7 +56,7 @@ import { startDocumentSweeper } from "../document-sweeper.js";
 import { codexIsolationProblem, judgeTimeoutMs, runnerForBinding, taskTimeoutMs } from "../model-runner.js";
 import { startTaskOverrideRefresh, switchableRunner } from "../model-task-settings.js";
 import { modelCredentialStoreFromEnv } from "../model-credentials.js";
-import { modelSettingsSync } from "./model-settings-sync.js";
+import { modelSettingsSync, withCredentialScrub } from "./model-settings-sync.js";
 import { HttpTelegramClient, TELEGRAM_API_ROOT, telegramApiRoot, type TelegramClient } from "./telegram-api.js";
 import { assistantEventsFromEnv, assistantEventsSetting } from "../analytics/emitter.js";
 import { announceOwnerLive, startRelayHealthBeat } from "../owner-live-health.js";
@@ -524,12 +524,12 @@ async function main(): Promise<void> {
   // The Hermes one-shots this process runs (the extraction fallback) have no runner to wrap: they record through the process's ledger.
   setProcessUsageLedger(usageLedger);
   const modelRunner = envRunner
-    ? withUsageLedger(switchableRunner(
+    ? withUsageLedger(withCredentialScrub(switchableRunner(
         envRunner,
         (task, binding) => runnerForBinding(binding.runner, binding.model, taskTimeoutMs(task), task, modelEnv.env()),
         // The judge's entries each get their own clock (an HTTP entry's 3 s is no budget for a CLI entry behind it).
         (task, entry) => (task === "group_judge" ? judgeTimeoutMs(modelEnv.env(), entry.runner).ms : undefined),
-      ), usageLedger)
+      ), modelEnv.values), usageLedger)
     : undefined;
   // The group judge: asked, last of all, whether an unaddressed group message
   // is meant for the assistant. Its model is the `group_judge` task

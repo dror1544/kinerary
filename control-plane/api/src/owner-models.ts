@@ -151,6 +151,8 @@ const editable = (spec: FunctionSpec): spec is FunctionSpec & { allowedRunners: 
 /** The usage ledger's own rule for a model id (migration model_usage_ledger): anything else could not be recorded. */
 const MODEL_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,99}$/;
 
+const HERMES_PROFILE_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
 export type ChainProblem = "unknown_task" | "not_editable" | "empty" | "too_long" | "unknown_runner" | "bad_model" | "forbidden_model" | "duplicate_entry";
 
 export function validateChain(task: string, chain: unknown): { ok: true; task: SwitchableTask; binding: TaskBinding } | { ok: false; reason: ChainProblem } {
@@ -165,7 +167,10 @@ export function validateChain(task: string, chain: unknown): { ok: true; task: S
     const entry = (item && typeof item === "object" ? item : {}) as { runner?: unknown; model?: unknown };
     if (typeof entry.runner !== "string" || !spec.allowedRunners.includes(entry.runner)) return { ok: false, reason: "unknown_runner" };
     if (typeof entry.model !== "string" || !MODEL_SHAPE.test(entry.model)) return { ok: false, reason: "bad_model" };
-    if (FORBIDDEN_MODELS.has(entry.model)) return { ok: false, reason: "forbidden_model" };
+    // For the Hermes runner the "model" is a profile name handed to `hermes -p`: a plain name, never a path.
+    if (entry.runner === "hermes" && !HERMES_PROFILE_SHAPE.test(entry.model)) return { ok: false, reason: "bad_model" };
+    // Stricter than the runner's own exact-match list: any spelling or variant of a router that picks the model itself.
+    if (FORBIDDEN_MODELS.has(entry.model.toLowerCase()) || /^openrouter\/auto/i.test(entry.model)) return { ok: false, reason: "forbidden_model" };
     const key = `${entry.runner}|${entry.model}`;
     if (seen.has(key)) return { ok: false, reason: "duplicate_entry" };
     seen.add(key);
@@ -246,8 +251,11 @@ async function functionBodies(db: pg.Pool, deps: OwnerModelsDeps, only?: string)
     const canEdit = editable(spec);
     const row = canEdit ? savedByTask.get(spec.task) : undefined;
     const reported = canEdit ? relay?.report.tasks[spec.task] ?? null : null;
+    // The report is the relay's own row, but it is read as data: a runner that is not one of ours or a model that is not
+    // shaped like one is not shown at all.
     const reportedChain: ChainEntry[] | null = reported && typeof reported.runner === "string" && typeof reported.model === "string"
-      ? [{ runner: reported.runner as RunnerKind, model: reported.model }, ...fallbacksFromJson(reported.fallbacks)]
+      && ALL_RUNNERS.includes(reported.runner) && MODEL_SHAPE.test(reported.model)
+      ? [{ runner: reported.runner as RunnerKind, model: reported.model }, ...fallbacksFromJson(reported.fallbacks).filter((entry) => MODEL_SHAPE.test(entry.model))]
       : null;
     let chain: ChainEntry[] | null = null;
     let source: "saved" | "environment" | "none" | "unknown" = "unknown";
@@ -282,6 +290,8 @@ async function functionBodies(db: pg.Pool, deps: OwnerModelsDeps, only?: string)
 // ── Routes ─────────────────────────────────────────────────────────────────────
 
 const TEST_INTERVAL_MS = 10_000;
+/** Each save is one call to the provider with a real key: at most this many per provider per minute. */
+const SAVES_PER_MINUTE = 6;
 
 export function registerOwnerModelRoutes(ctx: OwnerModelsContext): void {
   const { scope, db, deps, guard, audit, now } = ctx;
@@ -289,6 +299,13 @@ export function registerOwnerModelRoutes(ctx: OwnerModelsContext): void {
   const bodyOf = (request: FastifyRequest): Record<string, unknown> =>
     (request.body && typeof request.body === "object" && !Array.isArray(request.body) ? request.body : {}) as Record<string, unknown>;
   const lastTest = new Map<string, number>();
+  const saves = new Map<string, number[]>();
+  const saveAdmitted = (provider: string): boolean => {
+    const recent = (saves.get(provider) ?? []).filter((at) => now() - at < 60_000);
+    if (recent.length >= SAVES_PER_MINUTE) { saves.set(provider, recent); return false; }
+    saves.set(provider, [...recent, now()]);
+    return true;
+  };
 
   const oneProvider = async (id: ModelProviderId) => {
     const [stored, relay] = await Promise.all([deps.credentials ? deps.credentials.list() : Promise.resolve([]), readRuntimeReport(db, "relay")]);
@@ -319,6 +336,7 @@ export function registerOwnerModelRoutes(ctx: OwnerModelsContext): void {
     if (!deps.credentials) return reply.code(503).send({ error: "CREDENTIAL_KEY_MISSING" });
     const value = body.value as string;
     const provider = spec.id as WritableProviderId;
+    if (!saveAdmitted(provider)) return reply.code(429).send({ error: "TOO_SOON" });
     let outcome: VerifyOutcome | "skipped" = "skipped";
     if (body.skipVerify !== true) {
       outcome = await verifyCredential(provider, value, deps.fetch);

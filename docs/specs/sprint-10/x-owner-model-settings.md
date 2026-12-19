@@ -97,7 +97,14 @@ route tree. Organizer pages do not change.
 How the build answers three things the criteria leave open: a saved chain with an entry the relay cannot build (no
 credential for its runner) is not put in force at all, the task stays on the environment's binding, and the page says so
 once the relay has had two polls to pick it up; the saved-credential check reads only the provider's status code, never a
-body; a test of a saved key is limited to one per provider per ten seconds.
+body; a test of a saved key is limited to one per provider per ten seconds, and saving to six per provider per minute.
+
+From the boundary review (2026-12-19), now part of the contract: a credential the owner removes is not sent again, even
+when nothing is left to build a binding from (the task then answers "not configured" until a credential is saved or set);
+the Codex isolation check covers a Codex entry anywhere in a chain, not only first; a Hermes entry names a profile by a
+plain name, never a path; any variant of a router that picks the model itself is refused; a saved value is removed from
+a failed call's error text before it can be logged; what the relay reports is shown only where it is shaped like a
+runner and a model.
 
 ## Contracts
 

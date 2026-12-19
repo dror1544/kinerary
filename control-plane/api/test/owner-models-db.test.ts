@@ -287,6 +287,19 @@ describe("owner model settings", { skip: skip ? "no CONTROL_PLANE_TEST_DATABASE_
       assert.ok(good);
     });
 
+    test("saving is limited per provider: each save is a call to the provider with a real key (boundary review F6)", async () => {
+      const app = appWith();
+      const s = await freshOwner(app, "dror");
+      for (let i = 0; i < 6; i += 1) assert.equal((await send(app, "PUT", CRED("anthropic"), asSession(s), { value: `${MARKER}-${i}` })).statusCode, 200);
+      const seventh = await send(app, "PUT", CRED("anthropic"), asSession(s), { value: `${MARKER}-7` });
+      assert.equal(seventh.statusCode, 429);
+      assert.deepEqual(seventh.json(), { error: "TOO_SOON" });
+      assert.equal(providerCalls.length, 6);
+      assert.equal((await send(app, "PUT", CRED("openrouter"), asSession(s), { value: MARKER })).statusCode, 200, "another provider has its own budget");
+      clock += 61_000;
+      assert.equal((await send(app, "PUT", CRED("anthropic"), asSession(s), { value: MARKER })).statusCode, 200);
+    });
+
     test("testing a saved key asks the provider once per ten seconds and reports a closed word", async () => {
       const app = appWith();
       const s = await freshOwner(app, "dror");
@@ -466,6 +479,13 @@ describe("owner model settings", { skip: skip ? "no CONTROL_PLANE_TEST_DATABASE_
       assert.doesNotMatch(String(await read()), /not running this chain/, "inside the pick-up window the page does not cry wolf");
       await pool.query("UPDATE control_plane.model_runtime_reports SET reported_at = now() + interval '5 minutes'");
       assert.match(String(await read()), /not running this chain/);
+      // A report row is data: a runner that is not one of ours, or a model that is not shaped like one, is not shown (boundary review F9).
+      const hostile = JSON.stringify({ providers: { anthropic: { available: "<b>", source: "<b>pwn</b>" } }, tasks: { extract_intake: { runner: "<img src=x onerror=alert(2)>", model: "m", fallbacks: [], source: "environment" }, read_image: { runner: "claude", model: "<script>", fallbacks: [], source: "environment" } } });
+      await pool.query("UPDATE control_plane.model_runtime_reports SET report = $1::jsonb", [hostile]);
+      const shown = await send(app, "GET", "/v1/owner/models/functions", asSession(s));
+      assert.ok(!shown.body.includes("<img") && !shown.body.includes("<script>"), shown.body.slice(0, 200));
+      const providersShown = await send(app, "GET", "/v1/owner/models/providers", asSession(s));
+      assert.ok(!providersShown.body.includes("<b>"));
       const running = JSON.stringify({ providers: {}, tasks: { interpret: { runner: "openrouter", model: "vendor/a", fallbacks: [], source: "saved" } } });
       await pool.query("UPDATE control_plane.model_runtime_reports SET report = $1::jsonb", [running]);
       assert.doesNotMatch(String(await read()), /not running this chain/);
