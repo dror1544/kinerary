@@ -91,6 +91,8 @@ describe("owner dashboard F1: usage coverage", { skip: skip ? "no CONTROL_PLANE_
       await applyMigrations(client, migrationsDir);
     } finally { client.release(); }
     await pool.query("INSERT INTO control_plane.trips(id,slug,lifecycle_state,title) VALUES ($1,$2,'active','t'), ($3,$4,'active','t'), ($5,$6,'active','t')", [T1, SLUG1, T2, SLUG2, T3, `cov-three-${suffix}`]);
+    // The trips NAME their profiles, as live ones do: without this the sweep of /v1/owner/trips below would prove nothing.
+    for (const [trip, name] of [[T1, P_REFUSED], [T2, P_ABSENT], [T3, P_OK]]) await pool.query("UPDATE control_plane.trips SET hermes_profile = $2 WHERE id = $1", [trip, name]);
     const created = await createOwnerAccount(pool, `cov${suffix}`, "correct horse battery staple");
     assert.equal(created.ok, true);
     const owner = await pool.query<{ id: string }>("SELECT id FROM control_plane.owner_accounts WHERE username = $1", [`cov${suffix}`]);
