@@ -91,9 +91,8 @@ docs-only work goes through a `docs/*` branch and a PR like everything else.
    edits and then grades its own change quietly loses that invariant. The work
    still happens on a `fix/`/`feat/`/`chore/` branch, in a worktree that is
    **not** the tree currently served to staging or production (`docker
-   inspect` says which; the nightly redeploys staging from
-   `~/kinerary-nightly` every night at 02:00, so "not live-served" moves —
-   check, never assume). The PR body carries `Path: direct` (vs `developer`)
+   inspect` says which; staging can be moved to any branch, so "not
+   live-served" moves — check, never assume). The PR body carries `Path: direct` (vs `developer`)
    and `size:S`; Normal and High tiers are unaffected and keep the developer
    hop unchanged. Full shape: `docs/agent-team-plan.md` §3.1 and §3.6.
 
@@ -156,8 +155,8 @@ before it is briefed):
 - **A regression plan, and the owner's manual test, before a merge to `main`
   are for a change set that carries a risk-class change**: a migration, an auth
   or boundary path, or relay behaviour — the same list the per-PR plan already
-  uses. For any other change set, green CI on the merge ref and the last green
-  nightly are the evidence, and the PR records "assessment: not needed (why)".
+  uses. For any other change set, green CI on the merge ref is the evidence,
+  and the PR records "assessment: not needed (why)".
   The merge to `main` itself still asks.
 - **A deploy is approved per rollout, not per step.** One approval names the
   commit, the trips and the steps, and covers exactly those. A step that fails
@@ -430,8 +429,7 @@ is cut.
    exits 0. `verifier` is still spawned exactly as for a developer's work. The
    work happens on a `fix/`/`feat/`/`chore/` branch, in a worktree that is
    **not** the tree served to staging or production (`docker inspect` says
-   which; the nightly redeploys staging from `~/kinerary-nightly` at 02:00, so
-   check, never assume). The PR body carries `Path: direct` and `size:S`. Full
+   which; staging can be moved to any branch, so check, never assume). The PR body carries `Path: direct` and `size:S`. Full
    shape: `docs/agent-team-plan.md` §3.1 and §3.6.
 
 **What the hook vouches for under items 1 and 3**
@@ -492,7 +490,7 @@ is briefed):
 - **A regression plan, and the owner's manual test, before a merge to `main`
   are for a change set that carries a risk-class change**: a migration, an auth
   or boundary path, or relay behaviour. For any other change set, green CI on
-  the merge ref and the last green nightly are the evidence, and the PR records
+  the merge ref is the evidence, and the PR records
   "assessment: not needed (why)". The merge to `main` itself still asks.
 - **A deploy is approved per rollout, not per step.** One approval names the
   commit, the trips and the steps, and covers exactly those. A step that fails
