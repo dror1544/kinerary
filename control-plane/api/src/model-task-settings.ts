@@ -22,6 +22,7 @@ import {
   FORBIDDEN_MODELS,
   codexIsolationProblem,
   isJudgeRunner,
+  quotaChainRunner,
   type RunnerResult,
   type StructuredModelRequest,
   type StructuredModelRunner,
@@ -35,10 +36,34 @@ export type SwitchableTask = (typeof SWITCHABLE_TASKS)[number];
 export const RUNNER_KINDS = ["claude", "codex", "openrouter", "hermes"] as const;
 export type RunnerKind = (typeof RUNNER_KINDS)[number];
 
-export interface TaskBinding {
+export interface ChainEntry {
   runner: RunnerKind;
   model: string;
 }
+
+/** A task's first binding and, since the owner's model settings (x-owner-model-settings.md), the entries tried after it on a quota limit. */
+export interface TaskBinding extends ChainEntry {
+  fallbacks?: readonly ChainEntry[];
+}
+
+/** The longest chain: one first entry and three fallbacks (the migration's CHECK says the same). */
+export const MAX_CHAIN = 4;
+
+/** Stored fallbacks, read defensively: a row is only ever what `setTaskOverride` wrote, but a malformed entry must drop out, not throw in the relay's poll. */
+export function fallbacksFromJson(value: unknown): ChainEntry[] {
+  if (!Array.isArray(value)) return [];
+  const out: ChainEntry[] = [];
+  for (const item of value) {
+    const entry = item as { runner?: unknown; model?: unknown } | null;
+    if (!entry || typeof entry.runner !== "string" || typeof entry.model !== "string") continue;
+    if (!(RUNNER_KINDS as readonly string[]).includes(entry.runner) || !entry.model || entry.model.length > 200) continue;
+    out.push({ runner: entry.runner as RunnerKind, model: entry.model });
+  }
+  return out.slice(0, MAX_CHAIN - 1);
+}
+
+const chainKey = (binding: TaskBinding): string =>
+  [binding, ...(binding.fallbacks ?? [])].map((entry) => `${entry.runner}|${entry.model}`).join(">");
 
 /** `runner:model`, `default`, or nothing usable. A model may itself contain colons. */
 export function parseBinding(text: string): TaskBinding | "default" | null {
@@ -55,40 +80,48 @@ export function parseBinding(text: string): TaskBinding | "default" | null {
 // ── Storage ──────────────────────────────────────────────────────────────────
 
 export async function loadTaskOverrides(db: Pick<pg.Pool, "query">): Promise<Map<string, TaskBinding>> {
-  const res = await db.query<{ task: string; runner: RunnerKind; model: string }>(
-    "SELECT task, runner, model FROM control_plane.model_task_settings",
+  const res = await db.query<{ task: string; runner: RunnerKind; model: string; fallbacks: unknown }>(
+    "SELECT task, runner, model, fallbacks FROM control_plane.model_task_settings",
   );
-  return new Map(res.rows.map((row) => [row.task, { runner: row.runner, model: row.model }]));
+  return new Map(res.rows.map((row) => {
+    const fallbacks = fallbacksFromJson(row.fallbacks);
+    return [row.task, { runner: row.runner, model: row.model, ...(fallbacks.length ? { fallbacks } : {}) }];
+  }));
 }
 
-/** Set a task's override, or clear it with `null`. Recorded in the history either way. */
+/**
+ * Set a task's override, or clear it with `null`. Recorded in the history either way. A binding with no `fallbacks` CLEARS any
+ * saved ones: the `/model` command names one model and means that model, as it always has.
+ */
 export async function setTaskOverride(
   db: pg.Pool,
   input: { task: SwitchableTask; binding: TaskBinding | null; changedBy: string },
 ): Promise<void> {
+  const fallbacksJson = JSON.stringify((input.binding?.fallbacks ?? []).map((entry) => ({ runner: entry.runner, model: entry.model })));
   const client = await db.connect();
   try {
     await client.query("BEGIN");
     if (input.binding) {
       await client.query(
-        `INSERT INTO control_plane.model_task_settings (task, runner, model, changed_by)
-         VALUES ($1, $2, $3, $4)
+        `INSERT INTO control_plane.model_task_settings (task, runner, model, fallbacks, changed_by)
+         VALUES ($1, $2, $3, $4::jsonb, $5)
          ON CONFLICT (task) DO UPDATE
-           SET runner = EXCLUDED.runner, model = EXCLUDED.model,
+           SET runner = EXCLUDED.runner, model = EXCLUDED.model, fallbacks = EXCLUDED.fallbacks,
                changed_by = EXCLUDED.changed_by, changed_at = now()`,
-        [input.task, input.binding.runner, input.binding.model, input.changedBy],
+        [input.task, input.binding.runner, input.binding.model, fallbacksJson, input.changedBy],
       );
     } else {
       await client.query("DELETE FROM control_plane.model_task_settings WHERE task = $1", [input.task]);
     }
     await client.query(
-      `INSERT INTO control_plane.model_task_setting_history (id, task, runner, model, changed_by)
-       VALUES ($1, $2, $3, $4, $5)`,
+      `INSERT INTO control_plane.model_task_setting_history (id, task, runner, model, fallbacks, changed_by)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6)`,
       [
         `mts_${randomBytes(16).toString("hex")}`,
         input.task,
         input.binding?.runner ?? null,
         input.binding?.model ?? null,
+        fallbacksJson,
         input.changedBy,
       ],
     );
@@ -108,6 +141,12 @@ export type BindingSource = "override" | "environment" | "none";
 export interface SwitchableRunner extends StructuredModelRunner {
   /** Replace the overrides in force. Affects calls that START after this. */
   apply(overrides: ReadonlyMap<string, TaskBinding>): void;
+  /**
+   * Replace the environment's runner and forget every runner built from a binding, so the next call is built again. For the one
+   * thing that changes what a binding BUILDS into without changing the binding: the credentials it is built under (a provider
+   * key the owner saved or removed in the dashboard). Calls in flight finish on the runner they started with.
+   */
+  rebase(base: StructuredModelRunner): void;
   /** Whether a binding can actually serve a call — checked before it is saved. */
   canServe(task: string, binding: TaskBinding): boolean;
   /** The binding a task would be served by right now, and where it comes from. */
@@ -125,14 +164,38 @@ export function isSwitchableRunner(runner: StructuredModelRunner | undefined): r
  * what later calls get and never touches one in flight.
  */
 export function switchableRunner(
-  base: StructuredModelRunner,
-  build: (task: string, binding: TaskBinding) => StructuredModelRunner | undefined,
+  initialBase: StructuredModelRunner,
+  build: (task: string, binding: ChainEntry) => StructuredModelRunner | undefined,
+  /**
+   * A chain entry's own time budget, for a task whose entries must not share one (the group judge: an HTTP entry's 3 s is no
+   * budget for a CLI entry behind it). Undefined, or returning undefined: every entry gets the request as it came.
+   */
+  legTimeoutMs?: (task: string, entry: ChainEntry) => number | undefined,
 ): SwitchableRunner {
+  let base = initialBase;
   let overrides: ReadonlyMap<string, TaskBinding> = new Map();
   const built = new Map<string, StructuredModelRunner | undefined>();
+  /**
+   * A binding with fallbacks is `quotaChainRunner` over its entries. EVERY entry must build: a chain with an entry that cannot
+   * serve (no key, an unknown runner) is no binding at all, so the task stays on the environment's and `effective` says so,
+   * instead of a chain that is quietly one entry shorter than the one the owner saved.
+   */
   const runnerFor = (task: string, binding: TaskBinding) => {
-    const key = `${task}|${binding.runner}|${binding.model}`;
-    if (!built.has(key)) built.set(key, build(task, binding));
+    const key = `${task}|${chainKey(binding)}`;
+    if (!built.has(key)) {
+      const entries: ChainEntry[] = [{ runner: binding.runner, model: binding.model }, ...(binding.fallbacks ?? [])];
+      const runners = entries.map((entry) => build(task, entry));
+      let chosen: StructuredModelRunner | undefined;
+      if (runners.every((runner) => runner !== undefined)) {
+        chosen = entries.length === 1
+          ? runners[0]
+          : quotaChainRunner(entries.map((entry, i) => {
+            const timeoutMs = legTimeoutMs?.(task, entry);
+            return { runner: runners[i]!, ...(timeoutMs !== undefined ? { timeoutMs } : {}) };
+          }), task);
+      }
+      built.set(key, chosen);
+    }
     return built.get(key);
   };
   const override = (task: string) => {
@@ -144,6 +207,10 @@ export function switchableRunner(
     apply(next) {
       overrides = new Map(next);
     },
+    rebase(next) {
+      base = next;
+      built.clear();
+    },
     canServe(task, binding) {
       return !FORBIDDEN_MODELS.has(binding.model) && runnerFor(task, binding) !== undefined;
     },
@@ -151,9 +218,15 @@ export function switchableRunner(
       const binding = overrides.get(task);
       if (binding && override(task)) return { binding, source: "override" };
       const pinned = base.describe?.(task);
-      return pinned
-        ? { binding: { runner: pinned.provider as RunnerKind, model: pinned.model }, source: "environment" }
-        : { binding: null, source: "none" };
+      if (!pinned) return { binding: null, source: "none" };
+      const fallback = base.describeFallback ? base.describeFallback(task) : null;
+      return {
+        binding: {
+          runner: pinned.provider as RunnerKind, model: pinned.model,
+          ...(fallback ? { fallbacks: [{ runner: fallback.provider as RunnerKind, model: fallback.model }] } : {}),
+        },
+        source: "environment",
+      };
     },
     describe(task) {
       const chosen = override(task);
@@ -162,8 +235,10 @@ export function switchableRunner(
     },
     // An override replaces the whole binding, fallback included: an operator who
     // pinned a model with `/model` asked for that model, not for a hop behind it.
+    // An override that carries its OWN fallbacks (the owner's chain) answers with the first of them.
     describeFallback(task) {
-      if (override(task)) return null;
+      const chosen = override(task);
+      if (chosen) return chosen.describeFallback ? chosen.describeFallback(task) : null;
       return base.describeFallback ? base.describeFallback(task) : null;
     },
     run<T>(req: StructuredModelRequest<T>): Promise<RunnerResult<T>> {
@@ -224,7 +299,9 @@ export async function verifyCodexOverrides(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
   if (env.KINERARY_CODEX_ISOLATION_UNVERIFIED === "1") return;
-  if (![...overrides.values()].some((binding) => binding.runner === "codex")) return;
+  // Any entry, not only the first: a codex FALLBACK is built and called like any other codex binding (the owner's recommended
+  // chain has one second), so it needs the same check before it can serve.
+  if (![...overrides.values()].some((binding) => [binding, ...(binding.fallbacks ?? [])].some((entry) => entry.runner === "codex"))) return;
   const bin = env.CODEX_BIN || "codex";
   if (passedCodexProbes.has(bin)) return;
   const problem = await probe(bin, CODEX_PROBE_TIMEOUT_MS);
@@ -247,15 +324,24 @@ export function startTaskOverrideRefresh(
   log: (line: string) => void,
   intervalMs = 30_000,
   codexProbe: CodexProbe = codexIsolationProblem,
+  /**
+   * The owner's model settings ride the same tick (relay/model-settings-sync.ts): `before` runs ahead of the read (the saved
+   * provider credentials, which decide what a binding builds into), `after` once the overrides are in force (the relay's report
+   * of itself). Each is best effort and on its own: a failure is logged by the hook and never stops the overrides being applied.
+   */
+  hooks: { before?: () => Promise<void>; after?: () => Promise<void> } = {},
 ): () => void {
   let refreshing = false;
+  const quiet = (step?: () => Promise<void>): Promise<void> => (step ? step().catch(() => {}) : Promise.resolve());
   const refresh = () => {
     if (refreshing) return;
     refreshing = true;
-    loadTaskOverrides(db)
+    quiet(hooks.before)
+      .then(() => loadTaskOverrides(db))
       .then(async (overrides) => {
         await verifyCodexOverrides(overrides, log, codexProbe);
         runner.apply(overrides);
+        await quiet(hooks.after);
       })
       .catch((error) => {
         // A failed read keeps the overrides already in force rather than

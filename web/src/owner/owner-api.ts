@@ -7,11 +7,14 @@
 export class OwnerApiError extends Error {
   status: number;
   code: string;
-  constructor(code: string, status: number) {
+  /** A short word the server adds to some refusals (`INVALID_REQUEST`), for the page to say in plain language; null when it sent none. */
+  reason: string | null;
+  constructor(code: string, status: number, reason: string | null = null) {
     super(code);
     this.name = "OwnerApiError";
     this.code = code;
     this.status = status;
+    this.reason = reason;
   }
 }
 
@@ -26,7 +29,7 @@ export async function call<T>(method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE
   if (method !== "GET") headers["X-CSRF-Token"] = csrfToken();
   const response = await fetch(path, { method, headers, credentials: "same-origin", ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
   const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!response.ok) throw new OwnerApiError(typeof payload.error === "string" ? payload.error : "REQUEST_FAILED", response.status);
+  if (!response.ok) throw new OwnerApiError(typeof payload.error === "string" ? payload.error : "REQUEST_FAILED", response.status, typeof payload.reason === "string" ? payload.reason : null);
   return payload as T;
 }
 
