@@ -501,22 +501,29 @@ describe("AC-9: the operator is told once an hour, without anything the organize
   });
 });
 
-describe("AC-10: the otherPending branch is not changed", { skip: SKIP ? "no CONTROL_PLANE_TEST_DATABASE_URL" : false }, () => {
-  test("a failed review of a custom (Other) answer still says otherNeedsReview, as before", async () => {
+// AC-10 kept this branch out of the reader-fault path. Slice 1 (x-interview-solo-and-backpacking.md, AC-5) then changed it on
+// purpose: after Other, a reader that fails no longer blocks the person, their words are recorded as typed. What still holds
+// from AC-10: this branch never says the reader is down and never queues an operator notice.
+describe("AC-10: the otherPending branch is not the reader-fault path", { skip: SKIP ? "no CONTROL_PLANE_TEST_DATABASE_URL" : false }, () => {
+  test("a failed review of a custom (Other) answer records the words as typed, and is not reported as a reader fault", async () => {
     await withTwoInterviews(async ({ pool, a }) => {
-      await openAt(pool, a, "bot_gender");
+      await openAt(pool, a, "trip_type");
       await pool.query(
-        "UPDATE control_plane.intake_sessions SET ui_state = ui_state || '{\"other_pending\":\"bot_gender\"}'::jsonb WHERE telegram_chat_id = $1",
+        "UPDATE control_plane.intake_sessions SET ui_state = ui_state || '{\"other_pending\":\"trip_type\"}'::jsonb WHERE telegram_chat_id = $1",
         [a.chatId],
       );
       const telegram = new Recorder();
       const lines: string[] = [];
       await applyDecision(
-        { kind: "interview_text", chatId: a.chatId, sessionId: a.sessionId, text: "something custom" } as never,
+        { kind: "interview_text", chatId: a.chatId, sessionId: a.sessionId, text: "a round-the-world trip" } as never,
         { db: pool, telegram, connector: { pushInbound: () => true }, modelRunner: failing("RATE_LIMITED"), log: (l: string) => lines.push(l) } as never,
       );
-      assert.equal(telegram.to(a.chatId).at(-1)?.text, uiString("otherNeedsReview", "en"));
-      assert.ok(!lines.some((l) => l.includes("reader_unavailable_told")), "slice 1 owns this branch: nothing here changed");
+      const recorded = (await answersForChat(pool, a.chatId))?.answers.trip_type as { kind?: string; other_text?: string } | undefined;
+      assert.equal(recorded?.kind, "choice_other");
+      assert.equal(recorded?.other_text, "a round-the-world trip");
+      assert.ok(!telegram.to(a.chatId).some((m) => m.text === uiString("otherNeedsReview", "en")), "otherNeedsReview is no longer sent");
+      assert.ok(!telegram.to(a.chatId).some((m) => m.text === uiString("readerDown", "en")), "not told the reader is down");
+      assert.ok(!lines.some((l) => l.includes("reader_unavailable_told") || l.includes("reader_fault_notice")), "not a reader fault");
     });
   });
 });

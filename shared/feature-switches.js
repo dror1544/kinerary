@@ -229,6 +229,17 @@ const FEATURE_SWITCHES = Object.freeze([
     surfaces: Object.freeze(['site']),
     memberVisible: true,
   }),
+  // The backpacking style of the interview (docs/specs/sprint-10/x-interview-solo-and-backpacking.md). With it on, the interview asks
+  // a travel-style question (Planned or Backpacking) right after the trip type, an optional daily budget for a Backpacking trip, and
+  // the build hands the companion a block of backpacking rules. It enables code paths only: no allow-list, visibility rule or auth
+  // middleware changes. OFF by default; a trip that never had it set interviews and builds exactly as before. Not member-visible:
+  // the name of an unreleased feature is itself withheld.
+  Object.freeze({
+    name: 'backpacker_trips',
+    summary: 'The interview asks a travel style (Planned or Backpacking) and an optional daily budget, and the companion gets the backpacking rules',
+    surfaces: Object.freeze(['relay', 'control_plane']),
+    memberVisible: false,
+  }),
 ]);
 
 // Fail loud at load: a malformed registry is a code bug, not a runtime state.

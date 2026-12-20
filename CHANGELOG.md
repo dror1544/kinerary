@@ -9,6 +9,21 @@
 
 ---
 
+## Sprint 10 — Interview: Solo and Friends, a lenient "Other", one-person trips (opened 2026-12-19)
+
+**OPEN.** Spec: `docs/specs/sprint-10/x-interview-solo-and-backpacking.md`. Nothing in this section is deployed. (This file has no Sprint 9 section; where it belongs is the sprint-scribe's to place.)
+
+### New
+
+- **An organizer can say the trip is Friends or Solo with a button, and a trip for one person is asked like one.** The trip-type question now offers Family, Group of families, Couple, Friends and Solo, plus Other; "friends", "solo", "לבד", "חברים" and the like typed in words are recognised. A trip with one traveller is no longer asked which family each traveller belongs to, who the organizer is (it is that person), whether a food need is for everyone, or whether to share it with everyone; its questions do not say "family" or "everyone", and its companion gets a short rule block for speaking to one person. A name alone is a complete answer for a lone traveller. On for every trip, at the next control-plane restart; the trip-site is not touched.
+- **Behind a per-trip switch `backpacker_trips` (off unless set): a travel-style question and the backpacking rules.** With the switch on, the interview asks Planned or Backpacking right after the trip type (and records it without asking when the person already said "backpacking" or "תרמילאים"); a Backpacking trip is asked an optional daily budget instead of its pace, and the companion gets a block of backpacking rules and the budget in the person's own words. With the switch off the interview, its recap and the build are exactly as before.
+
+### Fixed
+
+- **"Other" on the trip type keeps what the person wrote.** Until now the typed words were stored only if the reader returned them word for word; a paraphrase, a reader that matched an option, or a reader that was down all refused the answer with "That doesn't look like a trip type" and no way out. Now words that name one of the options are that option, any other words the reader finds a trip in are kept exactly as typed, a reader that is down never refuses them, and when the reader finds nothing it asks once ("Pick one, or describe it in a few words") and then keeps what was written.
+
+---
+
 ## Sprint 8 — Hardening (short sprint) (2026-10-30 → open)
 
 **OPEN — on integration/sprint-8, merged to main every 2–3 days.**

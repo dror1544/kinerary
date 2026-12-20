@@ -6,7 +6,11 @@ Question IDs, types and requiredness below match `INTAKE_QUESTIONS` in the contr
 
 ## trip_type — required, choice
 
-"What kind of trip is this?" Offer the three known options (family / group of families / couple) plus "something else" for the free-text follow-up. Don't force a fit — genuinely mixed groups (e.g. a couple traveling with one set of grandparents) are fine as "other," described briefly.
+"What kind of trip is this?" Offer the five known options (family / group of families / couple / friends / solo) plus "something else" for the free-text follow-up. Don't force a fit — genuinely mixed groups (e.g. a couple traveling with one set of grandparents) are fine as "other," described briefly. After "Other", what the person typed is kept as they wrote it; the router, not you, decides whether it names one of the five.
+
+## trip_style — optional, choice (only when the trip has the `backpacker_trips` switch on)
+
+Planned / backpacking. The router asks it right after the trip type, so it never reaches you as a question to put. It exists in your question list only when the switch is on for this trip; with it off the question does not exist and you never propose it. When the organizer says the trip is a backpacking trip anywhere in a message ("backpacking", "תרמילאים", "תרמילאות", "טיול תרמילאים", "מוצ'ילרים"), record `backpacking` and it is not asked. Never infer it from the budget, the length or the destination.
 
 ## destination — required, text
 
@@ -37,7 +41,7 @@ Submit as:
   { "name": "Noa", "age": 19, "family": "Sagi" }
 ]
 ```
-`age` is optional per traveler if genuinely unknown — omit the field rather than guessing. `family` should be a short household/family label shared by everyone in that group (e.g. two spellings of the same family name should match exactly, since it's used to group people on the site).
+`age` is optional per traveler if genuinely unknown — omit the field rather than guessing. **One person with only a name is a complete answer**: a solo trip needs no age and no family, so never hold the answer back for them. With exactly one traveller the interview does not ask who the organizer is (it is that person), nor whose a food need is, nor whether to share it with everyone. `family` should be a short household/family label shared by everyone in that group (e.g. two spellings of the same family name should match exactly, since it's used to group people on the site).
 
 **If the names aren't written in Latin script, transliterate them yourself** and submit your spelling as `name_en` (and `family_en` for the household label). Do **not** ask the organizer to write the names out again in English — they just typed the whole list once, and asking for it a second time in another script is the same work twice. Transliterate, submit, and show what you chose in the same message that confirms what you recorded, so a correction costs one word:
 
@@ -137,9 +141,13 @@ Omit keys that don't apply — don't submit empty strings. If the organizer has 
 
 Everything below reaches you via `optionalRemaining`. It is genuinely optional — but it's also where the interview stops being a form and starts being useful, so offer it rather than quietly skipping it.
 
+## daily_budget — optional, text (only for a Backpacking trip with the `backpacker_trips` switch on)
+
+"About how much per day, and in which currency?" Keep the person's own words ("about 40 dollars, hostels included"), up to 120 characters; never convert or translate them. The assistant quotes them back as the trip's daily budget.
+
 ## trip_pace — optional, choice
 
-Easygoing / balanced / intense. One tap, no follow-up. It becomes a standing instruction for the trip assistant, so it changes how the bot answers "what should we do today" — worth the single question.
+Easygoing / balanced / intense. One tap, no follow-up. Not asked for a Backpacking trip (the style says it is loose on purpose). It becomes a standing instruction for the trip assistant, so it changes how the bot answers "what should we do today" — worth the single question.
 
 ## dietary — optional, multi-select
 
@@ -157,7 +165,7 @@ Submit via `optionIds`:
 
 ## dietary_scope — optional, structured (object)
 
-**Only ask this for what was actually ticked above, and only if something was.** For each ticked restriction: everyone, or specific people? That's one short follow-up message covering all of them at once, not one per restriction.
+**Only ask this for what was actually ticked above, and only if something was — and never on a one-person trip: with exactly one traveller every ticked need is theirs, and neither this nor the sharing question applies.** For each ticked restriction: everyone, or specific people? That's one short follow-up message covering all of them at once, not one per restriction.
 
 ```json
 { "kosher": "everyone", "gluten_free": ["Noa"] }
@@ -168,7 +176,7 @@ Nut allergy is stored as a medical-grade allergy, not a food preference, and is 
 
 ## organizer_identity — optional, text
 
-"Which of the travelers are you?" Ask it once the roster exists, and offer the names as `clarify` buttons built from what they just told you — it should be one tap, not a typed answer.
+"Which of the travelers are you?" With exactly one traveller on the roster it is not asked: the interview records that person. With two or more, ask it once the roster exists, and offer the names as `clarify` buttons built from what they just told you — it should be one tap, not a typed answer.
 
 This sets up their private channel with the trip assistant. Submit the name as plain text exactly as it appears in `travelers`; if it doesn't match anyone, no organizer gets set at all, which is worth avoiding.
 

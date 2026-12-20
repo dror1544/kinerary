@@ -1449,6 +1449,26 @@ export function travelerNamesRule(language: string): string[] {
     `  "name_en" — never respell them, they are what the passport says. When the name`,
     `  was written only in another script, write its Latin transliteration yourself.`,
     `  Never leave either field out. Never invent a traveller that was not named.`,
+    `- One person with only a name is a complete answer: a lone traveller needs no age and no`,
+    `  family. Age and family are optional for every traveller — never leave someone out, or`,
+    `  hold the answer back, because one of them is missing.`,
+  ];
+}
+
+/**
+ * The travel-style question (`trip_style`, behind the switch `backpacker_trips`): said only when the question is
+ * outstanding, so with the switch off the reader is never told it exists. A message that states the style answers it
+ * wherever it is said, and the router then never asks.
+ */
+export function tripStyleSection(): string[] {
+  return [
+    `ABOUT THE TRAVEL STYLE (the "trip_style" question):`,
+    `- A message that says the trip is a backpacking trip answers it, whatever else the message is about, in any`,
+    `  wording: "backpacking", "backpacker", "backpackers", "תרמילאים", "תרמילאות", "טיול תרמילאים",`,
+    `  "מוצ'ילרים". Answer kind "choice" with optionId "backpacking".`,
+    `- Answer "planned" only when they plainly call the trip planned or organised (dates and bookings set).`,
+    `- Never infer the style from the budget, the length or the destination. When it is not said, propose nothing for it.`,
+    ``,
   ];
 }
 
@@ -1921,6 +1941,13 @@ export function buildInterpretPrompt(args: BuildInterpretPromptArgs): string {
       ? [
           `  Two couples travelling together ("שני זוגות", "two couples") is the option`,
           `  labelled Couple — answer kind "choice", not "choice_other".`,
+          ...(asked.some((q) => q.id === "trip_type" && q.options?.some((o) => o.id === "friends" || o.id === "solo"))
+            ? [
+                `  A trip with friends ("חברים", "friends") is the option labelled Friends, and a trip`,
+                `  on their own ("לבד", "solo", "by myself") is the option labelled Solo — answer kind`,
+                `  "choice" for both, not "choice_other".`,
+              ]
+            : []),
         ]
       : []),
     `  Use kind "choice_other" ONLY when no listed option fits what they meant`,
@@ -1933,6 +1960,7 @@ export function buildInterpretPrompt(args: BuildInterpretPromptArgs): string {
     ``,
     ...(asked.some((q) => q.id === "phases") ? stopsSection() : []),
     ...(asked.some((q) => q.id === "travelers") ? travelersSection(args.language) : []),
+    ...(asked.some((q) => q.id === "trip_style") ? tripStyleSection() : []),
     ...(asked.some((q) => q.id === "travel_anchors") && !asked.some((q) => q.id === "phases") ? bookingsSection() : []),
     widened ? `Questions (answered already or not):` : `Questions still outstanding:`,
     ...asked.map(describeQuestion),

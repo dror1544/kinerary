@@ -214,6 +214,26 @@ describe('the features node (shared/config-visibility.js)', () => {
     assert.equal(log.length, 1);
   });
 
+  // Interview: Solo and Friends, backpacking style (docs/specs/sprint-10/x-interview-solo-and-backpacking.md): the name is registered, off by
+  // default, withheld from members and never served in /api/config. It enables a code path in the interview and the build; it changes no
+  // visibility rule.
+  test('backpacker_trips is registered, NOT member-visible, off by default, and never served in /api/config', () => {
+    const entry = FEATURE_SWITCHES.find((s) => s.name === 'backpacker_trips');
+    assert.ok(entry, 'backpacker_trips must be in shared/feature-switches.js');
+    assert.equal(entry.memberVisible, false);
+    assert.deepEqual([...entry.surfaces].sort(), ['control_plane', 'relay']);
+    assert.ok(entry.summary.length > 10 && !entry.summary.includes('\n'));
+    for (const value of [true, false, 'true', 1]) {
+      assert.ok(!('features' in publicConfig(withFeatures({ backpacker_trips: value }))), `backpacker_trips ${JSON.stringify(value)}`);
+    }
+    assert.equal(makeFeatureOn(undefined, { warn() {} })('backpacker_trips'), false);
+    assert.equal(makeFeatureOn({}, { warn() {} })('backpacker_trips'), false);
+    for (const bad of [false, 'true', 1, null, 'yes', {}, []]) {
+      assert.equal(makeFeatureOn({ backpacker_trips: bad }, { warn() {} })('backpacker_trips'), false, JSON.stringify(bad));
+    }
+    assert.equal(makeFeatureOn({ backpacker_trips: true }, { warn() {} })('backpacker_trips'), true);
+  });
+
   test('absent, empty and all-off blocks serve no features key at all', () => {
     for (const features of [undefined, {}]) {
       const served = publicConfig(withFeatures(features));
