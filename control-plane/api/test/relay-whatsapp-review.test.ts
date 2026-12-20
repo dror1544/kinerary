@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import type pg from "pg";
 import { issueChatBindingCode } from "../src/chat-binding-codes.js";
-import { addressedMark, conversationMark, whatsappMark } from "../src/relay/stay-silent.js";
+import { addressedMark, conversationMark, senderNotLinkedLine, whatsappMark } from "../src/relay/stay-silent.js";
 import { whatsappChatTitle, whatsappFilename, whatsappSenderName } from "../src/relay/whatsapp/text.js";
 import { FAKE_OWN } from "../tools/fake-whatsapp.js";
 import { minimalPdf } from "./support/minimal-pdf.js";
@@ -262,7 +262,7 @@ describe("#655 review findings, end to end on the stand-in", { skip: SKIP }, () 
       const texts = gateway.inbound().map((f) => (f.event as { text: string }).text);
       console.log(`EVIDENCE G frame texts=${JSON.stringify(texts)}`);
       assert.equal(texts[0], `${whatsappMark()}\n\nwhere is the hotel?`);
-      assert.equal(texts[1], `${conversationMark()}\n\n${whatsappMark()}\n\nwhat time is check in tomorrow`, "the conversation mark keeps its place at the front");
+      assert.equal(texts[1], `${conversationMark()}\n\n${whatsappMark()}\n\n${senderNotLinkedLine()}\nwhat time is check in tomorrow`, "the conversation mark keeps its place at the front");
       assert.ok(texts[2]!.endsWith(`${addressedMark(undefined, "whatsapp")}\n\nLiv, and check out?`), "the addressed mark already says WhatsApp");
       for (const t of texts) assert.equal(t.split("WhatsApp").length - 1, 1, "said once per turn");
     } finally { await done(); }

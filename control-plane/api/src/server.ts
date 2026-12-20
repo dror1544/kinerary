@@ -30,6 +30,8 @@ import { destinationInfoSearchConfigured, refreshStaleDestinationInfo } from "./
 import { venueLinkSearchConfigured } from "./itinerary-extract.js";
 import { resolvePendingVenueLinks } from "./venue-links.js";
 import { modelRunnerFromEnv } from "./model-runner.js";
+import { modelCredentialStoreFromEnv } from "./model-credentials.js";
+import type { OwnerModelsDeps } from "./owner-models.js";
 import { databaseUsageLedger, setProcessUsageLedger, usageLedgerFromEnv, withUsageLedger } from "./usage-ledger.js";
 import { runPendingPlanReviews } from "./plan-review-store.js";
 import { structuredLog } from "./redaction.js";
@@ -304,7 +306,16 @@ const flightService: FlightServiceSetup = {
   order: flightSettings.order,
   providers: flightSettings.summary,
 };
-const owner = ownerSettings ? { db: pool, origin: ownerSettings.origin, host: ownerSettings.host, secureCookies: ownerSettings.secureCookies, sessionTtlSeconds: ownerSettings.sessionTtlSeconds, ...(announcements ? { announcements } : {}), ...(ownerLive ? { live: ownerLive } : {}), flightService } : undefined;
+// Model settings (docs/specs/sprint-10/x-owner-model-settings.md): the sealed credential store, when MODEL_CREDENTIAL_KEY_REF names a
+// key, and what this process's own environment binds plan review to. Without the key the page still lists everything; saving answers 503.
+let ownerModels: OwnerModelsDeps | undefined;
+if (ownerSettings) {
+  const credentials = await modelCredentialStoreFromEnv(pool, process.env, (line) => process.stderr.write(`${line}\n`));
+  let planReview: { provider: string; model: string } | null = null;
+  try { planReview = modelRunnerFromEnv()?.describe?.("plan_review") ?? null; } catch { /* an invalid model variable is reported where the runner is built */ }
+  ownerModels = { ...(credentials ? { credentials } : {}), planReview };
+}
+const owner = ownerSettings ? { db: pool, origin: ownerSettings.origin, host: ownerSettings.host, secureCookies: ownerSettings.secureCookies, sessionTtlSeconds: ownerSettings.sessionTtlSeconds, ...(announcements ? { announcements } : {}), ...(ownerLive ? { live: ownerLive } : {}), ...(ownerModels ? { models: ownerModels } : {}), flightService } : undefined;
 
 // The interviewer agent's chat-addressed interview routes, which the MCP
 // sidecar forwards `get_interview_for_chat` / `submit_answer_for_chat` to.

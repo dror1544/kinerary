@@ -5,7 +5,7 @@ answers dict from intake_versions.data and gets back a dict ready to be
 serialized as trip.config.json for the Kinerary trip site.
 
 Intake question IDs (INTAKE_SCHEMA_VERSION = 2):
-  trip_type      choice: family / group_of_families / couple / other
+  trip_type      choice: family / group_of_families / couple / friends / solo / other
   destination    text: free-form location
   group_size     choice: 2 / 3_to_5 / 6_to_10 / more_than_10 / other — LEGACY.
                  Read only when no `travelers` roster is present; the headcount
@@ -58,8 +58,16 @@ release serve both schema versions (see migration 0018).
                  or unattributable becomes a standing instruction instead
   dietary_visibility choice: group/organizer — who may see those needs;
                  unanswered means group
+  trip_style     choice: planned/backpacking — read ONLY when the per-trip switch
+                 `backpacker_trips` is on (`transform_intake(features=...)`);
+                 backpacking adds the backpacking rule block and drops the pace
+                 instruction. Ignored with the switch off.
+  daily_budget   text: a Backpacking trip's daily budget in the person's own
+                 words, quoted by one standing instruction; same switch.
   organizer_identity text: matched to a participant username for
-                 agent.organizers; no match means no organizers key at all
+                 agent.organizers; no match means no organizers key at all —
+                 except that an ABSENT answer with exactly one named
+                 traveller is that traveller
   bot_name       text: assistant's display name; absent = no persona written
   bot_gender     choice: male/female/neutral (Hebrew verb conjugation)
   bot_tone       choice: warm/playful/dry
@@ -113,7 +121,15 @@ _TRIP_TYPE_LABELS: dict[str, str] = {
     "family": "Family",
     "group_of_families": "Group of Families",
     "couple": "Couple",
+    "friends": "Friends",
+    "solo": "Solo",
 }
+
+# The per-trip switch that lets the travel-style answers reach the companion (shared/feature-switches.js).
+# Passed in by the provisioner (`transform_intake(features=...)`, the block `feature_block.resolve_features` reads from
+# `control_plane.feature_enabled`); absent, or anything but the literal True, is OFF — a stored `trip_style` or
+# `daily_budget` is then ignored, exactly as if the interview had never asked.
+BACKPACKER_SWITCH = "backpacker_trips"
 
 _GROUP_SIZE_LABELS: dict[str, str] = {
     "2": "2",
@@ -949,6 +965,122 @@ _PACE_TEXT: dict[str, dict[str, str]] = {
     },
 }
 
+# One-person trip (docs/specs/sprint-10/x-interview-solo-and-backpacking.md): added whenever the roster names exactly one
+# traveller, whatever the trip type says. Each entry is one standing instruction, organizer-visible like the others. Hebrew
+# is singular and gender-neutral (infinitives and impersonal forms, no slash forms).
+_SOLO_RULES: tuple[dict[str, str], ...] = (
+    {
+        "en": 'This is a one-person trip. Speak to one person. Do not say "everyone" or "the group" and do not propose votes.',
+        "he": "זה טיול של אדם אחד. לדבר אל אדם אחד, לא לומר ״כולם״ או ״הקבוצה״ ולא להציע הצבעות.",
+    },
+    {
+        "en": "When suggesting a room, a tour or a transfer, say whether the price is per person or per room.",
+        "he": "כשמציעים חדר, סיור או הסעה, לציין אם המחיר הוא לאדם או לחדר.",
+    },
+    {
+        "en": "When asked for ideas, include places where solo travellers easily meet others.",
+        "he": "כשמבקשים רעיונות, לכלול מקומות שבהם מטיילים לבד פוגשים אחרים בקלות.",
+    },
+)
+
+# Backpacking style, behind the switch `backpacker_trips`: added when the switch is ON for the trip and `trip_style` is
+# `backpacking`. The pace instruction is not added for such a trip.
+_BACKPACKING_RULES: tuple[dict[str, str], ...] = (
+    {
+        "en": (
+            "This is a backpacking trip on a tight budget, meant to last as long as the money does. Lead with the "
+            "cheapest good option: hostels and guesthouses, public buses, markets and set lunches, free walking tours. "
+            "Give prices in local currency with a rough conversion, and say when something is a splurge and whether it "
+            "is worth it."
+        ),
+        "he": (
+            "זה טיול תרמילאים בתקציב צמוד, שנועד להימשך כל עוד הכסף מספיק. להתחיל באפשרות הזולה הטובה ביותר: "
+            "הוסטלים ובתי הארחה, אוטובוסים ציבוריים, שווקים וארוחות עסקיות, סיורי הליכה חינמיים. לתת מחירים במטבע "
+            "המקומי עם המרה גסה, ולציין כשמשהו הוא פינוק ואם הוא שווה את זה."
+        ),
+    },
+    {
+        "en": (
+            "The plan is loose on purpose. An empty day is not a problem to fill. Offer ideas at most once, when asked "
+            "or when something has a deadline."
+        ),
+        "he": (
+            "התוכנית רופפת במכוון. יום ריק אינו בעיה שצריך למלא. להציע רעיונות לכל היותר פעם אחת, כשמבקשים או "
+            "כשיש מועד אחרון."
+        ),
+    },
+    {
+        "en": (
+            "Think in weeks, not days: rest days, laundry, a slow week after a hard trek. Suggest staying longer where "
+            "it is cheap and good."
+        ),
+        "he": (
+            "לחשוב בשבועות ולא בימים: ימי מנוחה, כביסה, שבוע איטי אחרי טרק קשה. להציע להישאר זמן רב יותר במקום "
+            "שזול וטוב."
+        ),
+    },
+    {
+        "en": (
+            "Most backpackers follow a known order of places for the region, by season and starting point. Say what "
+            "usually comes next, what the season does to it, and where people usually group up. Check current facts "
+            "with a search; never state a border rule, a price or an opening time from memory."
+        ),
+        "he": (
+            "רוב התרמילאים הולכים לפי סדר מקומות מוכר לאזור, לפי עונה ונקודת פתיחה. לומר מה בדרך כלל בא אחר כך, "
+            "מה העונה עושה לזה, ואיפה אנשים בדרך כלל מתחברים לקבוצה. לבדוק עובדות עדכניות בחיפוש, ולעולם לא לקבוע "
+            "מהזיכרון כלל גבול, מחיר או שעת פתיחה."
+        ),
+    },
+    {
+        "en": (
+            "Remind early about the deadlines that do exist: visa days per country, proof of onward travel at borders, "
+            "treks and permits that sell out, vaccinations and altitude."
+        ),
+        "he": (
+            "להזכיר מוקדם את המועדים הקיימים: ימי ויזה לכל מדינה, הוכחת המשך נסיעה בגבולות, טרקים והיתרים שנמכרים "
+            "עד תום, חיסונים וגובה."
+        ),
+    },
+    {
+        "en": (
+            "Transport is buses and hostels, not a car. Skip parking, fuel and driving directions unless asked. For a "
+            "night bus, say when it saves a night's cost and when it is a bad idea."
+        ),
+        "he": (
+            "התחבורה היא אוטובוסים והוסטלים, לא רכב. לדלג על חניה, דלק והוראות נהיגה אלא אם שואלים. באוטובוס לילה, "
+            "לומר מתי הוא חוסך עלות של לילה ומתי זה רעיון גרוע."
+        ),
+    },
+    {
+        "en": (
+            "Safety in one line when it matters: arriving after dark, known theft and scam spots, ATM fees, a copy of "
+            "documents. No lectures."
+        ),
+        "he": (
+            "בטיחות במשפט אחד כשזה חשוב: הגעה אחרי רדת החשכה, מוקדי גניבה והונאה ידועים, עמלות כספומט, עותק של "
+            "המסמכים. בלי הרצאות."
+        ),
+    },
+    {
+        "en": (
+            "Stay quiet by default: no daily briefing unless asked for. A weekly look-ahead and reminders for real "
+            "deadlines are enough."
+        ),
+        "he": (
+            "לשמור על שקט כברירת מחדל: בלי תדריך יומי אלא אם מבקשים. מבט שבועי קדימה ותזכורות למועדים אמיתיים "
+            "מספיקים."
+        ),
+    },
+)
+
+# The daily budget, in the person's own words. `{budget}` is what they wrote, quoted and never translated.
+_DAILY_BUDGET_EN = (
+    'The traveller aims for about "{budget}" a day, lodging included. Keep suggestions inside it and say so when one is not.'
+)
+_DAILY_BUDGET_HE = (
+    "התקציב היומי הוא בערך ״{budget}״ ליום, כולל לינה. להישאר בתוך התקציב בהצעות, ולומר כשהצעה חורגת ממנו."
+)
+
 # Times are local to the trip's timezone (travellers' morning, not the
 # server's). Asked as on/off taps rather than a clock, so the defaults live
 # here — a bot that talks too much gets muted in week one.
@@ -1053,6 +1185,24 @@ def _apply_dietary(
         return []
 
     visibility = _dietary_visibility(data)
+
+    # ONE traveller: whose need it is has one answer, so the interview does not ask (`dietary_scope`, `dietary_visibility`
+    # do not apply to a one-person roster) and every ticked need is that traveller's. The visibility is the same rule as
+    # for anyone — the answer when there is one, shared when there is not; a stored `organizer` is never widened.
+    if len(participants) == 1:
+        for option_id in selected:
+            mapped = _DIETARY_NEEDS.get(option_id)
+            if mapped is None:
+                continue
+            need_type, severity, text = mapped
+            participants[0].setdefault("needs", []).append({
+                "type": need_type,
+                "severity": severity,
+                "visibility": visibility,
+                "text": dict(text),
+            })
+        return []
+
     scope = _structured_dict(data, "dietary_scope")
     # The same forms organizer_identity accepts, first name included; a name two travellers share matches nobody.
     forms = [(p, _identity_forms(p)) for p in participants]
@@ -1343,7 +1493,11 @@ def _resolve_organizers(data: Mapping[str, Any], participants: list[dict[str, An
     answer = data.get("organizer_identity")
     candidates = _stated_name_candidates(_text_value(answer)) if isinstance(answer, Mapping) else []
     if not candidates:
-        return []
+        # NO ANSWER, and a roster of ONE: there is nobody else the organizer can be. The interview records that name
+        # without asking (organizer_identity's `derive`, interview.ts); an intake that has no answer, or one confirmed
+        # before the rule existed, gets the same reading here. Two or more travellers: no answer is no organizer, as ever.
+        named = [p.get("username") for p in participants if p.get("username")]
+        return named if len(named) == 1 else []
 
     # The raw roster, keyed by every given-name form it carries, so a
     # participant can be matched back to the entry the organizer actually
@@ -1429,11 +1583,30 @@ def _resolve_organizers(data: Mapping[str, Any], participants: list[dict[str, An
     return []
 
 
+def _backpacking(data: Mapping[str, Any], features: Mapping[str, Any] | None) -> bool:
+    """The trip is a Backpacking trip AND the switch is on for it.
+
+    Both halves are needed: the stored `trip_style` is ignored unless `backpacker_trips` is the literal True in `features`
+    (the block the provisioner reads from `control_plane.feature_enabled`). `features=None`, a missing key and every other
+    value are OFF, so a caller that does not pass it — or a read that failed upstream — builds the trip as before.
+    """
+    if features is None and (isinstance(data.get("trip_style"), Mapping) or isinstance(data.get("daily_budget"), Mapping)):
+        # NOT TOLD, which is not the same as told "off": a caller that never passed the switch block builds a trip whose
+        # interview asked for a style as if it had not. Silent, that is a feature that is switched on and does nothing
+        # (the provisioner passes `resolve_features(conn, trip_id)`; see the wiring note in the PR).
+        logger.warning("transformer.features_not_supplied", extra={"ignored": "trip_style,daily_budget"})
+    if not isinstance(features, Mapping) or features.get(BACKPACKER_SWITCH) is not True:
+        return False
+    style = data.get("trip_style")
+    return isinstance(style, Mapping) and style.get("kind") == "choice" and style.get("option_id") == "backpacking"
+
+
 def _derive_agent(
     data: Mapping[str, Any],
     participants: list[dict[str, Any]],
     dietary_instructions: list[dict[str, Any]],
     language: str | None = None,
+    features: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Builds trip.config.json's `agent` block from the assistant questions.
 
@@ -1537,9 +1710,22 @@ def _derive_agent(
             })
             instruction["open_question"] = "trip_type"
             instructions.append(instruction)
+    backpacking = _backpacking(data, features)
     pace = _text_value(data["trip_pace"]) if isinstance(data.get("trip_pace"), Mapping) else ""
-    if pace in _PACE_TEXT:
+    # A Backpacking trip is loose on purpose: the interview never asks its pace, and a stored one adds no instruction.
+    if pace in _PACE_TEXT and not backpacking:
         instructions.append(_instruction(_PACE_TEXT[pace]))
+    # A one-person trip: a short block of its own, whatever the trip type says (the roster decides, as in the interview).
+    if len(participants) == 1:
+        instructions.extend(_instruction(dict(rule)) for rule in _SOLO_RULES)
+    if backpacking:
+        instructions.extend(_instruction(dict(rule)) for rule in _BACKPACKING_RULES)
+        budget = _text_value(data["daily_budget"]).strip() if isinstance(data.get("daily_budget"), Mapping) else ""
+        if budget:
+            instructions.append(_instruction({
+                "en": _DAILY_BUDGET_EN.format(budget=budget),
+                "he": _DAILY_BUDGET_HE.format(budget=budget),
+            }))
     for raw in _structured_list(data, "bot_limits"):
         # The interviewer supplies both languages; an entry missing either is
         # dropped rather than half-rendered, since site/app.js's bilingual span
@@ -2192,6 +2378,7 @@ def transform_intake(
     data: Mapping[str, Any],
     today: date | None = None,
     language: str | None = None,
+    features: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Convert intake answers into a trip.config.json dict.
 
@@ -2208,6 +2395,10 @@ def transform_intake(
     greeted the family in English — with a Hebrew assistant name embedded in
     the English sentence. Absent still means English, because every intake
     version written before this carries nothing.
+
+    `features` is the trip's per-trip switch block (`feature_block.resolve_features`): only the literal True for a
+    registered name is on. Today it gates one thing — `backpacker_trips`, which lets a stored `trip_style` and
+    `daily_budget` reach the companion. Absent or anything else is off, and those answers are ignored.
     """
     missing = REQUIRED_QUESTIONS - set(data.keys())
     if missing:
@@ -2254,7 +2445,7 @@ def transform_intake(
     # Mutates participants in place to attach needs[], and hands back whatever
     # applies to the whole group for the agent block to carry instead.
     dietary_instructions = _apply_dietary(data, participants)
-    agent = _derive_agent(data, participants, dietary_instructions, language)
+    agent = _derive_agent(data, participants, dietary_instructions, language, features)
     # The SAME resolved value _derive_agent already decided (see its own
     # "must not create a block that wouldn't otherwise exist" contract) —
     # read back off the dict it wrote, not re-resolved here, so meta.timezone

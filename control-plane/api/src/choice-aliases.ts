@@ -13,7 +13,7 @@
  * this acts on `choice_other` alone.
  *
  * It never guesses. Two options named, or none, or a word that signals a
- * different kind of trip ("friends"), leaves the answer as the model gave it.
+ * different kind of trip ("business"), leaves the answer as the model gave it.
  *
  * ONE list, here. A question with no entry is not touched. Aliases are matched
  * as whole words (after dropping a Hebrew one-letter prefix), never as
@@ -32,6 +32,10 @@ const ALIASES: Readonly<Record<string, Readonly<Record<string, readonly string[]
       "שתי משפחות", "שלוש משפחות", "ארבע משפחות", "משפחות",
       "group of families", "families", "two families", "three families", "several families",
     ],
+    // Friends and Solo are options of their own since the interview offers them (docs/specs/sprint-10/x-interview-solo-and-backpacking.md).
+    // The same one-option-only and negation rules apply: "חברים עם המשפחה" names two options and resolves to nothing.
+    friends: ["חברים", "חברות", "חבר'ה", "חברה", "friends"],
+    solo: ["solo", "סולו", "לבד", "alone", "by myself", "on my own"],
   },
 };
 
@@ -40,7 +44,8 @@ const ALIASES: Readonly<Record<string, Readonly<Record<string, readonly string[]
  * the text is not resolved: "חברים עם המשפחה" is not a family trip.
  */
 const OTHER_KIND: Readonly<Record<string, readonly string[]>> = {
-  trip_type: ["חברים", "חברות", "חברה", "חבר'ה", "friends", "friend", "עסקים", "עסקי", "business", "סולו", "solo", "לבד", "singles", "רווקים", "קולגות", "colleagues",
+  // Friends and Solo are options now (ALIASES above), so their words are no longer here; "friend" alone still is.
+  trip_type: ["friend", "עסקים", "עסקי", "business", "singles", "רווקים", "קולגות", "colleagues",
     // "a couple of days" is a quantity, not a trip type; children mean the model
     // (or the re-ask) should weigh couple against family, not this list.
     "couple of", "זוג ימים", "זוג לילות", "kids", "children", "ילדים", "ילדות"],

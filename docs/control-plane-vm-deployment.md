@@ -1561,6 +1561,23 @@ The ledger is switched off by unsetting `USAGE_LEDGER_ENABLED` and restarting; `
 **Before rolling the VM back to a release without the owner dashboard, remove the `owner` block first**: the profile's top level
 is strict, so an older api refuses a profile that carries it (the set-aside only protects this release from a bad block).
 
+8. **Models** (optional; `docs/specs/sprint-10/x-owner-model-settings.md`). The **Models** page and `/v1/owner/models/*` exist as soon
+   as the owner surface does. Out of the box it lists every place a model is chosen and lets the owner set a fallback chain per
+   relay task; a saved chain reaches the relay within 30 seconds, with no restart, and the Telegram `/model` command keeps working.
+   - **Saving provider keys on the page is off until the deployment names a key to seal them under.** Generate one once
+     (`openssl rand -base64 32`), set `MODEL_CREDENTIAL_KEY_REF` (usually `env://MODEL_CREDENTIAL_KEY`) and the key itself in the
+     deployment's env file, and recreate the **api and the relay** once: both must hold the same key. Without it the page says so,
+     saving answers 503 and stores nothing, and the credentials in the env files serve exactly as before.
+   - A key saved on the page **wins over** the env file's for the relay's Claude and OpenRouter runners; removing it on the page
+     falls back to the env file's. The key is handed to a model child process as an environment variable of that one child.
+   - **Losing the sealing key** loses nothing but the saved copies: the relay logs `model_credentials.unreadable` per provider and
+     uses the env file's credential; save each key again on the page.
+   - **Codex** is status only: its login rotates and cannot be pasted. Sign in with the interview runner's own login command.
+   - **Companions** are listed with where their model is set and what last served them; changing a running companion from the
+     page is not built. A new companion starts on the template's chain; an existing profile keeps its own `model` block.
+   - **Before a rollback** to a release without this page nothing needs removing: the two variables are simply unread, and the
+     migration is `compatible`.
+
 ## Upgrades and rollback
 
 One VM, a snapshot before every upgrade, three ways back. A second standby VM

@@ -7,16 +7,28 @@ import { RELAY_LOCATION_LINE } from "./location.js";
  * them by, and `add_moment` takes `author` = that username (a name that is not a participant is refused). Without it the companion
  * guessed an author from a display name that the sender wrote themself. The line is put on a turn ONLY when the control plane's own
  * record resolves the sender (resolveTripPerson / resolveWhatsAppPerson, or the trip site's authenticated username on the web
- * room), never invented: an unresolved sender has no line.
+ * room), never invented: an unresolved sender has no USERNAME line and gets `senderNotLinkedLine` instead.
  *
  * The username is the one thing it carries. No sender id, phone number, `wa_` alias or display name rides in it: a value that could
- * not sit inside the brackets as written (a space, a bracket, a quote, a control character, over 64 characters) gives NO line,
- * never a repaired one. Starts with `[sender's trip username:` - the companion's skills name that exact prefix, so the two change
+ * not sit inside the brackets as written (a space, a bracket, a quote, a control character, over 64 characters) gives NO username line
+ * (the "not linked" line instead), never a repaired one. Starts with `[sender's trip username:` - the companion's skills name that exact prefix, so the two change
  * together (tests/trip-moments-skill.test.js).
  */
 export function senderUsernameLine(username: string | null | undefined): string | null {
   if (typeof username !== "string" || !USERNAME_IN_A_LINE.test(username)) return null;
   return `[sender's trip username: ${username}]`;
+}
+/**
+ * The other half of the same fact (boundary review F3): a turn whose sender the trip cannot place says so, in the relay's own line, so
+ * "no sender line" is never the ONLY signal of "nobody" (an absent line could be a stripped one, or a path that forgot to write it).
+ * Put on a turn when NOTHING places the sender: no record, a suspended or unlinked person, no sender id. A sender the trip does place but
+ * whose username cannot be a line (none: an owner connected with no traveller; or one that breaks the username rule) carries no line, as
+ * before: "not linked" would be false of them. It carries no value, so it cannot leak one. It does not start with
+ * `[sender's trip username:`, so nothing that reads the username line takes it for one; the companion's rule for a message with no
+ * username line (no moment as anyone) already covers it.
+ */
+export function senderNotLinkedLine(): string {
+  return "[sender not linked to this trip]";
 }
 /**
  * What a username may be inside the line: the broadest rule the trip site itself accepts (server/server.js: participants are made
@@ -48,7 +60,9 @@ export function defuseMemberLines(text: string): string {
 const DRAWS_NOTHING = /^[\p{Z}\p{C}\p{M}\p{Default_Ignorable_Code_Point}\p{White_Space}\u2800\u115F\u1160\u3164\uFFA0]$/u;
 /** Draws nothing, also after NFKC folding (U+FFA0 folds to U+1160, other compatibility characters to a space). */
 const drawsNothing = (ch: string): boolean => DRAWS_NOTHING.test(ch) || [...ch.normalize("NFKC")].every((folded) => DRAWS_NOTHING.test(folded));
-const OPENING_CHARACTER = /^[\p{Ps}<\u2039\u00ab\u2329\u3008\u300a]/u;
+// Opening brackets by class (Ps) and by shape: the corner and bracket-piece symbols are Sm/So, not Ps, and still DRAW a line start - the
+// corners U+231C-231F (⌜ ⌝ ⌞ ⌟) and the bracket/parenthesis/brace pieces U+239B-23AD (⎛ ⎜ ⎝ ⎞ ⎟ ⎠ ⎡ ⎢ ⎣ ⎤ ⎥ ⎦ ⎧ ⎨ ⎩ ⎪ ⎫ ⎬ ⎭: left- and right-hand pieces alike, since a model may read either as a bracket and a right-hand piece costs nothing to defuse at a line start).
+const OPENING_CHARACTER = /^[\p{Ps}<\u2039\u00ab\u2329\u3008\u300a\u231C-\u231F\u239B-\u23AD]/u;
 function defuseLineStart(line: string): string {
   if (RELAY_LOCATION_LINE.test(line)) return line;
   let at = 0;
@@ -62,12 +76,20 @@ function defuseLineStart(line: string): string {
 /**
  * The older, wording-based guard, kept as a second fence for a look-alike in the MIDDLE of a line (where it is no line at all, but a
  * reader might still take it for one): an opening bracket followed by optional space and `sender` becomes "(". The positional rule above
- * is what carries authority; this one is not a wall (a zero-width character or a look-alike letter inside "sender" slips past it) and
- * must not be widened.
+ * is what carries authority; this one is not a wall (it knows the zero-width characters and the few look-alike letters listed in
+ * SENDER_AFTER_BRACKET, no more) and is widened only by that list.
  */
 export function neutraliseSenderLine(text: string): string {
-  return text.replace(/\p{Ps}(?=[\s\p{Cf}]*sender)/giu, "(");
+  return text.replace(SENDER_AFTER_BRACKET, "(");
 }
+// An opening bracket (a Ps one, or a corner / bracket piece; the angles stay out, they are common in prose) followed, through blanks and invisible format characters, by the word "sender" with
+// invisible characters (ZWSP, ZWJ, soft hyphen ...) between its letters or a Cyrillic/Armenian look-alike for one of them.
+const INVISIBLE = "\\p{Cf}";
+const SENDER_AFTER_BRACKET = new RegExp(
+  "[\\p{Ps}\\u231C-\\u231F\\u239B-\\u23AD](?=[\\s" + INVISIBLE + "]*"
+  + ["[s\\u0455]", "[e\\u0435]", "[n\\u0578]", "[d\\u0501]", "[e\\u0435]", "[r\\u0433]"].join("[" + INVISIBLE + "]*") + ")",
+  "giu",
+);
 
 /** Everything a member typed, before it is put under the relay's own lines: positional first, then the wording guard. */
 export function defuseMemberText(text: string): string {

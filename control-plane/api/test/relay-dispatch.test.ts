@@ -16,7 +16,7 @@ import { dispatchUpdate, DEFAULT_STRINGS, OutageNoticeLimiter } from "../src/rel
 import { uiString } from "../src/intake-copy.js";
 import { GroupContext } from "../src/relay/group-context.js";
 import { PendingAttachments } from "../src/relay/pending-attachments.js";
-import { addressedMark, conversationMark, reactionAnswerMark, SILENCE_SENTINEL, windowAnswerMark } from "../src/relay/stay-silent.js";
+import { addressedMark, conversationMark, reactionAnswerMark, senderNotLinkedLine, SILENCE_SENTINEL, windowAnswerMark } from "../src/relay/stay-silent.js";
 import { confirmIntakeForChat, getSessionForChat, submitAnswerForChat } from "../src/interview.js";
 import { issueGroupBindingToken } from "../src/group-binding.js";
 import { groupAddLinkLine, groupAddUrl, organizerIntroText } from "../src/companion-intro.js";
@@ -171,7 +171,7 @@ describe("dispatchUpdate — the branch table", () => {
       assert.equal(decision.kind, "to_gateway");
       if (decision.kind !== "to_gateway") return;
       assert.equal(decision.event.source.profile, "companion-japan");
-      assert.equal(decision.event.text, "what time is our flight?");
+      assert.equal(decision.event.text, `${senderNotLinkedLine()}\nwhat time is our flight?`);
     });
   });
 
@@ -1626,7 +1626,7 @@ describe("companion conversation window through dispatchUpdate", { skip: SKIP },
       await bindNamed(fix, chat);
       const text = (d: { kind: string }) => (d as { event?: { text?: string } }).event?.text ?? "";
       const named = await dispatch(fix, from(chat, "Liv, hello", DROR));
-      assert.equal(text(named), `${addressedMark()}\n\nLiv, hello`, "a named message carries the addressed mark, not the window mark");
+      assert.equal(text(named), `${addressedMark()}\n\n${senderNotLinkedLine()}\nLiv, hello`, "a named message carries the addressed mark, not the window mark");
       assert.ok(!text(named).includes("[not addressed to you by name"));
       const windowOnly = await dispatch(fix, from(chat, "and what about Saturday", DROR));
       assert.equal(windowOnly.kind, "to_gateway");
@@ -1636,7 +1636,7 @@ describe("companion conversation window through dispatchUpdate", { skip: SKIP },
       // Answering a '?' is addressed by the router's own rule, but it may be the family talking: marked, not explicit.
       await setCompanionExpectsReply(fix.pool, chat, true);
       const answer = await dispatch(fix, from(chat, "Friday works", NOA));
-      assert.equal(text(answer), `${windowAnswerMark()}\n\nFriday works`, "a '?' window answer carries the window-answer mark, not the addressed one");
+      assert.equal(text(answer), `${windowAnswerMark()}\n\n${senderNotLinkedLine()}\nFriday works`, "a '?' window answer carries the window-answer mark, not the addressed one");
       assert.ok(!text(answer).includes("[addressed to you directly"), "and it is not an explicit address");
       // The overheard block still leads; the mark sits beside the message.
       const ctx = new GroupContext();
@@ -2078,7 +2078,7 @@ describe("explicit addressing and reactions through dispatchUpdate (staging run 
 
       await setCompanionExpectsReply(fix.pool, chat, true);
       const answer = await dispatch(fix, from(chat, "Friday works", NOA));
-      assert.equal(text(answer), `${windowAnswerMark()}\n\nFriday works`, "the '?' window answer is marked, but not as an explicit address");
+      assert.equal(text(answer), `${windowAnswerMark()}\n\n${senderNotLinkedLine()}\nFriday works`, "the '?' window answer is marked, but not as an explicit address");
       assert.equal(explicitOf(answer), false);
     });
   });
@@ -2088,7 +2088,7 @@ describe("explicit addressing and reactions through dispatchUpdate (staging run 
       const chat = "5550001";
       await bindCompanion(fix, chat, "companion-colmar");
       const dm = await dispatch(fix, { update_id: 4, message: { message_id: 1, from: { id: DROR, first_name: "Dror" }, chat: { id: chat, type: "private" }, text: "hi" } } as TelegramUpdate);
-      assert.equal(text(dm), "hi");
+      assert.equal(text(dm), `${senderNotLinkedLine()}\nhi`, "no mark: only the relay's line for a sender nobody placed");
       assert.equal(explicitOf(dm), false);
     });
   });

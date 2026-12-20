@@ -251,6 +251,23 @@ export function resolveOrganizer(answer: string, roster: unknown): OrganizerMatc
   return { kind: "unmatched" };
 }
 
+/**
+ * The one traveller's name, when the roster names exactly one person — otherwise null (no roster, two or more).
+ *
+ * A one-person trip has nobody else to be the organizer, so the interview records this name without asking
+ * (`organizer_identity`'s `derive` and `canonicalize`, interview.ts) and the worker applies the same rule at build
+ * time (transformer.py `_resolve_organizers`). The roster's own spelling, like a tapped button.
+ */
+export function soleTravellerName(roster: unknown): string | null {
+  const entries = rosterEntries(roster);
+  return entries.length === 1 ? rosterName(entries[0]!) || null : null;
+}
+
+/** How many travellers the roster names: entries with no name at all do not count. */
+export function namedTravellerCount(roster: unknown): number {
+  return rosterEntries(roster).length;
+}
+
 /** The roster as buttons, in roster order. */
 export function rosterChoices(roster: unknown): RosterChoice[] {
   return rosterEntries(roster).map((entry, i) => {
