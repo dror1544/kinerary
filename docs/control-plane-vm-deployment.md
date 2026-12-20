@@ -1517,6 +1517,17 @@ never message text.
    `usage_ledger.dropped` line with the count is logged when the queue empties, and `usage_ledger.write_failed` carries the
    SQLSTATE of a write that timed out. A dropped call has no ledger row, so a total can be low after such a line.
 
+   - **What the totals leave out** is on the same page, under **Coverage** (`GET /v1/owner/usage/coverage`): each trip whose
+     companion the worker's sweep could not read, with the reason, and the calls that have no cost, by why. "Refused" means
+     the profile was not installed by this control plane (it lacks the managed marker); "not checked for a while" means the
+     worker is not sweeping or cannot reach the companion host.
+   - **Hermes one-shot calls** (the document fallback, the web searches) are recorded with no token counts unless
+     `HERMES_ONESHOT_USAGE=1` is set for the api, the relay and the interview service. It needs a Hermes that knows
+     `chat --format stream-json`; an older one is detected on the first call and that process stays on the old format.
+     Their rows are recorded under the provider `hermes` with the model the profile is set to, so a price for them is entered
+     as `hermes` / that model, not under the model's own provider. Before relying on those costs, compare the recorded model
+     with the profile's agent log on one real call: a call a fallback inside Hermes answered is booked under the first model.
+
 7. **Announcements to users** (optional; `docs/specs/sprint-10/x-owner-dashboard.md`, S6). The page and `/v1/owner/announcements/*` exist
    with the owner block, but a channel sends only when its settings are in the profile, and each one that is missing is said once in the
    boot log. Add an `announcements` object inside the `owner` block:

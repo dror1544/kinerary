@@ -237,3 +237,83 @@ export async function usageReport(db: pg.Pool, q: UsageQuery): Promise<UsageRepo
     firstRecordedAt: first.rows[0]?.first ? first.rows[0].first.toISOString() : null,
   };
 }
+
+// ── Coverage (owner dashboard F1, docs/specs/sprint-10/x-owner-f1-ledger-coverage.md) ──────────────────────────────────────────
+
+/** Why the usage sweep could not read a companion: the host's own closed words, less `ok`. */
+export const COMPANION_NOT_READ_REASONS = ["absent", "refused", "unsupported", "unreadable"] as const;
+export type CompanionNotReadReason = (typeof COMPANION_NOT_READ_REASONS)[number];
+
+/** The companions' counters are swept every few minutes: an answer older than this means the sweep is not running or cannot ask. */
+export const COMPANION_CHECK_STALE_MS = 30 * 60_000;
+
+/** What is recorded and how. Fixed: it describes the code, not the data. */
+export const USAGE_SOURCES = [
+  { id: "relay", label: "Relay tasks and plan review", how: "Recorded as each call ends, with the tokens and the cost the provider reported." },
+  { id: "companion", label: "Companions", how: "Read from each companion every few minutes: the calls, tokens and cost since the last reading." },
+  { id: "interview", label: "Interview service", how: "Reported by the service with tokens and no cost figure; priced from the price table." },
+  { id: "one_shot", label: "Hermes one-shot calls (document fallback, web searches)", how: "Recorded as calls. Tokens and the model are recorded only where HERMES_ONESHOT_USAGE is switched on; the model is the one the profile is set to, so a call answered by a fallback inside Hermes is booked under the first model's name." },
+] as const;
+
+export interface UsageCoverage {
+  range: { from: string; to: string };
+  filters: { trip: string | null; user: string | null };
+  /** The calls of the range with no cost, by why. The three add up to `total`, which is the usage report's `unpricedCalls`. */
+  noCost: { total: number; noPrice: number; deferred: number; noTokens: number };
+  companions: {
+    /** When the sweep last had an answer about ANY companion (never narrowed by the trip filter); null when it never has. */
+    lastCheckedAt: string | null;
+    stale: boolean;
+    /** With a trip filter: whether the sweep knows a companion for that trip at all. Without one: true. */
+    known: boolean;
+    read: number;
+    /** One per trip. The Hermes profile's own name is never served: it is an internal identifier. */
+    notRead: { tripId: string; slug: string | null; reason: CompanionNotReadReason; since: string; checkedAt: string }[];
+    /** Not-read profiles that belong to no single live trip: counted, not named. */
+    notReadUnassigned: number;
+  };
+  sources: { id: string; label: string; how: string }[];
+}
+
+export async function usageCoverage(db: pg.Pool, q: Pick<UsageQuery, "from" | "until" | "tripId" | "userId">, now: Date): Promise<UsageCoverage> {
+  const split = await db.query<{ total: string; deferred: string; no_tokens: string; no_price: string }>(
+    `WITH priced AS (${PRICED_SQL})
+     SELECT coalesce(sum(calls), 0)::bigint AS total,
+            coalesce(sum(calls) FILTER (WHERE cost_source = 'deferred'), 0)::bigint AS deferred,
+            coalesce(sum(calls) FILTER (WHERE cost_source IS DISTINCT FROM 'deferred' AND (input_tokens IS NULL OR output_tokens IS NULL)), 0)::bigint AS no_tokens,
+            coalesce(sum(calls) FILTER (WHERE cost_source IS DISTINCT FROM 'deferred' AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL), 0)::bigint AS no_price
+       FROM priced WHERE cost IS NULL`,
+    // The page's own filters, so the split is over exactly the calls its totals are over.
+    [q.from, q.until, q.tripId, q.userId, null],
+  );
+  const reads = await db.query<{ trip_id: string | null; slug: string | null; status: string; checked_at: Date; changed_at: Date }>(
+    `SELECT r.trip_id, t.slug, r.status, r.checked_at, r.changed_at
+       FROM control_plane.companion_usage_reads r
+       LEFT JOIN control_plane.trips t ON t.id = r.trip_id
+      WHERE $1::text IS NULL OR r.trip_id = $1
+      ORDER BY r.changed_at, r.trip_id`,
+    [q.tripId],
+  );
+  // Whether the sweep is alive is a fact about the sweep, not about one trip: a trip with no companion must not read as
+  // "nothing has ever been checked".
+  const last = await db.query<{ last: Date | null }>("SELECT max(checked_at) AS last FROM control_plane.companion_usage_reads");
+  const lastChecked = last.rows[0]?.last ?? null;
+  const notRead = reads.rows.filter((row) => (COMPANION_NOT_READ_REASONS as readonly string[]).includes(row.status));
+  const row = split.rows[0]!;
+  return {
+    range: { from: q.from.toISOString().slice(0, 10), to: new Date(q.until.getTime() - DAY_MS).toISOString().slice(0, 10) },
+    filters: { trip: q.tripId, user: q.userId },
+    noCost: { total: Number(row.total), noPrice: Number(row.no_price), deferred: Number(row.deferred), noTokens: Number(row.no_tokens) },
+    companions: {
+      lastCheckedAt: lastChecked ? lastChecked.toISOString() : null,
+      stale: !lastChecked || now.getTime() - lastChecked.getTime() > COMPANION_CHECK_STALE_MS,
+      known: q.tripId === null || reads.rows.length > 0,
+      read: reads.rows.filter((r) => r.status === "ok").length,
+      notRead: notRead.filter((r) => r.trip_id !== null).map((r) => ({
+        tripId: r.trip_id!, slug: r.slug, reason: r.status as CompanionNotReadReason, since: r.changed_at.toISOString(), checkedAt: r.checked_at.toISOString(),
+      })),
+      notReadUnassigned: notRead.filter((r) => r.trip_id === null).length,
+    },
+    sources: USAGE_SOURCES.map((source) => ({ ...source })),
+  };
+}

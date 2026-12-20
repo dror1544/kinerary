@@ -143,6 +143,7 @@ test("fresh and upgrade migrations succeed on PostgreSQL", { skip: !databaseUrl 
     "20261210120000_map_snapshot_places.sql",
     "20261216100000_trip_identities.sql",
     "20261219100000_owner_model_settings.sql",
+    "20261220100000_companion_usage_reads.sql",
     ]);
     assert.deepEqual(await applyMigrations(client, migrationsDir), []);
     const tables = await client.query("SELECT count(*)::int AS count FROM information_schema.tables WHERE table_schema = 'control_plane'");
@@ -266,6 +267,7 @@ test("fresh and upgrade migrations succeed on PostgreSQL", { skip: !databaseUrl 
     "20261210120000_map_snapshot_places.sql",
     "20261216100000_trip_identities.sql",
     "20261219100000_owner_model_settings.sql",
+    "20261220100000_companion_usage_reads.sql",
     ]);
   } finally {
     await reset(client);

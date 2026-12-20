@@ -271,6 +271,9 @@ class CompanionUsageSweep:
                 conn.commit()
                 summary["profiles"] = len(trips)
                 if not trips:
+                    # No profile is known any more: the rows of the ones that were go too, or the owner's page would go on
+                    # showing them and, as their last check ages, warn that the sweep has stopped.
+                    self._store_statuses(conn, {}, {})
                     return summary
                 since = int((self._now() - timedelta(days=self._lookback)).timestamp())
                 try:
@@ -282,6 +285,7 @@ class CompanionUsageSweep:
                     logger.warning(log_fields("companion_usage.host_failed", reason=getattr(exc, "safe_reason", "see worker log")))
                     return summary
                 self._note_statuses(answer.statuses, summary)
+                self._store_statuses(conn, answer.statuses, trips)
                 self._note_cost_support(answer.series, summary)
                 salt = self.load_salt(conn)
                 by_profile: dict[str, list[SeriesUsage]] = {}
@@ -346,6 +350,32 @@ class CompanionUsageSweep:
                     logger.log(level, log_fields("companion_usage.profile_not_read", profile=profile, status=status,
                                                  effect="its model calls are not in the usage ledger"))
         self._last_status = dict(statuses)
+
+    def _store_statuses(self, conn: Any, statuses: dict[str, str], trips: dict[str, str | None]) -> None:
+        """What the host just said about each profile, kept where the owner's Cost page can read it (owner dashboard F1): the log
+        line above is said once per change and is gone with the log. One row per profile: its trip as this sweep resolved it, the
+        status, when it was checked, and since when it has had this status. A profile the control plane no longer knows loses its
+        row. Only what the host ANSWERED about is touched, so a sweep that could not ask leaves the last answers, and their
+        `checked_at`, standing: the page reads that age. Best effort: a failure here is logged and never costs the sweep its rows."""
+        now = self._now()
+        try:
+            for profile, status in statuses.items():
+                conn.execute(
+                    "INSERT INTO control_plane.companion_usage_reads(profile, trip_id, status, checked_at, changed_at) "
+                    "VALUES (%s, %s, %s, %s, %s) "
+                    "ON CONFLICT (profile) DO UPDATE SET trip_id = EXCLUDED.trip_id, checked_at = EXCLUDED.checked_at, "
+                    "changed_at = CASE WHEN companion_usage_reads.status = EXCLUDED.status THEN companion_usage_reads.changed_at "
+                    "ELSE EXCLUDED.changed_at END, status = EXCLUDED.status",
+                    (profile, trips.get(profile), status, now, now))
+            conn.execute("DELETE FROM control_plane.companion_usage_reads WHERE NOT (profile = ANY(%s))", (sorted(trips),))
+            conn.commit()
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            logger.warning(log_fields("companion_usage.statuses_not_stored", error=type(exc).__name__,
+                                      sqlstate=getattr(exc, "sqlstate", None), effect="the owner's cost page shows the previous reading"))
 
     @staticmethod
     def load_salt(conn: Any) -> bytes:
