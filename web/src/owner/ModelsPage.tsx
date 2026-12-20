@@ -2,7 +2,7 @@ import { useEffect, useId, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   describeModelsError, errorCode, modelsApi,
-  type ChainEntry, type CredentialSource, type FunctionGroup, type ModelFunction, type ModelFunctions, type ModelProvider, type ModelProviders,
+  type ChainEntry, type CompanionEntry, type CompanionModels, type CompanionState, type CompanionTrip, type CredentialSource, type FunctionGroup, type ModelFunction, type ModelFunctions, type ModelProvider, type ModelProviders,
   type ModelRunner, type ProviderTestDetail,
 } from "./models-api";
 
@@ -17,11 +17,12 @@ import {
 
 const PROVIDERS_KEY = ["owner-models-providers"];
 const FUNCTIONS_KEY = ["owner-models-functions"];
+const COMPANIONS_KEY = ["owner-models-companions"];
 
 const GROUPS: Array<{ id: FunctionGroup; title: string; blurb: string }> = [
   { id: "relay", title: "Relay", blurb: "Model calls the relay makes while a trip is being set up and chatted about. A saved chain reaches the relay within 30 seconds, with no restart." },
   { id: "control_plane", title: "Control plane", blurb: "Model calls the control plane makes. Set in the deployment, shown here." },
-  { id: "agents", title: "Companions and agents", blurb: "Each companion keeps its own model settings. Shown here so you can see what each one uses." },
+  { id: "agents", title: "Companions and agents", blurb: "Each companion keeps its own model settings. Shown here so you can see what each one uses. The companions' chain is saved in the Companions section below." },
 ];
 
 const stamp = (value: string | null) => (value ? new Date(value).toLocaleString() : "");
@@ -191,6 +192,64 @@ function lastServedText(served: NonNullable<ModelFunction["lastServed"]>, shared
   return `${what} ${served.provider} · ${served.model}, ${ago(served.at)}${served.usedFallback ? " · fallback used" : ""}`;
 }
 
+// ── The chain editor (the relay's functionalities and the companions share it) ─────────────────────────────────
+
+interface KindChoice { id: string; label: string }
+
+/**
+ * The ordered list of entries: a kind (a runner, or for a companion a provider), a model name with suggestions, and move and remove.
+ * `draft` is the caller's own state; every change goes out through `onChange`. The labels read "<kindName> for entry N" and "Model for
+ * entry N", which the tests and assistive technology find entries by.
+ */
+function ChainEditor({ draft, onChange, choices, suggestionsFor, disabled, kindName, listId }: {
+  draft: ChainEntry[]; onChange: (next: ChainEntry[]) => void; choices: KindChoice[]; suggestionsFor: (kind: string) => readonly string[];
+  disabled: boolean; kindName: string; listId: string;
+}) {
+  const patch = (index: number, change: Partial<ChainEntry>) => onChange(draft.map((entry, i) => (i === index ? { ...entry, ...change } : entry)));
+  function changeKind(index: number, runner: string) {
+    onChange(draft.map((entry, i) => {
+      if (i !== index) return entry;
+      const previous = suggestionsFor(entry.runner);
+      const carryModel = entry.model.trim() !== "" && !previous.includes(entry.model);
+      return { runner, model: carryModel ? entry.model : suggestionsFor(runner)[0] ?? "" };
+    }));
+  }
+  function move(index: number, by: -1 | 1) {
+    const target = index + by;
+    if (target < 0 || target >= draft.length) return;
+    const next = draft.slice();
+    [next[index], next[target]] = [next[target], next[index]];
+    onChange(next);
+  }
+  return (
+    <ol className="models-chain">
+      {draft.map((entry, index) => {
+        const n = index + 1;
+        const kinds = choices.some((c) => c.id === entry.runner) ? choices : [{ id: entry.runner, label: entry.runner }, ...choices];
+        const datalist = `${listId}-${index}`;
+        return (
+          <li key={index} className="models-entry">
+            <span className="models-entry-label">{index === 0 ? "First choice" : `Fallback ${index}`}</span>
+            <select aria-label={`${kindName} for entry ${n}`} value={entry.runner} disabled={disabled} onChange={(event) => changeKind(index, event.target.value)}>
+              {kinds.map((kind) => <option key={kind.id} value={kind.id}>{kind.label}</option>)}
+            </select>
+            <input
+              aria-label={`Model for entry ${n}`} list={datalist} value={entry.model} disabled={disabled} spellCheck={false} autoCapitalize="off" autoComplete="off"
+              placeholder="Model name" onChange={(event) => patch(index, { model: event.target.value })}
+            />
+            <datalist id={datalist}>{suggestionsFor(entry.runner).map((model) => <option key={model} value={model} />)}</datalist>
+            <span className="models-entry-actions">
+              <button className="icon-button" type="button" aria-label={`Move entry ${n} up`} disabled={disabled || index === 0} onClick={() => move(index, -1)}>↑</button>
+              <button className="icon-button" type="button" aria-label={`Move entry ${n} down`} disabled={disabled || index === draft.length - 1} onClick={() => move(index, 1)}>↓</button>
+              <button className="icon-button" type="button" aria-label={`Remove entry ${n}`} disabled={disabled || draft.length === 1} onClick={() => onChange(draft.filter((_, i) => i !== index))}>✕</button>
+            </span>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
 function FunctionRow({ fn, catalog, onChange }: { fn: ModelFunction; catalog: ModelFunctions; onChange: (next: ModelFunction) => void }) {
   const titleId = useId();
   const listId = useId();
@@ -211,27 +270,9 @@ function FunctionRow({ fn, catalog, onChange }: { fn: ModelFunction; catalog: Mo
   // A functionality may allow fewer entries than the page's general limit (the group judge waits for one fallback only).
   const limit = fn.maxChain ?? catalog.maxChain;
 
-  const patch = (index: number, change: Partial<ChainEntry>) => setDraft((d) => d.map((entry, i) => (i === index ? { ...entry, ...change } : entry)));
-  function changeRunner(index: number, runner: string) {
-    setDraft((d) => d.map((entry, i) => {
-      if (i !== index) return entry;
-      const previous = suggestions(entry.runner);
-      const carryModel = entry.model.trim() !== "" && !previous.includes(entry.model);
-      return { runner, model: carryModel ? entry.model : suggestions(runner)[0] ?? "" };
-    }));
-  }
   function add() {
     const runner = fn.allowedRunners[0] ?? "";
     setDraft((d) => (d.length >= limit ? d : [...d, { runner, model: suggestions(runner)[0] ?? "" }]));
-  }
-  function move(index: number, by: -1 | 1) {
-    setDraft((d) => {
-      const target = index + by;
-      if (target < 0 || target >= d.length) return d;
-      const next = d.slice();
-      [next[index], next[target]] = [next[target], next[index]];
-      return next;
-    });
   }
   function useRecommended() {
     const seen = new Set<string>();
@@ -278,31 +319,10 @@ function FunctionRow({ fn, catalog, onChange }: { fn: ModelFunction; catalog: Mo
         </dl>
       ) : (
         <>
-          <ol className="models-chain">
-            {draft.map((entry, index) => {
-              const n = index + 1;
-              const runners = fn.allowedRunners.includes(entry.runner) ? fn.allowedRunners : [entry.runner, ...fn.allowedRunners];
-              const datalist = `${listId}-${index}`;
-              return (
-                <li key={index} className="models-entry">
-                  <span className="models-entry-label">{index === 0 ? "First choice" : `Fallback ${index}`}</span>
-                  <select aria-label={`Runner for entry ${n}`} value={entry.runner} disabled={busy} onChange={(event) => changeRunner(index, event.target.value)}>
-                    {runners.map((id) => <option key={id} value={id}>{runnerById(id)?.label ?? id}</option>)}
-                  </select>
-                  <input
-                    aria-label={`Model for entry ${n}`} list={datalist} value={entry.model} disabled={busy} spellCheck={false} autoCapitalize="off" autoComplete="off"
-                    placeholder="Model name" onChange={(event) => patch(index, { model: event.target.value })}
-                  />
-                  <datalist id={datalist}>{suggestions(entry.runner).map((model) => <option key={model} value={model} />)}</datalist>
-                  <span className="models-entry-actions">
-                    <button className="icon-button" type="button" aria-label={`Move entry ${n} up`} disabled={busy || index === 0} onClick={() => move(index, -1)}>↑</button>
-                    <button className="icon-button" type="button" aria-label={`Move entry ${n} down`} disabled={busy || index === draft.length - 1} onClick={() => move(index, 1)}>↓</button>
-                    <button className="icon-button" type="button" aria-label={`Remove entry ${n}`} disabled={busy || draft.length === 1} onClick={() => setDraft((d) => d.filter((_, i) => i !== index))}>✕</button>
-                  </span>
-                </li>
-              );
-            })}
-          </ol>
+          <ChainEditor
+            draft={draft} onChange={setDraft} choices={fn.allowedRunners.map((id) => ({ id, label: runnerById(id)?.label ?? id }))}
+            suggestionsFor={suggestions} disabled={busy} kindName="Runner" listId={listId}
+          />
           {draft.length === 0 ? <p className="subtle">No model is set for this yet.</p> : null}
           <div className="button-row">
             {draft.length < limit ? <button className="button button-quiet" type="button" disabled={busy} onClick={add}>{draft.length === 0 ? "+ Add model" : "+ Add fallback"}</button> : null}
@@ -342,17 +362,179 @@ function FunctionsSection({ data }: { data: ModelFunctions }) {
   );
 }
 
+// ── Companions ───────────────────────────────────────────────────────────────
+
+const stateWords: Record<CompanionState, { text: string; tone: "ok" | "warn" | "neutral" }> = {
+  matches: { text: "Matches", tone: "ok" },
+  pending: { text: "Pending", tone: "warn" },
+  written_restart_waiting: { text: "Written, restart waiting", tone: "warn" },
+  refused_edited: { text: "Refused: edited profile", tone: "warn" },
+  refused_unknown_provenance: { text: "Refused: profile of unknown origin", tone: "warn" },
+  refused_provider_not_signed_in: { text: "Refused: provider not signed in on the host", tone: "warn" },
+  refused_invalid: { text: "Refused: the saved chain is not valid", tone: "warn" },
+  failed: { text: "Delivery failed", tone: "warn" },
+  not_read: { text: "Not read", tone: "warn" },
+  nothing_wanted: { text: "No chain saved", tone: "neutral" },
+};
+const stateHelp: Partial<Record<CompanionState, string>> = {
+  pending: "It runs something else and the saved chain has not been delivered yet.",
+  written_restart_waiting: "The saved chain is in its profile, but the companion was not restarted because a turn was in progress, so it is not in force yet.",
+  refused_edited: "Its profile was changed by hand, so the rollout left it alone. Deliver with the overwrite option, or leave it.",
+  refused_unknown_provenance: "Its profile was not built by Kinerary, so the rollout left it alone.",
+  refused_provider_not_signed_in: "A provider in the saved chain is not signed in on the companion host.",
+  refused_invalid: "The saved chain is not valid. Save a valid one or remove it.",
+  failed: "The last delivery to this companion failed.",
+};
+const notReadWords: Record<string, string> = {
+  absent: "its profile is not on the companion host", refused: "the host would not read it", unsupported: "the host is too old to read it",
+  unreadable: "its profile could not be read", not_checked: "it has not been checked yet", saved_chain_invalid: "the saved chain is not valid",
+};
+const companionChainText = (chain: CompanionEntry[] | null) => (chain && chain.length > 0 ? chain.map((entry) => `${entry.provider} · ${entry.model}`).join(" → ") : null);
+const toDraft = (entries: CompanionEntry[]): ChainEntry[] => entries.map((entry) => ({ runner: entry.provider, model: entry.model }));
+const fromDraft = (entries: ChainEntry[]): CompanionEntry[] => entries.map((entry) => ({ provider: entry.runner, model: entry.model.trim() }));
+
+function CompanionTripLine({ trip }: { trip: CompanionTrip }) {
+  const word = stateWords[trip.state];
+  const chain = companionChainText(trip.chain);
+  const delegation = trip.delegation ? `${trip.delegation.provider} · ${trip.delegation.model}` : null;
+  return (
+    <li className="models-companion">
+      <div className="models-card-head">
+        <h4>{trip.tripName}</h4>
+        <span className={`pill pill-${word.tone}`}>{word.text}</span>
+      </div>
+      <p>{chain ? <>Runs {chain}{delegation ? <>. Delegated work: {delegation}</> : null}.</> : <span className="subtle">What it runs is not known.</span>}</p>
+      <p className="subtle">
+        {trip.readAt ? `Read ${ago(trip.readAt)}.` : "Not read yet."}
+        {trip.state === "not_read" && trip.reason ? ` ${notReadWords[trip.reason] ? `Not read because ${notReadWords[trip.reason]}.` : ""}` : ""}
+        {stateHelp[trip.state] ? ` ${stateHelp[trip.state]}` : ""}
+      </p>
+    </li>
+  );
+}
+
+function CompanionsSection({ data }: { data: CompanionModels }) {
+  const queryClient = useQueryClient();
+  const listId = useId();
+  const delegationListId = useId();
+  const saved = data.desired;
+  const savedKey = JSON.stringify(saved);
+  const [draft, setDraft] = useState<ChainEntry[]>(saved ? toDraft(saved.chain) : []);
+  const [delegation, setDelegation] = useState<ChainEntry | null>(saved?.delegation ? toDraft([saved.delegation])[0]! : null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<Message | null>(null);
+  useEffect(() => {
+    const next = JSON.parse(savedKey) as CompanionModels["desired"];
+    setDraft(next ? toDraft(next.chain) : []);
+    setDelegation(next?.delegation ? toDraft([next.delegation])[0]! : null);
+  }, [savedKey]);
+
+  const choices = data.providers.map((provider) => ({ id: provider.id, label: provider.label }));
+  const suggestionsFor = (provider: string) => [...new Set(data.recommended.filter((entry) => entry.provider === provider).map((entry) => entry.model))];
+  const dirty = JSON.stringify({ chain: fromDraft(draft), delegation: delegation ? fromDraft([delegation])[0] : null })
+    !== JSON.stringify({ chain: saved ? saved.chain : [], delegation: saved?.delegation ?? null });
+  const complete = draft.length > 0 && draft.every((entry) => entry.model.trim() !== "") && (delegation === null || delegation.model.trim() !== "");
+  const limit = 4;
+  const firstProvider = choices[0]?.id ?? "";
+
+  async function run(action: () => Promise<CompanionModels>, done: string) {
+    setBusy(true);
+    setMessage(null);
+    try {
+      queryClient.setQueryData<CompanionModels>(COMPANIONS_KEY, await action());
+      setMessage({ kind: "ok", text: done });
+    } catch (failure) {
+      setMessage({ kind: "error", text: describeModelsError(failure) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const live = data.trips.length;
+  return (
+    <section aria-labelledby="models-companions-title">
+      <h2 id="models-companions-title">Companions</h2>
+      <p className="subtle">
+        One model chain for every trip's companion. Saving it here changes nothing by itself: it is delivered to each companion by the
+        companion step of a rollout, one trip at a time, and takes effect when that companion restarts. With nothing saved, companions keep what they run.
+      </p>
+      {data.desiredProblem ? <p className="notice" role="alert">The chain saved in the database is not valid, so nothing can be delivered. Save a valid chain or remove it.</p> : null}
+      <div className="models-fn">
+        <div className="models-card-head">
+          <h3>Saved chain</h3>
+          <span className="models-pills">
+            {dirty ? <span className="pill pill-warn">Unsaved</span> : null}
+            <span className={`pill pill-${saved ? "ok" : "neutral"}`}>{saved ? "Saved" : "Nothing saved"}</span>
+          </span>
+        </div>
+        <ChainEditor draft={draft} onChange={setDraft} choices={choices} suggestionsFor={suggestionsFor} disabled={busy} kindName="Provider" listId={listId} />
+        {draft.length === 0 ? <p className="subtle">No chain is saved. Companions keep the model they run now.</p> : null}
+        <div className="button-row">
+          {draft.length < limit ? (
+            <button className="button button-quiet" type="button" disabled={busy} onClick={() => setDraft((d) => [...d, { runner: firstProvider, model: suggestionsFor(firstProvider)[0] ?? "" }])}>
+              {draft.length === 0 ? "+ Add model" : "+ Add fallback"}
+            </button>
+          ) : null}
+          <button className="button button-quiet" type="button" disabled={busy || data.recommended.length === 0} onClick={() => { setDraft(toDraft(data.recommended)); setMessage(null); }}>Use the recommended chain</button>
+        </div>
+        <h4>Delegated work</h4>
+        <p className="subtle">Longer jobs the companion hands to a second model. Leave it unset to keep each companion's own.</p>
+        {delegation ? (
+          <div className="models-entry models-entry-delegation">
+            <select aria-label="Delegation provider" value={delegation.runner} disabled={busy} onChange={(event) => setDelegation({ runner: event.target.value, model: suggestionsFor(event.target.value)[0] ?? delegation.model })}>
+              {choices.map((choice) => <option key={choice.id} value={choice.id}>{choice.label}</option>)}
+            </select>
+            <input
+              aria-label="Delegation model" list={delegationListId} value={delegation.model} disabled={busy} spellCheck={false} autoCapitalize="off" autoComplete="off"
+              placeholder="Model name" onChange={(event) => setDelegation({ ...delegation, model: event.target.value })}
+            />
+            <datalist id={delegationListId}>{suggestionsFor(delegation.runner).map((model) => <option key={model} value={model} />)}</datalist>
+            <button className="button button-quiet" type="button" disabled={busy} onClick={() => setDelegation(null)}>No delegation model</button>
+          </div>
+        ) : (
+          <div className="button-row">
+            <button className="button button-quiet" type="button" disabled={busy} onClick={() => setDelegation({ runner: firstProvider, model: suggestionsFor(firstProvider)[0] ?? "" })}>+ Set a delegation model</button>
+          </div>
+        )}
+        <div className="button-row">
+          <button
+            className="button" type="button" disabled={busy || !dirty || !complete}
+            onClick={() => void run(() => modelsApi.saveCompanions({ chain: fromDraft(draft), delegation: delegation ? fromDraft([delegation])[0]! : null }), "Saved. Nothing was restarted: the rollout's companion step delivers it.")}
+          >Save</button>
+          {saved ? <button className="button button-quiet" type="button" disabled={busy} onClick={() => void run(modelsApi.clearCompanions, "Removed. Companions keep what they run.")}>Remove</button> : null}
+        </div>
+        <p className="subtle">The first entry is tried first. A provider must be signed in on the companion host before its chain can be delivered.</p>
+        <MessageLine message={message} />
+      </div>
+
+      <h3>What each companion runs</h3>
+      {saved ? (
+        <p role="status">
+          {data.pending === 0 ? "Every companion runs the saved chain." : `${data.pending} of ${live} ${live === 1 ? "companion is" : "companions are"} not on the saved chain yet.`}{" "}
+          <span className="subtle">They are updated by the rollout's companion step, one trip at a time. Nothing here restarts a companion.</span>
+        </p>
+      ) : <p className="subtle">Nothing is saved, so nothing is waiting. What each companion runs is read from its profile every few minutes.</p>}
+      {live === 0 ? <p className="subtle">No live trip has a companion yet.</p> : (
+        <ul className="models-list">{data.trips.map((trip) => <CompanionTripLine key={trip.tripId} trip={trip} />)}</ul>
+      )}
+      {data.unassigned > 0 ? <p className="subtle">{data.unassigned} {data.unassigned === 1 ? "companion belongs" : "companions belong"} to no single live trip and {data.unassigned === 1 ? "is" : "are"} not listed.</p> : null}
+    </section>
+  );
+}
+
 // ── Page ─────────────────────────────────────────────────────────────────────
 
 export default function ModelsPage() {
   const providers = useQuery({ queryKey: PROVIDERS_KEY, queryFn: modelsApi.providers });
   const functions = useQuery({ queryKey: FUNCTIONS_KEY, queryFn: modelsApi.functions });
+  const companions = useQuery({ queryKey: COMPANIONS_KEY, queryFn: modelsApi.companions });
   return (
     <>
       <div className="page-title"><div><p className="eyebrow">Providers and fallback chains</p><h1>Models</h1></div></div>
       <p className="lede subtle">Connect the accounts the relay uses, then choose which model answers each job and what to fall back to.</p>
       {providers.isPending ? <p role="status">Loading providers…</p> : providers.isError ? <p className="notice" role="alert">Could not load providers.</p> : <ProvidersSection data={providers.data} />}
       {functions.isPending ? <p role="status">Loading functionalities…</p> : functions.isError ? <p className="notice" role="alert">Could not load functionalities.</p> : <FunctionsSection data={functions.data} />}
+      {companions.isPending ? <p role="status">Loading companions…</p> : companions.isError ? <p className="notice" role="alert">Could not load companions.</p> : <CompanionsSection data={companions.data} />}
     </>
   );
 }

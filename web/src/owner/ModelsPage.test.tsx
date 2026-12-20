@@ -44,7 +44,20 @@ const FUNCTIONS = (functions: unknown[] = [fn()]) => ({
   functions,
 });
 
-function stub(handler: (call: Call) => Response | undefined, opts: { providers?: unknown; functions?: unknown } = {}) {
+const TRIP_A = "trip_aaaaaaaa";
+const TRIP_B = "trip_bbbbbbbb";
+const SONNET = { provider: "anthropic", model: "claude-sonnet-5-5" };
+const LUNA = { provider: "openai-codex", model: "gpt-6-luna" };
+const HAIKU = { provider: "openrouter", model: "anthropic/claude-haiku-5.5" };
+const trip = (over: Record<string, unknown> = {}) => ({ tripId: TRIP_A, tripName: "alsace-2026", state: "matches", chain: [SONNET, LUNA, HAIKU], delegation: null, readAt: new Date(Date.now() - 5 * 60_000).toISOString(), reason: null, ...over });
+const COMPANIONS = (over: Record<string, unknown> = {}) => ({
+  desired: null, desiredProblem: null, recommended: [SONNET, LUNA, HAIKU],
+  providers: [{ id: "anthropic", label: "Anthropic" }, { id: "openai-codex", label: "OpenAI Codex" }, { id: "openrouter", label: "OpenRouter" }],
+  trips: [], pending: 0, unassigned: 0, ...over,
+});
+const SAVED = { chain: [SONNET, LUNA, HAIKU], delegation: null, updatedAt: "2026-12-21T09:00:00Z" };
+
+function stub(handler: (call: Call) => Response | undefined, opts: { providers?: unknown; functions?: unknown; companions?: unknown } = {}) {
   const calls: Call[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const call: Call = { method: init?.method ?? "GET", url: String(input), body: init?.body ? JSON.parse(String(init.body)) : null, headers: new Headers(init?.headers) };
@@ -54,6 +67,7 @@ function stub(handler: (call: Call) => Response | undefined, opts: { providers?:
     if (early) return early;
     if (call.method === "GET" && call.url === "/v1/owner/models/providers") return json(opts.providers ?? PROVIDERS());
     if (call.method === "GET" && call.url === "/v1/owner/models/functions") return json(opts.functions ?? FUNCTIONS());
+    if (call.method === "GET" && call.url === "/v1/owner/models/companions") return json(opts.companions ?? COMPANIONS());
     return json({}, 404);
   }));
   return calls;
@@ -384,5 +398,120 @@ describe("the owner's Models page: functionalities", () => {
     renderPage();
     await row("Group chat: is this for the assistant");
     for (const c of calls) expect(c.url.startsWith("/v1/owner/"), c.url).toBe(true);
+  });
+});
+
+describe("the owner's Models page: companions", () => {
+  beforeEach(() => { vi.unstubAllGlobals(); document.cookie = "kit_owner_csrf=csrf-value; Path=/"; });
+  const section = async () => within(await screen.findByRole("region", { name: "Companions" }));
+
+  it("shows each live trip's chain, when it was read and its state in plain words, the pending count and where delivery happens", async () => {
+    stub(() => undefined, { companions: COMPANIONS({
+      desired: SAVED, pending: 2, unassigned: 1,
+      trips: [
+        trip(),
+        trip({ tripId: TRIP_B, tripName: "japan-2026", state: "pending", chain: [LUNA] }),
+        trip({ tripId: "trip_cccccccc", tripName: "orlando-2026", state: "refused_provider_not_signed_in", chain: [SONNET] }),
+        trip({ tripId: "trip_dddddddd", tripName: "paris-2026", state: "not_read", chain: null, readAt: null, reason: "unsupported" }),
+      ],
+    }) });
+    renderPage();
+    const companions = await section();
+    expect(companions.getByText("Saved")).toBeInTheDocument();
+    expect(companions.getByText(/2 of 4 companions are not on the saved chain yet/)).toBeInTheDocument();
+    expect(companions.getAllByText(/rollout's companion step/).length).toBeGreaterThan(0);
+    const line = (name: string) => within(companions.getByRole("heading", { name }).closest("li")!);
+    expect(line("alsace-2026").getByText("Matches")).toBeInTheDocument();
+    expect(line("alsace-2026").getByText(/anthropic · claude-sonnet-5-5 → openai-codex · gpt-6-luna → openrouter · anthropic\/claude-haiku-5.5/)).toBeInTheDocument();
+    expect(line("alsace-2026").getByText(/Read 5 min ago/)).toBeInTheDocument();
+    expect(line("japan-2026").getByText("Pending")).toBeInTheDocument();
+    expect(line("orlando-2026").getByText("Refused: provider not signed in on the host")).toBeInTheDocument();
+    expect(line("paris-2026").getByText("Not read")).toBeInTheDocument();
+    expect(line("paris-2026").getByText(/the host is too old to read it/)).toBeInTheDocument();
+    expect(companions.getByText(/1 companion belongs to no single live trip/)).toBeInTheDocument();
+    // Plain words: no internal id on the page.
+    expect(document.body.textContent).not.toContain(TRIP_A);
+    expect(document.body.textContent).not.toMatch(/refused_edited|not_read|written_restart_waiting/);
+  });
+
+  it("has no control that restarts or delivers anything", async () => {
+    stub(() => undefined, { companions: COMPANIONS({ desired: SAVED, pending: 1, trips: [trip({ state: "pending" })] }) });
+    renderPage();
+    const companions = await section();
+    const names = companions.getAllByRole("button").map((b) => (b.getAttribute("aria-label") ?? b.textContent ?? "").trim());
+    for (const name of names) expect(name).not.toMatch(/restart|deliver|roll ?out|apply|push|update now/i);
+    expect(names).toEqual(expect.arrayContaining(["Use the recommended chain", "Save", "Remove"]));
+  });
+
+  it("with nothing saved the editor is empty, nothing is pending, and the recommended chain fills it without saving", async () => {
+    const calls = stub(() => undefined, { companions: COMPANIONS({ trips: [trip({ state: "nothing_wanted" })] }) });
+    renderPage();
+    const companions = await section();
+    expect(companions.getByText("Nothing saved")).toBeInTheDocument();
+    expect(companions.getByText(/Nothing is saved, so nothing is waiting/)).toBeInTheDocument();
+    expect(companions.getByText("No chain saved")).toBeInTheDocument();
+    expect(companions.queryByRole("button", { name: "Remove" })).toBeNull();
+    expect(companions.getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.click(companions.getByRole("button", { name: "Use the recommended chain" }));
+    expect((companions.getByLabelText("Model for entry 3") as HTMLInputElement).value).toBe("anthropic/claude-haiku-5.5");
+    expect((companions.getByLabelText("Provider for entry 2") as HTMLSelectElement).value).toBe("openai-codex");
+    expect(writes(calls)).toHaveLength(0);
+  });
+
+  it("saving sends the chain and delegation in Hermes' provider words, with CSRF, and shows the answer", async () => {
+    const calls = stub(({ method, url, body }) => {
+      if (method === "PUT" && url === "/v1/owner/models/companions") {
+        expect(body).toEqual({ chain: [SONNET, LUNA, HAIKU], delegation: { provider: "openrouter", model: "vendor/small" } });
+        return json(COMPANIONS({ desired: { ...SAVED, delegation: { provider: "openrouter", model: "vendor/small" } }, pending: 1, trips: [trip({ state: "pending" })] }));
+      }
+      return undefined;
+    });
+    renderPage();
+    const companions = await section();
+    fireEvent.click(companions.getByRole("button", { name: "Use the recommended chain" }));
+    fireEvent.click(companions.getByRole("button", { name: "+ Set a delegation model" }));
+    fireEvent.change(companions.getByLabelText("Delegation provider"), { target: { value: "openrouter" } });
+    fireEvent.change(companions.getByLabelText("Delegation model"), { target: { value: "vendor/small" } });
+    fireEvent.click(companions.getByRole("button", { name: "Save" }));
+    expect(await companions.findByText(/Saved. Nothing was restarted/)).toBeInTheDocument();
+    expect(await companions.findByText(/1 of 1 companion is not on the saved chain yet/)).toBeInTheDocument();
+    const put = writes(calls)[0]!;
+    expect(put.method).toBe("PUT");
+    expect(put.headers.get("x-csrf-token")).toBe("csrf-value");
+    expect(writes(calls)).toHaveLength(1);
+  });
+
+  it("Remove forgets the saved chain, and a refusal from the server is said in words", async () => {
+    let step = 0;
+    const calls = stub(({ method, url }) => {
+      if (method === "DELETE" && url === "/v1/owner/models/companions") return json(COMPANIONS());
+      if (method === "PUT" && url === "/v1/owner/models/companions") { step += 1; return json({ error: "INVALID_REQUEST", reason: "bad_provider" }, 400); }
+      return undefined;
+    }, { companions: COMPANIONS({ desired: SAVED }) });
+    renderPage();
+    const companions = await section();
+    fireEvent.change(companions.getByLabelText("Model for entry 1"), { target: { value: "claude-opus-5-5" } });
+    fireEvent.click(companions.getByRole("button", { name: "Save" }));
+    expect(await companions.findByRole("alert")).toHaveTextContent(/cannot be used for companions/i);
+    expect(step).toBe(1);
+    fireEvent.click(companions.getByRole("button", { name: "Remove" }));
+    expect(await companions.findByText(/Removed. Companions keep what they run/)).toBeInTheDocument();
+    expect(companions.getByText("Nothing saved")).toBeInTheDocument();
+    expect(writes(calls).map((c) => c.method)).toEqual(["PUT", "DELETE"]);
+  });
+
+  it("a saved chain that is not valid in the database is said so", async () => {
+    stub(() => undefined, { companions: COMPANIONS({ desiredProblem: "saved_chain_invalid", trips: [trip({ state: "refused_invalid", reason: "saved_chain_invalid" })], pending: 1 }) });
+    renderPage();
+    const companions = await section();
+    expect(await companions.findByText(/saved in the database is not valid/)).toBeInTheDocument();
+    expect(companions.getAllByText("Refused: the saved chain is not valid").length).toBeGreaterThan(0);
+  });
+
+  it("the Companions and agents group points at the Companions section instead of saying nothing can be changed", async () => {
+    stub(() => undefined, { functions: FUNCTIONS([fn({ task: "companion", label: "Companion chat and scheduled messages", group: "agents", editable: false, allowedRunners: [], where: "Each companion's own profile.", chain: null, source: "unknown" })]) });
+    renderPage();
+    expect(await screen.findByText(/saved in the Companions section below/)).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/not built yet/i);
   });
 });

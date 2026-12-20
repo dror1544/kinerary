@@ -14,6 +14,7 @@ import {
   type RunnerFailure, type RunnerResult, type StructuredModelRequest, type StructuredModelRunner,
 } from "../src/model-runner.js";
 import { fallbacksFromJson, resetCodexProbeMemo, switchableRunner, verifyCodexOverrides, type TaskBinding } from "../src/model-task-settings.js";
+import { deriveTripCompanion, readStateChain, readStateDelegation, validateCompanionDesired } from "../src/owner-companion-models.js";
 import { COMPANION_DEFAULT_CHAIN, RECOMMENDED_CHAIN, validateChain, verifyCredential } from "../src/owner-models.js";
 import { modelSettingsSync, scrubValue, withCredentialScrub } from "../src/relay/model-settings-sync.js";
 import { withFakeBinDir, writeFakeBin } from "./support/child-env-harness.js";
@@ -417,5 +418,80 @@ describe("the default chain (AC-12)", () => {
   test("the recommended relay chain is the same three, in the relay's runner words", () => {
     assert.deepEqual(RECOMMENDED_CHAIN.map((e) => e.runner), ["claude", "codex", "openrouter"]);
     assert.deepEqual(RECOMMENDED_CHAIN.map((e) => e.model), ["claude-sonnet-5-5", "gpt-6-luna", "anthropic/claude-haiku-5.5"]);
+  });
+});
+
+describe("the companions' saved chain: validation (owner dashboard F2)", () => {
+  const A = { provider: "anthropic", model: "claude-sonnet-5-5" };
+  const B = { provider: "openrouter", model: "anthropic/claude-haiku-5.5" };
+  test("the recommended companion chain passes the check it is offered through", () => {
+    const checked = validateCompanionDesired({ chain: COMPANION_DEFAULT_CHAIN });
+    assert.ok(checked.ok);
+  });
+  test("a chain of one to four entries from the closed provider list, one optional delegation, and nothing else", () => {
+    assert.deepEqual(validateCompanionDesired({ chain: [A], delegation: null }), { ok: true, wanted: { chain: [A], delegation: null } });
+    assert.deepEqual(validateCompanionDesired({ chain: [A, B], delegation: B }), { ok: true, wanted: { chain: [A, B], delegation: B } });
+    const reasons: Array<[unknown, string]> = [
+      [undefined, "not_an_object"], [null, "not_an_object"], [[A], "not_an_object"], ["x", "not_an_object"],
+      [{ chain: [A], other: 1 }, "unknown_key"], [{ chain: [] }, "empty"], [{ delegation: A }, "empty"],
+      [{ chain: [A, B, { ...A, model: "m1" }, { ...A, model: "m2" }, { ...A, model: "m3" }] }, "too_long"],
+      [{ chain: [{ provider: "google", model: "g" }] }, "bad_provider"], [{ chain: [{ provider: 1, model: "g" }] }, "bad_provider"],
+      [{ chain: [{ provider: "anthropic", model: "has space" }] }, "bad_model"], [{ chain: [{ provider: "anthropic", model: "" }] }, "bad_model"],
+      [{ chain: [{ provider: "anthropic", model: "a".repeat(101) }] }, "bad_model"], [{ chain: [{ provider: "anthropic", model: "a+b" }] }, "bad_model"],
+      [{ chain: [{ provider: "anthropic", model: "../x" }] }, "bad_model"],
+      [{ chain: [{ provider: "anthropic" }] }, "bad_entry"], [{ chain: [A, null] }, "bad_entry"], [{ chain: [{ ...A, base_url: "http://x" }] }, "bad_entry"],
+      [{ chain: [A, A] }, "duplicate_entry"],
+      [{ chain: [A], delegation: { provider: "google", model: "g" } }, "bad_delegation"], [{ chain: [A], delegation: [A] }, "bad_delegation"],
+    ];
+    for (const [body, reason] of reasons) assert.deepEqual(validateCompanionDesired(body), { ok: false, reason }, JSON.stringify(body));
+    // A model of the longest legal length, and every character the installer allows.
+    assert.ok(validateCompanionDesired({ chain: [{ provider: "openrouter", model: `a${"b".repeat(98)}.` }, { provider: "openrouter", model: "A0._:/-x" }] }).ok);
+  });
+  test("what a profile holds is read more widely: any provider shaped like one, up to nine entries; anything failing drops the read", () => {
+    const odd = { provider: "custom-gateway", model: "local/m" };
+    assert.deepEqual(readStateChain([odd, A]), [odd, A]);
+    assert.equal(readStateChain(Array.from({ length: 9 }, (_, i) => ({ provider: "openrouter", model: `v/m${i}` })))?.length, 9);
+    assert.equal(readStateChain(Array.from({ length: 10 }, (_, i) => ({ provider: "openrouter", model: `v/m${i}` }))), null);
+    for (const bad of [null, [], "x", [odd, { provider: "Bad Provider", model: "m" }], [{ provider: "a".repeat(41), model: "m" }], [{ provider: "x", model: "m", url: "u" }], [{ provider: "x" }]]) {
+      assert.equal(readStateChain(bad), null, JSON.stringify(bad));
+    }
+    assert.deepEqual(readStateDelegation(null), null);
+    assert.deepEqual(readStateDelegation(odd), odd);
+    assert.equal(readStateDelegation({ provider: "X", model: "m" }), undefined);
+  });
+  test("the state of a trip: the order of the rules", () => {
+    const at = new Date("2026-12-21T10:00:00Z");
+    const row = (chain: unknown, status = "ok", delegation: unknown = null) => ({ status, chain, delegation, read_at: at });
+    const want: { chain: Array<typeof A>; delegation: typeof A | null } = { chain: [A, B], delegation: null };
+    const wanted = { chain: [A, B], delegation: null };
+    const state = (d: typeof want | null, r: ReturnType<typeof row> | null, outcome: string | null, w: unknown = wanted, bad = false) =>
+      deriveTripCompanion(d, bad, r, outcome === null ? null : { outcome, wanted: w }).state;
+    assert.equal(state(null, row([A]), "refused_edited"), "nothing_wanted", "no chain saved: no judgement, whatever was recorded");
+    assert.equal(state(want, row([A, B]), null), "matches");
+    assert.equal(state(want, row([B, A]), null), "pending", "order is part of the chain");
+    assert.equal(state(want, row([A, B]), "written_not_restarted"), "written_restart_waiting", "written is not in force");
+    assert.equal(state(want, row([A, B]), "refused_edited"), "matches", "a profile that is right is not refused");
+    assert.equal(state(want, row([A]), "refused_edited"), "refused_edited");
+    assert.equal(state(want, row([A]), "refused_unknown_provenance"), "refused_unknown_provenance");
+    assert.equal(state(want, row([A]), "refused_provider_not_signed_in"), "refused_provider_not_signed_in");
+    assert.equal(state(want, row([A]), "refused_invalid"), "refused_invalid");
+    assert.equal(state(want, row([A]), "failed"), "failed");
+    assert.equal(state(want, row([A]), "applied"), "pending", "applied but the profile does not hold it: still pending");
+    assert.equal(state(want, row(null, "refused"), "refused_edited"), "refused_edited", "a refusal outranks not read: it says what to do");
+    assert.equal(state(want, row(null, "refused"), null), "not_read");
+    assert.equal(state(want, null, null), "not_read");
+    assert.equal(state(want, row([A]), "refused_edited", { chain: [A], delegation: null }), "pending", "a refusal for another chain does not stick");
+    assert.equal(state(want, row([A]), "refused_edited", { chain: [A, B], delegation: B }), "pending", "nor one for another delegation");
+    assert.equal(state(want, row([A]), "refused_edited", { chain: "junk" }), "pending", "a delivery whose values fail the check counts for nothing");
+    assert.equal(state(want, row([A, B]), "written_not_restarted", { chain: [A], delegation: null }), "matches");
+    assert.equal(state(want, row([A, B], "ok", { provider: "x", model: "m" }), null), "matches", "a delegation is compared only when one is saved");
+    assert.equal(state({ ...want, delegation: B }, row([A, B]), null), "pending");
+    assert.equal(state({ ...want, delegation: B }, row([A, B], "ok", B), null), "matches");
+    assert.equal(state(want, row([A, B]), null, wanted, true), "refused_invalid", "a saved row that fails its own check");
+    // Not-read reasons are the host's closed words; anything else is `unreadable`.
+    assert.equal(deriveTripCompanion(want, false, row(null, "unsupported"), null).reason, "unsupported");
+    assert.equal(deriveTripCompanion(want, false, row(null, "weird"), null).reason, "unreadable");
+    assert.equal(deriveTripCompanion(want, false, row("junk"), null).reason, "unreadable");
+    assert.equal(deriveTripCompanion(want, false, null, null).reason, "not_checked");
   });
 });
