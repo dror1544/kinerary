@@ -170,6 +170,7 @@ class ModelReadParsing(unittest.TestCase):
             "a model with a space": '{"chain":[{"provider":"anthropic","model":"a b"}],"delegation":null}',
             "a bad delegation": '{"chain":[{"provider":"anthropic","model":"m"}],"delegation":{"provider":"x"}}',
             "a missing key": '{"chain":[{"provider":"anthropic","model":"m"}]}',
+            "a key where a model name belongs": json.dumps({"chain": [{"provider": "openrouter", "model": "sk-" + "or-v1-" + "0123456789abcdef" * 4}], "delegation": None}),
         }.items():
             with self.subTest(label):
                 self.assertEqual(checked_model_state("ok", body), ("unreadable", None, None))

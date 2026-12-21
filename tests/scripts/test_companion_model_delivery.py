@@ -50,6 +50,10 @@ TEMPLATE_LIKE = {
 }
 
 
+# Built at run time: a literal in this shape is (rightly) refused by the host's push protection.
+KEYLIKE = "sk-" + "or-v1-" + "0123456789abcdef" * 4
+
+
 def entry(provider: str, model: str) -> dict:
     return {"provider": provider, "model": model}
 
@@ -217,6 +221,21 @@ class Read(Host):
             self.assertEqual(model[refused][1], NO_CHAIN)
         self.assertEqual(result.stdout.splitlines()[-1], f"MODEL_READ {len(names)}")
         self.assertNoPlatformCall()
+
+    def test_a_key_that_sits_where_a_model_name_belongs_is_not_read_out(self) -> None:
+        """Boundary review L-2: the worker's key can use the read, so a credential-shaped string in a model field stays on the host."""
+        for where, config in {
+            "the model": {"model": {"default": KEYLIKE, "provider": "openrouter"}},
+            "a fallback": {"model": {"default": "m", "provider": "openrouter"}, "fallback_providers": [{"provider": "openrouter", "model": KEYLIKE}]},
+            "the delegation": {"model": {"default": "m", "provider": "openrouter"}, "delegation": {"provider": "openrouter", "model": KEYLIKE}},
+        }.items():
+            with self.subTest(where):
+                name = "key-" + where.split()[-1]
+                self.profile(name, config)
+                result = self.send(self.read_request(name), tree=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(KEYLIKE, result.stdout + result.stderr)
+                self.assertEqual(model_lines(result)[name][0], "unreadable")
 
     def test_a_symlinked_config_or_profile_is_not_followed(self) -> None:
         elsewhere = self.home / "elsewhere.yaml"
@@ -476,6 +495,16 @@ class Apply(Host):
             self.assertEqual(self.config_bytes(name), yaml.safe_dump(TEMPLATE_LIKE, sort_keys=False).encode())
         self.assertEqual(self.backups("unmarked"), [])
         self.assertTrue(directory.exists())
+
+    def test_a_key_shaped_string_is_never_a_model_name_to_write(self) -> None:
+        self.profile("alsace-companion", TEMPLATE_LIKE)
+        before = self.config_bytes("alsace-companion")
+        for model in (KEYLIKE, "openrouter/" + KEYLIKE, "ghp_abcdefghij", "a" * 40):
+            with self.subTest(model[:12]):
+                result = self.send(self.apply_request("alsace-companion", {"chain": [entry("openrouter", model)], "delegation": None}))
+                self.assertEqual(self.verdict(result, "alsace-companion"), "refused_invalid")
+                self.assertNotIn(model, result.stdout + result.stderr)
+                self.assertEqual(self.config_bytes("alsace-companion"), before)
 
     def test_a_config_it_cannot_safely_rewrite_is_refused_invalid_and_left_alone(self) -> None:
         self.profile("no-config")

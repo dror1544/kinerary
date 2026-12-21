@@ -439,13 +439,15 @@ describe("the companions' saved chain: validation (owner dashboard F2)", () => {
       [{ chain: [{ provider: "anthropic", model: "has space" }] }, "bad_model"], [{ chain: [{ provider: "anthropic", model: "" }] }, "bad_model"],
       [{ chain: [{ provider: "anthropic", model: "a".repeat(101) }] }, "bad_model"], [{ chain: [{ provider: "anthropic", model: "a+b" }] }, "bad_model"],
       [{ chain: [{ provider: "anthropic", model: "../x" }] }, "bad_model"],
+      [{ chain: [{ provider: "openrouter", model: `sk-${"or-v1-"}${"0123456789abcdef".repeat(4)}` }] }, "bad_model"],
+      [{ chain: [{ provider: "openrouter", model: "openrouter/sk-abc" }] }, "bad_model"], [{ chain: [{ provider: "anthropic", model: "a".repeat(40) }] }, "bad_model"],
       [{ chain: [{ provider: "anthropic" }] }, "bad_entry"], [{ chain: [A, null] }, "bad_entry"], [{ chain: [{ ...A, base_url: "http://x" }] }, "bad_entry"],
       [{ chain: [A, A] }, "duplicate_entry"],
       [{ chain: [A], delegation: { provider: "google", model: "g" } }, "bad_delegation"], [{ chain: [A], delegation: [A] }, "bad_delegation"],
     ];
     for (const [body, reason] of reasons) assert.deepEqual(validateCompanionDesired(body), { ok: false, reason }, JSON.stringify(body));
     // A model of the longest legal length, and every character the installer allows.
-    assert.ok(validateCompanionDesired({ chain: [{ provider: "openrouter", model: `a${"b".repeat(98)}.` }, { provider: "openrouter", model: "A0._:/-x" }] }).ok);
+    assert.ok(validateCompanionDesired({ chain: [{ provider: "openrouter", model: `a${"b-".repeat(49)}.` }, { provider: "openrouter", model: "A0._:/-x" }] }).ok);
   });
   test("what a profile holds is read more widely: any provider shaped like one, up to nine entries; anything failing drops the read", () => {
     const odd = { provider: "custom-gateway", model: "local/m" };

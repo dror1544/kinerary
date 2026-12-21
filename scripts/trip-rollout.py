@@ -1100,6 +1100,8 @@ MODEL_DELIVERY_ENV = "KINERARY_COMPANION_MODEL_DELIVERY"
 #: What the installer will WRITE: the same closed list and model shape it checks again (scripts/companion-install-host.sh).
 MODEL_WRITE_PROVIDERS = ("anthropic", "openai-codex", "openrouter")
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")
+#: A model id never looks like a credential; the installer and the worker refuse the same shapes.
+MODEL_KEYLIKE = re.compile(r"(?:^|/)(?:(?:sk|rk|pk)[-_]|ghp_|gho_|xox|AKIA|eyJ)|[A-Za-z0-9]{40,}")
 #: What a profile may HOLD is wider: a live profile names providers outside the write list.
 MODEL_HELD_PROVIDER = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 MODEL_APPLY_VERDICT = re.compile(
@@ -1136,7 +1138,7 @@ def model_entry(item, providers) -> Optional[dict]:
     if not isinstance(item, dict) or set(item) != {"provider", "model"}:
         return None
     provider, model = item["provider"], item["model"]
-    if not isinstance(provider, str) or not isinstance(model, str) or not MODEL_ID.fullmatch(model):
+    if not isinstance(provider, str) or not isinstance(model, str) or not MODEL_ID.fullmatch(model) or MODEL_KEYLIKE.search(model):
         return None
     allowed = provider in providers if isinstance(providers, tuple) else bool(providers.fullmatch(provider))
     return {"provider": provider, "model": model} if allowed else None

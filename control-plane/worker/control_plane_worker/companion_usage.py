@@ -92,6 +92,8 @@ _MODEL_END = re.compile(r"MODEL_READ ([0-9]{1,4})")
 #: What a profile may HOLD: wider than what the owner may save (the host's own read pattern), checked again here before a row is stored.
 _HELD_PROVIDER = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 _HELD_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")
+#: A model id never looks like a credential: such an entry is not stored (the host refuses it too).
+_HELD_KEYLIKE = re.compile(r"(?:^|/)(?:(?:sk|rk|pk)[-_]|ghp_|gho_|xox|AKIA|eyJ)|[A-Za-z0-9]{40,}")
 _HELD_MAX_ENTRIES = 9
 
 
@@ -126,7 +128,8 @@ class UsageRead:
 
 def _held_entry(item: Any) -> dict[str, str] | None:
     if (isinstance(item, dict) and set(item) == {"provider", "model"} and isinstance(item["provider"], str)
-            and isinstance(item["model"], str) and _HELD_PROVIDER.fullmatch(item["provider"]) and _HELD_MODEL.fullmatch(item["model"])):
+            and isinstance(item["model"], str) and _HELD_PROVIDER.fullmatch(item["provider"]) and _HELD_MODEL.fullmatch(item["model"])
+            and not _HELD_KEYLIKE.search(item["model"])):
         return {"provider": item["provider"], "model": item["model"]}
     return None
 

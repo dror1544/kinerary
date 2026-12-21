@@ -69,7 +69,7 @@ export interface CompanionTrip {
   reason: string | null;
 }
 export interface CompanionModels {
-  desired: { chain: CompanionEntry[]; delegation: CompanionEntry | null; updatedAt: string } | null;
+  desired: { chain: CompanionEntry[]; delegation: CompanionEntry | null; updatedAt: string | null } | null;
   /** The saved chain exists but is not valid. `desired` is null then. */
   desiredProblem: string | null;
   recommended: CompanionEntry[];

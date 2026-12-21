@@ -43,6 +43,8 @@ const PROVIDER_IDS: readonly string[] = COMPANION_PROVIDERS.map((p) => p.id);
 /** The installer's own rule for a model (scripts/companion-install-host.sh): narrower than the usage ledger's. */
 export const COMPANION_MODEL_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/;
 /** A provider a profile may hold without the owner being able to save it. */
+/** A model id never looks like a credential: a key that ended up in a model field is not saved and not served. */
+export const KEYLIKE_MODEL = /(?:^|\/)(?:(?:sk|rk|pk)[-_]|ghp_|gho_|xox|AKIA|eyJ)|[A-Za-z0-9]{40,}/;
 export const STATE_PROVIDER_SHAPE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export const MAX_COMPANION_CHAIN = 4;
 export const MAX_STATE_CHAIN = 9;
@@ -59,6 +61,9 @@ export const COMPANION_STATES = [
 ] as const;
 export type CompanionState = (typeof COMPANION_STATES)[number];
 
+/** A timestamp for the page, or null when the stored value is not a real moment (infinity, a year out of range). */
+const iso = (value: unknown): string | null => (value instanceof Date && !Number.isNaN(value.getTime()) ? value.toISOString() : null);
+
 const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === "object" && !Array.isArray(value);
 
 /** One `{provider, model}`, exactly those two keys, each text. `providerOk` says which providers are allowed. */
@@ -68,7 +73,7 @@ function entryOf(value: unknown, providerOk: (provider: string) => boolean): Com
   if (keys.length !== 2 || !keys.includes("provider") || !keys.includes("model")) return "bad_entry";
   const { provider, model } = value;
   if (typeof provider !== "string" || !providerOk(provider)) return "bad_provider";
-  if (typeof model !== "string" || !COMPANION_MODEL_SHAPE.test(model)) return "bad_model";
+  if (typeof model !== "string" || !COMPANION_MODEL_SHAPE.test(model) || KEYLIKE_MODEL.test(model)) return "bad_model";
   return { provider, model };
 }
 
@@ -157,7 +162,7 @@ export function deriveTripCompanion(desired: CompanionWanted | null, desiredInva
       else notReadReason = "unreadable";
     }
   }
-  const shown = { chain: held ? held.chain : null, delegation: held ? held.delegation : null, readAt: row ? row.read_at.toISOString() : null };
+  const shown = { chain: held ? held.chain : null, delegation: held ? held.delegation : null, readAt: row ? iso(row.read_at) : null };
   if (desiredInvalid) return { ...shown, state: "refused_invalid", reason: "saved_chain_invalid" };
   if (!desired) return { ...shown, state: "nothing_wanted", reason: held ? null : notReadReason };
 
@@ -214,7 +219,7 @@ const TRIPS_SQL = `
    ORDER BY n.slug, n.id`;
 
 export interface CompanionsBody {
-  desired: { chain: CompanionEntry[]; delegation: CompanionEntry | null; updatedAt: string } | null;
+  desired: { chain: CompanionEntry[]; delegation: CompanionEntry | null; updatedAt: string | null } | null;
   /** The saved row exists but fails its own check: the page says so. `desired` is null then. */
   desiredProblem: "saved_chain_invalid" | null;
   recommended: CompanionEntry[];
@@ -234,7 +239,7 @@ export async function companionsBody(db: pg.Pool, recommended: readonly Companio
     const checked = validateCompanionDesired({ chain: saved.rows[0].chain, ...(saved.rows[0].delegation === null ? {} : { delegation: saved.rows[0].delegation }) });
     if (checked.ok) {
       wanted = checked.wanted;
-      desired = { chain: wanted.chain, delegation: wanted.delegation, updatedAt: saved.rows[0].updated_at.toISOString() };
+      desired = { chain: wanted.chain, delegation: wanted.delegation, updatedAt: iso(saved.rows[0].updated_at) };
     } else desiredProblem = "saved_chain_invalid";
   }
   const rows = await db.query<{ trip_id: string; slug: string; status: string | null; chain: unknown; delegation: unknown; read_at: Date | null; outcome: string | null; wanted: unknown }>(TRIPS_SQL);

@@ -171,10 +171,12 @@ if kind == "companion_model_apply":
         print("refusing a model apply request with an unknown schema_version", file=sys.stderr); raise SystemExit(2)
     PROVIDERS = ("anthropic", "openai-codex", "openrouter")
     MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")
+    # A model id never looks like a credential: a key pasted into a model field must not travel on as a "model name".
+    KEYLIKE = re.compile(r"(?:^|/)(?:(?:sk|rk|pk)[-_]|ghp_|gho_|xox|AKIA|eyJ)|[A-Za-z0-9]{40,}")
 
     def entry(x):
         if (isinstance(x, dict) and set(x) == {"provider", "model"} and isinstance(x["provider"], str) and x["provider"] in PROVIDERS
-                and isinstance(x["model"], str) and MODEL.fullmatch(x["model"])):
+                and isinstance(x["model"], str) and MODEL.fullmatch(x["model"]) and not KEYLIKE.search(x["model"])):
             return {"provider": x["provider"], "model": x["model"]}
         return None
 
@@ -917,6 +919,9 @@ WRITE_PROVIDERS = ("anthropic", "openai-codex", "openrouter")
 # What a profile may HOLD is wider than what may be written: live profiles name providers outside the write list.
 READ_PROVIDER = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")
+# A model id never looks like a credential. A profile that holds a key where a model name belongs is `unreadable`: the
+# string is not printed, so it reaches neither the worker, the database nor the owner's page.
+KEYLIKE = re.compile(r"(?:^|/)(?:(?:sk|rk|pk)[-_]|ghp_|gho_|xox|AKIA|eyJ)|[A-Za-z0-9]{40,}")
 MAX_FALLBACKS = 8
 MAX_BYTES = 1024 * 1024
 AUTH_MAX_BYTES = 16 * 1024 * 1024
@@ -978,7 +983,8 @@ def chain_entry(block, providers):
     if not isinstance(block, dict):
         return None
     provider, model = block.get("provider"), block.get("model", block.get("default"))
-    if (isinstance(provider, str) and providers.fullmatch(provider) and isinstance(model, str) and MODEL.fullmatch(model)):
+    if (isinstance(provider, str) and providers.fullmatch(provider) and isinstance(model, str) and MODEL.fullmatch(model)
+            and not KEYLIKE.search(model)):
         return {"provider": provider, "model": model}
     return None
 
@@ -1238,6 +1244,8 @@ if [ "$REQUEST_KIND" = "companion_model_apply" ]; then
   [ -n "$tree" ] || die "a model apply is a rollout's: KINERARY_RELEASE_TREE is not set (only a rollout on this host sets it)"
   case "$tree" in /*) ;; *) die "KINERARY_RELEASE_TREE is not an absolute path" ;; esac
   [ -d "$tree" ] && [ ! -L "$tree" ] && [ -O "$tree" ] || die "KINERARY_RELEASE_TREE is not a real directory this user owns"
+  # An emptied list protects nothing: refuse, as the read does, before any profile is judged against it.
+  [ "$GATEWAY_DENY" != " " ] || die "the protected-profiles list at $PROTECTED_FILE has no entries: refusing to write any model"
   if gateway_denied "$PROFILE_NAME"; then die "$PROFILE_NAME is not a profile this system manages"; fi
   model_home="$HOME/.hermes/profiles/$PROFILE_NAME"
   [ ! -L "$model_home" ] || die "$PROFILE_NAME: its profile directory is a symlink"
