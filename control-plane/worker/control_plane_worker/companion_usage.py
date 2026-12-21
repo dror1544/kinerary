@@ -35,6 +35,13 @@ NOTHING IS READ AS ZERO. A profile the host could not read in full (`unsupported
 sweep's summary line counts them every time. A counter that went DOWN is a bad read, not a new series: it writes nothing and the cursor keeps its higher figure
 (`stale` in the summary), so a stale read followed by the true one never counts the stretch twice.
 
+WHAT EACH COMPANION RUNS (owner dashboard F2, docs/specs/sprint-10/x-owner-f2-companion-delivery.md). The same sweep also asks the host
+what model chain each profile's config.yaml holds (`companion_model_read`: provider and model NAMES, nothing else a config holds) and
+keeps the answer in `companion_model_states`, one row per profile, so the owner's page can say what a companion runs, not what last
+served it. It never costs the usage reading anything: it runs after it, on its own try, and any failure of it is caught, said ONCE per
+change (class and the adapter's safe reason, never a profile's content) and leaves the previous rows standing. A host that REFUSES the
+request (an installer from before F2) is stored as `unsupported` for every profile. Only `ok` carries a chain: the table says so.
+
 THE SWITCH is the ledger's own, `USAGE_LEDGER_ENABLED=1` (exactly "1"), read here from this process's environment: the sweep is OFF
 and says so at startup unless it is set, and OFF when there is no companion SSH host, so shipping this code records nothing by itself.
 """
@@ -42,6 +49,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import logging
 import os
 import re
@@ -79,6 +87,12 @@ _USAGE_LINE = re.compile(
     r"(?: (-|[0-9]{1,12}) (-|[0-9]{1,12}))?"
 )
 _USAGE_END = re.compile(r"USAGE_END ([0-9]{1,6})")
+_MODEL_LINE = re.compile(r"MODEL ([a-z0-9][a-z0-9-]{1,62}) (ok|absent|refused|unsupported|unreadable) (\{.*\})")
+_MODEL_END = re.compile(r"MODEL_READ ([0-9]{1,4})")
+#: What a profile may HOLD: wider than what the owner may save (the host's own read pattern), checked again here before a row is stored.
+_HELD_PROVIDER = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+_HELD_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")
+_HELD_MAX_ENTRIES = 9
 
 
 @dataclass(frozen=True)
@@ -108,6 +122,36 @@ class UsageRead:
     #: profile -> ok | absent | refused | unsupported | unreadable, for EXACTLY the profiles asked.
     statuses: dict[str, str]
     series: list[SeriesUsage]
+
+
+def _held_entry(item: Any) -> dict[str, str] | None:
+    if (isinstance(item, dict) and set(item) == {"provider", "model"} and isinstance(item["provider"], str)
+            and isinstance(item["model"], str) and _HELD_PROVIDER.fullmatch(item["provider"]) and _HELD_MODEL.fullmatch(item["model"])):
+        return {"provider": item["provider"], "model": item["model"]}
+    return None
+
+
+def checked_model_state(status: str, body: str) -> tuple[str, list[dict[str, str]] | None, dict[str, str] | None]:
+    """(status, chain, delegation) for one profile as the host said it, checked again here. Only `ok` carries a chain (the table's own
+    rule); an `ok` whose body does not pass the shape is `unreadable`, never stored as it came."""
+    if status != "ok":
+        return status, None, None
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        return "unreadable", None, None
+    if (not isinstance(doc, dict) or set(doc) != {"chain", "delegation"} or not isinstance(doc["chain"], list)
+            or not 1 <= len(doc["chain"]) <= _HELD_MAX_ENTRIES):
+        return "unreadable", None, None
+    chain = [_held_entry(item) for item in doc["chain"]]
+    delegation = None if doc["delegation"] is None else _held_entry(doc["delegation"])
+    if not all(chain) or (doc["delegation"] is not None and delegation is None):
+        return "unreadable", None, None
+    return "ok", [c for c in chain if c], delegation
+
+
+class ModelReadRefused(GatewayHostError):
+    """The host ANSWERED the model read with a refusal (its script exits 2 on a request it does not know): an installer from before F2."""
 
 
 class SshUsageAdapter(SshGatewayAdapter):
@@ -164,6 +208,42 @@ class SshUsageAdapter(SshGatewayAdapter):
             raise GatewayHostError(f"usage read answered for {len(statuses)} of {len(names)} profile(s), end marker {ended}")
         return UsageRead(statuses, series)
 
+    def model_read(self, profiles: Sequence[str]) -> dict[str, tuple[str, list[dict[str, str]] | None, dict[str, str] | None]]:
+        """What the host says each profile's config.yaml holds: {profile: (status, chain, delegation)}, every line matched in full, every
+        value shape-checked again here. Raises ModelReadRefused when the host refuses the request (an older installer) and
+        GatewayHostError for anything else: it was not asked, or what came back is not an answer for exactly the profiles asked."""
+        names = list(dict.fromkeys(profiles))
+        if not names or not all(_PROFILE.fullmatch(n) for n in names):
+            raise GatewayHostError(f"refusing to ask about {len(names)} profile(s)")
+        if len(names) > self.MAX_PROFILES:
+            merged: dict[str, Any] = {}
+            for start in range(0, len(names), self.MAX_PROFILES):
+                merged.update(self.model_read(names[start:start + self.MAX_PROFILES]))
+            return merged
+        try:
+            lines = self._ssh({"record_type": "companion_model_read", "schema_version": 1, "profiles": names},
+                              self.USAGE_TIMEOUT_SECONDS, "model read")
+        except GatewayHostError as exc:
+            if " exited 2:" in exc.safe_reason:
+                raise ModelReadRefused(exc.safe_reason) from None
+            raise
+        answers: dict[str, tuple[str, list[dict[str, str]] | None, dict[str, str] | None]] = {}
+        ended: int | None = None
+        for index, line in enumerate(lines):
+            end = _MODEL_END.fullmatch(line)
+            if end:
+                if index != len(lines) - 1:
+                    raise GatewayHostError("model read had lines after its end marker")
+                ended = int(end.group(1))
+                continue
+            row = _MODEL_LINE.fullmatch(line)
+            if not row or row.group(1) not in names or row.group(1) in answers:
+                raise GatewayHostError(f"model read returned a line that is not a verdict (line {index + 1})")
+            answers[row.group(1)] = checked_model_state(row.group(2), row.group(3))
+        if ended is None or ended != len(answers) or set(answers) != set(names):
+            raise GatewayHostError(f"model read answered for {len(answers)} of {len(names)} profile(s), end marker {ended}")
+        return answers
+
 
 def usage_ledger_enabled(env: dict[str, str] | os._Environ[str] = os.environ) -> tuple[bool, bool]:
     """(enabled, unrecognized): only exactly `1` turns it on, as in usage-ledger.ts."""
@@ -195,6 +275,8 @@ class CompanionUsageSweep:
         self._last: float | None = None
         self._last_status: dict[str, str] = {}
         self._last_sends_cost: bool | None = None
+        #: What the last model read said was wrong (a short closed word, or None): said when it changes, not every sweep.
+        self._last_model_problem: str | None = None
         self.enabled = enabled and self._interval > 0 and callable(getattr(adapter, "usage", None))
         self._switch_on = enabled
 
@@ -274,6 +356,11 @@ class CompanionUsageSweep:
                     # No profile is known any more: the rows of the ones that were go too, or the owner's page would go on
                     # showing them and, as their last check ages, warn that the sweep has stopped.
                     self._store_statuses(conn, {}, {})
+                    try:
+                        self._store_model_states(conn, {}, {})
+                    except Exception as exc:
+                        self._say_model_problem("sweep_failed", error=type(exc).__name__, sqlstate=getattr(exc, "sqlstate", None),
+                                                effect="the owner's page shows the previous reading of what each companion runs")
                     return summary
                 since = int((self._now() - timedelta(days=self._lookback)).timestamp())
                 try:
@@ -305,6 +392,8 @@ class CompanionUsageSweep:
                             summary["result"] = "partial"
                         logger.error(log_fields("companion_usage.profile_failed", profile=profile, error=type(exc).__name__,
                                                 sqlstate=getattr(exc, "sqlstate", None), effect="its usage this sweep is not in the ledger"))
+                if summary["result"] != "stopped":
+                    self._sweep_models(conn, trips)
             finally:
                 try:
                     conn.execute("SELECT pg_advisory_unlock(hashtext(%s))", (ADVISORY_LOCK_TEXT,))
@@ -376,6 +465,70 @@ class CompanionUsageSweep:
                 pass
             logger.warning(log_fields("companion_usage.statuses_not_stored", error=type(exc).__name__,
                                       sqlstate=getattr(exc, "sqlstate", None), effect="the owner's cost page shows the previous reading"))
+
+    # -- what each companion runs (owner dashboard F2) ----------------------------
+
+    def _sweep_models(self, conn: Any, trips: dict[str, str | None]) -> None:
+        """Ask the host what each known profile's config.yaml holds and keep it. Never raises: the usage reading above has already been
+        recorded and must not be lost to this, so a failure is said (once per change) and the previous rows stand."""
+        read = getattr(self._adapter, "model_read", None)
+        if not callable(read):
+            return
+        try:
+            try:
+                answers = read(sorted(trips))
+                problem = None
+            except ModelReadRefused:
+                # An installer from before F2 answers the request with a refusal: every profile is one this host cannot be read for.
+                answers, problem = {profile: ("unsupported", None, None) for profile in trips}, "host_does_not_know_the_request"
+            except GatewayHostError as exc:
+                self._say_model_problem("host_failed", reason=getattr(exc, "safe_reason", "see worker log"),
+                                        effect="the owner's page shows the previous reading of what each companion runs")
+                return
+            self._say_model_problem(problem, effect="every companion's model shows as not read (unsupported)")
+            self._store_model_states(conn, answers, trips)
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            self._say_model_problem("sweep_failed", error=type(exc).__name__, sqlstate=getattr(exc, "sqlstate", None),
+                                    effect="the owner's page shows the previous reading of what each companion runs")
+
+    def _say_model_problem(self, problem: str | None, **fields: Any) -> None:
+        """One line when the model read's state CHANGES (a host that stays old would otherwise be named every five minutes); None clears
+        it. Never a profile's name or content."""
+        if problem == self._last_model_problem:
+            return
+        self._last_model_problem = problem
+        if problem is not None:
+            logger.warning(log_fields(f"companion_usage.model_read_{problem}", **fields))
+
+    def _store_model_states(self, conn: Any, answers: dict[str, Any], trips: dict[str, str | None]) -> None:
+        """One row per profile the host answered about: its trip as this sweep resolved it, the status, and, only for `ok`, the chain
+        and delegation (as the table requires). A profile the control plane no longer knows loses its row. Only `companion_model_states`
+        is touched, never the rollout's delivery record. A failure rolls back and raises to `_sweep_models`."""
+        now = self._now()
+        try:
+            for profile, (status, chain, delegation) in answers.items():
+                if profile not in trips:
+                    continue
+                ok = status == "ok" and chain is not None
+                conn.execute(
+                    "INSERT INTO control_plane.companion_model_states(profile, trip_id, status, chain, delegation, read_at) "
+                    "VALUES (%s, %s, %s, %s::jsonb, %s::jsonb, %s) "
+                    "ON CONFLICT (profile) DO UPDATE SET trip_id = EXCLUDED.trip_id, status = EXCLUDED.status, chain = EXCLUDED.chain, "
+                    "delegation = EXCLUDED.delegation, read_at = EXCLUDED.read_at",
+                    (profile, trips.get(profile), status if ok or status != "ok" else "unreadable",
+                     json.dumps(chain) if ok else None, json.dumps(delegation) if ok and delegation is not None else None, now))
+            conn.execute("DELETE FROM control_plane.companion_model_states WHERE NOT (profile = ANY(%s))", (sorted(trips),))
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
 
     @staticmethod
     def load_salt(conn: Any) -> bytes:

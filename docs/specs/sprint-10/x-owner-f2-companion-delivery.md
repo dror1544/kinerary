@@ -1,6 +1,6 @@
 # Owner dashboard F2: a saved model chain reaches the companions
 
-Status: in build. Dror, 2026-12-21: "start F2 after 925 merges" (slice F2 of `x-owner-dashboard-full.md`). Built on the
+Status: in build (PR to follow). Dror, 2026-12-21: "start F2 after 925 merges" (slice F2 of `x-owner-dashboard-full.md`). Built on the
 recommended answers to N1 and D2; N2 is left out (see "Not in this slice") · Issue: (to file) · Track: T-owner · Size: L · Tier: High
 Security path: yes (owner routes; the companion host's installer; a Hermes profile name must not leave the control plane) · Migration: yes (compatible) · Live-trip behaviour: only when the delivery switch is on AND the owner has saved a chain
 
@@ -133,6 +133,11 @@ Two new kinds in the closed list.
   Refused unless `KINERARY_RELEASE_TREE` is set, like a re-render (so the worker's key cannot use it), unless the
   profile carries the provenance marker, is not a symlink and is not on the deny list. Last stdout line:
   `MODEL_APPLY <name> applied|unchanged|refused_provider_not_signed_in|refused_invalid`. Never restarts anything.
+  A chain or a `config.yaml` the installer will not work with is a verdict (exit 0), so the rollout can record why;
+  a guard that fails (no release tree, deny list, symlink, no marker, no trusted interpreter) is a refusal with exit 2,
+  which the rollout records as `failed`.
+- The read accepts any provider shaped `^[a-z0-9][a-z0-9-]{0,39}$` (a profile may run one the owner cannot save) and at
+  most eight fallbacks; the write uses the closed list.
 
 ### Rollout (`scripts/trip-rollout.py`)
 
@@ -142,12 +147,21 @@ Two new kinds in the closed list.
 - Order: check, dry run, re-render, **model apply**, refresh (restart), **model read**, record state and delivery.
   Refusals and a declined restart are recorded before the step fails, so the page can say why.
 - The profile name goes to the database as a psql variable, like every other value.
+- After an `applied` write, any failure of the restart step is recorded as `written_not_restarted`: staying pending is
+  the safe direction. A refusal at the apply fails the step after the re-render and before the restart.
+- A failed read-back is said loudly and does not fail the step; the delivery is still recorded.
 
 ### Owner API (`control-plane/api/src/owner-models.ts`)
 
 - `GET /v1/owner/models/companions` (read): `{desired: {chain, delegation, updatedAt} | null, recommended, providers,
   trips: [{tripId, tripName, state, chain, delegation, readAt, reason}], pending, unassigned}`. No profile name, in any
   field. A stored chain or state that fails the shape check is served as `not read`, never raw.
+  A saved chain that fails its own check is said loudly, not served as "nothing saved": `desired` is null,
+  `desiredProblem` is `saved_chain_invalid`, and every trip is `refused_invalid` (the rollout fails on the same row).
+  `state` is one of `matches`, `pending`, `written_restart_waiting`, `refused_edited`, `refused_unknown_provenance`,
+  `refused_provider_not_signed_in`, `refused_invalid`, `failed`, `not_read`, `nothing_wanted`. `reason` is the host's
+  closed status word, or `not_checked` (no reading yet) or `saved_chain_invalid`.
+- A delivery row counts only when its `wanted` equals the values saved now, so a refusal for an earlier chain does not stick.
 - `PUT /v1/owner/models/companions` (act; CSRF and Origin for a session): `{chain, delegation?}`, validated with the same
   closed list and shapes as the installer. `DELETE` (act) removes the saved chain.
 - Audit: `owner.models.companions.set` / `.clear`, outcome only, never a value beyond provider and model names. The

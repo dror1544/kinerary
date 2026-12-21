@@ -840,6 +840,28 @@ Mac — only the host changed. On the VM:
 on non-Darwin hosts (stop, then start — the s6 twin of launchd's
 bootout-then-bootstrap). `setup-mcp.sh` needed no change.
 
+### Delivering a saved model chain to the companions (owner dashboard F2, off by default)
+
+A companion's model lives in its own profile's `config.yaml` (`model`, `fallback_providers`, `delegation`), and a template change never
+reaches a running one. The owner's Models page can save one chain for every companion
+(`docs/specs/sprint-10/x-owner-f2-companion-delivery.md`); the rollout's **companion step** is what puts it into a profile, and only
+when its own environment says so:
+
+- **`KINERARY_COMPANION_MODEL_DELIVERY=1`** in the environment of `trip-rollout.py execute`, with the other rollout variables.
+  Anything else, or unset, is off, and off is the companion step exactly as it was (no new request to the installer, no new SQL).
+  On, with no chain saved, the step still writes nothing to the profile; it reads the profile back after the restart and records it.
+- On, with a chain saved: after the re-render and before the gateway restart the step sends the host's `companion-install-host.sh`
+  a `companion_model_apply` request, which re-checks the chain (a closed provider list, a model id pattern, one to four entries) and
+  **refuses a provider the host holds no credential for in Hermes' own store** (`<HOME>/.hermes/auth.json`, presence only). It
+  changes the three keys and no others, after copying `config.yaml` to `<HOME>/.hermes/profile-backups/<profile>/model-<stamp>/`
+  (the newest three kept). To undo one trip: put that copy back and restart its gateway.
+- **The host's script must be this release's** on both sides: the worker's sweep asks the read-only `companion_model_read` on every
+  run (an older script refuses it and every profile is stored as `unsupported`, nothing else is affected), and the rollout needs the
+  write request on the host that holds the profile.
+- A chain written but not confirmed running (a turn in flight declined the restart) is recorded as pending, not delivered. A profile
+  edited in place is refused unless the plan says `--overwrite-edited-companion`.
+- Provider credentials are not delivered by this: the host's Hermes has to be signed in to each provider in the chain.
+
 ### Tearing a trip down from the VM
 
 ```bash
