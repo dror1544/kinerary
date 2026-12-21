@@ -1,8 +1,8 @@
 # Owner dashboard F2: a saved model chain reaches the companions
 
-Status: in build (PR to follow). Dror, 2026-12-21: "start F2 after 925 merges" (slice F2 of `x-owner-dashboard-full.md`). Built on the
+Status: in build (PR #926). Dror, 2026-12-21: "start F2 after 925 merges" (slice F2 of `x-owner-dashboard-full.md`). Built on the
 recommended answers to N1 and D2; N2 is left out (see "Not in this slice") · Issue: (to file) · Track: T-owner · Size: L · Tier: High
-Security path: yes (owner routes; the companion host's installer; a Hermes profile name must not leave the control plane) · Migration: yes (compatible) · Live-trip behaviour: only when the delivery switch is on AND the owner has saved a chain
+Security path: yes (owner routes; the companion host's installer; a Hermes profile name must not leave the control plane) · Migration: yes (compatible) · Live-trip behaviour: a profile is written only when the delivery switch is on AND the owner has saved a chain; the read-only model reading starts with the deploy
 
 ## Problem
 
@@ -204,7 +204,15 @@ The sweep sends `companion_model_read` for the profiles it already resolves and 
 
 ## Rollout of this slice
 
-Ships off twice over: the deployment switch is unset, and nothing is saved. To use it: deploy; let the sweep fill the
+What a deploy alone starts, and what it does not:
+
+- **Starts with the deploy:** the worker's sweep sends the read-only `companion_model_read` on every run, and the
+  installer on the companion host accepts `companion_model_apply` (guarded by the release tree, which only a rollout
+  sets). So the check that the host's SSH settings do not let the worker's key set `KINERARY_RELEASE_TREE` belongs
+  **before the deploy**, not before the switch.
+- **Does not start:** no profile is written. Writing needs the rollout switch AND a saved chain; both ship absent.
+
+ To use it: deploy; let the sweep fill the
 states (the page then shows what every companion runs); save a chain; set the switch in the rollout's environment (in
 the deployment repo); run the companion step on the staging trip, then one trip, then the rest. To undo one trip: the
 copy under `profile-backups/<profile>/model-<stamp>/` and a gateway restart. To stop delivering: remove the saved chain

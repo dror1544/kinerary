@@ -389,24 +389,29 @@ const notReadWords: Record<string, string> = {
   absent: "its profile is not on the companion host", refused: "the host would not read it", unsupported: "the host is too old to read it",
   unreadable: "its profile could not be read", not_checked: "it has not been checked yet", saved_chain_invalid: "the saved chain is not valid",
 };
-const companionChainText = (chain: CompanionEntry[] | null) => (chain && chain.length > 0 ? chain.map((entry) => `${entry.provider} · ${entry.model}`).join(" → ") : null);
+/** A provider the owner can save has a name; one a profile merely holds is shown as it is written there. */
+const providerNames: Record<string, string> = { anthropic: "Anthropic", "openai-codex": "OpenAI Codex", openrouter: "OpenRouter" };
+const entryText = (entry: CompanionEntry) => `${entry.model} (${providerNames[entry.provider] ?? entry.provider})`;
+const companionChainText = (chain: CompanionEntry[] | null) => (chain && chain.length > 0 ? chain.map(entryText).join(" → ") : null);
 const toDraft = (entries: CompanionEntry[]): ChainEntry[] => entries.map((entry) => ({ runner: entry.provider, model: entry.model }));
 const fromDraft = (entries: ChainEntry[]): CompanionEntry[] => entries.map((entry) => ({ provider: entry.runner, model: entry.model.trim() }));
 
 function CompanionTripLine({ trip }: { trip: CompanionTrip }) {
   const word = stateWords[trip.state];
   const chain = companionChainText(trip.chain);
-  const delegation = trip.delegation ? `${trip.delegation.provider} · ${trip.delegation.model}` : null;
+  const delegation = trip.delegation ? entryText(trip.delegation) : null;
+  // Written and not restarted: the profile holds the chain, the companion does not run it yet.
+  const verb = trip.state === "written_restart_waiting" ? "Its profile holds" : "Runs";
   return (
     <li className="models-companion">
       <div className="models-card-head">
         <h4>{trip.tripName}</h4>
         <span className={`pill pill-${word.tone}`}>{word.text}</span>
       </div>
-      <p>{chain ? <>Runs {chain}{delegation ? <>. Delegated work: {delegation}</> : null}.</> : <span className="subtle">What it runs is not known.</span>}</p>
+      <p>{chain ? <>{verb} {chain}{delegation ? <>. Delegated work: {delegation}</> : null}.</> : <span className="subtle">What it runs is not known.</span>}</p>
       <p className="subtle">
-        {trip.readAt ? `Read ${ago(trip.readAt)}.` : "Not read yet."}
-        {trip.state === "not_read" && trip.reason ? ` ${notReadWords[trip.reason] ? `Not read because ${notReadWords[trip.reason]}.` : ""}` : ""}
+        {trip.readAt ? `Checked ${ago(trip.readAt)}.` : "Not checked yet."}
+        {!chain && trip.reason && notReadWords[trip.reason] ? ` Not read because ${notReadWords[trip.reason]}.` : ""}
         {stateHelp[trip.state] ? ` ${stateHelp[trip.state]}` : ""}
       </p>
     </li>
@@ -436,6 +441,16 @@ function CompanionsSection({ data }: { data: CompanionModels }) {
   const complete = draft.length > 0 && draft.every((entry) => entry.model.trim() !== "") && (delegation === null || delegation.model.trim() !== "");
   const limit = 4;
   const firstProvider = choices[0]?.id ?? "";
+  // A new row never repeats one already in the chain (the server refuses a duplicate): the first suggestion not in use, or an empty model to fill in.
+  const nextEntry = (current: ChainEntry[]): ChainEntry => {
+    for (const choice of choices) {
+      for (const model of suggestionsFor(choice.id)) {
+        if (!current.some((entry) => entry.runner === choice.id && entry.model.trim() === model)) return { runner: choice.id, model };
+      }
+    }
+    return { runner: firstProvider, model: "" };
+  };
+  const repeated = new Set(fromDraft(draft).map((entry) => `${entry.provider}\n${entry.model}`)).size !== draft.length;
 
   async function run(action: () => Promise<CompanionModels>, done: string) {
     setBusy(true);
@@ -471,7 +486,7 @@ function CompanionsSection({ data }: { data: CompanionModels }) {
         {draft.length === 0 ? <p className="subtle">No chain is saved. Companions keep the model they run now.</p> : null}
         <div className="button-row">
           {draft.length < limit ? (
-            <button className="button button-quiet" type="button" disabled={busy} onClick={() => setDraft((d) => [...d, { runner: firstProvider, model: suggestionsFor(firstProvider)[0] ?? "" }])}>
+            <button className="button button-quiet" type="button" disabled={busy} onClick={() => setDraft((d) => [...d, nextEntry(d)])}>
               {draft.length === 0 ? "+ Add model" : "+ Add fallback"}
             </button>
           ) : null}
@@ -498,7 +513,7 @@ function CompanionsSection({ data }: { data: CompanionModels }) {
         )}
         <div className="button-row">
           <button
-            className="button" type="button" disabled={busy || !dirty || !complete}
+            className="button" type="button" disabled={busy || !dirty || !complete || repeated}
             onClick={() => void run(() => modelsApi.saveCompanions({ chain: fromDraft(draft), delegation: delegation ? fromDraft([delegation])[0]! : null }), "Saved. Nothing was restarted: the rollout's companion step delivers it.")}
           >Save</button>
           {saved ? <button className="button button-quiet" type="button" disabled={busy} onClick={() => void run(modelsApi.clearCompanions, "Removed. Companions keep what they run.")}>Remove</button> : null}
@@ -507,7 +522,7 @@ function CompanionsSection({ data }: { data: CompanionModels }) {
         <MessageLine message={message} />
       </div>
 
-      <h3>What each companion runs</h3>
+      <h3 className="models-companions-heading">What each companion runs</h3>
       {saved ? (
         <p role="status">
           {data.pending === 0 ? "Every companion runs the saved chain." : `${data.pending} of ${live} ${live === 1 ? "companion is" : "companions are"} not on the saved chain yet.`}{" "}

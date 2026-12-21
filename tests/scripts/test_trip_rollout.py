@@ -2236,7 +2236,9 @@ class ModelDelivery(DatabaseCase):
         calls, _ = self.watch()
         for label, chain in {"a provider outside the list": [{"provider": "evil-provider", "model": "m"}],
                              "a model that is not an id": [{"provider": "anthropic", "model": "two words; rm -rf"}],
-                             "an entry twice": [self.SAVED[0], self.SAVED[0]], "an extra key": [{**self.SAVED[0], "base_url": "https://x.invalid"}]}.items():
+                             "an entry twice": [self.SAVED[0], self.SAVED[0]], "an extra key": [{**self.SAVED[0], "base_url": "https://x.invalid"}],
+                             # A credential pasted where a model belongs (built at run time, never a literal in the tree).
+                             "a key where a model belongs": [{"provider": "openrouter", "model": "sk-" + "or-v1-" + "0123456789abcdef" * 4}]}.items():
             with self.subTest(label):
                 self.save(chain)
                 del calls[:]

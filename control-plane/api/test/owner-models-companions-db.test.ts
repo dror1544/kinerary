@@ -343,6 +343,12 @@ describe("owner dashboard F2: the companions' saved model chain", { skip: skip ?
       });
       assert.deepEqual(lines.match!.chain, CHAIN);
       assert.equal(lines.other!.readAt !== null, true);
+      // A stored moment that is not one (boundary review L-1) is served as null; the section still answers.
+      await pool.query("UPDATE control_plane.companion_model_states SET read_at = 'infinity' WHERE profile = $1", [P.other]);
+      const odd = byName(await read(app, s));
+      assert.equal(odd.other!.readAt, null);
+      assert.equal(odd.other!.state, "pending");
+      await pool.query("UPDATE control_plane.companion_model_states SET read_at = now() WHERE profile = $1", [P.other]);
       assert.equal(lines.fresh!.readAt, null);
       assert.deepEqual([lines.hostile!.chain, lines.unread!.chain], [null, null], "a row that fails its check is never served");
       assert.equal(body.pending, 8, "everything but the one that matches");

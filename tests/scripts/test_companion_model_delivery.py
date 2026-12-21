@@ -506,6 +506,26 @@ class Apply(Host):
                 self.assertNotIn(model, result.stdout + result.stderr)
                 self.assertEqual(self.config_bytes("alsace-companion"), before)
 
+    def test_an_emptied_protected_list_refuses_every_apply(self) -> None:
+        """Boundary review L-3: with no entries the list protects nothing, so nothing is written (the read refuses the same way)."""
+        repo = self.home / "repo-copy"
+        (repo / "scripts").mkdir(parents=True)
+        script = repo / "scripts" / "companion-install-host.sh"
+        script.write_bytes(SCRIPT.read_bytes())
+        (repo / "scripts" / "protected-profiles.txt").write_text("# emptied\n")
+        renderer = Path("profile-templates") / "familytrip-companion" / "render_profile.py"     # the script checks it is there
+        (repo / renderer).parent.mkdir(parents=True)
+        (repo / renderer).write_bytes((REPO / renderer).read_bytes())
+        self.profile("familytrip", TEMPLATE_LIKE)
+        before = self.config_bytes("familytrip")
+        full = {**self.trust_env, "HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "KINERARY_RELEASE_TREE": str(self.tree)}
+        result = subprocess.run(["bash", str(script)], input=json.dumps(self.apply_request("familytrip")), capture_output=True, text=True,
+                                env=full, timeout=60)
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("has no entries", result.stderr)
+        self.assertNotIn("MODEL_APPLY", result.stdout)
+        self.assertEqual(self.config_bytes("familytrip"), before)
+
     def test_a_config_it_cannot_safely_rewrite_is_refused_invalid_and_left_alone(self) -> None:
         self.profile("no-config")
         self.profile("not-yaml", "model: [unclosed\n" + CANARY + ": {\n")

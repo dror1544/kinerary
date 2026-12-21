@@ -422,8 +422,8 @@ describe("the owner's Models page: companions", () => {
     expect(companions.getAllByText(/rollout's companion step/).length).toBeGreaterThan(0);
     const line = (name: string) => within(companions.getByRole("heading", { name }).closest("li")!);
     expect(line("alsace-2026").getByText("Matches")).toBeInTheDocument();
-    expect(line("alsace-2026").getByText(/anthropic · claude-sonnet-5-5 → openai-codex · gpt-6-luna → openrouter · anthropic\/claude-haiku-5.5/)).toBeInTheDocument();
-    expect(line("alsace-2026").getByText(/Read 5 min ago/)).toBeInTheDocument();
+    expect(line("alsace-2026").getByText(/Runs claude-sonnet-5-5 \(Anthropic\) → gpt-6-luna \(OpenAI Codex\) → anthropic\/claude-haiku-5\.5 \(OpenRouter\)/)).toBeInTheDocument();
+    expect(line("alsace-2026").getByText(/Checked 5 min ago/)).toBeInTheDocument();
     expect(line("japan-2026").getByText("Pending")).toBeInTheDocument();
     expect(line("orlando-2026").getByText("Refused: provider not signed in on the host")).toBeInTheDocument();
     expect(line("paris-2026").getByText("Not read")).toBeInTheDocument();
