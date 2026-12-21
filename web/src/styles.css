@@ -981,4 +981,4 @@ a.v2-row-title:hover { text-decoration: underline; }
   .owner-shell .models-entry-delegation { grid-template-columns: minmax(0, 1fr); }
   .owner-shell .models-entry-delegation .button { justify-self: start; }
 }
-.owner-shell .models-companions-heading { margin-top: 1.75rem; }
+.owner-shell h3.models-companions-heading { margin: 1.75rem 0 0.5rem; }
