@@ -427,9 +427,7 @@ export async function reconcileSelfLinks(db: pg.Pool, tripId: string, roster: Ro
       WHERE trip_id = $1 AND platform = 'telegram' AND verified_via = 'group_chat_claim' AND role = 'participant' AND NOT (participant_username = ANY($2::text[]))`,
     [tripId, roster.map((person) => person.username)],
   );
-  // NOT shadowed for the new identity record, on purpose: this runs before every claim and tap, on the hot path of a race the claim already
-  // has to win. A traveller the site's roster no longer lists is cleared from the new record by `removeMember` (control-plane removals) and by
-  // the backfill (PR 4); see the handover.
+  identityShadow(db).reconcile(tripId, "telegram", ["group_chat_claim"], roster.map((person) => person.username));
   return result.rowCount ?? 0;
 }
 
@@ -857,7 +855,7 @@ export class TelegramIdentityLink {
       tripId, username, displayName: nameFor(traveller, lang), telegramUserId: userId, promptId: prompt.id, now: new Date(this.now()), siteHolder: holder,
     });
     if (!claimed.ok) {
-      if (claimed.reason === "taken") { this.tapRefused("claim_taken"); return void await this.refreshAfterTaken(prompt, userId, lang, roster, ack); }
+      if (claimed.reason === "taken") { this.tapRefused("claim_taken"); return void await this.refreshAfterTaken(prompt, userId, lang, roster, ack, username); }
       // Only a real "taken" shows the list again. A site that has not got the switch yet, an older site, or a refusal of this traveller
       // each get their own fixed line and leave the question open: a name that was never taken is never reported as taken.
       if (claimed.reason === "refused") { this.tapRefused("claim_refused", claimed.why); return void await ack(say("notAvailable", lang)); }
@@ -894,8 +892,12 @@ export class TelegramIdentityLink {
   }
 
   /** A name that was just taken, or no longer eligible: the person is shown the refreshed list (or told to ask the organizer if it is empty). */
-  private async refreshAfterTaken(prompt: PromptRow, userId: string, lang: Lang, roster: RosterPerson[], ack: (text: string) => Promise<void>): Promise<void> {
-    const { eligible, holder } = await this.eligibleFor(prompt.trip_id, userId, roster);
+  private async refreshAfterTaken(prompt: PromptRow, userId: string, lang: Lang, roster: RosterPerson[], ack: (text: string) => Promise<void>, refused?: string): Promise<void> {
+    const found = await this.eligibleFor(prompt.trip_id, userId, roster);
+    const holder = found.holder;
+    // The name the claim was just refused for is taken, whatever the control plane's links say yet: the site answers `taken` a moment BEFORE
+    // the winner's link is committed here, so a list read from the links alone could offer it again (a race AC-9 used to win only by timing).
+    const eligible = refused === undefined ? found.eligible : found.eligible.filter((traveller) => traveller.username !== refused);
     await ack(say("taken", lang));
     if (eligible.length === 0) return void await this.sendPrivate(userId, say("askOrganizer", lang));
     // A fresh question on the same token: the prompt row keeps its life, its offered list changes.

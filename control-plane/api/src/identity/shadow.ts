@@ -7,10 +7,14 @@
  * server, the WhatsApp poller) `wrapResolver` returns the OLD answer unchanged and, with the switch on, ALSO asks the new resolver and logs
  * the difference, by kind only.
  *
- * THE PROMISE TO THE OLD PATH. Nothing here throws, and nothing here is awaited by an old path: every method starts one background task
- * and returns. A failure in the new path (a missing table, a unique violation, a refused CHECK, a switch that cannot be read) is one log
- * line of FIXED WORDS (an operation name, an outcome kind, a SQLSTATE) and nothing else: never a sender key, a username, a name or a
- * driver message (a 23505 detail prints the key). The old path's result is the same whether this module works, fails or does not exist.
+ * THE PROMISE TO THE OLD PATH, and what it is NOT. Nothing here throws (a log sink that throws is swallowed too), and nothing here is awaited by
+ * an old path: every method queues one background task and returns. A failure in the new path (a missing table, a unique violation, a refused
+ * CHECK, a switch that cannot be read) is one log line of FIXED WORDS (an operation name, an outcome kind, a SQLSTATE) and nothing else: never
+ * a sender key, a username, a name or a driver message (a 23505 detail prints the key). The old path's RESULT is the same whether this module
+ * works, fails or does not exist. Its TIMING is not promised to be untouched: the new path shares the old path's connection pool, so it is
+ * BOUNDED instead: at most two shadow tasks run at once per pool (the other connections stay for the old path), tasks of one trip run one at
+ * a time and in order, an in-flight switch read is shared, and a queue that grows past its limit drops the newest task with one fixed log
+ * line (a shadow write lost is repaired by the PR 4 backfill; an old path stalled is not repaired by anything).
  * Always called AFTER the old path's own COMMIT and on the pool, never on the old transaction's client: a database error on that client
  * would abort the old transaction, and a second connection taking the per-trip lock inside it would wait on it.
  *
@@ -40,9 +44,31 @@ export interface ShadowContext {
   now?: () => number;
 }
 
-const switchCaches = new WeakMap<object, Map<string, { on: boolean; until: number }>>();
+/** At most this many shadow tasks run at once per pool; the rest wait (a pool has 10 connections by default, and the old path needs its own). */
+export const SHADOW_MAX_ACTIVE = 2;
+/** A queue longer than this drops the newest task (one fixed log line). */
+export const SHADOW_MAX_QUEUED = 2000;
+
+interface SwitchCache { values: Map<string, { on: boolean; until: number }>; pending: Map<string, Promise<boolean>> }
+interface Work { trip: string; run: () => Promise<void>; done: () => void }
+interface Queue { active: number; busy: Set<string>; waiting: Work[] }
+
+const switchCaches = new WeakMap<object, SwitchCache>();
+const queues = new WeakMap<object, Queue>();
 const diffLogged = new Map<string, number>();
 const inFlight = new Set<Promise<void>>();
+
+/** Starts the waiting tasks that may start: fewer than the limit running, and none of the task's trip running already. */
+function pump(queue: Queue): void {
+  while (queue.active < SHADOW_MAX_ACTIVE) {
+    const at = queue.waiting.findIndex((work) => !queue.busy.has(work.trip));
+    if (at < 0) return;
+    const [work] = queue.waiting.splice(at, 1) as [Work];
+    queue.active += 1;
+    queue.busy.add(work.trip);
+    void work.run().finally(() => { queue.active -= 1; queue.busy.delete(work.trip); work.done(); pump(queue); });
+  }
+}
 
 /** Waits for every background shadow task started so far (tests; the relay never waits). */
 export async function shadowSettled(): Promise<void> {
@@ -70,69 +96,90 @@ export class IdentityShadow {
     this.now = ctx.now ?? Date.now;
   }
 
-  /** Whether a switch is on for a trip, remembered for half a minute. Never throws; anything unreadable is off. */
+  /** One log line; a sink that throws is the sink's problem, never the caller's (and never an unhandled rejection). */
+  private say = (line: string): void => { try { this.log(line); } catch { /* the log is not the shadow's to repair */ } };
+
+  /** Whether a switch is on for a trip, remembered for half a minute; one read at a time per (trip, name). Never throws; anything unreadable is off. */
   async switchOn(tripId: string, name: string): Promise<boolean> {
     let cache = switchCaches.get(this.db);
-    if (!cache) { cache = new Map(); switchCaches.set(this.db, cache); }
+    if (!cache) { cache = { values: new Map(), pending: new Map() }; switchCaches.set(this.db, cache); }
     const key = `${tripId}\u0000${name}`;
     const at = this.now();
-    const hit = cache.get(key);
+    const hit = cache.values.get(key);
     if (hit && hit.until > at) return hit.on;
-    let on = false;
-    try { on = await featureEnabled(this.db, tripId, name, this.log); } catch { on = false; }
-    cache.set(key, { on, until: at + SHADOW_SWITCH_CACHE_MS });
-    while (cache.size > MAX_REMEMBERED) cache.delete(cache.keys().next().value as string);
-    return on;
+    const reading = cache.pending.get(key);
+    if (reading) return reading;
+    const { values, pending } = cache;
+    const read = (async () => {
+      let on = false;
+      try { on = await featureEnabled(this.db, tripId, name, this.say); } catch { on = false; }
+      values.set(key, { on, until: at + SHADOW_SWITCH_CACHE_MS });
+      while (values.size > MAX_REMEMBERED) values.delete(values.keys().next().value as string);
+      return on;
+    })().finally(() => { pending.delete(key); });
+    pending.set(key, read);
+    return read;
   }
 
   private options(): WriteOptions {
-    return { log: this.log, switchOn: (tripId, name) => this.switchOn(tripId, name) };
+    return { log: this.say, switchOn: (tripId, name) => this.switchOn(tripId, name) };
   }
 
-  /** Starts one background write; its outcome and any failure become one fixed line. Returns at once (the old path never waits for it). */
-  private background(op: string, task: () => Promise<WriteOutcome | number | void>): void {
-    const running: Promise<void> = (async () => {
-      try {
-        // Not in the caller's own tick: the old path returns its answer first, and ours never starts inside its synchronous run.
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        const out = await task();
-        if (out && typeof out === "object" && (out.kind === "taken" || out.kind === "rejected")) {
-          this.log(structuredLog("warn", "identity.shadow_write_refused", { op, outcome: out.kind, ...(out.kind === "rejected" ? { reason: out.reason } : {}) }));
+  /** Queues one background task for a trip; its outcome and any failure become one fixed line. Returns at once (the old path never waits for it). */
+  private background(op: string, tripId: string, task: () => Promise<WriteOutcome | number | void>): void {
+    let queue = queues.get(this.db);
+    if (!queue) { queue = { active: 0, busy: new Set(), waiting: [] }; queues.set(this.db, queue); }
+    if (queue.waiting.length >= SHADOW_MAX_QUEUED) { this.say(structuredLog("warn", "identity.shadow_dropped", { op })); return; }
+    let done!: () => void;
+    const finished = new Promise<void>((resolve) => { done = resolve; });
+    inFlight.add(finished);
+    void finished.then(() => { inFlight.delete(finished); });
+    queue.waiting.push({
+      trip: tripId,
+      done,
+      run: async () => {
+        try {
+          // Not in the caller's own tick: the old path returns its answer first, and ours never starts inside its synchronous run.
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          const out = await task();
+          if (out && typeof out === "object" && (out.kind === "taken" || out.kind === "rejected")) {
+            this.say(structuredLog("warn", "identity.shadow_write_refused", { op, outcome: out.kind, ...(out.kind === "rejected" ? { reason: out.reason } : {}) }));
+          }
+        } catch (error) {
+          this.say(structuredLog("warn", "identity.shadow_write_failed", { op, safe_error_code: errorCode(error) }));
         }
-      } catch (error) {
-        this.log(structuredLog("warn", "identity.shadow_write_failed", { op, safe_error_code: errorCode(error) }));
-      }
-    })().finally(() => { inFlight.delete(running); });
-    inFlight.add(running);
+      },
+    });
+    pump(queue);
   }
 
   // ── the writes (each is the shadow of one old write site) ────────────────────────────────────────────────────────────
 
   sighting(tripId: string, channel: IdentityChannel, senderKey: string, input: { at: Date; displayName?: string | null; photo?: boolean }): void {
-    this.background("sighting", () => recordSighting(this.db, tripId, channel, senderKey, input, this.options()));
+    this.background("sighting", tripId, () => recordSighting(this.db, tripId, channel, senderKey, input, this.options()));
   }
 
   left(tripId: string, channel: IdentityChannel, senderKey: string): void {
-    this.background("left", () => markLeft(this.db, tripId, channel, senderKey, this.options()));
+    this.background("left", tripId, () => markLeft(this.db, tripId, channel, senderKey, this.options()));
   }
 
   /** A claim, an assign or (`username: null`) a Release / an unblock. */
   set(tripId: string, channel: IdentityChannel, senderKey: string, input: SetInput): void {
-    this.background("set", () => setIdentity(this.db, tripId, channel, senderKey, input, this.options()));
+    this.background("set", tripId, () => setIdentity(this.db, tripId, channel, senderKey, input, this.options()));
   }
 
   ignore(tripId: string, channel: IdentityChannel, senderKey: string, decidedBy: DecidedBy, at: Date = new Date(this.now())): void {
-    this.background("ignore", () => ignoreSender(this.db, tripId, channel, senderKey, { decidedBy, at }, this.options()));
+    this.background("ignore", tripId, () => ignoreSender(this.db, tripId, channel, senderKey, { decidedBy, at }, this.options()));
   }
 
   /** What the trip site's Photo senders page says about one WhatsApp sender (the sweep, and the organizer opening the list). */
   siteSender(tripId: string, sender: { ref: string; username: string | null; ignored: boolean }): void {
-    this.background("site", () => followSiteDecision(this.db, tripId, sender.ref, { username: sender.username, ignored: sender.ignored }, new Date(this.now()), this.options()));
+    this.background("site", tripId, () => followSiteDecision(this.db, tripId, sender.ref, { username: sender.username, ignored: sender.ignored }, new Date(this.now()), this.options()));
   }
 
   /** A traveller no longer on the site's roster. */
   reconcile(tripId: string, channel: IdentityChannel, vias: readonly string[], roster: readonly string[]): void {
-    this.background("reconcile", () => reconcileRoster(this.db, tripId, channel, vias, roster, this.options()));
+    this.background("reconcile", tripId, () => reconcileRoster(this.db, tripId, channel, vias, roster, this.options()));
   }
 
   // ── the dual read ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -156,9 +203,9 @@ export class IdentityShadow {
 
   private compare(channel: IdentityChannel, tripId: string, senderId: string, answer: OldResolverPerson | null): void {
     if (typeof senderId !== "string" || !SENDER_KEY_SHAPES[channel].test(senderId)) return;
-    this.background("compare", async () => {
+    this.background("compare", tripId, async () => {
       if (!(await this.switchOn(tripId, SINGLE_IDENTITY_SWITCH))) return;
-      const diff = await shadowCompare(this.db, tripId, channel, senderId, answer, { log: this.log });
+      const diff = await shadowCompare(this.db, tripId, channel, senderId, answer, { log: this.say });
       const line = shadowLogLine(diff);
       if (!line) return;
       const key = `${tripId}\u0000${senderId}\u0000${diff.kinds.join(",")}\u0000${diff.newReason ?? ""}`;
@@ -168,7 +215,7 @@ export class IdentityShadow {
       diffLogged.delete(key);
       diffLogged.set(key, at);
       while (diffLogged.size > MAX_REMEMBERED) diffLogged.delete(diffLogged.keys().next().value as string);
-      this.log(line);
+      this.say(line);
     });
   }
 }

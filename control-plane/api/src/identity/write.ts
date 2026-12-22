@@ -14,7 +14,9 @@
  * THE CONFLICT RULE (owner decision 2026-12-16), applied with the pure functions `resolve.ts` exports (`decisionSupersedes`, `mayLiftIgnore`):
  * organizer and site beat self-claim beats system inference; between two decisions of one rank the strictly LATER `decided_at` wins; an ignore
  * an organizer (or the site, acting for one) set is lifted only by an organizer or the site; a decision with no rank never wins. Writers run
- * in one transaction under a per-trip advisory lock (the lock `claimTraveller` takes, spec section 8), so two writers of one fact serialise.
+ * in one transaction under a per-trip advisory lock of their own (`trip-identity:<trip>`; NOT the lock `claimTraveller` takes, which guards the old tables), so two
+ * writers of one fact serialise. `removeMember` takes the same lock before it clears a removed member's rows, and a writer refuses a username whose invite was
+ * revoked (`superseded` / `removed`), so a mirror that was queued before a removal can never bring the removed member back.
  *
  * WHAT A RELEASE AND A LIFT LEAVE BEHIND (decisions, in the handover). An UNASSIGN (`username: null`) keeps its `decided_by` / `decided_at`: the
  * organizer's Release is a decision, and a person's own later claim (rank 2) does not undo it (the old path blocks that sender's prompts for
@@ -51,7 +53,7 @@ export type WriteOutcome =
   | { kind: "rejected"; reason: "trip" | "channel" | "sender_key" | "username" | "decided_by" | "via" | "name" | "time" | "check" }
   | { kind: "written"; created: boolean }
   | { kind: "unchanged" }
-  | { kind: "superseded"; reason: "rank" | "ignored" }
+  | { kind: "superseded"; reason: "rank" | "ignored" | "removed" }
   | { kind: "taken" };
 
 const MAX_TRIP_ID = 200;
@@ -145,32 +147,65 @@ interface Existing {
   account_user_id: string | null;
 }
 
-/** Runs `fn` on the row for (trip, channel, sender), if any, in one transaction under the per-trip lock; maps the table's own refusals to tags. */
+/** The per-trip advisory lock every writer holds for its transaction, and `removeMember` takes before it clears a removed member's rows. */
+export const identityLockKey = (tripId: string): string => `trip-identity:${tripId}`;
+
+/** The unique indexes of the table, by name: a 23505 means different things for each (see `locked`). */
+const SENDER_INDEX = "trip_identities_sender_idx";
+const TRAVELLER_INDEX = "trip_identities_traveller_idx";
+const constraintOf = (error: unknown): string | undefined => {
+  const name = (error as { constraint?: unknown } | null)?.constraint;
+  return typeof name === "string" ? name : undefined;
+};
+
+/**
+ * Runs `fn` on the row for (trip, channel, sender), if any, in one transaction under the per-trip lock; maps the table's own refusals to tags.
+ * A unique violation is told apart by the index that raised it: the TRAVELLER index is `taken` (another live row of the channel is already that
+ * traveller); the SENDER index means a sighting (which takes no lock) made the row between our read and our insert, so the row is re-read ONCE and
+ * the decision applied to it, never reported as `taken`. Any other unique violation propagates.
+ */
 async function locked(
   db: Pool, tripId: string, channel: string, senderKey: string,
   fn: (client: pg.PoolClient, row: Existing | null) => Promise<WriteOutcome>,
 ): Promise<WriteOutcome> {
-  const client = await db.connect();
-  try {
-    await client.query("BEGIN");
-    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`trip-identity:${tripId}`]);
-    const found = await client.query<Existing>(
-      `SELECT id, participant_username, verified_via, decided_by, decided_at, state, account_user_id
-         FROM control_plane.trip_identities WHERE trip_id = $1 AND channel = $2 AND sender_key = $3 FOR UPDATE`,
-      [tripId, channel, senderKey],
-    );
-    const outcome = await fn(client, found.rows[0] ?? null);
-    await client.query(outcome.kind === "written" ? "COMMIT" : "ROLLBACK");
-    return outcome;
-  } catch (error) {
-    await client.query("ROLLBACK").catch(() => undefined);
-    // 23505: the traveller index (another live row of this channel is already this traveller). 23514: a CHECK the code above did not foresee.
-    if (sqlstate(error) === "23505") return { kind: "taken" };
-    if (sqlstate(error) === "23514") return { kind: "rejected", reason: "check" };
-    throw error;
-  } finally {
-    client.release();
+  for (let attempt = 0; ; attempt += 1) {
+    const client = await db.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [identityLockKey(tripId)]);
+      const found = await client.query<Existing>(
+        `SELECT id, participant_username, verified_via, decided_by, decided_at, state, account_user_id
+           FROM control_plane.trip_identities WHERE trip_id = $1 AND channel = $2 AND sender_key = $3 FOR UPDATE`,
+        [tripId, channel, senderKey],
+      );
+      const outcome = await fn(client, found.rows[0] ?? null);
+      await client.query(outcome.kind === "written" ? "COMMIT" : "ROLLBACK");
+      return outcome;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      if (sqlstate(error) === "23505") {
+        if (constraintOf(error) === TRAVELLER_INDEX) return { kind: "taken" };
+        if (constraintOf(error) === SENDER_INDEX && attempt === 0) continue;
+        throw error;
+      }
+      // 23514: a CHECK the code above did not foresee.
+      if (sqlstate(error) === "23514") return { kind: "rejected", reason: "check" };
+      throw error;
+    } finally {
+      client.release();
+    }
   }
+}
+
+/** Was this username's person REMOVED from the trip? A redeemed invite of theirs is revoked and no live invite or password credential names it. */
+async function removedUsername(client: Pick<pg.PoolClient, "query">, tripId: string, username: string): Promise<boolean> {
+  const { rows } = await client.query<{ removed: boolean }>(
+    `SELECT (EXISTS (SELECT 1 FROM control_plane.site_invites WHERE trip_id = $1 AND runtime_username = $2 AND state = 'revoked' AND redeemed_by IS NOT NULL)
+             AND NOT EXISTS (SELECT 1 FROM control_plane.site_invites WHERE trip_id = $1 AND runtime_username = $2 AND state <> 'revoked')
+             AND NOT EXISTS (SELECT 1 FROM control_plane.web_password_credentials WHERE trip_id = $1 AND runtime_username = $2)) AS removed`,
+    [tripId, username],
+  );
+  return rows[0]?.removed === true;
 }
 
 export interface SetInput {
@@ -209,6 +244,7 @@ export async function setIdentity(
   const account = input.accountUserId === undefined ? undefined : input.accountUserId;
 
   return locked(db, tripId, ch, senderKey, async (client, row) => {
+    if (username !== null && (await removedUsername(client, tripId, username))) return { kind: "superseded", reason: "removed" };
     if (!row) {
       if (username === null) return { kind: "unchanged" };
       await client.query(
@@ -246,7 +282,7 @@ export async function setIdentity(
 
 /**
  * "Not a member": the sender becomes `ignored`, keeps no name and no traveller, and records who decided it (so only an organizer or the site lifts
- * it, `setIdentity` with no username). Only an EXISTING row can be ignored (a sender nobody has seen has nothing to hide). An ignore already in
+ * it, `setIdentity` with no username). A sender with no row gets an `ignored` row with no name. An ignore already in
  * place is kept, except that an ORGANIZER's takes over the origin of a site's (the old path's `ignored_by`).
  */
 export async function ignoreSender(
@@ -258,7 +294,15 @@ export async function ignoreSender(
   if (!validAt(input.at)) return { kind: "rejected", reason: "time" };
   if (!(await enabled(db, tripId, channel as IdentityChannel, options))) return { kind: "disabled" };
   return locked(db, tripId, channel, senderKey, async (client, row) => {
-    if (!row) return { kind: "unchanged" };
+    if (!row) {
+      // A sender nobody has seen yet, hidden first: the hide is a decision and is kept; a later sighting finds it and stores no name.
+      await client.query(
+        `INSERT INTO control_plane.trip_identities (id, trip_id, channel, sender_key, state, decided_by, decided_at, first_seen_at, last_seen_at)
+         VALUES ($1, $2, $3, $4, 'ignored', $5, $6, $6, $6)`,
+        [identityRowId(), tripId, channel, senderKey, input.decidedBy, input.at],
+      );
+      return { kind: "written", created: true };
+    }
     if (row.state === "ignored" && !(input.decidedBy === "organizer" && row.decided_by !== "organizer")) return { kind: "unchanged" };
     if (row.state !== "ignored" && row.decided_by !== null && !decisionSupersedes({ decidedBy: input.decidedBy, decidedAt: input.at }, { decidedBy: row.decided_by, decidedAt: row.decided_at })) {
       return { kind: "superseded", reason: "rank" };
@@ -287,8 +331,8 @@ export async function markLeft(
 }
 
 /**
- * THE SITE'S DECISION ABOUT ONE WHATSAPP SENDER, followed (the shadow of `syncSiteDecisions`). Only an EXISTING row is touched: creating a row from a
- * site-only assignment is the site PR's (spec step 5), and the old path does not make a link from one either. The site's "ignored" ignores the
+ * THE SITE'S DECISION ABOUT ONE WHATSAPP SENDER, followed (the shadow of `syncSiteDecisions`). Only an EXISTING row is touched, except that the site's "ignored" makes an ignored row (no name) when there is none: creating a row from a
+ * site-only ASSIGNMENT is the site PR's (spec step 5), and the old path does not make a link from one either. The site's "ignored" ignores the
  * row; a sender the site no longer ignores is lifted only if the SITE ignored it (an organizer's ignore here stands, as `ignored_by` did), taking
  * the site's traveller when it names one; a link made from the group (no account) that the site now assigns to another traveller, or to none,
  * is suspended by the same ignore (the old path's N2).
@@ -306,8 +350,8 @@ export async function followSiteDecision(
     [tripId, channel, senderKey],
   );
   const row = peek.rows[0];
+  if (site.ignored) return row?.state === "ignored" ? { kind: "unchanged" } : ignoreSender(db, tripId, channel, senderKey, { decidedBy: "site", at }, options);
   if (!row) return { kind: "unchanged" };
-  if (site.ignored) return row.state === "ignored" ? { kind: "unchanged" } : ignoreSender(db, tripId, channel, senderKey, { decidedBy: "site", at }, options);
   if (row.state === "ignored") {
     if (row.decided_by !== "site") return { kind: "unchanged" };
     return setIdentity(db, tripId, channel, senderKey, {

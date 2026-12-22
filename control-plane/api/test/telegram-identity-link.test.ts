@@ -65,8 +65,6 @@ class StandInSite implements IdentitySite {
   reportUnchanged = true;
   /** Holds each `setTelegramId` until this many callers have arrived: both have then passed the control plane's cheap check. */
   barrier = 0;
-  /** Runs before the site answers `taken` for a traveller another account already holds (a test that needs the winner's second store written first). */
-  beforeTaken: (() => Promise<void>) | null = null;
   private waiting: Array<() => void> = [];
   calls: string[] = [];
   private async meet(): Promise<void> {
@@ -99,7 +97,7 @@ class StandInSite implements IdentitySite {
     if (!t) return { kind: "unavailable" };
     if (t.role !== "member") return { kind: "refused" };
     if (t.telegramId === telegramId) return t.viaLogin ? { kind: "taken" } : this.reportUnchanged ? { kind: "ok", unchanged: true } : { kind: "ok" };
-    if (t.telegramId !== null) { await this.beforeTaken?.(); return { kind: "taken" }; }
+    if (t.telegramId !== null) return { kind: "taken" };
     if (this.travellers.some((x) => x.telegramId === telegramId)) return { kind: "taken" };
     t.telegramId = telegramId;
     return { kind: "ok" };
@@ -1129,10 +1127,6 @@ describe("telegram identity link", { skip: SKIP }, () => {
     const a = nextId(); const b = nextId();
     const qa = await asked(w, a);
     const qb = await asked(w, b);
-    // The loser's refreshed list is read from the control plane's links, so it can only leave the taken name off once the winner's link is
-    // written. The site answers `taken` a moment before that write, and the order of the two was down to how warm the connection pool
-    // happened to be (a background query elsewhere in the process tipped it); the loser's refusal now waits for the winner's link.
-    w.site.beforeTaken = async () => { for (let i = 0; i < 500 && (await links(w.tripId)).length === 0; i += 1) await new Promise((r) => setTimeout(r, 2)); };
     await Promise.all([act(w, tapUpdate(a, buttonFor(qa, "Lee").data!)), act(w, tapUpdate(b, buttonFor(qb, "Lee").data!))]);
     const rows = await links(w.tripId);
     assert.equal(rows.length, 1);

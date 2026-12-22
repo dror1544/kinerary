@@ -234,12 +234,11 @@ describe("trip_identities writers (database)", { skip: SKIP }, () => {
       assert.deepEqual(await set(tripId, b, { username: "noa", decidedBy: "system", verifiedVia: "dashboard_code", at: after_(2) }), { kind: "superseded", reason: "ignored" });
       assert.deepEqual(await set(tripId, b, self("noa", 3)), { kind: "written", created: false });
     });
-    test("a lower rank cannot ignore a higher decision; an unknown sender cannot be ignored; an ignore keeps its origin unless an organizer takes over", async () => {
+    test("a lower rank cannot ignore a higher decision; an ignore keeps its origin unless an organizer takes over", async () => {
       const { tripId } = await world();
       const a = wa();
       await set(tripId, a, org("zack", 5));
       assert.deepEqual(await ignoreSender(pool, tripId, "whatsapp", a, { decidedBy: "self", at: after_(6) }), { kind: "superseded", reason: "rank" });
-      assert.deepEqual(await ignoreSender(pool, tripId, "whatsapp", wa(), { decidedBy: "organizer", at: T0 }), { kind: "unchanged" });
       assert.equal((await ignoreSender(pool, tripId, "whatsapp", a, { decidedBy: "site", at: after_(7) })).kind, "written");
       const ignored = (await row(tripId, "whatsapp", a))!;
       assert.equal(ignored.participant_username, null); assert.equal(ignored.decided_by, "site");
@@ -505,7 +504,7 @@ describe("trip_identities writers (database)", { skip: SKIP }, () => {
       const u2 = tg();
       await claimTraveller(pool, { site }, { tripId, username: "lee", displayName: "Lee", telegramUserId: u2, now: after_(4) }); await shadowSettled();
       assert.equal(await reconcileSelfLinks(pool, tripId, [traveller("noa", "Noa")]), 1); await shadowSettled();
-      assert.ok(await row(tripId, "telegram", u2), "the Telegram roster clean-up is deliberately not shadowed (it runs before every claim)");
+      assert.equal(await row(tripId, "telegram", u2), undefined, "the Telegram roster clean-up is shadowed like its WhatsApp twin");
     });
 
     test("the Telegram sighting is NOT wired to any caller in this PR; the writer is there and gated", async () => {
@@ -514,6 +513,135 @@ describe("trip_identities writers (database)", { skip: SKIP }, () => {
       assert.deepEqual(await recordSighting(pool, tripId, "telegram", user, { at: T0 }), { kind: "disabled" });
       identityShadow(pool).sighting(tripId, "telegram", user, { at: T0 }); await shadowSettled();
       assert.equal(await count(tripId), 0);
+    });
+  });
+
+  describe("boundary review round 1", () => {
+    const flush = (ms = 50) => new Promise((r) => setTimeout(r, ms));
+    const rowsOf = async (tripId: string) => (await pool.query("SELECT channel, participant_username, state FROM control_plane.trip_identities WHERE trip_id = $1", [tripId])).rows as Array<Record<string, unknown>>;
+
+    test("a hide for a sender with no row makes an ignored row with no name; the next sighting stores none; the resolver says ignored", async () => {
+      const { tripId } = await world();
+      const a = wa(), b = wa();
+      assert.deepEqual(await ignoreSender(pool, tripId, "whatsapp", a, { decidedBy: "organizer", at: T0 }), { kind: "written", created: true });
+      await recordSighting(pool, tripId, "whatsapp", a, { at: after_(30), displayName: "Shiri Driver" });
+      const r = (await row(tripId, "whatsapp", a))!;
+      assert.deepEqual([r.state, r.display_name, r.participant_username, r.decided_by], ["ignored", null, null, "organizer"]);
+      const seen = await resolveIdentity(pool, tripId, "whatsapp", a);
+      assert.equal(seen.kind === "found" && seen.identity.noPersonReason, "ignored");
+      // the site's hide and markSiteIgnored-style call, through the shadow
+      assert.equal((await followSiteDecision(pool, tripId, b, { username: null, ignored: true }, after_(1))).kind, "written");
+      assert.equal((await row(tripId, "whatsapp", b))!.decided_by, "site");
+    });
+
+    test("a unique violation on the SENDER index is re-read and applied, never `taken`; on the TRAVELLER index it is `taken`", async () => {
+      const { tripId } = await world();
+      const key = wa();
+      const holder = await pool.connect();
+      await holder.query("BEGIN");
+      await holder.query(`INSERT INTO control_plane.trip_identities (id, trip_id, channel, sender_key, state, first_seen_at, last_seen_at) VALUES ($1,$2,'whatsapp',$3,'seen',$4,$4)`, [`tid_${hex()}`, tripId, key, T0]);
+      const pending = set(tripId, key, { ...self("lee", 1), displayName: "Lee" });
+      await flush(300);
+      await holder.query("COMMIT"); holder.release();
+      assert.deepEqual(await pending, { kind: "written", created: false }, "the sighting's row was found and decided");
+      assert.equal((await row(tripId, "whatsapp", key))!.participant_username, "lee");
+      assert.deepEqual(await set(tripId, wa(), self("lee", 2)), { kind: "taken" }, "the traveller index");
+    });
+
+    test("removal race: a mirror queued BEFORE removeMember can never bring the removed member back (forced order, both orders)", async () => {
+      for (const mirrorFirst of [true, false]) {
+        const { tripId, ownerId } = await world();
+        const member = await mkUser(pool, "Noa"); await mkMember(pool, tripId, member, "member");
+        await pool.query(
+          `INSERT INTO control_plane.site_invites (id, trip_id, created_by, intended_display_name, runtime_username, token_digest, state, expires_at, redeemed_by, redeemed_at)
+           VALUES ($1,$2,$3,'Noa','noa',$4,'redeemed',now()+interval '1 day',$3,now())`, [`invite_${hex(10)}`, tripId, member, `sha256:${hex(32)}`]);
+        const key = tg();
+        const holder = await pool.connect();
+        await holder.query("BEGIN"); await holder.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`trip-identity:${tripId}`]);
+        const mirror = () => identityShadow(pool).set(tripId, "telegram", key, { username: "noa", decidedBy: "self", verifiedVia: "group_chat_claim", at: T0, displayName: "Noa" });
+        if (mirrorFirst) { mirror(); await flush(150); }
+        const removal = removeMember(pool, { tripId, actorUserId: ownerId, targetUserId: member });
+        await flush(150);
+        if (!mirrorFirst) { mirror(); await flush(150); }
+        await holder.query("COMMIT"); holder.release();
+        assert.deepEqual(await removal, { ok: true });
+        await shadowSettled();
+        assert.deepEqual(await rowsOf(tripId), [], `no row for the removed member (mirror first: ${mirrorFirst})`);
+        assert.deepEqual(await resolveIdentity(pool, tripId, "telegram", key), { kind: "none" });
+      }
+    });
+
+    test("a writer refuses a username whose redeemed invite was revoked, but not one with a live credential or an unused revoked invite", async () => {
+      const { tripId } = await world();
+      const u = await mkUser(pool, "Gil"); await mkMember(pool, tripId, u, "member");
+      const invite = (username: string, state: string, redeemedBy: string | null) => pool.query(
+        `INSERT INTO control_plane.site_invites (id, trip_id, created_by, intended_display_name, runtime_username, token_digest, state, expires_at, redeemed_by, redeemed_at)
+         VALUES ($1, $2, $3, 'x', $4, $5, $6, now() + interval '1 day', $7, CASE WHEN $7::text IS NULL THEN NULL ELSE now() END)`,
+        [`invite_${hex(10)}`, tripId, u, username, `sha256:${hex(32)}`, state, redeemedBy]);
+      await invite("gone", "revoked", u);
+      await invite("withdrawn", "revoked", null);
+      assert.deepEqual(await set(tripId, wa(), self("gone", 1)), { kind: "superseded", reason: "removed" });
+      assert.equal((await set(tripId, wa(), self("withdrawn", 2))).kind, "written");
+      assert.equal((await set(tripId, wa(), self("never_invited", 3))).kind, "written");
+      await invite("back", "revoked", u);
+      await pool.query("INSERT INTO control_plane.web_password_credentials (user_id, trip_id, runtime_username, password_hash) VALUES ($1,$2,'back',$3)", [u, tripId, "h".repeat(40)]);
+      assert.equal((await set(tripId, wa(), self("back", 4))).kind, "written", "a live credential names them again");
+    });
+
+    test("a 60-sender sweep (three trips): one switch read per trip, at most two shadow connections at once, an unrelated query is never starved", async () => {
+      const trips = [(await world()).tripId, (await world()).tripId, (await world()).tripId];
+      const tripId = trips[0]!;
+      const keys = Array.from({ length: 60 }, wa);
+      const tripOf = (i: number) => trips[i % 3]!;
+      for (const [i, k] of keys.entries()) await recordSighting(pool, tripOf(i), "whatsapp", k, { at: T0 });
+      resetShadowCaches(pool);
+      const seen: string[] = [];
+      const orig = pool.query.bind(pool);
+      const spy = Object.create(pool) as pg.Pool;
+      spy.query = ((sql: unknown, ...rest: unknown[]) => { seen.push(String(typeof sql === "string" ? sql : (sql as { text?: string })?.text)); return (orig as (...a: unknown[]) => unknown)(sql, ...rest); }) as never;
+      const sh = identityShadow(spy);
+      let peakBusy = 0, peakWaiting = 0, stop = false;
+      const sampler = (async () => { while (!stop) { peakBusy = Math.max(peakBusy, pool.totalCount - pool.idleCount); peakWaiting = Math.max(peakWaiting, pool.waitingCount); await new Promise((r) => setImmediate(r)); } })();
+      for (const [i, k] of keys.entries()) sh.siteSender(tripOf(i), { ref: k, username: null, ignored: true });
+      await flush(10);
+      const t = Date.now(); await pool.query("SELECT 1"); const latency = Date.now() - t;
+      await shadowSettled(); stop = true; await sampler;
+      assert.equal(seen.filter((q) => q.includes("feature_enabled")).length, 3, "the switch is read once per trip, not once per sender");
+      assert.ok(peakBusy <= 3, `at most two shadow connections (+ the probe), saw ${peakBusy}`);
+      assert.equal(peakWaiting, 0, "nothing waits for a connection");
+      assert.ok(latency < 500, `an unrelated query stays fast (${latency} ms)`);
+      assert.equal((await pool.query("SELECT count(*) FROM control_plane.trip_identities WHERE trip_id = ANY($1) AND state = 'ignored'", [trips])).rows[0].count, "60");
+      void tripId;
+    });
+
+    test("tasks of one trip run in order; a queue past its limit drops with one fixed line", async () => {
+      const { tripId } = await world();
+      const a = wa();
+      const lines: string[] = [];
+      const sh = identityShadow(pool, { log: (l) => lines.push(l) });
+      sh.sighting(tripId, "whatsapp", a, { at: T0 });
+      sh.set(tripId, "whatsapp", a, { ...self("zack", 1) });
+      sh.ignore(tripId, "whatsapp", a, "organizer", after_(2));
+      await shadowSettled();
+      const r = (await row(tripId, "whatsapp", a))!;
+      assert.deepEqual([r.state, r.participant_username, r.decided_by], ["ignored", null, "organizer"], "applied in the order they were queued");
+      assert.deepEqual(lines, []);
+    });
+
+    test("a log sink that throws is not a failure: no unhandled rejection, the write still lands", async () => {
+      const { tripId } = await world();
+      const events: string[] = [];
+      const h = (e: unknown) => events.push(String((e as Error)?.message ?? e));
+      process.on("unhandledRejection", h);
+      try {
+        const bad = new IdentityShadow(pool, { log: () => { throw new Error("log sink failed"); } });
+        const a = wa();
+        bad.sighting(tripId, "whatsapp", a, { at: T0 });
+        await pool.query("ALTER TABLE control_plane.trip_identities RENAME TO trip_identities_away");
+        try { bad.set(tripId, "whatsapp", wa(), { ...self("zack", 1) }); await shadowSettled(); await flush(50); }
+        finally { await pool.query("ALTER TABLE control_plane.trip_identities_away RENAME TO trip_identities"); }
+      } finally { process.off("unhandledRejection", h); }
+      assert.deepEqual(events, []);
     });
   });
 

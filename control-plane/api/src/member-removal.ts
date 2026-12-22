@@ -30,7 +30,7 @@
  */
 import type pg from "pg";
 import { closeEndedMembershipBindings } from "./chat-binding-codes.js";
-import { clearForRemoval } from "./identity/write.js";
+import { clearForRemoval, identityLockKey } from "./identity/write.js";
 import { structuredLog } from "./redaction.js";
 
 export type RemoveMemberOutcome =
@@ -113,6 +113,9 @@ export async function removeMember(
     // such table is silent). The usernames are read here, before the invite and the credential below are revoked.
     await client.query("SAVEPOINT identity_rows");
     try {
+      // The identity writers' own per-trip lock, held to the end of this transaction: a shadow write queued before this removal either finishes
+      // first (and is cleared below) or waits, then sees the revoked invite and refuses the username. Never a row for a removed member.
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [identityLockKey(input.tripId)]);
       const names = await client.query<{ runtime_username: string | null }>(
         `SELECT runtime_username FROM control_plane.site_invites WHERE trip_id = $1 AND redeemed_by = $2 AND state = 'redeemed'
           UNION SELECT runtime_username FROM control_plane.web_password_credentials WHERE trip_id = $1 AND user_id = $2`,
