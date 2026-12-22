@@ -54,6 +54,20 @@ export interface RoomAttachment { id: string; filename: string; mime: string; si
 /** The sender's own location for THIS turn (S11): used once, to write one context line; never held, never logged. */
 export interface RoomLocation { lat: number; lng: number; accuracyM: number; takenAtMs: number }
 
+/**
+ * The message a row replies to, as the SITE told it (the pending page's `reply_to`: an original for everyone, never an organizers-only
+ * one, and only while the site's reply switch is on). The site is the authority for it: the browser claims nothing here.
+ */
+export interface RoomReply {
+  seq: number;
+  /** The original is the companion's own message. */
+  fromCompanion: boolean;
+  /** A member original's display name; null for the companion's. Already defanged. */
+  authorName: string | null;
+  /** The original's first line, bounded by the site. Already defanged. */
+  text: string;
+}
+
 export interface RoomRow {
   seq: number;
   /** The site's username for the author: never a wire field. Its only way out is the gate's `[sender's trip username: ...]` line on the turn's text. */
@@ -64,6 +78,8 @@ export interface RoomRow {
   /** Only on a row that is a turn; a row held as overheard context drops both. */
   attachments?: RoomAttachment[];
   location?: RoomLocation;
+  /** The message this one replies to (swipe reply on the site), when the site named a readable one. */
+  replyTo?: RoomReply;
 }
 
 /** What the gate made of a turn: the event to push, or why there is none. */

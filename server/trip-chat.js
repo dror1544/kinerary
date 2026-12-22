@@ -491,6 +491,34 @@ function refusingWithoutBody(internal) {
   };
 }
 
+// D-7's quote builder, shared by the members' pages (registerRoutes) and the relay's pending page (registerInternalRoutes). `organizer` is
+// 1 or 0, bound as a parameter; the audience rule is the same allow-list of one the lists use.
+function makeQuoter(db, featureOn) {
+  const VISIBLE = "(@organizer = 1 OR audience = 'all')";
+  const originalStmt = db.prepare(`SELECT seq, author_kind, author, text, audience FROM chat_messages WHERE seq = @seq AND ${VISIBLE}`);
+  const existsStmt = db.prepare('SELECT 1 AS yes FROM chat_messages WHERE seq = ?');
+  const hasFilesStmt = db.prepare('SELECT 1 AS yes FROM chat_attachments WHERE message_seq = ? LIMIT 1');
+  function quoteOf(row, organizer) {
+    if (!featureOn(REPLY_SWITCH)) return undefined;
+    const target = row.reply_to_seq;
+    if (typeof target !== 'number' || !Number.isSafeInteger(target) || target < 1 || target >= row.seq) return undefined;
+    const original = originalStmt.get({ seq: target, organizer });
+    if (!original) return existsStmt.get(target) ? undefined : { unavailable: true };
+    const firstLine = (typeof original.text === 'string' ? original.text : '').split(/\r?\n/).find((part) => part.trim()) ?? '';
+    const letters = [...firstLine.trim()];
+    const quote = {
+      seq: original.seq,
+      author_kind: original.author_kind,
+      author: original.author_kind === 'member' ? original.author : null,
+      text: letters.length > QUOTE_MAX ? `${letters.slice(0, QUOTE_MAX).join('')}…` : letters.join(''),
+    };
+    if (hasFilesStmt.get(original.seq)) quote.attached = true;
+    return quote;
+  }
+  quoteOf.originalStmt = originalStmt; // the reply POST reads the same row under the same rule
+  return quoteOf;
+}
+
 // deps: db, authRequired, internal (controlPlaneAuth.internal), featureOn, isOrganizer(req) -> boolean (server.js builds it from
 // the logic organizerSession uses).
 function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganizer, attachmentsDir, onMessageFiles, servedImage, recordSeen }) {
@@ -569,27 +597,10 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
   //   { unavailable: true }    the original is gone (no row at all). No seq in it, no author, no text
   //   { seq, author_kind, author, text, attached? }   a readable original: its first non-empty line, at most QUOTE_MAX code points
   // The API never writes a reply to a row its sender cannot read, so "exists but unreadable" is a belt for a row written some other way.
-  // `reply_to_seq` itself is never served, and the relay's pages select named columns, so it is never on /pending.
-  const originalStmt = db.prepare(`SELECT seq, author_kind, author, text, audience FROM chat_messages WHERE seq = @seq AND ${VISIBLE}`);
-  const existsStmt = db.prepare('SELECT 1 AS yes FROM chat_messages WHERE seq = ?');
-  const hasFilesStmt = db.prepare('SELECT 1 AS yes FROM chat_attachments WHERE message_seq = ? LIMIT 1');
-  function quoteOf(row, organizer) {
-    if (!featureOn(REPLY_SWITCH)) return undefined;
-    const target = row.reply_to_seq;
-    if (typeof target !== 'number' || !Number.isSafeInteger(target) || target < 1 || target >= row.seq) return undefined;
-    const original = originalStmt.get({ seq: target, organizer });
-    if (!original) return existsStmt.get(target) ? undefined : { unavailable: true };
-    const firstLine = (typeof original.text === 'string' ? original.text : '').split(/\r?\n/).find((part) => part.trim()) ?? '';
-    const letters = [...firstLine.trim()];
-    const quote = {
-      seq: original.seq,
-      author_kind: original.author_kind,
-      author: original.author_kind === 'member' ? original.author : null,
-      text: letters.length > QUOTE_MAX ? `${letters.slice(0, QUOTE_MAX).join('')}…` : letters.join(''),
-    };
-    if (hasFilesStmt.get(original.seq)) quote.attached = true;
-    return quote;
-  }
+  // `reply_to_seq` itself is never served, on any page. The relay's /pending carries the same quote for the companion's view only
+  // (`companionQuoteOf`, below): an original everyone may read, never an organizers-only one.
+  const quoteOf = makeQuoter(db, featureOn);
+  const originalStmt = quoteOf.originalStmt;
   // S7. A member row's files as the member sees them. `read` is the companion having taken the file in (set by the relay's ack).
   const attachmentsStmt = db.prepare('SELECT id, filename, mime, size, read_at FROM chat_attachments WHERE message_seq = ? ORDER BY rowid');
   function attachmentsOf(seq) {
@@ -867,7 +878,7 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
 
   registerOrganizerRoute(router, { db, isOrganizer });
   app.use('/api/chat', authRequired, router);
-  registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir, attachmentsReady, servedImage });
+  registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir, attachmentsReady, servedImage, quoteOf });
 }
 
 // The relay's routes (S5). `req.user` does not exist here: the caller is the control plane, proved by the exchange key.
@@ -887,7 +898,7 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
 //   POST  /typing {seconds}     0..10; the room's typing_until moves (the `chat` live resource wakes); 0 clears.
 //   POST  /status {key, seconds} | {key: null}   the room's status line (a closed set of keys, 1..180 s, or cleared); served to members in
 //                               `changes` and `messages` as `status: {key, seconds_left} | null`. A companion row stored here clears it.
-function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir, attachmentsReady, servedImage }) {
+function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachmentsDir, attachmentsReady, servedImage, quoteOf }) {
   const router = express.Router();
   router.use((req, res, next) => {
     if (!featureOn('web_chat')) return res.status(409).json({ error: 'feature_off' });
@@ -912,10 +923,28 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
   const filesStmt = db.prepare('SELECT id, filename, mime, size FROM chat_attachments WHERE message_seq = ? ORDER BY rowid');
   const locationStmt = db.prepare('SELECT lat, lng, accuracy_m, taken_at FROM chat_locations WHERE message_seq = ? AND taken_at >= ? AND received_at >= ?');
 
+  // The message a pending row replies to, as the COMPANION may be told it (follow-up to S0: a swipe reply must reach the companion as
+  // context). Built by `quoteOf` for a viewer who is NOT an organizer, so the audience rule is the same VISIBLE the members' lists use:
+  // an original for organizers only is never quoted to the relay, whoever replied to it (fail safe: no quote and nothing that says why).
+  // Absent too: the switch is off, the row is not a reply, or the original is gone (the relay is told nothing about a vanished message).
+  // The author is the member's DISPLAY name (as `display_name` on the row), never the username; a companion row has none.
+  const quoteAuthorStmt = db.prepare('SELECT u.name, u.name_en FROM users u WHERE u.username = ?');
+  function companionQuoteOf(row) {
+    if (row.reply_to_seq === null || row.reply_to_seq === undefined) return undefined;
+    const quote = quoteOf({ seq: row.seq, reply_to_seq: row.reply_to_seq }, 0);
+    if (!quote || quote.unavailable) return undefined;
+    let author = null;
+    if (quote.author_kind === 'member' && typeof quote.author === 'string') {
+      const u = quoteAuthorStmt.get(quote.author);
+      author = u?.name_en || u?.name || quote.author;
+    }
+    return { seq: quote.seq, author_kind: quote.author_kind, author, text: quote.text };
+  }
+
   function page(after) {
     sweepExpired();
     sweepLocations(db);
-    const rows = db.prepare(`SELECT m.seq, m.author, m.text, m.addressed, m.relay_state, m.created_at, u.name, u.name_en
+    const rows = db.prepare(`SELECT m.seq, m.author, m.text, m.addressed, m.relay_state, m.created_at, m.reply_to_seq, u.name, u.name_en
       FROM chat_messages m LEFT JOIN users u ON u.username = m.author
       WHERE m.author_kind = 'member' AND m.audience = 'all' AND m.seq > ? ORDER BY m.seq LIMIT ${PENDING_MAX_ROWS + 1}`).all(after);
     const messages = [];
@@ -926,6 +955,8 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
         seq: r.seq, author: r.author, display_name: r.name_en || r.name || r.author, text: r.text,
         addressed: r.addressed, relay_state: r.relay_state, created_at: r.created_at,
       };
+      const quote = companionQuoteOf(r);
+      if (quote) out.reply_to = quote;
       const files = filesStmt.all(r.seq);
       if (files.length) out.attachments = files;
       if (r.addressed === 1 && r.relay_state === 'pending') {

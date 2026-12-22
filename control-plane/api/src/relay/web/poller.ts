@@ -67,7 +67,7 @@ import { resolveInbound } from "../normalize.js";
 import type { WireMessageEvent } from "../protocol.js";
 import { ATTACHMENT_ID, MEDIA_MAX_BYTES, type WebCall, type WebRoomClient } from "./client.js";
 import { resolveBotBehavior, type BotBehavior } from "./behavior.js";
-import { HOLD_MS, MAX_AGE_MS, QUEUE_SOFT_CAP, WebRoom, type AckResult, type GateResult, type LocalGateResult, type RoomAttachment, type RoomLocation, type RoomRow, type WebRooms } from "./rooms.js";
+import { HOLD_MS, MAX_AGE_MS, QUEUE_SOFT_CAP, WebRoom, type AckResult, type GateResult, type LocalGateResult, type RoomAttachment, type RoomLocation, type RoomReply, type RoomRow, type WebRooms } from "./rooms.js";
 import { defangLocation, LOCATION_MARK, webDisplayName, webSenderId } from "./text.js";
 
 /** The platform the relay stamps on a room's turn: the gateway's PRIMARY one (the same rule as WhatsApp's). A constant, so a test pins it. */
@@ -167,6 +167,7 @@ interface RawRow {
   created_at: number;
   attachments: RoomAttachment[];
   location: RoomLocation | undefined;
+  replyTo: RoomReply | undefined;
 }
 
 const ATTACHMENTS_MAX = 10;
@@ -211,6 +212,26 @@ export function locationLine(name: string | null, location: RoomLocation): strin
   return `${LOCATION_MARK}[location of ${who} at ${time} UTC: ${location.lat.toFixed(3)}, ${location.lng.toFixed(3)} (±${location.accuracyM} m) — for this question only; never write coordinates in the chat]`;
 }
 
+/**
+ * The site's quote of the message a row replies to (`reply_to` on the pending page), or undefined for anything that is not exactly a
+ * readable member or companion original: `{unavailable}`, a system row, a missing seq or text. Text and name go through the same
+ * defang as the row's own text. An empty text is kept (a reply to the companion's picture is still a reply to the companion).
+ */
+function readReply(value: unknown): RoomReply | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const q = value as Record<string, unknown>;
+  if (typeof q.seq !== "number" || !Number.isSafeInteger(q.seq) || q.seq <= 0) return undefined;
+  if (q.author_kind !== "member" && q.author_kind !== "companion") return undefined;
+  if (typeof q.text !== "string") return undefined;
+  const fromCompanion = q.author_kind === "companion";
+  return {
+    seq: q.seq,
+    fromCompanion,
+    authorName: fromCompanion ? null : webDisplayName(typeof q.author === "string" ? defangLocation(q.author) : null),
+    text: defangLocation(q.text),
+  };
+}
+
 /** One row as the site gave it, or null when it is not one this relay can read. */
 function readRow(value: unknown, nowMs = Date.now()): RawRow | null {
   if (!value || typeof value !== "object") return null;
@@ -224,7 +245,7 @@ function readRow(value: unknown, nowMs = Date.now()): RawRow | null {
   if (!Number.isFinite(at)) return null;
   return {
     seq: r.seq, author: r.author, display_name: r.display_name, text: r.text, addressed: r.addressed, relay_state: r.relay_state, created_at: at,
-    attachments: readAttachments(r.attachments), location: readLocation(r.location, nowMs),
+    attachments: readAttachments(r.attachments), location: readLocation(r.location, nowMs), replyTo: readReply(r.reply_to),
   };
 }
 
@@ -244,6 +265,9 @@ const toRoomRow = (row: RawRow, turn = false): RoomRow => ({
   createdAtMs: row.created_at,
   ...(turn && row.attachments.length ? { attachments: row.attachments } : {}),
   ...(turn && row.location ? { location: row.location } : {}),
+  // The quote rides on every row (a turn, a switch-off row put to the quiet or judge gate, and a context row, which never uses it): it is
+  // read from the site's page, so it is cheap and harmless to carry.
+  ...(row.replyTo ? { replyTo: row.replyTo } : {}),
 });
 
 /**
@@ -625,7 +649,7 @@ class TripLoop {
     const prepared = await this.prepare(row, false);
     if (prepared.kind === "refused") return { kind: "passed", reason: prepared.reason };
     const { turn, event, route } = prepared;
-    if (mode === "quiet" && !isAddressedToAssistant({ chatType: "group", text: turn.text, assistantNames: route.assistantNames, isReplyToAssistant: false })) {
+    if (mode === "quiet" && !isAddressedToAssistant({ chatType: "group", text: turn.text, assistantNames: route.assistantNames, isReplyToAssistant: turn.isReplyToAssistant })) {
       return { kind: "held" };
     }
     const decision = await companionGate(turn, { kind: "event", event, route }, this.gateDeps(mode === "judge"));
@@ -654,7 +678,14 @@ class TripLoop {
       senderName: row.displayName,
       text: defang(row.text),
       messageId: String(row.seq),
-      isReplyToAssistant: false,
+      // A swipe reply: the SITE names the message (never the browser) and whose it was, so a reply to the companion is addressed to it
+      // and the companion is told what was quoted (the gate's quote line), as on Telegram.
+      ...(row.replyTo ? {
+        replyToMessageId: String(row.replyTo.seq),
+        ...(row.replyTo.text ? { repliedToText: row.replyTo.text } : {}),
+        ...(row.replyTo.authorName ? { repliedToSenderName: row.replyTo.authorName } : {}),
+      } : {}),
+      isReplyToAssistant: row.replyTo?.fromCompanion === true,
       attachment: null,
       repliedToAttachment: null,
       sentAtMs: row.createdAtMs,

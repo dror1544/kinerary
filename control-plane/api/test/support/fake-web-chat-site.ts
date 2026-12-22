@@ -39,6 +39,8 @@ export interface SiteRow {
   location?: { lat: number; lng: number; accuracy_m: number; taken_at: string };
   /** The ids the relay named in this row's ack. */
   read?: string[];
+  /** What the site's pending page serves as `reply_to` for a swipe reply: any value, so a test can send a malformed one. Absent: none. */
+  quote?: unknown;
 }
 
 export interface RecordedRequest { method: string; path: string; query: string; body: Record<string, unknown> | null; status: number }
@@ -99,7 +101,7 @@ export class FakeWebChatSite {
   }
 
   /** A member writes. */
-  post(author: string, text: string, options: { addressed?: boolean; ageMs?: number; state?: SiteRow["relay_state"]; displayName?: string; files?: Array<{ name: string; bytes: Buffer; mime: string }>; location?: SiteRow["location"] } = {}): SiteRow {
+  post(author: string, text: string, options: { addressed?: boolean; ageMs?: number; state?: SiteRow["relay_state"]; displayName?: string; quote?: unknown; files?: Array<{ name: string; bytes: Buffer; mime: string }>; location?: SiteRow["location"] } = {}): SiteRow {
     const addressed = options.addressed === false ? 0 : 1;
     const row: SiteRow = {
       seq: this.nextSeq++, author_kind: "member", author, display_name: options.displayName ?? author[0]!.toUpperCase() + author.slice(1), text, addressed,
@@ -114,6 +116,7 @@ export class FakeWebChatSite {
       });
     }
     if (options.location) row.location = options.location;
+    if (options.quote !== undefined) row.quote = options.quote;
     this.rows.push(row);
     for (const wake of this.waiters) wake();
     return row;
@@ -272,6 +275,7 @@ export class FakeWebChatSite {
         const messages = rows.map((r) => ({
           seq: r.seq, author: r.author, display_name: r.display_name, text: r.text, addressed: r.addressed, relay_state: r.relay_state, created_at: r.created_at,
           ...(r.attachments ? { attachments: r.attachments } : {}),
+          ...(r.quote !== undefined ? { reply_to: r.quote } : {}),
           ...(r.location && (this.serveLocationAlways || (r.addressed === 1 && r.relay_state === "pending")) ? { location: r.location } : {}),
         }));
         finish(200, { messages, cursor: messages.length ? messages[messages.length - 1]!.seq : after, has_more: false, ...(this.botBehavior !== undefined ? { bot_behavior: this.botBehavior } : {}) });
