@@ -9,6 +9,7 @@ said, not read as zero.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import secrets
 import unittest
@@ -22,7 +23,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from control_plane_worker.companion_usage import (
-    CompanionUsageSweep, SeriesUsage, SshUsageAdapter, UsageRead, usage_ledger_enabled,
+    CompanionUsageSweep, ModelReadRefused, SeriesUsage, SshUsageAdapter, UsageRead, checked_model_state, usage_ledger_enabled,
 )
 from control_plane_worker.gateway_reconcile import GatewayHostError
 from tests.support.test_database import test_database_url
@@ -138,6 +139,78 @@ class AdapterParsing(unittest.TestCase):
         run.assert_not_called()
 
 
+class ModelReadParsing(unittest.TestCase):
+    """`companion_model_read` (owner dashboard F2): the host's lines are matched in full and every value is checked again."""
+
+    CHAIN = '{"chain":[{"provider":"anthropic","model":"claude-sonnet-5-5"},{"provider":"ollama-cloud","model":"glm-4.6"}],"delegation":{"provider":"openai-codex","model":"gpt-6.2-astra"}}'
+    NONE = '{"chain":[],"delegation":null}'
+
+    def adapter(self, stdout: str, returncode: int = 0, stderr: str = "") -> tuple[SshUsageAdapter, mock.MagicMock]:
+        proc = SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+        patcher = mock.patch("control_plane_worker.gateway_reconcile.subprocess.run", return_value=proc)
+        run = patcher.start()
+        self.addCleanup(patcher.stop)
+        return SshUsageAdapter("host.invalid", "user", "/key", known_hosts="/kh"), run
+
+    def test_a_good_answer_is_parsed_with_the_request_of_names_only(self) -> None:
+        adapter, run = self.adapter(f"MODEL aa-one ok {self.CHAIN}\nMODEL bb-two absent {self.NONE}\nMODEL_READ 2\n")
+        got = adapter.model_read(["aa-one", "bb-two"])
+        self.assertEqual(got["aa-one"], ("ok", [{"provider": "anthropic", "model": "claude-sonnet-5-5"}, {"provider": "ollama-cloud", "model": "glm-4.6"}],
+                                        {"provider": "openai-codex", "model": "gpt-6.2-astra"}))
+        self.assertEqual(got["bb-two"], ("absent", None, None))
+        sent = json.loads(run.call_args.kwargs["input"])
+        self.assertEqual(sent, {"record_type": "companion_model_read", "schema_version": 1, "profiles": ["aa-one", "bb-two"]})
+
+    def test_only_ok_carries_a_chain_and_an_ok_that_fails_its_shape_is_unreadable(self) -> None:
+        good = '{"chain":[{"provider":"anthropic","model":"m"}],"delegation":null}'
+        for label, body in {
+            "not json": "{nope", "a list": "[]", "an empty chain": self.NONE, "ten entries": json.dumps({"chain": [{"provider": "anthropic", "model": f"m{i}"} for i in range(10)], "delegation": None}),
+            "an extra key": '{"chain":[{"provider":"anthropic","model":"m","base_url":"x"}],"delegation":null}',
+            "a provider in capitals": '{"chain":[{"provider":"Anthropic","model":"m"}],"delegation":null}',
+            "a model with a space": '{"chain":[{"provider":"anthropic","model":"a b"}],"delegation":null}',
+            "a bad delegation": '{"chain":[{"provider":"anthropic","model":"m"}],"delegation":{"provider":"x"}}',
+            "a missing key": '{"chain":[{"provider":"anthropic","model":"m"}]}',
+            "a key where a model name belongs": json.dumps({"chain": [{"provider": "openrouter", "model": "sk-" + "or-v1-" + "0123456789abcdef" * 4}], "delegation": None}),
+        }.items():
+            with self.subTest(label):
+                self.assertEqual(checked_model_state("ok", body), ("unreadable", None, None))
+        self.assertEqual(checked_model_state("ok", good)[0], "ok")
+        for status in ("absent", "refused", "unsupported", "unreadable"):
+            self.assertEqual(checked_model_state(status, self.CHAIN), (status, None, None), "a chain on any other status is dropped, never stored")
+
+    def test_what_is_not_an_answer_is_an_error_not_a_shorter_list(self) -> None:
+        one = f"MODEL aa-one ok {self.CHAIN}\n"
+        bad = {
+            "no end marker": one, "an end marker that lies": one + "MODEL_READ 2\n", "a missing profile": "MODEL_READ 0\n",
+            "a profile not asked about": one + f"MODEL zz-evil ok {self.CHAIN}\nMODEL_READ 2\n",
+            "the same profile twice": one + one + "MODEL_READ 2\n", "an unknown status": f"MODEL aa-one flourishing {self.NONE}\nMODEL_READ 1\n",
+            "lines after the end": one + "MODEL_READ 1\n" + one, "prose": "all good\n", "empty": "",
+            "a trailing word": f"MODEL aa-one ok {self.CHAIN} extra\nMODEL_READ 1\n",
+        }
+        for label, out in bad.items():
+            with self.subTest(label):
+                adapter, _ = self.adapter(out)
+                with self.assertRaises(GatewayHostError):
+                    adapter.model_read(["aa-one"])
+
+    def test_AC12_a_refusal_is_told_from_a_host_that_could_not_be_asked(self) -> None:
+        adapter, _ = self.adapter("", returncode=2, stderr="companion-install-host: handoff validation failed\n")
+        with self.assertRaises(ModelReadRefused):
+            adapter.model_read(["aa-one"])
+        for code in (255, 1, 124):
+            adapter, _ = self.adapter("", returncode=code)
+            with self.assertRaises(GatewayHostError) as caught:
+                adapter.model_read(["aa-one"])
+            self.assertNotIsInstance(caught.exception, ModelReadRefused, f"exit {code} is not a refusal")
+
+    def test_it_will_not_ask_about_a_name_the_host_would_refuse(self) -> None:
+        adapter, run = self.adapter("MODEL_READ 0\n")
+        for names in ([], ["Aa-One"], ["../etc"], ["a"]):
+            with self.assertRaises(GatewayHostError):
+                adapter.model_read(names)
+        run.assert_not_called()
+
+
 # ── the switch ────────────────────────────────────────────────────────────────
 
 class FakeHost:
@@ -151,6 +224,22 @@ class FakeHost:
         if isinstance(answer, Exception):
             raise answer
         return answer
+
+
+class ModelHost(FakeHost):
+    """A host that also answers the model read: `models` is {profile: (status, chain, delegation)}; an exception in `model_errors` is raised."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.models: dict[str, Any] = {}
+        self.model_errors: list[Exception] = []
+        self.model_asked: list[list[str]] = []
+
+    def model_read(self, profiles: Any) -> dict[str, Any]:
+        self.model_asked.append(list(profiles))
+        if self.model_errors:
+            raise self.model_errors.pop(0)
+        return {p: self.models.get(p, ("absent", None, None)) for p in profiles}
 
 
 class Switch(unittest.TestCase):
@@ -771,6 +860,176 @@ class SweepTests(unittest.TestCase):
             self.assertEqual(self.sweep().run()["result"], "lock_busy")
         finally:
             holder.close()
+
+
+@unittest.skipIf(SKIP, "CONTROL_PLANE_TEST_DATABASE_URL not set")
+class ModelSweepTests(unittest.TestCase):
+    """AC-7 and AC-12: the sweep keeps what each profile holds, and the model read can never cost the usage reading anything."""
+
+    CHAIN = [{"provider": "anthropic", "model": "claude-sonnet-5-5"}, {"provider": "openrouter", "model": "anthropic/claude-haiku-5.5"}]
+    DELEGATION = {"provider": "openai-codex", "model": "gpt-6.2-astra"}
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        run_test_migrations()
+        cls.conn = psycopg.connect(DB_URL, row_factory=dict_row, autocommit=True)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.conn.close()
+
+    def setUp(self) -> None:
+        self.host = ModelHost()
+        self.trips: list[str] = []
+        self.profiles: list[str] = []
+        self.keys: list[str] = []
+
+    def tearDown(self) -> None:
+        c = self.conn
+        salt = CompanionUsageSweep.load_salt(c)
+        for host_hash in self.keys:
+            k = CompanionUsageSweep.series_key(salt, host_hash)
+            c.execute("DELETE FROM control_plane.model_usage_events WHERE source_key LIKE %s", (f"cmp:{k}:%",))
+            c.execute("DELETE FROM control_plane.companion_usage_cursors WHERE series_key = %s", (k,))
+        for profile in self.profiles:
+            c.execute("DELETE FROM control_plane.companion_usage_reads WHERE profile = %s", (profile,))
+            c.execute("DELETE FROM control_plane.companion_model_states WHERE profile = %s", (profile,))
+            c.execute("DELETE FROM control_plane.companion_model_deliveries WHERE profile = %s", (profile,))
+        for trip_id in self.trips:
+            c.execute("DELETE FROM control_plane.model_usage_events WHERE trip_id = %s", (trip_id,))
+            c.execute("DELETE FROM control_plane.trips WHERE id = %s", (trip_id,))
+
+    def profile_with_trip(self) -> tuple[str, str]:
+        profile = f"mo{rnd(5)}"
+        self.profiles.append(profile)
+        trip_id = f"trip_{rnd(8)}"
+        self.conn.execute("INSERT INTO control_plane.trips(id, slug, lifecycle_state, hermes_profile) VALUES (%s, %s, 'ready_private', %s)",
+                          (trip_id, "model-" + rnd(4), profile))
+        self.trips.append(trip_id)
+        return profile, trip_id
+
+    def sweep(self, now: datetime = NOW) -> CompanionUsageSweep:
+        # The shared test database may hold other trips: the fake host answers for them as `absent`, which is harmless here.
+        return CompanionUsageSweep(DB_URL, self.host, env=ON, interval_minutes=5, now_fn=lambda: now)
+
+    def state(self, profile: str) -> dict[str, Any] | None:
+        return self.conn.execute("SELECT * FROM control_plane.companion_model_states WHERE profile = %s", (profile,)).fetchone()
+
+    def test_AC7_a_profile_never_rolled_shows_the_chain_it_holds_with_its_trip_and_when_it_was_read(self) -> None:
+        profile, trip_id = self.profile_with_trip()
+        self.host.models[profile] = ("ok", self.CHAIN, self.DELEGATION)
+        summary = self.sweep().run()
+        self.assertEqual(summary["result"], "ok")
+        row = self.state(profile)
+        self.assertEqual((row["trip_id"], row["status"], row["chain"], row["delegation"], row["read_at"]),
+                         (trip_id, "ok", self.CHAIN, self.DELEGATION, NOW))
+        self.assertIn(profile, self.host.model_asked[0], "every profile the sweep resolves is asked about")
+
+    def test_a_later_sweep_moves_the_row_and_only_ok_keeps_a_chain(self) -> None:
+        profile, _ = self.profile_with_trip()
+        self.host.models[profile] = ("ok", self.CHAIN, None)
+        self.sweep(NOW).run()
+        self.host.models[profile] = ("unreadable", None, None)
+        self.sweep(NOW + timedelta(minutes=5)).run()
+        row = self.state(profile)
+        self.assertEqual((row["status"], row["chain"], row["delegation"], row["read_at"]), ("unreadable", None, None, NOW + timedelta(minutes=5)))
+        self.host.models[profile] = ("ok", [self.CHAIN[0]], None)
+        self.sweep(NOW + timedelta(minutes=10)).run()
+        self.assertEqual((self.state(profile)["status"], self.state(profile)["chain"]), ("ok", [self.CHAIN[0]]))
+
+    def test_a_profile_the_control_plane_no_longer_knows_loses_its_row_and_the_deliveries_are_never_touched(self) -> None:
+        gone, gone_trip = self.profile_with_trip()
+        kept, _ = self.profile_with_trip()
+        self.host.models.update({gone: ("ok", self.CHAIN, None), kept: ("ok", self.CHAIN, None)})
+        self.conn.execute("INSERT INTO control_plane.companion_model_deliveries(profile, trip_id, outcome, wanted) VALUES (%s, %s, 'applied', '{}'::jsonb)",
+                          (gone, gone_trip))
+        self.sweep().run()
+        self.assertIsNotNone(self.state(gone))
+        self.conn.execute("UPDATE control_plane.trips SET hermes_profile = NULL WHERE id = %s", (gone_trip,))
+        self.sweep().run()
+        self.assertIsNone(self.state(gone))
+        self.assertIsNotNone(self.state(kept))
+        self.assertEqual(self.conn.execute("SELECT count(*) AS n FROM control_plane.companion_model_deliveries WHERE profile = %s", (gone,)).fetchone()["n"], 1)
+
+    def test_a_profile_naming_no_single_trip_is_kept_with_no_trip(self) -> None:
+        profile, _ = self.profile_with_trip()
+        self.conn.execute("INSERT INTO control_plane.trips(id, slug, lifecycle_state, hermes_profile) VALUES (%s, %s, 'ready_private', %s)",
+                          (f"trip_{rnd(8)}", "model-" + rnd(4), profile))
+        self.trips.append(self.conn.execute("SELECT id FROM control_plane.trips WHERE slug LIKE 'model-%%' ORDER BY id DESC LIMIT 1").fetchone()["id"])
+        self.host.models[profile] = ("ok", self.CHAIN, None)
+        self.sweep().run()
+        self.assertIsNone(self.state(profile)["trip_id"])
+
+    def test_AC12_an_installer_that_refuses_the_request_stores_every_profile_unsupported_and_usage_is_unaffected(self) -> None:
+        profile, trip_id = self.profile_with_trip()
+        item = series(profile, "main", calls=3, i=100, o=20)
+        self.keys.append(item.series)
+        self.host.usage = lambda profiles, since: UsageRead({profile: "ok"}, [item])  # type: ignore[method-assign]
+        self.host.model_errors.append(ModelReadRefused("model read over ssh exited 2: companion-install-host: handoff validation failed"))
+        with self.assertLogs("control_plane_worker.companion_usage", level="INFO") as logs:
+            summary = self.sweep().run()
+        self.assertEqual((summary["result"], summary["written"], summary["calls"]), ("ok", 1, 3), "the usage row is written")
+        row = self.state(profile)
+        self.assertEqual((row["status"], row["chain"], row["delegation"]), ("unsupported", None, None))
+        said = [line for line in logs.output if "model_read" in line]
+        self.assertEqual(len(said), 1)
+        self.assertIn("host_does_not_know_the_request", said[0])
+        self.assertEqual(len(self.rows_for(trip_id)), 1)
+
+    def rows_for(self, trip_id: str) -> list[dict[str, Any]]:
+        return self.conn.execute("SELECT * FROM control_plane.model_usage_events WHERE trip_id = %s", (trip_id,)).fetchall()
+
+    def test_a_host_that_cannot_be_asked_leaves_the_previous_rows_and_is_said_once_per_change(self) -> None:
+        profile, _ = self.profile_with_trip()
+        self.host.models[profile] = ("ok", self.CHAIN, None)
+        sweep = self.sweep(NOW)
+        sweep.run()
+        self.host.model_errors += [GatewayHostError("model read over ssh timed out after 90s: REASON-MARKER"),
+                                   GatewayHostError("model read over ssh timed out after 90s: REASON-MARKER")]
+        with self.assertLogs("control_plane_worker.companion_usage", level="INFO") as logs:
+            for _ in range(2):
+                summary = sweep.run()
+                self.assertEqual(summary["result"], "ok", "the usage sweep itself is fine")
+        said = [line for line in logs.output if "model_read" in line]
+        self.assertEqual(len(said), 1, "said when it changes, not every sweep: " + "\n".join(said))
+        self.assertIn("REASON-MARKER", said[0])
+        row = self.state(profile)
+        self.assertEqual((row["status"], row["chain"], row["read_at"]), ("ok", self.CHAIN, NOW), "the last answer, and its time, stand")
+
+    def test_a_failure_storing_the_models_never_costs_the_usage_rows_or_poisons_the_connection(self) -> None:
+        profile, trip_id = self.profile_with_trip()
+        item = series(profile, "main", calls=2, i=50, o=5)
+        self.keys.append(item.series)
+        self.host.usage = lambda profiles, since: UsageRead({profile: "ok"}, [item])  # type: ignore[method-assign]
+        # A shape the table's own check refuses: the INSERT fails, and the next statements on the same connection must still run.
+        self.host.models[profile] = ("ok", self.CHAIN, None)
+
+        def broken(self_, conn, answers, trips):
+            conn.execute("INSERT INTO control_plane.companion_model_states(profile, status) VALUES ('Not A Profile', 'ok')")
+        with mock.patch.object(CompanionUsageSweep, "_store_model_states", broken), \
+                self.assertLogs("control_plane_worker.companion_usage", level="WARNING") as logs:
+            summary = self.sweep().run()
+        self.assertEqual((summary["result"], summary["written"]), ("ok", 1))
+        self.assertEqual(len(self.rows_for(trip_id)), 1)
+        self.assertTrue(any("model_read_sweep_failed" in line and "error=" in line for line in logs.output), logs.output)
+        self.assertNotIn("Not A Profile", " ".join(logs.output))
+        again = self.sweep(NOW + timedelta(minutes=5)).run()       # the connection is a new one, but the sweep goes on as before
+        self.assertEqual(again["result"], "ok")
+        self.assertEqual(self.state(profile)["status"], "ok")
+
+    def test_an_adapter_with_no_model_read_is_left_alone_and_a_failure_log_never_names_a_profile(self) -> None:
+        profile, _ = self.profile_with_trip()
+        plain = FakeHost()
+        self.profiles.append(profile)
+        sweep = CompanionUsageSweep(DB_URL, plain, env=ON, interval_minutes=5, now_fn=lambda: NOW)
+        with self.assertNoLogs("control_plane_worker.companion_usage", level="WARNING"):
+            self.assertEqual(sweep.run()["result"], "ok")
+        self.assertIsNone(self.state(profile))
+        self.host.model_errors.append(GatewayHostError("model read over ssh exited 255"))
+        with self.assertLogs("control_plane_worker.companion_usage", level="INFO") as logs:
+            self.sweep().run()
+        self.assertTrue(any("model_read_host_failed" in line for line in logs.output))
+        self.assertNotIn(profile, " ".join(line for line in logs.output if "model_read" in line), "a log never names a profile")
 
 
 if __name__ == "__main__":

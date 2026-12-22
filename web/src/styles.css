@@ -971,3 +971,14 @@ a.v2-row-title:hover { text-decoration: underline; }
   .owner-shell th, .owner-shell td { padding: 8px 10px; }
   .owner-shell .models-facts dt { flex-basis: 100%; }
 }
+
+/* Models page, Companions section (owner dashboard F2): one line per trip, and the single delegation entry. */
+.owner-shell ul.models-list { margin: 14px 0 0; padding: 0; list-style: none; }
+.owner-shell .models-companion { display: grid; gap: 6px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--white); }
+.owner-shell .models-companion p { margin: 0; overflow-wrap: anywhere; }
+.owner-shell .models-entry-delegation { grid-template-columns: minmax(120px, 180px) minmax(0, 1fr) auto; }
+@media (max-width: 760px) {
+  .owner-shell .models-entry-delegation { grid-template-columns: minmax(0, 1fr); }
+  .owner-shell .models-entry-delegation .button { justify-self: start; }
+}
+.owner-shell h3.models-companions-heading { margin: 1.75rem 0 0.5rem; }

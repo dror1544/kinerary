@@ -53,6 +53,33 @@ export interface ModelFunction {
 }
 export interface ModelFunctions { runners: ModelRunner[]; recommended: ChainEntry[]; maxChain: number; functions: ModelFunction[] }
 
+export interface CompanionEntry { provider: string; model: string }
+export type CompanionState =
+  | "matches" | "pending" | "written_restart_waiting" | "refused_edited" | "refused_unknown_provenance" | "refused_provider_not_signed_in"
+  | "refused_invalid" | "failed" | "not_read" | "nothing_wanted";
+export interface CompanionTrip {
+  tripId: string;
+  tripName: string;
+  state: CompanionState;
+  /** What the companion's profile holds, first entry first; null when it could not be read. */
+  chain: CompanionEntry[] | null;
+  delegation: CompanionEntry | null;
+  readAt: string | null;
+  /** A closed word: why it was not read, or why the saved chain is refused. */
+  reason: string | null;
+}
+export interface CompanionModels {
+  desired: { chain: CompanionEntry[]; delegation: CompanionEntry | null; updatedAt: string | null } | null;
+  /** The saved chain exists but is not valid. `desired` is null then. */
+  desiredProblem: string | null;
+  recommended: CompanionEntry[];
+  providers: Array<{ id: string; label: string }>;
+  trips: CompanionTrip[];
+  pending: number;
+  /** Companions that belong to no single live trip: counted, never listed. */
+  unassigned: number;
+}
+
 const base = "/v1/owner/models";
 const enc = encodeURIComponent;
 
@@ -64,6 +91,9 @@ export const modelsApi = {
   functions: () => call<ModelFunctions>("GET", `${base}/functions`),
   saveChain: (task: string, chain: ChainEntry[]) => call<{ function: ModelFunction }>("PUT", `${base}/functions/${enc(task)}`, { chain }),
   clearChain: (task: string) => call<{ function: ModelFunction }>("DELETE", `${base}/functions/${enc(task)}`),
+  companions: () => call<CompanionModels>("GET", `${base}/companions`),
+  saveCompanions: (input: { chain: CompanionEntry[]; delegation: CompanionEntry | null }) => call<CompanionModels>("PUT", `${base}/companions`, input),
+  clearCompanions: () => call<CompanionModels>("DELETE", `${base}/companions`),
 };
 
 export function errorCode(error: unknown): string {
@@ -95,7 +125,10 @@ export function describeChainReason(reason: string): string {
     case "duplicate_entry": return "The same runner and model appear twice. Remove one.";
     case "too_long": return "A chain can have at most four entries.";
     case "empty": return "Add at least one model.";
-    case "bad_model": return "A model name cannot be empty or contain spaces.";
+    case "bad_model": return "A model name is letters, digits and . _ : / - only, and at most 100 characters.";
+    case "bad_provider": return "That provider cannot be used for companions.";
+    case "bad_entry": case "unknown_key": case "not_an_object": return "That chain is not in a shape the server accepts.";
+    case "bad_delegation": return "The delegation model needs a provider and a model name.";
     default: return "That value is not valid.";
   }
 }

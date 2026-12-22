@@ -432,9 +432,11 @@ class Rig:
             path.write_text(body)
             path.chmod(0o755)
         exe(self.fake_bin / "uname", "#!/bin/sh\necho Darwin\n")
-        # `hermes profile create` makes the directory; a gateway command is recorded and does nothing.
+        # `hermes profile create` makes the directory; a gateway command is recorded and does nothing; `plugins list` answers as
+        # Hermes does for the session-reset plugin the installer enables (since #493 it asks, and warns when it is not listed).
         exe(self.fake_bin / "hermes",
             f'#!/bin/sh\ncase "$*" in *gateway*) echo "hermes $*" >> "{self.fake}/hermes.log";; esac\n'
+            'case "$*" in *"plugins list"*) echo "enabled      user     0.2.0    hermes-session-reset-policy";; esac\n'
             '[ "$1 $2" = "profile create" ] && mkdir -p "$HOME/.hermes/profiles/$3"\nexit 0\n')
         exe(self.fake_bin / "launchctl", FAKE_LAUNCHCTL.replace("#!PYTHON", f"#!{PYTHON}"))
         (self.fake_bin / "python3").symlink_to(PYTHON)       # PyYAML for the overlay merge
@@ -2049,6 +2051,301 @@ class CompanionStep(DatabaseCase):
         code, out, err = self.rig.run(["execute", "--plan-file", str(path), "--plan-digest", digest], env)
         self.assertEqual(0, code, out + err)
         self.assertNotIn("companion", out)
+
+
+class ModelDelivery(DatabaseCase):
+    """Owner dashboard F2 (docs/specs/sprint-10/x-owner-f2-companion-delivery.md): the companion step delivers the owner's saved model
+    chain behind KINERARY_COMPANION_MODEL_DELIVERY=1. AC-1 (off is the step as it was), AC-2 (nothing saved writes nothing), AC-3,
+    AC-6 (a declined restart is pending), AC-8 (an edited profile is not written) and the order of the step. The real installer runs
+    in the sandboxed HOME, so what is checked is the profile's real config.yaml, not a stand-in's log."""
+
+    go = CompanionStep.go
+    kickstarts = CompanionStep.kickstarts
+    ON = {"KINERARY_COMPANION_MODEL_DELIVERY": "1"}
+    TEMPLATE_CHAIN = [{"provider": "anthropic", "model": "claude-sonnet-5-5"}, {"provider": "openai-codex", "model": "gpt-6-luna"},
+                      {"provider": "openrouter", "model": "anthropic/claude-haiku-5.5"}]
+    SAVED = [{"provider": "openai-codex", "model": "gpt-6-luna"}, {"provider": "anthropic", "model": "claude-sonnet-5-5"}]
+
+    def setUp(self):
+        super().setUp()
+        for table in ("companion_model_desired", "companion_model_states", "companion_model_deliveries"):
+            self.sql.run(f"DELETE FROM control_plane.{table}")
+        self.sign_in("anthropic", "openai-codex", "openrouter")
+        (self.rig.fake / "bridge-tools.txt").write_text("\n".join(TOOLS_V2) + "\n")
+
+    # -- fixtures
+
+    def sign_in(self, *providers):
+        pool = {p: [{"id": "x", "access_token": "TOKEN-CANARY"}] for p in providers}
+        (self.rig.hermes_home / ".hermes" / "auth.json").write_text(json.dumps({"credential_pool": pool}))
+
+    def save(self, chain=None, delegation=None):
+        self.sql.run("DELETE FROM control_plane.companion_model_desired")
+        self.sql.run("""INSERT INTO control_plane.companion_model_desired(chain, delegation, updated_by)
+                        VALUES (:'chain'::jsonb, NULLIF(:'delegation', '')::jsonb, 'test:fixture')""",
+                     chain=json.dumps(self.SAVED if chain is None else chain), delegation=json.dumps(delegation) if delegation else "")
+
+    def companion_only(self, slug, name="again.json", env=None, plan_args=()):
+        code, out, err, path, digest = self.rig.plan(self.rig.r2, [slug], "companion", name=name) if not plan_args else (None,) * 5
+        if plan_args:
+            argv = ["plan", "--release", self.rig.r2, "--trip", slug, "--steps", "companion", "--plan-file", str(self.rig.dir / name), *plan_args]
+            code, out, err = self.rig.run(argv)
+            path, digest = self.rig.dir / name, re.search(r"^digest\s+(sha256:[a-f0-9]{64})$", out, re.M)[1]
+        self.assertEqual(0, code, out + err)
+        return self.rig.run(["execute", "--plan-file", str(path), "--plan-digest", digest], env or self.rig.env(**self.ON)) + (path, digest)
+
+    def config_path(self, slug):
+        return self.rig.profile_dir(slug) / "config.yaml"
+
+    def config(self, slug):
+        import yaml
+        return yaml.safe_load(self.config_path(slug).read_text())
+
+    def state(self, slug):
+        rows = self.sql.rows("""SELECT row_to_json(x) FROM (SELECT status, chain, delegation, trip_id FROM control_plane.companion_model_states
+                                 WHERE profile = :'p') x""", p=self.rig.trips[slug]["profile"])
+        return rows[0] if rows else None
+
+    def delivery(self, slug):
+        rows = self.sql.rows("""SELECT row_to_json(x) FROM (SELECT outcome, wanted, trip_id FROM control_plane.companion_model_deliveries
+                                 WHERE profile = :'p') x""", p=self.rig.trips[slug]["profile"])
+        return rows[0] if rows else None
+
+    def watch(self):
+        """(requests to the installer and refresh as (kind, tree handed), every SQL text), recorded while the real ones run."""
+        calls, sqls = [], []
+        real_child, real_run = rt.run_child, rt.Db.run
+
+        def child(cfg, args, extra_env=None, timeout=None, input_text=None):
+            if args[:len(cfg.companion_install_cmd)] == cfg.companion_install_cmd or args[:len(cfg.companion_refresh_cmd)] == cfg.companion_refresh_cmd:
+                kind = json.loads(input_text)["record_type"] if input_text is not None else ("dry-run" if "--dry-run" in args else "refresh")
+                calls.append((kind, bool(extra_env and "KINERARY_RELEASE_TREE" in extra_env)))
+            return real_child(cfg, args, extra_env, timeout, input_text)
+
+        def run(db, sql, **values):
+            sqls.append(sql)
+            return real_run(db, sql, **values)
+        for patcher in (mock.patch.object(rt, "run_child", child), mock.patch.object(rt.Db, "run", run)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return calls, sqls
+
+    # -- AC-1
+
+    def test_ac1_with_the_switch_off_the_step_sends_what_it_always_sent_and_asks_the_database_nothing_new(self):
+        slug = self.rig.trip("a", companion=True)
+        self.save()
+        self.sign_in("anthropic", "openai-codex", "openrouter")
+        before = self.config_path(slug).read_bytes()
+        calls, sqls = self.watch()
+        for label, env in (("unset", self.rig.env()), ("zero", self.rig.env(KINERARY_COMPANION_MODEL_DELIVERY="0")),
+                           ("a word", self.rig.env(KINERARY_COMPANION_MODEL_DELIVERY="true")),
+                           ("a space", self.rig.env(KINERARY_COMPANION_MODEL_DELIVERY="1 "))):
+            with self.subTest(label):
+                del calls[:], sqls[:]
+                code, out, err, _, _ = self.companion_only(slug, name=f"{label}.json", env=env)
+                self.assertEqual(0, code, out + err)
+                self.assertEqual([("companion_profile_rerender", True), ("dry-run", False), ("companion_profile_rerender", True), ("refresh", False)], calls)
+                self.assertEqual([], [q for q in sqls if "companion_model" in q], "no new SQL")
+                self.assertNotIn("model", out.replace("Models", ""), "and nothing new is said")
+        self.assertEqual(before, self.config_path(slug).read_bytes(), "a saved chain is not delivered with the switch off")
+        self.assertEqual((None, None), (self.state(slug), self.delivery(slug)))
+
+    # -- AC-2
+
+    def test_ac2_with_the_switch_on_and_nothing_saved_config_yaml_is_byte_identical_and_the_state_is_recorded(self):
+        slug = self.rig.trip("a", companion=True)
+        before = self.config_path(slug).read_bytes()
+        calls, _ = self.watch()
+        code, out, err, _, _ = self.companion_only(slug)
+        self.assertEqual(0, code, out + err)
+        self.assertEqual(before, self.config_path(slug).read_bytes())
+        self.assertEqual(["companion_profile_rerender", "dry-run", "companion_profile_rerender", "refresh", "companion_model_read"], [c[0] for c in calls],
+                         "no apply request is sent, and the profile is still read")
+        self.assertIn("no chain is saved", out)
+        state = self.state(slug)
+        self.assertEqual(("ok", self.TEMPLATE_CHAIN), (state["status"], state["chain"]))
+        self.assertEqual({"provider": "openai-codex", "model": "gpt-6.2-astra"}, state["delegation"])
+        self.assertEqual(self.rig.trips[slug]["id"], state["trip_id"])
+        self.assertIsNone(self.delivery(slug), "nothing was delivered, so nothing is recorded as a delivery")
+        self.assertEqual(1, len(self.kickstarts()))
+
+    # -- AC-3, the order of the step, AC-5's other half
+
+    def test_ac3_the_saved_chain_is_written_between_the_rerender_and_the_restart_and_read_back_after(self):
+        slug = self.rig.trip("a", companion=True)
+        self.save(delegation={"provider": "openrouter", "model": "vendor/model-x:free"})
+        before = self.config(slug)
+        calls, _ = self.watch()
+        code, out, err, _, _ = self.companion_only(slug)
+        self.assertEqual(0, code, out + err)
+        self.assertEqual([("companion_profile_rerender", True), ("dry-run", False), ("companion_profile_rerender", True),
+                          ("companion_model_apply", True), ("refresh", False), ("companion_model_read", False)], calls,
+                         "check, dry run, re-render, MODEL APPLY (with the tree), restart, MODEL READ (without it)")
+        after = self.config(slug)
+        self.assertEqual({"default": "gpt-6-luna", "provider": "openai-codex"}, after["model"])
+        self.assertEqual([{"provider": "anthropic", "model": "claude-sonnet-5-5"}], after["fallback_providers"])
+        self.assertEqual({"model": "vendor/model-x:free", "provider": "openrouter"}, after["delegation"])
+        three = ("model", "fallback_providers", "delegation")
+        self.assertEqual({k: v for k, v in before.items() if k not in three}, {k: v for k, v in after.items() if k not in three})
+        self.assertEqual([k for k in before if k not in three], [k for k in after if k not in three])
+        [backup] = list((self.rig.hermes_home / ".hermes" / "profile-backups" / self.rig.trips[slug]["profile"]).glob("model-*"))
+        self.assertEqual(before, __import__("yaml").safe_load((backup / "config.yaml").read_text()))
+        self.assertEqual(1, len(self.kickstarts()), "restarted once, after the write")
+        self.assertEqual(("applied", {"chain": self.SAVED, "delegation": {"provider": "openrouter", "model": "vendor/model-x:free"}}),
+                         (self.delivery(slug)["outcome"], self.delivery(slug)["wanted"]))
+        state = self.state(slug)
+        self.assertEqual(("ok", self.SAVED), (state["status"], state["chain"]))
+        self.assertNotIn("TOKEN-CANARY", out + err)
+        self.assertRolloutRows(slug, "ok")
+
+    def test_a_second_run_finds_the_profile_holding_it_and_writes_and_copies_nothing(self):
+        slug = self.rig.trip("a", companion=True)
+        self.save()
+        self.assertEqual(0, self.companion_only(slug)[0])
+        written = self.config_path(slug).read_bytes()
+        code, out, err, _, _ = self.companion_only(slug, name="second.json")
+        self.assertEqual(0, code, out + err)
+        self.assertEqual(written, self.config_path(slug).read_bytes())
+        self.assertEqual(1, len(list((self.rig.hermes_home / ".hermes" / "profile-backups").glob("*/model-*"))))
+        self.assertEqual("unchanged", self.delivery(slug)["outcome"])
+        # The shape the owner's page honours: exactly {chain: [{provider, model}...], delegation: {provider, model} | JSON null}.
+        self.assertEqual({"chain": self.SAVED, "delegation": None}, self.delivery(slug)["wanted"])
+        self.assertEqual(["model", "provider"], sorted(self.delivery(slug)["wanted"]["chain"][0]))
+
+    # -- a chain that cannot be delivered is refused, recorded, and fails the step before the restart
+
+    def test_a_provider_the_host_is_not_signed_in_to_is_refused_recorded_and_the_gateway_is_not_restarted(self):
+        slug = self.rig.trip("a", companion=True)
+        self.save()
+        self.sign_in("anthropic")
+        before = self.config_path(slug).read_bytes()
+        code, out, err, _, _ = self.companion_only(slug)
+        self.assertEqual(1, code)
+        self.assertIn("FAILED at step companion", out)
+        self.assertIn("refused_provider_not_signed_in", out)
+        self.assertEqual(before, self.config_path(slug).read_bytes())
+        self.assertEqual([], self.kickstarts())
+        self.assertEqual("refused_provider_not_signed_in", self.delivery(slug)["outcome"], "recorded before the step failed")
+        self.assertEqual(self.SAVED, self.delivery(slug)["wanted"]["chain"])
+        self.assertRolloutRows(slug, "failed")
+
+    def test_a_saved_row_that_is_not_a_chain_fails_the_step_before_anything_is_touched_and_is_not_echoed(self):
+        slug = self.rig.trip("a", companion=True)
+        before = self.config_path(slug).read_bytes()
+        calls, _ = self.watch()
+        for label, chain in {"a provider outside the list": [{"provider": "evil-provider", "model": "m"}],
+                             "a model that is not an id": [{"provider": "anthropic", "model": "two words; rm -rf"}],
+                             "an entry twice": [self.SAVED[0], self.SAVED[0]], "an extra key": [{**self.SAVED[0], "base_url": "https://x.invalid"}],
+                             # A credential pasted where a model belongs (built at run time, never a literal in the tree).
+                             "a key where a model belongs": [{"provider": "openrouter", "model": "sk-" + "or-v1-" + "0123456789abcdef" * 4}]}.items():
+            with self.subTest(label):
+                self.save(chain)
+                del calls[:]
+                code, out, err, _, _ = self.companion_only(slug, name=f"{label}.json")
+                self.assertEqual(1, code)
+                self.assertIn("is not one this command will send", out)
+                self.assertIn("nothing was written", out)
+                self.assertNotIn("evil-provider", out + err)
+                self.assertNotIn("rm -rf", out + err)
+                self.assertEqual([], calls, "no request of any kind went to the host")
+                self.assertEqual(before, self.config_path(slug).read_bytes())
+        self.assertEqual((None, None), (self.state(slug), self.delivery(slug)))
+
+    def test_an_installer_that_fails_the_apply_is_recorded_as_failed_and_the_step_fails(self):
+        slug = self.rig.trip("a", companion=True)
+        self.save()
+        real = rt.Executor.model_request
+
+        def failing(executor, request, tree, what):
+            if request["record_type"] == "companion_model_apply":
+                raise rt.StepFailed("companion", "the companion installer exited 2 on the model apply")
+            return real(executor, request, tree, what)
+        with mock.patch.object(rt.Executor, "model_request", failing):
+            code, out, err, _, _ = self.companion_only(slug)
+        self.assertEqual(1, code)
+        self.assertEqual("failed", self.delivery(slug)["outcome"])
+        self.assertEqual([], self.kickstarts())
+
+    def test_a_read_back_that_fails_is_said_and_does_not_undo_a_delivery_that_was_made(self):
+        slug = self.rig.trip("a", companion=True)
+        self.save()
+        real = rt.Executor.model_request
+
+        def failing(executor, request, tree, what):
+            if request["record_type"] == "companion_model_read":
+                raise rt.StepFailed("companion", "the companion installer exited 255 on the model read")
+            return real(executor, request, tree, what)
+        with mock.patch.object(rt.Executor, "model_request", failing):
+            code, out, err, _, _ = self.companion_only(slug)
+        self.assertEqual(0, code, out + err)
+        self.assertIn("could not be read back or recorded", out)
+        self.assertEqual("applied", self.delivery(slug)["outcome"])
+        self.assertIsNone(self.state(slug), "no state was invented")
+
+    # -- AC-6
+
+    def test_ac6_a_declined_restart_records_written_not_restarted_and_a_later_unchanged_run_does_not_erase_it(self):
+        slug = self.rig.trip("a", companion=True)
+        self.save()
+        self.rig.lease(slug, 600)
+        code, out, err, _, _ = self.companion_only(slug)
+        self.assertEqual(1, code)
+        self.assertIn("a conversation turn was still in flight", out)
+        self.assertEqual(self.SAVED[0]["model"], self.config(slug)["model"]["default"], "the profile IS written")
+        self.assertEqual("written_not_restarted", self.delivery(slug)["outcome"])
+        self.assertEqual([], self.kickstarts())
+        self.assertIsNone(self.state(slug), "nothing was read back: no restart happened")
+        # The profile holds it now, so the next run's apply is `unchanged`; a declined restart then is not a model problem and must
+        # not erase the fact that the running gateway has not read it.
+        code, out, err, _, _ = self.companion_only(slug, name="second.json")
+        self.assertEqual(1, code)
+        self.assertEqual("written_not_restarted", self.delivery(slug)["outcome"])
+        # The turn ends; the restart happens; now it is in force.
+        import sqlite3
+        db = sqlite3.connect(self.rig.profile_dir(slug) / "state.db")
+        db.execute("DELETE FROM session_turn_leases")
+        db.commit()
+        db.close()
+        code, out, err, _, _ = self.companion_only(slug, name="third.json")
+        self.assertEqual(0, code, out + err)
+        self.assertEqual("unchanged", self.delivery(slug)["outcome"])
+        self.assertEqual(1, len(self.kickstarts()))
+
+    # -- AC-8
+
+    def test_ac8_an_edited_profile_is_not_written_and_the_refusal_is_recorded(self):
+        slug = self.rig.trip("a", companion=True)
+        self.save()
+        self.assertEqual(0, self.go(slug)[0])           # rendered from release two and recorded; model not delivered (switch off there)
+        soul = self.rig.profile_dir(slug) / "SOUL.md"
+        soul.write_text(soul.read_text() + "\nThe organizer's own rule.\n")
+        before = self.config_path(slug).read_bytes()
+        code, out, err, _, _ = self.companion_only(slug, name="edited.json")
+        self.assertEqual(1, code)
+        self.assertIn("was edited in place", out)
+        self.assertEqual(before, self.config_path(slug).read_bytes(), "model included: nothing was written")
+        self.assertEqual("refused_edited", self.delivery(slug)["outcome"])
+
+    def test_ac8_a_profile_of_unknown_provenance_is_recorded_as_such(self):
+        slug = self.rig.trip("a", companion=True)
+        self.save()
+        (self.rig.profile_dir(slug) / ".kinerary-render.json").unlink()
+        before = self.config_path(slug).read_bytes()
+        code, out, err, _, _ = self.companion_only(slug)
+        self.assertEqual(1, code)
+        self.assertEqual(before, self.config_path(slug).read_bytes())
+        self.assertEqual("refused_unknown_provenance", self.delivery(slug)["outcome"])
+
+    def test_with_the_plans_permission_an_edited_profile_proceeds_and_the_model_is_delivered(self):
+        slug = self.rig.trip("a", companion=True)
+        self.save()
+        soul = self.rig.profile_dir(slug) / "SOUL.md"
+        soul.write_text(soul.read_text() + "\nThe organizer's own rule.\n")
+        code, out, err, _, _ = self.companion_only(slug, plan_args=("--overwrite-edited-companion", slug))
+        self.assertEqual(0, code, out + err)
+        self.assertEqual("applied", self.delivery(slug)["outcome"])
+        self.assertEqual(self.SAVED[0]["model"], self.config(slug)["model"]["default"])
 
 
 class RollingBackToAWithdrawnRelease(DatabaseCase):

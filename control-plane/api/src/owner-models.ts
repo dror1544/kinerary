@@ -25,10 +25,11 @@ import {
   MAX_CHAIN, RUNNER_KINDS, SWITCHABLE_TASKS, fallbacksFromJson, setTaskOverride,
   type ChainEntry, type RunnerKind, type SwitchableTask, type TaskBinding,
 } from "./model-task-settings.js";
+import { registerCompanionModelRoutes } from "./owner-companion-models.js";
 import { sha256, type OwnerAccount, type OwnerAuditAction } from "./owner-auth.js";
 
-type Who = { owner: OwnerAccount; via: "session" | "key"; keyId?: string };
-type Guard = (request: FastifyRequest, reply: FastifyReply, need: "read" | "act" | "session", mutation: boolean) => Promise<Who | null>;
+export type Who = { owner: OwnerAccount; via: "session" | "key"; keyId?: string };
+export type Guard = (request: FastifyRequest, reply: FastifyReply, need: "read" | "act" | "session", mutation: boolean) => Promise<Who | null>;
 
 export type VerifyOutcome = "accepted" | "rejected" | "unreachable" | "not_checkable";
 
@@ -126,12 +127,12 @@ export const MODEL_FUNCTIONS: readonly FunctionSpec[] = [
   {
     task: "companion", label: "Companion chat and scheduled messages", group: "agents", service: "companion",
     description: "The trip assistant in Telegram, WhatsApp and the web chat. Its scheduled messages run on the same model.",
-    where: `Each companion's own profile. New companions start on ${companionWords}. Changing running companions from this page is not built yet.`,
+    where: `Each companion's own profile. New companions start on ${companionWords}. To change running companions, save a chain in the Companions section below; the rollout's companion step delivers it.`,
   },
   {
     task: "companion_delegation", label: "Companion: delegated work", group: "agents", service: null,
     description: "Longer jobs the companion hands to a second model.",
-    where: "Each companion's own profile (delegation).",
+    where: "Each companion's own profile (delegation). Saved with the chain in the Companions section below.",
   },
   {
     task: "interview_agent", label: "Interview agent (fallback path)", group: "agents", service: "interview",
@@ -393,6 +394,9 @@ export function registerOwnerModelRoutes(ctx: OwnerModelsContext): void {
     await audit("owner.model_credential.tested", who.owner.id, spec.id, { outcome: detail });
     return { ok: detail === "accepted", detail };
   });
+
+  // The companions' saved chain (owner-companion-models.ts). Saving shares the credential saves' budget per minute, under its own name.
+  registerCompanionModelRoutes(ctx, { recommended: COMPANION_DEFAULT_CHAIN, admit: () => saveAdmitted("companions") });
 
   scope.get("/v1/owner/models/functions", async (request, reply) => {
     const who = await guard(request, reply, "read", false);

@@ -103,7 +103,7 @@ host.
 - The rollout's companion step reads the desired state and writes exactly `model`, `fallback_providers` and
   `delegation` into the profile, keeps a backup, restarts that gateway alone, and reports back what each profile now runs.
 - The page shows, per trip: the chain in force, the chain wanted, and "pending" where they differ. Nothing restarts from the page unless N1 says so.
-- A new companion is rendered with the desired chain, not with whatever the host's root profile holds.
+- A new companion is rendered with the desired chain. (Corrected 2026-12-21: it already gets the template's chain, not the host's root profile's; F2 as built leaves it on the template's chain and shows it as pending. See `x-owner-f2-companion-delivery.md`.)
 - Provider credentials for Hermes: see N2.
 - AC-5 as approved. AC-19 After a companion step, the profile's model block equals the desired state and nothing else in the profile changed. AC-20 A trip whose companion has not been rolled is shown as pending, with the model it is actually running read from the profile, not assumed.
 
