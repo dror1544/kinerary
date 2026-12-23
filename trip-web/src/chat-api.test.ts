@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "./api";
-import { BOT_BEHAVIORS, deleteChatAttachment, getBotBehavior, newNonce, postChatMessage, putBotBehavior, readQuote, readRow, readStatus, resolveBotBehavior } from "./chat-api";
+import { BOT_BEHAVIORS, deleteChatAttachment, getBotBehavior, getConversations, newNonce, openConversation, postChatMessage, putBotBehavior, readQuote, readRow, readStatus, resolveBotBehavior } from "./chat-api";
 import { statusFrom } from "./chat-room";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -208,5 +208,52 @@ describe("D-7 reply: the quote a row carries", () => {
     const bodies = fetchMock.mock.calls.map((call) => JSON.parse(String((call as unknown as [string, RequestInit])[1].body)));
     expect(bodies[0]).toMatchObject({ reply_to_seq: 7 });
     expect(bodies[1]).not.toHaveProperty("reply_to_seq");
+  });
+});
+
+describe("private conversations (S2): what the browser takes from the site and what it sends", () => {
+  const parties = [{ username: "avi", name: "אבי", name_en: "Avi" }, { username: "bat", name: null, name_en: "Bat" }];
+
+  it("a room row carries nothing private; a private row carries exactly the conversation, its people and the companion flag the site served", () => {
+    expect(readRow(base)).not.toHaveProperty("private");
+    expect(readRow({ ...base, private: true, conversation_id: 7, parties, with_bot: true })?.private).toEqual({ conversationId: 7, parties, withBot: true });
+  });
+
+  it("fails safe: a row that names a conversation is private even without the flag; one with no usable id is private with no id (never the room's, never an audience)", () => {
+    expect(readRow({ ...base, conversation_id: 7, parties })?.private?.conversationId).toBe(7);
+    for (const id of [null, 0, -3, 1.5, "7", {}]) {
+      const row = readRow({ ...base, private: true, conversation_id: id, parties: [], with_bot: false });
+      expect(row?.private, `id ${JSON.stringify(id)}`).toEqual({ conversationId: null, parties: [], withBot: false });
+    }
+  });
+
+  it("people that are not well-formed are dropped, never guessed", () => {
+    const row = readRow({ ...base, private: true, conversation_id: 7, parties: [null, "x", { username: "" }, { username: 5 }, { username: "bat", name: 3 }] });
+    expect(row?.private?.parties).toEqual([{ username: "bat", name: null, name_en: null }]);
+  });
+
+  it("a send names the conversation id it was given, and a room send names none", async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ...base, private: true, conversation_id: 7, parties }), { status: 201, headers: { "content-type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    await postChatMessage({ text: "hi", addressed: false, client_nonce: "w-1", conversation_id: 7 });
+    await postChatMessage({ text: "hi", addressed: false, client_nonce: "w-2" });
+    const sent = fetchMock.mock.calls.map((call) => JSON.parse(String((call as unknown as [string, RequestInit])[1].body)));
+    expect(sent[0]).toMatchObject({ conversation_id: 7 });
+    expect(sent[1]).not.toHaveProperty("conversation_id");
+  });
+
+  it("opening sends the others and the companion flag, and returns the site's conversation; an answer with no id is refused", async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ id: 12, parties, with_bot: false, started_at: "a", last_used_at: "b" }), { status: 201, headers: { "content-type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    const conversation = await openConversation(["bat"], false);
+    expect(conversation).toMatchObject({ id: 12, with_bot: false });
+    expect(JSON.parse(String((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body))).toEqual({ parties: ["bat"], with_bot: false });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ parties }), { status: 200, headers: { "content-type": "application/json" } })));
+    await expect(openConversation(["bat"], false)).rejects.toThrow();
+  });
+
+  it("the list keeps the site's order and drops an entry with no usable id", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ conversations: [{ id: 9, parties, with_bot: false }, { id: "x", parties }, { id: 4, parties, with_bot: true }] }), { status: 200, headers: { "content-type": "application/json" } })));
+    expect((await getConversations()).map((c) => c.id)).toEqual([9, 4]);
   });
 });

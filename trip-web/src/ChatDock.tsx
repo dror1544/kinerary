@@ -9,7 +9,7 @@
 // The button never hides the page (D6): the page reserves room under its last content for it (styles.css, `.has-chat`),
 // it shrinks and fades while the page scrolls and returns 600 ms after, and the new-message card goes away on scroll.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
-import { ArrowDown, ArrowUp, MessageCircle, Sparkles, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Lock, MessageCircle, Sparkles, X } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { getMe } from "./api";
 import type { BotBehavior, ChatRow } from "./chat-api";
@@ -29,6 +29,10 @@ import { MAX_TEXT, useDictation, useVoiceLang } from "./voice";
 import { MicButton, voiceStatus } from "./voice-controls";
 import { SettingsButton, SettingsPanel } from "./chat-settings";
 import { askLabel, botWho, enName, heBot, heName, heTo, type BotWho } from "./chat-bot-copy";
+import {
+  AUDIENCE_ID, AudienceBar, PeopleSheet, PrivateMark, announceEveryone, announcePrivate, audienceOfRow, filesLockedNote, namesIn, peopleButtonLabel, privateInputHint, privateRefusedLabel,
+  privateGoneNote, removeFilesNote, replyToEveryone, useChatPrivateSwitch, type Audience,
+} from "./chat-private";
 import { QuoteView, REPLY_TEXT_ID, ReplyBar, ReplyButton, SwipeRow, canReplyTo, notFoundLabel, refusedLabel, sendWithoutLabel, targetOf, useChatReplySwitch, type ReplyTarget } from "./chat-reply";
 
 type Lang = "he" | "en";
@@ -146,7 +150,12 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
   const mapOn = useChatMapSwitch();
   // The `web_chat_reply` switch (default off; anything but the literal true is off): off, no reply button, no swipe, no quote bar.
   const replyOn = useChatReplySwitch();
+  // The `web_chat_private` switch (default off; anything but the literal true is off): off, the people row is not a button, nothing private is asked
+  // of the site, and a private row that is somehow still in the browser's memory is neither drawn nor shown on the peek card (AC-1).
+  const privateOn = useChatPrivateSwitch();
   const state = room.state;
+  const served = state?.rows;
+  const visibleRows = useMemo(() => (served ?? []).filter((row) => privateOn || !row.private), [served, privateOn]);
   const present = Boolean(state);
   useEffect(() => { onPresent?.(present); return () => onPresent?.(false); }, [present, onPresent]);
 
@@ -164,14 +173,14 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
   const checking = state?.status?.key === "checking" && statusUntil > Date.now();
   // The three animated dots (chat-working.ts): on the asker's own state line, and as a typing bubble at the foot of the thread for
   // everyone else, for as long as the companion has a member's question and has not answered, to the cap.
-  const working = useWorking(state?.rows ?? []);
+  const working = useWorking(visibleRows);
 
   const people = useMemo(() => new Map(participants.map((person) => [person.username, person])), [participants]);
   const nameOf = useCallback((username: string | null) => (username ? personName(people.get(username), username, lang) : ""), [people, lang]);
 
   // ── the button, the new-message card and the page's scrolling ───────────────────────────────────────────────
   const [scrolling, setScrolling] = useState(false);
-  const [peek, setPeek] = useState<{ seq: number; name: string; line: string } | null>(null);
+  const [peek, setPeek] = useState<{ seq: number; name: string; line: string; private?: boolean } | null>(null);
   const openRef = useRef(open);
   openRef.current = open;
   useEffect(() => {
@@ -194,12 +203,14 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
     if (!incoming || incoming.seq === seenIncoming.current) return;
     seenIncoming.current = incoming.seq;
     if (openRef.current) return;
+    if (incoming.private && !privateOn) return; // a private row is shown on the peek card only as served and only while the switch is on
     setPeek({
+      ...(incoming.private ? { private: true } : {}),
       seq: incoming.seq,
       name: incoming.author_kind === "companion" ? companionName : nameOf(incoming.author),
       line: incoming.text.split(/\r?\n/).find((part) => part.trim()) ?? "",
     });
-  }, [state, incoming, companionName, nameOf]);
+  }, [state, incoming, companionName, nameOf, privateOn]);
   useEffect(() => {
     if (!peek) return;
     const timer = setTimeout(() => setPeek(null), PEEK_MS);
@@ -243,24 +254,47 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
   // The settings panel (the gear in the header): Escape closes it first, and the chat on the next press.
   const [settingsOpen, setSettingsOpen] = useState(false);
   useEffect(() => { if (!open) setSettingsOpen(false); }, [open]);
+  // The people sheet (S2): Escape closes it before anything else, and focus goes back to the people row's button.
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const peopleButton = useRef<HTMLButtonElement>(null);
+  const sheetWas = useRef(false);
+  useEffect(() => { if (!open || !privateOn) setSheetOpen(false); }, [open, privateOn]);
+  useEffect(() => {
+    if (sheetOpen) sheetWas.current = true;
+    else if (sheetWas.current) { sheetWas.current = false; peopleButton.current?.focus({ preventScroll: true }); }
+  }, [sheetOpen]);
+  // Who the next message is for (D-1): the site's own conversation object, or null for everyone. Never built or guessed here.
+  const [audience, setAudience] = useState<Audience | null>(null);
+  // The switch went off under a message being written: the audience goes with it, and the member is told on the screen, not left to find the bar gone.
+  useEffect(() => {
+    if (privateOn) return;
+    if (audience) setAudienceNote({ text: privateGoneNote(lang), visible: true });
+    setAudience(null);
+  }, [privateOn]); // eslint-disable-line react-hooks/exhaustive-deps
+  // What the audience was before a reply changed it (D-7): cancelling the reply puts it back, so nothing widens or narrows without the member seeing it.
+  const replyPrior = useRef<{ audience: Audience | null } | null>(null);
+  // A line the screen reader is told when the audience changes (and, for a reply that goes to everyone, the member is shown as well).
+  const [audienceNote, setAudienceNote] = useState<{ text: string; visible: boolean } | null>(null);
+  // Conversations seen so far in this visit, by id: a message still on its way is marked with the names it was written for.
+  const seenAudiences = useRef(new Map<number, Audience>());
   // A reply being written (D-7): Escape cancels it before it closes anything else. It never outlives the switch.
   const [replying, setReplying] = useState<ReplyTarget | null>(null);
-  useEffect(() => { if (!replyOn) setReplying(null); }, [replyOn]);
+  useEffect(() => { if (!replyOn) cancelReply(); }, [replyOn]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!open) return;
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (event.key !== "Escape") return;
-      if (settingsOpen) setSettingsOpen(false); else if (replying) setReplying(null); else close();
+      if (sheetOpen) setSheetOpen(false); else if (settingsOpen) setSettingsOpen(false); else if (replying) cancelReply(); else close();
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [open, close, settingsOpen, replying]);
+  }, [open, close, settingsOpen, replying, sheetOpen]); // eslint-disable-line react-hooks/exhaustive-deps
   const toggleSettings = () => {
     if (!settingsOpen && size === "bar") chooseSize("three"); // the panel is drawn above the thread: not in the command-line-only size
     setSettingsOpen(!settingsOpen);
   };
 
-  const rows = state?.rows ?? [];
+  const rows = visibleRows;
   const outgoing = state?.outgoing ?? [];
   const newest = rows.length ? rows[rows.length - 1]!.seq : 0;
   const oldest = rows.length ? rows[0]!.seq : 0;
@@ -485,17 +519,60 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
     const border = Math.max(0, el.offsetHeight - el.clientHeight);
     el.style.height = `${Math.min(el.scrollHeight + border, INPUT_MAX_HEIGHT)}px`;
   }, [draft, open]);
+  // ── who the next message is for (S2) ──
+  const botLabel = companionName || (lang === "he" ? heName(bot) : enName(bot));
+  const audienceNames = audience ? namesIn(audience, { me, lang, people, botLabel }) : [];
+  const namesOfAudience = (value: Audience) => namesIn(value, { me, lang, people, botLabel });
+  const audienceOthers = audience ? audience.parties.filter((party) => party.username !== me) : [];
+  if (audience) seenAudiences.current.set(audience.id, audience);
+  for (const row of rows) { const seen = audienceOfRow(row); if (seen) seenAudiences.current.set(seen.id, seen); }
+  // Whom the companion is asked: in a conversation without it nobody is; with only it, every message is a turn (D11: a direct chat has no "Ask" switch);
+  // with people and it, the room's "Ask" switch as always. In the room the switch alone.
+  const addressed = audience ? (audience.with_bot && (audienceOthers.length === 0 || ask)) : ask;
+  const askShown = !audience || (audience.with_bot && audienceOthers.length > 0);
+  const announce = (value: Audience | null) => setAudienceNote({ text: value ? announcePrivate(lang, namesOfAudience(value)) : announceEveryone(lang), visible: false });
+  /** The sheet, the list in it, and "Back to everyone": a new audience. A reply in progress goes: it was written for the old one (a reply to a private message cannot widen). */
+  const chooseAudience = (next: Audience | null) => {
+    setAudience(next);
+    setReplying(null);
+    replyPrior.current = null;
+    announce(next);
+    setSheetOpen(false);
+  };
+  /** Cancels the reply being written and puts the audience back as it was before the reply took it. */
+  function cancelReply() {
+    setReplying(null);
+    const prior = replyPrior.current;
+    replyPrior.current = null;
+    if (prior && prior.audience?.id !== audience?.id) { setAudience(prior.audience); announce(prior.audience); }
+  }
+  const openSheet = () => {
+    if (size === "bar") chooseSize("three"); // the sheet is drawn over the thread: not in the command-line-only size
+    setSettingsOpen(false);
+    setSheetOpen(true);
+  };
   const submitText = (raw: string) => {
     const text = raw.trim();
+    // Files cannot go into a private conversation yet (S4 builds the rule): the button is closed, and a file already in the box holds the send until it is taken off.
+    if (audience && files.items.length) return;
     if (!text && !files.sendable.length) return;
     stick.current = true;
     // S11: a location is taken only for an addressed message, and only when the switch is on; a family-only message never asks. The
     // fix is taken when the first message of the send is posted (after its file is up), because a fix is only good for two minutes.
     // The messages do not wait for their files: they show now (one per file, the words on the first), the files go on uploading, each
     // message is posted when its own file is up, and the composer is free.
-    room.send(text, ask, { jobs: files.sendable, ...(replying ? { replyTo: replying.seq } : {}), ...(ask && where.on ? { fix: () => where.fixForSend() } : {}) });
+    // A private message carries no location (the site refuses one) and names exactly the conversation the site gave.
+    room.send(text, addressed, {
+      jobs: files.sendable, ...(replying ? { replyTo: replying.seq } : {}), ...(audience ? { conversationId: audience.id } : {}),
+      ...(!audience && ask && where.on ? { fix: () => where.fixForSend() } : {}),
+    });
     setDraft("");
     setReplying(null);
+    // After a reply to a room message went out, the member's own private audience comes back (it never widens by itself); after a reply to a private
+    // message the conversation stays, and the audience line shows it.
+    const prior = replyPrior.current;
+    replyPrior.current = null;
+    if (replying && prior?.audience && !audience) { setAudience(prior.audience); announce(prior.audience); } else setAudienceNote(null);
     files.clear();
   };
   // Dictation: the language comes from what was typed (voice.ts), the words are added after what is in the box, and a send pressed while
@@ -541,11 +618,25 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
   const sendAgain = (row: ChatRow) => {
     setResent((current) => new Set(current).add(row.seq));
     stick.current = true;
+    if (row.private) return; // a private message is never sent again from here: "Send again" is for an addressed room message
     room.send(row.text, true, { ...(row.replyTo && !row.replyTo.unavailable ? { replyTo: row.replyTo.seq } : {}), ...(where.on ? { fix: where.fixForSend() } : {}) });
   };
   // D-7: who a message is from, for a quote or a reply: the companion by its name, a member by theirs, a system line by nobody.
   const whoIs = (kind: ChatRow["author_kind"], author: string | null) => (kind === "companion" ? companionName : kind === "member" ? nameOf(author) : "");
+  // D-7 / AC-21: a reply to a private message is for that message's conversation, set without a visit to the sheet. A reply to a room message while a
+  // private audience is set goes to everyone (the room message's audience wins: a reply is never narrower than what it answers), said on the screen and
+  // to a screen reader, and cancelling the reply puts the member's own audience back. A private row the site did not resolve cannot be replied to.
   const startReply = (row: ChatRow) => {
+    if (row.private && !audienceOfRow(row)) return;
+    if (privateOn && !replyPrior.current) replyPrior.current = { audience };
+    if (row.private) {
+      const target = audienceOfRow(row)!;
+      setAudience(target);
+      announce(target);
+    } else if (audience) {
+      setAudience(null);
+      setAudienceNote({ text: replyToEveryone(lang), visible: true });
+    }
     setReplying(targetOf(row, whoIs(row.author_kind, row.author)));
     field.current?.focus();
   };
@@ -596,14 +687,17 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
     const poster = companion && mapOn && row.map ? row.attachments.find(isInlineImage) : undefined;
     // A media message is pictures a member sent, or the card: it leaves the text cap and puts its caption under the picture.
     const media = Boolean(poster) || (!companion && !system && hasMedia(row.attachments));
+    // AC-16: a private row (the site served it with its conversation and its people) is marked with a lock, who it is for and its own tint.
+    const mark = row.private;
     return (
       <li key={`m${row.seq}`} id={`chat-msg-${row.seq}`}
-        className={`chat-msg${mine ? " is-me" : ""}${companion ? " is-companion" : ""}${system ? " is-system" : ""}${media ? " is-media" : ""}${linked === row.seq ? " is-linked" : ""}`}>
+        className={`chat-msg${mine ? " is-me" : ""}${mark ? " is-private" : ""}${companion ? " is-companion" : ""}${system ? " is-system" : ""}${media ? " is-media" : ""}${linked === row.seq ? " is-linked" : ""}`}>
         {stamp.day && stamp.day !== prevDay ? <time className="chat-day" dateTime={row.created_at}>{dayLabel(row.created_at, lang)}</time> : null}
         <SwipeRow enabled={replyOn && canReplyTo(row)} rtl={lang === "he"} onReply={() => startReply(row)}>
         <div className="chat-row">
           {!mine && !system ? <span className={`chat-av ${companion ? "bot" : tone(row.author ?? "")}`} aria-hidden="true">{initials(name || "?")}</span> : null}
           <div className={`chat-bubble${media ? " is-media" : ""}`}>
+            {mark ? <PrivateMark lang={lang} names={mark.conversationId ? namesIn({ parties: mark.parties, with_bot: mark.withBot }, { me, lang, people, botLabel }) : []} /> : null}
             {!mine && !system && name ? <small className="chat-from">{name}</small> : null}
             {row.audience && row.audience !== "all" ? <small className="chat-from chat-organizers">{copy(lang, "Only organizers see this", "רק מארגנים רואים את זה")}</small> : null}
             {row.replyTo ? <QuoteView quote={row.replyTo} name={row.replyTo.unavailable ? "" : whoIs(row.replyTo.author_kind, row.replyTo.author)} lang={lang} onJump={jumpTo} /> : null}
@@ -659,11 +753,14 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
     const original = entry.replyTo ? rows.find((candidate) => candidate.seq === entry.replyTo) : undefined;
     const quoted = original ? targetOf(original, "") : null;
     const prevDay = previous?.kind === "row" ? when(previous.row.created_at, lang).day : previous?.kind === "outgoing" ? when(previous.entry.created_at, lang).day : null;
+    // A private message still on its way is marked as it will be: never a plain bubble that looks as if it went to the room.
+    const seen = entry.conversationId ? seenAudiences.current.get(entry.conversationId) : undefined;
     return (
-      <li key={`o${entry.nonce}`} className={`chat-msg is-me is-outgoing${entry.status === "failed" ? " is-failed" : ""}`}>
+      <li key={`o${entry.nonce}`} className={`chat-msg is-me is-outgoing${entry.conversationId ? " is-private" : ""}${entry.status === "failed" ? " is-failed" : ""}`}>
         {stamp.day && stamp.day !== prevDay ? <time className="chat-day" dateTime={entry.created_at}>{dayLabel(entry.created_at, lang)}</time> : null}
         <div className="chat-row">
           <div className="chat-bubble">
+            {entry.conversationId ? <PrivateMark lang={lang} names={seen ? namesOfAudience(seen) : []} /> : null}
             {quoted ? <QuoteView quote={quoted} name={whoIs(quoted.author_kind, quoted.author)} lang={lang} onJump={jumpTo} /> : null}
             {entry.text ? <ChatText text={entry.text} lang={lang} /> : null}
             {entry.jobs.length
@@ -679,17 +776,27 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
             {entry.why === "rate" ? copy(lang, "Too many messages. Wait a moment and try again.", "יותר מדי הודעות. המתינו רגע ונסו שוב.")
               : entry.why === "upload" ? copy(lang, "Not sent: a file did not go up", "לא נשלחה: קובץ לא עלה")
               : entry.why === "reply" ? refusedLabel(lang)
+              : entry.why === "private" ? privateRefusedLabel(lang)
               : copy(lang, "Not sent", "לא נשלחה")}
             {" · "}
-            {entry.why === "reply"
-              ? <button type="button" className="chat-link" onClick={() => room.dropReply(entry.nonce)}>{sendWithoutLabel(lang)}</button>
-              : <button type="button" className="chat-link" onClick={() => room.retry(entry.nonce)}>{copy(lang, "Try again", "ניסיון חוזר")}</button>}
-            {" · "}
+            {entry.why === "private" ? null
+              : entry.why === "reply"
+              ? <><button type="button" className="chat-link" onClick={() => room.dropReply(entry.nonce)}>{sendWithoutLabel(lang)}</button>{" · "}</>
+              : <><button type="button" className="chat-link" onClick={() => room.retry(entry.nonce)}>{copy(lang, "Try again", "ניסיון חוזר")}</button>{" · "}</>}
             <button type="button" className="chat-link" onClick={() => room.discard(entry.nonce)}>{copy(lang, "Remove", "הסרה")}</button>
           </span>}
       </li>
     );
   };
+
+  const peopleAvatars = (
+    <span className="chat-avs" aria-hidden="true">
+      {/* The bot's seat (D14): first, in its own colour, alive while it works on a message; each Bot behavior has its own look (solid, ringed for judge, grey for quiet). */}
+      <span className={`chat-av seat-bot${working.working.length ? " is-writing" : ""}${behavior === "quiet" ? " is-quiet" : behavior === "judge" ? " is-judge" : ""}`} title={companionName || undefined}><Sparkles size={15} aria-hidden="true" /></span>
+      {others.map((person, index) => <span key={person.username} className={`chat-av ${(["", "c2", "c3"] as const)[index % 3]}`}>{initials(personName(person, person.username, lang))}</span>)}
+      {participants.length > others.length ? <span className="chat-av more" dir="ltr">+{participants.length - others.length}</span> : null}
+    </span>
+  );
 
   return (
     <>
@@ -700,7 +807,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
       </button>
       {peek && !open ? (
         <div className="chat-peek" role="status" onClick={() => onOpenChange(true)}>
-          <small>{peek.name}</small>
+          <small className={peek.private ? "is-private" : undefined}>{peek.private ? <Lock size={11} aria-hidden="true" /> : null}{peek.name}</small>
           <span dir="auto">{peek.line}</span>
         </div>
       ) : null}
@@ -712,23 +819,28 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
             style={liveHeight !== null ? { height: `${liveHeight}px`, transition: "none" } : undefined}>
             <header className="chat-head" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={endPull} onPointerCancel={endPull}>
               <button type="button" className="chat-grab" aria-label={copy(lang, "Resize the chat: drag, or tap to switch between whole screen, three quarters and only the message line", "שינוי גודל הצ'אט: גוררים, או לוחצים כדי לעבור בין מסך מלא, שלושה רבעים ושורת ההודעה בלבד")} />
-              <span className="chat-avs" aria-hidden="true">
-                {/* The bot's seat (D14): first, in its own colour, alive while it works on a message; each Bot behavior has its own look (solid, ringed for judge, grey for quiet). */}
-                <span className={`chat-av seat-bot${working.working.length ? " is-writing" : ""}${behavior === "quiet" ? " is-quiet" : behavior === "judge" ? " is-judge" : ""}`} title={companionName || undefined}><Sparkles size={15} aria-hidden="true" /></span>
-                {others.map((person, index) => <span key={person.username} className={`chat-av ${(["", "c2", "c3"] as const)[index % 3]}`}>{initials(personName(person, person.username, lang))}</span>)}
-                {participants.length > others.length ? <span className="chat-av more" dir="ltr">+{participants.length - others.length}</span> : null}
-              </span>
+              {/* AC-1: with `web_chat_private` on the people row is a button that opens the people sheet; off, it is exactly the decoration it was. */}
+              {privateOn ? (
+                <button ref={peopleButton} type="button" className={`chat-people${audience ? " is-private" : ""}`} aria-haspopup="dialog" aria-expanded={sheetOpen}
+                  aria-label={peopleButtonLabel(lang)} onClick={openSheet}>{peopleAvatars}</button>
+              ) : peopleAvatars}
               <span className="chat-tools">
                 <LocationSwitch lang={lang} state={where} bot={bot} />
-                <button type="button" role="switch" aria-checked={ask} className={`chat-tool chat-ask${ask ? " is-on" : ""}`} onClick={() => setAsk(!ask)}
-                  aria-label={askLabel(lang, bot)}
-                  title={ask ? copy(lang, `${enName(bot, true)} answers this message`, `${heName(bot)} ${heBot(bot, "יענה", "תענה")} להודעה`) : offHint(lang, behavior, bot)}>
-                  <Sparkles size={16} aria-hidden="true" />
-                </button>
+                {askShown ? (
+                  <button type="button" role="switch" aria-checked={ask} className={`chat-tool chat-ask${ask ? " is-on" : ""}`} onClick={() => setAsk(!ask)}
+                    aria-label={askLabel(lang, bot)}
+                    title={ask ? copy(lang, `${enName(bot, true)} answers this message`, `${heName(bot)} ${heBot(bot, "יענה", "תענה")} להודעה`) : offHint(lang, behavior, bot)}>
+                    <Sparkles size={16} aria-hidden="true" />
+                  </button>
+                ) : null}
                 <SettingsButton lang={lang} open={settingsOpen} onToggle={toggleSettings} />
               </span>
               <button type="button" className="chat-x" aria-label={copy(lang, "Close chat", "סגירת הצ'אט")} onClick={close}><X size={18} aria-hidden="true" /></button>
             </header>
+            {privateOn && sheetOpen ? (
+              <PeopleSheet lang={lang} me={me} participants={participants} botLabel={botLabel} current={audience}
+                onChoose={chooseAudience} onClose={() => setSheetOpen(false)} />
+            ) : null}
             {settingsOpen ? (
               <SettingsPanel lang={lang} botCopy={bot}
                 bot={{ behavior, canEdit: isOrganizer, saving: savingBehavior, failed: behaviorFailed, onChange: changeBehavior }}
@@ -761,7 +873,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
               <button type="button" className="chat-jump" onClick={toEnd}><ArrowDown size={14} aria-hidden="true" />{copy(lang, "New messages", "הודעות חדשות")}</button>
             ) : null}
             <ChatOrganizerStrip lang={lang} nameOf={nameOf} bot={bot} />
-            <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); submit(); }}>
+            <form className={`chat-composer${audience ? " is-private" : ""}`} onSubmit={(event) => { event.preventDefault(); submit(); }}>
               {room.lost ? (
                 <p className="chat-notice" role="status">
                   {room.lost === 1 ? copy(lang, "1 photo could not be sent, please attach it again.", "תמונה אחת לא נשלחה, צרפו אותה שוב.") : copy(lang, `${room.lost} photos could not be sent, please attach them again.`, `${room.lost} תמונות לא נשלחו, צרפו אותן שוב.`)}
@@ -770,14 +882,18 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
               ) : null}
               {slow ? <p className="chat-notice" role="status">{copy(lang, "Too many messages. Wait a moment and try again.", "יותר מדי הודעות. המתינו רגע ונסו שוב.")}</p> : null}
               {jumpMissing ? <p className="chat-notice" role="status">{notFoundLabel(lang)}</p> : null}
-              {replyOn && replying ? <ReplyBar target={replying} lang={lang} onCancel={() => { setReplying(null); field.current?.focus(); }} /> : null}
+              {audience ? <AudienceBar lang={lang} names={audienceNames} onEveryone={() => { chooseAudience(null); field.current?.focus(); }} /> : null}
+              {audienceNote ? <p className={audienceNote.visible ? "chat-audience-note" : "chat-sr"} role="status">{audienceNote.text}</p> : null}
+              {audience && files.items.length ? <p className="chat-notice" role="status">{removeFilesNote(lang)}</p> : null}
+              {replyOn && replying ? <ReplyBar target={replying} lang={lang} onCancel={() => { cancelReply(); field.current?.focus(); }} /> : null}
               <ComposerFiles lang={lang} items={files.items} onRemove={files.remove} />
               <div className="chat-compose-row">
-                <AttachButton lang={lang} onPick={files.add} />
+                <AttachButton lang={lang} onPick={files.add} lockedNote={audience ? filesLockedNote(lang) : undefined} />
                 <div className="chat-input-wrap">
                   {/* Empty, the box takes the page's direction (a Hebrew page starts at the right); with text it follows the text itself. */}
                   <textarea ref={field} rows={1} maxLength={MAX_TEXT} value={draft} dir={draft ? "auto" : lang === "he" ? "rtl" : "ltr"} className={`chat-input${micShown ? " has-mic" : ""}`}
-                    aria-label={copy(lang, "Message", "הודעה")} aria-describedby={replyOn && replying ? REPLY_TEXT_ID : undefined} placeholder={copy(lang, "Message the family…", "הודעה למשפחה…")}
+                    aria-label={copy(lang, "Message", "הודעה")} aria-describedby={[replyOn && replying ? REPLY_TEXT_ID : "", audience ? AUDIENCE_ID : ""].filter(Boolean).join(" ") || undefined}
+                    placeholder={audience ? privateInputHint(lang) : copy(lang, "Message the family…", "הודעה למשפחה…")}
                     onChange={onInput} onKeyDown={onKeyDown} onFocus={dictationOn ? prefetchLayout : undefined} />
                   {micShown
                     ? <MicButton lang={lang} phase={dictation.phase} silenceSec={dictation.silenceSec} unavailable={dictation.blocked}
@@ -786,7 +902,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
                 </div>
                 <button type="submit" className="chat-send" aria-label={copy(lang, "Send", "שליחה")}
                   title={dictationOn && dictation.phase !== "idle" ? copy(lang, "Stop dictating and send", "עצירת ההכתבה ושליחה") : undefined}
-                  disabled={!draft.trim() && !files.sendable.length}><ArrowUp size={18} aria-hidden="true" /></button>
+                  disabled={audience ? !draft.trim() || files.items.length > 0 : !draft.trim() && !files.sendable.length}><ArrowUp size={18} aria-hidden="true" /></button>
               </div>
               {dictationOn && dictation.error ? <p className="chat-notice" role="alert">{dictation.error}</p> : null}
               {dictationOn && dictation.notice ? <p className="chat-voice-note" role="status">{dictation.notice}</p> : null}

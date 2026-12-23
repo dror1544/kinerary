@@ -43,8 +43,10 @@ export type Outgoing = {
   status: "uploading" | "sending" | "failed";
   /** The message this one replies to (D-7), by seq. Every message of a send carries it (a send of three photos is three replies), so it survives the words moving between them, a retry and a reload. */
   replyTo?: number;
-  /** Why it failed: too many messages in a minute, the nonce was taken by another message, the network, a file that did not go up, files the server no longer holds, or the message it replies to is not there for this member (`reply`: "Send without the quote" or remove). */
-  why?: "rate" | "nonce" | "network" | "upload" | "attachments" | "reply";
+  /** The private conversation this message is for (S2), by the id the site gave. Every message of a send carries it, it is kept in the outbox record across a reload, and it is sent exactly as it is: nothing here infers an audience. */
+  conversationId?: number;
+  /** Why it failed: too many messages in a minute, the nonce was taken by another message, the network, a file that did not go up, files the server no longer holds, or the message it replies to is not there for this member (`reply`: "Send without the quote" or remove), or the private conversation is no longer there for this member (`private`: remove only: it is never offered to the room instead). */
+  why?: "rate" | "nonce" | "network" | "upload" | "attachments" | "reply" | "private";
   /** The newest seq when it was written: a row of mine with this text and a later seq IS this message. */
   afterSeq: number;
   created_at: string;
@@ -94,7 +96,8 @@ function settleOutgoing(outgoing: Outgoing[], rows: ChatRow[], me: string | unde
   for (const pending of outgoing) {
     if (!mayBeSettled(pending)) continue;
     const match = rows.find((row) => row.author_kind === "member" && row.author === me && row.text === pending.text.trim()
-      && sameFiles(row, pending) && row.seq > pending.afterSeq && !used.has(row.seq));
+      && sameFiles(row, pending) && (row.private?.conversationId ?? null) === (pending.conversationId ?? null) && !row.private === !pending.conversationId
+      && row.seq > pending.afterSeq && !used.has(row.seq));
     if (match) { used.add(match.seq); left = left.filter((entry) => entry !== pending); }
   }
   return left;
@@ -243,7 +246,7 @@ export function useChatRoom({ enabled, me, tripKey }: { enabled: boolean; me?: s
   /** The record that keeps `entry` across a reload, or null when there is nothing to keep (words only; a photo the server refuses for what it is). */
   const recordOf = useCallback((entry: Outgoing, owner: string): StoredFile | null => {
     const job = entry.jobs.length === 1 ? uploads.get(entry.jobs[0]!) : undefined;
-    const base = { id: entry.nonce, trip: tripKey ?? "", scope: owner, group: entry.group, order: entry.order, text: entry.text, addressed: entry.addressed, createdAt: entry.created_at, savedAt: Date.now(), ...(entry.replyTo ? { replyTo: entry.replyTo } : {}) };
+    const base = { id: entry.nonce, trip: tripKey ?? "", scope: owner, group: entry.group, order: entry.order, text: entry.text, addressed: entry.addressed, createdAt: entry.created_at, savedAt: Date.now(), ...(entry.replyTo ? { replyTo: entry.replyTo } : {}), ...(entry.conversationId ? { conversationId: entry.conversationId } : {}) };
     if (job) {
       if (job.status === "failed" && isRefusalCode(job.error)) return null; // too large, empty, the wrong kind: the same bytes get the same answer
       if (job.status === "done" && job.uploaded) return { ...base, name: job.name, type: job.file.type, size: job.size, uploaded: job.uploaded, uploadedAt: job.uploadedAt };
@@ -269,7 +272,7 @@ export function useChatRoom({ enabled, me, tripKey }: { enabled: boolean; me?: s
       const record = recordOf(entry, owner);
       if (!record) continue;
       live.add(entry.nonce);
-      const mark = `${record.text}|${record.addressed}|${record.group}|${record.order}|${record.uploaded?.id ?? "bytes"}|${record.uploadedAt ?? ""}|${record.replyTo ?? ""}`;
+      const mark = `${record.text}|${record.addressed}|${record.group}|${record.order}|${record.uploaded?.id ?? "bytes"}|${record.uploadedAt ?? ""}|${record.replyTo ?? ""}|${record.conversationId ?? ""}`;
       if (written.current.get(entry.nonce) === mark) continue;
       written.current.set(entry.nonce, mark);
       void store.put(record);
@@ -304,6 +307,7 @@ export function useChatRoom({ enabled, me, tripKey }: { enabled: boolean; me?: s
         ...(entry.files.length ? { attachments: entry.files.map((file) => file.id) } : {}),
         ...(location ? { location } : {}),
         ...(entry.replyTo ? { reply_to_seq: entry.replyTo } : {}),
+        ...(entry.conversationId ? { conversation_id: entry.conversationId } : {}),
       });
       sendingSince.current.delete(entry.nonce);
       rateWaits.current.delete(entry.nonce);
@@ -359,7 +363,10 @@ export function useChatRoom({ enabled, me, tripKey }: { enabled: boolean; me?: s
         }
         rateWaits.current.delete(entry.nonce);
       }
-      const why = error instanceof ApiError
+      // A private message the site will not take (the conversation is not there for this member, the switch went off, an organizer turned private
+      // conversations off): trying again says the same, and it is never offered to the room instead. Its own failure, with Remove only.
+      const refusedPrivate = Boolean(entry.conversationId) && error instanceof ApiError && (error.status === 404 || (error.status === 409 && error.message === "private_chats_off"));
+      const why = refusedPrivate ? "private" : error instanceof ApiError
         ? (error.status === 429 ? "rate" : error.status === 409 && error.message === "client_nonce_in_use" ? "nonce"
           : error.status === 400 && error.message === "invalid_attachments" ? "attachments"
           // The site will not take the reply (the message is not there for this member, or replies are off): trying again says the same, so it is its own failure.
@@ -423,7 +430,7 @@ export function useChatRoom({ enabled, me, tripKey }: { enabled: boolean; me?: s
    * is the words alone. `fix` is the location being asked for (S11): a function is called when the first of them is posted, and only an
    * addressed message ever uses it.
    */
-  const send = useCallback((text: string, addressed: boolean, extras: { files?: UploadedFile[]; jobs?: string[]; replyTo?: number; fix?: Promise<ChatFix | undefined> | (() => Promise<ChatFix | undefined>) } = {}) => {
+  const send = useCallback((text: string, addressed: boolean, extras: { files?: UploadedFile[]; jobs?: string[]; replyTo?: number; conversationId?: number; fix?: Promise<ChatFix | undefined> | (() => Promise<ChatFix | undefined>) } = {}) => {
     const state = client.getQueryData<RoomState>(ROOM_KEY);
     const files = extras.files ?? [];
     const jobs = extras.jobs ?? [];
@@ -436,6 +443,7 @@ export function useChatRoom({ enabled, me, tripKey }: { enabled: boolean; me?: s
     const entries: Outgoing[] = (parts.length ? parts : [{ files: [], jobs: [] }]).map((part, index) => ({
       nonce: newNonce(), text: index === 0 ? text : "", addressed, ...part, group, order: base + index, status: "uploading", afterSeq, created_at,
       ...(extras.replyTo ? { replyTo: extras.replyTo } : {}),
+      ...(extras.conversationId ? { conversationId: extras.conversationId } : {}),
     }));
     if (extras.fix) { const fix = extras.fix; fixes.current.set(group, typeof fix === "function" ? fix : () => fix); }
     patch((current) => ({ ...current, outgoing: [...current.outgoing, ...entries] }));
@@ -524,7 +532,9 @@ export function useChatRoom({ enabled, me, tripKey }: { enabled: boolean; me?: s
       for (const record of records) {
         if (known.has(record.id)) continue;
         if (posted.current.has(record.id)) { void store.remove(record.id); continue; }
-        const base = { nonce: record.id, text: record.text, addressed: record.addressed, group: record.group, order: record.order, status: "uploading" as const, afterSeq: 0, created_at: record.createdAt, resumed: true, ...(record.replyTo ? { replyTo: record.replyTo } : {}) };
+        const base = { nonce: record.id, text: record.text, addressed: record.addressed, group: record.group, order: record.order, status: "uploading" as const, afterSeq: 0, created_at: record.createdAt, resumed: true, ...(record.replyTo ? { replyTo: record.replyTo } : {}), ...(record.conversationId ? { conversationId: record.conversationId } : {}) };
+        // A record that names a conversation with something that is not an id the site could have given is not posted at all: it could only become the room's.
+        if (record.conversationId !== undefined && !(Number.isSafeInteger(record.conversationId) && record.conversationId >= 1)) { dropped += 1; void store.remove(record.id); continue; }
         if (now - record.savedAt > KEEP_MS) { dropped += 1; void store.remove(record.id); continue; }
         if (record.uploaded) {
           // Up, and only its id was kept. Older than the server's claim window it cannot be claimed and there are no bytes to send again.
