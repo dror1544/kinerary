@@ -201,6 +201,47 @@ This is the part that decides whether the feature is private in fact.
      (D-1) and from the existing organizers-only rows; hiding it would need a counter per viewer.
 2. **S2 People sheet, the composer's audience and the marked messages** in `trip-web`; people-only conversations
    work end to end.
+   **Built (2026-12-23), what was decided:** browser only (no server, relay or shared change); behind `web_chat_private`, read with `featureOn` (only
+   the literal `true`). Off: the people row stays the `aria-hidden` decoration it was, no call is made to a private route, and a private row still in the
+   browser's memory is neither drawn nor shown on the peek card (AC-1, browser half). On:
+   - **The people row is a button** (`aria-haspopup="dialog"`) opening the **people sheet** (`chat-private.tsx`): a dialog inside the chat's own panel
+     (the page's touch lock lets a touch through only there), the companion by the trip's bot name and every participant but the member, each a real
+     checkbox, all ticked at first (or as the current audience when one is set), Tab kept inside, Escape closing it before the settings panel, a
+     reply or the dock, and focus back on the button. Everyone ticked is the room (no call). Otherwise the browser sends the others only (never the
+     member) and `with_bot` to `POST /conversations`, and the audience is the **conversation object the site answers**: the browser never builds or infers one
+     (a send names exactly its `id`; a served row's `conversation_id` is the only other source, for a reply). Nobody ticked cannot be confirmed; a 400
+     `invalid_parties`, a 404 or 409 and a network failure are said in words. Below the list, the member's own conversations from `GET /conversations`
+     in the site's order; choosing one sets the audience to the listed object. The sheet says in words that organizers see that a conversation exists
+     and who is in it, not what it says (D-2).
+   - **The composer** shows "To: Maya, Chang" with a lock, a violet tint and "Back to everyone" (one tap) while the audience is private; the box points at
+     it for a screen reader, and a change of audience is announced. A send carries `conversation_id` (and no `location`: the site refuses one, so none is
+     taken). `addressed`: companion alone, always true and no "Ask" switch (D11, a direct chat); people and companion, the "Ask" switch as in the room;
+     without the companion, false and no switch (D-3). The conversation id is kept in the outbox record across a reload, as `reply_to_seq` is (the
+     composer's own pending words are never stored, as before); a stored id that is not a positive whole number is dropped and never posted, so it can
+     never become the room's. A pending private message is marked private (lock, names) and a row of mine settles it only inside the same conversation.
+     A private send the site refuses (404, or 409 `private_chats_off` once S5 ships) is its own failure with Remove only: never "try again", never to the room.
+   - **The thread** shows each private row in time order with the room's, marked with a lock, "Only you, <names>" (Hebrew "פרטית: <names>", each name in
+     its own bidi island) and the mockup's violet dashed tint; a room row is unchanged. A row that claims to be private without a resolvable conversation
+     is drawn private with no names and cannot be replied to or become an audience. The peek card shows a private message with a lock, only from the rows
+     as served.
+   - **Reply (D-7, AC-21), the rule chosen:** a reply to a private message sets that message's conversation (taken from the served row), with no visit to
+     the sheet; a reply to a room message while a private audience is set **goes to everyone, the room message's audience wins** (the clearer rule: a reply
+     is never narrower or wider than what it answers, and the site would refuse the other), said on the screen and to a screen reader; **cancelling the
+     reply puts the member's own audience back**, so nothing changes without the member seeing it. Choosing another audience in the sheet, or "Back to
+     everyone", ends a reply in progress.
+   - **Files (owner's change, 2026-12-23, replaces the brief's notice):** files and photos in a private conversation stay private in the chat, seen only
+     by its parties; a photo reaches the trip album **only when the sender chooses to share it, never automatically** ("only when the sender chooses to
+     share it"). So S2 shows no notice that files are seen by everyone, and the sheet makes no claim about files. **Attaching is closed while the audience
+     is private**: the "+" stays in the page and reachable (`aria-disabled`, not `disabled`) with the name "Files can't be sent in a private conversation
+     yet" and does nothing; files already in the box hold the send, with a line saying to remove them. **This amends D-6 and AC-5, which still read as
+     the older decision above; they are left as written for the doc-keeper.** S4 builds the new file rule, the sender's choice to share a photo to the
+     album, and the narrowing of S1's `GET /attachments/:id` (which today serves a private message's file to every member).
+   - Not built, on purpose: the mockup's "who sees this message" panel on tapping a lock (not in S2's scope; the names are already on each message);
+     any "the companion will not answer" copy (the switch stays off on every live trip until S3).
+   - Tests: `trip-web/src/chat-private.test.tsx` (31: the switch, the sheet, confirming, the audience line, files closed, marked rows, the peek card, reply
+     rules, a refused send, Hebrew), `chat-api.test.ts` (the closed shapes and the request bodies), `chat-room-outbox.test.tsx` (the conversation across a
+     reload, a malformed id dropped, a refused private send, settling inside the conversation). The browser-to-site check, three members against the real
+     server, is in the S2 handover: the member who is not a party gets no private row, no count and a 404 on a send; the parties do.
 3. **S3 Relay and companion sessions**: `/pending` and the reply route carry the conversation; one session per
    conversation; Bot behavior rules. Boundary review here, through the runtime gateway.
 4. **S4 Files and memory**: files shown to the whole group with the notice (D-6); the memory rule (D-4).

@@ -102,20 +102,25 @@ export function useComposerFiles(queue: UploadQueue) {
   };
 }
 
-/** The "+" and the picker it opens. */
-export function AttachButton({ lang, disabled, onPick }: { lang: Lang; disabled?: boolean; onPick: (files: File[]) => void }) {
+/**
+ * The "+" and the picker it opens. `lockedNote`: attaching is closed for now (a private conversation, whose file rule is a later slice): the
+ * button stays in the page and reachable, says why as its name, and does nothing. It is `aria-disabled`, not `disabled`, so a keyboard and a
+ * screen reader reach it and are told.
+ */
+export function AttachButton({ lang, disabled, lockedNote, onPick }: { lang: Lang; disabled?: boolean; lockedNote?: string; onPick: (files: File[]) => void }) {
   const input = useRef<HTMLInputElement>(null);
-  const label = copy(lang, "Attach files", "צירוף קבצים");
+  const label = lockedNote ?? copy(lang, "Attach files", "צירוף קבצים");
   return (
     <>
-      <button type="button" className="chat-attach" aria-label={label} title={label} disabled={disabled} onClick={() => input.current?.click()}>
+      <button type="button" className="chat-attach" aria-label={label} title={label} disabled={disabled} aria-disabled={lockedNote ? true : undefined}
+        onClick={() => { if (!lockedNote) input.current?.click(); }}>
         <Plus size={20} aria-hidden="true" />
       </button>
-      <input ref={input} type="file" multiple hidden accept={ACCEPT} className="chat-file-input" aria-label={label} tabIndex={-1}
+      <input ref={input} type="file" multiple hidden accept={ACCEPT} className="chat-file-input" aria-label={label} tabIndex={-1} disabled={Boolean(lockedNote)}
         onChange={(event) => {
           const picked = [...(event.target.files ?? [])];
           event.target.value = ""; // the same file can be picked again
-          if (picked.length) onPick(picked);
+          if (picked.length && !lockedNote) onPick(picked);
         }} />
     </>
   );

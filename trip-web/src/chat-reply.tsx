@@ -30,8 +30,11 @@ export function useChatReplySwitch(): boolean {
   return featureOn(config.data, CHAT_REPLY_SWITCH);
 }
 
-/** A message that may be replied to: the room's rows. One that is not for everyone (an organizers-only row) is not: the site refuses it. */
-export const canReplyTo = (row: ChatRow) => !row.audience || row.audience === "all";
+/**
+ * A message that may be replied to: the room's rows, and a private row the site resolved to a conversation (S2: the reply is for that conversation).
+ * One that is not for everyone (an organizers-only row) is not: the site refuses it.
+ */
+export const canReplyTo = (row: ChatRow) => (row.private ? row.private.conversationId !== null : !row.audience || row.audience === "all");
 
 /** What the composer holds while a reply is being written: the original, as the quote will show it. */
 export type ReplyTarget = Extract<ChatQuote, { seq: number }> & { name: string };

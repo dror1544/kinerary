@@ -17,7 +17,7 @@ import { clearOutbox, indexedDbBackend, MemoryBackend, OutboxStore, outboxScope,
 import { CLAIM_REFRESH_MS } from "./chat-outbox";
 
 type Held = { name: string; file: File; resolve: (file: UploadedFile) => void; reject: (error: unknown) => void; signal: AbortSignal; progress: (n: number) => void };
-type Body = { text: string; addressed: boolean; client_nonce: string; attachments?: string[]; location?: ChatFix; reply_to_seq?: number };
+type Body = { text: string; addressed: boolean; client_nonce: string; attachments?: string[]; location?: ChatFix; reply_to_seq?: number; conversation_id?: number };
 
 const server = vi.hoisted(() => ({
   uploads: [] as Array<unknown>, posts: [] as Array<unknown>, stored: new Map<string, unknown>(), deleted: [] as string[],
@@ -291,6 +291,69 @@ describe("what a reload or a killed app must not lose", () => {
     await waitFor(() => expect(bodies()).toHaveLength(2));
     expect(bodies().map((body) => body.reply_to_seq)).toEqual([42, 42]);
     await waitFor(() => expect(outgoing(second)).toHaveLength(0));
+  });
+
+  it("a private conversation (S2) rides with every message of a send: it is in each stored record, and after a reload each is posted to the same conversation, never to the room", async () => {
+    const first = mount();
+    await ready(first);
+    server.post = () => new Promise(() => {}); // the app is killed with the first POST in the air
+    act(() => first.result.current.send("Look at these", false, { jobs: addJobs(first, ["p1.png", "p2.png"]), conversationId: 7 }));
+    await act(async () => {
+      held()[0]!.resolve({ id: idFor("p1.png"), filename: "p1.png", mime: "image/png", size: 20 });
+      held()[1]!.resolve({ id: idFor("p2.png"), filename: "p2.png", mime: "image/png", size: 20 });
+    });
+    await waitFor(() => expect(bodies()).toHaveLength(1));
+    expect(bodies()[0]).toMatchObject({ conversation_id: 7 });
+    await flush();
+    expect([...backend.records.values()].map((record) => record.conversationId), "each record keeps the conversation").toEqual([7, 7]);
+    first.unmount();
+    server.post = null; server.uploads.length = 0; server.posts.length = 0;
+    const second = mount();
+    await ready(second);
+    await waitFor(() => expect(bodies()).toHaveLength(2));
+    expect(bodies().map((body) => body.conversation_id)).toEqual([7, 7]);
+  });
+
+  it("a stored record whose conversation is not an id the site could have given is dropped, never posted (it could only become the room's)", async () => {
+    const base = (id: string, extra: Partial<StoredFile>): StoredFile => ({
+      id, trip: TRIP, scope: outboxScope(TRIP, "avi"), group: `g-${id}`, order: Number(id.replace(/\D/g, "")), text: "", addressed: false, createdAt: new Date().toISOString(),
+      name: `${id}.png`, type: "image/png", size: 20, savedAt: Date.now(), uploaded: { id: idFor(id), filename: `${id}.png`, mime: "image/png", size: 20 }, uploadedAt: Date.now() - 1000, ...extra,
+    });
+    await backend.put(base("n1", { conversationId: 0 }));
+    await backend.put(base("n2", { conversationId: 1.5 }));
+    await backend.put(base("n3", { conversationId: "7" as unknown as number }));
+    await backend.put(base("n4", { conversationId: 7 }));
+    const hook = mount();
+    await ready(hook);
+    await waitFor(() => expect(bodies()).toHaveLength(1));
+    expect(bodies()[0]).toMatchObject({ conversation_id: 7, attachments: [idFor("n4")] });
+    await waitFor(() => expect(hook.result.current.lost).toBe(3));
+  });
+
+  it("a private message the site will not take (404, or an organizer turned them off) fails as `private`: no retry loop, and a retry never leaves the conversation", async () => {
+    const hook = mount();
+    await ready(hook);
+    server.post = async () => { throw new ApiError("not_found", 404, {}); };
+    act(() => hook.result.current.send("hello", false, { conversationId: 7 }));
+    await waitFor(() => expect(outgoing(hook)[0]?.why).toBe("private"));
+    expect(outgoing(hook)[0]).toMatchObject({ status: "failed", conversationId: 7 });
+    server.post = async () => { throw new ApiError("private_chats_off", 409, {}); };
+    act(() => hook.result.current.retry(outgoing(hook)[0]!.nonce));
+    await waitFor(() => expect(outgoing(hook)[0]?.why).toBe("private"));
+    expect(bodies().every((body) => body.conversation_id === 7)).toBe(true);
+  });
+
+  it("a row of mine in the room does not settle a pending private message with the same words, and the other way round", () => {
+    const state = { rows: [], cursor: 0, hasEarlier: false, unread: 0, incoming: null, status: null, outgoing: [{ nonce: "n", text: "same words", addressed: false, files: [], jobs: [], group: "g", order: 1, status: "sending" as const, afterSeq: 0, created_at: "x", conversationId: 7 }] };
+    const room = readRow({ seq: 5, change_seq: 5, author_kind: "member", author: "avi", text: "same words", blocks: null, addressed: 0, relay_state: "local", created_at: "x" })!;
+    const priv = readRow({ seq: 6, change_seq: 6, author_kind: "member", author: "avi", text: "same words", blocks: null, addressed: 0, relay_state: "local", created_at: "x", private: true, conversation_id: 7, parties: [] })!;
+    const other = readRow({ seq: 7, change_seq: 7, author_kind: "member", author: "avi", text: "same words", blocks: null, addressed: 0, relay_state: "local", created_at: "x", private: true, conversation_id: 8, parties: [] })!;
+    expect(applyChanges(state, [room], 5, 0, "avi").outgoing).toHaveLength(1);
+    expect(applyChanges(state, [other], 7, 0, "avi").outgoing).toHaveLength(1);
+    expect(applyChanges(state, [priv], 6, 0, "avi").outgoing).toHaveLength(0);
+    const roomPending = { ...state, outgoing: [{ ...state.outgoing[0]!, conversationId: undefined }] };
+    expect(applyChanges(roomPending, [priv], 6, 0, "avi").outgoing).toHaveLength(1);
+    expect(applyChanges(roomPending, [room], 5, 0, "avi").outgoing).toHaveLength(0);
   });
 
   it("a message that is not a reply stores no reply and posts none", async () => {

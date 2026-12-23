@@ -31,6 +31,8 @@ export type StoredFile = {
   addressed: boolean;
   /** The seq of the message this one replies to (D-7), when it is a reply. */
   replyTo?: number;
+  /** The private conversation this message is for (S2), the id the site gave. Kept so a reload never turns a private message into the room's. */
+  conversationId?: number;
   createdAt: string;
   name: string;
   type: string;
