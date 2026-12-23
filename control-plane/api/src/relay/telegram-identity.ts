@@ -33,6 +33,7 @@ import { isTripOrganizer, resolveChatRoute, resolveTripPerson, tripLanguage, typ
 import { featureEnabled } from "../feature-switches.js";
 import { telegramDisplayName } from "../identity.js";
 import { IDENTITY_NOTICE_TYPE } from "../identity-link-notice.js";
+import { identityShadow } from "../identity/shadow.js";
 import { fetchTripRoster, type RosterPerson } from "../people.js";
 import { structuredLog } from "../redaction.js";
 import type { TelegramUpdate, TelegramMessage } from "./normalize.js";
@@ -233,9 +234,13 @@ export async function claimTraveller(
   const identical = (rows: Array<{ id: string; participant_username: string; telegram_user_id: string; verified_via: string; role: string }>) =>
     rows.find((row) => row.participant_username === input.username && row.telegram_user_id === input.telegramUserId && row.verified_via === "group_chat_claim" && row.role === "participant");
   // A cheap answer before the site is touched: an identical link is success; any other link on this traveller or this account is "taken".
+  // The same fact for the new identity record, after the old path has decided (single_identity; background, never changes the answer).
+  const mirror = () => identityShadow(db, { log }).set(input.tripId, "telegram", input.telegramUserId, {
+    username: input.username, decidedBy: "self", verifiedVia: "group_chat_claim", at, displayName: input.displayName,
+  });
   const before = await clashes(db);
   const sameBefore = identical(before.rows);
-  if (sameBefore) return { ok: true, linkId: sameBefore.id, already: true };
+  if (sameBefore) { mirror(); return { ok: true, linkId: sameBefore.id, already: true }; }
   if (before.rows.length > 0) return { ok: false, reason: "taken" };
 
   // Who the site holds this account's id for, when it can say. The same traveller (an id set by the interview or the agent key, which the
@@ -289,6 +294,7 @@ export async function claimTraveller(
     if (sameAgain) {
       // A concurrent call of the same account for the same traveller got here first: the claim stands, and it is theirs to keep.
       await client.query("ROLLBACK");
+      mirror();
       return { ok: true, linkId: sameAgain.id, already: true };
     }
     if (again.rows.length > 0) {
@@ -309,6 +315,7 @@ export async function claimTraveller(
       );
     }
     await client.query("COMMIT");
+    mirror();
     return { ok: true, linkId };
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);
@@ -396,6 +403,8 @@ export async function releaseSelfLink(
       [opaque("tip"), input.tripId, link.telegram_user_id, sha256(randomBytes(16).toString("hex")), at],
     );
     await client.query("COMMIT");
+    // An organizer's Release, for the new identity record: unassigned, and the organizer's decision stands (a later claim of their own does not undo it).
+    identityShadow(db, deps.log ? { log: deps.log } : {}).set(input.tripId, "telegram", link.telegram_user_id, { username: null, decidedBy: "organizer", at });
     return { ok: true };
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);
@@ -418,6 +427,7 @@ export async function reconcileSelfLinks(db: pg.Pool, tripId: string, roster: Ro
       WHERE trip_id = $1 AND platform = 'telegram' AND verified_via = 'group_chat_claim' AND role = 'participant' AND NOT (participant_username = ANY($2::text[]))`,
     [tripId, roster.map((person) => person.username)],
   );
+  identityShadow(db).reconcile(tripId, "telegram", ["group_chat_claim"], roster.map((person) => person.username));
   return result.rowCount ?? 0;
 }
 
@@ -845,7 +855,7 @@ export class TelegramIdentityLink {
       tripId, username, displayName: nameFor(traveller, lang), telegramUserId: userId, promptId: prompt.id, now: new Date(this.now()), siteHolder: holder,
     });
     if (!claimed.ok) {
-      if (claimed.reason === "taken") { this.tapRefused("claim_taken"); return void await this.refreshAfterTaken(prompt, userId, lang, roster, ack); }
+      if (claimed.reason === "taken") { this.tapRefused("claim_taken"); return void await this.refreshAfterTaken(prompt, userId, lang, roster, ack, username); }
       // Only a real "taken" shows the list again. A site that has not got the switch yet, an older site, or a refusal of this traveller
       // each get their own fixed line and leave the question open: a name that was never taken is never reported as taken.
       if (claimed.reason === "refused") { this.tapRefused("claim_refused", claimed.why); return void await ack(say("notAvailable", lang)); }
@@ -882,8 +892,14 @@ export class TelegramIdentityLink {
   }
 
   /** A name that was just taken, or no longer eligible: the person is shown the refreshed list (or told to ask the organizer if it is empty). */
-  private async refreshAfterTaken(prompt: PromptRow, userId: string, lang: Lang, roster: RosterPerson[], ack: (text: string) => Promise<void>): Promise<void> {
-    const { eligible, holder } = await this.eligibleFor(prompt.trip_id, userId, roster);
+  private async refreshAfterTaken(prompt: PromptRow, userId: string, lang: Lang, roster: RosterPerson[], ack: (text: string) => Promise<void>, refused?: string): Promise<void> {
+    const found = await this.eligibleFor(prompt.trip_id, userId, roster);
+    const holder = found.holder;
+    // The name the claim was just refused for is taken, whatever the control plane's links say yet: the site answers `taken` a moment BEFORE
+    // the winner's link is committed here, so a list read from the links alone could offer it again (a race AC-9 used to win only by timing).
+    // EXCEPT the asker's own traveller (the one the site holds HER id for): that name is hers, a `taken` for it means the claim's re-read of the
+    // site failed, not that someone else has it, and it stays on her list as it always did.
+    const eligible = refused === undefined || refused === holder ? found.eligible : found.eligible.filter((traveller) => traveller.username !== refused);
     await ack(say("taken", lang));
     if (eligible.length === 0) return void await this.sendPrivate(userId, say("askOrganizer", lang));
     // A fresh question on the same token: the prompt row keeps its life, its offered list changes.

@@ -3,9 +3,11 @@
  *
  * `resolveIdentity(db, tripId, channel, senderKey)` answers "which traveller is this sender on this trip, and when were they last seen"
  * from `control_plane.trip_identities` (migration 20261216100000), for Telegram, WhatsApp and the web chat alike. It is a PURE READ: it
- * writes nothing, and NOTHING CALLS IT YET. No consumer, writer or backfill is wired, so with every trip's `single_identity` switch off
- * (and with it on too, until a later PR) behaviour is exactly as before. The old resolvers (`resolveTripPerson`, `resolveWhatsAppPerson`)
- * are untouched; `shadowCompare` below is how a later PR checks the two against each other before any read is flipped.
+ * writes nothing. No consumer reads its answer (PR 3: it is called only through `shadowCompare`, by the dual-read wrapper in `shadow.ts`,
+ * which logs the difference and returns the OLD answer), so with every trip's `single_identity` switch off behaviour is exactly as before.
+ * The old resolvers (`resolveTripPerson`, `resolveWhatsAppPerson`) are untouched and still the authority; `shadowCompare` below is how the
+ * two are checked against each other before any read is flipped. The rows it reads are written by `write.ts` (also PR 3), shadowing the old
+ * write sites, only with the switch on. No backfill yet (PR 4), so a trip's existing links are `person_missing_in_new` until then.
  *
  * THE FOUR ANSWERS. The result is a tagged union, never a bare null, so the cases a caller must treat differently cannot be confused:
  *   `disabled`   the trip's `single_identity` switch is not on (or could not be read: `featureEnabled` fails OFF). The caller keeps the old path.

@@ -22,6 +22,7 @@
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import { WHATSAPP_IDENTITY_NOTICE_TYPE } from "../../identity-link-notice.js";
+import { identityShadow } from "../../identity/shadow.js";
 import { fetchTripRoster, type RosterPerson } from "../../people.js";
 import { structuredLog } from "../../redaction.js";
 import { fold, matchTyped, organizerChats, type Traveller } from "../telegram-identity.js";
@@ -220,6 +221,8 @@ export async function markSiteIgnored(db: Pick<pg.Pool, "query">, tripId: string
       WHERE trip_id = $1 AND sender_id = $2`,
     [tripId, senderId],
   );
+  // The same decision for the new identity record (single_identity; background, off with the switch). `db` is a pool at every caller.
+  if ("connect" in db) identityShadow(db as pg.Pool).ignore(tripId, "whatsapp", senderId, "site");
 }
 
 const IDENTITY_LINK_OF_ROW = `l.trip_id = p.trip_id AND l.platform = 'whatsapp' AND l.telegram_user_id = p.sender_id AND l.verified_via = ANY($4::text[]) AND l.account_user_id IS NULL`;
@@ -272,6 +275,7 @@ export async function syncSiteDecisions(db: pg.Pool, read: SiteSenderRead, tripI
   if (read.kind !== "ok") return 0;
   let changed = 0;
   for (const sender of read.senders) {
+    identityShadow(db).siteSender(tripId, sender);
     if (sender.ignored) {
       const result = await db.query(
         `UPDATE control_plane.whatsapp_chat_presence
@@ -349,9 +353,13 @@ export async function claimWhatsAppTraveller(
     [input.tripId, input.username, input.senderId],
   );
   const identical = (rows: Clash[]) => rows.find((row) => row.participant_username === input.username && row.telegram_user_id === input.senderId);
+  // The same fact for the new identity record, after the old path has decided (single_identity; background, never changes the answer).
+  const mirror = () => identityShadow(db, { log }).set(input.tripId, "whatsapp", input.senderId, {
+    username: input.username, decidedBy: input.selfClaim ? "self" : "organizer", verifiedVia: input.via, at, displayName: person.name,
+  });
   const before = await clashes(db);
   const sameBefore = identical(before.rows);
-  if (sameBefore) return { ok: true, linkId: sameBefore.id, travellerName: person.name, previousName: null, already: true };
+  if (sameBefore) { mirror(); return { ok: true, linkId: sameBefore.id, travellerName: person.name, previousName: null, already: true }; }
   if (before.rows.length > 0) return { ok: false, reason: "taken" };
 
   const written = await site.assign(input.tripId, input.senderId, input.username);
@@ -387,6 +395,7 @@ export async function claimWhatsAppTraveller(
     const sameAgain = identical(again.rows);
     if (sameAgain) {
       await client.query("ROLLBACK");
+      mirror();
       return { ok: true, linkId: sameAgain.id, travellerName: person.name, previousName: null, already: true };
     }
     if (again.rows.length > 0) {
@@ -414,6 +423,7 @@ export async function claimWhatsAppTraveller(
       [presenceRowId(), input.tripId, input.senderId, at],
     );
     await client.query("COMMIT");
+    mirror();
     return { ok: true, linkId, travellerName: person.name, previousName: held.rows[0]?.display_name ?? null };
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);
@@ -510,6 +520,7 @@ export async function listWhatsAppPeople(deps: ClaimDeps, tripId: string): Promi
     );
     // R3, N2: a restore, a move or an Unassign on the site page follows through here (by the rules above), so no second step is needed.
     if (!sender.ignored) await followSiteAssignment(db, tripId, sender.ref, sender.username);
+    identityShadow(db).siteSender(tripId, sender);
   }
   const presence = await db.query<PresenceRow>(
     `SELECT id, sender_id, first_seen_at, last_seen_at, last_photo_at, display_name, state
@@ -615,6 +626,10 @@ export async function setSenderIgnored(db: pg.Pool, input: { tripId: string; row
       : "UPDATE control_plane.whatsapp_chat_presence SET state = 'seen', blocked_until = NULL, ignored_by = NULL WHERE id = $1 AND trip_id = $2 AND state = 'ignored'",
     [input.rowId, input.tripId],
   );
+  // An organizer's decision, for the new identity record: hide the sender, or lift the hiding (no name: the sender is undecided again).
+  const shadow = identityShadow(db);
+  if (input.ignored) shadow.ignore(input.tripId, "whatsapp", senderId, "organizer");
+  else shadow.set(input.tripId, "whatsapp", senderId, { username: null, decidedBy: "organizer", at: new Date() });
   return "ok";
 }
 
@@ -697,6 +712,8 @@ export async function releaseIdentityLink(deps: ClaimDeps, input: { tripId: stri
     if ((removed.rowCount ?? 0) === 0) { await client.query("ROLLBACK"); return { ok: false, reason: "NOT_FOUND" }; }
     await blockWhatsAppSender(client, input.tripId, link.telegram_user_id, at);
     await client.query("COMMIT");
+    // An organizer's Release, for the new identity record: unassigned, and the organizer's decision stands (a later claim of their own does not undo it).
+    identityShadow(db, deps.log ? { log: deps.log } : {}).set(input.tripId, "whatsapp", link.telegram_user_id, { username: null, decidedBy: "organizer", at });
     return { ok: true };
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);
@@ -718,5 +735,6 @@ export async function reconcileIdentityLinks(db: pg.Pool, tripId: string, roster
         AND participant_username IS NOT NULL AND NOT (participant_username = ANY($2::text[]))`,
     [tripId, roster.map((person) => person.username), IDENTITY_VIAS],
   );
+  identityShadow(db).reconcile(tripId, "whatsapp", IDENTITY_VIAS, roster.map((person) => person.username));
   return result.rowCount ?? 0;
 }

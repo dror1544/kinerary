@@ -65,6 +65,7 @@ import { organizerDocumentRouteFromEnv } from "../document-correction.js";
 import { groupJudgeFromEnv } from "./group-judge.js";
 import { OutageNoticeLimiter } from "./dispatch.js";
 import { resolveWhatsAppPerson } from "../chat-binding-codes.js";
+import { identityShadow } from "../identity/shadow.js";
 import { fetchWhatsAppPhoto } from "./whatsapp/photo-fetch.js";
 import { startWhatsAppLoop } from "./whatsapp/poller.js";
 import { httpSenderSite } from "./whatsapp/identity-claim.js";
@@ -747,8 +748,9 @@ async function main(): Promise<void> {
         db,
         gateway: new HttpTripPhotoGateway({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, exchangeKey: runtime.tripPhotos.exchangeKey, log }),
         groupContext,
-        resolvePerson: (tripId, senderId) => resolveTripPerson(db, tripId, senderId),
-        ...(whatsapp ? { resolveWhatsAppPerson: (tripId: string, senderId: string) => resolveWhatsAppPerson(db, tripId, senderId) } : {}),
+        // Dual read (single_identity): the OLD answers, always; with the switch on the new resolver is also asked and a difference is logged by kind.
+        resolvePerson: identityShadow(db, { log }).wrapResolver("telegram", (tripId, senderId) => resolveTripPerson(db, tripId, senderId)),
+        ...(whatsapp ? { resolveWhatsAppPerson: identityShadow(db, { log }).wrapResolver("whatsapp", (tripId: string, senderId: string) => resolveWhatsAppPerson(db, tripId, senderId)) } : {}),
         fetchAttachment: async (ref, maxBytes, job) => {
           if (job.platform !== "whatsapp") return runtime.telegram.fetchFile(ref, maxBytes);
           return whatsapp ? fetchWhatsAppPhoto(db, whatsapp.client, job, ref, maxBytes) : null;

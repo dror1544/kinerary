@@ -195,8 +195,10 @@ const FEATURE_SWITCHES = Object.freeze([
   }),
   // One identity record for every message service (single-message-identity project, owner decisions 2026-12-16). When built, the
   // control plane's `trip_identities` table answers "which sender is which traveller on this trip, and when were they last seen" for
-  // Telegram, WhatsApp and the web chat, and the bot, the photo saver and the People tile all read it. This PR registers the NAME only:
-  // nothing reads it yet, so turning it on changes nothing. RECORDED EXCEPTION to "a switch never widens visibility or permission", as
+  // Telegram, WhatsApp and the web chat, and the bot, the photo saver and the People tile all read it. Built in steps: the name (PR 1), the
+  // resolver (PR 2), and now the SHADOW (PR 3): with the switch on, the old write sites also write the new table and the old resolvers are
+  // also compared against the new one, the difference logged by kind; the old answer is always the one used. NO CONSUMER READS THE NEW
+  // ANSWER YET, so turning it on changes what the bot, the photo saver and the People tile do not at all. RECORDED EXCEPTION to "a switch never widens visibility or permission", as
   // `telegram_identity_link` and `whatsapp_identity_link` are: once built it gates a NEW WAY TO WRITE AN IDENTITY FACT (who a sender is
   // on a trip); it will change no allow-list and no auth middleware, grant no sign-in, and send nothing to WhatsApp (owner rule
   // 2026-12-09). OFF by default; staging trip first, then one real trip the owner names, never `--all`. Not member-visible: the name of

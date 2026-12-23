@@ -31,6 +31,8 @@
  */
 import type pg from "pg";
 import { closeEndedMembershipBindings } from "./chat-binding-codes.js";
+import { clearForRemoval, identityLockKey } from "./identity/write.js";
+import { structuredLog } from "./redaction.js";
 import { blockWhatsAppSender } from "./relay/whatsapp/identity-claim.js";
 
 export type RemoveMemberOutcome =
@@ -128,6 +130,27 @@ export async function removeMember(
         if ((error as { code?: string } | null)?.code !== "42P01") throw error; // undefined_table: no presence table yet
         await client.query("ROLLBACK TO SAVEPOINT whatsapp_presence_block");
       }
+    }
+    // The new identity record (single_identity): every channel's rows for this person end with the membership, so the resolver answers nobody for
+    // their numbers and ids at once. NOT gated on the switch (a row that outlived an off/on cycle would be #908 again), and in a savepoint of its
+    // own: it is best effort for the removal, which never fails or changes because of it; a failure is one fixed line (and an old database with no
+    // such table is silent). The usernames are read here, before the invite and the credential below are revoked.
+    await client.query("SAVEPOINT identity_rows");
+    try {
+      // The identity writers' own per-trip lock, held to the end of this transaction: a shadow write queued before this removal either finishes
+      // first (and is cleared below) or waits, then sees the revoked invite and refuses the username. Never a row for a removed member.
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [identityLockKey(input.tripId)]);
+      const names = await client.query<{ runtime_username: string | null }>(
+        `SELECT runtime_username FROM control_plane.site_invites WHERE trip_id = $1 AND redeemed_by = $2 AND state = 'redeemed'
+          UNION SELECT runtime_username FROM control_plane.web_password_credentials WHERE trip_id = $1 AND user_id = $2`,
+        [input.tripId, input.targetUserId],
+      );
+      await clearForRemoval(client, input.tripId, { usernames: names.rows.map((row) => row.runtime_username ?? ""), accountUserId: input.targetUserId });
+      await client.query("RELEASE SAVEPOINT identity_rows");
+    } catch (error) {
+      await client.query("ROLLBACK TO SAVEPOINT identity_rows");
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code !== "42P01") process.stderr.write(`${structuredLog("warn", "identity.removal_clear_failed", { safe_error_code: typeof code === "string" ? code : "UNKNOWN" })}\n`);
     }
     await client.query(
       "UPDATE control_plane.trip_memberships SET status = 'revoked' WHERE trip_id = $1 AND user_id = $2",
