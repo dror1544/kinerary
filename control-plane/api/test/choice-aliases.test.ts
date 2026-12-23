@@ -54,9 +54,10 @@ describe("resolveTypedOption — trip_type", () => {
   });
 
   test("a genuinely different answer stays free text", () => {
-    assert.equal(resolve("טיול חברים"), null);
-    assert.equal(resolve("friends trip"), null);
+    // Friends and solo are options now (AC-2): they resolve, see below. A word for another kind of trip still does not.
     assert.equal(resolve("טיול חברים עם המשפחה"), null);
+    assert.equal(resolve("טיול רווקים"), null);
+    assert.equal(resolve("a friend trip"), null);
     assert.equal(resolve("business trip"), null);
     assert.equal(resolve(""), null);
     assert.equal(resolve("a couple of days"), null);
@@ -102,8 +103,14 @@ describe("applyProposals — typed choice safety net", () => {
   });
 
   test("a free answer stays free text", () => {
-    const decided = gate(propose({ kind: "choice_other", otherText: "טיול חברים" }, "טיול חברים"), "טיול חברים");
+    const decided = gate(propose({ kind: "choice_other", otherText: "טיול עסקים" }, "טיול עסקים"), "טיול עסקים");
     assert.equal(decided.accepted[0]!.answer.kind, "choice_other");
+  });
+
+  test("a friends trip typed as free text is the Friends option (AC-2)", () => {
+    const decided = gate(propose({ kind: "choice_other", otherText: "טיול חברים" }, "טיול חברים"), "טיול חברים");
+    assert.equal(decided.accepted[0]!.answer.kind, "choice");
+    assert.equal(optionOf(decided), "friends");
   });
 
   test("after the Other button the typed words stay free text (literalOther)", () => {

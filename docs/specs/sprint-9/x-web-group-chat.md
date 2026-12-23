@@ -447,7 +447,9 @@ pending|delivered|answered|unanswered|expired|local, `change_seq`, `created_at`)
 `chat_room_state` map to the resource `chat` in `trip-events.js`; `chat_read_state` does not.
 
 **Member routes** (`authRequired`, agent refused): `GET /api/chat/changes`,
-`GET /api/chat/messages?before&limit`, `POST /api/chat/messages`,
+`GET /api/chat/messages?before&limit`, `POST /api/chat/messages` (`{text, addressed?, client_nonce?, attachments?, location?, reply_to_seq?}`; `reply_to_seq` is the
+S0 reply of `docs/specs/sprint-10/x-web-chat-private-conversations.md`, behind the `web_chat_reply` switch, and a row of a reply
+carries `reply_to`),
 `POST /api/chat/attachments`, `GET /api/chat/attachments/:id`, `DELETE /api/chat/attachments/:id`
 (an unclaimed upload, by its uploader only), `POST /api/chat/read`, `GET /api/chat/settings` and
 `PUT /api/chat/settings` (`{bot_behavior}`; the write is an organizer's, D11).

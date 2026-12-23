@@ -1,0 +1,282 @@
+# Private conversations inside the trip's web chat
+
+Status: approved (2026-12-19, by Dror: "yes, live screen looking good", after the mockup of the five screens; D-2 amended and D-8 added in the same answer) · Issue: #915 · Track: companion · Size: L (six slices) · Tier: High
+Security path: yes (per-viewer message visibility in `server/trip-chat.js`, the relay's internal chat routes, the companion's session and memory) · Migration: yes (site SQLite, chat schema; compatible) · Live-trip behaviour: no, until a new switch is turned on for a trip
+
+Builds on `docs/specs/sprint-9/x-web-group-chat.md` (the room, D1 to D14) and touches
+`docs/specs/sprint-10/x-trip-memory.md` (what the companion keeps).
+
+## Problem
+
+The web chat is one room per trip (`x-web-group-chat.md` D2). Everything a member writes there is read by every
+member. A member who wants to ask the companion something on their own, or to talk with two of the six people on
+the trip, has no way to do it on the site; today that means leaving for Telegram.
+
+The owner's request (2026-12-19): from the people row at the top of the chat, a member opens the list of
+participants and unticks people. Unticking everyone but the bot is a private chat with the companion. Keeping some
+people is "a kind of subgroup in the group". "Only the participants and companion will see the messages between
+them. If they will upload photos it will go to the public photos."
+
+What the code has today, and why this is not a small change:
+
+- A message has an `audience` of `all` or `organizers` only (`server/trip-chat.js`, `chat_messages.audience`;
+  the read rule is `@organizer = 1 OR audience = 'all'`). There is no per-person visibility, and an organizer
+  reads every row.
+- The relay pulls only `audience = 'all'` member rows (`/pending`) and the companion's replies are written for the
+  whole room.
+- The companion has **one shared session for the room** (`x-web-group-chat.md`, "Spike findings":
+  `thread_id: "room"`). A private message put into that session is context for its next answer to everybody.
+  Privacy on the site means nothing if the companion repeats it in the room.
+- Unread counts, the peek card above the button and the organizer strip are computed for the room.
+
+## Terms
+
+- **The room**: the trip's one chat, as today.
+- **A private conversation**: a fixed set of two or more parties, at least one of them a member, inside the room.
+  A party is a trip participant or the companion. The set is the conversation's identity: the same people again
+  are the same conversation.
+- **Companion-only conversation**: the member and the companion, nobody else.
+
+## Behaviour
+
+What is true when this is done, from a member's side:
+
+- The people row in the chat header (D14: the bot's seat first, then the people) is a button. It opens the
+  **people sheet**: the bot and every participant, each with a tick, all ticked at first. "Everyone" is the room.
+- Unticking people and confirming sets **who the next messages are for**: the member plus who is left. The
+  composer shows it for as long as it holds ("To: Maya, Chang", with a lock and its own tint) and one tap returns
+  it to everyone. Nothing else on the page moves.
+- Private messages are shown **in the room's one thread, in their place in time, marked differently** (D-1): a
+  lock, the names of who it is for, and a tint the room's messages do not have. A member sees the room's messages
+  and the private messages they are a party to, and nothing of the others.
+- **Reply to a message** (D-7): swiping a message sideways on a phone, or its reply button on desktop and by
+  keyboard, starts a reply to it. The reply carries a short quote of that message above its own text, and tapping
+  the quote jumps to the original. This is for every message, the room's and private ones. A reply to a private
+  message is for the same parties, set for the member without a visit to the people sheet. A quote is shown only
+  to somebody who may read the quoted message: a private message can never be quoted into the room.
+- Only the parties of a private conversation can read its messages, its files, its link previews and its typing
+  state. This is decided by the site for each request, never by the browser.
+- The companion answers inside the conversation it was asked in, and its answer has the same parties. It never
+  quotes or uses a private conversation in the room or in another conversation (see "The companion").
+- **Files are not private** (D-6): a photo or a document (a PDF) sent with a private message is shown to the
+  whole group. A photo is added to the trip's shared photos; the file itself is served to every member. The words
+  sent with it stay private. The composer says so before a file is attached while a private audience is set:
+  "Files you send here are seen by everyone on the trip."
+- A member sees their private conversations listed in the people sheet, most recent first; choosing one sets
+  the composer to it. The floating button's badge counts the room's messages and the private ones the member is a
+  party to. The peek card shows a private message only to its parties.
+- **An organizer who is not a party knows the conversation exists and reads none of it** (D-2): the organizer
+  layer lists who is in it, when it started and when it was last used. No text, no quote, no count of messages by
+  person. The people sheet tells every member this, in words.
+- Parties are fixed. Adding or removing someone is a different conversation with its own history; a person who
+  joins the trip later sees no earlier private conversation. A person removed from the trip loses access; what
+  they wrote stays for the others (owner's rule, 2026-12-06).
+- Bot behavior (D11): a companion-only conversation is a direct chat, so every message is answered and there is no
+  "Ask {name}" switch. A conversation with other people in it follows the room's Bot behavior and has the switch.
+- The bot can be unticked (D-3): a conversation without the bot is never sent to the relay at all.
+- What the companion does from a private conversation is what that member may do in the room, no more (D-5): a
+  change to the plan or a booking is visible to everyone, and the reply says so. Where an organizer has forbidden
+  members' changes, a private conversation does not get around it.
+- **An organizer can turn private conversations off for the trip** (D-8), on the trip's page in the dashboard.
+  It is on by default. Off: the people row is not a button, no new private conversation is opened and no private
+  message is sent; a conversation that exists stays readable to its parties, marked as closed by the organizer.
+  Turning it on again reopens them. The room is never affected.
+- It ships switched off (`web_chat_private`, member-visible so the browser knows whether to make the people row a
+  button; only the literal `true` turns it on). With the switch off, every route below refuses and no private row
+  is served.
+
+## Decisions (Dror, 2026-12-19)
+
+The draft offered six questions; these are his answers, in his words, and one addition.
+
+- **D-1 Where private messages show:** "mixed into the room, marked differently (color, or other indication)".
+- **D-2 Organizers:** "not reading, but aware of the private chat existence". Amended after the mockup: an
+  organizer sees them "in the lower organizer bar as there is today that he can fold", in the card design of the
+  mockup's fifth screen ("I liked it better than the existing one").
+- **D-3 Leaving the bot out:** "Allowed".
+- **D-4 The companion's memory:** "it remember the public on the private but not the private on the public".
+- **D-5 The companion's actions:** "can change and the change is visible to everyone, unless organizer forbidden
+  other members changes".
+- **D-6 Files:** "photos and PDF are shown for the whole group".
+- **D-7 Reply to a message:** "allow a swipe reply to a message (like whatsapp/telegram) to make conversation
+  more comprehensible".
+- **D-8 The organizer can forbid private chats:** "organizer should have the ability on the trip dashboard to
+  prevent private web chats (default allow)".
+
+The three readings that were open (D-5 "unless organizer forbidden other members changes", where a PDF is shown,
+how much an organizer sees) were shown in the mockup as below and approved with it: a private conversation gives a
+member nothing they lack in the room; a file is open to every member and its words stay private; an organizer
+sees the parties, the start and the last use.
+
+"Who saw a message" in the request is read, as in the mockup's third screen, as **who can read it**, from the
+lock on the message. Read receipts are not part of this.
+
+D-1 is not what the draft recommended (a separate thread), so the guard against a message going to the wrong
+people is in the composer: the audience is always written on it, it is tinted while it is private, and a reply
+takes the audience of the message it answers.
+
+## The companion
+
+This is the part that decides whether the feature is private in fact.
+
+- **One session per conversation.** The relay gives each private conversation its own companion session, keyed by
+  the trip, the room and the conversation's id. The room's shared session never receives a private row, and a
+  private session never receives the room's rows as its own turns.
+- **The reply is bound to the conversation by the site, not by the companion.** The relay posts the companion's
+  answer with the conversation id of the turn it answers. The site refuses a reply whose conversation does not
+  match its turn's. A reply with no conversation, to a private turn, is refused: it can never fall into the room.
+- **Public into private, never private into public** (D-4). In a private conversation the companion has what it
+  has in the room: the trip's shared memory (`x-trip-memory.md`) and the room's recent messages, given to it as
+  read-only context. Nothing said in a private conversation is written to the trip's shared memory, and the
+  room's session and every other conversation's session never receive it.
+- **Tools that speak** (a message to the group, a scheduled message, a reminder) started from a private
+  conversation are addressed to that conversation or refused; they are never sent to the room, Telegram or
+  WhatsApp from there without the member saying so in words.
+- **The people in it** are given to the companion by name for each turn, so it knows whom it is talking to.
+- **Fail safe.** Anything the relay or the site cannot place (an unknown conversation id, a conversation the
+  switch is off for, a party list that does not match) is not delivered to anyone and is logged without its text.
+
+## Slices
+
+0. **S0 Reply to a message** (D-7), in the room as it is today. It stands on its own and can ship first: it needs
+   no private conversation and no new switch decision beyond its own.
+   **Built (2026-12-19), what was decided:** its own switch `web_chat_reply` (member-visible, off by default; off: no button,
+   no swipe, no bar, a POST naming a message is refused `reply_not_enabled` (400, never `feature_off`, which the browser reads
+   as the whole chat being off) and no row is served with a quote). Site: chat schema v7 adds `chat_messages.reply_to_seq`
+   (nullable, compatible); a member's POST takes `reply_to_seq`; each row of a reply carries `reply_to` built at read time
+   from the original, for the viewer, by the same read rule as the lists: the original's first non-empty line cut at 140
+   characters, with its author and `attached` for a file-only message. A seq that does not exist and one the caller may not
+   read are one answer (400 `invalid_reply_to`); an original that is not for everyone (an organizers-only row, which an
+   organizer can read) is refused `reply_audience_wider` (the stricter of the two choices: the reply is never wider than what
+   it quotes, and is not quoted at a narrower audience either). A reply whose original is gone is served with
+   `reply_to: { unavailable: true }` and nothing else (no seq, no author, no text); one whose original exists but that the
+   viewer may not read is served with no quote at all (the API never writes such a reply; this is the belt); a stored value
+   that is not a seq the row could point at is no quote. The companion's `reply_to_seq` on the
+   relay routes is not stored (it only marks the answered turn) and the relay is unchanged: it does not see the quote yet.
+   Browser: a send of several photos is several messages and each carries the reply (kept in the outbox record across a
+   reload); a refused reply is its own failure with "Send without the quote"; the jump reuses the deep link's search
+   (older pages are loaded) and says so when the original is not found; a swipe is touch only, in the reading direction
+   (mirrored in Hebrew), and the reply button is in the page for keyboard and screen reader on every device.
+1. **S1 Site model and visibility.** Tables, the read rule, routes to open and list conversations and to send to
+   one; the room's read route serves each viewer their own mix; unread per viewer. No UI, no companion. Boundary
+   review here.
+2. **S2 People sheet, the composer's audience and the marked messages** in `trip-web`; people-only conversations
+   work end to end.
+3. **S3 Relay and companion sessions**: `/pending` and the reply route carry the conversation; one session per
+   conversation; Bot behavior rules. Boundary review here, through the runtime gateway.
+4. **S4 Files and memory**: files shown to the whole group with the notice (D-6); the memory rule (D-4).
+5. **S5 Organizer view, the organizer's setting and teardown**: the organizer bar at the foot of the chat lists
+   that a conversation exists (D-2: the existing foldable bar, `ChatOrganizerStrip`, with a "Private
+   conversations" group in the mockup's card design); the trip's "private conversations" setting on the dashboard
+   (D-8); and a
+   trip's teardown or archive removes private conversations with the rest of the chat (see #744).
+
+## Acceptance criteria
+
+- AC-1 With `web_chat_private` off or unknown, every private route answers 404, no private row is served by any
+  chat route, and the people row is not a button.
+- AC-2 A member opens a conversation with a set of parties; opening the same set again returns the same
+  conversation. A set with somebody who is not on the trip, or with no member but the caller and no bot, is 400.
+- AC-3 A message sent in a conversation is returned by the chat routes to its parties and to nobody else:
+  another member's request, signed in, gets no row, no count, no quote and no preview of it. Shown as live requests
+  and responses for a party, a non-party member, an organizer who is not a party and no session.
+- AC-4 An unknown or missing visibility value on a row resolves to the most restrictive reading: the author only.
+- AC-5 A file sent with a private message is served to every member (D-6) and its words to the parties only; the
+  notice was shown before it was attached. The uploader's own unclaimed upload stays the uploader's.
+- AC-6 The live event stream tells a non-party nothing about a private message beyond what it tells them about
+  any revision of the room; the peek card and the unread badge do not count it for them.
+- AC-7 A companion-only conversation: every message is delivered to the relay and answered in that conversation;
+  there is no "Ask {name}" switch.
+- AC-8 A conversation with people and the bot follows the room's Bot behavior (default, judge, quiet).
+- AC-9 A conversation without the bot is never returned by the relay's `/pending`.
+- AC-10 The companion's session for a conversation is not the room's and not another conversation's; a fact said
+  in one private conversation is not available to the companion's turn in the room. Shown with a real companion
+  on a test trip.
+- AC-11 The site refuses a companion reply whose conversation differs from its turn's, and one with no
+  conversation for a private turn; nothing is written to the room.
+- AC-12 A photo sent in a private conversation appears in the trip's shared photos for every member.
+- AC-13 A person removed from the trip can no longer read a conversation they were in; the others still can, with
+  that person's messages in place.
+- AC-14 Hebrew and English, right-to-left correct; the people sheet works by keyboard and is announced by a
+  screen reader; Hebrew copy follows the singular, gender-neutral rule.
+- AC-15 Teardown and archive of a trip treat private conversations as they treat the room's messages.
+- AC-16 (D-1) The room's thread shows a party the room's messages and their private ones in time order, each
+  private one with the lock, the names and the tint; the composer names its audience whenever it is not everyone.
+- AC-17 (D-2) An organizer who is not a party is served, for each conversation, its parties, its start and its
+  last use, and nothing else: no text, no quote, no file name. A member who is neither is served nothing. The
+  organizer bar at the foot of the chat shows them as a group of cards (lock, names, started, last used) that
+  folds with the rest of the bar.
+- AC-22 (D-8) The trip's page in the dashboard has a "Private conversations in the trip chat" setting for an
+  organizer, on unless set off. A member cannot change it (403). With it off: the people row is not a button,
+  opening a conversation and sending a private message are refused (409, `private_chats_off`), the parties still
+  read what exists, each such conversation says it was closed by the organizer, and the room works as before.
+  On again: they reopen. The setting changes no switch and no other trip.
+- AC-18 (D-4) In a private conversation the companion can answer from the trip's shared memory and the room's
+  recent messages; after a private turn the shared memory holds nothing from it.
+- AC-19 (D-5) A change the member may not make in the room is refused the same way from a private conversation.
+- AC-20 (D-7) Swiping a message, or its reply button, starts a reply; the sent message shows the quote and jumps
+  to the original; the reply button is reachable by keyboard and announced; the swipe follows the reading
+  direction in Hebrew.
+- AC-21 (D-7) A reply to a private message is for that message's parties. The site refuses a reply whose
+  audience is wider than the quoted message's, and serves a quote only to a viewer who may read the original
+  (others get the reply, if it is theirs to read, with no quote).
+
+## Contracts
+
+To be fixed when the decisions are in. The shape expected:
+
+- **Schema** (site SQLite, chat schema next version, `-- rollback: compatible`): `chat_conversations`
+  (`id`, `party_key` unique: the sorted parties, `with_bot`, `created_by`, `created_at`),
+  `chat_conversation_parties` (`conversation_id`, `username`), and `chat_messages.conversation_id` (nullable;
+  null is the room), `chat_messages.reply_to_seq` for a member's reply (D-7; built in S0 as chat schema v7: the companion's `reply_to_seq` on the relay routes was never stored, so the column is new). `audience` gains no new value: a private row is read by its party list, and the existing
+  `organizers` rows are untouched. Per-viewer read state for unread counts.
+- **Member routes** under `/api/chat` (`authRequired`): open or find a conversation by its parties, list mine,
+  read and send in one. The existing room routes do not change shape.
+- **Relay routes** (exchange key only): `/pending` rows and the reply route carry `conversation_id` and the
+  parties' names; `/state` as today.
+- **Relay**: `relay/web/poller.ts`, `rooms.ts`, `client.ts`: the session key and the reply binding.
+- **Switch**: `web_chat_private` in `shared/feature-switches.js` and its worker mirror.
+- **Files expected to change**: `server/trip-chat.js`, `shared/feature-switches.js`, `trip-web/src/ChatDock.tsx`
+  and a new people-sheet module, `trip-web/src/chat-api.ts`, `control-plane/api/src/relay/web/*`, the companion
+  profile template (how it is told who is in the conversation), the tests beside each.
+
+## Non-goals
+
+- End-to-end encryption. Messages are stored on the trip's site like the room's; the operator's access is as it
+  is today.
+- Private conversations on Telegram or WhatsApp, or mirroring to them.
+- Naming a conversation, changing its parties, leaving it, or deleting messages.
+- A separate screen or thread per conversation (D-1 chose the room's one thread).
+- Reactions, forwarding, or replying across trips.
+- Read receipts and "seen by".
+- Any change to the room's own behaviour when the switch is off.
+
+## Security and boundary notes
+
+- The read rule is the feature. It is one function used by every route that returns a row, a count, a file or a
+  preview, and it fails to "author only".
+- Organizers do not read private rows (D-2): today's `@organizer = 1` shortcut must not reach them, and the list
+  an organizer is served carries no text. One thread for everything (D-1) makes the read rule the only wall: a
+  private row and a room row leave the same route.
+- A quote is content: it is served by the same read rule as the message it quotes (AC-21).
+- The companion is a party with a memory. AC-10 and AC-11 are the tests that the privacy holds outside the site.
+- Boundary review with live request and response evidence after S1 and after S3.
+- A regression plan before the release that carries it: it changes a relay path used by every `web_chat` trip.
+
+## Test plan
+
+- Site: route tests for AC-1 to AC-6, AC-13, AC-15, AC-17, AC-19 and AC-21 written first, including the fail-safe row.
+- Relay: unit tests for the session key and the reply binding; a refused reply writes nothing.
+- Web: the people sheet, the composer's audience, the marked messages, reply and its quote, the notice, the
+  counts; RTL and keyboard.
+- Live, on a test trip with a real companion: AC-7 to AC-12 and AC-18, with three members signed in side by side.
+
+## Open questions
+
+- Where the D-8 setting is stored and how the dashboard reaches the site (the chat's own state on the site,
+  written by the control plane through the runtime gateway, as other per-trip settings are): fixed in S5's brief.
+- How a member is told that a private conversation was opened with them when the chat is closed (the badge
+  alone, or a line in the peek card).
+- Whether the phone's location (D9) may ride a private addressed message as it rides one in the room. Proposed:
+  yes, same rule.
+- Whether the daily message and other system messages can ever target a private conversation. Proposed: no.

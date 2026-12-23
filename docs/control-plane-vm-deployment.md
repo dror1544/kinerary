@@ -224,6 +224,15 @@ is its only credential, and losing it made every interpret call `FAILED`.
 - **Relay env:** `INTERPRET_PATH_DEFAULT=1`, `INTERPRET_RUNNER`,
   `EXTRACT_RUNNER` set *inside* the container (compose fails `up` without
   them, on purpose).
+  The interview reader's backup (`INTERPRET_FALLBACK_RUNNER`, `_MODEL`, `_TIMEOUT_MS`;
+  `docs/specs/sprint-10/x-interview-reader-faults.md`) is the same shape and the same
+  trap: it must be listed in the relay block to arrive, it is used once and only when the
+  primary answers RATE_LIMITED (a quota, or the claude CLI's "Credit balance is too low"),
+  and no model is chosen for you - a runner named without a model is not wired and the
+  relay logs `model_runner.interpret_fallback_unusable`. Check with `$C exec relay printenv
+  | grep INTERPRET_FALLBACK` after the relay is recreated (a restart does not re-read the env); a
+  hop logs `model_runner.quota_fallback` and the call's result carries `usedFallback`. A `/model interpret` override
+  replaces the whole binding and so has no backup.
   The document-reading fallback (`EXTRACT_FALLBACK_*`, and the per-task
   `EXTRACT_INTAKE_FALLBACK_*` / `EXTRACT_ITINERARY_FALLBACK_*`: runner, model,
   timeout) must be listed in `compose.vm.yml`'s relay block to reach it; a value
@@ -830,6 +839,28 @@ Mac — only the host changed. On the VM:
 `companion-install-host.sh` starts the gateway through `start_gateway_supervised`
 on non-Darwin hosts (stop, then start — the s6 twin of launchd's
 bootout-then-bootstrap). `setup-mcp.sh` needed no change.
+
+### Delivering a saved model chain to the companions (owner dashboard F2, off by default)
+
+A companion's model lives in its own profile's `config.yaml` (`model`, `fallback_providers`, `delegation`), and a template change never
+reaches a running one. The owner's Models page can save one chain for every companion
+(`docs/specs/sprint-10/x-owner-f2-companion-delivery.md`); the rollout's **companion step** is what puts it into a profile, and only
+when its own environment says so:
+
+- **`KINERARY_COMPANION_MODEL_DELIVERY=1`** in the environment of `trip-rollout.py execute`, with the other rollout variables.
+  Anything else, or unset, is off, and off is the companion step exactly as it was (no new request to the installer, no new SQL).
+  On, with no chain saved, the step still writes nothing to the profile; it reads the profile back after the restart and records it.
+- On, with a chain saved: after the re-render and before the gateway restart the step sends the host's `companion-install-host.sh`
+  a `companion_model_apply` request, which re-checks the chain (a closed provider list, a model id pattern, one to four entries) and
+  **refuses a provider the host holds no credential for in Hermes' own store** (`<HOME>/.hermes/auth.json`, presence only). It
+  changes the three keys and no others, after copying `config.yaml` to `<HOME>/.hermes/profile-backups/<profile>/model-<stamp>/`
+  (the newest three kept). To undo one trip: put that copy back and restart its gateway.
+- **The host's script must be this release's** on both sides: the worker's sweep asks the read-only `companion_model_read` on every
+  run (an older script refuses it and every profile is stored as `unsupported`, nothing else is affected), and the rollout needs the
+  write request on the host that holds the profile.
+- A chain written but not confirmed running (a turn in flight declined the restart) is recorded as pending, not delivered. A profile
+  edited in place is refused unless the plan says `--overwrite-edited-companion`.
+- Provider credentials are not delivered by this: the host's Hermes has to be signed in to each provider in the chain.
 
 ### Tearing a trip down from the VM
 
@@ -1508,6 +1539,17 @@ never message text.
    `usage_ledger.dropped` line with the count is logged when the queue empties, and `usage_ledger.write_failed` carries the
    SQLSTATE of a write that timed out. A dropped call has no ledger row, so a total can be low after such a line.
 
+   - **What the totals leave out** is on the same page, under **Coverage** (`GET /v1/owner/usage/coverage`): each trip whose
+     companion the worker's sweep could not read, with the reason, and the calls that have no cost, by why. "Refused" means
+     the profile was not installed by this control plane (it lacks the managed marker); "not checked for a while" means the
+     worker is not sweeping or cannot reach the companion host.
+   - **Hermes one-shot calls** (the document fallback, the web searches) are recorded with no token counts unless
+     `HERMES_ONESHOT_USAGE=1` is set for the api, the relay and the interview service. It needs a Hermes that knows
+     `chat --format stream-json`; an older one is detected on the first call and that process stays on the old format.
+     Their rows are recorded under the provider `hermes` with the model the profile is set to, so a price for them is entered
+     as `hermes` / that model, not under the model's own provider. Before relying on those costs, compare the recorded model
+     with the profile's agent log on one real call: a call a fallback inside Hermes answered is booked under the first model.
+
 7. **Announcements to users** (optional; `docs/specs/sprint-10/x-owner-dashboard.md`, S6). The page and `/v1/owner/announcements/*` exist
    with the owner block, but a channel sends only when its settings are in the profile, and each one that is missing is said once in the
    boot log. Add an `announcements` object inside the `owner` block:
@@ -1540,6 +1582,23 @@ The ledger is switched off by unsetting `USAGE_LEDGER_ENABLED` and restarting; `
 (migrations `20261205100000` and `20261205150000` are `rollback: compatible`).
 **Before rolling the VM back to a release without the owner dashboard, remove the `owner` block first**: the profile's top level
 is strict, so an older api refuses a profile that carries it (the set-aside only protects this release from a bad block).
+
+8. **Models** (optional; `docs/specs/sprint-10/x-owner-model-settings.md`). The **Models** page and `/v1/owner/models/*` exist as soon
+   as the owner surface does. Out of the box it lists every place a model is chosen and lets the owner set a fallback chain per
+   relay task; a saved chain reaches the relay within 30 seconds, with no restart, and the Telegram `/model` command keeps working.
+   - **Saving provider keys on the page is off until the deployment names a key to seal them under.** Generate one once
+     (`openssl rand -base64 32`), set `MODEL_CREDENTIAL_KEY_REF` (usually `env://MODEL_CREDENTIAL_KEY`) and the key itself in the
+     deployment's env file, and recreate the **api and the relay** once: both must hold the same key. Without it the page says so,
+     saving answers 503 and stores nothing, and the credentials in the env files serve exactly as before.
+   - A key saved on the page **wins over** the env file's for the relay's Claude and OpenRouter runners; removing it on the page
+     falls back to the env file's. The key is handed to a model child process as an environment variable of that one child.
+   - **Losing the sealing key** loses nothing but the saved copies: the relay logs `model_credentials.unreadable` per provider and
+     uses the env file's credential; save each key again on the page.
+   - **Codex** is status only: its login rotates and cannot be pasted. Sign in with the interview runner's own login command.
+   - **Companions** are listed with where their model is set and what last served them; changing a running companion from the
+     page is not built. A new companion starts on the template's chain; an existing profile keeps its own `model` block.
+   - **Before a rollback** to a release without this page nothing needs removing: the two variables are simply unread, and the
+     migration is `compatible`.
 
 ## Upgrades and rollback
 

@@ -219,6 +219,29 @@ const FEATURE_SWITCHES = Object.freeze([
     surfaces: Object.freeze(['relay', 'control_plane']),
     memberVisible: false,
   }),
+  // Reply to a message in the trip chat (docs/specs/sprint-10/x-web-chat-private-conversations.md, slice S0, owner decision D-7, 2026-12-19):
+  // a swipe or a reply button on a message starts a reply, the reply carries a short quote of the original, and tapping the quote jumps to
+  // it. OFF everywhere until an operator turns it on. Off: the dock draws no reply button, swipe or quote, a POST that names a message to reply
+  // to is refused (`reply_not_enabled`), and no row is served with a quote. memberVisible because every member's browser reads
+  // features.web_chat_reply, as it reads features.web_chat; it gates no route's audience, a quote is served by the same read rule as the
+  // message it quotes whatever this switch says. An unknown or non-`true` value is off.
+  Object.freeze({
+    name: 'web_chat_reply',
+    summary: 'The trip chat lets a member reply to a message (a swipe or a reply button): the reply shows a short quote of the original and tapping it jumps there (off: no reply button, no quote)',
+    surfaces: Object.freeze(['site']),
+    memberVisible: true,
+  }),
+  // The backpacking style of the interview (docs/specs/sprint-10/x-interview-solo-and-backpacking.md). With it on, the interview asks
+  // a travel-style question (Planned or Backpacking) right after the trip type, an optional daily budget for a Backpacking trip, and
+  // the build hands the companion a block of backpacking rules. It enables code paths only: no allow-list, visibility rule or auth
+  // middleware changes. OFF by default; a trip that never had it set interviews and builds exactly as before. Not member-visible:
+  // the name of an unreleased feature is itself withheld.
+  Object.freeze({
+    name: 'backpacker_trips',
+    summary: 'The interview asks a travel style (Planned or Backpacking) and an optional daily budget, and the companion gets the backpacking rules',
+    surfaces: Object.freeze(['relay', 'control_plane']),
+    memberVisible: false,
+  }),
 ]);
 
 // Fail loud at load: a malformed registry is a code bug, not a runtime state.

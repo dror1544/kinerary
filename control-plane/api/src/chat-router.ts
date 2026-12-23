@@ -1359,7 +1359,9 @@ export function renderQuestion(
       ...(question.neverPassedOver
         ? []
         : [{ text: uiString("skip", language), callback_data: skipCallbackData(question.id) }]),
-      { text: uiString("finish", language), callback_data: FINISH_CALLBACK_DATA },
+      // "That's everything" ends the optional questions; an optional question asked in the essentials walk (`askAfter`)
+      // has no optional walk to end yet, so it carries Skip alone.
+      ...(question.askAfter ? [] : [{ text: uiString("finish", language), callback_data: FINISH_CALLBACK_DATA }]),
     ]);
   }
 

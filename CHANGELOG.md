@@ -9,6 +9,21 @@
 
 ---
 
+## Sprint 10 — Interview: Solo and Friends, a lenient "Other", one-person trips (opened 2026-12-19)
+
+**OPEN.** Spec: `docs/specs/sprint-10/x-interview-solo-and-backpacking.md`. Nothing in this section is deployed. (This file has no Sprint 9 section; where it belongs is the sprint-scribe's to place.)
+
+### New
+
+- **An organizer can say the trip is Friends or Solo with a button, and a trip for one person is asked like one.** The trip-type question now offers Family, Group of families, Couple, Friends and Solo, plus Other; "friends", "solo", "לבד", "חברים" and the like typed in words are recognised. A trip with one traveller is no longer asked which family each traveller belongs to, who the organizer is (it is that person), whether a food need is for everyone, or whether to share it with everyone; its questions do not say "family" or "everyone", and its companion gets a short rule block for speaking to one person. A name alone is a complete answer for a lone traveller. On for every trip, at the next control-plane restart; the trip-site is not touched.
+- **Behind a per-trip switch `backpacker_trips` (off unless set): a travel-style question and the backpacking rules.** With the switch on, the interview asks Planned or Backpacking right after the trip type (and records it without asking when the person already said "backpacking" or "תרמילאים"); a Backpacking trip is asked an optional daily budget instead of its pace, and the companion gets a block of backpacking rules and the budget in the person's own words. With the switch off the interview, its recap and the build are exactly as before.
+
+### Fixed
+
+- **"Other" on the trip type keeps what the person wrote.** Until now the typed words were stored only if the reader returned them word for word; a paraphrase, a reader that matched an option, or a reader that was down all refused the answer with "That doesn't look like a trip type" and no way out. Now words that name one of the options are that option, any other words the reader finds a trip in are kept exactly as typed, a reader that is down never refuses them, and when the reader finds nothing it asks once ("Pick one, or describe it in a few words") and then keeps what was written.
+
+---
+
 ## Sprint 8 — Hardening (short sprint) (2026-10-30 → open)
 
 **OPEN — on integration/sprint-8, merged to main every 2–3 days.**
@@ -17,6 +32,8 @@ Baseline: `4510301`. Release: none yet. Nothing in this section is deployed. Sco
 ### New
 
 ### Fixed
+
+- **When the interview's reading model is down, the organizer is now told it is on our side, what they typed is kept, and the operator is told.** Seen in production on 2026-12-19: the reader's model had run out of credit, six typed answers in a row went unread, and each time the organizer was told the interview had not understood and was asked the same question again, while nobody on our side knew. Now the first two failures say "I can't read typed answers right now, it's a problem on our side" (English and Hebrew) and put the question's buttons back; what was typed is kept (at most five messages and 4000 characters) and read together with the next message once reading works; a third failure in a row says once that it kept what was written and nothing more is sent until a read succeeds; and the operator-notices chat is told once an hour per task and failure reason, with no organizer text and no trip. An out-of-credit answer from the claude or codex command now counts as a quota limit, and the `interpret` task can have one backup model, named in configuration (`INTERPRET_FALLBACK_RUNNER`, `_MODEL`, `_TIMEOUT_MS`), used only on a quota or credit limit and never on any other failure. **Ships with no backup configured; a backup is a data change on the VM (set the variables, recreate the relay).** Benefits organizers in an interview and the operator. Spec: `docs/specs/sprint-10/x-interview-reader-faults.md`. Not changed here: a failed read of a custom ("Other") answer, and the boundary question's own read, still say what they said before.
 
 - **A newly built companion no longer sends its working-out to the chat, no longer loses the middle of its instructions, and no longer posts an internal warning to the family.** Seen on staging on 2026-10-29 with a newly provisioned companion on a small model: Hermes caps a context file at 6% of the model's window, so about 52K of instructions (SOUL.md) was cut to 48K with the middle silently dropped; Hermes then posted its own "Context file SOUL.md TRUNCATED" warning into the chat; and each interim narration of a tool call went out as its own Telegram message, in English, before the Hebrew answer. A new companion's settings now send final answers only, raise the cap to 120,000 characters so the whole file is read on every model, and keep that warning out of chat, and the relay's leak filter also drops the truncation warning for companions built earlier. Benefits families in groups. **On main, not deployed.** A companion already installed does not get the three new settings: the install merges settings shallowly, existing keys win, and a profile that already has a display block keeps it, so an existing companion needs a manual edit; only the relay filter reaches it, and only after the relay is restarted on a release carrying it. A companion that is rebuilt or newly provisioned gets all of it. PR #481.
 

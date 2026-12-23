@@ -145,6 +145,22 @@ describe('the features node (shared/config-visibility.js)', () => {
     }
   });
 
+  // x-web-chat-private-conversations.md S0 (D-7): reply to a message. Registered for the site, member-visible (the dock reads it), off unless the literal true.
+  test('web_chat_reply is registered for the site, member-visible, and served only when it is the literal true', () => {
+    const entry = FEATURE_SWITCHES.find((s) => s.name === 'web_chat_reply');
+    assert.ok(entry, 'web_chat_reply must be in shared/feature-switches.js');
+    assert.equal(entry.memberVisible, true);
+    assert.deepEqual([...entry.surfaces], ['site']);
+    assert.ok(!('features' in publicConfig(withFeatures({}))), 'unset is off');
+    assert.deepEqual(publicConfig(withFeatures({ web_chat_reply: true })).features, { web_chat_reply: true });
+    for (const value of [false, 'true', 1, null, {}]) {
+      assert.ok(!('features' in publicConfig(withFeatures({ web_chat_reply: value }))), JSON.stringify(value));
+    }
+    for (const name of ['web_chat_replies', 'Web_Chat_Reply', 'reply']) {
+      assert.ok(!('features' in publicConfig(withFeatures({ [name]: true }))), name);
+    }
+  });
+
   // docs/specs/sprint-9/x-telegram-identity-link.md: a switch for a new way to write an identity fact. Registered, never served to a
   // member (the name of an unreleased feature is withheld), off for every trip that does not carry the literal true.
   test('telegram_identity_link is registered for relay, control plane and site, is NOT member-visible, and is never served in /api/config', () => {
@@ -196,6 +212,26 @@ describe('the features node (shared/config-visibility.js)', () => {
     const on = makeFeatureOn({ single_identity: true }, { warn: (m) => log.push(m) });
     assert.equal(on('single_identities'), false);
     assert.equal(log.length, 1);
+  });
+
+  // Interview: Solo and Friends, backpacking style (docs/specs/sprint-10/x-interview-solo-and-backpacking.md): the name is registered, off by
+  // default, withheld from members and never served in /api/config. It enables a code path in the interview and the build; it changes no
+  // visibility rule.
+  test('backpacker_trips is registered, NOT member-visible, off by default, and never served in /api/config', () => {
+    const entry = FEATURE_SWITCHES.find((s) => s.name === 'backpacker_trips');
+    assert.ok(entry, 'backpacker_trips must be in shared/feature-switches.js');
+    assert.equal(entry.memberVisible, false);
+    assert.deepEqual([...entry.surfaces].sort(), ['control_plane', 'relay']);
+    assert.ok(entry.summary.length > 10 && !entry.summary.includes('\n'));
+    for (const value of [true, false, 'true', 1]) {
+      assert.ok(!('features' in publicConfig(withFeatures({ backpacker_trips: value }))), `backpacker_trips ${JSON.stringify(value)}`);
+    }
+    assert.equal(makeFeatureOn(undefined, { warn() {} })('backpacker_trips'), false);
+    assert.equal(makeFeatureOn({}, { warn() {} })('backpacker_trips'), false);
+    for (const bad of [false, 'true', 1, null, 'yes', {}, []]) {
+      assert.equal(makeFeatureOn({ backpacker_trips: bad }, { warn() {} })('backpacker_trips'), false, JSON.stringify(bad));
+    }
+    assert.equal(makeFeatureOn({ backpacker_trips: true }, { warn() {} })('backpacker_trips'), true);
   });
 
   test('absent, empty and all-off blocks serve no features key at all', () => {

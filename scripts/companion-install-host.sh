@@ -103,6 +103,14 @@ head -c 65537 > "$HANDOFF"
 # never point this at a tree of its own choosing; only a process already running
 # on this host as this user can, which is the rollout command. Without the
 # variable the request is refused (see rerender_profile below).
+#
+# Since 2026-12-21 (owner dashboard F2, docs/specs/sprint-10/x-owner-f2-companion-delivery.md) two more, both about the three
+# model keys of a profile's config.yaml. `companion_model_read` (READ-ONLY, open to the worker's key, like `companion_usage_read`):
+# a list of profile NAMES; it answers with each profile's model chain as provider and model NAMES, re-serialised from values
+# checked against a pattern, and nothing else a config.yaml holds. `companion_model_apply` WRITES: one profile name and the chain
+# the control plane wants it to run. Like the re-render it is refused unless KINERARY_RELEASE_TREE is set, so the worker's key
+# can never use it, and the chain is checked HERE (a closed provider list, a model pattern, one to four entries, every provider
+# signed in to Hermes on this host): the database that supplied it is not trusted. See write_model_config below.
 VALIDATED="$(
   /usr/bin/python3 - "$HANDOFF" <<'PY'
 import json, re, sys
@@ -115,7 +123,7 @@ if not isinstance(d, dict):
 kind = d.get("record_type") or "trip_assistant_profile_input"
 if kind not in ("trip_assistant_profile_input", "trip_mcp_bridge_request", "trip_mcp_bridge_probe",
                 "companion_gateway_status", "companion_gateway_backfill", "companion_gateway_action",
-                "companion_profile_rerender", "companion_usage_read"):
+                "companion_profile_rerender", "companion_usage_read", "companion_model_read", "companion_model_apply"):
     print(f"refusing unknown request type: {kind!r}", file=sys.stderr); raise SystemExit(2)
 if kind == "companion_usage_read":
     # Profile NAMES and one integer, nothing else (owner dashboard S2b). Same name pattern as every other request, because the probe
@@ -127,6 +135,15 @@ if kind == "companion_usage_read":
             or type(since) is not int or not 0 <= since <= 4102444800
             or d.get("schema_version", 1) not in (1, 2) or type(d.get("schema_version", 1)) is not int):
         print("refusing an unsafe usage read request", file=sys.stderr); raise SystemExit(2)
+    print(f"{kind}\t\t\t"); raise SystemExit(0)
+if kind == "companion_model_read":
+    # Profile NAMES and nothing else (owner dashboard F2). The reader below turns each name into a directory under ~/.hermes/profiles.
+    names = d.get("profiles")
+    version = d.get("schema_version", 1)
+    if (not isinstance(names, list) or not 1 <= len(names) <= 200 or len(set(map(str, names))) != len(names)
+            or not all(isinstance(n, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{1,62}", n) for n in names)
+            or type(version) is not int or version != 1):
+        print("refusing an unsafe model read request", file=sys.stderr); raise SystemExit(2)
     print(f"{kind}\t\t\t"); raise SystemExit(0)
 if kind in ("companion_gateway_status", "companion_gateway_backfill"):
     # A list of profile NAMES and nothing else (issue 349). Each one is checked
@@ -143,6 +160,42 @@ name = profile.get("name") if isinstance(profile, dict) else None
 # traversal), no separators, no spaces, bounded length.
 if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,62}", name):
     print(f"refusing unsafe profile name: {name!r}", file=sys.stderr); raise SystemExit(2)
+if kind == "companion_model_apply":
+    # An unsafe profile name or envelope is refused here (exit 2, like every other request). A CHAIN that fails its checks is not: it
+    # is the verdict `refused_invalid`, so a caller can tell that a chain is not one apart from a request that did not run. The chain
+    # that passes is written to its own mode-600 file (umask 077 is already set), re-serialised from the checked values, for the
+    # model_config.py below: nothing of the request text reaches that file or the line printed here.
+    import os
+    version = d.get("schema_version", 1)
+    if type(version) is not int or version != 1:
+        print("refusing a model apply request with an unknown schema_version", file=sys.stderr); raise SystemExit(2)
+    PROVIDERS = ("anthropic", "openai-codex", "openrouter")
+    MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")
+    # A model id never looks like a credential: a key pasted into a model field must not travel on as a "model name".
+    KEYLIKE = re.compile(r"(?:^|/)(?:(?:sk|rk|pk)[-_]|ghp_|gho_|xox|AKIA|eyJ)|[A-Za-z0-9]{40,}")
+
+    def entry(x):
+        if (isinstance(x, dict) and set(x) == {"provider", "model"} and isinstance(x["provider"], str) and x["provider"] in PROVIDERS
+                and isinstance(x["model"], str) and MODEL.fullmatch(x["model"]) and not KEYLIKE.search(x["model"])):
+            return {"provider": x["provider"], "model": x["model"]}
+        return None
+
+    checked = None
+    wanted = d.get("wanted")
+    if isinstance(wanted, dict) and set(wanted) <= {"chain", "delegation"} and isinstance(wanted.get("chain"), list) and 1 <= len(wanted["chain"]) <= 4:
+        items = [entry(x) for x in wanted["chain"]]
+        pairs = [(i["provider"], i["model"]) for i in items if i]
+        delegation = wanted.get("delegation")
+        picked = None if delegation is None else entry(delegation)
+        if all(items) and len(set(pairs)) == len(pairs) and (delegation is None or picked):
+            checked = {"chain": items, "delegation": picked}
+    if checked is not None:
+        fd = os.open(os.path.join(os.path.dirname(sys.argv[1]), "model-wanted.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(checked, fh)
+    state = "checked" if checked is not None else "refused_invalid"
+    print(f"{kind}\t{name}\t\t{state}")
+    raise SystemExit(0)
 slug = ""
 action = ""
 if kind == "companion_gateway_action":
@@ -824,6 +877,397 @@ find_yaml_python() {
   done
   return 1
 }
+
+# ── Which model a companion runs: `companion_model_read` and `companion_model_apply` (owner dashboard F2) ──────────────────────
+#
+# A companion's model lives in its own profile's config.yaml: `model`, `fallback_providers` and `delegation`. The overlay merge
+# below lets a profile's own top-level keys win, so a template change never reaches a running companion; these two requests are
+# how the control plane learns what a profile holds and, when the owner has saved a chain, how a rollout's companion step puts it
+# there. The gateway reads its model at start: neither request starts, stops or restarts anything.
+#
+#   read    READ-ONLY, open to the worker's key. One `MODEL <name> <status> <json>` line per profile, then `MODEL_READ <count>`.
+#           The status is ok|absent|refused|unsupported|unreadable and the json `{"chain":[{"provider","model"}...],
+#           "delegation":{"provider","model"}|null}`, re-serialised from values matched against a pattern: a provider id, a model
+#           id, nothing else a config.yaml holds (a base_url or an api_key in it is never read into any output). An entry that
+#           fails its pattern is dropped and the status is `unreadable`; no entry is ever guessed. A host with no trusted python
+#           that has PyYAML answers `unsupported` for every profile (YAML is read only through the library, by the interpreter
+#           merge_overlay trusts), saying so on stderr.
+#   apply   WRITES, so it is refused unless KINERARY_RELEASE_TREE is set (only a rollout on this host sets it, never the worker's
+#           key), for a profile on the deny list, a symlink, or one this system did not install. The last stdout line is
+#           `MODEL_APPLY <name> applied|unchanged|refused_provider_not_signed_in|refused_invalid`. The chain is checked again by
+#           the validation block above and by model_config.py (closed provider list, model pattern, 1 to 4 entries, no entry twice)
+#           and every provider it names must hold a credential in Hermes' own store ($HOME/.hermes/auth.json, `credential_pool`):
+#           PRESENCE of the provider's key only, no credential value is read into anything that is printed or passed on. Exactly
+#           three top-level keys change, and nothing else:
+#             model               {default, provider} of the first entry (the old block's other keys belong to the old provider and go);
+#             fallback_providers  the other entries as {provider, model}, or removed when there are none;
+#             delegation          only when a delegation model is wanted: model and provider set, base_url, api_key and api_mode
+#                                 emptied where present, every other key of the block kept.
+#           The file is copied to $HOME/.hermes/profile-backups/<name>/model-<stamp>/config.yaml first (mode 600; the newest three
+#           `model-*` copies kept). The re-render's own backups there are directories named by a bare UTC stamp, and
+#           render_profile.py prunes only those: neither side's retention can delete the other's directories. A profile that
+#           already holds the wanted values is neither copied nor written. The write is a temp file beside config.yaml and a rename.
+write_model_config() {
+  cat > "$WORK/model_config.py" <<'PYMODEL'
+import copy, json, os, re, shutil, stat, sys, tempfile, time
+from datetime import datetime, timezone
+
+import yaml
+
+NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,62}")
+WRITE_PROVIDERS = ("anthropic", "openai-codex", "openrouter")
+# What a profile may HOLD is wider than what may be written: live profiles name providers outside the write list.
+READ_PROVIDER = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")
+# A model id never looks like a credential. A profile that holds a key where a model name belongs is `unreadable`: the
+# string is not printed, so it reaches neither the worker, the database nor the owner's page.
+KEYLIKE = re.compile(r"(?:^|/)(?:(?:sk|rk|pk)[-_]|ghp_|gho_|xox|AKIA|eyJ)|[A-Za-z0-9]{40,}")
+MAX_FALLBACKS = 8
+MAX_BYTES = 1024 * 1024
+AUTH_MAX_BYTES = 16 * 1024 * 1024
+KEEP_BACKUPS = 3
+BACKUP = re.compile(r"model-[0-9]{8}T[0-9]{12}Z")
+MARKER = "kinerary-managed"
+EMPTY_CHAIN = '{"chain":[],"delegation":null}'
+
+
+def say(text):
+    # Fixed words only: a YAML or JSON error quotes the offending line, which can be a credential.
+    print("companion-install-host: " + text, file=sys.stderr)
+
+
+def plain_file(path, limit):
+    """The path is a regular file (not a link) no bigger than `limit`: its size, else None."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return st.st_size if stat.S_ISREG(st.st_mode) and st.st_size <= limit else None
+
+
+def load_yaml(path):
+    """(document, ok). The document is a mapping ({} for an empty file); ok is False for anything else, with no text of the error."""
+    if plain_file(path, MAX_BYTES) is None:
+        return None, False
+    try:
+        with open(path, "rb") as fh:
+            doc = yaml.safe_load(fh.read().decode("utf-8"))
+    except Exception as exc:
+        say(f"config.yaml is not readable as YAML ({type(exc).__name__})")
+        return None, False
+    if doc is None:
+        doc = {}
+    return (doc, True) if isinstance(doc, dict) else (None, False)
+
+
+def signed_in(hermes):
+    """The providers that hold at least one credential in Hermes' own store, by presence of the key alone. A missing, oversized or
+    unparseable file means no provider is signed in. The file's values are dropped before this returns and never printed."""
+    path = os.path.join(hermes, "auth.json")
+    if plain_file(path, AUTH_MAX_BYTES) is None:
+        return set()
+    try:
+        with open(path, "rb") as fh:
+            data = json.loads(fh.read().decode("utf-8"))
+        pool = data.get("credential_pool") if isinstance(data, dict) else None
+        found = {k for k, v in pool.items() if isinstance(k, str) and isinstance(v, list) and len(v) > 0} if isinstance(pool, dict) else set()
+    except Exception:
+        return set()
+    return found
+
+
+# ── read ─────────────────────────────────────────────────────────────────────
+
+def chain_entry(block, providers):
+    """{provider, model} from a mapping, or None when it is not that."""
+    if not isinstance(block, dict):
+        return None
+    provider, model = block.get("provider"), block.get("model", block.get("default"))
+    if (isinstance(provider, str) and providers.fullmatch(provider) and isinstance(model, str) and MODEL.fullmatch(model)
+            and not KEYLIKE.search(model)):
+        return {"provider": provider, "model": model}
+    return None
+
+
+def read_profile(base, name, deny):
+    """(status, chain, delegation). Never raises for a profile's own state."""
+    if (" " + name + " ") in deny:
+        return "refused", [], None
+    path = os.path.join(base, name)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return "absent", [], None
+    except OSError:
+        return "refused", [], None
+    if not stat.S_ISDIR(st.st_mode):
+        return "refused", [], None
+    try:
+        marked = stat.S_ISREG(os.lstat(os.path.join(path, MARKER)).st_mode)
+    except OSError:
+        marked = False
+    if not marked:
+        return "refused", [], None
+    config = os.path.join(path, "config.yaml")
+    try:
+        cst = os.lstat(config)
+    except FileNotFoundError:
+        return "absent", [], None
+    except OSError:
+        return "unreadable", [], None
+    if not stat.S_ISREG(cst.st_mode) or cst.st_size > MAX_BYTES:
+        return "unreadable", [], None
+    doc, ok = load_yaml(config)
+    if not ok:
+        return "unreadable", [], None
+    model = doc.get("model")
+    if model is None or isinstance(model, str):
+        # No model block, or the one-word form: nothing this reader can express as {provider, model}.
+        return "unsupported", [], None
+    bad = False
+    chain = []
+    first = chain_entry({"provider": model.get("provider"), "model": model.get("default")}, READ_PROVIDER) if isinstance(model, dict) else None
+    if first is None:
+        bad = True
+    else:
+        chain.append(first)
+    fallbacks = doc.get("fallback_providers")
+    if fallbacks is None:
+        fallbacks = []
+    if not isinstance(fallbacks, list) or len(fallbacks) > MAX_FALLBACKS:
+        bad = True
+    else:
+        for item in fallbacks:
+            entry = chain_entry(item, READ_PROVIDER)
+            if entry is None:
+                bad = True
+            else:
+                chain.append(entry)
+    delegation = None
+    block = doc.get("delegation")
+    if isinstance(block, dict):
+        d_model, d_provider = block.get("model"), block.get("provider")
+        if d_model in (None, "") and d_provider in (None, ""):
+            delegation = None
+        else:
+            delegation = chain_entry(block, READ_PROVIDER)
+            if delegation is None:
+                bad = True
+    elif block is not None:
+        bad = True
+    return ("unreadable" if bad else "ok"), chain, delegation
+
+
+def run_read(handoff, base, deny):
+    names = json.load(open(handoff)).get("profiles")
+    if not isinstance(names, list) or not names or not all(isinstance(n, str) and NAME.fullmatch(n) for n in names):
+        say("refusing an unsafe model read request")
+        raise SystemExit(2)
+    for name in names:
+        status, chain, delegation = read_profile(base, name, deny)
+        body = json.dumps({"chain": chain, "delegation": delegation}, separators=(",", ":")) if status in ("ok", "unreadable") else EMPTY_CHAIN
+        print(f"MODEL {name} {status} {body}")
+    print(f"MODEL_READ {len(names)}")
+
+
+# ── apply ────────────────────────────────────────────────────────────────────
+
+def wanted_entry(x):
+    if (isinstance(x, dict) and set(x) == {"provider", "model"} and isinstance(x["provider"], str) and x["provider"] in WRITE_PROVIDERS
+            and isinstance(x["model"], str) and MODEL.fullmatch(x["model"])):
+        return {"provider": x["provider"], "model": x["model"]}
+    return None
+
+
+def checked_wanted(path):
+    """The wanted chain as the validation block wrote it, checked again here, or None."""
+    try:
+        wanted = json.load(open(path))
+    except Exception:
+        return None
+    if not isinstance(wanted, dict) or set(wanted) != {"chain", "delegation"} or not isinstance(wanted["chain"], list) or not 1 <= len(wanted["chain"]) <= 4:
+        return None
+    chain = [wanted_entry(x) for x in wanted["chain"]]
+    pairs = [(c["provider"], c["model"]) for c in chain if c]
+    delegation = None if wanted["delegation"] is None else wanted_entry(wanted["delegation"])
+    if not all(chain) or len(set(pairs)) != len(pairs) or (wanted["delegation"] is not None and delegation is None):
+        return None
+    return chain, delegation
+
+
+def with_wanted(existing, chain, delegation):
+    """The document after Behaviour 4 of the spec: the loaded mapping, copied and changed in place, so every other top-level key keeps
+    its value and its position, and a key that was absent is appended."""
+    new = copy.deepcopy(existing)
+    new["model"] = {"default": chain[0]["model"], "provider": chain[0]["provider"]}
+    rest = [{"provider": c["provider"], "model": c["model"]} for c in chain[1:]]
+    if rest:
+        new["fallback_providers"] = rest
+    elif new.get("fallback_providers"):
+        del new["fallback_providers"]
+    if delegation is not None:
+        block = new.get("delegation")
+        block = dict(block) if isinstance(block, dict) else {}
+        block["model"], block["provider"] = delegation["model"], delegation["provider"]
+        for key in ("base_url", "api_key", "api_mode"):
+            if key in block and block[key] not in (None, ""):
+                block[key] = ""
+        new["delegation"] = block
+    return new
+
+
+def real_dir(path, create):
+    """The directory exists (made owner-only when `create`) and is not a link."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        if not create:
+            return False
+        os.mkdir(path, 0o700)
+        return True
+    return stat.S_ISDIR(st.st_mode)
+
+
+def back_up(config, hermes, name):
+    """Copy config.yaml to <hermes>/profile-backups/<name>/model-<stamp>/config.yaml (owner-only), then keep the newest three
+    `model-*` copies. Returns False, with nothing copied, when a directory on the way is a link or not a directory."""
+    root = os.path.join(hermes, "profile-backups")
+    parent = os.path.join(root, name)
+    if not real_dir(root, True) or not real_dir(parent, True):
+        return False
+    for attempt in range(5):
+        dest = os.path.join(parent, "model-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"))
+        try:
+            os.mkdir(dest, 0o700)
+            break
+        except FileExistsError:
+            time.sleep(0.002)
+    else:
+        return False
+    target = os.path.join(dest, "config.yaml")
+    shutil.copyfile(config, target)
+    os.chmod(target, 0o600)
+    # Only `model-<stamp>` directories (real ones, never a link) are ever deleted: render_profile.py's own copies are a bare stamp.
+    mine = sorted(e for e in os.listdir(parent) if BACKUP.fullmatch(e) and stat.S_ISDIR(os.lstat(os.path.join(parent, e)).st_mode))
+    for old in mine[:-KEEP_BACKUPS]:
+        shutil.rmtree(os.path.join(parent, old), ignore_errors=True)
+    return True
+
+
+def write_atomically(config, document):
+    mode = stat.S_IMODE(os.lstat(config).st_mode)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(config), prefix=".config.yaml.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            yaml.safe_dump(document, fh, sort_keys=False, allow_unicode=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, config)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def run_apply(wanted_path, base, hermes, name):
+    got = checked_wanted(wanted_path)
+    if got is None:
+        say("the wanted chain is not one this host will write")
+        return "refused_invalid"
+    chain, delegation = got
+    named = {c["provider"] for c in chain} | ({delegation["provider"]} if delegation else set())
+    if not named <= signed_in(hermes):
+        say("a provider in the chain holds no credential in Hermes on this host: nothing was written")
+        return "refused_provider_not_signed_in"
+    home = os.path.join(base, name)
+    config = os.path.join(home, "config.yaml")
+    existing, ok = load_yaml(config)
+    if not ok:
+        say("config.yaml is missing, not a plain file, too large or not a mapping: nothing was written")
+        return "refused_invalid"
+    new = with_wanted(existing, chain, delegation)
+    if new == existing:
+        return "unchanged"
+    if not back_up(config, hermes, name):
+        say("the backup directory is not a plain directory: nothing was written")
+        return "refused_invalid"
+    write_atomically(config, new)
+    return "applied"
+
+
+def main():
+    mode = sys.argv[1]
+    try:
+        if mode == "read":
+            run_read(sys.argv[2], sys.argv[3], sys.argv[4])
+        elif mode == "apply":
+            print(run_apply(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]))
+        else:
+            raise SystemExit(2)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        say(f"model {mode} failed ({type(exc).__name__})")
+        raise SystemExit(2)
+
+
+main()
+PYMODEL
+}
+
+if [ "$REQUEST_KIND" = "companion_model_read" ]; then
+  gateway_denied none || true     # load (and validate) the protected list before anything is read
+  [ "$GATEWAY_DENY" != " " ] || die "the protected-profiles list at $PROTECTED_FILE has no entries: refusing to read any model"
+  if py="$(find_yaml_python)"; then
+    write_model_config
+    "$py" -I "$WORK/model_config.py" read "$HANDOFF" "$HOME/.hermes/profiles" "$GATEWAY_DENY" || die "model read failed"
+  else
+    # No trusted python with PyYAML: YAML is not read any other way, so every profile is `unsupported`, said once on stderr.
+    printf 'companion-install-host: no trusted python with PyYAML (see KINERARY_YAML_PYTHON in this script): no model could be read\n' >&2
+    /usr/bin/python3 -I - "$HANDOFF" <<'PYNOREAD'
+import json, sys
+names = json.load(open(sys.argv[1]))["profiles"]
+for name in names:
+    print(f'MODEL {name} unsupported {{"chain":[],"delegation":null}}')
+print(f"MODEL_READ {len(names)}")
+PYNOREAD
+  fi
+  exit 0
+fi
+
+if [ "$REQUEST_KIND" = "companion_model_apply" ]; then
+  gateway_denied none || true     # load (and validate) the protected list before anything else
+  tree="${KINERARY_RELEASE_TREE:-}"
+  [ -n "$tree" ] || die "a model apply is a rollout's: KINERARY_RELEASE_TREE is not set (only a rollout on this host sets it)"
+  case "$tree" in /*) ;; *) die "KINERARY_RELEASE_TREE is not an absolute path" ;; esac
+  [ -d "$tree" ] && [ ! -L "$tree" ] && [ -O "$tree" ] || die "KINERARY_RELEASE_TREE is not a real directory this user owns"
+  # An emptied list protects nothing: refuse, as the read does, before any profile is judged against it.
+  [ "$GATEWAY_DENY" != " " ] || die "the protected-profiles list at $PROTECTED_FILE has no entries: refusing to write any model"
+  if gateway_denied "$PROFILE_NAME"; then die "$PROFILE_NAME is not a profile this system manages"; fi
+  model_home="$HOME/.hermes/profiles/$PROFILE_NAME"
+  [ ! -L "$model_home" ] || die "$PROFILE_NAME: its profile directory is a symlink"
+  [ -d "$model_home" ] || die "no companion profile $PROFILE_NAME on this host"
+  if [ -L "$model_home/$GATEWAY_MARKER" ] || [ ! -f "$model_home/$GATEWAY_MARKER" ]; then
+    die "$PROFILE_NAME carries no provenance marker: this system did not install it (run the backfill for it)"
+  fi
+  if [ "$GATEWAY_ACTION" != checked ]; then
+    printf 'companion-install-host: the wanted chain is not one this host will write: nothing was written\n' >&2
+    printf 'MODEL_APPLY %s refused_invalid\n' "$PROFILE_NAME"
+    exit 0
+  fi
+  py="$(find_yaml_python)" || die "no trusted python with PyYAML (see KINERARY_YAML_PYTHON in this script): nothing was written to $PROFILE_NAME"
+  write_model_config
+  model_verdict="$("$py" -I "$WORK/model_config.py" apply "$WORK/model-wanted.json" "$HOME/.hermes/profiles" "$HOME/.hermes" "$PROFILE_NAME")" \
+    || die "model apply failed for $PROFILE_NAME"
+  case "$model_verdict" in
+    applied|unchanged|refused_provider_not_signed_in|refused_invalid) printf 'MODEL_APPLY %s %s\n' "$PROFILE_NAME" "$model_verdict" ;;
+    *) die "model apply gave no verdict this host recognises" ;;
+  esac
+  exit 0
+fi
 
 # ACTIVATE, not just materialize.
 #

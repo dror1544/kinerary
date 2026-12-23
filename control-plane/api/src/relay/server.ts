@@ -53,8 +53,10 @@ import { startStoreSelfHeal } from "./store-self-heal.js";
 import { checkDocumentStore, documentStoreFromEnv } from "../document-store.js";
 import { documentStoreNotice } from "./document-store-notice.js";
 import { startDocumentSweeper } from "../document-sweeper.js";
-import { codexIsolationProblem, runnerForBinding, taskTimeoutMs } from "../model-runner.js";
+import { codexIsolationProblem, judgeTimeoutMs, runnerForBinding, taskTimeoutMs } from "../model-runner.js";
 import { startTaskOverrideRefresh, switchableRunner } from "../model-task-settings.js";
+import { modelCredentialStoreFromEnv } from "../model-credentials.js";
+import { modelSettingsSync, withCredentialScrub } from "./model-settings-sync.js";
 import { HttpTelegramClient, TELEGRAM_API_ROOT, telegramApiRoot, type TelegramClient } from "./telegram-api.js";
 import { assistantEventsFromEnv, assistantEventsSetting } from "../analytics/emitter.js";
 import { announceOwnerLive, startRelayHealthBeat } from "../owner-live-health.js";
@@ -511,15 +513,24 @@ async function main(): Promise<void> {
       }));
     }
   }
-  const envRunner = modelRunnerFromEnv();
+  // Provider credentials the owner saved in the dashboard (model-credentials.ts), laid over this process's environment for the
+  // bindings only. Off (no MODEL_CREDENTIAL_KEY_REF): `modelEnv.env()` is the process's environment and nothing below differs.
+  // Read once here, before the environment's runner is built, so a relay whose only OpenRouter key is a saved one has a runner.
+  const modelEnv = modelSettingsSync(runtime.db, runtime.db ? await modelCredentialStoreFromEnv(runtime.db, process.env, log) : undefined, log);
+  await modelEnv.load();
+  const envRunner = modelRunnerFromEnv(modelEnv.env());
   // The owner's cost ledger (usage-ledger.ts): wrapped OUTSIDE the switchable runner so a `/model` override is recorded under the
   // model that served it, and `apply`/`canServe`/`effective` still reach the switchable one. Off unless USAGE_LEDGER_ENABLED=1.
   const usageLedger = usageLedgerFromEnv(process.env, runtime.db, log, "relay");
   // The Hermes one-shots this process runs (the extraction fallback) have no runner to wrap: they record through the process's ledger.
   setProcessUsageLedger(usageLedger);
   const modelRunner = envRunner
-    ? withUsageLedger(switchableRunner(envRunner, (task, binding) =>
-        runnerForBinding(binding.runner, binding.model, taskTimeoutMs(task), task)), usageLedger)
+    ? withUsageLedger(withCredentialScrub(switchableRunner(
+        envRunner,
+        (task, binding) => runnerForBinding(binding.runner, binding.model, taskTimeoutMs(task), task, modelEnv.env()),
+        // The judge's entries each get their own clock (an HTTP entry's 3 s is no budget for a CLI entry behind it).
+        (task, entry) => (task === "group_judge" ? judgeTimeoutMs(modelEnv.env(), entry.runner).ms : undefined),
+      ), modelEnv.values), usageLedger)
     : undefined;
   // The group judge: asked, last of all, whether an unaddressed group message
   // is meant for the assistant. Its model is the `group_judge` task
@@ -880,7 +891,10 @@ async function main(): Promise<void> {
     // Keeps a super admin's `/model` override actually in force. Without this,
     // `/model` writes the override to the database and the switchable runner
     // never reads it back — the command reports success and changes nothing.
-    if (modelRunner) stopOverrides = startTaskOverrideRefresh(runtime.db, modelRunner, log);
+    if (modelRunner) {
+      stopOverrides = startTaskOverrideRefresh(runtime.db, modelRunner, log, undefined, undefined,
+        modelEnv.hooks(modelRunner, (env) => modelRunnerFromEnv(env)));
+    }
   }
 
   log(structuredLog("info", "relay.ready", {

@@ -253,7 +253,8 @@ describe("renderQuestion", () => {
   test("optional questions carry Skip and 'That's everything'; required ones do not", () => {
     // A question with no visible way out reads as required. That is how every
     // optional question became mandatory-looking in run 2.
-    const optional = INTAKE_QUESTIONS.find((q) => !q.required && q.type === "choice");
+    // Not the one optional question asked in the essentials walk (`askAfter`): it carries Skip alone, see interview-solo-backpacking.test.ts.
+    const optional = INTAKE_QUESTIONS.find((q) => !q.required && !q.askAfter && q.type === "choice");
     const required = INTAKE_QUESTIONS.find((q) => q.required && q.type === "choice");
     assert.ok(optional && required);
 

@@ -14,7 +14,7 @@ not say the sharper thing — **a single-service `docker compose up -d
 <service>` does not fix that either, even run from the right directory,
 even after a real config change forces a recreate.** Once a Compose
 project's bind-mount source is pinned (by whoever first brought it up —
-the nightly run, another session, an earlier you), later single-service
+another session, an earlier you), later single-service
 `up` calls against the same project name keep it. `src` compiling clean,
 `tsc --noEmit` passing, and unit tests passing via `tsx` all say nothing
 about this — none of them touch the running container. The only tell is

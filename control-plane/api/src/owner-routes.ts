@@ -31,7 +31,7 @@ import {
   type KeyScope, type OwnerAccount, type OwnerAuditAction, type OwnerSession,
 } from "./owner-auth.js";
 import { getAccount, listAccounts, listTrips, pageOf } from "./owner-queries.js";
-import { parseUsageQuery, usageReport } from "./owner-usage-queries.js";
+import { parseUsageQuery, usageCoverage, usageReport } from "./owner-usage-queries.js";
 import { USAGE_CSV_MAX_GROUPS, usageCsv, usageCsvFilename } from "./owner-usage-csv.js";
 import { findPrice, insertPrice, listPrices, parsePriceInput } from "./usage-ledger.js";
 import { registerAnnouncementRoutes, type AnnouncementDeps } from "./announcement-routes.js";
@@ -39,6 +39,7 @@ import { registerNewsUnsubscribeRoutes } from "./news-unsubscribe-routes.js";
 import { registerLiveRoutes, type LiveDeps } from "./owner-live.js";
 import { flightServiceReport, type FlightServiceSetup } from "./owner-flight-service.js";
 import { timingSafeKeyMatch } from "./secure-compare.js";
+import { registerOwnerModelRoutes, type OwnerModelsDeps } from "./owner-models.js";
 
 export const OWNER_SESSION_COOKIE = "kit_owner_session";
 export const OWNER_CSRF_COOKIE = "kit_owner_csrf";
@@ -64,6 +65,8 @@ export interface OwnerDependencies {
   announcements?: AnnouncementDeps;
   /** The live view (slice S4). Absent (OWNER_LIVE_ENABLED is not 1): `/v1/owner/live*` is not mounted and answers the same 404 as any unknown path. */
   live?: LiveDeps;
+  /** Provider credentials and the model chain per functionality (owner-models.ts). Absent: the lists answer, and saving a credential answers 503. */
+  models?: OwnerModelsDeps;
   /** The shared flight status service (docs/specs/sprint-9/x-flight-status-service.md): what this process did at start. Absent: the page says the feed is disabled. */
   flightService?: FlightServiceSetup;
 }
@@ -308,6 +311,18 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
       return usageReport(deps.db, parsed.query);
     });
 
+    // What those totals leave out (owner dashboard F1): the companions the sweep could not read, and the no-cost calls by why.
+    // The same range, trip and user filters as the report, so its split is over the same calls; a `by` is not needed and is ignored.
+    scope.get("/v1/owner/usage/coverage", async (request, reply) => {
+      const who = await guard(request, reply, "read", false);
+      if (!who) return reply;
+      const raw = (request.query ?? {}) as Record<string, unknown>;
+      const parsed = parseUsageQuery({ from: raw.from, to: raw.to, trip: raw.trip, user: raw.user, by: "service" }, new Date(now()));
+      if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+      await auditRead(who, "owner.read.usage", "usage_coverage");
+      return usageCoverage(deps.db, parsed.query, new Date(now()));
+    });
+
     // The same report as a file (AC-8: what the page's Download button does is an API action too). `read` scope, the same query
     // checks, the same audit action as the JSON read (its target says `usage_csv_by_<group>`). A `limit` in the query is ignored: a
     // file is never cut at the page's row limit, and one too long for a file is refused (413), not shortened.
@@ -358,6 +373,9 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
 
     // ── Live view (slice S4): its own file, on this plugin's guard. Read scope only: it has no action. ────────────────
     if (deps.live) registerLiveRoutes({ scope, db: deps.db, deps: deps.live, guard, audit, now, log, cookieName: OWNER_SESSION_COOKIE });
+
+    // ── Model settings: its own file, on this plugin's guard ─────────────────────────────────────────────────────
+    registerOwnerModelRoutes({ scope, db: deps.db, deps: deps.models ?? {}, guard, audit, now });
 
     // ── API keys ───────────────────────────────────────────────────────────────
     // Listing which keys exist is an `act` matter (a read key does not learn what other keys there are); making and revoking one is

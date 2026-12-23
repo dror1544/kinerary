@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { CoverageSection } from "./CoverageSection";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Navigate, NavLink, Route, Routes, useNavigate, useParams } from "react-router-dom";
 import kineraryLogo from "../assets/brand/logo.svg";
@@ -11,6 +12,7 @@ import { QrCode } from "./QrCode";
 import AnnouncementsPage from "./AnnouncementsPage";
 import LivePage from "./LivePage";
 import FlightServicePage from "./FlightServicePage";
+import ModelsPage from "./ModelsPage";
 
 /**
  * The owner dashboard's route tree (slice S1), mounted at `/owner/*`. It exists only on the owner host: the first thing it does is ask
@@ -45,6 +47,7 @@ export default function OwnerApp() {
         <Route path="flights" element={<Protected owner={owner}><FlightServicePage /></Protected>} />
         <Route path="cost" element={<Protected owner={owner}><CostPage /></Protected>} />
         <Route path="announcements" element={<Protected owner={owner}><AnnouncementsPage /></Protected>} />
+        <Route path="models" element={<Protected owner={owner}><ModelsPage /></Protected>} />
         <Route path="keys" element={<Protected owner={owner}><KeysPage /></Protected>} />
         <Route path="*" element={<Navigate to={owner ? "/owner/accounts" : "/owner/login"} replace />} />
       </Routes>
@@ -64,19 +67,31 @@ function Protected({ owner, children }: { owner: { id: string; username: string 
     navigate("/owner/login", { replace: true });
   }
   return (
-    <div className="product-shell">
+    <div className="product-shell owner-shell">
       <header className="product-header">
         <span className="brand"><img className="brand-lockup" src={kineraryLogo} alt="Kinerary" /></span>
-        <nav className="dashboard-nav" aria-label="Owner">
-          <NavLink to="/owner/live">Live</NavLink>
-          <NavLink to="/owner/accounts">Accounts</NavLink>
-          <NavLink to="/owner/trips">Trips</NavLink>
-          <NavLink to="/owner/cost">Cost</NavLink>
-          <NavLink to="/owner/flights">Flights</NavLink>
-          <NavLink to="/owner/announcements">Announcements</NavLink>
-          <NavLink to="/owner/keys">API keys</NavLink>
-          <span>{owner.username}</span>
-          <button className="text-button" onClick={() => void signOut()}>Sign out</button>
+        <nav className="dashboard-nav owner-nav" aria-label="Owner">
+          <div className="owner-nav-group" role="group" aria-label="Monitor">
+            <span className="owner-nav-label" aria-hidden="true">Monitor</span>
+            <NavLink to="/owner/live">Live</NavLink>
+            <NavLink to="/owner/trips">Trips</NavLink>
+            <NavLink to="/owner/accounts">Accounts</NavLink>
+          </div>
+          <div className="owner-nav-group" role="group" aria-label="Money">
+            <span className="owner-nav-label" aria-hidden="true">Money</span>
+            <NavLink to="/owner/cost">Cost</NavLink>
+            <NavLink to="/owner/flights">Flights</NavLink>
+          </div>
+          <div className="owner-nav-group" role="group" aria-label="Settings">
+            <span className="owner-nav-label" aria-hidden="true">Settings</span>
+            <NavLink to="/owner/models">Models</NavLink>
+            <NavLink to="/owner/announcements">Announcements</NavLink>
+            <NavLink to="/owner/keys">API keys</NavLink>
+          </div>
+          <div className="owner-nav-user">
+            <span>{owner.username}</span>
+            <button className="text-button" onClick={() => void signOut()}>Sign out</button>
+          </div>
         </nav>
       </header>
       <main className="dashboard-main">{children}</main>
@@ -251,12 +266,12 @@ function AccountsPage() {
       <Loading query={accounts} label="accounts" />
       {accounts.data && (rows.length === 0 ? <p>No accounts yet.</p> : (
         <table>
-          <thead><tr><th>Account</th><th>Created</th><th>Trips</th><th>Active trips</th><th>Last activity</th></tr></thead>
+          <thead><tr><th>Account</th><th>Created</th><th className="num">Trips</th><th className="num">Active trips</th><th>Last activity</th></tr></thead>
           <tbody>
             {rows.map((account) => (
               <tr key={account.id}>
                 <td><Link to={`/owner/accounts/${account.id}`}>{account.displayName}</Link></td>
-                <td>{stamp(account.createdAt)}</td><td>{account.tripCount}</td><td>{account.activeTripCount}</td><td>{stamp(account.lastActivityAt)}</td>
+                <td>{stamp(account.createdAt)}</td><td className="num">{account.tripCount}</td><td className="num">{account.activeTripCount}</td><td>{stamp(account.lastActivityAt)}</td>
               </tr>
             ))}
           </tbody>
@@ -305,13 +320,13 @@ function TripsPage() {
       <Loading query={trips} label="trips" />
       {trips.data && (rows.length === 0 ? <p>No trips yet.</p> : (
         <table>
-          <thead><tr><th>Trip</th><th>State</th><th>Owner</th><th>Members</th><th>Channels</th><th>Last activity</th></tr></thead>
+          <thead><tr><th>Trip</th><th>State</th><th>Owner</th><th className="num">Members</th><th>Channels</th><th>Last activity</th></tr></thead>
           <tbody>
             {rows.map((trip) => (
               <tr key={trip.id}>
                 <td>{trip.slug}</td><td>{trip.state}{trip.active ? " (active)" : ""}</td>
                 <td>{trip.owner ? <Link to={`/owner/accounts/${trip.owner.id}`}>{trip.owner.displayName}</Link> : "—"}</td>
-                <td>{trip.memberCount}</td><td>{trip.channels.length ? trip.channels.join(", ") : "none"}</td><td>{stamp(trip.lastActivityAt)}</td>
+                <td className="num">{trip.memberCount}</td><td>{trip.channels.length ? trip.channels.join(", ") : "none"}</td><td>{stamp(trip.lastActivityAt)}</td>
               </tr>
             ))}
           </tbody>
@@ -439,7 +454,7 @@ function CostPage() {
           )}
           {data.rows.length === 0 ? <p>No calls in this period.</p> : (
             <table>
-              <thead><tr><th>{heading}</th><th>Calls</th><th>Tokens in</th><th>Tokens out</th><th>Cost</th></tr></thead>
+              <thead><tr><th>{heading}</th><th className="num">Calls</th><th className="num">Tokens in</th><th className="num">Tokens out</th><th className="num">Cost</th></tr></thead>
               <tbody>
                 {data.rows.map((row) => {
                   const name = row.label ?? row.key ?? `unattributed ${by === "model" ? "(no model)" : by}`;
@@ -450,7 +465,7 @@ function CostPage() {
                           : row.key !== null && by === "user" ? <button className="text-button" onClick={() => { setUser({ id: row.key!, label: name }); setBy("service"); }}>{name}</button>
                           : name}
                       </td>
-                      <td>{count(row.calls)}</td><td>{count(row.inputTokens)}</td><td>{count(row.outputTokens)}</td><td>{costCell(row)}</td>
+                      <td className="num">{count(row.calls)}</td><td className="num">{count(row.inputTokens)}</td><td className="num">{count(row.outputTokens)}</td><td className="num">{costCell(row)}</td>
                     </tr>
                   );
                 })}
@@ -460,6 +475,7 @@ function CostPage() {
           {data.truncated && <p className="subtle">Only the first rows are shown; the totals above cover every group.</p>}
         </>
       )}
+      <CoverageSection from={from} to={to} trip={trip?.id ?? null} user={user?.id ?? null} />
       <h2>Prices</h2>
       <p className="subtle">
         The cost a provider reports on a call (OpenRouter and the Claude CLI do) is used as it is, and always wins. This table is only for
@@ -470,11 +486,11 @@ function CostPage() {
       <Loading query={prices} label="prices" />
       {prices.data && (prices.data.prices.length === 0 ? <p>No prices set: a call whose provider reported no cost is unknown.</p> : (
         <table>
-          <thead><tr><th>Model</th><th>In</th><th>Out</th><th>From</th></tr></thead>
+          <thead><tr><th>Model</th><th className="num">In</th><th className="num">Out</th><th>From</th></tr></thead>
           <tbody>
             {prices.data.prices.map((price) => (
               <tr key={`${price.provider}/${price.model}/${price.effectiveFrom}`}>
-                <td>{price.provider}/{price.model}</td><td>{Number(price.inputUsdPerMillion)}</td><td>{Number(price.outputUsdPerMillion)}</td><td>{stamp(price.effectiveFrom)}</td>
+                <td>{price.provider}/{price.model}</td><td className="num">{Number(price.inputUsdPerMillion)}</td><td className="num">{Number(price.outputUsdPerMillion)}</td><td>{stamp(price.effectiveFrom)}</td>
               </tr>
             ))}
           </tbody>

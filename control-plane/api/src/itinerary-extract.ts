@@ -19,6 +19,7 @@
 import { execFile } from "node:child_process";
 import { attributionFor, hermesChildEnv, modelRunnerFromEnv, type StructuredModelRunner } from "./model-runner.js";
 import { recordHermesCall } from "./usage-ledger.js";
+import { hermesExecError, runHermesOneShot } from "./hermes-oneshot.js";
 
 const HERMES_BIN = process.env.HERMES_BIN || "hermes";
 const HERMES_EXTRACT_PROFILE = process.env.HERMES_EXTRACT_PROFILE || "";
@@ -381,14 +382,18 @@ function firstJsonObject(text: string): unknown {
 }
 
 function runExtract(prompt: string): Promise<string> {
+  // --ignore-rules, not --safe-mode: we still want a clean single-turn run
+  // (no AGENTS.md / memory / preloaded skills), but --safe-mode also
+  // discards the profile's model config, which is where the
+  // kinerary-extract fallback chain (quota escalation) lives.
+  return runHermesOneShot(["-p", HERMES_EXTRACT_PROFILE, "chat", "-q", prompt, "-Q", "--ignore-rules", "--reasoning", "none"], execExtract);
+}
+
+function execExtract(args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
       HERMES_BIN,
-      // --ignore-rules, not --safe-mode: we still want a clean single-turn run
-      // (no AGENTS.md / memory / preloaded skills), but --safe-mode also
-      // discards the profile's model config, which is where the
-      // kinerary-extract fallback chain (quota escalation) lives.
-      ["-p", HERMES_EXTRACT_PROFILE, "chat", "-q", prompt, "-Q", "--ignore-rules", "--reasoning", "none"],
+      args,
       { timeout: EXTRACT_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024, env: hermesChildEnv() },
       (err, stdout, stderr) => {
         if (!err) return resolve(String(stdout));
@@ -397,7 +402,7 @@ function runExtract(prompt: string): Promise<string> {
         }
         const why = err.killed || err.signal ? `timed out (${EXTRACT_TIMEOUT_MS}ms)` : `exit ${(err as NodeJS.ErrnoException).code}`;
         const tail = `${String(stderr ?? "").trim()} ${String(stdout ?? "").trim()}`.trim().slice(-250);
-        reject(new Error(`hermes ${why}${tail ? ` — ${tail}` : ""}`));
+        reject(hermesExecError(`hermes ${why}${tail ? ` — ${tail}` : ""}`, stdout, stderr, err));
       },
     );
   });
@@ -419,20 +424,24 @@ export function buildVenueLinkPrompt(names: string[], destination: string): stri
 }
 
 function runVenueLinkSearch(prompt: string): Promise<string> {
+  // -t web so the model actually searches instead of answering from memory
+  // ("never guess a domain" only holds if it can look); --ignore-rules for
+  // a clean run without dropping the profile's fallback chain.
+  return runHermesOneShot(["-p", HERMES_SEARCH_PROFILE, "chat", "-q", prompt, "-Q", "--ignore-rules", "-t", "web"], execVenueLinkSearch);
+}
+
+function execVenueLinkSearch(args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
       HERMES_BIN,
-      // -t web so the model actually searches instead of answering from memory
-      // ("never guess a domain" only holds if it can look); --ignore-rules for
-      // a clean run without dropping the profile's fallback chain.
-      ["-p", HERMES_SEARCH_PROFILE, "chat", "-q", prompt, "-Q", "--ignore-rules", "-t", "web"],
+      args,
       { timeout: VENUE_LINK_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024, env: hermesChildEnv() },
       (err, stdout, stderr) => {
         if (!err) return resolve(String(stdout));
         // Keep stdout too — a rate-limit notice often comes back as model text,
         // not on stderr — so isRateLimited() upstream can see it.
         const detail = `${String(stderr ?? "").trim()} ${String(stdout ?? "").trim()}`.trim().slice(-300);
-        reject(new Error(`hermes venue-link search failed${detail ? ` — ${detail}` : ""}`));
+        reject(hermesExecError(`hermes venue-link search failed${detail ? ` — ${detail}` : ""}`, stdout, stderr, err));
       },
     );
   });

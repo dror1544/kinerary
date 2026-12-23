@@ -87,9 +87,11 @@ export function addUsage(a: ModelUsage | undefined, b: ModelUsage | undefined): 
  * runner already built before decision 48 constructs `RunnerResult` exactly
  * as it always has; nothing here needed to change for this field to exist.
  */
+/** Which binding answered, when it was not the task's first: set by `quotaChainRunner`, where "the fallback" can be any later entry. */
+export interface ServedBy { provider: string; model: string }
 export type RunnerResult<T> =
-  | { ok: true; value: T; attempts: number; ms: number; usage?: ModelUsage; usedFallback?: true }
-  | { ok: false; reason: RunnerFailure; detail?: string; attempts: number; ms: number; usage?: ModelUsage; usedFallback?: true };
+  | { ok: true; value: T; attempts: number; ms: number; usage?: ModelUsage; usedFallback?: true; servedBy?: ServedBy }
+  | { ok: false; reason: RunnerFailure; detail?: string; attempts: number; ms: number; usage?: ModelUsage; usedFallback?: true; servedBy?: ServedBy };
 
 /**
  * A file the model has to LOOK at rather than read as text: a photographed
@@ -219,9 +221,44 @@ export interface StructuredModelRunner {
  * transient limit into a permanent gap.
  */
 export function isRateLimitText(text: string): boolean {
-  return /\b429\b|rate[\s-]?limit|usage limit|too many requests|quota (?:exceeded|reached)|overloaded|capacity/i.test(
+  // "Credit balance is too low" is how a prepaid account that has run out answers through the Claude CLI. It is the same
+  // event as OpenRouter's 402, which the HTTP runner already reads as a limit (owner, 2026-11-27: "a fallback ... if credits
+  // are over"): without it a chain whose first entry is out of credit fails every call and never reaches its next entry.
+  return /\b429\b|rate[\s-]?limit|usage limit|too many requests|quota (?:exceeded|reached)|overloaded|capacity|credit balance is too low|insufficient credits?/i.test(
     String(text ?? ""),
-  );
+  ) || isOutOfCreditText(text);
+}
+
+/**
+ * A provider or CLI saying the ACCOUNT is out of credit rather than that a request was too fast. It is a quota
+ * limit all the same: the claude CLI prints "Credit balance is too low", OpenAI-shaped APIs say
+ * `insufficient_quota` or "billing hard limit". Until 2026-12-19 these read as FAILED, which by the owner's rule
+ * ("fallback only due to quota limit, not on failure") never reached a backup, and an interview went six answers
+ * deep into it. Also what the relay's operator notice says "out of credit" on.
+ */
+export function isOutOfCreditText(text: string): boolean {
+  return /credit balance is too low|insufficient[\s_-]+credit|insufficient_quota|billing hard limit/i.test(String(text ?? ""));
+}
+
+/**
+ * What a CLI that exited badly SAID, for classifying the failure: the parsed answer's own error text when the
+ * spec can parse one (a claude `result` event with `is_error`), then the tail of the raw output.
+ *
+ * The tail alone is not enough. A claude result event carries its usage after the message, so on a non-zero exit
+ * "Credit balance is too low" can sit more than 250 characters from the end of stdout and never be read. Only the
+ * parsed result text is added - never the whole of stdout, which may echo the prompt - so a organizer's own words
+ * cannot make a plain failure look like a quota limit.
+ */
+function failureText(
+  spec: Pick<CliSpec, "output">,
+  stdout: string,
+  stderr: string,
+  parse: ((stdout: string) => { ok: true } | { ok: false; detail: string }) | undefined = spec.output,
+): { tail: string; said: string } {
+  const tail = `${stderr.trim()} ${stdout.trim()}`.trim().slice(-250);
+  const parsed = parse ? parse(stdout) : null;
+  const said = parsed && !parsed.ok ? parsed.detail : "";
+  return { tail, said };
 }
 
 /**
@@ -326,6 +363,17 @@ export function claudeEffortForTask(task: string, env: NodeJS.ProcessEnv = proce
 }
 
 const warnedEffortUnset = new Set<string>();
+
+/** A backup asked for and not wired, said once per cause per process (this module's runners are rebuilt often). */
+const warnedInterpretFallback = new Set<string>();
+function warnInterpretFallbackUnusable(reason: string): void {
+  if (warnedInterpretFallback.has(reason)) return;
+  warnedInterpretFallback.add(reason);
+  console.warn(structuredLog("warn", "model_runner.interpret_fallback_unusable", {
+    reason,
+    effect: "interpret has no backup: a quota limit on the primary surfaces as RATE_LIMITED",
+  }));
+}
 
 /**
  * The Claude CLI in print mode. `-p` prints one response and exits, which is
@@ -559,6 +607,16 @@ export function claudeChildEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.
   );
 }
 
+/** `claudeChildEnv()` of the process, with the Claude CLI's own two credentials taken from `built` where it holds one. */
+export function claudeChildEnvWith(built: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const child = claudeChildEnv();
+  for (const name of ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"] as const) {
+    const value = (built[name] ?? "").trim();
+    if (value) child[name] = value;
+  }
+  return child;
+}
+
 /**
  * The minimal environment a nested Codex CLI needs to locate its executable,
  * authentication/config directory and system certificates. In particular,
@@ -596,13 +654,14 @@ function runOnce(spec: CliSpec, prompt: string): Promise<RunOnce> {
           if (answer.ok) return resolve({ ok: true, stdout: answer.text, ...(answer.usage ? { usage: answer.usage } : {}) });
           return resolve({ ok: false, reason: isRateLimitText(answer.detail) ? "RATE_LIMITED" : "FAILED", detail: answer.detail });
         }
-        const tail = `${String(stderr ?? "").trim()} ${String(stdout ?? "").trim()}`.trim().slice(-250);
+        const { tail, said } = failureText(spec, String(stdout ?? ""), String(stderr ?? ""));
         if ((err as NodeJS.ErrnoException).code === "ENOENT") {
           return resolve({ ok: false, reason: "FAILED", detail: `${spec.bin} not found` });
         }
         if (err.killed || err.signal) {
           return resolve({ ok: false, reason: "TIMED_OUT", detail: `timed out (${spec.timeoutMs}ms)` });
         }
+        if (isRateLimitText(said)) return resolve({ ok: false, reason: "RATE_LIMITED", detail: said });
         if (isRateLimitText(tail)) return resolve({ ok: false, reason: "RATE_LIMITED", detail: tail });
         return resolve({ ok: false, reason: "FAILED", detail: tail || `exit ${(err as NodeJS.ErrnoException).code}` });
       },
@@ -656,7 +715,8 @@ function runWithInput(spec: CliSpec, args: string[], input: string): Promise<Run
     });
     child.on("close", (code) => {
       if (code === 0) return finish({ ok: true, stdout: out });
-      const tail = `${err.trim()} ${out.trim()}`.trim().slice(-250);
+      const { tail, said } = failureText(spec, out, err, spec.attachments?.answer);
+      if (isRateLimitText(said)) return finish({ ok: false, reason: "RATE_LIMITED", detail: said });
       if (isRateLimitText(tail)) return finish({ ok: false, reason: "RATE_LIMITED", detail: tail });
       finish({ ok: false, reason: "FAILED", detail: tail || `exit ${code}` });
     });
@@ -1234,15 +1294,17 @@ export function composeRunners(byTask: Record<string, StructuredModelRunner>): S
 /**
  * The tasks decision 48 (docs/sprint6-tracks.md #48) may escalate on a quota
  * limit: reading a document, on either of its two passes ("what does this
- * document answer" and "what happens on each day"). `interpret` and
- * `plan_review` keep the no-fallback rule absolutely, and `read_image` is
- * untouched by this decision — it is a photo/scan attachment task, not what
- * #48 measured.
+ * document answer" and "what happens on each day"). `plan_review` keeps the
+ * no-fallback rule absolutely, and `read_image` is untouched by this decision
+ * — it is a photo/scan attachment task, not what #48 measured. (`interpret`,
+ * the interview's reader, has its own branch and its own variables since
+ * 2026-12-19: `interpretFallbackBinding`.)
  *
  * This is a fixed module-level set, not read from the environment — see
- * `quotaFallbackRunner` and `modelRunnerFromEnv`. A `*_FALLBACK_*` variable
- * named for any other task is never read at all, so misconfiguring one for
- * `interpret` is structurally inert, not merely unused by convention.
+ * `quotaFallbackRunner` and `modelRunnerFromEnv`. A `<PREFIX>_FALLBACK_*`
+ * variable named for any task outside it and outside `interpret` and
+ * `group_judge` is never read at all, so misconfiguring one is structurally
+ * inert, not merely unused by convention.
  *
  * `group_judge` is deliberately NOT a member (the owner extended the fallback to
  * it on 2026-11-27, with its own variables and branch; see `judgeFallbackBinding`):
@@ -1347,6 +1409,68 @@ export function quotaFallbackRunner(
       const fallbackReq = ownTimeout !== undefined ? { ...req, timeoutMs: ownTimeout } : req;
       const fallbackResult = await bounded(fallback, fallbackReq);
       return { ...fallbackResult, usedFallback: true };
+    },
+  };
+}
+
+/**
+ * An owner-defined chain (docs/specs/sprint-10/x-owner-model-settings.md, AC-7): `quotaFallbackRunner`'s rule, kept whole,
+ * over more than one hop. The first entry answers. The next is asked ONLY when the entry before it ended RATE_LIMITED after
+ * its own retry; every other failure of an entry is returned as it is, so a broken or misconfigured entry still cannot hide
+ * behind a working one. When the last entry is quota-limited too, that is the result.
+ *
+ * What differs from decision 48's "exactly one hop" is who decided: there the environment names one escalation, here the
+ * owner wrote the list, in order, on a page that shows it. Each hop is logged (task, position, provider and model; never
+ * content), and a result that did not come from the first entry carries `usedFallback` and `servedBy`, because with three
+ * fallbacks `describeFallback` (which names one) can no longer say which of them answered.
+ *
+ * A leg with `timeoutMs` is called with it and walled at it, as the judge's fallback is: a CLI entry behind an HTTP one needs
+ * its own clock, and one entry's budget is never the whole chain's. A leg without one gets the request as it came.
+ */
+export function quotaChainRunner(
+  legs: readonly { runner: StructuredModelRunner; timeoutMs?: number }[],
+  task: string,
+): StructuredModelRunner {
+  if (legs.length === 0) throw new Error("a chain needs at least one entry");
+  const first = legs[0]!;
+  const pinOf = (leg: { runner: StructuredModelRunner }) => (leg.runner.describe ? leg.runner.describe(task) : null);
+  const walled = async <T>(leg: { runner: StructuredModelRunner; timeoutMs?: number }, req: StructuredModelRequest<T>): Promise<RunnerResult<T>> => {
+    if (leg.timeoutMs === undefined) return leg.runner.run(req);
+    const budget = leg.timeoutMs;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const wall = new Promise<RunnerResult<T>>((resolve) => {
+      timer = setTimeout(() => resolve({ ok: false, reason: "TIMED_OUT", detail: `no answer within ${budget} ms`, attempts: 1, ms: budget }), budget + 50);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([leg.runner.run({ ...req, timeoutMs: budget }), wall]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+  return {
+    describe(t) {
+      return first.runner.describe ? first.runner.describe(t) : null;
+    },
+    describeFallback(t) {
+      const next = legs[1];
+      if (t !== task || !next) return null;
+      const pin = pinOf(next);
+      return pin ? { ...pin, ...(next.timeoutMs !== undefined ? { timeoutMs: next.timeoutMs } : {}) } : null;
+    },
+    async run<T>(req: StructuredModelRequest<T>): Promise<RunnerResult<T>> {
+      let result = await walled(first, req);
+      for (let i = 1; i < legs.length; i += 1) {
+        if (result.ok || result.reason !== "RATE_LIMITED") break;
+        const leg = legs[i]!;
+        const pin = pinOf(leg);
+        console.warn(structuredLog("warn", "model_runner.quota_fallback", {
+          task, reason: result.reason, position: i + 1, of: legs.length, fallbackProvider: pin?.provider, fallbackModel: pin?.model,
+        }));
+        const next = await walled(leg, req);
+        result = { ...next, usedFallback: true, ...(pin ? { servedBy: pin } : {}) };
+      }
+      return result;
     },
   };
 }
@@ -1626,6 +1750,30 @@ export function judgeFallbackBinding(
   return { kind, model, timeoutMs: judgeTimeoutMs(fbEnv, kind).ms, env: fbEnv };
 }
 
+/**
+ * The interview reader's quota-only fallback as the environment names it, or null when `INTERPRET_FALLBACK_RUNNER`
+ * names nothing (unset is no fallback at all, not a default one).
+ *
+ *   INTERPRET_FALLBACK_RUNNER=openrouter|claude|codex|hermes    INTERPRET_FALLBACK_MODEL=<id>
+ *   INTERPRET_FALLBACK_TIMEOUT_MS                               (else the primary's)
+ *
+ * `model` is empty when none is named, and the caller then wires nothing: unlike the document tasks, no model is
+ * ever chosen for the operator here (an alternative reader that nobody picked is the 2026-09-07 failure again).
+ */
+export function interpretFallbackBinding(
+  env: NodeJS.ProcessEnv,
+  primaryTimeoutMs: number,
+): { kind: string; model: string; timeoutMs: number } | null {
+  const kind = (env.INTERPRET_FALLBACK_RUNNER ?? "").trim().toLowerCase();
+  if (!kind) return null;
+  const own = Number(env.INTERPRET_FALLBACK_TIMEOUT_MS);
+  return {
+    kind,
+    model: (env.INTERPRET_FALLBACK_MODEL ?? "").trim(),
+    timeoutMs: Number.isFinite(own) && own > 0 ? own : primaryTimeoutMs,
+  };
+}
+
 /** A task's timeout: its own `<PREFIX>_TIMEOUT_MS`, else what it inherits, else its default. */
 export function taskTimeoutMs(task: string, env: NodeJS.ProcessEnv = process.env): number {
   const spec = MODEL_TASKS.find((t) => t.task === task);
@@ -1706,7 +1854,12 @@ export function runnerForBinding(
         consequence: "claude -p runs on this process's personal settings, hooks and MCP connectors",
       }));
     }
-    const spec = claudeSpec(model, timeoutMs, env.CLAUDE_BIN || "claude", effort);
+    // The child's environment is the process's own, through the allow-list, exactly as `claudeSpec` builds it; on top, the
+    // CLI's two credentials as the environment this binding was BUILT under holds them. That is how a key the owner saved in
+    // the dashboard (the relay's credential overlay, model-credentials.ts) reaches the child: as an environment variable of
+    // that one child, never on a command line. Nothing else is taken from `env`: a caller's partial environment must not
+    // cost the child its PATH.
+    const spec: CliSpec = { ...claudeSpec(model, timeoutMs, env.CLAUDE_BIN || "claude", effort), env: () => claudeChildEnvWith(env) };
     return cliRunner({ [task]: judge ? { ...spec, maxAttempts: 1 } : spec });
   }
   if (kind === "hermes") return cliRunner({ [task]: hermesSpec(model, timeoutMs, env.HERMES_BIN || "hermes") });
@@ -1759,9 +1912,10 @@ export function runnerForBinding(
  * else inherit the named prefix's whole binding, else none) but resolved
  * SEPARATELY from it: `EXTRACT_INTAKE_RUNNER=codex` (a primary detached from
  * `EXTRACT_*`) still inherits `EXTRACT_FALLBACK_*` unless it also sets its own
- * `EXTRACT_INTAKE_FALLBACK_*`. `interpret`, `plan_review` and `read_image`
+ * `EXTRACT_INTAKE_FALLBACK_*`. `plan_review` and `read_image`
  * have no `_FALLBACK_*` branch at all — not merely unset by convention, but
- * never read, so misconfiguring one of those names is inert. The fallback
+ * never read, so misconfiguring one of those names is inert. (`interpret` has
+ * its own, since 2026-12-19: `INTERPRET_FALLBACK_*`, below.) The fallback
  * binding is built through the identical `runnerForBinding` the primary uses,
  * so `FORBIDDEN_MODELS` and the attachment-runner guard apply to it exactly
  * as they do to any binding, and a fallback that resolves to no runner (a
@@ -1804,8 +1958,9 @@ export function modelRunnerFromEnv(env: NodeJS.ProcessEnv = process.env): Struct
     // The quota-only fallback (decision 48). A separate axis from the primary
     // binding above, resolved the same way (own prefix wins, else inherit the
     // named prefix's whole binding, else none) — and read at all only for the
-    // three document-reading tasks, so `interpret` and `plan_review` cannot be
-    // wired this way by any spelling of the environment.
+    // three document-reading tasks, so `plan_review` cannot be wired this way
+    // by any spelling of the environment. `interpret` and `group_judge` have
+    // their own branches below.
     let wired = runner;
     if (DOCUMENT_READ_TASKS.has(task)) {
       const fbOwn = (env[`${prefix}_FALLBACK_RUNNER`] || "").trim().toLowerCase();
@@ -1820,6 +1975,19 @@ export function modelRunnerFromEnv(env: NodeJS.ProcessEnv = process.env): Struct
           const fbRunner = build(fbKind, fbModel, fbTimeoutMs, task);
           if (fbRunner) wired = quotaFallbackRunner(runner, fbRunner, task);
         }
+      }
+    }
+    // The interview reader's quota fallback (spec x-interview-reader-faults, AC-1). Its own variables, read for
+    // `interpret` alone, and the one place a fallback is NEVER given a model by default: it is named in
+    // configuration or it is not wired (and a runner named without a model says so at start, below).
+    if (task === "interpret") {
+      const fb = interpretFallbackBinding(env, Number(env[`${source}_TIMEOUT_MS`] || timeoutMs));
+      if (fb && fb.model) {
+        const fbRunner = build(fb.kind, fb.model, fb.timeoutMs, task);
+        if (fbRunner) wired = quotaFallbackRunner(runner, fbRunner, task);
+        else warnInterpretFallbackUnusable("the named runner cannot serve a call (a forbidden model, an unknown runner, or no key)");
+      } else if (fb) {
+        warnInterpretFallbackUnusable("INTERPRET_FALLBACK_RUNNER is set and INTERPRET_FALLBACK_MODEL is not");
       }
     }
     // The group judge's own quota fallback (owner, 2026-11-27) - not a member of

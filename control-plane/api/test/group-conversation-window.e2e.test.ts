@@ -48,7 +48,7 @@ import { outboundScopeOptions } from "../src/relay/outbound-scope.js";
 import { GroupContext } from "../src/relay/group-context.js";
 import { startTripBotPoller } from "../src/relay/poller.js";
 import { makeUpgradeToken, type WireMessageEvent } from "../src/relay/protocol.js";
-import { addressedMark, conversationMark, reactionAnswerMark, SILENCE_SENTINEL, windowAnswerMark } from "../src/relay/stay-silent.js";
+import { addressedMark, conversationMark, reactionAnswerMark, senderNotLinkedLine, SILENCE_SENTINEL, windowAnswerMark } from "../src/relay/stay-silent.js";
 import { HttpTelegramClient } from "../src/relay/telegram-api.js";
 import { testDatabaseUrl, testPool } from "./support/test-database.js";
 
@@ -348,7 +348,7 @@ describe("group conversation window - the real relay, a fake Telegram and a scri
     assert.equal(event.source.profile, PROFILE);
     assert.equal(
       event.text,
-      `${addressedMark(botUsername)}\n\nLiv what time does the museum open`,
+      `${addressedMark(botUsername)}\n\n${senderNotLinkedLine()}\nLiv what time does the museum open`,
       "a message that named the companion carries the addressed mark (with the bot's handle) and nothing else",
     );
     assert.equal(count("trip_bot.conversation_window_hit"), 0, "and it did not come in through the window");
@@ -567,7 +567,7 @@ describe("group conversation window - the real relay, a fake Telegram and a scri
     const [dm] = inboundAfter(mark);
     assert.ok(dm, "the DM reached the companion");
     assert.equal(dm.source.chat_type, "dm");
-    assert.equal(dm.text, "hello from my phone", "unmarked");
+    assert.equal(dm.text, `${senderNotLinkedLine()}\nhello from my phone`, "unmarked: no mark, only the relay's line for a sender nobody placed");
     assert.deepEqual(await window(), groupBefore, "the group's window is untouched by it");
     assert.equal(count("trip_bot.conversation_window_hit"), 0);
   });
@@ -685,7 +685,7 @@ describe("group conversation window - the real relay, a fake Telegram and a scri
     await type(CLEO, "same here", { replyToMessageId: Number(cafeSent.message_id), replyToText: "what the client shows" });
     const [c1] = inboundAfter(mark);
     assert.ok(c1, "Cleo's quoted fragment reached the companion");
-    assert.ok(c1.text.includes(`[replying to your message: "${CAFE_REPLY}"]\nsame here`), c1.text);
+    assert.ok(c1.text.includes(`[replying to your message: "${CAFE_REPLY}"]\n${senderNotLinkedLine()}\nsame here`), c1.text);
     assert.ok(c1.text.includes(`Ann asked you: "${CAFE_QUESTION}"`));
     assert.ok(c1.text.includes('Ben asked you: "yes, still here"'));
     assert.ok(c1.text.includes("[addressed to you directly"), "a reply to the companion is addressed");

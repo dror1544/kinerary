@@ -34,13 +34,14 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import type { RunnerFailure, RunnerResult, StructuredModelRequest, StructuredModelRunner } from "./model-runner.js";
+import { captureHermesUsage, type HermesOneShotUsage } from "./hermes-oneshot.js";
 import { structuredLog } from "./redaction.js";
 
 export const USAGE_LEDGER_SETTING = "USAGE_LEDGER_ENABLED";
 
 /** What the ledger cannot see yet. Printed with the boot line so a deployment knows what the totals leave out. */
 export const UNWIRED_SOURCES = [
-  "hermes one-shot calls carry no token counts (their cost reads as unknown)",
+  "hermes one-shot calls carry no token counts unless HERMES_ONESHOT_USAGE=1 (without it their cost reads as unknown)",
   "companion sessions are recorded by the worker's usage sweep, not by this process",
   "the interview service's calls are reported without the cost a provider gave (priced from the price table, or unknown)",
 ] as const;
@@ -286,7 +287,7 @@ export function withUsageLedger<R extends StructuredModelRunner>(
       const result = await inner.run(req);
       try {
         if (!result.ok && result.reason === "NOT_CONFIGURED") return result;
-        const served = result.usedFallback && fallback ? fallback : primary;
+        const served = result.servedBy ?? (result.usedFallback && fallback ? fallback : primary);
         const usage = result.usage;
         ledger.record({
           tripId: req.attribution?.tripId ?? null,
@@ -332,8 +333,9 @@ export function runWithUsageLedger<T>(ledger: UsageLedger | undefined, fn: () =>
 }
 
 /**
- * Runs one `hermes` CLI one-shot (a web search, an extraction fallback) and records it: service, latency, a closed outcome. The CLI
- * prints no token counts, so the row has none and no model, and the owner's page counts it as an UNPRICED call, not a free one.
+ * Runs one `hermes` CLI one-shot (a web search, an extraction fallback) and records it: service, latency, a closed outcome. In its
+ * text format the CLI prints no token counts, so the row has none and no model, and the owner's page counts it as an UNPRICED call,
+ * not a free one. With HERMES_ONESHOT_USAGE=1 the call is started in the CLI's JSON format and the row carries both (hermes-oneshot.ts).
  * Whatever `fn` returns or throws is passed through unchanged; nothing of either (an answer, an error message) is recorded.
  */
 export async function recordHermesCall<T>(
@@ -344,17 +346,20 @@ export async function recordHermesCall<T>(
   if (!ledger) return fn();
   const labelled = scoped?.service && service !== "enrichment" ? scoped.service : service;
   const started = Date.now();
-  const write = (outcome: UsageOutcome): void => {
+  // `usage` is what the one-shot itself reported, when HERMES_ONESHOT_USAGE is on and the CLI said (hermes-oneshot.ts): the model
+  // and the token counts, so the row can be priced. Absent, the row is as it always was.
+  const write = (outcome: UsageOutcome, usage?: HermesOneShotUsage): void => {
     try {
       ledger.record({
-        service: labelled, provider: "hermes", model: null, tripId: attribution.tripId ?? null, userId: attribution.userId ?? null,
+        service: labelled, provider: "hermes", model: usage?.model ?? null, tripId: attribution.tripId ?? null, userId: attribution.userId ?? null,
+        ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cachedTokens: usage.cachedTokens, totalTokens: usage.totalTokens } : {}),
         latencyMs: Date.now() - started, outcome,
       });
     } catch { /* recording never changes a call */ }
   };
   try {
-    const value = await fn();
-    write("ok");
+    const { value, usage } = await captureHermesUsage(fn);
+    write("ok", usage);
     return value;
   } catch (error) {
     // Only the START of the error's message is read, for one closed word: the CLI wrappers begin a timeout with "hermes timed out".

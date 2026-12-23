@@ -156,13 +156,11 @@ class StarIsWired(unittest.TestCase):
         names = load().TRIP_NAMES
         self.assertEqual(names["star"], "Alsace 2027")
 
-    def test_all_does_not_include_star_and_neither_does_the_nightly_default(self) -> None:
-        # `all` is what the nightly-adjacent hands-off runs use, and star cannot
-        # go green yet — it must not be picked up by accident.
+    def test_all_does_not_include_star(self) -> None:
+        # `all` is what the hands-off runs use, and star cannot go green yet:
+        # it must not be picked up by accident.
         mod = load()
         self.assertNotIn("star", mod.ALL_SCENARIOS)
-        nightly = (REPO / "scripts/nightly-e2e.sh").read_text()
-        self.assertIsNone(re.search(r"\bstar\b", nightly))
 
     def test_star_needs_the_automated_organizer(self) -> None:
         # The companion stage speaks as the organizer; a person cannot be asked to.

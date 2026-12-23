@@ -17,12 +17,12 @@ import pg from "pg";
 import { applyMigrations } from "../src/migrations.js";
 import { issueEnrollment } from "../src/enrollment.js";
 import { startFromDeepLink } from "../src/chat-router.js";
-import { getSessionForChat, markAwaitingMachine, queueInboundMessage, recordLastPromptForChat, tripPlaceAndDatesKnown } from "../src/interview.js";
+import { advancePhaseForChat, getSessionForChat, markAwaitingMachine, queueInboundMessage, recordLastPromptForChat, tripPlaceAndDatesKnown } from "../src/interview.js";
 import { DEFAULT_STRINGS } from "../src/relay/dispatch.js";
 import { askText, askTextAfterKnownDeclined, uiString } from "../src/intake-copy.js";
 import { advanceRouterOwnedQuestions, applyDecision, flushSettledInboundBursts, forgetShownPreviewsForTests } from "../src/relay/poller.js";
 import { setInterpretPath } from "../src/interpret.js";
-import { INTAKE_QUESTIONS } from "../src/interview.js";
+import { INTAKE_QUESTIONS, type IntakeQuestion } from "../src/interview.js";
 import { testDatabaseUrl, testPool } from "./support/test-database.js";
 
 const SKIP = !testDatabaseUrl();
@@ -179,6 +179,8 @@ describe("#2: a change settled while the interview is waiting is followed by the
         // The stops are held, so a change to one is a real change; the question the change displaced is the next one.
         const held = [{ name: "Tokyo", start: "2027-05-10", end: "2027-05-12" }, { name: "Kyoto", start: "2027-05-13", end: "2027-05-17" }];
         await put(pool, a, "phases", structured(held));
+        // The one-person roster here settles the organizer on its own (AC-7): let the derivation run, as every write does.
+        await advancePhaseForChat(pool, a.chatId);
         const next = (await getSessionForChat(pool, a.chatId)) as { ok: true; view: { nextQuestion: { id: string } | null; language: "en" | "he" } };
         const question = INTAKE_QUESTIONS.find((q) => q.id === next.view.nextQuestion?.id)!;
         assert.ok(question, "precondition: a question is owed");
@@ -201,7 +203,9 @@ describe("#2: a change settled while the interview is waiting is followed by the
         gate.release();
         await tapping;
 
-        const asked = tg.sent.slice(before).filter((s) => s.text.includes(askText(question, "en")));
+        // The question as the router draws it for THIS trip: a roster of one is asked in the one-person wording (AC-10).
+        const shown = ((await getSessionForChat(pool, a.chatId)) as { view: { nextQuestion: IntakeQuestion | null } }).view.nextQuestion ?? question;
+        const asked = tg.sent.slice(before).filter((s) => s.text.includes(askText(shown, "en")));
         assert.equal(asked.length, 1, `the question went out ${asked.length} times: ${JSON.stringify(tg.sent.slice(before).map((s) => s.text.slice(0, 40)))}`);
         assert.equal(await lastPrompt(pool, a), `q:${question.id}`, "and it is what is on screen");
       });

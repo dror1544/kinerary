@@ -13,6 +13,7 @@
  *   - the invite they redeemed is marked `revoked` (frees the username too);
  *   - any launch grant they hold for the trip and have not used is spent;
  *   - their WhatsApp private chat, if they connected one, is closed (`membership_ended`) and its person link deleted;
+ *   - every WhatsApp number whose link to them ends here is blocked from the group's identity prompts, so it cannot claim the traveller back;
  *   - if this was their last active membership anywhere, every portal session
  *     of theirs ends. If they still belong to other trips their sessions stay —
  *     a portal session is per person, not per trip, and every trip route checks
@@ -32,6 +33,7 @@ import type pg from "pg";
 import { closeEndedMembershipBindings } from "./chat-binding-codes.js";
 import { clearForRemoval, identityLockKey } from "./identity/write.js";
 import { structuredLog } from "./redaction.js";
+import { blockWhatsAppSender } from "./relay/whatsapp/identity-claim.js";
 
 export type RemoveMemberOutcome =
   | { ok: true }
@@ -77,6 +79,7 @@ export async function removeMember(
     // an operator clears it on the site (no organizer route clears an id; the agent key's PATCH only replaces one).
     // Inside a savepoint: a database from before the `platform` column (the WhatsApp schema) has no such link to delete, and the removal
     // must not fail on it (the same tolerance `closeEndedMembershipBindings` below has).
+    let endedWhatsAppSenders: string[] = [];
     await client.query("SAVEPOINT self_made_links");
     try {
       await client.query(
@@ -93,19 +96,40 @@ export async function removeMember(
       // still resolves to their username and the companion would write moments in their name. Same trip, same traveller (the
       // runtime username of the invite or the trip password this account used), read BEFORE those are revoked below; deleted, as
       // every other link of a removed member is.
-      await client.query(
+      // ONLY the links with no account (boundary review F1): a `me` connection names the account AND the invite's traveller, and its link
+      // is the one `closeEndedMembershipBindings` finds the open private binding by. Deleting it here would leave that binding open.
+      const accountLinks = await client.query<{ telegram_user_id: string }>(
+        "SELECT telegram_user_id FROM control_plane.trip_person_links WHERE trip_id = $1 AND platform = 'whatsapp' AND account_user_id = $2",
+        [input.tripId, input.targetUserId],
+      );
+      const groupLinks = await client.query<{ telegram_user_id: string }>(
         `DELETE FROM control_plane.trip_person_links
-          WHERE trip_id = $1 AND platform = 'whatsapp' AND (account_user_id IS NULL OR account_user_id = $2)
+          WHERE trip_id = $1 AND platform = 'whatsapp' AND account_user_id IS NULL
             AND participant_username IN (
                   SELECT runtime_username FROM control_plane.site_invites WHERE trip_id = $1 AND redeemed_by = $2 AND state = 'redeemed'
                   UNION
-                  SELECT runtime_username FROM control_plane.web_password_credentials WHERE trip_id = $1 AND user_id = $2)`,
+                  SELECT runtime_username FROM control_plane.web_password_credentials WHERE trip_id = $1 AND user_id = $2)
+        RETURNING telegram_user_id`,
         [input.tripId, input.targetUserId],
       );
+      endedWhatsAppSenders = [...new Set([...accountLinks.rows, ...groupLinks.rows].map((row) => row.telegram_user_id))];
       await client.query("RELEASE SAVEPOINT self_made_links");
     } catch (error) {
       if ((error as { code?: string } | null)?.code !== "42703") throw error; // undefined_column: the old schema
       await client.query("ROLLBACK TO SAVEPOINT self_made_links");
+    }
+    // Each WhatsApp sender whose link ended is blocked from the group's identity prompts for good, exactly as an organizer's Release does
+    // it (`blockWhatsAppSender`): otherwise the next message of the removed member's number is offered the traveller again and they
+    // claim their identity back (boundary review F2). A savepoint, because a database from before the presence table has no row to write.
+    if (endedWhatsAppSenders.length > 0) {
+      await client.query("SAVEPOINT whatsapp_presence_block");
+      try {
+        for (const senderId of endedWhatsAppSenders) await blockWhatsAppSender(client, input.tripId, senderId);
+        await client.query("RELEASE SAVEPOINT whatsapp_presence_block");
+      } catch (error) {
+        if ((error as { code?: string } | null)?.code !== "42P01") throw error; // undefined_table: no presence table yet
+        await client.query("ROLLBACK TO SAVEPOINT whatsapp_presence_block");
+      }
     }
     // The new identity record (single_identity): every channel's rows for this person end with the membership, so the resolver answers nobody for
     // their numbers and ids at once. NOT gated on the switch (a row that outlived an off/on cycle would be #908 again), and in a savepoint of its

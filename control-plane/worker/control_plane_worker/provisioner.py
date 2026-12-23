@@ -1587,9 +1587,13 @@ class ProvisionerWorker:
             # Transform to trip.config.json. The language comes from the
             # intake VERSION, not the session — the session does not survive a
             # reset or a correction, and this runs long after either.
+            # The trip's switches, read once and used twice: the transformer (whether a stored travel style reaches the
+            # companion, `backpacker_trips`) and the deployed config's `features` block below.
+            features = resolve_features(conn, trip_id)
             config = transform_intake(
                 answers,
                 language=self._load_intake_language(conn, intake_version_id),
+                features=features,
             )
 
             # Deterministic destination enrichment (Sprint 4.5): currency /
@@ -1668,13 +1672,13 @@ class ProvisionerWorker:
             # Per-trip feature switches (#567 S2): what this deploy writes into the
             # trip's files carries a `features` block — exactly the registered
             # switches that are on for THIS trip, each the literal true. Resolved
-            # now, at the moment of writing, and in SQL (one resolution, one answer).
+            # once, before the transformer ran, and in SQL (one resolution, one answer).
             # Added to the DEPLOYED copy only: `config` stays what the transformer
             # built, which is what the plan snapshot, the verification gate and the
             # review read. A deploy overwrites the trip's config (--sync-config), so
             # without this a re-provision would silently switch every feature off.
             # A failed read is an empty block (every switch off), never a failed job.
-            deploy_config = with_features(config, resolve_features(conn, trip_id))
+            deploy_config = with_features(config, features)
             try:
                 # first_provision (from plan.desired, computed by the planner)
                 # tells the compute adapter whether this trip has ever been
@@ -2630,7 +2634,11 @@ class ProvisionerWorker:
                 raise ValueError(f"trip {trip_id!r} has no confirmed intake")
 
             answers = self._load_intake_data(conn, version["id"])
-            config = transform_intake(answers, language=self._load_intake_language(conn, version["id"]))
+            config = transform_intake(
+                answers,
+                language=self._load_intake_language(conn, version["id"]),
+                features=resolve_features(conn, trip_id),
+            )
             try:
                 config = self._enrich(config, intake_destination(answers))
             except Exception:  # pragma: no cover - enrich_config self-guards

@@ -68,7 +68,12 @@ export type OwnerAuditAction =
   // The live view (slice S4): one row per stream opened and per snapshot read.
   | "owner.read.live" | "owner.read.live_snapshot" | "owner.read.flight_service"
   | "owner.read.announcements" | "owner.announcement.created" | "owner.announcement.updated" | "owner.announcement.test_sent"
-  | "owner.announcement.sent" | "owner.announcement.consent_out";
+  | "owner.announcement.sent" | "owner.announcement.consent_out"
+  // Model settings (x-owner-model-settings.md): a provider or a task and an outcome. Never a credential or any part of one.
+  | "owner.read.models" | "owner.model_credential.set" | "owner.model_credential.removed" | "owner.model_credential.tested"
+  | "owner.model_chain.set" | "owner.model_chain.cleared"
+  // The companions' saved chain (x-owner-f2-companion-delivery.md): provider and model names only.
+  | "owner.models.companions.set" | "owner.models.companions.clear";
 
 /**
  * One row in `audit_events`, the table `/v1/admin/audit` reads. `actorRef` is `owner:<id>` or `owner:anonymous`; `targetRef` is an id.

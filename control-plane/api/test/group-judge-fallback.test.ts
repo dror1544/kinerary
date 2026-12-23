@@ -288,7 +288,10 @@ describe("JUDGE_FALLBACK_* from the environment", () => {
   test("scope: no other task reads a judge fallback, and a judge fallback is not read for documents", () => {
     const env = {
       ...BASE, JUDGE_FALLBACK_RUNNER: "claude", JUDGE_FALLBACK_MODEL: FALLBACK,
-      INTERPRET_RUNNER: "openrouter", INTERPRET_MODEL: "vendor/i", INTERPRET_FALLBACK_RUNNER: "claude", INTERPRET_FALLBACK_MODEL: "m",
+      // (INTERPRET_FALLBACK_* used to be set here too, to prove interpret ignored it. Since 2026-12-19 interpret has
+      // its own, read from those names - interpret-fallback.test.ts - so what is asserted here is only that the
+      // JUDGE's fallback is not what interpret reads.)
+      INTERPRET_RUNNER: "openrouter", INTERPRET_MODEL: "vendor/i",
       EXTRACT_RUNNER: "openrouter", EXTRACT_MODEL: "vendor/e",
     };
     const runner = modelRunnerFromEnv(env)!;

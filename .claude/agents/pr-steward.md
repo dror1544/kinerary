@@ -73,7 +73,7 @@ day with the other sweeps, and whenever asked.
 **Scope: only worktrees Claude created.** That means a path directly under
 `<repo>/.claude/worktrees/` (`agent-*`, `bridge-*`, or a named worktree made
 by `EnterWorktree`). Never touch: the main checkout, any worktree outside that
-directory (`kinerary-nightly` and the like), anything under `.codex/` or a
+directory (the staging checkout and the like), anything under `.codex/` or a
 `codex/*` branch, or a branch you cannot tie to such a worktree. Codex
 branches and worktrees are not yours, ever.
 

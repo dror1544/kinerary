@@ -109,8 +109,7 @@ person's recollection.
 The same procedure for the leading branch → `main`. The regression assessment
 is **not** made here: since 2026-12-06 it is made once before the deploy, over
 the whole change set going out (CLAUDE.md, "MVP phase" and "Faster delivery").
-The evidence for a merge is green CI on the merge ref and the last green
-nightly, and the handover says `assessment: at release` — naming the
+The evidence for a merge is green CI on the merge ref, and the handover says `assessment: at release` — naming the
 `risk-class` label when the PR carries one, so the release knows to look.
 
 ## You do not

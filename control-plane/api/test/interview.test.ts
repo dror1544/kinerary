@@ -2073,6 +2073,12 @@ describe("the organizer is someone on the roster (DB)", () => {
     try {
       const { sessionToken } = await begin(fix);
       await answerAllRequiredQuestions(fix.pool, sessionToken);
+      // A roster of ONE person has no other organizer than that person (AC-7, docs/specs/sprint-10/x-interview-solo-and-backpacking.md),
+      // so whatever is typed becomes their name: this test is about a roster of two, where a stranger's name is refused.
+      await submitAnswer(fix.pool, sessionToken, "travelers", null, undefined, undefined, [
+        { name: "Test Traveler", age: 30, family: "Test" },
+        { name: "Second Traveler", age: 28, family: "Test" },
+      ]);
       await submitAnswer(fix.pool, sessionToken, "organizer_identity", "Grandma Ruth");
       const refused = await confirmIntake(fix.pool, sessionToken);
       assert.equal(refused.ok, false);

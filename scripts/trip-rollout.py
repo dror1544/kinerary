@@ -126,6 +126,14 @@ and, only when the switches step is planned (refused by name when unset):
                                   after the write (they must be equal). It never prints the file's content to
                                   stdout or stderr (a failed step shows the tail of both). Exit non-zero on any
                                   failure.
+Optional, the companion step's model delivery (owner dashboard F2, docs/specs/sprint-10/x-owner-f2-companion-delivery.md):
+KINERARY_COMPANION_MODEL_DELIVERY=1 in THIS command's environment (anything else is off, and off is the step exactly as it was: no new
+request to the installer, no new SQL). On, and when the owner has saved a model chain in the control plane, the step writes that
+chain into the profile's `model`, `fallback_providers` and (when one is saved) `delegation` keys and no others, after the re-render
+and before the gateway restart, through the installer's `companion_model_apply` request (which checks the chain again and refuses a
+provider the host is not signed in to). After the restart it reads the profile back (`companion_model_read`) and records what it
+holds and the outcome of the delivery for the owner's Models page. Nothing saved: nothing is written to the profile, and the
+profile's state is still read and recorded. A refusal, or a restart that did not happen, is recorded BEFORE the step fails.
 Optional: KINERARY_ROLLOUT_REPO_ROOT (the checkout holding the release commits; default: this one),
 KINERARY_ROLLOUT_CHILD_ENV (comma-separated extra variable NAMES the deployment's commands need),
 KINERARY_ROLLOUT_SITE_WAIT_SECONDS / _BRIDGE_WAIT_SECONDS / _STEP_TIMEOUT_SECONDS, and for the companion step
@@ -1086,6 +1094,88 @@ REFRESHED = re.compile(r"^REFRESHED ([a-z0-9][a-z0-9_-]{0,63}) prompts=([0-9]+) 
 DRYRUN = re.compile(r"^DRYRUN ([a-z0-9][a-z0-9_-]{0,63}) turns_in_flight=([0-9]+) prompts=([0-9]+)$")
 
 
+# ── the companion step's model delivery (owner dashboard F2) ───────────────────
+
+MODEL_DELIVERY_ENV = "KINERARY_COMPANION_MODEL_DELIVERY"
+#: What the installer will WRITE: the same closed list and model shape it checks again (scripts/companion-install-host.sh).
+MODEL_WRITE_PROVIDERS = ("anthropic", "openai-codex", "openrouter")
+MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")
+#: A model id never looks like a credential; the installer and the worker refuse the same shapes.
+MODEL_KEYLIKE = re.compile(r"(?:^|/)(?:(?:sk|rk|pk)[-_]|ghp_|gho_|xox|AKIA|eyJ)|[A-Za-z0-9]{40,}")
+#: What a profile may HOLD is wider: a live profile names providers outside the write list.
+MODEL_HELD_PROVIDER = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+MODEL_APPLY_VERDICT = re.compile(
+    r"^MODEL_APPLY ([a-z0-9][a-z0-9-]{1,62}) (applied|unchanged|refused_provider_not_signed_in|refused_invalid)$")
+MODEL_READ_LINE = re.compile(r"^MODEL ([a-z0-9][a-z0-9-]{1,62}) (ok|absent|refused|unsupported|unreadable) (\{.*\})$")
+MODEL_READ_END = re.compile(r"^MODEL_READ ([0-9]{1,3})$")
+#: A held chain is the profile's model plus at most eight fallbacks (the installer's own bound).
+MODEL_HELD_MAX = 9
+
+DESIRED_MODEL_SQL = """
+SELECT row_to_json(x) FROM (SELECT chain, delegation FROM control_plane.companion_model_desired) x;
+"""
+
+RECORD_MODEL_STATE_SQL = """
+INSERT INTO control_plane.companion_model_states(profile, trip_id, status, chain, delegation, read_at)
+VALUES (:'profile', :'trip_id', :'status', NULLIF(:'chain', '')::jsonb, NULLIF(:'delegation', '')::jsonb, now())
+ON CONFLICT (profile) DO UPDATE SET trip_id = EXCLUDED.trip_id, status = EXCLUDED.status, chain = EXCLUDED.chain,
+  delegation = EXCLUDED.delegation, read_at = EXCLUDED.read_at;
+"""
+
+RECORD_MODEL_DELIVERY_SQL = """
+INSERT INTO control_plane.companion_model_deliveries(profile, trip_id, outcome, wanted, at)
+VALUES (:'profile', :'trip_id', :'outcome', :'wanted'::jsonb, now())
+ON CONFLICT (profile) DO UPDATE SET trip_id = EXCLUDED.trip_id, outcome = EXCLUDED.outcome, wanted = EXCLUDED.wanted, at = EXCLUDED.at;
+"""
+
+#: The verdicts of the re-render's check that leave a profile alone, as the delivery's outcome for the page.
+REFUSED_OUTCOME = {"edited": "refused_edited", "unknown_provenance": "refused_unknown_provenance"}
+
+
+def model_entry(item, providers) -> Optional[dict]:
+    """{provider, model} from exactly those two keys, each text that passes its pattern; else None. `providers` is a tuple (a closed
+    list) or a compiled pattern."""
+    if not isinstance(item, dict) or set(item) != {"provider", "model"}:
+        return None
+    provider, model = item["provider"], item["model"]
+    if not isinstance(provider, str) or not isinstance(model, str) or not MODEL_ID.fullmatch(model) or MODEL_KEYLIKE.search(model):
+        return None
+    allowed = provider in providers if isinstance(providers, tuple) else bool(providers.fullmatch(provider))
+    return {"provider": provider, "model": model} if allowed else None
+
+
+def checked_wanted(row) -> Optional[dict]:
+    """What the database says the owner saved, as the one shape this command sends: 1 to 4 distinct entries from the closed provider
+    list and a delegation of the same shape or null. None for anything else: the caller fails the step and writes nothing."""
+    if not isinstance(row, dict) or set(row) != {"chain", "delegation"} or not isinstance(row["chain"], list) or not 1 <= len(row["chain"]) <= 4:
+        return None
+    chain = [model_entry(item, MODEL_WRITE_PROVIDERS) for item in row["chain"]]
+    if not all(chain) or len({(c["provider"], c["model"]) for c in chain}) != len(chain):
+        return None
+    delegation = None if row["delegation"] is None else model_entry(row["delegation"], MODEL_WRITE_PROVIDERS)
+    if row["delegation"] is not None and delegation is None:
+        return None
+    return {"chain": chain, "delegation": delegation}
+
+
+def checked_read(status: str, body: str) -> tuple:
+    """(status, chain, delegation) from one `MODEL` line of the installer, checked again here. Only `ok` carries a chain (the
+    database refuses one on any other status); an `ok` that does not pass the shape becomes `unreadable`, never a guess."""
+    if status != "ok":
+        return status, None, None
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        return "unreadable", None, None
+    if not isinstance(doc, dict) or set(doc) != {"chain", "delegation"} or not isinstance(doc["chain"], list) or not 1 <= len(doc["chain"]) <= MODEL_HELD_MAX:
+        return "unreadable", None, None
+    chain = [model_entry(item, MODEL_HELD_PROVIDER) for item in doc["chain"]]
+    delegation = None if doc["delegation"] is None else model_entry(doc["delegation"], MODEL_HELD_PROVIDER)
+    if not all(chain) or (doc["delegation"] is not None and delegation is None):
+        return "unreadable", None, None
+    return "ok", chain, delegation
+
+
 def _raise_interrupted(signum, _frame):
     raise Interrupted(signal.Signals(signum).name)
 
@@ -1439,6 +1529,96 @@ class Executor:
         lines = [ln for ln in done.stdout.splitlines() if ln.strip()]
         return lines[-1] if lines else ""
 
+    # ---- the model delivery (owner dashboard F2). Every method here is reached only when the switch is on.
+
+    def model_delivery_on(self) -> bool:
+        return self.cfg.environ.get(MODEL_DELIVERY_ENV) == "1"
+
+    def desired_model(self) -> Optional[dict]:
+        """The chain the owner saved, checked, or None when nothing is saved. A row that is not a chain fails the step before anything
+        is written; it is never echoed."""
+        try:
+            rows = self.db.rows(DESIRED_MODEL_SQL)
+        except Exception as exc:
+            raise StepFailed("companion", f"the saved model chain could not be read from the control plane ({type(exc).__name__}); "
+                                          "nothing was written")
+        if not rows:
+            return None
+        wanted = checked_wanted(rows[0])
+        if wanted is None:
+            raise StepFailed("companion", "the model chain saved in the control plane is not one this command will send "
+                                          "(a provider outside the list, a model that is not a model id, or the wrong number of entries); nothing was written")
+        return wanted
+
+    def model_request(self, request: dict, tree: Optional[str], what: str) -> tuple:
+        """One model request to the installer: (the stdout lines, scrubbed stderr). The request goes on stdin. A write is sent with the
+        release's tree in the child's environment (the installer refuses it without); a read is not, as the worker's is not."""
+        try:
+            done = run_child(self.cfg, self.cfg.companion_install_cmd, {"KINERARY_RELEASE_TREE": tree} if tree else None,
+                             input_text=json.dumps(request, ensure_ascii=False))
+        except OSError as exc:
+            raise StepFailed("companion", f"the companion installer did not run for the model {what} ({type(exc).__name__})")
+        except subprocess.TimeoutExpired:
+            raise StepFailed("companion", f"the companion installer did not finish the model {what} within {self.cfg.step_timeout}s")
+        if done.returncode != 0:
+            raise StepFailed("companion", f"the companion installer exited {done.returncode} on the model {what}\n{scrub(done.stdout + done.stderr)}")
+        return [ln for ln in done.stdout.splitlines() if ln.strip()], scrub(done.stderr, limit=6)
+
+    def record_model_delivery(self, trip: Trip, name: str, outcome: str, wanted: dict) -> None:
+        """The last delivery attempt for the profile, for the owner's page. Said loudly when it cannot be written: the step is
+        failing or finishing either way, and the page would otherwise show an attempt that never happened."""
+        try:
+            self.db.run(RECORD_MODEL_DELIVERY_SQL, profile=name, trip_id=trip.row["id"], outcome=outcome, wanted=json.dumps(wanted))
+        except Exception as exc:
+            whisper(f"      WARNING: the model delivery outcome ({outcome}) for {name} could not be recorded ({type(exc).__name__})")
+
+    def apply_model(self, tree: str, trip: Trip, name: str, wanted: dict) -> str:
+        """Ask the installer to write the saved chain. Returns `applied` or `unchanged`. A refusal or a failure is recorded, then
+        raised: nothing has been restarted yet, and the profile was not changed."""
+        request = {"record_type": "companion_model_apply", "schema_version": 1, "profile": {"name": name}, "wanted": wanted}
+        try:
+            lines, noise = self.model_request(request, tree, "apply")
+        except StepFailed:
+            self.record_model_delivery(trip, name, "failed", wanted)
+            raise
+        found = MODEL_APPLY_VERDICT.match(lines[-1]) if lines else None
+        if not found or found.group(1) != name:
+            self.record_model_delivery(trip, name, "failed", wanted)
+            raise StepFailed("companion", "the companion installer gave no model verdict this command recognises")
+        verdict = found.group(2)
+        if verdict.startswith("refused_"):
+            self.record_model_delivery(trip, name, verdict, wanted)
+            raise StepFailed("companion", f"the saved model chain was not delivered to {name} ({verdict}); its config.yaml was not changed, "
+                                          f"and its gateway was not restarted\n{noise}")
+        say(f"      model {name}: {verdict}")
+        return verdict
+
+    def read_back_model(self, trip: Trip, name: str, wanted: Optional[dict], verdict: Optional[str]) -> None:
+        """After the restart: read what the profile holds and record it, then the delivery's outcome. A read that fails is said, never
+        silent, and does not undo a delivery that was made: the worker's next sweep reads the profile again."""
+        status, chain, delegation = "unreadable", None, None
+        try:
+            lines, _ = self.model_request({"record_type": "companion_model_read", "schema_version": 1, "profiles": [name]}, None, "read")
+            end = MODEL_READ_END.match(lines[-1]) if lines else None
+            line = MODEL_READ_LINE.match(lines[0]) if len(lines) == 2 else None
+            if not end or end.group(1) != "1" or not line or line.group(1) != name:
+                raise StepFailed("companion", "the companion installer gave no model reading this command recognises")
+            status, chain, delegation = checked_read(line.group(2), line.group(3))
+            self.db.run(RECORD_MODEL_STATE_SQL, profile=name, trip_id=trip.row["id"], status=status,
+                        chain=json.dumps(chain) if chain is not None else "",
+                        delegation=json.dumps(delegation) if delegation is not None else "")
+        except Exception as exc:
+            reason = str(exc).split("\n")[0] if isinstance(exc, StepFailed) else type(exc).__name__
+            say(f"      model: the profile could not be read back or recorded ({reason}); the owner's page shows the worker's last reading")
+        else:
+            say(f"      model: {name} reads as {status}" + (f" ({len(chain)} entr{'y' if len(chain) == 1 else 'ies'})" if chain else ""))
+            if wanted is not None and verdict in ("applied", "unchanged"):
+                holds = status == "ok" and chain == wanted["chain"] and (wanted["delegation"] is None or delegation == wanted["delegation"])
+                if not holds:
+                    say(f"      WARNING: {name} does not read back as the saved chain; the owner's page shows it as pending")
+        if wanted is not None and verdict in ("applied", "unchanged"):
+            self.record_model_delivery(trip, name, verdict, wanted)
+
     def step_companion(self, trip: Trip, rollout: dict) -> None:
         # The installer AND the prompt refresh read the release's files as their own user (the refresh is handed
         # `<tree>/mcp/mcp.js`), so the whole step runs from the tree they can read.
@@ -1454,10 +1634,19 @@ class Executor:
         allow = bool(rollout.get("overwrite_edited_companion"))
         bridge_source = str(Path(tree) / "mcp" / "mcp.js")
         server = str(handoff["trip"].get("site_connection_name") or "trip-mcp")
+        # The model delivery is off unless the rollout's own environment says 1: off, nothing below this line differs from before.
+        delivery = self.model_delivery_on()
+        wanted = None
+        if delivery:
+            wanted = self.desired_model()
+            if wanted is None:
+                say("      model: no chain is saved in the control plane; the profile's model keys are left as they are")
 
         # 1. Is the profile one that may be re-rendered? Asked first, writing nothing, so a refusal changes nothing.
         verdict, noise = self.installer(tree, handoff, "check", False)
         if verdict in ("edited", "unknown_provenance") and not allow:
+            if wanted is not None:
+                self.record_model_delivery(trip, name, REFUSED_OUTCOME[verdict], wanted)
             what = ("was edited in place" if verdict == "edited" else
                     "was installed before the record of what was rendered existed, so an edit cannot be told from the original")
             raise StepFailed("companion", f"the companion profile {name} {what}; nothing was overwritten.\n{noise}\n"
@@ -1472,17 +1661,33 @@ class Executor:
         # 3. Re-render in place.
         verdict, noise = self.installer(tree, handoff, "apply", allow)
         if verdict not in ("applied", "unchanged"):
+            if wanted is not None and verdict in REFUSED_OUTCOME:
+                self.record_model_delivery(trip, name, REFUSED_OUTCOME[verdict], wanted)
             raise StepFailed("companion", f"the companion profile {name} was not re-rendered ({verdict}); nothing was overwritten\n{noise}")
         if allow and "copied to" in noise:
             say(noise)
         say(f"      profile {name}: {verdict}")
+        # 3b. The saved model chain, after the re-render (whose overlay merge leaves a profile's own model keys alone) and before the
+        # restart that makes it live. Only when the switch is on AND a chain is saved.
+        model_verdict = self.apply_model(tree, trip, name, wanted) if wanted is not None else None
         # 4. Clear the saved prompts, restart the gateway, and read its own log for every tool the bridge declares.
-        done = self.refresh(name, "--wait", str(self.cfg.turn_wait), "--expect-tools-from", bridge_source, "--server", server,
-                            "--registration-wait", str(self.cfg.registration_wait))
-        found = REFRESHED.match(done)
-        if not found or found.group(1) != name or int(found.group(3)) < 1:
-            raise StepFailed("companion", "the prompt refresh did not confirm the gateway's tools")
+        try:
+            done = self.refresh(name, "--wait", str(self.cfg.turn_wait), "--expect-tools-from", bridge_source, "--server", server,
+                                "--registration-wait", str(self.cfg.registration_wait))
+            found = REFRESHED.match(done)
+            if not found or found.group(1) != name or int(found.group(3)) < 1:
+                raise StepFailed("companion", "the prompt refresh did not confirm the gateway's tools")
+        except StepFailed:
+            # A chain written and not confirmed running (a turn in flight declined the restart, or the restart did not finish) is
+            # pending, not delivered. An `unchanged` profile that was not restarted is not a model problem, and a standing
+            # `written_not_restarted` is left as it is.
+            if model_verdict == "applied":
+                self.record_model_delivery(trip, name, "written_not_restarted", wanted)
+            raise
         say(f"      gateway restarted, {found.group(2)} saved prompt(s) cleared, {found.group(3)} bridge tool(s) registered")
+        # 5. What the profile holds now, from the profile itself.
+        if delivery:
+            self.read_back_model(trip, name, wanted, model_verdict)
 
     def step_switches(self, trip: Trip, rollout: dict) -> None:
         """Write the trip's resolved `features` block into its live config on its host, touching no other key, then wait

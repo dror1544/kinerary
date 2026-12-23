@@ -663,6 +663,20 @@ export async function listIdentityLinks(db: pg.Pool, tripId: string): Promise<Id
   }));
 }
 
+/**
+ * A sender this trip no longer links to a traveller is BLOCKED from every identity prompt for good (`blocked_until = 'infinity'`), or its next
+ * message would ask again. One statement, one row per sender, written by `releaseIdentityLink` (an organizer's Release) and by `removeMember`
+ * (the member's own links end with their membership); a row that does not exist yet is made `seen`.
+ */
+export async function blockWhatsAppSender(db: Pick<pg.PoolClient, "query">, tripId: string, senderId: string, at: Date = new Date()): Promise<void> {
+  await db.query(
+    `INSERT INTO control_plane.whatsapp_chat_presence (id, trip_id, sender_id, first_seen_at, last_seen_at, state, blocked_until)
+     VALUES ($1, $2, $3, $4, $4, 'seen', 'infinity')
+     ON CONFLICT (trip_id, sender_id) DO UPDATE SET blocked_until = 'infinity'`,
+    [presenceRowId(), tripId, senderId, at],
+  );
+}
+
 export type ReleaseResult = { ok: true } | { ok: false; reason: "NOT_FOUND" | "SITE_UNREACHABLE" };
 
 /**
@@ -696,12 +710,7 @@ export async function releaseIdentityLink(deps: ClaimDeps, input: { tripId: stri
       [input.linkId, input.tripId, IDENTITY_VIAS],
     );
     if ((removed.rowCount ?? 0) === 0) { await client.query("ROLLBACK"); return { ok: false, reason: "NOT_FOUND" }; }
-    await client.query(
-      `INSERT INTO control_plane.whatsapp_chat_presence (id, trip_id, sender_id, first_seen_at, last_seen_at, state, blocked_until)
-       VALUES ($1, $2, $3, $4, $4, 'seen', 'infinity')
-       ON CONFLICT (trip_id, sender_id) DO UPDATE SET blocked_until = 'infinity'`,
-      [presenceRowId(), input.tripId, link.telegram_user_id, at],
-    );
+    await blockWhatsAppSender(client, input.tripId, link.telegram_user_id, at);
     await client.query("COMMIT");
     // An organizer's Release, for the new identity record: unassigned, and the organizer's decision stands (a later claim of their own does not undo it).
     identityShadow(db, deps.log ? { log: deps.log } : {}).set(input.tripId, "whatsapp", link.telegram_user_id, { username: null, decidedBy: "organizer", at });

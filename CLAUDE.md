@@ -195,7 +195,7 @@ owner first" list.
   one, come before the deploy of a change set that carries a risk-class
   change** (PRs labelled `risk-class`). They are made once per release, over
   everything going out, not per PR or per merge. A merge to `main` needs green
-  CI on the merge ref and the last green nightly.
+  CI on the merge ref.
 - **A trip at `ready_private` or later is in use**: a switch on it is a deploy
   (hard rule 2), enforced with `--live`.
 - **Unchanged:** hard rules 3–7; boundary review with live request/response

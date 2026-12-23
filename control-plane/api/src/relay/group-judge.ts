@@ -464,7 +464,7 @@ export function createGroupJudge(options: GroupJudgeOptions): GroupJudge {
         // The answer is the fallback's when the primary ran out of quota: the
         // outcome then names the fallback's model, not the primary's.
         const usedFallback = result.usedFallback === true;
-        const answeredBy = usedFallback ? fallbackPin?.model ?? model : model;
+        const answeredBy = usedFallback ? result.servedBy?.model ?? fallbackPin?.model ?? model : model;
         const marker = usedFallback ? { usedFallback: true as const } : {};
         if (usedFallback && !onFallback) {
           onFallback = true;

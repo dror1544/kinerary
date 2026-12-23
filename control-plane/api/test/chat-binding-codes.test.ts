@@ -16,6 +16,7 @@ import {
 } from "../src/chat-binding-codes.js";
 import { redeemGroupBindingToken, issueGroupBindingToken } from "../src/group-binding.js";
 import { removeMember } from "../src/member-removal.js";
+import { resolveInbound } from "../src/relay/normalize.js";
 import { executeClear, previewClear } from "../src/trip-clear.js";
 import { FakeNotificationAdapter } from "../src/adapters/notification.js";
 import { dispatchPendingTripNotifications } from "../src/outbox-dispatcher.js";
@@ -509,6 +510,65 @@ describe("chat binding codes against PostgreSQL", { skip: SKIP }, () => {
       assert.equal(b.phone_last4, null);
       assert.equal((await linksOf(tripId)).length, 0);
       assert.equal((await resolveWhatsAppPerson(pool, tripId, s.senderId)), null);
+    });
+
+    /** A member who joined by SITE INVITE (so the `me` code's link carries the invite's username) and connected a private chat with a `me` code. */
+    const connectedByInvite = async () => {
+      const { tripId, ownerId } = await mkWhatsappTrip(pool);
+      const member = await mkUser(pool, "Noa"); await mkMember(pool, tripId, member, "member");
+      await pool.query(
+        `INSERT INTO control_plane.site_invites (id, trip_id, created_by, intended_display_name, runtime_username, token_digest, state, expires_at, redeemed_by, redeemed_at)
+         VALUES ($1,$2,$3,'Noa Levi','noa',$4,'redeemed',now()+interval '1 day',$5,now())`,
+        [`invite_${uid("z").slice(2)}`, tripId, ownerId, `sha256:${createHash("sha256").update(uid("digest")).digest("hex")}`, member]);
+      const s = waSender();
+      const r = await redeem(await issue(tripId, member, "me"), s.chatId, s.senderId, { transportAddress: FIXTURE_ADDRESS, phoneLast4: FIXTURE_PHONE_LAST4 });
+      assert.ok(r.ok && r.kind === "me");
+      assert.equal((await linksOf(tripId))[0].participant_username, "noa", "the link carries the invite's traveller AND the account");
+      return { tripId, ownerId, member, s };
+    };
+
+    test("AC-14 (boundary review F1): a member who joined by site invite and connected with a `me` code: removeMember still closes the private binding (membership_ended) and the relay drops the chat", async () => {
+      const { tripId, ownerId, member, s } = await connectedByInvite();
+      const before = await resolveInbound(pool, s.chatId);
+      assert.notEqual(before.kind === "dropped" ? before.reason : null, "UNROUTED", "before the removal the chat is routed to the trip");
+      assert.deepEqual(await removeMember(pool, { tripId, actorUserId: ownerId, targetUserId: member }), { ok: true });
+      const b = (await bindingsOf(s.chatId))[0];
+      assert.equal(b.closed_reason, "membership_ended");
+      assert.equal(b.closed_at !== null, true);
+      assert.equal(b.transport_address, null);
+      assert.equal((await linksOf(tripId)).length, 0);
+      const after = await resolveInbound(pool, s.chatId);
+      assert.deepEqual(after.kind === "dropped" ? after.reason : after.kind, "UNROUTED", "no open binding: the chat is nobody's");
+      assert.deepEqual(await closeIfMembershipEnded(pool, s.chatId), { closed: false }, "nothing left to close");
+      assert.equal(await resolveWhatsAppPerson(pool, tripId, s.senderId), null);
+    });
+
+    test("AC-14 (boundary review F2): removing a member blocks each of their WhatsApp senders' presence for good, so the group cannot offer them their identity again (a `me` link, and a link made from the group)", async () => {
+      const blocked = async (tripId: string, sender: string) => (await pool.query<{ blocked_until: string | null }>(
+        "SELECT blocked_until::text FROM control_plane.whatsapp_chat_presence WHERE trip_id = $1 AND sender_id = $2", [tripId, sender])).rows[0]?.blocked_until ?? null;
+      const link = (tripId: string, sender: string, username: string) => pool.query(
+        `INSERT INTO control_plane.trip_person_links (id, trip_id, telegram_user_id, participant_username, role, verified_via, platform)
+         VALUES ($1,$2,$3,$4,'participant','group_membership','whatsapp')`, [uid("tpl"), tripId, sender, username]);
+      // the account's own `me` connection
+      const mine = await connectedByInvite();
+      const bystander = waSender();
+      await link(mine.tripId, bystander.senderId, "dov");
+      assert.deepEqual(await removeMember(pool, { tripId: mine.tripId, actorUserId: mine.ownerId, targetUserId: mine.member }), { ok: true });
+      assert.equal(await blocked(mine.tripId, mine.s.senderId), "infinity", "the `me` connection's sender is blocked");
+      assert.equal(await blocked(mine.tripId, bystander.senderId), null, "another traveller's sender is untouched");
+      assert.deepEqual((await linksOf(mine.tripId)).map((l) => l.telegram_user_id), [bystander.senderId]);
+      // a claim made from the group on the account's traveller (no account on the link)
+      const { tripId, ownerId } = await mkWhatsappTrip(pool);
+      const member = await mkUser(pool, "Cara"); await mkMember(pool, tripId, member, "member");
+      await pool.query(
+        `INSERT INTO control_plane.site_invites (id, trip_id, created_by, intended_display_name, runtime_username, token_digest, state, expires_at, redeemed_by, redeemed_at)
+         VALUES ($1,$2,$3,'Cara','cara',$4,'redeemed',now()+interval '1 day',$5,now())`,
+        [`invite_${uid("w").slice(2)}`, tripId, ownerId, `sha256:${createHash("sha256").update(uid("digest")).digest("hex")}`, member]);
+      const claimant = waSender();
+      await link(tripId, claimant.senderId, "cara");
+      assert.deepEqual(await removeMember(pool, { tripId, actorUserId: ownerId, targetUserId: member }), { ok: true });
+      assert.equal(await blocked(tripId, claimant.senderId), "infinity", "the group-made link's sender is blocked");
+      assert.equal((await linksOf(tripId)).length, 0);
     });
 
     test("AC-14: the check before each private turn closes it for every other way a membership can end", async () => {

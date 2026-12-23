@@ -221,7 +221,7 @@ SCENARIOS: dict[str, dict] = {
     #
     # The trip is invented: December 2027, not the owner's real December 2026,
     # and made-up surnames — a fixture that shares a live trip's cities AND dates
-    # collided once already (the japan fixture; see nightly-e2e.sh). Colmar is
+    # collided once already (the japan fixture). Colmar is
     # the base, Frankfurt the gateway. No documents: every answer is typed, and
     # the trip_type answer is typed IN WORDS (organizer-scenarios.ts
     # `typedChoice`), the way the owner phrased it, because the button was never

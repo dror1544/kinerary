@@ -79,6 +79,13 @@ interface QuestionCopy {
   recap: Localised;
   options?: Record<string, Localised>;
   /**
+   * The ask when the wording is for ONE person (`soloWording`, interview.ts): a one-person trip is not asked who "everyone"
+   * is, and is not addressed as a family. Absent, `ask` stands: every other trip keeps today's copy byte for byte.
+   */
+  askSolo?: Localised;
+  /** `unsettled`, worded for one person; absent, `unsettled` stands. */
+  unsettledSolo?: Localised;
+  /**
    * The question once the organizer has said no to the offer built from what is already known (#438, AC-12):
    * it must not ask again for what they were just shown. Absent, `ask` stands.
    */
@@ -111,7 +118,28 @@ export const INTAKE_COPY: Record<string, QuestionCopy> = {
       family: { en: "Family", he: "משפחה" },
       group_of_families: { en: "Group of families", he: "כמה משפחות" },
       couple: { en: "Couple", he: "זוג" },
+      friends: { en: "Friends", he: "חברים" },
+      solo: { en: "Solo", he: "לבד" },
     },
+  },
+  // Behind the switch `backpacker_trips` (docs/specs/sprint-10/x-interview-solo-and-backpacking.md).
+  trip_style: {
+    ask: { en: "What kind of travel is it?", he: "איזה סגנון טיול זה?" },
+    recap: { en: "Travel style", he: "סגנון הטיול" },
+    options: {
+      planned: {
+        en: "Planned — dates and bookings mostly set",
+        he: "מתוכנן — תאריכים והזמנות סגורים ברובם",
+      },
+      backpacking: {
+        en: "Backpacking — open route, decide on the way",
+        he: "תרמילאות — מסלול פתוח, מחליטים בדרך",
+      },
+    },
+  },
+  daily_budget: {
+    ask: { en: "About how much per day, and in which currency? (optional)", he: "בערך כמה ליום, ובאיזה מטבע? (לא חובה)" },
+    recap: { en: "Daily budget", he: "תקציב יומי" },
   },
   destination: {
     ask: { en: "Where is the trip? (city, region or country)", he: "לאן נוסעים? (עיר, אזור או מדינה)" },
@@ -127,10 +155,15 @@ export const INTAKE_COPY: Record<string, QuestionCopy> = {
   },
   return_date: {
     ask: { en: "What day does everyone head home?", he: "מתי חוזרים הביתה?" },
+    askSolo: { en: "When do you head home?", he: "מתי החזרה הביתה?" },
     recap: { en: "Ends", he: "תאריך חזרה" },
     unsettled: {
       en: "You gave {answer} as the day you head home, but that is before the trip starts. When does everyone head home?",
       he: "רשמתי {answer} כיום החזרה, אבל זה לפני שהטיול מתחיל. מתי חוזרים הביתה?",
+    },
+    unsettledSolo: {
+      en: "You gave {answer} as the day you head home, but that is before the trip starts. When do you head home?",
+      he: "רשמתי {answer} כיום החזרה, אבל זה לפני שהטיול מתחיל. מתי החזרה הביתה?",
     },
   },
   timezone: {
@@ -144,6 +177,10 @@ export const INTAKE_COPY: Record<string, QuestionCopy> = {
     ask: {
       en: "Who's coming? Names and ages, and which family each person belongs to.",
       he: "מי מגיע לטיול? שם וגיל של כל אחד, ולאיזו משפחה הוא שייך.",
+    },
+    askSolo: {
+      en: "Who is travelling? If it's just you, your name is enough.",
+      he: "מי בטיול? אם הטיול לבד, מספיק שם.",
     },
     recap: { en: "Travellers", he: "נוסעים" },
   },
@@ -173,6 +210,10 @@ export const INTAKE_COPY: Record<string, QuestionCopy> = {
     ask: {
       en: "Anything the group needs accommodated — mobility, budget expectations, family dynamics?",
       he: "יש משהו שצריך להתחשב בו — ניידות, ציפיות תקציב, דינמיקה משפחתית?",
+    },
+    askSolo: {
+      en: "Anything I should know about — mobility, or budget expectations?",
+      he: "יש משהו שצריך להתחשב בו — ניידות, ציפיות תקציב?",
     },
     recap: { en: "To accommodate", he: "התחשבויות" },
   },
@@ -252,6 +293,10 @@ export const INTAKE_COPY: Record<string, QuestionCopy> = {
     ask: {
       en: "What should the trip assistant be called? Give the name people would actually type — both, if your group writes in two languages.",
       he: "איך לקרוא לעוזר של הטיול? תנו את השם שבאמת יקלידו — ואם בקבוצה כותבים בשתי שפות, תנו את שניהם.",
+    },
+    askSolo: {
+      en: "What should the trip assistant be called? Give the name you'd actually type.",
+      he: "איך לקרוא לעוזר הטיול? השם שנוח להקליד.",
     },
     recap: { en: "Assistant name", he: "שם העוזר" },
   },
@@ -344,7 +389,7 @@ export const UI_STRINGS: Record<Language, Record<string, string>> = {
     other: "✏️ Other…",
     otherPrompt: "Tell me briefly what it is:",
     otherNeedsReview: "I couldn't verify that right now, so I haven't saved it. Please try again in a moment.",
-    otherDoesntFit: "That doesn't look like a trip type. Briefly describe what kind of trip this is.",
+    otherDoesntFit: "I didn't catch what kind of trip this is. Pick one, or describe it in a few words.",
     confirm: "✅ Confirm",
     keepPlanning: "✏️ Keep planning",
     recapHeader: "Here's what I have:",
@@ -703,6 +748,12 @@ export const UI_STRINGS: Record<Language, Record<string, string>> = {
     // understand" by itself tells someone they failed without telling them
     // what would succeed.
     didNotFollow: "Sorry — I didn't quite follow that. Here's what I'm waiting for:",
+    // The reader (the model that reads typed answers) is down, which is OUR fault and not theirs: said instead of
+    // `didNotFollow`, never with a request to rephrase. `readerDown` leads the question, whose buttons come back
+    // under it; `readerStillDown` is said once, after two failures in a row, and promises what is true - what they
+    // wrote is kept (ui_state.reader_kept). docs/specs/sprint-10/x-interview-reader-faults.md.
+    readerDown: "I can't read typed answers right now. It's a problem on our side, not your answer. Tap an option if there is one, or try again in a few minutes.",
+    readerStillDown: "I still can't read typed answers. I kept what you wrote and will pick it up when this is fixed. No need to type it again.",
     // SAID AT THE SUMMARY when a typed message put nothing on record - and not
     // "I didn't follow". Live, 2026-10-15: an organizer asked to add the hotel
     // they were sleeping at, was told they were not followed, and confirmed
@@ -863,7 +914,7 @@ export const UI_STRINGS: Record<Language, Record<string, string>> = {
     other: "✏️ משהו אחר…",
     otherPrompt: "ספרו לי בקצרה מה זה:",
     otherNeedsReview: "לא הצלחתי לאמת את זה כרגע, לכן לא שמרתי אותו. נסו שוב בעוד רגע.",
-    otherDoesntFit: "זה לא נראה כמו סוג טיול. ספרו בקצרה איזה סוג טיול זה.",
+    otherDoesntFit: "לא הצלחתי להבין איזה סוג טיול זה. אפשר לבחור מהאפשרויות או לתאר בכמה מילים.",
     confirm: "✅ אישור",
     keepPlanning: "✏️ עוד לא סיימתי",
     recapHeader: "זה מה שיש לי:",
@@ -1050,6 +1101,8 @@ export const UI_STRINGS: Record<Language, Record<string, string>> = {
     expiringSoon:
       "אם לא אשמע מכם, אסגור את השיחה בעוד כ-10 דקות — שום דבר לא הולך לאיבוד, כל מה שסיפרתם שמור. שלחו משהו ונמשיך.",
     didNotFollow: "סליחה — לא הבנתי בדיוק. הנה מה שאני מחכה לו:",
+    readerDown: "כרגע אין לי אפשרות לקרוא תשובות מוקלדות. התקלה אצלנו, לא בתשובה. אפשר ללחוץ על אחת האפשרויות אם יש, או לנסות שוב בעוד כמה דקות.",
+    readerStillDown: "עדיין אין לי אפשרות לקרוא תשובות מוקלדות. שמרתי את מה שנכתב ואמשיך מזה כשהתקלה תתוקן. אין צורך לכתוב שוב.",
     recapNothingCaptured: "אפשר להוסיף או לשנות כאן — כתבו לי במשפט אחד מה ואיפה, למשל: \"נישן במלון X בקיוטו\" או \"רות בת 71\". אם הכול נכון, לחצו אישור.",
     couldNotPlace: "הבנתי שרציתם להוסיף משהו, אבל לא הצלחתי להבין לאן זה שייך. כתבו לי את זה במשפט אחד עם המקום, למשל: \"נישן במלון X בקיוטו\" — או בחרו למטה.",
     stillWaitingBeforeExpiry:
@@ -1279,9 +1332,29 @@ export function knownStopConfirmText(place: string, startIso: string, endIso: st
     .replace("{place}", () => place).replace("{start}", () => start).replace("{end}", () => end);
 }
 
-/** The sentence to put to the organizer. Falls back to the agent-facing prompt. */
-export function askText(question: IntakeQuestion, language: Language = DEFAULT_LANGUAGE): string {
-  return pick(INTAKE_COPY[question.id]?.ask, language) ?? question.prompt;
+/** What the sentence is worded for. Today only "one person", read from the record (`soloWording`). */
+export interface AskWording {
+  solo?: boolean;
+}
+
+/**
+ * The wording a question carries when none is given: the session view hands the router a COPY of a question with `solo`
+ * set (`IntakeQuestion.solo`), so every place that draws it through `askText` or `unsettledText` says it for one person
+ * without each caller having to know.
+ */
+function wordingOf(question: IntakeQuestion): AskWording {
+  return { solo: question.solo === true };
+}
+
+/**
+ * The sentence to put to the organizer. Falls back to the agent-facing prompt.
+ *
+ * `wording.solo` picks the one-person copy for the questions that have it (`QuestionCopy.askSolo`); every other
+ * question, and every call without it, is exactly as it was.
+ */
+export function askText(question: IntakeQuestion, language: Language = DEFAULT_LANGUAGE, wording: AskWording = wordingOf(question)): string {
+  const copy = INTAKE_COPY[question.id];
+  return (wording.solo ? pick(copy?.askSolo, language) : null) ?? pick(copy?.ask, language) ?? question.prompt;
 }
 
 /**
@@ -1298,14 +1371,15 @@ export function unsettledText(
   written: string,
   language: Language = DEFAULT_LANGUAGE,
   matchKind?: string,
+  wording: AskWording = wordingOf(question),
 ): string {
   const copy = INTAKE_COPY[question.id];
   const template = matchKind === "ambiguous"
     ? pick(copy?.ambiguous, language) ?? pick(copy?.unsettled, language)
-    : pick(copy?.unsettled, language);
+    : (wording.solo ? pick(copy?.unsettledSolo, language) : null) ?? pick(copy?.unsettled, language);
   // A stored date is YYYY-MM-DD; an organizer is never shown that form.
   const answer = readableDate(written, language) ?? written.trim();
-  return template ? template.replace("{answer}", answer) : askText(question, language);
+  return template ? template.replace("{answer}", answer) : askText(question, language, wording);
 }
 
 /** The short noun for a recap line. Falls back to the sentence, then the prompt. */
