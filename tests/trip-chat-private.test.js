@@ -289,6 +289,13 @@ describe('web_chat_private ON: who reads what (AC-3, D-6)', () => {
       assert.equal(res.status, 200, who);
       assert.equal(res.headers.get('content-type'), 'application/pdf');
       assert.match(await res.text(), /private words, public file/);
+      // The file's name is part of the private message's words: a non-party gets a neutral one (boundary review of #931, F1).
+      const disposition = res.headers.get('content-disposition') || '';
+      if (who.startsWith('bob')) assert.match(disposition, /itinerary\.pdf/, who);
+      else {
+        assert.doesNotMatch(disposition, /itinerary/, who);
+        assert.match(disposition, /filename="file\.pdf"/, who);
+      }
     }
     show(t, 'D-6 the file', `GET /api/chat/attachments/${file.id} as eve (not a party)`, { status: 200, note: 'bytes served; her message list holds neither the caption nor the descriptor' });
     assert.ok(!JSON.stringify((await get(eve, '/api/chat/messages?limit=50')).body).includes(file.id));

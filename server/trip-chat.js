@@ -959,6 +959,11 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
       FROM chat_attachments a LEFT JOIN chat_messages m ON m.seq = a.message_seq
       WHERE a.id = @id AND ((a.message_seq IS NULL AND a.owner = @viewer) OR (a.message_seq IS NOT NULL AND ${FILE_READABLE}))`).get({ id, ...view(req) });
     if (!row) return res.status(404).json({ error: 'not_found' });
+    // The file's name belongs to the message's words: a viewer who may read the file but not its message (D-6, a non-party) gets a
+    // neutral name, never the one the sender gave (boundary review of #931, F1).
+    if (row.message_seq !== null && !canRead(row.message_seq, view(req))) {
+      row.filename = `file${CANONICAL_EXTENSIONS[row.mime]?.[0] ?? ''}`;
+    }
     // The viewer is the signed-in member; the gate keeps another person from a private member's coordinates.
     sendAttachment(res, attachmentsDir, row, servedImage && ((r, read) => servedImage({ row: r, viewer: req.user.username, read })));
   });
