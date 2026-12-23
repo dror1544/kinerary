@@ -29,6 +29,8 @@ import {
 } from "./model-runner.js";
 import { structuredLog } from "./redaction.js";
 import { loadScopedBindings, NO_SCOPED_BINDINGS, type ScopedBindings } from "./model-bindings.js";
+// Types only: strategy-profiles.ts imports this module's constants, so a runtime import back would be a cycle.
+import type { Strategy } from "./strategy-profiles.js";
 
 /** The tasks an override may name. */
 export const SWITCHABLE_TASKS = ["interpret", "extract_intake", "extract_itinerary", "read_image", "group_judge"] as const;
@@ -137,13 +139,42 @@ export async function setTaskOverride(
 
 // ── The switchable runner ────────────────────────────────────────────────────
 
-/** `account` and `trip` are a chain saved for that person or trip (model-bindings.ts); `override` is the global one. */
-export type BindingSource = "account" | "trip" | "override" | "environment" | "none";
+/**
+ * `account` and `trip` are a chain saved for that person or trip (model-bindings.ts); `profile` is the chain of the strategy profile
+ * that governs the call (strategy-profiles.ts); `override` is the global one.
+ */
+export type BindingSource = "account" | "trip" | "profile" | "override" | "environment" | "none";
 
 /** Whose call it is, for resolving a scoped chain: the same ids a call's `attribution` carries. */
 export interface BindingWho {
   tripId?: string;
   userId?: string;
+}
+
+/** What a usage limit makes of one call (model-limits.ts). */
+export type LimitDecision =
+  | { kind: "allow" }
+  /** `eventId` null: the limit event could not be recorded, so nobody is told, but the call is still not made. */
+  | { kind: "stop"; eventId: string | null; period: "day" | "month" }
+  | { kind: "switch"; binding: TaskBinding };
+
+/**
+ * The gate the switchable runner asks before every call. `canBuild` says whether a switch chain can be served on this relay: a chain
+ * that cannot is not switched to, and the gate records the limit as not enforced. A gate never throws into a call (the runner treats
+ * a throw as `allow`), and never answers `stop` without having read the usage it stopped on.
+ */
+export interface RunLimits {
+  decide(task: string, who: BindingWho, now: Date, canBuild?: (binding: TaskBinding) => boolean): Promise<LimitDecision>;
+}
+
+/** What the runner needs of the strategy beyond the gate: the chain per task that applies to a call. Injected, see `SwitchableOptions`. */
+export type ProfileChains = (strategy: Strategy, who: BindingWho) => Partial<Record<SwitchableTask, TaskBinding>>;
+
+export interface SwitchableOptions {
+  /** Asked at the top of `run`. Absent: no limit exists, and `run` is what it always was. */
+  limits?: RunLimits;
+  /** `resolveFor(...).chains`, passed in so this module never imports the store at runtime. Absent: `applyStrategy` is accepted and changes nothing. */
+  profileChains?: ProfileChains;
 }
 
 export interface SwitchableRunner extends StructuredModelRunner {
@@ -154,6 +185,11 @@ export interface SwitchableRunner extends StructuredModelRunner {
    * nothing: every call resolves exactly as before scoped chains existed.
    */
   applyScoped(scoped: ScopedBindings): void;
+  /**
+   * Replace the strategy profiles in force: a call with no chain of its own (account, trip) and a profile that names one for its
+   * task is served by the profile's. Never called, or called with nothing: every call resolves exactly as before profiles existed.
+   */
+  applyStrategy(strategy: Strategy | undefined): void;
   /**
    * Replace the environment's runner and forget every runner built from a binding, so the next call is built again. For the one
    * thing that changes what a binding BUILDS into without changing the binding: the credentials it is built under (a provider
@@ -183,7 +219,7 @@ export function describeFor(
 ): { provider: string; model: string } | null | undefined {
   if (who && (who.tripId || who.userId) && isSwitchableRunner(runner)) {
     const { binding, source } = runner.effective(task, who);
-    if (binding && (source === "account" || source === "trip")) return { provider: binding.runner, model: binding.model };
+    if (binding && (source === "account" || source === "trip" || source === "profile")) return { provider: binding.runner, model: binding.model };
   }
   return runner.describe ? runner.describe(task) : undefined;
 }
@@ -206,10 +242,13 @@ export function switchableRunner(
    * budget for a CLI entry behind it). Undefined, or returning undefined: every entry gets the request as it came.
    */
   legTimeoutMs?: (task: string, entry: ChainEntry) => number | undefined,
+  options: SwitchableOptions = {},
 ): SwitchableRunner {
   let base = initialBase;
   let overrides: ReadonlyMap<string, TaskBinding> = new Map();
   let scopedChains: ScopedBindings = NO_SCOPED_BINDINGS;
+  let strategy: Strategy | undefined;
+  const { limits, profileChains } = options;
   const built = new Map<string, StructuredModelRunner | undefined>();
   /**
    * A binding with fallbacks is `quotaChainRunner` over its entries. EVERY entry must build: a chain with an entry that cannot
@@ -239,7 +278,8 @@ export function switchableRunner(
     return binding ? runnerFor(task, binding) : undefined;
   };
   /**
-   * The chain a call is served by, scope by scope: the person's, then the trip's, then the global override. A scope whose chain
+   * The chain a call is served by, scope by scope: the person's, then the trip's, then the strategy profile's, then the global
+   * override. A scope whose chain
    * exists but does not build is skipped (no key, an unknown runner): the next one down serves. Null: the environment's runner.
    * The ids come from the call's `attribution`, which only a server-resolved session or route may set.
    */
@@ -247,6 +287,9 @@ export function switchableRunner(
     const candidates: Array<[BindingSource, TaskBinding | undefined]> = [
       ["account", who?.userId ? scopedChains.user.get(who.userId)?.get(task) : undefined],
       ["trip", who?.tripId ? scopedChains.trip.get(who.tripId)?.get(task) : undefined],
+      // The profile's chain, for the person the call is attributed to, or for a call with no person the trip owner's. Only a call that
+      // names a trip or a person has one, so a call with no attribution is served exactly as before profiles existed.
+      ["profile", strategy && profileChains && (who?.userId || who?.tripId) ? profileChains(strategy, who)[task as SwitchableTask] : undefined],
       ["override", overrides.get(task)],
     ];
     for (const [source, binding] of candidates) {
@@ -255,6 +298,18 @@ export function switchableRunner(
       if (chosen) return { binding, runner: chosen, source };
     }
     return null;
+  };
+
+  const canServeBinding = (task: string, binding: TaskBinding): boolean => !FORBIDDEN_MODELS.has(binding.model) && runnerFor(task, binding) !== undefined;
+  /**
+   * A call served by a scoped, profile or limit chain: `describe` stays the global one (the runtime report is per functionality), and
+   * the usage ledger names the model of a call from `describe` unless the result says who served it. So such a call says it, or the
+   * ledger would record the global model for a call another chain served. A chain that fell back already says so.
+   */
+  const stamped = async <T>(serving: StructuredModelRunner, req: StructuredModelRequest<T>): Promise<RunnerResult<T>> => {
+    const result = await serving.run(req);
+    const pin = serving.describe?.(req.task);
+    return pin && !result.servedBy && !result.usedFallback ? { ...result, servedBy: { provider: pin.provider, model: pin.model } } : result;
   };
 
   return {
@@ -266,6 +321,9 @@ export function switchableRunner(
         trip: new Map([...next.trip].map(([id, tasks]) => [id, new Map(tasks)])),
         user: new Map([...next.user].map(([id, tasks]) => [id, new Map(tasks)])),
       };
+    },
+    applyStrategy(next) {
+      strategy = next;
     },
     rebase(next) {
       base = next;
@@ -302,15 +360,25 @@ export function switchableRunner(
       return base.describeFallback ? base.describeFallback(task) : null;
     },
     async run<T>(req: StructuredModelRequest<T>): Promise<RunnerResult<T>> {
+      // THE LIMIT GATE, before anything is resolved or built: a stopped call reaches no runner and no quota chain, so nothing below
+      // can advance a chain, count a fault or write a ledger row for it. A gate that throws never stops a call.
+      if (limits) {
+        let decision: LimitDecision = { kind: "allow" };
+        try {
+          decision = await limits.decide(req.task, req.attribution ?? {}, new Date(), (binding) => canServeBinding(req.task, binding));
+        } catch { /* a failing gate serves the call as usual */ }
+        if (decision.kind === "stop") {
+          return { ok: false, reason: "LIMIT_REACHED", attempts: 0, ms: 0, ...(decision.eventId ? { limit: { eventId: decision.eventId } } : {}) };
+        }
+        if (decision.kind === "switch") {
+          const serving = runnerFor(req.task, decision.binding);
+          if (serving) return stamped(serving, req);
+        }
+      }
       const chosen = resolve(req.task, req.attribution);
       if (!chosen) return base.run(req);
       if (chosen.source === "override") return chosen.runner.run(req);
-      // A scoped chain: `describe` stays the global one (the runtime report is per functionality), and the usage ledger names the
-      // model of a call from `describe` unless the result says who served it. So a scoped call says it, or the ledger would
-      // record the global model for a call the person's or the trip's chain served. A chain that fell back already says so.
-      const result = await chosen.runner.run(req);
-      const pin = chosen.runner.describe?.(req.task);
-      return pin && !result.servedBy && !result.usedFallback ? { ...result, servedBy: { provider: pin.provider, model: pin.model } } : result;
+      return stamped(chosen.runner, req);
     },
   };
 }

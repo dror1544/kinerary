@@ -356,8 +356,7 @@ describe("owner dashboard F4: strategy profiles and limits over the owner API", 
     ["a switch chain that is empty", body({ limits: [wire({ atLimit: "switch", switchChain: [] })] }), "empty"],
     ["a key-shaped model in a switch chain", body({ limits: [wire({ atLimit: "switch", switchChain: [{ runner: "openrouter", model: keylike() }] })] }), "bad_model"],
     ["a switch chain for the vision service with a runner that cannot read a file", body({ limits: [wire({ service: "relay.vision", atLimit: "switch", switchChain: [LUNA] })] }), "unknown_runner"],
-    ["a three-entry switch chain on the judge", body({ limits: [wire({ service: "relay.judge", subject: "trip", atLimit: "switch", switchChain: [SONNET, LUNA, HAIKU] })] }), "too_long"],
-    ["a switch chain on `all` that the judge cannot take (three entries)", body({ limits: [wire({ atLimit: "switch", switchChain: [{ runner: "claude", model: "a1" }, { runner: "claude", model: "a2" }, { runner: "claude", model: "a3" }] })] }), "too_long"],
+    ["a switch on the group judge (it is never switched, F4-8)", body({ limits: [wire({ service: "relay.judge", subject: "trip", atLimit: "switch", switchChain: [SONNET] })] }), "judge_cannot_switch"],
     ["a switch chain on `all` that read_image cannot take (a runner that cannot read a file)", body({ limits: [wire({ atLimit: "switch", switchChain: [LUNA] })] }), "unknown_runner"],
     ["a stop amount not above the amount", body({ limits: [wire({ atLimit: "switch", switchChain: [HAIKU], stopAmount: 1000 })] }), "bad_stop_amount"],
     ["a stop amount as a string", body({ limits: [wire({ atLimit: "switch", switchChain: [HAIKU], stopAmount: "2000" })] }), "bad_stop_amount"],
@@ -414,15 +413,18 @@ describe("owner dashboard F4: strategy profiles and limits over the owner API", 
     assert.ok(!/sk-/.test(rows));
   });
 
-  test("a switch chain on `all` is checked for every functionality: it is accepted only when the judge, the file readers and the rest all take it", async () => {
+  test("a switch chain on `all` is checked for every functionality it can serve (not the judge, which is never switched)", async () => {
     const app = appOnce();
     const s = await freshOwner(app, "dror");
     const ok = await send(app, "POST", URL_PROFILES, asSession(s), body({ limits: [wire({ atLimit: "switch", switchChain: [SONNET, HAIKU] })] }));
     assert.equal(ok.statusCode, 201, ok.body);
+    // Three entries: over the judge's two, and accepted, because a limit on `all` reaches the judge only as a stop.
+    const three = await send(app, "POST", URL_PROFILES, asSession(s), body({ limits: [wire({ atLimit: "switch", switchChain: [{ runner: "claude", model: "a1" }, { runner: "claude", model: "a2" }, { runner: "claude", model: "a3" }] })] }));
+    assert.equal(three.statusCode, 201, three.body);
     const claude = { runner: "claude", model: "claude-haiku-5-5" };
     const perService = await send(app, "POST", URL_PROFILES, asSession(s), body({
       limits: [
-        wire({ service: "relay.extract", atLimit: "switch", switchChain: [LUNA, claude] }), wire({ service: "relay.judge", subject: "trip", atLimit: "switch", switchChain: [SONNET, HAIKU] }),
+        wire({ service: "relay.extract", atLimit: "switch", switchChain: [LUNA, claude] }),
         wire({ service: "relay.vision", atLimit: "switch", switchChain: [claude] }),
       ],
     }));

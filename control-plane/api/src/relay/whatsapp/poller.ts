@@ -68,7 +68,7 @@ import { structuredLog } from "../../redaction.js";
 import type { InboundFacts } from "../../analytics/relay-facts.js";
 import { isAddressedToAssistant } from "../addressing.js";
 import { DEFAULT_STRINGS, OutageNoticeLimiter } from "../dispatch.js";
-import { companionGate, type GateDecision, type GateDeps, type GateOutcome, type InboundTurn, type MediaStore, type MomentsPort } from "../companion-gate.js";
+import { companionGate, type CompanionLimits, type GateDecision, type GateDeps, type GateOutcome, type InboundTurn, type MediaStore, type MomentsPort } from "../companion-gate.js";
 import { GroupContext } from "../group-context.js";
 import type { GroupExchanges } from "../group-exchange.js";
 import type { GroupJudge, JudgeOutcome } from "../group-judge.js";
@@ -143,6 +143,8 @@ export interface WhatsAppLoopDeps {
   pendingAttachments?: PendingAttachments;
   groupContext?: GroupContext;
   groupJudge?: GroupJudge;
+  /** A trip's usage limit on the companion (companion-gate.ts `CompanionLimits`). Absent: never asked. */
+  companionLimits?: CompanionLimits;
   /** Trip photos for the album (trip-moments.ts), the same object the Telegram loop uses. Absent: nothing is saved. */
   moments?: MomentsPort;
   /** The media plane the gateway fetches re-hosted attachments from. Absent: text only. */
@@ -729,6 +731,7 @@ class WhatsAppEventHandler {
       ...(this.deps.connector.groupExchanges ? { groupExchanges: this.deps.connector.groupExchanges } : {}),
       ...(this.deps.moments ? { moments: this.deps.moments } : {}),
       ...(groupJudge ? { groupJudge } : {}),
+      ...(this.deps.companionLimits ? { companionLimits: this.deps.companionLimits } : {}),
       ...(pass.defer ? { deferJudge: true } : {}),
       ...(pass.judgedOutcome !== undefined ? { judgedOutcome: pass.judgedOutcome } : {}),
       ...(this.deps.assistantEvents ? { assistantEvents: true } : {}),

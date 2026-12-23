@@ -62,7 +62,7 @@ import {
 import { redeemTelegramLinkToken, telegramLinkTokenFromStartPayload } from "../telegram-link-token.js";
 import { bindSecondaryOrganizerChat, redeemSecondaryOrganizerToken, secondaryOrganizerTokenFromStartPayload } from "../secondary-organizers.js";
 import { isAddressedToAssistant } from "./addressing.js";
-import { companionGate, type GateDecision, type GateDeps, type InboundTurn, type MomentsPort } from "./companion-gate.js";
+import { companionGate, type CompanionLimits, type GateDecision, type GateDeps, type InboundTurn, type MomentsPort } from "./companion-gate.js";
 import type { GroupJudge, JudgeOutcome } from "./group-judge.js";
 import type { InboundFacts, LevelChangeFacts } from "../analytics/relay-facts.js";
 import { coerceLanguage, uiString, type Language } from "../intake-copy.js";
@@ -529,6 +529,8 @@ export interface DispatchOptions {
    * stays testable without a network.
    */
   groupJudge?: GroupJudge;
+  /** A trip's usage limit on the companion (companion-gate.ts `CompanionLimits`). Absent: never asked. */
+  companionLimits?: CompanionLimits;
   /**
    * Do not wait for the judge. When a group message reaches the judge step, return
    * `{ kind: "judge_pending", ask }` instead of awaiting the model; the caller runs
@@ -1772,6 +1774,7 @@ function telegramGateDeps(
     ...(options.groupExchanges ? { groupExchanges: options.groupExchanges } : {}),
     ...(options.moments ? { moments: options.moments } : {}),
     ...(options.groupJudge ? { groupJudge: options.groupJudge } : {}),
+    ...(options.companionLimits ? { companionLimits: options.companionLimits } : {}),
     ...(options.deferJudge ? { deferJudge: true } : {}),
     ...(options.judgedOutcome !== undefined ? { judgedOutcome: options.judgedOutcome } : {}),
     ...(options.assistantEvents ? { assistantEvents: true } : {}),

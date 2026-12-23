@@ -754,6 +754,10 @@ export const UI_STRINGS: Record<Language, Record<string, string>> = {
     // wrote is kept (ui_state.reader_kept). docs/specs/sprint-10/x-interview-reader-faults.md.
     readerDown: "I can't read typed answers right now. It's a problem on our side, not your answer. Tap an option if there is one, or try again in a few minutes.",
     readerStillDown: "I still can't read typed answers. I kept what you wrote and will pick it up when this is fixed. No need to type it again.",
+    // A usage limit the owner set was reached (docs/specs/sprint-10/x-owner-f4-strategy-profiles.md, F4-9): fixed text, said once per
+    // limit and period as the reply to the message that was stopped. No amount, no model name, nothing the owner wrote.
+    limitReachedDay: "You've reached today's usage limit. You can continue tomorrow.",
+    limitReachedMonth: "You've reached this month's usage limit. You can continue at the start of next month.",
     // SAID AT THE SUMMARY when a typed message put nothing on record - and not
     // "I didn't follow". Live, 2026-10-15: an organizer asked to add the hotel
     // they were sleeping at, was told they were not followed, and confirmed
@@ -1103,6 +1107,9 @@ export const UI_STRINGS: Record<Language, Record<string, string>> = {
     didNotFollow: "סליחה — לא הבנתי בדיוק. הנה מה שאני מחכה לו:",
     readerDown: "כרגע אין לי אפשרות לקרוא תשובות מוקלדות. התקלה אצלנו, לא בתשובה. אפשר ללחוץ על אחת האפשרויות אם יש, או לנסות שוב בעוד כמה דקות.",
     readerStillDown: "עדיין אין לי אפשרות לקרוא תשובות מוקלדות. שמרתי את מה שנכתב ואמשיך מזה כשהתקלה תתוקן. אין צורך לכתוב שוב.",
+    // Singular and gender-neutral, no slash forms (the owner's rule for Hebrew copy).
+    limitReachedDay: "הגעת למגבלת השימוש להיום. אפשר להמשיך מחר.",
+    limitReachedMonth: "הגעת למגבלת השימוש לחודש הזה. אפשר להמשיך בתחילת החודש הבא.",
     recapNothingCaptured: "אפשר להוסיף או לשנות כאן — כתבו לי במשפט אחד מה ואיפה, למשל: \"נישן במלון X בקיוטו\" או \"רות בת 71\". אם הכול נכון, לחצו אישור.",
     couldNotPlace: "הבנתי שרציתם להוסיף משהו, אבל לא הצלחתי להבין לאן זה שייך. כתבו לי את זה במשפט אחד עם המקום, למשל: \"נישן במלון X בקיוטו\" — או בחרו למטה.",
     stillWaitingBeforeExpiry:

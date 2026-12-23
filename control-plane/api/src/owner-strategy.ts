@@ -59,11 +59,12 @@ export interface StrategyRouteOptions {
 
 /** The tasks a ledger service serves: a switch chain on a limit has to be valid for each of them. The companion's chain is never switched. */
 const SERVICE_TASKS: Readonly<Record<LimitService, readonly SwitchableTask[]>> = {
-  all: SWITCHABLE_TASKS,
+  // The judge is never switched (F4-8): a switch chain on `all` does not have to suit it.
+  all: SWITCHABLE_TASKS.filter((task) => task !== "group_judge"),
   "relay.interpret": ["interpret"],
   "relay.extract": ["extract_intake", "extract_itinerary"],
   "relay.vision": ["read_image"],
-  "relay.judge": ["group_judge"],
+  "relay.judge": [],
   companion: [],
 };
 

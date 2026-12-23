@@ -116,6 +116,8 @@ export function checkLimits(limits: readonly StrategyLimit[], ownerKind: "profil
     } else if (limit.atLimit === "switch") {
       // A companion's chain changes only through a rollout (F2): the relay cannot switch it.
       if (limit.service === "companion") return "companion_cannot_switch";
+      // The judge shares one clock and one breaker across every trip: a slower chain for one trip would degrade the judge for all (F4-8).
+      if (limit.service === "relay.judge") return "judge_cannot_switch";
       if (!limit.switchChain) return "switch_needs_chain";
       if (1 + (limit.switchChain.fallbacks?.length ?? 0) > MAX_CHAIN) return "bad_chain";
       if (limit.stopAmount !== undefined) {

@@ -40,6 +40,8 @@ import {
 } from "../chat-router.js";
 import { classifyTrigger, inboundFacts, type InboundFacts, type JudgeFacts } from "../analytics/relay-facts.js";
 import { uiString } from "../intake-copy.js";
+import type { LimitDecision } from "../model-task-settings.js";
+import { claimLimitNotice } from "../strategy-profiles.js";
 import { structuredLog } from "../redaction.js";
 import { isAddressedToAssistant } from "./addressing.js";
 import { SESSION_RESET_WIRE_TEXT } from "./start-fresh.js";
@@ -220,6 +222,16 @@ export interface MomentsPort {
   photoBeingSaved?(chatId: string, messageId: string, tripId: string): boolean;
 }
 
+/**
+ * The companion's usage limit (F4-7), or absent: then no check is made and the code path does not run. `decide` answers for the TRIP
+ * only: a companion turn has no person. `notice: false` is a platform that cannot post a relay line in the conversation (the web room:
+ * its sink expires the turn); the turn is then dropped without taking the once-only notice, so another platform can still say it.
+ */
+export interface CompanionLimits {
+  decide(tripId: string): Promise<LimitDecision>;
+  notice?: boolean;
+}
+
 export interface GateDeps<Extra = never> {
   db: pg.Pool;
   log: (line: string) => void;
@@ -254,6 +266,8 @@ export interface GateDeps<Extra = never> {
   /** Photos from the trip's group, saved to the album and drafted into moments. Absent: nothing of it happens. */
   moments?: MomentsPort;
   groupJudge?: GroupJudge;
+  /** A trip's usage limit on the companion. Absent (strategy profiles off): the gate never asks. */
+  companionLimits?: CompanionLimits;
   /** Do not wait for the judge; see `judge_pending`. */
   deferJudge?: boolean;
   /** The judge's verdict on THIS turn, from a `judge_pending` round trip; null is "no usable answer". */
@@ -528,22 +542,6 @@ async function eventTurn<Extra>(
     };
   }
 
-  // This sender is now one of the members the assistant is talking with in this group:
-  // they join the conversation (nobody is displaced) and its shared deadline is extended. Written
-  // when the message is FORWARDED, not when the assistant answers, so a
-  // follow-up sent while it is still working counts. Whatever route
-  // addressed the message - name, mention, reply, the "?" window or this
-  // window itself. A failed write is logged and never costs the message.
-  if (inGroup && senderId) {
-    try {
-      await openCompanionConversation(db, chatId, senderId);
-    } catch (error) {
-      log(structuredLog("warn", "trip_bot.conversation_window_write_failed", {
-        safe_error_code: error instanceof Error ? error.name : "UNKNOWN",
-      }));
-    }
-  }
-
   // WHOSE VOICE THIS IS, when the trip knows. `user_name` arrives from the
   // platform, where every sender writes their own - so the assistant was
   // being told "Dror" by the one party with an interest in the answer, and
@@ -583,6 +581,32 @@ async function eventTurn<Extra>(
     });
     if (early) return early;
   }
+
+  // THE TRIP'S USAGE LIMIT (F4-7), asked once it is certain the turn goes to the companion: after the relay's own answers (a save request,
+  // the organizer's document route) and BEFORE anything that assumes the companion will answer - the conversation window, the exchange
+  // memory, the overheard block and the held files are all left as they were, so a stopped turn costs the group nothing it keeps.
+  // Absent (strategy profiles off): this is not asked and the turn goes on exactly as it did.
+  if (deps.companionLimits) {
+    const stopped = await companionLimitStop<Extra>(turn, outcome.route.tripId, deps);
+    if (stopped) return stopped;
+  }
+
+  // This sender is now one of the members the assistant is talking with in this group:
+  // they join the conversation (nobody is displaced) and its shared deadline is extended. Written
+  // when the message is FORWARDED, not when the assistant answers, so a
+  // follow-up sent while it is still working counts. Whatever route
+  // addressed the message - name, mention, reply, the "?" window or this
+  // window itself. A failed write is logged and never costs the message.
+  if (inGroup && senderId) {
+    try {
+      await openCompanionConversation(db, chatId, senderId);
+    } catch (error) {
+      log(structuredLog("warn", "trip_bot.conversation_window_write_failed", {
+        safe_error_code: error instanceof Error ? error.name : "UNKNOWN",
+      }));
+    }
+  }
+
 
   // A message that got here ONLY because its sender is in conversation with
   // the assistant (no name, @mention, reply-to or "?" window) is marked, so the
@@ -710,6 +734,40 @@ async function eventTurn<Extra>(
       attachmentsJoined: attachments.joined,
       documents: (forwarded.media ?? []).filter((m) => m.kind === "document").length,
     }))),
+  };
+}
+
+/**
+ * A stopped companion turn: null to go on, else what to do instead. The turn is not handed over. The person is told ONCE per limit and
+ * period (`claimLimitNotice`), as the reply to their own message and in the conversation's language; every later stopped turn is a
+ * silent drop. With no event id (the limit event could not be written) or on a platform with no relay line to say it with, the turn is
+ * dropped without taking the notice. A gate that throws never stops a turn. No analytics on either answer: the Telegram sink would
+ * record a reply as "companion unreachable" and a drop as chatter, and this is neither.
+ */
+async function companionLimitStop<Extra>(turn: InboundTurn, tripId: string, deps: GateDeps<Extra>): Promise<GateDecision<Extra> | null> {
+  const limits = deps.companionLimits!;
+  let decision: LimitDecision;
+  try {
+    decision = await limits.decide(tripId);
+  } catch (error) {
+    deps.log(structuredLog("warn", "trip_bot.companion_limit_check_failed", { safe_error_code: error instanceof Error ? error.name : "UNKNOWN" }));
+    return null;
+  }
+  if (decision.kind !== "stop") return null;
+  deps.log(structuredLog("info", "trip_bot.companion_limit_stopped", { period: decision.period }));
+  const silent: GateDecision<Extra> = { kind: "drop", reason: "LIMIT_REACHED" };
+  if (limits.notice === false || decision.eventId === null) return silent;
+  try {
+    if (!(await claimLimitNotice(deps.db, decision.eventId))) return silent;
+  } catch {
+    return silent;
+  }
+  const intro = await companionIntroFacts(deps.db, tripId).catch(() => null);
+  const language = intro?.language === "he" ? "he" : "en";
+  return {
+    kind: "reply",
+    reply: { chatId: turn.chatId, text: uiString(decision.period === "month" ? "limitReachedMonth" : "limitReachedDay", language) },
+    relayNotice: true,
   };
 }
 

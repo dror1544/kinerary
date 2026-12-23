@@ -411,7 +411,7 @@ export function createGroupJudge(options: GroupJudgeOptions): GroupJudge {
       // A trip's own chain (owner dashboard F3) serves this call when the trip has one: then the model named, each clock and the
       // fallback are that chain's, not the global one's. A CLI entry held to a global HTTP entry's 3 s would time out every time.
       const scoped = input.tripId && isSwitchableRunner(options.runner) ? options.runner.effective(JUDGE_TASK, { tripId: input.tripId }) : null;
-      const own = scoped?.source === "trip" ? scoped.binding : null;
+      const own = scoped?.source === "trip" || scoped?.source === "profile" ? scoped.binding : null;
       const model = own ? own.model : modelNow() ?? "unknown";
       const timeoutMs = timeoutFor(own ? own.runner : options.runner.describe?.(JUDGE_TASK)?.provider);
       // The quota fallback wired behind the primary right now, if any. Its own
@@ -487,6 +487,14 @@ export function createGroupJudge(options: GroupJudgeOptions): GroupJudge {
           log(structuredLog("info", "relay.group_judge_fallback_ended", { task: JUDGE_TASK, primary_model: model }));
         }
         if (!result.ok) {
+          // A USAGE LIMIT stopped the call (F4-8): nothing was asked of a provider, so this is neither a failure nor a success of one.
+          // The breaker is process-wide: counting it would let five stopped calls of ONE trip silence the judge for every trip. A
+          // claimed probe that never went out is released, as on the limiter's path. Silent: the message is not addressed, as on any
+          // judge failure. `rate_limited` is the closest word the closed analytics list has ("a limit of ours, not a provider's").
+          if (result.reason === "LIMIT_REACHED") {
+            if (gate === "probe") breaker.probing = false;
+            return { kind: "fallback", reason: "rate_limited", ms: elapsed(), model: answeredBy };
+          }
           const reason = reasonOf(result.reason);
           breakerRecord(reason !== "unparseable");
           return { kind: "fallback", reason, ms: elapsed(), model: answeredBy, ...marker };

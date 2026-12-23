@@ -1,6 +1,6 @@
 # Owner dashboard F4: strategy profiles and limits
 
-Status: in build. Slice F4 of `x-owner-dashboard-full.md`. Builds on F1 (`x-owner-f1-ledger-coverage.md`, the ledger the
+Status: built, in review. Slice F4 of `x-owner-dashboard-full.md`. Builds on F1 (`x-owner-f1-ledger-coverage.md`, the ledger the
 limits read) and F3 (`x-owner-f3-scoped-bindings.md`, the chain per trip and per account).
 
 ## 1. What it is
@@ -27,7 +27,7 @@ Built on the recommended default; each can still change.
 | F4-5 | When usage cannot be read | The call is served and the limit is reported as not enforced, with the reason. Never a stop, never counted as zero. | A broken ledger must not silence every trip, and must not hide that the limit is not working. |
 | F4-6 | "Switch to a cheaper chain" needs a ceiling | A switch limit may carry a second, higher amount at which calls stop. Without one the page says the cheaper chain has no ceiling. | The cheaper chain still spends. |
 | F4-7 | Companion turns | A per-trip limit on `companion` or `all` can stop companion replies at the relay's gate. Switching chain is not offered for the companion. Per-person limits do not reach it. | Companion usage has no person and arrives every five minutes, so a trip can pass its limit by up to five minutes of use. A companion's chain changes only through a rollout (F2). |
-| F4-8 | The group judge at a limit | Silent. The message is treated as not addressed, as on any judge failure. A message that addresses the assistant directly is not judged and is unaffected. | Telling a group "limit reached" on a message that was not for the assistant is the assistant speaking uninvited. |
+| F4-8 | The group judge at a limit | Silent, and stop only. The message is treated as not addressed, as on any judge failure. A message that addresses the assistant directly is not judged and is unaffected. The judge is never switched to another chain: a switch limit on everything reaches it at its stop amount alone. | Telling a group "limit reached" on a message that was not for the assistant is the assistant speaking uninvited. |
 | F4-9 | The message a person gets | Fixed text in Hebrew and English. No amount, no model name, no owner-written text. Sent only as the reply to the message that was stopped. | Travellers read it, children included. Nothing system-started goes to WhatsApp. |
 
 ## 3. Behaviour
@@ -96,14 +96,15 @@ Built on the recommended default; each can still change.
 ### Runner (`model-limits.ts`, `model-task-settings.ts`, `model-runner.ts`)
 
 - `RunnerFailure` gains `LIMIT_REACHED`. A result with it carries `limit: { eventId }`. The ledger wrapper skips it, as it skips `NOT_CONFIGURED`.
-- `switchableRunner` gains `applyStrategy(strategy)` and an optional `limits` gate asked at the top of `run`: `decide(task, who) → allow | stop | switch(binding)`. `effective` and `describeFor` gain the source `profile`.
-- `limitGate(db, clock)`: holds the strategy and a 30-second cache of totals per person and trip; a read that fails or times out (2 seconds) answers `allow` and records the reason.
-- The refresh loads the strategy with the chains only when `STRATEGY_PROFILES_ENABLED=1`.
+- `switchableRunner` gains `applyStrategy(strategy)` and an optional `limits` gate (fourth argument, with `profileChains`, so this module never imports the store) asked at the top of `run`: `decide(task, who, now, canBuild) → allow | stop{eventId, period} | switch(binding)`. `effective` and `describeFor` gain the source `profile`. The order is account chain, trip chain, profile chain, global override, environment.
+- `limitGate(db, options)` (`model-limits.ts`): holds the strategy and a 30-second cache of totals per person and trip (bounded at 500, a failed read remembered for 10 seconds, one read shared by concurrent calls); a read that fails or takes over 2 seconds answers `allow` and records the reason word (`usage_read_failed`, `usage_read_timeout`) for the relay's enforcement state. With the usage ledger off in the process it reads nothing and allows. `decideService("companion", { tripId })` answers for the companion (trip only, stop only). A limit is reached at `used >= amount`. Of several stops the month beats the day (the message must not say "tomorrow" when the month is spent), then the person beats the trip and a named service beats `all`.
+- The refresh (`strategyTick`, on the existing 30-second tick) loads the strategy with the chains only when `STRATEGY_PROFILES_ENABLED=1` (relay only; anything but `1` is off), probes a codex entry of any chain before it can serve, and in every case writes the relay's enforcement state (`enabled`, `ledger_on`, the last reason).
 
 ### Relay
 
 - Interview: a `LIMIT_REACHED` result is handled before the reader-fault path: `claimLimitNotice`, then the limit message once, else nothing. Copy keys `limitReachedDay`, `limitReachedMonth` in `intake-copy.ts`, English and Hebrew (singular, no gendered forms).
-- Companion gate: before a turn is handed to the companion, the gate asks `decide` for service `companion` with the trip. A stop answers with the limit message as a relay notice, once per period, then nothing.
+- Companion gate: before a turn is handed to the companion (after the relay's own answers, before the conversation window, the exchange memory, the overheard block and the held files), the gate asks `decideService("companion", { tripId })`. A stop answers with the limit message as a relay notice, once per period, then nothing. The trip site's chat room has no relay line to say it with: there a stopped turn is dropped without taking the notice.
+- Group judge: a stopped judgement is the `rate_limited` fallback outcome (not addressed), does not count towards the judge's circuit breaker, and writes nothing.
 
 ### Owner API (all under `/v1/owner`, same caller matrix as the model-binding routes)
 
@@ -118,9 +119,9 @@ Built on the recommended default; each can still change.
 | `GET /strategy/trips/:id` | read | `owner.read.models` |
 | `GET /strategy/events` | read | `owner.read.usage` |
 
-- Chains pass `validateChain` (so a key-shaped model is refused). Amounts are positive and bounded; a stop amount is above the amount; `switch` on `companion` or `relay.judge` with more than the judge's two entries is refused.
+- Chains pass `validateChain` (so a key-shaped model is refused). Amounts are positive and bounded; a stop amount is above the amount; `switch` on `companion` or on `relay.judge` is refused (the judge shares one clock and one breaker across every trip, so a slower chain for one trip would degrade it for all).
 - Saves share one budget of 6 a minute; a refused save spends none of it.
-- Built as (`owner-strategy.ts`): a body is strictly parsed (an unknown key is a 400 `unknown_key`; a profile body carries all five keys; amounts are JSON numbers, not strings) and rebuilt from parsed fields before it is stored. A chain is an array of `{ runner, model }`, a profile's chains keyed by functionality. A switch chain is validated against every functionality its service serves (`relay.extract`: two; `all`: all five, so the judge's two entries and the image reader's runners both hold). Every refusal comes before the budget is spent. A no-op spends none of the six and writes no audit row: assigning what is assigned, deleting a profile that is not there (204), saving the limits an account already has. `PUT .../profile` answers `{ changed }`, `PUT .../limits` answers `{ changed, limits }`, a profile save answers `{ profile }`.
+- Built as (`owner-strategy.ts`): a body is strictly parsed (an unknown key is a 400 `unknown_key`; a profile body carries all five keys; amounts are JSON numbers, not strings) and rebuilt from parsed fields before it is stored. A chain is an array of `{ runner, model }`, a profile's chains keyed by functionality. A switch chain is validated against every functionality its service serves (`relay.extract`: two; `all`: every one but the judge, which is never switched, so the image reader's runners hold). Every refusal comes before the budget is spent. A no-op spends none of the six and writes no audit row: assigning what is assigned, deleting a profile that is not there (204), saving the limits an account already has. `PUT .../profile` answers `{ changed }`, `PUT .../limits` answers `{ changed, limits }`, a profile save answers `{ profile }`.
 - `GET /strategy/accounts/:id` returns the profile and its source (assigned, default, none), every chain and limit with its source (account, profile), this period's usage against each limit, and the limit events. No response carries a credential, a chat id or message text.
 - Every read states `enforcement`: on, off, or not enforced with the reason, from `limit_enforcement_state` (stale after 2 minutes reads as off).
 

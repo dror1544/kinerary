@@ -181,7 +181,7 @@ export const TIME_NOTE = "A day and a month are counted in UTC.";
 /** The services a limit that counts each person can be set on: the judge and the companion never know the person. */
 export const PERSON_SERVICES: readonly LimitService[] = ["all", "relay.interpret", "relay.extract", "relay.vision"];
 /** The services a limit can switch the chain of: the companion's chain changes only through a rollout. */
-export const SWITCH_SERVICES: readonly LimitService[] = ["all", "relay.interpret", "relay.extract", "relay.vision", "relay.judge"];
+export const SWITCH_SERVICES: readonly LimitService[] = ["all", "relay.interpret", "relay.extract", "relay.vision"];
 
 const grouped = (value: number) => value.toLocaleString("en-US");
 /** Tokens with thousands separators; dollars with up to four decimals (and at least two). */
@@ -241,6 +241,7 @@ export function describeLimitReason(reason: string): string {
     case "bad_stop_limit": return "Only a limit that switches to another chain has a chain or a stop amount.";
     case "bad_off_limit": return "A limit that is switched off has no other settings.";
     case "switch_needs_chain": return "Choose the cheaper chain this limit switches to.";
+    case "judge_cannot_switch": return "The group judge cannot switch chain. Choose Stop.";
     case "companion_cannot_switch": return "The companion cannot switch chain. Its chain changes only when it is rolled out. Choose Stop.";
     case "service_has_no_person": return "The group judge and the companion do not know who wrote a message, so they cannot be limited per person. Count each trip instead.";
     case "duplicate_limit": return "Two limits count the same thing. Keep one.";

@@ -106,6 +106,7 @@ export function draftProblem(draft: DraftLimit): string | null {
   if (draft.subject === "user" && !PERSON_SERVICES.includes(draft.service)) return "The group judge and the companion cannot be limited per person. Count each trip instead.";
   if (draft.atLimit === "switch") {
     if (draft.service === "companion") return "The companion cannot switch chain. Choose Stop.";
+    if (draft.service === "relay.judge") return "The group judge cannot switch chain. Choose Stop.";
     if (draft.chain.length === 0 || draft.chain.some((entry) => entry.model.trim() === "")) return "Choose the cheaper chain.";
     const stopAt = draft.stopAmount.trim() === "" ? null : number(draft.stopAmount);
     if (draft.stopAmount.trim() !== "" && (stopAt === null || stopAt <= amount)) return "The stop amount must be higher than the amount.";

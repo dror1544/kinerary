@@ -129,6 +129,7 @@ describe("strategy profiles store", { skip: skip ? "no CONTROL_PLANE_TEST_DATABA
     assert.equal(checkLimits([stop({ service: "companion" })], "profile"), "service_has_no_person");
     assert.equal(checkLimits([stop({ service: "relay.judge" })], "profile"), "service_has_no_person");
     assert.equal(checkLimits([stop({ service: "companion", subject: "trip", atLimit: "switch", switchChain: { runner: "claude", model: "m" } })], "profile"), "companion_cannot_switch");
+    assert.equal(checkLimits([stop({ service: "relay.judge", subject: "trip", atLimit: "switch", switchChain: { runner: "claude", model: "m" } })], "profile"), "judge_cannot_switch");
     assert.equal(checkLimits([stop({ atLimit: "switch" })], "profile"), "switch_needs_chain");
     assert.equal(checkLimits([stop({ atLimit: "switch", switchChain: { runner: "claude", model: "m" }, stopAmount: 1000 })], "profile"), "bad_stop_amount");
     assert.equal(checkLimits([stop({ stopAmount: 2000 })], "profile"), "bad_stop_limit");
