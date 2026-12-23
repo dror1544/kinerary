@@ -1,6 +1,6 @@
 # Owner dashboard F3: a model chain per trip and per account
 
-Status: in build. Slice F3 of `x-owner-dashboard-full.md`. Builds on F0 (`x-owner-model-settings.md`, the chain per
+Status: built, in review. Slice F3 of `x-owner-dashboard-full.md`. Builds on F0 (`x-owner-model-settings.md`, the chain per
 relay functionality) and F1 (`x-owner-f1-ledger-coverage.md`).
 
 ## 1. What it is
@@ -30,11 +30,13 @@ Built on the recommended default; each can still change.
 2. A chain is chosen when the call starts. A change takes effect between calls, within 30 seconds (the relay's poll).
 3. Removing a scoped chain returns that functionality, for that trip or account, to the next scope down.
 4. A scoped chain passes the same validation as a global one (`validateChain`: allowed runners, forbidden models, the
-   group judge's two-entry limit).
+   group judge's two-entry limit). A model that looks like a key is refused, for a global chain too: the history is
+   append-only and a read key is shown the chain.
 5. Only the functionalities that are editable globally are editable per scope (`interpret`, `extract_intake`,
    `extract_itinerary`, `read_image`, `group_judge`).
 6. At most 200 scoped chains in total. The 201st is refused.
 7. Deleting a trip or an account deletes its scoped chains; the history keeps them.
+   A retired trip's or a deleted account's chains are no longer served by the relay; they stay on the pages until removed.
 8. Companions are not covered: a companion's chain is `companion_model_desired` (F2), global only.
 
 ## 4. What each scope reaches

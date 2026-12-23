@@ -253,6 +253,14 @@ export function registerModelBindingRoutes(ctx: OwnerModelsContext, options: Bin
     if (kind === "account" && task === "group_judge") return reply.code(400).send({ error: "INVALID_REQUEST", reason: "not_editable" });
     const found = await lookup(kind, id, false);
     if (!found) return reply.code(404).send({ error: NOT_FOUND[kind] });
+    // The limit, asked before the minute's budget: the store decides it again under its lock, and this look keeps a save that can
+    // only be refused from spending one of the six.
+    const room = (await db.query<{ own: boolean; total: number }>(
+      `SELECT EXISTS (SELECT 1 FROM control_plane.model_bindings WHERE scope = $1 AND scope_id = $2 AND task = $3) AS own,
+              (SELECT count(*)::int FROM control_plane.model_bindings) AS total`,
+      [STORED[kind], found.id, checked.task],
+    )).rows[0];
+    if (room && !room.own && room.total >= MAX_SCOPED_BINDINGS) return reply.code(409).send({ error: "too_many_bindings" });
     // After every refusal above, so a refused request spends none of the minute's six.
     if (!options.admit()) return reply.code(429).send({ error: "TOO_SOON" });
     try {
@@ -280,10 +288,12 @@ export function registerModelBindingRoutes(ctx: OwnerModelsContext, options: Bin
     // A retired trip or a deleted account can still be cleared: its chains count toward the limit until someone removes them.
     const found = await lookup(kind, id, true);
     if (!found) return reply.code(404).send({ error: NOT_FOUND[kind] });
-    if (!options.admit()) return reply.code(429).send({ error: "TOO_SOON" });
     // The store answers nothing about whether a row was there, so it is read first. A removal that races another is audited by the
     // first look; the history, which the store writes in the same transaction as the row, is the exact record.
     const existed = (await db.query("SELECT 1 FROM control_plane.model_bindings WHERE scope = $1 AND scope_id = $2 AND task = $3", [STORED[kind], found.id, task])).rowCount ?? 0;
+    // Nothing to remove changes nothing, so it spends none of the minute's six.
+    if (existed === 0) return reply.code(204).send();
+    if (!options.admit()) return reply.code(429).send({ error: "TOO_SOON" });
     await setScopedBinding(db, { scope: STORED[kind], scopeId: found.id, task: task as SwitchableTask, binding: null, changedBy: sha256(`owner:${who.owner.id}`) });
     if (existed > 0) await audit("owner.model_binding.cleared", who.owner.id, `${kind}:${found.id}`, { ...via(who), task });
     return reply.code(204).send();

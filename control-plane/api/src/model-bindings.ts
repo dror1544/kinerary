@@ -6,6 +6,7 @@
  */
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
+import { NOT_RETIRED_SQL } from "./trip-retirement.js";
 import { fallbacksFromJson, type RunnerKind, type SwitchableTask, type TaskBinding } from "./model-task-settings.js";
 
 export const BINDING_SCOPES = ["trip", "user"] as const;
@@ -57,12 +58,23 @@ export async function listScopedBindings(db: Pick<pg.Pool, "query">): Promise<Sc
 
 export async function loadScopedBindings(db: Pick<pg.Pool, "query">): Promise<ScopedBindings> {
   const out = { trip: new Map<string, Map<string, TaskBinding>>(), user: new Map<string, Map<string, TaskBinding>>() };
-  for (const row of await listScopedBindings(db)) {
+  // What the relay serves: not the chains of a retired trip or of a deleted account. Those stay in the table (the foreign keys
+  // remove them only with the row itself) and on the owner's pages, where they can be removed.
+  const res = await db.query<DbRow>(
+    `SELECT b.scope, b.scope_id, b.task, b.runner, b.model, b.fallbacks, b.changed_at
+       FROM control_plane.model_bindings b
+       LEFT JOIN control_plane.trips t ON t.id = b.trip_id
+       LEFT JOIN control_plane.users u ON u.id = b.user_id
+      WHERE (b.scope = 'trip' AND ${NOT_RETIRED_SQL}) OR (b.scope = 'user' AND u.status <> 'deleted')
+      ORDER BY b.changed_at DESC, b.scope, b.scope_id, b.task
+      LIMIT ${MAX_SCOPED_BINDINGS}`,
+  );
+  for (const row of res.rows) {
     const byId = out[row.scope];
     if (!byId) continue;
-    let tasks = byId.get(row.scopeId);
-    if (!tasks) byId.set(row.scopeId, (tasks = new Map()));
-    tasks.set(row.task, row.binding);
+    let tasks = byId.get(row.scope_id);
+    if (!tasks) byId.set(row.scope_id, (tasks = new Map()));
+    tasks.set(row.task, bindingOf(row));
   }
   return out;
 }

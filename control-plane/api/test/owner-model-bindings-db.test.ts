@@ -367,10 +367,14 @@ describe("owner dashboard F3: a model chain per trip and per account", { skip: s
     assert.equal((await send(app, "PUT", put("trip", "interpret"), asSession(s), [SONNET])).statusCode, 400, "a bare array is not a body");
     assert.deepEqual(await rowsOf(), []);
     assert.deepEqual(await historyOf(), []);
-    // Parity, pinned: a model that looks like a key is exactly as acceptable as it is to a global save.
-    const keylike = [{ runner: "openrouter", model: "vendor/sk-abcdefghijklmnop" }];
-    assert.equal((await global("interpret", keylike)).statusCode, 200);
-    assert.equal((await send(app, "PUT", put("trip", "interpret"), asSession(s), { chain: keylike })).statusCode, 200, "the scoped save refuses exactly what the global one refuses");
+    // A model that looks like a key is refused by both, by the one shared check. Built at runtime: the literal would read as a real key to a scanner.
+    const keylike = [{ runner: "openrouter", model: `vendor/${["sk", "abcdefghijklmnop"].join("-")}` }];
+    const globalKey = await global("interpret", keylike);
+    assert.deepEqual([globalKey.statusCode, globalKey.json().reason], [400, "bad_model"]);
+    const scopedKey = await send(app, "PUT", put("trip", "interpret"), asSession(s), { chain: keylike });
+    assert.deepEqual([scopedKey.statusCode, scopedKey.json().reason], [400, "bad_model"]);
+    const asFallback = await send(app, "PUT", put("trip", "interpret"), asSession(s), { chain: [{ runner: "claude", model: "claude-sonnet-5-5" }, ...keylike] });
+    assert.deepEqual([asFallback.statusCode, asFallback.json().reason], [400, "bad_model"]);
   });
 
   test("a functionality that cannot be scoped is refused: the group judge for an account, plan review and the companions for both", async () => {
@@ -471,6 +475,12 @@ describe("owner dashboard F3: a model chain per trip and per account", { skip: s
     assert.equal((await rowsOf()).length, 200);
     assert.equal((await rowsOf("user")).length, 0);
     assert.equal((await audits("owner.model_binding.set")).length, 1, "the refused one leaves no audit row");
+    // Refusals spend none of the minute's six: eight more refused saves, and eight removals of nothing, then a real write still goes through.
+    for (let i = 0; i < 8; i += 1) {
+      assert.equal((await send(app, "PUT", put("account", "interpret"), asSession(s), { chain: [SONNET] })).statusCode, 409, `refused save ${i + 1}`);
+      assert.equal((await send(app, "DELETE", put("account", "read_image"), asSession(s))).statusCode, 204, `removal of nothing ${i + 1}`);
+    }
+    assert.equal((await audits("owner.model_binding.cleared")).length, 0);
     assert.equal((await send(app, "PUT", put("trip", "interpret"), asSession(s), { chain: [HAIKU] })).statusCode, 200, "a replacement is not a new chain");
     assert.equal((await send(app, "DELETE", put("trip", "interpret"), asSession(s))).statusCode, 204);
     assert.equal((await send(app, "PUT", put("account", "interpret"), asSession(s), { chain: [SONNET] })).statusCode, 200, "room again after a removal");

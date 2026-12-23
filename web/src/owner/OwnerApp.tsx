@@ -302,7 +302,7 @@ function AccountPage() {
               <thead><tr><th>Trip</th><th>State</th><th>Role</th><th>Last activity</th></tr></thead>
               <tbody>
                 {account.data.trips.map((trip) => (
-                  <tr key={trip.id}><td>{trip.slug}</td><td>{trip.state}{trip.active ? " (active)" : ""}</td><td>{trip.role}</td><td>{stamp(trip.lastActivityAt)}</td></tr>
+                  <tr key={trip.id}><td><Link to={`/owner/trips/${trip.id}`}>{trip.slug}</Link></td><td>{trip.state}{trip.active ? " (active)" : ""}</td><td>{trip.role}</td><td>{stamp(trip.lastActivityAt)}</td></tr>
                 ))}
               </tbody>
             </table>
@@ -310,7 +310,7 @@ function AccountPage() {
           <ScopedModels scope="account" id={id} />
           <UsageSection
             title="Usage attributed to this person"
-            blurb="Most calls record no person, so these numbers are lower than the totals on the Cost page: they count only the calls that name this account."
+            blurb="Most calls record no person, so these numbers are lower than the totals on the Cost page: they count only the calls that name this person."
             filter={{ user: id }} breakdowns={[{ by: "service", heading: "Functionality" }, { by: "trip", heading: "Trip" }]}
           />
         </>
@@ -452,7 +452,7 @@ function UsageBreakdown({ breakdown, period, filter, withTotals }: {
   return (
     <>
       {query.error ? <Notice>{describeOwnerError(query.error)}</Notice> : <Loading query={query} label="usage" />}
-      {data && withTotals ? (
+      {data && withTotals && data.rows.length > 0 ? (
         <dl aria-label="Totals" style={{ display: "flex", gap: 24, flexWrap: "wrap" }}>
           <div><dt>Calls</dt><dd>{count(data.totals.calls)}</dd></div>
           <div><dt>Tokens in</dt><dd>{count(data.totals.inputTokens)}</dd></div>

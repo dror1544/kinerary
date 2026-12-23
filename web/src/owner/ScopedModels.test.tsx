@@ -89,17 +89,17 @@ describe("the account page: Models and Usage", () => {
     renderAt(`/owner/accounts/${USER}`);
     expect(await screen.findByRole("heading", { name: "Models" })).toBeInTheDocument();
     const interpret = await rowOf("Label of interpret");
-    expect(interpret.getByText("Account")).toBeInTheDocument();
-    expect(interpret.getByText(/codex · gpt-6-luna/)).toBeInTheDocument();
-    expect(interpret.getByText(/Its own chain/)).toBeInTheDocument();
+    expect(interpret.getByText("This person's own")).toBeInTheDocument();
+    expect(interpret.getByText(/Codex \(CLI\) · gpt-6-luna/)).toBeInTheDocument();
+    expect(interpret.getByText(/This person's own chain/)).toBeInTheDocument();
     const global = await rowOf("Label of extract_intake");
-    expect(global.getByText("Global")).toBeInTheDocument();
-    expect(global.getByText(/from the global chain/)).toBeInTheDocument();
-    expect((await rowOf("Label of extract_itinerary")).getByText("Environment")).toBeInTheDocument();
+    expect(global.getByText("From the Models page")).toBeInTheDocument();
+    expect(global.getByText(/from the chain saved on the Models page/)).toBeInTheDocument();
+    expect((await rowOf("Label of extract_itinerary")).getByText("Environment default")).toBeInTheDocument();
     expect((await rowOf("Label of extract_itinerary")).getByText(/interview service ignores saved chains/)).toBeInTheDocument();
     const none = await rowOf("Label of read_image");
     expect(none.getByText("Not set")).toBeInTheDocument();
-    expect(none.getByText(/No chain is known/)).toBeInTheDocument();
+    expect(none.getByText(/No chain is set for this/)).toBeInTheDocument();
   });
 
   it("a functionality the account cannot have a chain for shows why, and offers no Edit", async () => {
@@ -117,7 +117,10 @@ describe("the account page: Models and Usage", () => {
     stub({ scoped: { [ACCOUNT_URL]: view("account", FUNCTIONS, { trips: [{ tripId: TRIP, label: "alsace-2026", task: "interpret", taskLabel: "Interview: understand an answer", chain: [HAIKU] }] }) } });
     renderAt(`/owner/accounts/${USER}`);
     expect(await screen.findByRole("heading", { name: "Trips with a chain of their own" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "alsace-2026" })).toHaveAttribute("href", `/owner/trips/${TRIP}`);
+    // The trips table at the top links the trip too.
+    const links = screen.getAllByRole("link", { name: "alsace-2026" });
+    expect(links.length).toBeGreaterThan(0);
+    for (const link of links) expect(link).toHaveAttribute("href", `/owner/trips/${TRIP}`);
   });
 
   it("says the usage is what is attributed to this person, that most calls record none, and shows calls, tokens and cost by functionality and by trip", async () => {
@@ -170,7 +173,7 @@ describe("the account page: Models and Usage", () => {
     expect(put.body).toEqual({ chain: [SONNET, HAIKU] });
     expect(put.headers.get("x-csrf-token")).toBe("csrf-value");
     expect(await row.findByText(/Saved\. The relay uses it for this person within 30 seconds, when every model in it can be reached/)).toBeInTheDocument();
-    expect(row.getByText("Account")).toBeInTheDocument();
+    expect(row.getByText("This person's own")).toBeInTheDocument();
     expect(row.queryByLabelText("Model for entry 1")).not.toBeInTheDocument();
   });
 
@@ -244,8 +247,8 @@ describe("the trip page", () => {
     });
     renderAt(`/owner/trips/${TRIP}`);
     const interpret = await rowOf("Label of interpret");
-    expect(interpret.getByText("Trip")).toBeInTheDocument();
-    expect((await rowOf("Label of extract_intake")).getByText("Global")).toBeInTheDocument();
+    expect(interpret.getByText("This trip's own")).toBeInTheDocument();
+    expect((await rowOf("Label of extract_intake")).getByText("From the Models page")).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "Usage for this trip" })).toBeInTheDocument();
     expect(within(await screen.findByRole("table", { name: "Usage by functionality" })).getByText("relay.interpret")).toBeInTheDocument();
     const read = calls.filter((c) => c.url.startsWith("/v1/owner/usage?")).map((c) => new URLSearchParams(c.url.split("?")[1]));
@@ -305,12 +308,12 @@ describe("the Models page: Per trip and per account", () => {
     });
     renderAt("/owner/models");
     expect(await screen.findByRole("heading", { name: "Per trip and per account" })).toBeInTheDocument();
-    expect(await screen.findByRole("link", { name: "Trip alsace-2026" })).toHaveAttribute("href", `/owner/trips/${TRIP}`);
-    expect(screen.getByRole("link", { name: "Account Dana" })).toHaveAttribute("href", `/owner/accounts/${USER}`);
+    expect(await screen.findByRole("link", { name: "Trip: alsace-2026" })).toHaveAttribute("href", `/owner/trips/${TRIP}`);
+    expect(screen.getByRole("link", { name: "Person: Dana" })).toHaveAttribute("href", `/owner/accounts/${USER}`);
     expect(screen.getByText("claude · claude-sonnet-5-5 → openrouter · anthropic/claude-haiku-5.5")).toBeInTheDocument();
     expect(screen.getByText("Photos and scans")).toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: "Account Old" }), "an account that is gone has no page to open").not.toBeInTheDocument();
-    expect(screen.getByText(/Account Old/)).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Person: Old" }), "an account that is gone has no page to open").not.toBeInTheDocument();
+    expect(screen.getByText(/Person: Old/)).toBeInTheDocument();
     expect(screen.getByText(/3 of 200 used/)).toBeInTheDocument();
   });
 
@@ -323,9 +326,9 @@ describe("the Models page: Per trip and per account", () => {
       handler: (call) => call.method === "DELETE" ? new Response(null, { status: 204 }) : undefined,
     });
     renderAt("/owner/models");
-    const gone = within((await screen.findByText(/Account \(deleted account\)/)).closest("tr")!);
+    const gone = within((await screen.findByText(/Person: \(deleted account\)/)).closest("tr")!);
     expect(gone.getByText(/no longer active/)).toBeInTheDocument();
-    expect(within(screen.getByRole("link", { name: "Account Dana" }).closest("tr")!).queryByRole("button", { name: "Remove" })).not.toBeInTheDocument();
+    expect(within(screen.getByRole("link", { name: "Person: Dana" }).closest("tr")!).queryByRole("button", { name: "Remove" })).not.toBeInTheDocument();
     fireEvent.click(gone.getByRole("button", { name: "Remove" }));
     await waitFor(() => expect(writes(calls)).toHaveLength(1));
     expect([writes(calls)[0]!.method, writes(calls)[0]!.url]).toEqual(["DELETE", "/v1/owner/models/bindings/account/user_gone0000/interpret"]);

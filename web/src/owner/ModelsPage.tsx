@@ -28,7 +28,7 @@ const GROUPS: Array<{ id: FunctionGroup; title: string; blurb: string }> = [
   { id: "agents", title: "Companions and agents", blurb: "Each companion keeps its own model settings. Shown here so you can see what each one uses. The companions' chain is saved in the Companions section below." },
 ];
 
-const stamp = (value: string | null) => (value ? new Date(value).toLocaleString() : "");
+const stamp = (value: string | null) => (value ? new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "");
 
 function ago(value: string): string {
   const minutes = Math.max(0, Math.round((Date.now() - new Date(value).getTime()) / 60_000));
@@ -397,8 +397,7 @@ function ScopedListSection({ data }: { data: BindingList }) {
     <section aria-labelledby="models-scoped-title">
       <h2 id="models-scoped-title">Per trip and per account</h2>
       <p className="subtle">
-        A chain saved for one trip or one person takes the place of the chain above for their calls. Open the trip or the account to change it.
-        There can be {data.limit} in all.
+        A chain saved for one trip or one person is used for them in place of the chain under Functionalities. Open the trip or the account to change it.
       </p>
       {rows.length === 0 ? <p>No trip or account has a chain of its own. Every call uses the chains above.</p> : (
         <table>
@@ -407,14 +406,14 @@ function ScopedListSection({ data }: { data: BindingList }) {
             {rows.map((row) => {
               // A person who is gone has no page; a retired trip still has one, where its chain can be removed.
               const linked = row.scope === "trip" || row.live;
-              const text = `${row.scope === "trip" ? "Trip" : "Account"} ${row.label}`;
+              const text = `${row.scope === "trip" ? "Trip:" : "Person:"} ${row.label}`;
               return (
                 <tr key={`${row.scope}/${row.id}/${row.task}`}>
                   <td>{linked ? <Link to={row.scope === "trip" ? `/owner/trips/${row.id}` : `/owner/accounts/${row.id}`}>{text}</Link> : text}{row.live ? null : <span className="subtle"> (no longer active)</span>}</td>
                   <td>{row.taskLabel}</td>
                   <td>{chainText(row.chain)}</td>
                   <td>{stamp(row.changedAt)}</td>
-                  <td>{row.live ? null : <RemoveScoped row={row} />}</td>
+                  <td style={{ whiteSpace: "nowrap" }}>{row.live ? null : <RemoveScoped row={row} />}</td>
                 </tr>
               );
             })}

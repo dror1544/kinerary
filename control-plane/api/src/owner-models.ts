@@ -25,7 +25,7 @@ import {
   MAX_CHAIN, RUNNER_KINDS, SWITCHABLE_TASKS, fallbacksFromJson, setTaskOverride,
   type ChainEntry, type RunnerKind, type SwitchableTask, type TaskBinding,
 } from "./model-task-settings.js";
-import { registerCompanionModelRoutes } from "./owner-companion-models.js";
+import { KEYLIKE_MODEL, registerCompanionModelRoutes } from "./owner-companion-models.js";
 import { registerModelBindingRoutes } from "./owner-model-bindings.js";
 import { sha256, type OwnerAccount, type OwnerAuditAction } from "./owner-auth.js";
 
@@ -178,6 +178,8 @@ export function validateChain(task: string, chain: unknown): { ok: true; task: S
     const entry = (item && typeof item === "object" ? item : {}) as { runner?: unknown; model?: unknown };
     if (typeof entry.runner !== "string" || !spec.allowedRunners.includes(entry.runner)) return { ok: false, reason: "unknown_runner" };
     if (typeof entry.model !== "string" || !MODEL_SHAPE.test(entry.model)) return { ok: false, reason: "bad_model" };
+    // A model id never looks like a credential: a key pasted into this field would be kept in an append-only history and shown to read keys.
+    if (KEYLIKE_MODEL.test(entry.model)) return { ok: false, reason: "bad_model" };
     // For the Hermes runner the "model" is a profile name handed to `hermes -p`: a plain name, never a path.
     if (entry.runner === "hermes" && !HERMES_PROFILE_SHAPE.test(entry.model)) return { ok: false, reason: "bad_model" };
     // Stricter than the runner's own exact-match list: any spelling or variant of a router that picks the model itself.

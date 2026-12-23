@@ -107,6 +107,22 @@ describe("scoped model bindings store", { skip: skip ? "no CONTROL_PLANE_TEST_DA
     assert.equal((await history()).length, recorded);
   });
 
+  test("the relay's load leaves out a retired trip's and a deleted account's chains; the list for the pages keeps them", async () => {
+    const live = await trip();
+    const retired = id("trip");
+    await pool.query("INSERT INTO control_plane.trips(id, slug, lifecycle_state, title) VALUES ($1, $2, 'sealed', 't')", [retired, `retired-f3-${randomBytes(5).toString("hex")}`]);
+    const here = await user();
+    const gone = await user();
+    for (const [scope, scopeId] of [["trip", live], ["trip", retired], ["user", here], ["user", gone]] as const) {
+      await setScopedBinding(pool, { scope, scopeId, task: "interpret", binding: { runner: "claude", model: "a" }, changedBy: WHO });
+    }
+    await pool.query("UPDATE control_plane.users SET status = 'deleted' WHERE id = $1", [gone]);
+    const loaded = await loadScopedBindings(pool);
+    assert.deepEqual([...loaded.trip.keys()], [live]);
+    assert.deepEqual([...loaded.user.keys()], [here]);
+    assert.equal((await listScopedBindings(pool)).length, 4);
+  });
+
   test("a new chain over the limit is refused; replacing one that exists is not", async () => {
     const t = await trip();
     const u = await user();
