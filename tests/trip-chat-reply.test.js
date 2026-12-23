@@ -335,7 +335,8 @@ describe('the schema step', () => {
       db.prepare("INSERT INTO chat_messages (author_kind, author, text, audience, created_at) VALUES ('member', 'bob', 'old', 'all', 'now')").run();
       assert.ok(!db.prepare('PRAGMA table_info(chat_messages)').all().some((c) => c.name === 'reply_to_seq'));
       createSchema(db);
-      assert.deepEqual(db.prepare('SELECT version FROM chat_schema_version').all(), [{ version: 7 }]);
+      assert.deepEqual(db.prepare('SELECT version FROM chat_schema_version').all(), [{ version: 8 }], 'every step after 6 ran (7 is this one, 8 is the private conversations)');
+      assert.ok(db.prepare('PRAGMA table_info(chat_messages)').all().some((c) => c.name === 'reply_to_seq'));
       assert.equal(db.prepare("SELECT reply_to_seq FROM chat_messages WHERE text = 'old'").get().reply_to_seq, null);
       // what the previous build writes (it names no such column) still works on the new schema: the migration is compatible
       db.prepare("INSERT INTO chat_messages (author_kind, author, text, audience, created_at) VALUES ('member', 'bob', 'from the old build', 'all', 'now')").run();

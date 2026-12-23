@@ -10,9 +10,14 @@
 //   1. authRequired            a signed-in session, or the agent key
 //   2. the `web_chat` switch   off -> 409 for everyone who got past 1, so a trip without the chat has no chat surface
 //   3. no agent                the agent key is a service account, not a person: 403 on every member route
-//   4. the audience filter     a member is served `audience = 'all'` rows and nothing else (an unknown value is
-//                              organizers-only: the filter is an allow-list of one, never a deny-list). A quote of the message a
-//                              reply answers (D-7, `quoteOf`) goes through the same filter, for the viewer it is served to.
+//   4. the read rule           `readRule` below, ONE definition for every route that returns a row, a count, a quote, a file or a
+//                              preview. A ROOM row (no conversation) is read as before: a member is served `audience = 'all'` rows and
+//                              nothing else (an unknown value is organizers-only: the filter is an allow-list of one, never a
+//                              deny-list), an organizer reads the rest. A PRIVATE row (it names a conversation, S1 of
+//                              x-web-chat-private-conversations.md) is read by the conversation's parties only; an organizer's shortcut
+//                              does not reach it (D-2), a row whose conversation cannot be resolved is its author's alone, and with the
+//                              `web_chat_private` switch off or unknown it is read by nobody. A quote of the message a reply answers
+//                              (D-7, `quoteOf`) goes through the same rule, for the viewer it is served to.
 //
 // The relay's half (slice S5) is a second router, `/api/internal/control-plane/chat/*`, behind `controlPlaneAuth.internal` (the
 // dedicated exchange key and this trip's own id: never a member's session, never the agent key) and then the same switch. It is
@@ -74,6 +79,13 @@ const REQUEST_ID_MAX = 64;
 // D-7 (reply to a message): a quote is the original's first non-empty line, cut by code points, never the whole text.
 const QUOTE_MAX = 140;
 const REPLY_SWITCH = 'web_chat_reply';
+// Private conversations (x-web-chat-private-conversations.md, S1). Evaluated on EVERY request (the switch can be pushed at runtime), never
+// once at boot. Off or unknown: every private route is a 404 and no private row is read by anybody.
+const PRIVATE_SWITCH = 'web_chat_private';
+// A conversation names at most this many people besides the caller (a trip is a family or a small group), and each name is a username.
+const PARTIES_MAX = 12;
+const GUEST_USERNAME = '_guest';
+const ORGANIZER_CONVERSATIONS_MAX = 200;
 // relay_state moves the relay may make. Anything else is refused, in particular unanswered -> pending: that row sits below the
 // relay's cursor (it would never be pulled again) and its age would expire it at the next sweep.
 // `unanswered -> answered` is allowed because a SLOW answer is still an answer: the relay marks a turn unanswered after two minutes of silence
@@ -130,6 +142,32 @@ const CHAT_MIGRATIONS = Object.freeze([
   // read as "no quote", never trusted). No text is copied: the quote is built from the original at READ time (`quoteOf`). Only a member's own
   // reply writes it; the companion's `reply_to_seq` on the relay routes still only marks the answered turn.
   Object.freeze({ version: 7, up: (db) => db.exec('ALTER TABLE chat_messages ADD COLUMN reply_to_seq INTEGER') }),
+  // v8 (S1 of x-web-chat-private-conversations.md): private conversations. `chat_conversations` is the conversation (its identity is the SET of
+  // its parties: `party_key` is the sorted usernames as JSON, plus `+bot` when the companion is one, and is unique, so the same people again
+  // are the same conversation); `chat_conversation_parties` holds who is in it, fixed for good. `chat_messages.conversation_id` is nullable:
+  // NULL is the room, every row there was. No default, no CHECK and no foreign key on purpose, as for v7: a value this build cannot resolve
+  // is read as "for its author only" (`readRule`), never trusted. Neither new table is on the live-update map (server/trip-events.js): only a
+  // message moves the `chat` revision, so opening a conversation tells no browser anything. A private row is stored with the column's
+  // restrictive audience ('organizers') and relay_state 'local': a build from before this migration, run on this database after a rollback,
+  // therefore never serves it to a MEMBER and never pulls it for the relay. It WOULD serve its text to an organizer (that build's
+  // `@organizer = 1` shortcut knows no conversation): a rollback past v8 while private rows exist is an organizer-visible leak, which the
+  // release's regression plan has to name (they are only ever written with `web_chat_private` on, and it ships off).
+  Object.freeze({ version: 8, up: (db) => db.exec(`
+    CREATE TABLE IF NOT EXISTS chat_conversations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      party_key TEXT NOT NULL UNIQUE,
+      with_bot INTEGER NOT NULL DEFAULT 0,
+      created_by TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS chat_conversation_parties (
+      conversation_id INTEGER NOT NULL REFERENCES chat_conversations (id),
+      username TEXT NOT NULL,
+      PRIMARY KEY (conversation_id, username)
+    );
+    CREATE INDEX IF NOT EXISTS chat_conversation_parties_user ON chat_conversation_parties (username);
+    ALTER TABLE chat_messages ADD COLUMN conversation_id INTEGER;
+    CREATE INDEX IF NOT EXISTS chat_messages_conversation ON chat_messages (conversation_id) WHERE conversation_id IS NOT NULL;`) }),
 ]);
 
 // The places behind a map picture (#879). The relay posts `map: {places}` with the picture; the site checks it HERE, before it is stored,
@@ -491,19 +529,63 @@ function refusingWithoutBody(internal) {
   };
 }
 
-// D-7's quote builder, shared by the members' pages (registerRoutes) and the relay's pending page (registerInternalRoutes). `organizer` is
-// 1 or 0, bound as a parameter; the audience rule is the same allow-list of one the lists use.
+// ── The read rule (x-web-chat-private-conversations.md, S1) ────────────────────────────────────────────────────────────────────
+// ONE definition of who may read a row. Every query that returns a row, a count, a quote, a file's bytes or a preview to a person is built from
+// `readRule`; nothing else in this file decides visibility. It is SQL so that a list, a count, a cursor and a single-row check cannot disagree.
+//
+// The parameters every statement that uses it binds (`viewOf` builds them for a request):
+//   @organizer  1 or 0   an organizer reads the ROOM's organizers-only rows. It reaches no private row (D-2).
+//   @viewer     the signed-in username, or NULL for a caller who is nobody (the relay's quote): NULL reads no private row at all.
+//   @priv       1 or 0   the `web_chat_private` switch, read per request. 0: no private row is read by anybody, its author included (AC-1).
+//
+// A row with no `conversation_id` is the room's, read as it always was: `audience = 'all'` by every member, anything else by organizers.
+// A row WITH a conversation_id is private, whatever its audience says (an audience of 'all' on it widens nothing):
+//   - the conversation exists, has parties, and its id is an integer  -> read by those parties, who are still on the trip (`users.removed_at`
+//     is null: removal does not revoke a session already issued, so the rule itself must say that a person who left reads nothing);
+//   - anything else (an id nothing resolves, a conversation with no parties, a value that is not an integer) -> for its member AUTHOR only, and
+//     only while they are on the trip: the most restrictive reading there is (AC-4). A companion row that cannot be resolved is read by nobody.
+// With `file` (D-6, "files are not private"), a well-formed private row's FILE is read by every member on the trip; the words and the descriptor
+// stay the parties'. An unresolvable one stays its author's.
+function readRule(m, { file = false } = {}) {
+  const resolved = `(typeof(${m}.conversation_id) = 'integer'
+      AND EXISTS (SELECT 1 FROM chat_conversations rc WHERE rc.id = ${m}.conversation_id)
+      AND EXISTS (SELECT 1 FROM chat_conversation_parties rp WHERE rp.conversation_id = ${m}.conversation_id))`;
+  const partyOfIt = file
+    ? '1'
+    : `EXISTS (SELECT 1 FROM chat_conversation_parties vp WHERE vp.conversation_id = ${m}.conversation_id AND vp.username = @viewer)`;
+  return `(
+    (${m}.conversation_id IS NULL AND (@organizer = 1 OR ${m}.audience = 'all'))
+    OR (${m}.conversation_id IS NOT NULL AND @priv = 1 AND @viewer IS NOT NULL
+      AND EXISTS (SELECT 1 FROM users vu WHERE vu.username = @viewer AND vu.removed_at IS NULL)
+      AND CASE WHEN ${resolved} THEN ${partyOfIt} ELSE (${m}.author_kind = 'member' AND ${m}.author = @viewer) END)
+  )`;
+}
+// The rule on the messages table, unaliased.
+const READABLE = readRule('chat_messages');
+// The same rule for the message a FILE hangs on (the table is joined as `m`), with D-6's difference: the file of a private message is every member's.
+const FILE_READABLE = readRule('m', { file: true });
+// The binding for one request: who is asking, as the rule reads it. The relay's quote is nobody (`RELAY_VIEW`): it reads the room's rows for
+// everyone and no private row, whatever the switch says.
+const viewOf = (req, { isOrganizer, featureOn }) => ({
+  organizer: isOrganizer(req) ? 1 : 0, viewer: req.user.username, priv: featureOn(PRIVATE_SWITCH) ? 1 : 0,
+});
+const RELAY_VIEW = Object.freeze({ organizer: 0, viewer: null, priv: 0 });
+
+// D-7's quote builder, shared by the members' pages (registerRoutes) and the relay's pending page (registerInternalRoutes). `view` is
+// `viewOf`'s binding (or RELAY_VIEW); the audience rule is `readRule`, the same one the lists use.
 function makeQuoter(db, featureOn) {
-  const VISIBLE = "(@organizer = 1 OR audience = 'all')";
-  const originalStmt = db.prepare(`SELECT seq, author_kind, author, text, audience FROM chat_messages WHERE seq = @seq AND ${VISIBLE}`);
+  const originalStmt = db.prepare(`SELECT seq, author_kind, author, text, audience, conversation_id FROM chat_messages WHERE seq = @seq AND ${READABLE}`);
   const existsStmt = db.prepare('SELECT 1 AS yes FROM chat_messages WHERE seq = ?');
   const hasFilesStmt = db.prepare('SELECT 1 AS yes FROM chat_attachments WHERE message_seq = ? LIMIT 1');
-  function quoteOf(row, organizer) {
+  function quoteOf(row, view) {
     if (!featureOn(REPLY_SWITCH)) return undefined;
     const target = row.reply_to_seq;
     if (typeof target !== 'number' || !Number.isSafeInteger(target) || target < 1 || target >= row.seq) return undefined;
-    const original = originalStmt.get({ seq: target, organizer });
+    const original = originalStmt.get({ seq: target, ...view });
     if (!original) return existsStmt.get(target) ? undefined : { unavailable: true };
+    // AC-21: a private original is quoted only inside its own conversation, even to one of its parties. A reply that sits in the room, or in
+    // another conversation, would carry its words to people who may not read them: no quote (the API never writes such a reply; this is the belt).
+    if (original.conversation_id !== null && original.conversation_id !== (row.conversation_id ?? null)) return undefined;
     const firstLine = (typeof original.text === 'string' ? original.text : '').split(/\r?\n/).find((part) => part.trim()) ?? '';
     const letters = [...firstLine.trim()];
     const quote = {
@@ -558,10 +640,23 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     return 0;
   }
 
-  // What a caller may read. `organizer` is 1 or 0 and is bound as a parameter; the member side is the allow-list of one.
-  const VISIBLE = "(@organizer = 1 OR audience = 'all')";
+  // What a caller may read is `readRule` (above); `view()` binds it for this request.
+  const view = (req) => viewOf(req, { isOrganizer, featureOn });
 
-  function toRow(row, organizer) {
+  // The conversation a private row belongs to, as it is served: who is in it (names a member already sees on the people row) and whether
+  // the companion is. A conversation that cannot be resolved serves no parties (only its author is ever served such a row).
+  const conversationStmt = db.prepare('SELECT id, with_bot, created_at FROM chat_conversations WHERE id = ?');
+  const partiesStmt = db.prepare(`SELECT p.username, u.name, u.name_en FROM chat_conversation_parties p LEFT JOIN users u ON u.username = p.username
+    WHERE p.conversation_id = ? ORDER BY p.username`);
+  const partiesOf = (id) => partiesStmt.all(id).map((p) => ({ username: p.username, name: p.name ?? null, name_en: p.name_en ?? null }));
+  const lastUsedStmt = db.prepare('SELECT MAX(created_at) AS at FROM chat_messages WHERE conversation_id = ?');
+  // A conversation as a list serves it: its parties, when it started and when it was last used. Never a word of it, a count, or a file's name.
+  function conversationView(c) {
+    return { id: c.id, parties: partiesOf(c.id), with_bot: c.with_bot === 1, started_at: c.created_at, last_used_at: lastUsedStmt.get(c.id).at ?? c.created_at };
+  }
+
+  function toRow(row, view) {
+    const organizer = view.organizer;
     // Blocks belong to the companion's rows. Each is checked against the closed registry again on the way out, so a value that
     // got into the column some other way is dropped here, not drawn.
     let blocks = null;
@@ -577,9 +672,19 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
       seq: row.seq, change_seq: row.change_seq, author_kind: row.author_kind, author: row.author, text: row.text,
       blocks, addressed: row.addressed, relay_state: row.relay_state, created_at: row.created_at,
     };
-    if (organizer) out.audience = row.audience;
+    if (row.conversation_id === null || row.conversation_id === undefined) {
+      if (organizer) out.audience = row.audience;
+    } else {
+      // A private row: marked, with its conversation and who is in it. Its audience is the column's restrictive default and says nothing
+      // about who reads it, so it is not served (an organizer reads it only as a party, never because they are an organizer).
+      const conversation = Number.isSafeInteger(row.conversation_id) ? conversationStmt.get(row.conversation_id) : undefined;
+      out.private = true;
+      out.conversation_id = conversation ? conversation.id : null;
+      out.parties = conversation ? partiesOf(conversation.id) : [];
+      out.with_bot = conversation ? conversation.with_bot === 1 : false;
+    }
     // D-7: the quote of the message this one replies to, for THIS viewer (absent: not a reply, the switch is off, or the value is not one).
-    const quote = quoteOf(row, organizer);
+    const quote = quoteOf(row, view);
     if (quote) out.reply_to = quote;
     // #879: the places behind a companion's map picture, checked again here. Only a companion row can carry them, and only a valid
     // value is ever served: absent otherwise, so a client that does not know the field sees nothing different.
@@ -591,7 +696,7 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
   }
   // D-7 (reply to a message). The quote is built here, at read time, from the original as it is now: no text is copied into the reply, so
   // an edited or removed original is never quoted stale, and the audience rule is applied to the original FOR THIS VIEWER by the same
-  // VISIBLE the lists use. What comes back:
+  // readRule the lists use. What comes back:
   //   undefined                the switch is off, the row is not a reply, its stored value is not a seq it could point at, or the original
   //                            EXISTS but this viewer may not read it (fail safe: no quote, and nothing that says why)
   //   { unavailable: true }    the original is gone (no row at all). No seq in it, no author, no text
@@ -608,9 +713,15 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
   }
 
   const unreadStmt = db.prepare(`SELECT count(*) AS n FROM chat_messages
-    WHERE seq > COALESCE((SELECT last_seq FROM chat_read_state WHERE username = @username), 0)
-      AND ${VISIBLE} AND NOT (author_kind = 'member' AND author = @username)`);
-  const unread = (username, organizer) => unreadStmt.get({ username, organizer }).n;
+    WHERE seq > COALESCE((SELECT last_seq FROM chat_read_state WHERE username = @viewer), 0)
+      AND ${READABLE} AND NOT (author_kind = 'member' AND author = @viewer)`);
+  const unread = (v) => unreadStmt.get(v).n;
+  // The caller is a party of this conversation and still on the trip (the one place a send or a page of one conversation asks).
+  const partyStmt = db.prepare(`SELECT 1 AS yes FROM chat_conversations c
+    JOIN chat_conversation_parties cp ON cp.conversation_id = c.id AND cp.username = @viewer
+    JOIN users u ON u.username = cp.username AND u.removed_at IS NULL WHERE c.id = @id`);
+  const readableStmt = db.prepare(`SELECT 1 AS yes FROM chat_messages WHERE seq = @seq AND ${READABLE}`);
+  const canRead = (seq, v) => Boolean(readableStmt.get({ seq, ...v }));
 
   // The room's status line, as a member reads it: the key and the whole seconds it has left, or null. A GET never writes, so expiry is
   // judged here by the clock and the page says how long is left; the browser drops it at that moment without asking again. A key this
@@ -630,19 +741,21 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     if (req.user?.isAgent) return res.status(403).json({ error: 'agent_not_allowed' });
     next();
   });
+  // The private routes (S1). Off or unknown: a 404 that says nothing (never `feature_off`: the browser reads that as the whole chat being gone).
+  const privateOnly = (_req, res, next) => (featureOn(PRIVATE_SWITCH) ? next() : res.status(404).json({ error: 'not_found' }));
 
   router.get('/changes', (req, res) => {
     const after = req.query.after === undefined ? 0 : queryInt(req.query.after);
     if (after === null) return res.status(400).json({ error: 'invalid_after' });
-    const organizer = isOrganizer(req) ? 1 : 0;
-    const rows = db.prepare(`SELECT * FROM chat_messages WHERE change_seq > @after AND ${VISIBLE}
-      ORDER BY change_seq LIMIT ${CHANGES_MAX + 1}`).all({ after, organizer });
+    const v = view(req);
+    const rows = db.prepare(`SELECT * FROM chat_messages WHERE change_seq > @after AND ${READABLE}
+      ORDER BY change_seq LIMIT ${CHANGES_MAX + 1}`).all({ after, ...v });
     const hasMore = rows.length > CHANGES_MAX;
     const page = hasMore ? rows.slice(0, CHANGES_MAX) : rows;
     res.json({
-      changes: page.map((r) => toRow(r, organizer)), has_more: hasMore,
+      changes: page.map((r) => toRow(r, v)), has_more: hasMore,
       cursor: page.length ? page[page.length - 1].change_seq : after,
-      unread: unread(req.user.username, organizer),
+      unread: unread(v),
       status: roomStatus(),
     });
   });
@@ -652,18 +765,27 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     let limit = req.query.limit === undefined ? PAGE_MAX : queryInt(req.query.limit, { min: 1 });
     if ((req.query.before !== undefined && before === null) || limit === null) return res.status(400).json({ error: 'invalid_query' });
     limit = Math.min(limit, PAGE_MAX);
-    const organizer = isOrganizer(req) ? 1 : 0;
-    const rows = db.prepare(`SELECT * FROM chat_messages WHERE ${VISIBLE} AND (@before IS NULL OR seq < @before)
-      ORDER BY seq DESC LIMIT ${limit + 1}`).all({ before, organizer });
+    const v = view(req);
+    const rows = db.prepare(`SELECT * FROM chat_messages WHERE ${READABLE} AND (@before IS NULL OR seq < @before)
+      ORDER BY seq DESC LIMIT ${limit + 1}`).all({ before, ...v });
     const hasMore = rows.length > limit;
     const page = (hasMore ? rows.slice(0, limit) : rows).reverse(); // oldest first, for drawing
-    const cursor = db.prepare(`SELECT COALESCE(MAX(change_seq), 0) AS c FROM chat_messages WHERE ${VISIBLE}`).get({ organizer }).c;
-    res.json({ messages: page.map((r) => toRow(r, organizer)), has_more: hasMore, cursor, unread: unread(req.user.username, organizer), status: roomStatus() });
+    const cursor = db.prepare(`SELECT COALESCE(MAX(change_seq), 0) AS c FROM chat_messages WHERE ${READABLE}`).get(v).c;
+    res.json({ messages: page.map((r) => toRow(r, v)), has_more: hasMore, cursor, unread: unread(v), status: roomStatus() });
   });
 
   router.post('/messages', (req, res) => {
     const body = req.body;
     if (body === null || typeof body !== 'object' || Array.isArray(body)) return res.status(400).json({ error: 'invalid_message' });
+    // S1: a message may name a conversation. It is decided FIRST, before the body is read any further: with the switch off or unknown it is
+    // the same 404 as every private route (nothing about the body is learned), and a conversation that does not exist and one the caller is
+    // not a party of (or has left the trip) are ONE answer.
+    let conversationId = null;
+    if (body.conversation_id !== undefined && body.conversation_id !== null) {
+      if (!featureOn(PRIVATE_SWITCH)) return res.status(404).json({ error: 'not_found' });
+      conversationId = positiveInt(body.conversation_id);
+      if (!conversationId || !partyStmt.get({ id: conversationId, viewer: req.user.username })) return res.status(404).json({ error: 'not_found' });
+    }
     const text = typeof body.text === 'string' ? body.text.trim() : '';
     // S7: a message may be files alone. It always has text or at least one file.
     const attachmentIds = readAttachmentIds(body.attachments);
@@ -679,20 +801,21 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     }
     // S11 (D9): the phone's location rides the member's own ADDRESSED message and nothing else. A family-only message that carries
     // one is refused, not quietly stripped: the client must never send it, and a bug that does should be loud.
+    // A private message carries no location (S1: nothing reads it yet, and whether a position may ride a private message is S3's open question).
     const location = body.location === undefined ? null : readLocation(body.location);
-    if (body.location !== undefined && (!location || !addressed)) return res.status(400).json({ error: 'invalid_location' });
+    if (body.location !== undefined && (!location || !addressed || conversationId !== null)) return res.status(400).json({ error: 'invalid_location' });
     const nonce = body.client_nonce;
     if (nonce !== undefined && (typeof nonce !== 'string' || nonce.length < 1 || nonce.length > NONCE_MAX || !NONCE_PATTERN.test(nonce))) {
       return res.status(400).json({ error: 'invalid_client_nonce' });
     }
     const username = req.user.username;
-    const organizer = isOrganizer(req) ? 1 : 0;
+    const v = view(req);
     const findByNonce = () => (nonce === undefined ? null
       : db.prepare("SELECT * FROM chat_messages WHERE author_kind = 'member' AND author = ? AND client_nonce = ?").get(username, nonce));
     // A retry of a stored message is answered with the stored row, before the limiter: the retry is not a new message. A row
     // the caller may not see (its audience is not 'all' and the caller is no organizer) is never returned: the nonce is taken.
-    const replay = (row) => (organizer || row.audience === 'all'
-      ? res.status(200).json(toRow(row, organizer))
+    const replay = (row) => (canRead(row.seq, v)
+      ? res.status(200).json(toRow(row, v))
       : res.status(409).json({ error: 'client_nonce_in_use' }));
     const existing = findByNonce();
     if (existing) return replay(existing);
@@ -703,9 +826,13 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     // refused rather than quoted into a wider audience. Nothing is stored for a refusal.
     if (replyTo !== null) {
       if (!featureOn(REPLY_SWITCH)) return res.status(400).json({ error: 'reply_not_enabled' });
-      const original = originalStmt.get({ seq: replyTo, organizer });
+      const original = originalStmt.get({ seq: replyTo, ...v });
       if (!original) return res.status(400).json({ error: 'invalid_reply_to' });
-      if (original.audience !== 'all') return res.status(400).json({ error: 'reply_audience_wider' });
+      // AC-21: a private original is answered inside its own conversation and nowhere else; a room original that is not for everyone (an
+      // organizers-only row) is not answered into the room, as before. A private reply to a room row everyone reads is narrower: allowed.
+      if (original.conversation_id !== null ? original.conversation_id !== conversationId : original.audience !== 'all') {
+        return res.status(400).json({ error: 'reply_audience_wider' });
+      }
     }
     const wait = rateLimited(username, Date.now());
     if (wait) { res.setHeader('Retry-After', String(wait)); return res.status(429).json({ error: 'rate_limited' }); }
@@ -718,10 +845,13 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
       // in a message, one that does not exist and one that is too old all fail the same way (the caller learns nothing about which).
       const claimAfter = new Date(Date.now() - ATTACHMENT_CLAIM_WINDOW_MS).toISOString();
       seq = db.transaction(() => {
-        const created = db.prepare(`INSERT INTO chat_messages (author_kind, author, text, addressed, audience, client_nonce, relay_state, created_at, reply_to_seq)
-          VALUES ('member', @author, @text, @addressed, 'all', @nonce, @state, @createdAt, @replyTo)`).run({
-          author: username, text, addressed, nonce: nonce === undefined ? null : nonce, replyTo,
-          state: addressed ? 'pending' : 'local', createdAt: new Date().toISOString(),
+        // A private row is stored with the column's restrictive audience and relay_state 'local' (nothing pulls it: the relay learns conversations
+        // in S3, and /pending serves no private row before that); who reads it is its conversation, never its audience.
+        const created = db.prepare(`INSERT INTO chat_messages (author_kind, author, text, addressed, audience, client_nonce, relay_state, created_at, reply_to_seq, conversation_id)
+          VALUES ('member', @author, @text, @addressed, @audience, @nonce, @state, @createdAt, @replyTo, @conversation)`).run({
+          author: username, text, addressed, nonce: nonce === undefined ? null : nonce, replyTo, conversation: conversationId,
+          audience: conversationId === null ? 'all' : 'organizers',
+          state: conversationId === null && addressed ? 'pending' : 'local', createdAt: new Date().toISOString(),
         }).lastInsertRowid;
         const claim = db.prepare('UPDATE chat_attachments SET message_seq = ? WHERE id = ? AND owner = ? AND message_seq IS NULL AND created_at >= ?');
         for (const id of attachmentIds) if (claim.run(created, id, username, claimAfter).changes !== 1) throw new AttachmentRefused();
@@ -746,7 +876,8 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
         const files = db.prepare('SELECT id, mime, size FROM chat_attachments WHERE message_seq = ? ORDER BY rowid').all(seq)
           .map((a) => ({ id: a.id, mime: a.mime, size: a.size, path: path.join(attachmentsDir, a.id) }));
         onMessageFiles({
-          seq: Number(seq), username, text, addressed: Boolean(addressed), createdAt: db.prepare('SELECT created_at FROM chat_messages WHERE seq = ?').get(seq).created_at,
+          // The words of a private message never become a photo's caption in the shared album (D-6: the file is shown to the group, the words are not).
+          seq: Number(seq), username, text: conversationId === null ? text : '', addressed: Boolean(addressed), createdAt: db.prepare('SELECT created_at FROM chat_messages WHERE seq = ?').get(seq).created_at,
           files, location: location ? { lat: location.record.lat, lng: location.record.lng, accuracy_m: location.record.accuracy_m } : null,
         });
       } catch (err) { console.error(`trip-chat: message files not passed on (${err && (err.code || err.name) || 'error'})`); }
@@ -756,7 +887,7 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     // already; this is the chat's own statement of the same fact, so it holds even if the route's guard is ever changed). The same
     // once-an-hour conditional write, never able to fail the send.
     if (typeof recordSeen === 'function') recordSeen(username);
-    res.status(201).json(toRow(db.prepare('SELECT * FROM chat_messages WHERE seq = ?').get(seq), organizer));
+    res.status(201).json(toRow(db.prepare('SELECT * FROM chat_messages WHERE seq = ?').get(seq), v));
   });
 
   // ── S7: files ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -822,10 +953,17 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     if (!attachmentsReady()) return res.status(503).json({ error: 'attachments_unavailable' });
     const id = req.params.id;
     if (!ATTACHMENT_ID.test(id)) return res.status(404).json({ error: 'not_found' });
-    const row = db.prepare(`SELECT a.id, a.message_seq, a.filename, a.mime, a.size, a.owner, m.audience
-      FROM chat_attachments a LEFT JOIN chat_messages m ON m.seq = a.message_seq WHERE a.id = ?`).get(id);
-    const allowed = row && (row.message_seq === null ? row.owner === req.user.username : (isOrganizer(req) || row.audience === 'all'));
-    if (!allowed) return res.status(404).json({ error: 'not_found' });
+    // An unclaimed upload is its uploader's. A message's file is read by whoever the rule says, with the one difference D-6 makes: a file on a
+    // private message is read by every member on the trip (the words stay the parties'), so `file: true`.
+    const row = db.prepare(`SELECT a.id, a.message_seq, a.filename, a.mime, a.size, a.owner
+      FROM chat_attachments a LEFT JOIN chat_messages m ON m.seq = a.message_seq
+      WHERE a.id = @id AND ((a.message_seq IS NULL AND a.owner = @viewer) OR (a.message_seq IS NOT NULL AND ${FILE_READABLE}))`).get({ id, ...view(req) });
+    if (!row) return res.status(404).json({ error: 'not_found' });
+    // The file's name belongs to the message's words: a viewer who may read the file but not its message (D-6, a non-party) gets a
+    // neutral name, never the one the sender gave (boundary review of #931, F1).
+    if (row.message_seq !== null && !canRead(row.message_seq, view(req))) {
+      row.filename = `file${CANONICAL_EXTENSIONS[row.mime]?.[0] ?? ''}`;
+    }
     // The viewer is the signed-in member; the gate keeps another person from a private member's coordinates.
     sendAttachment(res, attachmentsDir, row, servedImage && ((r, read) => servedImage({ row: r, viewer: req.user.username, read })));
   });
@@ -846,14 +984,14 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
   router.post('/read', (req, res) => {
     const seq = req.body && typeof req.body === 'object' && !Array.isArray(req.body) && Number.isSafeInteger(req.body.seq) && req.body.seq >= 0 ? req.body.seq : null;
     if (seq === null) return res.status(400).json({ error: 'invalid_seq' });
-    const organizer = isOrganizer(req) ? 1 : 0;
+    const v = view(req);
     const username = req.user.username;
     // Clamped to the newest row this member can see: reading cannot mark a message that does not exist yet as read.
-    const newest = db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM chat_messages WHERE ${VISIBLE}`).get({ organizer }).s;
+    const newest = db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM chat_messages WHERE ${READABLE}`).get(v).s;
     const upTo = Math.min(seq, newest);
     db.prepare(`INSERT INTO chat_read_state (username, last_seq) VALUES (?, ?)
       ON CONFLICT (username) DO UPDATE SET last_seq = MAX(last_seq, excluded.last_seq)`).run(username, upTo);
-    res.json({ ok: true, unread: unread(username, organizer) });
+    res.json({ ok: true, unread: unread(v) });
   });
 
   // The room's Bot behavior (spec D11). Every signed-in member reads it (GET: that one key and nothing else); only an organizer writes it.
@@ -874,6 +1012,95 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     db.prepare('UPDATE chat_room_state SET bot_behavior = ?, updated_at = ? WHERE id = 1 AND bot_behavior IS NOT ?')
       .run(body.bot_behavior, new Date().toISOString(), body.bot_behavior);
     res.json({ bot_behavior: resolveBotBehavior(botBehaviorStmt.get()?.bot_behavior) });
+  });
+
+  // ── Private conversations (S1) ───────────────────────────────────────────────────────────────────────────────────────────────
+  // POST /conversations {parties: [username], with_bot?: boolean}   open or find. The caller is always a party; `parties` names the OTHERS
+  //                     (naming oneself changes nothing). The set (with the companion as one more member of it) is the identity: the same
+  //                     set again, whoever asks and in whatever order, is the same conversation (200); a new one is 201. 400 `invalid_parties`
+  //                     for somebody who is not on the trip (a person who left, the guest, an operator's login), for a list that is not a list
+  //                     of names, and for nobody else with no companion. 403 `not_a_member` for a caller who is not a trip member.
+  // GET  /conversations                       mine, most recently used first: { conversations: [{ id, parties, with_bot, started_at, last_used_at }] }
+  // GET  /conversations/:id/messages          read in one: { messages, has_more, cursor, conversation }; `before` and `limit` as on /messages.
+  //                     A conversation that does not exist and one the caller is not a party of (or has left the trip) are ONE 404.
+  // GET  /organizer/conversations             an organizer who is not necessarily a party (D-2, AC-17): every conversation as the list above, and
+  //                     nothing more. The check is the organizer's own (`authRequired` is not one), after the switch and the agent refusal.
+  // Every one of them is a 404 with the `web_chat_private` switch off or unknown, for everybody.
+  const userStmt = db.prepare('SELECT username, removed_at FROM users WHERE username = ?');
+  const secondaryStmt = () => (db.prepare("SELECT 1 AS yes FROM sqlite_master WHERE type = 'table' AND name = 'control_plane_secondary_organizers'").get()
+    ? db.prepare('SELECT 1 AS yes FROM control_plane_secondary_organizers WHERE username = ?') : null);
+  // On the trip: a row in `users` that has not been removed, that is not the guest login and not an operator's secondary-organizer login.
+  function onTheTrip(username) {
+    if (typeof username !== 'string' || !username || username === GUEST_USERNAME) return false;
+    const user = userStmt.get(username);
+    if (!user || user.removed_at) return false;
+    const secondary = secondaryStmt();
+    return !(secondary && secondary.get(username));
+  }
+  const findByKeyStmt = db.prepare('SELECT id, with_bot, created_at FROM chat_conversations WHERE party_key = ?');
+  const byUsedDesc = (a, b) => (a.last_used_at < b.last_used_at ? 1 : a.last_used_at > b.last_used_at ? -1 : b.id - a.id);
+
+  router.post('/conversations', privateOnly, (req, res) => {
+    const body = req.body;
+    const refuse = () => res.status(400).json({ error: 'invalid_parties' });
+    if (body === null || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some((k) => k !== 'parties' && k !== 'with_bot')) return refuse();
+    if (body.with_bot !== undefined && typeof body.with_bot !== 'boolean') return refuse();
+    const withBot = body.with_bot === true;
+    if (!Array.isArray(body.parties) || body.parties.length > PARTIES_MAX || !body.parties.every((u) => typeof u === 'string' && u.length > 0 && u.length <= 64)) return refuse();
+    const caller = req.user.username;
+    if (!onTheTrip(caller)) return res.status(403).json({ error: 'not_a_member' });
+    const set = new Set([caller, ...body.parties]);
+    if (![...set].every(onTheTrip)) return refuse();
+    if (set.size === 1 && !withBot) return refuse(); // nobody else, and no companion: that is not a conversation
+    const parties = [...set].sort();
+    const key = JSON.stringify(parties) + (withBot ? '+bot' : '');
+    const found = findByKeyStmt.get(key);
+    if (found) return res.status(200).json(conversationView(found));
+    let created;
+    try {
+      created = db.transaction(() => {
+        const at = new Date().toISOString();
+        const id = Number(db.prepare('INSERT INTO chat_conversations (party_key, with_bot, created_by, created_at) VALUES (?, ?, ?, ?)').run(key, withBot ? 1 : 0, caller, at).lastInsertRowid);
+        for (const username of parties) db.prepare('INSERT INTO chat_conversation_parties (conversation_id, username) VALUES (?, ?)').run(id, username);
+        return { id, with_bot: withBot ? 1 : 0, created_at: at };
+      })();
+    } catch (err) {
+      if (err && String(err.code).startsWith('SQLITE_CONSTRAINT')) { // a concurrent open of the same set won the unique key
+        const raced = findByKeyStmt.get(key);
+        if (raced) return res.status(200).json(conversationView(raced));
+      }
+      throw err;
+    }
+    res.status(201).json(conversationView(created));
+  });
+
+  router.get('/conversations', privateOnly, (req, res) => {
+    const rows = db.prepare(`SELECT c.id, c.with_bot, c.created_at FROM chat_conversations c
+      JOIN chat_conversation_parties cp ON cp.conversation_id = c.id AND cp.username = @viewer
+      JOIN users u ON u.username = cp.username AND u.removed_at IS NULL`).all({ viewer: req.user.username });
+    res.json({ conversations: rows.map(conversationView).sort(byUsedDesc) });
+  });
+
+  router.get('/conversations/:id/messages', privateOnly, (req, res) => {
+    const id = /^\d{1,15}$/.test(req.params.id) ? Number(req.params.id) : 0;
+    if (!id || !partyStmt.get({ id, viewer: req.user.username })) return res.status(404).json({ error: 'not_found' });
+    const before = req.query.before === undefined ? null : queryInt(req.query.before, { min: 1 });
+    let limit = req.query.limit === undefined ? PAGE_MAX : queryInt(req.query.limit, { min: 1 });
+    if ((req.query.before !== undefined && before === null) || limit === null) return res.status(400).json({ error: 'invalid_query' });
+    limit = Math.min(limit, PAGE_MAX);
+    const v = view(req);
+    const rows = db.prepare(`SELECT * FROM chat_messages WHERE conversation_id = @id AND ${READABLE} AND (@before IS NULL OR seq < @before)
+      ORDER BY seq DESC LIMIT ${limit + 1}`).all({ id, before, ...v });
+    const hasMore = rows.length > limit;
+    const page = (hasMore ? rows.slice(0, limit) : rows).reverse();
+    const cursor = db.prepare(`SELECT COALESCE(MAX(change_seq), 0) AS c FROM chat_messages WHERE conversation_id = @id AND ${READABLE}`).get({ id, ...v }).c;
+    res.json({ messages: page.map((r) => toRow(r, v)), has_more: hasMore, cursor, conversation: conversationView(conversationStmt.get(id)) });
+  });
+
+  router.get('/organizer/conversations', privateOnly, (req, res) => {
+    if (!isOrganizer(req)) return res.status(403).json({ error: 'organizer_only' });
+    const rows = db.prepare('SELECT id, with_bot, created_at FROM chat_conversations').all();
+    res.json({ conversations: rows.map(conversationView).sort(byUsedDesc).slice(0, ORGANIZER_CONVERSATIONS_MAX) });
   });
 
   registerOrganizerRoute(router, { db, isOrganizer });
@@ -906,11 +1133,12 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
   });
 
   const sweepExpired = () => db.prepare(`UPDATE chat_messages SET relay_state = 'expired'
-    WHERE author_kind = 'member' AND audience = 'all' AND addressed = 1 AND relay_state = 'pending' AND created_at < ?`)
+    WHERE author_kind = 'member' AND audience = 'all' AND conversation_id IS NULL AND addressed = 1 AND relay_state = 'pending' AND created_at < ?`)
     .run(new Date(Date.now() - PENDING_EXPIRES_MS).toISOString());
   // Only rows `pending` could have served: a member row for everyone. An organizers-only row does not exist for the relay
   // (boundary review of S5, F2: ack, state and reply_to_seq must not touch it or confirm that it exists).
-  const memberRow = (seq) => db.prepare("SELECT * FROM chat_messages WHERE seq = ? AND author_kind = 'member' AND audience = 'all'").get(seq);
+  // A private row does not exist for the relay either (S1: it learns conversations in S3).
+  const memberRow = (seq) => db.prepare("SELECT * FROM chat_messages WHERE seq = ? AND author_kind = 'member' AND audience = 'all' AND conversation_id IS NULL").get(seq);
   const bad = (res, error = 'invalid_request') => res.status(400).json({ error });
   // The companion has put a row in the room, so what it said it was checking has been said: the status line goes with it, in the same
   // transaction as the row (the row's own writes already move the `chat` revision, so this adds no second wake-up).
@@ -924,14 +1152,14 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
   const locationStmt = db.prepare('SELECT lat, lng, accuracy_m, taken_at FROM chat_locations WHERE message_seq = ? AND taken_at >= ? AND received_at >= ?');
 
   // The message a pending row replies to, as the COMPANION may be told it (follow-up to S0: a swipe reply must reach the companion as
-  // context). Built by `quoteOf` for a viewer who is NOT an organizer, so the audience rule is the same VISIBLE the members' lists use:
+  // context). Built by `quoteOf` for a viewer who is NOT an organizer, so the audience rule is the same readRule the members' lists use:
   // an original for organizers only is never quoted to the relay, whoever replied to it (fail safe: no quote and nothing that says why).
   // Absent too: the switch is off, the row is not a reply, or the original is gone (the relay is told nothing about a vanished message).
   // The author is the member's DISPLAY name (as `display_name` on the row), never the username; a companion row has none.
   const quoteAuthorStmt = db.prepare('SELECT u.name, u.name_en FROM users u WHERE u.username = ?');
   function companionQuoteOf(row) {
     if (row.reply_to_seq === null || row.reply_to_seq === undefined) return undefined;
-    const quote = quoteOf({ seq: row.seq, reply_to_seq: row.reply_to_seq }, 0);
+    const quote = quoteOf({ seq: row.seq, reply_to_seq: row.reply_to_seq }, RELAY_VIEW);
     if (!quote || quote.unavailable) return undefined;
     let author = null;
     if (quote.author_kind === 'member' && typeof quote.author === 'string') {
@@ -946,7 +1174,7 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
     sweepLocations(db);
     const rows = db.prepare(`SELECT m.seq, m.author, m.text, m.addressed, m.relay_state, m.created_at, m.reply_to_seq, u.name, u.name_en
       FROM chat_messages m LEFT JOIN users u ON u.username = m.author
-      WHERE m.author_kind = 'member' AND m.audience = 'all' AND m.seq > ? ORDER BY m.seq LIMIT ${PENDING_MAX_ROWS + 1}`).all(after);
+      WHERE m.author_kind = 'member' AND m.audience = 'all' AND m.conversation_id IS NULL AND m.seq > ? ORDER BY m.seq LIMIT ${PENDING_MAX_ROWS + 1}`).all(after);
     const messages = [];
     let bytes = 0;
     let truncated = rows.length > PENDING_MAX_ROWS;
@@ -1187,7 +1415,7 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
     if (!ATTACHMENT_ID.test(req.params.id)) return res.status(404).json({ error: 'not_found' });
     sweepExpired();
     const row = db.prepare(`SELECT a.id, a.filename, a.mime, a.owner FROM chat_attachments a JOIN chat_messages m ON m.seq = a.message_seq
-      WHERE a.id = ? AND m.author_kind = 'member' AND m.audience = 'all' AND m.addressed = 1 AND m.relay_state = 'pending'`).get(req.params.id);
+      WHERE a.id = ? AND m.author_kind = 'member' AND m.audience = 'all' AND m.conversation_id IS NULL AND m.addressed = 1 AND m.relay_state = 'pending'`).get(req.params.id);
     if (!row) return res.status(404).json({ error: 'not_found' });
     // The relay carries it on to the companion: nobody is identified, so a private member's photo goes without its position.
     sendAttachment(res, attachmentsDir, row, servedImage && ((r, read) => servedImage({ row: r, viewer: null, read })));
@@ -1281,7 +1509,7 @@ function registerOrganizerRoute(router, { db, isOrganizer }) {
     const stale = new Date(now - PENDING_EXPIRES_MS).toISOString();
     const since = new Date(now - UNANSWERED_WINDOW_MS).toISOString();
     for (const m of db.prepare(`SELECT seq, author, text, relay_state, created_at FROM chat_messages
-      WHERE author_kind = 'member' AND audience = 'all' AND created_at >= @since
+      WHERE author_kind = 'member' AND audience = 'all' AND conversation_id IS NULL AND created_at >= @since
         AND ((addressed = 1 AND (relay_state IN ('unanswered', 'expired') OR (relay_state = 'pending' AND created_at < @stale)))
           OR (addressed = 0 AND relay_state = 'unanswered'))
       ORDER BY seq DESC LIMIT ${ORGANIZER_LIST_MAX}`).all({ since, stale })) {
