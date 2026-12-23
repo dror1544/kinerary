@@ -13,6 +13,7 @@ import AnnouncementsPage from "./AnnouncementsPage";
 import LivePage from "./LivePage";
 import FlightServicePage from "./FlightServicePage";
 import ModelsPage from "./ModelsPage";
+import { ScopedModels, useScopedModels } from "./ScopedModels";
 
 /**
  * The owner dashboard's route tree (slice S1), mounted at `/owner/*`. It exists only on the owner host: the first thing it does is ask
@@ -44,6 +45,7 @@ export default function OwnerApp() {
         <Route path="accounts/:id" element={<Protected owner={owner}><AccountPage /></Protected>} />
         <Route path="live" element={<Protected owner={owner}><LivePage /></Protected>} />
         <Route path="trips" element={<Protected owner={owner}><TripsPage /></Protected>} />
+        <Route path="trips/:id" element={<Protected owner={owner}><TripPage /></Protected>} />
         <Route path="flights" element={<Protected owner={owner}><FlightServicePage /></Protected>} />
         <Route path="cost" element={<Protected owner={owner}><CostPage /></Protected>} />
         <Route path="announcements" element={<Protected owner={owner}><AnnouncementsPage /></Protected>} />
@@ -300,11 +302,17 @@ function AccountPage() {
               <thead><tr><th>Trip</th><th>State</th><th>Role</th><th>Last activity</th></tr></thead>
               <tbody>
                 {account.data.trips.map((trip) => (
-                  <tr key={trip.id}><td>{trip.slug}</td><td>{trip.state}{trip.active ? " (active)" : ""}</td><td>{trip.role}</td><td>{stamp(trip.lastActivityAt)}</td></tr>
+                  <tr key={trip.id}><td><Link to={`/owner/trips/${trip.id}`}>{trip.slug}</Link></td><td>{trip.state}{trip.active ? " (active)" : ""}</td><td>{trip.role}</td><td>{stamp(trip.lastActivityAt)}</td></tr>
                 ))}
               </tbody>
             </table>
           )}
+          <ScopedModels scope="account" id={id} />
+          <UsageSection
+            title="Usage attributed to this person"
+            blurb="Most calls record no person, so these numbers are lower than the totals on the Cost page: they count only the calls that name this person."
+            filter={{ user: id }} breakdowns={[{ by: "service", heading: "Functionality" }, { by: "trip", heading: "Trip" }]}
+          />
         </>
       )}
     </>
@@ -324,7 +332,7 @@ function TripsPage() {
           <tbody>
             {rows.map((trip) => (
               <tr key={trip.id}>
-                <td>{trip.slug}</td><td>{trip.state}{trip.active ? " (active)" : ""}</td>
+                <td><Link to={`/owner/trips/${trip.id}`}>{trip.slug}</Link></td><td>{trip.state}{trip.active ? " (active)" : ""}</td>
                 <td>{trip.owner ? <Link to={`/owner/accounts/${trip.owner.id}`}>{trip.owner.displayName}</Link> : "—"}</td>
                 <td className="num">{trip.memberCount}</td><td>{trip.channels.length ? trip.channels.join(", ") : "none"}</td><td>{stamp(trip.lastActivityAt)}</td>
               </tr>
@@ -332,6 +340,29 @@ function TripsPage() {
           </tbody>
         </table>
       ))}
+    </>
+  );
+}
+
+function TripPage() {
+  const { id = "" } = useParams();
+  const view = useScopedModels("trip", id);
+  if (view.error instanceof OwnerApiError && view.error.status === 404) return <><p>No such trip.</p><Link to="/owner/trips">Back to trips</Link></>;
+  return (
+    <>
+      <div className="page-title">
+        <div><p className="eyebrow">Trip</p><h1>{view.data?.label ?? "Trip"}</h1></div>
+        <Link className="text-button" to="/owner/trips">All trips</Link>
+      </div>
+      {view.isPending || view.isError ? <Loading query={view} label="the trip" /> : (
+        <p>State: {view.data.retired ? "retired" : view.data.state ?? "unknown"}.</p>
+      )}
+      <ScopedModels scope="trip" id={id} />
+      <UsageSection
+        title="Usage for this trip"
+        blurb="Only the calls that name this trip are counted, so these numbers can be lower than the trip's real use."
+        filter={{ trip: id }} breakdowns={[{ by: "service", heading: "Functionality" }]}
+      />
     </>
   );
 }
@@ -392,6 +423,58 @@ function costBreakdown(totals: OwnerUsageMeasures): string | null {
     totals.unpricedCalls ? `${totals.unpricedCalls} unknown` : null,
   ].filter((part): part is string => part !== null);
   return parts.length === 0 ? null : `Of ${totals.calls} calls: ${parts.join(", ")}.`;
+}
+
+/** The last 30 days of the usage report for one account or one trip, split as asked. The Cost page's own figures and cells, no new API. */
+function UsageSection({ title, blurb, filter, breakdowns }: {
+  title: string; blurb: string; filter: { trip?: string; user?: string }; breakdowns: Array<{ by: OwnerUsageGroup; heading: string }>;
+}) {
+  const [period] = useState(() => ({ from: day(new Date(Date.now() - 29 * 86_400_000)), to: day(new Date()) }));
+  const titleId = `usage-${filter.user ? "account" : "trip"}`;
+  return (
+    <section aria-labelledby={titleId}>
+      <h2 id={titleId}>{title}</h2>
+      <p className="subtle">{blurb} The last 30 days, {period.from} to {period.to}.</p>
+      {breakdowns.map((breakdown, index) => <UsageBreakdown key={breakdown.by} breakdown={breakdown} period={period} filter={filter} withTotals={index === 0} />)}
+    </section>
+  );
+}
+
+function UsageBreakdown({ breakdown, period, filter, withTotals }: {
+  breakdown: { by: OwnerUsageGroup; heading: string }; period: { from: string; to: string }; filter: { trip?: string; user?: string }; withTotals: boolean;
+}) {
+  const query = useQuery({
+    queryKey: ["owner-usage", breakdown.by, period.from, period.to, filter.trip ?? null, filter.user ?? null],
+    queryFn: () => ownerApi.usage({ by: breakdown.by, ...period, ...filter }),
+    retry: false,
+  });
+  const data = query.data;
+  return (
+    <>
+      {query.error ? <Notice>{describeOwnerError(query.error)}</Notice> : <Loading query={query} label="usage" />}
+      {data && withTotals && data.rows.length > 0 ? (
+        <dl aria-label="Totals" style={{ display: "flex", gap: 24, flexWrap: "wrap" }}>
+          <div><dt>Calls</dt><dd>{count(data.totals.calls)}</dd></div>
+          <div><dt>Tokens in</dt><dd>{count(data.totals.inputTokens)}</dd></div>
+          <div><dt>Tokens out</dt><dd>{count(data.totals.outputTokens)}</dd></div>
+          <div><dt>Cost</dt><dd>{costCell(data.totals)}</dd></div>
+        </dl>
+      ) : null}
+      {data ? (data.rows.length === 0 ? <p>No calls in this period.</p> : (
+        <table aria-label={`Usage by ${breakdown.heading.toLowerCase()}`}>
+          <thead><tr><th>{breakdown.heading}</th><th className="num">Calls</th><th className="num">Tokens in</th><th className="num">Tokens out</th><th className="num">Cost</th></tr></thead>
+          <tbody>
+            {data.rows.map((row) => (
+              <tr key={row.key ?? "unattributed"}>
+                <td>{row.label ?? row.key ?? `unattributed ${breakdown.by}`}</td>
+                <td className="num">{count(row.calls)}</td><td className="num">{count(row.inputTokens)}</td><td className="num">{count(row.outputTokens)}</td><td className="num">{costCell(row)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )) : null}
+    </>
+  );
 }
 
 function CostPage() {

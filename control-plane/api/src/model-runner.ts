@@ -168,8 +168,14 @@ export interface StructuredModelRequest<T> {
    */
   attachments?: readonly ModelAttachment[];
   /**
-   * Who the call is for, for the owner's cost ledger (usage-ledger.ts) and nothing else: no runner reads it, and it is never part
-   * of a prompt. Ids only. Absent means the call site did not have one at hand, and the ledger shows the call as unattributed.
+   * Who the call is for: the owner's cost ledger (usage-ledger.ts) records it, and the switchable runner (model-task-settings.ts)
+   * resolves the call's model chain under it (the person's chain, then the trip's, then the global one). It is never part of a
+   * prompt, and no adapter reads it. Ids only. Absent means the call site did not have one at hand: the ledger shows the call as
+   * unattributed and the global chain serves it.
+   *
+   * BECAUSE IT ROUTES, it must come only from a server-resolved session or route (an interview session's own row, a binding the
+   * relay resolved, a route's authenticated trip) — never from message text, and never worked out from a platform or chat id.
+   * An id a sender could influence would let them choose which saved chain, and so which provider and model, serves a call.
    */
   attribution?: { tripId?: string; userId?: string };
 }
@@ -177,7 +183,8 @@ export interface StructuredModelRequest<T> {
 /**
  * The `attribution` field for a call site that may or may not know the trip and the person: `{}` when it knows neither, so the
  * request carries no empty object. A `userId` is passed ONLY by a caller that resolved a person (an interview session's own user);
- * it is never worked out from a chat or platform id here.
+ * it is never worked out from a chat or platform id here. Both ids also pick the call's model chain (see `attribution`), so a
+ * caller passes what the server resolved and nothing a message carried.
  */
 export function attributionFor(who: { tripId?: string; userId?: string }): { attribution?: { tripId?: string; userId?: string } } {
   const attribution = { ...(who.tripId ? { tripId: who.tripId } : {}), ...(who.userId ? { userId: who.userId } : {}) };

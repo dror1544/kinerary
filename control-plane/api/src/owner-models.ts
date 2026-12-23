@@ -25,7 +25,8 @@ import {
   MAX_CHAIN, RUNNER_KINDS, SWITCHABLE_TASKS, fallbacksFromJson, setTaskOverride,
   type ChainEntry, type RunnerKind, type SwitchableTask, type TaskBinding,
 } from "./model-task-settings.js";
-import { registerCompanionModelRoutes } from "./owner-companion-models.js";
+import { KEYLIKE_MODEL, registerCompanionModelRoutes } from "./owner-companion-models.js";
+import { registerModelBindingRoutes } from "./owner-model-bindings.js";
 import { sha256, type OwnerAccount, type OwnerAuditAction } from "./owner-auth.js";
 
 export type Who = { owner: OwnerAccount; via: "session" | "key"; keyId?: string };
@@ -160,7 +161,7 @@ const MODEL_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,99}$/;
 const HERMES_PROFILE_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
 /** Whether an entry read back from a table may be shown: the shapes `validateChain` accepts on the way in. */
-const shownModel = (entry: ChainEntry): boolean =>
+export const shownModel = (entry: ChainEntry): boolean =>
   MODEL_SHAPE.test(entry.model) && (entry.runner !== "hermes" || HERMES_PROFILE_SHAPE.test(entry.model));
 
 export type ChainProblem = "unknown_task" | "not_editable" | "empty" | "too_long" | "unknown_runner" | "bad_model" | "forbidden_model" | "duplicate_entry";
@@ -177,6 +178,8 @@ export function validateChain(task: string, chain: unknown): { ok: true; task: S
     const entry = (item && typeof item === "object" ? item : {}) as { runner?: unknown; model?: unknown };
     if (typeof entry.runner !== "string" || !spec.allowedRunners.includes(entry.runner)) return { ok: false, reason: "unknown_runner" };
     if (typeof entry.model !== "string" || !MODEL_SHAPE.test(entry.model)) return { ok: false, reason: "bad_model" };
+    // A model id never looks like a credential: a key pasted into this field would be kept in an append-only history and shown to read keys.
+    if (KEYLIKE_MODEL.test(entry.model)) return { ok: false, reason: "bad_model" };
     // For the Hermes runner the "model" is a profile name handed to `hermes -p`: a plain name, never a path.
     if (entry.runner === "hermes" && !HERMES_PROFILE_SHAPE.test(entry.model)) return { ok: false, reason: "bad_model" };
     // Stricter than the runner's own exact-match list: any spelling or variant of a router that picks the model itself.
@@ -242,7 +245,7 @@ const sameChain = (a: readonly ChainEntry[], b: readonly ChainEntry[]): boolean 
 /** How long the relay has to pick a saved chain up before the page says it has not (two of its 30-second polls, and slack). */
 const PICKUP_GRACE_MS = 90_000;
 
-async function functionBodies(db: pg.Pool, deps: OwnerModelsDeps, only?: string) {
+export async function functionBodies(db: pg.Pool, deps: OwnerModelsDeps, only?: string) {
   const [saved, relay, served] = await Promise.all([
     db.query<{ task: string; runner: RunnerKind; model: string; fallbacks: unknown; changed_at: Date }>(
       "SELECT task, runner, model, fallbacks, changed_at FROM control_plane.model_task_settings",
@@ -397,6 +400,14 @@ export function registerOwnerModelRoutes(ctx: OwnerModelsContext): void {
 
   // The companions' saved chain (owner-companion-models.ts). Saving shares the credential saves' budget per minute, under its own name.
   registerCompanionModelRoutes(ctx, { recommended: COMPANION_DEFAULT_CHAIN, admit: () => saveAdmitted("companions") });
+
+  // A chain per trip and per account (owner-model-bindings.ts). Its own budget under its own name: the credentials', the companions' and
+  // these never spend each other's. It is handed what it needs of this file, so the two never import one another at load time.
+  registerModelBindingRoutes(ctx, {
+    admit: () => saveAdmitted("bindings"),
+    functions: MODEL_FUNCTIONS, runners: RUNNERS, recommended: RECOMMENDED_CHAIN, validateChain, shownModel,
+    globalBodies: (only) => functionBodies(db, deps, only),
+  });
 
   scope.get("/v1/owner/models/functions", async (request, reply) => {
     const who = await guard(request, reply, "read", false);

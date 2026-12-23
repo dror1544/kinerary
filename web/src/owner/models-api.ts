@@ -80,6 +80,57 @@ export interface CompanionModels {
   unassigned: number;
 }
 
+// ── A chain per trip and per account (docs/specs/sprint-10/x-owner-f3-scoped-bindings.md) ──────────────────────────────────
+
+export type BindingScopeKind = "trip" | "account";
+/** Where the chain in force comes from. `account` and `trip` are the scope's own; the rest are what is under it. */
+export type BindingSource = "account" | "trip" | "global" | "environment" | "none" | "unknown";
+export interface ScopedFunction {
+  task: string;
+  label: string;
+  group: FunctionGroup;
+  description: string;
+  editable: boolean;
+  /** Why it cannot be edited for this scope; absent when it can. */
+  reason?: string;
+  /** A fact about where this functionality is used, shown on the row. */
+  note?: string;
+  allowedRunners: string[];
+  maxChain: number;
+  /** This scope's own chain, or null when it has none. */
+  own: ChainEntry[] | null;
+  /** The chain in force for this scope's calls: its own, else the next one down; null when unknown. */
+  chain: ChainEntry[] | null;
+  source: BindingSource;
+  changedAt: string | null;
+}
+export interface ScopedView {
+  scope: BindingScopeKind;
+  id: string;
+  /** A trip's slug, or the name the person chose. */
+  label: string;
+  state?: string | null;
+  retired?: boolean;
+  limit: number;
+  runners: ModelRunner[];
+  recommended: ChainEntry[];
+  functions: ScopedFunction[];
+  /** An account's trips that have a chain of their own. */
+  trips?: Array<{ tripId: string; label: string; task: string; taskLabel: string; chain: ChainEntry[] }>;
+}
+export interface BindingListItem {
+  scope: BindingScopeKind;
+  id: string;
+  label: string;
+  task: string;
+  taskLabel: string;
+  chain: ChainEntry[];
+  changedAt: string | null;
+  /** False for a retired trip or a deleted account: the chain is still counted toward the limit. */
+  live: boolean;
+}
+export interface BindingList { limit: number; bindings: BindingListItem[] }
+
 const base = "/v1/owner/models";
 const enc = encodeURIComponent;
 
@@ -94,6 +145,11 @@ export const modelsApi = {
   companions: () => call<CompanionModels>("GET", `${base}/companions`),
   saveCompanions: (input: { chain: CompanionEntry[]; delegation: CompanionEntry | null }) => call<CompanionModels>("PUT", `${base}/companions`, input),
   clearCompanions: () => call<CompanionModels>("DELETE", `${base}/companions`),
+  bindings: () => call<BindingList>("GET", `${base}/bindings`),
+  scopedModels: (scope: BindingScopeKind, id: string) => call<ScopedView>("GET", `${base}/bindings/${scope}/${enc(id)}`),
+  saveBinding: (scope: BindingScopeKind, id: string, task: string, chain: ChainEntry[]) =>
+    call<{ function: ScopedFunction }>("PUT", `${base}/bindings/${scope}/${enc(id)}/${enc(task)}`, { chain }),
+  clearBinding: (scope: BindingScopeKind, id: string, task: string) => call<Record<string, never>>("DELETE", `${base}/bindings/${scope}/${enc(id)}/${enc(task)}`),
 };
 
 export function errorCode(error: unknown): string {
@@ -111,6 +167,10 @@ export function describeModelsError(error: unknown): string {
     case "INSUFFICIENT_SCOPE": return "This session cannot change model settings.";
     case "ORIGIN_INVALID": case "CSRF_INVALID": return "The page was out of date. Reload it and try again.";
     case "TOO_SOON": return "Too many tries in a short time. Wait a moment and try again.";
+    case "too_many_bindings": return "There are already as many trip and account chains as the limit allows. Remove one before adding another.";
+    case "TRIP_NOT_FOUND": return "That trip no longer exists, or was retired.";
+    case "ACCOUNT_NOT_FOUND": return "That account no longer exists.";
+    case "FUNCTION_NOT_FOUND": return "That functionality does not exist.";
     case "INVALID_REQUEST": return reason ? describeChainReason(reason) : "That value is not valid.";
     default: return "The request could not be completed.";
   }

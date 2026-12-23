@@ -28,6 +28,7 @@ import {
   type StructuredModelRunner,
 } from "./model-runner.js";
 import { structuredLog } from "./redaction.js";
+import { loadScopedBindings, NO_SCOPED_BINDINGS, type ScopedBindings } from "./model-bindings.js";
 
 /** The tasks an override may name. */
 export const SWITCHABLE_TASKS = ["interpret", "extract_intake", "extract_itinerary", "read_image", "group_judge"] as const;
@@ -136,11 +137,23 @@ export async function setTaskOverride(
 
 // ── The switchable runner ────────────────────────────────────────────────────
 
-export type BindingSource = "override" | "environment" | "none";
+/** `account` and `trip` are a chain saved for that person or trip (model-bindings.ts); `override` is the global one. */
+export type BindingSource = "account" | "trip" | "override" | "environment" | "none";
+
+/** Whose call it is, for resolving a scoped chain: the same ids a call's `attribution` carries. */
+export interface BindingWho {
+  tripId?: string;
+  userId?: string;
+}
 
 export interface SwitchableRunner extends StructuredModelRunner {
   /** Replace the overrides in force. Affects calls that START after this. */
   apply(overrides: ReadonlyMap<string, TaskBinding>): void;
+  /**
+   * Replace the per-trip and per-account chains in force, as `apply` does the global ones. Never called, or called with
+   * nothing: every call resolves exactly as before scoped chains existed.
+   */
+  applyScoped(scoped: ScopedBindings): void;
   /**
    * Replace the environment's runner and forget every runner built from a binding, so the next call is built again. For the one
    * thing that changes what a binding BUILDS into without changing the binding: the credentials it is built under (a provider
@@ -149,8 +162,30 @@ export interface SwitchableRunner extends StructuredModelRunner {
   rebase(base: StructuredModelRunner): void;
   /** Whether a binding can actually serve a call — checked before it is saved. */
   canServe(task: string, binding: TaskBinding): boolean;
-  /** The binding a task would be served by right now, and where it comes from. */
-  effective(task: string): { binding: TaskBinding | null; source: BindingSource };
+  /**
+   * The binding a task would be served by right now, and where it comes from. With `who`, a chain saved for that person or trip
+   * is looked at first (source `account`, `trip`); without it, the answer is the global one, as it has always been.
+   */
+  effective(task: string, who?: BindingWho): { binding: TaskBinding | null; source: BindingSource };
+}
+
+/**
+ * `runner.describe(task)`, answered for the person and trip a call is for. A caller that gates on or keys by what a task is pinned to
+ * (document-intake.ts, document-vision.ts: "is a model configured" and the key a stored reading is filed under) must ask this way: the
+ * runner's own `describe` is the GLOBAL answer, so a reading made by a trip's or an account's chain would be filed under the global
+ * model, and a task configured only for that trip would read as not configured. With no `who`, or no scoped chain serving it, this is
+ * exactly `runner.describe(task)`, and `undefined` still means the runner cannot say what it is.
+ */
+export function describeFor(
+  runner: StructuredModelRunner,
+  task: string,
+  who?: BindingWho,
+): { provider: string; model: string } | null | undefined {
+  if (who && (who.tripId || who.userId) && isSwitchableRunner(runner)) {
+    const { binding, source } = runner.effective(task, who);
+    if (binding && (source === "account" || source === "trip")) return { provider: binding.runner, model: binding.model };
+  }
+  return runner.describe ? runner.describe(task) : undefined;
 }
 
 export function isSwitchableRunner(runner: StructuredModelRunner | undefined): runner is SwitchableRunner {
@@ -174,6 +209,7 @@ export function switchableRunner(
 ): SwitchableRunner {
   let base = initialBase;
   let overrides: ReadonlyMap<string, TaskBinding> = new Map();
+  let scopedChains: ScopedBindings = NO_SCOPED_BINDINGS;
   const built = new Map<string, StructuredModelRunner | undefined>();
   /**
    * A binding with fallbacks is `quotaChainRunner` over its entries. EVERY entry must build: a chain with an entry that cannot
@@ -202,10 +238,34 @@ export function switchableRunner(
     const binding = overrides.get(task);
     return binding ? runnerFor(task, binding) : undefined;
   };
+  /**
+   * The chain a call is served by, scope by scope: the person's, then the trip's, then the global override. A scope whose chain
+   * exists but does not build is skipped (no key, an unknown runner): the next one down serves. Null: the environment's runner.
+   * The ids come from the call's `attribution`, which only a server-resolved session or route may set.
+   */
+  const resolve = (task: string, who?: BindingWho): { binding: TaskBinding; runner: StructuredModelRunner; source: BindingSource } | null => {
+    const candidates: Array<[BindingSource, TaskBinding | undefined]> = [
+      ["account", who?.userId ? scopedChains.user.get(who.userId)?.get(task) : undefined],
+      ["trip", who?.tripId ? scopedChains.trip.get(who.tripId)?.get(task) : undefined],
+      ["override", overrides.get(task)],
+    ];
+    for (const [source, binding] of candidates) {
+      if (!binding) continue;
+      const chosen = runnerFor(task, binding);
+      if (chosen) return { binding, runner: chosen, source };
+    }
+    return null;
+  };
 
   return {
     apply(next) {
       overrides = new Map(next);
+    },
+    applyScoped(next) {
+      scopedChains = {
+        trip: new Map([...next.trip].map(([id, tasks]) => [id, new Map(tasks)])),
+        user: new Map([...next.user].map(([id, tasks]) => [id, new Map(tasks)])),
+      };
     },
     rebase(next) {
       base = next;
@@ -214,9 +274,9 @@ export function switchableRunner(
     canServe(task, binding) {
       return !FORBIDDEN_MODELS.has(binding.model) && runnerFor(task, binding) !== undefined;
     },
-    effective(task) {
-      const binding = overrides.get(task);
-      if (binding && override(task)) return { binding, source: "override" };
+    effective(task, who) {
+      const chosen = resolve(task, who);
+      if (chosen) return { binding: chosen.binding, source: chosen.source };
       const pinned = base.describe?.(task);
       if (!pinned) return { binding: null, source: "none" };
       const fallback = base.describeFallback ? base.describeFallback(task) : null;
@@ -241,8 +301,16 @@ export function switchableRunner(
       if (chosen) return chosen.describeFallback ? chosen.describeFallback(task) : null;
       return base.describeFallback ? base.describeFallback(task) : null;
     },
-    run<T>(req: StructuredModelRequest<T>): Promise<RunnerResult<T>> {
-      return (override(req.task) ?? base).run(req);
+    async run<T>(req: StructuredModelRequest<T>): Promise<RunnerResult<T>> {
+      const chosen = resolve(req.task, req.attribution);
+      if (!chosen) return base.run(req);
+      if (chosen.source === "override") return chosen.runner.run(req);
+      // A scoped chain: `describe` stays the global one (the runtime report is per functionality), and the usage ledger names the
+      // model of a call from `describe` unless the result says who served it. So a scoped call says it, or the ledger would
+      // record the global model for a call the person's or the trip's chain served. A chain that fell back already says so.
+      const result = await chosen.runner.run(req);
+      const pin = chosen.runner.describe?.(req.task);
+      return pin && !result.servedBy && !result.usedFallback ? { ...result, servedBy: { provider: pin.provider, model: pin.model } } : result;
     },
   };
 }
@@ -337,10 +405,18 @@ export function startTaskOverrideRefresh(
     if (refreshing) return;
     refreshing = true;
     quiet(hooks.before)
-      .then(() => loadTaskOverrides(db))
-      .then(async (overrides) => {
-        await verifyCodexOverrides(overrides, log, codexProbe);
+      // Both reads, then both applied: a failure of either keeps the whole of what is in force, so the global chains are never
+      // swapped in alone against scoped ones from an earlier read (or the other way round).
+      .then(() => Promise.all([loadTaskOverrides(db), loadScopedBindings(db)]))
+      .then(async ([overrides, scoped]) => {
+        // One probe over every chain that is about to be in force: a scoped codex entry is checked like a global one.
+        const everyChain = new Map<string, TaskBinding>(overrides);
+        for (const scope of ["trip", "user"] as const) {
+          for (const [id, tasks] of scoped[scope]) for (const [task, binding] of tasks) everyChain.set(`${scope}:${id}:${task}`, binding);
+        }
+        await verifyCodexOverrides(everyChain, log, codexProbe);
         runner.apply(overrides);
+        runner.applyScoped(scoped);
         await quiet(hooks.after);
       })
       .catch((error) => {

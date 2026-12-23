@@ -68,12 +68,15 @@ const SCRIPT: { needle: string; phases: unknown[]; evidence: string }[] = [
   { needle: "Revised Tokyo stay", phases: [{ name: "Tokyo", name_en: "Tokyo", start: "2026-09-19", end: "2026-09-24" }], evidence: "Tokyo 2026-09-19 to 2026-09-24" },
 ];
 
-function scriptedRunner(): StructuredModelRunner & { calls: number } {
+function scriptedRunner(): StructuredModelRunner & { calls: number; attributions: unknown[] } {
   const runner = {
     calls: 0,
+    /** What each request carried as `attribution`: it picks the saved model chain that serves the call (F3). */
+    attributions: [] as unknown[],
     describe: () => ({ provider: "scripted", model: "fixture-1" }),
     async run<T>(req: StructuredModelRequest<T>): Promise<RunnerResult<T>> {
       runner.calls += 1;
+      runner.attributions.push(req.attribution);
       const hit = SCRIPT.find((s) => req.prompt.includes(s.needle));
       if (!hit) return { ok: false, reason: "FAILED", detail: "unscripted", attempts: 1, ms: 0 };
       const parsed = req.parse({
@@ -123,6 +126,7 @@ class MediaStore {
 interface Trip {
   pool: pg.Pool;
   tripId: string;
+  userId: string;
   sessionId: string;
   telegram: Recorder;
   media: MediaStore;
@@ -194,7 +198,7 @@ async function withConfirmedTrip(fn: (trip: Trip) => Promise<void>): Promise<voi
       media: { telegram, store: media, baseUrl: "http://127.0.0.1:4312", log: () => {} },
       log: () => {},
     } as never;
-    await fn({ pool, tripId, sessionId: started.kind === "started" ? started.sessionId : "", telegram, media, runner, pushed, deps });
+    await fn({ pool, tripId, userId, sessionId: started.kind === "started" ? started.sessionId : "", telegram, media, runner, pushed, deps });
   } finally {
     await pool.end();
     await rm(root, { recursive: true, force: true });
@@ -277,6 +281,14 @@ describe("documents after confirmation", { skip: SKIP ? "no CONTROL_PLANE_TEST_D
       await tap(trip, approve!);
       assert.equal(await count(trip.pool, "SELECT count(*)::int AS n FROM control_plane.intake_versions WHERE trip_id = $1", [trip.tripId]), 2, "a second tap applies nothing");
       assert.equal(trip.telegram.acks.at(-1), uiString("correctionAlreadyDecided", "en"));
+    });
+  });
+
+  test("F3: the post-confirmation reading carries the interview session's own trip and person", async () => {
+    await withConfirmedTrip(async (trip) => {
+      await upload(trip, DOCS.voucher, "901");
+      assert.equal(trip.runner.calls, 1);
+      assert.deepEqual(trip.runner.attributions, [{ tripId: trip.tripId, userId: trip.userId }]);
     });
   });
 

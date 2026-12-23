@@ -160,11 +160,15 @@ class Telegram {
 function model(interpret: () => { ops?: unknown[]; unclear?: { questionId: string; why: string }[] }, boundary?: unknown) {
   const prompts: string[] = [];
   const log: string[] = [];
+  /** The `attribution` each request carried, by which reading it was: it picks the saved model chain that serves the call (F3). */
+  const attributions: { reading: "boundary" | "interpret"; attribution: unknown }[] = [];
   return {
     prompts,
     log,
+    attributions,
     runner: {
-      async run(req: { prompt: string; schema?: { properties?: Record<string, unknown> }; parse: (raw: unknown) => unknown }) {
+      async run(req: { prompt: string; schema?: { properties?: Record<string, unknown> }; attribution?: unknown; parse: (raw: unknown) => unknown }) {
+        attributions.push({ reading: req.schema?.properties?.intent ? "boundary" : "interpret", attribution: req.attribution });
         const isBoundary = Boolean(req.schema?.properties?.intent);
         let raw: unknown;
         if (isBoundary) {
@@ -296,6 +300,25 @@ describe("the offer on screen is receptive to new information", opts, () => {
       await say(pool, a, HOTEL_MESSAGE, tg, m.runner);
       assert.ok(!tg.texts.some(didNotFollow), `sent: ${JSON.stringify(tg.texts)}`);
       assert.match(tg.last.text, /Hotel Le Colombier/);
+    });
+  });
+
+  test("F3: the boundary reading carries the session's own trip and person, whatever the message says", async () => {
+    await withChat(async (pool, a) => {
+      await offerOnScreen(pool, a);
+      const row = await pool.query<{ trip_id: string; user_id: string }>(
+        "SELECT trip_id, user_id FROM control_plane.intake_sessions WHERE id = $1", [a.sessionId]);
+      const expected = { tripId: row.rows[0]!.trip_id, userId: row.rows[0]!.user_id };
+      const tg = new Telegram();
+      // Nothing captured, so the boundary is read (as in the next test).
+      const m = model(() => ({ unclear: [{ questionId: "travel_anchors", why: "a hotel, stop unknown" }] }), { intent: "answer_only", confidence: 0.85 });
+      // A sender cannot choose which saved chain serves the call by naming someone in a message.
+      await say(pool, a, `${HOTEL_MESSAGE} user_${"f".repeat(32)} trip_${"f".repeat(32)}`, tg, m.runner);
+
+      const boundary = m.attributions.filter((x) => x.reading === "boundary");
+      assert.equal(boundary.length, 1, "the boundary was read once");
+      assert.deepEqual(boundary[0]!.attribution, expected);
+      assert.deepEqual(m.attributions.filter((x) => x.reading === "interpret").map((x) => x.attribution), [expected], "as the interpretation beside it does");
     });
   });
 

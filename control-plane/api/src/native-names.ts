@@ -28,7 +28,8 @@
  */
 import type pg from "pg";
 import type { Language } from "./intake-copy.js";
-import type { RunnerResult, StructuredModelRunner } from "./model-runner.js";
+import { interviewSessionIdentity } from "./interview-usage.js";
+import { attributionFor, type RunnerResult, type StructuredModelRunner } from "./model-runner.js";
 import { structuredLog } from "./redaction.js";
 
 /** The task whose binding is used: the interview's own (`INTERPRET_*`). A separate task name would need its own env. */
@@ -196,6 +197,9 @@ export async function nativeSeedNames(
           ...(needName ? { name: name! } : {}),
           ...(needPlace ? { destination: place! } : {}),
         };
+        // The trip and the person the session row itself names: they pick the saved chain that serves this call (the account's,
+        // then the trip's) and are recorded in the cost ledger. From the database, never from the input; best effort.
+        const whose = attributionFor(await interviewSessionIdentity(db, sessionId));
         const wait = deadline(timeoutMs);
         let outcome: RunnerResult<{ name?: string; destination?: string }> | "timeout";
         try {
@@ -213,6 +217,7 @@ export async function nativeSeedNames(
                 required: Object.keys(asked),
               },
               timeoutMs,
+              ...whose,
               parse: (raw) => {
                 if (typeof raw !== "object" || raw === null) return null;
                 const r = raw as Record<string, unknown>;

@@ -1,8 +1,9 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
 import {
   describeModelsError, errorCode, modelsApi,
-  type ChainEntry, type CompanionEntry, type CompanionModels, type CompanionState, type CompanionTrip, type CredentialSource, type FunctionGroup, type ModelFunction, type ModelFunctions, type ModelProvider, type ModelProviders,
+  type BindingList, type ChainEntry, type CompanionEntry, type CompanionModels, type CompanionState, type CompanionTrip, type CredentialSource, type FunctionGroup, type ModelFunction, type ModelFunctions, type ModelProvider, type ModelProviders,
   type ModelRunner, type ProviderTestDetail,
 } from "./models-api";
 
@@ -18,6 +19,8 @@ import {
 const PROVIDERS_KEY = ["owner-models-providers"];
 const FUNCTIONS_KEY = ["owner-models-functions"];
 const COMPANIONS_KEY = ["owner-models-companions"];
+/** Every scoped chain. The pages that save or remove one (ScopedModels.tsx) invalidate this key by its first word, "owner-bindings". */
+export const BINDINGS_LIST_KEY = ["owner-bindings", "list"];
 
 const GROUPS: Array<{ id: FunctionGroup; title: string; blurb: string }> = [
   { id: "relay", title: "Relay", blurb: "Model calls the relay makes while a trip is being set up and chatted about. A saved chain reaches the relay within 30 seconds, with no restart." },
@@ -25,7 +28,7 @@ const GROUPS: Array<{ id: FunctionGroup; title: string; blurb: string }> = [
   { id: "agents", title: "Companions and agents", blurb: "Each companion keeps its own model settings. Shown here so you can see what each one uses. The companions' chain is saved in the Companions section below." },
 ];
 
-const stamp = (value: string | null) => (value ? new Date(value).toLocaleString() : "");
+const stamp = (value: string | null) => (value ? new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "");
 
 function ago(value: string): string {
   const minutes = Math.max(0, Math.round((Date.now() - new Date(value).getTime()) / 60_000));
@@ -37,11 +40,11 @@ function ago(value: string): string {
 }
 
 const sourceWords: Record<CredentialSource, string> = { saved: "Saved here", environment: "From the environment", none: "Not set", unknown: "Not known" };
-const sameChain = (a: ChainEntry[], b: ChainEntry[]) => JSON.stringify(a) === JSON.stringify(b);
-const tidy = (chain: ChainEntry[]) => chain.map((entry) => ({ runner: entry.runner, model: entry.model.trim() }));
+export const sameChain = (a: ChainEntry[], b: ChainEntry[]) => JSON.stringify(a) === JSON.stringify(b);
+export const tidy = (chain: ChainEntry[]) => chain.map((entry) => ({ runner: entry.runner, model: entry.model.trim() }));
 
-type Message = { kind: "ok" | "error"; text: string };
-function MessageLine({ message }: { message: Message | null }) {
+export type Message = { kind: "ok" | "error"; text: string };
+export function MessageLine({ message }: { message: Message | null }) {
   if (!message) return null;
   return message.kind === "error"
     ? <p className="notice" role="alert">{message.text}</p>
@@ -182,7 +185,7 @@ function ProvidersSection({ data }: { data: ModelProviders }) {
 
 // ── Functionalities ──────────────────────────────────────────────────────────
 
-const chainText = (chain: ChainEntry[] | null) => (chain && chain.length > 0 ? chain.map((entry) => `${entry.runner} · ${entry.model}`).join(" → ") : null);
+export const chainText = (chain: ChainEntry[] | null) => (chain && chain.length > 0 ? chain.map((entry) => `${entry.runner} · ${entry.model}`).join(" → ") : null);
 const sourcePill = (source: CredentialSource): { text: string; tone: "ok" | "neutral" | "off" } =>
   source === "saved" ? { text: "Saved here", tone: "ok" } : source === "environment" ? { text: "Environment default", tone: "neutral" } : { text: source === "none" ? "Not set" : "Not known", tone: "off" };
 
@@ -201,7 +204,7 @@ interface KindChoice { id: string; label: string }
  * `draft` is the caller's own state; every change goes out through `onChange`. The labels read "<kindName> for entry N" and "Model for
  * entry N", which the tests and assistive technology find entries by.
  */
-function ChainEditor({ draft, onChange, choices, suggestionsFor, disabled, kindName, listId }: {
+export function ChainEditor({ draft, onChange, choices, suggestionsFor, disabled, kindName, listId }: {
   draft: ChainEntry[]; onChange: (next: ChainEntry[]) => void; choices: KindChoice[]; suggestionsFor: (kind: string) => readonly string[];
   disabled: boolean; kindName: string; listId: string;
 }) {
@@ -358,6 +361,66 @@ function FunctionsSection({ data }: { data: ModelFunctions }) {
           </div>
         );
       })}
+    </section>
+  );
+}
+
+// ── A chain per trip and per account ─────────────────────────────────────────
+
+/** Removes a chain from the list itself: for a retired trip or a deleted account, whose page may not open but whose chain still counts toward the limit. */
+function RemoveScoped({ row }: { row: BindingList["bindings"][number] }) {
+  const queryClient = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<Message | null>(null);
+  async function remove() {
+    setBusy(true);
+    setMessage(null);
+    try {
+      await modelsApi.clearBinding(row.scope, row.id, row.task);
+      await queryClient.invalidateQueries({ queryKey: ["owner-bindings"] });
+    } catch (failure) {
+      setMessage({ kind: "error", text: describeModelsError(failure) });
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      <button className="button button-quiet" type="button" disabled={busy} onClick={() => void remove()}>Remove</button>
+      <MessageLine message={message} />
+    </>
+  );
+}
+
+function ScopedListSection({ data }: { data: BindingList }) {
+  const rows = data.bindings;
+  return (
+    <section aria-labelledby="models-scoped-title">
+      <h2 id="models-scoped-title">Per trip and per account</h2>
+      <p className="subtle">
+        A chain saved for one trip or one person is used for them in place of the chain under Functionalities. Open the trip or the account to change it.
+      </p>
+      {rows.length === 0 ? <p>No trip or account has a chain of its own. Every call uses the chains above.</p> : (
+        <table>
+          <thead><tr><th>Trip or account</th><th>Functionality</th><th>Chain</th><th>Saved</th><th /></tr></thead>
+          <tbody>
+            {rows.map((row) => {
+              // A person who is gone has no page; a retired trip still has one, where its chain can be removed.
+              const linked = row.scope === "trip" || row.live;
+              const text = `${row.scope === "trip" ? "Trip:" : "Person:"} ${row.label}`;
+              return (
+                <tr key={`${row.scope}/${row.id}/${row.task}`}>
+                  <td>{linked ? <Link to={row.scope === "trip" ? `/owner/trips/${row.id}` : `/owner/accounts/${row.id}`}>{text}</Link> : text}{row.live ? null : <span className="subtle"> (no longer active)</span>}</td>
+                  <td>{row.taskLabel}</td>
+                  <td>{chainText(row.chain)}</td>
+                  <td>{stamp(row.changedAt)}</td>
+                  <td style={{ whiteSpace: "nowrap" }}>{row.live ? null : <RemoveScoped row={row} />}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
+      <p className="subtle">{rows.length} of {data.limit} used.</p>
     </section>
   );
 }
@@ -543,12 +606,14 @@ export default function ModelsPage() {
   const providers = useQuery({ queryKey: PROVIDERS_KEY, queryFn: modelsApi.providers });
   const functions = useQuery({ queryKey: FUNCTIONS_KEY, queryFn: modelsApi.functions });
   const companions = useQuery({ queryKey: COMPANIONS_KEY, queryFn: modelsApi.companions });
+  const scoped = useQuery({ queryKey: BINDINGS_LIST_KEY, queryFn: modelsApi.bindings });
   return (
     <>
       <div className="page-title"><div><p className="eyebrow">Providers and fallback chains</p><h1>Models</h1></div></div>
       <p className="lede subtle">Connect the accounts the relay uses, then choose which model answers each job and what to fall back to.</p>
       {providers.isPending ? <p role="status">Loading providers…</p> : providers.isError ? <p className="notice" role="alert">Could not load providers.</p> : <ProvidersSection data={providers.data} />}
       {functions.isPending ? <p role="status">Loading functionalities…</p> : functions.isError ? <p className="notice" role="alert">Could not load functionalities.</p> : <FunctionsSection data={functions.data} />}
+      {scoped.isPending ? <p role="status">Loading per-trip and per-account chains…</p> : scoped.isError ? <p className="notice" role="alert">Could not load the per-trip and per-account chains.</p> : <ScopedListSection data={scoped.data} />}
       {companions.isPending ? <p role="status">Loading companions…</p> : companions.isError ? <p className="notice" role="alert">Could not load companions.</p> : <CompanionsSection data={companions.data} />}
     </>
   );

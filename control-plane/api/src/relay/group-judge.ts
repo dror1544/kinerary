@@ -30,6 +30,7 @@
  * binding against a labelled set.
  */
 import { structuredLog } from "../redaction.js";
+import { isSwitchableRunner } from "../model-task-settings.js";
 import {
   GROUP_JUDGE_TIMEOUT_MS,
   judgeDataCollection,
@@ -407,12 +408,19 @@ export function createGroupJudge(options: GroupJudgeOptions): GroupJudge {
     model: modelNow,
     async judge(input) {
       // Read once per call, so the decision, its record and the call agree.
-      const model = modelNow() ?? "unknown";
-      const timeoutMs = timeoutFor(options.runner.describe?.(JUDGE_TASK)?.provider);
+      // A trip's own chain (owner dashboard F3) serves this call when the trip has one: then the model named, each clock and the
+      // fallback are that chain's, not the global one's. A CLI entry held to a global HTTP entry's 3 s would time out every time.
+      const scoped = input.tripId && isSwitchableRunner(options.runner) ? options.runner.effective(JUDGE_TASK, { tripId: input.tripId }) : null;
+      const own = scoped?.source === "trip" ? scoped.binding : null;
+      const model = own ? own.model : modelNow() ?? "unknown";
+      const timeoutMs = timeoutFor(own ? own.runner : options.runner.describe?.(JUDGE_TASK)?.provider);
       // The quota fallback wired behind the primary right now, if any. Its own
       // timeout is not the primary's: the call may use both, in turn, and every
       // clock below that is "one call" has to be able to hold both.
-      const fallbackPin = options.runner.describeFallback?.(JUDGE_TASK) ?? null;
+      const ownFallback = own?.fallbacks?.[0];
+      const fallbackPin = own
+        ? ownFallback ? { provider: ownFallback.runner, model: ownFallback.model, timeoutMs: timeoutFor(ownFallback.runner) } : null
+        : options.runner.describeFallback?.(JUDGE_TASK) ?? null;
       const fallbackMs = fallbackPin ? fallbackPin.timeoutMs ?? timeoutMs : 0;
       let started = now();
       const elapsed = () => Math.max(0, now() - started);
