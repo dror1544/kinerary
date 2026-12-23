@@ -1,9 +1,12 @@
-import { useId, useState } from "react";
+import { Fragment, useId, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ChainEntry } from "./models-api";
 import { ChainEditor, MessageLine, tidy, type Message } from "./ModelsPage";
-import { blankLimit, draftOf, draftProblem, EnforcementBanner, EventsTable, LimitRow, limitOf, type DraftLimit } from "./StrategyParts";
-import { describeStrategyError, PROFILES_KEY, strategyApi, TIME_NOTE, type Profile, type ProfileInput, type ProfilesView, type StrategyCatalogue } from "./strategy-api";
+import { draftOf, EnforcementBanner, EventsTable, LimitEditorList, limitLine, limitOf, limitsProblem, type DraftLimit } from "./StrategyParts";
+import {
+  ASSUMED_PRICE_HELP, ASSUMED_PRICE_LABEL, chainWithLabels, describeStrategyError, formatAmount, PROFILES_KEY, strategyApi, TIME_NOTE,
+  type Profile, type ProfileInput, type ProfilesView, type StrategyCatalogue,
+} from "./strategy-api";
 
 /**
  * Profiles (docs/specs/sprint-10/x-owner-f4-strategy-profiles.md, "Pages"): the named bundles of a model chain per functionality and usage
@@ -29,17 +32,10 @@ function draftProblems(draft: Draft, others: Profile[], editing: string | null):
   if (!NAME_SHAPE.test(draft.name.trim())) return "Give the profile a name: letters, digits, spaces and . _ - only, up to 40 characters.";
   if (others.some((profile) => profile.id !== editing && profile.name.toLowerCase() === draft.name.trim().toLowerCase())) return "Another profile already has this name.";
   const ceiling = ceilingValue(draft.ceiling);
-  if (ceiling !== null && !(ceiling > 0)) return "The ceiling price must be more than 0, or empty.";
+  if (ceiling !== null && !(ceiling > 0)) return "The price to assume must be more than 0, or empty.";
   for (const chain of Object.values(draft.chains)) if (chain.some((entry) => entry.model.trim() === "")) return "Fill in every model, or remove the chain.";
-  const seen = new Set<string>();
-  for (const [index, limit] of draft.limits.entries()) {
-    // A limit's own problem is said on its row; the form only holds the save back.
-    if (draftProblem(limit)) return `Limit ${index + 1} needs fixing before the profile can be saved.`;
-    const key = `${limit.service}|${limit.subject}|${limit.unit}|${limit.period}`;
-    if (seen.has(key)) return `Limit ${index + 1} counts the same thing as another limit. Keep one.`;
-    seen.add(key);
-  }
-  return null;
+  // A limit's own problem is said on its card, and again here by the card's number, because the Save button is what it holds back.
+  return limitsProblem(draft.limits);
 }
 
 const inputOf = (draft: Draft, isDefault: boolean): ProfileInput => ({
@@ -62,12 +58,12 @@ function ChainSlot({ task, label, description, draft, onChange, catalogue, disab
     return first ? [{ runner: first.id, model: suggestions(first.id)[0] ?? "" }] : [];
   };
   return (
-    <section role="group" aria-label={`Chain for ${label}`} className="models-companion">
+    <section role="group" aria-label={`Chain for ${label}`} className="models-companion chain-slot">
       <h4>{label}</h4>
       <p className="subtle">{description}</p>
       {draft === undefined ? (
         <>
-          <p className="subtle">No chain: this functionality uses the next one down.</p>
+          <p className="subtle">Not set: uses the chain from the Models page.</p>
           <div className="button-row"><button className="button button-quiet" type="button" disabled={disabled} onClick={() => onChange(start())}>Set a chain</button></div>
         </>
       ) : (
@@ -103,17 +99,19 @@ function Editor({ view, profile, onDone }: { view: ProfilesView; profile: Profil
   const problem = draftProblems(draft, view.profiles, profile?.id ?? null);
   const busy = save.isPending;
   const titleId = useId();
-  const reached = draft.limits.length >= view.caps.maxLimits;
   return (
-    <section className="compact-form" aria-labelledby={titleId}>
+    <section className="compact-form profile-editor" aria-labelledby={titleId}>
       <h3 id={titleId}>{profile ? `Edit ${profile.name}` : "New profile"}</h3>
       <label>Name
         <input value={draft.name} disabled={busy} maxLength={40} onChange={(event) => setDraft({ ...draft, name: event.target.value })} />
       </label>
-      <label>Ceiling price (US dollars per million tokens)
-        <input type="number" inputMode="decimal" min="0" step="any" value={draft.ceiling} disabled={busy} onChange={(event) => setDraft({ ...draft, ceiling: event.target.value })} />
-      </label>
-      <p className="subtle">What a call with no known cost counts as, in US dollars per million tokens. Empty: such calls are left out of a cost limit.</p>
+      <div className="field-stack">
+        <label>{ASSUMED_PRICE_LABEL}
+          <input type="number" inputMode="decimal" min="0" step="any" value={draft.ceiling} disabled={busy} onChange={(event) => setDraft({ ...draft, ceiling: event.target.value })} />
+        </label>
+        {ceilingValue(draft.ceiling) !== null && ceilingValue(draft.ceiling)! > 0 ? <p className="field-echo subtle">{formatAmount("cost", ceilingValue(draft.ceiling)!)} per million tokens</p> : null}
+        <p className="subtle">{ASSUMED_PRICE_HELP}</p>
+      </div>
 
       <h4>Chains</h4>
       <p className="subtle">A chain per functionality is optional. A profile's chain is used for the people it is assigned to, unless a trip or a person has a chain of their own.</p>
@@ -131,25 +129,45 @@ function Editor({ view, profile, onDone }: { view: ProfilesView; profile: Profil
       <h4>Limits</h4>
       <p className="subtle">{TIME_NOTE} A limit is checked before a call starts, and a call already running finishes.</p>
       {draft.limits.length === 0 ? <p className="subtle">No limits yet. Add one to stop or switch a chain when use passes an amount.</p> : null}
-      {draft.limits.map((limit, index) => (
-        <LimitRow
-          key={index} index={index} draft={limit} catalogue={view} disabled={busy}
-          onChange={(next) => setDraft({ ...draft, limits: draft.limits.map((l, i) => (i === index ? next : l)) })}
-          onRemove={() => setDraft({ ...draft, limits: draft.limits.filter((_, i) => i !== index) })}
-        />
-      ))}
-      <div className="button-row">
-        <button className="button button-quiet" type="button" disabled={busy || reached} onClick={() => setDraft({ ...draft, limits: [...draft.limits, blankLimit()] })}>+ Add a limit</button>
-        {reached ? <span className="subtle">At most {view.caps.maxLimits} limits.</span> : null}
-      </div>
+      <LimitEditorList drafts={draft.limits} onChange={(limits) => setDraft({ ...draft, limits })} catalogue={view} disabled={busy} />
 
-      {problem ? <p className="subtle" role="note">{problem}</p> : null}
-      <div className="button-row">
-        <button className="button" type="button" disabled={busy || problem !== null} onClick={() => { setMessage(null); save.mutate(); }}>{profile ? "Save" : "Create profile"}</button>
-        <button className="button button-quiet" type="button" disabled={busy} onClick={() => onDone(null)}>Cancel</button>
+      <div className="editor-actions">
+        {problem ? <p className="notice notice-inline" role="note">{problem}</p> : null}
+        <MessageLine message={message} />
+        <div className="button-row">
+          <button className="button" type="button" disabled={busy || problem !== null} onClick={() => { setMessage(null); save.mutate(); }}>{profile ? "Save" : "Create profile"}</button>
+          <button className="button button-quiet" type="button" disabled={busy} onClick={() => onDone(null)}>Cancel</button>
+        </div>
       </div>
-      <MessageLine message={message} />
     </section>
+  );
+}
+
+/** What a profile sets, as sentences, without opening the editor: its limits, how many chains, and the price it assumes for a call of unknown cost. */
+function ProfileDetails({ profile, view }: { profile: Profile; view: ProfilesView }) {
+  const chains = view.functions.filter((fn) => (profile.chains[fn.task] ?? []).length > 0);
+  return (
+    <div className="profile-details-body">
+      <div>
+        <h4>Limits</h4>
+        {profile.limits.length === 0 ? <p className="subtle">None.</p> : <ul>{profile.limits.map((limit, index) => <li key={index}>{limitLine(limit, view.runners)}</li>)}</ul>}
+      </div>
+      <div>
+        <h4>Chains</h4>
+        {chains.length === 0 ? <p className="subtle">None set: every functionality uses the chain from the Models page.</p> : (
+          <>
+            <p>{chains.length} of {view.functions.length} chains set. The others use the chain from the Models page.</p>
+            <ul>{chains.map((fn) => <li key={fn.task}>{fn.label}: {chainWithLabels(profile.chains[fn.task], view.runners)}</li>)}</ul>
+          </>
+        )}
+      </div>
+      <div>
+        <h4>Cost not known</h4>
+        <p>{profile.unpricedUsdPerMillion === null
+          ? "No price is assumed: calls with no known cost are left out of a cost limit."
+          : `${formatAmount("cost", profile.unpricedUsdPerMillion)} per million tokens is assumed for a call whose cost is not known.`}</p>
+      </div>
+    </div>
   );
 }
 
@@ -158,6 +176,7 @@ export default function ProfilesPage() {
   const view = useQuery({ queryKey: PROFILES_KEY, queryFn: strategyApi.profiles, retry: false });
   const [editing, setEditing] = useState<string | "new" | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const [message, setMessage] = useState<Message | null>(null);
   const [busy, setBusy] = useState(false);
   const data = view.data;
@@ -194,33 +213,48 @@ export default function ProfilesPage() {
         <>
           <EnforcementBanner enforcement={data.enforcement} />
           {data.profiles.length === 0 ? <p>No profiles yet. Create one to set limits or a model chain for a group of people.</p> : (
-            <table>
+            <table className="profiles-table">
               <thead><tr><th>Profile</th><th className="num">People assigned</th><th className="num">Limits</th><th>Actions</th></tr></thead>
               <tbody>
-                {data.profiles.map((profile) => (
-                  <tr key={profile.id}>
-                    <td>{profile.name} {profile.isDefault ? <span className="pill pill-ok">Default</span> : null}</td>
-                    <td className="num">{profile.assignedAccounts}</td>
-                    <td className="num">{profile.limits.length}</td>
-                    <td>
-                      <div className="button-row">
-                        <button className="button button-quiet" type="button" disabled={busy} aria-label={`Edit ${profile.name}`} onClick={() => { setEditing(profile.id); setMessage(null); }}>Edit</button>
-                        {!profile.isDefault ? <button className="button button-quiet" type="button" disabled={busy} aria-label={`Make ${profile.name} the default`} onClick={() => void makeDefault(profile)}>Make default</button> : null}
-                        {confirming === profile.id ? (
-                          <>
-                            <button className="button" type="button" disabled={busy} onClick={() => void run(() => strategyApi.deleteProfile(profile.id), `Deleted ${profile.name}.`)}>Delete {profile.name}</button>
-                            <button className="button button-quiet" type="button" disabled={busy} onClick={() => setConfirming(null)}>Keep it</button>
-                          </>
-                        ) : (
-                          <button className="button button-quiet" type="button" disabled={busy || profile.assignedAccounts > 0} aria-label={`Delete ${profile.name}`} onClick={() => setConfirming(profile.id)}>Delete</button>
-                        )}
-                      </div>
-                      {profile.assignedAccounts > 0 ? (
-                        <p className="subtle">Cannot be deleted while {profile.assignedAccounts} {profile.assignedAccounts === 1 ? "person is" : "people are"} assigned to it.</p>
-                      ) : null}
-                    </td>
-                  </tr>
-                ))}
+                {data.profiles.map((profile) => {
+                  const open = expanded.has(profile.id);
+                  const detailsId = `profile-details-${profile.id}`;
+                  return (
+                    <Fragment key={profile.id}>
+                      <tr className="profile-row">
+                        <td data-label="Profile" className="profile-name">
+                          {profile.name} {profile.isDefault ? <span className="pill pill-ok">Default</span> : null}
+                          <button
+                            className="link-button" type="button" aria-expanded={open} aria-controls={open ? detailsId : undefined} aria-label={`${open ? "Hide" : "Show"} details of ${profile.name}`}
+                            onClick={() => setExpanded((current) => { const next = new Set(current); if (open) next.delete(profile.id); else next.add(profile.id); return next; })}
+                          >{open ? "Hide details" : "Show details"}</button>
+                        </td>
+                        <td data-label="People assigned" className="num">
+                          {profile.isDefault ? <>Everyone without their own profile{profile.assignedAccounts > 0 ? <span className="subtle"> + {profile.assignedAccounts} assigned</span> : null}</> : profile.assignedAccounts}
+                        </td>
+                        <td data-label="Limits" className="num">{profile.limits.length}</td>
+                        <td data-label="Actions" className="profile-actions">
+                          <div className="button-row">
+                            <button className="button button-quiet" type="button" disabled={busy} aria-label={`Edit ${profile.name}`} onClick={() => { setEditing(profile.id); setMessage(null); }}>Edit</button>
+                            {!profile.isDefault ? <button className="button button-quiet" type="button" disabled={busy} aria-label={`Make ${profile.name} the default`} onClick={() => void makeDefault(profile)}>Make default</button> : null}
+                            {confirming === profile.id ? (
+                              <>
+                                <button className="button" type="button" disabled={busy} onClick={() => void run(() => strategyApi.deleteProfile(profile.id), `Deleted ${profile.name}.`)}>Delete {profile.name}</button>
+                                <button className="button button-quiet" type="button" disabled={busy} onClick={() => setConfirming(null)}>Keep it</button>
+                              </>
+                            ) : (
+                              <button className="button button-quiet" type="button" disabled={busy || profile.assignedAccounts > 0} aria-label={`Delete ${profile.name}`} onClick={() => setConfirming(profile.id)}>Delete</button>
+                            )}
+                          </div>
+                          {profile.assignedAccounts > 0 ? (
+                            <p className="subtle">Cannot be deleted while {profile.assignedAccounts} {profile.assignedAccounts === 1 ? "person is" : "people are"} assigned to it.</p>
+                          ) : null}
+                        </td>
+                      </tr>
+                      {open ? <tr className="profile-details" id={detailsId}><td colSpan={4}><ProfileDetails profile={profile} view={data} /></td></tr> : null}
+                    </Fragment>
+                  );
+                })}
               </tbody>
             </table>
           )}

@@ -467,17 +467,19 @@ function UsageBreakdown({ breakdown, period, filter, withTotals }: {
         </dl>
       ) : null}
       {data ? (data.rows.length === 0 ? <p>No calls in this period.</p> : (
-        <table aria-label={`Usage by ${breakdown.heading.toLowerCase()}`}>
-          <thead><tr><th>{breakdown.heading}</th><th className="num">Calls</th><th className="num">Tokens in</th><th className="num">Tokens out</th><th className="num">Cost</th></tr></thead>
-          <tbody>
-            {data.rows.map((row) => (
-              <tr key={row.key ?? "unattributed"}>
-                <td>{row.label ?? row.key ?? `unattributed ${breakdown.by}`}</td>
-                <td className="num">{count(row.calls)}</td><td className="num">{count(row.inputTokens)}</td><td className="num">{count(row.outputTokens)}</td><td className="num">{costCell(row)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <div className="table-scroll">
+          <table aria-label={`Usage by ${breakdown.heading.toLowerCase()}`}>
+            <thead><tr><th>{breakdown.heading}</th><th className="num">Calls</th><th className="num">Tokens in</th><th className="num">Tokens out</th><th className="num">Cost</th></tr></thead>
+            <tbody>
+              {data.rows.map((row) => (
+                <tr key={row.key ?? "unattributed"}>
+                  <td>{row.label ?? row.key ?? `unattributed ${breakdown.by}`}</td>
+                  <td className="num">{count(row.calls)}</td><td className="num">{count(row.inputTokens)}</td><td className="num">{count(row.outputTokens)}</td><td className="num">{costCell(row)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )) : null}
     </>
   );

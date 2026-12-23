@@ -72,13 +72,44 @@ describe("the Profiles page", () => {
     expect(screen.getByRole("link", { name: "Profiles" })).toHaveAttribute("href", "/owner/profiles");
     const free = await rowOfProfile("Free");
     expect(free.getByText("Default")).toBeInTheDocument();
-    expect(free.getAllByRole("cell").map((cell) => cell.textContent).slice(1, 3)).toEqual(["0", "2"]);
+    // The default is for everyone with no profile of their own, so "0 assigned" would read as unused.
+    expect(free.getAllByRole("cell").map((cell) => cell.textContent).slice(1, 3)).toEqual(["Everyone without their own profile", "2"]);
     const paid = await rowOfProfile("Paid");
     expect(paid.getAllByRole("cell").map((cell) => cell.textContent).slice(1, 3)).toEqual(["2", "0"]);
+    expect(paid.queryByText("Default")).not.toBeInTheDocument();
     expect(screen.getByText(/A day and a month are counted in UTC/)).toBeInTheDocument();
     // Limits reached lately, with who and whether they were told.
     expect(await screen.findByText("Stopped")).toBeInTheDocument();
     expect(screen.getByText("No")).toBeInTheDocument();
+  });
+
+  it("the default profile says who it is for, and how many are assigned to it when some are", async () => {
+    stub({ view: view({ profiles: [profile({ assignedAccounts: 3 })] }) });
+    renderAt("/owner/profiles");
+    const free = await rowOfProfile("Free");
+    expect(free.getByText("Everyone without their own profile")).toBeInTheDocument();
+    expect(free.getByText("+ 3 assigned")).toBeInTheDocument();
+  });
+
+  it("a row opens to show the profile's limits as sentences, how many chains it sets, and the price it assumes, without the editor", async () => {
+    stub();
+    renderAt("/owner/profiles");
+    const free = await rowOfProfile("Free");
+    expect(screen.queryByText(/chains set/)).not.toBeInTheDocument();
+    fireEvent.click(free.getByRole("button", { name: "Show details of Free" }));
+    expect(free.getByRole("button", { name: "Hide details of Free" })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Everything: up to 1,000 tokens a day for each person.")).toBeInTheDocument();
+    expect(screen.getByText("Documents and itineraries: up to 5,000 tokens a month for each trip.")).toBeInTheDocument();
+    expect(screen.getByText("1 of 2 chains set. The others use the chain from the Models page.")).toBeInTheDocument();
+    expect(screen.getByText("Interview: understand an answer: OpenRouter · anthropic/claude-haiku-5.5")).toBeInTheDocument();
+    expect(screen.getByText("$15.00 per million tokens is assumed for a call whose cost is not known.")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: /Edit Free/ })).not.toBeInTheDocument();
+    fireEvent.click(free.getByRole("button", { name: "Hide details of Free" }));
+    expect(screen.queryByText(/chains set/)).not.toBeInTheDocument();
+    // A profile with nothing set says so in words.
+    fireEvent.click((await rowOfProfile("Paid")).getByRole("button", { name: "Show details of Paid" }));
+    expect(screen.getByText("None set: every functionality uses the chain from the Models page.")).toBeInTheDocument();
+    expect(screen.getByText("No price is assumed: calls with no known cost are left out of a cost limit.")).toBeInTheDocument();
   });
 
   it("a profile that people are assigned to cannot be deleted, and says why; one with nobody can, after a confirmation", async () => {
@@ -113,12 +144,14 @@ describe("the Profiles page", () => {
     renderAt("/owner/profiles");
     fireEvent.click(await screen.findByRole("button", { name: "New profile" }));
     const form = within(screen.getByRole("region", { name: "New profile" }));
-    expect(form.getByText("What a call with no known cost counts as, in US dollars per million tokens. Empty: such calls are left out of a cost limit.")).toBeInTheDocument();
+    expect(form.getByText("Empty: calls with no known cost are left out of a cost limit, and the page says how many.")).toBeInTheDocument();
+    expect(form.queryByText(/ceiling/i)).not.toBeInTheDocument();
     expect(form.getByRole("button", { name: "Create profile" })).toBeDisabled();
     fireEvent.change(form.getByLabelText("Name"), { target: { value: "Trial" } });
-    fireEvent.change(form.getByLabelText("Ceiling price (US dollars per million tokens)"), { target: { value: "12.5" } });
+    fireEvent.change(form.getByLabelText("Price to assume when a call's cost is unknown (US dollars per million tokens)"), { target: { value: "12.5" } });
+    expect(form.getByText("$12.50 per million tokens")).toBeInTheDocument();
     const chain = within(form.getByRole("group", { name: "Chain for Interview: understand an answer" }));
-    expect(chain.getByText(/No chain/)).toBeInTheDocument();
+    expect(chain.getByText("Not set: uses the chain from the Models page.")).toBeInTheDocument();
     fireEvent.click(chain.getByRole("button", { name: "Set a chain" }));
     fireEvent.change(chain.getByLabelText("Model for entry 1"), { target: { value: "claude-haiku-5-5" } });
     fireEvent.click(form.getByRole("button", { name: "+ Add a limit" }));
@@ -127,6 +160,8 @@ describe("the Profiles page", () => {
     fireEvent.change(limit.getByLabelText("Unit"), { target: { value: "cost" } });
     fireEvent.change(limit.getByLabelText("Period"), { target: { value: "month" } });
     fireEvent.change(limit.getByLabelText("Amount"), { target: { value: "2.5" } });
+    // What was typed is echoed under the field, with its unit.
+    expect(limit.getByText("$2.50 a month")).toBeInTheDocument();
     fireEvent.click(form.getByRole("button", { name: "Create profile" }));
     await waitFor(() => expect(writes(calls)).toHaveLength(1));
     expect([writes(calls)[0]!.method, writes(calls)[0]!.url]).toEqual(["POST", "/v1/owner/strategy/profiles"]);
@@ -151,7 +186,7 @@ describe("the Profiles page", () => {
     expect(form.getByRole("button", { name: "Create profile" })).toBeEnabled();
     fireEvent.change(limit.getByLabelText("Service"), { target: { value: "companion" } });
     expect(limit.getByLabelText("Counts")).toHaveValue("trip");
-    expect((limit.getByRole("option", { name: "each person" }) as HTMLOptionElement).disabled).toBe(true);
+    expect((limit.getByRole("option", { name: "Each person" }) as HTMLOptionElement).disabled).toBe(true);
     expect((limit.getByRole("option", { name: "Switch to a cheaper chain" }) as HTMLOptionElement).disabled).toBe(true);
     // A second limit that counts the same thing holds the save back.
     fireEvent.click(form.getByRole("button", { name: "+ Add a limit" }));
@@ -159,21 +194,23 @@ describe("the Profiles page", () => {
     fireEvent.change(second.getByLabelText("Service"), { target: { value: "companion" } });
     fireEvent.change(second.getByLabelText("Amount"), { target: { value: "100" } });
     expect(form.getByRole("button", { name: "Create profile" })).toBeDisabled();
-    expect(form.getByText(/counts the same thing as another limit/)).toBeInTheDocument();
+    expect(form.getByText("Limit 2: counts the same thing as another limit. Keep one.")).toBeInTheDocument();
   });
 
-  it("a switch limit offers its chain and an optional stop amount, and says when the cheaper chain has no ceiling", async () => {
+  it("a switch limit offers its chain and an optional stop amount, and says when the cheaper chain never stops", async () => {
     stub();
     renderAt("/owner/profiles");
     fireEvent.click(await screen.findByRole("button", { name: "Edit Free" }));
     const form = within(screen.getByRole("region", { name: "Edit Free" }));
+    fireEvent.click(form.getByRole("button", { name: "Edit limit 1" }));
     const limit = within(form.getByRole("group", { name: "Limit 1" }));
     expect(limit.getByLabelText("Amount")).toHaveValue(1000);
     fireEvent.change(limit.getByLabelText("At the limit"), { target: { value: "switch" } });
     expect(limit.getByLabelText("Model for entry 1")).toBeInTheDocument();
-    expect(limit.getByText("The cheaper chain has no ceiling.")).toBeInTheDocument();
+    expect(limit.getByText("Calls never stop on the cheaper chain.")).toBeInTheDocument();
     fireEvent.change(limit.getByLabelText("Stop at (optional)"), { target: { value: "5000" } });
-    expect(limit.queryByText("The cheaper chain has no ceiling.")).not.toBeInTheDocument();
+    expect(limit.queryByText("Calls never stop on the cheaper chain.")).not.toBeInTheDocument();
+    expect(limit.getByText("5,000 tokens")).toBeInTheDocument();
   });
 
   it("shows the server's refusal in words, and keeps what was typed", async () => {
@@ -204,5 +241,71 @@ describe("the Profiles page", () => {
     expect(await screen.findByText(/No profiles yet\. Create one/)).toBeInTheDocument();
     expect(screen.queryByText(/not enforced/)).not.toBeInTheDocument();
     expect(screen.getByText("No one has reached a limit yet.")).toBeInTheDocument();
+  });
+
+  it("shows each saved limit as its one-line sentence, and opens a card only while it is being edited or is new", async () => {
+    stub();
+    renderAt("/owner/profiles");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Free" }));
+    const form = within(screen.getByRole("region", { name: "Edit Free" }));
+    expect(form.getByText("Everything: up to 1,000 tokens a day for each person.")).toBeInTheDocument();
+    expect(form.getByText("Documents and itineraries: up to 5,000 tokens a month for each trip.")).toBeInTheDocument();
+    expect(form.queryByRole("group", { name: /^Limit \d/ })).not.toBeInTheDocument();
+    expect(form.queryByLabelText("Amount")).not.toBeInTheDocument();
+    // Edit opens one card; Done closes it again, with what was typed.
+    fireEvent.click(form.getByRole("button", { name: "Edit limit 2" }));
+    const second = within(form.getByRole("group", { name: "Limit 2" }));
+    expect(form.getAllByLabelText("Amount")).toHaveLength(1);
+    fireEvent.change(second.getByLabelText("Amount"), { target: { value: "7500" } });
+    fireEvent.click(second.getByRole("button", { name: "Done with limit 2" }));
+    expect(form.queryByRole("group", { name: "Limit 2" })).not.toBeInTheDocument();
+    expect(form.getByText("Documents and itineraries: up to 7,500 tokens a month for each trip.")).toBeInTheDocument();
+    // A new limit opens; removing the one before it does not close it or open another.
+    fireEvent.click(form.getByRole("button", { name: "+ Add a limit" }));
+    expect(form.getByRole("group", { name: "Limit 3" })).toBeInTheDocument();
+    fireEvent.click(form.getByRole("button", { name: "Remove limit 1" }));
+    expect(form.getByRole("group", { name: "Limit 2" })).toBeInTheDocument();
+    expect(form.getAllByLabelText("Amount")).toHaveLength(1);
+    // Save and Cancel are in a bar of their own, not among the cards.
+    expect(form.getByRole("button", { name: "Save" }).closest(".editor-actions")).not.toBeNull();
+  });
+
+  it("a limit with something wrong is a card headed with its number, shows the problem as a warning, and the Save area names the card", async () => {
+    stub();
+    renderAt("/owner/profiles");
+    fireEvent.click(await screen.findByRole("button", { name: "New profile" }));
+    const form = within(screen.getByRole("region", { name: "New profile" }));
+    fireEvent.change(form.getByLabelText("Name"), { target: { value: "Other" } });
+    fireEvent.click(form.getByRole("button", { name: "+ Add a limit" }));
+    fireEvent.click(form.getByRole("button", { name: "+ Add a limit" }));
+    const first = within(form.getByRole("group", { name: "Limit 1" }));
+    const second = within(form.getByRole("group", { name: "Limit 2" }));
+    expect(first.getByRole("heading", { name: "Limit 1" })).toBeInTheDocument();
+    fireEvent.change(first.getByLabelText("Amount"), { target: { value: "100" } });
+    fireEvent.change(second.getByLabelText("Service"), { target: { value: "relay.vision" } });
+    // The problem sits on its card, in the page's warning style (a note), not as helper text.
+    const onCard = second.getByText("Enter an amount above 0.");
+    expect(onCard).toHaveAttribute("role", "note");
+    expect(onCard).toHaveClass("notice");
+    expect(first.queryByRole("note")).not.toBeInTheDocument();
+    // And the Save area says which card holds the save back.
+    expect(form.getByText("Limit 2: enter an amount above 0.")).toHaveAttribute("role", "note");
+    expect(form.getByRole("button", { name: "Create profile" })).toBeDisabled();
+    fireEvent.change(second.getByLabelText("Amount"), { target: { value: "50" } });
+    expect(form.queryByText(/^Limit 2: /)).not.toBeInTheDocument();
+    expect(form.getByRole("button", { name: "Create profile" })).toBeEnabled();
+  });
+
+  it("a stored limit that was never valid opens with its problem, said once: no second note beside it on the companion row", async () => {
+    const bad = profile({ limits: [lim({ service: "companion", subject: "user", unit: "cost", period: "month", amount: 10 })] });
+    stub({ view: view({ profiles: [bad] }) });
+    renderAt("/owner/profiles");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Free" }));
+    const form = within(screen.getByRole("region", { name: "Edit Free" }));
+    const card = within(form.getByRole("group", { name: "Limit 1" }));
+    expect(card.getAllByRole("note")).toHaveLength(1);
+    expect(card.getByText(/cannot be limited per person/)).toBeInTheDocument();
+    expect(card.queryByText(/can only be stopped/)).not.toBeInTheDocument();
+    expect(form.getByText(/^Limit 1: the group judge and the companion cannot be limited per person/)).toBeInTheDocument();
   });
 });

@@ -21,7 +21,7 @@ export interface Limit {
   atLimit: "stop" | "switch";
   /** For `switch`: the chain calls are served by from `amount` on, first entry first. */
   switchChain?: ChainEntry[];
-  /** For `switch`: where calls stop. Absent: the cheaper chain has no ceiling. */
+  /** For `switch`: where calls stop. Absent: calls never stop on the cheaper chain. */
   stopAmount?: number;
 }
 
@@ -176,6 +176,8 @@ export const serviceLabel = (service: string) => SERVICE_LABEL[service as LimitS
 export const SUBJECT_LABEL: Record<LimitSubject, string> = { user: "each person", trip: "each trip" };
 export const UNIT_LABEL: Record<LimitUnit, string> = { tokens: "tokens", cost: "US dollars" };
 export const PERIOD_LABEL: Record<LimitPeriod, string> = { day: "a day", month: "a month" };
+/** The same words for the choices of a select ("Each person"); the sentences above stay lower case. */
+export const capitalised = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 export const TIME_NOTE = "A day and a month are counted in UTC.";
 
 /** The services a limit that counts each person can be set on: the judge and the companion never know the person. */
@@ -183,12 +185,46 @@ export const PERSON_SERVICES: readonly LimitService[] = ["all", "relay.interpret
 /** The services a limit can switch the chain of: the companion's chain changes only through a rollout. */
 export const SWITCH_SERVICES: readonly LimitService[] = ["all", "relay.interpret", "relay.extract", "relay.vision"];
 
-const grouped = (value: number) => value.toLocaleString("en-US");
-/** Tokens with thousands separators; dollars with up to four decimals (and at least two). */
+export const grouped = (value: number) => value.toLocaleString("en-US");
+/**
+ * Tokens with thousands separators; dollars with two decimals, except an amount under one cent, which keeps up to four so it does not read as
+ * nothing ("$0.0031").
+ */
 export function formatAmount(unit: LimitUnit | string, value: number): string {
   if (unit === "tokens") return `${grouped(Math.round(value))} tokens`;
-  return `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`;
+  const tiny = value !== 0 && Math.abs(value) < 0.01;
+  return `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: tiny ? 4 : 2 })}`;
 }
+/** The figure without its unit word, for "41,300 of 200,000 tokens": tokens as a plain number, dollars as `formatAmount`. */
+export const formatFigure = (unit: LimitUnit | string, value: number) => (unit === "tokens" ? grouped(Math.round(value)) : formatAmount(unit, value));
+
+/** A moment as a person reads it: no seconds, and no year when it is this year. `now` and `locale` are parameters so a test does not depend on the clock. */
+export function formatStamp(value: string | null, now: Date = new Date(), locale?: string): string {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const thisYear = date.getFullYear() === now.getFullYear();
+  return date.toLocaleString(locale, { ...(thisYear ? {} : { year: "numeric" }), month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+/** "Claude (CLI) · claude-sonnet-5-5 → OpenRouter · anthropic/claude-haiku-5.5": a chain with the runners' labels, an id only when its label is not known. */
+export function chainWithLabels(chain: ChainEntry[] | null | undefined, runners: ReadonlyArray<{ id: string; label: string }> | undefined): string | null {
+  if (!chain || chain.length === 0) return null;
+  const label = (runner: string) => runners?.find((r) => r.id === runner)?.label ?? runner;
+  return chain.map((entry) => `${label(entry.runner)} · ${entry.model}`).join(" → ");
+}
+
+/** What a limit does when it is reached, as a sentence: stops, or switches to a chain that stops at a second amount, or never stops. */
+export function atLimitSentence(limit: Pick<Limit, "unit" | "atLimit" | "switchChain" | "stopAmount">, runners?: ReadonlyArray<{ id: string; label: string }>): string {
+  if (limit.atLimit === "stop") return "At the limit, calls stop.";
+  const chain = chainWithLabels(limit.switchChain, runners);
+  return `At the limit, calls switch to ${chain ?? "a cheaper chain"}. ${limit.stopAmount !== undefined ? `Calls stop at ${formatAmount(limit.unit, limit.stopAmount)}.` : NEVER_STOPS}`;
+}
+export const NEVER_STOPS = "Calls never stop on the cheaper chain.";
+
+/** The words for the price a profile assumes for a call whose cost is unknown (the API calls it the ceiling; the owner never sees that word). */
+export const ASSUMED_PRICE_LABEL = "Price to assume when a call's cost is unknown (US dollars per million tokens)";
+export const ASSUMED_PRICE_HELP = "Empty: calls with no known cost are left out of a cost limit, and the page says how many.";
 
 export const keyOf = (limit: Pick<Limit, "service" | "subject" | "unit" | "period">) => `${limit.service}|${limit.subject}|${limit.unit}|${limit.period}`;
 
@@ -235,7 +271,7 @@ export function describeStrategyError(error: unknown): string {
 export function describeLimitReason(reason: string): string {
   switch (reason) {
     case "bad_name": return "A name starts with a letter or a digit and has at most 40 characters: letters, digits, spaces and . _ -";
-    case "bad_ceiling": return "The ceiling price must be more than 0 and at most 10,000 dollars per million tokens.";
+    case "bad_ceiling": return "The price to assume must be more than 0 and at most 10,000 dollars per million tokens.";
     case "bad_amount": return "An amount must be a positive number. Tokens are whole numbers.";
     case "bad_stop_amount": return "The stop amount must be higher than the amount it follows.";
     case "bad_stop_limit": return "Only a limit that switches to another chain has a chain or a stop amount.";
