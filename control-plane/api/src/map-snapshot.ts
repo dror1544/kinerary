@@ -226,6 +226,7 @@ const geocodeKey = (place: string) => place.toLocaleLowerCase("en-US");
 
 /** `9.7568959, 99.9664853`: two decimal numbers, in range, nothing else. Integers are not taken for coordinates ("10, 20" is looked up). */
 const COORDINATES = /^([+-]?\d{1,3}\.\d+)\s*,\s*([+-]?\d{1,3}\.\d+)$/;
+const PRECISE_NUMBER = /\d\.\d{3,}/;
 export function parseCoordinates(text: string): LatLng | null {
   const m = COORDINATES.exec(text.trim());
   if (!m) return null;
@@ -266,6 +267,9 @@ export async function geocode(place: string, deps: MapDeps): Promise<GeoPlace | 
     if (!text) return null;
     const coordinates = parseCoordinates(text);
     if (coordinates) return coordinates;
+    // F-929-1: a precise number (three or more decimals, about 100 m) is a coordinate, never words to look up: neither the text nor any part
+    // of it (geocodeCandidates) is sent. The place is "missing" and the companion is told to pass the pair alone.
+    if (PRECISE_NUMBER.test(text)) return null;
     const key = geocodeKey(text);
     const cached = deps.state.geocodeCache.get(key, deps.now());
     if (cached) return cached;

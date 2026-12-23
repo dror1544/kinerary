@@ -212,6 +212,22 @@ describe("geocode", () => {
     }
   });
 
+  test("F-929-1: text that carries a precise coordinate is never sent, whole or in parts; the bare pair still pins exactly", async () => {
+    const net = fakeNetwork(nominatim({}));
+    for (const text of [
+      "Villa X, 9.7568959, 99.9664853",
+      "Villa X (9.7568959, 99.9664853)",
+      "Villa X 9.7568959N 99.9664853E",
+      "9.7568959, 99.9664853, Villa X",
+      "Villa X 9.7568959 99.9664853",
+      "Villa X, 9.7568959",
+    ]) assert.equal(await geocode(text, net.deps), null, text);
+    assert.equal(net.calls.length, 0);
+    const exact = await geocode("9.7568959, 99.9664853", net.deps);
+    assert.equal(exact?.lat, 9.7568959);
+    assert.equal(net.calls.length, 0);
+  });
+
   test("a refused text is never sent", async () => {
     const net = fakeNetwork(nominatim({}));
     for (const text of ["a", "a<b>", "x\ny", "z".repeat(91)]) assert.equal(await geocode(text, net.deps), null);
