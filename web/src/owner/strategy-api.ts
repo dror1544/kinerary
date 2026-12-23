@@ -244,7 +244,8 @@ export function enforcementNote(enforcement: Enforcement): string | null {
   }
   switch (enforcement.reason) {
     case "ledger_off": return "Limits are not enforced: the usage ledger is off, so there is nothing to count.";
-    case "usage_read_failed": case "usage_unreadable": return "Limits are not enforced: usage could not be read.";
+    case "usage_read_failed": case "usage_read_timeout": return "Limits are not enforced: usage could not be read.";
+    case "strategy_load_failed": return "Limits may be out of date: the relay could not read the profiles and is using the last ones it read.";
     default: return "Limits are not enforced: the relay could not check them. Calls are served as usual.";
   }
 }
