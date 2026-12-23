@@ -173,6 +173,32 @@ This is the part that decides whether the feature is private in fact.
 1. **S1 Site model and visibility.** Tables, the read rule, routes to open and list conversations and to send to
    one; the room's read route serves each viewer their own mix; unread per viewer. No UI, no companion. Boundary
    review here.
+   **S1 built (2026-12-23), what was decided:** its own switch `web_chat_private` (member-visible, surface `site` only until S3, off
+   by default; only the literal `true` turns it on; read on every request, never once at boot). Contract as built is under "Contracts"
+   below; in short:
+   - Chat schema v8 (compatible): `chat_conversations`, `chat_conversation_parties`, nullable `chat_messages.conversation_id` (NULL = the
+     room). **A private row is stored with the column's restrictive `audience` (`organizers`) and `relay_state = 'local'`, not with `all`**:
+     a v7 build run on this database after a rollback therefore never serves it to a member and never pulls it for the relay, and any
+     `audience = 'all'` query not converted fails safe. It is not a full rollback guarantee: that build's organizer shortcut would still
+     serve a private row's text to an organizer, so a rollback past v8 while private rows exist is an organizer-visible exposure for the
+     release's regression plan to name. The conversation id, not the audience, decides who reads it.
+   - **One read rule**, `readRule` in `server/trip-chat.js`, SQL, bound per request with `@organizer`, `@viewer`, `@priv`. Every list, count,
+     cursor, `/read` clamp, quote, nonce replay, reply-original check and the file route is built from it. A row with no conversation is read
+     as before (the unknown-audience-is-organizers-only rule of the room is unchanged and still pinned by `trip-chat.test.js`); a row with a
+     conversation is read by its parties who are still on the trip, never through the organizer shortcut. A row whose conversation cannot be
+     resolved (no such conversation, none of its parties, an id that is not an integer) is its member author's alone (AC-4 is read as "a row that
+     claims to be private and cannot be resolved", not as a change to the room's rows). Off or unknown switch: no private row is read by anybody.
+   - A person removed from the trip reads nothing private even with a session issued before (`users.removed_at` is part of the rule: removal does
+     not revoke a session); her messages stay for the others, and she is still named among the parties.
+   - Routes: see Contracts. A send naming a conversation the caller is not a party of, one that does not exist, and the switch off are the same
+     404; a private message carries no `location` (S3's open question) and its photo's album caption is empty (the words stay private, D-6).
+   - AC-21: a reply to a private message must be in the same conversation (`reply_audience_wider` otherwise); a non-party gets `invalid_reply_to`,
+     the answer for a message that does not exist; a quote is built only for a viewer who may read the original AND only inside the original's own
+     conversation. The relay's `/pending`, `/ack`, `/state`, `/media` and the companion's `reply_to_seq` see no private row, and `companionQuoteOf`
+     asks as nobody.
+   - Known limit, for the boundary review: `seq` and `change_seq` are the room's one counter, so a member who is not a party sees gaps where
+     private rows are and the `chat` revision moves for them (the stream carries only that bare number, AC-6). That follows from "one table"
+     (D-1) and from the existing organizers-only rows; hiding it would need a counter per viewer.
 2. **S2 People sheet, the composer's audience and the marked messages** in `trip-web`; people-only conversations
    work end to end.
 3. **S3 Relay and companion sessions**: `/pending` and the reply route carry the conversation; one session per
@@ -236,22 +262,38 @@ This is the part that decides whether the feature is private in fact.
 
 ## Contracts
 
-To be fixed when the decisions are in. The shape expected:
+As built in S1 (the browser's and the relay's parts are S2 and S3 and are still as expected):
 
-- **Schema** (site SQLite, chat schema next version, `-- rollback: compatible`): `chat_conversations`
-  (`id`, `party_key` unique: the sorted parties, `with_bot`, `created_by`, `created_at`),
-  `chat_conversation_parties` (`conversation_id`, `username`), and `chat_messages.conversation_id` (nullable;
-  null is the room), `chat_messages.reply_to_seq` for a member's reply (D-7; built in S0 as chat schema v7: the companion's `reply_to_seq` on the relay routes was never stored, so the column is new). `audience` gains no new value: a private row is read by its party list, and the existing
-  `organizers` rows are untouched. Per-viewer read state for unread counts.
-- **Member routes** under `/api/chat` (`authRequired`): open or find a conversation by its parties, list mine,
-  read and send in one. The existing room routes do not change shape.
-- **Relay routes** (exchange key only): `/pending` rows and the reply route carry `conversation_id` and the
-  parties' names; `/state` as today.
-- **Relay**: `relay/web/poller.ts`, `rooms.ts`, `client.ts`: the session key and the reply binding.
-- **Switch**: `web_chat_private` in `shared/feature-switches.js` and its worker mirror.
-- **Files expected to change**: `server/trip-chat.js`, `shared/feature-switches.js`, `trip-web/src/ChatDock.tsx`
-  and a new people-sheet module, `trip-web/src/chat-api.ts`, `control-plane/api/src/relay/web/*`, the companion
-  profile template (how it is told who is in the conversation), the tests beside each.
+- **Schema** (site SQLite, chat schema v8, `-- rollback: compatible`): `chat_conversations` (`id`, `party_key` unique: the sorted usernames as
+  JSON plus `+bot` when the companion is one, `with_bot`, `created_by`, `created_at`), `chat_conversation_parties` (`conversation_id`,
+  `username`, primary key on both), `chat_messages.conversation_id` (nullable; null is the room; no default, check or foreign key),
+  `chat_messages.reply_to_seq` for a member's reply (D-7; v7, built in S0). A private row has `audience = 'organizers'` (the column's
+  default, see S1 above) and a conversation id; the existing `organizers` rows are untouched. Per-viewer unread is the existing
+  `chat_read_state` cursor counted through the read rule, so it never counts a row the viewer cannot read. Neither new table is on the live-update
+  map: only a message moves the `chat` revision.
+- **Member routes** under `/api/chat` (`authRequired`, agent key refused, `web_chat` on, then the `web_chat_private` switch: off is 404 `not_found`):
+  - `POST /conversations {parties: [username], with_bot?: boolean}` open or find. The caller is always a party; `parties` names the others
+    (at most 12). 201 new, 200 found; 400 `invalid_parties` (not on the trip: removed, the guest login, a secondary organizer's; not a list
+    of names; nobody else and no companion; an unknown key or a non-boolean `with_bot`); 403 `not_a_member` for a caller who is not on the trip.
+    Answer: `{ id, parties: [{ username, name, name_en }], with_bot, started_at, last_used_at }`.
+  - `GET /conversations` mine, most recently used first: `{ conversations: [...] }`.
+  - `GET /conversations/:id/messages?before&limit` read in one: `{ messages, has_more, cursor, conversation }`; one 404 for a conversation that is
+    not there and one the caller is not a party of.
+  - `POST /messages {conversation_id, ...}` send to one (the rest of the body as for the room; 404 as above; no `location`; stored with
+    `relay_state = 'local'`).
+  - `GET /organizer/conversations` (an organizer's own check inside the route; 403 `organizer_only` for a member) every conversation as the
+    list above, newest use first, at most 200: parties, `started_at`, `last_used_at`, `with_bot`, and nothing else (AC-17).
+  - The room's routes keep their shape. A private row is served on `/messages` and `/changes` to its parties only, in time order with the
+    room's, marked `private: true` with `conversation_id`, `parties` (`{ username, name, name_en }`) and `with_bot`, and without `audience`;
+    a room row carries none of these keys.
+- **Files**: `GET /attachments/:id` serves the file of a private message to every member on the trip (D-6); its descriptor and its words are
+  in the parties' rows only. The uploader's unclaimed upload stays the uploader's.
+- **Relay routes** (exchange key only), as built: unchanged in shape, and they see **no private row at all** (`/pending`, `/ack`, `/state`, `/media`,
+  the companion's `reply_to_seq`, the expiry sweep). S3 adds `conversation_id` and the parties' names to `/pending` and the reply route.
+- **Relay**: `relay/web/poller.ts`, `rooms.ts`, `client.ts`: the session key and the reply binding (S3).
+- **Switch**: `web_chat_private` in `shared/feature-switches.js` and its worker mirror (`feature_block.py`), member-visible, surface `site` until S3.
+- **Files expected to change** in the later slices: `trip-web/src/ChatDock.tsx` and a new people-sheet module, `trip-web/src/chat-api.ts`,
+  `control-plane/api/src/relay/web/*`, the companion profile template (how it is told who is in the conversation), the tests beside each.
 
 ## Non-goals
 

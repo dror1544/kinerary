@@ -122,7 +122,7 @@ describe('web_chat OFF (AC-6, AC-10)', () => {
     } finally { db.close(); }
   });
 
-  test('the shipped migrations: a database created at version 1 gains the companion request index as version 2 (the attachment and location tables as version 3, the status line of the room as version 4, the room\'s Bot behavior as version 5, the places behind a companion map picture as version 6, the message a reply answers as version 7)', () => {
+  test('the shipped migrations: a database created at version 1 gains the companion request index as version 2 (the attachment and location tables as version 3, the status line of the room as version 4, the room\'s Bot behavior as version 5, the places behind a companion map picture as version 6, the message a reply answers as version 7, the private conversations as version 8)', () => {
     const { createSchema } = require('../server/trip-chat.js');
     const db = new Database(':memory:');
     try {
@@ -130,7 +130,7 @@ describe('web_chat OFF (AC-6, AC-10)', () => {
       assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name = 'chat_messages_companion_request'").get().n, 0);
       createSchema(db); // this release
       assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name = 'chat_messages_companion_request'").get().n, 1);
-      assert.deepEqual(db.prepare('SELECT version FROM chat_schema_version').all(), [{ version: 7 }]);
+      assert.deepEqual(db.prepare('SELECT version FROM chat_schema_version').all(), [{ version: 8 }]);
       assert.deepEqual(db.prepare('PRAGMA table_info(chat_room_state)').all().map((c) => c.name).filter((n) => n.startsWith('status')), ['status', 'status_until']);
       // v5: one nullable column, no default: a room nobody has set reads NULL, which is `default` (existing trips are unchanged)
       const behavior = db.prepare('PRAGMA table_info(chat_room_state)').all().find((c) => c.name === 'bot_behavior');
@@ -146,6 +146,10 @@ describe('web_chat OFF (AC-6, AC-10)', () => {
       assert.ok(replyTo, 'chat_messages.reply_to_seq exists');
       assert.equal(replyTo.notnull, 0); assert.equal(replyTo.dflt_value, null);
       assert.equal(db.prepare('PRAGMA foreign_key_list(chat_messages)').all().length, 0, 'reply_to_seq has no foreign key');
+      // v8 (private conversations, S1): the conversation a row belongs to, nullable (NULL is the room), no default, no CHECK, no foreign key
+      const conversation = db.prepare('PRAGMA table_info(chat_messages)').all().find((c) => c.name === 'conversation_id');
+      assert.ok(conversation, 'chat_messages.conversation_id exists');
+      assert.equal(conversation.notnull, 0); assert.equal(conversation.dflt_value, null);
     } finally { db.close(); }
   });
 

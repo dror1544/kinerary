@@ -242,6 +242,19 @@ const FEATURE_SWITCHES = Object.freeze([
     surfaces: Object.freeze(['relay', 'control_plane']),
     memberVisible: false,
   }),
+  // Private conversations inside the trip chat (docs/specs/sprint-10/x-web-chat-private-conversations.md, slice S1, owner decisions D-1 to
+  // D-8, 2026-12-19): a member opens a conversation with some of the trip's people (and, later, the companion) and the messages in it are
+  // read by those parties alone. OFF everywhere until an operator turns it on. Off or unknown: every private route answers 404, a send naming
+  // a conversation answers 404, and no private row is served by any chat route, to anyone, its author included. memberVisible because every
+  // member's browser reads features.web_chat_private, as it reads features.web_chat, to know whether the people row is a button. Surface
+  // `site` only for now: the relay and the companion do not know a conversation until slice S3, and `/pending` serves no private row.
+  // An unknown or non-`true` value is off.
+  Object.freeze({
+    name: 'web_chat_private',
+    summary: 'Members of the trip chat can open a private conversation with some of the trip\'s people: its messages are read by those parties only (off: no private route, no private row)',
+    surfaces: Object.freeze(['site']),
+    memberVisible: true,
+  }),
 ]);
 
 // Fail loud at load: a malformed registry is a code bug, not a runtime state.
