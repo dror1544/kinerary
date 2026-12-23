@@ -599,7 +599,11 @@ async function eventTurn<Extra>(
       facts: seen,
       withAnalytics: (build) => withAnalytics(deps.assistantEvents, log, build),
     });
-    if (early) return early;
+    if (early) {
+      // The relay answered this turn itself, so no limit is asked. The window still opens, as it always did for such a turn.
+      if (deps.companionLimits) await openWindow();
+      return early;
+    }
   }
 
   // THE TRIP'S USAGE LIMIT (F4-7), asked once it is certain the turn goes to the companion: after the relay's own answers (a save request,

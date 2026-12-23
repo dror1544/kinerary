@@ -471,6 +471,30 @@ describe("a companion turn over a trip limit", { skip: SKIP ? "no CONTROL_PLANE_
       assert.deepEqual(taken, ["-100500"], "the overheard block was not consumed");
     });
   });
+
+  test("a turn the relay answers itself opens the window exactly as before, with no limits configured and with limits that allow", async () => {
+    await withTrips(async ({ pool, a }) => {
+      const windowOf = async (chatId: string) => (await pool.query<{ conversation_until: Date | null }>(
+        "SELECT conversation_until FROM control_plane.telegram_chat_bindings WHERE chat_id = $1", [chatId])).rows[0]!.conversation_until;
+      const cases: Array<[string, Record<string, unknown>]> = [
+        ["-100510", {}],
+        ["-100511", { companionLimits: { decide: async () => ({ kind: "allow" }) } }],
+      ];
+      for (const [chatId, extra] of cases) {
+        await pool.query(
+          "INSERT INTO control_plane.telegram_chat_bindings(id, chat_id, trip_id, hermes_profile, platform) VALUES ('tcb_' || md5(random()::text), $1, $2, $3, 'telegram')",
+          [chatId, a.tripId, PROFILE],
+        );
+        const t = { ...turn(chatId), chatType: "group", rawChatType: "supergroup", text: "Liv, here is the booking" } as InboundTurn;
+        const o = outcome(t, a.tripId);
+        o.event.source.chat_type = "group";
+        const deps = { ...depsFor(pool, undefined), ...extra, assistantHandle: "KinneryBot", beforeMarks: async () => ({ kind: "drop", reason: "ANSWERED_BY_RELAY" }) };
+        const decision = await companionGate(t, o, deps as never);
+        assert.equal(decision.kind, "drop", chatId);
+        assert.notEqual(await windowOf(chatId), null, `${chatId}: the window is opened for a turn the relay answered`);
+      }
+    });
+  });
 });
 
 describe("the group judge over a trip limit", { skip: SKIP ? "no CONTROL_PLANE_TEST_DATABASE_URL" : false }, () => {
