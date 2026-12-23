@@ -30,7 +30,7 @@ import {
   type DecidedBy, type IdentityChannel, type OldResolverPerson,
 } from "./resolve.js";
 import {
-  followSiteDecision, ignoreSender, markLeft, reconcileRoster, recordSighting, setIdentity,
+  clearLink, followSiteDecision, ignoreSender, markLeft, reconcileRoster, recordSighting, setAccountLink, setIdentity,
   type SetInput, type WriteOptions, type WriteOutcome,
 } from "./write.js";
 
@@ -46,8 +46,10 @@ export interface ShadowContext {
 
 /** At most this many shadow tasks run at once per pool; the rest wait (a pool has 10 connections by default, and the old path needs its own). */
 export const SHADOW_MAX_ACTIVE = 2;
-/** A queue longer than this drops the newest task (one fixed log line). */
+/** One TRIP's waiting tasks beyond this are dropped (the newest first; one fixed log line): a chatty trip cannot fill the queue for the others. */
 export const SHADOW_MAX_QUEUED = 2000;
+/** The whole queue of a pool beyond this drops the newest task too: twice one trip's limit, so a second trip still has room when one is full. */
+export const SHADOW_MAX_QUEUED_TOTAL = 2 * SHADOW_MAX_QUEUED;
 
 interface SwitchCache { values: Map<string, { on: boolean; until: number }>; pending: Map<string, Promise<boolean>> }
 interface Work { trip: string; run: () => Promise<void>; done: () => void }
@@ -129,7 +131,7 @@ export class IdentityShadow {
   private background(op: string, tripId: string, task: () => Promise<WriteOutcome | number | void>): void {
     let queue = queues.get(this.db);
     if (!queue) { queue = { active: 0, busy: new Set(), waiting: [] }; queues.set(this.db, queue); }
-    if (queue.waiting.length >= SHADOW_MAX_QUEUED) { this.say(structuredLog("warn", "identity.shadow_dropped", { op })); return; }
+    if (queue.waiting.length >= SHADOW_MAX_QUEUED_TOTAL || queue.waiting.filter((work) => work.trip === tripId).length >= SHADOW_MAX_QUEUED) { this.say(structuredLog("warn", "identity.shadow_dropped", { op })); return; }
     let done!: () => void;
     const finished = new Promise<void>((resolve) => { done = resolve; });
     inFlight.add(finished);
@@ -171,6 +173,16 @@ export class IdentityShadow {
   /** A claim, an assign or (`username: null`) a Release / an unblock. */
   set(tripId: string, channel: IdentityChannel, senderKey: string, input: SetInput): void {
     this.background("set", tripId, () => setIdentity(this.db, tripId, channel, senderKey, input, this.options()));
+  }
+
+  /** The old path deleted this sender's person link (a rebind by code, a dashboard Remove, an ended membership): the sender is undecided again. */
+  clear(tripId: string, channel: IdentityChannel, senderKey: string): void {
+    this.background("clear", tripId, () => clearLink(this.db, tripId, channel, senderKey, this.options()));
+  }
+
+  /** A dashboard code redeemed in a private chat by an ACCOUNT with no roster traveller to name (the owner's own "me" link). */
+  accountLink(tripId: string, senderKey: string, input: { accountUserId: string; at: Date; displayName?: string | null }): void {
+    this.background("account_link", tripId, () => setAccountLink(this.db, tripId, senderKey, input, this.options()));
   }
 
   ignore(tripId: string, channel: IdentityChannel, senderKey: string, decidedBy: DecidedBy, at: Date = new Date(this.now())): void {

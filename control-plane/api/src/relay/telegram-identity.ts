@@ -237,6 +237,8 @@ export async function claimTraveller(
   // The same fact for the new identity record, after the old path has decided (single_identity; background, never changes the answer).
   const mirror = () => identityShadow(db, { log }).set(input.tripId, "telegram", input.telegramUserId, {
     username: input.username, decidedBy: "self", verifiedVia: "group_chat_claim", at, displayName: input.displayName,
+    // Explicitly none: this claim has no account, and an omitted value would KEEP one a stale row carries (a role derived from it).
+    accountUserId: null,
   });
   const before = await clashes(db);
   const sameBefore = identical(before.rows);

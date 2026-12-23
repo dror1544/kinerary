@@ -72,6 +72,8 @@ import { httpSenderSite } from "./whatsapp/identity-claim.js";
 import { WhatsAppIdentityPrompt } from "./whatsapp/identity-prompt.js";
 import { WhatsAppPresence } from "./whatsapp/presence.js";
 import { startWhatsAppPresenceSweep } from "./whatsapp/presence-sweep.js";
+import { httpSiteReader } from "../identity/backfill.js";
+import { startIdentityBackfillSweep } from "../identity/backfill-sweep.js";
 import { WhatsAppConfigError, createWhatsAppTransport, whatsappRuntimeConfig, type WhatsAppRuntimeConfig, type WhatsAppTransport } from "./whatsapp/runtime.js";
 import { GroupContext } from "./group-context.js";
 import { HttpTripPhotoGateway } from "./trip-photo-gateway.js";
@@ -710,6 +712,7 @@ async function main(): Promise<void> {
   let stopOverrides: (() => void) | undefined;
   let stopEventsPurge: (() => void) | undefined;
   let stopPresenceSweep: (() => void) | undefined;
+  let stopIdentityBackfill: (() => void) | undefined;
   let stopWhatsApp: (() => void) | undefined;
   let stopWebChat: (() => void) | undefined;
   let stopHealthBeat: (() => void) | undefined;
@@ -879,6 +882,14 @@ async function main(): Promise<void> {
       ...(runtime.tripPhotos ? { site: httpSenderSite({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, runtimeExchangeKey: runtime.tripPhotos.exchangeKey, log }) } : {}),
       log,
     });
+    // The identity backfill's standing chore (single-message-identity PR 4): for each trip whose `single_identity` switch is on, copy what the old
+    // identity tables hold into `trip_identities` once as soon as the switch is seen on, and again every hour. A trip whose switch is off is never
+    // listed (nothing of the new table is read or written for it, and the trip site is not asked). Best effort: a failure is one fixed-word line.
+    stopIdentityBackfill = startIdentityBackfillSweep({
+      db: runtime.db,
+      siteReader: runtime.tripPhotos ? httpSiteReader({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, exchangeKey: runtime.tripPhotos.exchangeKey, log }) : null,
+      log,
+    });
     // The owner dashboard's live view (S4): this relay's heartbeat and its WhatsApp bridge's state, for the API to read. OFF unless
     // OWNER_LIVE_ENABLED=1, and said either way. The view's message feed is the assistant events above, so it is also said here when the
     // two do not agree: a view switched on over events that are not recorded is empty, and nothing else would say why.
@@ -926,6 +937,7 @@ async function main(): Promise<void> {
     stopOverrides?.();
     stopEventsPurge?.();
     stopPresenceSweep?.();
+    stopIdentityBackfill?.();
     stopHealthBeat?.();
     // A signal's shutdown is bounded by the container runtime's stop timeout; one the relay starts itself is not. If a close stalls the
     // relay would sit with every loop stopped and no exit, which is worse than the state the self-restart cures, so there is a deadline.

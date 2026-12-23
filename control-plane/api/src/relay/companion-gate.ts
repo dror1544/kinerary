@@ -227,6 +227,12 @@ export interface GateDeps<Extra = never> {
   assistantHandle?: string;
   resolvePerson(tripId: string, senderId: string): Promise<TripPerson | null>;
   /**
+   * A person wrote in a bound trip chat, whether or not the assistant was addressed (the platform's "last seen"; Telegram supplies it,
+   * single-message-identity PR 4). Called once per turn that reaches the event path, before any decision, and never awaited: it must queue its
+   * own background work and return. A throw is swallowed here, so it can never cost the message.
+   */
+  sighting?(turn: InboundTurn, tripId: string): void;
+  /**
    * The platform's own route, run after the sender is identified and the
    * conversation window written, and before any mark. A decision ends the turn;
    * null lets the marks and the forward go on. It can return only the platform's
@@ -303,6 +309,8 @@ async function eventTurn<Extra>(
     log(structuredLog("warn", "trip_bot.route_mismatch", { check: mismatch }));
     return { kind: "drop", reason: "ROUTE_MISMATCH" };
   }
+  // The platform's last seen for this sender (Telegram: `single_identity_telegram_seen`): fire and forget, after the route is known to fit the turn.
+  try { deps.sighting?.(turn, outcome.route.tripId); } catch { /* never the message's problem */ }
   const chatId = turn.chatId;
   // The member's own words, before any block or mark of the gate's is put on them: what the exchange memory records.
   const ownWords = outcome.event.text;

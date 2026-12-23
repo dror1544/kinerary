@@ -120,6 +120,7 @@ import { asksForTripApp, couldAskForTripApp, openTripMessage, type OpenTripMessa
 import { asksToStartFresh, couldAskToStartFresh } from "./start-fresh.js";
 import { normaliseBotUsername } from "../bot-username.js";
 import { identityShadow } from "../identity/shadow.js";
+import { noteTelegramSighting } from "../identity/telegram-seen.js";
 
 /** A message the connector should send itself, rather than routing to an agent. */
 export interface DirectReply {
@@ -1708,6 +1709,8 @@ function telegramGateDeps(
     assistantHandle: botIdentity.username,
     // Dual read (single_identity): the OLD answer, always; with the switch on the new resolver is also asked and a difference is logged by kind.
     resolvePerson: identityShadow(db, { log }).wrapResolver("telegram", (tripId, senderId) => resolveTripPerson(db, tripId, senderId)),
+    // Telegram's last seen (single_identity_telegram_seen): one background sighting per person per ten minutes; best effort, never delays the turn.
+    sighting: (turn, tripId) => noteTelegramSighting(db, { tripId, message, photo: turn.attachment?.kind === "image", log }),
     // A FILE FROM THE ORGANIZER, AFTER CONFIRMATION, is this relay's to read -
     // proposed back to them for approval, never handed to the companion to
     // write onto the site on its own. Only the organizer's own private chat,

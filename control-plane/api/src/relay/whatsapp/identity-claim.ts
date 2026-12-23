@@ -356,6 +356,9 @@ export async function claimWhatsAppTraveller(
   // The same fact for the new identity record, after the old path has decided (single_identity; background, never changes the answer).
   const mirror = () => identityShadow(db, { log }).set(input.tripId, "whatsapp", input.senderId, {
     username: input.username, decidedBy: input.selfClaim ? "self" : "organizer", verifiedVia: input.via, at, displayName: person.name,
+    // Explicitly none: the link made here carries no account (`account_user_id` NULL above); an omitted value would KEEP one a stale row carries,
+    // and the role is derived from it.
+    accountUserId: null,
   });
   const before = await clashes(db);
   const sameBefore = identical(before.rows);
