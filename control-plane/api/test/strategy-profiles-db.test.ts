@@ -205,6 +205,11 @@ describe("strategy profiles store", { skip: skip ? "no CONTROL_PLANE_TEST_DATABA
     await setAccountProfile(pool, owner, profileId, WHO);
     await setAccountLimits(pool, gone, [stop({ amount: 5 })], WHO);
     await pool.query("UPDATE control_plane.users SET status = 'deleted' WHERE id = $1", [gone]);
+    // A deleted account does not hold its profile in place (boundary review L-2): it is not counted, and does not block a delete.
+    assert.equal((await listProfiles(pool))[0]!.assignedAccounts, 1);
+    const spare = await saveProfile(pool, null, doc({ name: "Spare" }), WHO);
+    await pool.query("INSERT INTO control_plane.account_strategy (user_id, profile_id, changed_by) VALUES ($1, $2, $3) ON CONFLICT (user_id) DO UPDATE SET profile_id = EXCLUDED.profile_id", [gone, spare, WHO]);
+    assert.equal(await deleteProfile(pool, spare, WHO), "deleted");
     const strategy = await loadStrategy(pool);
     assert.equal(strategy.assigned.has(gone), false);
     assert.equal(strategy.accountLimits.has(gone), false);

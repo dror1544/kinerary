@@ -542,12 +542,17 @@ describe("owner dashboard F4: strategy profiles and limits over the owner API", 
     assert.equal(odd.statusCode, 201, odd.body);
     const oddId = odd.json().profile.id as string;
     assert.equal((await audits("owner.strategy_profile.saved")).length, 1, "the row exists although the name looks like an address");
-    // A name the audit table's own check refuses as a bearer token is still a legal name: its row must exist too, on save and on delete.
-    const bearer = await send(app, "POST", URL_PROFILES, asSession(s), body({ name: "Bearer abcdefg" }));
-    assert.equal(bearer.statusCode, 201, bearer.body);
-    assert.equal((await audits("owner.strategy_profile.saved")).length, 2, "the row exists although the name looks like a bearer token");
-    assert.equal((await send(app, "DELETE", `${URL_PROFILES}/${bearer.json().profile.id}`, asSession(s))).statusCode, 204);
-    assert.equal((await audits("owner.strategy_profile.deleted")).length, 1, "and so does the deletion's");
+    // A name that looks like a credential is refused outright (boundary review L-1): it would be kept for good in the history.
+    for (const name of ["Bearer abcdefg", ["gh", "p_"].join("") + "a".repeat(34), "x sk-abcdef", ["hf", "_"].join("") + "abcdefgh"]) {
+      const refused = await send(app, "POST", URL_PROFILES, asSession(s), body({ name }));
+      assert.equal(refused.statusCode, 400, name.slice(0, 6));
+      assert.equal(refused.json().reason, "bad_name");
+    }
+    assert.equal((await audits("owner.strategy_profile.saved")).length, 1);
+    const spare = await send(app, "POST", URL_PROFILES, asSession(s), body({ name: "Spare" }));
+    assert.equal((await audits("owner.strategy_profile.saved")).length, 2);
+    assert.equal((await send(app, "DELETE", `${URL_PROFILES}/${spare.json().profile.id}`, asSession(s))).statusCode, 204);
+    assert.equal((await audits("owner.strategy_profile.deleted")).length, 1, "and the deletion leaves its row");
     assert.equal((await send(app, "PUT", `${urlAccount()}/profile`, onHost({ authorization: `Bearer ${actKey}`, ...json }), { profileId: oddId })).statusCode, 200);
     const limits = [wire(), wire({ service: "relay.extract", amount: null }), wire({ service: "relay.vision", unit: "cost", amount: 3, atLimit: "switch", switchChain: [HAIKU] })];
     assert.equal((await send(app, "PUT", `${urlAccount()}/limits`, asSession(s), { limits })).statusCode, 200);

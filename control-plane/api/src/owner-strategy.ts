@@ -34,7 +34,7 @@ import type { FastifyRequest } from "fastify";
 import type pg from "pg";
 import { SWITCHABLE_TASKS, type ChainEntry, type SwitchableTask, type TaskBinding } from "./model-task-settings.js";
 import { sha256 } from "./owner-auth.js";
-import { auditSafe } from "./owner-companion-models.js";
+import { auditSafe, KEYLIKE_MODEL } from "./owner-companion-models.js";
 import type { MODEL_FUNCTIONS, OwnerModelsContext, Who, validateChain as validateChainFn } from "./owner-models.js";
 import {
   accountStrategy, checkLimits, deleteProfile, DuplicateProfileNameError, InvalidLimitsError, LIMIT_PERIODS, LIMIT_SERVICES, LIMIT_SUBJECTS, LIMIT_UNITS,
@@ -154,7 +154,8 @@ export function registerStrategyRoutes(ctx: OwnerModelsContext, options: Strateg
     if (Object.keys(raw).some((key) => !PROFILE_KEYS.has(key))) return refuse("unknown_key");
     for (const key of PROFILE_KEYS) if (!(key in raw)) return refuse("missing_key", key);
     const { name, isDefault, unpricedUsdPerMillion, chains, limits } = raw;
-    if (typeof name !== "string" || !PROFILE_NAME.test(name)) return refuse("bad_name");
+    // A name is shown to a read key and kept in the append-only history: one that looks like a credential is not saved.
+    if (typeof name !== "string" || !PROFILE_NAME.test(name) || KEYLIKE_MODEL.test(name) || /^bearer\s/i.test(name)) return refuse("bad_name");
     if (typeof isDefault !== "boolean") return refuse("bad_default");
     if (unpricedUsdPerMillion !== null && !(isNumber(unpricedUsdPerMillion) && unpricedUsdPerMillion > 0 && unpricedUsdPerMillion <= MAX_UNPRICED_USD_PER_MILLION)) return refuse("bad_ceiling");
     if (!isPlain(chains)) return refuse("bad_chains");
@@ -435,7 +436,7 @@ export function registerStrategyRoutes(ctx: OwnerModelsContext, options: Strateg
     const id = String((request.params as { id?: unknown }).id ?? "");
     if (!PROFILE_ID.test(id)) return reply.code(404).send({ error: "PROFILE_NOT_FOUND" });
     const row = (await db.query<{ name: string; assigned: number }>(
-      "SELECT p.name, (SELECT count(*)::int FROM control_plane.account_strategy a WHERE a.profile_id = p.id) AS assigned FROM control_plane.strategy_profiles p WHERE p.id = $1", [id],
+      "SELECT p.name, (SELECT count(*)::int FROM control_plane.account_strategy a JOIN control_plane.users u ON u.id = a.user_id WHERE a.profile_id = p.id AND u.status <> 'deleted') AS assigned FROM control_plane.strategy_profiles p WHERE p.id = $1", [id],
     )).rows[0];
     // Nothing to remove changes nothing: it spends none of the minute's six and leaves no audit row.
     if (!row) return reply.code(204).send();

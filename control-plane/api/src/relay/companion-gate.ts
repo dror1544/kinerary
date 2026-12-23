@@ -542,6 +542,26 @@ async function eventTurn<Extra>(
     };
   }
 
+  // This sender is now one of the members the assistant is talking with in this group:
+  // they join the conversation (nobody is displaced) and its shared deadline is extended. Written
+  // when the message is FORWARDED, not when the assistant answers, so a
+  // follow-up sent while it is still working counts. Whatever route
+  // addressed the message - name, mention, reply, the "?" window or this
+  // window itself. A failed write is logged and never costs the message.
+  const openWindow = async (): Promise<void> => {
+    if (!inGroup || !senderId) return;
+    try {
+      await openCompanionConversation(db, chatId, senderId);
+    } catch (error) {
+      log(structuredLog("warn", "trip_bot.conversation_window_write_failed", {
+        safe_error_code: error instanceof Error ? error.name : "UNKNOWN",
+      }));
+    }
+  };
+  // With no usage limit to ask (strategy profiles off) the window opens here, exactly where it always did. With one, it opens only
+  // after the limit check below: a stopped turn must not leave a conversation window behind.
+  if (!deps.companionLimits) await openWindow();
+
   // WHOSE VOICE THIS IS, when the trip knows. `user_name` arrives from the
   // platform, where every sender writes their own - so the assistant was
   // being told "Dror" by the one party with an interest in the answer, and
@@ -589,22 +609,7 @@ async function eventTurn<Extra>(
   if (deps.companionLimits) {
     const stopped = await companionLimitStop<Extra>(turn, outcome.route.tripId, deps);
     if (stopped) return stopped;
-  }
-
-  // This sender is now one of the members the assistant is talking with in this group:
-  // they join the conversation (nobody is displaced) and its shared deadline is extended. Written
-  // when the message is FORWARDED, not when the assistant answers, so a
-  // follow-up sent while it is still working counts. Whatever route
-  // addressed the message - name, mention, reply, the "?" window or this
-  // window itself. A failed write is logged and never costs the message.
-  if (inGroup && senderId) {
-    try {
-      await openCompanionConversation(db, chatId, senderId);
-    } catch (error) {
-      log(structuredLog("warn", "trip_bot.conversation_window_write_failed", {
-        safe_error_code: error instanceof Error ? error.name : "UNKNOWN",
-      }));
-    }
+    await openWindow();
   }
 
 

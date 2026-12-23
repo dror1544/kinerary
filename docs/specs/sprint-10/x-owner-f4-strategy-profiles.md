@@ -54,10 +54,12 @@ Built on the recommended default; each can still change.
    trip, a named service over `all`).
 10. **Telling the person.** The first stopped call of a limit in a period produces one message, as the reply to that
     message, in the conversation's language. Later stopped calls in that period are silent. Durable across restarts.
+    "Once" is per limit and period, not per person: a person who meets three different limits in a day is told three
+    times, and a trip-wide limit tells only the first person it stops.
 11. **Telling the owner.** Each limit reached in a period is one record: who, which trip, which limit, the usage read,
     stop or switch, how many calls it refused, whether the total was partly estimated. Shown on the account page, the
     trip page and the Profiles page.
-12. Deleting a profile is refused while accounts are assigned to it. Deleting an account removes its assignment and
+12. Deleting a profile is refused while accounts that are not deleted are assigned to it. A profile name that looks like a credential is refused. Deleting an account removes its assignment and
     limits.
 
 ## 4. What a limit reaches

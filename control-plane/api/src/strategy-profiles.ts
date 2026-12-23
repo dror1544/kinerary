@@ -160,7 +160,8 @@ async function readProfiles(db: Pick<pg.Pool, "query">): Promise<Map<string, Str
   const profiles = new Map<string, StrategyProfile>();
   const rows = await db.query<ProfileRow>(
     `SELECT p.id, p.name, p.is_default, p.unpriced_usd_per_million, p.changed_at,
-            (SELECT count(*)::int FROM control_plane.account_strategy a WHERE a.profile_id = p.id) AS assigned
+            (SELECT count(*)::int FROM control_plane.account_strategy a JOIN control_plane.users u ON u.id = a.user_id
+              WHERE a.profile_id = p.id AND u.status <> 'deleted') AS assigned
        FROM control_plane.strategy_profiles p
       ORDER BY lower(p.name), p.id
       LIMIT ${MAX_PROFILES}`,
@@ -507,6 +508,10 @@ export async function saveProfile(db: pg.Pool, id: string | null, doc: ProfileDo
 export async function deleteProfile(db: pg.Pool, id: string, changedBy: string): Promise<"deleted" | "not_found" | "in_use"> {
   return inTransaction(db, async (client) => {
     await client.query("LOCK TABLE control_plane.strategy_profiles IN SHARE ROW EXCLUSIVE MODE");
+    // A deleted account no longer holds a profile in place: its assignment goes first (its row only goes with a hard delete).
+    await client.query(
+      "DELETE FROM control_plane.account_strategy a USING control_plane.users u WHERE u.id = a.user_id AND u.status = 'deleted' AND a.profile_id = $1", [id],
+    );
     const used = await client.query("SELECT 1 FROM control_plane.account_strategy WHERE profile_id = $1 LIMIT 1", [id]);
     if (used.rowCount) return "in_use";
     const removed = await client.query("DELETE FROM control_plane.strategy_profiles WHERE id = $1", [id]);
