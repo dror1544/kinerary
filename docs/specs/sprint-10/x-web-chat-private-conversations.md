@@ -152,7 +152,20 @@ This is the part that decides whether the feature is private in fact.
    `reply_to: { unavailable: true }` and nothing else (no seq, no author, no text); one whose original exists but that the
    viewer may not read is served with no quote at all (the API never writes such a reply; this is the belt); a stored value
    that is not a seq the row could point at is no quote. The companion's `reply_to_seq` on the
-   relay routes is not stored (it only marks the answered turn) and the relay is unchanged: it does not see the quote yet.
+   relay routes is not stored (it only marks the answered turn).
+   **Follow-up (2026-12-23, owner reported live: the site showed the quote, the companion answered without knowing what was
+   quoted):** the companion now receives the quote. The relay's `/pending` row of a reply carries `reply_to: { seq, author_kind,
+   author, text }` for the COMPANION's view only: built by the same `quoteOf` for a viewer who is not an organizer, so only an
+   original with audience `all` is ever quoted (an organizers-only original, or a gone one, gives no `reply_to` key at all, never
+   a placeholder), only while `web_chat_reply` is on, `author` the member's display name (null for the companion's own message),
+   `text` the first non-empty line cut at 140. The relay's web loop maps it onto the turn the way Telegram's is
+   (`replyToMessageId`, `repliedToText`, `repliedToSenderName`, `isReplyToAssistant` = the original is the companion's), with the
+   row's own defang on the text and the name. A reply to the companion counts as addressed in a `quiet` and a `judge` room
+   (Telegram parity; a `default` room's switch-off row is still overheard context). The gate's quote line for `web` takes the
+   site as the authority (a client claim does not exist here): a reply to the companion with no relay record quotes the site's
+   text (`[replying to your message: "..."]`), and a member's quote keeps the site's author name (`[replying to Maya: "..."]`);
+   WhatsApp's rules are unchanged, and the chat-binding-code and bracket filters apply as ever. Tests: `tests/trip-chat-reply.test.js`
+   (pending page) and `control-plane/api/test/web-chat-relay.test.ts` ("reply context").
    Browser: a send of several photos is several messages and each carries the reply (kept in the outbox record across a
    reload); a refused reply is its own failure with "Send without the quote"; the jump reuses the deep link's search
    (older pages are loaded) and says so when the original is not found; a swipe is touch only, in the reading direction

@@ -13,7 +13,8 @@
  *     the room; a quote of a row a viewer may not read is never served (no quote at all, not even a placeholder; only a row that is GONE reads as
  *     `unavailable`, with no seq and no text);
  *   - the quote is the original's first line, cut, built from the original as it is now (an edit shows, nothing stale is stored);
- *   - the relay's /pending page carries no reply field.
+ *   - the relay's /pending page carries the quote for the COMPANION's view (follow-up to S0): an original everyone may read, switch on only;
+ *     never an organizers-only one, never the stored column.
  * The live request and response pairs of the audience cases are printed as diagnostics (the boundary review reads them).
  */
 import { test, describe, before, after } from 'node:test';
@@ -234,19 +235,94 @@ describe('web_chat_reply ON', () => {
     for (const seq of [forwards, backwards, garbage]) assert.ok(!('reply_to' in rowOf(page, seq)), `row ${seq}: unknown values fail safe, no quote`);
   });
 
-  test('the relay\'s /pending page carries no reply field (the relay is unchanged in this slice)', async () => {
-    const db = sqlite();
-    let original;
-    try { original = insert(db, { author: 'eve', text: 'RELAY-ORIGINAL' }); } finally { db.close(); }
-    const sent = await post(bob, { text: 'RELAY-REPLY', reply_to_seq: original, addressed: true });
-    assert.equal(sent.status, 201);
+  // The relay's pull (follow-up to S0): a swipe reply must reach the companion as context. The pending page carries the quote for the
+  // COMPANION's view: an original everyone may read, and only while the switch is on. Never an organizers-only original.
+  const pendingPage = async () => {
     const origin = new URL((await api('/')).url).origin; // the test server's own address, as api() resolved it
     const res = await fetch(`${origin}/api/internal/control-plane/chat/pending?after=0`, {
       headers: { 'x-api-key': EXCHANGE_KEY, 'x-control-plane-trip-id': TRIP_ID } });
+    return { status: res.status, text: await res.text() };
+  };
+  const pendingRow = (page, seq) => JSON.parse(page.text).messages.find((m) => m.seq === seq);
+
+  test('the relay\'s /pending page carries the quote of a member original (display name, first line) and never the stored column', async (t) => {
+    const db = sqlite();
+    let original;
+    try { original = insert(db, { author: 'eve', text: 'RELAY-ORIGINAL line one\nline two stays out' }); } finally { db.close(); }
+    const sent = await post(bob, { text: 'RELAY-REPLY', reply_to_seq: original, addressed: true });
+    assert.equal(sent.status, 201);
+    const page = await pendingPage();
+    assert.equal(page.status, 200);
+    const row = pendingRow(page, sent.body.seq);
+    assert.ok(row, 'the reply is on the relay page as a message');
+    const eveName = pendingRow(page, original).display_name;
+    assert.deepEqual(row.reply_to, { seq: original, author_kind: 'member', author: eveName, text: 'RELAY-ORIGINAL line one' });
+    assert.ok(!page.text.includes('reply_to_seq'), 'the stored column is never served');
+    assert.ok(!pendingRow(page, original).reply_to, 'a message that replies to nothing carries no quote');
+    show(t, 'pending, reply to a member', `GET /api/internal/control-plane/chat/pending?after=0 (reply seq ${sent.body.seq})`, row.reply_to);
+  });
+
+  test('a reply to the companion carries author_kind companion and no author name', async () => {
+    const db = sqlite();
+    let answer;
+    try { answer = insert(db, { kind: 'companion', author: null, text: 'Try the harbour at eight.' }); } finally { db.close(); }
+    const sent = await post(bob, { text: 'and the kids?', reply_to_seq: answer, addressed: true });
+    assert.equal(sent.status, 201);
+    const row = pendingRow(await pendingPage(), sent.body.seq);
+    assert.deepEqual(row.reply_to, { seq: answer, author_kind: 'companion', author: null, text: 'Try the harbour at eight.' });
+  });
+
+  test('an original for organizers only is NEVER on the pending page, not even as a placeholder (fail safe)', async (t) => {
+    const db = sqlite();
+    let hidden, reply;
+    try {
+      hidden = insert(db, { kind: 'system', author: null, text: 'ORGANIZERS-ONLY-NEVER-TO-THE-BOT', audience: 'organizers' });
+      // A row written some other way than the API (which refuses it): a pending, addressed reply that points at the hidden row.
+      reply = Number(db.prepare(`INSERT INTO chat_messages (author_kind, author, text, addressed, audience, relay_state, created_at, reply_to_seq)
+        VALUES ('member', 'bob', 'SNEAKY-REPLY', 1, 'all', 'pending', ?, ?)`).run(new Date().toISOString(), hidden).lastInsertRowid);
+    } finally { db.close(); }
+    const page = await pendingPage();
+    assert.ok(pendingRow(page, reply), 'the reply itself is served');
+    assert.ok(!('reply_to' in pendingRow(page, reply)), 'no quote key at all');
+    assert.ok(!page.text.includes('ORGANIZERS-ONLY-NEVER-TO-THE-BOT'), 'the hidden text is nowhere on the page');
+    assert.ok(!page.text.includes(`"seq":${hidden}`), 'nor does its seq appear');
+    show(t, 'pending, reply to an organizers-only original', `GET /api/internal/control-plane/chat/pending?after=0 (reply seq ${reply} points at ${hidden})`, pendingRow(page, reply));
+  });
+
+  test('a reply whose original is gone carries no quote (the companion is told nothing about a vanished message)', async () => {
+    const db = sqlite();
+    let reply;
+    try {
+      const original = insert(db, { text: 'WILL-VANISH' });
+      reply = Number(db.prepare(`INSERT INTO chat_messages (author_kind, author, text, addressed, audience, relay_state, created_at, reply_to_seq)
+        VALUES ('member', 'bob', 'ORPHAN-REPLY', 1, 'all', 'pending', ?, ?)`).run(new Date().toISOString(), original).lastInsertRowid);
+      db.prepare('DELETE FROM chat_messages WHERE seq = ?').run(original);
+    } finally { db.close(); }
+    const page = await pendingPage();
+    assert.ok(!('reply_to' in pendingRow(page, reply)), 'neither a quote nor {unavailable}');
+  });
+});
+
+describe('web_chat_reply OFF: the pending page', () => {
+  let bob;
+  before(async () => { await boot({ web_chat: true }); bob = await login('bob'); });
+  after(() => stopTestServer());
+
+  test('a stored reply is on the pending page WITHOUT a quote while the switch is off', async () => {
+    const db = sqlite();
+    let reply;
+    try {
+      const original = insert(db, { text: 'ORIGINAL-SWITCH-OFF' });
+      reply = Number(db.prepare(`INSERT INTO chat_messages (author_kind, author, text, addressed, audience, relay_state, created_at, reply_to_seq)
+        VALUES ('member', 'bob', 'REPLY-SWITCH-OFF', 1, 'all', 'pending', ?, ?)`).run(new Date().toISOString(), original).lastInsertRowid);
+    } finally { db.close(); }
+    const origin = new URL((await api('/')).url).origin;
+    const res = await fetch(`${origin}/api/internal/control-plane/chat/pending?after=0`, { headers: { 'x-api-key': EXCHANGE_KEY, 'x-control-plane-trip-id': TRIP_ID } });
     const text = await res.text();
     assert.equal(res.status, 200);
-    assert.ok(text.includes('RELAY-REPLY'), 'the reply is on the relay page as a message');
-    assert.ok(!/reply_to/.test(text), 'and carries no reply field');
+    assert.ok(JSON.parse(text).messages.find((m) => m.seq === reply), 'the reply is served');
+    assert.ok(!/reply_to/.test(text), 'no quote, no reply field (the original is a member row, so it is on the page as itself)');
+    assert.ok(bob);
   });
 });
 

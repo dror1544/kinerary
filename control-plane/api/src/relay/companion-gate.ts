@@ -727,12 +727,17 @@ async function quoteLineFor<Extra>(turn: InboundTurn, tripId: string, deps: Gate
   if (turn.isReplyToAssistant) {
     const recorded = deps.groupExchanges?.replyBySent(turn.chatId, tripId, turn.replyToMessageId) ?? null;
     if (recorded) return quoteLine(recorded, "assistant");
+    // The web room: the SITE is the authority for what the companion said (its own row, for everyone, read by the poller from the
+    // site's pending page), not a client's claim, so its words are the quote. The same bounds and the chat-binding-code filter apply.
+    if (turn.platform === "web" && turn.repliedToText?.trim()) return quoteLine(turn.repliedToText, "assistant");
     return turn.repliedToText?.trim() ? "[replying to your earlier message]" : null;
   }
   const quoted = turn.repliedToText;
   if (!quoted || !quoted.trim()) return null;
-  // Who wrote a member's message is the server's word on Telegram, but only the quoting client's claim on WhatsApp: there it is
-  // not named, so the relay never states an author it cannot vouch for.
+  // Who wrote a member's message is the server's word on Telegram and on the web room (the site names its own members, from the row
+  // it holds), but only the quoting client's claim on WhatsApp: there it is not named, so the relay never states an author it cannot
+  // vouch for.
+  if (turn.platform === "web") return quoteLine(quoted, { name: turn.repliedToSenderName ?? null });
   if (turn.platform !== "telegram") return quoteLine(quoted, { name: null });
   let name: string | null = turn.repliedToSenderName ?? null;
   if (turn.repliedToSenderId) {
