@@ -900,7 +900,7 @@ async function runDocumentCorrection(
   if (!runner) return read("failed_tool");
 
   const extracted = await extractRegisteredDocuments(
-    { db: deps.db, runner, tripId, language, timeoutMs: DOCUMENT_EXTRACT_TIMEOUT_MS, log },
+    { db: deps.db, runner, tripId, ...(await sessionPerson(deps, decision.sessionId)), language, timeoutMs: DOCUMENT_EXTRACT_TIMEOUT_MS, log },
     registered,
   );
   const usable = extracted.flatMap((e) => (e.kind === "ok" ? [e] : []));
@@ -2006,6 +2006,16 @@ function readPartially(doc: RegisteredDocument): boolean {
 }
 
 /**
+ * The person an interview session belongs to, for the model call made inside it: read from the session row, best effort (a failed
+ * lookup leaves the call on the trip's chain and unattributed). The id decides which saved chain serves the call, so it comes
+ * from the database and from nothing a message said.
+ */
+async function sessionPerson(deps: TripBotPollerDeps, sessionId: string): Promise<{ userId?: string }> {
+  const { userId } = await interviewSessionIdentity(deps.db, sessionId);
+  return userId ? { userId } : {};
+}
+
+/**
  * Registers every file in a burst: refuses identity documents, keeps the bytes
  * of what it can read, and records each delivery. No model call — which is why
  * it is also safe to run on a burst that was already interpreted.
@@ -2024,12 +2034,14 @@ async function ingestBurstDocuments(
   const registered: RegisteredDocument[] = [];
   let identity = 0;
   let unreadable = 0;
+  const person = await sessionPerson(deps, burst.sessionId);
   for (const doc of documents) {
     const outcome = await ingestDocument(
       {
         db: deps.db,
         store: deps.documentStore,
         tripId,
+        ...person,
         provider: "telegram",
         reviewStatus,
         // Photos and scans are read through the relay's own runner, so the super
@@ -2446,7 +2458,7 @@ async function readDocumentsInto(
 ): Promise<void> {
   const started = Date.now();
   const extracted = await extractRegisteredDocuments(
-    { db: deps.db, runner, tripId, language, timeoutMs: DOCUMENT_EXTRACT_TIMEOUT_MS, log },
+    { db: deps.db, runner, tripId, ...(await sessionPerson(deps, burst.sessionId)), language, timeoutMs: DOCUMENT_EXTRACT_TIMEOUT_MS, log },
     documents,
   );
   const usable = extracted.flatMap((e) => (e.kind === "ok" ? [e] : []));
@@ -5274,6 +5286,8 @@ async function settleBoundary(
     captured: args.captured,
     pendingConfirmation: screen.pendingConfirmation,
     tripId: view.tripId,
+    // The session's own person, from its row: it picks the account's saved chain and is recorded in the cost ledger.
+    ...(await sessionPerson(deps, view.sessionId)),
   });
   if (!read.ok) {
     log(structuredLog("warn", "interview.boundary_read_failed", {

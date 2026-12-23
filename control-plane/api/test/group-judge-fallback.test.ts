@@ -386,3 +386,34 @@ describe("JUDGE_FALLBACK_* from the environment", () => {
     });
   });
 });
+
+describe("a trip's own judge chain (owner dashboard F3)", () => {
+  test("the trip's chain serves with its own clocks and its own name; another trip keeps the global one", async () => {
+    const globalLeg = leg("openrouter", PRIMARY, ok);
+    const tripFirst = leg("claude", "trip-judge-model", fails("RATE_LIMITED"));
+    const tripSecond = leg("codex", "trip-judge-second", ok);
+    const legs: Record<string, StructuredModelRunner> = { "trip-judge-model": tripFirst, "trip-judge-second": tripSecond };
+    const clocks = (provider: string | undefined) => (provider === "openrouter" ? 3000 : provider === "claude" ? 8000 : 9000);
+    const runner = switchableRunner(globalLeg, (_task, entry) => legs[entry.model], (_task, entry) => clocks(entry.runner));
+    runner.applyScoped({
+      trip: new Map([["trip_aaaaaaaa1", new Map([[JUDGE_TASK, { runner: "claude" as const, model: "trip-judge-model", fallbacks: [{ runner: "codex" as const, model: "trip-judge-second" }] }]])]]),
+      user: new Map(),
+    });
+    const judge = createGroupJudge({ runner, timeoutMs: clocks, rateLimiter: { allow: () => true } as never });
+
+    const mine = await judge.judge({ ...INPUT, tripId: "trip_aaaaaaaa1" });
+    assert.equal(mine.kind, "yes");
+    assert.equal(mine.model, "trip-judge-second");
+    assert.equal((mine as { usedFallback?: boolean }).usedFallback, true);
+    assert.equal(tripFirst.calls.length, 1);
+    assert.equal(tripFirst.calls[0]!.timeoutMs, 8000);
+    assert.equal(tripSecond.calls[0]!.timeoutMs, 9000);
+    assert.equal(globalLeg.calls.length, 0);
+
+    const other = await judge.judge({ ...INPUT, tripId: "trip_bbbbbbbb2" });
+    assert.equal(other.kind, "yes");
+    assert.equal(other.model, PRIMARY);
+    assert.equal(globalLeg.calls.length, 1);
+    assert.equal(globalLeg.calls[0]!.timeoutMs, 3000);
+  });
+});

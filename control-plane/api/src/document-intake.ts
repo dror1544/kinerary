@@ -70,6 +70,7 @@ import {
 } from "./interpret.js";
 import type { IntakeQuestion } from "./interview.js";
 import type { StructuredModelRunner } from "./model-runner.js";
+import { describeFor, type BindingWho } from "./model-task-settings.js";
 import { structuredLog } from "./redaction.js";
 
 // ── Ingest ───────────────────────────────────────────────────────────────────
@@ -107,6 +108,11 @@ export interface IngestContext {
   store?: DocumentBlobStore;
   /** Resolved by the caller from an authenticated binding — never from the upload. */
   tripId: string;
+  /**
+   * The interview's own person, for the call's model chain and the cost ledger (an account's saved chain applies). Resolved by the
+   * caller from the session row (`interviewSessionIdentity`), never from the upload or a chat id.
+   */
+  userId?: string;
   provider: string;
   reviewStatus: DeliveryReviewStatus;
   /**
@@ -116,6 +122,9 @@ export interface IngestContext {
   vision?: StructuredModelRunner;
   log?: (line: string) => void;
 }
+
+/** Whose reading it is, as a call's attribution: the trip the context resolved and the interview's own person. */
+const whoOf = (ctx: { tripId: string; userId?: string }): BindingWho => ({ tripId: ctx.tripId, ...(ctx.userId ? { userId: ctx.userId } : {}) });
 
 /** What was made of a file, however it was read. */
 interface IngestRead {
@@ -138,7 +147,7 @@ async function lookAt(
   input: { bytes: Uint8Array; mime: string; filename?: string },
   digest: string,
 ): Promise<{ result: VisionReadResult; config: ProcessingConfig; reused: boolean } | null> {
-  const config = visionProcessingConfig(ctx.vision);
+  const config = visionProcessingConfig(ctx.vision, whoOf(ctx));
   if (!config) return null;
   const known = await findTripDocumentByDigest(ctx.db, ctx.tripId, digest);
   if (known) {
@@ -155,6 +164,7 @@ async function lookAt(
     mime: input.mime,
     ...(input.filename ? { filename: input.filename } : {}),
     tripId: ctx.tripId,
+    ...(ctx.userId ? { userId: ctx.userId } : {}),
   });
   // Reason only: a failure's detail can quote what the model saw.
   ctx.log?.(structuredLog(result.ok ? "info" : "warn", "document.vision_read", {
@@ -355,8 +365,10 @@ export function intakeProcessingConfig(
   runner: StructuredModelRunner,
   language: string,
   readerVersion: string = DOCUMENT_READER_VERSION,
+  /** The trip and person the reading is for: a chain saved for them is what is described (see `describeFor`). */
+  who?: BindingWho,
 ): ProcessingConfig | null {
-  const pinned = runner.describe ? runner.describe(EXTRACT_INTAKE_TASK) : undefined;
+  const pinned = describeFor(runner, EXTRACT_INTAKE_TASK, who);
   if (pinned === null) return null;
   return {
     readerVersion,
@@ -375,6 +387,8 @@ export interface ExtractionContext {
   db: pg.Pool;
   runner: StructuredModelRunner;
   tripId: string;
+  /** As on `IngestContext`: the interview session's own person, from the session row. */
+  userId?: string;
   language: string;
   timeoutMs?: number;
   concurrency?: number;
@@ -401,7 +415,7 @@ export async function extractRegisteredDocument(
   ctx: ExtractionContext,
   doc: Pick<RegisteredDocument, "documentId" | "text" | "truncated" | "coverage"> & { readerVersion?: string },
 ): Promise<DocumentExtractionOutcome> {
-  const config = intakeProcessingConfig(ctx.runner, ctx.language, doc.readerVersion);
+  const config = intakeProcessingConfig(ctx.runner, ctx.language, doc.readerVersion, whoOf(ctx));
   if (!config) return { kind: "failed", documentId: doc.documentId, reason: "NOT_CONFIGURED" };
 
   const existing = await findExtraction(ctx.db, {
@@ -417,6 +431,7 @@ export async function extractRegisteredDocument(
     outstanding: DOCUMENT_ANSWERABLE_QUESTION_IDS,
     language: ctx.language,
     tripId: ctx.tripId,
+    ...(ctx.userId ? { userId: ctx.userId } : {}),
     ...(ctx.timeoutMs ? { timeoutMs: ctx.timeoutMs } : {}),
   });
   if (!result.ok) {

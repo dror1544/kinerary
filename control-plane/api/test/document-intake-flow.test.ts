@@ -257,11 +257,14 @@ class Recorder {
 }
 
 /** Answers by which document is in the prompt; records every call it gets. */
-function scriptedRunner(): { runner: StructuredModelRunner; calls: string[] } {
+function scriptedRunner(): { runner: StructuredModelRunner; calls: string[]; attributions: { task: string; attribution: unknown }[] } {
   const calls: string[] = [];
+  /** The attribution each request carried: it decides which saved model chain serves the call (F3). */
+  const attributions: { task: string; attribution: unknown }[] = [];
   const runner: StructuredModelRunner = {
     describe: () => ({ provider: "scripted", model: "fixture-1" }),
     async run<T>(req: StructuredModelRequest<T>): Promise<RunnerResult<T>> {
+      attributions.push({ task: req.task, attribution: req.attribution });
       if (req.task === "read_image") {
         // A "photo" here is its words as bytes, so looking at it reads them back.
         calls.push("read_image");
@@ -287,7 +290,7 @@ function scriptedRunner(): { runner: StructuredModelRunner; calls: string[] } {
       return { ok: true, value: parsed, attempts: 1, ms: 0 };
     },
   };
-  return { runner, calls };
+  return { runner, calls, attributions };
 }
 
 // ── A real session on a real database ────────────────────────────────────────
@@ -299,6 +302,8 @@ interface Flow {
   media: FakeMediaStore;
   telegram: Recorder;
   calls: string[];
+  attributions: { task: string; attribution: unknown }[];
+  userId: string;
   store: DocumentBlobStore | undefined;
   storeRoot: string;
   logs: string[];
@@ -341,7 +346,7 @@ async function withFlow(options: { store: boolean | "unmounted" }, fn: (flow: Fl
 
     const media = new FakeMediaStore();
     const telegram = new Recorder();
-    const { runner, calls } = scriptedRunner();
+    const { runner, calls, attributions } = scriptedRunner();
     const store = options.store === "unmounted"
       // The write guard checks the store sits on its own mount (/proc/self/mountinfo). A test temp dir is on the
       // CI runner's root disk, so the probe is told there is no mountinfo: the marker and writability checks still run.
@@ -368,6 +373,8 @@ async function withFlow(options: { store: boolean | "unmounted" }, fn: (flow: Fl
       media,
       telegram,
       calls,
+      attributions,
+      userId,
       store,
       storeRoot: root,
       logs,
@@ -471,6 +478,24 @@ describe("document intake through the interview", { skip: SKIP ? "no CONTROL_PLA
       );
       const language = await languageOf(flow.pool);
       assert.ok(flow.telegram.sent.some((m) => m.startsWith(uiString("documentRead", language))), "the organizer is shown what was taken");
+    });
+  });
+
+  // F3 (x-owner-f3-scoped-bindings.md section 4): the trip and the person that pick a saved model chain come from the session row.
+  test("F3: a document's extraction and a photo's reading carry the interview session's own trip and person", async () => {
+    await withFlow({ store: true }, async (flow) => {
+      await upload(flow, [PLAN, PHOTO_VOUCHER]);
+
+      const session = await flow.pool.query<{ trip_id: string; user_id: string }>(
+        "SELECT trip_id, user_id FROM control_plane.intake_sessions WHERE id = $1", [flow.sessionId]);
+      const expected = { tripId: session.rows[0]!.trip_id, userId: session.rows[0]!.user_id };
+      assert.deepEqual(expected, { tripId: flow.tripId, userId: flow.userId }, "the session row names the enrolled organizer");
+
+      const extractions = flow.attributions.filter((a) => a.task === "extract_intake");
+      const readings = flow.attributions.filter((a) => a.task === "read_image");
+      assert.ok(extractions.length >= 2, `a typed document and a read photo were both extracted (${flow.attributions.length} calls)`);
+      assert.equal(readings.length, 1, "the photo was looked at once");
+      for (const call of [...extractions, ...readings]) assert.deepEqual(call.attribution, expected, `${call.task} carries the session's ids`);
     });
   });
 

@@ -34,6 +34,7 @@ import {
   type DocumentCoverageUnit,
 } from "./document-text.js";
 import { attributionFor, type StructuredModelRunner } from "./model-runner.js";
+import { describeFor, type BindingWho } from "./model-task-settings.js";
 
 export const VISION_TASK = "read_image";
 
@@ -133,10 +134,13 @@ export function parseVisionOutput(raw: unknown): VisionTranscript | null {
   };
 }
 
-/** The processing configuration for a vision reading, or null when no runner serves `read_image`. */
-export function visionProcessingConfig(runner: StructuredModelRunner | undefined): ProcessingConfig | null {
+/**
+ * The processing configuration for a vision reading, or null when no runner serves `read_image`. With `who` (the trip and the person
+ * the reading is for) a chain saved for them is what is described, so the reading is filed under the model that made it.
+ */
+export function visionProcessingConfig(runner: StructuredModelRunner | undefined, who?: BindingWho): ProcessingConfig | null {
   if (!runner) return null;
-  const pinned = runner.describe ? runner.describe(VISION_TASK) : undefined;
+  const pinned = describeFor(runner, VISION_TASK, who);
   if (pinned === null) return null;
   return {
     readerVersion: VISION_READER_VERSION,
@@ -202,7 +206,7 @@ export async function readWithVision(
   if (input.bytes.byteLength > limit) return { ok: false, reason: "TOO_LARGE", detail: String(input.bytes.byteLength) };
   // The one identity check that can run before the file leaves the machine.
   if (looksLikeIdentityDocument("", input.filename)) return { ok: false, reason: "IDENTITY_DOCUMENT" };
-  if (!visionProcessingConfig(runner)) return { ok: false, reason: "NOT_CONFIGURED" };
+  if (!visionProcessingConfig(runner, input)) return { ok: false, reason: "NOT_CONFIGURED" };
 
   const result = await runner!.run({
     task: VISION_TASK,

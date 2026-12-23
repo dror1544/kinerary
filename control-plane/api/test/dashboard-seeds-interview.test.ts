@@ -35,7 +35,7 @@ import { sha256, type PortalDependencies } from "../src/portal.js";
 import { applyDecision, flushSettledInboundBursts } from "../src/relay/poller.js";
 import { DEFAULT_STRINGS, dispatchUpdate } from "../src/relay/dispatch.js";
 import { digestTelegramId } from "../src/identity.js";
-import { NATIVE_NAMES_TIMEOUT_MS, nativeSeedNames } from "../src/native-names.js";
+import { NATIVE_NAMES_TIMEOUT_MS, nativeSeedNames, nativeSeededOpening } from "../src/native-names.js";
 import type { TelegramUpdate } from "../src/relay/normalize.js";
 import { testDatabaseUrl, testPool } from "./support/test-database.js";
 
@@ -912,7 +912,7 @@ describe("the seed is read from the trip the enrollment names", { skip }, () => 
 
 // ── AC-14: the greeting in the interview's own language ───────────────────────
 
-type NativeRequest = { task: string; prompt: string; timeoutMs?: number; parse: (raw: unknown) => unknown };
+type NativeRequest = { task: string; prompt: string; timeoutMs?: number; attribution?: { tripId?: string; userId?: string }; parse: (raw: unknown) => unknown };
 /** A model runner stand-in: records every request, then answers with `answer` (a value, a failure, or never). */
 function nativeRunner(answer: (req: NativeRequest) => unknown) {
   const calls: NativeRequest[] = [];
@@ -967,6 +967,9 @@ describe("AC-14 the greeting in the interview's own language", { skip }, () => {
     assert.equal(calls.length, 1);
     assert.equal(calls[0]!.task, "interpret", "the interview's own binding");
     assert.equal(calls[0]!.timeoutMs, NATIVE_NAMES_TIMEOUT_MS, "a hard ceiling");
+    // F3: the trip and the person the session row names pick the saved chain that serves this call; the input names neither.
+    const owner = (await pool.query<{ user_id: string }>("SELECT user_id FROM control_plane.intake_sessions WHERE trip_id = $1", [tripId])).rows[0]!.user_id;
+    assert.deepEqual(calls[0]!.attribution, { tripId, userId: owner }, "native names carry the session's own ids");
     assert.equal(textOf(await answersOf(tripId), "destination"), "Gatecity", "the slug is made from the English as entered");
     assert.deepEqual(await storedNames(tripId), {
       language: "he", organizer: { source: "Arlo", text: "ארלו" }, destination: { source: "Gatecity", text: "גייטסיטי" },
@@ -1013,6 +1016,17 @@ describe("AC-14 the greeting in the interview's own language", { skip }, () => {
     const { started, tripId } = await start("he", runner);
     assert.equal(headOf(started), heOpening("ארלו", "Gatecity"));
     assert.deepEqual(await storedNames(tripId), { language: "he", organizer: { source: "Arlo", text: "ארלו" } });
+  });
+
+  test("F3: the opening's names, asked as the organizer-link approval asks them (nativeSeededOpening), carry the session's own ids", async () => {
+    const user = await organizer("Arlo");
+    const { tripId, token } = await dashboardTrip(user, GATECITY);
+    const begun = await startSession(pool, token, () => {});
+    assert.ok(begun.ok);
+    const { runner, calls } = nativeRunner(() => SUCCESS);
+    const opening = await nativeSeededOpening(pool, runner, begun.sessionId, "he", { organizerName: "Arlo", destination: "Gatecity" });
+    assert.deepEqual(opening, { organizerName: "ארלו", destination: "גייטסיטי" });
+    assert.deepEqual(calls[0]!.attribution, { tripId, userId: user });
   });
 
   test("a timeout does not hold the opening: the English comes back at the ceiling, with a warning", async () => {

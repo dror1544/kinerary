@@ -81,7 +81,12 @@ The pages say this: a functionality a scope cannot reach is shown as not editabl
 - `run(req)` resolves from `req.attribution` in the order of section 3.
 - `effective(task, who?)` answers with source `account | trip | override | environment | none`.
 - Built runners are memoised per task and chain, so a scoped chain equal to a global one shares its runner.
-- The 30-second refresh loads both; a failed read keeps what is in force. A scoped codex entry is checked by the same
+- `describeFor(runner, task, who)` answers what a call for that trip and person is pinned to. The runner's own
+  `describe` stays the global answer (the relay's report is per functionality). Whatever gates on or keys by the model
+  asks `describeFor`: the key a document reading is filed under, "can this trip read images", and the group judge's
+  clocks, recorded model and fallback.
+- A call served by a scoped chain says which model served it, so the ledger records that model and not the global one.
+- The 30-second refresh loads both together or neither; a failed read keeps what is in force. A scoped codex entry is checked by the same
   isolation probe as a global one.
 
 ### Owner API
@@ -93,15 +98,19 @@ limit (6 a minute) and write one audit row.
 |---|---|
 | `GET /v1/owner/models/bindings` | Every scoped chain: scope, id, a label (trip slug or the account's given name), task, chain, when. |
 | `GET /v1/owner/models/bindings/trip/:tripId` | Per functionality: `own` chain or null, the chain in force, `source` (`trip`, `global`, `environment`, `none`, `unknown`), `editable`, `reason` when not. 404 for an unknown trip. |
-| `GET /v1/owner/models/bindings/account/:userId` | The same with `source` `account` first, plus each of the account's trips that has its own chain. 404 for an unknown account. |
+| `GET /v1/owner/models/bindings/account/:userId` | The same with `source` `account` first, plus each of the account's trips that has its own chain. The account's chain in force does not fold the trip level in: it differs per trip. 404 for an unknown account. |
 | `PUT /v1/owner/models/bindings/:scope/:id/:task` | Body `{ chain }`. Saves. 400 for a bad chain, 404 for an unknown trip, account or functionality, 409 `too_many_bindings`. |
-| `DELETE /v1/owner/models/bindings/:scope/:id/:task` | Removes. 204 whether or not one existed. |
+| `DELETE /v1/owner/models/bindings/:scope/:id/:task` | Removes. 204 whether or not one existed; audited only when one did. 400 `not_editable` for a functionality that is never set per scope, as the global route answers. |
 
 - Audit actions: `owner.model_binding.set`, `owner.model_binding.cleared`; the target is the scope and id, the
   evidence the task and the chain. The read uses `owner.read.models`.
 - `source` is worked out from the database (the saved rows), and `environment` from the relay's own report, as on the
   Models page. The relay's report stays per functionality.
 - No route serves a companion profile name, a chat id or anything a member wrote.
+- A retired trip's or a deleted account's chains still count toward the 200, so they stay listed and removable; no new
+  chain can be saved for them, and a deleted account's name is not served.
+- Refusals spend none of the six writes a minute. The limit is one budget for both scopes, apart from the companions'
+  and the provider keys'.
 
 ### Pages
 
@@ -110,6 +119,8 @@ limit (6 a minute) and write one audit row.
   account). The usage heading says "attributed to this person": most calls record no person.
 - **Trip page** (`/owner/trips/:id`, new; the Trips list links to it): the same two sections for the trip.
 - **Models page**: a "Per trip and per account" list of every scoped chain, each linking to its page.
+- The pages show what is saved. A saved chain the relay cannot build (a provider with no key) is skipped (F3-3) and
+  the page does not yet say so; the page states the rule in words. Follow-up: a per-scope check against the relay.
 - The chain editor is the Models page's own, shared.
 
 ## 6. Acceptance

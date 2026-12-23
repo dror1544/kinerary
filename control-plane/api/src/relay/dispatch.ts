@@ -1729,7 +1729,8 @@ function telegramGateDeps(
         mediaKinds: turn.attachment ? [turn.attachment.kind] : [],
         hasMedia: turn.attachment !== null,
         hasRunner: Boolean(options.modelRunner),
-        canReadImages: visionProcessingConfig(options.modelRunner) !== null,
+        // Asked for THIS trip: a trip may have its own image-reading chain where no global one is set (owner dashboard F3).
+        canReadImages: visionProcessingConfig(options.modelRunner, { tripId: route.tripId }) !== null,
         // Strictly `true`: absent - every caller that never heard of the flag -
         // is off.
         enabled: options.organizerDocumentRoute === true,
