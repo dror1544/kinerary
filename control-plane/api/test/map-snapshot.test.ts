@@ -286,6 +286,173 @@ describe("geocode", () => {
   });
 });
 
+/* ------------------------------------------------------- geocoding: the fallback chain */
+
+describe("geocode: a comma-separated name that misses falls back, at most three queries (2026-12-23)", () => {
+  const FULL = "Fisherman's Restaurant and Bar, Baan Tai, Koh Phangan";
+  const queries = (net: { calls: Array<{ url: string }> }) => net.calls.map((c) => new URL(c.url).searchParams.get("q"));
+
+  test("the full text hits: one query, not approximate", async () => {
+    const net = fakeNetwork(nominatim({ [FULL]: [9.7, 100.0] }));
+    const hit = await geocode(FULL, net.deps);
+    assert.equal(hit?.lat, 9.7);
+    assert.equal(hit?.approximate, undefined);
+    assert.deepEqual(queries(net), [FULL]);
+  });
+
+  test("the full text misses: first + last segment is tried next, and a hit there is not approximate", async () => {
+    const net = fakeNetwork(nominatim({ "Fisherman's Restaurant and Bar, Koh Phangan": [9.71, 100.01] }));
+    const hit = await geocode(FULL, net.deps);
+    assert.deepEqual([hit?.lat, hit?.lng], [9.71, 100.01]);
+    assert.equal(hit?.approximate, undefined);
+    assert.deepEqual(queries(net), [FULL, "Fisherman's Restaurant and Bar, Koh Phangan"]);
+  });
+
+  test("the text without its first segment is an AREA hit and is marked approximate; three queries, the one-a-second spacing kept", async () => {
+    const net = fakeNetwork(nominatim({ "Baan Tai, Koh Phangan": [9.72, 100.02] }));
+    const hit = await geocode(FULL, net.deps);
+    assert.deepEqual([hit?.lat, hit?.lng, hit?.approximate], [9.72, 100.02, true]);
+    assert.deepEqual(queries(net), [FULL, "Fisherman's Restaurant and Bar, Koh Phangan", "Baan Tai, Koh Phangan"]);
+    assert.equal(net.peak(), 1);
+    for (let i = 1; i < net.calls.length; i += 1) assert.ok(net.calls[i]!.at - net.calls[i - 1]!.at >= 1000, `gap before call ${i}`);
+  });
+
+  test("all three miss: null, no fourth query", async () => {
+    const net = fakeNetwork(nominatim({}));
+    assert.equal(await geocode(FULL, net.deps), null);
+    assert.equal(net.calls.length, 3);
+  });
+
+  test("two segments: the full text, then the last segment alone as an area; no duplicate query", async () => {
+    const net = fakeNetwork(nominatim({ "Koh Phangan": [9.73, 100.03] }));
+    const hit = await geocode("Fisherman's, Koh Phangan", net.deps);
+    assert.equal(hit?.approximate, true);
+    assert.deepEqual(queries(net), ["Fisherman's, Koh Phangan", "Koh Phangan"]);
+  });
+
+  test("no comma: exactly one query, as before; empty and too-short segments are dropped", async () => {
+    const plain = fakeNetwork(nominatim({}));
+    assert.equal(await geocode("Nowhere at all", plain.deps), null);
+    assert.equal(plain.calls.length, 1);
+    const ragged = fakeNetwork(nominatim({}));
+    assert.equal(await geocode("Cafe X, , a, Paris", ragged.deps), null);
+    for (const q of queries(ragged)) assert.ok(validPlaceText(q), `a refused text was sent: ${q}`);
+    assert.ok(ragged.calls.length <= 3);
+    assert.ok(queries(ragged).every((q, i, all) => all.indexOf(q) === i), "no query twice");
+  });
+
+  test("a transport failure on the full text ends the chain: nothing approximate is invented from a timeout, and nothing is cached", async () => {
+    for (const answer of [() => new Response("x", { status: 429 }), () => new Response("not json", { status: 200 }), () => { throw new Error("down"); }]) {
+      const net = fakeNetwork(() => answer());
+      assert.equal(await geocode(FULL, net.deps), null);
+      assert.equal(net.calls.length, 1, "no fallback after a failure");
+      assert.equal(net.deps.state.geocodeCache.size, 0);
+    }
+    const stalled = fakeNetwork(() => new Promise<Response>(() => {}));
+    stalled.deps.geocodeTimeoutMs = 30;
+    assert.equal(await geocode(FULL, stalled.deps), null);
+    assert.equal(stalled.calls.length, 1);
+  });
+
+  test("a hit is cached under the ORIGINAL text, approximate flag included", async () => {
+    const net = fakeNetwork(nominatim({ "Baan Tai, Koh Phangan": [9.72, 100.02] }));
+    await geocode(FULL, net.deps);
+    assert.equal(net.calls.length, 3);
+    const again = await geocode(FULL.toUpperCase(), net.deps);
+    assert.equal(again?.approximate, true, "still approximate from the cache");
+    assert.equal(net.calls.length, 3, "no new query");
+  });
+
+  test("a second caller that finds it while this one waits its turn is not asked for again", async () => {
+    const net = fakeNetwork(nominatim({ "Baan Tai, Koh Phangan": [9.72, 100.02] }));
+    const both = await Promise.all([geocode(FULL, net.deps), geocode(FULL, net.deps)]);
+    assert.ok(both[0] && both[1]);
+    // Interleaved: A1 B1 A2 B2 A3 (hit, cached under the original text); B's third attempt finds it in the cache and asks nothing.
+    assert.equal(net.calls.length, 5, "the second caller's third query was saved");
+  });
+
+  test("the chain stops when the shared line is full, rather than queueing more", async () => {
+    const net = fakeNetwork(nominatim({ "Baan Tai, Koh Phangan": [9.72, 100.02] }));
+    net.deps.state.pending = 16;
+    assert.equal(await geocode(FULL, net.deps), null, "the first attempt is made, the fallbacks are not");
+    assert.equal(net.calls.length, 1);
+  });
+
+  test("only place text leaves: each query is a part of the text the model passed", async () => {
+    const net = fakeNetwork(nominatim({}));
+    await geocode(FULL, net.deps);
+    for (const q of queries(net)) for (const part of q!.split(", ")) assert.ok(FULL.includes(part));
+  });
+});
+
+describe("geocode: plain \"lat, lng\" text is used as it is, with no network", () => {
+  test("two decimal numbers in range", async () => {
+    const net = fakeNetwork(nominatim({}));
+    const hit = await geocode("9.7568959, 99.9664853", net.deps);
+    assert.deepEqual(hit, { lat: 9.7568959, lng: 99.9664853 });
+    assert.equal(net.calls.length, 0);
+    assert.equal(net.deps.state.pending, 0);
+    const spaced = await geocode(" -33.8688,151.2093 ", net.deps);
+    assert.deepEqual(spaced, { lat: -33.8688, lng: 151.2093 });
+    assert.equal(net.calls.length, 0);
+  });
+
+  test("out of range, one number, or integers: not coordinates, looked up as a name", async () => {
+    for (const text of ["91.5, 20.5", "10.5, 181.2", "10, 20", "9.75, 99.96, Koh Phangan", "9.75 99.96"]) {
+      const net = fakeNetwork(nominatim({}));
+      assert.equal(await geocode(text, net.deps), null, text);
+      assert.ok(net.calls.length >= 1, `${text} was looked up`);
+    }
+  });
+
+  test("a render with coordinates as a stop draws it, names it as given, and makes no geocoder request for it", async () => {
+    const net = fakeNetwork(nominatim({ Louvre: [48.8606, 2.3376] }));
+    const result = await renderMap({ places: ["Louvre", "48.8584, 2.2945"], mode: "walk" }, net.deps);
+    assert.ok(result.ok);
+    if (!result.ok) return;
+    assert.deepEqual(result.missing, []);
+    assert.equal(net.calls.filter((c) => new URL(c.url).host === "nominatim.openstreetmap.org").length, 1, "only Louvre was asked for");
+    const pin = result.places.find((p) => p.name === "48.8584, 2.2945");
+    assert.deepEqual([pin?.lat, pin?.lng], [48.8584, 2.2945]);
+    assert.equal(pin?.address, undefined);
+  });
+});
+
+describe("renderMap: an approximate stop is reported, in the tool result only", () => {
+  const table = { "Cafe Du Nord, Baan Tai, Koh Phangan": null, "Baan Tai, Koh Phangan": [9.72, 100.02] as [number, number], "Thong Sala Pier": [9.6975, 100.0125] as [number, number] };
+
+  test("order carries approximate: true for the area hit and nothing for an exact one; places never carry the field", async () => {
+    const net = fakeNetwork(nominatim(table));
+    const result = await renderMap({ places: ["Thong Sala Pier", "Cafe Du Nord, Baan Tai, Koh Phangan"], mode: "walk" }, net.deps);
+    assert.ok(result.ok);
+    if (!result.ok) return;
+    assert.deepEqual(result.order.map((o) => [o.name, o.approximate]), [["Thong Sala Pier", undefined], ["Cafe Du Nord, Baan Tai, Koh Phangan", true]]);
+    assert.ok(!("approximate" in result.order[0]!), "an exact stop has no such key");
+    assert.ok(result.places.every((p) => Object.keys(p).every((k) => ["n", "name", "address", "lat", "lng"].includes(k))), "the site's card gets the shape it had");
+    assert.deepEqual(result.missing, []);
+  });
+
+  test("a place found by no query is missing; with the others found the render still succeeds", async () => {
+    const net = fakeNetwork(nominatim(table));
+    const result = await renderMap({ places: ["Thong Sala Pier", "Nobody, Nowhere, Nothing"], mode: "walk" }, net.deps);
+    assert.ok(result.ok);
+    if (!result.ok) return;
+    assert.deepEqual(result.missing, ["Nobody, Nowhere, Nothing"]);
+  });
+
+  test("all places missing is still NO_PLACES_FOUND", async () => {
+    const net = fakeNetwork(nominatim({}));
+    assert.deepEqual(await renderMap({ places: ["Nobody, Nowhere, Nothing"], mode: "walk" }, net.deps), { ok: false, error: "NO_PLACES_FOUND" });
+  });
+
+  test("a full-size request of eight comma names on an idle line is not BUSY: the fallback attempts are not pre-charged", async () => {
+    const net = fakeNetwork(nominatim({ "Baan Tai, Koh Phangan": [9.72, 100.02] }));
+    const places = Array.from({ length: 8 }, (_, i) => `Cafe ${i}, Baan Tai, Koh Phangan`);
+    const result = await renderMap({ places, mode: "walk" }, net.deps);
+    assert.ok(result.ok, JSON.stringify(result.ok ? "" : result));
+  });
+});
+
 /* ------------------------------------------------------------------ ordering */
 
 describe("orderStops", () => {

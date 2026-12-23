@@ -251,7 +251,7 @@ export type RenderMapResult =
       ok: true;
       mapId: string;
       token: string;
-      order: Array<{ n: number; name: string; km: number }>;
+      order: Array<{ n: number; name: string; km: number; approximate?: true }>;
       missing: string[];
       links: { route: string; first: string; waze: string };
       note: string;
@@ -342,7 +342,10 @@ export async function renderMapForCompanion(
     order: result.order,
     missing: result.missing,
     links: { route: result.links.googleRoute, first: result.links.googleFirst, waze: result.links.waze },
-    note: result.tilesFailed > 0 ? "straight lines, approximate; part of the map background could not be loaded" : "straight lines, approximate",
+    note:
+      "straight lines, approximate" +
+      (result.order.some((o) => o.approximate) ? "; a pin marked approximate is only the area of that place (the place itself was not found): say so" : "") +
+      (result.tilesFailed > 0 ? "; part of the map background could not be loaded" : ""),
   };
   } finally {
     mapsInFlight.delete(trip.tripId);
@@ -426,18 +429,23 @@ export function buildCompanionMcpServer(db: pg.Pool, profile: string): McpServer
     "render_map",
     "Make a small map picture of places for the people in the chat: pins numbered in the order to visit them, a dashed route " +
       "line, and links that open the same route in a navigation app. Use it when someone asks to see where things are or how to get " +
-      "between them (up to 8 places, named as a person would write them, with the city when it is not obvious). Pass `origin_lat` " +
+      "between them (up to 8 places). Name each place so it can be found: when the trip's data (the plan, a booking, a stop) gives " +
+      "the place's coordinates, pass them as \"lat, lng\" (for example \"9.7568959, 99.9664853\"), which is exact and looks nothing " +
+      "up; otherwise the place's name, then its area, then its city (\"Fisherman's Restaurant, Baan Tai, Koh Phangan\"). If the full " +
+      "name is not found the area is tried, and that pin is marked `approximate: true` in `order`: say that pin is an approximate " +
+      "location, only the area. Pass `origin_lat` " +
       "and `origin_lng` ONLY when the person asking has shared their position in this conversation, never a guess and never a " +
-      "position from earlier or from someone else: the map then starts from them and shows a blue dot. Put the returned `token` " +
+      "position from earlier or from someone else: the map then starts from them and shows a blue dot. Coordinates in `places` are " +
+      "only ever a PLACE's, from the trip's data, never a person's position. Put the returned `token` " +
       "on its own line in your reply, once. In the trip's web chat it becomes the picture, posted under your words; in Telegram and " +
       "WhatsApp it is removed for now, so never rely on the picture: always give the numbered order and the links in words too, and " +
       "do not write the token any other way or tell people to look for it. The route is straight lines " +
       "between the places, not roads, so say it is approximate. `missing` lists places that could not be found: tell them which, " +
-      "and ask for a fuller name. `mode` (walk or drive) only changes the navigation links. A refusal is final for that call: say " +
+      "and ask where it is (the area or the city, or its coordinates if you have them). `mode` (walk or drive) only changes the navigation links. A refusal is final for that call: say " +
       "so, and do not retry in a loop.",
     {
       places: z.array(z.string().min(2).max(90)).min(1).max(8)
-        .describe("1 to 8 place names, each 2-90 characters, no markup. Only these words are looked up."),
+        .describe("1 to 8 places, each 2-90 characters, no markup: a place's coordinates as \"lat, lng\", or its name with its area and city. Only these words are looked up."),
       mode: z.enum(["walk", "drive"]).default("walk").describe("How they will get around. Default walk."),
       origin_lat: z.number().min(-90).max(90).optional().describe("The asker's shared latitude. With origin_lng, or neither."),
       origin_lng: z.number().min(-180).max(180).optional().describe("The asker's shared longitude. With origin_lat, or neither."),
