@@ -6,8 +6,10 @@
  * returns a PNG, with links that open the same route in a navigation app.
  *
  * WHAT LEAVES THIS PROCESS, AND WHAT NEVER DOES.
- *  - To the geocoder: the place text, and nothing else (no trip, no viewer, no position). The text has passed `validPlaceText`
- *    first; text that fails is refused, not sent.
+ *  - To the geocoder: the place text, or for a comma-separated name that is not found, up to three parts of it (the first and last
+ *    segment; the text without its first segment), and nothing else (no trip, no viewer, no position). The text has passed
+ *    `validPlaceText` first, and so has each part; text that fails is refused, not sent. Text that is plainly "lat, lng" is not
+ *    sent at all: it is the place's position already.
  *  - To the tile server: tile numbers, for the tiles the picture covers, and no more than twelve of them.
  *  - The asker's position is used here, locally, to order and to draw. It is never put in a request to either server.
  *  - Every request names the app in its User-Agent (OpenStreetMap's policy) and nothing about this deployment.
@@ -61,7 +63,8 @@ type Rgb = readonly [number, number, number];
 
 export type Mode = "walk" | "drive";
 export type LatLng = { lat: number; lng: number };
-export type GeoPlace = LatLng & { label?: string };
+/** `approximate`: the place named was not found, only the area after its first comma (a pin on the neighbourhood, not on the place). */
+export type GeoPlace = LatLng & { label?: string; approximate?: true };
 
 /* ----------------------------------------------------------------- the seams */
 
@@ -221,30 +224,85 @@ async function getBytes(url: string, deps: MapDeps, accept: string, timeoutMs: n
 
 const geocodeKey = (place: string) => place.toLocaleLowerCase("en-US");
 
+/** `9.7568959, 99.9664853`: two decimal numbers, in range, nothing else. Integers are not taken for coordinates ("10, 20" is looked up). */
+const COORDINATES = /^([+-]?\d{1,3}\.\d+)\s*,\s*([+-]?\d{1,3}\.\d+)$/;
+export function parseCoordinates(text: string): LatLng | null {
+  const m = COORDINATES.exec(text.trim());
+  if (!m) return null;
+  const lat = Number(m[1]);
+  const lng = Number(m[2]);
+  return Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180 ? { lat, lng } : null;
+}
+
 /**
- * Finds a place on OpenStreetMap. One request per second, process-wide; successes cached for a day. Never throws: any
- * failure (a refused text, a timeout, a redirect, an error status, no result, a malformed answer) is null and is not cached.
+ * The queries for one place, in order, at most three. A name with commas ("Fisherman's Restaurant and Bar, Baan Tai, Koh Phangan")
+ * is often too specific for OpenStreetMap, so after the full text: (b) its first and last segment (the place, in its town), then
+ * (c) the text without its first segment (the area: `approximate`). A name without a comma has the one query. Each text is checked
+ * with `validPlaceText` and none is asked twice.
+ */
+function geocodeCandidates(text: string): Array<{ q: string; approximate: boolean }> {
+  const out: Array<{ q: string; approximate: boolean }> = [{ q: text, approximate: false }];
+  const segments = text.split(",").map((part) => part.trim()).filter((part) => part.length > 0);
+  if (segments.length < 2) return out;
+  const add = (candidate: string, approximate: boolean) => {
+    const q = validPlaceText(candidate);
+    if (q && !out.some((o) => geocodeKey(o.q) === geocodeKey(q))) out.push({ q, approximate });
+  };
+  add(`${segments[0]}, ${segments[segments.length - 1]}`, false);
+  add(segments.slice(1).join(", "), true);
+  return out.slice(0, 3);
+}
+
+/**
+ * Finds a place on OpenStreetMap. One request per second, process-wide; successes cached for a day, under the text as given.
+ * Plain "lat, lng" text is returned as it is, with no request. A name that the geocoder answers "nothing" for is tried again with
+ * less of it (`geocodeCandidates`): each try is its own turn in the line and counts in `pending`; a failure (timeout, error status,
+ * unreadable answer) ends the search, because a pin invented from a failed request is worse than no pin. Never throws: any failure
+ * (a refused text, a timeout, a redirect, an error status, no result, a malformed answer) is null and is not cached.
  */
 export async function geocode(place: string, deps: MapDeps): Promise<GeoPlace | null> {
   try {
     const text = validPlaceText(place);
     if (!text) return null;
+    const coordinates = parseCoordinates(text);
+    if (coordinates) return coordinates;
     const key = geocodeKey(text);
     const cached = deps.state.geocodeCache.get(key, deps.now());
     if (cached) return cached;
 
-    const found = await queued(deps, async () => {
-      // A second caller may have found it while this one waited its turn.
-      const again = deps.state.geocodeCache.get(key, deps.now());
-      if (again) return { value: again, requested: false };
-      const url = `${NOMINATIM}?${new URLSearchParams({ format: "jsonv2", limit: "1", q: text }).toString()}`;
-      const body = await getBytes(url, deps, "application/json", deps.geocodeTimeoutMs, MAX_GEOCODE_BYTES);
-      return { value: body ? parseGeocode(body) : null, requested: true };
-    });
-    if (found && found.value) deps.state.geocodeCache.set(key, found.value, deps.now());
-    return found?.value ?? null;
+    const candidates = geocodeCandidates(text);
+    for (const [index, candidate] of candidates.entries()) {
+      // The first try is the render's own admission (checked by the caller); a later one joins a line that is already full only if it fits.
+      if (index > 0 && deps.state.pending >= MAX_PENDING_GEOCODES) return null;
+      const found = await queued(deps, async () => {
+        // A second caller may have found it while this one waited its turn.
+        const again = deps.state.geocodeCache.get(key, deps.now());
+        if (again) return { value: again, requested: false, clean: true };
+        const url = `${NOMINATIM}?${new URLSearchParams({ format: "jsonv2", limit: "1", q: candidate.q }).toString()}`;
+        const body = await getBytes(url, deps, "application/json", deps.geocodeTimeoutMs, MAX_GEOCODE_BYTES);
+        const parsed = body ? parseGeocode(body) : null;
+        return { value: parsed, requested: true, clean: body !== null && isEmptyAnswer(body) };
+      });
+      if (found?.value) {
+        const value: GeoPlace = candidate.approximate && !found.value.approximate ? { ...found.value, approximate: true } : found.value;
+        deps.state.geocodeCache.set(key, value, deps.now());
+        return value;
+      }
+      if (!found || !found.clean) return null;
+    }
+    return null;
   } catch {
     return null;
+  }
+}
+
+/** True for a 200 answer that is an empty JSON list: the geocoder looked and found nothing (as against not answering). */
+function isEmptyAnswer(body: Buffer): boolean {
+  try {
+    const parsed: unknown = JSON.parse(body.toString("utf8"));
+    return Array.isArray(parsed) && parsed.length === 0;
+  } catch {
+    return false;
   }
 }
 
@@ -302,7 +360,7 @@ export function haversineKm(a: LatLng, b: LatLng): number {
   return 2 * EARTH_KM * Math.asin(Math.min(1, Math.sqrt(h)));
 }
 
-export type Stop = LatLng & { name: string; address?: string };
+export type Stop = LatLng & { name: string; address?: string; approximate?: true };
 export type OrderedStop = Stop & { n: number; km: number };
 
 /**
@@ -834,7 +892,8 @@ export type MapResult =
   | {
       ok: true;
       png: Buffer;
-      order: Array<{ n: number; name: string; km: number }>;
+      /** `approximate`: only the area of the name was found. Present only when true; never in `places`, which is the site's shape. */
+      order: Array<{ n: number; name: string; km: number; approximate?: true }>;
       /** The places behind the pins, for the trip chat's interactive card (#879). Never the asker's position, never a distance. */
       places: MapPlace[];
       links: NavLinks;
@@ -897,7 +956,7 @@ async function renderMapNow(request: MapRequest, deps: MapDeps): Promise<MapResu
     const missing: string[] = [];
     for (const name of names) {
       const hit = await geocode(name, deps);
-      if (hit) found.push({ name, lat: hit.lat, lng: hit.lng, ...(hit.label && !/[\p{Cc}<>\u202A-\u202E\u2066-\u2069]/u.test(hit.label) ? { address: [...wellFormed(hit.label)].slice(0, MAP_ADDRESS_MAX).join("") } : {}) });
+      if (hit) found.push({ name, lat: hit.lat, lng: hit.lng, ...(hit.approximate ? { approximate: true as const } : {}), ...(hit.label && !/[\p{Cc}<>\u202A-\u202E\u2066-\u2069]/u.test(hit.label) ? { address: [...wellFormed(hit.label)].slice(0, MAP_ADDRESS_MAX).join("") } : {}) });
       else missing.push(name);
     }
     if (found.length === 0) return { ok: false, error: "NO_PLACES_FOUND" };
@@ -916,7 +975,7 @@ async function renderMapNow(request: MapRequest, deps: MapDeps): Promise<MapResu
       ok: true,
       png: encodePng(rgba),
       // The first leg from the asker is given to the nearest half kilometre: an exact distance to a known place helps locate them.
-      order: ordered.map((s) => ({ n: s.n, name: s.name, km: origin && s.n === 1 ? Math.round(s.km * 2) / 2 : Math.round(s.km * 10) / 10 })),
+      order: ordered.map((s) => ({ n: s.n, name: s.name, km: origin && s.n === 1 ? Math.round(s.km * 2) / 2 : Math.round(s.km * 10) / 10, ...(s.approximate ? { approximate: true as const } : {}) })),
       // What the pins mean, from the geocoder alone: the label it gave is the address. The asker's position and the legs are not in it.
       places: ordered.map((s) => ({ n: s.n, name: s.name, ...(s.address ? { address: s.address } : {}), lat: round6(s.lat), lng: round6(s.lng) })),
       links: buildNavLinks(ordered, origin, request.mode),

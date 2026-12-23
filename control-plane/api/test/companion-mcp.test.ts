@@ -344,7 +344,7 @@ describe("render_map: a picture for the caller's own trip, stored, limited, and 
   function fakeMaps() {
     const tile = encodePng({ width: 256, height: 256, data: new Uint8Array(256 * 256 * 4).fill(235) });
     const urls: string[] = [];
-    const known: Record<string, [number, number]> = { Louvre: [48.8606, 2.3376], "Notre-Dame": [48.853, 2.3499] };
+    const known: Record<string, [number, number]> = { Louvre: [48.8606, 2.3376], "Notre-Dame": [48.853, 2.3499], "Baan Tai, Koh Phangan": [9.7, 100.0] };
     const deps = createMapDeps({
       now: () => Date.now(),
       sleep: async () => {},
@@ -390,6 +390,23 @@ describe("render_map: a picture for the caller's own trip, stored, limited, and 
       assert.ok(Math.abs(days - 14) < 0.01, "kept 14 days");
       const png = await pool.query("SELECT png FROM control_plane.map_snapshots WHERE id = $1", [answer.mapId]);
       assert.deepEqual([...png.rows[0].png.subarray(1, 4)], [0x50, 0x4e, 0x47]);
+    });
+  });
+
+  test("2026-12-23: a place found only by its area is reported approximate to the model, and stored without that field for the site's card", async () => {
+    await withDb(async (pool) => {
+      const mine = await trip(pool, ["Liv"]);
+      await bind(pool, mine, "alsace");
+      const answer = await renderMapForCompanion(pool, "alsace", { places: ["Fisherman's Restaurant and Bar, Baan Tai, Koh Phangan", "9.7568959, 99.9664853"], mode: "walk" }, fakeMaps().deps);
+      assert.equal(answer.ok, true);
+      if (!answer.ok) return;
+      assert.deepEqual(answer.order.map((o) => [o.name, o.approximate]), [["Fisherman's Restaurant and Bar, Baan Tai, Koh Phangan", true], ["9.7568959, 99.9664853", undefined]]);
+      assert.match(answer.note, /approximate/);
+      assert.match(answer.note, /area of that place/);
+      const stored = await pool.query("SELECT places FROM control_plane.map_snapshots WHERE id = $1", [answer.mapId]);
+      const places = stored.rows[0].places as Array<Record<string, unknown>>;
+      assert.equal(places.length, 2);
+      assert.ok(places.every((p) => Object.keys(p).every((k) => ["n", "name", "address", "lat", "lng"].includes(k))), "no approximate field on what the site receives");
     });
   });
 
