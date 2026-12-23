@@ -15,7 +15,7 @@ import { resolveTripPerson } from "../src/chat-router.js";
 import { resolveWhatsAppPerson } from "../src/chat-binding-codes.js";
 import { setFeatureSwitch } from "../src/feature-switches.js";
 import { resolveIdentity } from "../src/identity/resolve.js";
-import { IdentityShadow, identityShadow, resetShadowCaches, shadowSettled } from "../src/identity/shadow.js";
+import { IdentityShadow, SHADOW_MAX_QUEUED, identityShadow, resetShadowCaches, shadowSettled } from "../src/identity/shadow.js";
 import {
   SIGHTING_THROTTLE_MS, VERIFIED_VIA, clearForRemoval, followSiteDecision, ignoreSender, markLeft, reconcileRoster, recordSighting, setIdentity,
 } from "../src/identity/write.js";
@@ -569,6 +569,60 @@ describe("trip_identities writers (database)", { skip: SKIP }, () => {
         assert.deepEqual(await rowsOf(tripId), [], `no row for the removed member (mirror first: ${mirrorFirst})`);
         assert.deepEqual(await resolveIdentity(pool, tripId, "telegram", key), { kind: "none" });
       }
+    });
+
+    test("removal race with an EXPIRED first invite: an expired invite is not a live one, so the removed member still cannot come back (both orders)", async () => {
+      for (const mirrorFirst of [true, false]) {
+        const { tripId, ownerId } = await world();
+        const member = await mkUser(pool, "Noa"); await mkMember(pool, tripId, member, "member");
+        const invite = (state: string, redeemed: boolean) => pool.query(
+          `INSERT INTO control_plane.site_invites (id, trip_id, created_by, intended_display_name, runtime_username, token_digest, state, expires_at, redeemed_by, redeemed_at)
+           VALUES ($1,$2,$3,'Noa','noa',$4,$5,now()+interval '1 day',$6,CASE WHEN $6::text IS NULL THEN NULL ELSE now() END)`,
+          [`invite_${hex(10)}`, tripId, member, `sha256:${hex(32)}`, state, redeemed ? member : null]);
+        await invite("expired", false);
+        await invite("redeemed", true);
+        const key = tg();
+        const holder = await pool.connect();
+        await holder.query("BEGIN"); await holder.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`trip-identity:${tripId}`]);
+        const mirror = () => identityShadow(pool).set(tripId, "telegram", key, { username: "noa", decidedBy: "self", verifiedVia: "group_chat_claim", at: T0, displayName: "Noa" });
+        if (mirrorFirst) { mirror(); await flush(150); }
+        const removal = removeMember(pool, { tripId, actorUserId: ownerId, targetUserId: member });
+        await flush(150);
+        if (!mirrorFirst) { mirror(); await flush(150); }
+        await holder.query("COMMIT"); holder.release();
+        assert.deepEqual(await removal, { ok: true });
+        await shadowSettled();
+        assert.deepEqual(await rowsOf(tripId), [], `no row (mirror first: ${mirrorFirst})`);
+        assert.deepEqual(await resolveIdentity(pool, tripId, "telegram", key), { kind: "none" });
+      }
+    });
+
+    test("a refused `removed` write leaves one fixed line by kind; a queue past its limit drops with one fixed line", async () => {
+      const { tripId } = await world();
+      const u = await mkUser(pool, "Gil"); await mkMember(pool, tripId, u, "member");
+      await pool.query(
+        `INSERT INTO control_plane.site_invites (id, trip_id, created_by, intended_display_name, runtime_username, token_digest, state, expires_at, redeemed_by, redeemed_at)
+         VALUES ($1,$2,$3,'Gil','gone',$4,'revoked',now()+interval '1 day',$3,now())`, [`invite_${hex(10)}`, tripId, u, `sha256:${hex(32)}`]);
+      const lines: string[] = [];
+      const sh = identityShadow(pool, { log: (l) => lines.push(l) });
+      sh.set(tripId, "whatsapp", wa(), { ...self("gone", 1) });
+      await shadowSettled();
+      assert.equal(lines.length, 1, lines.join("\n"));
+      assert.match(lines[0]!, /identity\.shadow_write_refused/); assert.match(lines[0]!, /"outcome":"superseded"/); assert.match(lines[0]!, /"reason":"removed"/);
+      assert.ok(!lines[0]!.includes(tripId) && !lines[0]!.includes("gone"));
+      // the queue limit: a trip that is busy holds the rest back, so SHADOW_MAX_QUEUED + extra tasks overflow
+      const dropped: string[] = [];
+      const busy = identityShadow(pool, { log: (l) => dropped.push(l) });
+      const holder = await pool.connect();
+      await holder.query("BEGIN"); await holder.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`trip-identity:${tripId}`]);
+      const keys = Array.from({ length: SHADOW_MAX_QUEUED + 40 }, wa);
+      for (const k of keys) busy.set(tripId, "whatsapp", k, { ...self(`u_${hex(4)}`, 1) });
+      await holder.query("COMMIT"); holder.release();
+      await shadowSettled();
+      const drops = dropped.filter((l) => l.includes("identity.shadow_dropped"));
+      assert.ok(drops.length >= 38 && drops.length <= 40, `about 40 dropped, saw ${drops.length}`);
+      assert.ok(drops.every((l) => !l.includes(tripId)), "no trip id in the line");
+      assert.ok(Number((await pool.query("SELECT count(*) FROM control_plane.trip_identities WHERE trip_id = $1", [tripId])).rows[0].count) >= SHADOW_MAX_QUEUED - 2);
     });
 
     test("a writer refuses a username whose redeemed invite was revoked, but not one with a live credential or an unused revoked invite", async () => {

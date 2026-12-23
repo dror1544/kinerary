@@ -15,8 +15,10 @@
  * organizer and site beat self-claim beats system inference; between two decisions of one rank the strictly LATER `decided_at` wins; an ignore
  * an organizer (or the site, acting for one) set is lifted only by an organizer or the site; a decision with no rank never wins. Writers run
  * in one transaction under a per-trip advisory lock of their own (`trip-identity:<trip>`; NOT the lock `claimTraveller` takes, which guards the old tables), so two
- * writers of one fact serialise. `removeMember` takes the same lock before it clears a removed member's rows, and a writer refuses a username whose invite was
- * revoked (`superseded` / `removed`), so a mirror that was queued before a removal can never bring the removed member back.
+ * writers of one fact serialise. `removeMember` takes the same lock before it clears a removed member's rows, and a writer refuses a username whose redeemed invite
+ * was revoked and that has no LIVE invite left (live = `unused` or `redeemed`, as site_invites_trip_runtime_live_idx reads it; an `expired` one is not live)
+ * (`superseded` / `removed`). That closes the race for a member who joined by invite. It does NOT catch a member who has a password and no invite, nor a
+ * mirror that carries an `accountUserId` instead of a username: a mirror queued before such a removal can still recreate that row.
  *
  * WHAT A RELEASE AND A LIFT LEAVE BEHIND (decisions, in the handover). An UNASSIGN (`username: null`) keeps its `decided_by` / `decided_at`: the
  * organizer's Release is a decision, and a person's own later claim (rank 2) does not undo it (the old path blocks that sender's prompts for
@@ -201,7 +203,7 @@ async function locked(
 async function removedUsername(client: Pick<pg.PoolClient, "query">, tripId: string, username: string): Promise<boolean> {
   const { rows } = await client.query<{ removed: boolean }>(
     `SELECT (EXISTS (SELECT 1 FROM control_plane.site_invites WHERE trip_id = $1 AND runtime_username = $2 AND state = 'revoked' AND redeemed_by IS NOT NULL)
-             AND NOT EXISTS (SELECT 1 FROM control_plane.site_invites WHERE trip_id = $1 AND runtime_username = $2 AND state <> 'revoked')
+             AND NOT EXISTS (SELECT 1 FROM control_plane.site_invites WHERE trip_id = $1 AND runtime_username = $2 AND state IN ('unused', 'redeemed'))
              AND NOT EXISTS (SELECT 1 FROM control_plane.web_password_credentials WHERE trip_id = $1 AND runtime_username = $2)) AS removed`,
     [tripId, username],
   );

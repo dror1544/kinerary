@@ -142,8 +142,13 @@ export class IdentityShadow {
           // Not in the caller's own tick: the old path returns its answer first, and ours never starts inside its synchronous run.
           await new Promise<void>((resolve) => setImmediate(resolve));
           const out = await task();
-          if (out && typeof out === "object" && (out.kind === "taken" || out.kind === "rejected")) {
-            this.say(structuredLog("warn", "identity.shadow_write_refused", { op, outcome: out.kind, ...(out.kind === "rejected" ? { reason: out.reason } : {}) }));
+          if (out && typeof out === "object") {
+            // Fixed words only: the kind, and the reason where there is one. A diverged legitimate claim leaves a trace without a key or a name.
+            if (out.kind === "taken" || out.kind === "rejected") {
+              this.say(structuredLog("warn", "identity.shadow_write_refused", { op, outcome: out.kind, ...(out.kind === "rejected" ? { reason: out.reason } : {}) }));
+            } else if (out.kind === "superseded" && out.reason === "removed") {
+              this.say(structuredLog("warn", "identity.shadow_write_refused", { op, outcome: out.kind, reason: out.reason }));
+            }
           }
         } catch (error) {
           this.say(structuredLog("warn", "identity.shadow_write_failed", { op, safe_error_code: errorCode(error) }));

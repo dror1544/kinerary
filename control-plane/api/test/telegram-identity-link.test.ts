@@ -57,6 +57,8 @@ class StandInSite implements IdentitySite {
   /** Reads of who holds ids answer normally this many times (counted from `holdersCalls = 0`), then fail like an unreadable site. */
   holdersCalls = 0;
   holdersFailAfter: number | null = null;
+  /** Only the Nth read (counted from `holdersCalls = 0`) fails; the ones before and after answer. */
+  holdersFailAt: number | null = null;
   /** Runs inside `setTelegramId`, before the site decides: a move of the id between the relay's read and its write. */
   beforeSet: (() => void) | null = null;
   setFails: SiteIdentityWrite | null = null;
@@ -86,6 +88,7 @@ class StandInSite implements IdentitySite {
     this.calls.push("holders");
     this.holdersCalls += 1;
     if (this.holdersFailAfter !== null && this.holdersCalls > this.holdersFailAfter) return null;
+    if (this.holdersFailAt !== null && this.holdersCalls === this.holdersFailAt) return null;
     return this.settingsDown ? null : new Map(this.travellers.filter((t) => t.telegramId && !t.removed).map((t) => [t.telegramId!, t.username] as const));
   }
   async setTelegramId(_trip: string, username: string, telegramId: string): Promise<SiteIdentityWrite> {
@@ -845,6 +848,21 @@ describe("telegram identity link", { skip: SKIP }, () => {
     assert.equal(w.site.idOf("lee"), user, "the claim survives");
     assert.ok(!w.site.calls.some((c) => c.startsWith("clear:")), "no DELETE was sent");
     assert.equal((await links(w.tripId)).length, 0);
+  });
+
+  test("a `taken` for the asker's OWN traveller (the site's login id, the writer's second read failed) still offers her own name, first, in the refreshed list", async () => {
+    const w = await world();
+    const user = nextId();
+    const lee = w.site.travellers.find((t) => t.username === "lee")!;
+    lee.telegramId = user; lee.viaLogin = true;
+    const q = await asked(w, user);
+    assert.equal(q.buttons[0]!.text, "That's me: Lee");
+    w.site.holdersCalls = 0;
+    w.site.holdersFailAt = 3; // the tap step's read (1) and the writer's first read (2) answer; the writer's re-read (3) does not; the refresh's read (4) does
+    await act(w, tapUpdate(user, buttonFor(q, "Lee").data!));
+    assert.equal((await links(w.tripId)).length, 0, "nothing was linked");
+    assert.equal(w.logs.filter((l) => l.includes("claim_taken")).length, 1, "the writer said taken");
+    assert.equal(w.tg.last(user)!.buttons[0]!.text, "That's me: Lee", "her own name is still offered");
   });
 
   test("F2: a `taken` answer is the person's own only when a re-read still names the SAME traveller; an id moved to someone else between the read and the write writes no link", async () => {

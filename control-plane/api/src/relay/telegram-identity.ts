@@ -897,7 +897,9 @@ export class TelegramIdentityLink {
     const holder = found.holder;
     // The name the claim was just refused for is taken, whatever the control plane's links say yet: the site answers `taken` a moment BEFORE
     // the winner's link is committed here, so a list read from the links alone could offer it again (a race AC-9 used to win only by timing).
-    const eligible = refused === undefined ? found.eligible : found.eligible.filter((traveller) => traveller.username !== refused);
+    // EXCEPT the asker's own traveller (the one the site holds HER id for): that name is hers, a `taken` for it means the claim's re-read of the
+    // site failed, not that someone else has it, and it stays on her list as it always did.
+    const eligible = refused === undefined || refused === holder ? found.eligible : found.eligible.filter((traveller) => traveller.username !== refused);
     await ack(say("taken", lang));
     if (eligible.length === 0) return void await this.sendPrivate(userId, say("askOrganizer", lang));
     // A fresh question on the same token: the prompt row keeps its life, its offered list changes.
