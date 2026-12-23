@@ -75,7 +75,9 @@ export type OwnerAuditAction =
   // The companions' saved chain (x-owner-f2-companion-delivery.md): provider and model names only.
   | "owner.models.companions.set" | "owner.models.companions.clear"
   // A chain for one trip or one account (x-owner-f3-scoped-bindings.md): the scope, the functionality and the model names only.
-  | "owner.model_binding.set" | "owner.model_binding.cleared";
+  | "owner.model_binding.set" | "owner.model_binding.cleared"
+  // Strategy profiles and limits (x-owner-f4-strategy-profiles.md): ids, profile names, counts and chain text. Never a credential.
+  | "owner.strategy_profile.saved" | "owner.strategy_profile.deleted" | "owner.account_strategy.set" | "owner.account_limits.set";
 
 /**
  * One row in `audit_events`, the table `/v1/admin/audit` reads. `actorRef` is `owner:<id>` or `owner:anonymous`; `targetRef` is an id.
