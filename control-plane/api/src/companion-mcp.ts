@@ -431,7 +431,7 @@ export function buildCompanionMcpServer(db: pg.Pool, profile: string): McpServer
       "line, and links that open the same route in a navigation app. Use it when someone asks to see where things are or how to get " +
       "between them (up to 8 places). Name each place so it can be found: when the trip's data (the plan, a booking, a stop) gives " +
       "the place's coordinates, pass them as \"lat, lng\" (for example \"9.7568959, 99.9664853\"), which is exact and looks nothing " +
-      "up; otherwise the place's name, then its area, then its city (\"Fisherman's Restaurant, Baan Tai, Koh Phangan\"). If the full " +
+      "up; pass the pair alone, never together with a name (a name with coordinates in it is not looked up and is not found); otherwise the place's name, then its area, then its city (\"Fisherman's Restaurant, Baan Tai, Koh Phangan\"). If the full " +
       "name is not found the area is tried, and that pin is marked `approximate: true` in `order`: say that pin is an approximate " +
       "location, only the area. Pass `origin_lat` " +
       "and `origin_lng` ONLY when the person asking has shared their position in this conversation, never a guess and never a " +
