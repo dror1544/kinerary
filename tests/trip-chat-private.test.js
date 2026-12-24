@@ -170,7 +170,7 @@ describe('web_chat_private ON: who reads what (AC-3, D-6)', () => {
   });
   after(() => stopTestServer());
 
-  test('a message sent to a conversation is stored with the conversation, for organizers only, never pending for a relay; the reply carries what the browser needs', async (t) => {
+  test('a message sent to a conversation is stored with the conversation and the column\'s restrictive audience; it is pending for the relay only because its conversation has the companion (S3); the reply carries what the browser needs', async (t) => {
     assert.equal(p1.private, true);
     assert.equal(p1.conversation_id, c1.id);
     assert.deepEqual(p1.parties.map((p) => p.username), ['bob']);
@@ -181,7 +181,9 @@ describe('web_chat_private ON: who reads what (AC-3, D-6)', () => {
     const db = sqlite();
     try {
       const stored = db.prepare('SELECT audience, relay_state, conversation_id, author FROM chat_messages WHERE seq = ?').get(p1.seq);
-      assert.deepEqual({ ...stored }, { audience: 'organizers', relay_state: 'local', conversation_id: c1.id, author: 'bob' });
+      assert.deepEqual({ ...stored }, { audience: 'organizers', relay_state: 'pending', conversation_id: c1.id, author: 'bob' });
+      const withoutBot = db.prepare('SELECT audience, relay_state, addressed FROM chat_messages WHERE seq = ?').get(p2.seq);
+      assert.deepEqual({ ...withoutBot }, { audience: 'organizers', relay_state: 'local', addressed: 0 }, 'a conversation without the companion is never pending (AC-9)');
     } finally { db.close(); }
     // the nonce of a stored private message is answered with that message again, for its author
     const first = await send(bob, c2.id, 'PRIVATE-RETRY', { client_nonce: 'n-private-1' });
@@ -311,34 +313,37 @@ describe('web_chat_private ON: who reads what (AC-3, D-6)', () => {
     assert.equal(media.status, 404);
   });
 
-  test('the relay\'s /pending serves no private row at all, not even an addressed pending one a writer left', async () => {
+  test('the relay\'s /pending never serves a conversation without the companion, nor a private file, nor an unresolvable row (S3 keeps S1\'s walls)', async () => {
     const db = sqlite();
-    let addressedPending;
+    let noBotPending, stray;
     try {
-      // what a later slice (or a bad writer) might leave behind: addressed, pending, even marked for everyone
-      addressedPending = seedRow(db, { author: 'bob', text: 'PRIVATE-ADDRESSED-PENDING', conversation: c1.id, audience: 'all', addressed: 1, state: 'pending' });
+      // what a bad writer might leave behind: addressed, pending, even marked for everyone, in a conversation with no companion
+      noBotPending = seedRow(db, { author: 'bob', text: 'PRIVATE-ADDRESSED-PENDING', conversation: c2.id, audience: 'all', addressed: 1, state: 'pending' });
+      stray = seedRow(db, { author: 'bob', text: 'PRIVATE-STRAY', conversation: 99999, audience: 'all', addressed: 1, state: 'pending' });
     } finally { db.close(); }
     const page = await pending();
     assert.equal(page.status, 200);
     assert.ok(page.messages.some((m) => m.text === 'ROOM-HELLO from eve'), 'the room is served');
-    for (const secret of ['PRIVATE', 'itinerary', file.id]) assert.ok(!page.text.includes(secret), secret);
-    assert.ok(!page.messages.some((m) => m.seq === addressedPending));
+    assert.ok(page.messages.some((m) => m.text === 'PRIVATE-BOB-COMPANION-SECRET'), 'a conversation WITH the companion is');
+    for (const secret of ['PRIVATE-BOB-EVE-SECRET', 'PRIVATE-ADDRESSED-PENDING', 'PRIVATE-STRAY', 'itinerary', file.id]) assert.ok(!page.text.includes(secret), secret);
+    assert.ok(!page.messages.some((m) => m.seq === noBotPending || m.seq === stray));
     const check = sqlite();
-    try { assert.equal(check.prepare('SELECT relay_state FROM chat_messages WHERE seq = ?').get(addressedPending).relay_state, 'pending', 'and the sweep does not touch it either'); } finally { check.close(); }
+    try { assert.equal(check.prepare('SELECT relay_state FROM chat_messages WHERE seq = ?').get(noBotPending).relay_state, 'pending', 'and nothing touched it'); } finally { check.close(); }
   });
 });
 
 describe('web_chat_private ON: the relay\'s other routes and the location', () => {
-  let bob, c1, privateSeq;
+  let bob, c1, noBot, privateSeq;
   before(async () => {
     await boot(ON);
     bob = await login('bob');
     c1 = (await open(bob, [], true)).body;
-    privateSeq = (await send(bob, c1.id, 'PRIVATE-FOR-RELAY-ROUTES', { addressed: true })).body.seq;
+    noBot = (await open(bob, ['eve'])).body;
+    privateSeq = (await send(bob, noBot.id, 'PRIVATE-FOR-RELAY-ROUTES', { addressed: true })).body.seq;
   });
   after(() => stopTestServer());
 
-  test('/ack, /state and the companion\'s reply_to_seq answer 404 for a private row, which stays as it was', async (t) => {
+  test('/ack, /state and the companion\'s reply_to_seq answer 404 for a private row of a conversation WITHOUT the companion, which stays as it was', async (t) => {
     const origin = new URL((await api('/')).url).origin;
     const headers = { 'x-api-key': EXCHANGE_KEY, 'x-control-plane-trip-id': TRIP_ID, 'Content-Type': 'application/json' };
     const post = async (path, body) => { const res = await fetch(`${origin}/api/internal/control-plane/chat${path}`, { method: 'POST', headers, body: JSON.stringify({ tripId: TRIP_ID, ...body }) }); return { status: res.status, body: await res.json().catch(() => null) }; };
@@ -346,8 +351,10 @@ describe('web_chat_private ON: the relay\'s other routes and the location', () =
     const state = await post('/state', { seq: privateSeq, relay_state: 'delivered' });
     const reply = await post('/messages', { text: 'companion answer', request_id: 'req-private-1', reply_to_seq: privateSeq });
     assert.deepEqual([ack.status, state.status, reply.status], [404, 404, 404]);
-    assert.deepEqual(reply.body, { error: 'reply_to_not_found' });
-    show(t, 'relay /ack on a private row', `POST /api/internal/control-plane/chat/ack {"seq":${privateSeq}}`, ack.body);
+    assert.deepEqual(reply.body, { error: 'reply_to_not_found' }, 'S1\'s pin: the route does not confirm that such a row exists');
+    const claimed = await post('/messages', { text: 'companion answer', request_id: 'req-private-2', reply_to_seq: privateSeq, conversation_id: noBot.id });
+    assert.deepEqual([claimed.status, claimed.body], [409, { error: 'conversation_refused' }], 'and a reply that names the conversation is refused outright');
+    show(t, 'relay /ack on a private row of a conversation without the companion', `POST /api/internal/control-plane/chat/ack {"seq":${privateSeq}}`, ack.body);
     const db = sqlite();
     try {
       assert.equal(db.prepare('SELECT relay_state FROM chat_messages WHERE seq = ?').get(privateSeq).relay_state, 'local');

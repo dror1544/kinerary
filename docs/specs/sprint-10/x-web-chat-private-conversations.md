@@ -246,6 +246,80 @@ This is the part that decides whether the feature is private in fact.
      server, is in the S2 handover: the member who is not a party gets no private row, no count and a 404 on a send; the parties do.
 3. **S3 Relay and companion sessions**: `/pending` and the reply route carry the conversation; one session per
    conversation; Bot behavior rules. Boundary review here, through the runtime gateway.
+   **S3 built (2026-12-24), what was decided:** the switch `web_chat_private` gains the `relay` surface (`shared/feature-switches.js`; the worker's
+   `feature_block.py` mirrors names and member-visibility only and already lists the switch, so it needs no change). Still off by default. Release
+   order: control plane (relay) first, then the trip's site, then the switch. **Owner's amendment (2026-12-23), D-6 changed:** in the chat, files
+   and photos stay private to the parties, and a photo reaches the trip album only when the sender chooses to share it. S3 builds none of it (files are
+   S4): a private row's files and location are not served to the relay, `/media` still refuses a private row's file, and the relay posts no picture
+   (a map) into a conversation (a fixed log word says so). Where D-6 and AC-5 above still read "shown to the whole group", they are the older decision.
+   - **Site, `/pending`** (`server/trip-chat.js`): a private row is served only while the switch is on, only for a conversation that HAS the companion
+     (AC-9), only a party's own row and only while its author is on the trip. It is served under `sender` (the username) and NEVER `author`, with
+     `conversation_id`, `parties` (the people's display names, those still on the trip) and `with_bot: true`: a relay from before S3 reads `author` as the
+     key of a room row, finds none and drops the row, so it cannot take a private message for a room turn (the two-clocks guard). Its quote (`reply_to`)
+     is built inside its own conversation only; a room row never quotes a private one. `/ack`, `/state` and the expiry sweep cover a private row under the
+     same conditions; the picture route still knows the room's rows only.
+   - **Site, who is addressed:** the CONVERSATION decides, never the body. A companion-only conversation is forced `addressed = 1` and `pending`
+     (AC-7, D11). A conversation without the companion is forced `addressed = 0` and `local`, and is never served (AC-9, D-3). With people and the
+     companion the member's own Ask switch counts and the room's Bot behavior (default, judge, quiet) applies, as in the room (AC-8).
+   - **Site, the reply binding (AC-11):** `POST .../messages` takes `conversation_id` beside `reply_to_seq`. The turn the reply names decides: a private
+     turn must be answered with its own conversation, a room turn with none, and a conversation with no turn is refused. Every other case is one answer,
+     409 `conversation_refused`, and writes nothing: a mismatch, a private turn answered with no conversation, an unknown conversation or one the switch
+     is off for, a conversation with no companion, a turn whose author left the trip. It is decided before the retry answer, so a retry under another
+     conversation is refused too. The row keeps the column's restrictive `audience` and does not clear the room's status line. `PATCH /messages/:seq`
+     takes `conversation_id` and is scoped to it (S1 boundary review carry-forward): a row in another conversation, a private row edited with none, a
+     room row edited with one, or the switch off are the same 404. `/images` takes no conversation and does not know a private turn. `lastUsedStmt` (S1)
+     counts only a party's rows and the companion's.
+   - **Relay, one session per conversation** (`relay/web/poller.ts`, `relay/web/private-scope.ts`): the room's wire is `chat_type: "group"`,
+     `thread_id: "room"`; a conversation's is the same with `thread_id: "conv-<id>"`. Hermes keys a group session by
+     `<profile>:telegram:group:<chat_id>:<thread_id>` (`build_session_key`, gateway/session.py, a thread being shared by every sender): run on 2026-12-24
+     with Hermes's own builder (checkout `4097709b`), the room and two conversations give `...@r:room`, `...@r:conv-1` and `...@r:conv-2`, the same for
+     two senders. No colon in the thread: the key is joined and read back on ":" (`_parse_session_key`, run.py). `chat_type` stays `group` for
+     companion-only too, because `dm` is where organizer-only actions are granted and D-5 forbids that.
+   - **Relay, what is kept apart:** the gate's overheard lines are held per chat and every session of a trip shares one chat id, so a conversation's
+     lines live under their own key (`ScopedGroupContext`): what a conversation overheard never reaches the room's next turn, nor the room's chatter
+     its own. The gate's chat-wide windows (the "?" reply window and the per-person conversation window) are the room's: a private turn
+     (`conversationScoped`) neither consumes the first nor opens the second. Each private turn begins with ONE line naming the people in it
+     (`[private conversation: only Maya and you are in it ...]`, built by the relay from display names that carry no bracket or control character); it
+     also says the words are not to be repeated in the group, another conversation or a message sent or scheduled later.
+   - **Relay, the answer is bound by the turn it answers** (`relay/web/outbound.ts`): the relay records each queued turn's conversation (bounded). An
+     answer's turn is the id Hermes named, else the turn in flight (one at a time per trip, in the room's one slot, which private turns share), else the
+     last ROOM turn: never the last private one, so a message the room's session starts later does not land in a conversation or name a private row. A
+     turn the relay never queued is unknown, not "the room". Every part of a long answer and every edit carries the conversation; a private answer never
+     strips its turn and retries (the room's cosmetic `reply_to_not_found` retry stays for room answers). A refused answer is the error word
+     `PRIVATE_CONVERSATION_REFUSED`, so the model can tell the member.
+     **Follow-up after the boundary review of PR #936 (binding after the first send):** the thread Hermes sets is the session's claim and decides
+     which session a send is from. A conversation's turn stays OPEN for the turn hold (120 s) after it was forwarded and again after each message bound
+     to it, so a second message (a progress line, then the answer) still lands in its conversation after the first send freed the room's slot, even while
+     another turn is in flight; after the window a `conv-N` send that matches no turn of that conversation is refused. A send releases ONLY the turn it
+     was bound to: a message from the room's session (`room`) while a private turn is in flight goes to the room and does not end that turn, and a
+     send with NO thread while a private turn is in flight (or after one, with nothing in flight) is REFUSED, never placed in the conversation and never
+     in the room, because it cannot be shown to be either's. A send claiming another conversation than the turn in flight is refused and releases nothing.
+   - **Fail safe, at the relay:** a private row is delivered to nobody, and logged by reason and never by text, when the switch is off or unreadable (or
+     the relay is wired with no reader for it, said once), when the row is not exactly the served shape (no companion, a bad id, no names, a writer who is
+     not among them), or when the switch goes off before the turn is built. A row the relay cannot place is let go as `expired`.
+   - **Tools that speak, what was done:** Hermes puts the session's thread in an outbound send's `metadata.thread_id`. The relay now reads it
+     (`SendAction.threadId`) as a hint that can only restrict. A send that says it comes from conversation N must answer a turn of conversation N; one
+     that answers no turn (a scheduled message, a reminder, a message to the group started later) is REFUSED with `PRIVATE_SESSION_SEND_REFUSED`, a tool
+     error the companion can relay, and nothing is written. **Not covered, and not coverable from the relay:** Hermes's `send_message` tool takes
+     its thread from the TARGET the model writes, not from the session it runs in. A `conv-*` session can therefore address `<chat>:room`, or a target
+     with no thread, and the send arrives as the room's (or as a send with no thread) with no marker of the session it came from; it can equally address
+     the trip's Telegram group or WhatsApp chat, which carry another chat id. A scheduled job (`cronjob`) whose delivery carries no thread is the same. The
+     relay cannot tell any of these from the room's own session. **The closing rule is the companion's SOUL (a line forbidding `send_message` and
+     scheduling from a private conversation) and, if possible, a Hermes-side restriction of those tools for `conv-*` sessions. That is a separate
+     follow-up PR (profile-templates/ is not touched here) and a RELEASE CONDITION: the `web_chat_private` switch is not turned on for any trip until it
+     has landed.** Not observed live yet.
+   - **Working state:** the three dots are drawn by the browser from the row's own `delivered` state, which only a party is served (the read rule), so
+     they reach the parties alone and nothing in the browser changes. The room's status line ("the companion is checking") is room-wide and every
+     member reads it, and `typing` has no reader: a private turn sets neither, so a non-party sees nothing and a party sees the dots only. A
+     per-conversation status line would need a conversation id on `/status` and a place on the site to keep it.
+   - **Not done, on purpose:** the room's recent messages as read-only context for a private session and the memory rule (D-4, S4); files and the album
+     (S4); the organizer view and the trip setting (S5). A conversation's turns share the room's one turn slot, so a private turn can wait behind a
+     room turn (at most the hold, 120 s).
+   - **Needs a change outside this slice's paths, released with it:** the runtime gateway's `CHAT_ROUTES` (`control-plane/runtime-gateway/server.js`)
+     names the body fields of each relay route and answers any other with 400. `messages` and `edit` must each add `conversation_id`. Until then a
+     private answer is refused at the gateway and posted nowhere (tested against a fake site that behaves as that gateway does).
+   - Tests: `tests/trip-chat-private-relay.test.js` (site), `control-plane/api/test/web-chat-private-relay.test.ts` (relay), and the amended
+     `tests/trip-chat-private.test.js`. The live AC-10 check with a real companion on a test trip is the manager's, after merge.
 4. **S4 Files and memory**: files shown to the whole group with the notice (D-6); the memory rule (D-4).
 5. **S5 Organizer view, the organizer's setting and teardown**: the organizer bar at the foot of the chat lists
    that a conversation exists (D-2: the existing foldable bar, `ChatOrganizerStrip`, with a "Private
@@ -331,10 +405,15 @@ As built in S1 (the browser's and the relay's parts are S2 and S3 and are still 
     a room row carries none of these keys.
 - **Files**: `GET /attachments/:id` serves the file of a private message to every member on the trip (D-6); its descriptor and its words are
   in the parties' rows only. The uploader's unclaimed upload stays the uploader's.
-- **Relay routes** (exchange key only), as built: unchanged in shape, and they see **no private row at all** (`/pending`, `/ack`, `/state`, `/media`,
-  the companion's `reply_to_seq`, the expiry sweep). S3 adds `conversation_id` and the parties' names to `/pending` and the reply route.
-- **Relay**: `relay/web/poller.ts`, `rooms.ts`, `client.ts`: the session key and the reply binding (S3).
-- **Switch**: `web_chat_private` in `shared/feature-switches.js` and its worker mirror (`feature_block.py`), member-visible, surface `site` until S3.
+- **Relay routes** (exchange key only), as built in S3: `/pending` serves a private row only for a conversation with the companion, under `sender`
+  (never `author`), with `conversation_id`, `parties` (display names) and `with_bot: true`, no files and no location; `/ack`, `/state` and the expiry
+  sweep cover it; `/media` still serves no private file (S4). The companion's `POST /messages` and `PATCH /messages/:seq` take `conversation_id`, bound by
+  the site to the turn (409 `conversation_refused`, nothing written, otherwise). The runtime gateway's `CHAT_ROUTES` passes `conversation_id` on those two
+  routes only.
+- **Relay**: `relay/web/poller.ts`, `rooms.ts`, `outbound.ts`, `client.ts`, `private-scope.ts`: one Hermes session per conversation (thread
+  `conv-<id>`), the people line, the reply binding (S3 block above).
+- **Switch**: `web_chat_private` in `shared/feature-switches.js` (surfaces `site` and `relay` since S3) and its worker mirror (`feature_block.py`),
+  member-visible, off by default.
 - **Files expected to change** in the later slices: `trip-web/src/ChatDock.tsx` and a new people-sheet module, `trip-web/src/chat-api.ts`,
   `control-plane/api/src/relay/web/*`, the companion profile template (how it is told who is in the conversation), the tests beside each.
 

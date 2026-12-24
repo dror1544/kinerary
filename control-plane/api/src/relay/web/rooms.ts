@@ -48,6 +48,8 @@ export const RETRY_MS = 3_000;
 export const LOCAL_MAX_AGE_MS = 120_000;
 /** Items queued per room before the loop stops reading more (the site's page is 50 rows; backpressure, not loss). */
 export const QUEUE_SOFT_CAP = 100;
+/** Turns remembered with their conversation, for binding an answer to it. */
+const TURN_MAP_MAX = 500;
 
 /** A file a member attached (S7): described by the site, fetched by the gate only when the turn is forwarded. */
 export interface RoomAttachment { id: string; filename: string; mime: string; size: number }
@@ -68,6 +70,15 @@ export interface RoomReply {
   text: string;
 }
 
+/**
+ * The private conversation a row belongs to, as the SITE served it (S3): never a claim of the browser. `names` are the people in it by display
+ * name, the member who wrote the row among them. A row with no `conversation` is the room's.
+ */
+export interface RoomConversation {
+  id: number;
+  names: string[];
+}
+
 export interface RoomRow {
   seq: number;
   /** The site's username for the author: never a wire field. Its only way out is the gate's `[sender's trip username: ...]` line on the turn's text. */
@@ -80,6 +91,8 @@ export interface RoomRow {
   location?: RoomLocation;
   /** The message this one replies to (swipe reply on the site), when the site named a readable one. */
   replyTo?: RoomReply;
+  /** A private conversation's row (S3). Its turn runs in the conversation's own session, its answer is posted into the conversation, and what is overheard in it never leaves it. */
+  conversation?: RoomConversation;
 }
 
 /** What the gate made of a turn: the event to push, or why there is none. */
@@ -135,7 +148,7 @@ export interface RoomDeps {
 }
 
 /** The turn in flight. */
-interface Inflight { seq: number; timer: ReturnType<typeof setTimeout>; local?: true; promoted?: boolean }
+interface Inflight { seq: number; timer: ReturnType<typeof setTimeout>; local?: true; promoted?: boolean; conversation: number | null }
 
 type Item =
   | { kind: "local"; row: RoomRow; mode: "judge" | "quiet" }
@@ -150,6 +163,13 @@ export class WebRoom {
    */
   private inflight: Inflight | null = null;
   private lastSeq: number | undefined;
+  /** The conversation of the last turn forwarded (null: the room's). */
+  private lastConversation: number | null = null;
+  /**
+   * seq -> conversation (null: the room's) of the turns this room has queued, newest last and bounded. It is how a companion's answer, which
+   * names the turn it answers, is bound to that turn's conversation. A seq that is not here is UNKNOWN (a restart, a made-up id), never "the room".
+   */
+  private readonly turnConversations = new Map<number, number | null>();
   private pumping = false;
   private repump = false;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -179,9 +199,58 @@ export class WebRoom {
   /** The seq the companion's next message answers when it names none: the turn in flight, else the last one forwarded. */
   get replyTarget(): number | undefined { return this.inflight?.seq ?? this.lastSeq; }
 
+  /**
+   * A private conversation's turn stays OPEN for the hold after it was forwarded, and again after each message bound to it: the first send frees
+   * the room's slot (the next turn may go), but the same session goes on talking (a progress line, then the answer, a second part). A later send
+   * that claims the conversation is placed on its turn while this window is open, and refused after: a send from a private session that is no
+   * turn's follow-up is a message the session started.
+   */
+  private readonly openTurns = new Map<number, { seq: number; until: number }>();
+  private openFor(conversation: number | null, seq: number): void {
+    if (conversation === null) return;
+    this.openTurns.set(conversation, { seq, until: this.now() + this.holdMs });
+    while (this.openTurns.size > 200) this.openTurns.delete(this.openTurns.keys().next().value as number);
+  }
+  /** The seq of the conversation's turn that is still open, or undefined. */
+  openTurn(conversation: number): number | undefined {
+    const open = this.openTurns.get(conversation);
+    return open && open.until > this.now() ? open.seq : undefined;
+  }
+  /** A message was bound to the conversation's turn: it stays open for another hold. */
+  touchOpen(conversation: number, seq: number): void { this.openFor(conversation, seq); }
+  /** The turn in flight, whatever it is. */
+  get inFlight(): { seq: number; conversation: number | null } | undefined { return this.inflight ? { seq: this.inflight.seq, conversation: this.inflight.conversation } : undefined; }
+
+  /** The conversation a queued turn belongs to: a number, null for the room's, undefined for a seq this room never queued. */
+  conversationOf(seq: number): number | null | undefined { return this.turnConversations.get(seq); }
+
+  /**
+   * What an answer that names no turn is an answer to: the turn in flight, else the last ROOM turn forwarded. Never the last PRIVATE turn: a
+   * message the companion starts later (a scheduled one, from the room's session) would otherwise be posted into somebody's private conversation
+   * and name a private row as the one it answers.
+   */
+  /** Whether the last turn forwarded was a private conversation's (null: the room's, or none yet). */
+  get lastForwardedConversation(): number | null { return this.lastSeq === undefined ? null : this.lastConversation; }
+
+  /** What a send that says it is the ROOM's session answers: the turn in flight when that is a room turn, else the last room turn; never a private one. */
+  roomAnswerTarget(): { seq: number; conversation: null } | undefined {
+    if (this.inflight) return this.inflight.conversation === null ? { seq: this.inflight.seq, conversation: null } : undefined;
+    return this.lastSeq !== undefined && this.lastConversation === null ? { seq: this.lastSeq, conversation: null } : undefined;
+  }
+
+  answerTarget(): { seq: number; conversation: number | null } | undefined {
+    if (this.inflight) return { seq: this.inflight.seq, conversation: this.inflight.conversation };
+    if (this.lastSeq !== undefined && this.lastConversation === null) return { seq: this.lastSeq, conversation: null };
+    return undefined;
+  }
+
   /** Adds one row, in the order the site gave it. */
   enqueue(item: { kind: "context" | "turn"; row: RoomRow } | { kind: "local"; row: RoomRow; mode: "judge" | "quiet" }): void {
     if (this.stopped) return;
+    if (item.kind !== "context") {
+      this.turnConversations.set(item.row.seq, item.row.conversation?.id ?? null);
+      while (this.turnConversations.size > TURN_MAP_MAX) this.turnConversations.delete(this.turnConversations.keys().next().value as number);
+    }
     this.queue.push(item.kind === "local" ? { kind: "local", row: item.row, mode: item.mode } : { kind: item.kind, row: item.row });
     void this.pump();
   }
@@ -193,8 +262,10 @@ export class WebRoom {
    * another row, or a message that overtook the ack would leave it `delivered` for ever ("the companion is writing"). So `sent`
    * moves it to `answered` and `silent` to `unanswered`; both are allowed from `delivered`, and a repeat is a no-op.
    */
-  replied(kind: "sent" | "silent" = "sent"): void {
+  replied(kind: "sent" | "silent" = "sent", boundTo?: number): void {
     if (this.stopped || !this.inflight) return;
+    // A send bound to a turn releases THAT turn only: another session's message (the room's, another conversation's) does not end the turn in flight.
+    if (boundTo !== undefined && this.inflight.seq !== boundTo) return;
     const entry = this.inflight;
     const seq = entry.seq;
     clearTimeout(entry.timer);
@@ -316,7 +387,9 @@ export class WebRoom {
       this.queue.shift();
       const seq = head.row.seq;
       this.lastSeq = seq;
-      this.inflight = { seq, timer: this.startHoldTimer(seq) };
+      this.lastConversation = head.row.conversation?.id ?? null;
+      this.openFor(this.lastConversation, seq);
+      this.inflight = { seq, timer: this.startHoldTimer(seq), conversation: this.lastConversation };
       const acking = this.deps.ack(seq, head.built.readAttachments).then((result) => {
         if (result === "late") this.deps.log(structuredLog("info", "relay.web_chat_ack_late", {}));
         if (result === "failed") this.deps.log(structuredLog("warn", "relay.web_chat_ack_failed", {}));
@@ -357,7 +430,9 @@ export class WebRoom {
       return;
     }
     this.lastSeq = row.seq;
-    const entry: Inflight = { seq: row.seq, timer: this.startHoldTimer(row.seq), local: true, promoted: false };
+    this.lastConversation = row.conversation?.id ?? null;
+    this.openFor(this.lastConversation, row.seq);
+    const entry: Inflight = { seq: row.seq, timer: this.startHoldTimer(row.seq), local: true, promoted: false, conversation: this.lastConversation };
     this.inflight = entry;
     if (!this.deps.promote) return;
     // The promotion is this row's ack: the slot is released (by the reply or the hold) only after it has landed, so the site sees
@@ -415,5 +490,5 @@ export class WebRooms {
   }
 
   /** The companion sent, or stayed silent, in this chat. */
-  replied(chatId: string, kind: "sent" | "silent" = "sent"): void { this.rooms.get(chatId)?.replied(kind); }
+  replied(chatId: string, kind: "sent" | "silent" = "sent", seq?: number): void { this.rooms.get(chatId)?.replied(kind, seq); }
 }
