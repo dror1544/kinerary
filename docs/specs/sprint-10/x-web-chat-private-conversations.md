@@ -366,10 +366,12 @@ This is the part that decides whether the feature is private in fact.
    - **Release condition, partly closed (guard plugin 1.1.0, PR #940):** Hermes's `memory` and `session_search` are per profile, not per session.
      In a `conv-N` session the guard vetoes `memory` (no read action exists) and `session_search`; in every session a `transform_tool_result` hook
      removes `conv-*` sessions from every `session_search` result (all four shapes, unplaceable sessions dropped, fail closed). The SOUL tells the
-     companion not to save or search from a private conversation. **Still open:** the companion keeps the `file` toolset, and Hermes' read denylist
-     does not cover `state.db`, `sessions/` or the media caches (`read_file` reads rows of a `state.db`; `search_files` lists and greps the caches).
-     `web_chat_private` may be switched on for a trip only after this is closed, and after that trip's companion has been refreshed and its gateway
-     restarted on guard 1.1.0.
+     companion not to save or search from a private conversation. The file toolset is closed in code (Hermes patch 0005, `control-plane/deployment/hermes-patches/`, PR #941):
+     `read_file`, `search_files` and `patch` no longer read the session database, `sessions/`, `logs/`, `pending/`, `backups/` or the media caches
+     of the active profile, the root or sibling profiles; a search rooted at or above them is refused; the relay hand-off directory and
+     `cache/scratch|generated` are readable by exact path only. **Still open until deployed:** the Hermes image rebuilt with 0005, each trip's
+     companion refreshed onto guard 1.1.0 and its gateway restarted, and the live AC-10 check. A profile with a shell toolset is not covered.
+     `web_chat_private` may be switched on for a trip only after all of that.
    - Browser: the S4a line "the companion can't open files in a private conversation yet" is removed; `site/modern` rebuilt.
    - Boundary review (2026-12-25) fixes: the room-context block folds every control character (FS, GS, RS, NEL and the rest) and drops format
      characters, so a room member cannot start a line of the relay's own; look-alike brackets before the relay's wording become a parenthesis; a
