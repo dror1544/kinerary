@@ -1,0 +1,8 @@
+# First-party plugin: no upstream. KEY=VALUE, one per line.
+# companion-install-host.sh refuses to install it when files_sha256 does not match what is on disk;
+# tests/scripts/test_private_conversation_guard.py fails on the same mismatch (README.md says how to recompute it).
+repo=first-party (this repository, .agents/hermes-plugins/private-conversation-guard)
+# No upstream commit exists. hermes-mirror.test.ts AC-6 wants 40 hex digits here, so this is a placeholder, not a commit.
+sha=0000000000000000000000000000000000000000
+version=1.0.0
+files_sha256=ea181dc4f8d9ea51b401e8a18591ae279e6b5c0ecc5f4a0b52462a6711f09e72

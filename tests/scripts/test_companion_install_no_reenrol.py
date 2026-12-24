@@ -75,7 +75,7 @@ class Sandbox(unittest.TestCase):
         self.bin.mkdir()
         exe(self.bin / "hermes",
             '#!/bin/sh\n[ "$1 $2" = "profile create" ] && mkdir -p "$HOME/.hermes/profiles/$3"\n'
-            '[ "$3 $4" = "plugins list" ] && echo "enabled      user     0.2.0    hermes-session-reset-policy"\nexit 0\n')
+            '[ "$3 $4" = "plugins list" ] && { echo "enabled      user     0.2.0    hermes-session-reset-policy"; echo "enabled      user     1.0.0    hermes-private-conversation-guard"; }\nexit 0\n')
         exe(self.bin / "uname", "#!/bin/sh\necho Linux\n")
         self.profile = self.home / ".hermes/profiles" / NAME
         self.shared = self.root / "relay.secret"
