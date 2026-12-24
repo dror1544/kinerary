@@ -6,7 +6,7 @@
  *   POST  .../ack, .../state                             a private turn is delivered and settled like a room's
  *   POST  .../messages {conversation_id, reply_to_seq}   the reply is bound to its turn's conversation, or refused with nothing written (AC-11)
  *   PATCH .../messages/<seq> {conversation_id}           an edit is scoped to the conversation the row is in
- *   POST  .../images, GET .../media/<id>                 a private turn has no picture and no file (files are S4)
+ *   POST  .../images                                    a private turn has no picture route (the files of a private turn are tested in trip-chat-private-files.test.js, S4b)
  *
  * The live request and response pairs are printed as diagnostics (the boundary review reads them).
  */
@@ -270,7 +270,7 @@ describe('S3 site: the reply is bound to its turn\'s conversation (AC-11)', () =
     show(t, 'PATCH scoped', `PATCH .../chat/messages/${mine.body.seq} {"text":"HIJACK"} (no conversation_id, a private row)`, (await wrong[0][1]).body);
   });
 
-  test('a private turn has no picture and no file for the relay (files are S4)', async () => {
+  test('a private turn has no picture route (the companion\'s pictures are not posted into a conversation); its files are S4b\'s, in trip-chat-private-files.test.js', async () => {
     const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64').toString('base64');
     const image = await relay('POST', '/images', { request_id: 'img-priv-1', png_base64: png, reply_to_seq: privTurn });
     assert.deepEqual([image.status, image.body], [404, { error: 'reply_to_not_found' }], 'the picture route does not know a private turn');

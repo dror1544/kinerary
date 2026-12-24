@@ -19,8 +19,10 @@
  *   - Bot behavior (2026-12-06): `botBehavior` is what every `pending` page says the room's setting is, as the site serves it (already
  *     resolved); left `undefined` it is omitted, as a site from before the setting does
  *
+ *   - S4b: a private row's files are described by `pending` for its addressed, pending row only, and `media` serves them on the room's terms plus the
+ *     site's own (the switch on, the conversation with the companion)
  *   - S3 (private conversations): a row may belong to a conversation (`conversation`), served by `pending` as the site serves it - under `sender`,
- *     never `author`, with `conversation_id`, the people's display names and `with_bot: true` - and a `messages` reply carrying `conversation_id` is
+ *     never `author`, with `conversation_id`, the people's display names and `with_bot: true` (files: see S4b above) - and a `messages` reply carrying `conversation_id` is
  *     bound to its turn's conversation exactly as the site binds it (409 `conversation_refused`, nothing written), as is an edit. `oldGateway`
  *     makes the runtime gateway refuse the new field (400 `INVALID_REQUEST`), as the one in production does until its allow-list names it.
  *
@@ -86,6 +88,8 @@ export class FakeWebChatSite {
   predatesPromotion = false;
   /** A misbehaving site that serves a location on rows it should not (the relay must not use it). */
   serveLocationAlways = false;
+  /** A misbehaving site that describes a PRIVATE row's files on a row that is not a pending turn (the relay must not fetch them). */
+  serveFilesAlways = false;
   /** The runtime gateway's allow-list as it is today: `conversation_id` on a reply or an edit is a 400 `INVALID_REQUEST` (a body field it does not name). */
   oldGateway = false;
   /** The private-conversations switch AT THE SITE: off, no private row is served and a reply naming a conversation is refused. */
@@ -189,6 +193,8 @@ export class FakeWebChatSite {
       const file = this.files.get(id);
       const row = this.rows.find((r) => r.attachments?.some((a) => a.id === id));
       if (!file || !row || row.author_kind !== "member" || row.addressed !== 1 || row.relay_state !== "pending") return finish(404, { error: "not_found" });
+      // S4b: a PRIVATE row's file is served on the same terms and one more, as the site's SERVABLE rule says: the switch is on and the conversation has the companion.
+      if (row.conversation && (!this.privateOn || row.conversation.withBot === false)) return finish(404, { error: "not_found" });
       if (this.mediaFails.has(id)) return finish(502, { error: "UPSTREAM_ERROR" });
       record.status = 200;
       res.writeHead(200, { "content-type": file.mime, "content-length": file.bytes.length });
@@ -299,9 +305,11 @@ export class FakeWebChatSite {
         done = true; this.waiters.delete(check);
         if (this.misbehave(finish, res, record)) return;
         const messages = rows.map((r) => r.conversation ? ({
-          // A private row as the site serves it: `sender`, never `author`; the people by display name; no files, no location.
+          // A private row as the site serves it: `sender`, never `author`; the people by display name; no location. Its files (S4b) are described for the
+          // addressed, still-pending row only (the turn the relay is about to forward); `serveFilesAlways` is a site that describes them on any row.
           seq: r.seq, conversation_id: r.conversation.id, sender: r.author, display_name: r.display_name, text: r.text, addressed: r.addressed,
           relay_state: r.relay_state, created_at: r.created_at, parties: r.conversation.parties, with_bot: r.conversation.withBot ?? true,
+          ...(r.attachments && (this.serveFilesAlways || (r.addressed === 1 && r.relay_state === "pending")) ? { attachments: r.attachments } : {}),
           ...(r.quote !== undefined ? { reply_to: r.quote } : {}),
         }) : ({
           seq: r.seq, author: r.author, display_name: r.display_name, text: r.text, addressed: r.addressed, relay_state: r.relay_state, created_at: r.created_at,

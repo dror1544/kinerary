@@ -321,10 +321,12 @@ describe('web_chat_private ON: who reads what (AC-3, D-6 as amended)', () => {
     const unclaimed = await (await api('/api/chat/attachments', { method: 'POST', token: bob, body: form })).json();
     assert.equal((await api(`/api/chat/attachments/${unclaimed.id}`, { token: bob })).status, 200);
     assert.equal((await api(`/api/chat/attachments/${unclaimed.id}`, { token: eve })).status, 404);
-    // the relay's media route never serves a private message's file
+    // the relay's media route (S4b): serves a private file only for the pending turn of a conversation WITH the companion (c1, which holds `file`);
+    // the file of a conversation without it (c2, `second`) is never served to the relay
     const origin = new URL((await api('/')).url).origin;
-    const media = await fetch(`${origin}/api/internal/control-plane/chat/media/${file.id}`, { headers: { 'x-api-key': EXCHANGE_KEY, 'x-control-plane-trip-id': TRIP_ID } });
-    assert.equal(media.status, 404);
+    const media = (id) => fetch(`${origin}/api/internal/control-plane/chat/media/${id}`, { headers: { 'x-api-key': EXCHANGE_KEY, 'x-control-plane-trip-id': TRIP_ID } });
+    assert.equal((await media(second.id)).status, 404, 'no companion in that conversation');
+    assert.equal((await media(file.id)).status, 200, 'the companion\'s own conversation, its pending turn (S4b)');
   });
 
   test('the relay\'s /pending never serves a conversation without the companion, nor a private file, nor an unresolvable row (S3 keeps S1\'s walls)', async () => {
@@ -339,7 +341,11 @@ describe('web_chat_private ON: who reads what (AC-3, D-6 as amended)', () => {
     assert.equal(page.status, 200);
     assert.ok(page.messages.some((m) => m.text === 'ROOM-HELLO from eve'), 'the room is served');
     assert.ok(page.messages.some((m) => m.text === 'PRIVATE-BOB-COMPANION-SECRET'), 'a conversation WITH the companion is');
-    for (const secret of ['PRIVATE-BOB-EVE-SECRET', 'PRIVATE-ADDRESSED-PENDING', 'PRIVATE-STRAY', 'itinerary', file.id]) assert.ok(!page.text.includes(secret), secret);
+    for (const secret of ['PRIVATE-BOB-EVE-SECRET', 'PRIVATE-ADDRESSED-PENDING', 'PRIVATE-STRAY']) assert.ok(!page.text.includes(secret), secret);
+    // S4b: the file of the conversation WITH the companion is described for its pending turn (and only there); no other conversation's file is
+    const withFile = page.messages.filter((m) => m.attachments);
+    assert.ok(withFile.every((m) => m.conversation_id === c1.id), 'only the companion conversation\'s row describes a file');
+    assert.deepEqual(withFile.flatMap((m) => m.attachments.map((a) => a.id)), [file.id]);
     assert.ok(!page.messages.some((m) => m.seq === noBotPending || m.seq === stray));
     const check = sqlite();
     try { assert.equal(check.prepare('SELECT relay_state FROM chat_messages WHERE seq = ?').get(noBotPending).relay_state, 'pending', 'and nothing touched it'); } finally { check.close(); }

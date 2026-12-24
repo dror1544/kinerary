@@ -605,7 +605,7 @@ function makeQuoter(db, featureOn) {
   }
   // S3: the quote of a PRIVATE row for the companion, a party of its conversation: the original must be in THE SAME conversation (a reply to a
   // room row, or to another conversation's row, is no quote). No viewer is stood in for the relay; the conversation is the whole test.
-  // A row with no words (files alone) is no turn and no context for the relay (S4a), so it is no quote either (boundary review F2).
+  // A row with no words (files alone) has no text to quote, so it is no quote (boundary review F2; a files-alone row to the companion is a turn since S4b, but a reply to it quotes nothing).
   const inConversationStmt = db.prepare("SELECT seq, author_kind, author, text FROM chat_messages WHERE seq = @seq AND conversation_id = @conversation AND text <> ''");
   quoteOf.inConversation = (row) => {
     if (!featureOn(REPLY_SWITCH)) return undefined;
@@ -837,9 +837,9 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
       if (!conversation) return res.status(404).json({ error: 'not_found' });
       if (conversation.with_bot !== 1) addressed = 0;
       else if (partyCountStmt.get(conversationId).n === 1) addressed = 1;
-      // S4a: a private row's files are not given to the companion yet (S4b), so a message of files alone asks it nothing: it is not a turn. Without
-      // this a photo sent to a companion-only conversation would reach the companion as an empty turn, and one answered as if it had been asked.
-      if (!text) addressed = 0;
+      // S4b: a private row's files reach the companion the way a room's do (`/pending` describes them, `/media` serves them, for this turn alone),
+      // so a photo alone in a conversation with the companion is a turn exactly as a photo alone is in the room: the conversation and the member's
+      // own "Ask" switch decide above, and the words do not. (S4a stored it `local` while the companion could not open a file.)
     }
     // D-7: the message this one answers, by seq. Only a positive integer is a seq; `null` is the same as not saying.
     let replyTo = null;
@@ -1196,11 +1196,13 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
 // The relay's routes (S5). `req.user` does not exist here: the caller is the control plane, proved by the exchange key.
 //   GET   /pending?after&wait   member rows with seq > after (addressed or not: an unaddressed one is overheard context), oldest
 //                               first, at most 50 rows and PENDING_MAX_BYTES, as {messages, cursor, has_more}. Only audience
-//                               'all' rows: a row for organizers is never handed to the companion's shared session. A row
+//                               'all' rows: a row for organizers is never handed to the companion's shared session. A PRIVATE row (S3) is served
+//                               only for a conversation with the companion (`SERVABLE`), under `sender`; its files (S4b) are described only while
+//                               it is an addressed, pending turn, and a private row of files alone is served only as such a turn. A row
 //                               pending past ten minutes is expired first and served as relay_state 'expired' (so the relay can
 //                               move its cursor past it and knows not to deliver it). cursor is the highest seq returned, or
 //                               `after` when there is none. Holds up to `wait` (0..25) seconds for a new row.
-//   POST  /ack {seq}            addressed pending -> delivered. Idempotent; any other state is left as it is and reported.
+//   POST  /ack {seq, read_attachments?}   addressed pending -> delivered. Idempotent; any other state is left as it is and reported.
 //   POST  /state {seq, relay_state}   delivered -> answered|unanswered, pending -> expired, and local -> delivered for an unaddressed row the
 //                               relay forwarded (D11); the same state again is a no-op; 409 else.
 //   POST  /messages {text, request_id, reply_to_seq?}   the companion's message: audience 'all' (said here, the column's default
@@ -1228,8 +1230,10 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
   const memberRow = (seq) => db.prepare("SELECT * FROM chat_messages WHERE seq = ? AND author_kind = 'member' AND audience = 'all' AND conversation_id IS NULL").get(seq);
   // S3: a PRIVATE row exists for the relay only while the switch is on and the conversation has the companion, its author is one of its parties
   // and is still on the trip. `turnRow` is a room row or such a private row: what /ack, /state and a companion reply's `reply_to_seq` may touch.
-  // A private row with no words (files alone, S4a: its files are not given to the companion yet) is never served: it is no turn and no context.
-  const SERVABLE = (m) => `(typeof(${m}.conversation_id) = 'integer' AND @priv = 1 AND ${m}.text <> ''
+  // A private row is served when it has words, or when it is an ADDRESSED row of files alone (S4b: a turn, as a photo alone is in the room). An
+  // unaddressed row with no words is no turn and no context, so it is never served and its files are never fetched.
+  const SERVABLE = (m) => `(typeof(${m}.conversation_id) = 'integer' AND @priv = 1
+    AND (${m}.text <> '' OR (${m}.addressed = 1 AND EXISTS (SELECT 1 FROM chat_attachments sa WHERE sa.message_seq = ${m}.seq)))
     AND EXISTS (SELECT 1 FROM chat_conversations sc JOIN chat_conversation_parties sp ON sp.conversation_id = sc.id AND sp.username = ${m}.author
       JOIN users su ON su.username = sp.username AND su.removed_at IS NULL WHERE sc.id = ${m}.conversation_id AND sc.with_bot = 1))`;
   const turnRowStmt = db.prepare(`SELECT * FROM chat_messages m WHERE m.seq = @seq AND m.author_kind = 'member'
@@ -1304,8 +1308,10 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
         };
       const quote = companionQuoteOf(r);
       if (quote) out.reply_to = quote;
-      // Files and a location stay with the room's rows: a private conversation's files are S4's, and nothing of one is described to the relay.
-      const files = isPrivate ? [] : filesStmt.all(r.seq);
+      // A room row's files are described as ever. A PRIVATE row's files (S4b) are described for ONE kind of row only: the addressed row that is still
+      // pending, the turn the relay is about to forward and the only row `/media` serves a private file for. A delivered row that a restarted relay
+      // reads again, an unaddressed row and anything else is described with no file. A location stays the room's.
+      const files = !isPrivate || (r.addressed === 1 && r.relay_state === 'pending') ? filesStmt.all(r.seq) : [];
       if (files.length) out.attachments = files;
       if (!isPrivate && r.addressed === 1 && r.relay_state === 'pending') {
         const cut = new Date(Date.now() - LOCATION_KEEP_MS).toISOString();
@@ -1359,7 +1365,7 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
       sweepExpired();
       const row = turnRow(seq);
       if (!row) return null;
-      if (row.addressed === 1 && read.length && row.conversation_id === null) {
+      if (row.addressed === 1 && read.length) {
         const mark = db.prepare('UPDATE chat_attachments SET read_at = ? WHERE id = ? AND message_seq = ? AND read_at IS NULL');
         const now = new Date().toISOString();
         const changed = read.reduce((n, id) => n + mark.run(now, id, seq).changes, 0);
@@ -1569,12 +1575,16 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
   // GET /media/<id>   a file's bytes for the relay (S7, AC-26). Only a file of an ADDRESSED, still-pending member row for everyone: the
   //                    rows the relay forwards. A file of an overheard row, of an organizers-only row, of a delivered or expired row,
   //                    an unclaimed upload and anything that is not an id are the same 404, and the relay asks only when it forwards.
+  //                    S4b: a file of a PRIVATE row is served on the same terms and one more: the row is `SERVABLE` (the switch is on, its conversation has the
+  //                    companion, its author is a party and still on the trip), so a conversation without the companion, a switch that went off and a
+  //                    writer who left each give the same 404. The id names the file; the bytes carry no position (viewer null, below).
   router.get('/media/:id', (req, res) => {
     if (!attachmentsReady()) return res.status(503).json({ error: 'attachments_unavailable' });
     if (!ATTACHMENT_ID.test(req.params.id)) return res.status(404).json({ error: 'not_found' });
     sweepExpired();
     const row = db.prepare(`SELECT a.id, a.filename, a.mime, a.owner FROM chat_attachments a JOIN chat_messages m ON m.seq = a.message_seq
-      WHERE a.id = ? AND m.author_kind = 'member' AND m.audience = 'all' AND m.conversation_id IS NULL AND m.addressed = 1 AND m.relay_state = 'pending'`).get(req.params.id);
+      WHERE a.id = @id AND m.author_kind = 'member' AND m.addressed = 1 AND m.relay_state = 'pending'
+        AND ((m.audience = 'all' AND m.conversation_id IS NULL) OR ${SERVABLE('m')})`).get({ id: req.params.id, priv: featureOn(PRIVATE_SWITCH) ? 1 : 0 });
     if (!row) return res.status(404).json({ error: 'not_found' });
     // The relay carries it on to the companion: nobody is identified, so a private member's photo goes without its position.
     sendAttachment(res, attachmentsDir, row, servedImage && ((r, read) => servedImage({ row: r, viewer: null, read })));

@@ -319,7 +319,7 @@ export class WebOutbound implements WebRoomPort {
     }
     const maps = this.mapsIn(content);
     const parts = splitForWeb(await this.scrubbed("send", tripId, maps.text));
-    // A picture is not posted into a private conversation (the site has no private picture yet, S4): the words go, and a fixed word says so.
+    // A picture is not posted INTO a private conversation (the site has no private picture route; S4b is files TO the companion): the words go, and a fixed word says so.
     const mapIds = conversation === null ? maps.ids : [];
     if (conversation !== null && maps.ids.length) this.log(structuredLog("warn", "relay.web_chat_map_dropped", { reason: "private_conversation" }));
     if (parts.length === 0) {
@@ -341,6 +341,9 @@ export class WebOutbound implements WebRoomPort {
       const seq = call.body.seq;
       if (typeof seq === "number" && Number.isSafeInteger(seq) && seq > 0) {
         this.notePosted(seq, { conversation, replySeq });
+        // What the companion said in the ROOM is part of what a private conversation may be told the room said (D-4). Only a message bound to no
+        // conversation: a private answer is never offered.
+        if (conversation === null) this.deps.rooms.get(chatId)?.recentRoom.note(`c${seq}`, null, text, this.now(), true);
         if (index === 0) first = String(seq);
       }
     }
@@ -371,6 +374,8 @@ export class WebOutbound implements WebRoomPort {
     }
     const call = await this.deps.client.edit(tripId, Number(messageId), parts[0]!, conversation ?? undefined);
     if (call.kind !== "ok") return this.failure("edit", call);
+    // An edit of a message this relay posted into the ROOM replaces the line the room context holds for it (a streamed answer is edited as it grows).
+    if (where && where.conversation === null) this.deps.rooms.get(chatId)?.recentRoom.note(`c${messageId}`, null, parts[0]!, this.now(), true);
     // Text that no longer fits one message edits the first and sends the rest as new ones: nothing the companion wrote is lost. In a private
     // conversation they go to it, naming the turn the first part answered.
     for (const [index, text] of parts.slice(1).entries()) {
@@ -384,7 +389,10 @@ export class WebOutbound implements WebRoomPort {
       });
       if (sent.kind !== "ok") return this.failure("send", sent);
       const seq = sent.body.seq;
-      if (typeof seq === "number" && Number.isSafeInteger(seq) && seq > 0) this.notePosted(seq, { conversation, replySeq: where?.replySeq });
+      if (typeof seq === "number" && Number.isSafeInteger(seq) && seq > 0) {
+        this.notePosted(seq, { conversation, replySeq: where?.replySeq });
+        if (conversation === null && where) this.deps.rooms.get(chatId)?.recentRoom.note(`c${seq}`, null, text, this.now(), true);
+      }
     }
     await this.pictures(chatId, tripId, mapIds, undefined);
     return { ok: true };

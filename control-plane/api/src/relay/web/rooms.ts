@@ -35,6 +35,7 @@
 import { structuredLog } from "../../redaction.js";
 import type { WireMessageEvent } from "../protocol.js";
 import type { InboundFacts } from "../../analytics/relay-facts.js";
+import { RoomRecent } from "./room-context.js";
 
 export const HOLD_MS = 120_000;
 /** AC-21: the site's PENDING_EXPIRES_MS. A row older than this is never pushed, whatever its state here. */
@@ -190,6 +191,12 @@ export class WebRoom {
     this.retryMs = deps.retryMs ?? RETRY_MS;
     this.localMaxAgeMs = deps.localMaxAgeMs ?? LOCAL_MAX_AGE_MS;
   }
+
+  /**
+   * The ROOM's recent lines, read-only context for a private conversation's turn (D-4, room-context.ts). Written by the loop for a row with no
+   * conversation and by the outbound transport for a message bound to no conversation; read when a private turn is built. It holds nothing private.
+   */
+  readonly recentRoom = new RoomRecent();
 
   get chatId(): string { return this.deps.chatId; }
   get tripId(): string { return this.deps.tripId; }
