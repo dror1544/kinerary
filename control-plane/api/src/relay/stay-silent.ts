@@ -151,7 +151,17 @@ export function conversationMark(): string {
  * Starts with `[addressed to you directly` - profile-templates' SOUL names that
  * exact prefix, so the two change together.
  */
-export function addressedMark(botUsername?: string, platform: "telegram" | "whatsapp" | "web" = "telegram"): string {
+export function addressedMark(botUsername?: string, platform: "telegram" | "whatsapp" | "web" = "telegram", options: { private?: boolean } = {}): string {
+  if (platform === "web" && options.private === true) {
+    // A private conversation inside the trip website's chat (x-web-chat-private-conversations.md, S3): not the group's room. Same prefix.
+    return (
+      `[addressed to you directly — this message is for you; answer it. ` +
+      `Never reply with ${SILENCE_SENTINEL} to it. This chat is a private conversation on the trip website, not the group's chat room: ` +
+      `answer in plain text, with no Markdown headings, tables or [label](url) links. ` +
+      `The chat draws the site's own cards and buttons from id-only tokens such as [[item:<uid>]] and [[action:navigate item:<uid>]] ` +
+      `(ids from your tools; never a URL, address or phone number).]`
+    );
+  }
   if (platform === "web") {
     // The trip website's own chat room (docs/specs/sprint-9/x-web-group-chat.md, S6). One shared room: every member's message is
     // in the same conversation, each prefixed by Hermes with the sender's name. The relay stamps the gateway's primary platform

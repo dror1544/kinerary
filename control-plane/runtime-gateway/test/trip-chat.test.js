@@ -238,6 +238,26 @@ test("#879: the picture route passes the places behind a map picture (`map`) ups
   assert.equal(trips[TRIP_D].seen.length, 0);
 });
 
+test("#915 S3: a private conversation's answer and edit carry `conversation_id` upstream as given; it is a field of no other route", async () => {
+  const gw = await startGateway(); reset();
+  const sent = await call(gw, "POST", TRIP_D, "messages", { text: "private answer", request_id: "p-1", reply_to_seq: 4, conversation_id: 7 });
+  assert.equal(sent.status, 200);
+  const body = JSON.parse(trips[TRIP_D].seen[0].body);
+  assert.equal(body.conversation_id, 7);
+  assert.equal(body.reply_to_seq, 4);
+  assert.equal(body.tripId, TRIP_D);
+  reset();
+  const edit = await call(gw, "PATCH", TRIP_D, "messages/5", { text: "edited", conversation_id: 7 });
+  assert.equal(edit.status, 200);
+  assert.equal(JSON.parse(trips[TRIP_D].seen[0].body).conversation_id, 7);
+  reset();
+  for (const path of ["ack", "state", "typing", "status", "images"]) {
+    const res = await call(gw, "POST", TRIP_D, path, { conversation_id: 7 });
+    assert.equal(res.status, 400, `${path} takes no conversation_id`);
+  }
+  assert.equal(trips[TRIP_D].seen.length, 0);
+});
+
 test("AC-17: each route has its own body cap: 32 KB for a message and an edit, 1 KB for the rest (an ack, which may name its read files, 2 KB); over it is 413 and reaches no trip", async () => {
   const gw = await startGateway(); reset();
   const fits = await call(gw, "POST", TRIP_D, "messages", { text: "a".repeat(30 * 1024), request_id: "r1" });

@@ -705,8 +705,9 @@ const HERO_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/avif
 //   GET   /internal/t/<trip>/chat/pending?after&wait   long-poll for the room's new member messages
 //   POST  /internal/t/<trip>/chat/ack                  {seq, read_attachments?}
 //   POST  /internal/t/<trip>/chat/state                {seq, relay_state}
-//   POST  /internal/t/<trip>/chat/messages             {text, request_id, reply_to_seq?}
-//   PATCH /internal/t/<trip>/chat/messages/<seq>       {text}
+//   POST  /internal/t/<trip>/chat/messages             {text, request_id, reply_to_seq?, conversation_id?}
+//   PATCH /internal/t/<trip>/chat/messages/<seq>       {text, conversation_id?}
+//   (`conversation_id`: a private conversation's answer or edit, #915 S3. Passed as given; the SITE binds it to the turn and refuses a mismatch.)
 //   POST  /internal/t/<trip>/chat/typing               {seconds}
 //   POST  /internal/t/<trip>/chat/status               {key, seconds} | {key: null}   the room's status line (the relay's "one moment")
 //   GET   /internal/t/<trip>/chat/media/<id>           one attachment's bytes, binary (S7; see tripChatMedia below)
@@ -725,8 +726,8 @@ const CHAT_SMALL_ANSWER_MAX_BYTES = 4096;
 const CHAT_ROUTES = {
   ack: { method: "POST", fields: ["seq", "read_attachments"], bodyLimit: 2048 },
   state: { method: "POST", fields: ["seq", "relay_state"], bodyLimit: 1024 },
-  messages: { method: "POST", fields: ["text", "request_id", "reply_to_seq"], bodyLimit: 32 * 1024, timeoutMs: CHAT_SEND_TIMEOUT_MS },
-  edit: { method: "PATCH", fields: ["text"], bodyLimit: 32 * 1024, timeoutMs: CHAT_SEND_TIMEOUT_MS },
+  messages: { method: "POST", fields: ["text", "request_id", "reply_to_seq", "conversation_id"], bodyLimit: 32 * 1024, timeoutMs: CHAT_SEND_TIMEOUT_MS },
+  edit: { method: "PATCH", fields: ["text", "conversation_id"], bodyLimit: 32 * 1024, timeoutMs: CHAT_SEND_TIMEOUT_MS },
   // A picture the companion made (the relay's map snapshot): a PNG of at most 2 MB, as base64, which the site checks by its own bytes.
   // `map` (#879): the places behind the picture, `{places: [...]}`. Passed as given: the SITE validates and caps it, and a site from before
   // it answers 400, on which the relay posts the picture alone.

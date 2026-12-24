@@ -19,6 +19,11 @@
  *   - Bot behavior (2026-12-06): `botBehavior` is what every `pending` page says the room's setting is, as the site serves it (already
  *     resolved); left `undefined` it is omitted, as a site from before the setting does
  *
+ *   - S3 (private conversations): a row may belong to a conversation (`conversation`), served by `pending` as the site serves it - under `sender`,
+ *     never `author`, with `conversation_id`, the people's display names and `with_bot: true` - and a `messages` reply carrying `conversation_id` is
+ *     bound to its turn's conversation exactly as the site binds it (409 `conversation_refused`, nothing written), as is an edit. `oldGateway`
+ *     makes the runtime gateway refuse the new field (400 `INVALID_REQUEST`), as the one in production does until its allow-list names it.
+ *
  * Every request is recorded (method, path, parsed body), so a test can say what the relay asked and what it did not.
  */
 import { createServer, type IncomingMessage, type Server } from "node:http";
@@ -39,6 +44,9 @@ export interface SiteRow {
   location?: { lat: number; lng: number; accuracy_m: number; taken_at: string };
   /** The ids the relay named in this row's ack. */
   read?: string[];
+  /** S3: the private conversation this row is in (a member's row: with its people's display names; a companion's row: its id). Absent: the room's. */
+  conversation?: { id: number; parties: string[]; withBot?: boolean };
+  conversation_id?: number | null;
   /** What the site's pending page serves as `reply_to` for a swipe reply: any value, so a test can send a malformed one. Absent: none. */
   quote?: unknown;
 }
@@ -78,6 +86,10 @@ export class FakeWebChatSite {
   predatesPromotion = false;
   /** A misbehaving site that serves a location on rows it should not (the relay must not use it). */
   serveLocationAlways = false;
+  /** The runtime gateway's allow-list as it is today: `conversation_id` on a reply or an edit is a 400 `INVALID_REQUEST` (a body field it does not name). */
+  oldGateway = false;
+  /** The private-conversations switch AT THE SITE: off, no private row is served and a reply naming a conversation is refused. */
+  privateOn = true;
   private nextSeq = 1;
   private nextFile = 1;
   private server: Server | null = null;
@@ -101,7 +113,7 @@ export class FakeWebChatSite {
   }
 
   /** A member writes. */
-  post(author: string, text: string, options: { addressed?: boolean; ageMs?: number; state?: SiteRow["relay_state"]; displayName?: string; quote?: unknown; files?: Array<{ name: string; bytes: Buffer; mime: string }>; location?: SiteRow["location"] } = {}): SiteRow {
+  post(author: string, text: string, options: { conversation?: { id: number; parties: string[]; withBot?: boolean }; addressed?: boolean; ageMs?: number; state?: SiteRow["relay_state"]; displayName?: string; quote?: unknown; files?: Array<{ name: string; bytes: Buffer; mime: string }>; location?: SiteRow["location"] } = {}): SiteRow {
     const addressed = options.addressed === false ? 0 : 1;
     const row: SiteRow = {
       seq: this.nextSeq++, author_kind: "member", author, display_name: options.displayName ?? author[0]!.toUpperCase() + author.slice(1), text, addressed,
@@ -116,10 +128,16 @@ export class FakeWebChatSite {
       });
     }
     if (options.location) row.location = options.location;
+    if (options.conversation) row.conversation = options.conversation;
     if (options.quote !== undefined) row.quote = options.quote;
     this.rows.push(row);
     for (const wake of this.waiters) wake();
     return row;
+  }
+
+  /** A member writes in a private conversation WITH the companion: `parties` are the people's display names, the writer's among them. */
+  postPrivate(author: string, text: string, conversation: { id: number; parties: string[]; withBot?: boolean }, options: Parameters<FakeWebChatSite["post"]>[2] = {}): SiteRow {
+    return this.post(author, text, { ...options, conversation });
   }
 
   row(seq: number): SiteRow | undefined { return this.rows.find((r) => r.seq === seq); }
@@ -181,7 +199,7 @@ export class FakeWebChatSite {
       this.sweep();
       if (this.oldAck && body && Object.keys(body).some((k) => k !== "tripId" && k !== "seq")) return finish(400, { error: "invalid_request" });
       const seq = Number(body?.seq);
-      const row = this.rows.find((r) => r.seq === seq && r.author_kind === "member");
+      const row = this.rows.find((r) => r.seq === seq && r.author_kind === "member" && (!r.conversation || this.privateOn));
       if (!row) return finish(404, { error: "not_found" });
       if (this.ackAnswersExpired.has(seq)) { row.relay_state = "expired"; return finish(200, { seq, relay_state: "expired" }); }
       if (Array.isArray(body?.read_attachments)) row.read = [...(row.read ?? []), ...(body.read_attachments as string[])];
@@ -192,7 +210,7 @@ export class FakeWebChatSite {
       this.sweep();
       const seq = Number(body?.seq);
       const target = body?.relay_state;
-      const row = this.rows.find((r) => r.seq === seq && r.author_kind === "member");
+      const row = this.rows.find((r) => r.seq === seq && r.author_kind === "member" && (!r.conversation || this.privateOn));
       if (!row) return finish(404, { error: "not_found" });
       if (row.relay_state === target) return finish(200, { seq, relay_state: target });
       const allowed: Record<string, string[]> = { delivered: ["answered", "unanswered"], unanswered: ["answered"], pending: ["expired"], ...(this.predatesPromotion ? {} : { local: ["delivered"] }) };
@@ -207,18 +225,26 @@ export class FakeWebChatSite {
       const again = this.rows.find((r) => r.author_kind === "companion" && r.request_id === id);
       if (again) return finish(200, { seq: again.seq });
       const replyTo = body.reply_to_seq === undefined ? null : Number(body.reply_to_seq);
-      const target = replyTo === null ? null : this.rows.find((r) => r.seq === replyTo && r.author_kind === "member");
+      if (this.oldGateway && body.conversation_id !== undefined) return finish(400, { error: "INVALID_REQUEST" });
+      const claimed = body.conversation_id === undefined ? null : Number(body.conversation_id);
+      const turn = replyTo === null ? null : this.rows.find((r) => r.seq === replyTo && r.author_kind === "member") ?? null;
+      const turnConversation = turn?.conversation?.id ?? null;
+      // The site's own binding (server/trip-chat.js `bindReply`): a private turn and a claimed conversation must be the same one, both ways.
+      if ((turnConversation !== null || claimed !== null) && (turnConversation !== claimed || !this.privateOn)) return finish(409, { error: "conversation_refused" });
+      const target = turn;
       if (replyTo !== null && !target) return finish(404, { error: "reply_to_not_found" });
       if (target?.relay_state === "delivered" || target?.relay_state === "unanswered") target.relay_state = "answered";
-      const row: SiteRow = { seq: this.nextSeq++, author_kind: "companion", author: null, display_name: "", text: body.text, addressed: 1, relay_state: "local", created_at: new Date().toISOString(), request_id: id, reply_to: replyTo };
+      const row: SiteRow = { seq: this.nextSeq++, author_kind: "companion", author: null, display_name: "", text: body.text, addressed: 1, relay_state: "local", created_at: new Date().toISOString(), request_id: id, reply_to: replyTo, conversation_id: claimed };
       this.rows.push(row);
       this.status = null; // a companion row clears the status line, as the real site does in the same write
       return finish(201, { seq: row.seq });
     }
     const edit = req.method === "PATCH" && /^messages\/([1-9]\d{0,14})$/.exec(rest);
     if (edit) {
+      if (this.oldGateway && body?.conversation_id !== undefined) return finish(400, { error: "INVALID_REQUEST" });
+      const claimedEdit = body?.conversation_id === undefined ? null : Number(body.conversation_id);
       const row = this.rows.find((r) => r.seq === Number(edit[1]) && r.author_kind === "companion");
-      if (!row || typeof body?.text !== "string" || !body.text) return finish(404, { error: "not_found" });
+      if (!row || typeof body?.text !== "string" || !body.text || (row.conversation_id ?? null) !== claimedEdit) return finish(404, { error: "not_found" });
       row.text = body.text;
       return finish(200, { seq: row.seq });
     }
@@ -268,11 +294,16 @@ export class FakeWebChatSite {
     const check = (expired = false) => {
       if (done) return;
       this.sweep();
-      const rows = this.rows.filter((r) => r.author_kind === "member" && r.seq > after).slice(0, 50);
+      const rows = this.rows.filter((r) => r.author_kind === "member" && r.seq > after && (!r.conversation || this.privateOn)).slice(0, 50);
       if (rows.length || expired === true || Date.now() >= deadline) {
         done = true; this.waiters.delete(check);
         if (this.misbehave(finish, res, record)) return;
-        const messages = rows.map((r) => ({
+        const messages = rows.map((r) => r.conversation ? ({
+          // A private row as the site serves it: `sender`, never `author`; the people by display name; no files, no location.
+          seq: r.seq, conversation_id: r.conversation.id, sender: r.author, display_name: r.display_name, text: r.text, addressed: r.addressed,
+          relay_state: r.relay_state, created_at: r.created_at, parties: r.conversation.parties, with_bot: r.conversation.withBot ?? true,
+          ...(r.quote !== undefined ? { reply_to: r.quote } : {}),
+        }) : ({
           seq: r.seq, author: r.author, display_name: r.display_name, text: r.text, addressed: r.addressed, relay_state: r.relay_state, created_at: r.created_at,
           ...(r.attachments ? { attachments: r.attachments } : {}),
           ...(r.quote !== undefined ? { reply_to: r.quote } : {}),

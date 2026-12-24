@@ -8,9 +8,9 @@
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/ack                  {seq, read_attachments?}
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/state                {seq, relay_state}  expired | answered | unanswered, and `delivered` for a
  *                                                                      forwarded switch-off row only (local -> delivered, D11)
- *   POST  <runtimeOrigin>/internal/t/<trip>/chat/messages             {text, request_id, reply_to_seq?}
+ *   POST  <runtimeOrigin>/internal/t/<trip>/chat/messages             {text, request_id, reply_to_seq?, conversation_id?}  (S3: a private turn's answer)
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/images               {request_id, png_base64, reply_to_seq?, map?}  a companion picture, and the places behind it (#879)
- *   PATCH <runtimeOrigin>/internal/t/<trip>/chat/messages/<seq>       {text}
+ *   PATCH <runtimeOrigin>/internal/t/<trip>/chat/messages/<seq>       {text, conversation_id?}
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/typing               {seconds}
  *   POST  <runtimeOrigin>/internal/t/<trip>/chat/status               {key: "checking", seconds} | {key: null}  the room's status line
  *   GET   <runtimeOrigin>/internal/t/<trip>/chat/media/<id>           one attachment's bytes (S7), binary, at most 25 MB
@@ -58,10 +58,15 @@ export interface WebRoomClient {
   ack(tripId: string, seq: number, readAttachments?: readonly string[]): Promise<WebCall>;
   media(tripId: string, id: string, maxBytes: number): Promise<WebMedia>;
   state(tripId: string, seq: number, relayState: "expired" | "answered" | "unanswered" | "delivered"): Promise<WebCall>;
-  send(tripId: string, message: { text: string; requestId: string; replyToSeq?: number }): Promise<WebCall>;
+  /**
+   * `conversationId`: the private conversation the message answers a turn of. It always rides with `replyToSeq` (the turn), which the site checks it
+   * against; a message with a conversation and no turn is refused here and never sent.
+   */
+  send(tripId: string, message: { text: string; requestId: string; replyToSeq?: number; conversationId?: number }): Promise<WebCall>;
   /** A picture the companion made (the map snapshot), as its own companion row. Optional: a test fake from before it may leave it out. */
   image?(tripId: string, picture: { png: Buffer; requestId: string; replyToSeq?: number; map?: { places: readonly MapPlace[] } }): Promise<WebCall>;
-  edit(tripId: string, seq: number, text: string): Promise<WebCall>;
+  /** `conversationId`: the conversation the edited row is in (the site refuses an edit whose conversation is not the row's own). */
+  edit(tripId: string, seq: number, text: string, conversationId?: number): Promise<WebCall>;
   typing(tripId: string, seconds: number): Promise<WebCall>;
   /**
    * The room's status line ("the companion is checking"): `key` null clears it. Optional: a test fake from before it may leave it out,
@@ -237,14 +242,23 @@ export class HttpWebRoomClient implements WebRoomClient {
     return this.call(tripId, "state", { method: "POST", body: { seq, relay_state: relayState }, timeoutMs: SMALL_TIMEOUT_MS, answerMax: SMALL_ANSWER_MAX_BYTES });
   }
 
-  async send(tripId: string, message: { text: string; requestId: string; replyToSeq?: number }): Promise<WebCall> {
+  async send(tripId: string, message: { text: string; requestId: string; replyToSeq?: number; conversationId?: number }): Promise<WebCall> {
     if (!REQUEST_ID.test(message.requestId)) {
       this.log(structuredLog("error", "relay.web_chat_bad_request_id", {}));
       return { kind: "refused", status: 400, error: "invalid_request", body: {} };
     }
+    // A private message with no turn named could not be bound to its conversation by the site: it is not sent at all (never to the room).
+    if (message.conversationId !== undefined && !message.replyToSeq) {
+      this.log(structuredLog("error", "relay.web_chat_private_send_unbound", {}));
+      return { kind: "refused", status: 409, error: "conversation_refused", body: {} };
+    }
     return this.call(tripId, "messages", {
       method: "POST",
-      body: { text: message.text, request_id: message.requestId, ...(message.replyToSeq ? { reply_to_seq: message.replyToSeq } : {}) },
+      body: {
+        text: message.text, request_id: message.requestId,
+        ...(message.replyToSeq ? { reply_to_seq: message.replyToSeq } : {}),
+        ...(message.conversationId !== undefined ? { conversation_id: message.conversationId } : {}),
+      },
       timeoutMs: SEND_TIMEOUT_MS,
       answerMax: SMALL_ANSWER_MAX_BYTES,
     });
@@ -263,8 +277,8 @@ export class HttpWebRoomClient implements WebRoomClient {
     });
   }
 
-  edit(tripId: string, seq: number, text: string): Promise<WebCall> {
-    return this.call(tripId, `messages/${Math.trunc(seq)}`, { method: "PATCH", body: { text }, timeoutMs: SEND_TIMEOUT_MS, answerMax: SMALL_ANSWER_MAX_BYTES });
+  edit(tripId: string, seq: number, text: string, conversationId?: number): Promise<WebCall> {
+    return this.call(tripId, `messages/${Math.trunc(seq)}`, { method: "PATCH", body: { text, ...(conversationId !== undefined ? { conversation_id: conversationId } : {}) }, timeoutMs: SEND_TIMEOUT_MS, answerMax: SMALL_ANSWER_MAX_BYTES });
   }
 
   typing(tripId: string, seconds: number): Promise<WebCall> {

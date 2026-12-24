@@ -246,13 +246,16 @@ const FEATURE_SWITCHES = Object.freeze([
   // D-8, 2026-12-19): a member opens a conversation with some of the trip's people (and, later, the companion) and the messages in it are
   // read by those parties alone. OFF everywhere until an operator turns it on. Off or unknown: every private route answers 404, a send naming
   // a conversation answers 404, and no private row is served by any chat route, to anyone, its author included. memberVisible because every
-  // member's browser reads features.web_chat_private, as it reads features.web_chat, to know whether the people row is a button. Surface
-  // `site` only for now: the relay and the companion do not know a conversation until slice S3, and `/pending` serves no private row.
-  // An unknown or non-`true` value is off.
+  // member's browser reads features.web_chat_private, as it reads features.web_chat, to know whether the people row is a button. Surfaces `site`
+  // and `relay` (S3): with it on, the site serves a private row to the relay (`/pending`, only a conversation that has the companion) and the relay
+  // delivers it to the companion in a session of its own and posts the answer into its conversation; the relay reads it for every private row and
+  // refuses (delivers to nobody) when it is off or unreadable. An unknown or non-`true` value is off.
+  // RELEASE ORDER: the control plane (relay) first, then the trip's site, then this switch. A relay from before S3 reads no private row (the
+  // site serves one under `sender`, not `author`), but only a relay that knows conversations answers one.
   Object.freeze({
     name: 'web_chat_private',
     summary: 'Members of the trip chat can open a private conversation with some of the trip\'s people: its messages are read by those parties only (off: no private route, no private row)',
-    surfaces: Object.freeze(['site']),
+    surfaces: Object.freeze(['site', 'relay']),
     memberVisible: true,
   }),
 ]);

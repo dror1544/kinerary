@@ -166,7 +166,7 @@ describe('the features node (shared/config-visibility.js)', () => {
     const entry = FEATURE_SWITCHES.find((s) => s.name === 'web_chat_private');
     assert.ok(entry, 'web_chat_private must be in shared/feature-switches.js');
     assert.equal(entry.memberVisible, true);
-    assert.deepEqual([...entry.surfaces], ['site']);
+    assert.deepEqual([...entry.surfaces].sort(), ['relay', 'site']); // S3: the relay delivers a private row to the companion
     assert.ok(!('features' in publicConfig(withFeatures({}))), 'unset is off');
     assert.deepEqual(publicConfig(withFeatures({ web_chat_private: true })).features, { web_chat_private: true });
     for (const value of [false, 'true', 1, null, {}]) {

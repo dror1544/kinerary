@@ -1060,7 +1060,7 @@ export class RelayConnector {
         // untouched so onOutbound answers the gateway exactly as before. The
         // WhatsApp transport (chosen from the row above) converts its own dialect.
         const sent = web
-          ? await webPort!.send(action.chat_id, tripId, content, action.reply_to).catch((error: unknown) => {
+          ? await webPort!.send(action.chat_id, tripId, content, action.reply_to, action.threadId).catch((error: unknown) => {
               releaseNoticeLine();
               this.options.assistantEvents?.replySent(action.chat_id, "failed", content.length, action.reply_to);
               throw error;
@@ -1519,9 +1519,10 @@ export class RelayConnector {
     if (route.platform === "web") {
       const web = this.options.web;
       if (!web?.status || !(await web.enabled(tripId))) return null;
-      const set = await web.status(turn.chatId, tripId, "checking", WEB_STATUS_SECONDS);
+      // `turn.messageId` names the turn: a private conversation's turn sets no status line (the line is the room's, read by every member).
+      const set = await web.status(turn.chatId, tripId, "checking", WEB_STATUS_SECONDS, turn.messageId);
       if (!set.ok) return null;
-      return { retract: async () => { await web.status?.(turn.chatId, tripId, null); } };
+      return { retract: async () => { await web.status?.(turn.chatId, tripId, null, undefined, turn.messageId); } };
     }
     if (route.platform === "whatsapp") {
       if (!this.whatsapp) return null;

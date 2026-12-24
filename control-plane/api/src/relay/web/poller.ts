@@ -67,15 +67,19 @@ import { resolveInbound } from "../normalize.js";
 import type { WireMessageEvent } from "../protocol.js";
 import { ATTACHMENT_ID, MEDIA_MAX_BYTES, type WebCall, type WebRoomClient } from "./client.js";
 import { resolveBotBehavior, type BotBehavior } from "./behavior.js";
-import { HOLD_MS, MAX_AGE_MS, QUEUE_SOFT_CAP, WebRoom, type AckResult, type GateResult, type LocalGateResult, type RoomAttachment, type RoomLocation, type RoomReply, type RoomRow, type WebRooms } from "./rooms.js";
+import { HOLD_MS, MAX_AGE_MS, QUEUE_SOFT_CAP, WebRoom, type AckResult, type GateResult, type LocalGateResult, type RoomAttachment, type RoomConversation, type RoomLocation, type RoomReply, type RoomRow, type WebRooms } from "./rooms.js";
 import { defangLocation, LOCATION_MARK, webDisplayName, webSenderId } from "./text.js";
+import { conversationOfThread, privateLine, ROOM_THREAD, ScopedGroupContext, WEB_PRIVATE_THREAD_PREFIX, webThreadFor } from "./private-scope.js";
 
 /** The platform the relay stamps on a room's turn: the gateway's PRIMARY one (the same rule as WhatsApp's). A constant, so a test pins it. */
 export const WEB_WIRE_PLATFORM = "telegram";
 /** The constant that makes every member's message one Hermes session (spike lever 1). */
-export const WEB_THREAD_ID = "room";
+export const WEB_THREAD_ID = ROOM_THREAD;
+export { WEB_PRIVATE_THREAD_PREFIX, webThreadFor, conversationOfThread };
 /** The switch the loop and the outbound transport answer to. */
 export const WEB_CHAT_SWITCH = "web_chat";
+/** The switch for private conversations: read for every private row, and unreadable is off. */
+export const WEB_CHAT_PRIVATE_SWITCH = "web_chat_private";
 
 export const REFRESH_MS = 60_000;
 export const MAX_ROOMS = 16;
@@ -107,6 +111,11 @@ export interface WebLoopDeps {
   groupContext: GroupContext;
   /** The trip's `web_chat` switch. Unreadable must read as off. */
   switchOn(tripId: string): Promise<boolean>;
+  /**
+   * The trip's `web_chat_private` switch (S3). Unreadable must read as off. ABSENT is off too, and said once per loop: a relay wired without it
+   * delivers no private row to anyone.
+   */
+  privateSwitchOn?(tripId: string): Promise<boolean>;
   /**
    * Assistant events (#177). Absent: nothing is recorded for the room, as before. Present: a turn the gate forwards is recorded
    * once the gateway has taken it (a push that is refused is retried, not lost, so it is not recorded as a lost turn), and the
@@ -152,6 +161,11 @@ export interface WebLoop {
   polling(): string[];
 }
 
+/** `featureEnabled` for the private-conversations switch, as the production wiring reads it: unreadable is off. */
+export function webChatPrivateSwitchOn(db: pg.Pool, log?: (line: string) => void): (tripId: string) => Promise<boolean> {
+  return (tripId) => featureEnabled(db, tripId, WEB_CHAT_PRIVATE_SWITCH, log);
+}
+
 /** `featureEnabled` for the web switch, as the production wiring reads it: unreadable is off. */
 export function webChatSwitchOn(db: pg.Pool, log?: (line: string) => void): (tripId: string) => Promise<boolean> {
   return (tripId) => featureEnabled(db, tripId, WEB_CHAT_SWITCH, log);
@@ -168,6 +182,7 @@ interface RawRow {
   attachments: RoomAttachment[];
   location: RoomLocation | undefined;
   replyTo: RoomReply | undefined;
+  conversation: RoomConversation | undefined;
 }
 
 const ATTACHMENTS_MAX = 10;
@@ -232,20 +247,59 @@ function readReply(value: unknown): RoomReply | undefined {
   };
 }
 
+/** The most people one conversation may name (the site's PARTIES_MAX is 12 others, so 13 with the member; the companion is not a name). */
+const CONVERSATION_NAMES_MAX = 13;
+
+/** Whether a row is in the shape of a private row (it names a conversation). Such a row is read ONLY by `readPrivate`, never as a room row. */
+export const isPrivateShape = (value: unknown): boolean => !!value && typeof value === "object" && (value as Record<string, unknown>).conversation_id !== undefined;
+
+/**
+ * A private row as the site serves it (S3): `conversation_id`, `sender` (the username; a private row has NO `author`, so a relay from before S3
+ * cannot read it as a room row), `parties` (display names) and `with_bot: true`. Anything that is not exactly that is refused and the row is
+ * delivered to nobody: no companion, a malformed id, no names, a writer who is not among them, a conversation the site says has no companion.
+ */
+function readPrivate(r: Record<string, unknown>): { author: string; conversation: RoomConversation } | null {
+  const id = r.conversation_id;
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) return null;
+  if (r.with_bot !== true) return null;
+  if (typeof r.sender !== "string" || !r.sender || r.sender.length > 128) return null;
+  if (!Array.isArray(r.parties) || r.parties.length < 1 || r.parties.length > CONVERSATION_NAMES_MAX) return null;
+  const names: string[] = [];
+  for (const raw of r.parties) {
+    const name = webDisplayName(raw);
+    if (!name) return null;
+    names.push(name);
+  }
+  // The writer must be one of the people the row names: a row whose parties do not include its own author is not one this relay places.
+  const writer = webDisplayName(r.display_name);
+  if (!writer || !names.includes(writer)) return null;
+  return { author: r.sender, conversation: { id, names } };
+}
+
 /** One row as the site gave it, or null when it is not one this relay can read. */
 function readRow(value: unknown, nowMs = Date.now()): RawRow | null {
   if (!value || typeof value !== "object") return null;
   const r = value as Record<string, unknown>;
+  let author = r.author;
+  let conversation: RoomConversation | undefined;
+  if (r.conversation_id !== undefined) {
+    const priv = readPrivate(r);
+    if (!priv) return null;
+    author = priv.author;
+    conversation = priv.conversation;
+  }
   if (typeof r.seq !== "number" || !Number.isSafeInteger(r.seq) || r.seq <= 0) return null;
-  if (typeof r.author !== "string" || !r.author || r.author.length > 128) return null;
+  if (typeof author !== "string" || !author || author.length > 128) return null;
   if (typeof r.text !== "string") return null;
   if (r.addressed !== 0 && r.addressed !== 1) return null;
   if (typeof r.relay_state !== "string") return null;
   const at = typeof r.created_at === "string" ? Date.parse(r.created_at) : NaN;
   if (!Number.isFinite(at)) return null;
   return {
-    seq: r.seq, author: r.author, display_name: r.display_name, text: r.text, addressed: r.addressed, relay_state: r.relay_state, created_at: at,
-    attachments: readAttachments(r.attachments), location: readLocation(r.location, nowMs), replyTo: readReply(r.reply_to),
+    seq: r.seq, author, display_name: r.display_name, text: r.text, addressed: r.addressed, relay_state: r.relay_state, created_at: at,
+    // A private row's files and location are not served (S4); whatever a site said is not read.
+    attachments: conversation ? [] : readAttachments(r.attachments), location: conversation ? undefined : readLocation(r.location, nowMs), replyTo: readReply(r.reply_to),
+    conversation,
   };
 }
 
@@ -268,6 +322,7 @@ const toRoomRow = (row: RawRow, turn = false): RoomRow => ({
   // The quote rides on every row (a turn, a switch-off row put to the quiet or judge gate, and a context row, which never uses it): it is
   // read from the site's page, so it is cheap and harmless to carry.
   ...(row.replyTo ? { replyTo: row.replyTo } : {}),
+  ...(row.conversation ? { conversation: row.conversation } : {}),
 });
 
 /**
@@ -449,6 +504,19 @@ class TripLoop {
     return this.deps.switchOn(this.tripId).catch(() => false);
   }
 
+  private privateUnwiredSaid = false;
+  /** The trip's `web_chat_private` switch, read now. Unreadable is off, and a relay wired without it is off (said once). */
+  private async privateEnabled(): Promise<boolean> {
+    if (!this.deps.privateSwitchOn) {
+      if (!this.privateUnwiredSaid) {
+        this.privateUnwiredSaid = true;
+        this.log(structuredLog("error", "relay.web_chat_private_unwired", { trip_id: this.tripId, effect: "this relay has no reader for the private-conversations switch: a private message is delivered to nobody" }));
+      }
+      return false;
+    }
+    return this.deps.privateSwitchOn(this.tripId).catch(() => false);
+  }
+
   start(): void {
     void this.run().catch((error) => {
       this.log(structuredLog("error", "relay.web_chat_loop_crashed", { trip_id: this.tripId, safe_error_code: error instanceof Error ? error.name : "UNKNOWN" }));
@@ -507,9 +575,11 @@ class TripLoop {
         backoff = 0;
         this.note("ok", () => structuredLog("info", "relay.web_chat_site_reachable", { trip_id: this.tripId }));
         this.adoptBehavior(page.behavior);
+        // The private switch is read once for a page that has a private row (and for no other): unreadable is off.
+        const privateOn = page.rows.some(isPrivateShape) ? await this.privateEnabled() : false;
         for (const raw of page.rows) {
           if (this.stopped) break;
-          this.take(raw);
+          this.take(raw, privateOn);
         }
         if (page.cursor > this.cursor) this.cursor = page.cursor;
         // A macrotask between pages, so a site that answers at once cannot starve timers.
@@ -561,10 +631,23 @@ class TripLoop {
   }
 
   /** Reads one row of a page and routes it by its state (see the header). */
-  private take(value: unknown): void {
+  private take(value: unknown, privateOn = false): void {
     const raw = readRow(value, this.now());
     if (!raw) {
-      this.log(structuredLog("warn", "relay.web_chat_row_unreadable", { trip_id: this.tripId }));
+      // A private row the relay cannot place (no such shape, no companion in it, a writer who is not among its people) is delivered to NOBODY: it is
+      // let go as expired so its writer is not left waiting on a companion that never saw it. Logged by reason alone: never its text or its names.
+      if (isPrivateShape(value)) {
+        this.log(structuredLog("warn", "relay.web_chat_private_row_refused", { trip_id: this.tripId, reason: "unreadable_or_mismatched", effect: "delivered to nobody" }));
+        const v = value as Record<string, unknown>;
+        if (typeof v.seq === "number" && Number.isSafeInteger(v.seq) && v.seq > 0 && v.addressed === 1 && v.relay_state === "pending") void this.mark(v.seq, "expired");
+      } else {
+        this.log(structuredLog("warn", "relay.web_chat_row_unreadable", { trip_id: this.tripId }));
+      }
+      return;
+    }
+    if (raw.conversation && !privateOn) {
+      // The switch is off (or unreadable): nobody gets it, and nothing is held as context either.
+      this.log(structuredLog("warn", "relay.web_chat_private_row_refused", { trip_id: this.tripId, reason: "switch_off", effect: "delivered to nobody" }));
       return;
     }
     if (raw.seq <= this.cursor) return; // defensive: the cursor only moves forward
@@ -579,7 +662,8 @@ class TripLoop {
       // Bot behavior: in a judge or quiet room a row written since this loop began AND still `local` (nobody has judged or forwarded it:
       // the site's own state says so, not only the clock) is MAYBE a turn (the room decides, `gateLocal`).
       // `default`, a row from before this loop and a row in any other state are overheard context, byte for byte as ever.
-      if (this.behavior !== "default" && raw.relay_state === "local" && raw.created_at >= this.startedAtMs) this.room.enqueue({ kind: "local", row: toRoomRow(raw), mode: this.behavior });
+      // A companion-only conversation is a direct chat (AC-7): nothing in it is judged or named into a turn, an unaddressed row there is context.
+      if (this.behavior !== "default" && raw.relay_state === "local" && raw.created_at >= this.startedAtMs && raw.conversation?.names.length !== 1) this.room.enqueue({ kind: "local", row: toRoomRow(raw), mode: this.behavior });
       else this.room.enqueue({ kind: "context", row: toRoomRow(raw) });
       return;
     }
@@ -610,7 +694,13 @@ class TripLoop {
   }
 
   private hold(row: RoomRow): void {
-    this.deps.groupContext.hold(this.chatId, row.displayName ?? "someone", defang(row.text), webSenderId(this.deps.roomKey, this.tripId, row.author));
+    // A line overheard in a private conversation is held under THAT conversation's key: it is carried only into its next turn, never the room's.
+    this.contextFor(row.conversation).hold(this.chatId, row.displayName ?? "someone", defang(row.text), webSenderId(this.deps.roomKey, this.tripId, row.author));
+  }
+
+  /** The overheard-lines store a row's turn reads and writes: the room's, or its conversation's own. */
+  private contextFor(conversation: RoomConversation | undefined): GroupContext {
+    return conversation ? new ScopedGroupContext(this.deps.groupContext, webThreadFor(conversation.id)) : this.deps.groupContext;
   }
 
   /** The gate for one addressed row: the room's route from the binding row, the turn, the shared gate. Called once per row. */
@@ -619,12 +709,12 @@ class TripLoop {
     const prepared = await this.prepare(row, true);
     if (prepared.kind === "refused") return prepared;
     const { turn, event, route } = prepared;
-    const gateDeps = this.gateDeps(false);
+    const gateDeps = this.gateDeps(false, row.conversation);
     const decision = await companionGate(turn, { kind: "event", event, route }, gateDeps);
     if (decision.kind !== "to_gateway") return { kind: "refused", reason: decision.kind === "drop" ? decision.reason : decision.kind };
     // The gate forwards this turn. Only now are its files fetched (AC-26) and its location written down (AC-41).
     const rehosted = await this.rehost(decision.event, row);
-    let event2 = rehosted.event;
+    let event2 = this.withPrivateLine(rehosted.event, row);
     if (row.location) event2 = { ...event2, text: event2.text ? `${event2.text}\n\n${locationLine(row.displayName, row.location)}` : locationLine(row.displayName, row.location) };
     return {
       kind: "event", event: event2, explicit: decision.explicit === true,
@@ -652,10 +742,10 @@ class TripLoop {
     if (mode === "quiet" && !isAddressedToAssistant({ chatType: "group", text: turn.text, assistantNames: route.assistantNames, isReplyToAssistant: turn.isReplyToAssistant })) {
       return { kind: "held" };
     }
-    const decision = await companionGate(turn, { kind: "event", event, route }, this.gateDeps(mode === "judge"));
+    const decision = await companionGate(turn, { kind: "event", event, route }, this.gateDeps(mode === "judge", row.conversation));
     // A drop is the ordinary answer here, and the gate has already held the line as overheard context when it was not addressed.
     if (decision.kind !== "to_gateway") return { kind: "passed", reason: decision.kind === "drop" ? decision.reason : decision.kind };
-    return { kind: "event", event: decision.event, explicit: decision.explicit === true, ...(decision.analytics ? { analytics: decision.analytics } : {}) };
+    return { kind: "event", event: this.withPrivateLine(decision.event, row), explicit: decision.explicit === true, ...(decision.analytics ? { analytics: decision.analytics } : {}) };
   }
 
   /** The room's route (from the binding row, never from the message) and the turn and wire event the gate reads. `explicit`: the member's own switch was on. */
@@ -663,6 +753,8 @@ class TripLoop {
     { kind: "refused"; reason: string } | { kind: "ready"; turn: InboundTurn; event: WireMessageEvent; route: Extract<Awaited<ReturnType<typeof resolveInbound>>, { kind: "routed" }>["route"] }
   > {
     const { db, roomKey } = this.deps;
+    // The conversation's switch is read again where it counts, right before the turn is built: a switch turned off while the row waited stops it.
+    if (row.conversation && !(await this.privateEnabled())) return { kind: "refused", reason: "PRIVATE_SWITCH_OFF" };
     const resolution = await resolveInbound(db, this.chatId);
     if (resolution.kind !== "routed") return { kind: "refused", reason: resolution.reason };
     const route = resolution.route;
@@ -694,6 +786,8 @@ class TripLoop {
       participantUsername: row.author,
       // The member's own "Ask companion" switch: explicit addressing, like a name. A message with the switch off never claims it.
       ...(explicit ? { explicitAddress: true as const } : {}),
+      // A private conversation's turn does not touch the room's reply and conversation windows (the gate reads this).
+      ...(row.conversation ? { conversationScoped: true as const } : {}),
     };
     const event: WireMessageEvent = {
       text: defang(row.text),
@@ -705,7 +799,8 @@ class TripLoop {
         chat_name: null,
         user_id: senderId,
         user_name: row.displayName,
-        thread_id: WEB_THREAD_ID,
+        // The room is ONE session (spike lever 1); a private conversation is a session of its own, keyed by its id, so its words reach no other.
+        thread_id: row.conversation ? webThreadFor(row.conversation.id) : WEB_THREAD_ID,
         chat_topic: null,
         profile: route.hermesProfile,
       },
@@ -715,13 +810,13 @@ class TripLoop {
   }
 
   /** The gate's dependencies. `judge`: the group judge is offered (only a `judge` room's switch-off rows); every other call has none. */
-  private gateDeps(judge: boolean): GateDeps {
+  private gateDeps(judge: boolean, conversation?: RoomConversation): GateDeps {
     return {
       db: this.deps.db,
       log: this.log,
       // The site names its own members: the control plane has no link record for a room's opaque id.
       resolvePerson: async () => null,
-      groupContext: this.deps.groupContext,
+      groupContext: this.contextFor(conversation),
       outageNotices: { allow: () => true },
       companionPendingText: "",
       platformWording: "web",
@@ -729,6 +824,13 @@ class TripLoop {
       ...(this.deps.assistantEvents ? { assistantEvents: true } : {}),
       ...(judge && this.deps.groupJudge ? { groupJudge: this.deps.groupJudge } : {}),
     };
+  }
+
+  /** A private conversation's turn says, at its head, whom the companion is talking to (privateLine). The room's turn is untouched. */
+  private withPrivateLine(event: WireMessageEvent, row: RoomRow): WireMessageEvent {
+    if (!row.conversation) return event;
+    const line = privateLine(row.conversation.names);
+    return { ...event, text: event.text ? `${line}\n${event.text}` : line };
   }
 
   /**

@@ -219,6 +219,12 @@ export interface SendAction {
    * would distinguish.
    */
   expectsReply: boolean;
+  /**
+   * The session thread Hermes says this send belongs to (`metadata.thread_id`), when it says one. Only the web room reads it: a private
+   * conversation's session is `conv-<id>` (relay/web/poller.ts `webThreadFor`), and a send that claims one is checked against the turn it answers
+   * (relay/web/outbound.ts). A hint, never an authority: it can only make a send MORE restricted.
+   */
+  threadId?: string;
 }
 
 export interface EditAction {
@@ -365,6 +371,12 @@ const SENTENCE_ENDING_QUESTION_MARK =
  * connector predates. Answering that with `success: false` keeps the gateway's
  * per-request future resolving instead of hanging until its timeout.
  */
+function isThreadHint(metadata: unknown): boolean {
+  if (typeof metadata !== "object" || metadata === null || Array.isArray(metadata)) return false;
+  const id = (metadata as Record<string, unknown>).thread_id;
+  return typeof id === "string" && id.length > 0 && id.length <= 64;
+}
+
 export function parseOutboundAction(raw: unknown): OutboundAction | null {
   if (typeof raw !== "object" || raw === null) return null;
   const action = raw as Record<string, unknown>;
@@ -380,6 +392,7 @@ export function parseOutboundAction(raw: unknown): OutboundAction | null {
             chat_id: chatId,
             content: action.content,
             reply_to: typeof action.reply_to === "string" ? action.reply_to : undefined,
+            ...(isThreadHint(action.metadata) ? { threadId: (action.metadata as Record<string, unknown>).thread_id as string } : {}),
             expectsReply: statesExpectsReply(action.metadata)
               ? readsExpectsReply(action.metadata)
               : looksLikeAQuestion(action.content),
