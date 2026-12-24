@@ -605,7 +605,8 @@ function makeQuoter(db, featureOn) {
   }
   // S3: the quote of a PRIVATE row for the companion, a party of its conversation: the original must be in THE SAME conversation (a reply to a
   // room row, or to another conversation's row, is no quote). No viewer is stood in for the relay; the conversation is the whole test.
-  const inConversationStmt = db.prepare('SELECT seq, author_kind, author, text FROM chat_messages WHERE seq = @seq AND conversation_id = @conversation');
+  // A row with no words (files alone) is no turn and no context for the relay (S4a), so it is no quote either (boundary review F2).
+  const inConversationStmt = db.prepare("SELECT seq, author_kind, author, text FROM chat_messages WHERE seq = @seq AND conversation_id = @conversation AND text <> ''");
   quoteOf.inConversation = (row) => {
     if (!featureOn(REPLY_SWITCH)) return undefined;
     const target = row.reply_to_seq;
@@ -1001,10 +1002,11 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     const id = req.params.id;
     if (!ATTACHMENT_ID.test(id)) return res.status(404).json({ error: 'not_found' });
     // An unclaimed upload is its uploader's. A message's file is read by whoever may read the message (`readRule`): a private message's file is its
-    // parties', and anybody else is given the answer for a file that does not exist.
+    // parties', and anybody else is given the answer for a file that does not exist. A file whose message is not there (`m.seq IS NULL` in the
+    // LEFT JOIN) is nobody's: every `m.*` would read NULL, which the room's branch of the rule would open to an organizer (boundary review F3).
     const row = db.prepare(`SELECT a.id, a.message_seq, a.filename, a.mime, a.size, a.owner
       FROM chat_attachments a LEFT JOIN chat_messages m ON m.seq = a.message_seq
-      WHERE a.id = @id AND ((a.message_seq IS NULL AND a.owner = @viewer) OR (a.message_seq IS NOT NULL AND ${FILE_READABLE}))`).get({ id, ...view(req) });
+      WHERE a.id = @id AND ((a.message_seq IS NULL AND a.owner = @viewer) OR (a.message_seq IS NOT NULL AND m.seq IS NOT NULL AND ${FILE_READABLE}))`).get({ id, ...view(req) });
     if (!row) return res.status(404).json({ error: 'not_found' });
     // The viewer is the signed-in member; the gate keeps another person from a private member's coordinates.
     sendAttachment(res, attachmentsDir, row, servedImage && ((r, read) => servedImage({ row: r, viewer: req.user.username, read })));
@@ -1038,7 +1040,8 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
     try {
       if (typeof onMessageFiles !== 'function') throw new Error('no album');
       onMessageFiles({
-        seq: Number(row.seq), username: req.user.username, text: '', addressed: false, createdAt: row.created_at,
+        // The share's own time, never the private message's: that would date the conversation for every member (boundary review F1).
+        seq: Number(row.seq), username: req.user.username, text: '', addressed: false, createdAt: new Date().toISOString(),
         files: [{ id: row.id, mime: row.mime, size: row.size, path: path.join(attachmentsDir, row.id) }], location: null,
       });
     } catch (err) { console.error(`trip-chat: share to album failed (${err && (err.code || err.name) || 'error'})`); }

@@ -197,6 +197,7 @@ describe('S4a: a private file is the parties\' alone, and a photo reaches the al
   });
 
   test('sharing widens the album, not the chat: a non-party still cannot read the file or the message', async () => {
+    const before = new Date().toISOString();
     const shared = await share(bob, one.id);
     assert.equal(shared.status, 200);
     const gone = await get(eve, '/api/chat/attachments/' + '0'.repeat(32));
@@ -206,6 +207,29 @@ describe('S4a: a private file is the parties\' alone, and a photo reaches the al
     assert.ok(!JSON.stringify((await get(eve, '/api/photos')).body).includes('PRIVATE-WORDS'));
     const added = albumRows().find((r) => r.source_ref === `web:${one.id}`);
     assert.equal(added.caption, '');
+    // Boundary review F1: the album photo carries the time of the SHARE, never the private message's send time (which would date the conversation).
+    const db = sqlite();
+    try {
+      const uploadedAt = db.prepare('SELECT uploaded_at FROM photos WHERE id = ?').get(added.id).uploaded_at;
+      const sentAt = db.prepare('SELECT created_at FROM chat_messages WHERE seq = ?').get(one.seq).created_at;
+      assert.notEqual(uploadedAt, sentAt, 'not the private message\'s time');
+      assert.ok(uploadedAt >= before, `the share's time (${uploadedAt} >= ${before})`);
+    } finally { db.close(); }
+  });
+
+  test('an unknown state closes: a file whose message does not exist is nobody\'s, an organizer\'s neither (boundary review F3)', async () => {
+    const id = 'd'.repeat(32);
+    const db = sqlite();
+    try {
+      db.pragma('foreign_keys = OFF');
+      db.prepare("INSERT INTO chat_attachments (id, message_seq, filename, mime, size, created_at, owner) VALUES (?, 999999, 'dangling.jpg', 'image/jpeg', 1, 'now', 'bob')").run(id);
+    } finally { db.close(); }
+    writeFileSync(join(testDataDir(), 'chat-attachments', id), await jpeg()); // real bytes: the answer must come from the rule, not a missing file
+    const gone = await get(alice, '/api/chat/attachments/' + '0'.repeat(32));
+    for (const [who, token] of [['alice, organizer', alice], ['bob, its uploader', bob], ['eve', eve]]) {
+      const res = await get(token, `/api/chat/attachments/${id}`);
+      assert.deepEqual({ status: res.status, body: res.body }, { status: gone.status, body: gone.body }, who);
+    }
   });
 
   test('"unshare" is not offered here: the album\'s own delete removes the album\'s name only; the chat keeps its file, and the mark goes with the album photo', async () => {
@@ -242,6 +266,12 @@ describe('S4a: a file sent to a conversation with the companion is not an empty 
       assert.deepEqual(rows.map((r) => r.text), ['LOOK-AT-THIS-PRIVATE']);
       assert.ok(!page.text.includes('a.jpg') && !page.text.includes('attachments'), 'no file is told to the relay');
       show(t, 'relay /pending, words with a photo and a photo alone', 'GET /api/internal/control-plane/chat/pending?after=0', { texts: rows.map((r) => r.text) });
+      // Boundary review F2: a reply in words to the photo alone is a turn, but the photo-alone row is not quoted into it (it is no turn and no context).
+      const reply = await send(bob, c.id, 'PRIVATE-REPLY-TO-PHOTO', { reply_to_seq: alone.body.seq });
+      assert.equal(reply.status, 201, JSON.stringify(reply.body));
+      const after = JSON.parse((await pending()).text).messages.find((r) => r.text === 'PRIVATE-REPLY-TO-PHOTO');
+      assert.ok(after, 'the reply is a turn');
+      assert.equal(after.reply_to, undefined, 'no quote of a row the relay is never served');
     } finally { stopTestServer(); }
   });
 });
