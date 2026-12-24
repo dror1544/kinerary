@@ -31,7 +31,7 @@ import { SettingsButton, SettingsPanel } from "./chat-settings";
 import { askLabel, botWho, enName, heBot, heName, heTo, type BotWho } from "./chat-bot-copy";
 import {
   AUDIENCE_ID, AudienceBar, PeopleSheet, PrivateMark, announceEveryone, announcePrivate, audienceOfRow, filesLockedNote, namesIn, peopleButtonLabel, privateInputHint, privateRefusedLabel,
-  privateGoneNote, removeFilesNote, replyToEveryone, useChatPrivateSwitch, type Audience,
+  privateGoneNote, removeFilesNote, replyNeedsEveryone, useChatPrivateSwitch, type Audience,
 } from "./chat-private";
 import { QuoteView, REPLY_TEXT_ID, ReplyBar, ReplyButton, SwipeRow, canReplyTo, notFoundLabel, refusedLabel, sendWithoutLabel, targetOf, useChatReplySwitch, type ReplyTarget } from "./chat-reply";
 
@@ -623,19 +623,21 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
   };
   // D-7: who a message is from, for a quote or a reply: the companion by its name, a member by theirs, a system line by nobody.
   const whoIs = (kind: ChatRow["author_kind"], author: string | null) => (kind === "companion" ? companionName : kind === "member" ? nameOf(author) : "");
-  // D-7 / AC-21: a reply to a private message is for that message's conversation, set without a visit to the sheet. A reply to a room message while a
-  // private audience is set goes to everyone (the room message's audience wins: a reply is never narrower than what it answers), said on the screen and
-  // to a screen reader, and cancelling the reply puts the member's own audience back. A private row the site did not resolve cannot be replied to.
+  // D-7 / AC-21: a reply to a private message is for that message's conversation, set without a visit to the sheet. A room message is not replied to
+  // from inside a private conversation (owner, 2026-12-24: "in order to reply they need to switch to the public chat"): the swipe or the button says
+  // so, on the screen and to a screen reader, and nothing changes until the member taps "Back to everyone". A private row the site did not resolve
+  // cannot be replied to.
   const startReply = (row: ChatRow) => {
     if (row.private && !audienceOfRow(row)) return;
+    if (!row.private && audience) {
+      setAudienceNote({ text: replyNeedsEveryone(lang), visible: true });
+      return;
+    }
     if (privateOn && !replyPrior.current) replyPrior.current = { audience };
     if (row.private) {
       const target = audienceOfRow(row)!;
       setAudience(target);
       announce(target);
-    } else if (audience) {
-      setAudience(null);
-      setAudienceNote({ text: replyToEveryone(lang), visible: true });
     }
     setReplying(targetOf(row, whoIs(row.author_kind, row.author)));
     field.current?.focus();

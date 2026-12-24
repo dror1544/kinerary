@@ -83,7 +83,8 @@ export const privateRefusedLabel = (lang: Lang) => copy(lang, "Not sent: this pr
 export const announcePrivate = (lang: Lang, names: string[]) => copy(lang, `Writing privately to ${list(names)}`, `כתיבה פרטית אל ${list(names)}`);
 export const announceEveryone = (lang: Lang) => copy(lang, "Writing to everyone", "כתיבה לכולם");
 export const privateGoneNote = (lang: Lang) => copy(lang, "Private conversations are no longer available. The next message goes to everyone.", "שיחות פרטיות כבר אינן זמינות. ההודעה הבאה תישלח לכולם.");
-export const replyToEveryone = (lang: Lang) => copy(lang, "This reply goes to everyone, like the message it answers", "התגובה תישלח לכולם, כמו ההודעה שאליה היא מגיבה");
+/** Owner, 2026-12-24: in a private conversation the room's messages are seen; replying to one needs a switch back to everyone first. */
+export const replyNeedsEveryone = (lang: Lang) => copy(lang, "To reply to a message for everyone, tap “Back to everyone” first", "כדי להגיב להודעה לכולם, יש ללחוץ קודם על ”חזרה לכולם”");
 const markWords = (lang: Lang, names: string[]) => (names.length
   ? copy(lang, `Only you, ${list(names)}`, `פרטית: ${list(names)}`)
   : copy(lang, "Private", "פרטית"));
