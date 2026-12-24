@@ -225,10 +225,12 @@ This is the part that decides whether the feature is private in fact.
      is drawn private with no names and cannot be replied to or become an audience. The peek card shows a private message with a lock, only from the rows
      as served.
    - **Reply (D-7, AC-21), the rule chosen:** a reply to a private message sets that message's conversation (taken from the served row), with no visit to
-     the sheet; a reply to a room message while a private audience is set **goes to everyone, the room message's audience wins** (the clearer rule: a reply
-     is never narrower or wider than what it answers, and the site would refuse the other), said on the screen and to a screen reader; **cancelling the
-     reply puts the member's own audience back**, so nothing changes without the member seeing it. Choosing another audience in the sheet, or "Back to
-     everyone", ends a reply in progress.
+     the sheet. **A room message is not replied to from inside a private conversation** (owner, 2026-12-24: "People on the private chat can see the
+     public chat messages (different color) but in order to reply they need to switch to the public chat"): the swipe or the reply button on a room
+     message, while a private audience is set, starts no reply and changes nothing; it says "To reply to a message for everyone, tap “Back to everyone”
+     first", on the screen and to a screen reader. After "Back to everyone" the same message is replied to as in the room. (This replaces the first
+     build's rule, in which such a reply switched to everyone by itself.) Choosing another audience in the sheet, or "Back to everyone", ends a reply
+     in progress.
    - **Files (owner's change, 2026-12-23, replaces the brief's notice):** files and photos in a private conversation stay private in the chat, seen only
      by its parties; a photo reaches the trip album **only when the sender chooses to share it, never automatically** ("only when the sender chooses to
      share it"). So S2 shows no notice that files are seen by everyone, and the sheet makes no claim about files. **Attaching is closed while the audience

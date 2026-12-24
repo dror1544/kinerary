@@ -7,7 +7,7 @@
  * drawn); the people sheet (a real dialog, real checkboxes, all ticked, keyboard and focus, the organizers sentence and nothing about files); what
  * confirming sends (the others only, `with_bot`), the audience line and the POST naming exactly the conversation the site gave; files closed while
  * private; the marked rows (lock, names, tint) and a pending private message marked too; the reply rules (a private message sets its conversation, a
- * room message wins and cancelling puts the audience back); a refused private send; Hebrew and right-to-left.
+ * a room message is replied to only after "Back to everyone"); a refused private send; Hebrew and right-to-left.
  */
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -489,7 +489,7 @@ describe("D-7 / AC-21: replying", () => {
     expect(posts(server)[0]!.body).toMatchObject({ text: "answer", conversation_id: 7, reply_to_seq: 2 });
   });
 
-  it("a reply to a room message while a private audience is set goes to everyone (the room message's audience wins), says so, and cancelling the reply puts the audience back", async () => {
+  it("in a private conversation a room message is not replied to: the member is told to go back to everyone first, and nothing changes", async () => {
     const server = chatServer({ rows: rowsWith(), conversations: [c] });
     renderTrip();
     await openDock();
@@ -498,40 +498,32 @@ describe("D-7 / AC-21: replying", () => {
     fireEvent.click(await within(sheet()).findByRole("button", { name: /Person 1/ }));
     await screen.findByRole("group", { name: "Writing privately to Person 1" });
     fireEvent.click(within(messageEl(1)).getByRole("button", { name: /^Reply to / }));
+    expect(await screen.findByText("To reply to a message for everyone, tap “Back to everyone” first")).toBeVisible();
+    expect(screen.getByRole("group", { name: "Writing privately to Person 1" })).toBeInTheDocument(); // the audience stays private
+    expect(screen.queryByRole("button", { name: "Cancel reply" })).toBeNull(); // no reply was started
+    fireEvent.change(box(), { target: { value: "still private" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(posts(server)).toHaveLength(1));
+    expect(posts(server)[0]!.body).toMatchObject({ text: "still private", conversation_id: 7 });
+    expect(posts(server)[0]!.body).not.toHaveProperty("reply_to_seq");
+  });
+
+  it("after 'Back to everyone' the same room message can be replied to, and the reply goes to the room", async () => {
+    const server = chatServer({ rows: rowsWith(), conversations: [c] });
+    renderTrip();
+    await openDock();
+    await screen.findByText("A room question");
+    await openSheet();
+    fireEvent.click(await within(sheet()).findByRole("button", { name: /Person 1/ }));
+    await screen.findByRole("group", { name: "Writing privately to Person 1" });
+    fireEvent.click(screen.getByRole("button", { name: "Back to everyone" }));
     await waitFor(() => expect(document.querySelector(".chat-audience")).toBeNull());
-    expect(screen.getByText("This reply goes to everyone, like the message it answers")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Cancel reply" }));
-    await screen.findByRole("group", { name: "Writing privately to Person 1" }); // the member's own audience is back
-    // and sending the reply instead goes to the room
     fireEvent.click(within(messageEl(1)).getByRole("button", { name: /^Reply to / }));
     fireEvent.change(box(), { target: { value: "room answer" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(posts(server)).toHaveLength(1));
     expect(posts(server)[0]!.body).toMatchObject({ text: "room answer", reply_to_seq: 1 });
     expect(posts(server)[0]!.body).not.toHaveProperty("conversation_id");
-  });
-
-  it("after a reply to a room message is sent, the member's own private audience is back (it never widens by itself); after a reply to a private message the conversation stays", async () => {
-    const server = chatServer({ rows: rowsWith(), conversations: [c] });
-    renderTrip();
-    await openDock();
-    await screen.findByText("A room question");
-    await openSheet();
-    fireEvent.click(await within(sheet()).findByRole("button", { name: /Person 1/ }));
-    await screen.findByRole("group", { name: "Writing privately to Person 1" });
-    fireEvent.click(within(messageEl(1)).getByRole("button", { name: /^Reply to / }));
-    await waitFor(() => expect(document.querySelector(".chat-audience")).toBeNull());
-    fireEvent.change(box(), { target: { value: "room answer" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    await waitFor(() => expect(posts(server)).toHaveLength(1));
-    expect(posts(server)[0]!.body).not.toHaveProperty("conversation_id");
-    await screen.findByRole("group", { name: "Writing privately to Person 1" });
-    fireEvent.click(within(messageEl(2)).getByRole("button", { name: /^Reply to Person 1/ }));
-    fireEvent.change(box(), { target: { value: "private answer" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    await waitFor(() => expect(posts(server)).toHaveLength(2));
-    expect(posts(server)[1]!.body).toMatchObject({ conversation_id: 7, reply_to_seq: 2 });
-    expect(screen.getByRole("group", { name: "Writing privately to Person 1" })).toBeInTheDocument();
   });
 
   it("with only web_chat_reply on, cancelling a reply says nothing about an audience (the room is as it was)", async () => {
