@@ -2024,7 +2024,16 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .chat-composer.is-private { border-block-start: 1.5px dashed #c9b3e6; }
 .video-layout .chat-composer.is-private .chat-input { border: 1.5px solid #5b2f91; }
 .video-layout .chat-composer.is-private .chat-send { background: #5b2f91; }
-.video-layout .chat-attach[aria-disabled="true"] { opacity: .45; cursor: default; }
+/* The sender's choice to put a private photo in the trip album (S4a): a link-sized button, a confirm line, and the mark once it is there. */
+.video-layout .chat-album-share { margin-block-start: 6px; }
+.video-layout .chat-album-open, .video-layout .chat-album-go, .video-layout .chat-album-cancel { display: inline-flex; align-items: center; gap: 6px; min-block-size: 44px; padding: 0 12px; border: 1px solid currentColor; border-radius: 12px; color: inherit; background: transparent; font: inherit; font-size: 13px; font-weight: 800; cursor: pointer; }
+.video-layout .chat-album-go { background: rgba(255, 255, 255, .22); }
+.video-layout .chat-album-open:focus-visible, .video-layout .chat-album-go:focus-visible, .video-layout .chat-album-cancel:focus-visible, .video-layout .chat-album-mark:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
+.video-layout .chat-album-open:disabled, .video-layout .chat-album-go:disabled, .video-layout .chat-album-cancel:disabled { opacity: .6; cursor: default; }
+.video-layout .chat-album-line { margin: 0 0 6px; font-size: 13px; line-height: 1.4; }
+.video-layout .chat-album-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.video-layout .chat-album-mark { display: inline-flex; align-items: center; gap: 4px; margin-block-start: 6px; font-size: 11px; font-weight: 800; }
+.video-layout .chat-album-error { display: block; margin-block-start: 6px; font-size: 12px; font-weight: 700; }
 /* The people sheet: over the thread, inside the chat's own panel. */
 .video-layout .chat-sheet-scrim { position: absolute; inset: 0; z-index: 6; display: flex; align-items: flex-end; background: rgba(16, 38, 58, .45); }
 .video-layout .chat-sheet { box-sizing: border-box; inline-size: 100%; max-block-size: 100%; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding: 16px 16px calc(16px + env(safe-area-inset-bottom, 0px)); border-start-start-radius: 22px; border-start-end-radius: 22px; color: var(--kit-ink); background: #fff; overscroll-behavior: contain; }

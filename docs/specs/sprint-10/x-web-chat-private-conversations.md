@@ -58,10 +58,9 @@ What is true when this is done, from a member's side:
   state. This is decided by the site for each request, never by the browser.
 - The companion answers inside the conversation it was asked in, and its answer has the same parties. It never
   quotes or uses a private conversation in the room or in another conversation (see "The companion").
-- **Files are not private** (D-6): a photo or a document (a PDF) sent with a private message is shown to the
-  whole group. A photo is added to the trip's shared photos; the file itself is served to every member. The words
-  sent with it stay private. The composer says so before a file is attached while a private audience is set:
-  "Files you send here are seen by everyone on the trip."
+- **Files stay private** (D-6, amended 2026-12-23): a photo or a document (a PDF) sent in a private conversation is
+  read by its parties only. The sender can choose to share a photo to the trip album; what is shared is the photo,
+  never the words.
 - A member sees their private conversations listed in the people sheet, most recent first; choosing one sets
   the composer to it. The floating button's badge counts the room's messages and the private ones the member is a
   party to. The peek card shows a private message only to its parties.
@@ -97,7 +96,9 @@ The draft offered six questions; these are his answers, in his words, and one ad
 - **D-4 The companion's memory:** "it remember the public on the private but not the private on the public".
 - **D-5 The companion's actions:** "can change and the change is visible to everyone, unless organizer forbidden
   other members changes".
-- **D-6 Files:** "photos and PDF are shown for the whole group".
+- **D-6 Files:** "photos and PDF are shown for the whole group". **Amended 2026-12-23:** "on the chat they stay
+  private but they might be uploaded to the trip album which is available to all the trip members"; a photo reaches
+  the album "only when the sender chooses to share it".
 - **D-7 Reply to a message:** "allow a swipe reply to a message (like whatsapp/telegram) to make conversation
   more comprehensible".
 - **D-8 The organizer can forbid private chats:** "organizer should have the ability on the trip dashboard to
@@ -105,7 +106,7 @@ The draft offered six questions; these are his answers, in his words, and one ad
 
 The three readings that were open (D-5 "unless organizer forbidden other members changes", where a PDF is shown,
 how much an organizer sees) were shown in the mockup as below and approved with it: a private conversation gives a
-member nothing they lack in the room; a file is open to every member and its words stay private; an organizer
+member nothing they lack in the room; a file stays with the parties (amended 2026-12-23: only the sender's own choice puts a photo in the album); an organizer
 sees the parties, the start and the last use.
 
 "Who saw a message" in the request is read, as in the mockup's third screen, as **who can read it**, from the
@@ -320,7 +321,35 @@ This is the part that decides whether the feature is private in fact.
      private answer is refused at the gateway and posted nowhere (tested against a fake site that behaves as that gateway does).
    - Tests: `tests/trip-chat-private-relay.test.js` (site), `control-plane/api/test/web-chat-private-relay.test.ts` (relay), and the amended
      `tests/trip-chat-private.test.js`. The live AC-10 check with a real companion on a test trip is the manager's, after merge.
-4. **S4 Files and memory**: files shown to the whole group with the notice (D-6); the memory rule (D-4).
+4. **S4 Files and memory**: S4a files and the sender's choice to share a photo (built); S4b the companion receiving a
+   private file and the memory rule (D-4).
+   **S4a built (2026-12-24), what was decided** (the owner's amendment of 2026-12-23: "on the chat they stay private but they might be uploaded to
+   the trip album which is available to all the trip members"; asked whether a private photo goes to the album on its own: "only when the sender
+   chooses to share it"):
+   - Site (`server/trip-chat.js`): `GET /attachments/:id` serves a private message's file by `readRule`, the rule its words use, so only its parties (still on
+     the trip) read it; a non-party, an organizer who is not a party, the switch off and a removed person get the answer for a file that does not exist
+     (404 `not_found`; no session is 401 from the route's guard). The uploader's own unclaimed upload stays the uploader's. S1's separate "files are every
+     member's" rule and its neutral filename are gone. A private message's files are NOT told to the album on send; a room message's still are.
+   - The sender's choice: `POST /attachments/:id/share-to-album`, member routes only (the agent key is refused). It is for the AUTHOR of a private message
+     and a photo (an image) it holds. It adds the photo to the trip album the way a room photo is added (the same hard link, through the same album gate,
+     under the sender's name) with an EMPTY caption: the words stay private. 200 `{id, in_album: true}`, also when it already was (idempotent). 404 for a
+     file the caller may not read, one that does not exist, an unclaimed one, the switch off, or a sender who left the trip (one answer). 403 `not_author`
+     (a party who is not the sender). 409 `not_private` (a room photo), `not_a_photo`, and `not_added_to_album` (the album did not take it: automatic
+     saving or `chat_photos_to_album` is off, the same image is already there, or the file is too large; nothing is marked). The change moves the
+     message's `change_seq` so an open browser refetches it. Sharing widens the album, not the chat: the file route still answers a non-party as above.
+   - The mark: a private row's attachment descriptor carries `in_album: true` once the album holds the photo, read from the album's own row
+     (`photos.source_ref = web:<attachment id>`); there is no chat schema change. A room photo's descriptor keeps its shape. "Unshare" is not offered: the
+     album's own delete removes the album's name, the chat keeps its file, and the row stops saying it is in the album (it can be shared again).
+   - A private row with no words (files alone) is not a turn for the companion: stored `addressed = 0`, `relay_state = 'local'`, and never served by
+     `/pending`. A private row with words and a photo is a turn; the companion gets the words, no file.
+   - Browser: attaching works in a private conversation (files go up and ride the message that names the conversation, no location). Under the sender's own
+     private photo: "Share to the trip album" (a button, with a confirm line that everyone on the trip will see the photo, not the words; Escape and Cancel
+     go back; focus follows), then "In the trip album". The other party sees the mark and no button. A conversation that has the companion says, while a
+     file is in the box, that the companion cannot open files in a private conversation yet. English and Hebrew (singular, gender-neutral).
+   - Open for the owner: an explicit share goes through the same album gate as a room photo, so on a trip with automatic album saving off it is refused
+     (`not_added_to_album`) and the button still shows.
+   - Not built (S4b): the companion receiving a private file (`/pending`, `/ack`, `/media`, the relay's poller, the media store) and D-4's memory rule.
+   - Tests: `tests/trip-chat-private-files.test.js`, `tests/trip-chat-private.test.js`, `trip-web/src/chat-private-files.test.tsx`.
 5. **S5 Organizer view, the organizer's setting and teardown**: the organizer bar at the foot of the chat lists
    that a conversation exists (D-2: the existing foldable bar, `ChatOrganizerStrip`, with a "Private
    conversations" group in the mockup's card design); the trip's "private conversations" setting on the dashboard
@@ -337,8 +366,8 @@ This is the part that decides whether the feature is private in fact.
   another member's request, signed in, gets no row, no count, no quote and no preview of it. Shown as live requests
   and responses for a party, a non-party member, an organizer who is not a party and no session.
 - AC-4 An unknown or missing visibility value on a row resolves to the most restrictive reading: the author only.
-- AC-5 A file sent with a private message is served to every member (D-6) and its words to the parties only; the
-  notice was shown before it was attached. The uploader's own unclaimed upload stays the uploader's.
+- AC-5 (amended 2026-12-23) A file sent with a private message is served to its parties only; anyone else gets the answer
+  for a file that does not exist. The uploader's own unclaimed upload stays the uploader's.
 - AC-6 The live event stream tells a non-party nothing about a private message beyond what it tells them about
   any revision of the room; the peek card and the unread badge do not count it for them.
 - AC-7 A companion-only conversation: every message is delivered to the relay and answered in that conversation;
@@ -350,7 +379,8 @@ This is the part that decides whether the feature is private in fact.
   on a test trip.
 - AC-11 The site refuses a companion reply whose conversation differs from its turn's, and one with no
   conversation for a private turn; nothing is written to the room.
-- AC-12 A photo sent in a private conversation appears in the trip's shared photos for every member.
+- AC-12 (amended 2026-12-23) A photo sent in a private conversation appears in the trip's shared photos only when its sender
+  shares it, with no caption.
 - AC-13 A person removed from the trip can no longer read a conversation they were in; the others still can, with
   that person's messages in place.
 - AC-14 Hebrew and English, right-to-left correct; the people sheet works by keyboard and is announced by a
@@ -403,8 +433,8 @@ As built in S1 (the browser's and the relay's parts are S2 and S3 and are still 
   - The room's routes keep their shape. A private row is served on `/messages` and `/changes` to its parties only, in time order with the
     room's, marked `private: true` with `conversation_id`, `parties` (`{ username, name, name_en }`) and `with_bot`, and without `audience`;
     a room row carries none of these keys.
-- **Files**: `GET /attachments/:id` serves the file of a private message to every member on the trip (D-6); its descriptor and its words are
-  in the parties' rows only. The uploader's unclaimed upload stays the uploader's.
+- **Files**: `GET /attachments/:id` serves a private message's file to its parties only (the read rule its words use);
+  `POST /attachments/:id/share-to-album` is the sender's choice (see the S4a block). The uploader's unclaimed upload stays the uploader's.
 - **Relay routes** (exchange key only), as built in S3: `/pending` serves a private row only for a conversation with the companion, under `sender`
   (never `author`), with `conversation_id`, `parties` (display names) and `with_bot: true`, no files and no location; `/ack`, `/state` and the expiry
   sweep cover it; `/media` still serves no private file (S4). The companion's `POST /messages` and `PATCH /messages/:seq` take `conversation_id`, bound by
@@ -444,7 +474,7 @@ As built in S1 (the browser's and the relay's parts are S2 and S3 and are still 
 
 - Site: route tests for AC-1 to AC-6, AC-13, AC-15, AC-17, AC-19 and AC-21 written first, including the fail-safe row.
 - Relay: unit tests for the session key and the reply binding; a refused reply writes nothing.
-- Web: the people sheet, the composer's audience, the marked messages, reply and its quote, the notice, the
+- Web: the people sheet, the composer's audience, the marked messages, reply and its quote, the share action, the
   counts; RTL and keyboard.
 - Live, on a test trip with a real companion: AC-7 to AC-12 and AC-18, with three members signed in side by side.
 

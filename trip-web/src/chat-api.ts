@@ -16,6 +16,8 @@ export type ChatAttachment = {
   id: string; filename: string; mime: string; size: number; read: boolean;
   /** The picture's stored size in pixels, when the site sends it (it reserves the space before the image loads). Absent for older rows. */
   width?: number; height?: number;
+  /** A photo of a private message that its sender shared to the trip album (S4a): only the site says so, on the row's own descriptor. */
+  inAlbum?: true;
 };
 /** What the server answers to an upload. */
 export type UploadedFile = { id: string; filename: string; mime: string; size: number };
@@ -115,6 +117,7 @@ export function readAttachments(raw: unknown): ChatAttachment[] {
       size: wholeNumber(a.size) ? a.size as number : 0,
       read: a.read === true,
       ...(dimension(a.width) && dimension(a.height) ? { width: a.width as number, height: a.height as number } : {}),
+      ...(a.in_album === true ? { inAlbum: true as const } : {}),
     }];
   });
 }
@@ -411,6 +414,17 @@ export function uploadChatAttachment(file: File, onProgress: (fraction: number) 
 export async function deleteChatAttachment(id: string): Promise<void> {
   if (!ATTACHMENT_ID.test(id)) return;
   await api<unknown>(`/api/chat/attachments/${id}`, { method: "DELETE" });
+}
+
+/**
+ * The sender of a private message shares one of its photos to the trip album (S4a; owner, 2026-12-23: "only when the sender chooses to share it").
+ * What reaches the album is the photo, never the words. Idempotent: sharing it again answers the same. Refused words, as the site says them:
+ * `not_added_to_album` (the album did not take it), `not_author`, `not_private`, `not_a_photo`, and 404 (it is not theirs to share).
+ */
+export async function shareChatPhotoToAlbum(id: string): Promise<void> {
+  if (!ATTACHMENT_ID.test(id)) throw new ApiError("not_found", 404, {});
+  const body = await api<{ in_album?: unknown }>(`/api/chat/attachments/${id}/share-to-album`, { method: "POST" });
+  if (!body || body.in_album !== true) throw new Error("Unreadable answer");
 }
 
 /** A file's bytes, through the member route (the Authorization header cannot ride an <img src>, so the page fetches and shows a blob). */
