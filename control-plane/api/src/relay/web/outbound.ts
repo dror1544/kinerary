@@ -69,7 +69,11 @@ export interface WebRoomPort {
   typing(chatId: string, tripId: string): Promise<WebDelivery>;
   chatInfo(chatId: string, tripId: string): { name: string; type: "group" };
   /** The companion answered (or chose silence) in this room: the turn in flight is done. */
-  replied(chatId: string, kind: "sent" | "silent"): void;
+  /**
+   * `ctx`: the send this answers, as the connector saw it. It releases the turn that send was BOUND to and no other (a message from the room's
+   * session, or from another conversation's, does not end the turn in flight). Absent: the turn in flight, as before.
+   */
+  replied(chatId: string, kind: "sent" | "silent", ctx?: { replyTo?: string; threadHint?: string }): void;
   /**
    * The room's status line: "the companion is checking" for `seconds`, or cleared (`key` null). Never a message row. Optional: a transport
    * without it simply shows no status line (interim.ts).
@@ -129,8 +133,14 @@ export class WebOutbound implements WebRoomPort {
     return this.deps.switchOn(tripId).catch(() => false);
   }
 
-  replied(chatId: string, kind: "sent" | "silent"): void {
-    this.deps.rooms.replied(chatId, kind);
+  replied(chatId: string, kind: "sent" | "silent", ctx?: { replyTo?: string; threadHint?: string }): void {
+    if (!ctx) { this.deps.rooms.replied(chatId, kind); return; }
+    const bound = this.bind(chatId, ctx.replyTo, ctx.threadHint);
+    // A send that could not be placed releases nothing. A private session's send releases ITS turn only. The room's send releases the turn in
+    // flight when that is a room turn (whatever id it named: a gateway's own id is cosmetic), and never a private one.
+    if (!bound.ok) return;
+    if (bound.conversation !== null) { if (bound.replySeq !== undefined) this.deps.rooms.replied(chatId, kind, bound.replySeq); return; }
+    if (this.deps.rooms.get(chatId)?.inFlight?.conversation === null) this.deps.rooms.replied(chatId, kind);
   }
 
   chatInfo(): { name: string; type: "group" } {
@@ -184,21 +194,40 @@ export class WebOutbound implements WebRoomPort {
     const room = this.deps.rooms.get(chatId);
     const named = replyTo !== undefined && SEQ.test(replyTo) ? Number(replyTo) : undefined;
     const hinted = conversationOfThread(threadHint);
+    const flying = room?.inFlight;
     if (threadHint === ROOM_THREAD) {
-      // The room's own session: its answer is the room's, to the room's turn. It is not bound into a conversation because one is in flight.
+      // The room's own session: its answer is the room's, to the room's turn. It is not bound into a conversation because one is in flight, and it
+      // never names (or, in `replied`, releases) a private turn.
       const target = named !== undefined ? { seq: named, conversation: room?.conversationOf(named) } : room?.roomAnswerTarget();
       if (typeof target?.conversation === "number") return { ok: false, reason: "room_thread_private_turn", error: WEB_PRIVATE_REFUSED };
       return { ok: true, replySeq: target?.seq, conversation: null };
     }
-    const target = named !== undefined ? { seq: named, conversation: room?.conversationOf(named) } : room?.answerTarget();
-    const known = target?.conversation;
     if (hinted !== null) {
-      if (!target) return { ok: false, reason: "private_session_start", error: WEB_PRIVATE_SESSION_SEND_REFUSED };
-      if (known !== undefined && known !== hinted) return { ok: false, reason: "thread_turn_mismatch", error: WEB_PRIVATE_REFUSED };
-      return { ok: true, replySeq: target.seq, conversation: hinted };
+      // A private session's message belongs to a turn OF ITS CONVERSATION: the one it names, the one in flight, or the one still open (the first
+      // send freed the slot; a progress line is followed by the answer). Never another conversation's, never none.
+      let seq: number | undefined;
+      if (named !== undefined) {
+        const known = room?.conversationOf(named);
+        if (known !== undefined && known !== hinted) return { ok: false, reason: "thread_turn_mismatch", error: WEB_PRIVATE_REFUSED };
+        seq = named;
+      } else if (flying?.conversation === hinted) {
+        seq = flying.seq;
+      } else {
+        seq = room?.openTurn(hinted);
+      }
+      if (seq === undefined) return { ok: false, reason: flying ? "thread_turn_mismatch" : "private_session_start", error: flying ? WEB_PRIVATE_REFUSED : WEB_PRIVATE_SESSION_SEND_REFUSED };
+      return { ok: true, replySeq: seq, conversation: hinted };
     }
-    if (typeof known === "number") return { ok: true, replySeq: target!.seq, conversation: known };
-    if (!target && room && room.lastForwardedConversation !== null) return { ok: false, reason: "unplaced_after_private_turn", error: WEB_PRIVATE_REFUSED };
+    // NO thread: not what Hermes sends for the room's session or a conversation's, so it is placed by the turn it NAMES alone. Without one it is
+    // refused while a private turn is in flight or was the last one forwarded: it could be that conversation's, and it is not shown to be the room's.
+    if (named !== undefined) {
+      const known = room?.conversationOf(named);
+      return { ok: true, replySeq: named, conversation: typeof known === "number" ? known : null };
+    }
+    if (room && (typeof flying?.conversation === "number" || (!flying && room.lastForwardedConversation !== null))) {
+      return { ok: false, reason: "unplaced_while_private_turn", error: WEB_PRIVATE_REFUSED };
+    }
+    const target = room?.answerTarget();
     return { ok: true, replySeq: target?.seq, conversation: null };
   }
 
@@ -315,6 +344,7 @@ export class WebOutbound implements WebRoomPort {
         if (index === 0) first = String(seq);
       }
     }
+    if (conversation !== null && replySeq !== undefined) this.deps.rooms.get(chatId)?.touchOpen(conversation, replySeq);
     await this.pictures(chatId, tripId, mapIds, replySeq);
     return { ok: true, ...(first ? { messageId: first } : {}) };
   }

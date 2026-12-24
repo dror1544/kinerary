@@ -199,6 +199,28 @@ export class WebRoom {
   /** The seq the companion's next message answers when it names none: the turn in flight, else the last one forwarded. */
   get replyTarget(): number | undefined { return this.inflight?.seq ?? this.lastSeq; }
 
+  /**
+   * A private conversation's turn stays OPEN for the hold after it was forwarded, and again after each message bound to it: the first send frees
+   * the room's slot (the next turn may go), but the same session goes on talking (a progress line, then the answer, a second part). A later send
+   * that claims the conversation is placed on its turn while this window is open, and refused after: a send from a private session that is no
+   * turn's follow-up is a message the session started.
+   */
+  private readonly openTurns = new Map<number, { seq: number; until: number }>();
+  private openFor(conversation: number | null, seq: number): void {
+    if (conversation === null) return;
+    this.openTurns.set(conversation, { seq, until: this.now() + this.holdMs });
+    while (this.openTurns.size > 200) this.openTurns.delete(this.openTurns.keys().next().value as number);
+  }
+  /** The seq of the conversation's turn that is still open, or undefined. */
+  openTurn(conversation: number): number | undefined {
+    const open = this.openTurns.get(conversation);
+    return open && open.until > this.now() ? open.seq : undefined;
+  }
+  /** A message was bound to the conversation's turn: it stays open for another hold. */
+  touchOpen(conversation: number, seq: number): void { this.openFor(conversation, seq); }
+  /** The turn in flight, whatever it is. */
+  get inFlight(): { seq: number; conversation: number | null } | undefined { return this.inflight ? { seq: this.inflight.seq, conversation: this.inflight.conversation } : undefined; }
+
   /** The conversation a queued turn belongs to: a number, null for the room's, undefined for a seq this room never queued. */
   conversationOf(seq: number): number | null | undefined { return this.turnConversations.get(seq); }
 
@@ -240,8 +262,10 @@ export class WebRoom {
    * another row, or a message that overtook the ack would leave it `delivered` for ever ("the companion is writing"). So `sent`
    * moves it to `answered` and `silent` to `unanswered`; both are allowed from `delivered`, and a repeat is a no-op.
    */
-  replied(kind: "sent" | "silent" = "sent"): void {
+  replied(kind: "sent" | "silent" = "sent", boundTo?: number): void {
     if (this.stopped || !this.inflight) return;
+    // A send bound to a turn releases THAT turn only: another session's message (the room's, another conversation's) does not end the turn in flight.
+    if (boundTo !== undefined && this.inflight.seq !== boundTo) return;
     const entry = this.inflight;
     const seq = entry.seq;
     clearTimeout(entry.timer);
@@ -364,6 +388,7 @@ export class WebRoom {
       const seq = head.row.seq;
       this.lastSeq = seq;
       this.lastConversation = head.row.conversation?.id ?? null;
+      this.openFor(this.lastConversation, seq);
       this.inflight = { seq, timer: this.startHoldTimer(seq), conversation: this.lastConversation };
       const acking = this.deps.ack(seq, head.built.readAttachments).then((result) => {
         if (result === "late") this.deps.log(structuredLog("info", "relay.web_chat_ack_late", {}));
@@ -406,6 +431,7 @@ export class WebRoom {
     }
     this.lastSeq = row.seq;
     this.lastConversation = row.conversation?.id ?? null;
+    this.openFor(this.lastConversation, row.seq);
     const entry: Inflight = { seq: row.seq, timer: this.startHoldTimer(row.seq), local: true, promoted: false, conversation: this.lastConversation };
     this.inflight = entry;
     if (!this.deps.promote) return;
@@ -464,5 +490,5 @@ export class WebRooms {
   }
 
   /** The companion sent, or stayed silent, in this chat. */
-  replied(chatId: string, kind: "sent" | "silent" = "sent"): void { this.rooms.get(chatId)?.replied(kind); }
+  replied(chatId: string, kind: "sent" | "silent" = "sent", seq?: number): void { this.rooms.get(chatId)?.replied(kind, seq); }
 }

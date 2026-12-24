@@ -285,16 +285,27 @@ This is the part that decides whether the feature is private in fact.
      turn the relay never queued is unknown, not "the room". Every part of a long answer and every edit carries the conversation; a private answer never
      strips its turn and retries (the room's cosmetic `reply_to_not_found` retry stays for room answers). A refused answer is the error word
      `PRIVATE_CONVERSATION_REFUSED`, so the model can tell the member.
+     **Follow-up after the boundary review of PR #936 (binding after the first send):** the thread Hermes sets is the session's claim and decides
+     which session a send is from. A conversation's turn stays OPEN for the turn hold (120 s) after it was forwarded and again after each message bound
+     to it, so a second message (a progress line, then the answer) still lands in its conversation after the first send freed the room's slot, even while
+     another turn is in flight; after the window a `conv-N` send that matches no turn of that conversation is refused. A send releases ONLY the turn it
+     was bound to: a message from the room's session (`room`) while a private turn is in flight goes to the room and does not end that turn, and a
+     send with NO thread while a private turn is in flight (or after one, with nothing in flight) is REFUSED, never placed in the conversation and never
+     in the room, because it cannot be shown to be either's. A send claiming another conversation than the turn in flight is refused and releases nothing.
    - **Fail safe, at the relay:** a private row is delivered to nobody, and logged by reason and never by text, when the switch is off or unreadable (or
      the relay is wired with no reader for it, said once), when the row is not exactly the served shape (no companion, a bad id, no names, a writer who is
      not among them), or when the switch goes off before the turn is built. A row the relay cannot place is let go as `expired`.
    - **Tools that speak, what was done:** Hermes puts the session's thread in an outbound send's `metadata.thread_id`. The relay now reads it
      (`SendAction.threadId`) as a hint that can only restrict. A send that says it comes from conversation N must answer a turn of conversation N; one
      that answers no turn (a scheduled message, a reminder, a message to the group started later) is REFUSED with `PRIVATE_SESSION_SEND_REFUSED`, a tool
-     error the companion can relay, and nothing is written. **Not covered, and not coverable from the relay:** a send to the trip's Telegram group or
-     WhatsApp chat made from a private session carries another chat id and no marker of its session, and a scheduled job whose delivery carries no
-     thread. Keeping those out needs the companion's own rule (a SOUL line) or a Hermes-side tool restriction for `conv-*` sessions. It is left to the
-     owner, and not observed live yet.
+     error the companion can relay, and nothing is written. **Not covered, and not coverable from the relay:** Hermes's `send_message` tool takes
+     its thread from the TARGET the model writes, not from the session it runs in. A `conv-*` session can therefore address `<chat>:room`, or a target
+     with no thread, and the send arrives as the room's (or as a send with no thread) with no marker of the session it came from; it can equally address
+     the trip's Telegram group or WhatsApp chat, which carry another chat id. A scheduled job (`cronjob`) whose delivery carries no thread is the same. The
+     relay cannot tell any of these from the room's own session. **The closing rule is the companion's SOUL (a line forbidding `send_message` and
+     scheduling from a private conversation) and, if possible, a Hermes-side restriction of those tools for `conv-*` sessions. That is a separate
+     follow-up PR (profile-templates/ is not touched here) and a RELEASE CONDITION: the `web_chat_private` switch is not turned on for any trip until it
+     has landed.** Not observed live yet.
    - **Working state:** the three dots are drawn by the browser from the row's own `delivered` state, which only a party is served (the read rule), so
      they reach the parties alone and nothing in the browser changes. The room's status line ("the companion is checking") is room-wide and every
      member reads it, and `typing` has no reader: a private turn sets neither, so a non-party sees nothing and a party sees the dots only. A

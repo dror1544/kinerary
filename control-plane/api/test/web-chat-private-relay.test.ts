@@ -276,15 +276,16 @@ describe("private conversations: the relay's loop and transport (S3)", { skip: S
   // ── Tools that speak ─────────────────────────────────────────────────────────────────────────────────────
 
   test("tools that speak: a send from a private session that answers no turn (a scheduled message, a reminder, a group message) is refused, and reaches nothing", async () => {
-    const s = await stack();
+    const s = await stack({ holdMs: 300 });
     const gw = await s.gateway();
     const turn = s.site.postPrivate("maya", "PRIVATE-SCHEDULE-IT", { id: 8, parties: ["Maya"] }, { displayName: "Maya" });
     await until(() => gw.inbound.length === 1, "delivered");
     await gw.ask(send(s.chatId, "done", { replyTo: String(turn.seq), thread: "conv-8" }));
     await until(() => s.site.count("POST", "state") >= 1, "the relay settled the turn: no write of its own is still to come");
     const writes = () => s.site.requests.filter((r) => r.method !== "GET").length;
+    // later, once the conversation's hold (300 ms here, 120 s in production) has run out: no turn in flight, the session says it is conversation 8
+    await wait(400);
     const before = writes();
-    // later: no turn in flight, the session says it is conversation 8
     const scheduled = await gw.ask(send(s.chatId, "9am: remember the museum", { thread: "conv-8" }));
     assert.deepEqual([scheduled.success, scheduled.error], [false, WEB_PRIVATE_SESSION_SEND_REFUSED]);
     assert.equal(writes(), before, "no write to the site: the room and the conversation got nothing");
@@ -303,6 +304,7 @@ describe("private conversations: the relay's loop and transport (S3)", { skip: S
     const turn = s.site.postPrivate("maya", "PRIVATE-SLOW-TURN", { id: 5, parties: ["Maya"] }, { displayName: "Maya" });
     await until(() => gw.inbound.length === 1, "delivered");
     await until(() => s.site.row(turn.seq)!.relay_state === "unanswered", "the relay gave the turn up (the hold ran out)");
+    await wait(30);
     const before = s.site.count("POST", "messages");
     const late = await gw.ask(send(s.chatId, "SECRET-LATE-ANSWER", { thread: "conv-5" }));
     assert.deepEqual([late.success, late.error], [false, WEB_PRIVATE_SESSION_SEND_REFUSED], "a late answer is indistinguishable from a message the session started: refused");
@@ -334,6 +336,74 @@ describe("private conversations: the relay's loop and transport (S3)", { skip: S
     assert.ok(text.includes("[addressed to you directly"), text);
     assert.ok(text.includes("a private conversation on the trip website, not the group's chat room"), text);
     assert.ok(!text.includes("shared by the whole group"), text);
+  });
+
+  // ── Turn binding after the first send (review of PR #936) ───────────────────────────────────────────────
+
+  test("a private turn's SECOND message lands in its conversation: the first send frees the slot, the conversation stays open for the hold", async () => {
+    const s = await stack();
+    const gw = await s.gateway();
+    const turn = s.site.postPrivate("maya", "PRIVATE-TWO-PART", { id: 7, parties: ["Maya"] }, { displayName: "Maya" });
+    await until(() => gw.inbound.length === 1, "delivered");
+    assert.equal((await gw.ask(send(s.chatId, "one moment, checking", { thread: "conv-7" }))).success, true);
+    await until(() => s.rooms.get(s.chatId)!.inFlightSeq === undefined, "the first send freed the slot");
+    assert.equal((await gw.ask(send(s.chatId, "here is the answer", { thread: "conv-7" }))).success, true);
+    const bodies = s.site.ofRoute("messages").map((r) => r.body as Record<string, unknown>);
+    assert.deepEqual(bodies.map((b) => [b.text, b.conversation_id, b.reply_to_seq]), [["one moment, checking", 7, turn.seq], ["here is the answer", 7, turn.seq]]);
+    assert.ok(s.logs.every((l) => !l.includes("private_send_refused")), "no refusal, so no misleading error to the model");
+  });
+
+  test("a conversation's later message lands in it even while ANOTHER turn is in flight, and does not release that turn", async () => {
+    const s = await stack();
+    const gw = await s.gateway();
+    s.site.postPrivate("maya", "PRIVATE-ASK", { id: 7, parties: ["Maya"] }, { displayName: "Maya" });
+    await until(() => gw.inbound.length === 1, "private turn");
+    await gw.ask(send(s.chatId, "first part", { thread: "conv-7" }));
+    const room = s.site.post("dana", "ROOM-NEXT", { displayName: "Dana" });
+    await until(() => gw.inbound.length === 2, "the room's turn goes next");
+    assert.equal((await gw.ask(send(s.chatId, "second part", { thread: "conv-7" }))).success, true);
+    assert.equal(s.site.companionRows().at(-1)!.conversation_id, 7);
+    assert.equal(s.rooms.get(s.chatId)!.inFlightSeq, room.seq, "the room's turn is still in flight: a private send releases only its own turn");
+  });
+
+  test("a send from the ROOM's session while a private turn is in flight goes to the room and does NOT release the private turn; the conversation's answer then lands", async () => {
+    const s = await stack();
+    const gw = await s.gateway();
+    const turn = s.site.postPrivate("maya", "PRIVATE-IN-FLIGHT-2", { id: 7, parties: ["Maya"] }, { displayName: "Maya" });
+    await until(() => gw.inbound.length === 1, "in flight");
+    assert.equal((await gw.ask(send(s.chatId, "late room message", { thread: "room" }))).success, true);
+    await wait(60);
+    assert.equal(s.rooms.get(s.chatId)!.inFlightSeq, turn.seq, "still the private turn's slot");
+    assert.notEqual(s.site.row(turn.seq)!.relay_state, "answered", "and the turn is not marked answered by the room's message");
+    const answer = await gw.ask(send(s.chatId, "the private answer", { thread: "conv-7" }));
+    assert.equal(answer.success, true);
+    assert.deepEqual(s.site.companionRows().map((r) => [r.text, r.conversation_id ?? null]), [["late room message", null], ["the private answer", 7]]);
+  });
+
+  test("a send with NO thread while a private turn is in flight is refused, and does not release the turn (a room send it is not; a private answer it cannot be shown to be)", async () => {
+    const s = await stack();
+    const gw = await s.gateway();
+    const turn = s.site.postPrivate("maya", "PRIVATE-IN-FLIGHT-3", { id: 7, parties: ["Maya"] }, { displayName: "Maya" });
+    await until(() => gw.inbound.length === 1, "in flight");
+    const bare = await gw.ask(send(s.chatId, "SECRET-NO-HINT"));
+    assert.deepEqual([bare.success, bare.error], [false, WEB_PRIVATE_REFUSED]);
+    await wait(60);
+    assert.equal(s.rooms.get(s.chatId)!.inFlightSeq, turn.seq);
+    assert.equal(s.site.count("POST", "messages"), 0);
+    assert.equal((await gw.ask(send(s.chatId, "real answer", { thread: "conv-7" }))).success, true);
+    assert.equal(s.site.companionRows()[0]!.conversation_id, 7);
+  });
+
+  test("a send claiming ANOTHER conversation while a private turn is in flight is refused and releases nothing", async () => {
+    const s = await stack();
+    const gw = await s.gateway();
+    const turn = s.site.postPrivate("maya", "PRIVATE-IN-FLIGHT-4", { id: 7, parties: ["Maya"] }, { displayName: "Maya" });
+    await until(() => gw.inbound.length === 1, "in flight");
+    const other = await gw.ask(send(s.chatId, "cross", { thread: "conv-8" }));
+    assert.equal(other.success, false);
+    await wait(60);
+    assert.equal(s.rooms.get(s.chatId)!.inFlightSeq, turn.seq);
+    assert.equal(s.site.count("POST", "messages"), 0);
   });
 
   test("a message the ROOM's session starts after a private turn is the room's: it names no private row and is posted with no conversation", async () => {
