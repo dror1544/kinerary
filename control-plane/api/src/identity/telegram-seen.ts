@@ -19,6 +19,8 @@ import { identityShadow } from "./shadow.js";
 import { SIGHTING_THROTTLE_MS } from "./write.js";
 
 const SENDER_ID = /^[0-9]{1,20}$/;
+/** Telegram's own service account: what a channel post auto-forwarded into a discussion group, and other service messages, are "from". Not a person. */
+const TELEGRAM_SERVICE_ID = "777000";
 const MAX_REMEMBERED = 5000;
 const remembered = new WeakMap<object, Map<string, number>>();
 
@@ -37,7 +39,7 @@ export function sightingSender(message: TelegramSightingInput["message"]): strin
   const from = message?.from;
   if (!from || from.is_bot === true || message.sender_chat !== undefined && message.sender_chat !== null) return null;
   const id = typeof from.id === "number" ? String(from.id) : typeof from.id === "string" ? from.id : null;
-  return id !== null && SENDER_ID.test(id) ? id : null;
+  return id !== null && SENDER_ID.test(id) && id.replace(/^0+/, "") !== TELEGRAM_SERVICE_ID ? id : null;
 }
 
 /** Queues the sighting of this message's sender, if there is a person to record. Never throws, never waits. */

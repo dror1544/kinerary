@@ -197,8 +197,8 @@ describe("the command (database)", { skip: SKIP }, () => {
 
     const dry = io();
     assert.equal(await runBackfillCli(["--trip", slug], { db: pool, siteReader: null, io: dry.io }), 0);
-    assert.match(dry.out.join(""), /DRY RUN, nothing written/); assert.match(dry.out.join(""), /telegramLinks\s+read 1\s+created 1/);
-    assert.match(dry.out.join(""), /single_identity is off/);
+    assert.match(dry.err.join(""), /single_identity is off.*never touches the new table/s, "a dry run of an off trip reads nothing and says so");
+    assert.equal(dry.out.join(""), "");
     assert.equal(await count(), 0);
 
     const refused = io();
@@ -207,6 +207,11 @@ describe("the command (database)", { skip: SKIP }, () => {
     assert.equal(await count(), 0);
 
     assert.ok((await setFeatureSwitch(pool, { switch: "single_identity", enabled: true, scope: "trip", trip: tripId, live: true, by: "test" })).ok);
+    const preview = io();
+    assert.equal(await runBackfillCli(["--trip", slug], { db: pool, siteReader: null, io: preview.io }), 0);
+    assert.match(preview.out.join(""), /DRY RUN, nothing written/); assert.match(preview.out.join(""), /telegramLinks\s+read 1\s+created 1/);
+    assert.match(preview.out.join(""), /single_identity is on/);
+    assert.equal(await count(), 0, "the dry run of an ON trip writes nothing");
     const run = io();
     assert.equal(await runBackfillCli(["--trip", tripId, "--execute"], { db: pool, siteReader: null, io: run.io }), 0);
     assert.ok(!/DRY RUN/.test(run.out.join("")));

@@ -26,6 +26,11 @@ describe("sightingSender (pure)", () => {
     assert.equal(sightingSender({ from: { id: 6001 } }), "6001");
     assert.equal(sightingSender({ from: { id: "6001" } }), "6001");
     assert.equal(sightingSender({ from: { id: 6001, is_bot: true } }), null);
+    // Telegram's own service account (what an auto-forwarded channel post is "from") is not a person, however the id is written.
+    assert.equal(sightingSender({ from: { id: 777000, is_bot: false } }), null);
+    assert.equal(sightingSender({ from: { id: "777000" } }), null);
+    assert.equal(sightingSender({ from: { id: "0777000" } }), null);
+    assert.equal(sightingSender({ from: { id: 777001 } }), "777001", "only that id");
     assert.equal(sightingSender({ from: { id: -1003000777 } }), null, "a group id is never a sender");
     assert.equal(sightingSender({ from: { id: "-100" } }), null);
     assert.equal(sightingSender({ from: { id: 6001 }, sender_chat: { id: -1003000777 } }), null, "posted as the group or a channel");

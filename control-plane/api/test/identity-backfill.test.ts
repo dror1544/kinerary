@@ -478,20 +478,26 @@ describe("backfillTripIdentities (database)", { skip: SKIP }, () => {
       assert.deepEqual({ ...dry, dryRun: false }, real, "the dry run's report is the real run's");
       assert.ok(total(real, "created") >= 5);
     });
-    test("a dry run works with the switch OFF and still writes nothing; an execute with the switch off writes and reads nothing of the new table", async () => {
+    test("with the switch OFF neither a dry run nor an execute reads or writes the new table, takes its lock, or even opens a transaction", async () => {
       const { tripId } = await world({ off: true });
       await link(tripId, { channel: "whatsapp", key: wa(), username: "gil", via: "group_membership" });
-      const dry = done(await backfillTripIdentities(pool, tripId, {}));
-      assert.equal(dry.switchOn, false); assert.equal(dry.steps.whatsappLinks.created, 1);
-      assert.equal((await all(tripId)).length, 0);
       const seenSql: string[] = [];
       const spy = new Proxy(pool, { get: (target, prop) => (prop === "query" ? (sql: unknown, ...rest: unknown[]) => { seenSql.push(String(sql)); return (target.query as any)(sql, ...rest); } : prop === "connect" ? async () => { throw new Error("must not connect"); } : (target as any)[prop]) });
+      assert.deepEqual(await backfillTripIdentities(spy as never, tripId, {}), { kind: "disabled", dryRun: true });
       assert.deepEqual(await backfillTripIdentities(spy as never, tripId, { dryRun: false }), { kind: "disabled", dryRun: false });
-      assert.ok(seenSql.every((sql) => !sql.includes("trip_identities")), "no read or write of the new table");
+      assert.ok(seenSql.every((sql) => !sql.includes("trip_identities") && !sql.includes("pg_advisory")), "no read or write of the new table, no lock");
       assert.equal((await all(tripId)).length, 0);
+      // and the old path's removeMember is not made to wait by an operator's dry run of an off trip
+      const owner = await mkUser(pool, "Owner R"); await mkMember(pool, tripId, owner, "owner");
+      const target = await mkUser(pool, "Target R"); await mkMember(pool, tripId, target, "member");
+      const { removeMember } = await import("../src/member-removal.js");
+      const t0 = Date.now();
+      const [, removed] = await Promise.all([backfillTripIdentities(pool, tripId, {}), removeMember(pool, { tripId, actorUserId: owner, targetUserId: target })]);
+      assert.equal((removed as { ok: boolean }).ok, true);
+      assert.ok(Date.now() - t0 < 4000);
     });
-    test("an unknown trip is refused, in both modes", async () => {
-      assert.deepEqual(await backfillTripIdentities(pool, "trip_does_not_exist", { dryRun: false }), { kind: "disabled", dryRun: false }, "no switch for a trip that does not exist: off, so nothing is done");
+    test("an unknown trip is refused, in both modes, before the switch is looked at", async () => {
+      assert.deepEqual(await backfillTripIdentities(pool, "trip_does_not_exist", { dryRun: false }), { kind: "unknown_trip", dryRun: false });
       assert.deepEqual(await backfillTripIdentities(pool, "trip_does_not_exist", {}), { kind: "unknown_trip", dryRun: true });
       assert.deepEqual(await backfillTripIdentities(pool, "", {}), { kind: "unknown_trip", dryRun: true });
     });

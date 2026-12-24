@@ -276,8 +276,16 @@ export async function setIdentity(
       // Lifting: only an organizer or the site lifts one of theirs, and the lift must itself outrank or follow the ignore.
       if (!mayLiftIgnore(row.decided_by, input.decidedBy) || !decisionSupersedes(incoming, held)) return { kind: "superseded", reason: "ignored" };
     } else if (row.participant_username === username) {
-      // Equal values: a replay changes nothing, except a decision of a HIGHER rank taking over the provenance of the same person.
-      if (username === null || decisionRank(input.decidedBy) <= decisionRank(row.decided_by)) return { kind: "unchanged" };
+      // Equal values: a replay changes nothing, except a decision of a HIGHER rank taking over the provenance of the same person, and an EXPLICIT
+      // account that differs from the row's (an old link made without the account that a stale row still holds: the role is derived from it, so a
+      // kept stale owner account would answer organizer where the old path answers participant). The account alone changes: never the decision.
+      if (username === null || decisionRank(input.decidedBy) <= decisionRank(row.decided_by)) {
+        if (username !== null && account !== undefined && (row.account_user_id ?? null) !== account) {
+          await client.query("UPDATE control_plane.trip_identities SET account_user_id = $2 WHERE id = $1", [row.id, account]);
+          return { kind: "written", created: false };
+        }
+        return { kind: "unchanged" };
+      }
     } else if (!decisionSupersedes(incoming, held)) {
       return { kind: "superseded", reason: "rank" };
     }

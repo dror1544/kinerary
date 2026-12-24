@@ -34,9 +34,12 @@
  * therefore always the later one and wins; a re-run writes the same values and so changes nothing. The one exception is a row made from the
  * SITE's assignment, which carries no time on the existing GET: it is stamped with the run's time and is only ever made where there is no row.
  *
- * DRY RUN is the same code ending in ROLLBACK, so its counts are exactly what `--execute` would do, one for one (a test pins it). It works
- * with the switch off (that is its purpose: showing an owner what switching on would do); an EXECUTE with the switch off writes nothing and
- * reads nothing of the new table (`disabled`).
+ * DRY RUN is the same code ending in ROLLBACK, so its counts are exactly what `--execute` would do, one for one (a test pins it). With the switch
+ * OFF neither a dry run nor an execute reads or writes the new table or takes its lock (`disabled`, counts zero): a preview that held the lock
+ * would make the old path's `removeMember` wait on a trip that has not switched anything on.
+ * RUN LENGTH: the lock is held for the whole run (that is what makes the dry run equal the execute and keeps the plan consistent). It is bounded
+ * per statement and per lock wait (`IDENTITY_STATEMENT_TIMEOUT`, `IDENTITY_LOCK_TIMEOUT`), not as a whole; running in chunks with the lock released
+ * between them would give that up, and is left as a follow-up (measured: 600 new rows in about 2 s).
  *
  * THE OLD RESOLVER AND THE NEW ONE DO NOT AGREE EVERYWHERE, and the backfill follows the NEW table's own rules (PR 2, PR 3), not the old
  * resolver's: an `ignored` sender is nobody here whatever links it holds (the old resolver honours an account link of an ignored sender), a `left`
@@ -128,12 +131,12 @@ const zero = (): StepCounts => ({ read: 0, created: 0, updated: 0, unchanged: 0,
 export type SiteStatus = "ok" | "no_reader" | "unavailable" | "feature_off" | "unreachable";
 
 export type BackfillReport =
-  | { kind: "disabled"; dryRun: false }
+  | { kind: "disabled"; dryRun: boolean }
   | { kind: "unknown_trip"; dryRun: boolean }
   | {
       kind: "done";
       dryRun: boolean;
-      /** Whether `single_identity` is on for the trip as the run began (a dry run works either way). */
+      /** Whether `single_identity` is on for the trip as the run began (a dry run of an off trip is not run: `disabled`). */
       switchOn: boolean;
       steps: Record<Step, StepCounts>;
       site: { roster: SiteStatus; senders: SiteStatus; telegram: SiteStatus };
@@ -192,13 +195,16 @@ type Op =
   | { step: Step; kind: "account"; key: string; accountUserId: string; at: Date; displayName: string | null }
   | { step: Step; kind: "merge"; channel: Channel; key: string; merge: PresenceMerge }
   | { step: Step; kind: "ignore"; channel: Channel; key: string; decidedBy: "organizer" | "site"; at: Date }
-  | { step: Step; kind: "clear"; channel: Channel; key: string };
+  | { step: Step; kind: "clear"; channel: Channel; key: string }
+  | { step: Step; kind: "release"; channel: Channel; key: string; at: Date };
 
 interface PlanInput {
   links: LinkRow[]; presence: PresenceRow[]; existing: ExistingRow[];
   roster: ReadonlyMap<string, string> | null;
   senders: SiteSender[] | null;
   telegramIds: ReadonlyArray<{ telegramId: string; username: string }> | null;
+  /** Telegram senders the old tables show an organizer's Release of (a `blocked` identity prompt, blocked for ever), with when it was decided. */
+  telegramReleases?: ReadonlyMap<string, Date>;
   now: Date;
 }
 interface Plan { ops: Op[]; counts: Record<Step, StepCounts> }
@@ -241,16 +247,39 @@ export function planBackfill(input: PlanInput): Plan {
   // stale assignment, and with no roster (unreadable) nothing the site says is trusted.
   const rosterName = (username: string | null): string | null | undefined => (username !== null && roster?.has(username) ? roster.get(username) ?? null : undefined);
 
-  // 0. Stale rows: a row the old path no longer has a link for (the old path deleted it while the shadow was off or lost). Cleared FIRST, so a
-  //    traveller who moved to another sender is free for it.
+  // What the site says about a sender WHO is, if its own roster vouches for the name (the same test step 1 applies).
+  const vouchedSite = (channel: Channel, key: string): string | null => {
+    const name = channel === "whatsapp" ? site.get(key)?.username ?? null : tgSite.get(key) ?? null;
+    return name !== null && rosterName(name) !== undefined ? name : null;
+  };
+
+  // 0. Stale rows: a row the old path no longer has a link for (the old path deleted it while the shadow was off or lost), or whose old link names
+  //    NOBODY (an owner's "me" link replaced the traveller's link). Cleared FIRST, so a traveller who moved to another sender is free. Where the old
+  //    side shows an organizer's RELEASE of the sender (WhatsApp: blocked for ever in the presence row; Telegram: a `blocked` identity prompt), the
+  //    Release is written instead (unassigned, the organizer's decision), so a later self claim is superseded by rank, as a live Release leaves it.
+  //    A row the site itself still names the same traveller for is not stale (the site is the truth for it). Then `existing` is updated to what
+  //    these writes leave, so every later step (the site step included) sees ONE state: a re-run changes nothing.
   const cleared = new Set<string>();
-  for (const row of existing.values()) {
+  for (const row of [...existing.values()]) {
     if (!LINK_VIAS[row.channel].includes(row.via ?? "")) continue;
     if (row.username === null && row.accountUserId === null) continue;
     if (row.decidedAt && now.getTime() - row.decidedAt.getTime() < STALE_GRACE_MS) continue;
-    if (link.has(slot(row.channel, row.key))) continue;
+    const L = link.get(slot(row.channel, row.key));
+    const meLinkOverNamedRow = L !== undefined && L.username === null && L.accountUserId !== null && row.channel === "whatsapp" && row.username !== null;
+    if (L && !meLinkOverNamedRow) continue;
+    if (row.username !== null && vouchedSite(row.channel, row.key) === row.username) continue;
+    const step: Step = row.channel === "telegram" ? "telegramLinks" : "whatsappLinks";
+    const releasedAt = L ? undefined
+      : row.channel === "whatsapp" ? (presence.get(row.key)?.blockedUntil === "infinity" ? now : undefined)
+      : input.telegramReleases?.get(row.key);
     cleared.add(slot(row.channel, row.key));
-    ops.push({ step: row.channel === "telegram" ? "telegramLinks" : "whatsappLinks", kind: "clear", channel: row.channel, key: row.key });
+    if (releasedAt) {
+      ops.push({ step, kind: "release", channel: row.channel, key: row.key, at: releasedAt });
+      existing.set(slot(row.channel, row.key), { ...row, username: null, via: null, decidedBy: "organizer", decidedAt: releasedAt, accountUserId: null });
+    } else {
+      ops.push({ step, kind: "clear", channel: row.channel, key: row.key });
+      existing.set(slot(row.channel, row.key), { ...row, username: null, via: null, decidedBy: null, decidedAt: null, accountUserId: null });
+    }
   }
 
   // 1. Who each sender is claimed to be, from the control plane's link and from the site.
@@ -427,8 +456,11 @@ export async function backfillTripIdentities(db: Pool, tripId: string, options: 
   const now = options.now ?? new Date();
   if (typeof tripId !== "string" || tripId.length === 0 || tripId.length > 200) return { kind: "unknown_trip", dryRun };
 
+  // With the switch off nothing here touches the new table or takes the trip's identity lock, a dry run included: an operator's preview of an off
+  // trip must never make the old path's `removeMember` (which takes that lock) wait. Switch it on first; the dry run is then the real run's rehearsal.
+  if (((await db.query("SELECT 1 FROM control_plane.trips WHERE id = $1", [tripId])).rowCount ?? 0) === 0) return { kind: "unknown_trip", dryRun };
   const switchOn = await featureEnabled(db, tripId, SINGLE_IDENTITY_SWITCH, options.log);
-  if (!dryRun && !switchOn) return { kind: "disabled", dryRun: false };
+  if (!switchOn) return { kind: "disabled", dryRun };
 
   // The site first, with no lock and no transaction held (a slow site must never hold the trip's identity lock).
   const reader = options.siteReader ?? null;
@@ -474,8 +506,15 @@ export async function backfillTripIdentities(db: Pool, tripId: string, options: 
       [tripId],
     );
 
+    // An organizer's Release of a Telegram sender is a `blocked` prompt (blocked for ever); its decision time is the Release's.
+    const releaseRows = await client.query<{ telegram_user_id: string; decided_at: Date | null }>(
+      `SELECT telegram_user_id, max(COALESCE(decided_at, created_at)) AS decided_at FROM control_plane.telegram_identity_prompts
+        WHERE trip_id = $1 AND state = 'blocked' AND blocked_until = 'infinity' GROUP BY telegram_user_id`,
+      [tripId],
+    );
     const plan = planBackfill({
       now, roster, senders,
+      telegramReleases: new Map(releaseRows.rows.filter((row) => row.decided_at instanceof Date).map((row) => [row.telegram_user_id, row.decided_at as Date])),
       telegramIds: telegramRead,
       links: linkRows.rows.filter((row) => row.platform === "telegram" || row.platform === "whatsapp").map((row) => ({
         channel: row.platform as Channel, key: row.sender, username: row.participant_username, displayName: row.display_name,
@@ -492,7 +531,7 @@ export async function backfillTripIdentities(db: Pool, tripId: string, options: 
     });
 
     const inner = savepointPool(client);
-    // A dry run is allowed with the switch off, so the writers must not stop at it; a real run was checked above and keeps the writers' own check.
+    // The switch was on at the start of the run; a dry run's writers do not re-check it (the cached read could flip mid-run and make the counts differ).
     const writeOptions: WriteOptions = { ...(options.log ? { log: options.log } : {}), ...(dryRun ? { switchOn: async () => true } : {}) };
     const counts = plan.counts;
     const tally = (step: Step, outcome: WriteOutcome, countsAsClear = false): void => {
@@ -513,6 +552,7 @@ export async function backfillTripIdentities(db: Pool, tripId: string, options: 
         case "merge": return mergePresence(inner, tripId, op.channel, op.key, op.merge, writeOptions);
         case "ignore": return ignoreSender(inner, tripId, op.channel, op.key, { decidedBy: op.decidedBy, at: op.at }, writeOptions);
         case "clear": return clearLink(inner, tripId, op.channel, op.key, writeOptions);
+        case "release": return setIdentity(inner, tripId, op.channel, op.key, { username: null, decidedBy: "organizer", at: op.at, ...(op.channel === "whatsapp" ? { accountUserId: null } : {}) }, writeOptions);
       }
     };
     for (const op of plan.ops) {
@@ -524,7 +564,7 @@ export async function backfillTripIdentities(db: Pool, tripId: string, options: 
           tally(op.step, outcome);
           outcome = await run(op.fallback);
           tally(op.fallback.step, outcome);
-        } else tally(op.step, outcome, op.kind === "clear");
+        } else tally(op.step, outcome, op.kind === "clear" || op.kind === "release");
         await client.query("RELEASE SAVEPOINT idn_op");
       } catch (error) {
         await client.query("ROLLBACK TO SAVEPOINT idn_op").catch(() => undefined);

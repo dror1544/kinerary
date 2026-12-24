@@ -53,7 +53,7 @@ export function siteReaderFromEnv(env: NodeJS.ProcessEnv, readFile: (path: strin
   return origin && key ? httpSiteReader({ runtimeOrigin: origin, exchangeKey: key }) : null;
 }
 
-/** Runs the command; returns the exit code. 0 done; 1 an execute refused because the switch is off; 2 a refused call. */
+/** Runs the command; returns the exit code. 0 done, or a dry run of a trip whose switch is off (nothing is read); 1 an execute refused because the switch is off; 2 a refused call. */
 export async function runBackfillCli(argv: string[], deps: BackfillCliDeps): Promise<number> {
   const { io } = deps;
   const args = parseBackfillArgs(argv);
@@ -66,8 +66,8 @@ export async function runBackfillCli(argv: string[], deps: BackfillCliDeps): Pro
   const report = await backfillTripIdentities(deps.db, trip.id, { dryRun: !args.execute, siteReader: deps.siteReader });
   if (report.kind === "unknown_trip") { io.err("refused: no such trip\n"); return 2; }
   if (report.kind === "disabled") {
-    io.err("nothing written: single_identity is off for this trip. Switch it on first (npm run feature -- set single_identity on --trip ...), or run without --execute for a dry run.\n");
-    return 1;
+    io.err(`nothing ${report.dryRun ? "read or written" : "written"}: single_identity is off for this trip, and a run never touches the new table (or takes its lock) while it is off. Switch it on first (npm run feature -- set single_identity on --trip ...).\n`);
+    return report.dryRun ? 0 : 1;
   }
   io.out(`${report.dryRun ? "DRY RUN, nothing written. " : ""}single_identity is ${report.switchOn ? "on" : "off"} for this trip.\n`);
   for (const step of STEPS) {
