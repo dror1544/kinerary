@@ -346,23 +346,24 @@ export async function claimWhatsAppTraveller(
     if ((hidden.rowCount ?? 0) > 0) return { ok: false, reason: "ignored" };
   }
 
-  type Clash = { id: string; participant_username: string | null; telegram_user_id: string };
+  type Clash = { id: string; participant_username: string | null; telegram_user_id: string; account_user_id: string | null };
   const clashes = (q: Pick<pg.PoolClient, "query">) => q.query<Clash>(
-    `SELECT id, participant_username, telegram_user_id FROM control_plane.trip_person_links
+    `SELECT id, participant_username, telegram_user_id, account_user_id FROM control_plane.trip_person_links
       WHERE trip_id = $1 AND platform = 'whatsapp' AND (participant_username = $2 OR telegram_user_id = $3)`,
     [input.tripId, input.username, input.senderId],
   );
   const identical = (rows: Clash[]) => rows.find((row) => row.participant_username === input.username && row.telegram_user_id === input.senderId);
   // The same fact for the new identity record, after the old path has decided (single_identity; background, never changes the answer).
-  const mirror = () => identityShadow(db, { log }).set(input.tripId, "whatsapp", input.senderId, {
+  // `account`: the account the OLD link really carries. A link this call just made has none (NULL above: an omitted value would KEEP one a stale row
+  // carries, and the role is derived from it); an `already` replay leaves the existing link as it is, so the row follows what THAT link holds (an
+  // owner's own number keeps its account when the same traveller is confirmed again), never a blanket null.
+  const mirror = (account: string | null) => identityShadow(db, { log }).set(input.tripId, "whatsapp", input.senderId, {
     username: input.username, decidedBy: input.selfClaim ? "self" : "organizer", verifiedVia: input.via, at, displayName: person.name,
-    // Explicitly none: the link made here carries no account (`account_user_id` NULL above); an omitted value would KEEP one a stale row carries,
-    // and the role is derived from it.
-    accountUserId: null,
+    accountUserId: account,
   });
   const before = await clashes(db);
   const sameBefore = identical(before.rows);
-  if (sameBefore) { mirror(); return { ok: true, linkId: sameBefore.id, travellerName: person.name, previousName: null, already: true }; }
+  if (sameBefore) { mirror(sameBefore.account_user_id ?? null); return { ok: true, linkId: sameBefore.id, travellerName: person.name, previousName: null, already: true }; }
   if (before.rows.length > 0) return { ok: false, reason: "taken" };
 
   const written = await site.assign(input.tripId, input.senderId, input.username);
@@ -398,7 +399,7 @@ export async function claimWhatsAppTraveller(
     const sameAgain = identical(again.rows);
     if (sameAgain) {
       await client.query("ROLLBACK");
-      mirror();
+      mirror(sameAgain.account_user_id ?? null);
       return { ok: true, linkId: sameAgain.id, travellerName: person.name, previousName: null, already: true };
     }
     if (again.rows.length > 0) {
@@ -426,7 +427,7 @@ export async function claimWhatsAppTraveller(
       [presenceRowId(), input.tripId, input.senderId, at],
     );
     await client.query("COMMIT");
-    mirror();
+    mirror(null);
     return { ok: true, linkId, travellerName: person.name, previousName: held.rows[0]?.display_name ?? null };
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);

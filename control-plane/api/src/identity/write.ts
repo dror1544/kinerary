@@ -48,6 +48,11 @@ export interface WriteOptions {
   log?: (line: string) => void;
   /** A cached switch read for a hot path (`shadow.ts`). Default: `featureEnabled`, one query per call, off for anything unreadable. */
   switchOn?: (tripId: string, name: string) => Promise<boolean>;
+  /**
+   * For a QUEUED task (`shadow.ts`) that undoes a decision (a clear, an account link): when it was queued. A row decided AFTER that moment is a newer
+   * fact than the task knew of (a later claim, a backfill that ran while the task waited), and the task leaves it alone.
+   */
+  notDecidedAfter?: Date;
 }
 
 export type WriteOutcome =
@@ -420,6 +425,7 @@ export async function setAccountLink(
     }
     if (row.state === "ignored") return { kind: "superseded", reason: "ignored" };
     if (row.participant_username !== null) return { kind: "superseded", reason: "rank" };
+    if (options.notDecidedAfter && row.decided_at && row.decided_at.getTime() > options.notDecidedAfter.getTime()) return { kind: "superseded", reason: "rank" };
     if (row.account_user_id === input.accountUserId && row.verified_via === "dashboard_code") return { kind: "unchanged" };
     await client.query(
       "UPDATE control_plane.trip_identities SET verified_via = 'dashboard_code', account_user_id = $2, display_name = NULL WHERE id = $1",
@@ -444,6 +450,7 @@ export async function clearLink(
   if (!(await enabled(db, tripId, channel as IdentityChannel, options))) return { kind: "disabled" };
   return locked(db, tripId, channel, senderKey, async (client, row) => {
     if (!row || row.state === "ignored" || (row.participant_username === null && row.account_user_id === null)) return { kind: "unchanged" };
+    if (options.notDecidedAfter && row.decided_at && row.decided_at.getTime() > options.notDecidedAfter.getTime()) return { kind: "superseded", reason: "rank" };
     await client.query(
       `UPDATE control_plane.trip_identities
           SET participant_username = NULL, verified_via = NULL, decided_by = NULL, decided_at = NULL, account_user_id = NULL, display_name = NULL

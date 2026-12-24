@@ -15,12 +15,12 @@ import { resolveTripPerson } from "../src/chat-router.js";
 import { setFeatureSwitch } from "../src/feature-switches.js";
 import { STEPS, backfillTripIdentities, reportLine, type BackfillReport, type SiteReader } from "../src/identity/backfill.js";
 import { diffIdentity, resolveIdentity } from "../src/identity/resolve.js";
-import { resetShadowCaches, shadowSettled } from "../src/identity/shadow.js";
-import { setIdentity } from "../src/identity/write.js";
+import { identityShadow, resetShadowCaches, shadowSettled } from "../src/identity/shadow.js";
+import { identityLockKey, recordSighting, setIdentity } from "../src/identity/write.js";
 import { releaseSelfLink } from "../src/relay/telegram-identity.js";
-import { claimWhatsAppTraveller, releaseIdentityLink, type SenderSite, type SiteSender } from "../src/relay/whatsapp/identity-claim.js";
+import { claimWhatsAppTraveller, reconcileIdentityLinks, releaseIdentityLink, setSenderIgnored, type SenderSite, type SiteSender } from "../src/relay/whatsapp/identity-claim.js";
 import type { RosterPerson } from "../src/people.js";
-import { testDatabaseUrl } from "./support/test-database.js";
+import { testDatabaseUrl, testPool } from "./support/test-database.js";
 import { freshDatabase, mkMember, mkTrip, mkUser, openBinding, waSender } from "./support/whatsapp-fixture.js";
 
 const SKIP = !testDatabaseUrl();
@@ -255,6 +255,222 @@ describe("round-1 review regressions (database)", { skip: SKIP }, () => {
       assert.equal(report.steps.whatsappLinks.cleared, 0, reportLine(report));
       assert.equal((await row(tripId, "whatsapp", k))!.participant_username, "bob");
       assert.ok(report.steps.whatsappLinks.skipped >= 1, reportLine(report));
+    });
+  });
+
+  // ── round 2 ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  const rosterOf = (...names: string[]) => names.map((username) => ({ username, name: username.toUpperCase(), role: "member", family: null, telegramLinked: false, lastLoginAt: null }) as RosterPerson);
+  const readerOf = (names: string[], senders: SiteSender[]): SiteReader => ({
+    roster: async () => names.map((username) => ({ username, name: username.toUpperCase() })),
+    senders: async () => ({ kind: "ok", senders }),
+    telegramIds: async () => [],
+  });
+  const siteSenderOf = (ref: string, username: string | null): SiteSender => ({ ref, name: null, firstSeen: new Date(Date.now() - 3_600_000).toISOString(), lastSeen: new Date(Date.now() - 1_800_000).toISOString(), lastPhotoAt: null, photoCount: 0, username, ignored: false });
+  const siteFor = (names: string[]): SenderSite => ({ roster: async () => rosterOf(...names), senders: async () => ({ kind: "ok", senders: [] }), assign: async () => ({ kind: "ok", recredited: 0 }), unassign: async () => ({ kind: "ok", recredited: 0 }) });
+  const snapshot = async (tripId: string) => (await pool.query("SELECT channel, sender_key, participant_username, verified_via, decided_by, decided_at, state, account_user_id, display_name, blocked_until::text AS blocked_until FROM control_plane.trip_identities WHERE trip_id = $1 ORDER BY channel, sender_key", [tripId])).rows;
+  /** Three runs (the clock pushed past the grace period each time): returns the table after each. State must be the end state from run 1 and stable. */
+  const threeRuns = async (tripId: string, siteReader?: SiteReader) => {
+    const tables: unknown[] = [];
+    const base = Date.now() + 10 * 60_000;
+    for (let i = 0; i < 3; i += 1) {
+      const report = await backfillTripIdentities(pool, tripId, { dryRun: false, now: new Date(base + i * 5 * 60_000), ...(siteReader ? { siteReader } : {}) });
+      assert.equal(report.kind, "done");
+      tables.push(await snapshot(tripId));
+    }
+    return tables;
+  };
+
+  describe("R2-1: the site naming the same traveller keeps the NAME, never a stale owner account", () => {
+    const ownerRemoved = async () => {
+      const { tripId, ownerId } = await world();
+      await sw(tripId, true, "whatsapp_identity_link");
+      const s = waSender();
+      const bindingId = await openBinding(pool, { tripId, chatId: s.chatId, platform: "whatsapp" });
+      await link(tripId, { channel: "whatsapp", key: s.senderId, username: "gil", via: "dashboard_code", account: ownerId, at: new Date(Date.now() - 86_400_000), name: "Gil" });
+      await run(tripId);
+      await sw(tripId, false);
+      await removeWhatsAppConnection(pool, { tripId, bindingId });
+      await shadowSettled();
+      await sw(tripId, true);
+      assert.equal(await resolveWhatsAppPerson(pool, tripId, s.senderId), null);
+      return { tripId, ownerId, s };
+    };
+    test("the site still names the sender gil (on its roster): the account is dropped, the name and decision stay, runs 1 to 3 are the same", async () => {
+      const { tripId, ownerId, s } = await ownerRemoved();
+      assert.equal((await row(tripId, "whatsapp", s.senderId))!.account_user_id, ownerId, "the stale account is there before the run");
+      const tables = await threeRuns(tripId, readerOf(["gil"], [siteSenderOf(s.senderId, "gil")]));
+      const r = (await row(tripId, "whatsapp", s.senderId))!;
+      assert.deepEqual([r.participant_username, r.verified_via, r.decided_by, r.account_user_id], ["gil", "dashboard_code", "self", null]);
+      const resolved = await resolveIdentity(pool, tripId, "whatsapp", s.senderId);
+      assert.equal(resolved.kind === "found" && resolved.identity.role, "participant", "no organizer role from an account the old side no longer has");
+      assert.deepEqual(tables[1], tables[0]); assert.deepEqual(tables[2], tables[1]);
+    });
+    test("control: the site does not name the sender: the row is cleared", async () => {
+      const { tripId, s } = await ownerRemoved();
+      await threeRuns(tripId, readerOf(["gil"], []));
+      const r = (await row(tripId, "whatsapp", s.senderId))!;
+      assert.deepEqual([r.participant_username, r.account_user_id, r.decided_by], [null, null, null]);
+    });
+  });
+
+  describe("R2-2: 'Not a member' (an ignore) and a Release both block for ever on the old side; an ignored presence row is the ignore's", () => {
+    const hiddenWhileOff = async (switchOnThroughout: boolean) => {
+      const { tripId } = await world();
+      await sw(tripId, true, "whatsapp_identity_link");
+      const s = waSender();
+      await link(tripId, { channel: "whatsapp", key: s.senderId, username: "alice", via: "group_membership", at: new Date(Date.now() - 86_400_000) });
+      await pool.query(`INSERT INTO control_plane.whatsapp_chat_presence (id, trip_id, sender_id, first_seen_at, last_seen_at, state) VALUES ($1, $2, $3, now() - interval '2 days', now() - interval '1 hour', 'seen')`, [`wip_${hex()}`, tripId, s.senderId]);
+      await run(tripId);
+      if (!switchOnThroughout) await sw(tripId, false);
+      await reconcileIdentityLinks(pool, tripId, rosterOf("bob")); // alice leaves the roster: the old path deletes her link (no block)
+      const rowId = (await pool.query("SELECT id FROM control_plane.whatsapp_chat_presence WHERE trip_id = $1 AND sender_id = $2", [tripId, s.senderId])).rows[0].id as string;
+      assert.equal(await setSenderIgnored(pool, { tripId, rowId, ignored: true }), "ok");
+      await shadowSettled();
+      if (!switchOnThroughout) await sw(tripId, true);
+      return { tripId, s };
+    };
+    test("the link gone and the sender hidden while the switch was off: the sender ends ignored (not Released), a later sighting stores no name, and runs 1 to 3 agree", async () => {
+      const { tripId, s } = await hiddenWhileOff(false);
+      const tables = await threeRuns(tripId, readerOf(["alice", "bob"], []));
+      const r = (await row(tripId, "whatsapp", s.senderId))!;
+      assert.deepEqual([r.state, r.participant_username, r.decided_by, r.display_name], ["ignored", null, "organizer", null]);
+      await recordSighting(pool, tripId, "whatsapp", s.senderId, { at: new Date(Date.now() + 3 * 3_600_000), displayName: "Taxi Driver" });
+      const after = (await row(tripId, "whatsapp", s.senderId))!;
+      assert.deepEqual([after.state, after.display_name], ["ignored", null], "a hidden sender's name is never stored");
+      assert.deepEqual(tables[1], tables[0]); assert.deepEqual(tables[2], tables[1]);
+    });
+    test("control: the same old state reached with the switch on throughout gives the same row", async () => {
+      const off = await hiddenWhileOff(false);
+      const on = await hiddenWhileOff(true);
+      await threeRuns(off.tripId, readerOf(["alice", "bob"], [])); await threeRuns(on.tripId, readerOf(["alice", "bob"], []));
+      const pick = async (t: string, k: string) => { const r = (await row(t, "whatsapp", k))!; return [r.state, r.participant_username, r.verified_via, r.decided_by, r.display_name]; };
+      assert.deepEqual(await pick(off.tripId, off.s.senderId), await pick(on.tripId, on.s.senderId));
+      assert.equal((await row(on.tripId, "whatsapp", on.s.senderId))!.state, "ignored");
+    });
+  });
+
+  describe("R2-6: a Release and a site assignment made after it reach the end state in ONE run", () => {
+    test("Released while off, then the site assigns the sender to bob: run 1 already holds bob (site), runs 2 and 3 change nothing, and the dry run said the same as run 1", async () => {
+      const { tripId } = await world();
+      await sw(tripId, true, "whatsapp_identity_link");
+      const k = `wa_${hex()}`;
+      const linkId = await link(tripId, { channel: "whatsapp", key: k, username: "alice", via: "group_membership", at: new Date(Date.now() - 86_400_000) });
+      await run(tripId);
+      await sw(tripId, false);
+      assert.deepEqual(await releaseIdentityLink({ db: pool, site: siteFor(["alice", "bob"]) }, { tripId, linkId }), { ok: true });
+      await shadowSettled();
+      await sw(tripId, true);
+      const reader = readerOf(["alice", "bob"], [siteSenderOf(k, "bob")]);
+      const now = new Date(Date.now() + 10 * 60_000);
+      const dry = await backfillTripIdentities(pool, tripId, { dryRun: true, siteReader: reader, now });
+      const first = await backfillTripIdentities(pool, tripId, { dryRun: false, siteReader: reader, now });
+      assert.deepEqual({ ...dry, dryRun: false }, first, "the dry run's counts are the real run's");
+      const r = (await row(tripId, "whatsapp", k))!;
+      assert.deepEqual([r.participant_username, r.verified_via, r.decided_by], ["bob", "site_assignment", "site"]);
+      const before = await snapshot(tripId);
+      for (const i of [1, 2]) await backfillTripIdentities(pool, tripId, { dryRun: false, siteReader: reader, now: new Date(now.getTime() + i * 300_000) });
+      assert.deepEqual(await snapshot(tripId), before);
+    });
+  });
+
+  describe("R2-3: an 'already linked' replay mirrors the OLD link's account, never a blanket null", () => {
+    const ownersNumberNamingMember = async () => {
+      const { tripId, ownerId } = await world();
+      await sw(tripId, true, "whatsapp_identity_link");
+      const s = waSender();
+      await link(tripId, { channel: "whatsapp", key: s.senderId, username: "gil", via: "dashboard_code", account: ownerId, at: new Date(Date.now() - 86_400_000), name: "Gil" });
+      await run(tripId);
+      return { tripId, ownerId, s };
+    };
+    const oldLink = async (tripId: string) => (await pool.query("SELECT verified_via, account_user_id FROM control_plane.trip_person_links WHERE trip_id = $1", [tripId])).rows[0] as { verified_via: string; account_user_id: string | null };
+    test("the same number self-claims the traveller its me-connection names: the old link is untouched, and the row keeps its account", async () => {
+      const { tripId, ownerId, s } = await ownersNumberNamingMember();
+      const claimed = await claimWhatsAppTraveller({ db: pool, site: siteFor(["gil"]) }, { tripId, senderId: s.senderId, username: "gil", via: "group_membership", selfClaim: true });
+      assert.deepEqual([claimed.ok, (claimed as { already?: boolean }).already], [true, true]);
+      await shadowSettled();
+      assert.equal((await oldLink(tripId)).account_user_id, ownerId);
+      assert.equal((await row(tripId, "whatsapp", s.senderId))!.account_user_id, ownerId);
+      const resolved = await resolveIdentity(pool, tripId, "whatsapp", s.senderId);
+      assert.equal(resolved.kind === "found" && resolved.identity.role, "organizer", "as the old path (the link's account is the owner's)");
+    });
+    test("an organizer confirms the same traveller on it: a higher decision, still the account the old link keeps", async () => {
+      const { tripId, ownerId, s } = await ownersNumberNamingMember();
+      const claimed = await claimWhatsAppTraveller({ db: pool, site: siteFor(["gil"]) }, { tripId, senderId: s.senderId, username: "gil", via: "organizer_confirmed", selfClaim: false });
+      assert.equal(claimed.ok, true);
+      await shadowSettled();
+      assert.equal((await oldLink(tripId)).account_user_id, ownerId);
+      const r = (await row(tripId, "whatsapp", s.senderId))!;
+      assert.deepEqual([r.decided_by, r.verified_via, r.account_user_id], ["organizer", "organizer_confirmed", ownerId]);
+    });
+  });
+
+  describe("R2-4: a queued shadow task never applies a stale fact over a newer one", () => {
+    /** Two pools stand for two processes: A queues the clear (its switch cache can be stale), the other runs the backfill. */
+    const delayedClear = async (freshCacheInA: boolean) => {
+      const poolA = testPool({ max: 4 });
+      try {
+        const { tripId, ownerId } = await world();
+        const s = waSender(), other = waSender();
+        const bindingId = await openBinding(pool, { tripId, chatId: s.chatId, platform: "whatsapp" });
+        await link(tripId, { channel: "whatsapp", key: s.senderId, username: "gil", via: "dashboard_code", account: ownerId, at: new Date(Date.now() - 86_400_000), name: "Gil" });
+        await run(tripId);
+        const side = await pool.connect();
+        await side.query("BEGIN"); await side.query("SELECT pg_advisory_xact_lock(hashtext($1))", [identityLockKey(tripId)]);
+        // A's cache says ON, and a slow task of the trip (waiting on the lock) holds A's queue.
+        identityShadow(poolA).set(tripId, "whatsapp", other.senderId, { username: "zed", decidedBy: "self", verifiedVia: "group_membership", at: new Date() });
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        await sw(tripId, false);
+        if (freshCacheInA) resetShadowCaches(poolA);
+        const removed = await removeWhatsAppConnection(poolA, { tripId, bindingId }); // the old write, the switch off: its clear is queued in A
+        assert.ok((removed as { ok?: boolean }).ok !== false);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        const newer = new Date();
+        await link(tripId, { channel: "whatsapp", key: s.senderId, username: "bob", via: "group_membership", at: newer }); // a newer old link, still off
+        await sw(tripId, true);
+        const backfill = backfillTripIdentities(pool, tripId, { dryRun: false, now: new Date(Date.now() + 10 * 60_000) });
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        await side.query("COMMIT"); side.release();
+        assert.equal((await backfill).kind, "done");
+        await shadowSettled();
+        return { tripId, s };
+      } finally { await poolA.end(); }
+    };
+    test("a clear queued while the switch was OFF (A's cache fresh): dropped, the backfill's newer link stands", async () => {
+      const { tripId, s } = await delayedClear(true);
+      const r = (await row(tripId, "whatsapp", s.senderId))!;
+      assert.deepEqual([r.participant_username, r.verified_via], ["bob", "group_membership"]);
+    });
+    test("a clear queued in a process whose switch cache was STALE (says on): it runs, but not over a row decided after it was queued", async () => {
+      const { tripId, s } = await delayedClear(false);
+      const r = (await row(tripId, "whatsapp", s.senderId))!;
+      assert.deepEqual([r.participant_username, r.verified_via], ["bob", "group_membership"]);
+    });
+    test("clearLink and setAccountLink carry the guard: a row decided after the task was queued is left alone, an older one is cleared", async () => {
+      const { tripId, ownerId } = await world();
+      const k = `wa_${hex()}`;
+      await setIdentity(pool, tripId, "whatsapp", k, { username: "gil", decidedBy: "self", verifiedVia: "group_membership", at: min(10) });
+      const { clearLink } = await import("../src/identity/write.js");
+      assert.deepEqual(await clearLink(pool, tripId, "whatsapp", k, { notDecidedAfter: min(5) }), { kind: "superseded", reason: "rank" });
+      assert.equal((await row(tripId, "whatsapp", k))!.participant_username, "gil");
+      assert.deepEqual(await clearLink(pool, tripId, "whatsapp", k, { notDecidedAfter: min(20) }), { kind: "written", created: false });
+      const { setAccountLink } = await import("../src/identity/write.js");
+      assert.equal((await setAccountLink(pool, tripId, k, { accountUserId: ownerId, at: min(30) }, { notDecidedAfter: min(20) })).kind, "written");
+    });
+    test("a task queued while the switch is off writes nothing and says so in fixed words; one queued while it is on still runs", async () => {
+      const { tripId } = await world();
+      const lines: string[] = [];
+      const k = `wa_${hex()}`;
+      await sw(tripId, false);
+      identityShadow(pool, { log: (l) => lines.push(l) }).set(tripId, "whatsapp", k, { username: "gil", decidedBy: "self", verifiedVia: "group_membership", at: new Date() });
+      await shadowSettled();
+      assert.equal(await row(tripId, "whatsapp", k), undefined);
+      assert.ok(lines.some((l) => l.includes("identity.shadow_skipped") && l.includes("switch_off_when_queued")), lines.join("\n"));
+      assert.ok(lines.every((l) => !l.includes(k) && !l.includes("gil")));
+      await sw(tripId, true);
+      identityShadow(pool).set(tripId, "whatsapp", k, { username: "gil", decidedBy: "self", verifiedVia: "group_membership", at: new Date() });
+      await shadowSettled();
+      assert.equal((await row(tripId, "whatsapp", k))!.participant_username, "gil");
     });
   });
 });

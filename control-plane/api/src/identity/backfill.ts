@@ -196,7 +196,8 @@ type Op =
   | { step: Step; kind: "merge"; channel: Channel; key: string; merge: PresenceMerge }
   | { step: Step; kind: "ignore"; channel: Channel; key: string; decidedBy: "organizer" | "site"; at: Date }
   | { step: Step; kind: "clear"; channel: Channel; key: string }
-  | { step: Step; kind: "release"; channel: Channel; key: string; at: Date };
+  | { step: Step; kind: "release"; channel: Channel; key: string; at: Date }
+  | { step: Step; kind: "detach"; channel: Channel; key: string; username: string; via: string; decidedBy: DecidedBy; at: Date };
 
 interface PlanInput {
   links: LinkRow[]; presence: PresenceRow[]; existing: ExistingRow[];
@@ -265,15 +266,29 @@ export function planBackfill(input: PlanInput): Plan {
     if (row.username === null && row.accountUserId === null) continue;
     if (row.decidedAt && now.getTime() - row.decidedAt.getTime() < STALE_GRACE_MS) continue;
     const L = link.get(slot(row.channel, row.key));
+    const step: Step = row.channel === "telegram" ? "telegramLinks" : "whatsappLinks";
     const meLinkOverNamedRow = L !== undefined && L.username === null && L.accountUserId !== null && row.channel === "whatsapp" && row.username !== null;
     if (L && !meLinkOverNamedRow) continue;
-    if (row.username !== null && vouchedSite(row.channel, row.key) === row.username) continue;
-    const step: Step = row.channel === "telegram" ? "telegramLinks" : "whatsappLinks";
-    const releasedAt = L ? undefined
-      : row.channel === "whatsapp" ? (presence.get(row.key)?.blockedUntil === "infinity" ? now : undefined)
+    if (!L && row.username !== null && vouchedSite(row.channel, row.key) === row.username) {
+      // The site still names this traveller for the sender: the NAME stands (not stale, not upgraded to site rank). An ACCOUNT the old side no
+      // longer has (an owner's "me" link the dashboard Removed while the switch was off) does not: it derives a role the old path does not give.
+      // The account alone is dropped, through the same writer, with the row's own decision and rank.
+      if (row.accountUserId !== null && row.via !== null && row.decidedBy !== null && row.decidedAt !== null) {
+        ops.push({ step, kind: "detach", channel: row.channel, key: row.key, username: row.username, via: row.via, decidedBy: row.decidedBy as DecidedBy, at: row.decidedAt });
+        existing.set(slot(row.channel, row.key), { ...row, accountUserId: null });
+      }
+      continue;
+    }
+    // An organizer's Release is `blocked for ever` on the old side; but "Not a member" (the ignore) and a removal write the same block, so a
+    // presence row that says IGNORED is the ignore's and is never turned into a Release: the row is cleared here and step 3 writes the ignore.
+    const presenceIgnored = row.channel === "whatsapp" && presence.get(row.key)?.state === "ignored";
+    const releasedAt = L || presenceIgnored ? undefined
+      : row.channel === "whatsapp" ? (presence.get(row.key)?.blockedUntil === "infinity" ? new Date(now.getTime() - 1) : undefined)
       : input.telegramReleases?.get(row.key);
     cleared.add(slot(row.channel, row.key));
     if (releasedAt) {
+      // (The WhatsApp Release carries no time of its own: it is dated a millisecond BEFORE the run's `now`, which is what the site step's decision
+      // is stamped with, so a site assignment made since the Release wins in this run and the end state is reached in one run, not two.)
       ops.push({ step, kind: "release", channel: row.channel, key: row.key, at: releasedAt });
       existing.set(slot(row.channel, row.key), { ...row, username: null, via: null, decidedBy: "organizer", decidedAt: releasedAt, accountUserId: null });
     } else {
@@ -552,6 +567,8 @@ export async function backfillTripIdentities(db: Pool, tripId: string, options: 
         case "merge": return mergePresence(inner, tripId, op.channel, op.key, op.merge, writeOptions);
         case "ignore": return ignoreSender(inner, tripId, op.channel, op.key, { decidedBy: op.decidedBy, at: op.at }, writeOptions);
         case "clear": return clearLink(inner, tripId, op.channel, op.key, writeOptions);
+        // The row's own name, via, decision and time with NO account: the writer's equal-username branch then changes the account alone.
+        case "detach": return setIdentity(inner, tripId, op.channel, op.key, { username: op.username, decidedBy: op.decidedBy, verifiedVia: op.via, at: op.at, accountUserId: null }, writeOptions);
         case "release": return setIdentity(inner, tripId, op.channel, op.key, { username: null, decidedBy: "organizer", at: op.at, ...(op.channel === "whatsapp" ? { accountUserId: null } : {}) }, writeOptions);
       }
     };
