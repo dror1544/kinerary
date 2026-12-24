@@ -286,6 +286,23 @@ describe('S4b: a file in a conversation WITH the companion reaches the companion
     show(t, 'S4b relay /pending then /media, a private turn with a photo', 'GET .../chat/pending?after=0, GET .../chat/media/<id> (exchange key)', { row: { ...row, created_at: 'x' }, media: { status: got.status, type: got.type, bytes: got.bytes.length } });
   });
 
+  test('a private photo goes to the relay without its position, whatever its owner\'s setting; a room photo is unchanged (boundary review of S4b, F4)', async () => {
+    // A JPEG with an Exif segment naming coordinates, made here (never committed, hard rule 3), as trip-chat-attachments.test.js makes it.
+    const exif = Buffer.concat([Buffer.from('Exif\0\0MM\0*\0\0\0\x08', 'latin1'), Buffer.from('GPSLatitude 48.0794 GPSLongitude 7.3581', 'latin1')]);
+    const seg = (marker, body) => Buffer.concat([Buffer.from([0xff, marker]), Buffer.from([(body.length + 2) >> 8, (body.length + 2) & 0xff]), body]);
+    const gps = () => Buffer.concat([Buffer.from([0xff, 0xd8]), seg(0xe0, Buffer.from('JFIF\0\x01\x01\0\0\x01\0\x01\0\0')), seg(0xe1, exif), seg(0xda, Buffer.from([1, 1, 0, 0, 0x3f, 0])), Buffer.alloc(32, 9), Buffer.from([0xff, 0xd9])]);
+    const priv = await upload(bob, gps(), 'where.jpg', 'image/jpeg');
+    assert.equal((await send(bob, solo.id, 'PRIVATE-WHERE', { attachments: [priv] })).status, 201);
+    const got = await media(priv);
+    assert.ok(got.status === 200 || got.status === 404, `served or withheld, never with the position (${got.status})`);
+    assert.ok(!got.bytes.includes('GPSLatitude'), 'no position in what the relay gets');
+    const room = await upload(bob, gps(), 'room-where.jpg', 'image/jpeg');
+    assert.equal((await send(bob, null, 'ROOM-WHERE', { attachments: [room], addressed: true })).status, 201);
+    const roomGot = await media(room);
+    assert.equal(roomGot.status, 200);
+    assert.ok(roomGot.bytes.includes('GPSLatitude'), 'the room path is unchanged: it follows the owner\'s setting (D7, kept as uploaded)');
+  });
+
   test('a photo alone in a companion-only conversation is a turn, as a photo alone is in the room: pending, addressed, served with no words, the file fetchable', async () => {
     const photo = await upload(bob, await jpeg(), 'alone.jpg', 'image/jpeg');
     const alone = await call('POST', '/api/chat/messages', { token: bob, body: { conversation_id: solo.id, attachments: [photo] } });

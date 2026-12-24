@@ -1582,12 +1582,15 @@ function registerInternalRoutes(app, { db, internal, featureOn, waiters, attachm
     if (!attachmentsReady()) return res.status(503).json({ error: 'attachments_unavailable' });
     if (!ATTACHMENT_ID.test(req.params.id)) return res.status(404).json({ error: 'not_found' });
     sweepExpired();
-    const row = db.prepare(`SELECT a.id, a.filename, a.mime, a.owner FROM chat_attachments a JOIN chat_messages m ON m.seq = a.message_seq
+    const row = db.prepare(`SELECT a.id, a.filename, a.mime, a.owner, m.conversation_id FROM chat_attachments a JOIN chat_messages m ON m.seq = a.message_seq
       WHERE a.id = @id AND m.author_kind = 'member' AND m.addressed = 1 AND m.relay_state = 'pending'
         AND ((m.audience = 'all' AND m.conversation_id IS NULL) OR ${SERVABLE('m')})`).get({ id: req.params.id, priv: featureOn(PRIVATE_SWITCH) ? 1 : 0 });
     if (!row) return res.status(404).json({ error: 'not_found' });
-    // The relay carries it on to the companion: nobody is identified, so a private member's photo goes without its position.
-    sendAttachment(res, attachmentsDir, row, servedImage && ((r, read) => servedImage({ row: r, viewer: null, read })));
+    // The relay carries it on to the companion: nobody is identified, so a private member's photo goes without its position. A PRIVATE row's photo
+    // goes without it whatever its owner's setting (`strip`): a private message carries no location at all (S1), and its photo none either
+    // (boundary review of S4b, F4).
+    const strip = row.conversation_id !== null && row.conversation_id !== undefined;
+    sendAttachment(res, attachmentsDir, row, servedImage && ((r, read) => servedImage({ row: r, viewer: null, read, strip })));
   });
 
   router.use((_req, res) => res.status(404).json({ error: 'not_found' }));

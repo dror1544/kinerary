@@ -368,6 +368,10 @@ This is the part that decides whether the feature is private in fact.
      public. No relay change closes this; the companion guard plugin (`.agents/hermes-plugins/private-conversation-guard/`) and the SOUL must, before
      `web_chat_private` is switched on.
    - Browser: the S4a line "the companion can't open files in a private conversation yet" is removed; `site/modern` rebuilt.
+   - Boundary review (2026-12-25) fixes: the room-context block folds every control character (FS, GS, RS, NEL and the rest) and drops format
+     characters, so a room member cannot start a line of the relay's own; look-alike brackets before the relay's wording become a parenthesis; a
+     member whose name reads as the companion's is shown as "a member"; the gate's own defusing also splits on FS, GS and RS. A private photo goes
+     to the relay with no position whatever its owner's setting (`servedImage`'s `strip`); a room photo is unchanged (D7).
    - Deploy order: relay (control plane) before trip sites.
    - Tests: `tests/trip-chat-private-files.test.js`, `tests/trip-chat-private.test.js`, `tests/trip-chat-private-relay.test.js`,
      `control-plane/api/test/web-chat-private-relay.test.ts` (39), `trip-web/src/chat-private-files.test.tsx`.
