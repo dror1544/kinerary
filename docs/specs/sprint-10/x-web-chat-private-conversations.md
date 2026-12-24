@@ -304,10 +304,32 @@ This is the part that decides whether the feature is private in fact.
      its thread from the TARGET the model writes, not from the session it runs in. A `conv-*` session can therefore address `<chat>:room`, or a target
      with no thread, and the send arrives as the room's (or as a send with no thread) with no marker of the session it came from; it can equally address
      the trip's Telegram group or WhatsApp chat, which carry another chat id. A scheduled job (`cronjob`) whose delivery carries no thread is the same. The
-     relay cannot tell any of these from the room's own session. **The closing rule is the companion's SOUL (a line forbidding `send_message` and
-     scheduling from a private conversation) and, if possible, a Hermes-side restriction of those tools for `conv-*` sessions. That is a separate
-     follow-up PR (profile-templates/ is not touched here) and a RELEASE CONDITION: the `web_chat_private` switch is not turned on for any trip until it
-     has landed.** Not observed live yet.
+     relay cannot tell any of these from the room's own session. **The closing rule is on the companion's side, in two layers, and it is a RELEASE CONDITION:
+     the `web_chat_private` switch is not turned on for any trip until both layers are on that trip's companion and the live check below has been done.**
+     **Built (2026-12-24, follow-up to S3, `profile-templates/familytrip-companion/` and `.agents/hermes-plugins/private-conversation-guard/`):**
+     (1) the SOUL's section "In a private conversation on the website, nothing leaves it", keyed on the line the relay puts at the head of every private
+     turn (`[private conversation: ...`, `privateLine`): no send elsewhere, no scheduled message, reminder or briefing created or changed, no group update,
+     daily message or reply for the room, nothing said there repeated anywhere; asked, it says plainly that this is not available in a private conversation
+     and that it can be done once they ask again in the chat for everyone ("Back to everyone"). The room may flow into a private conversation, never the
+     reverse (owner decision 4). The two SOUL rules it outranks (where a scheduled message goes, mirroring a group update) point at it.
+     (2) A Hermes plugin, `hermes-private-conversation-guard`, listed in `hermes-plugins.txt` so `companion-install-host.sh` installs and enables it like the
+     session-reset plugin. On Hermes's `pre_tool_call` it vetoes, in a turn whose session thread is `conv-<id>` (read from the session context; the session
+     key's last part is the second source), `cronjob_manage` for every action but `list`, `send_message` likewise, and the trip connection's
+     `publish_companion_group_update`, `publish_daily_message` and `publish_companion_reply`, with a message the companion can relay. Anything it cannot read is
+     allowed (the relay still refuses at delivery, and a guard that raises makes Hermes veto every tool). **Found while building it:** at the pinned Hermes
+     revision `4097709b0c` (the repo's `BASE_REV`; the four patches in `control-plane/deployment/hermes-patches/` do not touch the hook) `send_message` is
+     deliberately NOT a model tool, so the `<chat>:room` gap above is closed there by the model having no such tool; the scheduler and the trip connection's
+     publishing tools are the real roads out, and the guard names `send_message` only so a later revision does not bring the gap back.
+     **Tests:** `tests/scripts/test_private_conversation_guard.py` (digest, static read, the decision, the installer, and the veto through Hermes's own dispatch
+     with the session variables bound as the gateway binds them, including from the worker thread a tool runs on) and
+     `profile-templates/familytrip-companion/tests/test_template.py::test_soul_keeps_a_private_web_conversation_inside_itself`.
+     **Not done, and what the release condition still waits for:** the live AC-10 check with a real companion on a test trip, in a `conv-*` conversation:
+     ask it to schedule a message, to send one to the Telegram group and to publish a daily message, and see each refused in plain words with nothing
+     written; then the same asks in the room, which must still work. Before that, on the VM: the companion's install re-run and its gateway restarted
+     (the plugin reaches a companion only then), and `hermes plugins list` for that profile showing `hermes-private-conversation-guard` enabled. Not
+     confirmed from this repo: the Hermes revision the VM image actually runs (`BASE_REV` is what the repo builds from; `hermes-image-check.sh` compares the patch set, not the base); a delegated
+     child's access to the connection's publishing tools; the MCP tool names when a connection's name makes `mcp__<connection>__<tool>` longer than 64
+     characters (Hermes then adds a hash and the guard's by-name match misses; every trip's connection is `trip-mcp` today).
    - **Working state:** the three dots are drawn by the browser from the row's own `delivered` state, which only a party is served (the read rule), so
      they reach the parties alone and nothing in the browser changes. The room's status line ("the companion is checking") is room-wide and every
      member reads it, and `typing` has no reader: a private turn sets neither, so a non-party sees nothing and a party sees the dots only. A

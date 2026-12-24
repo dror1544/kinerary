@@ -1,0 +1,14 @@
+name: hermes-private-conversation-guard
+label: Private Conversation Guard
+kind: standalone
+version: 1.0.0
+description: >
+  Keeps a private conversation on the trip website's chat inside itself. In a
+  turn whose session thread is `conv-<id>` (the relay's name for one private
+  conversation) it vetoes the tools that would speak or schedule anywhere else:
+  a scheduled job or reminder, a message to another chat, a group update, the
+  site's daily message, a reply for the shared room. Reading is untouched. In
+  any other session, and whenever the thread cannot be read, it does nothing.
+author: Kinerary
+provides_hooks:
+  - pre_tool_call

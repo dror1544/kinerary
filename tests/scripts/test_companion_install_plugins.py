@@ -128,6 +128,10 @@ class Sandbox(unittest.TestCase):
                         ignore=shutil.ignore_patterns("tests", "eval", "__pycache__"))
         shutil.copytree(REPO / ".agents/hermes-plugins/session-reset-policy",
                         self.repo / ".agents/hermes-plugins/session-reset-policy")
+        # This file is about the session-reset plugin alone, and its fake hermes knows only that one. The shipped list
+        # names more plugins (the private-conversation guard); the guard's own install is in
+        # test_private_conversation_guard.py, against the same installer.
+        (self.repo / "profile-templates/familytrip-companion/hermes-plugins.txt").write_text(PLUGIN + "\n")
         self.script = self.repo / "scripts/companion-install-host.sh"
         exe(self.bin / "hermes", FAKE_HERMES.replace("__PY__", sys.executable))
         exe(self.bin / "uname", '#!/bin/sh\n[ "$1" = "-s" ] && echo Linux || echo Linux\n')
