@@ -124,6 +124,11 @@ class Tests(unittest.TestCase):
   # Looking is fine; repeating is not; the room may flow in, never out.
   self.assertIn('Looking at what is already scheduled is fine',section)
   self.assertIn('Never repeat anything said there',section)
+  # #915 release condition: Hermes' memory and session_search are per profile, so a private turn saves nothing and searches nothing
+  # (the guard plugin refuses both; this is the companion's own side of it, and what it says when refused).
+  self.assertIn('Never save anything said there to your memory, and never search your earlier conversations from there',section)
+  self.assertIn('would come back in the room',section)
+  self.assertIn('say plainly that what is said in a private conversation is not kept for the other chats',section)
   self.assertIn('What was said in the room may be used in a private conversation; nothing said in a private conversation is ever used in the room',section)
   # Declining: plain words, the way back, the button's own name, and no promise to do it on the side.
   self.assertIn('not available in a private conversation',section)

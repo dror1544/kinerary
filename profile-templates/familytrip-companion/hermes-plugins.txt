@@ -6,6 +6,7 @@
 # under .agents/hermes-plugins/<dir>/ with a PIN file (the upstream commit and a digest of what is copied).
 # Nothing is fetched at install time.
 hermes-session-reset-policy
-# Keeps a private web-chat conversation (session thread conv-<id>) from scheduling or publishing anywhere else
-# (#915, S3 follow-up). First party: PIN carries a placeholder sha.
+# Keeps a private web-chat conversation (session thread conv-<id>) from scheduling or publishing anywhere else, and
+# from saving to memory or searching earlier conversations; clears private conversations out of every session_search
+# result in every session (#915, S3 follow-up and release condition). First party: PIN carries a placeholder sha.
 hermes-private-conversation-guard
