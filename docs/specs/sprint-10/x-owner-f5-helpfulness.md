@@ -148,3 +148,22 @@ Refusals: `400 {error:"bad_range"|"range_too_long"|"bad_time_zone"}`. No Postgre
 
 No migration and no setting. The pages show data only where `ASSISTANT_EVENTS_ENABLED=1` is set on the relay; the tool
 lines need the companion's event plugin, the backup-model line needs `USAGE_LEDGER_ENABLED=1`.
+
+## 9. Built as: the server half
+
+`control-plane/api/src/owner-helpfulness.ts`, registered from `owner-routes.ts` next to the model routes. The shapes in 5.1 are unchanged; these are the
+choices the spec left open.
+
+- **`recorded`** is true when at least one assistant event with a trip exists in the range (fleet route) or for that trip (trip route). The ledger does not
+  count toward it. `backupModel.recorded` is separate: true when the ledger has a row for that trip in the range (a day card: on that day).
+- **A day with ledger rows and no assistant event** is not a day card (absent, section 3.1), but its calls are in the trip's `total.backupModel`, because that
+  line is independent of the events (section 4). That one line can therefore exceed the sum of the day cards' lines; every other count is exactly their sum.
+- **Defaults.** `tz` `UTC`; `until` today in `tz` (read from the injected clock, the only read of it); `from` six days before `until`. A `from` alone runs to today.
+  `from` and `until` are both inclusive, at most 31 days. Order of refusal: zone, then dates, then (trip route) the trip.
+- **Zone checks.** A strict IANA shape, then `Intl`, then Postgres: a name `Intl` knows and Postgres does not (some legacy aliases) is `bad_time_zone`, not 500.
+- **Retired** is the slug prefix `retired-` (`trip-retirement.ts`), as the F3 trip page decides it. The stored slug is served, as `/v1/owner/trips` does.
+- **Total over days.** Counts added, latencies pooled, rates derived once. The two reply times keep `deriveRates`'s shape: `numerator` is the value in
+  milliseconds, `denominator` the number of replied turns, so they are not a count and do not sum.
+- **Audit.** One `owner.read.usage` row per answered read, target `helpfulness` or `helpfulness:trip:<id>`; the range and zone are not in it.
+- **A database failure** is `500 {"error":"unavailable"}`, logged as `owner.helpfulness_failed` with the Postgres error code only.
+- **Unknown or mis-shaped trip id** on the trip route is `404 {"error":"not_found"}`, after the range and zone checks and, for a mis-shaped id, with no query.
