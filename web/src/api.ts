@@ -512,10 +512,33 @@ export const getWhatsAppIdentityLinks = (tripId: string) =>
 export const releaseWhatsAppIdentityLink = (tripId: string, linkId: string) =>
   api<{ status: string }>(`/v1/trips/${encodeURIComponent(tripId)}/whatsapp-identity-links/${encodeURIComponent(linkId)}`, { method: "DELETE" });
 
-/** Edit trip (S4, first slice): the owner changes the name, destination or type. The server's own sentences come back as the error message. */
-const tripDetailsSchema = z.object({ id: z.string(), title: z.string().nullable(), destination: z.string().nullable(), tripType: z.enum(["family", "couple", "group", "other"]) });
-export const updateTripDetails = (tripId: string, change: { name?: string; destination?: string; type?: string }) =>
+/**
+ * Edit trip (S4): the owner changes the name, destination, type or dates. The server's own sentences come back as the error message.
+ * A change of DATES can be asked as a preview first (`preview: true`, dates only: nothing is written), which says what would move,
+ * which reservations no longer fit and whether the trip is already running; a running trip is saved only with `confirmRunning`.
+ * `endDate: null` is an empty return date (stored as none).
+ */
+export type TripDatesChange = { startDate?: string; endDate?: string | null };
+export type TripChange = { name?: string; destination?: string; type?: string; confirmRunning?: boolean; preview?: boolean } & TripDatesChange;
+const rangeSchema = z.object({ start: z.string().nullable(), end: z.string().nullable() });
+const datesSummarySchema = z.object({
+  offsetDays: z.number(), running: z.boolean(), today: z.string().nullable(), oldRange: rangeSchema, newRange: rangeSchema,
+  daysMoved: z.number(), itemsMoved: z.number(), itemsUnscheduled: z.number(), headlinesRemoved: z.number(), daysKeptAsTheyAre: z.number(), newEmptyDays: z.number(),
+  flagged: z.array(z.object({ bookingId: z.number(), name: z.string(), type: z.string(), from: z.string().nullable(), to: z.string().nullable(), reason: z.enum(["outside_trip_dates", "plan_item_moved"]) })),
+});
+export type TripDatesSummary = z.infer<typeof datesSummarySchema>;
+const tripDetailsSchema = z.object({
+  id: z.string(), title: z.string().nullable(), destination: z.string().nullable(), tripType: z.enum(["family", "couple", "group", "other"]),
+  startDate: z.string().nullable(), endDate: z.string().nullable(),
+  preview: z.boolean().optional(), dates: datesSummarySchema.optional(),
+  /** A trip with no site yet takes its dates alone; what its interview did with them. */
+  draft: z.boolean().optional(), interview: z.enum(["none", "seeded", "paused"]).optional(),
+});
+export type TripDetails = z.infer<typeof tripDetailsSchema>;
+export const updateTripDetails = (tripId: string, change: TripChange) =>
   api<unknown>(`/v1/trips/${encodeURIComponent(tripId)}`, { method: "PATCH", body: JSON.stringify(change) }).then((value) => tripDetailsSchema.parse(value));
+export const previewTripDates = (tripId: string, change: Required<Pick<TripDatesChange, "startDate">> & Pick<TripDatesChange, "endDate">) =>
+  updateTripDetails(tripId, { ...change, preview: true });
 
 export const getMe = () => api<unknown>("/v1/me").then((value) => meSchema.parse(value));
 export const getTrips = () => api<unknown>("/v1/trips").then((value) => z.object({ trips: z.array(z.union([tripSchema, memberTripSchema])) }).parse(value));

@@ -291,6 +291,9 @@ const bookingSchema = z.object({
   // on the site, or true when the file dropped it. Absent for members, always.
   seed_changed: z.record(z.string(), z.unknown()).optional(),
   seed_removed: z.boolean().optional(),
+  // The trip's dates were moved from the dashboard and this reservation's own dates no longer fit them (server/trip-dates.js). Never rewritten:
+  // shown until its dates change or an organizer confirms it. A value this build does not know reads as "no flag" (zod drops it).
+  date_flag: z.enum(["outside_trip_dates", "plan_item_moved"]).optional().catch(undefined),
 });
 
 export type Booking = z.infer<typeof bookingSchema>;
@@ -431,6 +434,7 @@ export const extractBookingDetails = (body: FormData) => api<ExtractedBooking>("
 export const extractBookingDraft = (body: FormData) => api<{ ok: true; booking: Booking; extracted: unknown }>("/api/bookings/extract-draft", { method: "POST", body });
 // "The trip file changed this" — keep mine (`keep`) or use the new one (`accept`) (#382).
 export type SeedAnswer = "accept" | "keep";
+export const confirmBookingDateFlag = (id: number) => api<{ ok: true }>(`/api/bookings/${id}/date-flag/confirm`, { method: "POST" });
 export const answerBookingSeed = (id: number, answer: SeedAnswer) => api<{ ok: true }>(`/api/bookings/${id}/${answer}-seed`, { method: "POST" });
 export const answerItemSeed = (itemUid: string, answer: SeedAnswer) => api<{ ok: true }>(`/api/itinerary/items/${encodeURIComponent(itemUid)}/${answer}-seed`, { method: "POST" });
 // "Keep both" (#550): the organizer accepts a same-time conflict between two plan items.

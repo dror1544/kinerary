@@ -16,6 +16,8 @@ import { generatePlan, retryProvision } from "./planner.js";
 import { RETIRED_SLUG_PREFIX } from "./trip-retirement.js";
 import { issueApproval } from "./plan-approval.js";
 import { removeMember } from "./member-removal.js";
+import { parseDatesChange, postTripDates, SiteTooOldForDatesError, type SiteDatesOutcome } from "./trip-dates.js";
+import { setCardDatesForInterview } from "./interview.js";
 import { issueChatBindingCode, listWhatsAppConnections, removeWhatsAppConnection, tripEntitlement, WHATSAPP_SWITCH } from "./chat-binding-codes.js";
 import { featureEnabled, setFeatureSwitch } from "./feature-switches.js";
 import { groupAddUrl } from "./companion-intro.js";
@@ -316,6 +318,8 @@ export interface RuntimeAccountAdapter {
   }): Promise<void>;
   /** Sets the trip's name on its site (Edit trip, x-dashboard-user-pages S4). Optional so an adapter without it refuses the edit instead of half-applying it. */
   setTripName?(input: { tripId: string; title: string; updatedBy: string }): Promise<string>;
+  /** Previews or applies the trip's dates on its site (Edit trip, S4). The target days, never an offset. Optional for the same reason. */
+  changeTripDates?(input: { tripId: string; updatedBy: string; startDate: string; endDate: string | null; preview: boolean; confirmRunning: boolean }): Promise<SiteDatesOutcome>;
 }
 
 /** The trip site answered 409 to a binding: the person, or the traveller name, is already bound there. Not an outage. */
@@ -359,6 +363,10 @@ export class HttpRuntimeAccountAdapter implements RuntimeAccountAdapter {
     const answer = await response.json().catch(() => null) as { title?: unknown } | null;
     if (!answer || typeof answer.title !== "string" || !answer.title) throw new Error("RUNTIME_TRIP_DETAILS_BAD_ANSWER");
     return answer.title;
+  }
+
+  changeTripDates(input: Parameters<NonNullable<RuntimeAccountAdapter["changeTripDates"]>>[0]): Promise<SiteDatesOutcome> {
+    return postTripDates(this.runtimeOrigin, this.apiKey, input);
   }
 }
 
@@ -2501,17 +2509,22 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     });
   });
 
-  // EDIT TRIP (x-dashboard-user-pages S4, first slice): the name, destination and type of the trip. The owner's alone on a full session
-  // (policy "account"; ten a minute per user), behind the per-trip switch `dashboard_v2`: every other caller, and a trip that is not theirs,
-  // gets one 404 BEFORE anything is read or written. Everything is validated first. The name goes to the trip's SITE first (so a site that
-  // is down changes nothing here), then the trip row; the destination and type are labels the control plane holds, and the site shows
-  // neither. The row is marked as edited, so confirming an interview again cannot undo it. Dates are a later slice.
+  // EDIT TRIP (x-dashboard-user-pages S4): the name, destination and type of the trip, and its DATES. The owner's alone on a full session
+  // (policy "account"; ten changes a minute per user, thirty previews), behind the per-trip switch `dashboard_v2`: every other caller, and a
+  // trip that is not theirs, gets one 404 BEFORE anything is read or written. Everything is validated first. The site is told first (the
+  // name; then the dates, as target days), then the trip row, so a site that is down changes nothing here, and a row write that fails after
+  // the site took the change is put right by saving again (the site works out the offset itself, so nothing moves twice). The row is
+  // marked as edited, so confirming an interview again cannot undo it. `preview: true` (dates only) writes nothing and answers what would
+  // move, which reservations no longer fit and whether the trip is already running. A trip with no site yet takes its dates alone:
+  // while its interview is still running the interview is seeded with them, and one that already holds a date answer is never rewritten.
   const tripDetailsAttempts: Attempts = new Map();
+  const tripDatesPreviewAttempts: Attempts = new Map();
   app.patch("/v1/trips/:id", async (request, reply) => {
     const user = await requireMutation(request, reply, deps);
     if (!user) return;
     reply.header("cache-control", "private, no-store");
-    if (!admitLogin(tripDetailsAttempts, user.id, 10)) {
+    const previewing = (request.body as { preview?: unknown } | null)?.preview === true;
+    if (!admitLogin(previewing ? tripDatesPreviewAttempts : tripDetailsAttempts, user.id, previewing ? 30 : 10)) {
       return reply.header("retry-after", "60").code(429).send({ error: "RATE_LIMITED" });
     }
     const tripId = (request.params as { id?: string }).id ?? "";
@@ -2521,8 +2534,15 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       const body = request.body;
       if (!body || typeof body !== "object" || Array.isArray(body)) return reply.code(400).send({ error: "INVALID_REQUEST" });
       const fields = body as Record<string, unknown>;
-      if (Object.keys(fields).some((key) => key !== "name" && key !== "destination" && key !== "type")) return reply.code(400).send({ error: "INVALID_REQUEST" });
-      if (fields.name === undefined && fields.destination === undefined && fields.type === undefined) return reply.code(400).send({ error: "INVALID_REQUEST" });
+      const KNOWN = ["name", "destination", "type", "startDate", "endDate", "preview", "confirmRunning"];
+      if (Object.keys(fields).some((key) => !KNOWN.includes(key))) return reply.code(400).send({ error: "INVALID_REQUEST" });
+      if ((fields.preview !== undefined && typeof fields.preview !== "boolean") || (fields.confirmRunning !== undefined && typeof fields.confirmRunning !== "boolean")) {
+        return reply.code(400).send({ error: "INVALID_REQUEST" });
+      }
+      const touchesDates = fields.startDate !== undefined || Object.hasOwn(fields, "endDate");
+      const touchesDetails = fields.name !== undefined || fields.destination !== undefined || fields.type !== undefined;
+      if (!touchesDates && !touchesDetails) return reply.code(400).send({ error: "INVALID_REQUEST" });
+      if (fields.preview === true && (touchesDetails || !touchesDates)) return reply.code(400).send({ error: "INVALID_REQUEST" });
       let name: string | undefined;
       let destination: string | undefined;
       if (fields.name !== undefined) {
@@ -2538,41 +2558,108 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       if (fields.type !== undefined && !(TRIP_TYPES as readonly unknown[]).includes(fields.type)) {
         return reply.code(400).send({ error: "INVALID_TRIP_TYPE", message: "The trip type is family, couple, group or other." });
       }
+      const card = (await deps.db.query<{ start_date: string | null; end_date: string | null; lifecycle_state: string }>(
+        "SELECT start_date::text AS start_date, end_date::text AS end_date, lifecycle_state FROM control_plane.trips WHERE id = $1", [tripId])).rows[0];
+      if (!card) return reply.code(404).send({ error: "NOT_FOUND" });
+      let dates: { startDate: string | null; endDate: string | null; changed: boolean } | null = null;
+      if (touchesDates) {
+        const parsed = parseDatesChange(fields, card);
+        if (!parsed.ok) return reply.code(400).send({ error: "INVALID_TRIP_DATES", message: parsed.sentence });
+        dates = parsed.value;
+      }
+      const confirmRunning = fields.confirmRunning === true;
       const log = deps.emailAuthLog ?? ((line: string) => process.stderr.write(`${line}\n`));
-      // A trip with no ready site has nothing to rename: the button is not shown for it, and the answer says why.
+      const read = async (extra: Record<string, unknown> = {}) => {
+        const row = (await deps.db.query<{ title: string | null; destination_label: string | null; trip_type: string | null; start_date: string | null; end_date: string | null }>(
+          "SELECT title, destination_label, trip_type, start_date::text AS start_date, end_date::text AS end_date FROM control_plane.trips WHERE id = $1", [tripId])).rows[0]!;
+        return { id: tripId, title: row.title, destination: row.destination_label, tripType: row.trip_type ?? "other", startDate: row.start_date, endDate: row.end_date, ...extra };
+      };
       const ready = await deps.db.query("SELECT 1 FROM control_plane.runtime_routes WHERE trip_id = $1 AND state = 'ready'", [tripId]);
-      if (!ready.rowCount) return reply.code(409).send({ error: "SITE_NOT_READY", message: "The trip site is not ready yet, so its details cannot be changed yet." });
-      // The site first, for the name: a site that cannot take it leaves the row as it was. The row keeps the name AS THE SITE STORED IT.
-      if (name !== undefined) {
-        if (!deps.runtimeAccounts.setTripName) return reply.code(503).send({ error: "SITE_UNAVAILABLE", message: "The trip site cannot take a new name right now. Try again in a minute." });
+
+      // A trip with no ready site: its dates alone, and only while it is still being planned.
+      if (!ready.rowCount) {
+        if (touchesDetails) return reply.code(409).send({ error: "SITE_NOT_READY", message: "The trip site is not ready yet, so its details cannot be changed yet." });
+        const draftDates = dates!;
+        const outcome = await setCardDatesForInterview(deps.db, tripId, { startDate: draftDates.startDate!, endDate: draftDates.endDate }, { dryRun: fields.preview === true || !draftDates.changed });
+        if (!outcome.ok) {
+          if (outcome.reason === "INTERVIEW_HOLDS_DATES") {
+            return reply.code(409).send({ error: "INTERVIEW_HOLDS_DATES", message: "The interview already has dates for this trip. Change them there, so nothing you told it is overwritten." });
+          }
+          if (outcome.reason === "NOT_A_DRAFT") return reply.code(409).send({ error: "SITE_NOT_READY", message: "The trip is being built, so its dates cannot be changed until its site is ready." });
+          return reply.code(404).send({ error: "NOT_FOUND" });
+        }
+        if (fields.preview === true) return { preview: true, ...(await read()), draft: true, interview: outcome.interview };
+        if (draftDates.changed) log(structuredLog("info", "trip_details.edited", { via: "dashboard", fields: "dates", draft: true, interview: outcome.interview }));
+        return read({ draft: true, interview: outcome.interview });
+      }
+
+      // A built trip. The site first (the name, then the dates), the row last: every site call is safe to repeat.
+      const siteDates = dates && (dates.changed || fields.preview === true);
+      let outcome: SiteDatesOutcome | null = null;
+      // Nothing asked that changes anything: the answer is what the row already says.
+      if (!touchesDetails && fields.preview !== true && dates && !dates.changed) return read();
+      if (siteDates && !deps.runtimeAccounts.changeTripDates) return reply.code(503).send({ error: "SITE_UNAVAILABLE", message: "The trip site cannot take new dates right now. Try again in a minute." });
+      if (name !== undefined && !deps.runtimeAccounts.setTripName) return reply.code(503).send({ error: "SITE_UNAVAILABLE", message: "The trip site cannot take a new name right now. Try again in a minute." });
+      const askSite = async (preview: boolean) => {
         try {
-          name = await deps.runtimeAccounts.setTripName({ tripId, title: name, updatedBy: user.id });
+          return await deps.runtimeAccounts.changeTripDates!({ tripId, updatedBy: user.id, startDate: dates!.startDate!, endDate: dates!.endDate, preview, confirmRunning });
+        } catch (error) {
+          if (error instanceof SiteTooOldForDatesError) {
+            log(structuredLog("warn", "trip_details.site_without_dates", {}));
+            return reply.code(409).send({ error: "SITE_NOT_UPDATED", message: "This trip's site has to be updated before its dates can be changed from here." });
+          }
+          log(structuredLog("warn", "trip_details.site_unreachable", { field: "dates" }));
+          return reply.code(502).send({ error: "SITE_UNREACHABLE", message: "The trip site did not confirm the new dates. Try again in a minute; saving again sets it right." });
+        }
+      };
+      if (fields.preview === true) {
+        const asked = await askSite(true);
+        if ("statusCode" in asked) return asked;
+        return { preview: true, ...(await read()), dates: asked.dates };
+      }
+      // A running trip needs the owner's explicit yes BEFORE the name is sent: nothing goes to the site half-applied.
+      if (siteDates) {
+        const asked = await askSite(true);
+        if ("statusCode" in asked) return asked;
+        if (asked.dates.running && !confirmRunning) {
+          return reply.code(409).send({ error: "RUNNING_NEEDS_CONFIRM", message: "This trip has already started. Confirm to move its dates.", dates: asked.dates });
+        }
+      }
+      if (name !== undefined) {
+        try {
+          name = await deps.runtimeAccounts.setTripName!({ tripId, title: name, updatedBy: user.id });
         } catch {
           log(structuredLog("warn", "trip_details.site_unreachable", { field: "name" }));
           return reply.code(502).send({ error: "SITE_UNREACHABLE", message: "The trip site did not confirm the new name. Try again in a minute; saving again sets it right." });
         }
       }
-      const edited = [name !== undefined && "name", destination !== undefined && "destination", fields.type !== undefined && "type"].filter(Boolean) as string[];
+      if (siteDates) {
+        const applied = await askSite(false);
+        if ("statusCode" in applied) return applied;
+        if (applied.kind === "running") return reply.code(409).send({ error: "RUNNING_NEEDS_CONFIRM", message: "This trip has already started. Confirm to move its dates.", dates: applied.dates });
+        outcome = applied;
+      }
+      const edited = [name !== undefined && "name", destination !== undefined && "destination", fields.type !== undefined && "type", dates?.changed && "dates"].filter(Boolean) as string[];
       try {
         const updated = await deps.db.query(
           `UPDATE control_plane.trips
               SET title = COALESCE($2, title), destination_label = COALESCE($3, destination_label), trip_type = COALESCE($4, trip_type),
+                  start_date = CASE WHEN $6::boolean THEN $7::date ELSE start_date END, end_date = CASE WHEN $6::boolean THEN $8::date ELSE end_date END,
                   details_edited_at = now(), updated_at = now(),
                   details_edited_fields = ARRAY(SELECT DISTINCT field FROM unnest(details_edited_fields || $5::text[]) AS field ORDER BY field)
             WHERE id = $1`,
-          [tripId, name ?? null, destination ?? null, typeof fields.type === "string" ? fields.type : null, edited],
+          [tripId, name ?? null, destination ?? null, typeof fields.type === "string" ? fields.type : null, edited,
+            Boolean(dates?.changed), dates?.startDate ?? null, dates?.endDate ?? null],
         );
         if (!updated.rowCount) return reply.code(404).send({ error: "NOT_FOUND" });
       } catch {
-        // The site may already show the new name: never the database's own words, and the same action puts the two right.
+        // The site may already show the new value: never the database's own words, and the same action puts the two right.
         log(structuredLog("error", "trip_details.row_write_failed", { fields: edited.join(",") }));
         return reply.code(500).send({ error: "SAVE_FAILED", message: "The change did not save completely. Try again; saving again sets it right." });
       }
       // Which fields moved, never their values: a name is the family's, and logs are not the place for it.
       log(structuredLog("info", "trip_details.edited", { via: "dashboard", fields: edited.join(",") }));
-      const read = (await deps.db.query<{ title: string | null; destination_label: string | null; trip_type: string | null }>(
-        "SELECT title, destination_label, trip_type FROM control_plane.trips WHERE id = $1", [tripId])).rows[0]!;
-      return { id: tripId, title: read.title, destination: read.destination_label, tripType: read.trip_type ?? "other" };
+      return read(outcome ? { dates: outcome.dates } : {});
     });
   });
 

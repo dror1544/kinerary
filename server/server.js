@@ -13,6 +13,7 @@ const livingJourney = require('./living-journey');
 const documentGuard = require('./document-guard');
 const { createTripEvents } = require('./trip-events');
 const { createTripStructure } = require('./trip-structure');
+const tripDatesModule = require('./trip-dates');
 const seedReconcile = require('./seed-reconcile');
 const { createHotelPlaces } = require('./hotel-place');
 const { createControlPlaneAuth } = require('./control-plane-auth');
@@ -538,14 +539,20 @@ db.exec(`CREATE TABLE IF NOT EXISTS trip_details (
   original_title    TEXT,
   original_title_en TEXT
 )`);
+tripDatesModule.ensureSchema(db);
 function applyTripDetails() {
   const row = db.prepare('SELECT title FROM trip_details WHERE id = 1').get();
-  if (!row || !row.title) return;
   if (!TRIP_CONFIG.meta || typeof TRIP_CONFIG.meta !== 'object') TRIP_CONFIG.meta = {};
-  // The name is one string from the dashboard, so both languages show it: leaving the other language's old title would show the
-  // family a name nobody chose.
-  TRIP_CONFIG.meta.title = row.title;
-  TRIP_CONFIG.meta.title_en = row.title;
+  if (row && row.title) {
+    // The name is one string from the dashboard, so both languages show it: leaving the other language's old title would show the
+    // family a name nobody chose.
+    TRIP_CONFIG.meta.title = row.title;
+    TRIP_CONFIG.meta.title_en = row.title;
+  }
+  // The dates the owner set (x-dashboard-user-pages S4): the stops and the meta dates move to them, by the change from what the file says,
+  // so a file that already carries them (the site's own write of the config) or a re-provisioned one both end up in the same place.
+  const dates = tripDatesModule.storedTarget(db);
+  if (dates) tripDatesModule.shiftConfig(TRIP_CONFIG, dates);
 }
 applyTripDetails();
 db.exec(`CREATE TABLE IF NOT EXISTS whatsapp_senders (
@@ -1355,6 +1362,13 @@ const tripStructure = createTripStructure({
 function effectiveConfig() {
   return tripStructure.effectiveConfig();
 }
+// Trip dates edited from the dashboard (x-dashboard-user-pages S4): the plan move, the overlay row and the reservation flags.
+const tripDates = tripDatesModule.createTripDates({
+  db,
+  base: () => TRIP_CONFIG,
+  journey: () => journey,
+  structure: () => tripStructure,
+});
 // A rebuild that drops a stop an organizer edited leaves its override with
 // nothing to apply to; it is not served. Say so at boot rather than let the
 // edit vanish quietly: ids in the log (organizer-only by definition), a count
@@ -1595,6 +1609,9 @@ app.get('/api/agent/brief', organizerOrAgentRequired, (_req, res) => {
     } : null,
     standing_instructions: instructions,
     needs,
+    // Reservations whose own dates no longer fit the trip's dates (they were moved from the dashboard): the organizer has to change or
+    // confirm each one. Never rewritten here: say so when a question touches one. Empty most of the time.
+    reservations_to_check: tripDates.briefFlags(),
     // Same reasoning as disclosure_policy below — and the same failure it
     // prevents: persona.gender was served as a bare value with nothing saying
     // what to DO with it, so the assistant took its own gender from how its
@@ -2716,15 +2733,27 @@ function savePhotosFromWebChat({ username, text, addressed, createdAt, files, lo
 // The control plane has already checked that the caller is the trip's owner; the site checks the text again and keeps its own copy.
 app.post('/api/internal/control-plane/trip-details', controlPlaneAuth.internal, (req, res) => {
   const body = req.body || {};
+  const by = typeof body.updatedBy === 'string' && /^[A-Za-z0-9._:-]{1,64}$/.test(body.updatedBy) ? body.updatedBy : null;
+  // One thing per request: the name, or the dates. The control plane sends them separately so one failing cannot half-apply the other.
+  if (body.dates !== undefined) {
+    if (body.title !== undefined) return res.status(400).json({ error: 'one_change_at_a_time' });
+    const dates = body.dates;
+    if (!dates || typeof dates !== 'object' || Array.isArray(dates)) return res.status(400).json({ error: 'invalid_dates' });
+    // Absolute target days, never an offset: a retry after a half-finished save moves nothing a second time.
+    const target = { departure: dates.departure, returnDate: dates.returnDate === undefined ? null : dates.returnDate };
+    const outcome = body.preview === true ? tripDates.preview(target) : tripDates.apply(target, { by, confirmRunning: body.confirmRunning === true });
+    return res.status(outcome.status).json(outcome.body);
+  }
   if (typeof body.title !== 'string') return res.status(400).json({ error: 'invalid_title' });
   const title = textRules.cleanText(body.title, { kind: 'line', max: 80 });
   if (!title || [...title].length < 2) return res.status(400).json({ error: 'invalid_title' });
-  const by = typeof body.updatedBy === 'string' && /^[A-Za-z0-9._:-]{1,64}$/.test(body.updatedBy) ? body.updatedBy : null;
   // The first edit keeps what the file said, so the original can always be brought back.
   const originalTitle = (TRIP_CONFIG.meta && typeof TRIP_CONFIG.meta.title === 'string') ? TRIP_CONFIG.meta.title : null;
   const originalTitleEn = (TRIP_CONFIG.meta && typeof TRIP_CONFIG.meta.title_en === 'string') ? TRIP_CONFIG.meta.title_en : null;
   db.prepare(`INSERT INTO trip_details (id, title, updated_at, updated_by, original_title, original_title_en) VALUES (1, ?, datetime('now'), ?, ?, ?)
-              ON CONFLICT(id) DO UPDATE SET title = excluded.title, updated_at = excluded.updated_at, updated_by = excluded.updated_by`).run(title, by, originalTitle, originalTitleEn);
+              ON CONFLICT(id) DO UPDATE SET title = excluded.title, updated_at = excluded.updated_at, updated_by = excluded.updated_by,
+                original_title = CASE WHEN trip_details.title IS NULL THEN excluded.original_title ELSE trip_details.original_title END,
+                original_title_en = CASE WHEN trip_details.title IS NULL THEN excluded.original_title_en ELSE trip_details.original_title_en END`).run(title, by, originalTitle, originalTitleEn);
   applyTripDetails();
   res.json({ ok: true, title });
 });
@@ -4016,7 +4045,19 @@ app.get('/api/bookings', authRequired, (req, res) => {
   // is stored, so an edit form never saves a derived link back.
   // seed_changed / seed_removed are the organizer's: "the trip file changed this booking" (#382).
   const organizer = canReviewDrafts(req);
-  res.json(db.prepare(sql).all(...params).map((booking) => seedReconcile.shapeBooking(hotelPlaces.decorateBooking(booking), organizer)));
+  // A reservation whose dates no longer fit the trip's dates carries the reason, until its dates change or an organizer confirms it.
+  const flags = new Map(tripDates.activeFlags().map((flag) => [flag.booking_id, flag.reason]));
+  res.json(db.prepare(sql).all(...params).map((booking) => {
+    const shaped = seedReconcile.shapeBooking(hotelPlaces.decorateBooking(booking), organizer);
+    return flags.has(booking.id) ? { ...shaped, date_flag: flags.get(booking.id) } : shaped;
+  }));
+});
+
+// An organizer (or the companion acting for one) says a flagged reservation is fine as it is. The booking's own dates are not touched.
+app.post('/api/bookings/:id/date-flag/confirm', organizerOrAgentRequired, (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || !tripDates.confirmFlag(id, req.user.username)) return res.status(404).json({ error: 'no standing date flag on that booking' });
+  res.json({ ok: true });
 });
 
 app.post('/api/bookings/extract-draft', organizerOrAgentRequired, extractUpload.single('file'), async (req, res) => {

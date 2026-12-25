@@ -265,7 +265,7 @@ describe('system writers do not mark (Dror, 2026-11-16)', () => {
 
   test('every automatic writer in the closed set is skipped', () => {
     const { SYSTEM_AUTHORS } = require('../server/recent-changes.js');
-    assert.deepEqual([...SYSTEM_AUTHORS].sort(), ['config', 'config-reconcile', 'enrichment', 'legacy-plan', 'legacy-promote-config-days']);
+    assert.deepEqual([...SYSTEM_AUTHORS].sort(), ['config', 'config-reconcile', 'enrichment', 'legacy-plan', 'legacy-promote-config-days', 'trip-dates']);
     for (const author of SYSTEM_AUTHORS) {
       const t = trip({ ageMs: 5 * H });
       t.edit(H, setTime('Visit Central Park', '19:00'), author);
@@ -436,7 +436,7 @@ describe('diffPlanVersions (1C)', () => {
   test('system writers never produce a change (the same closed set as the marks)', () => {
     const t = trip();
     const base = activeId(t);
-    for (const author of ['config', 'legacy-plan', 'legacy-promote-config-days', 'config-reconcile', 'enrichment']) {
+    for (const author of ['config', 'legacy-plan', 'legacy-promote-config-days', 'config-reconcile', 'enrichment', 'trip-dates']) {
       t.edit(H, setTime('Visit Central Park', author.length > 8 ? '18:00' : '17:00'), author);
     }
     assert.deepEqual(diffPlanVersions(t.db, base, activeId(t)), NONE);

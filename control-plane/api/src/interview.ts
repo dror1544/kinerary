@@ -5867,6 +5867,62 @@ export async function confirmIntakeForChat(
   return confirmIntakeVia(db, { by: "chat", chatId }, log);
 }
 
+export type CardDatesResult =
+  | { ok: true; seeded: number; interview: "none" | "seeded" | "paused" }
+  | { ok: false; reason: "NOT_FOUND" | "NOT_A_DRAFT" | "INTERVIEW_HOLDS_DATES" };
+
+/**
+ * The owner changes a DRAFT trip's dates from the dashboard (x-dashboard-user-pages S4, the draft case). The card is what a new interview
+ * is seeded from (`seedAnswersFromCard`), so changing the card is enough while no interview exists. An interview that already HOLDS a
+ * date answer is not touched and nothing is written: a seeded answer cannot be told from one the person typed, and a paused one is
+ * carried over the card when it resumes, so changing it would be rewriting what a person said (the caller answers 409 and asks).
+ * A live interview that holds NO date answer is seeded with the new dates, the same way a new one would be (never over an answer).
+ * One transaction, under the trip's row lock and the sessions' own: the interview cannot move between the check and the write.
+ */
+export async function setCardDatesForInterview(
+  db: pg.Pool,
+  tripId: string,
+  dates: { startDate: string; endDate: string | null },
+  options: { dryRun?: boolean } = {},
+): Promise<CardDatesResult> {
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const trip = (await client.query<{ lifecycle_state: string }>("SELECT lifecycle_state FROM control_plane.trips WHERE id = $1 FOR UPDATE", [tripId])).rows[0];
+    if (!trip) { await client.query("ROLLBACK"); return { ok: false, reason: "NOT_FOUND" }; }
+    if (trip.lifecycle_state !== "draft" && trip.lifecycle_state !== "intake_in_progress") { await client.query("ROLLBACK"); return { ok: false, reason: "NOT_A_DRAFT" }; }
+    const sessions = (await client.query<{ id: string; state: string; answers: AnswerStore; ui_state: unknown; interpret_path: boolean | null; phase: string; expired_at: string | null }>(
+      `SELECT id, state, answers, ui_state, interpret_path, phase, expired_at FROM control_plane.intake_sessions
+        WHERE trip_id = $1 AND state <> 'confirmed' ORDER BY created_at DESC FOR UPDATE`, [tripId])).rows;
+    // Any session, live or paused: a paused one is where an interview resumes from, and its answers beat the card.
+    if (sessions.some((row) => row.answers?.departure_date !== undefined || row.answers?.return_date !== undefined)) {
+      await client.query("ROLLBACK");
+      return { ok: false, reason: "INTERVIEW_HOLDS_DATES" };
+    }
+    const seed = seedAnswersFromCard({ destination: null, startDate: dates.startDate, endDate: dates.endDate, tripType: null });
+    const live = sessions.filter((row) => row.expired_at === null);
+    if (!options.dryRun) {
+      for (const row of live) {
+        const answers = canonicalized({ ...row.answers, ...seed });
+        const ui = parseUiState(row.ui_state, row.interpret_path === true);
+        const next = deriveSessionState(answers, INTAKE_QUESTIONS, ui, row.phase as InterviewPhase);
+        await client.query("UPDATE control_plane.intake_sessions SET answers = $1, state = $2, updated_at = now() WHERE id = $3", [JSON.stringify(answers), next, row.id]);
+      }
+      await client.query(
+        "UPDATE control_plane.trips SET start_date = $2::date, end_date = $3::date, updated_at = now() WHERE id = $1",
+        [tripId, dates.startDate, dates.endDate],
+      );
+    }
+    await client.query(options.dryRun ? "ROLLBACK" : "COMMIT");
+    return { ok: true, seeded: live.length > 0 ? Object.keys(seed).length : 0, interview: live.length > 0 ? "seeded" : sessions.length > 0 ? "paused" : "none" };
+  } catch (error) {
+    try { await client.query("ROLLBACK"); } catch { /* ignore */ }
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 /** The action name `syncCardFromIntake` records; the admin audit view withholds its evidence by default (admin-dashboard.ts). */
 export const CARD_SYNC_AUDIT_ACTION = "trip.card_synced_from_intake";
 

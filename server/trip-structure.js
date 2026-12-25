@@ -1628,8 +1628,31 @@ function createTripStructure({ db, baseConfig, journey, queuePhaseReview = () =>
       send(res, ops.remove(req.params.phase_id, req.user.username, req.headers['if-match'])));
   }
 
+  // The trip's dates moved (server/trip-dates.js): every stop override that carries dates moves with the plan by the same offset, and
+  // records what the base now says under that key, so a moved stop is not reported as a conflict with a base that moved with it. Called
+  // inside the caller's transaction, with the base's phases AS THEY WILL BE once the in-memory config is shifted (a clone), so nothing
+  // here reads the config before it has changed. Returns how many overrides moved.
+  function shiftOverrideDates(offsetDays, shiftedBasePhases, actor) {
+    if (!offsetDays) return 0;
+    let moved = 0;
+    const shifted = new Map((Array.isArray(shiftedBasePhases) ? shiftedBasePhases : []).map(p => [p?.id, p]));
+    for (const row of q.overrides.all()) {
+      const o = parseRow(row);
+      const d = o.fields?.dates;
+      if (!d || !isCalendarDay(d.start) || !isCalendarDay(d.end)) continue;
+      const fields = { ...o.fields, dates: { start: addDays(d.start, offsetDays), end: addDays(d.end, offsetDays) } };
+      const digests = { ...o.base_digest };
+      if (Object.hasOwn(digests, 'dates')) digests.dates = digest(baseValue(shifted.get(o.phase_id) || null, 'dates'));
+      write(o.phase_id, { ...o, fields, base_digest: digests }, 'dates_shift', actor, `trip dates moved by ${offsetDays} day(s)`);
+      moved += 1;
+    }
+    cache = null;
+    return moved;
+  }
+
   return {
     effectiveConfig, isPhase, isStop, revision, listStops, historyOf, ops, registerRoutes, onBookingChanged, orphanedOverrides, accommodationSources,
+    shiftOverrideDates, dropCache: () => { cache = null; },
     phaseTitle: (id) => effectivePhase(id)?.title || null,
   };
 }

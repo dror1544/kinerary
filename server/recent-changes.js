@@ -53,7 +53,9 @@ const DIFF_ITEM_KEYS = Object.freeze(['item_uid', 'at', 'fields', 'date', 'time'
 //   legacy-promote-config-days  the first-boot promotion of config days into the plan
 //   config-reconcile            the trip file's corrections reaching un-edited seeded items (#382)
 //   enrichment                  the background worker filling in the other language, location and links
-const SYSTEM_AUTHORS = Object.freeze(new Set(['config', 'legacy-plan', 'legacy-promote-config-days', 'config-reconcile', 'enrichment']));
+//   trip-dates                  the owner moved the whole trip from the dashboard (server/trip-dates.js): one move of every day, which
+//                               the group hears as ONE sentence, never as a line per item
+const SYSTEM_AUTHORS = Object.freeze(new Set(['config', 'legacy-plan', 'legacy-promote-config-days', 'config-reconcile', 'enrichment', 'trip-dates']));
 function isSystemAuthor(author) {
   return typeof author === 'string' && SYSTEM_AUTHORS.has(author);
 }

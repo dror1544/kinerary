@@ -116,7 +116,7 @@ describe("dashboard_v2: Edit trip (name, destination, type)", { skip: SKIP }, ()
     siteCalls.length = 0;
     const r = await call(f.owner, { name: "  Alsace   Christmas ", destination: "Colmar, France", type: "couple" }, f.tripId);
     assert.equal(r.statusCode, 200, r.body);
-    assert.deepEqual(JSON.parse(r.body), { id: f.tripId, title: "Alsace Christmas", destination: "Colmar, France", tripType: "couple" });
+    assert.deepEqual(JSON.parse(r.body), { id: f.tripId, title: "Alsace Christmas", destination: "Colmar, France", tripType: "couple", startDate: null, endDate: null });
     assert.deepEqual(siteCalls, [{ tripId: f.tripId, title: "Alsace Christmas", updatedBy: f.ownerId }]);
     const stored = await row(f.tripId);
     assert.deepEqual({ title: stored.title, destination: stored.destination_label, type: stored.trip_type }, { title: "Alsace Christmas", destination: "Colmar, France", type: "couple" });
@@ -131,7 +131,7 @@ describe("dashboard_v2: Edit trip (name, destination, type)", { skip: SKIP }, ()
     siteCalls.length = 0;
     const r = await call(f.owner, { type: "group" }, f.tripId);
     assert.equal(r.statusCode, 200, r.body);
-    assert.deepEqual(JSON.parse(r.body), { id: f.tripId, title: "Alsace", destination: "Colmar", tripType: "group" });
+    assert.deepEqual(JSON.parse(r.body), { id: f.tripId, title: "Alsace", destination: "Colmar", tripType: "group", startDate: null, endDate: null });
     assert.deepEqual(siteCalls, []);
     await call(f.owner, { destination: "Strasbourg" }, f.tripId);
     assert.deepEqual(siteCalls, []);

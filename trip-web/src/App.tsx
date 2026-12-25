@@ -85,6 +85,7 @@ import { ApiError, assignPhotoSender, getPhotoSenders, ignorePhotoSender, unassi
   BudgetItem,
   CurrentUser,
   answerBookingSeed,
+  confirmBookingDateFlag,
   answerItemSeed,
   keepBothPlanItems,
   approveBookingDraft,
@@ -1580,6 +1581,33 @@ const SEED_FIELD_LABELS: Record<string, [string, string]> = {
  * something an organizer had edited on the site: the edit stands, and this asks which one wins. Organizer-only by
  * the caller and by the server (a member never receives the flag). Pin and notes are named, never shown.
  */
+/**
+ * "The trip's dates moved and this reservation no longer fits them" (x-dashboard-user-pages S4, AC-14). The booking's own dates are never
+ * changed by the move; this says so to everyone who reads the booking, and an organizer can say it is fine as it is (or change its dates,
+ * which clears the notice by itself). The Hebrew is for Dror's review before the dashboard switch is turned on for a live trip (D13).
+ */
+export function BookingDateFlag({ id, flag, isOrganizer, lang }: { id: number; flag?: Booking["date_flag"]; isOrganizer: boolean; lang: Lang }) {
+  const queryClient = useQueryClient();
+  const mutation = useMutation({
+    mutationFn: () => confirmBookingDateFlag(id),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["bookings"] }),
+  });
+  if (!flag) return null;
+  return (
+    <div className="seed-flag" role="status">
+      <p>{flag === "plan_item_moved"
+        ? copy(lang, "The trip's dates changed, and the plan day linked to this reservation moved away from its own dates.", "תאריכי הטיול השתנו, והיום בתוכנית שמקושר להזמנה זו זז מתאריכי ההזמנה.")
+        : copy(lang, "The trip's dates changed, and this reservation's own dates no longer fit them.", "תאריכי הטיול השתנו, ותאריכי ההזמנה כבר לא מתאימים להם.")}</p>
+      {isOrganizer ? (
+        <div className="seed-flag-actions">
+          <button type="button" className="secondary-action" disabled={mutation.isPending} onClick={() => mutation.mutate()}>{copy(lang, "It is fine as it is", "אפשר להשאיר כך")}</button>
+        </div>
+      ) : null}
+      {mutation.isError ? <p className="form-error">{copy(lang, "Could not save your choice. Try again.", "לא ניתן לשמור את הבחירה. נסו שוב.")}</p> : null}
+    </div>
+  );
+}
+
 export function SeedFlagNotice({ kind, id, changed, removed, lang }: { kind: "booking" | "item"; id: number | string; changed?: Record<string, unknown>; removed?: boolean; lang: Lang }) {
   const queryClient = useQueryClient();
   const mutation = useMutation({
@@ -1954,6 +1982,7 @@ export function BookingsView({ config, isOrganizer, lang, focus }: {
                   </div>
                   <h4>{booking.name}</h4>
                   <p>{bookingDateLine(booking, lang)}</p>
+                  <BookingDateFlag id={booking.id} flag={booking.date_flag} isOrganizer={Boolean(isOrganizer)} lang={lang} />
                   {booking.passengers ? <small>{booking.passengers}</small> : null}
                   {sameFlight.get(booking.id) ? <small className="booking-same-flight">{copy(lang, `Same flight · booking ${sameFlight.get(booking.id)!.position} of ${sameFlight.get(booking.id)!.size}`, `אותה טיסה · הזמנה ${sameFlight.get(booking.id)!.position} מתוך ${sameFlight.get(booking.id)!.size}`)}</small> : null}
                   {/* Every member sees the trip's data unless the organizer asks otherwise (Dror, 2026-11-13, #555). */}
