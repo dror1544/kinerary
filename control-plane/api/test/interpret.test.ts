@@ -1741,3 +1741,64 @@ describe("people words are not exempt from the floor as a bot_name (#413)", () =
     }
   });
 });
+
+// ── AC-6 of docs/specs/sprint-10/x-backpacker-open-end.md: the reader knows what "no end date" is ─────────────────────
+
+describe("the reader's rules about the return (AC-6)", () => {
+  const args = { sourceText: "we have no end date", outstanding: ["return_date", "destination"], language: "en", onScreen: "return_date" };
+  const LINE_OPEN = /a person saying the trip has no fixed end/i;
+  const LINE_ROUGH = /a rough end \("until May", "about five months", "when the money runs out"\) is not a return day: propose no day for it/i;
+
+  test("switch on: two rules, and how to say the answer", () => {
+    const prompt = buildInterpretPrompt({ ...args, openEndAllowed: true });
+    const lines = prompt.split("\n");
+    const open = lines.filter((l) => LINE_OPEN.test(l));
+    const rough = lines.filter((l) => LINE_ROUGH.test(l));
+    assert.equal(open.length, 1, "one rule says a trip with no fixed end is open");
+    assert.equal(rough.length, 1, "one rule says a rough end is not a day");
+    assert.match(open[0]!, /kind "choice" with optionId "open"/);
+    assert.match(open[0]!, /does? not know yet|do not know yet/i, "and 'don't know yet' is not that");
+    assert.ok(prompt.indexOf(open[0]!) < prompt.indexOf("Questions still outstanding:"), "they are rules, said before the questions");
+  });
+
+  test("switch on: said only when the return is in play", () => {
+    const elsewhere = buildInterpretPrompt({ sourceText: "Lisbon", outstanding: ["destination"], language: "en", onScreen: "destination", openEndAllowed: true });
+    assert.ok(!LINE_OPEN.test(elsewhere) && !LINE_ROUGH.test(elsewhere));
+    const corrected = buildInterpretPrompt({
+      sourceText: "actually it is open", outstanding: ["destination"], language: "en", summaryOnScreen: true,
+      answered: ["return_date"], correctable: [{ id: "return_date", current: "May 3, 2027" }], openEndAllowed: true,
+    });
+    assert.ok(LINE_OPEN.test(corrected), "a return already held can be replaced by open at the summary (AC-9)");
+  });
+
+  test("switch off or never said: the prompt is the same string, byte for byte", () => {
+    const never = buildInterpretPrompt(args);
+    assert.equal(buildInterpretPrompt({ ...args, openEndAllowed: false }), never);
+    assert.ok(!LINE_OPEN.test(never) && !LINE_ROUGH.test(never) && !never.includes('"open"'));
+    // And the switch adds only those lines.
+    const on = buildInterpretPrompt({ ...args, openEndAllowed: true }).split("\n");
+    const off = never.split("\n");
+    assert.deepEqual(on.filter((l) => !off.includes(l)).length, 2);
+    assert.deepEqual(off.filter((l) => !on.includes(l)), []);
+  });
+
+  test("a reader's 'open' is written only while the switch is on; never by a document, which never says it", () => {
+    const proposal = { questionId: "return_date", value: { kind: "choice", optionId: "open" }, confidence: 0.9, evidence: "no end date", sourceMessageId: "m1" } as ProposedAnswer;
+    const decide = (extra: { openEndAllowed?: boolean }) => applyProposals([proposal], {
+      sourceText: "we have no end date", outstanding: ["return_date"], answered: [], pendingQuestionId: "return_date", ...extra,
+    });
+    const on = decide({ openEndAllowed: true });
+    assert.deepEqual(on.accepted.map((a) => a.answer), [{ kind: "choice", option_id: "open", schema_version: 3, other_text: null }]);
+    const off = decide({});
+    assert.equal(off.accepted.length, 0);
+    assert.equal(off.rejected[0]?.reason, "INCOMPLETE_ANSWER");
+    assert.deepEqual(off.askAnyway, ["return_date"], "the question is asked again");
+  });
+
+  test("a rough end is not a day: a reader that proposes one anyway is refused by the gate", () => {
+    const proposal = { questionId: "return_date", value: { kind: "text", text: "until May" }, confidence: 0.95, evidence: "until May", sourceMessageId: "m1" } as ProposedAnswer;
+    const decided = applyProposals([proposal], { sourceText: "until May", outstanding: ["return_date"], answered: [], pendingQuestionId: "return_date", openEndAllowed: true });
+    assert.equal(decided.accepted.length, 0);
+    assert.equal(decided.rejected[0]?.reason, "INCOMPLETE_ANSWER");
+  });
+});

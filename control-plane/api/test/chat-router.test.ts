@@ -1142,3 +1142,19 @@ describe("companion conversation window (per-person, 2026-10-16)", () => {
     });
   });
 });
+
+// ── AC-1 of docs/specs/sprint-10/x-backpacker-open-end.md: "No end date yet" under the return question ───────────────────
+
+describe("the return question's extra button (OE1, AC-1)", () => {
+  const RETURN = INTAKE_QUESTIONS.find((q) => q.id === "return_date")!;
+
+  test("one row under an unchanged question; its callback is an ordinary answer tap for the choice 'open'", () => {
+    const plain = renderQuestion(RETURN, [], "en");
+    assert.equal(plain.replyMarkup, null, "today the return question has no keyboard at all");
+    const drawn = renderQuestion(RETURN, [], "en", null, { choices: [{ id: "open", label: uiString("noEndDateYet", "en"), value: "open" }] });
+    assert.equal(drawn.text, plain.text);
+    assert.deepEqual(drawn.replyMarkup, { inline_keyboard: [[{ text: "No end date yet", callback_data: answerCallbackData("return_date", "open") }]] });
+    assert.deepEqual(parseCallbackData(answerCallbackData("return_date", "open")), { kind: "answer", questionId: "return_date", optionId: "open" });
+    assert.ok(callbackDataFits(answerCallbackData("return_date", "open")));
+  });
+});

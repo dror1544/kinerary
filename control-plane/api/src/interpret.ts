@@ -762,6 +762,12 @@ export interface ApplyProposalsContext {
    * of which is right: those are decided by the trip-date rule or asked.
    */
   sourceOf?: (proposal: ProposedAnswer) => string;
+  /**
+   * `backpacker_trips` is on for this trip NOW, read live by the caller: the return question may be answered "no end date
+   * yet" (the choice `open`, docs/specs/sprint-10/x-backpacker-open-end.md AC-6). Absent is off, and a proposal of it is refused as
+   * any other return that is not a day. Only the typed path passes it: a document never says "open".
+   */
+  openEndAllowed?: boolean;
 }
 
 /**
@@ -831,11 +837,13 @@ function validateProposed(
   questions: readonly IntakeQuestion[],
   /** The answers on record, for a year-less date to be placed against the other one. */
   held?: AnswerStore,
+  /** `backpacker_trips` is on for the trip now: the return may be "open" (`ApplyProposalsContext.openEndAllowed`). */
+  openEndAllowed?: boolean,
 ): ReturnType<typeof validateAnswer> {
   const { questionId, value } = proposal;
   switch (value.kind) {
     case "choice":
-      return validateAnswer(questionId, value.optionId, null, questions);
+      return validateAnswer(questionId, value.optionId, null, questions, undefined, undefined, openEndAllowed === true ? { openEndAllowed: true } : undefined);
     case "choice_other":
       return validateAnswer(questionId, "other", value.otherText, questions);
     case "multi_choice":
@@ -935,7 +943,7 @@ export function applyProposals(
     // Merged from the RAW proposal, and the merged list put through the same
     // gate again, so its rules still apply to what is actually stored.
     const mergedData = mergeStructuredParts([existing.data, proposal.value.data], mergeOptionsFor(questionId));
-    const again = validateProposed({ ...proposal, value: { kind: "structured", data: mergedData } }, questions, heldAnswers);
+    const again = validateProposed({ ...proposal, value: { kind: "structured", data: mergedData } }, questions, heldAnswers, ctx.openEndAllowed);
     return again.ok && again.answer.kind === "structured"
       ? again.answer
       : { ...answer, data: mergedData };
@@ -1002,7 +1010,7 @@ export function applyProposals(
         }
         candidate = { ...original, value: { kind: "structured", data: step.merged } };
       }
-      const validated = validateProposed(candidate, questions, heldAnswers);
+      const validated = validateProposed(candidate, questions, heldAnswers, ctx.openEndAllowed);
       if (validated.ok) {
         suggested.push({ questionId: candidate.questionId, answer: validated.answer, proposal: candidate });
         return;
@@ -1174,7 +1182,7 @@ export function applyProposals(
     // `corrected` is the typed path's own merge into `ctx.answers`, and a no-op
     // when nothing is held there — which is every document. The two never run
     // on the same proposal: `held` and `answers` come from different callers.
-    const validated = validateProposed(merged, questions, heldAnswers);
+    const validated = validateProposed(merged, questions, heldAnswers, ctx.openEndAllowed);
     if (validated.ok) {
       accepted.push({
         questionId,
@@ -1198,7 +1206,7 @@ export function applyProposals(
     // merging existed, and say why the others were left out.
     const why = `merge refused: ${validated.reason}${validated.detail ? ` — ${validated.detail}` : ""}`;
     for (const other of ordered.slice(1)) reject(other, "DUPLICATE_PROPOSAL", why);
-    const alone = validateProposed(primary, questions, heldAnswers);
+    const alone = validateProposed(primary, questions, heldAnswers, ctx.openEndAllowed);
     if (!alone.ok) return reject(primary, alone.reason, alone.detail);
     accepted.push({ questionId, answer: corrected(alone.answer, primary), proposal: primary, correction: correcting(primary) });
     offerBeside(alone.answer.kind === "structured" ? alone.answer.data : dataOf(primary));
@@ -1250,7 +1258,7 @@ export function applyProposals(
     const echoed = exampleEchoes(questions.find((q) => q.id === proposal.questionId)?.dataExample, proposal.value, ctx.sourceText);
     if (echoed.length > 0) return reject(proposal, "EXAMPLE_ECHO", echoed.slice(0, 4).join(", "));
 
-    const validated = validateProposed(proposal, questions, heldAnswers);
+    const validated = validateProposed(proposal, questions, heldAnswers, ctx.openEndAllowed);
     if (!validated.ok) return reject(proposal, validated.reason, validated.detail);
     accepted.push({ questionId: proposal.questionId, answer: corrected(validated.answer, proposal), proposal, correction: correcting(proposal) });
   });
@@ -1469,6 +1477,18 @@ export function tripStyleSection(): string[] {
     `- Answer "planned" only when they plainly call the trip planned or organised (dates and bookings set).`,
     `- Never infer the style from the budget, the length or the destination. When it is not said, propose nothing for it.`,
     ``,
+  ];
+}
+
+/**
+ * The two rules the reader gains while `backpacker_trips` is on (AC-6), said only when the return question is in play. A
+ * person who says they do not know yet has not said there is no end: that stays unanswered, so the re-ask can offer the
+ * button (AC-4).
+ */
+export function openEndRules(): string[] {
+  return [
+    `- A person saying the trip has no fixed end ("no end date", "open-ended", "one way", "אין תאריך חזרה", "פתוח") answers "return_date" as open: kind "choice" with optionId "open". A person who only says they do not know yet ("not sure yet", "עוד לא יודע") has not said that: propose nothing for it.`,
+    `- A rough end ("until May", "about five months", "when the money runs out") is not a return day: propose no day for it.`,
   ];
 }
 
@@ -1788,6 +1808,12 @@ export interface BuildInterpretPromptArgs {
   /** Ids of the questions that already have an answer. Read only with `summaryOnScreen` / `afterDocumentRecap`. */
   answered?: readonly string[];
   questions?: readonly IntakeQuestion[];
+  /**
+   * `backpacker_trips` is on for the trip now (read live): the reader is told that "no end date yet" is an answer to the
+   * return question, and what is not (docs/specs/sprint-10/x-backpacker-open-end.md AC-6). Off or absent, the prompt is byte-identical to
+   * what it was before the switch had anything to say about the return.
+   */
+  openEndAllowed?: boolean;
 }
 
 /**
@@ -1957,6 +1983,9 @@ export function buildInterpretPrompt(args: BuildInterpretPromptArgs): string {
     `- "confidence" is 0..1: how sure you are this is what they meant, not how sure`,
     `  you are that you understood the words.`,
     `- If the message gestures at a question without settling it, put it in "unclear".`,
+    ...(args.openEndAllowed === true && (asked.some((q) => q.id === "return_date") || args.correctable?.some((c) => c.id === "return_date"))
+      ? openEndRules()
+      : []),
     ``,
     ...(asked.some((q) => q.id === "phases") ? stopsSection() : []),
     ...(asked.some((q) => q.id === "travelers") ? travelersSection(args.language) : []),

@@ -110,6 +110,13 @@ interface QuestionCopy {
   ambiguous?: Localised;
 }
 
+/**
+ * "No end date yet": the button under the return question, and what the recap says when it was chosen
+ * (docs/specs/sprint-10/x-backpacker-open-end.md). One string for both, so the screen where an organizer approves the
+ * intake says what the button said. Hebrew is singular and gender-neutral (owner review pending).
+ */
+const NO_END_DATE_YET: Localised = { en: "No end date yet", he: "אין עדיין תאריך חזרה" };
+
 export const INTAKE_COPY: Record<string, QuestionCopy> = {
   trip_type: {
     ask: { en: "What type of trip is this?", he: "איזה סוג טיול זה?" },
@@ -157,6 +164,9 @@ export const INTAKE_COPY: Record<string, QuestionCopy> = {
     ask: { en: "What day does everyone head home?", he: "מתי חוזרים הביתה?" },
     askSolo: { en: "When do you head home?", he: "מתי החזרה הביתה?" },
     recap: { en: "Ends", he: "תאריך חזרה" },
+    // The one option of a date question, drawn only while the switch `backpacker_trips` is on for the trip: the button, and
+    // the recap's value for an answer of "no end date yet" (`isOpenEnd`).
+    options: { open: NO_END_DATE_YET },
     unsettled: {
       en: "You gave {answer} as the day you head home, but that is before the trip starts. When does everyone head home?",
       he: "רשמתי {answer} כיום החזרה, אבל זה לפני שהטיול מתחיל. מתי חוזרים הביתה?",
@@ -383,6 +393,7 @@ export const UI_STRINGS: Record<Language, Record<string, string>> = {
     // bookings question, the way the typed-flights line does; the two buttons are the shortcuts for the two answers
     // that file nothing. Typed in words they work the same.
     carOwedLead: "One more thing before I put your summary together: is there a rental car booked for the trip? If there is, tell me where and when you pick it up, the company, and the confirmation number (whatever you have) — or tap one of the buttons below.",
+    noEndDateYet: NO_END_DATE_YET.en,
     noRentalCar: "🚫 No rental car",
     carNotBookedYet: "⏳ Not booked yet",
     multiDone: "✔️ Done",
@@ -908,6 +919,7 @@ export const UI_STRINGS: Record<Language, Record<string, string>> = {
     skip: "⤼ דלג על זו",
     finish: "🏁 סיים",
     carOwedLead: "עוד דבר אחד לפני הסיכום: הזמנתם רכב שכור לטיול? אם כן, כתבו לי איפה ומתי אוספים אותו, מאיזו חברה, ומה מספר האישור (מה שיש לכם) — או לחצו על אחד הכפתורים.",
+    noEndDateYet: NO_END_DATE_YET.he,
     noRentalCar: "🚫 אין רכב שכור",
     carNotBookedYet: "⏳ עוד לא הזמנו",
     multiDone: "✔️ סיימתי",

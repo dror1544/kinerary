@@ -143,3 +143,66 @@ export function resolveTypedOption(
   }
   return [...standing][0]!;
 }
+
+// ── "No end date yet" (docs/specs/sprint-10/x-backpacker-open-end.md, AC-4) ───────────────────────────────────────────
+
+/**
+ * The CLOSED list of phrases that say the trip has no end date: said by a person at the return question, matched with
+ * no model. A person who only says they do not know yet ("not sure yet", "עוד לא יודע") is deliberately NOT here: a
+ * family that has not booked its flight home is not on an open-ended trip, so those words take the ordinary path
+ * (refused and re-asked, with the button in view) and the choice stays the person's.
+ *
+ * Exported so the test pins the list itself, not only what it happens to match.
+ */
+export const OPEN_END_PHRASES: Readonly<Record<"en" | "he", readonly string[]>> = {
+  en: [
+    "no end date", "no end date yet", "no return date", "no return", "open", "open-ended", "open ended",
+    "one way", "one-way", "until the money runs out",
+  ],
+  he: [
+    "אין תאריך חזרה", "אין עדיין תאריך חזרה", "אין תאריך סיום", "בלי תאריך חזרה", "פתוח", "כרטיס לכיוון אחד",
+    "עד שייגמר הכסף",
+  ],
+};
+
+/**
+ * Words that may stand around a phrase without changing what it says ("it's open", "no end date, thanks"). Closed, and
+ * only ever dropped from the two ENDS of the message: a word in the middle is part of what was said.
+ */
+const OPEN_END_FILLER = new Set([
+  "it", "its", "it's", "is", "the", "trip", "just", "for", "now", "currently", "at", "moment", "please", "thanks",
+  "thank", "you", "well", "so", "we", "we're", "i", "i'm", "have", "there", "a",
+  "זה", "הטיול", "כרגע", "בינתיים", "תודה", "בבקשה",
+]);
+
+/** A phrase as the matcher sees it: the same tokens a message is cut into, joined by one space. */
+const normalizedPhrase = (phrase: string): string => tokenize(phrase).flat().join(" ");
+
+const OPEN_END_SET: ReadonlySet<string> = new Set(
+  [...OPEN_END_PHRASES.en, ...OPEN_END_PHRASES.he].map(normalizedPhrase),
+);
+
+/**
+ * Does `text` say, in so many words, that the trip has no end date yet? A deterministic matcher, never the model.
+ *
+ * The whole message must BE one of the phrases (`OPEN_END_PHRASES`), case and punctuation ignored, with the
+ * `OPEN_END_FILLER` words allowed at either end. That is stricter than the negation rules the option aliases use, and
+ * on purpose: a bare "open" or "פתוח" inside a longer sentence ("we're open to ideas", "the museum is open") is not an
+ * answer to "when do you head home", and the same whole-message rule is what makes the other two requirements true
+ * without a rule of their own:
+ *
+ *  - a phrase that also carries a readable day ("one way, back on 3 May") is not matched, because the day is a word
+ *    the list does not have: the day wins, as it always did;
+ *  - a negated phrase ("not open-ended", "לא פתוח") is not matched, because the negator is one too.
+ *
+ * What it does not take, the reader (AC-6) or the re-ask with its button does.
+ */
+export function readsAsOpenEnd(text: string): boolean {
+  const tokens = tokenize(text).flat();
+  if (tokens.length === 0 || tokens.length > 12) return false;
+  let from = 0;
+  let to = tokens.length;
+  while (from < to && OPEN_END_FILLER.has(tokens[from]!)) from += 1;
+  while (to > from && OPEN_END_FILLER.has(tokens[to - 1]!)) to -= 1;
+  return OPEN_END_SET.has(tokens.slice(from, to).join(" "));
+}

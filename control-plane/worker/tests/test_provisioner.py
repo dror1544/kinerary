@@ -3102,6 +3102,64 @@ class ReconcileCompanionTests(unittest.TestCase):
         self.assertEqual(self.companion.installed, [])
 
 
+# AC-16a of docs/specs/sprint-10/x-backpacker-open-end.md: an open config provisions end to end.
+OPEN_END_INTAKE = {
+    "trip_type": {"kind": "choice", "option_id": "solo", "schema_version": 1, "other_text": None},
+    "destination": {"kind": "text", "schema_version": 1, "text": "Vietnam"},
+    "departure_date": {"kind": "text", "schema_version": 1, "text": "2027-03-05"},
+    "return_date": {"kind": "choice", "option_id": "open", "schema_version": 1, "other_text": None},
+    "travelers": {"kind": "structured", "schema_version": 1, "data": [{"name": "Dana", "name_en": "Dana", "age": 31}]},
+    "phases": {"kind": "structured", "schema_version": 1, "data": [
+        {"name": "Hanoi", "name_en": "Hanoi", "start": "2027-03-05", "end": "2027-03-12"},
+    ]},
+}
+
+
+@unittest.skipIf(SKIP, "CONTROL_PLANE_TEST_DATABASE_URL not set")
+class OpenEndedProvisionTests(unittest.TestCase):
+    """The verification gate compares the deployment nonce, not the dates, so a config with no `returnDate` and no
+    `totalDays` passes it. The built config is what the gateway later reads (`plan_snapshot`)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        run_test_migrations()
+        cls.conn = psycopg.connect(DB_URL, row_factory=dict_row)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.conn.close()
+
+    def setUp(self) -> None:
+        self.fix = setup_fixture(self.conn, intake=OPEN_END_INTAKE)
+        self.deploy = FakeDeployAdapter()
+        ProvisionerWorker(db_url=DB_URL, deploy=self.deploy, worker_id="test-open-end").run_once()
+
+    def tearDown(self) -> None:
+        teardown_fixture(self.conn, self.fix)
+
+    def test_the_job_succeeds_and_the_trip_passes_the_verification_gate(self) -> None:
+        job = self.conn.execute("SELECT state FROM control_plane.jobs WHERE id = %s", (self.fix["job_id"],)).fetchone()
+        trip = self.conn.execute(
+            "SELECT lifecycle_state FROM control_plane.trips WHERE id = %s", (self.fix["trip_id"],)).fetchone()
+        self.assertEqual("succeeded", job["state"])
+        self.assertEqual("ready_private", trip["lifecycle_state"], "the gate that guards ready_private let it through")
+
+    def test_the_deployed_config_keeps_the_departure_and_has_no_end(self) -> None:
+        meta = self.deploy.deployed[-1]["config"]["meta"]
+        self.assertEqual("2027-03-05", meta["departure"][:10])
+        self.assertIs(True, meta["openEnded"])
+        self.assertNotIn("returnDate", meta)
+        self.assertNotIn("totalDays", meta)
+        self.assertTrue(meta["deploymentNonce"], "the gate's one identity check still has its nonce")
+
+    def test_the_snapshot_the_gateway_reads_says_open(self) -> None:
+        row = self.conn.execute(
+            "SELECT plan_snapshot #> '{meta,openEnded}' AS open, plan_snapshot #>> '{meta,returnDate}' AS ret "
+            "FROM control_plane.trips WHERE id = %s", (self.fix["trip_id"],)).fetchone()
+        self.assertIs(True, row["open"])
+        self.assertIsNone(row["ret"])
+
+
 class NormalizePortalOriginTests(unittest.TestCase):
     """One list for both validators: the trip site's safePortalOrigin reads the
     same tests/fixtures/portal-origin-cases.json, so a case cannot be accepted by

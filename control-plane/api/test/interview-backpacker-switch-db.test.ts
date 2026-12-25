@@ -209,3 +209,76 @@ describe("a one-person trip, through the session", () => {
     });
   });
 });
+
+// The open-end half of the switch (docs/specs/sprint-10/x-backpacker-open-end.md, AC-10): read LIVE, never from the
+// snapshot the session was started with, so a session that was already waiting at the return question when the switch
+// was turned on sees it without a restart of the interview.
+describe("AC-10: 'no end date yet' reads the switch live", () => {
+  /** A session that carries no `backpacker_trips`: started before the switch was on, as the waiting traveller's was. */
+  async function waitingSession(ctx: Ctx): Promise<{ tripId: string; chatId: string }> {
+    const tripId = await newTrip(ctx);
+    const chatId = await startInterview(ctx, tripId);
+    assert.equal((await uiOf(ctx.pool, chatId)).backpacker_trips, undefined, "started with the switch off: nothing in the snapshot");
+    for (const [id, optionId, text] of [["trip_type", "friends", undefined], ["destination", null, "Peru"], ["departure_date", null, "2027-03-01"]] as const) {
+      const r = await submitAnswerForChat(ctx.pool, chatId, id, optionId, text);
+      assert.ok(r.ok, `${id}: ${JSON.stringify(r)}`);
+    }
+    return { tripId, chatId };
+  }
+  const returnOf = async (pool: pg.Pool, chatId: string) => (await answersForChat(pool, chatId))!.answers.return_date;
+
+  test("off: 'open' is refused as any other non-date text, and nothing is stored", { skip: SKIP }, async () => {
+    await withDb(async (ctx) => {
+      const { chatId } = await waitingSession(ctx);
+      const refused = await submitAnswerForChat(ctx.pool, chatId, "return_date", "open");
+      assert.equal(refused.ok, false, JSON.stringify(refused));
+      assert.equal(await returnOf(ctx.pool, chatId), undefined);
+    });
+  });
+
+  test("switched on after the session started: open is accepted, the style and budget questions are NOT added", { skip: SKIP }, async () => {
+    await withDb(async (ctx) => {
+      const { tripId, chatId } = await waitingSession(ctx);
+      const set = await setFeatureSwitch(ctx.pool, { switch: "backpacker_trips", scope: "trip", trip: tripId, enabled: true });
+      assert.ok(set.ok, JSON.stringify(set));
+
+      const open = await submitAnswerForChat(ctx.pool, chatId, "return_date", "open");
+      assert.ok(open.ok, JSON.stringify(open));
+      const held = await returnOf(ctx.pool, chatId);
+      assert.equal(held?.kind, "choice");
+      assert.equal(held?.kind === "choice" ? held.option_id : undefined, "open");
+
+      assert.equal((await uiOf(ctx.pool, chatId)).backpacker_trips, undefined, "the snapshot is untouched: it still governs the style questions");
+      const state = await questionStateForChat(ctx.pool, chatId);
+      assert.ok(state && !state.outstanding.includes("trip_style") && !state.outstanding.includes("daily_budget"), "style and budget are not added to a running session");
+      assert.ok(!open.view.optionalRemaining.some((q) => q.id === "trip_style" || q.id === "daily_budget"));
+    });
+  });
+
+  test("switched off again: an answer already given is not taken back", { skip: SKIP }, async () => {
+    await withDb(async (ctx) => {
+      const { tripId, chatId } = await waitingSession(ctx);
+      await setFeatureSwitch(ctx.pool, { switch: "backpacker_trips", scope: "trip", trip: tripId, enabled: true });
+      assert.ok((await submitAnswerForChat(ctx.pool, chatId, "return_date", "open")).ok);
+      await setFeatureSwitch(ctx.pool, { switch: "backpacker_trips", scope: "trip", trip: tripId, enabled: false });
+      const held = await returnOf(ctx.pool, chatId);
+      assert.equal(held?.kind === "choice" ? held.option_id : undefined, "open", "kept");
+      const view = await getSessionForChat(ctx.pool, chatId);
+      assert.ok(view.ok);
+      assert.notEqual(view.view.nextQuestion?.id, "return_date", "still satisfied");
+    });
+  });
+
+  test("a switch read that fails reads as off, and does not abort the answer's transaction", { skip: SKIP }, async () => {
+    await withDb(async (ctx) => {
+      const { tripId, chatId } = await waitingSession(ctx);
+      await setFeatureSwitch(ctx.pool, { switch: "backpacker_trips", scope: "trip", trip: tripId, enabled: true });
+      await ctx.pool.query("DROP FUNCTION control_plane.feature_enabled(text, text)");
+      const refused = await submitAnswerForChat(ctx.pool, chatId, "return_date", "open");
+      assert.equal(refused.ok, false, "no resolver: off");
+      // The transaction was not poisoned: an ordinary dated answer goes through on the same code path.
+      const day = await submitAnswerForChat(ctx.pool, chatId, "return_date", null, "2027-03-20");
+      assert.ok(day.ok, JSON.stringify(day));
+    });
+  });
+});

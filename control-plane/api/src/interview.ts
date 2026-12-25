@@ -459,10 +459,29 @@ export function scopeWithChoice(answers: AnswerStore, value: string): Record<str
  * block an interview on a question it has not reached.
  */
 export function datesInOrder(answers: AnswerStore): boolean {
+  // No end date yet: there is no end to be before the start (docs/specs/sprint-10/x-backpacker-open-end.md, AC-3).
+  if (isOpenEnd(answers)) return true;
   const start = readFullDate(answers.departure_date?.kind === "text" ? answers.departure_date.text : "");
   const end = readFullDate(answers.return_date?.kind === "text" ? answers.return_date.text : "");
   if (start === null || end === null) return true;
   return end >= start;
+}
+
+/** The `return_date` option that says the trip has no end date yet. */
+export const OPEN_END_OPTION = "open";
+
+/**
+ * Whether the return was answered "no end date yet": `return_date` holds the choice `open`
+ * (docs/specs/sprint-10/x-backpacker-open-end.md). The one reader of that stored form on the API side; the worker has its own
+ * (`transformer.py` `_open_ended`).
+ *
+ * Read from the STORED answer alone, whatever the `backpacker_trips` switch says now: an answer the organizer gave is not
+ * taken back when the switch is turned off. Every other reader of the return takes it as text (`textAnswer`,
+ * `readFullDate`) and so sees no return date, which is the true meaning.
+ */
+export function isOpenEnd(answers: AnswerStore): boolean {
+  const answer = answers.return_date;
+  return answer?.kind === "choice" && answer.option_id === OPEN_END_OPTION;
 }
 
 /**
@@ -1660,8 +1679,14 @@ export function validateAnswer(
   questions: readonly IntakeQuestion[] = INTAKE_QUESTIONS,
   structuredData?: unknown,
   optionIds?: readonly string[],
-  /** What a year-less date is placed against: the answers on record, and today (default: the clock). */
-  context?: { answers?: AnswerStore; today?: Date },
+  /**
+   * What a year-less date is placed against: the answers on record, and today (default: the clock).
+   *
+   * `openEndAllowed`: `backpacker_trips` is on for this trip NOW (read live by the caller, never taken from the session's
+   * snapshot), so `return_date` may be answered "no end date yet". Absent is off, and "open" is then refused as any other
+   * text that is not a day.
+   */
+  context?: { answers?: AnswerStore; today?: Date; openEndAllowed?: boolean },
 ): AnswerValidationResult {
   const question = questions.find((q) => q.id === questionId);
   if (!question) return { ok: false, reason: "UNKNOWN_QUESTION" };
@@ -1729,6 +1754,14 @@ export function validateAnswer(
   if (question.required && trimmed.length === 0) return { ok: false, reason: "TEXT_REQUIRED" };
   const max = question.maxLength ?? 500;
   if (trimmed.length > max) return { ok: false, reason: "TEXT_TOO_LONG" };
+  if (questionId === "return_date" && optionId === OPEN_END_OPTION && context?.openEndAllowed === true) {
+    // "No end date yet" (AC-2): the one answer to the return question that is not a day. Stored as a CHOICE, so every
+    // reader that takes the return as text sees no return date, and `dateSettled` already treats it as settled.
+    return {
+      ok: true,
+      answer: { kind: "choice", option_id: OPEN_END_OPTION, schema_version: INTAKE_SCHEMA_VERSION, other_text: null },
+    };
+  }
   if (question.isDate && trimmed.length > 0) {
     // ONE place, every writer: a model proposal, a typed correction, a document, the agent's tool and the card seed
     // all arrive here, so none can store a day as words.
@@ -3438,6 +3471,19 @@ async function backpackerSwitchOn(client: pg.PoolClient, tripId: string): Promis
     await client.query("ROLLBACK TO SAVEPOINT backpacker_switch");
     await client.query("RELEASE SAVEPOINT backpacker_switch");
   }
+}
+
+/**
+ * May the return question be answered "no end date yet" for this trip RIGHT NOW? The switch `backpacker_trips`, read LIVE
+ * (docs/specs/sprint-10/x-backpacker-open-end.md AC-10), never from the snapshot a session was started with: a session
+ * started before the switch was turned on carries no `backpacker_trips`, and must still get this. What the snapshot governs
+ * (the travel-style and daily-budget questions) is untouched by it.
+ *
+ * `featureEnabled` never throws and reads a failed lookup as off. Outside a transaction (the relay's reads) it is called
+ * directly; inside one, `backpackerSwitchOn`'s savepoint keeps a failed read from aborting the caller's transaction.
+ */
+export async function openEndAllowed(db: pg.Pool, tripId: string): Promise<boolean> {
+  return featureEnabled(db, tripId, BACKPACKER_SWITCH);
 }
 
 /**
@@ -5638,7 +5684,11 @@ async function submitAnswerVia(
       return { ok: false, reason: "STALE_ANSWER" };
     }
 
-    const validation = validateAnswer(questionId, optionId, otherText, INTAKE_QUESTIONS, structuredData, optionIds, { answers: session.answers });
+    // The switch is read live, and only for the one answer it can change (AC-10): every other write costs no extra read.
+    const openEnd = questionId === "return_date" && optionId === OPEN_END_OPTION
+      ? await backpackerSwitchOn(client, session.trip_id)
+      : false;
+    const validation = validateAnswer(questionId, optionId, otherText, INTAKE_QUESTIONS, structuredData, optionIds, { answers: session.answers, openEndAllowed: openEnd });
     if (!validation.ok) {
       await client.query("ROLLBACK");
       return { ok: false, reason: validation.reason, ...(validation.detail ? { detail: validation.detail } : {}) };
@@ -5909,18 +5959,23 @@ async function syncCardFromIntake(
   const day = (value: string | null) => (value !== null ? readFullDate(value) : null);
   const start = day(textAnswer(answers, "departure_date"));
   const end = day(textAnswer(answers, "return_date"));
-  const datesUsable = !edited.has("dates") && start !== null && end !== null && end >= start;
+  // NO END DATE YET (AC-11): the card keeps the start and loses its end, because a trip made on the dashboard with an end
+  // date would otherwise keep it, and the gateway would stop that trip's companion 14 days after a day the organizer
+  // withdrew. Unless the owner edited the dates: those are theirs.
+  const openDates = !edited.has("dates") && isOpenEnd(answers) && start !== null;
+  const datesUsable = !openDates && !edited.has("dates") && start !== null && end !== null && end >= start;
   // The card keeps its old dates when the confirmed ones cannot be used - and it must not do that quietly: the
   // dashboard then shows dates the organizer changed (2026-11-08: a return stored as words left the card on 21 Nov).
-  if (!datesUsable && (textAnswer(answers, "departure_date")?.trim() || textAnswer(answers, "return_date")?.trim())) {
+  if (!datesUsable && !openDates && (textAnswer(answers, "departure_date")?.trim() || textAnswer(answers, "return_date")?.trim())) {
     log(structuredLog("warn", "interview.card_sync_dates_skipped", {
       trip_id: tripId,
       departure_date_usable: start !== null,
       return_date_usable: end !== null,
     }));
   }
-  if (datesUsable && start !== card.start_date) changed.push("start_date");
+  if ((datesUsable || openDates) && start !== card.start_date) changed.push("start_date");
   if (datesUsable && end !== card.end_date) changed.push("end_date");
+  if (openDates && card.end_date !== null) changed.push("end_date");
   if (changed.length === 0) return;
 
   const autoTitle = !edited.has("name") && card.destination_label !== null && card.title === `${card.destination_label} trip`;
@@ -5935,8 +5990,8 @@ async function syncCardFromIntake(
       [
         tripId,
         destinationChanged ? destination : card.destination_label,
-        datesUsable ? start : card.start_date,
-        datesUsable ? end : card.end_date,
+        datesUsable || openDates ? start : card.start_date,
+        openDates ? null : datesUsable ? end : card.end_date,
         title,
       ],
     );

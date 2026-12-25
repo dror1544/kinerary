@@ -26,6 +26,8 @@ Don't reintroduce them conversationally either. Asking "how many people?" right 
 
 The real, specific dates. Ask naturally and never mention a required format — organizers' own date conventions vary (DD/MM vs MM/DD vs written-out dates), and stating one ("please use YYYY-MM-DD") just exposes an implementation detail. Accept whatever phrasing they give, resolve it to `YYYY-MM-DD` yourself before calling `submit_answer`, and always confirm your interpretation back in plain language first ("so departure September 6th, back the 20th?") — this is what actually catches locale ambiguity like "06/09," not the format you ask in. If the organizer only has a rough idea ("early September"), ask them to commit to a working estimate rather than leaving this TBD — these two fields directly drive the trip site's calendar and countdown, so a vague answer here is worse than a best-guess specific one they can correct later. If they haven't already offered a document/ticket (workflow step 3), it's fine to ask again specifically here — a booking confirmation usually has the exact date.
 
+An organizer who says the trip has no end date yet (open-ended, one way, until the money runs out) answers `return_date` with `option_id` "open" and no text. Never turn a rough end ("until May") into a day. "I don't know yet" is not open: ask them to commit to a working estimate, or offer "no end date yet" as a choice. If the answer is refused, the trip does not take open-ended trips: go back to asking for a working estimate.
+
 ## timezone — optional, text
 
 Only ask if it's not obvious from the destination. For most trips, skip this entirely and let it be inferred later — don't interrupt the conversation's flow for it.
