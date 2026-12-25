@@ -1066,3 +1066,35 @@ a.v2-row-title:hover { text-decoration: underline; }
 @media (max-width: 560px) {
   .owner-shell .dashboard-main:has(.editor-actions) { overflow-x: clip; }
 }
+
+/* Owner dashboard, F5 (helpfulness scorecard): scoped under `.owner-shell` like the rest of the owner pages. */
+/* The range control: three fields and the button in one row; they stack when the screen is narrow. */
+.owner-shell .helpfulness-range { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); align-items: end; gap: 12px 16px; margin-bottom: 8px; }
+.owner-shell .helpfulness-range label { min-width: 0; }
+.owner-shell .helpfulness-range input { min-width: 0; width: 100%; padding: 10px 12px; border: 1px solid #ced8d9; border-radius: 10px; background: #fbfcfb; color: var(--ink); font: inherit; font-size: 14px; }
+.owner-shell .helpfulness-range .button { min-height: 44px; }
+.owner-shell .page-title > .helpfulness-links { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+
+/* The total card: one card per heading, each line a label and its figure. */
+.owner-shell .helpfulness-group { gap: 12px; }
+.owner-shell .helpfulness-facts { display: grid; gap: 10px; margin: 0; font-size: 14px; }
+.owner-shell .helpfulness-facts > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; }
+.owner-shell .helpfulness-facts dt { flex: 0 0 210px; color: var(--ink-soft); font-weight: 700; }
+.owner-shell .helpfulness-facts dd { flex: 1 1 200px; margin: 0; min-width: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.owner-shell ul.helpfulness-notes { margin: 6px 0 0; padding-left: 18px; line-height: 1.5; }
+.owner-shell .helpfulness-trip .pill { margin-left: 10px; }
+
+/* The tables: on a narrow screen each row is a card with its labels, so no figure is cut off or hidden behind a sideways scroll. */
+@media (max-width: 640px) {
+  .owner-shell .helpfulness-facts dt { flex-basis: 100%; }
+  .owner-shell .table-scroll:has(> .helpfulness-table) { overflow: visible; }
+  .owner-shell .table-scroll > table.helpfulness-table { display: block; min-width: 0; border: 0; background: none; }
+  .owner-shell .helpfulness-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .owner-shell .helpfulness-table tbody, .owner-shell .helpfulness-table tr, .owner-shell .helpfulness-table td { display: block; }
+  .owner-shell .helpfulness-table tbody tr { margin-top: 12px; padding: 12px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--white); }
+  .owner-shell .helpfulness-table tbody tr td { padding: 6px 0; border: 0; background: transparent; text-align: left; white-space: normal; }
+  .owner-shell .helpfulness-table td[data-label]::before { content: attr(data-label); display: block; color: var(--ink-soft); font-size: 11px; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; }
+  .owner-shell .helpfulness-table td.helpfulness-trip { font-size: 16px; font-weight: 800; }
+  .owner-shell .helpfulness-table td.helpfulness-trip::before { display: none; }
+}
+.owner-shell .helpfulness-facts dd > .subtle { display: block; margin-top: 2px; font-size: 13px; }

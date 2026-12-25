@@ -14,6 +14,8 @@ import LivePage from "./LivePage";
 import FlightServicePage from "./FlightServicePage";
 import ModelsPage from "./ModelsPage";
 import ProfilesPage from "./ProfilesPage";
+import HelpfulnessPage from "./HelpfulnessPage";
+import HelpfulnessTripPage from "./HelpfulnessTripPage";
 import { AccountStrategy, TripStrategy } from "./StrategySections";
 import { ScopedModels, useScopedModels } from "./ScopedModels";
 
@@ -48,6 +50,8 @@ export default function OwnerApp() {
         <Route path="live" element={<Protected owner={owner}><LivePage /></Protected>} />
         <Route path="trips" element={<Protected owner={owner}><TripsPage /></Protected>} />
         <Route path="trips/:id" element={<Protected owner={owner}><TripPage /></Protected>} />
+        <Route path="helpfulness" element={<Protected owner={owner}><HelpfulnessPage /></Protected>} />
+        <Route path="helpfulness/trips/:id" element={<Protected owner={owner}><HelpfulnessTripPage /></Protected>} />
         <Route path="flights" element={<Protected owner={owner}><FlightServicePage /></Protected>} />
         <Route path="cost" element={<Protected owner={owner}><CostPage /></Protected>} />
         <Route path="announcements" element={<Protected owner={owner}><AnnouncementsPage /></Protected>} />
@@ -81,6 +85,7 @@ function Protected({ owner, children }: { owner: { id: string; username: string 
             <NavLink to="/owner/live">Live</NavLink>
             <NavLink to="/owner/trips">Trips</NavLink>
             <NavLink to="/owner/accounts">Accounts</NavLink>
+            <NavLink to="/owner/helpfulness">Helpfulness</NavLink>
           </div>
           <div className="owner-nav-group" role="group" aria-label="Money">
             <span className="owner-nav-label" aria-hidden="true">Money</span>
@@ -362,6 +367,7 @@ function TripPage() {
       {view.isPending || view.isError ? <Loading query={view} label="the trip" /> : (
         <p>State: {view.data.retired ? "retired" : view.data.state ?? "unknown"}.</p>
       )}
+      <p><Link to={`/owner/helpfulness/trips/${encodeURIComponent(id)}`}>Helpfulness scorecard for this trip</Link></p>
       <TripStrategy id={id} />
       <ScopedModels scope="trip" id={id} />
       <UsageSection
