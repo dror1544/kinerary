@@ -1,6 +1,6 @@
 # Owner dashboard F5: helpfulness scorecard
 
-Status: in build. Slice F5 of `x-owner-dashboard-full.md` (section "F5. Helpfulness"; AC-10, AC-24). Reads what the relay
+Status: built, in review. Slice F5 of `x-owner-dashboard-full.md` (section "F5. Helpfulness"; AC-10, AC-24). Reads what the relay
 and the companions already record. No migration, no new event, no write.
 
 ## 1. What it is

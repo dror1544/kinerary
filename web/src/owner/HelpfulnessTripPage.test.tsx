@@ -196,6 +196,12 @@ describe("one trip's helpfulness scorecard", () => {
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
   });
 
+  it("still shows the backup-model line from the ledger when no assistant event was recorded", async () => {
+    stub({ view: view({ recorded: false, days: [] }) });
+    renderAt(PAGE);
+    expect(await screen.findByText(/Backup model answered, from the usage ledger: \d/)).toBeInTheDocument();
+  });
+
   it("says 'No such trip.' for a 404", async () => {
     stub({ handler: (call) => (call.url.startsWith("/v1/owner/helpfulness/trips/") ? json({ error: "TRIP_NOT_FOUND" }, 404) : undefined) });
     renderAt(PAGE);

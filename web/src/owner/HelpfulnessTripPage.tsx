@@ -103,6 +103,10 @@ export default function HelpfulnessTripPage() {
       {view.isPending ? <p role="status">Loading helpfulness…</p> : null}
       {data && !data.recorded ? <p>{NOT_RECORDED_SENTENCE}</p> : null}
       {data && data.recorded && data.days.length === 0 ? <p>Nothing was recorded for this trip in this period.</p> : null}
+      {data && !(data.recorded && data.days.length > 0) && data.total.backupModel.recorded ? (
+        // The backup-model line comes from the usage ledger, so it stands even where no assistant event was recorded (spec section 4).
+        <p>Backup model answered, from the usage ledger: {backupText(data.total)}.</p>
+      ) : null}
       {data && data.recorded && data.days.length > 0 ? (
         <>
           <h2>Total for the period</h2>
