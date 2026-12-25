@@ -55,6 +55,14 @@ export async function removeMember(
       [input.tripId, input.actorUserId],
     );
     if (!actor.rows[0]) { await client.query("ROLLBACK"); return NOT_FOUND; }
+    // LOCK ORDER (the same as a redemption's: the invite row FIRST, then the membership, as chat-binding-codes.ts's "code row, then the account's
+    // membership"). The unused links this person made are revoked below, and a redemption of one of them holds that invite row while it writes a
+    // membership; locking the memberships first here and the invite after is the opposite order, which deadlocked (40P01) when the person's own
+    // redemption raced their removal. So the links are locked now, ordered by id, before any membership is.
+    await client.query(
+      "SELECT id FROM control_plane.site_invites WHERE trip_id = $1 AND created_by = $2 AND state = 'unused' ORDER BY id FOR UPDATE",
+      [input.tripId, input.targetUserId],
+    );
     // Lock the trip's memberships in one statement, in a stable order, so two
     // organizers removing each other (or the last two owners) serialise here.
     const members = await client.query<{ user_id: string; role: string; dashboard_access: boolean }>(

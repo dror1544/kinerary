@@ -670,6 +670,48 @@ describe("dashboard_v2: Add a person, New link and Remove", { skip: SKIP }, () =
     assert.equal((await post(f.owner, REMOVE(f.tripId), { kind: "membership", id: noaMembership })).statusCode, 200, "and once the site answers, it is done");
   });
 
+  test("N1: a removal and the person's own redemption take the invite and the membership in ONE order: no deadlock, whichever side holds the first lock", async () => {
+    const f = await fixture();
+    const link = (await post(f.co, PEOPLE(f.tripId), { name: "Spare Person", role: "traveller", age: "adult" })).json();
+    const inviteId = link.invite.id as string;
+    // A redemption in progress, by hand: it holds the invite row, and its NEXT step is to write the maker's/redeemer's membership.
+    const redeeming = await pool.connect();
+    try {
+      await redeeming.query("BEGIN");
+      await redeeming.query("SELECT id FROM control_plane.site_invites WHERE id = $1 FOR UPDATE", [inviteId]);
+      const removal = post(f.owner, REMOVE(f.tripId), { kind: "membership", id: f.coMembership });
+      let settled = false; void removal.then(() => { settled = true; });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      assert.equal(settled, false, "the removal waits for the invite the redemption holds");
+      // The removal must not be holding any membership meanwhile: the redemption's next step takes it at once (in the old order this waited, the
+      // removal waited for the invite, and Postgres broke the cycle with 40P01).
+      await redeeming.query("SET LOCAL lock_timeout = '1500ms'");
+      await redeeming.query("SELECT 1 FROM control_plane.trip_memberships WHERE trip_id = $1 AND user_id = $2 FOR UPDATE", [f.tripId, f.coId]);
+      await redeeming.query("UPDATE control_plane.site_invites SET state = 'redeemed', redeemed_by = $2, redeemed_at = now() WHERE id = $1", [inviteId, f.coId]);
+      await redeeming.query("COMMIT");
+      const done = await removal;
+      assert.equal(done.statusCode, 200, done.body);
+      assert.equal((await rowOf(f.coId, f.tripId)).status, "revoked");
+    } finally { await redeeming.query("ROLLBACK").catch(() => {}); redeeming.release(); }
+  });
+
+  test("N1: the removal racing the person's own redemption of a link they made, repeated, in both starting orders: never a 500, and they end up removed", async () => {
+    for (let round = 0; round < 14; round += 1) {
+      const f = await fixture();
+      const link = (await post(f.co, PEOPLE(f.tripId), { name: `Spare ${round}`, role: "traveller", age: "adult" })).json().joinUrl as string;
+      const redeemRequest = () => redeemAs(f.co, tokenOf(link));
+      const removeRequest = () => post(f.owner, REMOVE(f.tripId), { kind: "membership", id: f.coMembership });
+      const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+      const [a, b] = round % 2 === 0
+        ? await Promise.all([redeemRequest(), delay(round % 4).then(removeRequest)])
+        : await Promise.all([removeRequest(), delay(round % 4).then(redeemRequest)]);
+      const [redeemed, removed] = round % 2 === 0 ? [a, b] : [b, a];
+      assert.equal(removed.statusCode, 200, `round ${round}: removal ${removed.statusCode} ${removed.body}`);
+      assert.ok([200, 404, 409, 401].includes(redeemed.statusCode), `round ${round}: redemption ${redeemed.statusCode} ${redeemed.body}`);
+      assert.equal((await rowOf(f.coId, f.tripId)).status, "revoked", `round ${round}: they end up removed, whoever won`);
+    }
+  });
+
   test("Remove an unused organizer link: it stops working", async () => {
     const f = await fixture();
     const made = (await post(f.owner, PEOPLE(f.tripId), { name: "Rina Cohen", role: "organizer", age: "adult" })).json();
