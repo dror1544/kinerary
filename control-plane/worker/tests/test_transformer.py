@@ -451,11 +451,13 @@ class TransformerTests(unittest.TestCase):
         self.assertIn("departure_date", joined)
         self.assertIn("return_date", joined)
 
-    def test_unreadable_dates_with_undated_stops_still_use_the_placeholder_but_warn(self) -> None:
+    def test_unreadable_return_with_undated_stops_keeps_the_departure_and_warns(self) -> None:
         intake = self._gatecity(phases=_structured([{"name": "Gatecity"}]))
         with self.assertLogs("control_plane_worker.transformer", level="WARNING") as logs:
             config = transform_intake(intake, today=date(2026, 11, 8))
-        self.assertEqual(config["meta"]["departure"][:10], "2027-02-06")
+        # The departure the organizer gave is kept (AC-14); it used to become today + 90 (2027-02-06).
+        self.assertEqual(config["meta"]["departure"][:10], "2026-11-14")
+        self.assertEqual(config["meta"]["returnDate"], "2026-11-28")
         self.assertTrue(any("return_date" in line for line in logs.output), logs.output)
 
     def test_readable_dates_win_over_the_stops_and_log_nothing(self) -> None:
@@ -464,14 +466,16 @@ class TransformerTests(unittest.TestCase):
             config = transform_intake(intake, today=date(2026, 11, 8))
         self.assertEqual(config["meta"]["returnDate"], "2026-11-25")
 
-    def test_return_before_departure_falls_back_to_placeholder(self) -> None:
+    def test_return_before_departure_keeps_the_departure_and_uses_the_default_length(self) -> None:
         intake = {
             **JAPAN_INTAKE,
             "departure_date": _text("2026-09-20"),
             "return_date": _text("2026-09-06"),
         }
         config = transform_intake(intake, today=date(2026, 8, 20))
-        self.assertEqual(config["meta"]["departure"][:10], "2026-11-18")
+        # AC-14: this used to replace the given departure with today + 90 (2026-11-18).
+        self.assertEqual(config["meta"]["departure"][:10], "2026-09-20")
+        self.assertEqual(config["meta"]["returnDate"], "2026-10-04")
 
     def test_travelers_populate_participants_and_families(self) -> None:
         intake = {
@@ -3110,3 +3114,196 @@ class StopWithoutEnglishNameTests(unittest.TestCase):
     def test_the_hero_stop_is_still_found_without_an_english_name(self) -> None:
         config = transform_intake(self.live_intake(), today=self.TODAY)
         self.assertEqual(transformer.essence_phase_id(config["phases"]), config["phases"][0]["id"])
+
+
+# ── Open-ended trips, OE1 (docs/specs/sprint-10/x-backpacker-open-end.md: AC-12 to AC-16) ──────────────────────────
+
+
+def _open_answer() -> dict:
+    """`return_date` as the interview stores "no end date yet" (AC-2)."""
+    return {"kind": "choice", "option_id": "open", "schema_version": 3, "other_text": None}
+
+
+class OpenEndedBuildTests(unittest.TestCase):
+    """AC-12, AC-13, AC-15, AC-16: the build keeps the departure and invents no end.
+
+    Through `transform_intake`, not the helper alone: `_text_value` returns `option_id` for a choice answer, so a build
+    that read the return as text would see the word "open" and fall into the `today + 90` path (spec, "Stored form").
+    """
+
+    TODAY = date(2026, 12, 25)
+    STOPS = _structured([
+        {"name": "Hanoi", "name_en": "Hanoi", "start": "2027-03-05", "end": "2027-03-09"},
+        {"name": "Hue", "name_en": "Hue", "start": "2027-03-09", "end": "2027-03-20"},
+    ])
+
+    def _intake(self, **overrides) -> dict:
+        return {
+            **JAPAN_INTAKE,
+            "destination": _text("Vietnam"),
+            "departure_date": _text("2027-03-05"),
+            "return_date": _open_answer(),
+            "phases": self.STOPS,
+            **overrides,
+        }
+
+    def test_ac12_an_open_intake_keeps_the_departure_and_writes_no_end(self) -> None:
+        meta = transform_intake(self._intake(), today=self.TODAY)["meta"]
+        self.assertEqual(meta["departure"][:10], "2027-03-05")
+        self.assertIs(meta["openEnded"], True)
+        self.assertNotIn("returnDate", meta)
+        self.assertNotIn("totalDays", meta)
+
+    def test_ac12_no_days_stat_and_no_open_days_even_with_every_stop_dated(self) -> None:
+        config = transform_intake(self._intake(), today=self.TODAY)
+        for stat in config["stats"]:
+            self.assertNotIn("days", stat["description"]["en"], stat)
+        self.assertEqual([], [p for p in config["phases"] if p.get("unplanned")])
+
+    def test_ac12_no_date_is_taken_from_the_stops_as_an_end(self) -> None:
+        config = transform_intake(self._intake(), today=self.TODAY)
+        self.assertNotIn("returnDate", config["meta"])
+        # The stops keep their own dates; none of them became the trip's end.
+        self.assertEqual({"start": "2027-03-09", "end": "2027-03-20"}, config["phases"][1]["dates"])
+
+    def test_ac12_the_title_year_and_the_slug_come_from_the_departure(self) -> None:
+        intake = self._intake(departure_date=_text("2028-01-10"), phases=_structured([]))
+        config = transform_intake(intake, today=self.TODAY)
+        self.assertIn("2028", config["meta"]["brand"])
+        self.assertEqual("vietnam-2028", derive_trip_slug(intake, today=self.TODAY))
+
+    def test_ac12_the_departure_is_kept_exactly_even_when_it_is_in_the_past(self) -> None:
+        intake = self._intake(departure_date=_text("2026-10-01"))
+        meta = transform_intake(intake, today=self.TODAY)["meta"]
+        self.assertEqual(meta["departure"][:10], "2026-10-01")
+
+    def test_ac13_an_open_intake_without_a_usable_departure_is_refused_not_invented(self) -> None:
+        for departure in (None, "", "next spring", "14 בנובמבר"):
+            intake = self._intake()
+            if departure is None:
+                del intake["departure_date"]
+            else:
+                intake["departure_date"] = _text(departure)
+            with self.subTest(departure=departure):
+                with self.assertRaises(ValueError) as ctx:
+                    transform_intake(intake, today=self.TODAY)
+                self.assertIn("open-ended trip without a usable departure", str(ctx.exception))
+                with self.assertRaises(ValueError):
+                    derive_trip_slug(intake, today=self.TODAY)
+
+    def test_ac13_the_stops_do_not_stand_in_for_a_missing_departure(self) -> None:
+        intake = self._intake()
+        del intake["departure_date"]
+        with self.assertRaises(ValueError):
+            transform_intake(intake, today=self.TODAY)
+
+    def test_ac15_an_open_intake_adds_one_organizer_visible_standing_instruction_in_both_languages(self) -> None:
+        agent = transform_intake(self._intake(), today=self.TODAY)["agent"]
+        found = [i for i in agent["standing_instructions"] if "no end date" in i["text"]["en"]]
+        self.assertEqual(1, len(found), agent["standing_instructions"])
+        self.assertEqual("organizer", found[0]["visibility"])
+        en = found[0]["text"]["en"]
+        for phrase in ("Never assume one", "post_trip", "the trip's end date is not changed from chat yet"):
+            self.assertIn(phrase, en)
+        he = found[0]["text"]["he"]
+        self.assertTrue(he.strip())
+        self.assertNotIn("/", he, "Hebrew copy is singular and gender-neutral, with no slash forms")
+
+    def test_ac15_a_dated_intake_gets_no_such_instruction(self) -> None:
+        intake = self._intake(return_date=_text("2027-03-20"))
+        agent = transform_intake(intake, today=self.TODAY).get("agent") or {}
+        self.assertEqual([], [i for i in agent.get("standing_instructions", []) if "no end date" in i["text"]["en"]])
+
+    def test_ac16_a_stored_open_is_honoured_whatever_the_switch_says_now(self) -> None:
+        for features in (None, {}, {"backpacker_trips": False}, {"backpacker_trips": True}):
+            with self.subTest(features=features):
+                meta = transform_intake(self._intake(), today=self.TODAY, features=features)["meta"]
+                self.assertIs(meta["openEnded"], True)
+                self.assertNotIn("returnDate", meta)
+
+    def test_a_return_that_is_a_different_choice_is_not_open(self) -> None:
+        # Only the choice "open" is open: any other stored shape reads as it always did.
+        odd = {"kind": "choice", "option_id": "maybe", "schema_version": 3, "other_text": None}
+        meta = transform_intake(self._intake(return_date=odd), today=self.TODAY)["meta"]
+        self.assertNotIn("openEnded", meta)
+        self.assertIn("returnDate", meta)
+
+
+class DepartureIsNeverReplacedTests(unittest.TestCase):
+    """AC-14: for every trip, a departure the organizer gave is never replaced by `today + 90`.
+
+    The table is written from the code's two paths that used to return `today + 90` over a usable departure.
+    """
+
+    TODAY = date(2026, 12, 25)
+
+    def _dates(self, *, departure, ret=None, stops=None, duration=None) -> tuple[str, str | None, int | None]:
+        intake = {**JAPAN_INTAKE}
+        if duration is not None:
+            intake["trip_duration"] = duration
+        if departure is not None:
+            intake["departure_date"] = _text(departure)
+        if ret is not None:
+            intake["return_date"] = _text(ret)
+        if stops is not None:
+            intake["phases"] = _structured(stops)
+        meta = transform_intake(intake, today=self.TODAY)["meta"]
+        return meta["departure"][:10], meta.get("returnDate"), meta.get("totalDays")
+
+    def test_two_usable_dates_in_order_are_used_as_given(self) -> None:
+        self.assertEqual(("2027-03-05", "2027-03-20", 15), self._dates(departure="2027-03-05", ret="2027-03-20"))
+
+    def test_no_usable_return_the_dated_stops_still_give_the_end(self) -> None:
+        stops = [{"name": "Hanoi", "start": "2027-03-05", "end": "2027-03-12"}]
+        with self.assertLogs("control_plane_worker.transformer", level="WARNING"):
+            got = self._dates(departure="2027-03-05", ret="22 בנובמבר 2027", stops=stops)
+        self.assertEqual(("2027-03-05", "2027-03-12", 7), got)
+
+    def test_a_usable_departure_with_no_return_and_no_stops_ends_at_the_default_duration_not_today_plus_90(self) -> None:
+        # Before: departure replaced by today + 90 (2027-03-25).
+        self.assertEqual(("2027-03-05", "2027-03-19", 14), self._dates(departure="2027-03-05"))
+
+    def test_the_default_duration_is_the_trip_duration_answer_when_there_is_one(self) -> None:
+        got = self._dates(departure="2027-03-05", duration=_choice("week"))
+        self.assertEqual(("2027-03-05", "2027-03-12", 7), got)
+
+    def test_an_unreadable_return_with_undated_stops_keeps_the_departure_and_still_warns(self) -> None:
+        with self.assertLogs("control_plane_worker.transformer", level="WARNING") as logs:
+            got = self._dates(departure="2026-11-14", ret="22 בנובמבר 2026", stops=[{"name": "Gatecity"}])
+        self.assertEqual(("2026-11-14", "2026-11-28", 14), got)
+        self.assertTrue(any("return_date" in line for line in logs.output), logs.output)
+
+    def test_a_return_before_the_departure_with_no_stops_keeps_the_departure(self) -> None:
+        # Before: today + 90 (2027-03-25) replaced a departure of 2027-09-20.
+        with self.assertLogs("control_plane_worker.transformer", level="WARNING"):
+            got = self._dates(departure="2027-09-20", ret="2027-09-06")
+        self.assertEqual(("2027-09-20", "2027-10-04", 14), got)
+
+    def test_a_return_on_the_departure_with_no_stops_keeps_the_departure(self) -> None:
+        with self.assertLogs("control_plane_worker.transformer", level="WARNING"):
+            got = self._dates(departure="2027-09-20", ret="2027-09-20")
+        self.assertEqual("2027-09-20", got[0])
+
+    def test_no_return_and_stops_that_end_before_the_departure_keep_the_departure(self) -> None:
+        # Before: the contradiction branch replaced the departure with the stops' window.
+        stops = [{"name": "Hanoi", "start": "2027-01-05", "end": "2027-01-12"}]
+        got = self._dates(departure="2027-03-05", stops=stops)
+        self.assertEqual(("2027-03-05", "2027-03-19", 14), got)
+
+    def test_the_contradiction_branch_keeps_the_stops_window(self) -> None:
+        # A return on or before the departure: the one case where the organizer's own dated stops may replace a given departure.
+        stops = [{"name": "Hanoi", "start": "2027-03-01", "end": "2027-03-12"}]
+        with self.assertLogs("control_plane_worker.transformer", level="WARNING"):
+            got = self._dates(departure="2027-03-05", ret="2027-02-01", stops=stops)
+        self.assertEqual(("2027-03-01", "2027-03-12", 11), got)
+
+    def test_no_departure_and_no_dated_stop_is_still_today_plus_90(self) -> None:
+        self.assertEqual(("2027-03-25", "2027-04-08", 14), self._dates(departure=None))
+
+    def test_no_usable_departure_and_stops_dated_keeps_todays_stops_window(self) -> None:
+        stops = [{"name": "Hanoi", "start": "2027-03-05", "end": "2027-03-12"}]
+        self.assertEqual(("2027-03-05", "2027-03-12", 7), self._dates(departure=None, stops=stops))
+
+    def test_the_slug_year_follows_the_kept_departure(self) -> None:
+        intake = {**JAPAN_INTAKE, "departure_date": _text("2028-01-10")}
+        self.assertEqual("japan-2028", derive_trip_slug(intake, today=self.TODAY))

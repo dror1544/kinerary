@@ -18,7 +18,9 @@ Intake question IDs (INTAKE_SCHEMA_VERSION = 2):
   trip_interests text: optional free-form interests
   departure_date text: optional "YYYY-MM-DD" — precise departure, preferred
                  over the trip_duration placeholder logic when present
-  return_date    text: optional "YYYY-MM-DD" — precise return
+  return_date    text: optional "YYYY-MM-DD" — precise return. Or the choice
+                 "open" (no end date yet, `_open_ended`): the build then keeps
+                 the departure and writes no returnDate and no totalDays.
   timezone       text: optional. Resolved by _resolve_timezone and projected
                  into BOTH agent.timezone (the companion's own cron scheduling)
                  and meta.timezone (what the site's tripTimeZone() reads for
@@ -267,7 +269,19 @@ def _stops_window(data: Mapping[str, Any]) -> tuple[date | None, date | None]:
     return first, last
 
 
-def _resolve_dates(data: Mapping[str, Any], today: date) -> tuple[date, date, int]:
+def _open_ended(data: Mapping[str, Any]) -> bool:
+    """The intake says the trip has no end date yet (`return_date` answered with the choice "open").
+
+    Read from the STORED answer alone, whatever the `backpacker_trips` switch says now (spec AC-16): an intake that was
+    allowed to say open is built as open. It must be checked BEFORE `_text_value` is ever applied to `return_date`,
+    because that helper returns a choice's `option_id` -- the unreadable text "open" -- and a build that read it as text
+    would fall into the `today + 90` path.
+    """
+    answer = data.get("return_date")
+    return isinstance(answer, Mapping) and answer.get("kind") == "choice" and answer.get("option_id") == "open"
+
+
+def _resolve_dates(data: Mapping[str, Any], today: date) -> tuple[date, date | None, int | None]:
     """Resolve (departure, return, total_days) from the intake.
 
     Precise dates from the interview take priority over the placeholder
@@ -281,10 +295,22 @@ def _resolve_dates(data: Mapping[str, Any], today: date) -> tuple[date, date, in
     warning names which field was unreadable. The slug takes its year from this
     too (`derive_trip_slug`), so a November trip is not built, and named, as a
     February one.
+
+    A USABLE DEPARTURE IS NEVER REPLACED (spec AC-14, for every trip): when no end can be found from a return or from
+    the stops, the trip ends at the departure plus the default duration. `today + 90` is for an intake with no usable
+    departure and no dated stop, and only that.
+
+    An OPEN intake (`_open_ended`) has no end at all: the answer is (departure, None, None), and a missing departure
+    is refused rather than invented (AC-13).
     """
     departure_text = _text_value(data.get("departure_date", {})).strip()
-    return_text = _text_value(data.get("return_date", {})).strip()
     explicit_departure = _parse_iso_date(departure_text)
+    if _open_ended(data):
+        if explicit_departure is None:
+            raise ValueError("open-ended trip without a usable departure")
+        return explicit_departure, None, None
+
+    return_text = _text_value(data.get("return_date", {})).strip()
     explicit_return = _parse_iso_date(return_text)
     if explicit_departure and explicit_return and explicit_return > explicit_departure:
         return (
@@ -304,11 +330,19 @@ def _resolve_dates(data: Mapping[str, Any], today: date) -> tuple[date, date, in
     stops_first, stops_last = _stops_window(data)
     departure = explicit_departure or stops_first
     arrival = explicit_return or stops_last
+    # The departure to keep when nothing yields an end: the one the organizer gave, else the stops' first day.
+    kept = departure
     if departure and arrival and arrival <= departure:
-        # One side is unusable or they contradict each other: the stops are the
-        # only dates left that the organizer gave and that agree with themselves.
-        departure, arrival = stops_first, stops_last
-    if unreadable or (departure_text and return_text):
+        if explicit_departure and not explicit_return:
+            # No return was given and the stops do not reach past the departure: they are not an end, and they do
+            # not replace the departure (AC-14).
+            arrival = None
+        else:
+            # One side is unusable or they contradict each other: the stops are the
+            # only dates left that the organizer gave and that agree with themselves.
+            departure, arrival = stops_first, stops_last
+    warned = bool(unreadable or (departure_text and return_text))
+    if warned:
         logger.warning(
             "intake dates not usable as given: unreadable=%s departure_date_present=%s "
             "return_date_present=%s stops_window=%s",
@@ -320,13 +354,22 @@ def _resolve_dates(data: Mapping[str, Any], today: date) -> tuple[date, date, in
     if departure and arrival and arrival > departure:
         return departure, arrival, (arrival - departure).days
 
-    departure_date = today + timedelta(days=90)
     # `trip_duration` is a fallback for an intake that has no usable dates, and
     # is no longer a question every intake carries — both date questions are
     # required, so duration is normally derived above rather than asked for
     # (capture ledger, Step 3 #4). Absent it, _resolve_duration_days's own
     # default stands.
     total_days = _resolve_duration_days(data.get("trip_duration") or {})
+    if kept:
+        if not warned:
+            logger.warning(
+                "intake has no usable end date: the departure is kept and the trip ends after the default duration "
+                "departure_date_present=%s return_date_present=%s",
+                bool(departure_text),
+                bool(return_text),
+            )
+        return kept, kept + timedelta(days=total_days), total_days
+    departure_date = today + timedelta(days=90)
     return departure_date, departure_date + timedelta(days=total_days), total_days
 
 
@@ -982,6 +1025,21 @@ _SOLO_RULES: tuple[dict[str, str], ...] = (
         "he": "כשמבקשים רעיונות, לכלול מקומות שבהם מטיילים לבד פוגשים אחרים בקלות.",
     },
 )
+
+# An open-ended trip (docs/specs/sprint-10/x-backpacker-open-end.md AC-15): the return was answered "no end date yet".
+# Organizer-visible like the others. Hebrew is singular and gender-neutral (infinitives and impersonal forms).
+_OPEN_END_RULE: dict[str, str] = {
+    "en": (
+        "This trip has no end date yet. Never assume one or say the trip is over. A day with nothing planned, or a "
+        "`post_trip` phase from get_today, does not mean the trip has ended. When the traveller says when they head "
+        "home, repeat the day back and say the trip's end date is not changed from chat yet."
+    ),
+    "he": (
+        "לטיול הזה אין עדיין תאריך חזרה. אין להניח תאריך חזרה ואין לומר שהטיול הסתיים. יום שאין בו תוכניות, או שלב "
+        "`post_trip` מ-get_today, אינם אומרים שהטיול נגמר. כשמספרים מתי חוזרים הביתה, לחזור על היום ולהבהיר "
+        "שתאריך החזרה של הטיול עדיין לא משתנה דרך הצ'אט."
+    ),
+}
 
 # Backpacking style, behind the switch `backpacker_trips`: added when the switch is ON for the trip and `trip_style` is
 # `backpacking`. The pace instruction is not added for such a trip.
@@ -1715,6 +1773,9 @@ def _derive_agent(
     # A Backpacking trip is loose on purpose: the interview never asks its pace, and a stored one adds no instruction.
     if pace in _PACE_TEXT and not backpacking:
         instructions.append(_instruction(_PACE_TEXT[pace]))
+    # No end date yet: one rule for the companion, whatever the switch says now (the stored answer decides, AC-16).
+    if _open_ended(data):
+        instructions.append(_instruction(dict(_OPEN_END_RULE)))
     # A one-person trip: a short block of its own, whatever the trip type says (the roster decides, as in the interview).
     if len(participants) == 1:
         instructions.extend(_instruction(dict(rule)) for rule in _SOLO_RULES)
@@ -2411,6 +2472,9 @@ def transform_intake(
     group_size_label = _resolve_group_size(data)
 
     departure_date, return_date, total_days = _resolve_dates(data, today)
+    # No end date yet (OE1): nothing below may invent one, so the end, the length and everything counted from them are
+    # absent rather than guessed.
+    open_ended = _open_ended(data)
 
     brand, title = _derive_brand_and_title(
         destination, trip_type_label, departure_date.year,
@@ -2433,11 +2497,13 @@ def transform_intake(
             "number": group_size_label,
             "description": {"en": "travelers on this adventure", "he": "מטיילים בטיול"},
         },
-        {
+    ]
+    # An open trip has no length to advertise: "N days" would be a number nobody gave.
+    if total_days is not None:
+        stats.append({
             "number": str(total_days),
             "description": {"en": f"days in {destination}", "he": "ימים בטיול"},
-        },
-    ]
+        })
 
     travelers = _structured_list(data, "travelers")
     participants, families = _derive_participants_and_families(travelers)
@@ -2489,7 +2555,8 @@ def transform_intake(
     # phases in September produced a fortnight of "unplanned" days three months
     # away. A day is missing only if the trip is known to contain it.
     stated_departure = _parse_iso_date(_text_value(data.get("departure_date", {})))
-    stated_return = _parse_iso_date(_text_value(data.get("return_date", {})))
+    # An open trip has no stated return (`_text_value` would read the choice as the text "open"): no gap is measured.
+    stated_return = None if open_ended else _parse_iso_date(_text_value(data.get("return_date", {})))
     if stated_departure and stated_return:
         phases = sorted(
             phases + _open_day_phases(
@@ -2531,8 +2598,6 @@ def transform_intake(
             "brand": brand,
             "defaultLang": _resolve_language(language),
             "departure": departure_iso,
-            "returnDate": return_date.strftime("%Y-%m-%d"),
-            "totalDays": total_days,
             # An opaque per-render token, never derived from anything
             # guessable (never dates, never the trip id) — PR review before
             # the sprint-6 -> main merge, 2026-10-06 [N1]: the verification
@@ -2566,6 +2631,14 @@ def transform_intake(
         "families": families,
         "phases": phases,
     }
+
+    # The end is written only when there is one. An open trip says so instead (`meta.openEnded`), and carries no
+    # `returnDate` and no `totalDays`: every reader of those two already treats a missing return as "during, no total".
+    if open_ended:
+        config["meta"]["openEnded"] = True
+    else:
+        config["meta"]["returnDate"] = return_date.strftime("%Y-%m-%d")
+        config["meta"]["totalDays"] = total_days
 
     # Omitted entirely, not written empty, when the assistant section was
     # skipped — shared/agent-schema.js treats an absent block and an empty one

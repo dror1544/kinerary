@@ -829,15 +829,28 @@ describe("AC-12 the stops question starts from the known place and dates", { ski
 // ── The card follows the confirmed intake ─────────────────────────────────────
 
 describe("AC-10 the card follows the confirmed intake", { skip }, () => {
-  async function confirmedWith(card: Record<string, unknown>, change: Partial<Record<"destination" | "departure_date" | "return_date", string>>) {
+  async function confirmedWith(
+    card: Record<string, unknown>,
+    change: Partial<Record<"destination" | "departure_date" | "return_date", string>>,
+    opts: { openEnd?: boolean; editedFields?: string[] } = {},
+  ) {
     const user = await organizer("Dana");
     const { tripId, token } = await dashboardTrip(user, card);
     const chat = nextChat();
     assert.equal((await startFromDeepLink(pool, chat, token)).kind, "started");
+    if (opts.editedFields) {
+      await pool.query("UPDATE control_plane.trips SET details_edited_fields = $2::text[] WHERE id = $1", [tripId, opts.editedFields]);
+    }
     for (const [q, text] of Object.entries(change)) {
       await pool.query(
         `UPDATE control_plane.intake_sessions SET answers = answers || jsonb_build_object($2::text, $3::jsonb) WHERE telegram_chat_id = $1`,
         [chat, q, JSON.stringify({ kind: "text", schema_version: 3, text })]);
+    }
+    if (opts.openEnd) {
+      // "No end date yet" (open-end OE1, AC-11): the stored choice, not a day.
+      await pool.query(
+        `UPDATE control_plane.intake_sessions SET answers = answers || jsonb_build_object('return_date', $2::jsonb) WHERE telegram_chat_id = $1`,
+        [chat, JSON.stringify({ kind: "choice", schema_version: 3, option_id: "open", other_text: null })]);
     }
     for (const q of INTAKE_QUESTIONS.filter((x) => x.required)) {
       const have = await pool.query("SELECT answers ? $2 AS has FROM control_plane.intake_sessions WHERE telegram_chat_id = $1", [chat, q.id]);
@@ -875,6 +888,43 @@ describe("AC-10 the card follows the confirmed intake", { skip }, () => {
     const { tripId } = await confirmedWith(JAPAN, {});
     const audit = await pool.query("SELECT 1 FROM control_plane.audit_events WHERE target_ref = $1", [tripId]);
     assert.equal(audit.rowCount, 0);
+  });
+
+  test("AC-11: an open return clears the card's end and keeps a usable start, audited by field name only", async () => {
+    const { tripId } = await confirmedWith(JAPAN, { departure_date: "2027-05-03" }, { openEnd: true });
+    const row = await card(tripId);
+    assert.equal(row.s, "2027-05-03", "the departure the interview holds is the card's start");
+    assert.equal(row.e, null, "the end is cleared, not left at the old day");
+    const audit = await pool.query("SELECT action, evidence FROM control_plane.audit_events WHERE target_ref = $1", [tripId]);
+    assert.equal(audit.rowCount, 1);
+    assert.equal(audit.rows[0].action, "trip.card_synced_from_intake");
+    assert.deepEqual(audit.rows[0].evidence.changed.sort(), ["end_date", "start_date"]);
+    assert.ok(!JSON.stringify(audit.rows[0].evidence).includes("2027-05-03"), "field names only, never a value");
+  });
+
+  test("AC-11: an open return when the card already has that start and no end writes nothing and records nothing", async () => {
+    const { tripId } = await confirmedWith({ destination: JAPAN.destination, tripType: JAPAN.tripType, startDate: JAPAN.startDate }, { departure_date: JAPAN.startDate }, { openEnd: true });
+    const row = await card(tripId);
+    assert.equal(row.s, JAPAN.startDate);
+    assert.equal(row.e, null);
+    const audit = await pool.query("SELECT 1 FROM control_plane.audit_events WHERE target_ref = $1", [tripId]);
+    assert.equal(audit.rowCount, 0);
+  });
+
+  test("AC-11: dates the owner edited on the dashboard are left alone, open or not", async () => {
+    const { tripId } = await confirmedWith(JAPAN, { departure_date: "2027-05-03" }, { openEnd: true, editedFields: ["dates"] });
+    const row = await card(tripId);
+    assert.equal(row.s, JAPAN.startDate);
+    assert.equal(row.e, JAPAN.endDate);
+    const audit = await pool.query("SELECT 1 FROM control_plane.audit_events WHERE target_ref = $1", [tripId]);
+    assert.equal(audit.rowCount, 0, "nothing to record");
+  });
+
+  test("AC-11: an open return with no readable departure leaves the card's dates alone and never fails the confirm", async () => {
+    const { tripId } = await confirmedWith(JAPAN, { departure_date: "sometime in spring" }, { openEnd: true });
+    const row = await card(tripId);
+    assert.equal(row.s, JAPAN.startDate);
+    assert.equal(row.e, JAPAN.endDate, "an end is cleared only together with a start the card can hold");
   });
 
   test("a title the organizer chose is left alone", async () => {

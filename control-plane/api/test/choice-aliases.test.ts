@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { resolveTypedOption } from "../src/choice-aliases.js";
+import { OPEN_END_PHRASES, readsAsOpenEnd, resolveTypedOption } from "../src/choice-aliases.js";
 import { applyProposals, buildInterpretPrompt, type ProposedAnswer } from "../src/interpret.js";
 import { INTAKE_QUESTIONS } from "../src/interview.js";
 
@@ -137,5 +137,67 @@ describe("buildInterpretPrompt — two couples", () => {
   test("stays out of a prompt that is not asking trip_type", () => {
     const prompt = buildInterpretPrompt({ sourceText: "x", outstanding: ["destination"], language: "he" });
     assert.doesNotMatch(prompt, /Two couples travelling together/);
+  });
+});
+
+// ── AC-4 of docs/specs/sprint-10/x-backpacker-open-end.md: "no end date yet", in words, with no model ───────────────────
+
+describe("readsAsOpenEnd (AC-4)", () => {
+  test("the closed list is exactly the spec's, in English and Hebrew", () => {
+    assert.deepEqual([...OPEN_END_PHRASES.en], [
+      "no end date", "no end date yet", "no return date", "no return", "open", "open-ended", "open ended",
+      "one way", "one-way", "until the money runs out",
+    ]);
+    assert.deepEqual([...OPEN_END_PHRASES.he], [
+      "אין תאריך חזרה", "אין עדיין תאריך חזרה", "אין תאריך סיום", "בלי תאריך חזרה", "פתוח", "כרטיס לכיוון אחד", "עד שייגמר הכסף",
+    ]);
+  });
+
+  test("every phrase on the list is matched, as typed", () => {
+    for (const phrase of [...OPEN_END_PHRASES.en, ...OPEN_END_PHRASES.he]) {
+      assert.equal(readsAsOpenEnd(phrase), true, phrase);
+    }
+  });
+
+  test("case and final punctuation are ignored", () => {
+    for (const text of ["No end date yet", "NO END DATE YET.", "  open-ended!  ", "One way", "One-Way.", "open?", "פתוח.", "פתוח!", "אין עדיין תאריך חזרה…"]) {
+      assert.equal(readsAsOpenEnd(text), true, text);
+    }
+  });
+
+  test("a few polite words around a phrase do not change it", () => {
+    for (const text of ["it's open", "No end date, thanks", "there is no end date", "the trip is open ended", "אין תאריך חזרה, תודה", "הטיול פתוח"]) {
+      assert.equal(readsAsOpenEnd(text), true, text);
+    }
+  });
+
+  test('"don\'t know yet" is deliberately NOT open: a family that has not booked its flight home is not on an open-ended trip', () => {
+    for (const text of ["don't know yet", "not sure yet", "I don't know", "we don't know yet", "later", "עוד לא יודע", "עוד לא יודעת", "עוד לא יודעים", "לא בטוח", "עוד לא החלטנו"]) {
+      assert.equal(readsAsOpenEnd(text), false, text);
+    }
+  });
+
+  test("a phrase that also carries a readable day is not matched: the day wins, as today", () => {
+    for (const text of ["one way, back on 3 May", "one-way, 2027-05-03", "open, probably 14 June", "כרטיס לכיוון אחד, חוזר ב-3 במאי", "no end date, maybe May 3"]) {
+      assert.equal(readsAsOpenEnd(text), false, text);
+    }
+  });
+
+  test("a negated phrase is not matched", () => {
+    for (const text of ["not open-ended", "not open", "it is not open ended", "isn't open", "לא פתוח", "לא פתוח, יש תאריך", "there is a return date", "not no end date"]) {
+      assert.equal(readsAsOpenEnd(text), false, text);
+    }
+  });
+
+  test("a bare word inside a longer sentence is not an answer to the question", () => {
+    for (const text of ["we are open to ideas", "the museum is open on Monday", "open the window", "one way or another", "we want a one way ticket to Hanoi", "אנחנו פתוחים להצעות", "הדלת פתוחה"]) {
+      assert.equal(readsAsOpenEnd(text), false, text);
+    }
+  });
+
+  test("nothing, and nothing that is only filler", () => {
+    for (const text of ["", "   ", ".", "it is", "תודה", "thanks"]) {
+      assert.equal(readsAsOpenEnd(text), false, JSON.stringify(text));
+    }
   });
 });

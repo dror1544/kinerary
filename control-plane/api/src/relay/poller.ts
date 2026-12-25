@@ -104,6 +104,8 @@ import {
   type SuggestedAnswer,
   typedChoiceAnswer,
   applyPendingChangeForChat,
+  OPEN_END_OPTION,
+  openEndAllowed,
 } from "../interview.js";
 import {
   carriesNewValue,
@@ -152,7 +154,7 @@ import {
   type ProposedValue,
   type StoredOutcomes,
 } from "../interpret.js";
-import { resolveTypedOption } from "../choice-aliases.js";
+import { readsAsOpenEnd, resolveTypedOption } from "../choice-aliases.js";
 import { isOutOfCreditText, modelRunnerFromEnv, type RunnerFailure, type StructuredModelRunner } from "../model-runner.js";
 import { queueReaderFaultNotice } from "../reader-fault-notice.js";
 import {
@@ -1260,7 +1262,7 @@ async function applyInterviewCallback(
         await ack("That list has changed — tap your name again.");
         const fresh = await getSessionForChat(deps.db, decision.chatId);
         if (fresh.ok && decision.messageId) {
-          const redrawn = renderQuestion(question, [], fresh.view.language, null, fromRecord(fresh.view, question.id));
+          const redrawn = renderQuestion(question, [], fresh.view.language, null, await fromRecordLive(deps, fresh.view, question.id));
           await deps.telegram.editMessageText({
             chatId: decision.chatId,
             messageId: decision.messageId,
@@ -1480,7 +1482,7 @@ async function applyInterviewCallback(
         const plain = await dismissSuggestionForChat(deps.db, decision.chatId, parsed.questionId);
         await ack("I couldn't record that — try again.");
         if (plain.ok) {
-          const rendered = renderQuestion(question, selectedOptionIds(plain.view, question.id), language, null, fromRecord(plain.view, question.id));
+          const rendered = renderQuestion(question, selectedOptionIds(plain.view, question.id), language, null, await fromRecordLive(deps, plain.view, question.id));
           await deps.telegram.sendMessage({ chatId: decision.chatId, text: rendered.text, replyMarkup: rendered.replyMarkup ?? undefined });
         }
         return;
@@ -1527,7 +1529,7 @@ async function applyInterviewCallback(
     // prompt (`q:<id>`), so sending it anew would be deduped into silence —
     // and replacing it in place is also what reads right: the question stays,
     // the reading they said no to goes.
-    const rendered = renderQuestion(question, selectedOptionIds(declined.view, question.id), language, null, fromRecord(declined.view, question.id));
+    const rendered = renderQuestion(question, selectedOptionIds(declined.view, question.id), language, null, await fromRecordLive(deps, declined.view, question.id));
     if (decision.messageId) {
       await deps.telegram.editMessageText({
         chatId: decision.chatId,
@@ -2241,7 +2243,12 @@ async function recordDocumentOutcomes(
 }
 
 /** A disputed value, as the organizer should read it. */
-function conflictValueText(value: unknown, language: Language): string {
+function conflictValueText(value: unknown, language: Language, questionId?: string): string {
+  // "No end date yet" is a held answer a document's day may disagree with (open-end AC-8): it is shown by its words, in the
+  // organizer's language, never as the stored option id.
+  if (questionId === "return_date" && isRecordValue(value) && (value.option_id === OPEN_END_OPTION || value.optionId === OPEN_END_OPTION)) {
+    return uiString("noEndDateYet", language);
+  }
   if (typeof value === "string") return readableDate(value, language) ?? value;
   if (typeof value === "number" || typeof value === "boolean") return String(value);
   if (isRecordValue(value)) {
@@ -2287,8 +2294,8 @@ async function renderConflictQuestion(
     template
       .replace("{what}", what)
       .replace("{entry}", entry)
-      .replace("{held}", conflictValueText(conflict.held, language))
-      .replace("{incoming}", conflictValueText(conflict.incoming, language))
+      .replace("{held}", conflictValueText(conflict.held, language, conflict.questionId))
+      .replace("{incoming}", conflictValueText(conflict.incoming, language, conflict.questionId))
       .replace("{document}", documentName);
 
   const keepLabel = fill(uiString("documentConflictKeep", language));
@@ -2361,12 +2368,31 @@ const SUGGESTION_EDIT_LABEL_MAX = 3000;
  * router asks a question goes through here, so a suggestion is never shown by
  * one path and silently skipped by another.
  */
-function renderStep(question: IntakeQuestion, view: SessionView, phrasing?: string | null): RenderedQuestion {
+async function renderStep(
+  deps: TripBotPollerDeps, question: IntakeQuestion, view: SessionView, phrasing?: string | null,
+): Promise<RenderedQuestion> {
   const suggestion = view.suggestions[question.id];
   const label = suggestion ? suggestionLabel(question.id, suggestion, view.language) : null;
   return label
     ? renderSuggestion(question, label, view.language, phrasing, suggestion?.source, suggestion?.structuredData)
-    : renderQuestion(question, selectedOptionIds(view, question.id), view.language, phrasing, fromRecord(view, question.id));
+    : renderQuestion(question, selectedOptionIds(view, question.id), view.language, phrasing, await fromRecordLive(deps, view, question.id));
+}
+
+/**
+ * `fromRecord`, plus the one thing that is read live: while the switch `backpacker_trips` is on for the trip, the return
+ * question carries a second answer next to a day, the button "No end date yet"
+ * (docs/specs/sprint-10/x-backpacker-open-end.md AC-1, AC-10).
+ *
+ * Read at the moment of drawing, from the switch itself, never from the session's snapshot of it: a session started
+ * before the switch was turned on gets the button too. Every place that draws the return question goes through here
+ * (first ask, a re-ask with its gap named, the unsettled ask), so no path draws it without. With the switch off the
+ * result is `fromRecord`'s own, key for key, and the question and its keyboard are byte-identical to what they were.
+ */
+async function fromRecordLive(deps: TripBotPollerDeps, view: SessionView, questionId: string): Promise<ReturnType<typeof fromRecord>> {
+  const base = fromRecord(view, questionId);
+  if (questionId !== "return_date" || !(await openEndAllowed(deps.db, view.tripId))) return base;
+  const label = uiString("noEndDateYet", view.language);
+  return { ...base, choices: [...(base.choices ?? []), { id: OPEN_END_OPTION, label, value: OPEN_END_OPTION }] };
 }
 
 /**
@@ -3396,7 +3422,7 @@ async function reaskRequired(
     if (!again || !(await takeFloor(chatId, again, deps))) return false;
     speaking = again;
   }
-  const rendered = renderStep(question, speaking);
+  const rendered = await renderStep(deps, question, speaking);
   log(structuredLog("info", "interview.required_reasked", {
     session_id: view.sessionId,
     question_id: question.id,
@@ -3694,6 +3720,10 @@ async function runInterpretPath(
     : null;
 
   const interpretationId = claim.fresh ? claim.id : claim.row.id;
+  // "No end date yet" is an answer to the return question while the switch `backpacker_trips` is on FOR THIS TRIP NOW:
+  // read live here, once per message, never taken from the snapshot the session started with
+  // (docs/specs/sprint-10/x-backpacker-open-end.md AC-10). A failed read is off.
+  const openEnd = session.ok ? await openEndAllowed(deps.db, session.view.tripId) : false;
   let proposals: ProposedAnswer[];
   // What the reader is shown, and what its proposals' evidence is checked against: the message, preceded by whatever
   // earlier reads of this session failed to read (AC-7). The message alone everywhere else.
@@ -3804,6 +3834,31 @@ async function runInterpretPath(
       proposals: proposals.length,
       draft: already ? already.id : null,
     }));
+  } else if (openEnd && onScreen === "return_date" && readsAsOpenEnd(sourceText)) {
+    // "NO END DATE YET", SAID IN WORDS, DECIDED WITHOUT A MODEL (AC-4, AC-5).
+    //
+    // The return question is on screen and the message is, as a whole, one of the closed list of phrases that say the trip
+    // has no end date. That is a lookup, so it is made one, and ahead of the reader: with the reader down for any reason,
+    // or no runner configured at all, the person's words still move the interview on, and a reader that would have read
+    // them differently is never asked. Typing it and tapping the button reach the same place (CLAUDE.md "buttons are
+    // shortcuts, not syntax"). The proposal still goes through the gate below, so it is checked and written like any other.
+    proposals = [{
+      questionId: "return_date",
+      value: { kind: "choice", optionId: OPEN_END_OPTION },
+      confidence: 1,
+      // The person's own words, which is what `evidenceAppears` checks.
+      evidence: sourceText.trim(),
+      sourceMessageId: messageIds[0] ?? "",
+    }];
+    await recordInterpretationResult(deps.db, interpretationId, {
+      proposals,
+      attempts: 0,
+      durationMs: 0,
+    });
+    log(structuredLog("info", "interview.matched_without_model", {
+      session_id: burst.sessionId,
+      question_id: "return_date",
+    }));
   } else if (!deps.modelRunner) {
     await recordInterpretationResult(deps.db, interpretationId, {
       failureReason: "NOT_CONFIGURED",
@@ -3872,6 +3927,8 @@ async function runInterpretPath(
       ...(session.ok ? { tripId: session.view.tripId } : {}),
       // The interview session names its own person (intake_sessions.user_id); a failed lookup leaves the call unattributed.
       ...(await interviewSessionIdentity(deps.db, burst.sessionId)),
+      // Switch on: the reader may answer the return question "open", and is told what is not an end (AC-6). Off, nothing.
+      ...(openEnd ? { openEndAllowed: true } : {}),
       heldLists: held,
       // A change waits for their yes or no: the reader is told what it would do, so "no, it stays 17 May" - which
       // restates the HELD value and so changes nothing against it - comes back as the operation that cancels it (#666).
@@ -3988,6 +4045,7 @@ async function runInterpretPath(
     pendingQuestionId: onScreen,
     // The stops and the travellers change only through the confirmed flow.
     changeQuestions: CHANGE_QUESTIONS,
+    ...(openEnd ? { openEndAllowed: true } : {}),
   });
 
   // A MESSAGE ABOUT THE TRAVELLERS THAT NAMES NOBODY, right after the recap
@@ -4509,7 +4567,7 @@ export async function recoverStalledInterviews(
         question_id: question.id,
       }));
 
-      const rendered = renderStep(question, view);
+      const rendered = await renderStep(deps, question, view);
       const sent = await deps.telegram.sendMessage({
         chatId,
         text: `${uiString("resumed", view.language)}\n\n${rendered.text}`,
@@ -5044,7 +5102,7 @@ async function restateExpectation(
 
   let rendered: RenderedQuestion;
   if (question) {
-    rendered = renderStep(question, view);
+    rendered = await renderStep(deps, question, view);
   } else if (view.state === "awaiting_confirmation") {
     rendered = renderConfirmPrompt(
       `${uiString("recapHeader", view.language)}\n\n`
@@ -5718,7 +5776,7 @@ export async function sendNextStep(
       const back = await getSessionForChat(deps.db, chatId);
       const question = (back.ok ? back.view.nextQuestion : null) ?? missing[0]!;
       if (!(await takeFloor(chatId, view, deps))) return false;
-      const rendered = renderStep(question, view);
+      const rendered = await renderStep(deps, question, view);
       // ALREADY BROUGHT BACK, AND STILL NOT SETTLED (2026-10-10). The blocker
       // line went out over this same question last time — or it was re-asked
       // with its gap and stepped aside after MAX_CONSECUTIVE_REASKS. Here there
@@ -6044,7 +6102,7 @@ export async function sendNextStep(
       }));
     }
     const phrasing = wrongLanguage ? null : agentPhrasing;
-    const rendered = renderStep(question, view, phrasing);
+    const rendered = await renderStep(deps, question, view, phrasing);
     // THE BOUNDARY, SAID WHERE IT IS. On the interpret path the router walks the
     // optional questions itself, so the first of them is where the boundary
     // falls — it used to wait for `!question` below, which on this path means

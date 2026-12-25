@@ -1646,5 +1646,154 @@ class SweepTests(unittest.TestCase):
             self.assertIn(c["column_name"], defs, f"{c['table_name']}.{c['column_name']} is text with no CHECK")
 
 
+# ── Open-ended trips, OE1 (docs/specs/sprint-10/x-backpacker-open-end.md: AC-17 to AC-19) ───────────────────────────
+#
+# The gateway decides how long a companion lives, so these are tables: every pin, `retired` and `teardown` rule is
+# crossed with an open trip before and after its start, and the same facts without `open_ended` are decided as they
+# always were (a missing end is NOT "open").
+
+#: (label, facts, desired, reason, needs_confirmation)
+OPEN_END_TABLE: list[tuple[str, dict[str, Any], str, str, bool]] = [
+    # AC-18: no upper bound once it has started
+    ("an open trip on its start day is underway", dict(open_ended=True, start_date=d(0)), R, "UNDERWAY", False),
+    ("...a week after", dict(open_ended=True, start_date=d(-7)), R, "UNDERWAY", False),
+    ("...a year after: there is no upper bound", dict(open_ended=True, start_date=d(-400)), R, "UNDERWAY", False),
+    ("...even when nobody's chat is on it and nothing was said for weeks",
+     dict(open_ended=True, start_date=d(-90), last_activity_at=NOW - timedelta(days=60)), R, "UNDERWAY", False),
+    ("...and the organizer's current trip is still underway", dict(open_ended=True, start_date=d(-3), is_current=True),
+     R, "UNDERWAY", False),
+    ("...and a warm one", dict(open_ended=True, start_date=d(-3), warm_at=NOW - H), R, "UNDERWAY", False),
+    # before its start: decided as today
+    ("the day before it starts is not underway", dict(open_ended=True, start_date=d(1)), S, "NOT_CURRENT", True),
+    ("...a current trip before its start is the current trip", dict(open_ended=True, start_date=d(30), is_current=True),
+     R, "CURRENT_TRIP", False),
+    ("...a warm one", dict(open_ended=True, start_date=d(30), warm_at=NOW - H), R, "WARM", False),
+    ("...a revived one", dict(open_ended=True, start_date=d(30), asked_at=NOW - H), R, "REVIVED", False),
+    ("an open trip with no start at all is not underway", dict(open_ended=True), S, "NOT_CURRENT", True),
+    ("...a current one is the current trip", dict(open_ended=True, is_current=True), R, "CURRENT_TRIP", False),
+    # AC-17: whatever trips.end_date holds, there is no end
+    ("an end date left on the row does not end an open trip",
+     dict(open_ended=True, start_date=d(-40), end_date=d(-30)), R, "UNDERWAY", False),
+    ("...nor archive it: past the grace, still underway",
+     dict(open_ended=True, start_date=d(-90), end_date=d(-60), is_current=True), R, "UNDERWAY", False),
+    # every pin, retired and teardown rule still comes first
+    ("retired beats an open trip underway", dict(open_ended=True, start_date=d(-3), retired=True), S, "RETIRED", False),
+    ("a teardown pin beats an open trip underway", dict(open_ended=True, start_date=d(-3), pin="teardown"),
+     S, "TEARDOWN", False),
+    ("an operator pin off beats an open trip underway", dict(open_ended=True, start_date=d(-3), pin="off"),
+     S, "PIN_OFF", False),
+    ("an operator pin on is still pin on", dict(open_ended=True, start_date=d(-3), pin="on"), R, "PIN_ON", False),
+    ("an operator pin on before the start", dict(open_ended=True, start_date=d(30), pin="on"), R, "PIN_ON", False),
+    ("an operator pin off before the start", dict(open_ended=True, start_date=d(30), pin="off"), S, "PIN_OFF", False),
+    ("retired before the start", dict(open_ended=True, start_date=d(30), retired=True), S, "RETIRED", False),
+    ("the interviewer is never an open trip", dict(kind="interviewer", open_ended=True, start_date=d(-3)),
+     R, "INTERVIEWER", False),
+    # AC-19: no openEnded and no end date is decided exactly as today
+    ("a start with no end and no open flag is NOT underway (a missing end is not open)",
+     dict(start_date=d(-30)), S, "NOT_CURRENT", True),
+    ("...nor a long-running one", dict(start_date=d(-400)), S, "NOT_CURRENT", True),
+    ("...its current trip runs as the current trip", dict(start_date=d(-30), is_current=True), R, "CURRENT_TRIP", False),
+    ("a dated trip is underway between its dates", dict(start_date=d(-3), end_date=d(4)), R, "UNDERWAY", False),
+    ("a dated trip is archived after its grace", dict(start_date=d(-40), end_date=d(-30), is_current=True),
+     S, "ARCHIVED", True),
+]
+
+
+class OpenEndedDecide(unittest.TestCase):
+    def test_every_row(self) -> None:
+        for label, kwargs, desired, reason, confirm in OPEN_END_TABLE:
+            with self.subTest(label):
+                got = decide(GatewayFacts(profile="p-x", **kwargs), NOW)
+                self.assertEqual(got, Decision(desired, reason, confirm))
+
+    def test_open_ended_defaults_to_false(self) -> None:
+        self.assertIs(GatewayFacts(profile="p-x").open_ended, False)
+
+    def test_every_reason_it_returns_is_in_the_closed_set(self) -> None:
+        from control_plane_worker.gateway_reconcile import REASONS
+        for _label, _kwargs, _d, reason, _c in OPEN_END_TABLE:
+            self.assertIn(reason, REASONS)
+
+    def test_an_open_trip_stays_up_when_it_shares_a_profile_with_an_archived_one(self) -> None:
+        from control_plane_worker.gateway_reconcile import decide_profile
+        open_trip = GatewayFacts(profile="p-x", trip_id="t_open", open_ended=True, start_date=d(-100))
+        old = GatewayFacts(profile="p-x", trip_id="t_old", start_date=d(-300), end_date=d(-290))
+        got = decide_profile([old, open_trip], NOW)
+        self.assertEqual((got.desired, got.reason, got.trip_id), ("running", "UNDERWAY", "t_open"))
+
+
+@unittest.skipIf(SKIP, "CONTROL_PLANE_TEST_DATABASE_URL not set")
+class OpenEndedFacts(unittest.TestCase):
+    """AC-17: `open_ended` is read from the built config, and then there is no end date, whatever the row holds."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        run_test_migrations()
+        cls.conn = psycopg.connect(DB_URL, row_factory=dict_row, autocommit=True)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.conn.close()
+
+    def setUp(self) -> None:
+        self.trips: list[str] = []
+
+    def tearDown(self) -> None:
+        for trip_id in self.trips:
+            self.conn.execute("DELETE FROM control_plane.trips WHERE id = %s", (trip_id,))
+
+    def _trip(self, meta: dict[str, Any] | None, *, start: date | None, end: date | None) -> str:
+        trip_id = f"trip_{rnd(8)}"
+        self.conn.execute(
+            "INSERT INTO control_plane.trips(id, slug, lifecycle_state, hermes_profile, start_date, end_date, plan_snapshot) "
+            "VALUES (%s, %s, 'ready_private', %s, %s, %s, %s)",
+            (trip_id, f"gw-{rnd(4)}", f"gw{rnd(5)}", start, end,
+             None if meta is None else psycopg.types.json.Jsonb({"meta": meta})))
+        self.trips.append(trip_id)
+        return trip_id
+
+    def _facts(self, trip_id: str) -> GatewayFacts:
+        from control_plane_worker.gateway_reconcile import load_facts
+        got = [f for f in load_facts(self.conn, NOW) if f.trip_id == trip_id]
+        self.assertEqual(1, len(got))
+        return got[0]
+
+    def test_an_open_config_is_open_ended_and_has_no_end_whatever_the_row_holds(self) -> None:
+        trip = self._trip({"departure": "2026-09-01T00:00:00+00:00", "openEnded": True}, start=d(-50), end=d(-30))
+        facts = self._facts(trip)
+        self.assertIs(facts.open_ended, True)
+        self.assertEqual(facts.start_date, date(2026, 9, 1))
+        self.assertIsNone(facts.end_date, "the end the card still holds is not the trip's end")
+
+    def test_an_open_config_ignores_a_return_date_left_in_the_snapshot_too(self) -> None:
+        trip = self._trip({"departure": "2026-09-01T00:00:00+00:00", "openEnded": True, "returnDate": "2026-09-10"},
+                          start=d(-50), end=None)
+        facts = self._facts(trip)
+        self.assertIsNone(facts.end_date)
+
+    def test_only_the_boolean_true_is_open(self) -> None:
+        for value in (False, "false", "true", "yes", 1, None):
+            with self.subTest(value=value):
+                trip = self._trip({"departure": "2026-09-01T00:00:00+00:00", "openEnded": value}, start=None, end=d(-30))
+                facts = self._facts(trip)
+                self.assertIs(facts.open_ended, False)
+                self.assertEqual(facts.end_date, d(-30))
+
+    def test_a_trip_with_no_open_flag_and_no_end_is_not_open(self) -> None:
+        trip = self._trip({"departure": "2026-09-01T00:00:00+00:00"}, start=None, end=None)
+        facts = self._facts(trip)
+        self.assertIs(facts.open_ended, False)
+        self.assertIsNone(facts.end_date)
+        self.assertEqual(decide(facts, NOW).reason, "NOT_CURRENT", "AC-19: a missing end is not open")
+
+    def test_a_trip_with_no_snapshot_at_all_is_not_open(self) -> None:
+        trip = self._trip(None, start=d(-3), end=d(4))
+        self.assertIs(self._facts(trip).open_ended, False)
+
+    def test_the_facts_decide_underway_for_an_open_trip_through_the_loader(self) -> None:
+        trip = self._trip({"departure": "2026-09-01T00:00:00+00:00", "openEnded": True}, start=None, end=None)
+        self.assertEqual(decide(self._facts(trip), NOW), Decision("running", "UNDERWAY", False))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -166,6 +166,10 @@ class GatewayFacts:
     pin: str | None = None               # 'on' | 'off' | 'teardown' | None - only a pin set FOR THIS TRIP
     start_date: date | None = None
     end_date: date | None = None
+    #: The built config says the trip has no end date yet (`meta.openEnded`, docs/specs/sprint-10/x-backpacker-open-end.md).
+    #: Then `end_date` is None whatever the trips row holds, and the trip is underway from its start with no upper bound.
+    #: A trip with no end date that is NOT marked open is not open: a missing end is not "open".
+    open_ended: bool = False
     #: Some organizer's open private-chat binding points at THIS trip.
     is_current: bool = False
     #: When an organizer last stopped having this as their current trip (their
@@ -217,14 +221,19 @@ def decide(facts: GatewayFacts, now: datetime, policy: Policy = DEFAULT_POLICY) 
         return Decision("stopped", "PIN_OFF")
 
     today = now.astimezone(timezone.utc).date()
-    past_grace = facts.end_date is not None and today > facts.end_date + timedelta(days=policy.grace_days)
+    # AFTER every pin, `retired` and `teardown` rule, which still come first. An open trip has no end to run to: from
+    # its start day on it is underway, with no upper bound, and no end left on the row can archive it.
+    if facts.open_ended and facts.start_date is not None and facts.start_date <= today:
+        return Decision("running", "UNDERWAY")
+    end_date = None if facts.open_ended else facts.end_date
+    past_grace = end_date is not None and today > end_date + timedelta(days=policy.grace_days)
 
     if facts.is_current and not past_grace:
         return Decision("running", "CURRENT_TRIP")
     if (facts.warm_at is not None and now - facts.warm_at < timedelta(days=policy.warm_days)
             and not past_grace):
         return Decision("running", "WARM")
-    if facts.start_date is not None and facts.end_date is not None and facts.start_date <= today <= facts.end_date:
+    if facts.start_date is not None and end_date is not None and facts.start_date <= today <= end_date:
         return Decision("running", "UNDERWAY")
     asks = [t for t in (facts.asked_at, facts.switched_at) if t is not None]
     if asks and now - max(asks) < timedelta(days=policy.revive_days):
@@ -520,6 +529,8 @@ SELECT p.profile, t.id AS trip_id, t.slug,
        t.start_date::text AS start_date, t.end_date::text AS end_date,
        t.plan_snapshot #>> '{meta,departure}' AS departure,
        t.plan_snapshot #>> '{meta,returnDate}' AS return_date,
+       -- Only the JSON boolean true: the string "true", 1 or anything else is not an open trip.
+       COALESCE((t.plan_snapshot #> '{meta,openEnded}') = 'true'::jsonb, false) AS open_ended,
        (EXISTS (SELECT 1 FROM org o JOIN dm ON dm.digest = o.digest AND dm.closed_at IS NULL AND dm.trip_id = t.id
                  WHERE o.trip_id = t.id)
         OR EXISTS (SELECT 1 FROM wa_owner w WHERE w.trip_id = t.id)) AS is_current,
@@ -560,11 +571,14 @@ def load_facts(conn: Any, now: datetime, interviewer_profile: str = INTERVIEWER_
     for row in rows:
         if row["profile"] == interviewer_profile:
             continue  # a trip row naming the interviewer's profile must not demote it
+        open_ended = bool(row["open_ended"])
         out.append(GatewayFacts(
             profile=row["profile"], kind="companion", trip_id=row["trip_id"], slug=row["slug"],
             retired=bool(row["retired"]), pin=row["pin"],
             start_date=parse_date(row["departure"]) or parse_date(row["start_date"]),
-            end_date=parse_date(row["return_date"]) or parse_date(row["end_date"]),
+            # An open trip has no end, whatever the card or an old snapshot still holds.
+            end_date=None if open_ended else parse_date(row["return_date"]) or parse_date(row["end_date"]),
+            open_ended=open_ended,
             is_current=bool(row["is_current"]), warm_at=row["warm_at"],
             switched_at=row["switched_at"], asked_at=row["asked_at"],
             last_activity_at=row["last_activity_at"],
