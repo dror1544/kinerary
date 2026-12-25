@@ -1020,7 +1020,8 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
   //   Answers: 200 { id, in_album: true } (also when it already was: idempotent); 404 for a file the caller may not read, one that does not
   //   exist, one no message holds, the switch off, a sender who left the trip (one answer); 403 not_author (a party, not the sender);
   //   409 not_private (a room photo: it went to the album when it was sent), not_a_photo, and not_added_to_album (the album did not take it:
-  //   automatic saving or `chat_photos_to_album` is off, the same image is already there, the file is too large). Nothing is marked in
+  //   `chat_photos_to_album` is off, the same image is already there, the file is too large). The organizer's AUTOMATIC saving does not
+  //   stop a share: it is about photos going in on their own, and this is the sender's choice (owner, 2026-12-25). Nothing is marked in
   //   that case. There is no "unshare": the album's own delete removes the album's name, the chat keeps its file, and the row stops saying it is
   //   in the album, because that mark IS the album's row.
   router.post('/attachments/:id/share-to-album', (req, res) => {
@@ -1043,6 +1044,8 @@ function registerRoutes(app, { db, authRequired, internal, featureOn, isOrganize
         // The share's own time, never the private message's: that would date the conversation for every member (boundary review F1).
         seq: Number(row.seq), username: req.user.username, text: '', addressed: false, createdAt: new Date().toISOString(),
         files: [{ id: row.id, mime: row.mime, size: row.size, path: path.join(attachmentsDir, row.id) }], location: null,
+        // The sender's own choice: the organizer's automatic saving does not stop it (owner, 2026-12-25).
+        deliberate: true,
       });
     } catch (err) { console.error(`trip-chat: share to album failed (${err && (err.code || err.name) || 'error'})`); }
     // The album's add says nothing when it declines, so the answer is read from the album itself: marked only when its row is there.

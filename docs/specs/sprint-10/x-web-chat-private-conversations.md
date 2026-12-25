@@ -356,8 +356,9 @@ This is the part that decides whether the feature is private in fact.
      and a photo (an image) it holds. It adds the photo to the trip album the way a room photo is added (the same hard link, through the same album gate,
      under the sender's name) with an EMPTY caption: the words stay private. 200 `{id, in_album: true}`, also when it already was (idempotent). 404 for a
      file the caller may not read, one that does not exist, an unclaimed one, the switch off, or a sender who left the trip (one answer). 403 `not_author`
-     (a party who is not the sender). 409 `not_private` (a room photo), `not_a_photo`, and `not_added_to_album` (the album did not take it: automatic
-     saving or `chat_photos_to_album` is off, the same image is already there, or the file is too large; nothing is marked). The change moves the
+     (a party who is not the sender). 409 `not_private` (a room photo), `not_a_photo`, and `not_added_to_album` (the album did not take it:
+     `chat_photos_to_album` is off, the same image is already there, or the file is too large; nothing is marked). The organizer's automatic saving
+     does not stop a share (owner, 2026-12-25: it is about photos going in on their own; a share is the sender's choice). The change moves the
      message's `change_seq` so an open browser refetches it. Sharing widens the album, not the chat: the file route still answers a non-party as above.
    - The mark: a private row's attachment descriptor carries `in_album: true` once the album holds the photo, read from the album's own row
      (`photos.source_ref = web:<attachment id>`); there is no chat schema change. A room photo's descriptor keeps its shape. "Unshare" is not offered: the
@@ -368,8 +369,8 @@ This is the part that decides whether the feature is private in fact.
      private photo: "Share to the trip album" (a button, with a confirm line that everyone on the trip will see the photo, not the words; Escape and Cancel
      go back; focus follows), then "In the trip album". The other party sees the mark and no button. A conversation that has the companion says, while a
      file is in the box, that the companion cannot open files in a private conversation yet. English and Hebrew (singular, gender-neutral).
-   - Open for the owner: an explicit share goes through the same album gate as a room photo, so on a trip with automatic album saving off it is refused
-     (`not_added_to_album`) and the button still shows.
+   - Decided by the owner (2026-12-25), was open: a sender's explicit share goes through even when the organizer turned automatic album saving off. A room
+     photo sent while it is off still stays out of the album.
    - Not built (S4b): the companion receiving a private file (`/pending`, `/ack`, `/media`, the relay's poller, the media store) and D-4's memory rule.
    - Tests: `tests/trip-chat-private-files.test.js`, `tests/trip-chat-private.test.js`, `trip-web/src/chat-private-files.test.tsx`.
    **S4b built (2026-12-24), what was decided:**
