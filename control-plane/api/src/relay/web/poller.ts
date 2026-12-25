@@ -68,7 +68,7 @@ import { structuredLog } from "../../redaction.js";
 import { NOT_RETIRED_SQL } from "../../trip-retirement.js";
 import { ensureWebRoomBinding } from "../../web-room.js";
 import { isAddressedToAssistant } from "../addressing.js";
-import { attachMediaWith, companionGate, type GateDeps, type InboundTurn, type RehostDeps } from "../companion-gate.js";
+import { attachMediaWith, companionGate, type CompanionLimits, type GateDeps, type InboundTurn, type RehostDeps } from "../companion-gate.js";
 import { GROUP_CONTEXT_TTL_MS, type GroupContext } from "../group-context.js";
 import type { GroupJudge } from "../group-judge.js";
 import type { MediaKind, MediaStore } from "../media-store.js";
@@ -138,6 +138,8 @@ export interface WebLoopDeps {
    * room that silently behaves as `quiet` with nobody told.
    */
   groupJudge?: GroupJudge;
+  /** A trip's usage limit on the companion. The room has no relay line to say it with: a stopped turn is dropped, silently (see `CompanionLimits.notice`). */
+  companionLimits?: CompanionLimits;
   /**
    * The media plane (S7), the same store the other platforms re-host into and the base URL the gateway fetches it from. Absent, a row's
    * files are not fetched: that is said once per trip (`relay.web_chat_media_unwired`), never silent.
@@ -838,6 +840,7 @@ class TripLoop {
       // Assistant events on: the gate describes the turn (platform "web"), and the loop records it when the push is taken.
       ...(this.deps.assistantEvents ? { assistantEvents: true } : {}),
       ...(judge && this.deps.groupJudge ? { groupJudge: this.deps.groupJudge } : {}),
+      ...(this.deps.companionLimits ? { companionLimits: { decide: this.deps.companionLimits.decide, notice: false } } : {}),
     };
   }
 

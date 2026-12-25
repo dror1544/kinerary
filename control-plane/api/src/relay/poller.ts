@@ -155,6 +155,7 @@ import {
 import { resolveTypedOption } from "../choice-aliases.js";
 import { isOutOfCreditText, modelRunnerFromEnv, type RunnerFailure, type StructuredModelRunner } from "../model-runner.js";
 import { queueReaderFaultNotice } from "../reader-fault-notice.js";
+import { claimLimitNotice, limitEventPeriod } from "../strategy-profiles.js";
 import {
   approveCorrection,
   confirmedOrganizerChat,
@@ -227,6 +228,7 @@ import {
   type DispatchDecision,
   type DispatchStrings,
 } from "./dispatch.js";
+import type { CompanionLimits } from "./companion-gate.js";
 import { toWireEvent, type TelegramUpdate } from "./normalize.js";
 import { isOurOpenTripMessage, type OpenTripMessage } from "./open-trip.js";
 import { agentTextIsInLanguage } from "./internal-leak.js";
@@ -356,6 +358,8 @@ export interface TripBotPollerDeps {
    * server.ts from the same runner as every other task (JUDGE_RUNNER).
    */
   groupJudge?: GroupJudge;
+  /** A trip's usage limit on the companion (companion-gate.ts `CompanionLimits`). Absent: never asked. */
+  companionLimits?: CompanionLimits;
   /**
    * The organizer's private-chat document route, from
    * ORGANIZER_DOCUMENT_ROUTE_ENABLED (document-correction.ts). Absent — the
@@ -886,13 +890,14 @@ async function runDocumentCorrection(
   // What the read came to, for the relay's assistant events (#177). Here the
   // relay IS the tool, so this is a substantive outcome, not a delivery fact.
   const read = (outcome: RelayToolOutcome) => ({ outcome, documents: documents.length });
-  const { registered, identity, unreadable, notKept } = await ingestBurstDocuments(
+  const { registered, identity, unreadable, notKept, limited } = await ingestBurstDocuments(
     deps, { sessionId: decision.sessionId, chatId }, tripId, documents, log, "pending",
   );
   if (identity > 0) await say(uiString("documentIdentity", language));
   if (notKept > 0) await say(uiString("documentNotKept", language));
+  if (limited) await tellLimitReached(deps, chatId, language, limited.eventId, log);
   if (registered.length === 0) {
-    if (identity === 0) await say(uiString(unreadable > 0 ? "documentUnreadable" : "documentNothing", language));
+    if (identity === 0 && !limited) await say(uiString(unreadable > 0 ? "documentUnreadable" : "documentNothing", language));
     return read(identity > 0 ? "blocked_by_policy" : "failed_tool");
   }
   if (registered.some(readPartially)) await say(uiString("documentPartial", language));
@@ -904,8 +909,11 @@ async function runDocumentCorrection(
     registered,
   );
   const usable = extracted.flatMap((e) => (e.kind === "ok" ? [e] : []));
+  // A reading a usage limit stopped is told as that, once, and is not "I couldn't make sense of it".
+  const stopped = extracted.flatMap((e) => (e.kind === "failed" && e.reason === "LIMIT_REACHED" ? [e] : []));
+  if (stopped.length > 0) await tellLimitReached(deps, chatId, language, stopped.find((e) => e.limit)?.limit?.eventId, log);
   if (usable.length === 0) {
-    await say(uiString("documentExtractFailed", language));
+    if (stopped.length < extracted.length) await say(uiString("documentExtractFailed", language));
     return read("failed_tool");
   }
 
@@ -1923,7 +1931,7 @@ async function runDocumentPath(
     return;
   }
 
-  const { registered, identity, unreadable, notKept } = await ingestBurstDocuments(deps, burst, tripId, documents, log);
+  const { registered, identity, unreadable, notKept, limited } = await ingestBurstDocuments(deps, burst, tripId, documents, log);
 
   // Said whenever one arrived, even alongside readable files — someone who
   // sent a passport should be told it was left unread, not have it silently
@@ -1931,10 +1939,12 @@ async function runDocumentPath(
   if (identity > 0) await say(uiString("documentIdentity", language));
   // The file was read but its original could not be stored (#733).
   if (notKept > 0) await say(uiString("documentNotKept", language));
+  // A photo or a scan a usage limit stopped is told as the limit, once, and is neither "unreadable" nor "nothing found".
+  if (limited) await tellLimitReached(deps, burst.chatId, language, limited.eventId, log);
 
   if (registered.length === 0) {
-    if (identity === 0) await say(uiString(unreadable > 0 ? "documentUnreadable" : "documentNothing", language));
-    await commit({ failureReason: "NO_READABLE_DOCUMENT" });
+    if (identity === 0 && !limited) await say(uiString(unreadable > 0 ? "documentUnreadable" : "documentNothing", language));
+    await commit({ failureReason: limited && identity === 0 ? "LIMIT_REACHED" : "NO_READABLE_DOCUMENT" });
     await ask();
     return;
   }
@@ -2030,10 +2040,12 @@ async function ingestBurstDocuments(
   // written as they go; 'pending' after confirmation, where a document only
   // proposes and the organizer decides.
   reviewStatus: "approved" | "pending" = "approved",
-): Promise<{ registered: RegisteredDocument[]; identity: number; unreadable: number; notKept: number }> {
+): Promise<{ registered: RegisteredDocument[]; identity: number; unreadable: number; notKept: number; limited: { eventId?: string } | null }> {
   const registered: RegisteredDocument[] = [];
   let identity = 0;
   let unreadable = 0;
+  // A usage limit stopped the look at a photo or a scan: not an unreadable file, and said as the limit (the first event is the one told).
+  let limited: { eventId?: string } | null = null;
   const person = await sessionPerson(deps, burst.sessionId);
   for (const doc of documents) {
     const outcome = await ingestDocument(
@@ -2075,6 +2087,9 @@ async function ingestBurstDocuments(
       // recording beyond that one arrived and was left alone.
       identity += 1;
       log(structuredLog("info", "interview.document_identity_refused", { session_id: burst.sessionId }));
+    } else if (outcome.kind === "limited") {
+      limited ??= outcome.limit ? { eventId: outcome.limit.eventId } : {};
+      log(structuredLog("info", "interview.document_limit_reached", { session_id: burst.sessionId }));
     } else {
       unreadable += 1;
       log(structuredLog("warn", "interview.document_unreadable", {
@@ -2108,7 +2123,7 @@ async function ingestBurstDocuments(
   // is not mounted) is the one case where the person must be told: the file was
   // read, and it will not be attached. An unconfigured store is a deployment
   // that never kept originals, and says nothing to the person.
-  return { registered: unique, identity, unreadable, notKept: deps.documentStore ? unkept.length : 0 };
+  return { registered: unique, identity, unreadable, notKept: deps.documentStore ? unkept.length : 0, limited };
 }
 
 /** How many times a document write is re-gated after the answers changed underneath it. */
@@ -2462,7 +2477,11 @@ async function readDocumentsInto(
     documents,
   );
   const usable = extracted.flatMap((e) => (e.kind === "ok" ? [e] : []));
-  const failures = extracted.flatMap((e) => (e.kind === "failed" ? [e] : []));
+  // A reading a usage limit stopped is not a failure of the reader: told as the limit (once), never logged as a failure, never "I
+  // couldn't make sense of it". `failures` below is the real ones only.
+  const stopped = extracted.flatMap((e) => (e.kind === "failed" && e.reason === "LIMIT_REACHED" ? [e] : []));
+  const failures = extracted.flatMap((e) => (e.kind === "failed" && e.reason !== "LIMIT_REACHED" ? [e] : []));
+  if (stopped.length > 0) await tellLimitReached(deps, burst.chatId, language, stopped.find((e) => e.limit)?.limit?.eventId, log);
   for (const failure of failures) {
     log(structuredLog("warn", "interview.document_extract_failed", {
       session_id: burst.sessionId,
@@ -2477,8 +2496,8 @@ async function readDocumentsInto(
   }
 
   if (usable.length === 0) {
-    await say(uiString("documentExtractFailed", language));
-    await commit({ failureReason: failures[0]?.reason ?? "FAILED", durationMs: Date.now() - started });
+    if (stopped.length === 0 || failures.length > 0) await say(uiString("documentExtractFailed", language));
+    await commit({ failureReason: failures[0]?.reason ?? (stopped.length > 0 ? "LIMIT_REACHED" : "FAILED"), durationMs: Date.now() - started });
     return;
   }
 
@@ -3425,6 +3444,33 @@ function withKeptReaderText(kept: readonly string[], typed: string): string {
 }
 
 /**
+ * A usage limit stopped a read (spec F4-9): tell the person ONCE per limit and period, as the reply to what they sent, in the
+ * conversation's language - and say nothing at all the next time. `eventId` is the limit event the stopped call carries; absent (the
+ * event could not be recorded) there is nobody to hold a once-only to, so nothing is said. Fixed text: no amount, no model name.
+ * Never throws: a failed claim or send costs the notice, and the call was not going to be made anyway. No reader fault is counted
+ * and no operator notice is queued for it (a stopped call is not a failure of the reader).
+ */
+async function tellLimitReached(
+  deps: TripBotPollerDeps,
+  chatId: string,
+  language: Language,
+  eventId: string | undefined,
+  log: (line: string) => void,
+): Promise<boolean> {
+  if (!eventId) return false;
+  try {
+    if (!(await claimLimitNotice(deps.db, eventId))) return false;
+    const period = await limitEventPeriod(deps.db, eventId);
+    await deps.telegram.sendMessage({ chatId, text: uiString(period === "month" ? "limitReachedMonth" : "limitReachedDay", language) });
+    log(structuredLog("info", "trip_bot.limit_reached_told", { period }));
+    return true;
+  } catch (error) {
+    log(structuredLog("warn", "trip_bot.limit_reached_notice_failed", { safe_error_code: error instanceof Error ? error.name : "UNKNOWN" }));
+    return false;
+  }
+}
+
+/**
  * A READ FAILED because the reader could not answer - a quota, a credit balance, a timeout, a refusal, an answer it
  * could not parse - and not because the person's words were unclear. Three things follow, and none of them is
  * restating the question as if they had failed to be understood (2026-12-19: six answers in a row, each met with
@@ -3895,6 +3941,17 @@ async function runInterpretPath(
             .map((entry) => ({ id: entry.questionId, current: entry.answerLabel }))
         : [],
     });
+    if (!result.ok && result.reason === "LIMIT_REACHED") {
+      // A usage limit stopped the read before any model was contacted. Not a reader fault: nothing is counted, nothing is kept to be
+      // read later, the operator is not told. The person is told once per limit and period, else nothing. The floor goes back to
+      // them either way, or the periodic scan would speak for us.
+      log(structuredLog("info", "interview.interpret_limit_reached", { session_id: burst.sessionId }));
+      await recordInterpretationResult(deps.db, interpretationId, { failureReason: result.reason, attempts: 0, durationMs: 0 });
+      await markInterpretationCommitted(deps.db, interpretationId, { askAnyway: state.outstanding.slice(0, 1) });
+      await claimFloor(deps.db, burst.chatId);
+      await tellLimitReached(deps, burst.chatId, language, result.limit?.eventId, log);
+      return;
+    }
     if (!result.ok) {
       log(structuredLog("warn", "interview.interpret_failed", {
         session_id: burst.sessionId,
@@ -6237,6 +6294,7 @@ export function startTripBotPoller(
         // Descriptors only when something will record them (#177).
         ...(deps.assistantEvents ? { assistantEvents: true } : {}),
         ...(deps.groupJudge ? { groupJudge: deps.groupJudge } : {}),
+        ...(deps.companionLimits ? { companionLimits: deps.companionLimits } : {}),
         ...(deps.organizerDocumentRoute === true ? { organizerDocumentRoute: true } : {}),
         ...(deps.tripAppBotUsername ? { tripAppBotUsername: deps.tripAppBotUsername } : {}),
         ...(deps.tripAppReady ? { tripAppReady: deps.tripAppReady } : {}),

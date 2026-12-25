@@ -268,7 +268,8 @@ export function usageLedgerFromEnv(
 /**
  * Wraps `inner` so each call that reached a model leaves one ledger row. Everything else on the runner (`describe`, `describeFallback`,
  * and a switchable runner's `apply`, `canServe`, `effective`) is passed through untouched. With no ledger, `inner` itself comes back.
- * NOT_CONFIGURED is not recorded: no model was contacted.
+ * NOT_CONFIGURED is not recorded: no model was contacted. Nor is LIMIT_REACHED (a usage limit stopped the call before any runner was
+ * built): a stopped call is not usage, and a row for it would count against the very limit that stopped it.
  */
 export function withUsageLedger<R extends StructuredModelRunner>(
   inner: R, ledger: UsageLedger | undefined, options: { service?: string } = {},
@@ -286,7 +287,7 @@ export function withUsageLedger<R extends StructuredModelRunner>(
       } catch { /* a runner that cannot say what it is still gets its call recorded, unnamed */ }
       const result = await inner.run(req);
       try {
-        if (!result.ok && result.reason === "NOT_CONFIGURED") return result;
+        if (!result.ok && (result.reason === "NOT_CONFIGURED" || result.reason === "LIMIT_REACHED")) return result;
         const served = result.servedBy ?? (result.usedFallback && fallback ? fallback : primary);
         const usage = result.usage;
         ledger.record({

@@ -48,7 +48,13 @@ export type RunnerFailure =
   /** Credentials rejected. Never retried: a second identical call cannot help. */
   | "UNAUTHORIZED"
   /** The model answered, but `parse` rejected what it said. */
-  | "BAD_OUTPUT";
+  | "BAD_OUTPUT"
+  /**
+   * A usage limit (strategy profiles, model-limits.ts) stopped the call BEFORE any runner was built or contacted. Only the switchable
+   * runner's gate makes it. It is not a provider failure: no chain advances on it (a quota chain moves on only from RATE_LIMITED), the
+   * usage ledger writes no row for it, and it is not a reader fault. The result may carry `limit: { eventId }`.
+   */
+  | "LIMIT_REACHED";
 
 /**
  * What a call consumed, as far as the provider says. Every field is optional:
@@ -91,7 +97,11 @@ export function addUsage(a: ModelUsage | undefined, b: ModelUsage | undefined): 
 export interface ServedBy { provider: string; model: string }
 export type RunnerResult<T> =
   | { ok: true; value: T; attempts: number; ms: number; usage?: ModelUsage; usedFallback?: true; servedBy?: ServedBy }
-  | { ok: false; reason: RunnerFailure; detail?: string; attempts: number; ms: number; usage?: ModelUsage; usedFallback?: true; servedBy?: ServedBy };
+  | {
+      ok: false; reason: RunnerFailure; detail?: string; attempts: number; ms: number; usage?: ModelUsage; usedFallback?: true; servedBy?: ServedBy;
+      /** Only with `LIMIT_REACHED`: the limit event that stopped the call, so the person is told once (strategy-profiles.ts `claimLimitNotice`). Absent: the event could not be recorded, and nobody is told. */
+      limit?: { eventId: string };
+    };
 
 /**
  * A file the model has to LOOK at rather than read as text: a photographed

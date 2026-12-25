@@ -27,6 +27,7 @@ import {
 } from "./model-task-settings.js";
 import { KEYLIKE_MODEL, registerCompanionModelRoutes } from "./owner-companion-models.js";
 import { registerModelBindingRoutes } from "./owner-model-bindings.js";
+import { registerStrategyRoutes } from "./owner-strategy.js";
 import { sha256, type OwnerAccount, type OwnerAuditAction } from "./owner-auth.js";
 
 export type Who = { owner: OwnerAccount; via: "session" | "key"; keyId?: string };
@@ -407,6 +408,12 @@ export function registerOwnerModelRoutes(ctx: OwnerModelsContext): void {
     admit: () => saveAdmitted("bindings"),
     functions: MODEL_FUNCTIONS, runners: RUNNERS, recommended: RECOMMENDED_CHAIN, validateChain, shownModel,
     globalBodies: (only) => functionBodies(db, deps, only),
+  });
+
+  // Strategy profiles and limits (owner-strategy.ts). One save budget for all its mutations, under its own name.
+  registerStrategyRoutes(ctx, {
+    admit: () => saveAdmitted("strategy"),
+    functions: MODEL_FUNCTIONS, runners: RUNNERS, recommended: RECOMMENDED_CHAIN, validateChain, shownModel,
   });
 
   scope.get("/v1/owner/models/functions", async (request, reply) => {

@@ -89,7 +89,7 @@ export function parseUsageQuery(raw: Record<string, unknown>, now: Date): { ok: 
  * The ledger's rows in range, each with its cost and where the cost came from (`cost_kind`: reported, estimated, computed, or NULL for
  * unknown). A reported cost wins; the price at the call's own time is looked at only for a call that reported none.
  */
-const PRICED_SQL = `
+export const PRICED_SQL = `
   SELECT r.*,
          coalesce(r.reported_cost_usd, r.computed_cost) AS cost,
          CASE WHEN r.reported_cost_usd IS NOT NULL THEN coalesce(r.cost_source, 'reported')

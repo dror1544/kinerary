@@ -13,6 +13,8 @@ import AnnouncementsPage from "./AnnouncementsPage";
 import LivePage from "./LivePage";
 import FlightServicePage from "./FlightServicePage";
 import ModelsPage from "./ModelsPage";
+import ProfilesPage from "./ProfilesPage";
+import { AccountStrategy, TripStrategy } from "./StrategySections";
 import { ScopedModels, useScopedModels } from "./ScopedModels";
 
 /**
@@ -50,6 +52,7 @@ export default function OwnerApp() {
         <Route path="cost" element={<Protected owner={owner}><CostPage /></Protected>} />
         <Route path="announcements" element={<Protected owner={owner}><AnnouncementsPage /></Protected>} />
         <Route path="models" element={<Protected owner={owner}><ModelsPage /></Protected>} />
+        <Route path="profiles" element={<Protected owner={owner}><ProfilesPage /></Protected>} />
         <Route path="keys" element={<Protected owner={owner}><KeysPage /></Protected>} />
         <Route path="*" element={<Navigate to={owner ? "/owner/accounts" : "/owner/login"} replace />} />
       </Routes>
@@ -87,6 +90,7 @@ function Protected({ owner, children }: { owner: { id: string; username: string 
           <div className="owner-nav-group" role="group" aria-label="Settings">
             <span className="owner-nav-label" aria-hidden="true">Settings</span>
             <NavLink to="/owner/models">Models</NavLink>
+            <NavLink to="/owner/profiles">Profiles</NavLink>
             <NavLink to="/owner/announcements">Announcements</NavLink>
             <NavLink to="/owner/keys">API keys</NavLink>
           </div>
@@ -307,6 +311,7 @@ function AccountPage() {
               </tbody>
             </table>
           )}
+          <AccountStrategy id={id} />
           <ScopedModels scope="account" id={id} />
           <UsageSection
             title="Usage attributed to this person"
@@ -357,6 +362,7 @@ function TripPage() {
       {view.isPending || view.isError ? <Loading query={view} label="the trip" /> : (
         <p>State: {view.data.retired ? "retired" : view.data.state ?? "unknown"}.</p>
       )}
+      <TripStrategy id={id} />
       <ScopedModels scope="trip" id={id} />
       <UsageSection
         title="Usage for this trip"
@@ -461,17 +467,19 @@ function UsageBreakdown({ breakdown, period, filter, withTotals }: {
         </dl>
       ) : null}
       {data ? (data.rows.length === 0 ? <p>No calls in this period.</p> : (
-        <table aria-label={`Usage by ${breakdown.heading.toLowerCase()}`}>
-          <thead><tr><th>{breakdown.heading}</th><th className="num">Calls</th><th className="num">Tokens in</th><th className="num">Tokens out</th><th className="num">Cost</th></tr></thead>
-          <tbody>
-            {data.rows.map((row) => (
-              <tr key={row.key ?? "unattributed"}>
-                <td>{row.label ?? row.key ?? `unattributed ${breakdown.by}`}</td>
-                <td className="num">{count(row.calls)}</td><td className="num">{count(row.inputTokens)}</td><td className="num">{count(row.outputTokens)}</td><td className="num">{costCell(row)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <div className="table-scroll">
+          <table aria-label={`Usage by ${breakdown.heading.toLowerCase()}`}>
+            <thead><tr><th>{breakdown.heading}</th><th className="num">Calls</th><th className="num">Tokens in</th><th className="num">Tokens out</th><th className="num">Cost</th></tr></thead>
+            <tbody>
+              {data.rows.map((row) => (
+                <tr key={row.key ?? "unattributed"}>
+                  <td>{row.label ?? row.key ?? `unattributed ${breakdown.by}`}</td>
+                  <td className="num">{count(row.calls)}</td><td className="num">{count(row.inputTokens)}</td><td className="num">{count(row.outputTokens)}</td><td className="num">{costCell(row)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )) : null}
     </>
   );

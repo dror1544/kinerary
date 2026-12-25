@@ -54,7 +54,8 @@ import { checkDocumentStore, documentStoreFromEnv } from "../document-store.js";
 import { documentStoreNotice } from "./document-store-notice.js";
 import { startDocumentSweeper } from "../document-sweeper.js";
 import { codexIsolationProblem, judgeTimeoutMs, runnerForBinding, taskTimeoutMs } from "../model-runner.js";
-import { startTaskOverrideRefresh, switchableRunner } from "../model-task-settings.js";
+import { startTaskOverrideRefresh, switchableRunner, verifyCodexOverrides } from "../model-task-settings.js";
+import { limitGate, profileChainsOf, strategyProfilesSetting, strategyTick, STRATEGY_PROFILES_SETTING } from "../model-limits.js";
 import { modelCredentialStoreFromEnv } from "../model-credentials.js";
 import { modelSettingsSync, withCredentialScrub } from "./model-settings-sync.js";
 import { HttpTelegramClient, TELEGRAM_API_ROOT, telegramApiRoot, type TelegramClient } from "./telegram-api.js";
@@ -524,14 +525,32 @@ async function main(): Promise<void> {
   const usageLedger = usageLedgerFromEnv(process.env, runtime.db, log, "relay");
   // The Hermes one-shots this process runs (the extraction fallback) have no runner to wrap: they record through the process's ledger.
   setProcessUsageLedger(usageLedger);
+  // Strategy profiles and usage limits (docs/specs/sprint-10/x-owner-f4-strategy-profiles.md). OFF unless STRATEGY_PROFILES_ENABLED=1, and
+  // said either way: off, no gate exists, nothing is loaded and nothing is read from the ledger for a limit, and every call is served as
+  // it was before. On, the gate reads the ledger, so it also needs USAGE_LEDGER_ENABLED=1 (without it no limit is enforced, and the
+  // owner's pages say so: the enforcement state below carries `ledger_on`).
+  const strategySetting = strategyProfilesSetting(process.env);
+  if (strategySetting.unrecognized) {
+    log(structuredLog("warn", "strategy_profiles.setting_unrecognized", { setting: STRATEGY_PROFILES_SETTING, hint: "only 1 enables strategy profiles; treating this as off" }));
+  }
+  const strategyOn = strategySetting.enabled && runtime.db !== undefined;
+  log(structuredLog(strategyOn ? "info" : "warn", strategyOn ? "strategy_profiles.enabled" : "strategy_profiles.disabled", {
+    process: "relay",
+    ...(strategySetting.enabled && !runtime.db ? { reason: "no database in this process" } : {}),
+    ...(strategyOn && !usageLedger ? { effect: "no limit is enforced: USAGE_LEDGER_ENABLED is not 1 in this relay" } : {}),
+  }));
+  const limits = strategyOn && runtime.db ? limitGate(runtime.db, { ledgerOn: () => usageLedger !== undefined, log }) : undefined;
   const modelRunner = envRunner
     ? withUsageLedger(withCredentialScrub(switchableRunner(
         envRunner,
         (task, binding) => runnerForBinding(binding.runner, binding.model, taskTimeoutMs(task), task, modelEnv.env()),
         // The judge's entries each get their own clock (an HTTP entry's 3 s is no budget for a CLI entry behind it).
         (task, entry) => (task === "group_judge" ? judgeTimeoutMs(modelEnv.env(), entry.runner).ms : undefined),
+        limits ? { limits, profileChains: profileChainsOf } : {},
       ), modelEnv.values), usageLedger)
     : undefined;
+  // The companion's gate asks the same limits, for the turn it is about to hand over (F4-7). Absent when strategy profiles are off.
+  const companionLimits = limits ? { decide: (tripId: string) => limits.decideService("companion", { tripId }, new Date()) } : undefined;
   // The group judge: asked, last of all, whether an unaddressed group message
   // is meant for the assistant. Its model is the `group_judge` task
   // (JUDGE_RUNNER / JUDGE_MODEL / JUDGE_TIMEOUT_MS / JUDGE_MIN_CONFIDENCE);
@@ -807,6 +826,7 @@ async function main(): Promise<void> {
       modelRunner,
       ...(assistantEvents ? { assistantEvents } : {}),
       ...(groupJudge ? { groupJudge } : {}),
+      ...(companionLimits ? { companionLimits } : {}),
       ...(organizerDocumentRoute ? { organizerDocumentRoute: true } : {}),
       log,
     });
@@ -836,6 +856,7 @@ async function main(): Promise<void> {
         media: { store: mediaStore, baseUrl: mediaBaseUrl, log },
         ...(moments ? { moments } : {}),
         ...(groupJudge ? { groupJudge } : {}),
+        ...(companionLimits ? { companionLimits } : {}),
         ...(assistantEvents ? { assistantEvents } : {}),
         outageNotices: new OutageNoticeLimiter(),
         identity: { presence, ...(identityPrompt ? { prompt: identityPrompt } : {}) },
@@ -859,6 +880,7 @@ async function main(): Promise<void> {
         media: { store: mediaStore, baseUrl: mediaBaseUrl, log },
         // The same judge the groups use: asked only in a room whose Bot behavior is `judge` (relay/web/behavior.ts).
         ...(groupJudge ? { groupJudge } : {}),
+        ...(companionLimits ? { companionLimits } : {}),
         ...(assistantEvents ? { assistantEvents } : {}),
         log,
       });
@@ -893,8 +915,20 @@ async function main(): Promise<void> {
     // `/model` writes the override to the database and the switchable runner
     // never reads it back — the command reports success and changes nothing.
     if (modelRunner) {
-      stopOverrides = startTaskOverrideRefresh(runtime.db, modelRunner, log, undefined, undefined,
-        modelEnv.hooks(modelRunner, (env) => modelRunnerFromEnv(env)));
+      const credentialHooks = modelEnv.hooks(modelRunner, (env) => modelRunnerFromEnv(env));
+      // The strategy rides the same tick as the overrides, after them: loaded and applied when the switch is on, and in every case the
+      // relay's own word on whether limits are enforced is written (the owner's pages read it).
+      const strategyStep = strategyTick({
+        db: runtime.db, enabled: strategyOn, ledgerOn: usageLedger !== undefined, ...(limits ? { gate: limits } : {}),
+        apply: (strategy) => modelRunner.applyStrategy(strategy),
+        // A codex entry of a profile or of a limit's chain is probed like any other before it can serve.
+        verify: (chains) => verifyCodexOverrides(chains, log),
+        log,
+      });
+      stopOverrides = startTaskOverrideRefresh(runtime.db, modelRunner, log, undefined, undefined, {
+        before: credentialHooks.before,
+        after: async () => { try { await credentialHooks.after(); } finally { await strategyStep(); } },
+      });
     }
   }
 
