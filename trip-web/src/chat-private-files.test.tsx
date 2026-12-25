@@ -136,7 +136,7 @@ describe("attaching in a private conversation", () => {
 });
 
 describe("a conversation that has the companion", () => {
-  it("says, while a file is in the box, that the companion does not receive it yet and the people in the conversation do (nothing is left to wonder about)", async () => {
+  it("says nothing about files the companion cannot open: since S4b it receives them like a room file", async () => {
     // an upload that never ends keeps the chip in the box
     vi.stubGlobal("XMLHttpRequest", class { upload = {}; open() {} setRequestHeader() {} send() {} abort() {} });
     chatServer({ rows: [{ ...privateRow(2, "bat", "Hello"), with_bot: true }] });
@@ -144,9 +144,9 @@ describe("a conversation that has the companion", () => {
     await openDock();
     await screen.findByText("Hello");
     fireEvent.click(within(messageEl(2)).getByRole("button", { name: /^Reply/ }));
-    expect(within(dock()).queryByText(/can't open files/)).toBeNull();
     fireEvent.change(dock().querySelector<HTMLInputElement>("input[type=file]")!, { target: { files: [new File([new Uint8Array(10)], "map.png", { type: "image/png" })] } });
-    expect(await within(dock()).findByText(/can't open files in a private conversation yet. The people in it can./)).toBeInTheDocument();
+    expect(await within(dock()).findByText("map.png")).toBeInTheDocument();
+    expect(within(dock()).queryByText(/can't open files/)).toBeNull();
   });
 });
 

@@ -55,7 +55,7 @@ const USERNAME_IN_A_LINE = /^[A-Za-z0-9._-]{1,64}$/;
  * as typed. Line breaks are \n, \r, \v, \f, NEL, LS and PS. The relay's own shared-location line (location.ts) is relay text and is kept.
  */
 export function defuseMemberLines(text: string): string {
-  return text.split(/(\r\n|[\n\r\v\f\u0085\u2028\u2029])/).map((part, index) => (index % 2 === 1 ? part : defuseLineStart(part))).join("");
+  return text.split(/(\r\n|[\n\r\v\f\x1c\x1d\x1e\u0085\u2028\u2029])/).map((part, index) => (index % 2 === 1 ? part : defuseLineStart(part))).join("");
 }
 const DRAWS_NOTHING = /^[\p{Z}\p{C}\p{M}\p{Default_Ignorable_Code_Point}\p{White_Space}\u2800\u115F\u1160\u3164\uFFA0]$/u;
 /** Draws nothing, also after NFKC folding (U+FFA0 folds to U+1160, other compatibility characters to a space). */

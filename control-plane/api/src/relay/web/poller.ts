@@ -46,6 +46,15 @@
  * NAMES the files that were taken in, so the member sees "read by the companion" only for a file the companion really got (AC-27). A
  * relay wired without a media plane does not fetch; it says so (`relay.web_chat_media_unwired`) and the ack names none.
  *
+ * A PRIVATE conversation's turn (S4b) carries its files by the same path, for the addressed, pending row of a conversation WITH the companion
+ * and for no other row (`readRow`): they are fetched through the gateway's media route when the gate forwards THAT turn, re-hosted in the same `MediaStore` and named
+ * in the ack. The store is one process-wide map of random ids (1 h): nothing scopes a stored file but the fact that its URL rides only on the
+ * conversation's own event (`thread_id` conv-N), so the room's turns and other conversations never name it.
+ *
+ * ROOM CONTEXT FOR A PRIVATE TURN (D-4, room-context.ts). `take` records every ROOM row (no conversation) into the room's `recentRoom`, the outbound
+ * transport records the companion's room messages there, and a private turn is built with the newest of them as one fenced read-only block after
+ * the people line. A private row is never recorded; nothing is taken from the room's own overheard lines (`GroupContext`).
+ *
  * LOCATION (S11). A row may carry its sender's location, only when it is the sender's own addressed row still pending (the site's rule;
  * the relay applies it to nothing else). The gate adds ONE context line to that turn's text, after the gate has decided, naming the
  * sender and the fix; a row held as overheard context drops it. It is never logged, never held beyond the turn, never put in a reason code.
@@ -69,6 +78,7 @@ import { ATTACHMENT_ID, MEDIA_MAX_BYTES, type WebCall, type WebRoomClient } from
 import { resolveBotBehavior, type BotBehavior } from "./behavior.js";
 import { HOLD_MS, MAX_AGE_MS, QUEUE_SOFT_CAP, WebRoom, type AckResult, type GateResult, type LocalGateResult, type RoomAttachment, type RoomConversation, type RoomLocation, type RoomReply, type RoomRow, type WebRooms } from "./rooms.js";
 import { defangLocation, LOCATION_MARK, webDisplayName, webSenderId } from "./text.js";
+import { roomContextBlock } from "./room-context.js";
 import { conversationOfThread, privateLine, ROOM_THREAD, ScopedGroupContext, WEB_PRIVATE_THREAD_PREFIX, webThreadFor } from "./private-scope.js";
 
 /** The platform the relay stamps on a room's turn: the gateway's PRIMARY one (the same rule as WhatsApp's). A constant, so a test pins it. */
@@ -297,8 +307,11 @@ function readRow(value: unknown, nowMs = Date.now()): RawRow | null {
   if (!Number.isFinite(at)) return null;
   return {
     seq: r.seq, author, display_name: r.display_name, text: r.text, addressed: r.addressed, relay_state: r.relay_state, created_at: at,
-    // A private row's files and location are not served (S4); whatever a site said is not read.
-    attachments: conversation ? [] : readAttachments(r.attachments), location: conversation ? undefined : readLocation(r.location, nowMs), replyTo: readReply(r.reply_to),
+    // A private row's location is never served; whatever a site said is not read. Its FILES (S4b) are read for ONE kind of row, the addressed row that is
+    // still pending (the turn the site means to be forwarded, the only row it serves a private file for): a site that describes them on any other row is
+    // not believed, so no file is fetched for an overheard or already delivered private row.
+    attachments: conversation && !(r.addressed === 1 && r.relay_state === "pending") ? [] : readAttachments(r.attachments),
+    location: conversation ? undefined : readLocation(r.location, nowMs), replyTo: readReply(r.reply_to),
     conversation,
   };
 }
@@ -652,6 +665,8 @@ class TripLoop {
     }
     if (raw.seq <= this.cursor) return; // defensive: the cursor only moves forward
     this.cursor = raw.seq;
+    // The ROOM's recent lines, for a private turn's read-only context (D-4). Only a row with no conversation: a private row is never offered.
+    if (!raw.conversation) this.room.recentRoom.note(`m${raw.seq}`, raw.display_name, raw.text, raw.created_at);
     const age = this.now() - raw.created_at;
     if (raw.addressed === 0) {
       // A row an earlier process forwarded (D11: `delivered`) and nothing answered: let go as unanswered, as an addressed one is below, so
@@ -826,11 +841,16 @@ class TripLoop {
     };
   }
 
-  /** A private conversation's turn says, at its head, whom the companion is talking to (privateLine). The room's turn is untouched. */
+  /**
+   * A private conversation's turn says, at its head, whom the companion is talking to (privateLine), and then what the ROOM said just before (D-4:
+   * the room's recent lines as a fenced, read-only block, room-context.ts; none when the room has said nothing recent). The room's turn is untouched.
+   */
   private withPrivateLine(event: WireMessageEvent, row: RoomRow): WireMessageEvent {
     if (!row.conversation) return event;
     const line = privateLine(row.conversation.names);
-    return { ...event, text: event.text ? `${line}\n${event.text}` : line };
+    const room = roomContextBlock(this.room.recentRoom.recent(this.now()));
+    const head = room ? `${line}\n${room}` : line;
+    return { ...event, text: event.text ? `${head}\n${event.text}` : head };
   }
 
   /**

@@ -372,6 +372,36 @@ This is the part that decides whether the feature is private in fact.
      (`not_added_to_album`) and the button still shows.
    - Not built (S4b): the companion receiving a private file (`/pending`, `/ack`, `/media`, the relay's poller, the media store) and D-4's memory rule.
    - Tests: `tests/trip-chat-private-files.test.js`, `tests/trip-chat-private.test.js`, `trip-web/src/chat-private-files.test.tsx`.
+   **S4b built (2026-12-24), what was decided:**
+   - Site (`server/trip-chat.js`): a private row of files alone is a turn like a room photo alone (the conversation and "Ask" decide; S4a's
+     "no words, no turn" is gone). `/pending` describes a private row's files only for an addressed, pending row; `/media` serves a private file only
+     for an addressed, pending, servable row (switch on, conversation with the companion, author a party still on the trip), with no position;
+     `/ack`'s `read_attachments` marks them read. An unaddressed row of files alone is not served and its files are not fetchable. This supersedes the
+     "no files" and "`/media` still serves no private file" lines of the S3 block and the Contracts.
+   - Relay: `readRow` believes private attachments only on an addressed, pending row; the gate fetches and re-hosts them (the room's MediaStore) only
+     when it forwards the turn, and the URL rides only on the `conv-N` event. The relay still posts no picture into a conversation.
+   - D-4: a private turn carries, after the people line, one fenced read-only block of the room's recent lines (`relay/web/room-context.ts`: last 12,
+     at most 2 h old, 300 characters each, 3000 in all; members' room lines and the companion's own room messages; never a private row; defused as the
+     gate's overheard lines; none if the room is quiet). It is read, not taken: the room's overheard lines are untouched. Nothing of a private turn
+     reaches the room's session, the room's block or another conversation's.
+   - The trip's shared memory (`x-trip-memory.md`, `trip_log`) is not built, so there is no write to guard; whoever builds it must exclude private turns.
+   - **Release condition, partly closed (guard plugin 1.1.0, PR #940):** Hermes's `memory` and `session_search` are per profile, not per session.
+     In a `conv-N` session the guard vetoes `memory` (no read action exists) and `session_search`; in every session a `transform_tool_result` hook
+     removes `conv-*` sessions from every `session_search` result (all four shapes, unplaceable sessions dropped, fail closed). The SOUL tells the
+     companion not to save or search from a private conversation. The file toolset is closed in code (Hermes patch 0005, `control-plane/deployment/hermes-patches/`, PR #941):
+     `read_file`, `search_files` and `patch` no longer read the session database, `sessions/`, `logs/`, `pending/`, `backups/` or the media caches
+     of the active profile, the root or sibling profiles; a search rooted at or above them is refused; the relay hand-off directory and
+     `cache/scratch|generated` are readable by exact path only. **Still open until deployed:** the Hermes image rebuilt with 0005, each trip's
+     companion refreshed onto guard 1.1.0 and its gateway restarted, and the live AC-10 check. A profile with a shell toolset is not covered.
+     `web_chat_private` may be switched on for a trip only after all of that.
+   - Browser: the S4a line "the companion can't open files in a private conversation yet" is removed; `site/modern` rebuilt.
+   - Boundary review (2026-12-25) fixes: the room-context block folds every control character (FS, GS, RS, NEL and the rest) and drops format
+     characters, so a room member cannot start a line of the relay's own; look-alike brackets before the relay's wording become a parenthesis; a
+     member whose name reads as the companion's is shown as "a member"; the gate's own defusing also splits on FS, GS and RS. A private photo goes
+     to the relay with no position whatever its owner's setting (`servedImage`'s `strip`); a room photo is unchanged (D7).
+   - Deploy order: relay (control plane) before trip sites.
+   - Tests: `tests/trip-chat-private-files.test.js`, `tests/trip-chat-private.test.js`, `tests/trip-chat-private-relay.test.js`,
+     `control-plane/api/test/web-chat-private-relay.test.ts` (39), `trip-web/src/chat-private-files.test.tsx`.
 5. **S5 Organizer view, the organizer's setting and teardown**: the organizer bar at the foot of the chat lists
    that a conversation exists (D-2: the existing foldable bar, `ChatOrganizerStrip`, with a "Private
    conversations" group in the mockup's card design); the trip's "private conversations" setting on the dashboard
@@ -419,8 +449,9 @@ This is the part that decides whether the feature is private in fact.
   opening a conversation and sending a private message are refused (409, `private_chats_off`), the parties still
   read what exists, each such conversation says it was closed by the organizer, and the room works as before.
   On again: they reopen. The setting changes no switch and no other trip.
-- AC-18 (D-4) In a private conversation the companion can answer from the trip's shared memory and the room's
-  recent messages; after a private turn the shared memory holds nothing from it.
+- AC-18 (D-4) In a private conversation the companion is given the room's recent messages as read-only context; nothing of a private
+  turn reaches the room's session or the trip's shared memory (when that is built), and Hermes's profile-wide memory and session search do not
+  carry it there (the S4b release condition).
 - AC-19 (D-5) A change the member may not make in the room is refused the same way from a private conversation.
 - AC-20 (D-7) Swiping a message, or its reply button, starts a reply; the sent message shows the quote and jumps
   to the original; the reply button is reachable by keyboard and announced; the swipe follows the reading

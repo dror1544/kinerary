@@ -1534,8 +1534,9 @@ tripChat.registerRoutes(app, {
   onMessageFiles: (info) => savePhotosFromWebChat(info),
   // A picture in the chat goes to a viewer through the photo gate: a member who keeps places private is seen without them by anyone else.
   // A picture with no owner (the one the companion drew) is nobody's photo.
-  servedImage: async ({ row, viewer, read }) => {
-    if (!row.owner || photoGate.decide({ owner: row.owner, viewer, audience: 'member' }) === 'original') return null;
+  servedImage: async ({ row, viewer, read, strip = false }) => {
+    // `strip`: the caller wants the position off whatever the owner's setting (a private conversation's photo going to the relay).
+    if (!strip && (!row.owner || photoGate.decide({ owner: row.owner, viewer, audience: 'member' }) === 'original')) return null;
     const clean = await photoGate.strip(read());
     return clean ? { bytes: clean } : { withheld: true };
   },

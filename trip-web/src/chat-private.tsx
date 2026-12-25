@@ -77,10 +77,6 @@ const tickedLabel = (lang: Lang, name: string) => copy(lang, `${name}: include i
 export const audienceTo = (lang: Lang, names: string[]) => copy(lang, `To: ${list(names)}`, `אל: ${list(names)}`);
 export const backToEveryone = (lang: Lang) => copy(lang, "Back to everyone", "חזרה לכולם");
 export const privateInputHint = (lang: Lang) => copy(lang, "Private message…", "הודעה פרטית…");
-/** S4a: a file sent in a private conversation is read by its people; the companion does not receive it yet (S4b), and the sender is told rather than left to wonder. */
-export const filesNotForBotNote = (lang: Lang, bot: string) => copy(lang,
-  `${bot} can't open files in a private conversation yet. The people in it can.`,
-  `קבצים בשיחה פרטית עדיין לא מגיעים אל ${bot}. האנשים שבשיחה כן רואים אותם.`);
 export const privateRefusedLabel = (lang: Lang) => copy(lang, "Not sent: this private conversation is not available", "לא נשלחה: השיחה הפרטית אינה זמינה");
 export const announcePrivate = (lang: Lang, names: string[]) => copy(lang, `Writing privately to ${list(names)}`, `כתיבה פרטית אל ${list(names)}`);
 export const announceEveryone = (lang: Lang) => copy(lang, "Writing to everyone", "כתיבה לכולם");

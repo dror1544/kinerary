@@ -32,7 +32,7 @@ import { SettingsButton, SettingsPanel } from "./chat-settings";
 import { askLabel, botWho, enName, heBot, heName, heTo, type BotWho } from "./chat-bot-copy";
 import {
   AUDIENCE_ID, AudienceBar, PeopleSheet, PrivateMark, announceEveryone, announcePrivate, audienceOfRow, namesIn, peopleButtonLabel, privateInputHint, privateRefusedLabel,
-  filesNotForBotNote, privateGoneNote, replyNeedsEveryone, useChatPrivateSwitch, type Audience,
+  privateGoneNote, replyNeedsEveryone, useChatPrivateSwitch, type Audience,
 } from "./chat-private";
 import { QuoteView, REPLY_TEXT_ID, ReplyBar, ReplyButton, SwipeRow, canReplyTo, notFoundLabel, refusedLabel, sendWithoutLabel, targetOf, useChatReplySwitch, type ReplyTarget } from "./chat-reply";
 
@@ -886,7 +886,6 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
               {jumpMissing ? <p className="chat-notice" role="status">{notFoundLabel(lang)}</p> : null}
               {audience ? <AudienceBar lang={lang} names={audienceNames} onEveryone={() => { chooseAudience(null); field.current?.focus(); }} /> : null}
               {audienceNote ? <p className={audienceNote.visible ? "chat-audience-note" : "chat-sr"} role="status">{audienceNote.text}</p> : null}
-              {audience?.with_bot && files.items.length ? <p className="chat-audience-note" role="status">{filesNotForBotNote(lang, botLabel)}</p> : null}
               {replyOn && replying ? <ReplyBar target={replying} lang={lang} onCancel={() => { cancelReply(); field.current?.focus(); }} /> : null}
               <ComposerFiles lang={lang} items={files.items} onRemove={files.remove} />
               <div className="chat-compose-row">

@@ -10,6 +10,9 @@
  *   POST /api/chat/attachments/:id/share-to-album  the AUTHOR of a private message adds one of its photos to the trip album: no caption, the
  *                                                same one hard-linked file a room photo gets, idempotent; nobody else, nothing but a photo
  *
+ * S4b (the companion and a private conversation's files, below): `/pending` describes a private turn's files, `/media` serves them, `/ack` names the ones
+ * taken in - for the ADDRESSED, still-pending row of a conversation WITH the companion alone, while the switch is on and its author is on the trip.
+ *
  * The live request/response pairs are printed as diagnostics (the boundary review reads them).
  */
 import { test, describe, before, after } from 'node:test';
@@ -241,37 +244,215 @@ describe('S4a: a private file is the parties\' alone, and a photo reaches the al
   });
 });
 
-describe('S4a: a file sent to a conversation with the companion is not an empty turn for it', () => {
-  const EX = EXCHANGE_KEY;
-  const pending = async () => {
+describe('S4b: a file in a conversation WITH the companion reaches the companion the way a room file does, for that turn alone', () => {
+  const relay = async (method, path, { body, headers } = {}) => {
     const origin = new URL((await api('/')).url).origin;
-    const res = await fetch(`${origin}/api/internal/control-plane/chat/pending?after=0`, { headers: { 'x-api-key': EX, 'x-control-plane-trip-id': TRIP_ID } });
-    return { status: res.status, text: await res.text() };
+    const res = await fetch(`${origin}/api/internal/control-plane/chat${path}`, {
+      method, headers: { 'x-api-key': EXCHANGE_KEY, 'x-control-plane-trip-id': TRIP_ID, 'Content-Type': 'application/json', ...headers },
+      ...(body === undefined ? {} : { body: JSON.stringify({ tripId: TRIP_ID, ...body }) }),
+    });
+    const bytes = Buffer.from(await res.arrayBuffer());
+    let json = null; try { json = JSON.parse(bytes.toString('utf8')); } catch { /* binary */ }
+    return { status: res.status, type: res.headers.get('content-type'), bytes, body: json, text: bytes.toString('utf8') };
   };
-  test('words with a photo: the words are the turn and no file is served; a photo alone is no turn at all', async (t) => {
+  const pending = async () => { const r = await relay('GET', '/pending?after=0'); return { ...r, messages: r.body?.messages ?? [] }; };
+  const media = (id, headers) => relay('GET', `/media/${id}`, { headers });
+  const rowsOf = (sql, ...args) => { const db = sqlite(); try { return db.prepare(sql).all(...args); } finally { db.close(); } };
+
+  let alice, bob, eve, solo, withEve, noBot, roomPhoto;
+  before(async () => {
     await boot(ON);
+    [alice, bob, eve] = [await login('alice'), await login('bob'), await login('eve')];
+    solo = (await open(bob, [], true)).body;           // bob and the companion
+    withEve = (await open(bob, ['eve'], true)).body;   // bob, eve and the companion
+    noBot = (await open(bob, ['eve'])).body;           // bob and eve
+  });
+  after(() => stopTestServer());
+
+  test('words with a photo: the row is served with the file as a descriptor, and the bytes come from /media for this pending turn; the row is a turn', async (t) => {
+    const photo = await upload(bob, await jpeg(), 'lunch.jpg', 'image/jpeg');
+    const sent = await send(bob, solo.id, 'PRIVATE-LOOK-AT-THIS', { attachments: [photo] });
+    assert.deepEqual([sent.status, sent.body.addressed, sent.body.relay_state], [201, 1, 'pending']);
+    const page = await pending();
+    const row = page.messages.find((m) => m.seq === sent.body.seq);
+    assert.equal(row.conversation_id, solo.id);
+    assert.equal(row.sender, 'bob');
+    assert.ok(!('author' in row) && !('location' in row), 'still a private row: no author, no location');
+    assert.deepEqual(row.attachments, [{ id: photo, filename: 'lunch.jpg', mime: 'image/jpeg', size: row.attachments[0].size }]);
+    const got = await media(photo);
+    assert.equal(got.status, 200);
+    assert.equal(got.type, 'image/jpeg');
+    assert.ok(got.bytes.length > 100 && got.bytes[0] === 0xff && got.bytes[1] === 0xd8, 'a JPEG');
+    show(t, 'S4b relay /pending then /media, a private turn with a photo', 'GET .../chat/pending?after=0, GET .../chat/media/<id> (exchange key)', { row: { ...row, created_at: 'x' }, media: { status: got.status, type: got.type, bytes: got.bytes.length } });
+  });
+
+  test('a private photo goes to the relay without its position, whatever its owner\'s setting; a room photo is unchanged (boundary review of S4b, F4)', async () => {
+    // A JPEG with an Exif segment naming coordinates, made here (never committed, hard rule 3), as trip-chat-attachments.test.js makes it.
+    const exif = Buffer.concat([Buffer.from('Exif\0\0MM\0*\0\0\0\x08', 'latin1'), Buffer.from('GPSLatitude 48.0794 GPSLongitude 7.3581', 'latin1')]);
+    const seg = (marker, body) => Buffer.concat([Buffer.from([0xff, marker]), Buffer.from([(body.length + 2) >> 8, (body.length + 2) & 0xff]), body]);
+    const gps = () => Buffer.concat([Buffer.from([0xff, 0xd8]), seg(0xe0, Buffer.from('JFIF\0\x01\x01\0\0\x01\0\x01\0\0')), seg(0xe1, exif), seg(0xda, Buffer.from([1, 1, 0, 0, 0x3f, 0])), Buffer.alloc(32, 9), Buffer.from([0xff, 0xd9])]);
+    const priv = await upload(bob, gps(), 'where.jpg', 'image/jpeg');
+    assert.equal((await send(bob, solo.id, 'PRIVATE-WHERE', { attachments: [priv] })).status, 201);
+    const got = await media(priv);
+    assert.ok(got.status === 200 || got.status === 404, `served or withheld, never with the position (${got.status})`);
+    assert.ok(!got.bytes.includes('GPSLatitude'), 'no position in what the relay gets');
+    const room = await upload(bob, gps(), 'room-where.jpg', 'image/jpeg');
+    assert.equal((await send(bob, null, 'ROOM-WHERE', { attachments: [room], addressed: true })).status, 201);
+    const roomGot = await media(room);
+    assert.equal(roomGot.status, 200);
+    assert.ok(roomGot.bytes.includes('GPSLatitude'), 'the room path is unchanged: it follows the owner\'s setting (D7, kept as uploaded)');
+  });
+
+  test('a photo alone in a companion-only conversation is a turn, as a photo alone is in the room: pending, addressed, served with no words, the file fetchable', async () => {
+    const photo = await upload(bob, await jpeg(), 'alone.jpg', 'image/jpeg');
+    const alone = await call('POST', '/api/chat/messages', { token: bob, body: { conversation_id: solo.id, attachments: [photo] } });
+    assert.deepEqual([alone.status, alone.body.addressed, alone.body.relay_state, alone.body.text], [201, 1, 'pending', '']);
+    const row = (await pending()).messages.find((m) => m.seq === alone.body.seq);
+    assert.equal(row.text, '');
+    assert.equal(row.attachments[0].id, photo);
+    assert.equal((await media(photo)).status, 200);
+    // the room's own photo alone, the control: addressed and pending, as it always was
+    const roomAlone = await call('POST', '/api/chat/messages', { token: bob, body: { attachments: [await upload(bob, await jpeg(), 'room.jpg', 'image/jpeg')] } });
+    assert.deepEqual([roomAlone.body.addressed, roomAlone.body.relay_state], [1, 'pending']);
+  });
+
+  test('a photo alone with "Ask the companion" off in a conversation with people: no turn, no context, not served, and its file is not fetchable (the room does not fetch it either)', async () => {
+    const photo = await upload(bob, await jpeg(), 'quiet.jpg', 'image/jpeg');
+    const sent = await call('POST', '/api/chat/messages', { token: bob, body: { conversation_id: withEve.id, addressed: false, attachments: [photo] } });
+    assert.deepEqual([sent.status, sent.body.addressed, sent.body.relay_state], [201, 0, 'local']);
+    assert.ok(!(await pending()).messages.some((m) => m.seq === sent.body.seq));
+    assert.equal((await media(photo)).status, 404);
+    // words with a photo, Ask off: the words are context; the photo is not described and not fetchable
+    const photo2 = await upload(bob, await jpeg(), 'quiet2.jpg', 'image/jpeg');
+    const words = await send(bob, withEve.id, 'PRIVATE-OVERHEARD-WORDS', { addressed: false, attachments: [photo2] });
+    const served = (await pending()).messages.find((m) => m.seq === words.body.seq);
+    assert.equal(served.text, 'PRIVATE-OVERHEARD-WORDS');
+    assert.ok(!('attachments' in served));
+    assert.equal((await media(photo2)).status, 404);
+  });
+
+  test('a conversation WITHOUT the companion: its files are never described or fetched by the relay, whatever state a bad writer left the row in', async () => {
+    const pdf = await upload(bob, Buffer.from('%PDF-1.4 for eve only'), 'eve.pdf', 'application/pdf');
+    const sent = await send(bob, noBot.id, 'PRIVATE-FOR-EVE', { attachments: [pdf], addressed: true });
+    assert.deepEqual([sent.body.addressed, sent.body.relay_state], [0, 'local']);
+    assert.equal((await media(pdf)).status, 404);
+    rowsOf('SELECT 1'); // sanity: the read helper works
+    const db = sqlite();
+    try { db.prepare("UPDATE chat_messages SET addressed = 1, relay_state = 'pending', audience = 'all' WHERE seq = ?").run(sent.body.seq); } finally { db.close(); }
+    const page = await pending();
+    assert.ok(!page.text.includes('eve.pdf') && !page.text.includes('PRIVATE-FOR-EVE'));
+    assert.equal((await media(pdf)).status, 404, 'forced to addressed + pending + audience all: still a conversation with no companion');
+  });
+
+  test('after the turn is delivered, the file is not fetched again, and a restart that re-reads the row is not told the file', async () => {
+    const photo = await upload(bob, await jpeg(), 'once.jpg', 'image/jpeg');
+    const sent = await send(bob, solo.id, 'PRIVATE-ONCE', { attachments: [photo] });
+    assert.equal((await media(photo)).status, 200);
+    assert.equal((await relay('POST', '/ack', { body: { seq: sent.body.seq, read_attachments: [photo] } })).status, 200);
+    assert.equal((await media(photo)).status, 404, 'the relay has no reason to ask again');
+    const again = (await pending()).messages.find((m) => m.seq === sent.body.seq);
+    assert.equal(again.relay_state, 'delivered');
+    assert.ok(!('attachments' in again), 'a delivered row is served with no file');
+  });
+
+  test('the ack names the files the companion took in: the parties\' row says read, for a file of THIS row only', async () => {
+    const a = await upload(bob, await jpeg(), 'a.jpg', 'image/jpeg');
+    const b = await upload(bob, await jpeg(), 'b.jpg', 'image/jpeg');
+    const first = await send(bob, solo.id, 'PRIVATE-READ-A', { attachments: [a] });
+    const second = await send(bob, solo.id, 'PRIVATE-READ-B', { attachments: [b] });
+    assert.equal((await relay('POST', '/ack', { body: { seq: first.body.seq, read_attachments: [a, b] } })).status, 200);
+    const mine = await get(bob, '/api/chat/messages?limit=100');
+    assert.equal(descriptor(mine, first.body.seq, a).read, true);
+    assert.equal(descriptor(mine, second.body.seq, b).read, false, 'a file of another row is not marked by this row\'s ack');
+    assert.equal(descriptor(await get(eve, '/api/chat/messages?limit=100'), first.body.seq, a), undefined, 'eve is no party and sees no row');
+  });
+
+  test('who may fetch: the exchange key and this trip only; a member session (a party too), the agent key and no key are refused; a non-party member reads nothing', async (t) => {
+    const photo = await upload(bob, await jpeg(), 'guarded.jpg', 'image/jpeg');
+    await send(bob, solo.id, 'PRIVATE-GUARDED', { attachments: [photo] });
+    const origin = new URL((await api('/')).url).origin;
+    const raw = (headers) => fetch(`${origin}/api/internal/control-plane/chat/media/${photo}`, { headers });
+    assert.equal((await raw({ authorization: `Bearer ${bob}` })).status, 401, 'a party\'s session is not the exchange key');
+    assert.equal((await raw({ 'x-api-key': AGENT_KEY, 'x-control-plane-trip-id': TRIP_ID })).status, 401, 'the agent key is not the exchange key');
+    assert.equal((await raw({})).status, 401);
+    assert.notEqual((await raw({ 'x-api-key': EXCHANGE_KEY, 'x-control-plane-trip-id': 'trip_someone_else' })).status, 200, 'another trip\'s id');
+    const asEve = await api(`/api/chat/attachments/${photo}`, { token: eve });
+    const asAlice = await api(`/api/chat/attachments/${photo}`, { token: alice });
+    assert.deepEqual([asEve.status, asAlice.status], [404, 404]);
+    show(t, 'S4b media guard', `GET /api/internal/control-plane/chat/media/${photo} with a party's session, the agent key, no key, another trip; GET /api/chat/attachments/<id> as eve and alice`, { party_session: 401, agent_key: 401, no_key: 401, non_party_member: 404, non_party_organizer: 404 });
+  });
+
+  test('a turn the relay may not touch has no file for it: an author who left the trip, an expired row, a malformed id', async () => {
+    const left = await upload(eve, await jpeg(), 'left.jpg', 'image/jpeg');
+    const eves = (await open(eve, [], true)).body;
+    const leftRow = await send(eve, eves.id, 'PRIVATE-EVE-LEFT', { attachments: [left] });
+    assert.equal((await media(left)).status, 200);
+    const old = await upload(bob, await jpeg(), 'old.jpg', 'image/jpeg');
+    const oldRow = await send(bob, solo.id, 'PRIVATE-OLD-FILE', { attachments: [old] });
+    const db = sqlite();
     try {
-      const bob = await login('bob');
-      const c = (await open(bob, [], true)).body;
-      const withWords = await send(bob, c.id, 'LOOK-AT-THIS-PRIVATE', { attachments: [await upload(bob, await jpeg(), 'a.jpg', 'image/jpeg')] });
-      const alone = await call('POST', '/api/chat/messages', { token: bob, body: { conversation_id: c.id, attachments: [await upload(bob, await jpeg(), 'b.jpg', 'image/jpeg')] } });
-      assert.equal(withWords.status, 201);
-      assert.equal(alone.status, 201);
-      assert.equal(withWords.body.relay_state, 'pending');
-      assert.equal(alone.body.relay_state, 'local');
-      assert.equal(alone.body.addressed, 0);
-      const page = await pending();
-      assert.equal(page.status, 200);
-      const rows = JSON.parse(page.text).messages;
-      assert.deepEqual(rows.map((r) => r.text), ['LOOK-AT-THIS-PRIVATE']);
-      assert.ok(!page.text.includes('a.jpg') && !page.text.includes('attachments'), 'no file is told to the relay');
-      show(t, 'relay /pending, words with a photo and a photo alone', 'GET /api/internal/control-plane/chat/pending?after=0', { texts: rows.map((r) => r.text) });
-      // Boundary review F2: a reply in words to the photo alone is a turn, but the photo-alone row is not quoted into it (it is no turn and no context).
-      const reply = await send(bob, c.id, 'PRIVATE-REPLY-TO-PHOTO', { reply_to_seq: alone.body.seq });
-      assert.equal(reply.status, 201, JSON.stringify(reply.body));
-      const after = JSON.parse((await pending()).text).messages.find((r) => r.text === 'PRIVATE-REPLY-TO-PHOTO');
-      assert.ok(after, 'the reply is a turn');
-      assert.equal(after.reply_to, undefined, 'no quote of a row the relay is never served');
+      db.prepare("UPDATE chat_messages SET created_at = ? WHERE seq = ?").run(new Date(Date.now() - 11 * 60_000).toISOString(), oldRow.body.seq);
+      db.prepare("UPDATE users SET removed_at = ? WHERE username = 'eve'").run(new Date().toISOString());
+    } finally { db.close(); }
+    assert.equal((await media(left)).status, 404, 'the author left the trip');
+    assert.equal((await media(old)).status, 404, 'ten minutes old: expired, never delivered');
+    for (const bad of ['nope', '../../etc/passwd', 'F'.repeat(32)]) assert.equal((await media(bad)).status, 404, bad);
+    const db2 = sqlite();
+    try { db2.prepare("UPDATE users SET removed_at = NULL WHERE username = 'eve'").run(); } finally { db2.close(); }
+    assert.ok(leftRow);
+  });
+
+  test('a reply in words to a photo alone is a turn; the photo-alone row is not quoted into it (S4a review F2 still holds)', async () => {
+    const photo = await upload(bob, await jpeg(), 'quote.jpg', 'image/jpeg');
+    const alone = await call('POST', '/api/chat/messages', { token: bob, body: { conversation_id: solo.id, attachments: [photo] } });
+    const reply = await send(bob, solo.id, 'PRIVATE-REPLY-TO-PHOTO', { reply_to_seq: alone.body.seq });
+    assert.equal(reply.status, 201, JSON.stringify(reply.body));
+    const served = (await pending()).messages.find((m) => m.text === 'PRIVATE-REPLY-TO-PHOTO');
+    assert.ok(served, 'the reply is a turn');
+    assert.equal(served.reply_to, undefined, 'a row with no words is not a quote');
+  });
+
+  test('a ROOM file is unchanged: described on /pending, fetchable while pending, and a private row\'s file is not reachable by a room row\'s id or the other way round', async () => {
+    roomPhoto = await upload(bob, await jpeg(), 'room.jpg', 'image/jpeg');
+    const roomRow = await send(bob, null, 'ROOM-WORDS-S4B', { attachments: [roomPhoto] });
+    const priv = await upload(bob, await jpeg(), 'priv.jpg', 'image/jpeg');
+    await send(bob, solo.id, 'PRIVATE-WORDS-S4B', { attachments: [priv] });
+    const page = await pending();
+    const room = page.messages.find((m) => m.seq === roomRow.body.seq);
+    assert.equal(room.attachments[0].id, roomPhoto);
+    assert.ok('author' in room && !('conversation_id' in room));
+    assert.equal((await media(roomPhoto)).status, 200);
+    // the room's row never names the private file, and the private row never names the room's
+    assert.ok(!JSON.stringify(room).includes(priv));
+    assert.ok(!JSON.stringify(page.messages.find((m) => m.text === 'PRIVATE-WORDS-S4B')).includes(roomPhoto));
+  });
+});
+
+describe('S4b: the switch off - nothing private is served or fetched', () => {
+  test('web_chat_private off: a pending private turn with a file is not on /pending, its file is 404 on /media, and the ack does not touch it', async (t) => {
+    await boot({ web_chat: true, chat_photos_to_album: true });
+    try {
+      const id = 'c'.repeat(32);
+      const db = sqlite();
+      let seq;
+      try {
+        const conversation = Number(db.prepare("INSERT INTO chat_conversations (party_key, with_bot, created_by, created_at) VALUES ('[\"bob\"]+bot', 1, 'bob', ?)").run(new Date().toISOString()).lastInsertRowid);
+        db.prepare('INSERT INTO chat_conversation_parties (conversation_id, username) VALUES (?, ?)').run(conversation, 'bob');
+        seq = Number(db.prepare("INSERT INTO chat_messages (author_kind, author, text, addressed, audience, relay_state, created_at, conversation_id) VALUES ('member', 'bob', 'PRIVATE-WHILE-OFF', 1, 'organizers', 'pending', ?, ?)").run(new Date().toISOString(), conversation).lastInsertRowid);
+        db.prepare("INSERT INTO chat_attachments (id, message_seq, filename, mime, size, created_at, owner) VALUES (?, ?, 'x.jpg', 'image/jpeg', 1, 'now', 'bob')").run(id, seq);
+      } finally { db.close(); }
+      writeFileSync(join(testDataDir(), 'chat-attachments', id), await jpeg());
+      const origin = new URL((await api('/')).url).origin;
+      const headers = { 'x-api-key': EXCHANGE_KEY, 'x-control-plane-trip-id': TRIP_ID, 'Content-Type': 'application/json' };
+      const page = await (await fetch(`${origin}/api/internal/control-plane/chat/pending?after=0`, { headers })).text();
+      assert.ok(!page.includes('PRIVATE-WHILE-OFF') && !page.includes(id));
+      const media = await fetch(`${origin}/api/internal/control-plane/chat/media/${id}`, { headers });
+      assert.equal(media.status, 404);
+      const ack = await fetch(`${origin}/api/internal/control-plane/chat/ack`, { method: 'POST', headers, body: JSON.stringify({ tripId: TRIP_ID, seq, read_attachments: [id] }) });
+      assert.equal(ack.status, 404);
+      const check = sqlite();
+      try { assert.equal(check.prepare('SELECT read_at FROM chat_attachments WHERE id = ?').get(id).read_at, null); } finally { check.close(); }
+      show(t, 'S4b switch off', 'GET .../chat/pending, GET .../chat/media/<id>, POST .../chat/ack (exchange key) with web_chat_private off', { pending_names_the_row: false, media: media.status, ack: ack.status });
     } finally { stopTestServer(); }
   });
 });
