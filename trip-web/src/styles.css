@@ -2001,6 +2001,70 @@ html:has(.video-layout) { scroll-padding-bottom: calc(64px + 12px + 24px + env(s
 .video-layout .chat-replybar-x { flex: none; display: grid; place-items: center; inline-size: 34px; block-size: 34px; padding: 0; border: 0; border-radius: 50%; color: var(--kit-ink-soft); background: none; cursor: pointer; }
 .video-layout .chat-replybar-x:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
 
+/* Private conversations (S2, docs/specs/sprint-10/x-web-chat-private-conversations.md; the owner's mockup): a private message sits in the room's one
+   thread in violet and dashed, with a lock and who it is for; the composer is tinted for as long as the audience is private. Logical properties only
+   (right-to-left follows by itself). */
+.video-layout .chat-people { display: flex; align-items: center; min-block-size: 44px; padding: 0; border: 0; border-radius: 12px; color: inherit; background: none; cursor: pointer; }
+.video-layout .chat-people:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
+.video-layout .chat-people.is-private .chat-av.seat-bot { box-shadow: 0 0 0 2px #5b2f91; }
+.video-layout .chat-peek small.is-private { display: inline-flex; align-items: center; gap: 4px; }
+.video-layout .chat-panel.is-size-bar .chat-people { display: none; }
+.video-layout .chat-msg.is-private .chat-bubble { border: 1.5px dashed #c9b3e6; color: var(--kit-ink); background: #f0e8fa; backdrop-filter: none; }
+.video-layout .chat-msg.is-me.is-private .chat-bubble { border-color: #5b2f91; color: #fff; background: #5b2f91; }
+.video-layout .chat-msg.is-private.is-failed .chat-bubble { border-color: #b42318; background: #b42318; }
+.video-layout .chat-from.chat-private-mark { display: flex; align-items: center; gap: 5px; margin-block-end: 3px; color: #5b2f91; font-size: 12px; letter-spacing: 0; text-transform: none; }
+.video-layout .chat-msg.is-me .chat-from.chat-private-mark { color: #eadcff; }
+.video-layout .chat-msg.is-private.is-failed .chat-from.chat-private-mark { color: #fff; }
+.video-layout .chat-msg.is-private .chat-quote { border-inline-start-color: #5b2f91; }
+.video-layout .chat-audience { display: flex; align-items: center; gap: 8px; margin-block-end: 8px; padding-inline: 12px 4px; border: 1.5px dashed #c9b3e6; border-radius: 12px; color: #5b2f91; background: #f0e8fa; font-size: 13px; font-weight: 700; }
+.video-layout .chat-audience-text { flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.video-layout .chat-audience-back { flex: none; min-block-size: 44px; padding: 0 10px; border: 0; color: #5b2f91; background: none; font: inherit; font-weight: 800; text-decoration: underline; cursor: pointer; }
+.video-layout .chat-audience-back:focus-visible { outline: 0; box-shadow: var(--kit-focus); border-radius: 10px; }
+.video-layout .chat-audience-note { margin: 0 0 8px; color: #5b2f91; font-size: 12px; font-weight: 700; }
+.video-layout .chat-composer.is-private { border-block-start: 1.5px dashed #c9b3e6; }
+.video-layout .chat-composer.is-private .chat-input { border: 1.5px solid #5b2f91; }
+.video-layout .chat-composer.is-private .chat-send { background: #5b2f91; }
+/* The sender's choice to put a private photo in the trip album (S4a): a link-sized button, a confirm line, and the mark once it is there. */
+.video-layout .chat-album-share { margin-block-start: 6px; }
+.video-layout .chat-album-open, .video-layout .chat-album-go, .video-layout .chat-album-cancel { display: inline-flex; align-items: center; gap: 6px; min-block-size: 44px; padding: 0 12px; border: 1px solid currentColor; border-radius: 12px; color: inherit; background: transparent; font: inherit; font-size: 13px; font-weight: 800; cursor: pointer; }
+.video-layout .chat-album-go { background: rgba(255, 255, 255, .22); }
+.video-layout .chat-album-open:focus-visible, .video-layout .chat-album-go:focus-visible, .video-layout .chat-album-cancel:focus-visible, .video-layout .chat-album-mark:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
+.video-layout .chat-album-open:disabled, .video-layout .chat-album-go:disabled, .video-layout .chat-album-cancel:disabled { opacity: .6; cursor: default; }
+.video-layout .chat-album-line { margin: 0 0 6px; font-size: 13px; line-height: 1.4; }
+.video-layout .chat-album-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.video-layout .chat-album-mark { display: inline-flex; align-items: center; gap: 4px; margin-block-start: 6px; font-size: 11px; font-weight: 800; }
+.video-layout .chat-album-error { display: block; margin-block-start: 6px; font-size: 12px; font-weight: 700; }
+/* The people sheet: over the thread, inside the chat's own panel. */
+.video-layout .chat-sheet-scrim { position: absolute; inset: 0; z-index: 6; display: flex; align-items: flex-end; background: rgba(16, 38, 58, .45); }
+.video-layout .chat-sheet { box-sizing: border-box; inline-size: 100%; max-block-size: 100%; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding: 16px 16px calc(16px + env(safe-area-inset-bottom, 0px)); border-start-start-radius: 22px; border-start-end-radius: 22px; color: var(--kit-ink); background: #fff; overscroll-behavior: contain; }
+.video-layout .chat-sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.video-layout .chat-sheet-head h2 { margin: 0; font-size: 20px; }
+.video-layout .chat-sheet-x { display: grid; place-items: center; inline-size: 44px; block-size: 44px; padding: 0; border: 0; border-radius: 50%; color: var(--kit-ink-soft); background: none; cursor: pointer; }
+.video-layout .chat-sheet-x:focus-visible, .video-layout .chat-sheet-cancel:focus-visible, .video-layout .chat-sheet-go:focus-visible, .video-layout .chat-sheet-yours button:focus-visible { outline: 0; box-shadow: var(--kit-focus); }
+.video-layout .chat-sheet-intro { margin: 0 0 6px; color: var(--kit-ink-soft); font-size: 13px; line-height: 1.45; }
+.video-layout .chat-sheet-people { margin: 0; padding: 0; list-style: none; }
+.video-layout .chat-sheet-people label { display: flex; align-items: center; gap: 12px; min-block-size: 52px; padding-inline: 4px; border-block-end: 1px solid rgba(16, 38, 58, .08); cursor: pointer; }
+.video-layout .chat-sheet-people .chat-av { flex: none; }
+.video-layout .chat-sheet-who { display: flex; flex: 1; flex-direction: column; min-inline-size: 0; }
+.video-layout .chat-sheet-who b { font-size: 15px; }
+.video-layout .chat-sheet-who small { color: var(--kit-ink-soft); font-size: 12px; }
+.video-layout .chat-sheet-people input[type="checkbox"] { flex: none; inline-size: 22px; block-size: 22px; margin: 0; accent-color: #5b2f91; }
+.video-layout .chat-sheet-people input[type="checkbox"]:focus-visible { outline: 3px solid #5b2f91; outline-offset: 2px; }
+.video-layout .chat-sheet-notice { display: flex; align-items: flex-start; gap: 8px; margin: 8px 0 0; padding: 10px 12px; border-radius: 12px; color: #5b2f91; background: #f0e8fa; font-size: 12.5px; line-height: 1.45; }
+.video-layout .chat-sheet-notice svg { flex: none; margin-block-start: 3px; }
+.video-layout .chat-sheet-actions { display: flex; gap: 10px; margin-block-start: 8px; }
+.video-layout .chat-sheet-cancel, .video-layout .chat-sheet-go { min-block-size: 46px; border-radius: 23px; font: inherit; font-size: 14px; font-weight: 800; cursor: pointer; }
+.video-layout .chat-sheet-cancel { flex: 1; border: 1.5px solid rgba(16, 38, 58, .25); color: var(--kit-ink); background: #fff; }
+.video-layout .chat-sheet-go { display: inline-flex; flex: 1.6; align-items: center; justify-content: center; gap: 6px; border: 0; color: #fff; background: #5b2f91; }
+.video-layout .chat-sheet-go:disabled { opacity: .45; cursor: default; }
+.video-layout .chat-sheet-yours { margin-block-start: 10px; }
+.video-layout .chat-sheet-yours h3 { margin: 0 0 4px; font-size: 14px; }
+.video-layout .chat-sheet-yours ul { margin: 0; padding: 0; list-style: none; }
+.video-layout .chat-sheet-yours button { display: flex; align-items: center; gap: 8px; inline-size: 100%; min-block-size: 46px; padding: 0 10px; border: 0; border-radius: 12px; color: #5b2f91; background: none; font: inherit; font-size: 14px; font-weight: 700; text-align: start; cursor: pointer; }
+.video-layout .chat-sheet-yours button.is-current { background: #f0e8fa; }
+.video-layout .chat-sheet-names { flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.video-layout .chat-sheet-yours small { flex: none; color: var(--kit-ink-soft); font-size: 11px; font-weight: 600; }
+
 @media (prefers-reduced-motion: reduce) {
   .video-layout .chat-fab { transition: none; }
   .video-layout .chat-panel.is-folded { transition: none; }

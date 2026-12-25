@@ -67,8 +67,9 @@ class OverlayMcpServers(unittest.TestCase):
         self.trust_env = trusted_python.install(self.home)
         self.bin = root / "bin"
         self.bin.mkdir()
-        for tool, body in (("hermes", '#!/bin/sh\n[ "$3 $4" = "plugins list" ] && echo "enabled      user     0.2.0    '
-                                      'hermes-session-reset-policy"\nexit 0\n'),
+        for tool, body in (("hermes", '#!/bin/sh\n[ "$3 $4" = "plugins list" ] && { echo "enabled      user     0.2.0    '
+                                      'hermes-session-reset-policy"; echo "enabled      user     1.0.0    '
+                                      'hermes-private-conversation-guard"; }\nexit 0\n'),
                            ("launchctl", "#!/bin/sh\nexit 0\n")):
             (self.bin / tool).write_text(body)
             (self.bin / tool).chmod(0o755)

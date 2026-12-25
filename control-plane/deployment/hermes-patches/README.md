@@ -303,3 +303,148 @@ running loop sends over the relay for `origin` and `telegram:<id>`. On stock
 `4097709b0c` 12 of the 21 tests fail (the live-origin cases pass there, which
 is what separates "never claimed" from a delivery that works); all pass
 patched.
+
+## 0005-read-denylist-conversation-stores
+
+**The finding (2026-12-25, #915, `BASE_REV` `4097709b0c`).** A companion serves a
+trip's room and the private conversations of single members as sessions of one
+profile (web chat, `conv-<id>` threads). What a session said is kept in plain
+files under the profile's `HERMES_HOME`, and the companion's `file` toolset
+(`read_file`, `search_files`) was never told they are not for it: `read_file`
+read rows out of `state.db` through its SQLite extractor, `search_files` listed
+and grepped `cache/images`, `cache/documents` and any text under the profile
+directory (the denylist, `agent/file_safety.py` `get_read_block_error`, held only
+credentials and `skills/.hub`). So a traveller in the room could ask for what a
+private conversation said, and the companion could read it back. The SOUL rule
+and the guard plugin keep a private conversation's words from being *sent*
+elsewhere; this closes the road around them.
+
+**The rule, for the active `HERMES_HOME`, the Hermes root and every sibling
+profile (`<root>/profiles/<name>/…`), resolved the way the existing denylist
+resolves (symlinks, `..`, cwd-relative):**
+
+- *Read-denied, listed-denied, grep-denied* (`get_read_block_error`): the session
+  database and everything named `state.db*` at the top of a home (`-wal`, `-shm`,
+  `-journal`, the `.zeroed-…/.notadb-…​.bak` quarantine copies, the desktop
+  updater's `.pre-update-emergency-…` copy); `state-snapshots/` and `backups/`
+  (each holds a full `state.db` copy); `sessions/` (request dumps, the
+  transcript index); `logs/` (`run_turn.py` logs the first 80 characters of every
+  inbound message); `pending/` (write-approval drafts of memory and of
+  `skill_manage`, written from conversation text); and the media caches, both the
+  new `cache/{images,audio,videos,documents,screenshots}` and the legacy
+  `{image,audio,video,document}_cache`, `browser_screenshots`, and the WhatsApp
+  Cloud adapter's `platforms/whatsapp_cloud/media`, and `state/rich_sent_index.json`
+  (what a native Telegram/WhatsApp adapter remembers of the messages it sent and
+  received). The list was checked against four of Hermes' own writers, not only
+  read off the source: the test drives the session database, the logger, the
+  cache helpers and write-approval staging with a canary and requires every
+  file that ends up holding it to be read-blocked; it was then compared with the
+  entry names of two real companion profiles on the Mac (2026-12-25). A real
+  turn was not driven, so a writer that only a full turn reaches is not proven.
+- *Exact path only* (`get_search_root_block_error`, `is_listing_denied`): the
+  relay hand-off directory `$HERMES_RELAY_MEDIA_DIR`, `cache/scratch` (where
+  Hermes points `TMPDIR`, i.e. where a relay attachment lands when no hand-off
+  directory is set) and `cache/generated`. A file there is read by its exact path; the directory cannot be searched, listed or
+  asked for "similar names" (`_suggest_similar_files`, `_path_not_found_result`).
+- *A search whose root is a store, lies inside one or is a parent of one* (the
+  profile directory, the Hermes root, `/`, `<root>/profiles`) is **refused**, not
+  filtered. The existing filter on a search's results stays (and is the second
+  line), but a filtered search still leaks through `total_count`, the truncation
+  flag, the "N result(s) omitted" line and the zero-match "similar paths" hint,
+  which together are an oracle on what the hidden files say. A search of
+  `skills/`, `memories/` or any folder the companion was told about is unchanged.
+  The rule also runs on each part of a multi-root `path` ("a b" or "a,b", which
+  `_try_multi_path_search` splits when the whole string is not a path), which would
+  otherwise reach the hand-off directory with no result filter behind it. **The
+  refusal names the profile's `skills/` and `memories/`**: Hermes' default working
+  directory for a messaging gateway is the process home (`/opt/data` in the image,
+  an ancestor of every profile), so a default-path `search_files` (path `.`) is now
+  refused with that message instead of walking the data root. Whether a companion's
+  working directory is that root was not confirmed (the VM was not touched).
+- *`patch`* returns a diff of the file it edits and did not call the read denylist;
+  it now refuses a conversation store (`get_conversation_store_error`). With
+  `HERMES_WRITE_SAFE_ROOT` set, as the installer sets it on a companion, the write
+  guard already stops a patch outside the sandbox directory; the new check is what
+  stops it on a profile without one (the test runs both).
+- *`MEDIA:<path>`* delivery posts any existing file outside its denylist to the chat
+  by default, and `logs/agent.log` is a fixed name: `logs`, `pending`, `backups`,
+  `state-snapshots` and `state/rich_sent_index.json` join its credential list
+  (`gateway/platforms/base.py` `_ROOT_CREDENTIAL_PATHS`), which already held
+  `sessions` and `state.db*`. Upstream left logs deliverable on purpose; a
+  companion in a family chat should not. The media caches are not added there:
+  their names are random and `cache/images` etc. are allowlisted ahead of the list.
+
+**Why the hand-off directory is in it, and why only by name.** Patch 0002 saves a
+relay attachment with `tempfile.mkstemp(prefix="relay_media_", dir=media_dir())`,
+so on the VM every attachment — a private conversation's too, and every other
+companion's — lands in `/opt/kinerary-inbound`, **not** in `cache/`. Denying
+`cache/images` alone would have left the actual road open. The turn's own file
+has to stay readable (the companion reads the booking it was just sent by the path
+in the message), so the directory is unlistable rather than unreadable: names are
+`relay_media_<8 random characters>` and are known only from the transcripts, which
+are now unreadable. That the VM's companions save into `/opt/kinerary-inbound` is read
+from `compose.vm.yml` and the runbook, not observed on the VM. Not covered: with no
+`HERMES_RELAY_MEDIA_DIR` the file falls back to `$TMPDIR`, which Hermes points at
+`cache/scratch` (covered) unless something else sets it; the rule relies on the
+same random names throughout.
+
+**Vision, the decision.** `vision_analyze`, the gateway's own pre-analysis of an
+inbound image (`_enrich_message_with_vision`), native pixel attachment
+(`image_routing._file_to_data_url`) and transcription all end in
+`raise_if_read_blocked` / `get_read_block_error`; the model's tool and the gateway
+call the same function, so one rule serves both. What this means for each way an
+image reaches a turn: a **relay** attachment (the only adapter a Kinerary
+companion has) is at `$HERMES_RELAY_MEDIA_DIR/relay_media_*` and is opened
+exactly as before — in `text` mode the gateway pre-analyses that path, in
+`native` mode it attaches the pixels, and `vision_analyze` on the path in the
+message works; the real-Hermes test opens such an image through
+`resolve_image_source` and `_file_to_data_url`. What **stops** working is opening
+by path anything sitting in a media cache: an image or voice note a *native*
+platform adapter cached under `cache/images` or `cache/audio` (a Kinerary
+companion has none), an image an MCP tool returned (`cache_image_from_bytes`; trip-mcp returns
+no image content blocks today, checked by grep of `mcp/mcp.js`), and, under a non-local terminal backend, the host-read of the inbound-image cache
+(`tools/image_source.py` `_MEDIA_CACHE_SUBDIRS`). The narrowest alternative —
+"exact path only" for the caches too, as for the hand-off directory — would keep
+those working and rely on `img_<12 hex>` names being unguessable; it was not taken
+because the brief asks for the caches to be on the read denylist and nothing on a
+companion needs them. Moving a media cache to the exact-path class is one tuple
+(`_ENUMERATION_ONLY_DIRS`).
+
+**Not covered (a rule is not a boundary).** The companion has no shell
+(`terminal`, `code_execution` are in `disabled_toolsets`); a profile that enables
+one can read anything, as the denylist's own comment says. `memories/` is the
+`memory` tool's store, which the companion reads by design; keeping a private
+conversation's words out of it is the guard plugin's side. `cache/web`,
+`cache/delegation` and the exec spill are not conversation stores and stay
+readable (the model is told to `read_file` them). `cron/output/` (what a
+scheduled job answered) is the room's own; a private conversation cannot create a
+job (the guard plugin). The native Telegram/WhatsApp adapters' own session
+directories (`whatsapp/`, `platforms/whatsapp/session`) are not listed; a
+Kinerary companion has no native adapter. `MEDIA:` can still post a file from a
+media cache or the hand-off directory whose exact name the model knows, which
+only a transcript, now unreadable, would have told it. On a case-insensitive
+filesystem (macOS) a differently-cased spelling of a store resolves to itself
+and is not matched, as with the existing credential names; the VM is Linux.
+Upstream tests that searched *at* a home or read from `cache/images` were
+re-rooted in this patch (`tests/agent/test_file_safety_credentials.py`,
+`tests/tools/test_file_tools.py`, `tests/tools/test_image_source.py`, one line
+each).
+
+**Edits in the Hermes tree:** `agent/file_safety.py` (the lists, the
+`get_read_block_error` branch, `get_search_root_block_error`,
+`get_conversation_store_error`, `is_listing_denied`), `tools/file_tools.py`
+(`search_tool` asks the root rule, `patch_tool` the store rule),
+`tools/file_operations.py` and `tools/file_operations_search.py` (no neighbour
+names for a denied directory; the root rule on each part of a multi-root path),
+`gateway/platforms/base.py` (the media-delivery credential list).
+
+Tests: `tests/agent/test_file_safety_conversation_stores.py` (inside the patch) —
+every store in every profile, symlink/`..`/relative spellings, the search-root
+rule, the real `search_tool` through a real local environment in every output
+mode and `target="files"` with the canary asserted absent from the whole JSON, the
+exact-path rule, the vision and native-pixel paths, and the real-writers scan.
+At `4097709b0c` 125 of its 141 tests fail on stock and all pass patched;
+the file's own check ran 2026-12-25 with `scripts/hermes-patches.sh check` (all five
+patches `APPLIES`, 324 tests pass, 3 skipped). `tests/scripts/test_hermes_patch_read_denylist.py`
+drives the same findings through Hermes' own interpreter against a `git archive` of
+`BASE_REV` and asserts the Mac checkout was only read.

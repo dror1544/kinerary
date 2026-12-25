@@ -120,6 +120,13 @@ export interface InboundTurn {
    * their senders are resolved from the control plane's person links.
    */
   participantUsername?: string;
+  /**
+   * Web room only (S3, x-web-chat-private-conversations.md): this turn is one of a PRIVATE conversation. The chat-wide state the gate keeps for
+   * the room (the "?" reply window, the per-person conversation window) belongs to the ROOM and is neither read nor written for it: a private
+   * message must not be captured by a window the room's last question opened, nor open one for the sender in the room. The caller scopes the
+   * overheard-lines store (`deps.groupContext`) to the conversation as well.
+   */
+  conversationScoped?: true;
 }
 
 /** A person the trip knows, by the control plane's own link record. */
@@ -378,7 +385,7 @@ async function eventTurn<Extra>(
 
   let capturedAsReply = false;
   try {
-    capturedAsReply = await consumeExpectsReplyWindow(db, chatId);
+    capturedAsReply = turn.conversationScoped === true ? false : await consumeExpectsReplyWindow(db, chatId);
   } catch (error) {
     log(structuredLog("warn", "trip_bot.reply_window_read_failed", {
       safe_error_code: error instanceof Error ? error.name : "UNKNOWN",
@@ -403,7 +410,7 @@ async function eventTurn<Extra>(
   // every untagged group message and lose its held documents and overheard
   // context with them. Same rule as the writes.
   let capturedByConversation = false;
-  if (!addressedOtherwise && inGroup && senderId && !reactionOnly) {
+  if (!addressedOtherwise && inGroup && senderId && !reactionOnly && turn.conversationScoped !== true) {
     try {
       capturedByConversation = await inCompanionConversation(db, chatId, senderId);
     } catch (error) {
@@ -549,7 +556,7 @@ async function eventTurn<Extra>(
   // addressed the message - name, mention, reply, the "?" window or this
   // window itself. A failed write is logged and never costs the message.
   const openWindow = async (): Promise<void> => {
-    if (!inGroup || !senderId) return;
+    if (!inGroup || !senderId || turn.conversationScoped === true) return;
     try {
       await openCompanionConversation(db, chatId, senderId);
     } catch (error) {
@@ -674,7 +681,7 @@ async function eventTurn<Extra>(
   const explicit = inGroup && explicitHere;
   if (explicit) {
     const mark = deps.platformWording === "whatsapp" ? addressedMark(undefined, "whatsapp")
-      : deps.platformWording === "web" ? addressedMark(undefined, "web")
+      : deps.platformWording === "web" ? addressedMark(undefined, "web", { private: turn.conversationScoped === true })
       : addressedMark(deps.assistantHandle);
     outcome.event.text = `${mark}\n\n${outcome.event.text}`.trimEnd();
   } else if (inGroup && reactionOnly && capturedAsReply) {

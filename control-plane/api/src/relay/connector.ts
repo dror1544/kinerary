@@ -908,7 +908,7 @@ export class RelayConnector {
           // Telegram's 5 s: the companion's own typing would hang over a reply that never comes.
           if (whatsapp) await this.whatsapp!.typing(action.chat_id, tripId, "paused").catch(() => undefined);
           // The room's turn is over: the companion chose to say nothing, so the next addressed message may go.
-          if (web) webPort!.replied(action.chat_id, "silent");
+          if (web) webPort!.replied(action.chat_id, "silent", { replyTo: action.reply_to, threadHint: action.threadId });
           // Silence on a message that NAMED the assistant is a defect, not a
           // judgement call: nothing can be sent (no answer to invent), but it is
           // logged and recorded so the daily report counts it. Booleans only.
@@ -1025,7 +1025,7 @@ export class RelayConnector {
           if (route.kind === "companion" && !web) this.groupExchanges.closed(action.chat_id, tripId, action.reply_to);
           this.log(structuredLog("warn", "relay.moment_reply_held_back", { reason: guarded.reason }));
           if (whatsapp) await this.whatsapp!.typing(action.chat_id, tripId, "paused").catch(() => undefined);
-          if (web) webPort!.replied(action.chat_id, "silent");
+          if (web) webPort!.replied(action.chat_id, "silent", { replyTo: action.reply_to, threadHint: action.threadId });
           this.options.assistantEvents?.replySent(action.chat_id, "suppressed", content.length, action.reply_to);
           return { success: true };
         }
@@ -1039,7 +1039,7 @@ export class RelayConnector {
             op: action.op,
             platform,
           }));
-          if (web) webPort!.replied(action.chat_id, "silent");
+          if (web) webPort!.replied(action.chat_id, "silent", { replyTo: action.reply_to, threadHint: action.threadId });
           this.options.assistantEvents?.replySent(action.chat_id, "suppressed", content.length, action.reply_to);
           // Reported as delivered on purpose: the gateway's per-request future
           // has to resolve, and this is not a transport failure it could
@@ -1060,7 +1060,7 @@ export class RelayConnector {
         // untouched so onOutbound answers the gateway exactly as before. The
         // WhatsApp transport (chosen from the row above) converts its own dialect.
         const sent = web
-          ? await webPort!.send(action.chat_id, tripId, content, action.reply_to).catch((error: unknown) => {
+          ? await webPort!.send(action.chat_id, tripId, content, action.reply_to, action.threadId).catch((error: unknown) => {
               releaseNoticeLine();
               this.options.assistantEvents?.replySent(action.chat_id, "failed", content.length, action.reply_to);
               throw error;
@@ -1109,7 +1109,7 @@ export class RelayConnector {
           action.chat_id, sent.ok ? "delivered" : "failed", content.length, action.reply_to,
         );
         // The companion's answer reached the room: the turn in flight is done and the next addressed message may be forwarded.
-        if (web && sent.ok && !keepsRoomTurn) webPort!.replied(action.chat_id, "sent");
+        if (web && sent.ok && !keepsRoomTurn) webPort!.replied(action.chat_id, "sent", { replyTo: action.reply_to, threadHint: action.threadId });
         // The words the group actually received, remembered for the next member who talks to the companion (group-exchange.ts).
         // Here and not earlier: after the silence verdict, the moment guard, the leak guard and the link rewrite, and only for a
         // send that was delivered. Never the web room (one shared session there), and never an interview chat (returned above).
@@ -1519,9 +1519,10 @@ export class RelayConnector {
     if (route.platform === "web") {
       const web = this.options.web;
       if (!web?.status || !(await web.enabled(tripId))) return null;
-      const set = await web.status(turn.chatId, tripId, "checking", WEB_STATUS_SECONDS);
+      // `turn.messageId` names the turn: a private conversation's turn sets no status line (the line is the room's, read by every member).
+      const set = await web.status(turn.chatId, tripId, "checking", WEB_STATUS_SECONDS, turn.messageId);
       if (!set.ok) return null;
-      return { retract: async () => { await web.status?.(turn.chatId, tripId, null); } };
+      return { retract: async () => { await web.status?.(turn.chatId, tripId, null, undefined, turn.messageId); } };
     }
     if (route.platform === "whatsapp") {
       if (!this.whatsapp) return null;

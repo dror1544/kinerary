@@ -16,6 +16,8 @@ export type ChatAttachment = {
   id: string; filename: string; mime: string; size: number; read: boolean;
   /** The picture's stored size in pixels, when the site sends it (it reserves the space before the image loads). Absent for older rows. */
   width?: number; height?: number;
+  /** A photo of a private message that its sender shared to the trip album (S4a): only the site says so, on the row's own descriptor. */
+  inAlbum?: true;
 };
 /** What the server answers to an upload. */
 export type UploadedFile = { id: string; filename: string; mime: string; size: number };
@@ -34,6 +36,22 @@ export type ChatQuote =
   | { unavailable?: false; seq: number; author_kind: ChatAuthorKind; author: string | null; text: string; attached: boolean };
 /** How much of the original's line the page keeps: the site already cuts it, this is the page's own limit on what it was sent. */
 export const QUOTE_TEXT_MAX = 200;
+
+/** A person in a private conversation, as the site names them (a name the member already sees on the people row). */
+export type ChatParty = { username: string; name: string | null; name_en: string | null };
+
+/**
+ * A private conversation exactly as the site served it (S1 contract, x-web-chat-private-conversations.md). The browser never builds one and never
+ * infers one from a set of people: the `id` it sends is the one the site gave (POST/GET /conversations, or a served row's `conversation_id`).
+ * `parties` includes the caller; the companion is not in it (`with_bot` says it is a party).
+ */
+export type ChatConversation = { id: number; parties: ChatParty[]; with_bot: boolean; started_at: string; last_used_at: string };
+
+/**
+ * What marks a row as private (S2, AC-16). `conversationId` is null for a row that claims to be private and cannot be resolved (only its author is
+ * ever served one): drawn private, never replied to, never an audience.
+ */
+export type ChatPrivate = { conversationId: number | null; parties: ChatParty[]; withBot: boolean };
 
 export type ChatRow = {
   seq: number;
@@ -54,6 +72,8 @@ export type ChatRow = {
   audience?: string;
   /** Set when this message is a reply (D-7) and the site serves the quote: the original's first line, or "not available". */
   replyTo?: ChatQuote;
+  /** Set only on a private row (D-1): the conversation, who is in it, and whether the companion is. A room row has none of it. */
+  private?: ChatPrivate;
 };
 
 /**
@@ -97,6 +117,7 @@ export function readAttachments(raw: unknown): ChatAttachment[] {
       size: wholeNumber(a.size) ? a.size as number : 0,
       read: a.read === true,
       ...(dimension(a.width) && dimension(a.height) ? { width: a.width as number, height: a.height as number } : {}),
+      ...(a.in_album === true ? { inAlbum: true as const } : {}),
     }];
   });
 }
@@ -114,6 +135,38 @@ export function readQuote(raw: unknown): ChatQuote | null {
     text: quote.text.slice(0, QUOTE_TEXT_MAX),
     attached: quote.attached === true,
   };
+}
+
+const positiveId = (value: unknown): number | null => (typeof value === "number" && Number.isSafeInteger(value) && value >= 1 ? value : null);
+
+/** The people of a conversation: only well-formed ones (a username is what the page may later send back). */
+export function readParties(raw: unknown): ChatParty[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((item): ChatParty[] => {
+    if (!item || typeof item !== "object") return [];
+    const party = item as Record<string, unknown>;
+    if (typeof party.username !== "string" || !party.username || party.username.length > 64) return [];
+    return [{ username: party.username, name: typeof party.name === "string" && party.name ? party.name : null, name_en: typeof party.name_en === "string" && party.name_en ? party.name_en : null }];
+  });
+}
+
+/** A conversation as the site serves it, or null when it has no usable id (it could never be sent to). */
+export function readConversation(raw: unknown): ChatConversation | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const value = raw as Record<string, unknown>;
+  const id = positiveId(value.id);
+  if (!id) return null;
+  return {
+    id, parties: readParties(value.parties), with_bot: value.with_bot === true,
+    started_at: typeof value.started_at === "string" ? value.started_at : "", last_used_at: typeof value.last_used_at === "string" ? value.last_used_at : "",
+  };
+}
+
+/** The private mark of a served row. A row that names a conversation at all is private, whatever else it says (fail safe: drawn marked, never as the room's). */
+function readPrivate(row: Record<string, unknown>): ChatPrivate | null {
+  const names = row.conversation_id !== undefined && row.conversation_id !== null;
+  if (row.private !== true && !names) return null;
+  return { conversationId: positiveId(row.conversation_id), parties: readParties(row.parties), withBot: row.with_bot === true };
 }
 
 /** A row the page can draw, or null for something that is not a row at all. */
@@ -139,6 +192,7 @@ export function readRow(raw: unknown): ChatRow | null {
     ...(author_kind === "companion" && readChatMap(row.map) ? { map: readChatMap(row.map)! } : {}),
     ...(typeof row.audience === "string" ? { audience: row.audience } : {}),
     ...(readQuote(row.reply_to) ? { replyTo: readQuote(row.reply_to)! } : {}),
+    ...(readPrivate(row) ? { private: readPrivate(row)! } : {}),
   };
 }
 
@@ -175,10 +229,28 @@ export async function getChatChanges(after: number): Promise<ChatPage> {
 /** What the site answers when it refuses a reply (D-7): the message answered is not there for this member, or replies are not on. */
 export const REPLY_REFUSALS: readonly string[] = ["invalid_reply_to", "reply_not_enabled", "reply_audience_wider"];
 
-export async function postChatMessage(input: { text: string; addressed: boolean; client_nonce: string; attachments?: string[]; location?: ChatFix; reply_to_seq?: number }): Promise<ChatRow> {
+/** `conversation_id` is the id the site gave (a private message, S1); the site decides who may read it and refuses one the caller is not a party of (404). */
+export async function postChatMessage(input: { text: string; addressed: boolean; client_nonce: string; attachments?: string[]; location?: ChatFix; reply_to_seq?: number; conversation_id?: number }): Promise<ChatRow> {
   const row = readRow(await api<unknown>("/api/chat/messages", { method: "POST", body: JSON.stringify(input) }));
   if (!row) throw new Error("Unreadable chat message");
   return row;
+}
+
+// ── Private conversations (S2; the routes are S1's) ────────────────────────────────────────────────────────────────────────
+// Off (`web_chat_private` not the literal true) every one of these is a 404 `not_found` from the site; the page makes none of the calls then.
+
+/** Open or find the conversation of these people (the caller is always one; `parties` names the others). 201 new, 200 found. */
+export async function openConversation(parties: string[], withBot: boolean): Promise<ChatConversation> {
+  const conversation = readConversation(await api<unknown>("/api/chat/conversations", { method: "POST", body: JSON.stringify({ parties, with_bot: withBot }) }));
+  if (!conversation) throw new Error("Unreadable conversation");
+  return conversation;
+}
+
+/** The member's own conversations, most recently used first (the site's order is kept). */
+export async function getConversations(): Promise<ChatConversation[]> {
+  const body = await api<unknown>("/api/chat/conversations");
+  const list = body && typeof body === "object" && Array.isArray((body as Record<string, unknown>).conversations) ? (body as Record<string, unknown>).conversations as unknown[] : [];
+  return list.flatMap((raw) => { const conversation = readConversation(raw); return conversation ? [conversation] : []; });
 }
 
 export async function postChatRead(seq: number): Promise<number | null> {
@@ -342,6 +414,17 @@ export function uploadChatAttachment(file: File, onProgress: (fraction: number) 
 export async function deleteChatAttachment(id: string): Promise<void> {
   if (!ATTACHMENT_ID.test(id)) return;
   await api<unknown>(`/api/chat/attachments/${id}`, { method: "DELETE" });
+}
+
+/**
+ * The sender of a private message shares one of its photos to the trip album (S4a; owner, 2026-12-23: "only when the sender chooses to share it").
+ * What reaches the album is the photo, never the words. Idempotent: sharing it again answers the same. Refused words, as the site says them:
+ * `not_added_to_album` (the album did not take it), `not_author`, `not_private`, `not_a_photo`, and 404 (it is not theirs to share).
+ */
+export async function shareChatPhotoToAlbum(id: string): Promise<void> {
+  if (!ATTACHMENT_ID.test(id)) throw new ApiError("not_found", 404, {});
+  const body = await api<{ in_album?: unknown }>(`/api/chat/attachments/${id}/share-to-album`, { method: "POST" });
+  if (!body || body.in_album !== true) throw new Error("Unreadable answer");
 }
 
 /** A file's bytes, through the member route (the Authorization header cannot ride an <img src>, so the page fetches and shows a blob). */

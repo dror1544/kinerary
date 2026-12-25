@@ -55,7 +55,7 @@ const USERNAME_IN_A_LINE = /^[A-Za-z0-9._-]{1,64}$/;
  * as typed. Line breaks are \n, \r, \v, \f, NEL, LS and PS. The relay's own shared-location line (location.ts) is relay text and is kept.
  */
 export function defuseMemberLines(text: string): string {
-  return text.split(/(\r\n|[\n\r\v\f\u0085\u2028\u2029])/).map((part, index) => (index % 2 === 1 ? part : defuseLineStart(part))).join("");
+  return text.split(/(\r\n|[\n\r\v\f\x1c\x1d\x1e\u0085\u2028\u2029])/).map((part, index) => (index % 2 === 1 ? part : defuseLineStart(part))).join("");
 }
 const DRAWS_NOTHING = /^[\p{Z}\p{C}\p{M}\p{Default_Ignorable_Code_Point}\p{White_Space}\u2800\u115F\u1160\u3164\uFFA0]$/u;
 /** Draws nothing, also after NFKC folding (U+FFA0 folds to U+1160, other compatibility characters to a space). */
@@ -151,7 +151,17 @@ export function conversationMark(): string {
  * Starts with `[addressed to you directly` - profile-templates' SOUL names that
  * exact prefix, so the two change together.
  */
-export function addressedMark(botUsername?: string, platform: "telegram" | "whatsapp" | "web" = "telegram"): string {
+export function addressedMark(botUsername?: string, platform: "telegram" | "whatsapp" | "web" = "telegram", options: { private?: boolean } = {}): string {
+  if (platform === "web" && options.private === true) {
+    // A private conversation inside the trip website's chat (x-web-chat-private-conversations.md, S3): not the group's room. Same prefix.
+    return (
+      `[addressed to you directly — this message is for you; answer it. ` +
+      `Never reply with ${SILENCE_SENTINEL} to it. This chat is a private conversation on the trip website, not the group's chat room: ` +
+      `answer in plain text, with no Markdown headings, tables or [label](url) links. ` +
+      `The chat draws the site's own cards and buttons from id-only tokens such as [[item:<uid>]] and [[action:navigate item:<uid>]] ` +
+      `(ids from your tools; never a URL, address or phone number).]`
+    );
+  }
   if (platform === "web") {
     // The trip website's own chat room (docs/specs/sprint-9/x-web-group-chat.md, S6). One shared room: every member's message is
     // in the same conversation, each prefixed by Hermes with the sender's name. The relay stamps the gateway's primary platform

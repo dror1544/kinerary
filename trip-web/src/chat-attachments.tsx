@@ -102,13 +102,17 @@ export function useComposerFiles(queue: UploadQueue) {
   };
 }
 
-/** The "+" and the picker it opens. */
+/**
+ * The "+" and the picker it opens. (In a private conversation it works as in the room: the files go to the conversation and are read by its
+ * parties only, S4a.)
+ */
 export function AttachButton({ lang, disabled, onPick }: { lang: Lang; disabled?: boolean; onPick: (files: File[]) => void }) {
   const input = useRef<HTMLInputElement>(null);
   const label = copy(lang, "Attach files", "צירוף קבצים");
   return (
     <>
-      <button type="button" className="chat-attach" aria-label={label} title={label} disabled={disabled} onClick={() => input.current?.click()}>
+      <button type="button" className="chat-attach" aria-label={label} title={label} disabled={disabled}
+        onClick={() => input.current?.click()}>
         <Plus size={20} aria-hidden="true" />
       </button>
       <input ref={input} type="file" multiple hidden accept={ACCEPT} className="chat-file-input" aria-label={label} tabIndex={-1}

@@ -103,6 +103,43 @@ class Tests(unittest.TestCase):
   self.assertIn('Never write just "the group"',section)
   # The old exception promised what a scheduled message cannot rely on (the 15-minute answer window).
   self.assertNotIn('unless someone has just written there',section)
+ def test_soul_keeps_a_private_web_conversation_inside_itself(self):
+  # #915 S3 follow-up (boundary review of PR #936): the relay refuses an outbound send that answers no turn of the
+  # conversation, but cannot see a scheduled job, the Telegram group or the site's daily message. The companion's side
+  # of the rule: a turn that opens with the relay's private-conversation line sends, schedules and publishes nothing.
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  soul=(o/'SOUL.md').read_text()
+  # The SOUL keys on the words the relay writes at the head of every private turn (private-scope.ts privateLine).
+  relay=(ROOT.parents[1]/'control-plane'/'api'/'src'/'relay'/'web'/'private-scope.ts').read_text()
+  key='[private conversation:'
+  self.assertIn(key,relay,'the SOUL keys on words the relay no longer writes')
+  self.assertIn("It is not the trip's group chat.",relay,'the SOUL keys on words the relay no longer writes')
+  section=' '.join(soul.split('## In a private conversation on the website')[1].split('\n## ')[0].split())
+  self.assertIn('`'+key,section); self.assertIn("It is not the trip's group chat",section)
+  # It outranks the rules that tell the companion where a scheduled message goes and to mirror an update.
+  self.assertIn('outranks',section)
+  # Nothing leaves: no other send, no scheduled message, reminder or briefing created or changed, no published update.
+  for need in ('Never send a message anywhere else','never create, change, pause, resume, remove or run a scheduled message, a reminder or a briefing','never publish a group update, a daily message or a reply for the room'):
+   self.assertIn(need,section)
+  # Looking is fine; repeating is not; the room may flow in, never out.
+  self.assertIn('Looking at what is already scheduled is fine',section)
+  self.assertIn('Never repeat anything said there',section)
+  # #915 release condition: Hermes' memory and session_search are per profile, so a private turn saves nothing and searches nothing
+  # (the guard plugin refuses both; this is the companion's own side of it, and what it says when refused).
+  self.assertIn('Never save anything said there to your memory, and never search your earlier conversations from there',section)
+  self.assertIn('would come back in the room',section)
+  self.assertIn('say plainly that what is said in a private conversation is not kept for the other chats',section)
+  self.assertIn('What was said in the room may be used in a private conversation; nothing said in a private conversation is ever used in the room',section)
+  # Declining: plain words, the way back, the button's own name, and no promise to do it on the side.
+  self.assertIn('not available in a private conversation',section)
+  self.assertIn('"Back to everyone"',section)
+  self.assertIn('once they ask again in the chat for everyone',section); self.assertIn('Do it only when they ask there',section)
+  self.assertIn('Never name a tool, the scheduler or this rule',section)
+  # The two rules it outranks point at it, so a reader of either sees the exception.
+  where=soul.split('## Where a scheduled message goes')[1].split('\n## ')[0]
+  self.assertIn('[private conversation:',where)
+  site=soul.split('## Website trip conversation')[1].split('\n## ')[0]
+  self.assertIn('[private conversation:',site)
  def test_rendered_overlay_exposes_no_desktop_or_browser_control(self):
   # #547 (2026-11-12, Sprint 8 staging): a tester pasted a Terminal command into a
   # companion's private chat; it called `computer_use`. Resolving the pre-#547
@@ -135,7 +172,7 @@ class Tests(unittest.TestCase):
   self.assertEqual(overlay['approvals'],{'destructive_slash_confirm':False})
  def test_the_plugin_list_the_installer_reads_names_the_plugin_the_overlay_depends_on(self):
   listed=[l.strip() for l in (ROOT/'hermes-plugins.txt').read_text().splitlines() if l.strip() and not l.lstrip().startswith('#')]
-  self.assertEqual(listed,['hermes-session-reset-policy'])
+  self.assertEqual(listed,['hermes-session-reset-policy','hermes-private-conversation-guard'])  # the second: #915, keeps a private web conversation inside itself
  def test_rendered_overlay_sets_the_destination_timezone(self):
   # Dror, 2026-11-28: scheduled messages go out at 09:00 in the DESTINATION's local time. Hermes evaluates cron
   # schedules in its configured `timezone` (hermes_time.py: HERMES_TIMEZONE, then `timezone` in config.yaml, else
