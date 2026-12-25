@@ -86,6 +86,28 @@ DECIDE_TABLE: list[tuple[str, dict[str, Any], str, str, bool]] = [
     ("an operator pin off is not held back by a conversation just now",
      dict(pin="off", last_activity_at=NOW - timedelta(minutes=1)), S, "PIN_OFF", False),
 
+    # --- 0. DISPOSITION: a trip somebody marked cancelled or postponed (x-trip-delete.md, AC-34) ---
+    ("a cancelled trip is stopped at once, with no second sweep", dict(disposition="cancelled"), S, "DISPOSITION", False),
+    ("a postponed trip is stopped at once too", dict(disposition="postponed"), S, "DISPOSITION", False),
+    ("the mark beats the organizer's current trip", dict(disposition="cancelled", is_current=True), S, "DISPOSITION", False),
+    ("the mark beats a trip underway", dict(disposition="postponed", start_date=d(-1), end_date=d(3)), S, "DISPOSITION", False),
+    ("the mark beats the warm window", dict(disposition="cancelled", warm_at=NOW - H), S, "DISPOSITION", False),
+    ("the mark beats a revival: a message to a cancelled trip's companion does not wake it",
+     dict(disposition="cancelled", asked_at=NOW - H, switched_at=NOW - H), S, "DISPOSITION", False),
+    ("the mark is not held back by a conversation just now (not the quiet window)",
+     dict(disposition="cancelled", last_activity_at=NOW - timedelta(minutes=1)), S, "DISPOSITION", False),
+    ("a retired trip is still RETIRED, marked or not", dict(disposition="cancelled", retired=True), S, "RETIRED", False),
+    ("a teardown pin still speaks first", dict(disposition="cancelled", pin="teardown"), S, "TEARDOWN", False),
+    ("an operator pin on beats the mark: the operator's word is deliberate", dict(disposition="cancelled", pin="on"), R, "PIN_ON", False),
+    ("an operator pin off is PIN_OFF, not the mark", dict(disposition="cancelled", pin="off"), S, "PIN_OFF", False),
+    ("the interviewer is never stopped by a mark on a trip row that names its profile",
+     dict(kind="interviewer", disposition="cancelled"), R, "INTERVIEWER", False),
+    ("no mark, the rules below: a trip underway runs", dict(disposition=None, start_date=d(-1), end_date=d(3)), R, "UNDERWAY", False),
+    ("an unknown mark is NOT a mark: the rules below decide, so a stray value cannot darken a companion",
+     dict(disposition="deleted", is_current=True), R, "CURRENT_TRIP", False),
+    ("...nor an empty one or a different case", dict(disposition="", start_date=d(-1), end_date=d(3)), R, "UNDERWAY", False),
+    ("...nor Cancelled", dict(disposition="Cancelled", start_date=d(-1), end_date=d(3)), R, "UNDERWAY", False),
+
     # --- 1. CURRENT_TRIP: any organizer's current trip, until end + 14 days ---
     ("the organizer's current trip runs, with no dates", dict(is_current=True), R, "CURRENT_TRIP", False),
     ("...planned for next year", dict(is_current=True, start_date=d(300), end_date=d(310)), R, "CURRENT_TRIP", False),
@@ -172,7 +194,18 @@ class DecideTable(unittest.TestCase):
         from control_plane_worker.gateway_reconcile import REASONS
         self.assertEqual(set(REASONS), {
             "INTERVIEWER", "PIN_ON", "PIN_OFF", "TEARDOWN", "RETIRED", "CURRENT_TRIP", "WARM", "UNDERWAY",
-            "REVIVED", "QUIET_WINDOW", "ARCHIVED", "NOT_CURRENT"})
+            "REVIVED", "QUIET_WINDOW", "ARCHIVED", "NOT_CURRENT", "DISPOSITION"})
+
+    def test_a_marked_trip_reports_its_reason_when_every_trip_naming_the_profile_says_stop(self) -> None:
+        from control_plane_worker.gateway_reconcile import decide_profile
+        marked = GatewayFacts(profile="p-x", trip_id="trip_a", disposition="cancelled")
+        archived = GatewayFacts(profile="p-x", trip_id="trip_b", end_date=d(-90))
+        got = decide_profile([archived, marked], NOW)
+        self.assertEqual((got.desired, got.reason), ("stopped", "DISPOSITION"),
+                         "the mark outranks ARCHIVED in the reason a stopped profile reports")
+        self.assertFalse(got.needs_confirmation, "one trip's certain stop is not made flap-prone by another's")
+        live = GatewayFacts(profile="p-x", trip_id="trip_c", start_date=d(-1), end_date=d(3))
+        self.assertEqual(decide_profile([marked, live], NOW).desired, "running", "a live trip naming the profile keeps it up")
 
     def test_every_reason_decide_can_return_is_a_closed_code_the_schema_allows(self) -> None:
         from control_plane_worker.gateway_reconcile import REASONS
@@ -935,6 +968,72 @@ class SweepTests(unittest.TestCase):
         self.host.set(t["profile"], "running")
         self.sweep("enforce").run()
         self.assertEqual(self.host.act_calls, [(t["profile"], "stop")])
+
+    def mark(self, t: dict[str, str], disposition: str | None) -> None:
+        """What the dashboard's PUT /v1/trips/:id/disposition writes (control-plane/api/src/trip-disposition.ts)."""
+        if disposition is None:
+            self.conn.execute("UPDATE control_plane.trips SET disposition = NULL, disposition_at = NULL, disposition_by = NULL "
+                              "WHERE id = %s", (t["trip_id"],))
+        else:
+            self.conn.execute("UPDATE control_plane.trips SET disposition = %s, disposition_at = now(), disposition_by = 'user_marker1' "
+                              "WHERE id = %s", (disposition, t["trip_id"]))
+
+    def test_a_trip_marked_cancelled_is_stopped_at_once_with_its_own_reason_though_it_is_underway(self) -> None:
+        """AC-34 (x-trip-delete.md): the mark stops the companion on the next sweep. The trip is UNDERWAY (the fixture's default), the
+        stop is certain (no second sweep) and the reason is recorded, which also proves the database's reason lists allow it."""
+        t = self.trip()
+        self.host.set(t["profile"], "running")
+        self.sweep("enforce").run()
+        self.assertEqual((self.row(t)["desired"], self.row(t)["reason"]), ("running", "UNDERWAY"))
+        self.assertEqual(self.host.act_calls, [])
+        self.mark(t, "cancelled")
+        self.advance(5)
+        self.sweep("enforce").run()
+        self.assertEqual((self.row(t)["desired"], self.row(t)["reason"]), ("stopped", "DISPOSITION"))
+        self.assertEqual(self.host.act_calls, [(t["profile"], "stop")], "one sweep, no confirmation round")
+        self.assertIn("DISPOSITION", [e["reason"] for e in self.events(t, "DECIDED")], "the decision is in the history")
+
+    def test_a_marked_trip_is_stopped_though_somebody_is_talking_to_it_and_though_it_is_the_organizers_current_trip(self) -> None:
+        t = self.trip()
+        self.bind(t, "7050")
+        self.event(t, "lost", timedelta(minutes=2))        # a message just now, which would revive or hold a plain stop
+        self.mark(t, "postponed")
+        self.host.set(t["profile"], "running")
+        self.sweep("enforce").run()
+        self.assertEqual((self.row(t)["desired"], self.row(t)["reason"]), ("stopped", "DISPOSITION"))
+        self.assertEqual(self.host.act_calls, [(t["profile"], "stop")])
+
+    def test_undoing_the_mark_returns_the_rules_and_a_start_is_not_debounced(self) -> None:
+        t = self.trip()
+        self.mark(t, "cancelled")
+        self.host.set(t["profile"], "stopped")
+        sweep = self.sweep("enforce")
+        sweep.run()
+        self.assertEqual(self.row(t)["reason"], "DISPOSITION")
+        self.mark(t, None)
+        self.advance(5)
+        sweep.run()
+        self.assertEqual((self.row(t)["desired"], self.row(t)["reason"]), ("running", "UNDERWAY"))
+        self.assertIn((t["profile"], "start"), self.host.act_calls)
+
+    def test_new_dates_on_a_postponed_trip_clear_the_mark_in_the_database_and_the_companion_comes_back(self) -> None:
+        t = self.trip(start=self.past(-30), end=self.past(-35))        # a trip in the future: not underway
+        self.mark(t, "postponed")
+        self.conn.execute("UPDATE control_plane.trips SET start_date = %s, end_date = %s WHERE id = %s",
+                          (self.past(1), self.past(-5), t["trip_id"]))
+        self.assertIsNone(self.conn.execute("SELECT disposition FROM control_plane.trips WHERE id = %s",
+                                            (t["trip_id"],)).fetchone()["disposition"])
+        self.host.set(t["profile"], "stopped")
+        self.sweep("enforce").run()
+        self.assertEqual((self.row(t)["desired"], self.row(t)["reason"]), ("running", "UNDERWAY"))
+
+    def test_the_database_refuses_a_mark_other_than_cancelled_or_postponed(self) -> None:
+        """The column's CHECK allows only the two marks, so no row can carry another; and if one ever did, decide() reads it as no mark
+        (the table above), so a stray value cannot darken a companion."""
+        t = self.trip()
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.conn.execute("UPDATE control_plane.trips SET disposition = 'deleted', disposition_at = now(), "
+                              "disposition_by = 'user_marker1' WHERE id = %s", (t["trip_id"],))
 
     def test_a_retired_trip_that_is_already_gone_is_converged_not_an_error(self) -> None:
         t = self.trip(slug=f"retired-gw-{rnd(3)}-20260101")

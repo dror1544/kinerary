@@ -14,6 +14,9 @@ import {
 import { pickLanguage } from "./portal-email-templates.js";
 import { generatePlan, retryProvision } from "./planner.js";
 import { RETIRED_SLUG_PREFIX } from "./trip-retirement.js";
+import { FULL_SIGN_IN_REQUIRED, isFullSignInMethod, readSignInMethod, type SignInMethod } from "./sign-in-method.js";
+import { previewDeletion } from "./trip-deletion.js";
+import { setDisposition, type Disposition } from "./trip-disposition.js";
 import { issueApproval } from "./plan-approval.js";
 import { removeMember } from "./member-removal.js";
 import { issueChatBindingCode, listWhatsAppConnections, removeWhatsAppConnection, tripEntitlement, WHATSAPP_SWITCH } from "./chat-binding-codes.js";
@@ -440,6 +443,8 @@ export interface PortalDependencies {
   dashboardV2?: boolean;
   /** Told, without being waited for, that a trip's feature switch changed (the running site is pushed at once). Absent in unit tests. */
   onFeatureChanged?: (tripId: string) => void;
+  /** The time "now" is read from where a route decides by the calendar (is the trip running now). Absent: the system clock. For tests. */
+  clock?: () => Date;
   /**
    * Carries the verification and password-reset messages. ABSENT means email is
    * not configured: `POST /v1/auth/sign-up` and `/v1/auth/password/forgot` answer
@@ -463,6 +468,11 @@ interface PortalUser {
   sessionId: string;
   sessionCreatedAt: Date;
   /**
+   * How this session was signed in (`web_sessions.sign_in_method`), or null for a session from before the column or a value this release does
+   * not know. Read ONLY by `requireFullSession`: null is not a full session (sign-in-method.ts).
+   */
+  signInMethod: SignInMethod | null;
+  /**
    * NULL for a full (password / Google) session. For a session a Telegram link
    * minted, the trips that Telegram account is linked to - possibly none. See
    * portal-scope.ts: `requireUser` enforces it, so a handler sees only a user
@@ -484,6 +494,8 @@ async function readSessionScope(deps: PortalDependencies, userId: string, telegr
 /** The trip switch for the organizer dashboard's new trip page (docs/specs/sprint-9/x-dashboard-user-pages.md, D9). A layout only. */
 const DASHBOARD_V2_SWITCH = "dashboard_v2";
 const WEB_CHAT_SWITCH = "web_chat";
+/** The switch behind the trip-delete routes (docs/specs/sprint-10/x-trip-delete.md). Off, unknown or unreadable: every route behind it is a 404. */
+const TRIP_DELETE_SWITCH = "trip_delete";
 /** Owner or organizer: the roles that run a trip (a member never does, whatever their dashboard access). */
 const isOrganizerRole = (role: string) => role === "owner" || role === "organizer";
 /** The route whose policy decides whether a session may OPEN a trip: the launch that produced the trip session. */
@@ -761,10 +773,10 @@ async function portalUser(request: FastifyRequest, deps: PortalDependencies): Pr
   const result = await deps.db.query<{
     id: string; display_name: string; given_name: string | null; given_name_asked_at: Date | null;
     provider_subject_digest: string | null; session_digest: string; session_id: string; session_created_at: Date;
-    telegram_link_id: string | null;
+    telegram_link_id: string | null; sign_in_method: string | null;
   }>(
     `SELECT u.id, u.display_name, u.given_name, u.given_name_asked_at, ui.provider_subject_digest, s.token_digest AS session_digest, s.id AS session_id, s.created_at AS session_created_at,
-            s.telegram_link_id
+            s.telegram_link_id, s.sign_in_method
      FROM control_plane.web_sessions s
      JOIN control_plane.users u ON u.id = s.user_id AND u.status = 'active'
      LEFT JOIN control_plane.user_identities ui ON ui.user_id = u.id AND ui.provider = 'google'
@@ -787,11 +799,16 @@ async function portalUser(request: FastifyRequest, deps: PortalDependencies): Pr
     sessionDigest: row.session_digest,
     sessionId: row.session_id,
     sessionCreatedAt: row.session_created_at,
+    signInMethod: readSignInMethod(row.sign_in_method),
     scope,
   };
 }
 
-async function createWebSession(client: pg.PoolClient, userId: string, ttlSeconds: number, telegramLinkId: string | null = null) {
+/**
+ * `signInMethod` has no default on purpose: a caller that forgets it is a compile error, not a session of unknown method. It is stored in
+ * `web_sessions.sign_in_method`, which the owner-only delete routes read to decide whether the session is a full one (sign-in-method.ts).
+ */
+async function createWebSession(client: pg.PoolClient, userId: string, ttlSeconds: number, signInMethod: SignInMethod, telegramLinkId: string | null = null) {
   const sessionToken = base64url(32);
   const csrf = base64url(24);
   // `telegramLinkId` is set only for a session a Telegram link minted, so that
@@ -799,9 +816,9 @@ async function createWebSession(client: pg.PoolClient, userId: string, ttlSecond
   // a session is SCOPED (portal-scope.ts) and is stored under the scoped digest,
   // which no older release can match: a rollback cannot widen it.
   await client.query(
-    `INSERT INTO control_plane.web_sessions(id, user_id, token_digest, csrf_digest, expires_at, telegram_link_id)
-     VALUES ($1, $2, $3, $4, now() + ($5 * interval '1 second'), $6)`,
-    [opaque("wsess"), userId, telegramLinkId ? scopedSessionDigest(sessionToken) : sha256(sessionToken), sha256(csrf), ttlSeconds, telegramLinkId],
+    `INSERT INTO control_plane.web_sessions(id, user_id, token_digest, csrf_digest, expires_at, telegram_link_id, sign_in_method)
+     VALUES ($1, $2, $3, $4, now() + ($5 * interval '1 second'), $6, $7)`,
+    [opaque("wsess"), userId, telegramLinkId ? scopedSessionDigest(sessionToken) : sha256(sessionToken), sha256(csrf), ttlSeconds, telegramLinkId, signInMethod],
   );
   return { sessionToken, csrf };
 }
@@ -1222,7 +1239,7 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       await client.query("BEGIN");
       const user = await client.query("SELECT id FROM control_plane.users WHERE id = $1 AND status = 'active' FOR SHARE", [result.identity.providerSubjectId]);
       if (!user.rows[0]) { await client.query("ROLLBACK"); return reply.code(401).send({ error: "INVALID_CREDENTIALS" }); }
-      const session = await createWebSession(client, user.rows[0].id, deps.sessionTtlSeconds);
+      const session = await createWebSession(client, user.rows[0].id, deps.sessionTtlSeconds, "password");
       await client.query("COMMIT");
       setWebSessionCookies(reply, deps, session, { embedded: embeddedRequest(body) });
       // Announcements: remember the address this organizer just signed in with (encrypted; organizers only). Not awaited, and its
@@ -1321,7 +1338,7 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
         await client.query("COMMIT");
         return reply.code(result.error === "ACCOUNT_EXISTS" ? 409 : 400).send({ error: result.error });
       }
-      const session = await createWebSession(client, result.userId, deps.sessionTtlSeconds);
+      const session = await createWebSession(client, result.userId, deps.sessionTtlSeconds, "email_link");
       await client.query("COMMIT");
       setWebSessionCookies(reply, deps, session);
       return { appPath: validatedReturnTo(result.returnTo) };
@@ -1361,7 +1378,7 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       await client.query("BEGIN");
       const result = await consumePasswordReset(client, body.token, passwordHash);
       if (!result.ok) { await client.query("ROLLBACK"); return reply.code(400).send({ error: result.error }); }
-      const session = await createWebSession(client, result.userId, deps.sessionTtlSeconds);
+      const session = await createWebSession(client, result.userId, deps.sessionTtlSeconds, "password_reset");
       await client.query("COMMIT");
       setWebSessionCookies(reply, deps, session);
       return { appPath: "/trips" };
@@ -1447,7 +1464,7 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
           await client.query("ROLLBACK");
           return reply.code(401).send({ error: "TELEGRAM_NOT_LINKED", fallback: "none" });
         }
-        const session = await createWebSession(client, outcome.target.userId, deps.sessionTtlSeconds, outcome.target.linkId);
+        const session = await createWebSession(client, outcome.target.userId, deps.sessionTtlSeconds, "telegram", outcome.target.linkId);
         // First use of this link: tell the account owner's OWN chats (not the signer).
         const noticesQueued = used.first
           ? await enqueueSignInNotice(client, {
@@ -1637,7 +1654,7 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       // (#438) -- stored for the account the token resolved to, and only while that account has none of its own.
       // Whatever else the request carries is not read: the body is never the source of a name.
       if (identity.givenName) await recordGivenName(client, userId, identity.givenName);
-      const session = await createWebSession(client, userId, deps.sessionTtlSeconds);
+      const session = await createWebSession(client, userId, deps.sessionTtlSeconds, "google");
       await recordFunnelEvent(client, "google_auth", { outcome: "success", userId });
       await client.query("COMMIT");
       setWebSessionCookies(reply, deps, session, { embedded: embeddedRequest(body) });
@@ -1690,7 +1707,7 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     const client = await deps.db.connect();
     try {
       await client.query("BEGIN");
-      const session = await createWebSession(client, credential.user_id, deps.sessionTtlSeconds);
+      const session = await createWebSession(client, credential.user_id, deps.sessionTtlSeconds, "trip_password");
       // "Next time, open with Telegram": the credential just verified, fresh
       // verified initData and an explicit consent flag all arrive in THIS
       // request, or nothing is linked. A skip never fails the sign-in.
@@ -1978,6 +1995,48 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       return { ...detail, ui: { dashboardV2, webChat }, ...(siteUrl ? { siteUrl } : {}) };
     }
     return detail;
+  });
+
+  // DELETING A TRIP, slice S1 (docs/specs/sprint-10/x-trip-delete.md): the read-only preview, and the cancelled/postponed mark. Both sit behind the
+  // per-trip switch `trip_delete` (off, unknown or unreadable: 404, owner included, AC-1) and both are policy "account", so a Telegram-minted session
+  // is refused 403 before the handler (AC-3). The preview is the trip OWNER's alone (`tripEntitlement().owner`, never `authRequired`, and owner is
+  // stricter than organizer: a co-organizer is "no such trip") and only from a FULL session, one that proved the account by its password or Google
+  // (sign-in-method.ts). The ORDER is the boundary: owner first (404), then the switch (404), then the sign-in method (403), so a person who is not the
+  // owner learns nothing from a weak session, and a weak session learns nothing about a trip it may not see. The answer holds counts and flags only.
+  app.get("/v1/trips/:id/deletion", async (request, reply) => {
+    const user = await requireUser(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    const tripId = (request.params as { id?: string }).id ?? "";
+    // Belt and braces behind the policy row: a scoped session never reaches an owner route, whatever the table says.
+    if (user.scope) return reply.code(ACCOUNT_SIGN_IN_REQUIRED.status).send(ACCOUNT_SIGN_IN_REQUIRED.body);
+    if (!(await tripEntitlement(deps.db, tripId, user.id)).owner) return reply.code(404).send({ error: "NOT_FOUND" });
+    if (!(await featureEnabled(deps.db, tripId, TRIP_DELETE_SWITCH, deps.emailAuthLog))) return reply.code(404).send({ error: "NOT_FOUND" });
+    if (!isFullSignInMethod(user.signInMethod)) return reply.code(FULL_SIGN_IN_REQUIRED.status).send(FULL_SIGN_IN_REQUIRED.body);
+    const preview = await previewDeletion(deps.db, tripId, (deps.clock ?? (() => new Date()))());
+    if (!preview) return reply.code(404).send({ error: "NOT_FOUND" });
+    return preview;
+  });
+
+  // Mark a trip cancelled or postponed, or undo the mark (`{ disposition: "cancelled" | "postponed" | null }`): the owner or a co-organizer (an active
+  // owner or organizer membership with dashboard access), not a member. It is reversible and deletes nothing, so it is not a full-session matter; policy
+  // "account" still keeps a Telegram-minted session out. A dated change of a postponed trip clears the mark in the database; the worker stops the
+  // companion of a marked trip on its next sweep.
+  app.put("/v1/trips/:id/disposition", async (request, reply) => {
+    const user = await requireMutation(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    const tripId = (request.params as { id?: string }).id ?? "";
+    const member = await membership(deps, tripId, user.id);
+    if (!member || !isOrganizerRole(member.role) || !member.dashboard_access) return reply.code(404).send({ error: "NOT_FOUND" });
+    if (!(await featureEnabled(deps.db, tripId, TRIP_DELETE_SWITCH, deps.emailAuthLog))) return reply.code(404).send({ error: "NOT_FOUND" });
+    const body = request.body;
+    const value = body && typeof body === "object" && !Array.isArray(body) && Object.keys(body).length === 1 && "disposition" in body
+      ? (body as { disposition: unknown }).disposition : undefined;
+    if (value !== null && value !== "cancelled" && value !== "postponed") return reply.code(400).send({ error: "INVALID_REQUEST" });
+    const result = await setDisposition(deps.db, { tripId, userId: user.id, disposition: value as Disposition | null });
+    if (!result.ok) return reply.code(result.reason === "NOT_FOUND" ? 404 : 409).send({ error: result.reason === "NOT_FOUND" ? "NOT_FOUND" : "DELETION_REQUESTED" });
+    return { id: tripId, disposition: result.disposition, dispositionAt: result.at ? result.at.toISOString() : null };
   });
 
   // The trip's web chat, on or off, by the trip's own organizer (owner or organizer with dashboard access; anybody else gets the same 404 the trip
@@ -2931,7 +2990,7 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
          ON CONFLICT (trip_id, user_id) DO UPDATE SET status = 'active', runtime_access = true`,
         [opaque("memb"), invite.trip_id, userId]);
       await client.query("UPDATE control_plane.site_invites SET state = 'redeemed', redeemed_by = $1, redeemed_at = now(), updated_at = now() WHERE id = $2", [userId, invite.id]);
-      if (!signedIn) passwordSession = await createWebSession(client, userId, deps.sessionTtlSeconds);
+      if (!signedIn) passwordSession = await createWebSession(client, userId, deps.sessionTtlSeconds, "invite");
       await recordFunnelEvent(client, "invitation_redeemed", { userId, tripId: invite.trip_id });
       // Phase 2 linking, invite flavour. Only for a brand-new account that has
       // just proved itself by holding the invite and choosing a password — never
