@@ -18,7 +18,8 @@
  *   AC-13  a person removed from the trip cannot read a conversation any more, even with a session issued before; the others still can
  *   AC-17  the organizer's list carries no text, quote, file name or count
  *   AC-21  a reply to a private message is for the same parties; a quote is served only to a viewer who may read the original
- *   D-6    a file on a private message is served to every member, its words to the parties only
+ *   D-6    (as amended 2026-12-23) a file on a private message is served to its parties only; a photo reaches the album only when its sender shares it
+ *          (the sender's choice and its route are pinned in trip-chat-private-files.test.js)
  *   the relay's /pending serves no private row at all in S1, and never quotes a private original
  * The live request and response pairs are printed as diagnostics (the boundary review reads them).
  */
@@ -149,7 +150,7 @@ describe('web_chat_private ON: opening a conversation (AC-2)', () => {
   });
 });
 
-describe('web_chat_private ON: who reads what (AC-3, D-6)', () => {
+describe('web_chat_private ON: who reads what (AC-3, D-6 as amended)', () => {
   let alice, bob, eve, c1, c2, p1, p2, room, file;
   before(async () => {
     await boot(ON);
@@ -159,7 +160,7 @@ describe('web_chat_private ON: who reads what (AC-3, D-6)', () => {
     room = (await send(eve, null, 'ROOM-HELLO from eve')).body;
     p1 = (await send(bob, c1.id, 'PRIVATE-BOB-COMPANION-SECRET')).body;
     p2 = (await send(bob, c2.id, 'PRIVATE-BOB-EVE-SECRET')).body;
-    // a PDF: a file may be sent with a private message (D-6)
+    // a PDF: a file may be sent with a private message (its parties alone read it: D-6 as amended)
     const form = new FormData();
     form.append('file', new Blob(['%PDF-1.4 private words, public file'], { type: 'application/pdf' }), 'itinerary.pdf');
     const uploaded = await api('/api/chat/attachments', { method: 'POST', token: bob, body: form });
@@ -285,22 +286,35 @@ describe('web_chat_private ON: who reads what (AC-3, D-6)', () => {
     }
   });
 
-  test('D-6: a file on a private message is served to every member, its words (and its descriptor) only to the parties', async (t) => {
-    for (const [who, token] of [['bob (party)', bob], ['eve (not a party)', eve], ['alice (organizer, not a party)', alice]]) {
+  test('D-6 as amended (2026-12-23): a file on a private message is served to its parties only; everybody else gets the answer for a file that does not exist', async (t) => {
+    const gone = await api(`/api/chat/attachments/${'0'.repeat(32)}`, { token: eve });
+    assert.equal(gone.status, 404);
+    const goneBody = await gone.json();
+    // bob is a party of the companion conversation (the file is in it)
+    const own = await api(`/api/chat/attachments/${file.id}`, { token: bob });
+    assert.equal(own.status, 200, 'the sender');
+    assert.equal(own.headers.get('content-type'), 'application/pdf');
+    assert.match(await own.text(), /private words, public file/);
+    assert.match(own.headers.get('content-disposition') || '', /itinerary\.pdf/, 'a party is given the name the sender chose');
+    for (const [who, token] of [['eve (not a party)', eve], ['alice (an organizer who is not a party)', alice]]) {
       const res = await api(`/api/chat/attachments/${file.id}`, { token });
-      assert.equal(res.status, 200, who);
-      assert.equal(res.headers.get('content-type'), 'application/pdf');
-      assert.match(await res.text(), /private words, public file/);
-      // The file's name is part of the private message's words: a non-party gets a neutral one (boundary review of #931, F1).
-      const disposition = res.headers.get('content-disposition') || '';
-      if (who.startsWith('bob')) assert.match(disposition, /itinerary\.pdf/, who);
-      else {
-        assert.doesNotMatch(disposition, /itinerary/, who);
-        assert.match(disposition, /filename="file\.pdf"/, who);
-      }
+      assert.equal(res.status, 404, who);
+      assert.deepEqual(await res.json(), goneBody, `${who}: the same answer as a file that does not exist`);
     }
-    show(t, 'D-6 the file', `GET /api/chat/attachments/${file.id} as eve (not a party)`, { status: 200, note: 'bytes served; her message list holds neither the caption nor the descriptor' });
+    show(t, 'D-6 amended, non-party', `GET /api/chat/attachments/${file.id} as eve (not a party)`, { status: 404, body: goneBody });
+    // no session: the route's own guard answers, as for every member route
+    const anonymous = await api(`/api/chat/attachments/${file.id}`);
+    assert.equal(anonymous.status, 401);
+    show(t, 'D-6 amended, no session', `GET /api/chat/attachments/${file.id} with no session`, { status: 401 });
     assert.ok(!JSON.stringify((await get(eve, '/api/chat/messages?limit=50')).body).includes(file.id));
+    // the second party of a conversation reads its file too
+    const form2 = new FormData();
+    form2.append('file', new Blob(['%PDF-1.4 for eve and bob'], { type: 'application/pdf' }), 'for-eve.pdf');
+    const second = await (await api('/api/chat/attachments', { method: 'POST', token: bob, body: form2 })).json();
+    assert.equal((await send(bob, c2.id, 'PRIVATE-WITH-EVE-FILE', { attachments: [second.id] })).status, 201);
+    for (const [who, token, want] of [['bob', bob, 200], ['eve (the other party)', eve, 200], ['alice (organizer, not a party)', alice, 404]]) {
+      assert.equal((await api(`/api/chat/attachments/${second.id}`, { token })).status, want, who);
+    }
     // the uploader's own UNCLAIMED upload stays the uploader's
     const form = new FormData();
     form.append('file', new Blob(['%PDF-1.4 unclaimed'], { type: 'application/pdf' }), 'draft.pdf');
@@ -376,7 +390,7 @@ describe('web_chat_private ON: the relay\'s other routes and the location', () =
   });
 });
 
-describe('web_chat_private ON: the words of a private message never become a photo\'s caption in the shared album (D-6)', () => {
+describe('web_chat_private ON: a photo sent privately does not reach the shared album by itself (D-6 as amended 2026-12-23)', () => {
   const sharp = createRequire(new URL('../server/x.js', import.meta.url))('sharp');
   let bob, eve, c2;
   async function photo(color) {
@@ -395,21 +409,25 @@ describe('web_chat_private ON: the words of a private message never become a pho
   });
   after(() => stopTestServer());
 
-  test('a photo sent with private words reaches the album with an empty caption; the same words in the room are its caption (the control)', async () => {
+  test('a photo sent with private words stays in the conversation (no album row, no words anywhere in the album); the same send in the room reaches the album with its caption (the control)', async () => {
     const privateSent = await send(bob, c2.id, 'PRIVATE-CAPTION-WORDS', { addressed: false, attachments: [await photo('#cc3300')] });
     assert.equal(privateSent.status, 201);
     const roomSent = await send(bob, null, 'ROOM-CAPTION-WORDS', { addressed: false, attachments: [await photo('#0033cc')] });
     assert.equal(roomSent.status, 201);
     let rows = [];
-    for (let i = 0; i < 40 && rows.length < 2; i += 1) {
+    for (let i = 0; i < 40 && rows.length < 1; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 100));
       const db = sqlite();
       try { rows = db.prepare("SELECT caption, source_ref FROM photos WHERE source = 'chat' ORDER BY uploaded_at").all(); } finally { db.close(); }
     }
-    assert.equal(rows.length, 2, 'both photos reached the album (D-6: the file is shown to the group)');
-    assert.deepEqual(rows.map((r) => r.caption).sort(), ['', 'ROOM-CAPTION-WORDS']);
+    await new Promise((resolve) => setTimeout(resolve, 400)); // a late private add would have landed by now
+    const db = sqlite();
+    try { rows = db.prepare("SELECT caption, source_ref FROM photos WHERE source = 'chat' ORDER BY uploaded_at").all(); } finally { db.close(); }
+    assert.deepEqual(rows.map((r) => r.caption), ['ROOM-CAPTION-WORDS'], 'only the room\'s photo reached the album');
     const album = JSON.stringify((await get(eve, '/api/photos')).body);
     assert.ok(!album.includes('PRIVATE-CAPTION-WORDS'), 'the album every member reads carries none of the private words');
+    assert.equal(privateSent.body.attachments.length, 1);
+    assert.ok(!('shared' in privateSent.body.attachments[0]), 'and its descriptor does not say it was shared');
   });
 });
 

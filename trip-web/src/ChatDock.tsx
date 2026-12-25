@@ -14,6 +14,7 @@ import { useQuery } from "@tanstack/react-query";
 import { getMe } from "./api";
 import type { BotBehavior, ChatRow } from "./chat-api";
 import { useBotBehavior } from "./chat-behavior";
+import { AlbumMarks, AlbumShare } from "./chat-album-share";
 import { AttachButton, ComposerFiles, MessageFiles, PendingFiles, hasMedia, isInlineImage, useComposerFiles, useQueueVersion } from "./chat-attachments";
 import { ChatBlocks, PlacedBlocks } from "./chat-blocks";
 import { ChatMapBubble, useChatMapSwitch } from "./chat-map";
@@ -30,8 +31,8 @@ import { MicButton, voiceStatus } from "./voice-controls";
 import { SettingsButton, SettingsPanel } from "./chat-settings";
 import { askLabel, botWho, enName, heBot, heName, heTo, type BotWho } from "./chat-bot-copy";
 import {
-  AUDIENCE_ID, AudienceBar, PeopleSheet, PrivateMark, announceEveryone, announcePrivate, audienceOfRow, filesLockedNote, namesIn, peopleButtonLabel, privateInputHint, privateRefusedLabel,
-  privateGoneNote, removeFilesNote, replyNeedsEveryone, useChatPrivateSwitch, type Audience,
+  AUDIENCE_ID, AudienceBar, PeopleSheet, PrivateMark, announceEveryone, announcePrivate, audienceOfRow, namesIn, peopleButtonLabel, privateInputHint, privateRefusedLabel,
+  filesNotForBotNote, privateGoneNote, replyNeedsEveryone, useChatPrivateSwitch, type Audience,
 } from "./chat-private";
 import { QuoteView, REPLY_TEXT_ID, ReplyBar, ReplyButton, SwipeRow, canReplyTo, notFoundLabel, refusedLabel, sendWithoutLabel, targetOf, useChatReplySwitch, type ReplyTarget } from "./chat-reply";
 
@@ -553,8 +554,6 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
   };
   const submitText = (raw: string) => {
     const text = raw.trim();
-    // Files cannot go into a private conversation yet (S4 builds the rule): the button is closed, and a file already in the box holds the send until it is taken off.
-    if (audience && files.items.length) return;
     if (!text && !files.sendable.length) return;
     stick.current = true;
     // S11: a location is taken only for an addressed message, and only when the switch is on; a family-only message never asks. The
@@ -728,6 +727,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
                 {row.blocks.length ? <ChatBlocks blocks={row.blocks} lang={lang} onOpen={(link) => openPlace(link, row)} /> : null}
               </>
             )}
+            {mark && !companion && !system ? (mine ? <AlbumShare files={row.attachments} lang={lang} /> : <AlbumMarks files={row.attachments} lang={lang} />) : null}
             {stamp.time ? <span className="chat-time"><bdi dir="ltr">{stamp.time}</bdi></span> : null}
           </div>
           {replyOn && canReplyTo(row) ? <ReplyButton lang={lang} name={system ? "" : name} onClick={() => startReply(row)} /> : null}
@@ -886,11 +886,11 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
               {jumpMissing ? <p className="chat-notice" role="status">{notFoundLabel(lang)}</p> : null}
               {audience ? <AudienceBar lang={lang} names={audienceNames} onEveryone={() => { chooseAudience(null); field.current?.focus(); }} /> : null}
               {audienceNote ? <p className={audienceNote.visible ? "chat-audience-note" : "chat-sr"} role="status">{audienceNote.text}</p> : null}
-              {audience && files.items.length ? <p className="chat-notice" role="status">{removeFilesNote(lang)}</p> : null}
+              {audience?.with_bot && files.items.length ? <p className="chat-audience-note" role="status">{filesNotForBotNote(lang, botLabel)}</p> : null}
               {replyOn && replying ? <ReplyBar target={replying} lang={lang} onCancel={() => { cancelReply(); field.current?.focus(); }} /> : null}
               <ComposerFiles lang={lang} items={files.items} onRemove={files.remove} />
               <div className="chat-compose-row">
-                <AttachButton lang={lang} onPick={files.add} lockedNote={audience ? filesLockedNote(lang) : undefined} />
+                <AttachButton lang={lang} onPick={files.add} />
                 <div className="chat-input-wrap">
                   {/* Empty, the box takes the page's direction (a Hebrew page starts at the right); with text it follows the text itself. */}
                   <textarea ref={field} rows={1} maxLength={MAX_TEXT} value={draft} dir={draft ? "auto" : lang === "he" ? "rtl" : "ltr"} className={`chat-input${micShown ? " has-mic" : ""}`}
@@ -904,7 +904,7 @@ export default function ChatDock({ lang, me, participants = [], companionName, b
                 </div>
                 <button type="submit" className="chat-send" aria-label={copy(lang, "Send", "שליחה")}
                   title={dictationOn && dictation.phase !== "idle" ? copy(lang, "Stop dictating and send", "עצירת ההכתבה ושליחה") : undefined}
-                  disabled={audience ? !draft.trim() || files.items.length > 0 : !draft.trim() && !files.sendable.length}><ArrowUp size={18} aria-hidden="true" /></button>
+                  disabled={!draft.trim() && !files.sendable.length}><ArrowUp size={18} aria-hidden="true" /></button>
               </div>
               {dictationOn && dictation.error ? <p className="chat-notice" role="alert">{dictation.error}</p> : null}
               {dictationOn && dictation.notice ? <p className="chat-voice-note" role="status">{dictation.notice}</p> : null}
