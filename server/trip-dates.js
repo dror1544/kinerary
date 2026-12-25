@@ -274,12 +274,12 @@ function createTripDates({ db, base, journey, structure, now = () => new Date() 
       if (planned.summary.items_moved || planned.summary.items_unscheduled || planned.summary.days_moved || planned.summary.headlines_removed) {
         journey().applyChange(DATES_AUTHOR, `Trip dates changed (${offset >= 0 ? '+' : ''}${offset} day(s))`, planned.transform);
       }
-      structure().shiftOverrideDates(offset, shiftedBase.phases, by || DATES_AUTHOR);
+      structure().shiftOverrideDates(offset, shiftedBase.phases, DATES_AUTHOR);
       // A new range makes every earlier flag moot: they are worked out again against it, and an old confirmation does not carry over.
       db.prepare('DELETE FROM trip_date_flags').run();
       const flag = db.prepare('INSERT INTO trip_date_flags (booking_id, reason, dates_sig, flagged_by) VALUES (?, ?, ?, ?)');
       const bookings = new Map(readBookings().map((b) => [b.id, b]));
-      for (const entry of planned.summary.flagged) flag.run(entry.booking_id, entry.reason, sigOf(bookings.get(entry.booking_id) || {}), by);
+      for (const entry of planned.summary.flagged) flag.run(entry.booking_id, entry.reason, sigOf(bookings.get(entry.booking_id) || {}), DATES_AUTHOR);
     })();
     // Only after the transaction held: the in-memory config follows the row.
     shiftConfig(base(), checked);
