@@ -188,7 +188,10 @@ agent:
 # this barrier is tracked privately. Whether the hold stays or becomes automatic
 # apply is a separate decision; do not change this key as a side effect of
 # anything else. (The same review also drafts MEMORY from the conversation, and
-# `memory.write_approval` is not set here, so those writes apply.)
+# `memory.write_approval` is not set here, so those writes apply — except from a private web
+# conversation, where the private-conversation guard plugin refuses `memory` and `session_search`
+# and clears private conversations out of every `session_search` result: Hermes' memory is per
+# profile, not per session, so nothing else would keep a private fact from the room.)
 skills:
   write_approval: true
 
