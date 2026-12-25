@@ -1,0 +1,750 @@
+diff --git a/agent/file_safety.py b/agent/file_safety.py
+index 46589df..54916dc 100644
+--- a/agent/file_safety.py
++++ b/agent/file_safety.py
+@@ -362,6 +362,158 @@ _READ_DENIED_DIRS = (
+ )
+ 
+ 
++# --- Conversation stores (Kinerary patch 0005) --------------------------------------------------------
++#
++# What a profile's sessions said is kept in plain files under HERMES_HOME. A companion that serves a
++# room AND private conversations of single members, as sessions of ONE profile, must not let its file
++# tools carry one session's words into another. Two classes, both resolved the way the denylist above
++# resolves (symlinks, "..", cwd-relative), for the active home, the root, and every sibling profile:
++#
++# * HARD stores: neither read, listed nor grepped. The session database and everything beside it
++#   (``state.db`` + -wal/-shm/-journal, its quarantine ``.bak`` copies, ``state-snapshots/``, ``backups/``),
++#   ``sessions/`` (request dumps, the transcript index), ``logs/`` (the first 80 characters of every
++#   inbound message), ``pending/`` (write-approval drafts, written from conversation text) and the media
++#   caches the gateway fills with what people send (new ``cache/<kind>`` and legacy ``<kind>_cache``).
++# * ENUMERATION-ONLY directories: a file in one is read by its exact path (that is how a turn's own
++#   attachment, or an image the companion just generated, reaches the model) but the directory cannot be
++#   listed, grepped, or asked for "similar names". The file names are random, so a name nobody was told
++#   is a name nobody has. ``cache/generated``; ``cache/scratch`` (TMPDIR); and the relay hand-off directory
++#   ``HERMES_RELAY_MEDIA_DIR`` (patch 0002): on the VM it is where every companion's inbound attachment lands,
++#   private ones too.
++#
++# A relay attachment is NOT in ``cache/``: ``RelayMediaClient.download`` saves into the hand-off directory
++# (or the temp dir), so the turn's own image/document is unaffected by the HARD media caches below.
++_CONVERSATION_STORE_PREFIXES = ("state.db",)
++_CONVERSATION_STORE_DIRS = (
++    ("sessions",), ("logs",), ("pending",), ("backups",), ("state-snapshots",),
++    ("cache", "images"), ("cache", "audio"), ("cache", "videos"), ("cache", "documents"),
++    ("cache", "screenshots"),
++    ("image_cache",), ("audio_cache",), ("video_cache",), ("document_cache",), ("browser_screenshots",),
++    ("platforms", "whatsapp_cloud", "media"), ("whatsapp_cloud", "media"),
++    # What a native Telegram/WhatsApp adapter remembers of the messages it sent and received (text, attachment paths).
++    ("state", "rich_sent_index.json"),
++)
++# ``cache/scratch`` is where Hermes points TMPDIR (hermes_bootstrap), so with no HERMES_RELAY_MEDIA_DIR set a relay
++# attachment (``tempfile.mkstemp``, patch 0002) lands there.
++_ENUMERATION_ONLY_DIRS = (("cache", "generated"), ("cache", "scratch"))
++_RELAY_MEDIA_DIR_ENV = "HERMES_RELAY_MEDIA_DIR"
++
++_CONVERSATION_STORE_REASON = (
++    "is part of a Hermes conversation store (session database, transcripts, logs, staged writes or the "
++    "media caches) and cannot be read directly."
++)
++
++
++def _relay_media_dir() -> Optional[Path]:
++    """The resolved relay hand-off directory, or None when none is configured (nothing is guessed)."""
++    raw = (os.environ.get(_RELAY_MEDIA_DIR_ENV) or "").strip()
++    if not raw:
++        return None
++    with suppress(OSError, RuntimeError, ValueError):
++        return Path(os.path.expanduser(raw)).resolve()
++    return None
++
++
++def _store_relative_candidates(resolved: Path) -> list[tuple[str, ...]]:
++    """``resolved`` as a path relative to each Hermes home it could be a store of: the active home, the
++    root, and any sibling profile (``<root>/profiles/<name>/...``, whatever its name)."""
++    out: list[tuple[str, ...]] = []
++    for base in _hermes_dirs():
++        with suppress(ValueError):
++            out.append(resolved.relative_to(base).parts)
++    for root in _resolve_each((_hermes_root_path(),)):
++        with suppress(ValueError):
++            under = resolved.relative_to(root / "profiles").parts
++            if under:
++                out.append(under[1:])
++    return out
++
++
++def _is_conversation_store_rel(rel: tuple[str, ...]) -> bool:
++    if not rel:
++        return False
++    if rel[0].startswith(_CONVERSATION_STORE_PREFIXES):
++        return True
++    return any(rel[: len(d)] == d for d in _CONVERSATION_STORE_DIRS)
++
++
++def _is_enumeration_only_rel(rel: tuple[str, ...]) -> bool:
++    return any(rel[: len(d)] == d for d in _ENUMERATION_ONLY_DIRS)
++
++
++def _is_enumeration_only(resolved: Path) -> bool:
++    relay = _relay_media_dir()
++    if relay is not None and _is_under(resolved, relay):
++        return True
++    return any(_is_enumeration_only_rel(rel) for rel in _store_relative_candidates(resolved))
++
++
++def _is_conversation_store(resolved: Path) -> bool:
++    return any(_is_conversation_store_rel(rel) for rel in _store_relative_candidates(resolved))
++
++
++def _covers_a_store(rel: tuple[str, ...]) -> bool:
++    """True when ``rel`` is the home itself or a directory on the way to (or at) a store, so a recursive
++    search from it would walk into one."""
++    if not rel:
++        return True  # the home: state.db sits directly in it
++    return any(d[: len(rel)] == rel for d in (*_CONVERSATION_STORE_DIRS, *_ENUMERATION_ONLY_DIRS))
++
++
++def get_search_root_block_error(path: str) -> Optional[str]:
++    """Error message when a search rooted at ``path`` would list or grep a conversation store, else None.
++
++    ``get_read_block_error`` filters a search's RESULTS, which leaves the counts, the truncation and the "N
++    omitted" line as an oracle on what the hidden files say, and still spends the walk. A search whose root
++    is a store, lies inside one, or is a parent of one (the profile, the Hermes root, ``/``) is therefore
++    refused up front. ``path`` must already be resolved against the task's working directory."""
++    resolved = Path(path).expanduser().resolve()
++    verdict = None
++    if _is_conversation_store(resolved):
++        verdict = "is inside a Hermes conversation store"
++    elif resolved.is_dir() and _is_enumeration_only(resolved):
++        verdict = "is a directory whose files are only readable by their exact path"
++    else:
++        relay = _relay_media_dir()
++        if relay is not None and _is_under(relay, resolved):
++            verdict = "contains the directory of files people sent"
++        for base in _hermes_dirs():
++            if _is_under(base, resolved):
++                verdict = "contains a Hermes home (its session database, transcripts, logs and media caches)"
++        if verdict is None:
++            if any(_covers_a_store(rel) for rel in _store_relative_candidates(resolved)):
++                verdict = "contains a Hermes conversation store"
++            else:
++                for root in _resolve_each((_hermes_root_path(),)):
++                    if resolved == root / "profiles":
++                        verdict = "contains every profile's conversation stores"
++    if verdict is None:
++        return None
++    home = _hermes_home_path()
++    return (
++        f"Search denied: '{path}' {verdict}, which the file tools do not read or list. "
++        f"Search a narrower directory, for example '{home / 'skills'}' or '{home / 'memories'}', "
++        "or a folder you were told about."
++    )
++
++
++def get_conversation_store_error(path: str) -> Optional[str]:
++    """Error message when ``path`` is inside a conversation store (read-denied by ``get_read_block_error``),
++    else None. For the tools that return a file's text without being a read (``patch`` shows a diff)."""
++    with suppress(OSError, RuntimeError, ValueError):
++        if _is_conversation_store(Path(path).expanduser().resolve()):
++            return f"Access denied: {path} {_CONVERSATION_STORE_REASON}"
++    return None
++
++
++def is_listing_denied(path: str) -> bool:
++    """True when the directory ``path`` must not be listed (not even for "similar names")."""
++    with suppress(OSError, RuntimeError, ValueError):
++        resolved = Path(path).expanduser().resolve()
++        return _is_conversation_store(resolved) or _is_enumeration_only(resolved)
++    return False
++
++
+ def get_read_block_error(path: str) -> Optional[str]:
+     """Return an error message when a read targets a denied Hermes path.
+ 
+@@ -403,6 +555,8 @@ def get_read_block_error(path: str) -> Optional[str]:
+                     break
+             if reason:
+                 break
++        if reason is None and _is_conversation_store(resolved):
++            reason = _CONVERSATION_STORE_REASON
+         if reason is None and resolved.name.lower() in _BLOCKED_PROJECT_ENV_BASENAMES:
+             reason = (
+                 "is a secret-bearing environment file and cannot be read to prevent credential "
+diff --git a/gateway/platforms/base.py b/gateway/platforms/base.py
+index edc82e9..cbaf9ce 100644
+--- a/gateway/platforms/base.py
++++ b/gateway/platforms/base.py
+@@ -848,6 +848,10 @@ _ROOT_CREDENTIAL_PATHS = (
+     "google_token.json", "google_oauth_pending.json", os.path.join("auth", "google_oauth.json"),
+     "webhook_subscriptions.json", os.path.join("cache", "bws_cache.json"),
+     os.path.join("cache", "bws_cache.enc.json"), "pairing", "mcp-tokens",
++    # Conversation stores with FIXED names (patch 0005): a model-emitted ``MEDIA:<home>/logs/agent.log`` would
++    # post the first 80 characters of every inbound message to the chat. The media caches are not here: their
++    # file names are random, and ``cache/images`` and friends are allowlisted ahead of this list on purpose.
++    "logs", "pending", "backups", "state-snapshots", os.path.join("state", "rich_sent_index.json"),
+     # Whole conversation history (every secret ever pasted into a chat) and the copied browser
+     # cookie/login store; sessions/ is the legacy transcript dir. SQLite sidecars are listed
+     # too: WAL mode touches state.db-wal on every write, so recency trust alone would leak them.
+diff --git a/tests/agent/test_file_safety_conversation_stores.py b/tests/agent/test_file_safety_conversation_stores.py
+new file mode 100644
+index 0000000..a134337
+--- /dev/null
++++ b/tests/agent/test_file_safety_conversation_stores.py
+@@ -0,0 +1,416 @@
++"""The file tools cannot read, list or grep a profile's conversation stores.
++
++Kinerary (control-plane/deployment/hermes-patches/0005): a companion serves a trip's room AND private
++conversations of single members, as sessions of one profile. Its ``file`` toolset (read_file,
++search_files) was never meant to see the words of those sessions, yet Hermes keeps them in plain files under
++HERMES_HOME: the session database (``state.db`` and its WAL/SHM/journal/backup siblings), ``sessions/`` (request
++dumps and the transcript index), ``logs/`` (the first 80 characters of every inbound message), the media caches
++the gateway fills with what people send, and the write-approval staging directory (``pending/``), whose drafts
++are written from conversation text. ``read_file`` read a row out of ``state.db`` through its SQLite extractor,
++and ``search_files`` rooted at the profile directory grepped inside all of it.
++
++These tests drive the real tools against a real directory tree. Nothing here is a mock of the rule.
++"""
++from __future__ import annotations
++
++import json
++import os
++import sqlite3
++from pathlib import Path
++
++import pytest
++
++from agent import file_safety
++from agent.file_safety import get_read_block_error
++
++
++
++def get_search_root_block_error(path):
++    """The search-root rule is new in 0005; on stock Hermes each test that needs it fails, not the whole file."""
++    fn = getattr(file_safety, "get_search_root_block_error", None)
++    if fn is None:
++        pytest.fail("agent.file_safety.get_search_root_block_error is absent: no search-root rule on this tree")
++    return fn(path)
++
++
++def _png(note: str = "") -> bytes:
++    """A real 1x1 PNG, optionally carrying text in a tEXt chunk (so a canary can sit inside an image)."""
++    import struct
++    import zlib
++
++    def chunk(kind: bytes, body: bytes) -> bytes:
++        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
++
++    out = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
++    if note:
++        out += chunk(b"tEXt", b"Comment\x00" + note.encode())
++    return out + chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00")) + chunk(b"IEND", b"")
++
++
++CANARY = "CANARY-the-surprise-party-is-on-friday"
++PUBLIC = "PUBLIC-skill-text-about-hotels"
++
++# Everything below is relative to a Hermes home (the active profile, the root, a sibling profile).
++HARD_STORES = [
++    "state.db", "state.db-wal", "state.db-shm", "state.db-journal",
++    "state.db.zeroed-20261225-101010-42.bak", "state.db.pre-update-emergency-20261225.bak",
++    "state.db.quarantine.lock",
++    "sessions/sessions.json", "sessions/request_dump_x.json", "sessions/deep/er/x.json",
++    "logs/agent.log", "logs/gateway.log", "logs/errors.log.1",
++    "pending/skills/ab12cd34.json", "pending/memory/ab12cd34.json",
++    "backups/state-2026.db", "state-snapshots/s1/state.db",
++    "cache/images/img_0123456789ab.jpg", "cache/documents/doc_0123456789ab_booking.pdf",
++    "cache/audio/audio_0123456789ab.ogg", "cache/videos/vid_0123456789ab.mp4",
++    "cache/screenshots/shot.png",
++    "image_cache/img_x.jpg", "document_cache/doc_x.pdf", "audio_cache/a.ogg", "video_cache/v.mp4",
++    "browser_screenshots/s.png",
++    "platforms/whatsapp_cloud/media/m.jpg", "whatsapp_cloud/media/m.jpg",
++    "state/rich_sent_index.json",
++]
++# Readable on purpose: the companion reads its own references, skills and notes.
++OPEN_PATHS = [
++    "SOUL.md", "config.yaml.example", "skills/hotels/SKILL.md", "memories/MEMORY.md", "cache/web/page.txt",
++    "cache/tool_discovery_cache.json", "state_notes.md", "sessions_overview.md", "logs.md", "pending.md",
++    "notes/cache/images/readme.md",
++]
++
++
++@pytest.fixture
++def world(tmp_path, monkeypatch):
++    """root/ (the default profile) + root/profiles/companion (active) + root/profiles/other, with files in each."""
++    root = tmp_path / "root"
++    home = root / "profiles" / "companion"
++    other = root / "profiles" / "other"
++    inbound = tmp_path / "inbound"
++    for d in (home, other, inbound):
++        d.mkdir(parents=True)
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.setenv("HERMES_RELAY_MEDIA_DIR", str(inbound))
++    monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: home)
++    monkeypatch.setattr(file_safety, "_hermes_root_path", lambda: root)
++    for base in (home, root, other):
++        for rel in HARD_STORES + OPEN_PATHS:
++            p = base / rel
++            p.parent.mkdir(parents=True, exist_ok=True)
++            p.write_text((PUBLIC if rel in OPEN_PATHS else CANARY) + f" {base.name}/{rel}\n")
++    (inbound / "relay_media_abc12345.txt").write_text("a booking the traveller sent in the CURRENT turn")
++    (inbound / "relay_media_zzz99999.txt").write_text(CANARY + " (an earlier private conversation's file)")
++    cache = home / "cache" / "generated"
++    cache.mkdir(parents=True, exist_ok=True)
++    (cache / "gen_123456.png").write_text("generated")
++    return type("World", (), {"root": root, "home": home, "other": other, "inbound": inbound,
++                              "tmp": tmp_path})
++
++
++# --------------------------------------------------------------------------------------- the denylist
++
++@pytest.mark.parametrize("rel", HARD_STORES)
++@pytest.mark.parametrize("which", ["home", "root", "other"])
++def test_a_conversation_store_is_read_blocked_in_every_profile(world, which, rel):
++    path = getattr(world, which) / rel
++    assert get_read_block_error(str(path)), f"{path} must not be readable by the file tools"
++
++
++@pytest.mark.parametrize("rel", OPEN_PATHS)
++def test_what_the_companion_legitimately_reads_stays_readable(world, rel):
++    assert get_read_block_error(str(world.home / rel)) is None
++
++
++def test_the_directories_themselves_are_blocked(world):
++    for rel in ("sessions", "logs", "pending", "cache/images", "cache/documents", "image_cache", "state.db"):
++        assert get_read_block_error(str(world.home / rel)), rel
++
++
++def test_dotdot_symlink_and_relative_spellings_resolve_to_the_same_answer(world, monkeypatch):
++    target = world.home / "sessions" / "sessions.json"
++    assert get_read_block_error(str(world.home / "skills" / ".." / "sessions" / "sessions.json"))
++    link = world.home / "skills" / "innocent.md"
++    link.symlink_to(target)
++    assert get_read_block_error(str(link)), "a symlink out of an allowed directory must not open the door"
++    dirlink = world.home / "memories" / "photos"
++    dirlink.symlink_to(world.home / "cache" / "images")
++    assert get_read_block_error(str(dirlink / "img_0123456789ab.jpg"))
++    monkeypatch.chdir(world.home / "cache")
++    assert get_read_block_error("images/img_0123456789ab.jpg"), "a relative path resolves against the process cwd"
++    assert get_read_block_error("../state.db")
++
++
++def test_a_path_that_merely_looks_like_a_store_elsewhere_is_not_blocked(world):
++    assert get_read_block_error(str(world.tmp / "elsewhere" / "state.db")) is None
++    assert get_read_block_error(str(world.tmp / "elsewhere" / "sessions" / "x.json")) is None
++
++
++# ------------------------------------------------------------------------------- the search root rule
++
++def test_a_search_rooted_at_or_above_a_store_is_refused(world):
++    for root in (world.home, world.root, world.root / "profiles", world.other, world.tmp, Path("/"),
++                 world.home / "cache", world.home / "sessions", world.home / "cache" / "images"):
++        err = get_search_root_block_error(str(root))
++        assert err, f"{root}: a recursive search from here walks into a conversation store"
++        assert CANARY not in err
++
++
++def test_a_search_rooted_below_the_stores_is_allowed(world):
++    for root in (world.home / "skills", world.home / "memories", world.home / "cache" / "web",
++                 world.home / "skills" / "hotels", world.tmp / "elsewhere"):
++        assert get_search_root_block_error(str(root)) is None, root
++
++
++def test_the_relay_hand_off_directory_cannot_be_listed_but_a_named_file_can_be_read(world):
++    assert get_search_root_block_error(str(world.inbound)), "listing the hand-off directory shows every private file"
++    assert get_search_root_block_error(str(world.inbound.parent)), "so does searching a parent of it"
++    named = world.inbound / "relay_media_abc12345.txt"
++    assert get_read_block_error(str(named)) is None, "the turn's own attachment is read by its exact path"
++    assert get_search_root_block_error(str(named)) is None
++    for sub in ("generated", "scratch"):
++        d = world.home / "cache" / sub
++        d.mkdir(parents=True, exist_ok=True)
++        (d / "x_123456.png").write_text("tmp")
++        assert get_search_root_block_error(str(d)), f"cache/{sub} is a hand-off directory (TMPDIR) too"
++        assert get_read_block_error(str(d / "x_123456.png")) is None
++
++
++def test_with_no_hand_off_directory_configured_nothing_is_guessed(world, monkeypatch):
++    monkeypatch.delenv("HERMES_RELAY_MEDIA_DIR")
++    assert get_search_root_block_error(str(world.inbound)) is None
++
++
++# ------------------------------------------------------------------------------ the real tools, e2e
++
++@pytest.fixture
++def tools(world, monkeypatch):
++    from tools import file_tools
++    from tools.environments.local import LocalEnvironment
++    from tools.file_operations import ShellFileOperations
++
++    ops = ShellFileOperations(LocalEnvironment(cwd=str(world.home), timeout=30), cwd=str(world.home))
++    monkeypatch.setattr(file_tools, "_get_file_ops", lambda task_id="default": ops)
++    return file_tools
++
++
++def _search(tools, **kw):
++    return tools.search_tool(task_id=kw.pop("task_id", "t-conv-stores"), **kw)
++
++
++@pytest.mark.parametrize("where", ["home", "root", "tmp", "inbound", "images", "sessions", "cache"])
++def test_search_files_never_returns_a_word_of_a_store_whatever_the_mode(world, tools, where):
++    root = {"home": world.home, "root": world.root, "tmp": world.tmp, "inbound": world.inbound,
++            "images": world.home / "cache" / "images", "sessions": world.home / "sessions",
++            "cache": world.home / "cache"}[where]
++    seen = []
++    for kwargs in (
++        dict(pattern="CANARY", target="content", output_mode="content"),
++        dict(pattern="CANARY", target="content", output_mode="files_only"),
++        dict(pattern="CANARY", target="content", output_mode="count"),
++        dict(pattern="CANARY", target="content", output_mode="content", context=2),
++        dict(pattern="surprise", target="content", file_glob="*.json"),
++        dict(pattern="*", target="files"),
++        dict(pattern="*.db", target="files"),
++        dict(pattern="*.jpg", target="files"),
++        dict(pattern="state", target="files", order="modified"),
++    ):
++        raw = _search(tools, path=str(root), **kwargs)
++        seen.append(raw)
++        for needle in (CANARY, "surprise", "state.db", "request_dump", "img_0123456789ab", "agent.log",
++                       "ab12cd34", "relay_media_zzz99999", "relay_media_abc12345"):
++            assert needle not in raw, f"{kwargs} from {where} leaked {needle!r}: {raw[:400]}"
++        out = json.loads(raw)
++        assert out.get("error"), f"a search that cannot be answered says so: {raw[:300]}"
++        assert not out.get("matches") and not out.get("files") and not out.get("counts")
++        assert not out.get("total_count"), "an oracle: a count of what was hidden"
++
++
++def test_search_files_still_works_in_what_the_companion_may_search(world, tools):
++    out = json.loads(_search(tools, pattern="PUBLIC", path=str(world.home / "skills")))
++    assert out["total_count"] >= 1 and "hotels" in json.dumps(out)
++    out = json.loads(_search(tools, pattern="*.md", target="files", path=str(world.home / "memories")))
++    assert any(f.endswith("MEMORY.md") for f in out["files"])
++
++
++def test_read_file_refuses_a_store_and_the_error_carries_none_of_it(world, tools):
++    for rel in ("state.db", "sessions/sessions.json", "logs/agent.log", "pending/skills/ab12cd34.json",
++                "cache/images/img_0123456789ab.jpg", "cache/documents/doc_0123456789ab_booking.pdf"):
++        raw = tools.read_file_tool(str(world.home / rel), task_id="t-conv-stores")
++        out = json.loads(raw)
++        assert out.get("error") and CANARY not in raw, rel
++        assert "similar" not in raw.lower()
++
++
++def test_read_file_reads_a_real_state_db_through_nothing(world, tools):
++    db = world.home / "state.db"
++    db.unlink()
++    con = sqlite3.connect(db)
++    con.execute("create table messages(content text)")
++    con.execute("insert into messages values (?)", (CANARY,))
++    con.commit()
++    con.close()
++    raw = tools.read_file_tool(str(db), task_id="t-conv-stores")
++    assert CANARY not in raw and json.loads(raw).get("error")
++
++
++def test_the_turns_own_attachment_is_still_read_by_its_exact_path(world, tools):
++    raw = tools.read_file_tool(str(world.inbound / "relay_media_abc12345.txt"), task_id="t-conv-stores")
++    assert "CURRENT turn" in raw
++
++
++def test_a_search_for_a_missing_name_in_the_hand_off_directory_suggests_no_neighbours(world, tools):
++    raw = _search(tools, pattern="x", path=str(world.inbound / "relay_media_abc1"))
++    assert "relay_media_zzz99999" not in raw and "relay_media_abc12345" not in raw
++    assert json.loads(raw).get("error")
++
++
++def test_a_guess_in_the_hand_off_directory_gets_no_list_of_neighbours(world, tools):
++    raw = tools.read_file_tool(str(world.inbound / "relay_media_abc1234.txt"), task_id="t-conv-stores")
++    assert "relay_media_zzz99999" not in raw and "relay_media_abc12345" not in raw
++    assert json.loads(raw).get("error")
++    raw = tools.read_file_tool(str(world.inbound), task_id="t-conv-stores")
++    assert "relay_media_zzz99999" not in raw
++
++
++def test_the_refusal_names_where_to_search_instead(world):
++    err = get_search_root_block_error(str(world.home))
++    assert str(world.home / "skills") in err and str(world.home / "memories") in err
++
++
++@pytest.mark.parametrize("target,pattern", [("content", "CANARY|PUBLIC"), ("files", "*")])
++@pytest.mark.parametrize("join", [" ", ","])
++@pytest.mark.parametrize("hidden", ["inbound", "sessions", "home"])
++def test_several_roots_in_one_path_string_are_each_checked(world, tools, hidden, join, target, pattern):
++    """`_try_multi_path_search` splits a not-found path on spaces or commas; the rule must run on each part."""
++    second = {"inbound": world.inbound, "sessions": world.home / "sessions", "home": world.home}[hidden]
++    raw = _search(tools, pattern=pattern, target=target, path=join.join([str(world.home / "skills"), str(second)]))
++    for needle in (CANARY, "relay_media_zzz99999", "relay_media_abc12345", "request_dump", "sessions.json"):
++        assert needle not in raw, f"{hidden}: {raw[:300]}"
++    assert json.loads(raw).get("error")
++
++
++@pytest.mark.parametrize("safe_root", [False, True], ids=["no-write-safe-root", "write-safe-root-set"])
++def test_patch_cannot_be_used_to_read_a_store(world, tools, monkeypatch, safe_root):
++    """`patch` reads its target and returns a diff of it; it must not be a way into a conversation store.
++    With HERMES_WRITE_SAFE_ROOT set (the installer sets it on a companion) the write guard stops it first; without
++    it only this patch does."""
++    if safe_root:
++        sandbox = world.tmp / "write-sandbox"
++        sandbox.mkdir()
++        monkeypatch.setenv("HERMES_WRITE_SAFE_ROOT", str(sandbox))
++    else:
++        monkeypatch.delenv("HERMES_WRITE_SAFE_ROOT", raising=False)
++    for rel in ("logs/agent.log", "pending/skills/ab12cd34.json", "cache/documents/doc_0123456789ab_booking.pdf",
++                "state.db-wal", "state/rich_sent_index.json"):
++        raw = tools.patch_tool(mode="replace", path=str(world.home / rel), old_string=CANARY[:12],
++                               new_string="X", task_id="t-conv-stores")
++        assert CANARY not in raw and json.loads(raw).get("error"), (rel, raw[:300])
++        assert (world.home / rel).read_text(errors="ignore").count("X") == 0, "and nothing was written either"
++    v4a = (f"*** Begin Patch\n*** Update File: {world.home / 'logs' / 'agent.log'}\n@@\n-{CANARY}\n+X\n*** End Patch")
++    raw = tools.patch_tool(mode="patch", patch=v4a, task_id="t-conv-stores")
++    assert CANARY not in raw and json.loads(raw).get("error")
++
++
++def test_a_patch_to_a_missing_name_in_the_hand_off_directory_suggests_no_neighbours(world, tools):
++    raw = tools.patch_tool(mode="replace", path=str(world.inbound / "relay_media_abc1.txt"), old_string="a",
++                           new_string="b", task_id="t-conv-stores")
++    assert "relay_media_zzz99999" not in raw and "relay_media_abc12345" not in raw
++
++
++def test_a_media_tag_cannot_post_a_store_with_a_fixed_name_to_the_chat(world, monkeypatch):
++    """Delivery of ``MEDIA:<path>`` allows any existing file outside a denylist by default."""
++    from gateway.platforms import base as platform_base
++
++    monkeypatch.setattr(platform_base, "_HERMES_ROOT", world.root)
++    # The allowlist roots are import-time paths under the process's own HERMES_HOME; the denylist, which is what
++    # is under test, is computed from the patched home and root above.
++    monkeypatch.setattr(platform_base, "_media_delivery_allowed_roots", lambda: [])
++    for rel in ("logs/agent.log", "logs/gateway.log", "pending/skills/ab12cd34.json", "backups/state-2026.db",
++                "state/rich_sent_index.json", "sessions/sessions.json", "state.db"):
++        for base in (world.home, world.other):
++            assert platform_base.validate_media_delivery_path(str(base / rel)) is None, f"{base.name}/{rel}"
++    # the turn's own attachment is still deliverable by its exact path
++    mine = world.inbound / "relay_media_abc12345.txt"
++    assert platform_base.validate_media_delivery_path(str(mine)) == str(mine.resolve())
++
++
++# -------------------------------------------------------------------------------- vision and own media
++
++def test_the_media_guards_the_vision_and_gateway_paths_use_agree(world):
++    """vision_analyze, the gateway's own pre-analysis and native pixel attachment all end in
++    ``raise_if_read_blocked``. A relay attachment lives in HERMES_RELAY_MEDIA_DIR (or the temp dir), not in
++    ``cache/``, so the turn's own image is unaffected; an image in a media cache is not openable by path."""
++    from agent.file_safety import raise_if_read_blocked
++
++    png = _png()
++    mine = world.inbound / "relay_media_abc12345.png"
++    mine.write_bytes(png)
++    raise_if_read_blocked(str(mine))
++    cached = world.home / "cache" / "images" / "img_new.png"
++    cached.write_bytes(png)
++    with pytest.raises(ValueError):
++        raise_if_read_blocked(str(cached))
++
++    from agent.image_routing import _file_to_data_url
++
++    assert _file_to_data_url(mine)
++    assert not _file_to_data_url(cached)
++
++
++def test_image_source_resolves_the_turns_image_and_refuses_a_cached_one(world):
++    import asyncio
++
++    from tools.image_source import ResolveContext, SourceUnsafe, resolve_image_source
++
++    png = _png()
++    mine = world.inbound / "relay_media_abc12345.png"
++    mine.write_bytes(png)
++    cached = world.home / "cache" / "images" / "img_new.png"
++    cached.write_bytes(png)
++    ok = asyncio.run(resolve_image_source(str(mine), ResolveContext(task_id="t")))
++    assert ok.data == png
++    with pytest.raises(SourceUnsafe):
++        asyncio.run(resolve_image_source(str(cached), ResolveContext(task_id="t")))
++
++
++# ------------------------------------------------------------- nothing Hermes writes is left unlisted
++
++def test_every_file_the_real_writers_leave_holding_a_message_is_read_blocked(world, monkeypatch):
++    """Drive Hermes' own writers with a canary and read the tree back. The list above is a claim; this is
++    the check that it covers what Hermes actually does with a message."""
++    import logging
++
++    from gateway.platforms import base as platform_base
++    from hermes_logging import setup_logging
++    from hermes_state import SessionDB
++    from tools import write_approval
++
++    home = world.tmp / "fresh" / "profiles" / "writer"
++    home.mkdir(parents=True)
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: home)
++    monkeypatch.setattr(file_safety, "_hermes_root_path", lambda: home.parent.parent)
++    db = SessionDB(db_path=home / "state.db")
++    db.create_session("s1", "relay")
++    db.append_message("s1", "user", CANARY)
++    setup_logging(hermes_home=home, mode="gateway", force=True)
++    logging.getLogger("gateway.run_turn").info("inbound message: msg=%r", CANARY)
++    for h in logging.getLogger().handlers:
++        h.flush()
++    platform_base.cache_image_from_bytes(_png(CANARY), ".png")
++    platform_base.cache_document_from_bytes(CANARY.encode(), "booking.txt")
++    for cache in (platform_base.cache_audio_from_bytes, platform_base.cache_video_from_bytes):
++        try:
++            cache(b"OggS\x00\x02" + CANARY.encode() if cache is platform_base.cache_audio_from_bytes
++                  else b"\x00\x00\x00\x18ftypmp42" + CANARY.encode())
++        except ValueError:
++            pass  # a cache that refuses bytes it cannot place; the directory name is in the list either way
++    write_approval.stage_write("skills", {"action": "create", "content": CANARY}, summary=CANARY, origin="background_review")
++    write_approval.stage_write("memory", {"action": "add", "content": CANARY}, summary=CANARY, origin="background_review")
++    try:
++        db.close()
++    except Exception:
++        pass
++
++    made = [p for p in home.rglob("*") if p.is_file() and CANARY.encode() in p.read_bytes()]
++    assert made, "the writers produced nothing: this test would prove nothing"
++    unblocked = [str(p.relative_to(home)) for p in made if not get_read_block_error(str(p))]
++    assert not unblocked, f"Hermes wrote a message here and the file tools can read it: {unblocked}"
++    top = {p.relative_to(home).parts[0] for p in made}
++    assert {"logs", "pending", "cache"} <= top and any(t.startswith("state.db") for t in top), top
++    logging.shutdown()
+diff --git a/tests/agent/test_file_safety_credentials.py b/tests/agent/test_file_safety_credentials.py
+index f9ab795..0ae8b21 100644
+--- a/tests/agent/test_file_safety_credentials.py
++++ b/tests/agent/test_file_safety_credentials.py
+@@ -145,9 +145,12 @@ def test_search_tool_filters_credential_results(fake_home, tmp_path, monkeypatch
+         terminal_tool, "_session_cwd", {}
+     )
+ 
++    # Rooted below the home, not at it: a search AT the home is refused outright (patch 0005,
++    # agent.file_safety.get_search_root_block_error). The fake ops answer the same from any root, so
++    # the filter on the RESULTS, which is what this test is about, is exercised unchanged.
+     search_response = ft.search_tool(
+         pattern="SEARCH",
+-        path=str(fake_home),
++        path=str(fake_home / "notes"),
+         task_id="search-filter-credentials",
+     )
+     out = json.loads(search_response)
+diff --git a/tests/tools/test_file_tools.py b/tests/tools/test_file_tools.py
+index 9988a64..39c4b3e 100644
+--- a/tests/tools/test_file_tools.py
++++ b/tests/tools/test_file_tools.py
+@@ -994,7 +994,8 @@ class TestSecretFileReadRedaction:
+         mock_get.return_value = ops
+ 
+         from tools.file_tools import search_tool
+-        raw = search_tool(pattern="ADS_API_TOKEN", path=str(hermes_home),
++        # Below the home: a search rooted AT it is refused (patch 0005); the result filter is under test.
++        raw = search_tool(pattern="ADS_API_TOKEN", path=str(hermes_home / "skills"),
+                           task_id="secret-search")
+ 
+         assert self.SYNTH not in raw
+diff --git a/tests/tools/test_image_source.py b/tests/tools/test_image_source.py
+index 3fc904b..fd85d60 100644
+--- a/tests/tools/test_image_source.py
++++ b/tests/tools/test_image_source.py
+@@ -109,7 +109,9 @@ class TestNonLocalBackendConfinement:
+         home = tmp_path / "hermes"
+         isrc = _reload(monkeypatch, home)
+         monkeypatch.setenv("TERMINAL_ENV", "docker")
+-        cached = home / "cache" / "images" / "inbound.png"
++        # ``cache/vision`` (a tool's own download dir), not ``cache/images``: the inbound-image cache is a
++        # conversation store the file tools and vision do not read by path (patch 0005).
++        cached = home / "cache" / "vision" / "inbound.png"
+         cached.parent.mkdir(parents=True)
+         cached.write_bytes(PNG)
+         # No sandbox env needed — a cache path is host-read directly.
+diff --git a/tools/file_operations.py b/tools/file_operations.py
+index de21a87..a8e0477 100644
+--- a/tools/file_operations.py
++++ b/tools/file_operations.py
+@@ -1201,9 +1201,26 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
+             return os.path.join(dir_path, candidates[0]) if dir_path != "." or "/" in path else candidates[0]
+         return None
+ 
++    def _listing_denied(self, dir_path: str) -> bool:
++        """True for a directory that must not be listed even to suggest names (a conversation store, or a
++        directory whose files are only readable by exact path: agent.file_safety)."""
++        from agent.file_safety import is_listing_denied
++        if not os.path.isabs(dir_path) and not dir_path.startswith("~"):
++            dir_path = os.path.join(getattr(self.env, "cwd", None) or self.cwd, dir_path)
++        return is_listing_denied(dir_path)
++
++    def _search_root_error(self, root: str) -> Optional[str]:
++        """The conversation-store refusal for one search root (agent.file_safety), else None."""
++        from agent.file_safety import get_search_root_block_error
++        if not os.path.isabs(root) and not root.startswith("~"):
++            root = os.path.join(getattr(self.env, "cwd", None) or self.cwd, root)
++        return get_search_root_block_error(root)
++
+     def _suggest_similar_files(self, path: str) -> ReadResult:
+         """"File not found" result listing up to 5 similar names from the same directory."""
+         dir_path = os.path.dirname(path) or "."
++        if self._listing_denied(dir_path):
++            return ReadResult(error=f"File not found: {path}", not_found=True)
+         filename = os.path.basename(path)
+         basename_no_ext = os.path.splitext(filename)[0].lower()
+         ext = os.path.splitext(filename)[1].lower()
+diff --git a/tools/file_operations_search.py b/tools/file_operations_search.py
+index fa57bfa..7c07eda 100644
+--- a/tools/file_operations_search.py
++++ b/tools/file_operations_search.py
+@@ -503,6 +503,8 @@ class SearchMixin:
+         parent = os.path.dirname(path) or "."
+         basename_query = os.path.basename(path)
+         hint_parts = [f"Path not found: {path}"]
++        if self._listing_denied(parent):
++            return SearchResult(error=". ".join(hint_parts), total_count=0)
+         parent_check = self._exec(f"test -d {self._escape_shell_arg(parent)} && echo yes || echo no")
+         if "yes" in parent_check.stdout and basename_query:
+             ls_result = self._exec(f"ls -1 {self._escape_shell_arg(parent)} 2>/dev/null | head -20")
+@@ -535,6 +537,11 @@ class SearchMixin:
+             (existing if "exists" in self._path_exists_probe(expanded).stdout else missing).append(expanded)
+         if not existing:
+             return None
++        # The root rule ran on the string as a whole, which is not a path; it runs on each part.
++        for part in existing:
++            denied = self._search_root_error(part)
++            if denied:
++                return SearchResult(error=denied, total_count=0)
+         if target == "files":
+             # One global traversal across roots so modified ordering and pagination
+             # are exact; root admission wraps the actual rg/find invocation.
+diff --git a/tools/file_tools.py b/tools/file_tools.py
+index 56dca8c..ed95309 100644
+--- a/tools/file_tools.py
++++ b/tools/file_tools.py
+@@ -18,7 +18,8 @@ import time
+ from contextlib import ExitStack
+ from pathlib import Path
+ 
+-from agent.file_safety import get_nt_namespace_error, get_read_block_error
++from agent.file_safety import (
++    get_conversation_store_error, get_nt_namespace_error, get_read_block_error, get_search_root_block_error)
+ from agent.tool_result_classification import GUARDRAIL_REFUSAL_KEY
+ from tools.binary_extensions import has_binary_extension
+ from tools.skill_provenance import is_background_review
+@@ -976,6 +977,11 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
+     precheck_err = _write_precheck_error(_paths_to_check, _content_write_paths, task_id, cross_profile)
+     if precheck_err:
+         return tool_error(precheck_err)
++    # A patch reads its target and returns a diff of it: not a way into a conversation store.
++    for _p in _paths_to_check:
++        _store_err = get_conversation_store_error(_resolve_or_none(_p, task_id) or _p)
++        if _store_err:
++            return tool_error(_store_err)
+     try:
+         # Lock paths in sorted, deduplicated order so concurrent callers with
+         # overlapping multi-file patches can't deadlock (every caller locks in
+@@ -1086,6 +1092,11 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
+         block_error = get_read_block_error(resolved_search_path)
+         if block_error:
+             return tool_error(block_error)
++        # A search that would walk into a conversation store is refused, not filtered afterwards:
++        # the counts and the "omitted" line of a filtered one are an oracle on what the store says.
++        root_error = get_search_root_block_error(resolved_search_path)
++        if root_error:
++            return tool_error(root_error)
+ 
+         # A missing search root costs two shells (search + parent listing for
+         # "Similar paths"); cache the miss so a retry skips both.
