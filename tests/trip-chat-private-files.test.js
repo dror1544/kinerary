@@ -466,17 +466,22 @@ describe('S4a: when the album does not take the photo, the sender is told and no
   });
   after(() => stopTestServer());
 
-  test('automatic saving off (the organizer\'s setting) refuses with its own word; switched on again, the same share works', async (t) => {
-    const mine = await photoOf(bob, 'PRIVATE-AUTOSAVE', c2.id);
+  // Owner, 2026-12-25: a sender's deliberate share goes through even when the organizer turned automatic saving off. That setting is about
+  // photos reaching the album on their own; a share is the sender's own act. A room photo sent while it is off still does not reach the album.
+  test('automatic saving off (the organizer\'s setting): a room photo stays out, the sender\'s deliberate share still goes in', async (t) => {
     assert.equal((await call('PATCH', '/api/settings', { token: alice, body: { group_photo_autosave: false } })).status, 200);
-    const refused = await share(bob, mine.id);
-    assert.deepEqual({ status: refused.status, body: refused.body }, { status: 409, body: { error: 'not_added_to_album' } });
-    show(t, 'the album will not take it', `POST /api/chat/attachments/${mine.id}/share-to-album as bob with automatic photo saving off`, refused.body);
-    assert.equal(albumRows().length, 0);
-    assert.equal(descriptor(await get(bob, '/api/chat/messages?limit=100'), mine.seq, mine.id).in_album, undefined, 'not marked');
-    assert.equal((await call('PATCH', '/api/settings', { token: alice, body: { group_photo_autosave: true } })).status, 200);
-    assert.equal((await share(bob, mine.id)).status, 200);
-    assert.equal(albumRows().length, 1);
+    try {
+      await photoOf(bob, 'ROOM-WHILE-AUTOSAVE-OFF', null);
+      assert.equal(albumRows().length, 0, 'automatic saving off: the room photo did not go to the album');
+      const mine = await photoOf(bob, 'PRIVATE-AUTOSAVE', c2.id);
+      const shared = await share(bob, mine.id);
+      assert.deepEqual({ status: shared.status, body: shared.body }, { status: 200, body: { id: mine.id, in_album: true } });
+      show(t, 'the share is the sender\'s choice', `POST /api/chat/attachments/${mine.id}/share-to-album as bob with automatic photo saving off`, shared.body);
+      assert.equal(albumRows().length, 1);
+      assert.equal(descriptor(await get(bob, '/api/chat/messages?limit=100'), mine.seq, mine.id).in_album, true, 'marked');
+    } finally {
+      assert.equal((await call('PATCH', '/api/settings', { token: alice, body: { group_photo_autosave: true } })).status, 200);
+    }
   });
 
   test('the same image is already in the album (uploaded there directly): refused, not marked, nothing twice', async () => {
