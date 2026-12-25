@@ -24,6 +24,7 @@ const ADD_SENTENCES: Record<string, string> = {
 const REMOVE_SENTENCES: Record<string, string> = {
   SITE_UNAVAILABLE: "Their access here has ended, but the trip site could not be reached to take them off its list. Please try again.",
   SITE_NEEDS_RELEASE: "Their access here has ended, but this trip's site is on an older version and still lists them. It needs its next update before they can be taken off the list.",
+  SITE_ROSTER_UNAVAILABLE: "The trip site could not be reached, so nothing was changed. Please try again in a minute.",
   CANNOT_REMOVE_ORGANIZER: "The trip's organizer can't be removed here.",
   OWNER_NOT_REMOVABLE: "The owner of the trip can't be removed.",
   CANNOT_REMOVE_SELF: "You can't remove yourself.",

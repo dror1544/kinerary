@@ -239,6 +239,23 @@ async function accountOf(db: pg.Pool, tripId: string, username: string): Promise
   return result.rows[0]?.user_id ?? null;
 }
 
+/**
+ * The trip-site username this account is on the trip, if it is one: the member invitation it redeemed, else its trip password's. Read BEFORE a
+ * removal, which revokes both. Null means no traveller on the site is tied to this account, so nothing there outlives its removal.
+ */
+export async function travellerOfAccount(db: pg.Pool, tripId: string, userId: string): Promise<string | null> {
+  const result = await db.query<{ runtime_username: string }>(
+    `SELECT runtime_username FROM (
+       SELECT i.runtime_username, i.redeemed_at AS at FROM control_plane.site_invites i
+        WHERE i.trip_id = $1 AND i.redeemed_by = $2 AND i.role = 'member' AND i.runtime_username IS NOT NULL
+       UNION ALL
+       SELECT c.runtime_username, c.updated_at AS at FROM control_plane.web_password_credentials c
+        WHERE c.trip_id = $1 AND c.user_id = $2
+     ) x ORDER BY at DESC NULLS LAST LIMIT 1`,
+    [tripId, userId]);
+  return result.rows[0]?.runtime_username ?? null;
+}
+
 // ── Remove ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 export type RemoveTarget =
@@ -281,7 +298,11 @@ export async function removePerson(deps: PeopleAdminDeps, input: { tripId: strin
     if (row.role === "owner") return refuse(409, "OWNER_NOT_REMOVABLE");
     let removed: Outcome<{ status: "removed" }>;
     if (row.role === "member") {
-      // A login with no place on the trip's list (or any login while the list cannot be read): the account ends here, by removeMember's own rules.
+      // A login that is a traveller on the trip site (it joined with a link or a trip password) goes the traveller's way, by that username: the
+      // site is read first (nothing changes if it cannot be) and its removal is the LAST step, so no site sign-in outlives the removal.
+      const traveller = await travellerOfAccount(db, input.tripId, row.user_id);
+      if (traveller) return removePerson(deps, { tripId: input.tripId, actorUserId: input.actorUserId, target: { kind: "traveller", username: traveller } });
+      // A login with no traveller behind it: the account ends here, by removeMember's own rules.
       const result = await removeMember(db, { tripId: input.tripId, actorUserId: input.actorUserId, targetUserId: row.user_id });
       removed = result.ok ? done : refuse(result.status, result.error);
     } else if (row.secondary_id) {
@@ -302,7 +323,8 @@ export async function removePerson(deps: PeopleAdminDeps, input: { tripId: strin
   // A traveller, by the username the trip site lists. The site is read first: an organizer row there is the trip's own organizer and is never removed here.
   const { username } = input.target;
   const roster = await fetchTripRoster(deps, input.tripId);
-  if (!roster) return refuse(502, "SITE_UNAVAILABLE");
+  // Nothing has changed yet: the answer says so (unlike SITE_UNAVAILABLE after the access here has ended).
+  if (!roster) return refuse(502, "SITE_ROSTER_UNAVAILABLE");
   const onSite: RosterPerson | undefined = roster.find((row) => row.username === username);
   if (onSite && onSite.role !== "member") return refuse(409, "CANNOT_REMOVE_ORGANIZER");
   const userId = await accountOf(db, input.tripId, username);

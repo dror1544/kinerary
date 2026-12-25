@@ -207,6 +207,17 @@ describe("Remove", () => {
     expect(within(panel).getByText("Lee")).toBeInTheDocument();
   });
 
+  it("a site list that could not be read says nothing was changed", async () => {
+    mount({ answer: (call) => (call.method === "POST" && call.path.endsWith("/people/remove") ? json({ error: "SITE_ROSTER_UNAVAILABLE" }, 502) : null) });
+    const panel = await openPanel();
+    const list = within(await within(panel).findByRole("list", { name: "Travellers" }));
+    fireEvent.click(list.getByRole("button", { name: "Remove Lee" }));
+    fireEvent.click(list.getByRole("button", { name: "Yes, remove" }));
+    const alert = await within(panel).findByRole("alert");
+    expect(alert).toHaveTextContent("nothing was changed");
+    expect(alert.textContent).not.toMatch(/SITE_ROSTER_UNAVAILABLE/);
+  });
+
   it("a login that is not on the trip's list has Remove, by its membership id, only where the server says it may be removed", async () => {
     const m = mount({ people: roster({ accounts: [
       { name: "Lior Login", role: "member", site: site(null), id: "memb_lior", removable: true },

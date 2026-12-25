@@ -17,6 +17,23 @@ import { testDatabaseUrl, testPool } from "./support/test-database.js";
 
 const databaseUrl = testDatabaseUrl();
 const skip = !databaseUrl;
+
+/**
+ * The two older removal routes now read the trip site's list before they end a traveller's access (so no site sign-in outlives the removal;
+ * x-dashboard-user-pages S6). These tests have no trip site, so they answer it: a list with nobody on it (the traveller was never made there).
+ * Anything else the code fetches goes through as it was.
+ */
+async function withEmptySiteList<T>(run: () => Promise<T>): Promise<T> {
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : (input as Request).url;
+    if (url.startsWith("http://runtime.example.test/internal/t/") && url.endsWith("/participants") && (init?.method ?? "GET") === "GET") {
+      return new Response(JSON.stringify({ participants: [] }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return real(input, init);
+  }) as typeof fetch;
+  try { return await run(); } finally { globalThis.fetch = real; }
+}
 const migrationsDir = fileURLToPath(new URL("../../db/migrations/", import.meta.url));
 const ORIGIN = "http://portal.example.test";
 const suffix = `${Date.now().toString(36)}${randomBytes(3).toString("hex")}`;
@@ -1144,7 +1161,7 @@ test("a runtime-only member's trip list is a summary: none of the organizer's wo
   } finally { await app.close(); }
 });
 
-test("remove member: ends membership, password, sessions, invite and Telegram link; refuses self and non-organizers uniformly", { skip }, async () => {
+test("remove member: ends membership, password, sessions, invite and Telegram link; refuses self and non-organizers uniformly", { skip }, async () => withEmptySiteList(async () => {
   const app = newApp();
   try {
     const organizer = await mkUser("Remover");
@@ -1195,7 +1212,7 @@ test("remove member: ends membership, password, sessions, invite and Telegram li
     // A second removal is a plain 404.
     assert.equal((await app.inject({ method: "DELETE", url: `/v1/trips/${trip}/members/${member.membershipId}`, headers: ownerHeaders })).statusCode, 404);
   } finally { await app.close(); }
-});
+}));
 
 test("remove member: someone who is still on another trip keeps their portal session; only an owner removes an owner", { skip }, async () => {
   const app = newApp();
@@ -1220,7 +1237,7 @@ test("remove member: someone who is still on another trip keeps their portal ses
   } finally { await app.close(); }
 });
 
-test("revoking a REDEEMED invite removes the person, with the same effects", { skip }, async () => {
+test("revoking a REDEEMED invite removes the person, with the same effects", { skip }, async () => withEmptySiteList(async () => {
   const app = newApp();
   try {
     const organizer = await mkUser("Invite Revoker");
@@ -1237,7 +1254,7 @@ test("revoking a REDEEMED invite removes the person, with the same effects", { s
     assert.equal((await passwordPost(app, { tripId: trip, runtimeUsername: member.username, password: "member-secret-1" })).statusCode, 401);
     assert.equal((await app.inject({ method: "DELETE", url: `/v1/trips/${trip}/site-invites/${member.inviteId}`, headers: { cookie: owner.cookie, "x-csrf-token": owner.csrf } })).statusCode, 404, "already revoked");
   } finally { await app.close(); }
-});
+}));
 
 test("re-linking the same Telegram account to the same person and trip is not news: one notice, worded for one trip", { skip }, async () => {
   const app = newApp();

@@ -37,7 +37,7 @@ import { blockWhatsAppSender } from "./relay/whatsapp/identity-claim.js";
 
 export type RemoveMemberOutcome =
   | { ok: true }
-  | { ok: false; status: 404 | 409; error: "NOT_FOUND" | "CANNOT_REMOVE_SELF" | "LAST_OWNER" | "LAST_ORGANIZER" | "OWNER_ONLY" };
+  | { ok: false; status: 404 | 409; error: "NOT_FOUND" | "CANNOT_REMOVE_SELF" | "LAST_OWNER" | "LAST_ORGANIZER" | "OWNER_ONLY" | "OWNER_NOT_REMOVABLE" };
 
 const NOT_FOUND: RemoveMemberOutcome = { ok: false, status: 404, error: "NOT_FOUND" };
 
@@ -70,6 +70,8 @@ export async function removeMember(
     // was the owner's to make one. This is the same rule the People panel's Remove applies; without it here, the older member and invite
     // routes would let a co-organizer do what the new one refuses.
     if (target.role === "organizer" && !target.dashboard_access && actor.rows[0].role !== "owner") { await client.query("ROLLBACK"); return { ok: false, status: 409, error: "OWNER_ONLY" }; }
+    // An owner is removed from here by nobody, another owner included: the same answer the People panel's Remove gives (x-dashboard-user-pages S6).
+    if (target.role === "owner") { await client.query("ROLLBACK"); return { ok: false, status: 409, error: "OWNER_NOT_REMOVABLE" }; }
     const others = members.rows.filter((row) => row.user_id !== input.targetUserId);
     if (target.role === "owner" && !others.some((row) => row.role === "owner")) { await client.query("ROLLBACK"); return { ok: false, status: 409, error: "LAST_OWNER" }; }
     if (["owner", "organizer"].includes(target.role) && !others.some((row) => ["owner", "organizer"].includes(row.role))) {
@@ -167,6 +169,13 @@ export async function removeMember(
     await client.query(
       `UPDATE control_plane.site_invites SET state = 'revoked', updated_at = now()
         WHERE trip_id = $1 AND redeemed_by = $2 AND state = 'redeemed'`,
+      [input.tripId, input.targetUserId],
+    );
+    // Every link this person made and nobody has used yet dies with their standing: a spare link kept back is the way a removed organizer
+    // would otherwise return (redemption asks the maker's standing too, as the second lock).
+    await client.query(
+      `UPDATE control_plane.site_invites SET state = 'revoked', updated_at = now()
+        WHERE trip_id = $1 AND created_by = $2 AND state = 'unused'`,
       [input.tripId, input.targetUserId],
     );
     await client.query(

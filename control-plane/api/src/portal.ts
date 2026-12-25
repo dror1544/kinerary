@@ -26,7 +26,7 @@ import { leaveClosedTelegramGroup, listTelegramGroups, ownerHasLiveTelegramLink,
 import { structuredLog } from "./redaction.js";
 import type { ChatMemberInfo } from "./adapters/telegram.js";
 import { buildPeopleView, ChatMembershipChecker, fetchTripRoster } from "./people.js";
-import { addPerson, newLink, parseRemoveTarget, removePerson, type PersonRemovedEvent } from "./people-admin.js";
+import { addPerson, newLink, parseRemoveTarget, removePerson, travellerOfAccount, type PersonRemovedEvent } from "./people-admin.js";
 import { httpIdentitySite, IDENTITY_SWITCH, listSelfLinks, reconcileSelfLinks, releaseSelfLink } from "./relay/telegram-identity.js";
 import { confirmMany, confirmSender, httpSenderSite, listIdentityLinks, listWhatsAppPeople, reconcileIdentityLinks, releaseIdentityLink, setSenderIgnored } from "./relay/whatsapp/identity-claim.js";
 import { IDENTITY_LINK_SWITCH as WHATSAPP_IDENTITY_SWITCH } from "./relay/whatsapp/presence.js";
@@ -2863,6 +2863,19 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     return reply.code(201).send({ id: inviteId, status: "unused", joinUrl: `${deps.publicOrigin}/join#token=${token}` });
   });
 
+  // What the two older removal routes below do for a person: a TRAVELLER (a member who joined with a link or a trip password) is taken off the trip
+  // site as well, as the People panel's Remove does (the site last, nothing changed if it cannot be read); anyone else is `removeMember` alone.
+  const removeAccountFromTrip = async (tripId: string, actorUserId: string, targetUserId: string): Promise<{ ok: true } | { ok: false; status: number; error: string }> => {
+    const role = await deps.db.query<{ role: string }>("SELECT role FROM control_plane.trip_memberships WHERE trip_id = $1 AND user_id = $2 AND status = 'active'", [tripId, targetUserId]);
+    const traveller = role.rows[0]?.role === "member" ? await travellerOfAccount(deps.db, tripId, targetUserId) : null;
+    if (traveller) {
+      const done = await removePerson(peopleAdminDeps(), { tripId, actorUserId, target: { kind: "traveller", username: traveller } });
+      return done.ok ? { ok: true } : { ok: false, status: done.status, error: done.error };
+    }
+    const removal = await removeMember(deps.db, { tripId, actorUserId, targetUserId });
+    return removal.ok ? { ok: true } : { ok: false, status: removal.status, error: removal.error };
+  };
+
   app.delete("/v1/trips/:id/site-invites/:inviteId", async (request, reply) => {
     const user = await requireMutation(request, reply, deps);
     if (!user) return;
@@ -2880,7 +2893,7 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       [params.inviteId, params.id]);
     const target = redeemed.rows[0]?.redeemed_by;
     if (!target) return reply.code(404).send({ error: "NOT_FOUND" });
-    const removal = await removeMember(deps.db, { tripId: params.id ?? "", actorUserId: user.id, targetUserId: target });
+    const removal = await removeAccountFromTrip(params.id ?? "", user.id, target);
     if (!removal.ok) return reply.code(removal.status).send({ error: removal.error });
     return { status: "revoked" };
   });
@@ -2899,7 +2912,7 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     if (!actor || !["owner", "organizer"].includes(actor.role) || !actor.dashboard_access || !target.rows[0]) {
       return reply.code(404).send({ error: "NOT_FOUND" });
     }
-    const removal = await removeMember(deps.db, { tripId, actorUserId: user.id, targetUserId: target.rows[0].user_id });
+    const removal = await removeAccountFromTrip(tripId, user.id, target.rows[0].user_id);
     if (!removal.ok) return reply.code(removal.status).send({ error: removal.error });
     return { status: "removed" };
   });
@@ -2961,6 +2974,16 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       await client.query("BEGIN");
       const locked = await client.query("SELECT state FROM control_plane.site_invites WHERE id = $1 FOR UPDATE", [invite.id]);
       if (locked.rows[0]?.state !== "unused") { await client.query("ROLLBACK"); return reply.code(409).send({ error: "INVITE_ALREADY_USED", message: inviteRefusal("redeemed") }); }
+      // Every link is only as good as its maker's standing TODAY: someone who is no longer an organizer-side member with the dashboard (removed,
+      // demoted, or never one) made a link that is dead, whatever it says. Removal also revokes their unused links; this is the second lock.
+      const maker = await client.query(
+        `SELECT 1 FROM control_plane.trip_memberships WHERE trip_id = $1 AND user_id = $2 AND status = 'active' AND dashboard_access = true AND role IN ('owner', 'organizer')`,
+        [invite.trip_id, invite.created_by]);
+      if (!maker.rowCount) {
+        await client.query("ROLLBACK");
+        await deps.db.query("UPDATE control_plane.site_invites SET state = 'revoked', updated_at = now() WHERE id = $1 AND state = 'unused'", [invite.id]);
+        return reply.code(404).send({ error: "NOT_FOUND", message: inviteRefusal("revoked") });
+      }
       if (asOrganizer) {
         // An organizer link is only as good as its maker's standing TODAY: the issuer must still be the trip's main organizer (the #523 rule,
         // asked again here as it is for a Telegram organizer link). A person who is already on the trip is never promoted by a link: they keep what they have.
@@ -3001,11 +3024,16 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
              WHERE control_plane.trip_memberships.status <> 'active'`,
           [opaque("memb"), invite.trip_id, userId]);
       } else {
-        // A traveller link never grants more than member: the role is written here, not read from the link.
+        // A traveller link never grants more than member: the role is written here, not read from the link. A row that had ENDED comes back
+        // as a member with no dashboard, whatever it was before (a removed co-organizer or owner does not return as one through a link);
+        // a row that is ACTIVE keeps what it has (a link neither promotes nor demotes a person already on the trip).
         await client.query(
           `INSERT INTO control_plane.trip_memberships(id, trip_id, user_id, role, status, dashboard_access, runtime_access)
            VALUES ($1, $2, $3, 'member', 'active', false, true)
-           ON CONFLICT (trip_id, user_id) DO UPDATE SET status = 'active', runtime_access = true`,
+           ON CONFLICT (trip_id, user_id) DO UPDATE SET
+             role = CASE WHEN control_plane.trip_memberships.status = 'active' THEN control_plane.trip_memberships.role ELSE 'member' END,
+             dashboard_access = CASE WHEN control_plane.trip_memberships.status = 'active' THEN control_plane.trip_memberships.dashboard_access ELSE false END,
+             status = 'active', runtime_access = true`,
           [opaque("memb"), invite.trip_id, userId]);
       }
       await client.query("UPDATE control_plane.site_invites SET state = 'redeemed', redeemed_by = $1, redeemed_at = now(), updated_at = now() WHERE id = $2", [userId, invite.id]);

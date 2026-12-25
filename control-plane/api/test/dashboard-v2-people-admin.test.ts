@@ -50,6 +50,8 @@ describe("dashboard_v2: Add a person, New link and Remove", { skip: SKIP }, () =
   let siteBroken = false;
   // A trip site from before this feature: it has neither new route.
   let siteOld = false;
+  // The trip site's list cannot be read.
+  let rosterDown = false;
   // What this database said at the moment the site was told to delete a traveller.
   const dbAtSiteDelete: Array<{ username: string; membershipStatus: string | null }> = [];
   const provisioned: string[] = [];
@@ -80,6 +82,7 @@ describe("dashboard_v2: Add a person, New link and Remove", { skip: SKIP }, () =
       const tripId = url.match(/^\/internal\/t\/([^/]+)/)?.[1] ?? "";
       if (siteBroken && req.method !== "GET") return reply(500, { error: "boom" });
       if (siteOld && req.method !== "GET") return reply(404, { error: "Not found" });
+      if (req.method === "GET" && url.endsWith("/participants") && rosterDown) return reply(500, { error: "boom" });
       if (req.method === "GET" && url.endsWith("/participants")) {
         return reply(200, { participants: roster.map((p) => ({ ...p, nameEn: null, family: null, telegramLinked: false, lastLoginAt: null })) });
       }
@@ -180,7 +183,7 @@ describe("dashboard_v2: Add a person, New link and Remove", { skip: SKIP }, () =
     await mkMember(pool, otherTrip, strangerId, "owner");
     if (opts.switchOn !== false) await setSwitch(tripId, true);
     roster = [{ username: "dana", name: "Dana", role: "organizer" }, { username: "noa", name: "Noa", role: "member" }];
-    takenNames.clear(); siteBroken = false; siteOld = false; seen.length = 0; dbAtSiteDelete.length = 0; provisioned.length = 0; removedEvents.length = 0;
+    takenNames.clear(); siteBroken = false; siteOld = false; rosterDown = false; seen.length = 0; dbAtSiteDelete.length = 0; provisioned.length = 0; removedEvents.length = 0;
     return {
       tripId, ownerId, coId, secondaryId, noaId, strangerId, ownerMembership, coMembership, secondaryMembership, secondaryRow,
       owner: await fullSession(ownerId), co: await fullSession(coId), secondary: await fullSession(secondaryId), member: await fullSession(noaId), stranger: await fullSession(strangerId),
@@ -552,6 +555,119 @@ describe("dashboard_v2: Add a person, New link and Remove", { skip: SKIP }, () =
     assert.equal((await membershipStatus(f.secondaryId, f.tripId)).status, "active");
     assert.equal((await membershipStatus(rina.user_id, f.tripId)).status, "active");
     assert.equal((await del(f.owner, `/v1/trips/${f.tripId}/members/${rina.id}`)).statusCode, 200, "the owner still may");
+  });
+
+  // ── Boundary review F1/F2/F5 of PR #947 ─────────────────────────────────────────────────────────────────────────────────────
+
+  const redeemAs = (session: Sess, token: string) => app.inject({
+    method: "POST", url: "/v1/site-invites/redeem", headers: { "content-type": "application/json", origin: ORIGIN, cookie: session.cookie },
+    payload: JSON.stringify({ token, method: "password", password: "correct horse battery" }),
+  });
+  const rowOf = async (userId: string, tripId: string) => (await pool.query("SELECT status, role, dashboard_access, runtime_access FROM control_plane.trip_memberships WHERE trip_id = $1 AND user_id = $2", [tripId, userId])).rows[0];
+
+  test("F1 (b): removing a person revokes every unused link they made, and a link whose maker lost standing is dead at redemption", async () => {
+    const f = await fixture();
+    const spare = (await post(f.co, PEOPLE(f.tripId), { name: "Spare Person", role: "traveller", age: "adult" })).json().joinUrl as string;
+    const spareOrg = (await post(f.owner, PEOPLE(f.tripId), { name: "Spare Org", role: "organizer", age: "adult" })).json().joinUrl as string;
+    assert.equal((await post(f.owner, REMOVE(f.tripId), { kind: "membership", id: f.coMembership })).statusCode, 200);
+    const mine = (await invitesOf(f.tripId)).filter((row) => row.created_by === f.coId);
+    assert.ok(mine.length > 0 && mine.every((row) => row.state === "revoked"), "every unused link the removed co-organizer made is revoked");
+    const refused = await redeem(tokenOf(spare));
+    assert.equal(refused.statusCode, 404, "and the spare link does not work");
+    assert.match(refused.json().message, /no longer|new one|ask/i);
+    // The second lock: a maker whose membership ended by any other road (the link row still says unused).
+    const later = (await post(f.owner, PEOPLE(f.tripId), { name: "Later Person", role: "traveller", age: "adult" })).json().joinUrl as string;
+    await pool.query("UPDATE control_plane.trip_memberships SET status = 'revoked' WHERE trip_id = $1 AND user_id = $2", [f.tripId, f.ownerId]);
+    const dead = await redeem(tokenOf(later));
+    assert.equal(dead.statusCode, 404);
+    assert.equal((await invitesOf(f.tripId)).find((row) => row.intended_display_name === "Later Person")!.state, "revoked");
+    assert.equal((await redeem(tokenOf(spareOrg))).statusCode, 404, "an organizer link of that maker is dead as well");
+  });
+
+  test("F1 (a): a removed co-organizer who redeems a traveller link comes back as a MEMBER with no dashboard, never as the organizer they were", async () => {
+    const f = await fixture();
+    const link = (await post(f.owner, PEOPLE(f.tripId), { name: "Spare Person", role: "traveller", age: "adult" })).json().joinUrl as string;
+    assert.equal((await post(f.owner, REMOVE(f.tripId), { kind: "membership", id: f.coMembership })).statusCode, 200);
+    assert.equal((await rowOf(f.coId, f.tripId)).status, "revoked");
+    const signedBackIn = await fullSession(f.coId);
+    const r = await redeemAs(signedBackIn, tokenOf(link));
+    evidence("a removed co-organizer redeems a traveller link", r);
+    assert.equal(r.statusCode, 200);
+    assert.deepEqual(await rowOf(f.coId, f.tripId), { status: "active", role: "member", dashboard_access: false, runtime_access: true });
+    assert.equal((await post(signedBackIn, PEOPLE(f.tripId), { name: "X Y", role: "traveller", age: "adult" })).statusCode, 404, "and they can add nobody");
+  });
+
+  test("F1 (a): a removed owner (the row ended by any road) redeems a co-organizer's link and comes back as a member only", async () => {
+    const f = await fixture();
+    const owner2 = await mkUser(pool, "Second Owner"); await mkMember(pool, f.tripId, owner2, "owner");
+    const link = (await post(f.co, PEOPLE(f.tripId), { name: "Spare Person", role: "traveller", age: "adult" })).json().joinUrl as string;
+    await pool.query("UPDATE control_plane.trip_memberships SET status = 'revoked' WHERE trip_id = $1 AND user_id = $2", [f.tripId, owner2]);
+    const r = await redeemAs(await fullSession(owner2), tokenOf(link));
+    assert.equal(r.statusCode, 200);
+    assert.deepEqual(await rowOf(owner2, f.tripId), { status: "active", role: "member", dashboard_access: false, runtime_access: true });
+  });
+
+  test("F1 decision: an ACTIVE row is neither promoted nor demoted by a traveller link (a current organizer stays an organizer)", async () => {
+    const f = await fixture();
+    const link = (await post(f.owner, PEOPLE(f.tripId), { name: "Spare Person", role: "traveller", age: "adult" })).json().joinUrl as string;
+    const r = await redeemAs(f.co, tokenOf(link));
+    assert.equal(r.statusCode, 200);
+    assert.deepEqual(await rowOf(f.coId, f.tripId), { status: "active", role: "organizer", dashboard_access: true, runtime_access: true });
+    const link2 = (await post(f.owner, PEOPLE(f.tripId), { name: "Another Person", role: "traveller", age: "adult" })).json().joinUrl as string;
+    assert.equal((await redeemAs(f.member, tokenOf(link2))).statusCode, 200);
+    assert.deepEqual(await rowOf(f.noaId, f.tripId), { status: "active", role: "member", dashboard_access: false, runtime_access: true }, "a member stays a member");
+  });
+
+  test("F2: the older member route will not remove an owner either, another owner included: the same 409 as the People panel", async () => {
+    const f = await fixture();
+    const owner2 = await mkUser(pool, "Second Owner"); const owner2Membership = await mkMember(pool, f.tripId, owner2, "owner");
+    const del = (session: Sess, url: string) => app.inject({ method: "DELETE", url, headers: { origin: ORIGIN, cookie: session.cookie, "x-csrf-token": session.csrf } });
+    const r = await del(f.owner, `/v1/trips/${f.tripId}/members/${owner2Membership}`);
+    evidence("owner removes the other owner through the older route", r);
+    assert.deepEqual([r.statusCode, r.json().error], [409, "OWNER_NOT_REMOVABLE"]);
+    assert.equal((await rowOf(owner2, f.tripId)).status, "active");
+    assert.deepEqual([(await post(f.owner, REMOVE(f.tripId), { kind: "membership", id: owner2Membership })).statusCode], [409]);
+    const byCo = await del(f.co, `/v1/trips/${f.tripId}/members/${owner2Membership}`);
+    assert.deepEqual([byCo.statusCode, byCo.json().error], [409, "OWNER_ONLY"], "a co-organizer keeps the answer it had");
+  });
+
+  test("F5: removing a traveller by membership id (the accounts row, the older member route, the older invite route) takes them off the trip site, last", async () => {
+    // The People panel's accounts row, by membership id.
+    let f = await fixture();
+    const noaMembership = (await pool.query("SELECT id FROM control_plane.trip_memberships WHERE trip_id = $1 AND user_id = $2", [f.tripId, f.noaId])).rows[0].id as string;
+    let r = await post(f.owner, REMOVE(f.tripId), { kind: "membership", id: noaMembership });
+    evidence("remove a traveller by membership id", r);
+    assert.equal(r.statusCode, 200);
+    assert.ok(!roster.some((p) => p.username === "noa"), "off the trip site's list");
+    assert.deepEqual(dbAtSiteDelete.map((d) => [d.username, d.membershipStatus]), [["noa", "revoked"]], "the site was asked last: access here had already ended");
+    assert.equal(removedEvents.length, 1);
+    // The older member route.
+    f = await fixture();
+    const del = (session: Sess, url: string) => app.inject({ method: "DELETE", url, headers: { origin: ORIGIN, cookie: session.cookie, "x-csrf-token": session.csrf } });
+    const m2 = (await pool.query("SELECT id FROM control_plane.trip_memberships WHERE trip_id = $1 AND user_id = $2", [f.tripId, f.noaId])).rows[0].id as string;
+    r = await del(f.owner, `/v1/trips/${f.tripId}/members/${m2}`);
+    assert.equal(r.statusCode, 200);
+    assert.ok(!roster.some((p) => p.username === "noa"));
+    // The older invite route (a redeemed invitation is a person).
+    f = await fixture();
+    const inviteId = (await pool.query("SELECT id FROM control_plane.site_invites WHERE trip_id = $1 AND runtime_username = 'noa'", [f.tripId])).rows[0].id as string;
+    r = await del(f.owner, `/v1/trips/${f.tripId}/site-invites/${inviteId}`);
+    assert.equal(r.statusCode, 200);
+    assert.ok(!roster.some((p) => p.username === "noa"));
+  });
+
+  test("F5: when the trip site's list cannot be read, removing a traveller by membership id changes NOTHING and says so", async () => {
+    const f = await fixture();
+    rosterDown = true;
+    const noaMembership = (await pool.query("SELECT id FROM control_plane.trip_memberships WHERE trip_id = $1 AND user_id = $2", [f.tripId, f.noaId])).rows[0].id as string;
+    const r = await post(f.owner, REMOVE(f.tripId), { kind: "membership", id: noaMembership });
+    assert.deepEqual([r.statusCode, r.json()], [502, { error: "SITE_ROSTER_UNAVAILABLE" }]);
+    assert.equal((await rowOf(f.noaId, f.tripId)).status, "active", "their access here was not ended behind a site that still lists them");
+    const del = await app.inject({ method: "DELETE", url: `/v1/trips/${f.tripId}/members/${noaMembership}`, headers: { origin: ORIGIN, cookie: f.owner.cookie, "x-csrf-token": f.owner.csrf } });
+    assert.equal(del.statusCode, 502);
+    assert.equal((await rowOf(f.noaId, f.tripId)).status, "active");
+    rosterDown = false;
+    assert.equal((await post(f.owner, REMOVE(f.tripId), { kind: "membership", id: noaMembership })).statusCode, 200, "and once the site answers, it is done");
   });
 
   test("Remove an unused organizer link: it stops working", async () => {
