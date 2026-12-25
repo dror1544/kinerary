@@ -225,7 +225,7 @@ export function TripPageV2({ trip, scoped, setup, people }: { trip: TripSummary;
       {open === "companion" && <SidePanel title="Companion" returnFocusTo={opener} onClose={() => setOpen(null)}><CompanionPanel tripId={trip.id} owner={trip.permissions.role === "owner"} /><TripWebChat trip={trip} /></SidePanel>}
       {open === "people" && (
         <SidePanel title="People" returnFocusTo={opener} onClose={() => setOpen(null)}>
-          {organizerSide && !scoped && peopleRead.data && <PeoplePanel tripId={trip.id} />}
+          {organizerSide && !scoped && peopleRead.data && <PeoplePanel tripId={trip.id} owner={trip.permissions.role === "owner"} tripTitle={trip.title ?? "the trip"} />}
           {people}
           <MembersPanel trip={trip} />
           <SecondaryOrganizersPanel trip={trip} />

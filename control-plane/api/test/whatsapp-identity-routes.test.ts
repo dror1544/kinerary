@@ -518,10 +518,10 @@ describe("whatsapp identity links: the organizer's list, Confirm, Confirm all, R
     assert.equal(people.statusCode, 200, people.body);
     evidence("owner GET people, switch on", people);
     const first = (people.json() as { people: Array<Record<string, unknown>> }).people[0]!;
-    assert.deepEqual(Object.keys(first).sort(), ["family", "name", "role", "site", "telegram", "username", "whatsapp", "whatsappChat"]);
+    assert.deepEqual(Object.keys(first).sort(), ["family", "joined", "name", "role", "site", "telegram", "username", "whatsapp", "whatsappChat"]);
     clean("people", people.body);
     assert.ok((await setFeatureSwitch(pool, { switch: "whatsapp_identity_link", enabled: false, scope: "trip", trip: f.tripId, live: true, by: "test" })).ok);
     const off = (await call(f.owner, "GET", `${base(f.tripId)}/people`)).json() as { people: Array<Record<string, unknown>> };
-    assert.deepEqual(Object.keys(off.people[0]!).sort(), ["family", "name", "role", "site", "telegram", "username", "whatsapp"], "byte-identical to before the feature with the switch off");
+    assert.deepEqual(Object.keys(off.people[0]!).sort(), ["family", "joined", "name", "role", "site", "telegram", "username", "whatsapp"], "the WhatsApp feature adds nothing to it with the switch off (`joined` is People Add/Remove, x-dashboard-user-pages S6)");
   });
 });

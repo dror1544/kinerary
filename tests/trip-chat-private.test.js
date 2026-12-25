@@ -614,19 +614,22 @@ describe('web_chat_private ON: a person removed from the trip (AC-13)', () => {
   test('she reads nothing of it any more, even with the session she had; he still reads all of it, her words in place', async (t) => {
     const removed = await call('DELETE', '/api/agent/participants/eve', { apiKey: AGENT_KEY });
     assert.equal(removed.status, 200);
-    const eves = await get(eve, '/api/chat/messages?limit=50'); // her old token still works for the room: removal does not revoke a session
-    assert.equal(eves.status, 200);
+    // Her old token no longer works anywhere: removal stamps removed_at, and every route that takes a token refuses a removed person
+    // (x-dashboard-user-pages S6; before it, "removal does not revoke a session" and she kept reading the room). The private
+    // conversation is therefore closed to her by the door, and the checks below hold whatever the door says.
+    const eves = await get(eve, '/api/chat/messages?limit=50');
+    assert.equal(eves.status, 401);
     for (const path of ['/api/chat/messages?limit=50', '/api/chat/changes?after=0']) {
       const text = JSON.stringify((await get(eve, path)).body);
       assert.ok(!text.includes('PRIVATE-'), `${path}: nothing private, her own words included`);
     }
     const page = await get(eve, `/api/chat/conversations/${c2.id}/messages`);
-    assert.deepEqual({ status: page.status, body: page.body }, { status: 404, body: { error: 'not_found' } });
-    assert.deepEqual((await get(eve, '/api/chat/conversations')).body.conversations, []);
+    assert.deepEqual({ status: page.status, body: page.body }, { status: 401, body: { error: 'invalid_token' } });
+    assert.equal((await get(eve, '/api/chat/conversations')).status, 401);
     const sent = await send(eve, c2.id, 'PRIVATE-AFTER-REMOVAL');
-    assert.equal(sent.status, 404);
+    assert.equal(sent.status, 401);
     const file = await open(eve, ['bob']);
-    assert.equal(file.status, 403, 'and she can open nothing');
+    assert.equal(file.status, 401, 'and she can open nothing');
     show(t, 'AC-13 removed', `GET /api/chat/conversations/${c2.id}/messages with eve\'s session from before her removal`, page.body);
     const bobs = await get(bob, `/api/chat/conversations/${c2.id}/messages`);
     assert.equal(bobs.status, 200);

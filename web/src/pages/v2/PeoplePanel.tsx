@@ -4,6 +4,7 @@ import {
   confirmManyWhatsAppPeople, confirmWhatsAppPerson, getPeople, getSelfLinks, getWhatsAppIdentityLinks, getWhatsAppPeople, releaseSelfLink, releaseWhatsAppIdentityLink, setWhatsAppPersonHidden,
   type People, type PeopleSite, type PeopleWhatsAppChat, type PersonRow, type SelfLink, type WhatsAppIdentityLink, type WhatsAppPeopleRow, type WhatsAppSuggestionBasis,
 } from "../../api";
+import { AddPerson, NewLink, RemoveButton, linkSentence } from "./PeopleActions";
 
 /**
  * Who is on the trip (docs/specs/sprint-9/x-dashboard-people-and-status.md, P3): the trip's own traveller list, each person's use of the
@@ -216,7 +217,8 @@ function WhatsAppPeopleSection({ tripId }: { tripId: string }) {
   );
 }
 
-export function PeoplePanel({ tripId }: { tripId: string }) {
+/** `owner`: the trip's main organizer, who alone can add an organizer. The server decides; this only leaves the choice off the form for anyone else. */
+export function PeoplePanel({ tripId, owner = false, tripTitle = "the trip" }: { tripId: string; owner?: boolean; tripTitle?: string }) {
   const query = useQuery({ queryKey: PEOPLE_KEY(tripId), queryFn: () => getPeople(tripId), retry: false });
   // A 404 (the switch is off, or this viewer may not see it), an older control plane or a failure all read as "no self-made links".
   const selfLinks = useQuery({ queryKey: SELF_LINKS_KEY(tripId), queryFn: () => getSelfLinks(tripId).catch(() => [] as SelfLink[]), retry: false });
@@ -239,6 +241,7 @@ export function PeoplePanel({ tripId }: { tripId: string }) {
   return (
     <section className="v2-people" aria-label="Who is on the trip">
       <p><strong>{peopleTileLine(people)}</strong></p>
+      {people.source === "site" && <AddPerson tripId={tripId} tripTitle={tripTitle} owner={owner} />}
       {people.source === "accounts" && (
         <p className="subtle">These are the people who made a login here. The trip's own list of travellers can't be read yet, so this is not the headcount.</p>
       )}
@@ -248,6 +251,12 @@ export function PeoplePanel({ tripId }: { tripId: string }) {
             <li key={person.username} className="v2-people-row">
               <strong>{person.name}{person.role === "organizer" ? " · organizer" : ""}</strong>
               <span>{siteSentence(person.site, now)}</span>
+              {person.role === "member" && (
+                <span className="v2-people-actions">
+                  {person.joined !== true && person.site.state !== "seen" && <NewLink tripId={tripId} tripTitle={tripTitle} username={person.username} name={person.name} />}{" "}
+                  <RemoveButton tripId={tripId} target={{ kind: "traveller", username: person.username }} name={person.name} />
+                </span>
+              )}
               <span>Telegram: {TELEGRAM_WORDS[person.telegram]}</span>
               {linkOf.has(person.username) && <SelfLinkLine tripId={tripId} link={linkOf.get(person.username)!} />}
               <span>WhatsApp: {whatsappWords(person, now)}</span>
@@ -266,12 +275,34 @@ export function PeoplePanel({ tripId }: { tripId: string }) {
               <li key={`${account.name}-${index}`} className="v2-people-row">
                 <strong>{account.name}{account.role === "owner" ? " · owner" : account.role === "organizer" ? " · organizer" : ""}</strong>
                 <span>{siteSentence(account.site, now)}</span>
+                {account.id && account.removable && <RemoveButton tripId={tripId} target={{ kind: "membership", id: account.id }} name={account.name} />}
               </li>
             ))}
           </ul>
         </>
       )}
-      {people.organizers.length > 0 && <p className="subtle">Also organizing, not counted: {people.organizers.map((organizer) => organizer.name).join(", ")}.</p>}
+      {(people.team?.length ?? 0) === 0 && people.organizers.length > 0 && <p className="subtle">Also organizing, not counted: {people.organizers.map((organizer) => organizer.name).join(", ")}.</p>}
+      {((people.team?.length ?? 0) > 0 || (people.invites?.length ?? 0) > 0) && (
+        <>
+          <h3 className="v2-people-heading">Other organizers</h3>
+          <ul className="v2-people-list" aria-label="Organizers">
+            {(people.team ?? []).map((member) => (
+              <li key={member.id} className="v2-people-row">
+                <strong>{member.name}</strong>
+                <span>{member.kind === "co_organizer" ? "Organizer, with the dashboard" : member.kind === "secondary" ? "Organizer, from Telegram" : "Organizer, joined with a link"}</span>
+                {member.removable && <RemoveButton tripId={tripId} target={{ kind: "membership", id: member.id }} name={member.name} />}
+              </li>
+            ))}
+            {(people.invites ?? []).map((invite) => (
+              <li key={invite.id} className="v2-people-row">
+                <strong>{invite.name}</strong>
+                <span>Organizer · {linkSentence(invite.expiresAt, invite.state)}</span>
+                {owner && <RemoveButton tripId={tripId} target={{ kind: "invite", id: invite.id }} name={invite.name} link />}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
       <p className="subtle">{asOfSentence(people.asOf)}</p>
     </section>
   );

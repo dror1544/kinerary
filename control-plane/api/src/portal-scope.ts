@@ -146,6 +146,11 @@ export const PORTAL_SCOPE_POLICY: Readonly<Record<string, RouteScope>> = Object.
   // The People tile (x-dashboard-people-and-status P3): who is on the trip and who is in which chat. It joins people to chat identities, so a
   // Telegram-minted session (a forwardee's phone) may not read it: a password or Google sign-in only (spec Q2, recommended "no").
   "GET /v1/trips/:id/people": "account",
+  // Add a person, a new link for one and Remove (x-dashboard-user-pages S6): they make and end other people's access to the trip, so a
+  // Telegram-minted session (a forwardee's phone) may do none of them: a password or Google sign-in only.
+  "POST /v1/trips/:id/people": "account",
+  "POST /v1/trips/:id/people/:username/link": "account",
+  "POST /v1/trips/:id/people/remove": "account",
   // A group member's own Telegram links on the trip, and Release (x-telegram-identity-link AC-16/17): the first reads other people's chat
   // identities and the second ends one, so a Telegram-minted session (a forwardee's phone) may do neither: a password or Google sign-in only.
   "GET /v1/trips/:id/telegram-identity-links": "account",

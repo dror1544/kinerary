@@ -965,6 +965,14 @@ function getUser(username) {
 }
 
 // ── AUTH MIDDLEWARE ───────────────────────────────────────────────────────────
+// A person an organizer removed (`users.removed_at`, set by removeParticipantRecord) is refused wherever a user token is accepted, at once,
+// not when their token expires: a classic or Telegram login token lives 30 days and carries no claim the control plane could revoke. A name
+// that is not a users row (the agent key's service account, a hand-made token for nobody) is not "removed": it fails or passes on its own
+// checks. One indexed read per verified request. A read that fails refuses the request (fail closed).
+const removedUserRow = db.prepare('SELECT removed_at FROM users WHERE username = ?');
+function removedUser(username) {
+  try { return Boolean(removedUserRow.get(String(username))?.removed_at); } catch { return true; }
+}
 function authRequired(req, res, next) {
   // API key path — for the hermes agent (non-user service account)
   const apiKey = req.headers['x-api-key'];
@@ -981,6 +989,7 @@ function authRequired(req, res, next) {
   try {
     const payload = jwt.verify(token, JWT_SECRET);
     if (!controlPlaneAuth.validManagedPayload(payload)) return res.status(401).json({ error: 'invalid_token' });
+    if (removedUser(payload.username)) return res.status(401).json({ error: 'invalid_token' });
     req.user = { username: payload.username };
     // #523: a SECONDARY organizer (added by the main organizer with a trip link) is an organizer of THIS trip only. The mark
     // exists only on a verified managed session whose binding is on file for this trip; it is read, never taken from a request.
@@ -1235,6 +1244,7 @@ function organizerSession(req, res) {
   try { payload = jwt.verify(token, JWT_SECRET); } catch { res.status(401).json({ error: 'invalid_token' }); return null; }
 
   if (!controlPlaneAuth.validManagedPayload(payload)) { res.status(401).json({ error: 'invalid_token' }); return null; }
+  if (removedUser(payload.username)) { res.status(401).json({ error: 'invalid_token' }); return null; }
   const organizers = normalizeOrganizers(TRIP_CONFIG.agent);
   // No configured organizer means nobody qualifies. Failing closed here matters
   // more than convenience: the alternative — treating "unset" as "everyone" —
@@ -1628,85 +1638,112 @@ const ENROLLMENT_TTL_MS = 30 * 60 * 1000;
 // returns a one-time enrollment token for the organizer to relay — the
 // participant sets their own password via POST /api/auth/enroll, it is never
 // collected here or in chat.
-app.post('/api/agent/participants', mainOrganizerOrAgentRequired, async (req, res) => {
-  const { username, name, name_en, color, family, telegram_id } = req.body || {};
+// The checks a NEW participant must pass, shared by the agent's route and the control plane's (`POST /api/internal/control-plane/participants/create`)
+// so the two cannot disagree about what a traveller may be called. Returns `{ status, json }` to refuse, or `{ participant }`.
+// `guard(uname)` is the caller's own refusal (the agent key may not create a configured organizer; the control plane may not either).
+function checkNewParticipant(body, guard) {
+  const { username, name, name_en, color, family, telegram_id, age } = body || {};
   if (!username || !name) {
-    return res.status(400).json(!name && username ? textRules.requiredRefusal('missing_fields', 'name', textRules.PARTICIPANT_FIELDS) : { error: 'missing_fields' });
+    return { status: 400, json: !name && username ? textRules.requiredRefusal('missing_fields', 'name', textRules.PARTICIPANT_FIELDS) : { error: 'missing_fields' } };
   }
   const uname = String(username).toLowerCase().trim();
-  if (!/^[a-z0-9_-]+$/.test(uname)) return res.status(400).json({ error: 'invalid_username' });
-  if (uname === GUEST_USERNAME) return res.status(400).json({ error: 'reserved_username' });
+  if (!/^[a-z0-9_-]+$/.test(uname)) return { status: 400, json: { error: 'invalid_username' } };
+  if (uname === GUEST_USERNAME) return { status: 400, json: { error: 'reserved_username' } };
   // #213: color reaches the classic client's inline `style="background:${color}"`
   // on every participant-carrying surface (RSVP chip, reaction tooltip,
   // pg-avatar/vc-avatar). The renderer now escapes and falls back to a
   // neutral default too, but refusing an unrecognized value here means a bad
   // color never reaches trip.config.json in the first place.
   if (color != null && color !== '' && !/^#[0-9a-fA-F]{3,8}$/.test(color)) {
-    return res.status(400).json({ error: 'invalid_color' });
+    return { status: 400, json: { error: 'invalid_color' } };
+  }
+  // Years, as a whole number: the one representation `users.age` and the config have (the interview writes `age: 12`). Absent is fine.
+  if (age != null && age !== '' && !(Number.isInteger(age) && age >= 0 && age <= 120)) {
+    return { status: 400, json: { error: 'invalid_age' } };
   }
   // Names are shown on every participant-carrying surface and written into
   // trip.config.json: refused at the write if they carry < > or control
   // characters, with the reason in Hebrew and English (server/text-rules.js).
   // Quotes are text — אבי "הגדול" is stored as typed.
-  if (textRules.isBlank(name)) return res.status(400).json(textRules.requiredRefusal('missing_fields', 'name', textRules.PARTICIPANT_FIELDS));
-  const names = textRules.checkFields(req.body, textRules.PARTICIPANT_FIELDS);
-  if (names.error) return res.status(400).json(names.error);
+  if (textRules.isBlank(name)) return { status: 400, json: textRules.requiredRefusal('missing_fields', 'name', textRules.PARTICIPANT_FIELDS) };
+  const names = textRules.checkFields(body, textRules.PARTICIPANT_FIELDS);
+  if (names.error) return { status: 400, json: names.error };
   // #184 (boundary review on PR #274, finding A): if trip.config.json's
   // agent.organizers names a username with no seeded participant row yet,
-  // the normal `username_taken` check below does nothing to stop the agent
-  // key from CREATING that account — and the row it creates is a full
-  // organizer (organizerOrAgentRequired admits it exactly like the real one),
-  // which can then use agentActingOnOrganizer's own guard as a floor, not a
-  // ceiling: reset-password and telegram-rebind still refuse the agent key
-  // against the REAL organizer, but this freshly-created one is not the
-  // agent key acting on an organizer from this route's point of view — it's
-  // creating one. Not reachable through normal provisioning (`_resolve_organizers`
-  // and driver.mjs both refuse to produce an organizer name with no seeded
-  // participant), but a hand-built or legacy trip.config.json can still have
-  // one, so this is defense-in-depth, not a live path today.
-  if (agentActingOnOrganizer(req, uname)) {
-    return res.status(403).json({ error: 'organizer_credential_not_agent_resettable' });
-  }
+  // the normal `username_taken` check below does nothing to stop the caller
+  // from CREATING that account — and the row it creates is a full organizer.
+  // Not reachable through normal provisioning, but a hand-built or legacy
+  // trip.config.json can still have one, so this is defense-in-depth.
+  const refused = guard && guard(uname);
+  if (refused) return refused;
 
   // #279: this also already refuses to resurrect a removed username — DELETE
   // never removes the row (see the removed_at column), so it still "exists"
-  // here and username_taken fires first. Confirmed by investigation, not
-  // changed: the actual live gap was reset-password, which checked only
-  // row-existence and is now gated on removed_at too.
+  // here and username_taken fires first.
   if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(uname)) {
-    return res.status(409).json({ error: 'username_taken' });
+    return { status: 409, json: { error: 'username_taken' } };
   }
   const tgId = telegram_id ? String(telegram_id) : null;
   // An id held as ANOTHER traveller's self-made claim (x-telegram-identity-link) is held too: it must not also become a login id.
   if (tgId && db.prepare('SELECT 1 FROM users WHERE telegram_id = ? OR telegram_claim_id = ?').get(tgId, tgId)) {
-    return res.status(409).json({ error: 'telegram_id_taken' });
+    return { status: 409, json: { error: 'telegram_id_taken' } };
   }
-
   const participant = {
     username: uname, name: names.values.name, name_en: names.values.name_en || null,
     color: color || null, family: names.values.family || null, telegram_id: tgId,
+    ...(age != null && age !== '' ? { age } : {}),
   };
+  return { participant };
+}
 
+// Writes the participant to the config and the users table. Independent random, effectively-unusable password unless SEED_PASSWORD is
+// explicitly configured — same posture as every other seeded user. The control plane's route passes `useSeedPassword: false`: the person it
+// makes gets in through the invitation link, never with a password every other traveller on the trip also knows. Returns an error word, or null.
+async function commitNewParticipant(participant, { useSeedPassword = true } = {}) {
   TRIP_CONFIG.participants = TRIP_CONFIG.participants || [];
   TRIP_CONFIG.participants.push(participant);
   persistConfigChange();
-
-  // Independent random, effectively-unusable password unless SEED_PASSWORD is
-  // explicitly configured — same posture as every other seeded user. The
-  // password-only path immediately overwrites this via the enrollment token.
-  const passwordHash = await bcrypt.hash(SEED_PASSWORD || crypto.randomBytes(24).toString('hex'), 10);
+  const passwordHash = await bcrypt.hash((useSeedPassword && SEED_PASSWORD) || crypto.randomBytes(24).toString('hex'), 10);
   try {
     insertParticipantUser(participant, passwordHash);
   } catch (e) {
-    return res.status(500).json({ error: 'user_insert_failed', detail: e.message });
+    return e.message;
   }
+  return null;
+}
 
-  if (tgId) return res.json({ ok: true, username: uname, telegram_bound: true });
+// Ends one traveller's access to this site (the agent's DELETE and the control plane's share it, so they cannot drift):
+// they leave the configured list, their password is scrambled, their Telegram and Google sign-ins are cleared and `removed_at` is stamped,
+// so no later reset, login or token (see `removedUser`) brings them back. The users row stays: photos, bookings and ratings reference the
+// username by text, and what a person published stays unless an organizer removes it. Returns 'not_found', 'cannot_remove_organizer' or null.
+async function removeParticipantRecord(uname) {
+  const idx = (TRIP_CONFIG.participants || []).findIndex(p => p.username === uname);
+  if (idx === -1) return 'not_found';
+  if (normalizeOrganizers(TRIP_CONFIG.agent).includes(uname)) return 'cannot_remove_organizer';
+  TRIP_CONFIG.participants.splice(idx, 1);
+  persistConfigChange();
+  const randomPasswordHash = await bcrypt.hash(crypto.randomBytes(24).toString('hex'), 10);
+  // #279: removed_at is what makes this revocation survive a later reset-password — see the ALTER TABLE comment above. Set
+  // unconditionally; there is no un-remove route, so this never needs to be cleared back.
+  db.prepare("UPDATE users SET telegram_id = NULL, telegram_claim_id = NULL, google_sub = NULL, google_email = NULL, google_picture = NULL, password = ?, removed_at = datetime('now') WHERE username = ?").run(randomPasswordHash, uname);
+  // A one-time enrollment link minted before the removal must not set a password afterwards.
+  for (const [token, pending] of pendingEnrollments) if (pending.username === uname) pendingEnrollments.delete(token);
+  return null;
+}
+
+app.post('/api/agent/participants', mainOrganizerOrAgentRequired, async (req, res) => {
+  const checked = checkNewParticipant(req.body, (uname) => (agentActingOnOrganizer(req, uname) ? { status: 403, json: { error: 'organizer_credential_not_agent_resettable' } } : null));
+  if (checked.status) return res.status(checked.status).json(checked.json);
+  const { participant } = checked;
+  const failed = await commitNewParticipant(participant);
+  if (failed) return res.status(500).json({ error: 'user_insert_failed', detail: failed });
+
+  if (participant.telegram_id) return res.json({ ok: true, username: participant.username, telegram_bound: true });
 
   const token = crypto.randomBytes(24).toString('hex');
-  pendingEnrollments.set(token, { username: uname, at: Date.now() });
+  pendingEnrollments.set(token, { username: participant.username, at: Date.now() });
   res.json({
-    ok: true, username: uname, telegram_bound: false,
+    ok: true, username: participant.username, telegram_bound: false,
     enrollment_token: token, expires_in_seconds: ENROLLMENT_TTL_MS / 1000,
   });
 });
@@ -1823,28 +1860,46 @@ app.patch('/api/agent/participants/:username/telegram', mainOrganizerOrAgentRequ
 // of a generic remove call.
 app.delete('/api/agent/participants/:username', mainOrganizerOrAgentRequired, async (req, res) => {
   const uname = String(req.params.username).toLowerCase().trim();
-  const idx = (TRIP_CONFIG.participants || []).findIndex(p => p.username === uname);
-  if (idx === -1) return res.status(404).json({ error: 'user_not_found' });
-
-  if (normalizeOrganizers(TRIP_CONFIG.agent).includes(uname)) {
-    return res.status(409).json({ error: 'cannot_remove_organizer' });
-  }
-
-  TRIP_CONFIG.participants.splice(idx, 1);
-  persistConfigChange();
-
-  const randomPasswordHash = await bcrypt.hash(crypto.randomBytes(24).toString('hex'), 10);
-  // #279: removed_at is what makes this revocation survive a later
-  // reset-password — see the ALTER TABLE comment above. Set unconditionally;
-  // there is no un-remove route, so this never needs to be cleared back.
-  db.prepare("UPDATE users SET telegram_id = NULL, telegram_claim_id = NULL, password = ?, removed_at = datetime('now') WHERE username = ?").run(randomPasswordHash, uname);
+  const refused = await removeParticipantRecord(uname);
+  if (refused === 'not_found') return res.status(404).json({ error: 'user_not_found' });
+  if (refused) return res.status(409).json({ error: refused });
 
   res.json({
     ok: true, username: uname,
     // Surfaced in the response, not just a comment — the caller (agent or
-    // organizer) should know this doesn't yank an already-open session.
-    note: 'Future logins are revoked. An already-issued session token (valid up to 30 days) is not invalidated — this app has no session-revocation mechanism yet.',
+    // organizer) should know what this does and does not do. Since the removed_at
+    // check in authRequired / organizerSession, an issued token stops working at once.
+    note: 'Future logins are revoked, and a session token issued earlier is refused from now on (the person is marked removed).',
   });
+});
+
+// The control plane's own two routes for the dashboard's People panel (docs/specs/sprint-9/x-dashboard-user-pages.md, S6): create a traveller
+// and remove one. Same gate as every internal route (`controlPlaneAuth.internal`: the exchange key and this trip's id in the body), so no
+// traveller, organizer or agent key can reach them. They use the writers above, so a traveller made here is exactly one the agent's route would
+// make, except that NO enrollment token is minted: the person gets in with the invitation link the control plane makes, never with a password
+// the site hands out.
+//   POST   .../participants/create      { tripId, username, name, name_en?, age? }   200 { ok, username } | 400 | 403 | 409 { error }
+//   DELETE .../participants/:username   { tripId }                                 200 { ok, username } | 404 | 409 { error: 'cannot_remove_organizer' }
+app.post('/api/internal/control-plane/participants/create', controlPlaneAuth.internal, async (req, res) => {
+  const body = req.body || {};
+  const checked = checkNewParticipant(
+    { username: body.username, name: body.name, name_en: body.name_en, age: body.age },
+    // A name the config lists as an organizer, and the hidden names secondary organizers get, are never made a traveller here.
+    (uname) => (normalizeOrganizers(TRIP_CONFIG.agent).includes(uname) || controlPlaneAuth.isSecondaryUsername(uname) || uname.startsWith('org-')
+      ? { status: 403, json: { error: 'organizer_username' } } : null),
+  );
+  if (checked.status) return res.status(checked.status).json({ error: checked.json?.error || 'invalid_request', ...(checked.json?.detail ? { detail: checked.json.detail } : {}) });
+  const failed = await commitNewParticipant(checked.participant, { useSeedPassword: false });
+  if (failed) return res.status(500).json({ error: 'user_insert_failed' });
+  res.json({ ok: true, username: checked.participant.username });
+});
+app.delete('/api/internal/control-plane/participants/:username', controlPlaneAuth.internal, async (req, res) => {
+  const uname = String(req.params.username);
+  if (!PARTICIPANT_NAME_PATTERN.test(uname)) return res.status(404).json({ error: 'user_not_found' });
+  const refused = await removeParticipantRecord(uname);
+  if (refused === 'not_found') return res.status(404).json({ error: 'user_not_found' });
+  if (refused) return res.status(409).json({ error: refused });
+  res.json({ ok: true, username: uname });
 });
 
 // Binds the trip's Telegram group once it exists. TELEGRAM_BOT_TOKEN/
@@ -1904,6 +1959,8 @@ app.post('/api/auth/enroll', async (req, res) => {
   pendingEnrollments.delete(token);
   if (Date.now() - pending.at > ENROLLMENT_TTL_MS) return res.status(410).json({ error: 'token_expired' });
 
+  // A removed participant's link is dead even if it somehow outlived the removal.
+  if (removedUser(pending.username)) return res.status(404).json({ error: 'invalid_or_used_token' });
   const hash = await bcrypt.hash(password, 10);
   db.prepare('UPDATE users SET password = ? WHERE username = ?').run(hash, pending.username);
   res.json({ ok: true, username: pending.username });

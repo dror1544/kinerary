@@ -987,6 +987,84 @@ async function tripIdentityRoute(req, res, tripId, kind, username) {
   return json(res, 502, { error: "UPSTREAM_ERROR" });
 }
 
+// The dashboard's People panel makes and removes a traveller (docs/specs/sprint-9/x-dashboard-user-pages.md, S6). Two server-to-server routes
+// on the exchange key, shaped like the Telegram ones above: the trip is reached with the key the ROUTE says it holds, a redirect is never
+// followed, what is sent upstream is built HERE from the path's trip id and a closed set of validated fields (never the raw body), and the
+// ANSWER is the gateway's own: a status and one fixed word from a closed set, nothing else the site said. The bind route above
+// (`POST /internal/t/<trip>/participants`, an invitation being redeemed) is a different route and stays exactly as it was.
+//   POST   /internal/t/<trip>/participants/create     { username, name, name_en?, age? }  200 { ok, username } | 400 | 403 | 404 | 409 { error }
+//   DELETE /internal/t/<trip>/participants/<username>                                     200 { ok, username } | 404 | 409 { error }
+const PARTICIPANT_CREATE_BODY_MAX_BYTES = 4096;
+const NEW_PARTICIPANT_USERNAME = /^[a-z0-9][a-z0-9_-]{1,63}$/;
+const NEW_PARTICIPANT_NAME = /^[^\u0000-\u001f\u007f<>]{1,80}$/u;
+const PARTICIPANT_ADMIN_WORDS = {
+  create: { 409: new Set(["username_taken", "telegram_id_taken"]), 403: new Set(["organizer_username"]) },
+  remove: { 409: new Set(["cannot_remove_organizer"]), 403: new Set() },
+};
+async function tripParticipantAdminRoute(req, res, tripId, kind, username) {
+  if (!sameKey(req.headers["x-api-key"])) return json(res, 401, { error: "AUTHENTICATION_REQUIRED" });
+  if (!/^trip_[A-Za-z0-9]{8,64}$/.test(tripId)) return json(res, 404, { error: "NOT_FOUND" });
+  let body = {};
+  try { body = await readJson(req, PARTICIPANT_CREATE_BODY_MAX_BYTES); }
+  catch (error) {
+    if (error?.message === "BODY_TOO_LARGE") return json(res, 413, { error: "BODY_TOO_LARGE" });
+    if (kind === "create") return json(res, 400, { error: "INVALID_REQUEST" });
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return json(res, 400, { error: "INVALID_REQUEST" });
+  // The trip id may be in the body (optional); if it is there it must be the path's.
+  if (body.tripId !== undefined && body.tripId !== tripId) return json(res, 400, { error: "INVALID_REQUEST" });
+  let method;
+  let upstreamPath;
+  let upstreamBody;
+  let answerName;
+  if (kind === "create") {
+    answerName = body.username;
+    if (typeof body.username !== "string" || !NEW_PARTICIPANT_USERNAME.test(body.username)) return json(res, 400, { error: "INVALID_REQUEST" });
+    if (typeof body.name !== "string" || !NEW_PARTICIPANT_NAME.test(body.name.trim())) return json(res, 400, { error: "INVALID_REQUEST" });
+    if (body.name_en !== undefined && body.name_en !== null && (typeof body.name_en !== "string" || !NEW_PARTICIPANT_NAME.test(body.name_en.trim()))) return json(res, 400, { error: "INVALID_REQUEST" });
+    if (body.age !== undefined && body.age !== null && !(Number.isInteger(body.age) && body.age >= 0 && body.age <= 120)) return json(res, 400, { error: "INVALID_REQUEST" });
+    method = "POST"; upstreamPath = "/api/internal/control-plane/participants/create";
+    upstreamBody = {
+      tripId, username: body.username, name: body.name.trim(),
+      ...(typeof body.name_en === "string" && body.name_en.trim() ? { name_en: body.name_en.trim() } : {}),
+      ...(Number.isInteger(body.age) ? { age: body.age } : {}),
+    };
+  } else {
+    answerName = username;
+    if (!PARTICIPANT_USERNAME.test(username)) return json(res, 400, { error: "INVALID_REQUEST" });
+    method = "DELETE"; upstreamPath = `/api/internal/control-plane/participants/${encodeURIComponent(username)}`;
+    upstreamBody = { tripId };
+  }
+  const route = await routeFor(tripId);
+  const key = tripKeyFor(tripId, route); // throws 503 before any request to the trip
+  let response;
+  try {
+    response = await fetch(`${route.upstreamOrigin}${route.upstreamBasePath}${upstreamPath}`, {
+      method, redirect: "manual", signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      headers: { "content-type": "application/json", "x-api-key": key, accept: "application/json" }, body: JSON.stringify(upstreamBody),
+    });
+  } catch { return json(res, 502, { error: "UPSTREAM_ERROR" }); }
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    console.error(`runtime_gateway.trip_participant_admin_redirect: trip=${tripId} status=${response.status}`);
+    return json(res, 502, { error: "UPSTREAM_REDIRECT" });
+  }
+  const type = String(response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  let small = null;
+  if (type === "application/json") small = await readCapped(response, IDENTITY_ANSWER_MAX_BYTES);
+  else await response.body?.cancel().catch(() => {});
+  let answer = null;
+  try { answer = JSON.parse(small ?? ""); } catch { answer = null; }
+  const word = answer && typeof answer === "object" && typeof answer.error === "string" ? answer.error : null;
+  if (response.status === 200 && answer && answer.ok === true) return json(res, 200, { ok: true, username: answerName });
+  if (response.status === 404) return json(res, 404, { error: "NOT_FOUND" });
+  const allowed = PARTICIPANT_ADMIN_WORDS[kind];
+  if ((response.status === 409 || response.status === 403) && word && allowed[response.status].has(word)) return json(res, response.status, { error: word });
+  if (response.status === 400) return json(res, 400, { error: "INVALID_REQUEST" });
+  console.error(`runtime_gateway.trip_participant_admin_unusable: trip=${tripId} status=${response.status}`);
+  return json(res, 502, { error: "UPSTREAM_ERROR" });
+}
+
 // A WhatsApp group member is recognised as a traveller (docs/specs/sprint-9/x-whatsapp-identity-link.md, Contracts "Runtime gateway"). Three
 // server-to-server routes on the exchange key, shaped like the Telegram ones above and the participants read: the trip is reached with the
 // key the ROUTE says it holds, a redirect is never followed, the request is rebuilt HERE from the path's trip id and a closed set of
@@ -1543,7 +1621,10 @@ export function createRuntimeGateway() {
       }
       const internalCredit = url.pathname.match(/^\/internal\/t\/([^/]+)\/photos\/credit$/);
       if (internalCredit && req.method === "POST") return await tripIdentityRoute(req, res, decodeURIComponent(internalCredit[1]), "credit", null);
+      const internalParticipantCreate = url.pathname.match(/^\/internal\/t\/([^/]+)\/participants\/create$/);
+      if (internalParticipantCreate && req.method === "POST") return await tripParticipantAdminRoute(req, res, decodeURIComponent(internalParticipantCreate[1]), "create", null);
       const internalParticipant = url.pathname.match(/^\/internal\/t\/([^/]+)\/participants\/([^/]+)$/);
+      if (internalParticipant && req.method === "DELETE") return await tripParticipantAdminRoute(req, res, decodeURIComponent(internalParticipant[1]), "remove", decodeURIComponent(internalParticipant[2]));
       if (internalParticipant && req.method === "GET") return await participantExists(req, res, decodeURIComponent(internalParticipant[1]), decodeURIComponent(internalParticipant[2]));
       const match = url.pathname.match(/^\/t\/([^/]+)(\/.*)?$/);
       if (!match) return json(res, 404, { error: "NOT_FOUND" });

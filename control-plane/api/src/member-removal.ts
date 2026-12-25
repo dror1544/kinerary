@@ -57,8 +57,8 @@ export async function removeMember(
     if (!actor.rows[0]) { await client.query("ROLLBACK"); return NOT_FOUND; }
     // Lock the trip's memberships in one statement, in a stable order, so two
     // organizers removing each other (or the last two owners) serialise here.
-    const members = await client.query<{ user_id: string; role: string }>(
-      `SELECT user_id, role FROM control_plane.trip_memberships
+    const members = await client.query<{ user_id: string; role: string; dashboard_access: boolean }>(
+      `SELECT user_id, role, dashboard_access FROM control_plane.trip_memberships
         WHERE trip_id = $1 AND status = 'active' ORDER BY id FOR UPDATE`,
       [input.tripId],
     );
@@ -66,6 +66,10 @@ export async function removeMember(
     if (!target) { await client.query("ROLLBACK"); return NOT_FOUND; }
     if (input.targetUserId === input.actorUserId) { await client.query("ROLLBACK"); return { ok: false, status: 409, error: "CANNOT_REMOVE_SELF" }; }
     if (target.role === "owner" && actor.rows[0].role !== "owner") { await client.query("ROLLBACK"); return { ok: false, status: 409, error: "OWNER_ONLY" }; }
+    // An organizer with no dashboard (a #523 secondary organizer, or one who joined with an organizer link) is the owner's to remove, as it
+    // was the owner's to make one. This is the same rule the People panel's Remove applies; without it here, the older member and invite
+    // routes would let a co-organizer do what the new one refuses.
+    if (target.role === "organizer" && !target.dashboard_access && actor.rows[0].role !== "owner") { await client.query("ROLLBACK"); return { ok: false, status: 409, error: "OWNER_ONLY" }; }
     const others = members.rows.filter((row) => row.user_id !== input.targetUserId);
     if (target.role === "owner" && !others.some((row) => row.role === "owner")) { await client.query("ROLLBACK"); return { ok: false, status: 409, error: "LAST_OWNER" }; }
     if (["owner", "organizer"].includes(target.role) && !others.some((row) => ["owner", "organizer"].includes(row.role))) {

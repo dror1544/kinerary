@@ -203,8 +203,14 @@ export interface PersonView {
   telegram: TelegramPresence;
   whatsapp: WhatsAppPresence;
   whatsappChat?: WhatsAppChatView;
+  /** An account of this person has joined the trip (a redeemed invitation or the trip password). With `site.state` it tells "link not opened" from "joined, not seen". */
+  joined: boolean;
 }
-export interface AccountView { name: string; role: string; site: { state: SiteState; at: string | null } }
+export interface AccountView {
+  name: string; role: string; site: { state: SiteState; at: string | null };
+  /** The membership's opaque id, the removal route's handle, and whether this viewer may remove it. A member only: organizers are in `team`. */
+  id: string; removable: boolean;
+}
 export interface PeopleView {
   /** `site`: the trip's own list. `accounts`: the fallback, people who made a login on the dashboard (never the headcount). */
   source: "site" | "accounts";
@@ -219,9 +225,17 @@ export interface PeopleView {
   accounts: AccountView[];
   /** Secondary organizers: first names, on their own line, not counted. */
   organizers: Array<{ name: string }>;
+  /**
+   * The organizers who can be removed from here (x-dashboard-user-pages S6): a co-organizer with the dashboard, one who joined with an organizer
+   * link, a secondary organizer. `id` is the membership's opaque id (the removal route's handle; never a user id), `removable` is the server's
+   * own answer for THIS viewer. The owner is never listed. Organizer-side viewers only: the route that serves this is organizer-side only.
+   */
+  team: Array<{ id: string; name: string; kind: "co_organizer" | "organizer_link" | "secondary"; removable: boolean }>;
+  /** Organizer links not yet opened (or expired): an organizer has no row on the trip's list of travellers until they are somebody there. */
+  invites: Array<{ id: string; name: string; role: "organizer"; state: "unused" | "expired"; expiresAt: string }>;
 }
 
-interface MembershipRow { user_id: string; display_name: string; role: string }
+interface MembershipRow { id: string; user_id: string; display_name: string; role: string }
 interface InviteRow { runtime_username: string; state: string; expires_at: Date; redeemed_by: string | null; redeemed_at: Date | null }
 
 const later = (...times: Array<Date | string | null | undefined>): string | null => {
@@ -242,14 +256,16 @@ export async function buildPeopleView(
   deps: { db: pg.Pool; runtimeOrigin: string; runtimeExchangeKey: string; emailAuthLog?: (line: string) => void },
   checker: ChatMembershipChecker,
   tripId: string,
+  /** Who is asking, for `team[].removable`: removing an organizer who has no dashboard is the owner's alone (#523). */
+  viewer: { isOwner: boolean } = { isOwner: false },
 ): Promise<PeopleView> {
   const roster = await fetchTripRoster(deps, tripId);
   const db = deps.db;
   // The switch is read once, and only the answer `true` turns it on (featureEnabled never throws). Off: nothing below reads a new table.
   const chatOn = await featureEnabled(db, tripId, IDENTITY_LINK_SWITCH, deps.emailAuthLog);
-  const [memberships, invites, credentials, launches, miniApp, telegramPeople, whatsappPeople, groups, secondary] = await Promise.all([
+  const [memberships, invites, credentials, launches, miniApp, telegramPeople, whatsappPeople, groups, secondary, teamRows, organizerInvites] = await Promise.all([
     db.query<MembershipRow>(
-      `SELECT m.user_id, u.display_name, m.role
+      `SELECT m.id, m.user_id, u.display_name, m.role
          FROM control_plane.trip_memberships m JOIN control_plane.users u ON u.id = m.user_id
         WHERE m.trip_id = $1 AND m.status = 'active'
           AND NOT EXISTS (SELECT 1 FROM control_plane.trip_secondary_organizers so WHERE so.trip_id = m.trip_id AND so.user_id = m.user_id)
@@ -281,7 +297,27 @@ export async function buildPeopleView(
       `SELECT s.telegram_first_name FROM control_plane.trip_secondary_organizers s
          JOIN control_plane.trip_memberships m ON m.trip_id = s.trip_id AND m.user_id = s.user_id AND m.status = 'active'
         WHERE s.trip_id = $1 AND s.revoked_at IS NULL ORDER BY s.created_at, s.id`, [tripId]),
+    db.query<{ id: string; display_name: string; dashboard_access: boolean; secondary_name: string | null; is_secondary: boolean }>(
+      `SELECT m.id, u.display_name, m.dashboard_access,
+              (SELECT s.telegram_first_name FROM control_plane.trip_secondary_organizers s WHERE s.trip_id = m.trip_id AND s.user_id = m.user_id AND s.revoked_at IS NULL LIMIT 1) AS secondary_name,
+              EXISTS (SELECT 1 FROM control_plane.trip_secondary_organizers s WHERE s.trip_id = m.trip_id AND s.user_id = m.user_id AND s.revoked_at IS NULL) AS is_secondary
+         FROM control_plane.trip_memberships m JOIN control_plane.users u ON u.id = m.user_id
+        WHERE m.trip_id = $1 AND m.status = 'active' AND m.role = 'organizer'
+        ORDER BY m.created_at, m.id`, [tripId]),
+    db.query<{ id: string; intended_display_name: string; state: string; expires_at: Date }>(
+      `SELECT id, intended_display_name, state, expires_at FROM control_plane.site_invites
+        WHERE trip_id = $1 AND role = 'organizer' AND state IN ('unused', 'expired') ORDER BY created_at DESC LIMIT 50`, [tripId]),
   ]);
+  const team: PeopleView["team"] = teamRows.rows.map((row) => ({
+    id: row.id, name: (row.is_secondary ? (row.secondary_name ?? "").trim() : row.display_name.trim()) || "Organizer",
+    kind: row.is_secondary ? "secondary" : row.dashboard_access ? "co_organizer" : "organizer_link",
+    // A co-organizer with the dashboard is removed under removeMember's own rule (an owner or such an organizer); the others are the owner's.
+    removable: row.dashboard_access && !row.is_secondary ? true : viewer.isOwner,
+  }));
+  const pendingOrganizers: PeopleView["invites"] = organizerInvites.rows.map((row) => ({
+    id: row.id, name: row.intended_display_name, role: "organizer",
+    state: row.state === "unused" && row.expires_at.getTime() > Date.now() ? "unused" : "expired", expiresAt: row.expires_at.toISOString(),
+  }));
 
   // A traveller's WhatsApp link, of ANY kind and with or without an open private chat, joined to what the relay saw of that sender.
   const chatSeen = new Map<string, WhatsAppChatView>();
@@ -307,8 +343,8 @@ export async function buildPeopleView(
 
   // The fallback: the people who made a login on the dashboard, said to be exactly that.
   if (!roster) {
-    const accounts = memberships.rows.map((row) => ({ name: row.display_name, role: row.role, site: siteOfAccount(row.user_id) }));
-    return { source: "accounts", count: accounts.length, onSite: accounts.filter((a) => a.site.state === "seen").length, inChats: null, asOf, people: [], accounts, organizers };
+    const accounts = memberships.rows.map((row) => ({ name: row.display_name, role: row.role, site: siteOfAccount(row.user_id), id: row.id, removable: row.role === "member" }));
+    return { source: "accounts", count: accounts.length, onSite: accounts.filter((a) => a.site.state === "seen").length, inChats: null, asOf, people: [], accounts, organizers, team, invites: pendingOrganizers };
   }
 
   // Which account is which traveller: a redeemed site invite, or the trip password's own record. The owner and the other organizers
@@ -370,6 +406,7 @@ export async function buildPeopleView(
   clearTimeout(timer);
   for (const entry of toAsk) telegram.set(entry.username, results.get(entry.username) ?? "unknown");
 
+  const activeAccounts = new Set(memberships.rows.map((row) => row.user_id));
   const people: PersonView[] = roster.map((person) => {
     const userId = userOf.get(person.username);
     const at = later(person.lastLoginAt, userId ? portalSeen.get(userId) : null);
@@ -377,17 +414,18 @@ export async function buildPeopleView(
     const whatsapp: WhatsAppPresence = whatsappUsers.has(person.username) || (userId !== undefined && whatsappAccounts.has(userId)) || person.username === ownerRow ? "connected" : "unknown";
     return {
       username: person.username, name: person.name, role: person.role, family: person.family, site, telegram: telegram.get(person.username) ?? "unknown", whatsapp,
+      joined: userId !== undefined && activeAccounts.has(userId),
       ...(chatOn ? { whatsappChat: chatSeen.get(person.username) ?? { state: "none" as const, at: null } } : {}),
     };
   });
   const onTrip = new Set(roster.map((person) => userOf.get(person.username)).filter((id): id is string => Boolean(id)));
   const accounts = memberships.rows
     .filter((row) => row.role === "member" && !onTrip.has(row.user_id))
-    .map((row) => ({ name: row.display_name, role: row.role, site: siteOfAccount(row.user_id) }));
+    .map((row) => ({ name: row.display_name, role: row.role, site: siteOfAccount(row.user_id), id: row.id, removable: true }));
   return {
     source: "site", count: people.length,
     onSite: people.filter((person) => person.site.state === "seen").length,
     inChats: people.filter((person) => person.telegram === "in_group" || person.whatsapp === "connected" || person.whatsappChat?.state === "seen").length,
-    asOf, people, accounts, organizers,
+    asOf, people, accounts, organizers, team, invites: pendingOrganizers,
   };
 }

@@ -26,6 +26,7 @@ import { leaveClosedTelegramGroup, listTelegramGroups, ownerHasLiveTelegramLink,
 import { structuredLog } from "./redaction.js";
 import type { ChatMemberInfo } from "./adapters/telegram.js";
 import { buildPeopleView, ChatMembershipChecker, fetchTripRoster } from "./people.js";
+import { addPerson, newLink, parseRemoveTarget, removePerson, type PersonRemovedEvent } from "./people-admin.js";
 import { httpIdentitySite, IDENTITY_SWITCH, listSelfLinks, reconcileSelfLinks, releaseSelfLink } from "./relay/telegram-identity.js";
 import { confirmMany, confirmSender, httpSenderSite, listIdentityLinks, listWhatsAppPeople, reconcileIdentityLinks, releaseIdentityLink, setSenderIgnored } from "./relay/whatsapp/identity-claim.js";
 import { IDENTITY_LINK_SWITCH as WHATSAPP_IDENTITY_SWITCH } from "./relay/whatsapp/presence.js";
@@ -47,7 +48,7 @@ import {
   type LabelVisibility, type TelegramMiniAppConfig,
 } from "./telegram-mini-app.js";
 import { issueTelegramLinkToken, restoreTelegramLink } from "./telegram-link-token.js";
-import { issueSecondaryOrganizerToken, listSecondaryOrganizers, removeSecondaryOrganizer } from "./secondary-organizers.js";
+import { issueSecondaryOrganizerToken, listSecondaryOrganizers, removeSecondaryOrganizer, tripOfMainOrganizer } from "./secondary-organizers.js";
 import {
   ACCOUNT_SIGN_IN_REQUIRED, assertEveryRouteIsClassified, loadSessionScope, scopeDecision, scopedSessionDigest, sessionDigests,
   type SessionScope,
@@ -423,6 +424,12 @@ export interface PortalDependencies {
    */
   telegramGroups?: { leaveChat(chatId: string): Promise<void>; getChatMember?(chatId: string, userId: number): Promise<ChatMemberInfo> };
   /**
+   * The chat-side step of removing a person from the People panel (x-dashboard-user-pages S6). It runs after the trip-side removal is done and
+   * its failure never undoes it. Nothing sets it: whether a removed person also leaves the trip's Telegram and WhatsApp groups is the owner's
+   * open question, and until he answers nothing is sent to either.
+   */
+  afterPersonRemoved?: (event: PersonRemovedEvent) => Promise<void>;
+  /**
    * Announcements (owner dashboard S6): called after a successful email or Google sign-in with the address the person just signed in with.
    * Absent unless the profile supplies an address key. It stores the address (encrypted) only for an account that organizes a trip; it never
    * throws, and the sign-in does not wait for it (organizer-addresses.ts).
@@ -486,6 +493,13 @@ const DASHBOARD_V2_SWITCH = "dashboard_v2";
 const WEB_CHAT_SWITCH = "web_chat";
 /** Owner or organizer: the roles that run a trip (a member never does, whatever their dashboard access). */
 const isOrganizerRole = (role: string) => role === "owner" || role === "organizer";
+/** What a refused invitation link says, in words (AC-20: "a sentence, not a code"). One fixed sentence per state; never anything about the trip or the person. */
+export function inviteRefusal(state: string | undefined): string {
+  if (state === "redeemed") return "This link has already been used. A link works once: ask the organizer for a new one.";
+  if (state === "expired") return "This link has expired. Ask the organizer for a new one.";
+  if (state === "revoked") return "This link was replaced or cancelled. Ask the organizer for a new one.";
+  return "This link does not work. Ask the organizer for a new one.";
+}
 /** The route whose policy decides whether a session may OPEN a trip: the launch that produced the trip session. */
 const OPEN_TRIP_ROUTE = "POST /v1/trips/:id/launch";
 
@@ -2323,9 +2337,43 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       if (!member || !isOrganizerRole(member.role) || !member.dashboard_access) return reply.code(404).send({ error: "NOT_FOUND" });
       if (!(await companionSwitchOn(tripId))) return reply.code(404).send({ error: "NOT_FOUND" });
       if (!admitLogin(peopleReadAttempts, user.id, 30)) return reply.header("retry-after", "60").code(429).send({ error: "RATE_LIMITED" });
-      return buildPeopleView(deps, chatMembership, tripId);
+      return buildPeopleView(deps, chatMembership, tripId, { isOwner: member.role === "owner" });
     });
   });
+
+  // ADD A PERSON, NEW LINK AND REMOVE A PERSON (x-dashboard-user-pages S6; people-admin.ts says who may and what each does). Policy "account"
+  // (a Telegram-minted session is refused 403 before the handler: these make and end other people's access), CSRF-checked, the trip's switch
+  // `dashboard_v2`, a per-account rate limit. Anyone who may not gets ONE 404, whatever the reason, and nothing is sent to the trip site first.
+  const peopleWriteAttempts: Attempts = new Map();
+  const peopleAdminDeps = () => ({
+    db: deps.db, runtimeOrigin: deps.runtimeOrigin, runtimeExchangeKey: deps.runtimeExchangeKey, publicOrigin: deps.publicOrigin,
+    emailAuthLog: deps.emailAuthLog, afterPersonRemoved: deps.afterPersonRemoved,
+  });
+  // The switch and the rate limit sit AFTER the organizer check inside people-admin (a stranger learns nothing from either), so the route does
+  // the cheap, identity-free ones here and the organizer check there; a stranger's request therefore costs one membership read and nothing else.
+  const peopleWriteRoute = async (request: FastifyRequest, reply: FastifyReply, run: (user: PortalUser, tripId: string) => Promise<{ ok: boolean; status: number; body?: unknown; error?: string }>) => {
+    const user = await requireMutation(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    const tripId = (request.params as { id?: string }).id ?? "";
+    const member = await membership(deps, tripId, user.id);
+    if (!member || !isOrganizerRole(member.role) || !member.dashboard_access) return reply.code(404).send({ error: "NOT_FOUND" });
+    if (!(await companionSwitchOn(tripId))) return reply.code(404).send({ error: "NOT_FOUND" });
+    if (!admitLogin(peopleWriteAttempts, user.id, 30)) return reply.header("retry-after", "60").code(429).send({ error: "RATE_LIMITED" });
+    const result = await run(user, tripId);
+    return result.ok ? reply.code(result.status).send(result.body) : reply.code(result.status).send({ error: result.error });
+  };
+  app.post("/v1/trips/:id/people", async (request, reply) => peopleWriteRoute(request, reply, async (user, tripId) => {
+    const body = jsonBody(request);
+    return addPerson(peopleAdminDeps(), { tripId, actorUserId: user.id, name: body.name, role: body.role, age: body.age });
+  }));
+  app.post("/v1/trips/:id/people/:username/link", async (request, reply) => peopleWriteRoute(request, reply, async (user, tripId) =>
+    newLink(peopleAdminDeps(), { tripId, actorUserId: user.id, username: String((request.params as { username?: string }).username ?? "") })));
+  app.post("/v1/trips/:id/people/remove", async (request, reply) => peopleWriteRoute(request, reply, async (user, tripId) => {
+    const target = parseRemoveTarget(request.body);
+    if (!target) return { ok: false, status: 400, error: "INVALID_REQUEST" };
+    return removePerson(peopleAdminDeps(), { tripId, actorUserId: user.id, target });
+  }));
 
   // THE PEOPLE A GROUP MEMBER LINKED THEMSELVES AS (x-telegram-identity-link, AC-16 and AC-17): the organizer's list of self-made Telegram
   // links and the control that ends one. Policy "account" (a Telegram-minted session is refused 403 before the handler, by the portal's
@@ -2861,12 +2909,14 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     if (typeof token !== "string") return reply.code(400).send({ error: "INVALID_REQUEST" });
     const result = await deps.db.query(
       `SELECT i.id, i.intended_display_name, i.runtime_username, i.state, i.expires_at,
-              t.title, t.destination_label FROM control_plane.site_invites i JOIN control_plane.trips t ON t.id = i.trip_id
+              i.role, t.title, t.destination_label FROM control_plane.site_invites i JOIN control_plane.trips t ON t.id = i.trip_id
        WHERE i.token_digest = $1`, [sha256(token)]);
     const row = result.rows[0];
     if (!row) return reply.code(404).send({ error: "NOT_FOUND" });
     const status = row.state === "unused" && new Date(row.expires_at).getTime() < Date.now() ? "expired" : row.state;
-    return { id: row.id, displayName: row.intended_display_name, runtimeUsername: row.runtime_username, tripTitle: row.title ?? row.destination_label, status, expiresAt: row.expires_at };
+    // `role` is what the link makes its holder on the trip: 'organizer' only for an organizer link. An organizer link's `runtimeUsername` is a name
+    // made for the link (`organizer-…`): it is what the person signs in with next to the password they choose, and it is no traveller on the trip site.
+    return { id: row.id, displayName: row.intended_display_name, runtimeUsername: row.runtime_username, role: row.role, tripTitle: row.title ?? row.destination_label, status, expiresAt: row.expires_at };
   });
 
   app.post("/v1/site-invites/redeem", async (request, reply) => {
@@ -2891,14 +2941,16 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       if (!signedIn?.googleSubjectDigest) return reply.code(401).send({ error: "GOOGLE_SIGN_IN_REQUIRED" });
     }
     const invites = await deps.db.query<{
-      id: string; trip_id: string; intended_display_name: string; runtime_username: string; state: string; expires_at: Date;
-    }>("SELECT id, trip_id, intended_display_name, runtime_username, state, expires_at FROM control_plane.site_invites WHERE token_digest = $1", [sha256(token)]);
+      id: string; trip_id: string; created_by: string; intended_display_name: string; runtime_username: string; state: string; expires_at: Date; role: string;
+    }>("SELECT id, trip_id, created_by, intended_display_name, runtime_username, state, expires_at, role FROM control_plane.site_invites WHERE token_digest = $1", [sha256(token)]);
     const invite = invites.rows[0];
-    if (!invite || invite.state !== "unused") return reply.code(404).send({ error: "NOT_FOUND" });
+    // A refusal says what happened in a sentence (AC-20), next to the code the page keys on. The words are fixed here: nothing about the trip or the person.
+    if (!invite || invite.state !== "unused") return reply.code(404).send({ error: "NOT_FOUND", message: inviteRefusal(invite?.state) });
     if (invite.expires_at.getTime() < Date.now()) {
       await deps.db.query("UPDATE control_plane.site_invites SET state = 'expired', updated_at = now() WHERE id = $1", [invite.id]);
-      return reply.code(410).send({ error: "INVITE_EXPIRED" });
+      return reply.code(410).send({ error: "INVITE_EXPIRED", message: inviteRefusal("expired") });
     }
+    const asOrganizer = invite.role === "organizer";
     // Stable across a rolled-back redemption: the runtime may already have
     // recorded this invite when the control-plane transaction retries.
     const userId = signedIn?.id ?? `user_${sha256(invite.id).slice(7, 39)}`;
@@ -2908,14 +2960,28 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     try {
       await client.query("BEGIN");
       const locked = await client.query("SELECT state FROM control_plane.site_invites WHERE id = $1 FOR UPDATE", [invite.id]);
-      if (locked.rows[0]?.state !== "unused") { await client.query("ROLLBACK"); return reply.code(409).send({ error: "INVITE_ALREADY_USED" }); }
+      if (locked.rows[0]?.state !== "unused") { await client.query("ROLLBACK"); return reply.code(409).send({ error: "INVITE_ALREADY_USED", message: inviteRefusal("redeemed") }); }
+      if (asOrganizer) {
+        // An organizer link is only as good as its maker's standing TODAY: the issuer must still be the trip's main organizer (the #523 rule,
+        // asked again here as it is for a Telegram organizer link). A person who is already on the trip is never promoted by a link: they keep what they have.
+        if ((await tripOfMainOrganizer(client, invite.created_by, invite.trip_id, true)) === null) {
+          await client.query("ROLLBACK");
+          await deps.db.query("UPDATE control_plane.site_invites SET state = 'revoked', updated_at = now() WHERE id = $1 AND state = 'unused'", [invite.id]);
+          return reply.code(404).send({ error: "NOT_FOUND", message: inviteRefusal("revoked") });
+        }
+        const existing = signedIn ? await client.query("SELECT 1 FROM control_plane.trip_memberships WHERE trip_id = $1 AND user_id = $2 AND status = 'active'", [invite.trip_id, signedIn.id]) : null;
+        if (existing?.rowCount) { await client.query("ROLLBACK"); return reply.code(409).send({ error: "ALREADY_ON_TRIP", tripId: invite.trip_id }); }
+      }
       if (!signedIn) await client.query("INSERT INTO control_plane.users(id, status, display_name) VALUES ($1, 'active', $2)", [userId, invite.intended_display_name]);
       // The runtime adapter is idempotent by invite id. Holding the invite row
       // lock prevents concurrent redemption; if the database transaction later
       // aborts, the same raw invite may safely retry the runtime enrollment.
-      await deps.runtimeAccounts.provisionParticipant({
-        tripId: invite.trip_id, inviteId: invite.id, userId, runtimeUsername: invite.runtime_username, displayName: invite.intended_display_name,
-      });
+      // An organizer link binds NO traveller on the trip site: the site makes the organizer's own hidden row at their first launch.
+      if (!asOrganizer) {
+        await deps.runtimeAccounts.provisionParticipant({
+          tripId: invite.trip_id, inviteId: invite.id, userId, runtimeUsername: invite.runtime_username, displayName: invite.intended_display_name,
+        });
+      }
       if (portalPasswordHash) {
         await client.query(
           `INSERT INTO control_plane.web_password_credentials(user_id, trip_id, runtime_username, password_hash)
@@ -2925,11 +2991,23 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
           [userId, invite.trip_id, invite.runtime_username, portalPasswordHash],
         );
       }
-      await client.query(
-        `INSERT INTO control_plane.trip_memberships(id, trip_id, user_id, role, status, dashboard_access, runtime_access)
-         VALUES ($1, $2, $3, 'member', 'active', false, true)
-         ON CONFLICT (trip_id, user_id) DO UPDATE SET status = 'active', runtime_access = true`,
-        [opaque("memb"), invite.trip_id, userId]);
+      if (asOrganizer) {
+        // An organizer of THIS trip only, with the secondary-organizer limits (#523): no dashboard access, runtime access. A returning person whose
+        // membership had ended gets exactly this, not what they held before.
+        await client.query(
+          `INSERT INTO control_plane.trip_memberships(id, trip_id, user_id, role, status, dashboard_access, runtime_access)
+           VALUES ($1, $2, $3, 'organizer', 'active', false, true)
+           ON CONFLICT (trip_id, user_id) DO UPDATE SET status = 'active', role = 'organizer', dashboard_access = false, runtime_access = true
+             WHERE control_plane.trip_memberships.status <> 'active'`,
+          [opaque("memb"), invite.trip_id, userId]);
+      } else {
+        // A traveller link never grants more than member: the role is written here, not read from the link.
+        await client.query(
+          `INSERT INTO control_plane.trip_memberships(id, trip_id, user_id, role, status, dashboard_access, runtime_access)
+           VALUES ($1, $2, $3, 'member', 'active', false, true)
+           ON CONFLICT (trip_id, user_id) DO UPDATE SET status = 'active', runtime_access = true`,
+          [opaque("memb"), invite.trip_id, userId]);
+      }
       await client.query("UPDATE control_plane.site_invites SET state = 'redeemed', redeemed_by = $1, redeemed_at = now(), updated_at = now() WHERE id = $2", [userId, invite.id]);
       if (!signedIn) passwordSession = await createWebSession(client, userId, deps.sessionTtlSeconds);
       await recordFunnelEvent(client, "invitation_redeemed", { userId, tripId: invite.trip_id });
@@ -2938,7 +3016,7 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
       // for a redemption riding an existing cookie session (that is a session,
       // not a credential), and only from our own origin.
       let telegramLink: "linked" | "skipped" | undefined;
-      const linkRequest = !signedIn && method === "password" ? telegramLinkRequest(body) : null;
+      const linkRequest = !signedIn && method === "password" && !asOrganizer ? telegramLinkRequest(body) : null;
       if (linkRequest) {
         telegramLink = "skipped";
         const cfg = deps.telegramMiniApp;
@@ -2995,7 +3073,7 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
        WHERE g.token_digest = $1 AND g.consumed_at IS NULL AND g.expires_at > now()
          AND m.trip_id = g.trip_id AND m.user_id = g.user_id AND m.status = 'active' AND m.runtime_access = true
        RETURNING g.id, g.trip_id, g.user_id, g.session_id, m.role, m.dashboard_access,
-         (SELECT i.runtime_username FROM control_plane.site_invites i
+         (SELECT CASE WHEN i.role = 'organizer' THEN NULL ELSE i.runtime_username END FROM control_plane.site_invites i
           WHERE i.trip_id = g.trip_id AND i.redeemed_by = g.user_id AND i.state = 'redeemed'
           ORDER BY i.redeemed_at DESC LIMIT 1) AS runtime_username`, [sha256(token)]);
     const row = result.rows[0];

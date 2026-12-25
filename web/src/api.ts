@@ -435,9 +435,13 @@ export type PeopleWhatsApp = "connected" | "unknown";
 export type PeopleSite = { state: PeopleSiteState; at: string | null };
 /** What the relay SAW of a person in the trip's WhatsApp group (x-whatsapp-identity-link). Present only with the trip's switch on; never "not in the chat". */
 export type PeopleWhatsAppChat = { state: "seen" | "left" | "none"; at: string | null };
-export type PersonRow = { username: string; name: string; role: "organizer" | "member"; family: string | null; site: PeopleSite; telegram: PeopleTelegram; whatsapp: PeopleWhatsApp; whatsappChat?: PeopleWhatsAppChat };
-export type AccountRow = { name: string; role: string; site: PeopleSite };
-export type People = { source: "site" | "accounts"; count: number; onSite: number; inChats: number | null; asOf: string; people: PersonRow[]; accounts: AccountRow[]; organizers: Array<{ name: string }> };
+export type PersonRow = { username: string; name: string; role: "organizer" | "member"; family: string | null; site: PeopleSite; telegram: PeopleTelegram; whatsapp: PeopleWhatsApp; whatsappChat?: PeopleWhatsAppChat; joined?: boolean };
+/** An organizer who can be removed from the People panel (x-dashboard-user-pages S6). `id` is a membership's opaque id; `removable` is the server's answer for this viewer. */
+export type PeopleTeamRow = { id: string; name: string; kind: "co_organizer" | "organizer_link" | "secondary"; removable: boolean };
+/** An organizer link not yet opened, or expired. A traveller's unused link shows on the traveller's own row (`site.state === "invited"`). */
+export type PeopleInviteRow = { id: string; name: string; role: "organizer"; state: "unused" | "expired"; expiresAt: string };
+export type AccountRow = { name: string; role: string; site: PeopleSite; id?: string; removable?: boolean };
+export type People = { source: "site" | "accounts"; count: number; onSite: number; inChats: number | null; asOf: string; people: PersonRow[]; accounts: AccountRow[]; organizers: Array<{ name: string }>; team?: PeopleTeamRow[]; invites?: PeopleInviteRow[] };
 const peopleSiteSchema = z.object({ state: z.enum(["seen", "invited", "none"]), at: z.string().nullable() });
 const peopleSchema: z.ZodType<People> = z.object({
   source: z.enum(["site", "accounts"]), count: z.number().int().min(0), onSite: z.number().int().min(0), inChats: z.number().int().min(0).nullable(), asOf: z.string(),
@@ -445,11 +449,38 @@ const peopleSchema: z.ZodType<People> = z.object({
     username: z.string(), name: z.string(), role: z.enum(["organizer", "member"]), family: z.string().nullable(), site: peopleSiteSchema,
     telegram: z.enum(["in_group", "not_in_group", "not_linked", "unknown", "no_group"]), whatsapp: z.enum(["connected", "unknown"]),
     whatsappChat: z.object({ state: z.enum(["seen", "left", "none"]), at: z.string().nullable() }).optional(),
+    joined: z.boolean().optional(),
   })),
-  accounts: z.array(z.object({ name: z.string(), role: z.string(), site: peopleSiteSchema })),
+  accounts: z.array(z.object({ name: z.string(), role: z.string(), site: peopleSiteSchema, id: z.string().optional(), removable: z.boolean().optional() })),
   organizers: z.array(z.object({ name: z.string() })),
+  // Absent from a control plane that does not have Add / Remove yet: the panel then offers neither.
+  team: z.array(z.object({ id: z.string(), name: z.string(), kind: z.enum(["co_organizer", "organizer_link", "secondary"]), removable: z.boolean() })).optional(),
+  invites: z.array(z.object({ id: z.string(), name: z.string(), role: z.literal("organizer"), state: z.enum(["unused", "expired"]), expiresAt: z.string() })).optional(),
 });
 export const getPeople = (tripId: string) => api<unknown>(`/v1/trips/${encodeURIComponent(tripId)}/people`).then((value) => peopleSchema.parse(value));
+
+/**
+ * Add a person, New link and Remove (x-dashboard-user-pages S6, AC-20 to AC-22). Adding a traveller makes them on the trip site and makes the
+ * link in one request; an organizer is made with no traveller. The link is in `joinUrl` ONCE: only its digest is stored, so it cannot be shown again.
+ */
+export type NewPerson = { name: string; role: "traveller" | "organizer"; age: "adult" | "child" };
+export type PersonAdded = {
+  person: { username: string | null; name: string; role: "traveller" | "organizer"; ageGroup: "adult" | "child" | null };
+  invite: { id: string; status: "unused"; expiresAt: string };
+  joinUrl: string;
+};
+const personAddedSchema: z.ZodType<PersonAdded> = z.object({
+  person: z.object({ username: z.string().nullable(), name: z.string(), role: z.enum(["traveller", "organizer"]), ageGroup: z.enum(["adult", "child"]).nullable() }),
+  invite: z.object({ id: z.string(), status: z.literal("unused"), expiresAt: z.string() }),
+  joinUrl: z.string(),
+});
+export const addPerson = (tripId: string, person: NewPerson) =>
+  api<unknown>(`/v1/trips/${encodeURIComponent(tripId)}/people`, { method: "POST", body: JSON.stringify(person) }).then((value) => personAddedSchema.parse(value));
+export const newPersonLink = (tripId: string, username: string) =>
+  api<unknown>(`/v1/trips/${encodeURIComponent(tripId)}/people/${encodeURIComponent(username)}/link`, { method: "POST", body: "{}" }).then((value) => personAddedSchema.parse(value));
+export type PersonTarget = { kind: "traveller"; username: string } | { kind: "membership"; id: string } | { kind: "invite"; id: string };
+export const removePerson = (tripId: string, target: PersonTarget) =>
+  api<{ status: string }>(`/v1/trips/${encodeURIComponent(tripId)}/people/remove`, { method: "POST", body: JSON.stringify(target) });
 
 /**
  * The people who linked themselves as a traveller from the trip's Telegram group (x-telegram-identity-link, AC-16/17): the traveller's site
