@@ -18,6 +18,7 @@ import pg from "pg";
 import { buildApp } from "../src/app.js";
 import { validateArchitectureProfile } from "../src/config.js";
 import { writeAssistantEvents } from "../src/analytics/store.js";
+import { tooManyEvents } from "../src/owner-helpfulness.js";
 import type { AssistantEvent } from "../src/analytics/contract.js";
 import { applyMigrations } from "../src/migrations.js";
 import { createOwnerAccount } from "../src/owner-auth.js";
@@ -428,6 +429,7 @@ describe("owner dashboard F5: the helpfulness scorecard over the owner API", { s
       ["from=2020-01-01", "range_too_long", "years"],
       ["from=2027-1-1&until=2027-01-05", "bad_range", "malformed from"],
       ["until=2027-02-30", "bad_range", "an unreal day"],
+      ["from=0000-01-01&until=0000-01-02", "bad_range", "a year Postgres has no date for"],
       ["from=2027-01-10&until=2027-01-09", "bad_range", "reversed"],
       ["from=2027-01-01&from=2027-01-02", "bad_range", "repeated"],
       ["from=2027-01-10T00:00:00Z&until=2027-01-12", "bad_range", "a timestamp"],
@@ -536,6 +538,40 @@ describe("owner dashboard F5: the helpfulness scorecard over the owner API", { s
     }
   });
 
+  test("a failure while the credential is looked up is a fixed 503, for a caller nobody has authenticated", async () => {
+    const app = appOnce();
+    const s = await freshOwner(app, "dror");
+    const keyShaped = `kok_${"A".repeat(43)}`;
+    for (const table of ["owner_api_keys", "owner_sessions"]) {
+      await pool.query(`ALTER TABLE control_plane.${table} RENAME TO ${table}_away`);
+      try {
+        const headers = table === "owner_api_keys" ? onHost({ authorization: `Bearer ${keyShaped}` }) : asSession(s);
+        for (const url of [fleetUrl(), tripUrl(tripA)]) {
+          const response = await get(app, url, headers);
+          assert.equal(response.statusCode, 503, `${table}: ${response.body}`);
+          assert.deepEqual(response.json(), { error: "UNAVAILABLE" });
+          assert.doesNotMatch(response.body, /relation|does not exist|42P01|owner_/i);
+        }
+      } finally {
+        await pool.query(`ALTER TABLE control_plane.${table}_away RENAME TO ${table}`);
+      }
+    }
+    assert.ok(logLines.some((line) => line.includes("owner.guard_failed") && line.includes("42P01")), "logged with the code only");
+  });
+
+  test("a window with more events than one read rolls up is refused, per trip and for the fleet", async () => {
+    await seedMain();
+    const window = { from: new Date("2027-01-01T00:00:00Z"), to: new Date("2027-02-01T00:00:00Z") };
+    const all = Number((await pool.query("SELECT count(*)::int AS n FROM control_plane.assistant_events WHERE trip_id IS NOT NULL AND occurred_at >= $1 AND occurred_at < $2", [window.from, window.to])).rows[0].n);
+    const ofA = Number((await pool.query("SELECT count(*)::int AS n FROM control_plane.assistant_events WHERE trip_id = $3 AND occurred_at >= $1 AND occurred_at < $2", [window.from, window.to, tripA])).rows[0].n);
+    assert.ok(ofA > 1 && all >= ofA);
+    assert.equal(await tooManyEvents(pool, window, null, all), false, "exactly the limit is served");
+    assert.equal(await tooManyEvents(pool, window, null, all - 1), true);
+    assert.equal(await tooManyEvents(pool, window, tripA, ofA), false);
+    assert.equal(await tooManyEvents(pool, window, tripA, ofA - 1), true);
+    assert.equal(await tooManyEvents(pool, window, null), false, "the real limit is far above a seeded trip");
+  });
+
   test("what the page must say it cannot measure and the caveats come with every answer", async () => {
     await seedMain();
     const app = appOnce();
@@ -545,7 +581,7 @@ describe("owner dashboard F5: the helpfulness scorecard over the owner API", { s
       assert.deepEqual(answer.notMeasurable.map((n: J) => n.key), ["traveller_self_service_rate", "post_write_trust_rate", "person_corrected_assistant", "repeat_question", "reply_solved_it"]);
       assert.ok(answer.notMeasurable.every((n: J) => typeof n.reason === "string" && n.reason.length > 20));
       assert.equal(answer.caveats.length, 2);
-      assert.match(answer.caveats[0], /relay restart/);
+      assert.match(answer.caveats[0], /relay was restarted/);
     }
   });
 });

@@ -98,8 +98,8 @@ describe("one trip's helpfulness scorecard", () => {
     expect(line(reply, "Asked the assistant")).toHaveTextContent("45 passed to the assistant, 3 handled by the relay, 2 lost");
     expect(line(reply, "Reply time, median")).toHaveTextContent("4.2 s · 42 replies");
     expect(line(reply, "Reply time, 95th")).toHaveTextContent("15.8 s");
-    expect(line(reply, "Silent when named")).toHaveTextContent("1 of 42 replies");
-    expect(line(reply, "Replies the platform refused")).toHaveTextContent("0 of 42 replies");
+    expect(line(reply, "Silent when named")).toHaveTextContent(/^Silent when named\s*1$/);
+    expect(line(reply, "Replies the platform refused")).toHaveTextContent("0, beside 42 delivered");
     // Wording: plain words, no "fallback" and "Reply delivered", not "Reply answered".
     expect(document.body.textContent).not.toMatch(/fallback|Reply answered/i);
   });
@@ -181,10 +181,10 @@ describe("one trip's helpfulness scorecard", () => {
     expect(await screen.findByText("Retired")).toBeInTheDocument();
   });
 
-  it("says 'Not recorded in this period.' and shows no card or table when nothing was recorded", async () => {
+  it("says 'No messages to the assistant were recorded in this period.' and shows no card or table when nothing was recorded", async () => {
     stub({ view: view({ recorded: false, days: [] }) });
     renderAt(PAGE);
-    expect(await screen.findByText("Not recorded in this period.")).toBeInTheDocument();
+    expect(await screen.findByText("No messages to the assistant were recorded in this period.")).toBeInTheDocument();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Did people get a reply" })).not.toBeInTheDocument();
   });

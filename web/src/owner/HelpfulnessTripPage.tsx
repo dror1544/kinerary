@@ -44,8 +44,8 @@ function TotalCard({ card }: { card: Scorecard }) {
         <Line label="Lost (nothing could take it)">{formatRate(card.lostRate)}</Line>
         <Line label="Reply time, median">{formatLatency(card.replyP50Ms)}</Line>
         <Line label="Reply time, 95th">{formatLatency(card.replyP95Ms)}</Line>
-        <Line label="Silent when named">{outOf(card.silentWhenNamed, card.repliesDelivered, card.repliesDelivered === 1 ? "reply" : "replies")}</Line>
-        <Line label="Replies the platform refused">{outOf(card.repliesRefused, card.repliesDelivered, card.repliesDelivered === 1 ? "reply" : "replies")}</Line>
+        <Line label="Silent when named">{formatCount(card.silentWhenNamed)}</Line>
+        <Line label="Replies the platform refused">{`${formatCount(card.repliesRefused)}, beside ${formatCount(card.repliesDelivered)} delivered`}</Line>
       </Group>
       <Group title="What its tools returned">
         <Line label="Tool calls that returned data">{formatRate(card.toolGrounded)}</Line>
@@ -74,7 +74,7 @@ function TotalCard({ card }: { card: Scorecard }) {
         <Line label="Asked again after being ignored" detail="An estimate: the judge said no and the same person asked again by name within three minutes.">{formatRate(card.askedAgain)}</Line>
       </Group>
       <Group title="Documents and settings">
-        <Line label="Corrections proposed from documents">{outOf(card.correctionsProposed, card.documentReads, card.documentReads === 1 ? "document read" : "document reads")}</Line>
+        <Line label="Corrections proposed from documents">{card.documentReads === 0 ? "no documents read" : outOf(card.correctionsProposed, card.documentReads, card.documentReads === 1 ? "document read" : "document reads")}</Line>
         <Line label="Asked it to speak less">{formatCount(card.proactiveLowered)}</Line>
         <Line label="Asked it to speak more">{formatCount(card.proactiveRaised)}</Line>
       </Group>
@@ -87,7 +87,7 @@ export default function HelpfulnessTripPage() {
   const { query, apply } = useHelpfulnessRange();
   const view = useQuery({ queryKey: tripKey(id, query), queryFn: () => helpfulnessApi.trip(id, query), retry: false });
   const backTo = `/owner/helpfulness?${rangeSearch(query)}`;
-  if (view.error instanceof OwnerApiError && view.error.status === 404) return <><p>{describeHelpfulnessError(view.error)}</p><Link to={backTo}>Back to helpfulness</Link></>;
+  if (view.error instanceof OwnerApiError && view.error.status === 404) return <><h1>Helpfulness</h1><p>{describeHelpfulnessError(view.error)}</p><Link className="text-button" to={backTo}>Back to helpfulness</Link></>;
   const data = view.data;
   return (
     <>

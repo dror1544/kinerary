@@ -21,7 +21,7 @@
  */
 import type { FastifyInstance, FastifyReply } from "fastify";
 import type pg from "pg";
-import { deriveRates, RELAY_RESTART_CAVEAT, type Rate } from "./analytics/rates.js";
+import { deriveRates, type Rate } from "./analytics/rates.js";
 import { rollupAssistantEvents, type ChannelRoleCounts, type DayRollup } from "./analytics/store.js";
 import type { Guard, Who } from "./owner-models.js";
 import { structuredLog } from "./redaction.js";
@@ -68,7 +68,8 @@ export const HELPFULNESS_NOT_MEASURABLE: readonly { key: string; reason: string 
 ];
 
 export const HELPFULNESS_CAVEATS: readonly string[] = [
-  RELAY_RESTART_CAVEAT,
+  // The rollup's own caveat (`RELAY_RESTART_CAVEAT`, analytics/rates.ts), in words for the person reading the page.
+  "On a day the relay was restarted, \"No reply\" and \"Lost\" can read too high: a reply to a question asked before the restart is not matched to it.",
   "Reply time and no reply are counted per day over every channel together, because the relay records them once per day and not per channel.",
 ];
 
@@ -195,8 +196,17 @@ export function buildScorecard(rollup: DayRollup, ledger: readonly LedgerRow[]):
 
 export type HelpfulnessError = "bad_range" | "range_too_long" | "bad_time_zone";
 
+/**
+ * The most assistant events one read will roll up. The 31-day limit bounds days, not rows, and the rollup holds every row of the window in memory
+ * on a pool the whole API shares: past this the read is refused with `too_many_events` and the caller is told to choose a shorter range.
+ */
+export const HELPFULNESS_MAX_EVENTS = 50_000;
+
 function parseDay(value: unknown): number | null {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  // Years Postgres and this page can both mean: `0000-01-01` has the shape and is no date there.
+  const year = Number(value.slice(0, 4));
+  if (year < 2000 || year > 2100) return null;
   const at = Date.parse(`${value}T00:00:00Z`);
   return Number.isNaN(at) || new Date(at).toISOString().slice(0, 10) !== value ? null : at;
 }
@@ -285,6 +295,17 @@ const byTrip = <T extends { tripId?: string; trip_id?: string }>(items: readonly
   return map;
 };
 
+/** True when the window holds more assistant events than one read rolls up. One indexed probe: it stops at the first row past the limit. */
+export async function tooManyEvents(db: Db, window: { from: Date; to: Date }, tripId: string | null, limit: number = HELPFULNESS_MAX_EVENTS): Promise<boolean> {
+  const res = await db.query(
+    `SELECT 1 FROM control_plane.assistant_events
+      WHERE trip_id IS NOT NULL AND ($3::text IS NULL OR trip_id = $3) AND occurred_at >= $1 AND occurred_at < $2
+      OFFSET $4 LIMIT 1`,
+    [window.from, window.to, tripId, limit],
+  );
+  return res.rows.length > 0;
+}
+
 /** Every trip with an assistant event in the window, most asked first (ties by trip id). Events with no trip are in no rollup. */
 export async function fleetHelpfulness(db: Db, window: { from: Date; to: Date }, q: { timeZone: string; from: string; until: string }): Promise<FleetAnswer> {
   const rollups = await rollupAssistantEvents(db, { timeZone: q.timeZone, from: window.from, to: window.to });
@@ -300,10 +321,12 @@ export async function fleetHelpfulness(db: Db, window: { from: Date; to: Date },
   return { timeZone: q.timeZone, from: q.from, until: q.until, recorded: trips.length > 0, trips, notMeasurable: HELPFULNESS_NOT_MEASURABLE.map((n) => ({ ...n })), caveats: [...HELPFULNESS_CAVEATS] };
 }
 
-/** One trip: the total, and a card for each local day that has an assistant event, newest first. Null for a trip that does not exist. */
-export async function tripHelpfulness(db: Db, tripId: string, window: { from: Date; to: Date }, q: { timeZone: string; from: string; until: string }): Promise<TripAnswer | null> {
+/** One trip: the total, and a card for each local day that has an assistant event, newest first. Null for a trip that does not exist; the refusal word when the window holds too many events. */
+export async function tripHelpfulness(db: Db, tripId: string, window: { from: Date; to: Date }, q: { timeZone: string; from: string; until: string }): Promise<TripAnswer | "too_many_events" | null> {
   const trip = (await tripRows(db, [tripId])).get(tripId);
   if (!trip) return null;
+  // After the trip is known to exist: a trip that is not there costs no read of the events.
+  if (await tooManyEvents(db, window, tripId)) return "too_many_events";
   const rollups = await rollupAssistantEvents(db, { tripId, timeZone: q.timeZone, from: window.from, to: window.to });
   const ledger = await ledgerRows(db, window, q.timeZone, tripId);
   const days = rollups.map((d) => ({ day: d.local_day, card: buildScorecard(d, ledger.filter((r) => r.day === d.local_day)) }))
@@ -353,6 +376,7 @@ export function registerHelpfulnessRoutes(ctx: HelpfulnessContext): void {
     try {
       const window = await windowFor(q);
       if (window === "bad_time_zone") return reply.code(400).send({ error: window });
+      if (await tooManyEvents(db, window, null)) return reply.code(400).send({ error: "too_many_events" });
       const answer = await fleetHelpfulness(db, window, q);
       await audit("owner.read.usage", who.owner.id, "helpfulness", via(who));
       return answer;
@@ -371,6 +395,7 @@ export function registerHelpfulnessRoutes(ctx: HelpfulnessContext): void {
       if (window === "bad_time_zone") return reply.code(400).send({ error: window });
       const answer = await tripHelpfulness(db, tripId, window, q);
       if (!answer) return reply.code(404).send({ error: "not_found" });
+      if (answer === "too_many_events") return reply.code(400).send({ error: answer });
       await audit("owner.read.usage", who.owner.id, `helpfulness:trip:${tripId}`, via(who));
       return answer;
     } catch (error) { return unavailable(reply, error); }

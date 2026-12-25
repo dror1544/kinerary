@@ -123,6 +123,7 @@ export function describeHelpfulnessError(error: unknown, scope: "trip" | "fleet"
   if (error.status === 404 && scope === "trip") return "No such trip.";
   switch (error.code) {
     case "range_too_long": return "Choose at most 31 days.";
+    case "too_many_events": return "That is too much to show at once. Choose fewer days.";
     case "bad_time_zone": return "That time zone is not known.";
     case "bad_range": return "Those days are not valid. Choose a first day that is not after the last day.";
     default: return "The request could not be completed.";

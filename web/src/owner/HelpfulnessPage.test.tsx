@@ -137,10 +137,10 @@ describe("the helpfulness list", () => {
     expect(paramsOf(href)).toEqual({ from: "2026-12-01", until: "2026-12-24", tz: "Asia/Tokyo" });
   });
 
-  it("says 'Not recorded in this period.' once, and shows no table, when nothing was recorded", async () => {
+  it("says 'No messages to the assistant were recorded in this period.' once, and shows no table, when nothing was recorded", async () => {
     stub({ fleet: fleet({ recorded: false, trips: [] }) });
     renderAt(`/owner/helpfulness${RANGE}`);
-    expect(await screen.findByText("Not recorded in this period.")).toBeInTheDocument();
+    expect(await screen.findByText("No messages to the assistant were recorded in this period.")).toBeInTheDocument();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
   });
 

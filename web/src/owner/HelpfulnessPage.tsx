@@ -37,12 +37,12 @@ export function RangeControl({ query, error, onApply }: { query: HelpfulnessQuer
         <button className="button">Show</button>
       </form>
       {error ? <p className="notice notice-inline" role="alert">{error}</p> : null}
-      <p className="subtle">Days are counted in {query.tz} time. At most 31 days at a time.</p>
+      <p className="subtle">{error ? "At most 31 days at a time." : `Days are counted in ${query.tz} time. At most 31 days at a time.`}</p>
     </>
   );
 }
 
-export const NOT_RECORDED_SENTENCE = "Not recorded in this period.";
+export const NOT_RECORDED_SENTENCE = "No messages to the assistant were recorded in this period.";
 
 /** What is not measured and what to read with care, in the API's own sentences. Nothing when the API sent none. */
 export function Notes({ notes }: { notes: HelpfulnessNotes }) {

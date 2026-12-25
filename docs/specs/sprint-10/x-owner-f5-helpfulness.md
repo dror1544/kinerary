@@ -116,7 +116,7 @@ type Scorecard = {
 A total over several days is computed from the summed counts (and, for the two reply times, from the pooled
 latencies), never by averaging daily rates.
 
-Refusals: `400 {error:"bad_range"|"range_too_long"|"bad_time_zone"}`. No Postgres text in any error body.
+Refusals: `400 {error:"bad_range"|"range_too_long"|"bad_time_zone"|"too_many_events"}`. No Postgres text in any error body.
 
 ### 5.2 Pages: `web/src/owner/`
 
@@ -167,3 +167,26 @@ choices the spec left open.
 - **Audit.** One `owner.read.usage` row per answered read, target `helpfulness` or `helpfulness:trip:<id>`; the range and zone are not in it.
 - **A database failure** is `500 {"error":"unavailable"}`, logged as `owner.helpfulness_failed` with the Postgres error code only.
 - **Unknown or mis-shaped trip id** on the trip route is `404 {"error":"not_found"}`, after the range and zone checks and, for a mis-shaped id, with no query.
+
+## 10. After the boundary review (2026-12-25)
+
+No High or Medium finding. Fixed in this slice:
+
+- **A limit on events per read.** The 31-day limit bounds days, not rows, and the rollup holds a window's rows in memory on the pool the whole API
+  shares. A window with more than 50,000 assistant events (`HELPFULNESS_MAX_EVENTS`; per trip on the trip route) is refused with
+  `400 too_many_events` before the rollup runs. The page says to choose fewer days.
+- **A year outside 2000 to 2100** is `bad_range` (year `0000` reached Postgres and came back as a 500).
+- **The owner guard** (every `/v1/owner/*` route, older code): a database failure while the credential is looked up was answered with the
+  driver's own message, before anyone was authenticated. It is now `503 {"error":"UNAVAILABLE"}`, logged as `owner.guard_failed` with the error
+  code only.
+- **Wording:** the restart caveat is a sentence for a person; counts that are not part of the delivered replies no longer read "N of M replies".
+
+Left open, each older code or a decision:
+
+- The fleet route counts a reply stored under another trip toward the trip whose turn it answers (the rollup reads replies by turn id); the trip
+  route does not. Only a relay fault writes such a row.
+- A 404 for an unknown trip id writes no audit row.
+- A slug is built from the organizer's own destination answer, so it can hold a word the organizer typed. Other owner routes already serve it.
+- `CET`, `EET`, `MET` and `WET` differ by an hour in summer between Postgres and the browser's default-range arithmetic.
+- No statement timeout on these reads.
+

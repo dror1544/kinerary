@@ -131,6 +131,18 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
 
   /** Runs the credential, scope and CSRF checks. Sends the refusal itself and returns null, or returns who is calling. */
   async function guard(request: FastifyRequest, reply: FastifyReply, need: Need, mutation: boolean): Promise<OwnerContext | null> {
+    // A database failure while the credential is being looked up must not reach the caller as the driver's own message: this runs before
+    // anyone is authenticated, and the app has no error handler of its own. A fixed body, and the error code only in the log.
+    try {
+      return await checkCredential(request, reply, need, mutation);
+    } catch (error) {
+      const code = typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : "unknown";
+      log(structuredLog("error", "owner.guard_failed", { code }));
+      if (!reply.sent) reply.code(503).send({ error: "UNAVAILABLE" });
+      return null;
+    }
+  }
+  async function checkCredential(request: FastifyRequest, reply: FastifyReply, need: Need, mutation: boolean): Promise<OwnerContext | null> {
     const authorization = request.headers.authorization;
     if (authorization !== undefined) {
       const presented = /^Bearer (\S+)$/.exec(authorization)?.[1];

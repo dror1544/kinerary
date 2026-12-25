@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { emptyDayRollup, RELAY_RESTART_CAVEAT } from "../src/analytics/rates.js";
+import { emptyDayRollup } from "../src/analytics/rates.js";
 import type { DayRollup } from "../src/analytics/store.js";
 import {
   backupModelOf, buildScorecard, HELPFULNESS_CAVEATS, HELPFULNESS_NOT_MEASURABLE, HELPFULNESS_MAX_DAYS, parseHelpfulnessQuery, sumRollups,
@@ -137,7 +137,7 @@ describe("what the page says it cannot measure, and the caveats", () => {
     }
   });
   test("the relay-restart caveat is carried, with the per-day, not per-channel, sentence", () => {
-    assert.equal(HELPFULNESS_CAVEATS[0], RELAY_RESTART_CAVEAT);
+    assert.match(HELPFULNESS_CAVEATS[0]!, /^On a day the relay was restarted, .*\.$/);
     assert.equal(HELPFULNESS_CAVEATS.length, 2);
     assert.match(HELPFULNESS_CAVEATS[1]!, /per day/);
     assert.match(HELPFULNESS_CAVEATS[1]!, /channel/);
