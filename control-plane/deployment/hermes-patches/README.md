@@ -600,9 +600,9 @@ Hermes that way with the real `hermes_cli.main` (import, argument parsing, the `
 root, stops where the gateway would connect to a platform, and asserts: with `-p alsace` the home is
 `<root>/profiles/alsace` and the state is `profile`; without `-p`, from the same environment, the home is the root and the
 state is `default`, where the boundary does nothing (the control: a start that does not name a profile is not protected). A
-profile that cannot be resolved because it does not exist (or was deleted) makes Hermes exit; an unexpected error while
-resolving prints `Warning: profile override failed (...), using default` and the process runs in the `default` state, which
-this patch does not turn into a refusal (see Not covered).
+profile that cannot be resolved because it does not exist (or was deleted) makes Hermes exit. An unexpected error while
+resolving used to print `Warning: profile override failed (...), using default` and run in the `default` state; patch 0009
+turns that into a refusal (below).
 
 **Where it is asked, and where it is not.** One function, `get_profile_boundary_error(path, verb=…, listing=…)`, behind
 `_profile_boundary_reason`:
@@ -689,8 +689,8 @@ as the denylist's own comment says. Hard links and bind mounts to a refused file
 http(s). A non-local terminal backend's `fetch_remote_media` fallback for `MEDIA:` reads a sandbox, not this host. The
 `skill_manage` "not found" message still names the *other profiles* a skill of that name exists in (names only). A
 relative path is checked against the working directory the tool resolves it with (see **The working directory**, above).
-If the profile argument fails in an unexpected way the gateway starts in the `default` state and says so only in one
-stderr line (the startup paragraph above); nothing in this patch or in the repository watches for it.
+A profile that was asked for and cannot be applied no longer starts in the `default` state, and every gateway logs its
+boundary state at start: patch 0009, below.
 A profile whose context override is lost inside a worker thread falls to the process home, which is the
 `default` state when that is the root; the patch cannot tell it from the default profile.
 
@@ -753,3 +753,68 @@ grep and BSD find were. The options used (`--regexp=`, `--include=`, `--`) are o
 **Edits in the Hermes tree:** `tools/file_operations_search.py` (`_as_path_operand`, `_value_option`, and the builders of
 `_search_with_rg`, `_zero_match_probe`, `_search_files_rg`, `_grep_cmd`, `_search_with_grep`, `_search_with_grep_pruned`,
 `_search_files` (find), `_path_not_found_result`, `_path_exists_probe`) and the test above.
+
+## 0009-requested-profile-must-apply
+
+**What it does.** 0007's boundary does nothing in the `default` state, and `hermes_cli.main._apply_profile_override()`
+fell into that state on an unexpected error while applying a profile that was asked for (`Warning: profile override failed
+(...), using default`, then the start went on in the root). Two changes:
+
+- **A requested profile that cannot be applied stops the start.** Hermes exits 1 with one stderr line,
+  `Error: profile '<name>' could not be applied (<ExceptionType>: <first line of the message>); not starting in the default home`,
+  before anything else loads. A profile that does not exist already exited 1 with its own message and still does (exit code
+  1 on both, which a supervisor reads as a failed start, not as `GATEWAY_FATAL_CONFIG_EXIT_CODE` 78).
+- **Each gateway logs its boundary state once, at start**: `profile boundary: profile`, `default`, `none` or `unknown`, the
+  state 0007's `_profile_scope()` computes, as an INFO record of the logger `gateway.run` (the module logger of
+  `gateway/run.py`, under the `gateway` prefix of `hermes_logging`'s gateway component), so it lands in the profile's own
+  `logs/gateway.log`. Real line: `2026-12-26 13:49:37,895 INFO gateway.run: profile boundary: profile`. It names no path, no
+  profile name and no secret. A state that cannot be computed is logged as `unknown`, never skipped.
+
+**Every way a profile is requested at `4097709b0c`, and how each is treated.** Read from `hermes_cli/main.py`, `_parser.py`,
+`gateway/run.py`, `hermes_cli/profiles.py` and the callers that spawn `hermes`:
+
+| Request | Applied by | A failure to apply it now |
+|---|---|---|
+| `-p <name>`, `--profile <name>`, `--profile=<name>` before or after the subcommand, `-p default` | `_apply_profile_override` | exit 1, the line above |
+| the sticky `active_profile` file (read only when no flag was given, the process is not a supervised child and not an s6 `gateway run`) | the same function | exit 1, the same line, **except** `hermes profile list`, `hermes profile use default` and an `uninstall` that keeps data: they keep the old warning and run in the default home (that is their purpose when the sticky profile is gone) |
+| `HERMES_HOME` already `<root>/profiles/<name>` with no flag | nothing: the function trusts it and returns | not an application, nothing to fail |
+| `HERMES_PROFILE`, `HERMES_PROFILE_NAME` | read only for a display name and for secret scoping, never to choose a home | not a request |
+| `python -m gateway.run` | takes no profile argument, only `HERMES_HOME` | not a request; it reaches `start_gateway`, which logs the line |
+| children Hermes spawns (cron's `-p default`, the kanban dispatcher's `-p <profile>`, `hermes -p <name> gateway restart`) | `hermes_cli.main` again | as the first row |
+
+The recovery exception is the old behaviour kept, not a new hole: the same three commands are the only ones the existing
+missing-sticky-profile refusal lets through.
+
+**What the old fallback did in practice (measured, `tests/scripts/test_hermes_patch_profile_requested.py`).** With a flag in
+`argv` the fallback returned before it stripped the flag, so argparse then rejected `-p alsace` / `--profile=alsace`
+(exit 2, "'alsace' is not a `hermes` command"), after the warning: a stop, by accident, with a message that does not say
+why. The sticky form has no flag in `argv` and ran on in the default home. So the silent case on a gateway that follows
+the sticky profile (not a supervised slot, which ignores it) is the second one; the first now stops on purpose, in one
+line, with the real reason.
+
+**Unchanged, and tested on the stock tree and the patched one side by side:** a valid `-p` (the home is the profile, the
+flag is stripped); a start with no profile requested, whatever the resolver does; `hermes profile list`, also with a sticky
+profile that cannot be applied; and the two shapes of a cron child (`-p default` in the root, and `HERMES_HOME` pinned to a
+profile with no flag). The CLI logs no boundary line: only `start_gateway` does, after `_start_gateway_configure_logging`
+and before the runner is built.
+
+**Not covered.** A gateway that attaches to a host gateway, or that finds another instance running, returns before the
+line is logged: it is not the process that serves. A multiplexed gateway reports the state of its own process home, not of
+the profiles it routes turns to. An unreadable sticky `active_profile` (invalid bytes, permission) is skipped before any
+application, as before, so the gateway follows no profile and logs `default`. A `-p` value that cannot be a profile name
+(`a:b`, or after the subcommand) is not scanned as a profile; argparse then rejects it (checked on 2026-12-26), so nothing
+starts. Nothing watches the log line: reading it is a rollout step (`docs/control-plane-vm-deployment.md`). Exit 1 under a
+supervisor restarts the slot like any failed start; the patch does not choose 78.
+
+**Tests the patch carries:** `tests/hermes_cli/test_requested_profile_must_apply.py` (21 cases with the log tests below: the
+refusal for each flag form and for `-p default`, one stderr line for a multi-line exception, the sticky form, the recovery
+commands, a valid profile, no request, a missing profile) and `tests/gateway/test_profile_boundary_log.py` (the four states,
+no path or name in the line, the logger under the gateway component, an uncomputable state, and `start_gateway` logging it
+once between the logging setup and the runner). At `4097709b0c` with 0001-0008, 15 of the 21 fail and all pass patched; the
+six that pass on both are the unchanged cases. `tests/scripts/test_hermes_patch_profile_requested.py` starts the real
+`hermes_cli.main` the VM's way, against a `git archive` of `BASE_REV` for the stock tree (0001-0008) and the patched one, with a
+forced failure inside the profile override, and asserts the exit, the stderr line, that the gateway is never reached and nothing
+is created, the line in `gateway.log` once with `profile` for `-p` and `default` without, and the unchanged cases.
+
+**Edits in the Hermes tree:** `hermes_cli/main.py` (`_apply_profile_override`'s last `except`, `_is_recovery_command_quietly`),
+`gateway/run.py` (`_log_profile_boundary_state`, called from `start_gateway`), and the two tests above.

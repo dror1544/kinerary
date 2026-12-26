@@ -1,0 +1,292 @@
+diff --git a/gateway/run.py b/gateway/run.py
+--- a/gateway/run.py
++++ b/gateway/run.py
+@@ -5818,6 +5818,22 @@
+     return _resolve_gateway_exit_verdict(runner, _signal_initiated_shutdown[0])
+ 
+ 
++def _log_profile_boundary_state() -> None:
++    """One INFO line, ``profile boundary: <state>``, in the gateway's own log (Kinerary patch 0009).
++
++    ``<state>`` is what ``agent.file_safety._profile_scope()`` says (``profile``, ``default``, ``none`` or ``unknown``): a
++    gateway that is not in the ``profile`` state has no profile boundary around its file tools, and until now nothing
++    said so. The logger is this module's (``gateway.run``), which gateway.log keeps. The line names no path and no profile.
++    """
++    try:
++        from agent.file_safety import _profile_scope
++
++        state = _profile_scope()[0]
++    except Exception:
++        state = "unknown"
++    logger.info("profile boundary: %s", state if state in ("profile", "default", "none") else "unknown")
++
++
+ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = False,
+                         verbosity: Optional[int] = 0, force: bool = False) -> bool:
+     """Start the gateway and run until interrupted; False if it failed to start (non-zero exit so
+@@ -5863,6 +5879,7 @@
+         return False
+ 
+     _start_gateway_configure_logging(verbosity)
++    _log_profile_boundary_state()
+ 
+     runner = GatewayRunner(config)
+     # Multiplex: swap the launch-home file handlers for per-profile routers so each profile's records
+diff --git a/hermes_cli/main.py b/hermes_cli/main.py
+--- a/hermes_cli/main.py
++++ b/hermes_cli/main.py
+@@ -587,6 +587,16 @@
+     return _explicit_cli_profile
+ 
+ 
++def _is_recovery_command_quietly(argv: list) -> bool:
++    """``is_stale_profile_recovery_command(argv)``, and False when it cannot be answered (never a reason to run on)."""
++    try:
++        from hermes_cli.main_profile_recovery import is_stale_profile_recovery_command
++
++        return bool(is_stale_profile_recovery_command(argv))
++    except Exception:
++        return False
++
++
+ def _apply_profile_override() -> None:
+     """Pre-parse --profile/-p and set HERMES_HOME before imports."""
+     global _explicit_cli_profile
+@@ -647,7 +657,18 @@
+         print(f"Error: {exc}", file=sys.stderr)
+         sys.exit(1)
+     except Exception as exc:
+-        # A bug in profiles.py must NEVER prevent hermes from starting
++        # Kinerary patch 0009: a profile that was asked for (``-p``/``--profile``, or the sticky ``active_profile``)
++        # and cannot be applied stops the start. The old fallback ran the process in the DEFAULT home, where the
++        # profile boundary of patch 0007 does nothing, and said so in one stderr line nobody reads. The only commands
++        # that still run in the default home are the ones that are the way out of a missing sticky profile.
++        if not (from_sticky_profile and _is_recovery_command_quietly(argv)):
++            reason = (str(exc).strip().splitlines() or [""])[0][:200]
++            print(
++                f"Error: profile '{profile_name}' could not be applied ({type(exc).__name__}: {reason}); "
++                "not starting in the default home",
++                file=sys.stderr,
++            )
++            sys.exit(1)
+         print(f"Warning: profile override failed ({exc}), using default", file=sys.stderr)
+         return
+     os.environ["HERMES_HOME"] = hermes_home
+diff --git a/tests/gateway/test_profile_boundary_log.py b/tests/gateway/test_profile_boundary_log.py
+new file mode 100644
+--- /dev/null
++++ b/tests/gateway/test_profile_boundary_log.py
+@@ -0,0 +1,105 @@
++"""Each gateway logs the state of the profile boundary once, at start.
++
++Kinerary (control-plane/deployment/hermes-patches/0009): ``agent.file_safety._profile_scope()`` says whether the file
++tools are bounded to a profile (``profile``), run in the root as the default profile (``default``), in a plain install
++(``none``) or cannot tell (``unknown``). A gateway that is not in the ``profile`` state protects nothing, and nothing
++said so. ``start_gateway`` now logs ``profile boundary: <state>`` once, after logging is set up, so it lands in the
++profile's gateway.log. It names no path and no profile.
++"""
++from __future__ import annotations
++
++import logging
++
++import pytest
++
++from agent import file_safety
++
++
++@pytest.fixture
++def world(tmp_path, monkeypatch):
++    root = tmp_path / "data"
++    home = root / "profiles" / "alsace"
++    home.mkdir(parents=True)
++
++    def at(home_path, root_path=root):
++        monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: home_path)
++        monkeypatch.setattr(file_safety, "_hermes_root_path", lambda: root_path)
++    return type("World", (), {"root": root, "home": home, "at": staticmethod(at), "tmp": tmp_path})
++
++
++def _log_line(caplog):
++    from gateway.run import _log_profile_boundary_state
++    caplog.clear()
++    with caplog.at_level(logging.INFO):
++        _log_profile_boundary_state()
++    return [r for r in caplog.records if r.getMessage().startswith("profile boundary:")]
++
++
++@pytest.mark.parametrize("which, expected", [("profile", "profile"), ("default", "default"), ("none", "none"), ("unknown", "unknown")])
++def test_the_line_names_the_state_and_nothing_else(world, caplog, which, expected):
++    if which == "profile":
++        world.at(world.home)
++    elif which == "default":
++        world.at(world.root)
++    elif which == "none":
++        plain = world.tmp / "plain"
++        plain.mkdir()
++        world.at(plain, world.tmp / "plain-root")   # a home that is not under a profiles/ directory of any root
++    else:
++        world.at(world.root / "odd")   # a home that is not a profile while profiles/ exists
++    records = _log_line(caplog)
++    assert [r.getMessage() for r in records] == [f"profile boundary: {expected}"]
++    assert records[0].levelno == logging.INFO
++    assert str(world.tmp) not in records[0].getMessage() and "alsace" not in records[0].getMessage()
++
++
++def test_the_logger_belongs_to_the_gateway_component(world, caplog):
++    from hermes_logging import COMPONENT_PREFIXES
++    world.at(world.home)
++    (record,) = _log_line(caplog)
++    assert record.name.startswith(COMPONENT_PREFIXES["gateway"])
++
++
++def test_a_state_that_cannot_be_computed_is_logged_as_unknown_not_skipped(world, caplog, monkeypatch):
++    def broken():
++        raise RuntimeError("cannot say")
++    monkeypatch.setattr(file_safety, "_profile_scope", broken)
++    assert [r.getMessage() for r in _log_line(caplog)] == ["profile boundary: unknown"]
++
++
++@pytest.mark.asyncio
++async def test_start_gateway_logs_it_once_after_logging_is_set_up_and_before_the_runner(world, caplog, monkeypatch):
++    import gateway.run as run
++    world.at(world.home)
++    order: list[str] = []
++
++    class Stop(Exception):
++        pass
++
++    async def no_host(replace, force):
++        return None
++
++    class Runner:
++        def __init__(self, config):
++            order.append("runner")
++            raise Stop()
++
++    monkeypatch.setattr(run, "_host_attach_or_none", no_host)
++    monkeypatch.setattr("gateway.status.get_running_pid", lambda: None)
++    monkeypatch.setattr(run, "_start_gateway_configure_logging", lambda verbosity: order.append("logging"))
++    monkeypatch.setattr(run, "GatewayRunner", Runner)
++    monkeypatch.setattr("gateway.code_skew.record_boot_fingerprint", lambda: None)
++
++    class Handler(logging.Handler):
++        def emit(self, record):
++            if record.getMessage().startswith("profile boundary:"):
++                order.append(record.getMessage())
++
++    handler = Handler()
++    run.logger.addHandler(handler)
++    try:
++        with caplog.at_level(logging.INFO, logger=run.logger.name), pytest.raises(Stop):
++            await run.start_gateway(replace=False)
++    finally:
++        run.logger.removeHandler(handler)
++    assert order == ["logging", "profile boundary: profile", "runner"]
+diff --git a/tests/hermes_cli/test_requested_profile_must_apply.py b/tests/hermes_cli/test_requested_profile_must_apply.py
+new file mode 100644
+--- /dev/null
++++ b/tests/hermes_cli/test_requested_profile_must_apply.py
+@@ -0,0 +1,103 @@
++"""A profile that was asked for and cannot be applied stops the start instead of running in the default home.
++
++Kinerary (control-plane/deployment/hermes-patches/0009): ``_apply_profile_override`` re-homes the process for ``-p`` /
++``--profile`` (and for the sticky ``active_profile``). On an unexpected error it used to print a warning and carry on
++with the default home, where the profile boundary of 0007 does nothing. Now a requested profile that cannot be applied
++exits non-zero with one stderr line. Not changed: a profile that does not exist (already an exit), a start with no
++profile requested, and the recovery commands that run in the default home when the sticky profile is gone.
++"""
++from __future__ import annotations
++
++import os
++import sys
++
++import pytest
++
++
++@pytest.fixture(autouse=True)
++def _platform_home(tmp_path, monkeypatch):
++    monkeypatch.setattr("hermes_constants._get_platform_default_hermes_home", lambda: tmp_path / ".hermes")
++    for var in ("HERMES_SUPERVISED_CHILD", "HERMES_S6_SUPERVISED_CHILD", "INVOCATION_ID", "HERMES_GATEWAY_EXTERNAL_SUPERVISOR"):
++        monkeypatch.delenv(var, raising=False)
++
++
++def _boom(name):
++    raise RuntimeError("boom in profiles.py\nsecond line of the message")
++
++
++def _run(tmp_path, monkeypatch, argv, *, sticky=None, exported_root=True, resolve=None):
++    root = tmp_path / ".hermes"
++    (root / "profiles" / "alsace").mkdir(parents=True, exist_ok=True)
++    (root / "profiles" / "alsace" / "config.yaml").write_text("{}\n", encoding="utf-8")
++    if sticky is not None:
++        (root / "active_profile").write_text(sticky, encoding="utf-8")
++    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
++    monkeypatch.setenv("HERMES_HOME", str(root)) if exported_root else monkeypatch.delenv("HERMES_HOME", raising=False)
++    monkeypatch.setattr(sys, "argv", argv)
++    if resolve is not None:
++        monkeypatch.setattr("hermes_cli.profiles.resolve_profile_env", resolve)
++    from hermes_cli.main import _apply_profile_override
++    _apply_profile_override()
++    return root
++
++
++@pytest.mark.parametrize("argv", [
++    ["hermes", "-p", "alsace", "gateway", "run", "--replace"],
++    ["hermes", "--profile", "alsace", "gateway", "run"],
++    ["hermes", "--profile=alsace", "gateway", "run"],
++    ["hermes", "gateway", "run", "-p", "alsace"],
++    ["hermes", "-p", "default", "gateway", "run"],
++    ["hermes", "-p", "alsace", "chat"],
++    ["hermes", "-p", "alsace", "profile", "list"],
++])
++def test_an_explicit_profile_that_cannot_be_applied_stops_the_start(tmp_path, monkeypatch, capsys, argv):
++    root = tmp_path / ".hermes"
++    with pytest.raises(SystemExit) as exc:
++        _run(tmp_path, monkeypatch, argv, resolve=_boom)
++    assert exc.value.code not in (0, None)
++    assert os.environ["HERMES_HOME"] == str(root), "the process must not have been re-homed"
++    err = capsys.readouterr().err
++    assert len([ln for ln in err.splitlines() if ln.strip()]) == 1, err
++    assert "using default" not in err and "Warning" not in err
++    assert "could not be applied" in err and "default home" in err
++    assert "second line" not in err, "a multi-line exception must still be one line"
++
++
++def test_a_sticky_profile_that_cannot_be_applied_stops_a_gateway(tmp_path, monkeypatch, capsys):
++    with pytest.raises(SystemExit) as exc:
++        _run(tmp_path, monkeypatch, ["hermes", "gateway", "run"], sticky="alsace", resolve=_boom)
++    assert exc.value.code not in (0, None)
++    err = capsys.readouterr().err
++    assert len([ln for ln in err.splitlines() if ln.strip()]) == 1, err
++    assert "using default" not in err
++
++
++@pytest.mark.parametrize("argv", [
++    ["hermes", "profile", "list"],
++    ["hermes", "profile", "use", "default"],
++    ["hermes", "uninstall", "--dry-run"],
++])
++def test_the_recovery_commands_still_run_in_the_default_home(tmp_path, monkeypatch, capsys, argv):
++    root = _run(tmp_path, monkeypatch, argv, sticky="alsace", resolve=_boom)
++    assert os.environ["HERMES_HOME"] == str(root)
++    assert "profile override failed" in capsys.readouterr().err   # the warning they always had
++
++
++def test_a_valid_profile_is_applied_and_the_flag_is_stripped(tmp_path, monkeypatch, capsys):
++    root = _run(tmp_path, monkeypatch, ["hermes", "-p", "alsace", "gateway", "run", "--replace"])
++    assert os.environ["HERMES_HOME"] == str(root / "profiles" / "alsace")
++    assert sys.argv == ["hermes", "gateway", "run", "--replace"]
++    assert capsys.readouterr().err == ""
++
++
++def test_no_profile_requested_runs_in_the_default_home_whatever_resolve_does(tmp_path, monkeypatch, capsys):
++    root = _run(tmp_path, monkeypatch, ["hermes", "gateway", "run"], resolve=_boom)   # never called: nothing was asked for
++    assert os.environ["HERMES_HOME"] == str(root)
++    assert capsys.readouterr().err == ""
++
++
++def test_a_profile_that_does_not_exist_still_exits_with_its_own_message(tmp_path, monkeypatch, capsys):
++    with pytest.raises(SystemExit) as exc:
++        _run(tmp_path, monkeypatch, ["hermes", "-p", "ghost", "gateway", "run"])
++    assert exc.value.code == 1
++    assert "could not be applied" not in capsys.readouterr().err

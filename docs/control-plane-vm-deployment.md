@@ -660,7 +660,9 @@ search, list, write and patch nothing under the profiles root outside it and
 nothing of the root's own files, and not the profile's own `auth.json`, `.env`
 and `config.yaml`; and `0008-search-arguments-are-values`, under which the text of a
 search (its pattern, its file filter, its directory) is passed to ripgrep, grep and
-find as a value and never read as one of their options. For `0007` to protect a
+find as a value and never read as one of their options; and `0009-requested-profile-must-apply`, under which a
+profile that was asked for and cannot be applied stops the start (exit 1, one stderr line) instead of running in the
+default home, and each gateway logs `profile boundary: <state>` once at start. For `0007` to protect a
 profile its gateway must be in the profile state, which it is when started as
 `hermes -p <name> gateway run` (the profile argument re-homes the process), and a
 relative path must resolve inside the profile, which needs `terminal.cwd:
@@ -668,7 +670,9 @@ ${HERMES_HOME}` in that profile's `config.yaml`. The templates carry it for new
 profiles; a profile that already has a `terminal:` block keeps its own, so for each
 existing companion and for the interviewer run once, then restart that gateway:
 `hermes -p <name> config set terminal.cwd '${HERMES_HOME}'` (single quotes). Check it:
-`hermes -p <name> config get terminal.cwd`. The image running on
+`hermes -p <name> config get terminal.cwd`. After a rollout that carries 0009, check each gateway's own log:
+`grep 'profile boundary:' <profile>/logs/gateway.log | tail -1` must say `profile boundary: profile` (only the default
+gateway says `default`); any other state means that gateway runs without the boundary. The image running on
 2026-09-28 was `ab0d98414-pbf43d580` (the 0001+0002 set, per the regression
 plan `docs/test-reports/regression-plan-2026-09-28-saturday-window-monitor-and-hermes-image.md`
 section 5); an image built with 0003 has another hash, so until it is deployed
