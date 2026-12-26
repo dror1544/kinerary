@@ -317,3 +317,18 @@ The relay's two recordings and the Live page's three additions (sections 5 and 6
   lists only channels with a count in that window, in the order telegram, whatsapp, web, other; zeros are an answer.
 - **`switch_changed`**: `{ kind, at, trip, switch, on, scope }`, from `feature_switch_history`; `trip` is the trip id for the
   `trip` scope and `null` for `all_trips` and `new_trips`. `changed_by` is never read.
+
+## 12. After the boundary review (2026-12-26)
+
+No high or medium finding. Fixed here:
+
+- **The page approves only what the Telegram buttons could still approve.** An expired request, or one from a person whose account is
+  deleted or suspended, answers `409 REQUEST_EXPIRED` or `409 ACCOUNT_NOT_ACTIVE` on approve; it can still be rejected, which clears
+  it. This replaces the earlier "the owner may decide an expired request": approving one raced the person's new request and could
+  give one person two draft trips.
+- **An id that named nothing is audited as `not_found`**, never as the string the caller sent (the audit trail cannot be edited).
+- **A `since` outside the years 2000 to 2100 is a 400**, not a 500.
+
+Left open, on purpose: the owner audit row is best effort (an action stands if the row cannot be written, with a log line); a
+database that accepts a connection and never answers stalls the refusal counter until the relay restarts (the relay's replies are
+unchanged); the wrapped admin functions still write their own audit rows as `admin:api-key`, beside the owner's row.

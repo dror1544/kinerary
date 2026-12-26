@@ -303,6 +303,8 @@ describe("owner dashboard F7: operations", { skip: skip ? "no CONTROL_PLANE_TEST
       return { status: a.statusCode, code: aj.error as string | undefined, forAdmin, forOwner, owner: oj as J, adminBody: aj as J, action };
     }
     const outcomeOf = (r: { status: number; code?: string | undefined }) => (r.status < 400 ? "ok" : r.code);
+    // An id that named no trip is audited as `not_found`, never as itself.
+    const auditKey = (r: { status: number; code?: string | undefined; forOwner: string }) => (r.code === "TRIP_NOT_FOUND" ? "not_found" : r.forOwner);
 
     test("retry: unknown trip, malformed id, a state that cannot be retried, a retired trip, and a trip it can be", async () => {
       await release();
@@ -335,10 +337,10 @@ describe("owner dashboard F7: operations", { skip: skip ? "no CONTROL_PLANE_TEST
           assert.equal((await pool.query("SELECT count(*) AS n FROM control_plane.jobs WHERE trip_id = $1 AND state = 'queued'", [r.forOwner])).rows[0]!.n, "1", "the same effect: the plan is approved and its job queued");
         } else if (!r.forOwner.startsWith("trip_") || r.forOwner.length < 40) {
           // A trip id that is not one never reaches the database; the call is still an attempt at the wrapped function and is audited as such.
-          const own = await opsAudit(label === "malformed id" ? "invalid_id" : r.forOwner);
+          const own = await opsAudit(auditKey(r));
           assert.ok(own.some((row) => row.evidence.outcome === outcomeOf(r)), `${label}: audited with its outcome`);
         }
-        if (expected !== 201 && label !== "malformed id") assert.equal((await opsAudit(r.forOwner)).at(-1)?.evidence.outcome, outcomeOf(r), `${label}: the audit row carries the outcome code`);
+        if (expected !== 201) assert.equal((await opsAudit(auditKey(r))).at(-1)?.evidence.outcome, outcomeOf(r), `${label}: the audit row carries the outcome code`);
       }
     });
 
@@ -360,7 +362,7 @@ describe("owner dashboard F7: operations", { skip: skip ? "no CONTROL_PLANE_TEST
           owner: (t) => act(`/v1/owner/ops/trips/${t}/suspend`, payload),
         }, "suspend");
         assert.equal(r.status, expected, label);
-        const own = await opsAudit(r.forOwner);
+        const own = r.code === "TRIP_NOT_FOUND" ? (await opsAudit("not_found")).slice(-1) : await opsAudit(r.forOwner);
         if (expected === 400) assert.equal(own.length, 0, `${label}: a reason refused before the wrapped function writes no owner row`);
         else {
           assert.equal(own.length, 1, `${label}: one owner audit row`);
@@ -377,7 +379,7 @@ describe("owner dashboard F7: operations", { skip: skip ? "no CONTROL_PLANE_TEST
           owner: (t) => act(`/v1/owner/ops/trips/${t}/${route}`, route === "suspend" ? { reason } : {}),
         }, route);
         assert.equal(r.status, expected, label);
-        assert.equal((await opsAudit(r.forOwner)).at(-1)?.evidence.outcome, outcomeOf(r), `${label}: the outcome code is audited`);
+        assert.equal((await opsAudit(auditKey(r))).at(-1)?.evidence.outcome, outcomeOf(r), `${label}: the outcome code is audited`);
         if (route === "resume" && expected === 200) assert.equal(typeof r.owner.reapprovalNeeded, "boolean");
       }
       assert.equal((await pool.query("SELECT count(*) AS n FROM control_plane.audit_events WHERE action = 'owner.ops.suspend' AND actor_ref = $1", [`owner:${s.ownerId}`])).rows[0]!.n !== "0", true);
@@ -566,13 +568,30 @@ describe("owner dashboard F7: operations", { skip: skip ? "no CONTROL_PLANE_TEST
       assert.deepEqual(rows.map((r) => r.target_ref), ["signups"]);
     });
 
-    test("an expired request is listed as expired and the owner can still decide it (the Telegram buttons cannot: their token has run out)", async () => {
+    test("an expired request is listed as expired; the owner can reject it and cannot approve it (nor a person whose account is gone); a made-up id never reaches the audit trail", async () => {
       const app = appWith();
       const s = await freshOwner(app, "dror");
       const old = await signup("Old Request");
       await pool.query("UPDATE control_plane.signup_approval_requests SET action_expires_at = now() - interval '2 days' WHERE id = $1", [old.requestId]);
       const row = (await send(app, "GET", "/v1/owner/ops/signups", asSession(s))).json().pending.find((p: J) => p.id === old.requestId);
       assert.equal(row.expired, true);
+      // Boundary review: the page approves only what the Telegram buttons could still approve. An expired request can be cleared, not granted.
+      const refused = await send(app, "POST", `/v1/owner/ops/signups/${old.requestId}/decide`, asSession(s), { decision: "approve" });
+      assert.equal(refused.statusCode, 409);
+      assert.deepEqual(refused.json(), { error: "REQUEST_EXPIRED" });
+      assert.deepEqual([(await requestRow(old.requestId)).state, (await requestRow(old.requestId)).trip_id], ["pending", null]);
+      // A person whose account is gone is not granted a trip either.
+      const gone = await signup("Gone Person");
+      await pool.query("UPDATE control_plane.users SET status = 'deleted' WHERE id = (SELECT user_id FROM control_plane.signup_approval_requests WHERE id = $1)", [gone.requestId]);
+      const goneAnswer = await send(app, "POST", `/v1/owner/ops/signups/${gone.requestId}/decide`, asSession(s), { decision: "approve" });
+      assert.deepEqual([goneAnswer.statusCode, goneAnswer.json()], [409, { error: "ACCOUNT_NOT_ACTIVE" }]);
+      // A caller-chosen id that names nothing is never written into the audit trail as itself.
+      const madeUp = "trip_DanaCohenLivesAt12MainStreet";
+      assert.equal((await send(app, "POST", `/v1/owner/ops/trips/${madeUp}/resume`, asSession(s), {})).statusCode, 404);
+      assert.equal((await send(app, "POST", `/v1/owner/ops/signups/sreq_DanaCohenLivesAt12Main/decide`, asSession(s), { decision: "reject" })).statusCode, 404);
+      const leaked = await pool.query("SELECT count(*)::int AS n FROM control_plane.audit_events WHERE target_ref LIKE '%DanaCohen%'");
+      assert.equal(leaked.rows[0]!.n, 0);
+      assert.equal((await send(app, "GET", "/v1/owner/ops/failures?since=-100000-01-01T00:00:00Z", asSession(s))).statusCode, 400);
       assert.equal((await send(app, "POST", `/v1/owner/ops/signups/${old.requestId}/decide`, asSession(s), { decision: "reject" })).statusCode, 200);
       assert.equal((await requestRow(old.requestId)).state, "rejected");
     });

@@ -230,6 +230,9 @@ const SENTENCES: Record<string, string> = {
   TRIP_IN_USE: "This trip is in use, so the change needs your confirmation.",
   LIVE_REQUIRED: "This trip is in use, so the change needs your confirmation.",
   ALREADY_DECIDED: "Someone already decided this one.",
+  REQUEST_EXPIRED: "This request has run out, so it can only be rejected. The person can ask again.",
+  ACCOUNT_NOT_ACTIVE: "This person's account is no longer active, so the request can only be rejected.",
+  SCOPE_NOT_ALLOWED: "A switch can be changed here for this trip only.",
   // Refusals the same routes give that the brief does not list.
   TRIP_NOT_CONFIRMED: "This trip has no confirmed answers yet, so there is nothing to retry.",
   NO_INTAKE_VERSION: "This trip has no confirmed answers yet, so there is nothing to retry.",
