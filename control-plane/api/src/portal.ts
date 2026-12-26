@@ -2018,8 +2018,8 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     return preview;
   });
 
-  // Mark a trip cancelled or postponed, or undo the mark (`{ disposition: "cancelled" | "postponed" | null }`): the owner or a co-organizer (an active
-  // owner or organizer membership with dashboard access), not a member. It is reversible and deletes nothing, so it is not a full-session matter; policy
+  // Mark a trip cancelled or postponed, or undo the mark (`{ disposition: "cancelled" | "postponed" | null }`): the owner only (an active
+  // owner membership with dashboard access), not a co-organizer or a member (owner's decision, 2026-12-26). It is reversible and deletes nothing, so it is not a full-session matter; policy
   // "account" still keeps a Telegram-minted session out. A dated change of a postponed trip clears the mark in the database; the worker stops the
   // companion of a marked trip on its next sweep.
   app.put("/v1/trips/:id/disposition", async (request, reply) => {
@@ -2028,7 +2028,7 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     reply.header("cache-control", "private, no-store");
     const tripId = (request.params as { id?: string }).id ?? "";
     const member = await membership(deps, tripId, user.id);
-    if (!member || !isOrganizerRole(member.role) || !member.dashboard_access) return reply.code(404).send({ error: "NOT_FOUND" });
+    if (!member || member.role !== "owner" || !member.dashboard_access) return reply.code(404).send({ error: "NOT_FOUND" });
     if (!(await featureEnabled(deps.db, tripId, TRIP_DELETE_SWITCH, deps.emailAuthLog))) return reply.code(404).send({ error: "NOT_FOUND" });
     const body = request.body;
     const value = body && typeof body === "object" && !Array.isArray(body) && Object.keys(body).length === 1 && "disposition" in body

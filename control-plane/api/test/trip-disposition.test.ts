@@ -1,15 +1,16 @@
 /**
  * Cancelled and postponed trips, slice S1 (docs/specs/sprint-10/x-trip-delete.md): AC-34, `PUT /v1/trips/:id/disposition`.
  *
- * "The owner or a co-organizer can mark a trip cancelled or postponed and undo it. A member cannot. A dated change of a postponed trip
+ * "Only the owner can mark a trip cancelled or postponed and undo it. A co-organizer or a member cannot. A dated change of a postponed trip
  * clears the mark. The mark stops the companion (DISPOSITION) on the next sweep." The stop itself is the worker's
  * (control-plane/worker/tests/test_gateway_reconcile.py); here the API, the columns and the database's own clearing on new dates.
- * The mark is NOT a full-session matter: any organizer-side member with dashboard access may set it, whichever way they signed in.
+ * The mark is NOT a full-session matter: the owner may set it, whichever way they signed in.
  */
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import pg from "pg";
 import { PORTAL_SCOPE_POLICY } from "../src/portal-scope.js";
+import { setDisposition } from "../src/trip-disposition.js";
 import { testDatabaseUrl } from "./support/test-database.js";
 import { call, evidence, makeApp, mkCast, sessionWith, switchOn, telegramMintedSession, type TestApp } from "./support/trip-delete-fixture.js";
 import { freshDatabase } from "./support/whatsapp-fixture.js";
@@ -64,22 +65,26 @@ describe("cancelled and postponed: PUT /v1/trips/:id/disposition", { skip: SKIP 
     assert.deepEqual(await row(f.tripId), { disposition: null, disposition_at: null, disposition_by: null });
   });
 
-  test("AC-34: a co-organizer can mark and undo, and records themselves as the author", async () => {
+  test("AC-34: a co-organizer cannot mark or undo, even one with dashboard access: only the owner (owner's decision, 2026-12-26)", async () => {
     const f = await ready();
     let r = await call(app, f.co, "PUT", url(f.tripId), { disposition: "postponed" });
     evidence("co-organizer PUT disposition postponed", r);
-    assert.equal(r.statusCode, 200, r.body);
-    assert.equal((await row(f.tripId)).disposition, "postponed");
-    assert.equal((await row(f.tripId)).disposition_by, f.coId);
+    notFound(r);
+    assert.deepEqual(await row(f.tripId), { disposition: null, disposition_at: null, disposition_by: null });
+    assert.equal((await call(app, f.owner, "PUT", url(f.tripId), { disposition: "cancelled" })).statusCode, 200);
     r = await call(app, f.co, "PUT", url(f.tripId), { disposition: null });
-    assert.equal(r.statusCode, 200);
-    assert.equal((await row(f.tripId)).disposition, null);
+    evidence("co-organizer PUT disposition null (undo)", r);
+    notFound(r);
+    assert.equal((await row(f.tripId)).disposition, "cancelled");
+    // The writer holds the rule by itself, not only the route in front of it.
+    assert.deepEqual(await setDisposition(pool, { tripId: f.tripId, userId: f.coId, disposition: null }), { ok: false, reason: "NOT_FOUND" });
+    assert.equal((await row(f.tripId)).disposition, "cancelled");
   });
 
-  test("AC-34: the mark is not a full-session matter: an organizer who arrived by an emailed link, or with no method recorded, may set it", async () => {
+  test("AC-34: the mark is not a full-session matter: an owner who arrived by an emailed link, or with no method recorded, may set it", async () => {
     const f = await ready();
     for (const method of ["email_link", "password_reset", "invite", "trip_password", null] as const) {
-      const r = await call(app, await sessionWith(pool, f.coId, method), "PUT", url(f.tripId), { disposition: "cancelled" });
+      const r = await call(app, await sessionWith(pool, f.ownerId, method), "PUT", url(f.tripId), { disposition: "cancelled" });
       assert.equal(r.statusCode, 200, `${method}: ${r.body}`);
       await pool.query("UPDATE control_plane.trips SET disposition = NULL, disposition_at = NULL, disposition_by = NULL WHERE id = $1", [f.tripId]);
     }
@@ -96,10 +101,10 @@ describe("cancelled and postponed: PUT /v1/trips/:id/disposition", { skip: SKIP 
     notFound(await call(app, f.owner, "PUT", url("trip_doesnotexist0001"), { disposition: "cancelled" }));
   });
 
-  test("AC-34: an organizer's membership without dashboard access, or a member's mark on a retired trip, is a 404", async () => {
+  test("AC-34: an owner's membership without dashboard access, or a mark on a retired trip, is a 404", async () => {
     const f = await ready();
-    await pool.query("UPDATE control_plane.trip_memberships SET dashboard_access = false WHERE trip_id = $1 AND user_id = $2", [f.tripId, f.coId]);
-    notFound(await call(app, f.co, "PUT", url(f.tripId), { disposition: "cancelled" }));
+    await pool.query("UPDATE control_plane.trip_memberships SET dashboard_access = false WHERE trip_id = $1 AND user_id = $2", [f.tripId, f.ownerId]);
+    notFound(await call(app, f.owner, "PUT", url(f.tripId), { disposition: "cancelled" }));
     const retired = await ready();
     await pool.query("UPDATE control_plane.trips SET slug = 'retired-' || slug WHERE id = $1", [retired.tripId]);
     notFound(await call(app, retired.owner, "PUT", url(retired.tripId), { disposition: "cancelled" }));
@@ -161,17 +166,17 @@ describe("cancelled and postponed: PUT /v1/trips/:id/disposition", { skip: SKIP 
     assert.deepEqual(await row(f.tripId), { disposition: null, disposition_at: null, disposition_by: null });
   });
 
-  test("setting the same mark again changes nothing (the time and the author of the first mark stand); changing it moves both", async () => {
+  test("setting the same mark again changes nothing (the time and the author of the first mark stand); changing it moves the time", async () => {
     const f = await ready();
     await call(app, f.owner, "PUT", url(f.tripId), { disposition: "cancelled" });
     const first = await row(f.tripId);
     await new Promise((resolve) => setTimeout(resolve, 15));
-    assert.equal((await call(app, f.co, "PUT", url(f.tripId), { disposition: "cancelled" })).statusCode, 200);
+    assert.equal((await call(app, f.owner, "PUT", url(f.tripId), { disposition: "cancelled" })).statusCode, 200);
     assert.deepEqual(await row(f.tripId), first);
-    await call(app, f.co, "PUT", url(f.tripId), { disposition: "postponed" });
+    await call(app, f.owner, "PUT", url(f.tripId), { disposition: "postponed" });
     const changed = await row(f.tripId);
     assert.equal(changed.disposition, "postponed");
-    assert.equal(changed.disposition_by, f.coId);
+    assert.equal(changed.disposition_by, f.ownerId);
     assert.ok(changed.disposition_at!.getTime() > first.disposition_at!.getTime());
     // Undoing an unmarked trip is fine and changes nothing.
     await call(app, f.owner, "PUT", url(f.tripId), { disposition: null });
@@ -189,11 +194,11 @@ describe("cancelled and postponed: PUT /v1/trips/:id/disposition", { skip: SKIP 
 
   test("a change is recorded in the audit trail with ids only: who, which trip, what the mark became", async () => {
     const f = await ready();
-    await call(app, f.co, "PUT", url(f.tripId), { disposition: "postponed" });
+    await call(app, f.owner, "PUT", url(f.tripId), { disposition: "postponed" });
     const audit = await pool.query(
       "SELECT actor_ref, action, target_ref, evidence FROM control_plane.audit_events WHERE target_ref = $1 AND action = 'trip.disposition_set' ORDER BY occurred_at DESC LIMIT 1", [f.tripId]);
     assert.equal(audit.rowCount, 1);
-    assert.equal(audit.rows[0].actor_ref, f.coId);
+    assert.equal(audit.rows[0].actor_ref, f.ownerId);
     assert.deepEqual(audit.rows[0].evidence, { from: null, to: "postponed" });
     assert.ok(!JSON.stringify(audit.rows[0]).includes("Alsace"), "the trip's name is not in the audit row");
   });

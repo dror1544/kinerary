@@ -74,7 +74,10 @@ cancelled or postponed trips."
 **Owner, 2026-12-24, on the container after Keep memories:** "No, the trip container should go down."
 
 **Owner, 2026-12-24, on who:** "yes, only the owner can delete or zip". That holds for every trip, cancelled and
-postponed ones included. A co-organizer may mark a trip cancelled or postponed, but may not delete or zip it.
+postponed ones included.
+
+**Owner, 2026-12-26, on who may mark a trip cancelled or postponed:** "yes, only the owner can mark it". One person
+decides, because the mark stops the companion for everyone. This replaces the earlier rule that a co-organizer could.
 
 **Owner, 2026-12-25, on the grace window:** "yes, keep it 7 days". After Remove everything, or after Delete the
 archive, the data is kept 7 days and then purged for good. `purge_after` is the request's close time plus 7 days. The
@@ -361,8 +364,8 @@ delete or zip"):
 - **Keep memories**: the archive above, downloadable as a zip at any time, readable through the owner's memory. It is
   #477's "zip, then tear the site down", with the zip streamed from the archive rather than stored a second time.
 - **Remove everything**: as above, with the same grace window and purge.
-- **Only the owner** may do either, as for every trip. A co-organizer may mark the trip cancelled or postponed and undo
-  the mark, and gets no delete or zip control.
+- **Only the owner** may do either, as for every trip. Only the owner may mark the trip cancelled or postponed or undo
+  the mark (2026-12-26). A co-organizer gets no mark, delete or zip control.
 - No safe word: a cancelled or postponed trip is not running now. If its dates say it is, the running-now rule
   applies anyway.
 
@@ -671,7 +674,7 @@ The owner's memory
   names the trip each one came from.
 
 Cancelled and postponed
-- AC-34 The owner or a co-organizer can mark a trip cancelled or postponed and undo it. A member cannot. A dated change
+- AC-34 Only the owner can mark a trip cancelled or postponed and undo it. A co-organizer or a member cannot. A dated change
   of a postponed trip clears the mark. The mark stops the companion (`DISPOSITION`) on the next sweep.
 - AC-35 A trip marked cancelled or postponed is offered Keep memories (with its zip) and Remove everything, to its
   owner only, with the same full-session and typed-name rules. Given a co-organizer, then no delete or zip control is

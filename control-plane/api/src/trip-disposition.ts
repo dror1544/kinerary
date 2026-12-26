@@ -2,12 +2,12 @@
  * Cancelled and postponed trips, slice S1 (docs/specs/sprint-10/x-trip-delete.md, "Cancelled and postponed trips").
  *
  * Neither is a trip STATE: `trips.lifecycle_state` has twelve values and a thirteenth would touch every reader of it (spec F5). It is one
- * orthogonal column, `trips.disposition`, with its time and author, set and undone by the trip's owner or a co-organizer and by nobody else.
+ * orthogonal column, `trips.disposition`, with its time and author, set and undone by the trip's owner and by nobody else (owner's decision, 2026-12-26).
  * A dated change to a postponed trip clears the mark IN THE DATABASE (a trigger, 20261225100000_trip_delete.sql), so no writer of the dates
  * can forget it. The mark stops the trip's companion on the worker's next sweep (gateway_reconcile.py, reason DISPOSITION).
  *
- * Setting a mark is NOT a full-session matter: it is reversible and deletes nothing. Who may: an active owner or organizer membership with
- * dashboard access, on a trip that is not retired. A member, a stranger and the owner of another trip are all "no such trip".
+ * Setting a mark is NOT a full-session matter: it is reversible and deletes nothing. Who may: the active owner membership with
+ * dashboard access, on a trip that is not retired. A co-organizer, a member, a stranger and the owner of another trip are all "no such trip".
  */
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
@@ -35,7 +35,7 @@ export async function setDisposition(
       `SELECT t.disposition, t.disposition_at, t.deletion_requested_at
          FROM control_plane.trips t
          JOIN control_plane.trip_memberships m ON m.trip_id = t.id AND m.user_id = $2 AND m.status = 'active'
-              AND m.role IN ('owner', 'organizer') AND m.dashboard_access = true
+              AND m.role = 'owner' AND m.dashboard_access = true
         WHERE t.id = $1 AND ${NOT_RETIRED_SQL}
         FOR UPDATE OF t`,
       [input.tripId, input.userId]);
