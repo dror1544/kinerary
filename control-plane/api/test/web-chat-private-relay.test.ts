@@ -98,6 +98,8 @@ describe("private conversations: the relay's loop and transport (S3, S4b)", { sk
       renewConversation: async (chat: string) => { await renewCompanionConversation(pool, chat); },
       // As server.ts wires it, for this trip's own room only: `trip-room` is the web room.
       resolveChatAlias: async (_gateway: string, alias: string) => (alias === "trip-room" ? chatId : null),
+      // A reminder aimed at a private chat this profile no longer owns: this trip has no Telegram group, so its web room gets it.
+      resolvePrivateReminder: async () => ({ chatId, sourcePlatform: "telegram" }),
       ...(options.interim ? { interim: options.interim } : {}),
     });
     await connector.listen();
@@ -480,6 +482,23 @@ describe("private conversations: the relay's loop and transport (S3, S4b)", { sk
     assert.equal(s.site.companionRows().length, 0);
     assert.ok(s.logs.some((l) => l.includes("relay.web_chat_private_send_refused") && l.includes("unplaced_no_thread_no_turn")));
     assert.equal((await gw.ask(send(s.chatId, "Good morning from the room", { thread: "room" }))).success, true, "the room's own session still posts");
+  });
+
+  test("R1: an organizer's reminder rerouted to the trip's web room (no Telegram group) is the room's and is posted, with private conversations on and after a private turn", async () => {
+    const s = await stack();
+    const gw = await s.gateway();
+    // A private Telegram chat that now belongs to another trip's companion: out of this gateway's scope, so the reminder is rerouted.
+    const otherTrip = await mkTrip(pool, { profile: `gw-other-${Math.random().toString(36).slice(2, 8)}` });
+    const dm = String(Math.floor(Math.random() * 1e9) + 1);
+    await pool.query("INSERT INTO control_plane.telegram_chat_bindings(id, chat_id, trip_id, hermes_profile) VALUES ($1, $2, $3, $4)",
+      [`tcb_${Math.random().toString(36).slice(2, 12)}`, dm, otherTrip, "someone-else"]);
+    const turn = s.site.postPrivate("maya", "PRIVATE-BEFORE-REMINDER", { id: 11, parties: ["Maya"] }, { displayName: "Maya" });
+    await until(() => gw.inbound.length === 1, "private turn");
+    assert.equal((await gw.ask(send(s.chatId, "private answer", { replyTo: String(turn.seq), thread: "conv-11" }))).success, true);
+    const reminder = await gw.ask(send(dm, "Pack the passports"));
+    assert.equal(reminder.success, true, JSON.stringify(reminder));
+    assert.equal(s.site.companionRows().find((r) => r.text === "Pack the passports")!.conversation_id, null);
+    assert.ok(s.logs.some((l) => l.includes("relay.private_reminder_rerouted")));
   });
 
   test("N1: with the private switch off, a send with neither thread nor turn goes to the room as before", async () => {

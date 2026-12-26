@@ -30,7 +30,7 @@ import { InboundClock, SYSTEM_SEND_NOT_ALLOWED, systemSendPolicy, type SystemSen
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { InlineKeyboard } from "../chat-router.js";
-import { chatKind, chatPlatformOf, digestTelegramId } from "../identity.js";
+import { chatKind, chatPlatformOf, digestTelegramId, WEB_ROOM_CHAT_ID } from "../identity.js";
 import { structuredLog } from "../redaction.js";
 import { classifyHermesNotice, HERMES_NOTICE_NOT_TAKEN, HERMES_NOTICE_REPLACEMENT, type NoticeVerdict } from "./hermes-failure-notice.js";
 import { detectInternalLeak, type LeakVerdict } from "./internal-leak.js";
@@ -786,7 +786,10 @@ export class RelayConnector {
       if (fallback && this.systemSends.reroutesPrivate(fallback.sourcePlatform)) {
         this.log(structuredLog("info", "relay.private_reminder_rerouted", { gateway_id: gatewayId, source_platform: fallback.sourcePlatform }));
         const { reply_to: _dropped, ...rest } = action;
-        action = { ...rest, chat_id: fallback.chatId };
+        // Rerouted to the trip's WEB ROOM (a trip with no Telegram group): it is the room's, as a `trip-room` send is, unless it already
+        // carries a thread of its own (re-check of #954, R1: with no thread it was refused on a trip with private conversations on).
+        const toRoom = WEB_ROOM_CHAT_ID.test(fallback.chatId) && rest.threadId === undefined;
+        action = { ...rest, chat_id: fallback.chatId, ...(toRoom ? { threadId: ROOM_THREAD } : {}) };
         scope = await this.checkScope(action, gatewayId);
       }
     }
