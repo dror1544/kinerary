@@ -197,6 +197,38 @@ describe("seedAnswersFromCard", () => {
     assert.equal(seedAnswersFromCard({ destination: null, startDate: null, endDate: null, tripType: "couple" }).trip_type?.kind === "choice", true);
   });
 
+  // The dashboard's optional description beside "Other" (Dror, 2026-12-26): read the way a typed Other answer is read.
+  test("an Other description that names one of the interview's types is that type", () => {
+    const seed = seedAnswersFromCard({ destination: null, startDate: null, endDate: null, tripType: "other", tripTypeOther: "  a trip with friends " });
+    assert.equal(seed.trip_type?.kind === "choice" && seed.trip_type.option_id, "friends");
+    assert.equal(seedAnswersFromCard({ destination: null, startDate: null, endDate: null, tripType: "other", tripTypeOther: "solo" }).trip_type?.kind === "choice", true);
+  });
+
+  test("any other Other description is recorded as the organizer's own words", () => {
+    const seed = seedAnswersFromCard({ destination: null, startDate: null, endDate: null, tripType: "other", tripTypeOther: "a round-the-world trip" });
+    assert.equal(seed.trip_type?.kind, "choice_other");
+    assert.equal(seed.trip_type?.kind === "choice_other" && seed.trip_type.other_text, "a round-the-world trip");
+  });
+
+  test("no description, a blank one, one too long, or one beside another type seeds no trip type", () => {
+    for (const tripTypeOther of [null, undefined, "   ", "x", "y".repeat(121)]) {
+      assert.equal(seedAnswersFromCard({ destination: null, startDate: null, endDate: null, tripType: "other", tripTypeOther }).trip_type, undefined, String(tripTypeOther));
+    }
+    // The description belongs to Other only: a Group trip with a stale one is still asked.
+    assert.equal(seedAnswersFromCard({ destination: null, startDate: null, endDate: null, tripType: "group", tripTypeOther: "friends" }).trip_type, undefined);
+    assert.equal(seedAnswersFromCard({ destination: null, startDate: null, endDate: null, tripType: "family", tripTypeOther: "friends" }).trip_type?.kind === "choice"
+      && seedAnswersFromCard({ destination: null, startDate: null, endDate: null, tripType: "family", tripTypeOther: "friends" }).trip_type.option_id, "family");
+  });
+
+  test("a description that says backpacking also answers the travel style, only while backpacker_trips is on", () => {
+    const card = { destination: null, startDate: null, endDate: null, tripType: "other", tripTypeOther: "backpacking in South America" };
+    const on = seedAnswersFromCard({ ...card, backpackerTrips: true });
+    assert.equal(on.trip_style?.kind === "choice" && on.trip_style.option_id, "backpacking");
+    assert.equal(on.trip_type?.kind === "choice_other" && on.trip_type.other_text, "backpacking in South America");
+    assert.equal(seedAnswersFromCard(card).trip_style, undefined, "switch off: the style question does not exist, so nothing answers it");
+    assert.equal(seedAnswersFromCard({ ...card, tripTypeOther: "solo backpacking", backpackerTrips: true }).trip_type?.kind === "choice", true);
+  });
+
   test("whitespace around a destination is trimmed, and a blank one is not seeded", () => {
     assert.equal(textOf(seedAnswersFromCard({ destination: "  Kyoto ", startDate: null, endDate: null, tripType: null }), "destination"), "Kyoto");
     assert.deepEqual(Object.keys(seedAnswersFromCard({ destination: "   ", startDate: null, endDate: null, tripType: null })), []);
@@ -462,6 +494,51 @@ describe("a trip created on the dashboard", { skip }, () => {
       const answers = await answersOf(tripId);
       assert.ok(!("trip_type" in answers), tripType);
       assert.ok("destination" in answers && "departure_date" in answers);
+    }
+  });
+
+  // Dror, 2026-12-26: "Add to the new trip page description field when other is selected, not mandatory to fill, when
+  // filled, the interview consider it also as a type and handle it accordingly".
+  test("an Other trip's description is kept with the draft and seeds the trip type the interview records", async () => {
+    const user = await organizer("Dana");
+    const { tripId, token } = await dashboardTrip(user, { ...JAPAN, tripType: "other", tripTypeOther: "  a round-the-world trip " });
+    const stored = await pool.query("SELECT draft_inputs FROM control_plane.trips WHERE id = $1", [tripId]);
+    assert.equal(stored.rows[0].draft_inputs.trip_type_other, "a round-the-world trip");
+    assert.equal((await startFromDeepLink(pool, nextChat(), token)).kind, "started");
+    const answers = await answersOf(tripId);
+    assert.equal(answers.trip_type?.kind === "choice_other" && answers.trip_type.other_text, "a round-the-world trip");
+    assert.ok(!("trip_style" in answers), "backpacker_trips is off for this trip: no style is seeded");
+  });
+
+  test("with backpacker_trips on, a description that says backpacking answers the travel style too", async () => {
+    const user = await organizer("Dana");
+    const { tripId, token } = await dashboardTrip(user, { ...JAPAN, tripType: "other", tripTypeOther: "backpacking in South America" });
+    await pool.query(
+      "INSERT INTO control_plane.feature_switch_settings(switch, scope, trip_id, enabled, changed_by) VALUES ('backpacker_trips','trip',$1,true,$2)",
+      [tripId, sha256("test:other-description")]);
+    assert.equal((await startFromDeepLink(pool, nextChat(), token)).kind, "started");
+    const answers = await answersOf(tripId);
+    assert.equal(answers.trip_style?.kind === "choice" && answers.trip_style.option_id, "backpacking");
+    assert.equal(answers.trip_type?.kind === "choice_other" && answers.trip_type.other_text, "backpacking in South America");
+  });
+
+  test("the description is Other's alone, optional, and bounded", async () => {
+    const user = await organizer("Dana");
+    const beside = await dashboardTrip(user, { ...JAPAN, tripType: "group", tripTypeOther: "friends" });
+    const kept = await pool.query("SELECT draft_inputs FROM control_plane.trips WHERE id = $1", [beside.tripId]);
+    assert.ok(!("trip_type_other" in kept.rows[0].draft_inputs), "not stored beside another type");
+    const app = buildApp(profile, { portal: portalDeps(pool) });
+    try {
+      const s = await session(user);
+      const headers = { cookie: s.cookie, "x-csrf-token": s.csrf };
+      const tooLong = await app.inject({ method: "POST", url: "/v1/trips", headers, payload: { ...JAPAN, tripType: "other", tripTypeOther: "x".repeat(121) } });
+      assert.equal(tooLong.statusCode, 400);
+      const notText = await app.inject({ method: "POST", url: "/v1/trips", headers, payload: { ...JAPAN, tripType: "other", tripTypeOther: 7 } });
+      assert.equal(notText.statusCode, 400);
+      const without = await app.inject({ method: "POST", url: "/v1/trips", headers, payload: { ...JAPAN, tripType: "other" } });
+      assert.equal(without.statusCode, 201, "the description is optional");
+    } finally {
+      await app.close();
     }
   });
 

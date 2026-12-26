@@ -1932,9 +1932,16 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     if (!destination || destination.length > 160 || !["family", "group", "couple", "other"].includes(tripType) || (startDate && endDate && endDate < startDate)) {
       return reply.code(400).send({ error: "INVALID_REQUEST" });
     }
+    // The optional description beside "Other" (Dror, 2026-12-26): the interview reads it as the trip type
+    // (`seedAnswersFromCard`). Kept for Other only; 120 is the trip-type question's own limit for a typed Other answer.
+    if (body.tripTypeOther !== undefined && body.tripTypeOther !== null && typeof body.tripTypeOther !== "string") {
+      return reply.code(400).send({ error: "INVALID_REQUEST" });
+    }
+    const tripTypeOther = tripType === "other" && typeof body.tripTypeOther === "string" ? body.tripTypeOther.replace(/\s+/g, " ").trim() : "";
+    if (tripTypeOther.length > 120) return reply.code(400).send({ error: "INVALID_REQUEST" });
     const tripId = opaque("trip");
     const title = typeof body.title === "string" && body.title.trim() ? body.title.trim().slice(0, 120) : `${destination} trip`;
-    const draftInputs = { destination, trip_type: tripType, ...(startDate ? { departure_date: startDate } : {}), ...(endDate ? { return_date: endDate } : {}) };
+    const draftInputs = { destination, trip_type: tripType, ...(tripTypeOther ? { trip_type_other: tripTypeOther } : {}), ...(startDate ? { departure_date: startDate } : {}), ...(endDate ? { return_date: endDate } : {}) };
     const client = await deps.db.connect();
     try {
       await client.query("BEGIN");
