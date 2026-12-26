@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { OwnerApiError } from "./owner-api";
+import { documentStoreLine, sendRefusalsLine } from "./ops-api";
 import { liveApi, type HealthStatus, type LiveChange, type LiveHealth, type LiveMessage, type LiveSnapshot, type LiveTripRow } from "./live-api";
 
 /**
@@ -40,7 +41,18 @@ function describeChange(change: LiveChange): string {
     case "plan_change": return "The plan changed; the group was told";
     case "release_rolled": return `Release ${change.to} rolled: ${change.result}${change.failedStep ? ` (failed at ${change.failedStep})` : ""}`;
     case "admin_action": return `Operator action: ${change.action}`;
+    case "switch_changed": return describeSwitchChange(change);
   }
+}
+
+const SWITCH_SCOPE: Record<string, string> = { trip: "for this trip", all_trips: "for every trip", new_trips: "for new trips" };
+/** "Switch web_chat turned on for this trip". The server's field names are read in both spellings, and a missing one reads as nothing. */
+function describeSwitchChange(change: Extract<LiveChange, { kind: "switch_changed" }>): string {
+  const raw = change as unknown as Record<string, unknown>;
+  const name = typeof raw.switch === "string" ? raw.switch : typeof raw.name === "string" ? raw.name : "";
+  const on = typeof raw.on === "boolean" ? raw.on : raw.enabled === true;
+  const scope = typeof raw.scope === "string" ? SWITCH_SCOPE[raw.scope] : undefined;
+  return `Switch ${name || "(unnamed)"} turned ${on ? "on" : "off"}${scope ? ` ${scope}` : ""}`;
 }
 
 const ROLE_LABEL: Record<string, string> = { organizer: "an organizer", member: "a group member", unknown: "someone not linked to the trip" };
@@ -126,11 +138,13 @@ export default function LivePage() {
   }
 
   const data: LiveSnapshot | undefined = snapshot.data;
-  const health = streamHealth ?? data?.health ?? null;
-  const slugOf = (id: string) => data?.trips.find((t) => t.id === id)?.slug ?? id;
+  // A health frame from the stream is newer than the snapshot's, but it may not carry the two facts the relay records (the snapshot does).
+  const health = streamHealth ? { ...data?.health, ...streamHealth } : data?.health ?? null;
+  const slugOf = (id: string | null) => (id === null ? "All trips" : data?.trips.find((t) => t.id === id)?.slug ?? id);
   // The stream's changes first (newest), then the snapshot's, without the ones the stream already showed.
-  const seen = new Set(streamChanges.map((c) => `${c.kind}|${c.trip}|${c.at}`));
-  const timeline = [...streamChanges, ...(data?.changes ?? []).filter((c) => !seen.has(`${c.kind}|${c.trip}|${c.at}`))]
+  const changeKey = (c: LiveChange) => `${c.kind}|${c.trip}|${c.at}${c.kind === "switch_changed" ? `|${describeSwitchChange(c)}` : ""}`;
+  const seen = new Set(streamChanges.map(changeKey));
+  const timeline = [...streamChanges, ...(data?.changes ?? []).filter((c) => !seen.has(changeKey(c)))]
     .sort((a, b) => b.at.localeCompare(a.at)).slice(0, CHANGES_MAX);
 
   return (
@@ -232,6 +246,9 @@ function HealthPanel({ health, now }: { health: LiveHealth; now: number }) {
       detail: health.events.lastEventAt ? `newest message ${ago(health.events.lastEventAt, now)}` : "no message has been recorded: if trips are in use, assistant events are not being recorded (ASSISTANT_EVENTS_ENABLED on the relay)",
     },
   ];
+  // Two facts the relay records, each one line under the table, and only when there is something to say.
+  const store = documentStoreLine(health.documentStore);
+  const sends = sendRefusalsLine(health.systemSendRefusals);
   return (
     <>
       <h2>Health</h2>
@@ -241,6 +258,12 @@ function HealthPanel({ health, now }: { health: LiveHealth; now: number }) {
           {rows.map((r) => <tr key={r.name}><td>{r.name}</td><td>{STATUS_LABEL[r.status]}</td><td>{r.detail}</td></tr>)}
         </tbody>
       </table>
+      {store || sends ? (
+        <ul className="health-facts" aria-label="More health facts">
+          {store ? <li>{store}{health.documentStore?.at ? <span className="subtle"> checked {ago(health.documentStore.at, now)}</span> : null}</li> : null}
+          {sends ? <li>{sends.text}{sends.detail ? <span className="subtle"> ({sends.detail})</span> : null}</li> : null}
+        </ul>
+      ) : null}
     </>
   );
 }
