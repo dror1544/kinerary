@@ -50,6 +50,17 @@ this order, per trip:
    scripts such as the KML export). A live conversation keeps the system prompt Hermes
    saved on its first turn, so new instructions reach a family group only after
    `scripts/companion-refresh-prompts.sh <profile>` clears it and restarts the gateway.
+   Run the refresh from the same checkout as the install: it checks that the gateway armed
+   the private-conversation guard of the version that checkout vendors, so a refresh from an
+   older or newer checkout reports `not_armed` (exit 7) for a guard that is running. Exit 7
+   means the gateway restarted and the guard is not running; exit 5, that a bridge tool is
+   missing. **Private conversations (`web_chat_private`) go on for a trip only after a refresh
+   of its companion ended `REFRESHED`**, never on a successful install alone: an install says
+   `INSTALLED` with a `WARN PRIVATE_GUARD_INACTIVE` line when the guard did not take.
+   **Before each release**, on a machine with Hermes installed, run
+   `python3 -m unittest tests/scripts/test_private_guard_real_gateway.py`: it starts real
+   gateways and is the only test that shows the check passes on a real one. CI skips it
+   (no Hermes there).
 
 Each of the following is its own step, in whatever order suits, and none is implied by
 the three above:

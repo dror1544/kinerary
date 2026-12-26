@@ -245,6 +245,13 @@ if sys.argv[1] == "kickstart":
     with open(log, "a") as f:
         f.write(f"2026-11-16 10:00:00,001 INFO [20261116_100000_abcd1234] tools.mcp_tool: MCP server 'trip-mcp' (HTTP): "
                 f"registered {len(tools)} tool(s): {names}\n")
+        # A real gateway loads the private-conversation guard the template lists, and its register() logs this line to agent.log
+        # (the refresh reads it, exit 7 without it). The version is the one this checkout vendors (written by the rig).
+        version_file = os.path.join(d, "guard-version")
+        if os.path.exists(version_file) and not os.path.exists(os.path.join(d, "gateway-no-guard")):
+            version = open(version_file).read().strip()
+            f.write(f"2026-11-16 10:00:00,002 INFO hermes_plugins.hermes_private_conversation_guard: private-conversation-guard "
+                    f"v{version} armed (pre_tool_call, transform_tool_result)\n")
 '''
 
 # The deployment's features command, as the contract in scripts/trip-rollout.py describes it: it holds the trip's LIVE
@@ -433,12 +440,16 @@ class Rig:
             path.chmod(0o755)
         exe(self.fake_bin / "uname", "#!/bin/sh\necho Darwin\n")
         # `hermes profile create` makes the directory; a gateway command is recorded and does nothing; `plugins list` answers as
-        # Hermes does for the session-reset plugin the installer enables (since #493 it asks, and warns when it is not listed).
+        # Hermes does for the plugins the installer enables (since #493 it asks, and warns when one is not listed): the session-reset
+        # plugin and, since the template lists it, the private-conversation guard.
         exe(self.fake_bin / "hermes",
             f'#!/bin/sh\ncase "$*" in *gateway*) echo "hermes $*" >> "{self.fake}/hermes.log";; esac\n'
-            'case "$*" in *"plugins list"*) echo "enabled      user     0.2.0    hermes-session-reset-policy";; esac\n'
+            'case "$*" in *"plugins list"*) echo "enabled      user     0.2.0    hermes-session-reset-policy"; '
+            'echo "enabled      user     1.3.2    hermes-private-conversation-guard";; esac\n'
             '[ "$1 $2" = "profile create" ] && mkdir -p "$HOME/.hermes/profiles/$3"\nexit 0\n')
         exe(self.fake_bin / "launchctl", FAKE_LAUNCHCTL.replace("#!PYTHON", f"#!{PYTHON}"))
+        guard_manifest = ROOT / ".agents/hermes-plugins/private-conversation-guard/plugin.yaml"
+        (self.fake / "guard-version").write_text(re.search(r"(?m)^version:\s*(\S+)", guard_manifest.read_text()).group(1))
         (self.fake_bin / "python3").symlink_to(PYTHON)       # PyYAML for the overlay merge
         self.trust_env = trusted_python.install(self.hermes_home)
 
@@ -1869,8 +1880,9 @@ class CompanionStep(DatabaseCase):
         self.assertEqual(0, code, out + err)
         self.assertIn("3 bridge tool(s) registered", out, "release two's bridge declares three")
         log = (self.rig.profile_dir(slug) / "logs" / "agent.log").read_text()
+        registered = [ln for ln in log.splitlines() if "registered" in ln and "tools.mcp_tool" in ln][-1]   # the guard's line follows it
         for tool in TOOLS_V2:
-            self.assertIn(f"mcp__trip_mcp__{tool}", log.splitlines()[-1], "the gateway's own log says it")
+            self.assertIn(f"mcp__trip_mcp__{tool}", registered, "the gateway's own log says it")
         self.assertEqual(1, len(self.kickstarts()))
         self.assertLess(out.index("bridge ok"), out.index("companion ok"), "the bridge was restarted before the gateway was")
 
@@ -2284,6 +2296,27 @@ class ModelDelivery(DatabaseCase):
         self.assertIsNone(self.state(slug), "no state was invented")
 
     # -- AC-6
+
+    def test_a_refresh_that_failed_after_the_restart_is_not_recorded_as_restart_waiting(self):
+        # Exit 5 (a tool not registered) and 7 (the guard not armed) come AFTER the gateway restarted: what was written runs. The
+        # step fails, with the reason, and the owner's page records the delivery as a successful run does (review of 1.3.1).
+        for code, words in ((5, "did not register every tool"), (7, "the private-conversation guard is not running")):
+            with self.subTest(exit=code):
+                slug = self.rig.trip(f"r{code}", companion=True)
+                self.save()
+                real = rt.run_child
+
+                def refresh_fails_after_restart(cfg, args, *a, **kw):
+                    if args[:len(cfg.companion_refresh_cmd)] == cfg.companion_refresh_cmd and "--dry-run" not in args:
+                        return subprocess.CompletedProcess(args, code, stdout="", stderr="after the restart\n")
+                    return real(cfg, args, *a, **kw)
+                with mock.patch.object(rt, "run_child", refresh_fails_after_restart):
+                    rc, out, err, _, _ = self.companion_only(slug)
+                self.assertEqual(1, rc, out + err)
+                self.assertIn("the gateway restarted, but", out)
+                self.assertIn(words, out)
+                self.assertIsNotNone(self.delivery(slug), out + err)
+                self.assertEqual("applied", self.delivery(slug)["outcome"], "a gateway that restarted is not 'restart waiting'")
 
     def test_ac6_a_declined_restart_records_written_not_restarted_and_a_later_unchanged_run_does_not_erase_it(self):
         slug = self.rig.trip("a", companion=True)

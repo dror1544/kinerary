@@ -2000,13 +2000,16 @@ class TheInstallerPutsItInEveryCompanion(installer_fixture.Sandbox):
         result = self.run_install(FAKE_GUARD="silent")
         self.assertEqual(self.warns(result), [f"WARN PRIVATE_GUARD_INACTIVE {installer_fixture.NAME} not_armed"])
 
-    def test_a_gateway_that_wrote_no_startup_log_is_unverified_not_a_warning(self) -> None:
+    def test_a_gateway_that_started_and_wrote_no_startup_log_is_a_warning_too(self) -> None:
+        # Started and silent: nothing shows the guard runs, so it is said on stdout, where the worker and a rollout read it
+        # (review of 1.3.2), and the "unverified" note stays on stderr.
         self.only_the_guard()
         self.existing_profile()
         result = self.run_install(FAKE_GATEWAY_LOGS="none")
-        self.assertEqual(self.stdout_lines(result), [f"ALREADY_PRESENT {installer_fixture.NAME}"])
-        self.assertRegex(result.stderr, r"unverified")
+        self.assertEqual(self.stdout_lines(result), [f"WARN PRIVATE_GUARD_INACTIVE {installer_fixture.NAME} no_startup_log",
+                                                      f"ALREADY_PRESENT {installer_fixture.NAME}"])
         self.assertIn("armed is unverified", result.stderr)
+        self.assertIn("REFRESHED", result.stderr, "the warning says what proves it instead")
 
     def test_a_gateway_that_was_not_started_is_unverified_not_a_warning(self) -> None:
         self.only_the_guard()
@@ -2024,9 +2027,34 @@ class TheInstallerPutsItInEveryCompanion(installer_fixture.Sandbox):
         init = self.repo / ".agents/hermes-plugins/private-conversation-guard/__init__.py"
         init.write_text(init.read_text() + "\n# tampered\n")
         result = self.run_install(FAKE_GUARD="silent")
-        warns = self.warns(result)
-        self.assertIn(f"WARN SESSION_RESET_INACTIVE {installer_fixture.NAME} digest_mismatch", warns)
-        self.assertEqual([w for w in warns if "PRIVATE_GUARD_INACTIVE" in w], [])
+        warns = [w for w in self.warns(result) if "_INACTIVE " in w]
+        # The guard's own code, not the session-reset plugin's (review of 1.3.2): and only that one.
+        self.assertEqual(warns, [f"WARN PRIVATE_GUARD_INACTIVE {installer_fixture.NAME} digest_mismatch"])
+        self.assertIn("private conversation is not protected", result.stderr)
+        self.assertNotIn("reset on a timer", result.stderr)
+
+    def test_every_way_the_guard_does_not_take_is_named_as_the_guard(self) -> None:
+        self.only_the_guard()
+        cases = {
+            "not_enabled": lambda: self.run_install(FAKE_LIST="never"),
+            "source_missing": lambda: (shutil.rmtree(self.repo / ".agents/hermes-plugins/private-conversation-guard"), self.run_install())[1],
+        }
+        for code, run in cases.items():
+            with self.subTest(code=code):
+                if not self.profile.exists():
+                    self.existing_profile()
+                result = run()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                warns = [w for w in self.warns(result) if "_INACTIVE " in w]
+                self.assertEqual(warns, [f"WARN PRIVATE_GUARD_INACTIVE {installer_fixture.NAME} {code}"], result.stderr)
+                self.assertNotIn("SESSION_RESET_INACTIVE", result.stdout)
+
+    def test_a_missing_plugin_list_names_both_plugins(self) -> None:
+        self.existing_profile()
+        (self.repo / "profile-templates/familytrip-companion/hermes-plugins.txt").unlink()
+        warns = [w for w in self.warns(self.run_install()) if "_INACTIVE " in w]
+        self.assertEqual(warns, [f"WARN SESSION_RESET_INACTIVE {installer_fixture.NAME} list_missing",
+                                 f"WARN PRIVATE_GUARD_INACTIVE {installer_fixture.NAME} list_missing"])
 
     def test_the_other_plugin_alone_needs_no_armed_line(self) -> None:
         """The session-reset plugin logs nothing of the kind: a list without the guard checks nothing and warns of nothing."""
@@ -2041,7 +2069,7 @@ class TheInstallerPutsItInEveryCompanion(installer_fixture.Sandbox):
         init.write_text(init.read_text() + "\n# tampered\n")
         result = self.run_install()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"WARN SESSION_RESET_INACTIVE {installer_fixture.NAME} digest_mismatch", result.stdout)
+        self.assertIn(f"WARN PRIVATE_GUARD_INACTIVE {installer_fixture.NAME} digest_mismatch", result.stdout)
         self.assertFalse((self.profile / "plugins" / PLUGIN_NAME).exists(), "a plugin that differs from its PIN is not installed")
 
 

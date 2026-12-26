@@ -243,8 +243,8 @@ if [ "$(uname -s)" = Darwin ]; then
   LOG="$HOME/.hermes/profiles/$PROFILE/logs/agent.log"
   LOCAL_PY="$PY"
   run_py() { "$PY" -c "$@"; }
-  log_lines() { { wc -l 2>/dev/null < "$LOG" || echo 0; } | tr -d ' '; }
-  log_from() { tail -n "+$1" "$LOG" 2>/dev/null || true; }
+  log_bytes() { { wc -c 2>/dev/null < "$LOG" || echo 0; } | tr -d ' '; }
+  log_from() { tail -c "+$1" "$LOG" 2>/dev/null || true; }
   restart_gateway() {
     launchctl kickstart -k "gui/$(id -u)/ai.hermes.gateway-$PROFILE" >/dev/null
   }
@@ -255,18 +255,19 @@ else
   LOG="/opt/data/profiles/$PROFILE/logs/agent.log"
   LOCAL_PY=python3
   run_py() { docker exec -i "$CONTAINER" python3 -c "$@"; }
-  log_lines() { { docker exec "$CONTAINER" wc -l "$LOG" 2>/dev/null || echo 0; } | awk '{print $1}'; }
-  log_from() { docker exec "$CONTAINER" tail -n "+$1" "$LOG" 2>/dev/null || true; }
+  log_bytes() { { docker exec "$CONTAINER" wc -c "$LOG" 2>/dev/null || echo 0; } | awk '{print $1}'; }
+  log_from() { docker exec "$CONTAINER" tail -c "+$1" "$LOG" 2>/dev/null || true; }
   restart_gateway() {
     docker exec "$CONTAINER" hermes -p "$PROFILE" gateway stop </dev/null >/dev/null 2>&1 || true
     docker exec "$CONTAINER" hermes -p "$PROFILE" gateway start </dev/null >/dev/null
   }
 fi
 
-# agent.log from line $1 on; all of it when it is shorter than that (it was rotated since the line was counted: agent.log
-# rotates at 5 MB, so a busy profile can do it between the restart and the check).
+# agent.log from byte $1 on; all of it when it is shorter than that (it was rotated since the mark: agent.log rotates at 5 MB,
+# so a busy profile can do it between the restart and the check). The mark is a BYTE count, as the installer's is: a line count
+# (`wc -l`) does not count a last line with no line ending, so reading from it would include that old line again (review of 1.3.2).
 alog_from() {
-  if [ "$(log_lines)" -lt "$(( $1 - 1 ))" ]; then log_from 1; else log_from "$1"; fi
+  if [ "$(log_bytes)" -lt "$(( $1 - 1 ))" ]; then log_from 1; else log_from "$1"; fi
 }
 
 # What the bridge declares, read before anything is touched: a source that cannot be read stops the run here, not after
@@ -333,7 +334,7 @@ while :; do
   WAITED=$(( WAITED + POLL ))
 done
 
-FROM=$(( $(log_lines) + 1 ))
+FROM=$(( $(log_bytes) + 1 ))
 RESTARTED=0
 restart_gateway && RESTARTED=1
 release_hold

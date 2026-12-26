@@ -521,6 +521,16 @@ sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
         self.guard_says()
         self.assert_refused_not_armed(self.run_script("--registration-wait", "2", PROFILE))
 
+    def test_an_old_armed_line_that_is_the_last_line_with_no_line_ending_is_not_evidence(self) -> None:
+        # `wc -l` does not count a last line without a line ending, so a mark made by counting lines started ON it (review of
+        # 1.3.2, limit A). The mark is a byte count now, as the installer's is.
+        for platform in ("mac", "linux"):
+            with self.subTest(platform=platform):
+                getattr(self, platform)()
+                self.log.write_text("earlier\n" + armed_line(guard_version()))   # no line ending: the gateway stopped mid-write
+                self.guard_says()
+                self.assert_refused_not_armed(self.run_script("--registration-wait", "2", PROFILE))
+
     def test_only_the_plugins_whole_line_in_agent_log_counts(self) -> None:
         good = armed_line(guard_version())
         # gateway.log is not what is read: a real gateway has not opened it when the plugin loads, so a line there alone is no line
