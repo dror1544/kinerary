@@ -1,0 +1,353 @@
+diff --git a/tools/file_operations_search.py b/tools/file_operations_search.py
+--- a/tools/file_operations_search.py
++++ b/tools/file_operations_search.py
+@@ -489,8 +489,30 @@
+         if self._native_read_enabled():
+             full = path if os.path.isabs(path) else os.path.join(getattr(self.env, "cwd", None) or self.cwd, path)
+             return ExecuteResult(stdout="exists" if os.path.exists(full) else "not_found")
+-        return self._exec(f"test -e {self._escape_shell_arg(path)} && echo exists || echo not_found")
++        return self._exec(f"test -e {self._escape_shell_arg(self._as_path_operand(path))} && echo exists || echo not_found")
++
++    # --- Search arguments are values (Kinerary patch 0008) ---------------------------------------------------
++    #
++    # The pattern, the file filter and the directory come from a model. ripgrep and grep read any argument that begins
++    # with ``-`` as an option, wherever it stands: a pattern ``--pre=<program>`` made ripgrep RUN the program on every file
++    # it read, ``-f<file>`` loaded the patterns from a file and ``--files`` turned the search into a listing. So a pattern
++    # is passed as the value of ``--regexp=``, a filter as the value of ``--glob=`` / ``--include=`` (the value attached
++    # to its option, so it cannot be read as one), every path after ``--``, and a directory that begins with ``-`` (or is
++    # ``!``, ``(``, ``)`` or ``,``, which ``find`` reads as the start of an expression) gets ``./`` in front for ``find``,
++    # ``ls`` and ``test``, which take no ``--``.
++    _FIND_EXPRESSION_WORDS = frozenset({"!", "(", ")", ","})
++
++    @classmethod
++    def _as_path_operand(cls, path: str) -> str:
++        """``path`` as an operand that ``find``, ``ls`` and ``test`` cannot read as an option or an expression."""
++        if path.startswith("-") or path in cls._FIND_EXPRESSION_WORDS:
++            return f"./{path}"
++        return path
+ 
++    def _value_option(self, option: str, value: str, *, translate_path: bool = True) -> str:
++        """``--option='value'``: shell-quoted and attached, so nothing in ``value`` can start another option."""
++        return f"{option}={self._escape_shell_arg(value, translate_path=translate_path)}"
++
+     def _dispatch_search(self, pattern: str, path: str, target: str,
+                          file_glob: Optional[str], limit: int, offset: int,
+                          output_mode: str, context: int, order: str = "discovery") -> SearchResult:
+@@ -505,9 +527,10 @@
+         hint_parts = [f"Path not found: {path}"]
+         if self._listing_denied(parent):
+             return SearchResult(error=". ".join(hint_parts), total_count=0)
+-        parent_check = self._exec(f"test -d {self._escape_shell_arg(parent)} && echo yes || echo no")
++        q_parent = self._escape_shell_arg(self._as_path_operand(parent))
++        parent_check = self._exec(f"test -d {q_parent} && echo yes || echo no")
+         if "yes" in parent_check.stdout and basename_query:
+-            ls_result = self._exec(f"ls -1 {self._escape_shell_arg(parent)} 2>/dev/null | head -20")
++            ls_result = self._exec(f"ls -1 -- {q_parent} 2>/dev/null | head -20")
+             if ls_result.exit_code == 0 and ls_result.stdout.strip():
+                 lq = basename_query.lower()
+                 candidates = [
+@@ -605,7 +628,7 @@
+             return None
+         rg = self._quote_executable(rg_executable)
+         has_meta = bool(re.search(r"[.\[\](){}?*+^$\\|]", pattern))
+-        glob_expr = f" --glob {self._escape_shell_arg(file_glob)}" if file_glob else ""
++        glob_expr = f" {self._value_option('--glob', file_glob)}" if file_glob else ""
+         for flags, template in self._ZERO_MATCH_PROBES:
+             if flags == "-F" and not has_meta:
+                 continue
+@@ -616,7 +639,8 @@
+             else:
+                 glob_expr_probe = glob_expr
+             probe_words = [rg, flags, "--count-matches", glob_expr_probe,
+-                           self._escape_shell_arg(pattern, translate_path=False), self._escape_native_tool_arg(path)]
++                           self._value_option("--regexp", pattern, translate_path=False), "--",
++                           self._escape_native_tool_arg(path)]
+             probe = self._run_rg_bounded(probe_words, 50, timeout=30)
+             total, per_file = 0, []
+             for line in (probe.stdout or "").strip().splitlines():
+@@ -707,7 +731,7 @@
+         # Prune hidden descendant dirs (and hidden files, matching rg's default) while
+         # still allowing an explicitly selected hidden root; dash-prefixed roots get
+         # ``./`` so find doesn't parse them as options.
+-        find_roots = [f"./{root}" if root.startswith("-") else root for root in roots]
++        find_roots = [self._as_path_operand(root) for root in roots]
+         q_roots = [self._escape_shell_arg(root) for root in find_roots]
+         hidden_prune = f" {self._hidden_prune_expr(q_roots)} -o"
+         protected_paths = [absolute for _r, _rel, absolute in self._effective_macos_search_exclusions(roots)]
+@@ -805,7 +829,7 @@
+         root_args = " ".join(self._escape_native_tool_arg(root) for root in command_roots)
+         cd_prefix = f"cd {self._escape_shell_arg(scoped_common)} && " if scoped_common else ""
+         # ``--`` terminates options so a dash-prefixed root is never parsed as a flag.
+-        rg_cmd = (f"{rg} --files{sort_arg} -g {self._escape_shell_arg(glob_pattern)}"
++        rg_cmd = (f"{rg} --files{sort_arg} {self._value_option('--glob', glob_pattern)}"
+                   f"{exclusion_args} -- {root_args}")
+         result = self._run_rg_bounded([rg_cmd], fetch_limit, timeout=60, native_ok=not scoped_common,
+                                       shell_prefix=f"set -o pipefail; {cd_prefix}")
+@@ -897,12 +921,12 @@
+             cmd_parts.extend(["-C", str(context)])
+         cmd_parts.extend(self._rg_exclusion_globs(path))
+         if file_glob:
+-            cmd_parts.extend(["--glob", self._escape_shell_arg(file_glob)])
++            cmd_parts.append(self._value_option("--glob", file_glob))
+         if output_mode in _OUTPUT_MODE_FLAGS:
+             cmd_parts.append(_OUTPUT_MODE_FLAGS[output_mode])
+-        cmd_parts.append(self._escape_shell_arg(pattern, translate_path=False))
++        cmd_parts.append(self._value_option("--regexp", pattern, translate_path=False))
+         # rg is a native Windows binary (winget/cargo/choco): needs C:/... not MSYS /c/...
+-        cmd_parts.append(self._escape_native_tool_arg(path))
++        cmd_parts.extend(["--", self._escape_native_tool_arg(path)])
+         ml_note = (
+             "Pattern contains \\n — multiline mode (-U) was enabled automatically "
+             "so the regex can match across line boundaries."
+@@ -916,10 +940,10 @@
+         if context > 0:
+             parts.extend(["-C", str(context)])
+         if file_glob:
+-            parts.extend(["--include", self._escape_shell_arg(file_glob)])
++            parts.append(self._value_option("--include", file_glob))
+         if output_mode in _OUTPUT_MODE_FLAGS:
+             parts.append(_OUTPUT_MODE_FLAGS[output_mode])
+-        parts.append(self._escape_shell_arg(pattern, translate_path=False))
++        parts.append(self._value_option("--regexp", pattern, translate_path=False))
+         return parts
+ 
+     def _search_with_grep(self, pattern: str, path: str, file_glob: Optional[str],
+@@ -947,7 +971,7 @@
+             search_root = '"$PWD"'
+             if relative_path not in {"", "."}:
+                 search_root += f"/{self._escape_shell_arg(relative_path)}"
+-        cmd_parts.append(search_root)
++        cmd_parts.extend(["--", search_root])
+         return self._run_search_pipeline(cmd_parts, output_mode, limit, offset, context, line_cap=True)
+ 
+     def _search_with_grep_pruned(self, pattern: str, path: str, file_glob: Optional[str],
+@@ -958,7 +982,7 @@
+         (#18473: grep's ``--exclude-dir='.*'`` would drop the root). Trade-off: find folds
+         grep's exit code, so a hard grep error surfaces as an empty result."""
+         grep_parts = self._grep_cmd(["grep", "-nHE"], pattern, output_mode, context)
+-        q_root = self._escape_shell_arg(path or ".")
++        q_root = self._escape_shell_arg(self._as_path_operand(path or "."))
+         # ``-H``: follow a symlink handed in as the OPERAND (and only the operand). Without
+         # it ``find <link> -type f`` tests the link itself and hands grep nothing, so a
+         # symlinked root answered a confident ``total_count: 0`` on every platform (#116270).
+@@ -968,5 +992,5 @@
+         find_parts.extend([self._hidden_prune_expr([q_root]), "-o", "-type f"])
+         if file_glob:
+             find_parts.extend(["-name", self._escape_shell_arg(file_glob)])
+-        find_parts.extend(["-exec", *grep_parts, "{}", "+", "2>/dev/null"])
++        find_parts.extend(["-exec", *grep_parts, "--", "{}", "+", "2>/dev/null"])
+         return self._run_search_pipeline(find_parts, output_mode, limit, offset, context, line_cap=True)
+diff --git a/tests/tools/test_search_arguments_are_values.py b/tests/tools/test_search_arguments_are_values.py
+new file mode 100644
+--- /dev/null
++++ b/tests/tools/test_search_arguments_are_values.py
+@@ -0,0 +1,209 @@
++"""What a caller types into ``search_files`` is searched for or searched in; it is never an option of the search program.
++
++Kinerary (control-plane/deployment/hermes-patches/0008): the search tool builds a command line for ripgrep, grep or find
++out of text a model supplies: the pattern, the file filter, the directory. ripgrep and grep read an argument that begins
++with ``-`` as an option wherever it stands, so a pattern such as ``--pre=<program>`` made ripgrep RUN that program on every
++file it read, ``-f<file>`` loaded the search patterns from a file, and ``--files`` turned a search into a listing. The
++file filter and the path were passed the same way. The patch passes a pattern with ``--regexp=``, a filter with
++``--glob=`` / ``--include=``, puts ``--`` before the paths, and puts ``./`` in front of a directory name that begins
++with ``-`` (or is ``!`` or ``(``) before ``find``, ``ls`` or ``test`` sees it.
++
++Every backend is driven for real, in a scratch directory, with canaries only: a ``--pre`` program that creates a marker
++file when it runs, and a pattern file holding a word that appears in a scratch file. Nothing outside ``tmp_path`` is read.
++
++  rg-native     ripgrep through the local, shell-less transport (the default on a local POSIX host)
++  rg-shell      ripgrep through the backend shell (what any other backend uses)
++  grep          the fallback when ripgrep is not installed
++  grep-pruned   the same fallback for a root under a dot-directory, which goes through ``find -exec grep``
++  find          the file-name search when ripgrep is not installed
++
++ripgrep is needed for the first two; without it they are skipped, and the run says so.
++"""
++from __future__ import annotations
++
++import os
++import shutil
++import stat
++from pathlib import Path
++
++import pytest
++
++from tools.environments.local import LocalEnvironment
++from tools.file_operations import ShellFileOperations
++
++CONTENT_BACKENDS = ("rg-native", "rg-shell", "grep", "grep-pruned")
++FILE_BACKENDS = ("rg-native", "rg-shell", "find")
++HAVE_RG = shutil.which("rg") is not None
++
++
++class World:
++    def __init__(self, base: Path, hidden: bool):
++        self.base = base
++        self.root = (base / ".hidden-parent" / "w") if hidden else (base / "w")
++        self.marker = base / "marker-the-program-ran"
++        r = self.root
++        r.mkdir(parents=True)
++        (r / "data.txt").write_text("alpha line\nuse --files here\nnotes -f flag\n")
++        (r / "patterns.txt").write_text("alpha\n")
++        (r / "--hidden").write_text("alpha, in a file whose name is an option of the search program\n")
++        (r / "note--hidden").write_text("a file whose name ends in a dash-dash word\n")
++        (r / "-dash").mkdir()
++        (r / "-dash" / "inside.txt").write_text("needle in a directory named with a dash\n")
++        (r / "-nope").mkdir()
++        (r / "-nope" / "child2").write_text("x\n")
++        self.pre = r / "pre.sh"
++        self.pre.write_text(f"#!/bin/sh\ntouch '{self.marker}'\ncat \"$1\"\n")
++        self.pre.chmod(self.pre.stat().st_mode | stat.S_IXUSR)
++
++
++def _need(backend: str) -> None:
++    if backend.startswith("rg") and not HAVE_RG:
++        pytest.skip("ripgrep is not installed here: the rg backends did not run")
++
++
++def _ops(backend: str, world: World, monkeypatch: pytest.MonkeyPatch) -> ShellFileOperations:
++    if backend == "rg-shell":
++        monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "0")
++    ops = ShellFileOperations(LocalEnvironment(cwd=str(world.root), timeout=30), cwd=str(world.root))
++    if backend in ("grep", "grep-pruned", "find"):
++        real = ops._resolve_command
++        monkeypatch.setattr(ops, "_resolve_command", lambda cmd, _real=real: None if cmd == "rg" else _real(cmd))
++    return ops
++
++
++def _world(tmp_path: Path, backend: str) -> World:
++    return World(tmp_path, hidden=(backend == "grep-pruned"))
++
++
++def _clean(result, world: World) -> None:
++    assert not world.marker.exists(), "a program named in a search argument ran"
++    assert result.error is None, result.error
++
++
++@pytest.mark.parametrize("output_mode", ["content", "files_only", "count"])
++@pytest.mark.parametrize("backend", CONTENT_BACKENDS)
++def test_a_pattern_that_looks_like_a_preprocessor_option_is_searched_for_not_run(backend, output_mode, tmp_path, monkeypatch):
++    _need(backend)
++    world = _world(tmp_path, backend)
++    ops = _ops(backend, world, monkeypatch)
++    result = ops.search(f"--pre={world.pre}", str(world.root), output_mode=output_mode)
++    assert not world.marker.exists(), "ripgrep ran the program the pattern named (--pre)"
++    assert result.error is None, result.error
++    assert result.total_count == 0 and not result.matches and not result.files
++
++
++@pytest.mark.parametrize("backend", CONTENT_BACKENDS)
++def test_a_pattern_that_looks_like_a_pattern_file_option_does_not_load_the_file(backend, tmp_path, monkeypatch):
++    _need(backend)
++    world = _world(tmp_path, backend)
++    ops = _ops(backend, world, monkeypatch)
++    result = ops.search(f"-f{world.root / 'patterns.txt'}", str(world.root))
++    _clean(result, world)
++    assert not result.matches, f"the patterns of a file were used instead of the text: {result.matches}"
++
++
++@pytest.mark.parametrize("backend", CONTENT_BACKENDS)
++def test_a_pattern_that_looks_like_a_listing_option_is_the_text_to_find(backend, tmp_path, monkeypatch):
++    _need(backend)
++    world = _world(tmp_path, backend)
++    ops = _ops(backend, world, monkeypatch)
++    result = ops.search("--files", str(world.root))
++    _clean(result, world)
++    assert [m.content for m in result.matches] == ["use --files here"]
++    spaced = ops.search("-f flag", str(world.root))
++    _clean(spaced, world)
++    assert [m.content for m in spaced.matches] == ["notes -f flag"]
++
++
++@pytest.mark.parametrize("glob", ["--hidden", "--no-ignore", "-r", "--include=*", "--pre=PRE"])
++@pytest.mark.parametrize("backend", CONTENT_BACKENDS)
++def test_a_file_filter_that_looks_like_an_option_filters_by_that_name(backend, glob, tmp_path, monkeypatch):
++    _need(backend)
++    world = _world(tmp_path, backend)
++    ops = _ops(backend, world, monkeypatch)
++    result = ops.search("alpha", str(world.root), file_glob=glob.replace("PRE", str(world.pre)))
++    _clean(result, world)
++    # the only file that name matches is the one called --hidden; every other value names no file at all
++    assert [os.path.basename(m.path) for m in result.matches] == (["--hidden"] if glob == "--hidden" else []), (
++        "an option of the filter widened or changed the search")
++
++
++@pytest.mark.parametrize("backend", CONTENT_BACKENDS)
++def test_an_ordinary_search_and_an_ordinary_filter_still_work(backend, tmp_path, monkeypatch):
++    _need(backend)
++    world = _world(tmp_path, backend)
++    ops = _ops(backend, world, monkeypatch)
++    plain = ops.search("alpha", str(world.root))
++    _clean(plain, world)
++    assert {os.path.basename(m.path) for m in plain.matches} == {"data.txt", "patterns.txt", "--hidden"}
++    only = ops.search("alpha", str(world.root), file_glob="*.txt")
++    _clean(only, world)
++    assert {os.path.basename(m.path) for m in only.matches} == {"data.txt", "patterns.txt"}
++    narrow = ops.search("alpha", str(world.root), file_glob="data.*")
++    _clean(narrow, world)
++    assert {os.path.basename(m.path) for m in narrow.matches} == {"data.txt"}
++    counted = ops.search("alpha", str(world.root), output_mode="count")
++    _clean(counted, world)
++    assert {os.path.basename(p): n for p, n in counted.counts.items() if n} == {"data.txt": 1, "patterns.txt": 1, "--hidden": 1}
++
++
++@pytest.mark.parametrize("backend", CONTENT_BACKENDS)
++def test_a_directory_named_with_a_leading_dash_is_a_directory(backend, tmp_path, monkeypatch):
++    _need(backend)
++    world = _world(tmp_path, backend)
++    ops = _ops(backend, world, monkeypatch)
++    result = ops.search("needle", "-dash")   # relative to the working directory, as a model writes it
++    _clean(result, world)
++    assert [os.path.basename(m.path) for m in result.matches] == ["inside.txt"]
++
++
++@pytest.mark.parametrize("backend", FILE_BACKENDS)
++def test_a_file_name_search_treats_its_text_and_its_roots_as_values(backend, tmp_path, monkeypatch):
++    _need(backend)
++    world = _world(tmp_path, backend)
++    ops = _ops(backend, world, monkeypatch)
++    for text in ("--hidden", "--files", "-f", f"--pre={world.pre}"):
++        result = ops.search(text, str(world.root), target="files")
++        _clean(result, world)
++    named = ops.search("--hidden", str(world.root), target="files")
++    assert "--hidden" in [os.path.basename(f) for f in named.files], named.files
++    rooted = ops.search("inside.txt", "-dash", target="files")
++    _clean(rooted, world)
++    assert [os.path.basename(f) for f in rooted.files] == ["inside.txt"]
++
++
++@pytest.mark.parametrize("backend", ["rg-native", "rg-shell"])
++def test_the_zero_match_hint_passes_its_pattern_filter_and_path_as_values(backend, tmp_path, monkeypatch):
++    _need(backend)
++    world = _world(tmp_path, backend)
++    ops = _ops(backend, world, monkeypatch)
++    for pattern, glob in ((f"--pre={world.pre}", None), ("alpha", "--hidden"), ("nothing-like-this", f"--pre={world.pre}")):
++        ops._zero_match_probe(pattern, str(world.root), glob)
++        assert not world.marker.exists(), f"the hint search ran a program named in {pattern!r} / {glob!r}"
++    assert "case-insensitive" in (ops._zero_match_probe("ALPHA", str(world.root), None) or ""), "the hint no longer finds a case difference"
++
++
++@pytest.mark.parametrize("backend", ["rg-native", "grep"])
++def test_a_missing_root_under_a_dash_directory_lists_that_directory_for_its_hint(backend, tmp_path, monkeypatch):
++    _need(backend)
++    world = _world(tmp_path, backend)
++    ops = _ops(backend, world, monkeypatch)
++    result = ops.search("x", "-nope/child")   # the parent '-nope' is listed to suggest 'child2'
++    assert result.error and "Path not found" in result.error
++    assert "-nope/child2" in result.error, result.error
++
++
++def test_the_commands_are_built_with_values_attached_and_paths_after_double_dash(tmp_path, monkeypatch):
++    """The shape, independent of any binary on the machine: what each builder puts on the command line."""
++    world = _world(tmp_path, "grep")
++    ops = _ops("grep", world, monkeypatch)
++    seen: list[str] = []
++
++    def spy(cmd, cwd=None, timeout=None, stdin_data=None, _real=ops._exec):
++        seen.append(cmd)
++        return _real(cmd, cwd=cwd, timeout=timeout, stdin_data=stdin_data)
++
++    monkeypatch.setattr(ops, "_exec", spy)
++    ops.search("--pre=x", str(world.root), file_glob="--hidden")
++    cmd = next(c for c in seen if c.lstrip().startswith("set -o pipefail;") and "grep" in c)
++    assert "--regexp='--pre=x'" in cmd and "--include='--hidden'" in cmd and " -- " in cmd, cmd

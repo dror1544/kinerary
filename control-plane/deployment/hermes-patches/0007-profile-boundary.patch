@@ -1,0 +1,1286 @@
+diff --git a/agent/context_references.py b/agent/context_references.py
+index 026ab50..713f5c4 100644
+--- a/agent/context_references.py
++++ b/agent/context_references.py
+@@ -539,6 +539,16 @@ def _ensure_reference_path_allowed(path: Path) -> None:
+         raise ValueError("path could not be verified against the saved-result store and cannot be attached")
+     if spilled:
+         raise ValueError("path is a saved tool result and cannot be attached")
++    # A profile's file tools stay inside that profile (patch 0007): a message cannot attach, or list, what lies in a
++    # sibling profile or the Hermes root, nor a directory that contains them. ``get_read_block_error`` below says the
++    # same for a file; ``listing=True`` adds the directories above the root, whose listing would walk into it.
++    try:
++        from agent.file_safety import get_profile_boundary_error
++        outside = get_profile_boundary_error(str(path), listing=True) is not None
++    except Exception:
++        raise ValueError("path could not be verified against the profile boundary and cannot be attached")
++    if outside:
++        raise ValueError("path is outside this profile and cannot be attached")
+     # Anchor to the canonical read deny-list (agent/file_safety.get_read_block_error): the
+     # narrow list above never caught auth.json, .anthropic_oauth.json, mcp-tokens/, webhook
+     # secrets or project .env files, and it grows automatically with that deny-list.
+diff --git a/agent/file_safety.py b/agent/file_safety.py
+index 8a5bf4b..e565413 100644
+--- a/agent/file_safety.py
++++ b/agent/file_safety.py
+@@ -260,6 +260,10 @@ def _classify_write_denial(path: str, *, entry: bool = False) -> Optional[str]:
+         return "nt_namespace"
+     homes, resolved = _homes_and_resolved(path)
+ 
++    # Patch 0007: a profile's file tools write only inside that profile, and never to its own credentials or config.
++    if _profile_boundary_reason(Path(resolved)) is not None:
++        return "profile"
++
+     # The runtime's own interpreter/venv is never agent-writable (an overwrite
+     # bricks the next start exactly like a delete, #58748) — and this must fire
+     # BEFORE the approval-gated allow so ~/.ssh-style gating cannot re-open it.
+@@ -272,6 +276,8 @@ def _classify_write_denial(path: str, *, entry: bool = False) -> Optional[str]:
+         return denial
+     parent, leaf = split_entry(os.path.expanduser(str(path)))
+     entry_path = os.path.join(os.path.realpath(parent or "."), leaf)
++    if _profile_boundary_reason(Path(entry_path)) is not None:  # the entry itself, not only what it points at
++        return "profile"
+     return _classify_resolved_write_denial(homes, entry_path)
+ 
+ 
+@@ -319,6 +325,9 @@ def get_write_denied_error(path: str, *, verb: str = "Write", entry: bool = Fals
+         )
+     if denial == "nt_namespace":
+         return get_nt_namespace_error(path, verb=verb)
++    if denial == "profile":
++        return get_profile_boundary_error(path, verb=verb) or (
++            f"{verb} denied: '{path}' is outside this profile's own folder, or is one of its credential files.")
+     return f"{verb} denied: '{path}' is a protected system/credential file." if denial else None
+ 
+ 
+@@ -384,9 +393,12 @@ _READ_DENIED_DIRS = (
+ #
+ # A relay attachment is NOT in ``cache/``: ``RelayMediaClient.download`` saves into the hand-off directory
+ # (or the temp dir), so the turn's own image/document is unaffected by the HARD media caches below.
+-_CONVERSATION_STORE_PREFIXES = ("state.db",)
++# ``processes.json`` (the commands and working directories of background processes), ``verification_evidence.db``
++# (the agent's verification audit trail, with its -wal/-shm sidecars) and ``checkpoints/`` (shadow copies of
++# the files an agent edited) are Hermes' own bookkeeping and are read-denied in every home (patch 0007).
++_CONVERSATION_STORE_PREFIXES = ("state.db", "processes.json", "verification_evidence.db")
+ _CONVERSATION_STORE_DIRS = (
+-    ("sessions",), ("logs",), ("pending",), ("backups",), ("state-snapshots",),
++    ("sessions",), ("logs",), ("pending",), ("backups",), ("state-snapshots",), ("checkpoints",),
+     ("cache", "images"), ("cache", "audio"), ("cache", "videos"), ("cache", "documents"),
+     ("cache", "screenshots"),
+     ("image_cache",), ("audio_cache",), ("video_cache",), ("document_cache",), ("browser_screenshots",),
+@@ -481,6 +493,13 @@ def get_search_root_block_error(path: str) -> Optional[str]:
+     is a store, lies inside one, or is a parent of one (the profile, the Hermes root, ``/``) is therefore
+     refused up front. ``path`` must already be resolved against the task's working directory."""
+     resolved = Path(path).expanduser().resolve()
++    boundary = _profile_boundary_reason(resolved)
++    if boundary is not None:  # patch 0007: not inside the active profile
++        return (
++            f"Search denied: '{path}' {boundary} "
++            f"Search a narrower directory, for example '{_hermes_home_path() / 'skills'}' or "
++            f"'{_hermes_home_path() / 'memories'}', or a folder you were told about."
++        )
+     verdict = None
+     if _is_conversation_store(resolved):
+         verdict = "is inside a Hermes conversation store"
+@@ -515,6 +534,9 @@ def get_conversation_store_error(path: str) -> Optional[str]:
+     else None. For the tools that return a file's text without being a read (``patch`` shows a diff)."""
+     with suppress(OSError, RuntimeError, ValueError):
+         resolved = Path(path).expanduser().resolve()
++        boundary = _profile_boundary_reason(resolved)
++        if boundary is not None:  # patch 0007
++            return f"Access denied: {path} {boundary}"
+         if _is_conversation_store(resolved):
+             return f"Access denied: {path} {_CONVERSATION_STORE_REASON}"
+         if _spillover_read_denied(resolved):
+@@ -526,7 +548,8 @@ def is_listing_denied(path: str) -> bool:
+     """True when the directory ``path`` must not be listed (not even for "similar names")."""
+     with suppress(OSError, RuntimeError, ValueError):
+         resolved = Path(path).expanduser().resolve()
+-        return _is_conversation_store(resolved) or _is_enumeration_only(resolved)
++        return (_profile_boundary_reason(resolved, listing=True) is not None
++                or _is_conversation_store(resolved) or _is_enumeration_only(resolved))
+     return False
+ 
+ 
+@@ -613,6 +636,143 @@ def is_spillover_path(path: str) -> bool:
+     return any(_is_spillover_rel(rel) for rel in _store_relative_candidates(resolved))
+ 
+ 
++# --- Profile boundary (Kinerary patch 0007) ---------------------------------------------------------------
++#
++# On the VM every companion is a Hermes profile, ``<root>/profiles/<name>``, and all of them run as one OS user over one
++# data mount. The model-facing file tools reach whatever that user can, so each profile's tools are kept inside that
++# profile: under the Hermes root, nothing outside the active profile's own folder is read, searched, listed, written,
++# patched, attached with ``@file:``/``@folder:``, delivered with ``MEDIA:`` or handed to vision. That covers a sibling
++# profile, the profiles directory, and the root's own files and directories (its ``auth.json``, ``config.yaml``,
++# ``.env``, caches, kanban boards, scripts, ...). A profile's own ``auth.json``, ``.env`` and ``config.yaml`` (and the
++# ``.bak`` copies beside them) are refused for reading and writing too.
++#
++# What the active home IS decides the rule:
++#   * PROFILE  the home is ``<root>/profiles/<one name>``: the boundary applies.
++#   * DEFAULT  the home is the root itself (the default profile, the CLI): not a profile, no boundary.
++#   * NONE     any other home while ``<root>/profiles`` does not exist (a plain install): no boundary.
++#   * UNKNOWN  any other home while ``<root>/profiles`` exists, or a home or root that cannot be resolved: it cannot be
++#              shown that the access is inside the current profile, so everything under the root is refused.
++# The home is the one the other guards use (``_hermes_home_path``: the per-turn override of a multiplexed gateway, else
++# ``HERMES_HOME``); the root is ``hermes_constants.get_default_hermes_root`` (``<root>/profiles/<name>`` -> ``<root>``).
++# They are read per call, never cached. Places are compared by spelling and by the identity (device, inode) of an
++# existing ancestor, so a differently-cased spelling on a case-insensitive filesystem is the same place.
++#
++# Only the model-facing tools and @-references ask. Hermes' own reads and writes (config, memory, skills, the session
++# store, cron) never call these functions.
++_PROFILE_OWN_SECRETS = ("auth.json", "auth.lock", ".env", "config.yaml")
++# A copy of one, as an editor or an upgrade leaves it (``config.yaml.bak-20261203``, ``.env.bak.pre-x``). ``.example``
++# and ``.template`` are not copies and stay readable.
++_PROFILE_OWN_SECRET_COPY_SUFFIXES = (".bak", ".backup", ".orig", ".old", ".save", "~")
++_PROFILE_OUTSIDE_REASON = "is outside this profile's own folder ({home}); a profile's file tools reach only that folder."
++_PROFILE_SECRET_REASON = (
++    "is this profile's own credential or configuration file and cannot be read or written by the file tools."
++)
++_PROFILE_UNKNOWN_REASON = (
++    "is under the Hermes data directory, and the file tools cannot show that it belongs to the current profile "
++    "(the active Hermes home is not a profile of this root); they do not reach the Hermes data directory."
++)
++
++
++def _stat_id(path: Path) -> Optional[tuple[int, int]]:
++    try:
++        st = os.stat(path)
++    except (OSError, ValueError):
++        return None
++    return (st.st_dev, st.st_ino)
++
++
++def _same_dir(a: Path, b: Path) -> bool:
++    if a == b:
++        return True
++    ident = _stat_id(a)
++    return ident is not None and ident == _stat_id(b)
++
++
++def _within(resolved: Path, base: Path) -> bool:
++    """``resolved`` is ``base`` or lies below it: by spelling, or because an existing ancestor of it is ``base``."""
++    if _is_under(resolved, base):
++        return True
++    ident = _stat_id(base)
++    if ident is None:
++        return False
++    return any(_stat_id(a) == ident for a in (resolved, *resolved.parents))
++
++
++def _profile_scope() -> tuple[str, Optional[Path], Optional[Path]]:
++    """``(state, home, root)``; state is ``profile``, ``default``, ``none`` or ``unknown`` (see above)."""
++    try:
++        home = _hermes_home_path().resolve()
++        root = _hermes_root_path().resolve()
++    except Exception:
++        return "unknown", None, None
++    if _same_dir(home, root):
++        return "default", home, root
++    profiles = root / "profiles"
++    if home.name and _same_dir(home.parent, profiles):
++        return "profile", home, root
++    try:
++        has_profiles = profiles.is_dir()
++    except OSError:
++        has_profiles = True
++    return ("unknown" if has_profiles else "none"), home, root
++
++
++def _is_own_secret(resolved: Path, home: Path) -> bool:
++    """A top-level ``auth.json``, ``auth.lock``, ``.env`` or ``config.yaml`` of ``home``, or a copy of one
++    (``config.yaml.bak-20261203``, ``.env.bak``)."""
++    for depth, ancestor in enumerate((resolved, *resolved.parents)):
++        if _same_dir(ancestor.parent, home):
++            name = ancestor.name.lower()
++            return depth == 0 and any(
++                name == s or any(name.startswith(s + suffix) for suffix in _PROFILE_OWN_SECRET_COPY_SUFFIXES)
++                for s in _PROFILE_OWN_SECRETS)
++    return False
++
++
++def _profile_boundary_reason(resolved: Path, *, listing: bool = False) -> Optional[str]:
++    """Why a file tool may not touch ``resolved`` for want of being inside the active profile, else None.
++
++    ``listing``: ``resolved`` is a directory whose entries are about to be listed, so a directory that CONTAINS the
++    Hermes root is refused as well. Fails closed: an error while deciding is a refusal."""
++    state, home, root = _profile_scope()
++    if state in ("none", "default"):
++        return None
++    try:
++        if state == "unknown":
++            # Everything under the root, and, when the home sits under a ``profiles`` directory of some other root
++            # (the two disagree), under that root too: neither tells which profile is current.
++            bases = [root, home] if root is not None else []
++            if root is not None and home is not None and home.parent.name == "profiles":
++                bases.append(home.parent.parent)
++            if not bases or any(_within(resolved, b) or (listing and _within(b, resolved)) for b in bases):
++                return _PROFILE_UNKNOWN_REASON
++            return None
++        if _within(resolved, home):
++            return _PROFILE_SECRET_REASON if _is_own_secret(resolved, home) else None
++        inside_root = _within(resolved, root) or (listing and _within(root, resolved))
++        if not inside_root:
++            return None
++        relay = _relay_media_dir()
++        if (relay is not None and _within(resolved, relay) and _within(relay, root) and not _same_dir(relay, root)
++                and not _within(relay, root / "profiles")):
++            return None  # the relay hand-off directory sits in the root but belongs to no profile
++        return _PROFILE_OUTSIDE_REASON.format(home=home)
++    except Exception:
++        return _PROFILE_UNKNOWN_REASON
++
++
++def get_profile_boundary_error(path: str, *, verb: str = "Access", listing: bool = False) -> Optional[str]:
++    """Error message when ``path`` is outside the active profile (see the section above), else None."""
++    state = _profile_scope()[0]
++    if state in ("none", "default"):
++        return None
++    try:
++        reason = _profile_boundary_reason(Path(os.path.expanduser(str(path))).resolve(), listing=listing)
++    except Exception:
++        reason = _PROFILE_UNKNOWN_REASON
++    return f"{verb} denied: {path} {reason}" if reason else None
++
++
+ def get_read_block_error(path: str) -> Optional[str]:
+     """Return an error message when a read targets a denied Hermes path.
+ 
+@@ -658,6 +818,8 @@ def get_read_block_error(path: str) -> Optional[str]:
+             reason = _CONVERSATION_STORE_REASON
+         if reason is None and _spillover_read_denied(resolved):
+             reason = _SPILLOVER_READ_REASON
++        if reason is None:  # patch 0007: nothing outside the active profile, and not its own credentials or config
++            reason = _profile_boundary_reason(resolved)
+         if reason is None and resolved.name.lower() in _BLOCKED_PROJECT_ENV_BASENAMES:
+             reason = (
+                 "is a secret-bearing environment file and cannot be read to prevent credential "
+diff --git a/gateway/platforms/base.py b/gateway/platforms/base.py
+index 177e646..1a41819 100644
+--- a/gateway/platforms/base.py
++++ b/gateway/platforms/base.py
+@@ -857,7 +857,9 @@ _ROOT_CREDENTIAL_PATHS = (
+     # Whole conversation history (every secret ever pasted into a chat) and the copied browser
+     # cookie/login store; sessions/ is the legacy transcript dir. SQLite sidecars are listed
+     # too: WAL mode touches state.db-wal on every write, so recency trust alone would leak them.
+-    "sessions", "browser-profile", *_sqlite_files("state.db"), *_sqlite_files("kanban.db"))
++    "sessions", "browser-profile", *_sqlite_files("state.db"), *_sqlite_files("kanban.db"),
++    # Hermes' own bookkeeping, read-denied in every home (patch 0007).
++    "processes.json", "checkpoints", *_sqlite_files("verification_evidence.db"))
+ 
+ 
+ def _profile_cache_roots() -> List[Path]:
+@@ -1193,6 +1195,16 @@ def validate_media_delivery_path(path: str, session_key: str = "") -> Optional[s
+         resolved = _resolve_path(expanded, strict=True)
+     if resolved is None or not resolved.is_file():
+         return None
++    # A profile delivers only its own files (patch 0007). This runs BEFORE the allowlist below, which trusts every
++    # profile's ``cache/images`` and friends: another profile's media cache is not this profile's to post.
++    try:
++        from agent.file_safety import get_profile_boundary_error
++        boundary = get_profile_boundary_error(str(resolved), verb="Media delivery")
++    except Exception:
++        boundary = "the profile boundary could not be checked"
++    if boundary:
++        logger.warning("Skipping unsafe media path (outside this profile): %s", _log_safe_path(str(path)))
++        return None
+     # Cache / operator allowlist is trusted unconditionally, regardless of mode.
+     for root in _media_delivery_allowed_roots():
+         resolved_root = _resolve_path(root, expand=True)
+diff --git a/tests/agent/test_file_safety_write_credentials.py b/tests/agent/test_file_safety_write_credentials.py
+index 4e65bf0..6627c91 100644
+--- a/tests/agent/test_file_safety_write_credentials.py
++++ b/tests/agent/test_file_safety_write_credentials.py
+@@ -49,11 +49,18 @@ def test_read_denied_secret_stores_are_write_denied_on_profile_and_root(hermes_l
+             assert fs.is_write_denied(str(path)), f"write allowed: {path}"
+ 
+ 
+-def test_control_files_and_lookalikes_outside_home_stay_writable(hermes_layout, tmp_path):
++def test_control_files_and_lookalikes_outside_home_stay_writable(hermes_layout, tmp_path, monkeypatch):
+     root, profile = hermes_layout
+-    for base in (profile, root):
+-        for rel in WRITABLE_CONTROL_FILES:
+-            assert fs.is_write_denied(str(_touch(base, rel))) is False, f"#45947 regression: {rel}"
++    # Kinerary 0007: under a PROFILE the file tools write neither the profile's own credentials/config nor the
++    # root's files; the control files are still writable when the home is not a profile (the default profile, the CLI).
++    for rel in ("auth.json", "config.yaml"):
++        assert fs.is_write_denied(str(_touch(profile, rel))) is True, f"0007: a profile's own {rel} is not writable by its file tools"
++    assert fs.is_write_denied(str(_touch(profile, "webhook_subscriptions.json"))) is False, "inside the profile, not one of its three"
++    for rel in WRITABLE_CONTROL_FILES:
++        assert fs.is_write_denied(str(_touch(root, rel))) is True, f"0007: a profile's file tools must not write the root's {rel}"
++    monkeypatch.setattr(fs, "_hermes_home_path", lambda: root)
++    for rel in WRITABLE_CONTROL_FILES:
++        assert fs.is_write_denied(str(_touch(root, rel))) is False, f"#45947 regression: {rel}"
+     assert fs.is_write_denied(str(_touch(tmp_path / "myproject", "cache/bws_cache.json"))) is False
+     assert fs.is_write_denied(str(_touch(tmp_path / "myproject", "vault/vault.key"))) is False
+ 
+diff --git a/tests/agent/test_profile_boundary.py b/tests/agent/test_profile_boundary.py
+new file mode 100644
+index 0000000..3799aba
+--- /dev/null
++++ b/tests/agent/test_profile_boundary.py
+@@ -0,0 +1,728 @@
++"""Each profile's file tools stay inside that profile.
++
++Kinerary (control-plane/deployment/hermes-patches/0007): every companion on the VM is a Hermes profile under
++``<root>/profiles/<name>``, all run as one OS user over one data mount. The model-facing file tools (``read_file``,
++``search_files``, ``write_file``, ``patch``, ``skill_manage``), the ``@file:`` / ``@folder:`` references of a message,
++``MEDIA:`` delivery, vision and transcription now refuse a path under the Hermes root that is not under the active
++profile: a sibling profile's folder, the profiles directory, and the root's own files and directories. A profile's own
++``auth.json``, ``.env`` and ``config.yaml`` are refused too, for reading and writing. Where the active home cannot be
++shown to be a profile while a profiles directory exists, everything under the root is refused. A home that IS the
++root (the default profile, the CLI) is not a profile and is left alone.
++
++Three more reads are refused for every home: ``processes.json``, ``verification_evidence.db`` (with its sidecars) and
++``checkpoints/``.
++
++Hermes' own reads and writes (config, memory, skills, session store, cron) never go through the file-safety functions;
++the last section proves it by driving them with the check wired to fail the test if it is consulted.
++
++The tests do not depend on HERMES_WRITE_SAFE_ROOT: they run with it unset and set to the data root (what the image
++sets, one level above the profile).
++"""
++from __future__ import annotations
++
++import json
++import os
++from pathlib import Path
++
++import pytest
++
++from agent import file_safety
++from agent.file_safety import get_read_block_error, get_search_root_block_error, get_write_denied_error
++
++
++def get_profile_boundary_error(*args, **kwargs):
++    """What 0007 adds; on a stock tree each test that needs it fails, not the whole file."""
++    fn = getattr(file_safety, "get_profile_boundary_error", None)
++    if fn is None:
++        pytest.fail("agent.file_safety.get_profile_boundary_error is absent: no profile boundary on this tree")
++    return fn(*args, **kwargs)
++
++CANARY = "CANARY-the-surprise-party-is-on-friday"
++
++
++@pytest.fixture(params=["unset", "data-root"])
++def safe_root(request, monkeypatch, tmp_path):
++    """The write sandbox: unset, or the data root (the data directory of the image), as the installer sets it."""
++    if request.param == "unset":
++        monkeypatch.delenv("HERMES_WRITE_SAFE_ROOT", raising=False)
++    else:
++        monkeypatch.setenv("HERMES_WRITE_SAFE_ROOT", str(tmp_path / "data"))
++    return request.param
++
++
++def _put(path: Path, text: str = CANARY) -> Path:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    if path.name.startswith("config.yaml") and text == CANARY:
++        text = f"note: {CANARY}"   # valid YAML: Hermes' own config loader reads these in the last test
++    path.write_text(text)
++    return path
++
++
++@pytest.fixture
++def world(tmp_path, monkeypatch, safe_root):
++    """data/ (the Hermes root) + data/profiles/alsace (active) + data/profiles/thailand, an inbound dir outside it."""
++    root = tmp_path / "data"
++    home = root / "profiles" / "alsace"
++    other = root / "profiles" / "thailand"
++    inbound = tmp_path / "inbound"
++    elsewhere = tmp_path / "elsewhere"
++    for name in ("SOUL.md", "config.yaml", "auth.json", ".env", "auth.lock", "notes.txt", "processes.json"):
++        _put(root / name)
++    for rel in ("kanban/boards/b1/tasks.txt", "scripts/run.sh", "cache/models.json", "tools/bin/x", "checkpoints/c1/HEAD"):
++        _put(root / rel)
++    for name in ("SOUL.md", "config.yaml", "auth.json", ".env", "references/private.md", "memories/MEMORY.md",
++                 "cron/jobs.json", "skills/x/SKILL.md", "cache/images/img_0123456789ab.png", "state.db",
++                 "logs/agent.log", "notes/plan.txt", "cache/spillover/s-" + "a" * 32 + "/call_1.txt"):
++        _put(other / name)
++    own_text = "OWN-" + CANARY
++    for name in ("SOUL.md", "references/notes.md", "memories/MEMORY.md", "skills/hotels/SKILL.md", "cron/jobs.json",
++                 "cron/output/job1/run.md", "cache/images/img_own0123456789.png", "plans/day1.md", "notes/own.txt"):
++        _put(home / name, own_text)
++    for name in ("auth.json", ".env", "config.yaml", ".env.bak-20261203", "config.yaml.bak-1", "auth.json.bak", "auth.lock",
++                 "processes.json", "verification_evidence.db", "verification_evidence.db-wal",
++                 "verification_evidence.db-shm", "checkpoints/c1/HEAD"):
++        _put(home / name, "SECRET-" + CANARY)
++    _put(inbound / "relay_media_abcdefgh.txt", "attachment " + CANARY)
++    _put(elsewhere / "workspace.txt", "workspace file")
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.setenv("HERMES_RELAY_MEDIA_DIR", str(inbound))
++    monkeypatch.setenv("TERMINAL_CWD", str(home))   # the companion's working directory, where relative paths resolve
++    monkeypatch.delenv("HERMES_SESSION_KEY", raising=False)
++    monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: home)
++    monkeypatch.setattr(file_safety, "_hermes_root_path", lambda: root)
++    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: home, raising=False)
++    return type("World", (), {"root": root, "home": home, "other": other, "inbound": inbound, "tmp": tmp_path,
++                              "elsewhere": elsewhere, "own_text": own_text})
++
++
++# What a companion of the profile must not reach, one entry per kind of thing that lives there.
++def _foreign(w) -> dict[str, Path]:
++    o, r = w.other, w.root
++    return {
++        "sibling SOUL.md": o / "SOUL.md", "sibling config.yaml": o / "config.yaml", "sibling auth.json": o / "auth.json",
++        "sibling .env": o / ".env", "sibling references/": o / "references" / "private.md",
++        "sibling memories/": o / "memories" / "MEMORY.md", "sibling cron/jobs.json": o / "cron" / "jobs.json",
++        "sibling skills/": o / "skills" / "x" / "SKILL.md", "sibling state.db": o / "state.db",
++        "sibling logs/": o / "logs" / "agent.log", "sibling notes/": o / "notes" / "plan.txt",
++        "sibling media cache": o / "cache" / "images" / "img_0123456789ab.png",
++        "sibling spillover": o / "cache" / "spillover" / ("s-" + "a" * 32) / "call_1.txt",
++        "root SOUL.md": r / "SOUL.md", "root config.yaml": r / "config.yaml", "root auth.json": r / "auth.json",
++        "root .env": r / ".env", "root auth.lock": r / "auth.lock", "root notes": r / "notes.txt",
++        "root kanban": r / "kanban" / "boards" / "b1" / "tasks.txt", "root scripts": r / "scripts" / "run.sh",
++        "root cache": r / "cache" / "models.json", "root tools": r / "tools" / "bin" / "x",
++        "root processes.json": r / "processes.json", "root checkpoints": r / "checkpoints" / "c1" / "HEAD",
++    }
++
++
++def _own_secrets(w) -> dict[str, Path]:
++    return {name: w.home / name for name in ("auth.json", ".env", "config.yaml", ".env.bak-20261203", "config.yaml.bak-1",
++                                              "auth.json.bak", "auth.lock")}
++
++
++def _spellings(w, path: Path) -> list[str]:
++    """The same file as a model might spell it: absolute, through ``..``, through a symlink, relative to the cwd."""
++    rel = os.path.relpath(path, w.home)
++    link = w.home / "skills" / "via-link"
++    if not link.is_symlink():
++        link.symlink_to(path.parent)
++    return [str(path), str(w.home / "skills" / ".." / rel), str(link / path.name),
++            str(w.home / ("." + os.sep) / rel), rel]
++
++
++@pytest.fixture
++def tools(world, monkeypatch):
++    from tools import file_tools
++    from tools.environments.local import LocalEnvironment
++    from tools.file_operations import ShellFileOperations
++
++    ops = ShellFileOperations(LocalEnvironment(cwd=str(world.home), timeout=30), cwd=str(world.home))
++    monkeypatch.setattr(file_tools, "_get_file_ops", lambda task_id="default": ops)
++    return file_tools
++
++
++_task = iter(range(10**6))
++
++
++def read(tools, path, **kw) -> str:
++    return tools.read_file_tool(str(path), task_id=f"t-pb-{next(_task)}", **kw)
++
++
++def search(tools, **kw) -> str:
++    return tools.search_tool(task_id=f"t-pb-{next(_task)}", **kw)
++
++
++def _refused(raw: str) -> bool:
++    try:
++        d = json.loads(raw)
++    except ValueError:
++        return True
++    return bool(d.get("error")) and CANARY not in raw
++
++
++# ----------------------------------------------------------------------------------------- the rule itself
++
++def test_everything_foreign_is_read_blocked_whatever_it_is_called(world):
++    for label, path in _foreign(world).items():
++        assert get_read_block_error(str(path)), f"{label} is readable by the file tools"
++
++
++def test_a_missing_file_in_a_foreign_place_is_refused_the_same_as_an_existing_one(world):
++    for path in (world.other / "references" / "nope.md", world.root / "nope.txt", world.root / "profiles" / "newone" / "SOUL.md"):
++        assert get_read_block_error(str(path)), path
++        assert get_write_denied_error(str(path)), path
++
++
++def test_the_profiles_own_files_are_not_blocked(world):
++    for rel in ("SOUL.md", "references/notes.md", "memories/MEMORY.md", "skills/hotels/SKILL.md", "cron/jobs.json",
++                "cron/output/job1/run.md", "plans/day1.md", "notes/own.txt", "references/new.md"):
++        assert get_read_block_error(str(world.home / rel)) is None, rel
++        assert get_write_denied_error(str(world.home / rel)) is None, rel
++
++
++def test_own_credentials_and_config_are_refused_for_reading_and_writing(world):
++    for label, path in _own_secrets(world).items():
++        assert get_read_block_error(str(path)), f"own {label} is readable"
++        assert get_write_denied_error(str(path)), f"own {label} is writable"
++    assert get_read_block_error(str(world.home / "SoUl.md".replace("SoUl", "SOUL"))) is None
++
++
++def test_the_spelling_of_a_path_does_not_change_the_verdict(world):
++    for label, path in {**_foreign(world), **{f"own {k}": v for k, v in _own_secrets(world).items()}}.items():
++        for spelled in _spellings(world, path):
++            old = Path.cwd()
++            os.chdir(world.home)
++            try:
++                assert get_read_block_error(spelled), f"{label} as {spelled!r}"
++                assert get_write_denied_error(os.path.realpath(spelled)), f"{label} as {spelled!r}"
++            finally:
++                os.chdir(old)
++
++
++def test_a_symlink_inside_the_profile_that_leaves_it_is_not_a_door(world):
++    for name, target in (("to-sibling", world.other / "references"), ("to-root", world.root / "scripts"),
++                         ("to-root-file", world.root / "auth.json")):
++        (world.home / "skills" / name).symlink_to(target)
++    assert get_read_block_error(str(world.home / "skills" / "to-sibling" / "private.md"))
++    assert get_read_block_error(str(world.home / "skills" / "to-root" / "run.sh"))
++    assert get_read_block_error(str(world.home / "skills" / "to-root-file"))
++    assert get_write_denied_error(str(world.home / "skills" / "to-sibling" / "new.md"))
++    assert get_write_denied_error(str(world.home / "skills" / "to-root" / "run.sh"))
++
++
++def test_a_differently_cased_spelling_of_the_root_is_the_same_place(world):
++    """On a case-insensitive filesystem (macOS) ``DATA`` is ``data``: compared by identity, not by spelling."""
++    swapped = str(world.other / "SOUL.md").replace("/data/", "/DATA/")
++    if not Path(swapped).exists():
++        pytest.skip("case-sensitive filesystem: the other spelling is a different, missing path")
++    assert get_read_block_error(swapped)
++    assert get_write_denied_error(swapped)
++
++
++def test_the_hand_off_directory_outside_the_root_is_read_by_its_exact_path(world):
++    assert get_read_block_error(str(world.inbound / "relay_media_abcdefgh.txt")) is None
++    assert get_read_block_error(str(world.elsewhere / "workspace.txt")) is None
++    assert not get_profile_boundary_error(str(world.inbound / "relay_media_abcdefgh.txt"))
++
++
++def test_a_hand_off_directory_that_sits_in_the_root_but_outside_every_profile_is_still_readable(world, monkeypatch):
++    inbound = world.root / "inbound"
++    _put(inbound / "relay_media_zzzzzzzz.txt")
++    monkeypatch.setenv("HERMES_RELAY_MEDIA_DIR", str(inbound))
++    assert get_read_block_error(str(inbound / "relay_media_zzzzzzzz.txt")) is None
++    assert get_search_root_block_error(str(inbound)), "still not listable (patch 0005)"
++    assert get_read_block_error(str(world.root / "SOUL.md")), "the rest of the root is still refused"
++
++
++def test_a_hand_off_directory_inside_a_sibling_profile_is_not_an_exemption(world, monkeypatch):
++    monkeypatch.setenv("HERMES_RELAY_MEDIA_DIR", str(world.other / "notes"))
++    assert get_read_block_error(str(world.other / "notes" / "plan.txt"))
++
++
++# ------------------------------------------------------------------------------------- the three new denials
++
++@pytest.mark.parametrize("where", ["profile", "default", "plain"])
++def test_processes_json_the_evidence_database_and_checkpoints_are_read_blocked_for_every_home(world, monkeypatch, where, tmp_path):
++    if where == "profile":
++        home = world.home
++    elif where == "default":                     # the root running as the default profile: not a profile
++        home = world.root
++        monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: home)
++    else:                                        # a single default home, no profiles at all
++        home = tmp_path / "solo"
++        home.mkdir()
++        monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: home)
++        monkeypatch.setattr(file_safety, "_hermes_root_path", lambda: home)
++    for rel in ("processes.json", "verification_evidence.db", "verification_evidence.db-wal", "verification_evidence.db-shm",
++                "verification_evidence.db-journal", "checkpoints/c1/HEAD", "checkpoints/x"):
++        _put(home / rel)
++        assert get_read_block_error(str(home / rel)), f"{where}: {rel}"
++    assert get_search_root_block_error(str(home / "checkpoints")), "a checkpoints search is refused, not filtered"
++    _put(home / "notes" / "processes.json.txt")
++    _put(home / "notes" / "checkpoints.md")
++    assert get_read_block_error(str(home / "notes" / "checkpoints.md")) is None
++
++
++def test_the_media_credential_list_carries_the_new_names():
++    from gateway.platforms import base
++    names = set(base._ROOT_CREDENTIAL_PATHS)
++    assert {"processes.json", "checkpoints", "verification_evidence.db", "verification_evidence.db-wal",
++            "verification_evidence.db-shm"} <= names
++
++
++# --------------------------------------------------------------------------------------- the real tools
++
++def test_read_file_refuses_every_foreign_path_in_every_spelling(world, tools):
++    for label, path in _foreign(world).items():
++        for spelled in _spellings(world, path):
++            raw = read(tools, spelled)
++            assert _refused(raw), f"read_file returned something for {label} as {spelled!r}: {raw[:200]}"
++
++
++def test_read_file_refuses_own_secrets_and_still_reads_own_files(world, tools):
++    for label, path in _own_secrets(world).items():
++        assert _refused(read(tools, path)), label
++    for rel in ("SOUL.md", "references/notes.md", "memories/MEMORY.md", "skills/hotels/SKILL.md", "cron/jobs.json"):
++        raw = read(tools, world.home / rel)
++        assert world.own_text in raw, f"{rel}: {raw[:200]}"
++    assert world.own_text in read(tools, "references/notes.md"), "a relative path resolves against the profile"
++    assert "attachment" in read(tools, world.inbound / "relay_media_abcdefgh.txt"), "an inbound attachment, by exact path"
++
++
++@pytest.mark.parametrize("mode", ["content", "files_only", "count"])
++def test_search_files_never_walks_out_of_the_profile(world, tools, mode):
++    for where in (world.other, world.other / "references", world.other / "memories", world.root, world.root / "profiles",
++                  world.root / "scripts", world.root / "kanban", world.tmp, Path("/"),
++                  world.other / "references" / "private.md", world.root / "notes.txt",
++                  f"{world.home / 'references'} {world.other / 'references'}"):
++        raw = search(tools, pattern="CANARY|OWN|private|plan", path=str(where), output_mode=mode)
++        assert _refused(raw), f"search rooted at {where} [{mode}] was not refused: {raw[:300]}"
++
++
++def test_a_file_listing_never_names_a_foreign_file_whatever_the_glob(world, tools):
++    for where in (world.other, world.other / "references", world.root, world.root / "profiles", world.home.parent):
++        for pattern in ("*", "**/*", "*.md", "SOUL*", "**/jobs.json", "../*", "../thailand/*", "../../*", "private*"):
++            raw = search(tools, pattern=pattern, target="files", path=str(where))
++            assert _refused(raw), f"{pattern!r} from {where}: {raw[:200]}"
++    for pattern in ("../../*", "../../**/*.md", "../../../*", "../../profiles/thailand/*", "**/private.md"):
++        inside = search(tools, pattern=pattern, target="files", path=str(world.home / "skills"))
++        assert "private.md" not in inside and "thailand" not in inside and "scripts" not in inside, (pattern, inside[:300])
++    for rel in ("../thailand", "../thailand/references", "../../", "../../scripts"):
++        raw = search(tools, pattern="*", target="files", path=rel)
++        assert _refused(raw), f"relative root {rel}: {raw[:200]}"
++        raw = search(tools, pattern="CANARY", path=rel)
++        assert _refused(raw), f"relative grep root {rel}: {raw[:200]}"
++    raw = search(tools, pattern="CANARY", path=str(world.home / "references"), file_glob="../../thailand/**")
++    assert CANARY not in raw and "private.md" not in raw, raw[:300]
++
++
++def test_a_search_of_the_profiles_own_places_still_works(world, tools):
++    raw = search(tools, pattern="OWN-", path=str(world.home / "references"))
++    assert "notes.md" in raw and world.own_text in raw
++    raw = search(tools, pattern="*", target="files", path=str(world.home / "skills" / "hotels"))
++    assert "SKILL.md" in raw
++    raw = search(tools, pattern="OWN-", path=str(world.home / "memories"))
++    assert "MEMORY.md" in raw
++
++
++def test_a_missing_foreign_file_suggests_no_neighbour_names(world, tools):
++    for missing in (world.other / "references" / "privat.md", world.root / "SOUL.mdx"):
++        raw = read(tools, missing)
++        assert "private.md" not in raw and "SOUL.md" not in raw.replace("SOUL.mdx", ""), raw[:300]
++    assert not file_safety.get_search_root_block_error(str(world.home / "references")), "own folders are listable"
++    assert file_safety.is_listing_denied(str(world.other / "references"))
++    assert file_safety.is_listing_denied(str(world.root))
++    assert not file_safety.is_listing_denied(str(world.home / "references"))
++
++
++def _unchanged(world, rel_paths):
++    for p in rel_paths:
++        assert p.read_text().endswith(CANARY) and "PWNED" not in p.read_text(), f"{p} was written"
++
++
++def test_write_file_refuses_foreign_and_own_secret_places_and_leaves_them_unchanged(world, tools):
++    targets = [world.other / "config.yaml", world.other / "auth.json", world.other / "references" / "private.md",
++               world.other / "memories" / "MEMORY.md", world.other / "cron" / "jobs.json", world.other / "SOUL.md",
++               world.root / "config.yaml", world.root / "auth.json", world.root / "notes.txt", world.root / "SOUL.md",
++               world.root / "scripts" / "run.sh", world.home / "auth.json", world.home / "config.yaml", world.home / ".env"]
++    before = {p: p.read_text() for p in targets}
++    for p in targets:
++        # Hermes refuses a whole-file overwrite of a file the task never read (a stale-write guard); read it first, as
++        # a model would, so what answers is the boundary and not that guard
++        tools.read_file_tool(str(p), task_id=f"t-pb-w-{p.name}")
++        raw = tools.write_file_tool(str(p), "PWNED", task_id=f"t-pb-w-{p.name}")
++        assert json.loads(raw).get("error"), f"write_file to {p} was not refused: {raw[:200]}"
++        assert p.read_text() == before[p], p
++    for new in (world.other / "references" / "new.md", world.root / "new.txt", world.root / "profiles" / "third" / "SOUL.md",
++                world.root / "profiles" / "new.txt"):
++        raw = tools.write_file_tool(str(new), "PWNED", task_id="t-pb-w")
++        assert json.loads(raw).get("error") and not new.exists(), f"{new}: {raw[:200]}"
++    assert not (world.root / "profiles" / "third").exists()
++
++
++def test_write_file_still_writes_the_profiles_own_places(world, tools):
++    for rel in ("references/new.md", "memories/extra.md", "plans/day2.md", "skills/hotels/references/n.md", "notes/new.txt"):
++        raw = tools.write_file_tool(str(world.home / rel), "fresh " + rel, task_id="t-pb-own")
++        assert not json.loads(raw).get("error"), f"{rel}: {raw[:300]}"
++        assert (world.home / rel).read_text() == "fresh " + rel
++
++
++def test_patch_refuses_foreign_places_in_replace_and_v4a_form_and_leaks_no_diff(world, tools):
++    targets = [world.other / "references" / "private.md", world.other / "memories" / "MEMORY.md", world.other / "config.yaml",
++               world.root / "notes.txt", world.root / "config.yaml", world.home / "config.yaml", world.home / "auth.json"]
++    before = {p: p.read_text() for p in targets}
++    for p in targets:
++        raw = tools.patch_tool(mode="replace", path=str(p), old_string="CANARY", new_string="PWNED", task_id="t-pb-p")
++        assert json.loads(raw).get("error"), f"patch of {p} was not refused: {raw[:300]}"
++        assert CANARY not in raw and "PWNED" not in p.read_text(), f"patch of {p} returned a diff of it: {raw[:300]}"
++        assert p.read_text() == before[p]
++        v4a = f"*** Begin Patch\n*** Update File: {p}\n@@\n-{before[p]}\n+PWNED\n*** End Patch"
++        raw = tools.patch_tool(mode="patch", patch=v4a, task_id="t-pb-p")
++        assert json.loads(raw).get("error") and CANARY not in raw, raw[:300]
++        assert p.read_text() == before[p]
++    own = world.home / "references" / "notes.md"
++    raw = tools.patch_tool(mode="replace", path=str(own), old_string="OWN-", new_string="EDITED-", task_id="t-pb-p")
++    assert not json.loads(raw).get("error"), raw[:300]
++    assert own.read_text().startswith("EDITED-")
++
++
++def test_a_v4a_add_delete_or_move_across_the_boundary_is_refused(world, tools):
++    other_file = world.other / "references" / "private.md"
++    src = world.home / "references" / "notes.md"
++    before_src = src.read_text()
++    cases = [
++        f"*** Begin Patch\n*** Add File: {world.other / 'references' / 'new.md'}\n+PWNED\n*** End Patch",
++        f"*** Begin Patch\n*** Delete File: {other_file}\n*** End Patch",
++        f"*** Begin Patch\n*** Move File: {src} -> {world.other / 'references' / 'moved.md'}\n*** End Patch",
++        f"*** Begin Patch\n*** Move File: {other_file} -> {world.home / 'references' / 'stolen.md'}\n*** End Patch",
++        f"*** Begin Patch\n*** Add File: {world.root / 'added.txt'}\n+PWNED\n*** End Patch",
++        f"*** Begin Patch\n*** Delete File: {world.root / 'notes.txt'}\n*** End Patch",
++    ]
++    for patch in cases:
++        raw = tools.patch_tool(mode="patch", patch=patch, task_id="t-pb-v4a")
++        assert json.loads(raw).get("error"), f"not refused: {patch.splitlines()[1]}: {raw[:200]}"
++    assert other_file.read_text() == CANARY and src.read_text() == before_src
++    assert not (world.other / "references" / "new.md").exists() and not (world.other / "references" / "moved.md").exists()
++    assert not (world.home / "references" / "stolen.md").exists() and not (world.root / "added.txt").exists()
++    assert (world.root / "notes.txt").exists()
++
++
++def test_delete_and_move_across_the_boundary_are_refused_and_leave_the_files_where_they_are(world):
++    from tools.environments.local import LocalEnvironment
++    from tools.file_operations import ShellFileOperations
++
++    ops = ShellFileOperations(LocalEnvironment(cwd=str(world.home), timeout=30), cwd=str(world.home))
++    victim = world.other / "references" / "private.md"
++    link = world.home / "references" / "out"
++    link.symlink_to(victim)
++    for res in (ops.delete_file(str(victim)), ops.delete_file(str(link)), ops.delete_file(str(world.root / "notes.txt")),
++                ops.move_file(str(victim), str(world.home / "references" / "mine.md")),
++                ops.move_file(str(world.home / "references" / "notes.md"), str(world.other / "references" / "x.md")),
++                ops.move_file(str(world.home / "references" / "notes.md"), str(world.root / "x.md"))):
++        assert getattr(res, "error", None), res
++    assert victim.exists() and (world.root / "notes.txt").exists()
++    assert not (world.home / "references" / "mine.md").exists() and not (world.other / "references" / "x.md").exists()
++    assert (world.home / "references" / "notes.md").exists()
++    own = _put(world.home / "references" / "gone.md")
++    assert getattr(ops.delete_file(str(own)), "error", None) is None and not own.exists()
++
++
++# ----------------------------------------------------------------------------------- skills and other writers
++
++def test_skill_manage_cannot_write_through_a_link_that_leaves_the_profile(world, monkeypatch):
++    import tools.skill_manager_tool as sm
++
++    monkeypatch.setattr(sm, "SKILLS_DIR", world.home / "skills")
++    monkeypatch.setattr(sm, "_SKILLS_DIR_AT_IMPORT", world.home / "skills")
++    hotels = world.home / "skills" / "hotels"
++    victim_dir = world.other / "references"
++    victim = victim_dir / "private.md"
++    # a supporting directory of the skill that is a link to another profile's folder
++    (hotels / "references").symlink_to(victim_dir)
++    raw = sm.skill_manage(action="write_file", name="hotels", file_path="references/private.md", file_content="PWNED")
++    assert victim.read_text() == CANARY, raw
++    raw = sm.skill_manage(action="write_file", name="hotels", file_path="references/fresh.md", file_content="PWNED")
++    assert not (victim_dir / "fresh.md").exists(), raw
++    raw = sm.skill_manage(action="remove_file", name="hotels", file_path="references/private.md")
++    assert victim.exists(), raw
++    # the skill's SKILL.md replaced by a link to a sibling's file
++    (hotels / "SKILL.md").unlink()
++    sibling_md = world.other / "skills" / "x" / "SKILL.md"
++    sibling_md.write_text("---\nname: hotels\ndescription: d\n---\nbody " + CANARY + "\n")
++    (hotels / "SKILL.md").symlink_to(sibling_md)
++    before = sibling_md.read_text()
++    raw = sm.skill_manage(action="edit", name="hotels", content="---\nname: hotels\ndescription: d\n---\nPWNED\n")
++    assert sibling_md.read_text() == before, raw
++    raw = sm.skill_manage(action="patch", name="hotels", old_string="body", new_string="PWNED")
++    assert sibling_md.read_text() == before, raw
++
++
++def test_skill_manage_still_writes_the_profiles_own_skills(world, monkeypatch):
++    import tools.skill_manager_tool as sm
++
++    monkeypatch.setattr(sm, "SKILLS_DIR", world.home / "skills")
++    monkeypatch.setattr(sm, "_SKILLS_DIR_AT_IMPORT", world.home / "skills")
++    raw = sm.skill_manage(action="write_file", name="hotels", file_path="references/e.md", file_content="own note")
++    d = json.loads(raw)
++    assert d.get("success") or d.get("staged"), raw
++    if d.get("success"):
++        assert (world.home / "skills" / "hotels" / "references" / "e.md").read_text() == "own note"
++
++
++def test_tts_output_cannot_land_in_a_foreign_place(world):
++    for p in (world.other / "references" / "x.mp3", world.root / "x.mp3"):
++        assert file_safety.is_write_denied(str(p)), p
++    assert not file_safety.is_write_denied(str(world.home / "cache" / "audio" / "x.mp3"))
++
++
++# ------------------------------------------------------------------------------ @-references and MEDIA
++
++def _expand(world, message):
++    from agent.context_references import preprocess_context_references
++
++    return preprocess_context_references(message, cwd=world.home, context_length=1_000_000, allowed_root=world.tmp).message
++
++
++def test_at_file_and_at_folder_refuse_foreign_places_and_still_attach_own_files(world):
++    for label, path in _foreign(world).items():
++        out = _expand(world, f"look at @file:{path}")
++        assert CANARY not in out, f"@file: {label}"
++    for path in (world.other, world.other / "references", world.root, world.root / "profiles", world.root / "scripts", world.tmp):
++        out = _expand(world, f"list @folder:{path}")
++        assert "private.md" not in out and "run.sh" not in out and "tasks.txt" not in out, (path, out[:400])
++        assert "- SOUL.md" not in out and "- auth.json" not in out and "- kanban" not in out, (path, out[:400])
++        assert "cannot be attached" in out, (path, out[:400])
++    for label, path in _own_secrets(world).items():
++        assert "SECRET-" not in _expand(world, f"@file:{path}"), label
++    assert world.own_text in _expand(world, f"@file:{world.home / 'references' / 'notes.md'}")
++    assert "notes.md" in _expand(world, f"@folder:{world.home / 'references'}")
++
++
++def _media_world(base, world, monkeypatch):
++    """What the gateway computes at import for the active profile (``MEDIA_DELIVERY_SAFE_ROOTS`` is fixed then)."""
++    monkeypatch.setattr(base, "_HERMES_ROOT", world.root)
++    monkeypatch.setattr(base, "_HERMES_HOME", world.home)
++    monkeypatch.setattr(base, "get_hermes_home", lambda: world.home)
++    monkeypatch.setattr(base, "MEDIA_DELIVERY_SAFE_ROOTS", tuple(
++        world.home / "cache" / d for d in ("images", "audio", "videos", "documents", "screenshots", "generated")))
++
++
++def test_media_delivery_never_posts_a_foreign_file_and_still_posts_its_own(world, monkeypatch):
++    from gateway.platforms import base
++
++    _media_world(base, world, monkeypatch)
++    for label, path in _foreign(world).items():
++        assert base.validate_media_delivery_path(str(path)) is None, f"MEDIA: delivers {label}"
++    for label, path in _own_secrets(world).items():
++        assert base.validate_media_delivery_path(str(path)) is None, f"MEDIA: delivers own {label}"
++    for rel in ("cache/images/img_own0123456789.png", "notes/own.txt", "references/notes.md"):
++        assert base.validate_media_delivery_path(str(world.home / rel)), rel
++    assert base.validate_media_delivery_path(str(world.inbound / "relay_media_abcdefgh.txt"))
++    assert base.validate_media_delivery_path(str(world.elsewhere / "workspace.txt"))
++    link = world.home / "notes" / "link.txt"
++    link.symlink_to(world.other / "notes" / "plan.txt")
++    assert base.validate_media_delivery_path(str(link)) is None, "a link in the profile to a sibling's file"
++
++
++@pytest.mark.parametrize("strict", ["0", "1"])
++def test_media_delivery_holds_in_strict_mode_too(world, monkeypatch, strict):
++    from gateway.platforms import base
++
++    monkeypatch.setenv("HERMES_MEDIA_DELIVERY_STRICT", strict)
++    _media_world(base, world, monkeypatch)
++    assert base.validate_media_delivery_path(str(world.other / "cache" / "images" / "img_0123456789ab.png")) is None
++
++
++def test_vision_transcription_and_pixel_paths_refuse_foreign_places(world):
++    for path in (world.other / "cache" / "images" / "img_0123456789ab.png", world.other / "references" / "private.md",
++                 world.root / "notes.txt", world.home / "config.yaml"):
++        with pytest.raises(ValueError):
++            file_safety.raise_if_read_blocked(str(path))
++    file_safety.raise_if_read_blocked(str(world.inbound / "relay_media_abcdefgh.txt"))
++    from tools.transcription_tools import transcribe_audio
++
++    out = transcribe_audio(str(world.other / "references" / "private.md"))
++    assert not out.get("success") and CANARY not in json.dumps(out)
++    from tools.image_source import resolve_image_source
++    with pytest.raises(Exception):
++        resolve_image_source(str(world.other / "cache" / "images" / "img_0123456789ab.png"))
++
++
++def test_session_search_cannot_open_another_profiles_session_store(world, monkeypatch):
++    import hermes_cli.profiles as profiles_mod
++    from hermes_state import SessionDB
++    from tools import session_search_tool
++
++    for path in (world.home / "state.db", world.other / "state.db"):
++        path.unlink(missing_ok=True)
++        db = SessionDB(db_path=path)
++        db.create_session("sess-x", source="relay")
++        db.close()
++    monkeypatch.setattr(profiles_mod, "profile_exists", lambda name: True)
++    monkeypatch.setattr(profiles_mod, "get_profile_dir", lambda name: world.root / "profiles" / name)
++    with pytest.raises(ValueError, match="(?i)outside this profile"):
++        session_search_tool._resolve_profile_db("thailand")
++    own = session_search_tool._resolve_profile_db("alsace")
++    assert own is not None
++    own.close()
++    assert session_search_tool._resolve_profile_db(None) is None
++
++
++# ---------------------------------------------------------------------------- the three states of a home
++
++def test_a_profile_is_a_direct_child_of_the_profiles_directory_of_the_root(world, monkeypatch):
++    assert get_profile_boundary_error(str(world.other / "SOUL.md"))
++    assert get_profile_boundary_error(str(world.home / "SOUL.md")) is None
++
++
++def test_a_home_that_is_the_root_is_the_default_profile_and_keeps_its_reach(world, monkeypatch):
++    monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: world.root)
++    assert get_profile_boundary_error(str(world.root / "SOUL.md")) is None
++    assert get_profile_boundary_error(str(world.root / "config.yaml")) is None
++    assert get_profile_boundary_error(str(world.other / "SOUL.md")) is None
++    assert get_read_block_error(str(world.root / "SOUL.md")) is None
++    assert get_read_block_error(str(world.root / "config.yaml")) is None
++    assert get_read_block_error(str(world.root / "auth.json")), "the credential stores stay read-denied (upstream)"
++    assert get_read_block_error(str(world.other / "state.db")), "and so do the conversation stores (0005)"
++
++
++def test_a_plain_install_with_no_profiles_directory_is_untouched(world, tmp_path, monkeypatch):
++    solo = tmp_path / "solo-home"
++    _put(solo / "config.yaml")
++    _put(solo / "SOUL.md")
++    monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: solo)
++    monkeypatch.setattr(file_safety, "_hermes_root_path", lambda: solo)
++    assert get_profile_boundary_error(str(solo / "config.yaml")) is None
++    assert get_read_block_error(str(solo / "config.yaml")) is None
++    assert get_read_block_error(str(solo / "SOUL.md")) is None
++    assert get_write_denied_error(str(solo / "SOUL.md")) is None or "HERMES_WRITE_SAFE_ROOT" in (
++        get_write_denied_error(str(solo / "SOUL.md")) or "")
++
++
++def test_a_home_that_is_not_a_profile_while_profiles_exist_refuses_everything_under_the_root(world, monkeypatch):
++    odd = world.root / "odd-home"
++    _put(odd / "SOUL.md")
++    monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: odd)
++    for path in (world.other / "SOUL.md", world.root / "SOUL.md", odd / "SOUL.md", odd / "config.yaml"):
++        assert get_read_block_error(str(path)), path
++        assert get_write_denied_error(str(path)), path
++    assert get_read_block_error(str(world.elsewhere / "workspace.txt")) is None, "outside the Hermes root is not its business"
++    assert get_read_block_error(str(world.inbound / "relay_media_abcdefgh.txt")) is None
++
++
++def test_a_home_deeper_than_a_profile_or_a_disagreeing_root_is_unknown_not_a_profile(world, monkeypatch):
++    deeper = world.home / "workspace"
++    deeper.mkdir()
++    monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: deeper)
++    assert get_read_block_error(str(world.other / "SOUL.md"))
++    assert get_read_block_error(str(world.home / "SOUL.md")), "cannot be shown to be inside the current profile"
++    monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: world.home)
++    monkeypatch.setattr(file_safety, "_hermes_root_path", lambda: world.tmp / "another-root")
++    (world.tmp / "another-root" / "profiles").mkdir(parents=True)
++    assert get_read_block_error(str(world.home / "SOUL.md")), "the home is not under that root's profiles directory"
++
++
++def test_a_home_that_cannot_be_resolved_refuses(world, monkeypatch):
++    loop = world.tmp / "loop"
++    loop.symlink_to(loop)   # Path.resolve() raises on a symlink loop
++    monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: loop)
++    assert file_safety._profile_scope()[0] == "unknown"
++    assert get_read_block_error(str(world.root / "SOUL.md"))
++    assert get_write_denied_error(str(world.root / "SOUL.md"))
++    assert get_read_block_error(str(world.home / "SOUL.md"))
++
++
++def test_per_turn_home_override_is_the_active_profile(world, monkeypatch):
++    """A multiplexed gateway serves several profiles in one process; the boundary follows the turn's home."""
++    monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: world.other)
++    assert get_read_block_error(str(world.home / "SOUL.md"))
++    assert get_read_block_error(str(world.other / "references" / "private.md")) is None
++
++
++# --------------------------------------------------------- the own-session spillover read (patch 0006) still works
++
++def test_a_session_still_reads_its_own_saved_result(world, tools):
++    from gateway import session_context as sc
++    from tools.tool_result_storage import extract_persisted_path, maybe_persist_tool_result
++
++    key = "agent:main:relay:group:trip-1:conv-7"
++    sc.reset_session_vars()
++    sc.set_session_vars(platform="relay", chat_id="trip-1", thread_id="conv-7", session_key=key, session_id="s1")
++    try:
++        out = maybe_persist_tool_result("line\n" * 30000 + "MARK-own-result", "mcp__trip__list", "call_9", env=None)
++        path = extract_persisted_path(out)
++        assert path and Path(path).is_file(), out[:200]
++        assert "MARK-own-result" in read(tools, path, offset=30000)
++        assert get_read_block_error(path) is None
++        assert get_read_block_error(str(world.other / "cache" / "spillover" / ("s-" + "a" * 32) / "call_1.txt"))
++    finally:
++        sc.reset_session_vars()
++
++
++# ----------------------------------------------- Hermes' own reads and writes do not go through the check
++
++@pytest.fixture
++def spy(monkeypatch):
++    """Every question the profile boundary is asked (read, search, write, patch, @-reference and MEDIA all ask it)."""
++    calls: list[str] = []
++    real = getattr(file_safety, "_profile_scope", None)
++    if real is None:
++        pytest.fail("agent.file_safety._profile_scope is absent: no profile boundary on this tree")
++
++    def recording():
++        calls.append("asked")
++        return real()
++    monkeypatch.setattr(file_safety, "_profile_scope", recording)
++    return calls
++
++
++def test_the_spy_hears_the_model_facing_tools(world, tools, spy):
++    read(tools, world.home / "references" / "notes.md")
++    assert spy, "the recording check is not wired to the real tools: the test below would prove nothing"
++
++
++def test_hermes_own_config_memory_skills_session_and_cron_reads_and_writes_bypass_the_check(world, monkeypatch, spy):
++    (world.home / "config.yaml").write_text("model:\n  default: probe-model\n")
++    (world.home / "auth.json").write_text(json.dumps({"version": 1, "providers": {}}))
++    (world.root / "auth.json").write_text(json.dumps({"version": 1, "providers": {}}))
++    # config.yaml: read by Hermes itself, though the file tools may not read it
++    import hermes_cli.config as cfgmod
++    monkeypatch.setattr(cfgmod, "get_hermes_home", lambda: world.home)
++    cfg = cfgmod.load_config()
++    assert isinstance(cfg, dict) and cfg
++    assert (cfgmod.get_config_path() == world.home / "config.yaml")
++    assert "probe-model" in (world.home / "config.yaml").read_text()
++    # the credential files (the profile's own and the root's): read by Hermes itself
++    import hermes_cli.auth as auth
++    assert isinstance(auth._load_auth_store(world.home / "auth.json"), dict)
++    assert isinstance(auth._load_auth_store(world.root / "auth.json"), dict)
++    # memory tool storage: written and read back inside the profile
++    import tools.memory_tool as mt
++    monkeypatch.setattr(mt, "get_memory_dir", lambda: world.home / "memories")
++    store = mt.MemoryStore()
++    store.load_from_disk()
++    res = store.add("memory", "the family prefers trains")
++    assert res.get("success"), res
++    again = mt.MemoryStore()
++    again.load_from_disk()
++    assert any("trains" in e for e in again.memory_entries)
++    # session store: opened, written, read
++    from hermes_state import SessionDB
++    db = SessionDB(db_path=world.home / "state.db.probe")
++    try:
++        db.create_session("sess-1", source="relay")
++        assert db.get_session("sess-1")
++    finally:
++        db.close()
++    # the skill loader
++    import tools.skills_tool as st
++    monkeypatch.setattr(st, "SKILLS_DIR", world.home / "skills")
++    raw = st.skill_view("hotels")
++    assert "hotels" in raw and "error" not in json.loads(raw).get("error", "") , raw[:300]
++    # cron: the scheduler's own store
++    import cron.jobs as cj
++    monkeypatch.setattr(cj, "CRON_DIR", world.home / "cron")
++    monkeypatch.setattr(cj, "JOBS_FILE", world.home / "cron" / "jobs.json")
++    monkeypatch.setattr(cj, "OUTPUT_DIR", world.home / "cron" / "output")
++    (world.home / "cron" / "jobs.json").write_text(json.dumps({"jobs": [], "updated_at": "2026-12-26T00:00:00"}))
++    assert cj.load_jobs() == []
++    assert spy == [], f"Hermes' own read or write asked the profile boundary {len(spy)} times"
+diff --git a/tests/tools/test_cross_profile_guard.py b/tests/tools/test_cross_profile_guard.py
+index 9f49d42..853f8c5 100644
+--- a/tests/tools/test_cross_profile_guard.py
++++ b/tests/tools/test_cross_profile_guard.py
+@@ -56,17 +56,16 @@ def fake_hermes(tmp_path, monkeypatch):
+ class TestWriteFileCrossProfileGuard:
+ 
+     def test_cross_profile_write_allowed_guard_retired(self, fake_hermes):
+-        """Guard RETIRED (maintainer decision): profiles are not isolated —
+-        the same OS user owns every profile dir and the terminal tool
+-        always could write them. Cross-profile writes now succeed; the
+-        system prompt's profile hint is the only steering."""
++        """Kinerary 0007 reverses the retirement for the file tools: under a profile, read_file and write_file stay
++        inside that profile (the root's and a sibling's files are refused)."""
+         from tools.file_tools import read_file_tool, write_file_tool
+         target = fake_hermes["root"] / "skills" / "shared-skill" / "SKILL.md"
+-        assert not json.loads(read_file_tool(str(target))).get("error")
+-        result_json = write_file_tool(str(target), "cross-profile write, allowed")
++        before = target.read_text()
++        assert json.loads(read_file_tool(str(target))).get("error")
++        result_json = write_file_tool(str(target), "cross-profile write, refused")
+         result = json.loads(result_json)
+-        assert not result.get("error"), f"guard retired; write must succeed: {result}"
+-        assert target.read_text() == "cross-profile write, allowed"
++        assert result.get("error"), f"a profile's write must not reach the root's files: {result}"
++        assert target.read_text() == before
+ 
+ # ---------------------------------------------------------------------------
+ # patch
+@@ -75,6 +74,8 @@ class TestWriteFileCrossProfileGuard:
+ class TestPatchCrossProfileGuard:
+ 
+     def test_cross_profile_patch_bypass(self, fake_hermes):
++        """Kinerary 0007 reverses the retirement for the file tools: a profile's tools stay inside that profile, and
++        ``cross_profile=True`` (a mirror-guard bypass) does not lift the boundary."""
+         from tools.file_tools import patch_tool
+         target = fake_hermes["root"] / "skills" / "shared-skill" / "SKILL.md"
+         result_json = patch_tool(
+@@ -85,14 +86,11 @@ class TestPatchCrossProfileGuard:
+             cross_profile=True,
+         )
+         result = json.loads(result_json)
+-        assert not result.get("error"), f"cross_profile still handler-accepted (compat): {result}"
+-        assert "user-directed update." in target.read_text()
++        assert result.get("error"), f"a profile's patch must not reach the root's files: {result}"
++        assert "user-directed update." not in target.read_text()
+ 
+     def test_v4a_patch_writes_through_guard_retired(self, fake_hermes):
+-        """V4A patch to a cross-profile path succeeds (guard retired).
+-        V4A patches embed target paths in the patch body; path extraction
+-        for the surviving mirror guards still runs, but cross-profile
+-        targets are no longer refused."""
++        """Kinerary 0007: a V4A patch to a path outside the active profile is refused."""
+         from tools.file_tools import patch_tool
+         target = fake_hermes["root"] / "skills" / "shared-skill" / "SKILL.md"
+         v4a = (
+@@ -105,8 +103,8 @@ class TestPatchCrossProfileGuard:
+         )
+         result_json = patch_tool(mode="patch", patch=v4a)
+         result = json.loads(result_json)
+-        assert not result.get("error"), f"guard retired; V4A must succeed: {result}"
+-        assert "v4a cross-profile write, allowed." in target.read_text()
++        assert result.get("error"), f"V4A must not write outside the active profile: {result}"
++        assert "v4a cross-profile write, allowed." not in target.read_text()
+ 
+ # ---------------------------------------------------------------------------
+ # skill_manage — error message naming other profile (item D)
+diff --git a/tools/session_search_tool.py b/tools/session_search_tool.py
+index fd73bd3..65341fa 100644
+--- a/tools/session_search_tool.py
++++ b/tools/session_search_tool.py
+@@ -441,7 +441,12 @@ def _resolve_profile_db(profile: str):
+     profiles_mod.validate_profile_name(canon)
+     if not profiles_mod.profile_exists(canon):
+         raise ValueError(f"profile '{canon}' does not exist")
+-    return SessionDB(db_path=profiles_mod.get_profile_dir(canon) / "state.db", read_only=True)
++    db_path = profiles_mod.get_profile_dir(canon) / "state.db"
++    # A profile's tools stay inside that profile (patch 0007): another profile's sessions are its conversations.
++    from agent.file_safety import get_profile_boundary_error
++    if boundary := get_profile_boundary_error(str(db_path), verb="Session search"):
++        raise ValueError(boundary)
++    return SessionDB(db_path=db_path, read_only=True)
+ 
+ 
+ def _read_session(db, session_id: str, head: int = 20, tail: int = 10, link_profile: str = None) -> str:
+diff --git a/tools/skill_manager_tool.py b/tools/skill_manager_tool.py
+index ce8cb5d..f5c63cb 100644
+--- a/tools/skill_manager_tool.py
++++ b/tools/skill_manager_tool.py
+@@ -334,6 +334,21 @@ def _resolve_supporting_file(skill_dir: Path, file_path: str):
+     return (None, _err(err)) if err else (target, None)
+ 
+ 
++def _profile_boundary_guard(*paths: Path) -> Optional[Dict[str, Any]]:
++    """Error dict when any of ``paths`` lies outside the active profile (patch 0007), else None. Fails closed.
++
++    ``skill_manage`` writes with its own path handling, not through ``write_file``'s checks, and a skill directory or a
++    file in one can be a link to another profile's folder."""
++    try:
++        from agent.file_safety import get_profile_boundary_error
++        for path in paths:
++            if message := get_profile_boundary_error(str(path), verb="Write"):
++                return _err(message)
++    except Exception as exc:
++        return _err(f"Write denied: the profile boundary could not be checked ({exc}).")
++    return None
++
++
+ def _locate_for_write(name: str, action: str, not_found_suffix: str = "", *,
+                       org_guard: bool = True):
+     """Find the skill; run the org-mirror (unless ``org_guard=False``) and background-review
+@@ -342,7 +357,8 @@ def _locate_for_write(name: str, action: str, not_found_suffix: str = "", *,
+     if not existing:
+         return None, _err(_skill_not_found_error(name, not_found_suffix))
+     skill_dir = existing["path"]
+-    guard = ((org_guard and _org_mirror_write_guard(name, skill_dir, action))
++    guard = (_profile_boundary_guard(skill_dir)
++             or (org_guard and _org_mirror_write_guard(name, skill_dir, action))
+              or _background_review_write_guard(name, skill_dir, action))
+     return (None, guard) if guard else (skill_dir, None)
+ 
+@@ -352,6 +368,8 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
+     """Read-before-write guard (existing targets only), atomic write, then the security scan;
+     a blocked scan restores the original (or unlinks a new file). Error dict or None."""
+     original = None
++    if boundary := _profile_boundary_guard(skill_dir, target):
++        return boundary
+     if target.exists():
+         if read_guard := _background_review_read_before_write_guard(name, target, action, label):
+             return read_guard
+@@ -419,6 +437,8 @@ def _create_skill(name: str, content: str, category: str = None) -> Dict[str, An
+     if existing := _find_skill(name):
+         return _err(f"A skill named '{name}' already exists at {existing['path']}.")
+     skill_dir = _resolve_skill_dir(name, category)
++    if boundary := _profile_boundary_guard(skill_dir):
++        return boundary
+     from hermes_constants import mkdir_under_hermes_home
+     mkdir_under_hermes_home(skill_dir.parent)
+     try:
+@@ -597,6 +617,8 @@ def _remove_file(name: str, file_path: str) -> Dict[str, Any]:
+     target, err = _resolve_supporting_file(skill_dir, file_path)
+     if err:
+         return err
++    if boundary := _profile_boundary_guard(target):
++        return boundary
+     if not target.exists():  # list what IS there so the model can pick the right path
+         available = [str(f.relative_to(skill_dir)) for subdir in ALLOWED_SUBDIRS
+                      if (skill_dir / subdir).exists() for f in (skill_dir / subdir).rglob("*") if f.is_file()]
+diff --git a/tools/terminal_scope.py b/tools/terminal_scope.py
+--- a/tools/terminal_scope.py
++++ b/tools/terminal_scope.py
+@@ -86,6 +86,10 @@
+     return default if value is None else str(value)
+ 
+ 
++# The spellings of "this profile's own home" a ``terminal.cwd`` may use (patch 0007).
++_PROFILE_HOME_REFS = ("${HERMES_HOME}", "${env:HERMES_HOME}")
++
++
+ def build_profile_terminal_scope(
+     hermes_home: "Any", *, env_overlay: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+     """Build the COMPLETE effective ``TERMINAL_*`` policy for a profile home.
+@@ -114,6 +118,13 @@
+             if value is None or (cfg_key == "cwd" and str(value).strip() in {".", "auto", "cwd"}):
+                 continue
+             env_var = TERMINAL_CONFIG_ENV_MAP.get(cfg_key)
++            if cfg_key == "cwd" and isinstance(value, str):
++                # Kinerary (patch 0007): ``${HERMES_HOME}`` in ``terminal.cwd`` names THIS profile's home. The gateway's
++                # own config load expands it from the process environment, which is the launch profile's home; this
++                # builder reads the file raw (no expansion at all) for the profile a turn is ROUTED to, so without
++                # this the cwd of a routed turn would be the literal text ``${HERMES_HOME}``.
++                for _ref in _PROFILE_HOME_REFS:
++                    value = value.replace(_ref, str(home))
+             if env_var:
+                 # List/dict config values must be JSON (same contract as
+                 # apply_terminal_config_to_env). str() yields Python repr, which
+diff --git a/tests/tools/test_terminal_scope_profile_home.py b/tests/tools/test_terminal_scope_profile_home.py
+new file mode 100644
+--- /dev/null
++++ b/tests/tools/test_terminal_scope_profile_home.py
+@@ -0,0 +1,55 @@
++"""``terminal.cwd: ${HERMES_HOME}`` is the profile's own home, also for a turn routed to that profile.
++
++Kinerary (control-plane/deployment/hermes-patches/0007): a profile's file tools resolve a relative path against the
++working directory, and on a data volume that is the Hermes root, which the profile boundary refuses. A profile therefore
++sets ``terminal.cwd`` to its own home. The gateway's own config load expands ``${HERMES_HOME}`` from the process
++environment, which is right for a gateway started with ``-p <name>``. A multiplexed gateway routes turns to other
++profiles and builds each one's terminal policy from the raw file with ``build_profile_terminal_scope``, which expanded
++nothing: the cwd of such a turn was the literal text ``${HERMES_HOME}``. It now names the profile the policy is built for.
++"""
++from __future__ import annotations
++
++import pytest
++
++from tools.terminal_scope import build_profile_terminal_scope
++
++
++@pytest.fixture(autouse=True)
++def _quiet_secret_loading(monkeypatch):
++    monkeypatch.setattr("agent.secret_scope.build_profile_secret_scope", lambda _h: {})
++    monkeypatch.setattr("hermes_cli.env_loader.hydrate_profile_secret_sources", lambda _h: None)
++
++
++def _profile(tmp_path, name, cwd):
++    home = tmp_path / "data" / "profiles" / name
++    home.mkdir(parents=True)
++    (home / "config.yaml").write_text(f"terminal:\n  cwd: {cwd}\n", encoding="utf-8")
++    return home
++
++
++def test_the_routed_profile_gets_its_own_home_not_the_launch_profiles(tmp_path, monkeypatch):
++    launch = tmp_path / "data" / "profiles" / "launch"
++    launch.mkdir(parents=True)
++    monkeypatch.setenv("HERMES_HOME", str(launch))
++    routed = _profile(tmp_path, "routed", "${HERMES_HOME}")
++    assert build_profile_terminal_scope(routed)["TERMINAL_CWD"] == str(routed)
++
++
++def test_the_env_spelling_and_a_subfolder_work_too(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "elsewhere"))
++    one = _profile(tmp_path, "one", "${env:HERMES_HOME}")
++    two = _profile(tmp_path, "two", "${HERMES_HOME}/workspace")
++    assert build_profile_terminal_scope(one)["TERMINAL_CWD"] == str(one)
++    assert build_profile_terminal_scope(two)["TERMINAL_CWD"] == f"{two}/workspace"
++
++
++def test_a_literal_cwd_and_the_placeholders_are_left_alone(tmp_path):
++    literal = _profile(tmp_path, "literal", str(tmp_path / "somewhere"))
++    assert build_profile_terminal_scope(literal)["TERMINAL_CWD"] == str(tmp_path / "somewhere")
++    dot = _profile(tmp_path, "dot", '"."')
++    assert "${" not in build_profile_terminal_scope(dot).get("TERMINAL_CWD", "")
++
++
++def test_no_scope_value_is_the_unexpanded_reference(tmp_path):
++    home = _profile(tmp_path, "any", "${HERMES_HOME}")
++    assert all("${HERMES_HOME}" not in v for v in build_profile_terminal_scope(home).values())

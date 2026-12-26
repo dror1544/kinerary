@@ -311,3 +311,21 @@ compression:
 # shim; the control-plane-owned answer to "which gateways run" is #349.
 gateway:
   standalone: true
+
+# The working directory of the file tools: this profile's own home.
+#
+# `read_file`, `search_files`, `write_file` and `patch` resolve a relative path (`references/notes.md`) against
+# `terminal.cwd`. Unset, that is the directory the gateway was started in, which on the VM is the Hermes data
+# directory: the ROOT of every profile, not this one. A relative path then names the root's file, and Hermes patch
+# 0007 (control-plane/deployment/hermes-patches) refuses it, because a profile's file tools stay inside that profile.
+# Measured on the VM on 2026-12-26: stored tool calls of the interviewer used relative paths 69 times, and a trip
+# companion twice. `$${HERMES_HOME}` is Hermes' own reference to the active home; a gateway started for this profile
+# (`-p <name>`) has it set to this profile's folder, and the config load expands it. It names no path of any
+# deployment, so this file stays the same on a second installation. The doubled dollar is the template's escape; the
+# rendered file carries one.
+#
+# Like every top-level block here it fills a gap and never replaces one: a profile whose config.yaml already has a
+# `terminal:` block keeps it, and `hermes -p <name> config set terminal.cwd '$${HERMES_HOME}'` (single quotes) sets it
+# there.
+terminal:
+  cwd: $${HERMES_HOME}
