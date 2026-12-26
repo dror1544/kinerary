@@ -152,8 +152,6 @@ export interface ProviderStatus {
 /** Pure: one ledger row's raw provider name, to the id it is shown under. */
 export const shownProviderId = (ledgerProvider: string): string =>
   Object.hasOwn(LEDGER_PROVIDER_ALIAS, ledgerProvider) ? String(LEDGER_PROVIDER_ALIAS[ledgerProvider]) : String(ledgerProvider);
-/** The ledger names that belong to a credential the page knows. A self-reported row (below) counts only under one of these. */
-export const KNOWN_LEDGER_PROVIDERS: readonly string[] = Object.keys(LEDGER_PROVIDER_ALIAS);
 /** A provider's label for a notice or a page: only a catalogue id has one. Anything else is null, and is never printed in a notice. */
 export const catalogueLabel = (id: string): string | null => MODEL_PROVIDERS.find((spec) => spec.id === id)?.label ?? null;
 /** At most this many ledger providers the catalogue does not know are listed (the busiest first). */
@@ -178,15 +176,15 @@ export async function providerStatusBody(
               coalesce(sum(calls) FILTER (WHERE outcome <> 'ok'), 0)::bigint AS failed,
               coalesce(sum(calls) FILTER (WHERE used_fallback), 0)::bigint AS backup
          FROM control_plane.model_usage_events WHERE occurred_at >= $1 AND occurred_at <= $2
-          AND (service <> ALL($3::text[]) OR provider = ANY($4::text[])) GROUP BY 1`,
-      [since, new Date(nowMs), [...REPORTABLE_SERVICES], [...KNOWN_LEDGER_PROVIDERS]],
+          AND service <> ALL($3::text[]) GROUP BY 1`,
+      [since, new Date(nowMs), [...REPORTABLE_SERVICES]],
     ),
     db.query<{ provider: string; outcome: string; occurred_at: Date; service: string }>(
       `SELECT DISTINCT ON (provider) coalesce(provider, 'unknown') AS provider, outcome, occurred_at, service
          FROM control_plane.model_usage_events WHERE occurred_at >= $1 AND occurred_at <= $2 AND outcome <> 'ok'
-          AND (service <> ALL($3::text[]) OR provider = ANY($4::text[]))
+          AND service <> ALL($3::text[])
         ORDER BY provider, occurred_at DESC`,
-      [lookback, new Date(nowMs), [...REPORTABLE_SERVICES], [...KNOWN_LEDGER_PROVIDERS]],
+      [lookback, new Date(nowMs), [...REPORTABLE_SERVICES]],
     ),
   ]);
   const storedById = new Map(stored.map((row) => [row.provider as string, row]));
