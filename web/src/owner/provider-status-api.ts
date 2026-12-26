@@ -99,7 +99,8 @@ export function statusLines(entry: ProviderStatusEntry, now: Date, zone?: string
   const usage: string[] = [];
   if (entry.lastDay.backupCalls > 0 && entry.lastDay.calls > 0) {
     const share = entry.lastDay.backupRate ?? entry.lastDay.backupCalls / entry.lastDay.calls;
-    usage.push(`A backup model answered ${percentText(share)} of ${entry.lastDay.calls.toLocaleString("en-US")} ${entry.lastDay.calls === 1 ? "call" : "calls"} in the last 24 hours`);
+    // The ledger marks the call the BACKUP answered, so on this provider's card the share is how often it stepped in for another.
+    usage.push(`Stepped in as the backup on ${percentText(share)} of its ${entry.lastDay.calls.toLocaleString("en-US")} ${entry.lastDay.calls === 1 ? "call" : "calls"} in the last 24 hours`);
   }
   // A credit of nothing is something to say; a credit the provider does not report is `null` and is not a line.
   if (entry.credit) usage.push(`Left on this key: ${usd(entry.credit.remainingUsd)}`);

@@ -102,15 +102,15 @@ const NOTICES_CHAT = "-1009990001";
 const OWNER_CHAT = "5550002";
 const id = (prefix: string) => `${prefix}_${suffix}${randomBytes(6).toString("hex")}`;
 
-async function ledger(row: { at: number | string; trip?: string | null; user?: string | null; provider?: string; model?: string; usd?: number | null; calls?: number; outcome?: string; fallback?: boolean; tokens?: [number, number] }) {
+async function ledger(row: { at: number | string; trip?: string | null; user?: string | null; provider?: string; model?: string; usd?: number | null; calls?: number; outcome?: string; fallback?: boolean; tokens?: [number, number]; service?: string }) {
   await pool.query(
     `INSERT INTO control_plane.model_usage_events
        (id, occurred_at, trip_id, user_id, service, provider, model, input_tokens, output_tokens, outcome, used_fallback, calls, reported_cost_usd, cost_source)
-     VALUES ($1, $2, $3, $4, 'relay.interpret', $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+     VALUES ($1, $2, $3, $4, $14, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
     [
       `usg_${randomBytes(12).toString("hex")}`, new Date(row.at), row.trip ?? null, row.user ?? null, row.provider ?? "openrouter", row.model ?? "unpriced-model",
       row.tokens?.[0] ?? null, row.tokens?.[1] ?? null, row.outcome ?? "ok", row.fallback ?? false, row.calls ?? 1,
-      row.usd ?? null, row.usd === null || row.usd === undefined ? null : "reported",
+      row.usd ?? null, row.usd === null || row.usd === undefined ? null : "reported", row.service ?? "relay.interpret",
     ],
   );
 }
@@ -248,7 +248,7 @@ describe("owner dashboard F6: budget and provider alerts", { skip: skip ? "no CO
     for (const leak of [`f6a-japan-${suffix}`, "honeymoon", "Kyoto", "Dana", "Cohen", userA, MARKER, "sk-"]) assert.ok(!text.includes(leak), `the notice carries ${leak}`);
     const listed = (await send(app, "GET", ALERTS, asSession(s))).json().alerts;
     assert.equal(listed.length, 1);
-    assert.deepEqual(listed[0], { id: rows[0]!.id, kind: "trip_cost", subject: tripA, day: DAY, value: 6.2, threshold: 5, unknownCostCalls: 3, raisedAt: new Date(T0).toISOString(), sent: "sent" });
+    assert.deepEqual(listed[0], { id: rows[0]!.id, kind: "trip_cost", subject: tripA, day: DAY, value: 6.2, threshold: 5, unknownCostCalls: 3, raisedAt: new Date(T0).toISOString(), sent: "sent", label: `f6a-japan-${suffix}` });
     assert.ok(listed[0].id.startsWith("alr_"));
   });
 
@@ -304,7 +304,7 @@ describe("owner dashboard F6: budget and provider alerts", { skip: skip ? "no CO
     const texts = sentMessages.map((m) => m.text).join("\n---\n");
     assert.match(texts, new RegExp(`Account ${userA} cost \\$11\\.00`));
     assert.match(texts, /24% of 25 calls .*over the 20% limit/);
-    assert.match(texts, /Provider anthropic refused its key 3 times/);
+    assert.match(texts, /Anthropic refused its key \(UTC day/);
     for (const leak of ["Dana", "Cohen", MARKER]) assert.ok(!texts.includes(leak), `the notices carry ${leak}`);
     // The floor: 19 calls in the day (17 and the two below), all on a backup, is not an alert; a threshold that is off raises nothing.
     await pool.query("DELETE FROM control_plane.owner_alerts"); await pool.query("DELETE FROM control_plane.model_usage_events"); await pool.query("DELETE FROM control_plane.model_provider_checks");
@@ -328,6 +328,36 @@ describe("owner dashboard F6: budget and provider alerts", { skip: skip ? "no CO
     assert.equal(await evaluateAlerts(evalDeps()), 1);
     assert.deepEqual((await alertRows()).map((r) => Number(r.value)).sort(), [5.5, 6]);
     assert.equal((await outboxRows()).length, 2);
+  });
+
+  test("boundary review M-1 and M-2: a provider name a sidecar reported never stalls the pass, never raises or forges an alert, and never reaches a notice", async () => {
+    await ledger({ at: at("01:00"), trip: tripA, usd: 6 });
+    // What an organizer's own interview token can write: any provider string in the ledger's pattern, any outcome, any fallback flag.
+    for (const provider of ["constructor", "tostring", "valueof", "kinerary-keys.evil.example", "call-dana-972541234567", "claude", "openrouter", "fleet"]) {
+      await ledger({ at: at("02:00"), service: "interview", provider, outcome: "unauthorized" });
+    }
+    for (let i = 0; i < 30; i++) await ledger({ at: at("02:05"), service: "interview", provider: "claude", fallback: true });
+    // A relay row under a name nobody chose here: counted nowhere as an alert either.
+    await ledger({ at: at("02:10"), provider: "some-new-runner", outcome: "unauthorized" });
+    assert.equal(await evaluateAlerts(evalDeps()), 1, "the trip's cost, and nothing the sidecar said");
+    assert.deepEqual((await alertRows()).map((r) => `${r.kind}:${r.subject}`), [`trip_cost:${tripA}`]);
+    await dispatch();
+    const texts = sentMessages.map((m) => m.text).join("\n---\n");
+    for (const leak of ["evil.example", "call-dana", "constructor", "some-new-runner", "refused its key", "Backup model alert"]) assert.ok(!texts.includes(leak), `the notices carry ${leak}`);
+    assert.ok(!logLines.some((line) => line.includes("evaluate_failed")), "the pass did not fail");
+  });
+
+  test("boundary review L-4: a limit crossed just before midnight UTC is raised by the first pass of the next day, for the day it happened, once", async () => {
+    await ledger({ at: at("23:58"), trip: tripA, usd: 6 });
+    clock = Date.parse(at("23:59")) + 2 * 60_000; // 00:01 on the 16th; no pass ran between 23:58 and midnight
+    assert.equal(await evaluateAlerts(evalDeps()), 1);
+    const rows = await alertRows();
+    assert.equal(rows.length, 1);
+    assert.equal(new Date(rows[0]!.day).toISOString().slice(0, 10) === DAY || String(rows[0]!.day).includes("15"), true, "raised for the 15th");
+    assert.equal(await evaluateAlerts(evalDeps()), 0, "and only once");
+    clock = Date.parse(at("23:59")) + 30 * 60_000; // 00:29: the carry-over is closed
+    await pool.query("DELETE FROM control_plane.owner_alerts");
+    assert.equal(await evaluateAlerts(evalDeps()), 0, "half an hour in, the day before is no longer looked at");
   });
 
   test("no destination: the alert is written, nothing is queued, and the list says it was not sent", async () => {

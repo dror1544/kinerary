@@ -55,7 +55,7 @@ describe("F6 alerts: the words of a notice (rule 8)", () => {
   test("a backup rate says the share, the calls and the limit; a refused key names the provider and no key", () => {
     assert.match(ownerAlertText({ ...base, kind: "backup_rate", subject: "fleet", value: 31.5, threshold: 20, calls: 52 })!, /31\.5% of 52 calls .*over the 20% limit/);
     const refused = ownerAlertText({ ...base, kind: "credential_refused", subject: "anthropic", value: 1, threshold: null })!;
-    assert.match(refused, /Provider anthropic refused its key 1 time \(UTC day/);
+    assert.match(refused, /Anthropic refused its key \(UTC day/);
   });
 
   test("nothing but the closed fields is ever printed: a slug, a name, an email, message text, a key-like string are all dropped; a subject that is not an id is refused", () => {

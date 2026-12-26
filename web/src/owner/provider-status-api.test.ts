@@ -133,12 +133,12 @@ describe("the lines of a card", () => {
     expect(lines.map((line) => line.text)).toEqual([
       "Key accepted, checked 2 hours ago",
       "Last failed call: timed out, 25 Dec 09:41",
-      "A backup model answered 2% of 412 calls in the last 24 hours · Left on this key: $12.40",
+      "Stepped in as the backup on 2% of its 412 calls in the last 24 hours · Left on this key: $12.40",
     ]);
   });
 
   it("says less than 1% for a rare backup answer", () => {
-    expect(texts(entry({ lastDay: { calls: 1000, failed: 0, backupCalls: 2, backupRate: 0.002 } }))).toEqual(["A backup model answered less than 1% of 1,000 calls in the last 24 hours"]);
+    expect(texts(entry({ lastDay: { calls: 1000, failed: 0, backupCalls: 2, backupRate: 0.002 } }))).toEqual(["Stepped in as the backup on less than 1% of its 1,000 calls in the last 24 hours"]);
   });
 
   it("says a credit of nothing, which is something to say, but not a credit the provider does not report", () => {

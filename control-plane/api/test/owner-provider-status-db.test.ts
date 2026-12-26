@@ -195,6 +195,27 @@ describe("owner dashboard F6: provider status", { skip: skip ? "no CONTROL_PLANE
     assert.equal(Number((await pool.query("SELECT count(*) AS n FROM control_plane.audit_events WHERE action = 'owner.models.check' AND actor_ref = $1", [`owner:${s.ownerId}`])).rows[0]!.n), 0);
   });
 
+  test("boundary review M-1, M-2 and L-3: a provider name a sidecar reported is never listed or counted under its own name, a prototype key breaks nothing, and at most ten unknown providers are listed", async () => {
+    const app = appWith();
+    const s = await freshOwner(app, "dror");
+    const at = (minutesAgo: number) => clock - minutesAgo * 60_000;
+    for (const provider of ["constructor", "tostring", "valueof", "kinerary-keys.evil.example"]) {
+      await ledger({ at: at(5), provider, outcome: "unauthorized", service: "interview" });
+    }
+    await ledger({ at: at(6), provider: "claude", outcome: "ok", service: "interview" }); // a known name: counted on its card
+    await ledger({ at: at(7), provider: "constructor", outcome: "ok", service: "relay.interpret" }); // a relay row under an odd name: listed, as text
+    for (let i = 0; i < 14; i++) await ledger({ at: at(8), provider: `runner-${String(i).padStart(2, "0")}`, outcome: "ok", service: "relay.interpret", calls: i + 1 });
+    const res = await send(app, "GET", STATUS, asSession(s));
+    assert.equal(res.statusCode, 200);
+    const body = res.json() as { providers: Array<{ id: unknown; label: unknown; known: boolean; lastDay: { calls: number } }> };
+    for (const p of body.providers) { assert.equal(typeof p.id, "string"); assert.equal(typeof p.label, "string"); }
+    assert.ok(!res.body.includes("evil.example"), "the sidecar's string is not served");
+    assert.equal(providerOf(body, "anthropic").lastDay.calls, 1);
+    const unknown = body.providers.filter((p) => !p.known);
+    assert.equal(unknown.length, 10, "the ten busiest, not all fifteen");
+    assert.ok(!unknown.some((p) => p.id === "runner-00"), "the quietest are the ones left out");
+  });
+
   test("AC-25: an `unauthorized` or `rate_limited` ledger row is that provider's last failure on the next read, with no other process involved", async () => {
     const app = appWith();
     const s = await freshOwner(app, "dror");
@@ -271,7 +292,7 @@ describe("owner dashboard F6: provider status", { skip: skip ? "no CONTROL_PLANE
     const audit = await pool.query<{ target_ref: string; evidence: J; actor_ref: string }>("SELECT target_ref, evidence, actor_ref FROM control_plane.audit_events WHERE action = 'owner.models.check' AND actor_ref = $1", [`owner:${s.ownerId}`]);
     assert.equal(audit.rows.length, 1, "the audit row exists");
     assert.equal(audit.rows[0]!.target_ref, "providers");
-    assert.deepEqual(audit.rows[0]!.evidence, { via: "session", checked: 3 });
+    assert.deepEqual(audit.rows[0]!.evidence, { via: "session", checked: 3, failed: false });
     // Too soon: nothing is asked of a provider.
     const calls = providerCalls.length;
     clock += 29_000;

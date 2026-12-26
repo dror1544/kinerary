@@ -198,3 +198,29 @@ What was built differently from sections 1 to 9, and why. Files: `owner-provider
 - **The reads are not audited** (nor are the helpfulness reads); the two writes are. The check's audit row carries the count of keys checked.
 - **Switches** are read as `=== "1"` in `server.ts` (`OWNER_PROVIDER_CHECKS_ENABLED`, `OWNER_ALERTS_ENABLED`) and by the loop starters; the
   routes answer either way. With checks on and no credential store the API logs `owner_provider_checks.no_credential_store` once and starts nothing.
+
+## 11. After the boundary review and the real-route screenshots (2026-12-26)
+
+Fixed in this slice:
+
+- **A provider name reported by a sidecar is never trusted.** The interview sidecar's usage report takes `provider` from the request,
+  within the ledger's pattern, so an organizer's own interview token could write any such string. Calls reported that way
+  (`REPORTABLE_SERVICES`) now count on a provider card only under a name the catalogue knows, are left out of the backup-rate alert
+  and of the refused-key alert, and a refused-key alert is raised and worded only for a catalogue provider, by its label. The alias
+  lookup no longer reads inherited keys (`constructor` stopped every alert for the day).
+- **At most ten unknown providers are listed**, the busiest first, and the latest-failure read has its own partial index.
+- **"Check keys now" is audited whether or not the run finished** (`failed: true` when it did not).
+- **A limit crossed just before midnight UTC** is raised by the passes of the next day's first 15 minutes, for the day it happened.
+- **The refused-key notice carries no count** (the row is written at the first refusal of the day, so a count was a frozen number).
+- **Page wording:** the alert list shows the trip's short name or the account's given name as the link (the chat notice stays
+  id-only); "with unknown cost", the Cost page's own word; "waiting to send"; "All trips"; the closed summary says when alerts are
+  sent nowhere; a provider's card says how often it "stepped in as the backup", which is what the ledger records.
+
+Left open, on purpose:
+
+- The sidecar route still accepts any provider string in the ledger's pattern. Closing it to a list of runner kinds is the source fix
+  and belongs to that route's own change.
+- No statement timeout on the status read. The 30-second rule for "Check keys now" is per process.
+- A changed limit does not re-evaluate alerts already raised that day.
+- The ledger cannot tell an Anthropic API key from a Claude CLI token: calls by either count on the Anthropic card.
+- The OpenRouter key-limit read and a real notice in the operator chat have not run against the real services.

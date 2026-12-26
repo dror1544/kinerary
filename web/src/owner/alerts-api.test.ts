@@ -45,27 +45,27 @@ describe("the client", () => {
 describe("one alert as one line", () => {
   it("is the day, the subject, the figure, the limit and whether it was sent", () => {
     expect(text(alertLine(alert()))).toBe("26 Dec · Trip trip_abc123 cost $6.20, over $5.00 · sent");
-    expect(alertLine(alert()).subject).toEqual({ kind: "trip", id: "trip_abc123" });
+    expect(alertLine(alert()).subject).toEqual({ kind: "trip", id: "trip_abc123", text: "trip_abc123" });
   });
   it("links an account the same way", () => {
     const line = alertLine(alert({ kind: "account_cost", subject: "user_9", value: 12, threshold: 10, sent: "queued" }));
-    expect(text(line)).toBe("26 Dec · Account user_9 cost $12.00, over $10.00 · queued");
-    expect(line.subject).toEqual({ kind: "account", id: "user_9" });
+    expect(text(line)).toBe("26 Dec · Account user_9 cost $12.00, over $10.00 · waiting to send");
+    expect(line.subject).toEqual({ kind: "account", id: "user_9", text: "user_9" });
   });
   it("says how many calls were left out of a cost, and says one in the singular", () => {
-    expect(text(alertLine(alert({ unknownCostCalls: 3 })))).toBe("26 Dec · Trip trip_abc123 cost $6.20, over $5.00, 3 calls not priced · sent");
-    expect(text(alertLine(alert({ unknownCostCalls: 1 })))).toContain(", 1 call not priced");
+    expect(text(alertLine(alert({ unknownCostCalls: 3 })))).toBe("26 Dec · Trip trip_abc123 cost $6.20, over $5.00, 3 calls with unknown cost · sent");
+    expect(text(alertLine(alert({ unknownCostCalls: 1 })))).toContain(", 1 call with unknown cost");
   });
   it("says nothing about unpriced calls when there are none", () => {
     expect(text(alertLine(alert({ unknownCostCalls: 0 })))).not.toContain("priced");
   });
   it("names the fleet and a provider as plain text, with no link", () => {
     const backup = alertLine(alert({ kind: "backup_rate", subject: "fleet", value: 25.4, threshold: 20, sent: "not_sent" }));
-    expect(text(backup)).toBe("26 Dec · Fleet: backup models answered 25% of calls, over 20% · not sent");
+    expect(text(backup)).toBe("26 Dec · All trips: backup models answered 25% of calls, over 20% · not sent");
     expect(backup.subject).toBeNull();
     const refused = alertLine(alert({ kind: "credential_refused", subject: "anthropic", value: null, threshold: null }));
-    expect(text(refused)).toBe("26 Dec · Provider anthropic: the provider refused the key · sent");
-    expect(refused.subject).toEqual({ kind: "plain", id: "anthropic" });
+    expect(text(refused)).toBe("26 Dec · anthropic refused its key · sent");
+    expect(refused.subject).toEqual({ kind: "plain", id: "anthropic", text: "anthropic" });
   });
   it("says a kind it does not know in one general sentence, not the stored word", () => {
     const line = alertLine(alert({ kind: "something_new", subject: "x_1" }));
@@ -119,5 +119,20 @@ describe("the sentence for a refusal", () => {
   it("never shows the server's word", () => {
     expect(describeAlertsError(new OwnerApiError("db_exploded", 500))).toBe("The limits could not be saved just now.");
     expect(describeAlertsError(new Error("boom"))).toBe("The limits could not be saved just now.");
+  });
+});
+
+describe("names on the page", () => {
+  it("shows the name the server gives and keeps the id for the link", () => {
+    const line = alertLine({ id: "a", kind: "trip_cost", subject: "trip_abc123", label: "lisbon-2027", day: "2026-12-26", value: 6.2, threshold: 5, unknownCostCalls: 0, raisedAt: "2026-12-26T09:00:00.000Z", sent: "sent" });
+    expect(line.subject).toEqual({ kind: "trip", id: "trip_abc123", text: "lisbon-2027" });
+  });
+  it("falls back to the id when the name is missing or empty", () => {
+    const line = alertLine({ id: "a", kind: "account_cost", subject: "user_9", label: " ", day: "2026-12-26", value: 12, threshold: 10, unknownCostCalls: 0, raisedAt: "2026-12-26T09:00:00.000Z", sent: "sent" });
+    expect(line.subject).toEqual({ kind: "account", id: "user_9", text: "user_9" });
+  });
+  it("says in the closed summary when alerts are sent nowhere", () => {
+    const body = { enabled: true, destination: "none" as const, settings: { tripDailyUsd: 5, accountDailyUsd: 10, backupRatePercent: 20, changedAt: null, changedBy: null }, alerts: [] };
+    expect(alertsSummary(body, new Date("2026-12-26T10:00:00.000Z"))).toBe("Alerts: on, not sent anywhere");
   });
 });

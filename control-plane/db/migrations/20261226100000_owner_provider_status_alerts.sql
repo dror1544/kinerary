@@ -1,4 +1,4 @@
--- rollback: compatible — three new tables and their constraints; no existing table changes shape, and an older release reads none of them
+-- rollback: compatible — three new tables and one new index on the usage ledger; no existing table changes shape, and an older release reads none of them
 -- Owner dashboard F6: provider status and budget alerts (docs/specs/sprint-10/x-owner-f6-provider-status-alerts.md, section 6).
 --
 -- model_provider_checks: the last check of each saved credential. An OUTCOME WORD and a time, never a status body or any part of a
@@ -62,3 +62,7 @@ CREATE TABLE IF NOT EXISTS control_plane.owner_alerts (
   CONSTRAINT owner_alerts_once_per_day UNIQUE (kind, subject, day)
 );
 CREATE INDEX IF NOT EXISTS owner_alerts_day_idx ON control_plane.owner_alerts (day DESC, raised_at DESC);
+
+-- The Models page asks for each provider's latest call that was not ok. Without this it sorts every failed row of the look-back.
+CREATE INDEX IF NOT EXISTS model_usage_events_failed_by_provider
+  ON control_plane.model_usage_events (provider, occurred_at DESC) WHERE outcome <> 'ok';
