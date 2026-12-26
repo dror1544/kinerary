@@ -72,6 +72,9 @@ import type { WhatsAppClient } from "./whatsapp/client.js";
 import { PLATFORM_UNAVAILABLE, WhatsAppOutbound } from "./whatsapp/outbound.js";
 import type { RelayActivity } from "./activity.js";
 import { WEB_NOT_IN_SCOPE, type WebRoomPort } from "./web/outbound.js";
+import { conversationOfThread } from "./web/private-scope.js";
+/** A private web conversation's session asked to send somewhere that is not its conversation (F3). */
+export const PRIVATE_THREAD_OFF_WEB = "PRIVATE_THREAD_OFF_WEB";
 import { isTripChatAlias } from "./trip-chat-alias.js";
 import { rewriteChatTokens } from "./web/tokens.js";
 import { extractMapTokens } from "./map-tokens.js";
@@ -814,6 +817,15 @@ export class RelayConnector {
         return { success: false, error: WEB_NOT_IN_SCOPE };
       }
     }
+    // A private web conversation's session (`conv-N`) speaks only into its own conversation on the site. A send from it to any
+    // other chat (the trip's Telegram or WhatsApp group, a DM) is refused here, whatever it names: those transports have no private
+    // conversation to put it in (boundary review 2026-12-26, F3). The guard plugin blocks the tools that would ask for it; this is the wire.
+    // Only a send carries its session's thread (an edit is placed by the row it edits, web/outbound.ts).
+    const privateThread = action.op === "send" && conversationOfThread(action.threadId) !== null;
+    if (!web && privateThread) {
+      this.log(structuredLog("warn", "relay.private_thread_off_web_refused", { op: action.op, platform }));
+      return { success: false, error: PRIVATE_THREAD_OFF_WEB };
+    }
     // WHICH SERVICES MAY RECEIVE WHAT THE SYSTEM STARTS (x-system-send-channels.md, C-2 to C-4). A `send` is an ANSWER when a person wrote in this chat within the
     // reply window, or when it names (`reply_to`) a message the relay delivered from this chat in the last two hours (a slow turn's answer); otherwise it is
     // system-started (a scheduled message, a reminder) and goes only to a service the profile allows. An `edit` can start new messages too (WhatsApp sends
@@ -1124,7 +1136,10 @@ export class RelayConnector {
         // itself already succeeded or failed on its own terms, and there is
         // nothing about this side-effect worth reporting a delivered message
         // as failed over.
-        if (sent.ok && this.options.setExpectsReply) {
+        // Not for a private conversation's answer: the "?" window is the ROOM's, and a question asked in private must not open it, nor a
+        // statement there close it (boundary review 2026-12-26, F4).
+        const intoPrivate = privateThread || (web && sent.ok && "private" in sent && sent.private === true);
+        if (sent.ok && this.options.setExpectsReply && !intoPrivate) {
           try {
             await this.options.setExpectsReply(action.chat_id, expectsReply);
             // The "?" window is the only one of the two that was invisible: a
