@@ -1098,3 +1098,32 @@ a.v2-row-title:hover { text-decoration: underline; }
   .owner-shell .helpfulness-table td.helpfulness-trip::before { display: none; }
 }
 .owner-shell .helpfulness-facts dd > .subtle { display: block; margin-top: 2px; font-size: 13px; }
+
+/* Owner dashboard, F6 (provider status and budget alerts): scoped under `.owner-shell` like the rest of the owner pages. */
+/* Under a provider card's facts: at most three short lines, each only when it has something to say. Quiet by default; a warning is amber text; only a refused key is red. */
+.owner-shell .provider-lines { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; font-size: 14px; line-height: 1.45; }
+.owner-shell .provider-line { margin: 0; color: var(--ink-soft); overflow-wrap: anywhere; }
+.owner-shell .provider-line-warn { color: #7a5a00; }
+.owner-shell .provider-line-danger { color: #8a2f12; font-weight: 700; }
+.owner-shell .provider-status-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 12px; }
+.owner-shell .provider-status-bar:empty { display: none; }
+.owner-shell .provider-status-bar p { margin: 0; font-size: 14px; }
+.owner-shell .provider-status-bar .button { min-height: 40px; padding-inline: 18px; font-size: 14px; }
+
+/* The Alerts disclosure on the Cost page: closed, one line, the same card look as the rest. */
+.owner-shell .alerts-card { margin: 14px 0; border: 1px solid var(--line); border-radius: 14px; background: var(--white); }
+.owner-shell .alerts-card > summary { padding: 12px 16px; font-weight: 800; cursor: pointer; border-radius: 14px; }
+.owner-shell .alerts-card > summary:hover { color: var(--teal); }
+.owner-shell .alerts-body { display: grid; gap: 12px; padding: 2px 16px 16px; }
+.owner-shell .alerts-body p, .owner-shell .alerts-body h4 { margin: 0; }
+.owner-shell .alerts-form { display: grid; gap: 10px; }
+.owner-shell .alerts-form p { font-size: 14px; }
+.owner-shell .alerts-field { display: flex; flex-wrap: nowrap; align-items: center; gap: 12px; line-height: 1.3; font-size: 14px; font-weight: 700; }
+.owner-shell .alerts-field input { flex: 0 0 8rem; min-width: 0; width: 8rem; padding: 9px 12px; border: 1px solid #ced8d9; border-radius: 10px; background: #fbfcfb; color: var(--ink); font: inherit; font-size: 14px; }
+.owner-shell .alerts-field span { flex: 1 1 0; min-width: 0; }
+.owner-shell .alerts-form .button { min-height: 40px; padding-inline: 18px; font-size: 14px; }
+.owner-shell ul.alerts-list { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; font-size: 14px; line-height: 1.45; }
+.owner-shell .alerts-list li { padding: 8px 0; border-top: 1px solid rgba(16, 38, 58, .07); overflow-wrap: anywhere; }
+.owner-shell .alerts-list li:first-child { border-top: 0; }
+.owner-shell .alerts-body .text-button { justify-self: start; padding: 4px 0; }
+.owner-shell .alerts-body .alerts-note { font-size: 13px; }
