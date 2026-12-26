@@ -79,6 +79,11 @@ postponed ones included.
 **Owner, 2026-12-26, on who may mark a trip cancelled or postponed:** "yes, only the owner can mark it". One person
 decides, because the mark stops the companion for everyone. This replaces the earlier rule that a co-organizer could.
 
+**Owner, 2026-12-26, on marking a trip that is running now:** the owner must confirm first ("Yes" to that question),
+because the companion stops for people who are travelling. The dashboard says so and asks; the server refuses the mark
+(409 `TRIP_RUNNING_CONFIRM_REQUIRED`) until the request carries `confirmRunning: true`. No typed word is needed. A trip
+that has not started or has ended, a draft, and undoing or changing a mark ask nothing.
+
 **Owner, 2026-12-25, on the grace window:** "yes, keep it 7 days". After Remove everything, or after Delete the
 archive, the data is kept 7 days and then purged for good. `purge_after` is the request's close time plus 7 days. The
 window is a fixed product rule, not a setting; only the by-hand staging test shortens it, through a test-only
@@ -674,7 +679,8 @@ The owner's memory
   names the trip each one came from.
 
 Cancelled and postponed
-- AC-34 Only the owner can mark a trip cancelled or postponed and undo it. A co-organizer or a member cannot. A dated change
+- AC-34 Only the owner can mark a trip cancelled or postponed and undo it. A co-organizer or a member cannot. For a
+  built trip running now, setting the mark needs `confirmRunning: true`, or the answer is 409 and nothing changes. A dated change
   of a postponed trip clears the mark. The mark stops the companion (`DISPOSITION`) on the next sweep.
 - AC-35 A trip marked cancelled or postponed is offered Keep memories (with its zip) and Remove everything, to its
   owner only, with the same full-session and typed-name rules. Given a co-organizer, then no delete or zip control is

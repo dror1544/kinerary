@@ -2019,8 +2019,9 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
   });
 
   // Mark a trip cancelled or postponed, or undo the mark (`{ disposition: "cancelled" | "postponed" | null }`): the owner only (an active
-  // owner membership with dashboard access), not a co-organizer or a member (owner's decision, 2026-12-26). It is reversible and deletes nothing, so it is not a full-session matter; policy
-  // "account" still keeps a Telegram-minted session out. A dated change of a postponed trip clears the mark in the database; the worker stops the
+  // owner membership with dashboard access), not a co-organizer or a member (owner's decision, 2026-12-26). A trip running now answers 409
+  // TRIP_RUNNING_CONFIRM_REQUIRED until the body also says `confirmRunning: true`: its companion stops for people who are travelling (same
+  // date). It is reversible and deletes nothing, so it is not a full-session matter; policy "account" still keeps a Telegram-minted session out. A dated change of a postponed trip clears the mark in the database; the worker stops the
   // companion of a marked trip on its next sweep.
   app.put("/v1/trips/:id/disposition", async (request, reply) => {
     const user = await requireMutation(request, reply, deps);
@@ -2031,11 +2032,13 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     if (!member || member.role !== "owner" || !member.dashboard_access) return reply.code(404).send({ error: "NOT_FOUND" });
     if (!(await featureEnabled(deps.db, tripId, TRIP_DELETE_SWITCH, deps.emailAuthLog))) return reply.code(404).send({ error: "NOT_FOUND" });
     const body = request.body;
-    const value = body && typeof body === "object" && !Array.isArray(body) && Object.keys(body).length === 1 && "disposition" in body
-      ? (body as { disposition: unknown }).disposition : undefined;
+    const fields = body && typeof body === "object" && !Array.isArray(body) ? body as { disposition?: unknown; confirmRunning?: unknown } : {};
+    const confirmRunning = "confirmRunning" in fields;
+    const wellFormed = "disposition" in fields && Object.keys(fields).length === (confirmRunning ? 2 : 1) && (!confirmRunning || fields.confirmRunning === true);
+    const value = wellFormed ? fields.disposition : undefined;
     if (value !== null && value !== "cancelled" && value !== "postponed") return reply.code(400).send({ error: "INVALID_REQUEST" });
-    const result = await setDisposition(deps.db, { tripId, userId: user.id, disposition: value as Disposition | null });
-    if (!result.ok) return reply.code(result.reason === "NOT_FOUND" ? 404 : 409).send({ error: result.reason === "NOT_FOUND" ? "NOT_FOUND" : "DELETION_REQUESTED" });
+    const result = await setDisposition(deps.db, { tripId, userId: user.id, disposition: value as Disposition | null, confirmRunning, now: (deps.clock ?? (() => new Date()))() });
+    if (!result.ok) return reply.code(result.reason === "NOT_FOUND" ? 404 : 409).send({ error: result.reason });
     return { id: tripId, disposition: result.disposition, dispositionAt: result.at ? result.at.toISOString() : null };
   });
 

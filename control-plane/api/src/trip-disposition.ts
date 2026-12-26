@@ -11,28 +11,34 @@
  */
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
+import { everProvisioned } from "./trip-clear.js";
+import { RUNNING_DATES_SQL, runsNow, type RunningDates } from "./trip-deletion.js";
 import { NOT_RETIRED_SQL } from "./trip-retirement.js";
 
 export type Disposition = "cancelled" | "postponed";
 
 export type SetDispositionResult =
   | { ok: true; disposition: Disposition | null; at: Date | null; changed: boolean }
-  | { ok: false; reason: "NOT_FOUND" | "DELETION_REQUESTED" };
+  | { ok: false; reason: "NOT_FOUND" | "DELETION_REQUESTED" | "TRIP_RUNNING_CONFIRM_REQUIRED" };
 
 /**
  * Sets, changes or clears (`null`) the mark, as `userId`. Repeating the mark a trip already has changes nothing: its time and author stand.
  * One transaction: the trip row is locked FOR UPDATE (the trips row is the last lock in the codebase's order, and nothing else is taken),
  * the mark is written, and the change is recorded in the audit trail with ids only.
+ *
+ * Marking a built trip that is RUNNING NOW stops its companion for people who are travelling, so it is refused until the caller says the
+ * owner confirmed it (`confirmRunning`; owner's decision, 2026-12-26). Asked only when the mark goes from none to one: a marked trip's
+ * companion is already stopped, so changing or undoing the mark asks nothing.
  */
 export async function setDisposition(
   db: pg.Pool,
-  input: { tripId: string; userId: string; disposition: Disposition | null },
+  input: { tripId: string; userId: string; disposition: Disposition | null; confirmRunning: boolean; now: Date },
 ): Promise<SetDispositionResult> {
   const client = await db.connect();
   try {
     await client.query("BEGIN");
-    const found = await client.query<{ disposition: Disposition | null; disposition_at: Date | null; deletion_requested_at: Date | null }>(
-      `SELECT t.disposition, t.disposition_at, t.deletion_requested_at
+    const found = await client.query<RunningDates & { disposition: Disposition | null; disposition_at: Date | null; deletion_requested_at: Date | null }>(
+      `SELECT t.disposition, t.disposition_at, t.deletion_requested_at, ${RUNNING_DATES_SQL}
          FROM control_plane.trips t
          JOIN control_plane.trip_memberships m ON m.trip_id = t.id AND m.user_id = $2 AND m.status = 'active'
               AND m.role = 'owner' AND m.dashboard_access = true
@@ -46,6 +52,10 @@ export async function setDisposition(
     if (trip.disposition === input.disposition) {
       await client.query("COMMIT");
       return { ok: true, disposition: trip.disposition, at: trip.disposition_at, changed: false };
+    }
+    if (trip.disposition === null && !input.confirmRunning && runsNow(trip, input.now) && await everProvisioned(client, input.tripId)) {
+      await client.query("ROLLBACK");
+      return { ok: false, reason: "TRIP_RUNNING_CONFIRM_REQUIRED" };
     }
     const written = await client.query<{ disposition_at: Date | null }>(
       `UPDATE control_plane.trips

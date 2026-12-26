@@ -90,6 +90,22 @@ export function isRunningNow(input: { startDate: unknown; endDate: unknown; time
   return start <= latestToday && earliestToday <= end;
 }
 
+/** The trip row's dates and zone, as selected by `RUNNING_DATES_SQL`. */
+export interface RunningDates { start_date: string | null; end_date: string | null; departure: string | null; return_date: string | null; time_zone: string | null }
+
+/** The columns `runsNow` needs, for a query whose `trips` row is named `t`. */
+export const RUNNING_DATES_SQL = `t.start_date::text AS start_date, t.end_date::text AS end_date,
+            t.plan_snapshot #>> '{meta,departure}' AS departure, t.plan_snapshot #>> '{meta,returnDate}' AS return_date,
+            t.plan_snapshot #>> '{meta,timezone}' AS time_zone`;
+
+/** Is the trip in this row running now? The dates the reconciler's UNDERWAY rule reads: the plan snapshot's, then the columns', each on its own. */
+export function runsNow(row: RunningDates, now: Date): boolean {
+  return isRunningNow({
+    startDate: leadingDate(row.departure) ?? row.start_date, endDate: leadingDate(row.return_date) ?? row.end_date,
+    timeZone: row.time_zone, now,
+  });
+}
+
 // ── the preview ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
 export type DeletionChoice = "delete_draft" | "archive" | "remove";
@@ -116,15 +132,11 @@ export const BUSY_JOB_STATES = ["queued", "leased", "running", "waiting_for_user
 
 /** The preview for a trip, or null when there is no such trip. The caller has already decided that this person may ask. */
 export async function previewDeletion(db: pg.Pool, tripId: string, now: Date): Promise<DeletionPreview | null> {
-  const trip = await db.query<{
-    start_date: string | null; end_date: string | null; departure: string | null; return_date: string | null; time_zone: string | null;
+  const trip = await db.query<RunningDates & {
     disposition: string | null; deletion_requested_at: Date | null; archived_at: Date | null;
   }>(
-    `SELECT start_date::text AS start_date, end_date::text AS end_date,
-            plan_snapshot #>> '{meta,departure}' AS departure, plan_snapshot #>> '{meta,returnDate}' AS return_date,
-            plan_snapshot #>> '{meta,timezone}' AS time_zone,
-            disposition, deletion_requested_at, archived_at
-       FROM control_plane.trips WHERE id = $1`, [tripId]);
+    `SELECT ${RUNNING_DATES_SQL}, t.disposition, t.deletion_requested_at, t.archived_at
+       FROM control_plane.trips t WHERE t.id = $1`, [tripId]);
   const row = trip.rows[0];
   if (!row) return null;
 
@@ -139,11 +151,7 @@ export async function previewDeletion(db: pg.Pool, tripId: string, now: Date): P
     db.query("SELECT 1 FROM control_plane.jobs WHERE trip_id = $1 AND state = ANY($2::text[]) LIMIT 1", [tripId, [...BUSY_JOB_STATES]]),
   ]);
 
-  // The dates the reconciler's UNDERWAY rule reads: the plan snapshot's, then the columns', each on its own.
-  const runningNow = isRunningNow({
-    startDate: leadingDate(row.departure) ?? row.start_date, endDate: leadingDate(row.return_date) ?? row.end_date,
-    timeZone: row.time_zone, now,
-  });
+  const runningNow = runsNow(row, now);
   const deletionRequested = row.deletion_requested_at !== null || row.archived_at !== null;
   const c = counts.rows[0]!;
   return {

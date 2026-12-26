@@ -21,7 +21,8 @@ const notFound = (r: { statusCode: number; body: string }) => { assert.equal(r.s
 describe("cancelled and postponed: PUT /v1/trips/:id/disposition", { skip: SKIP }, () => {
   let pool: pg.Pool;
   let app: TestApp;
-  before(async () => { pool = await freshDatabase(); app = makeApp(pool).app; });
+  const clock = { now: new Date() };
+  before(async () => { pool = await freshDatabase(); app = makeApp(pool, clock).app; });
   after(async () => { await app.close(); await pool.end(); });
 
   const url = (tripId: string) => `/v1/trips/${tripId}/disposition`;
@@ -77,7 +78,7 @@ describe("cancelled and postponed: PUT /v1/trips/:id/disposition", { skip: SKIP 
     notFound(r);
     assert.equal((await row(f.tripId)).disposition, "cancelled");
     // The writer holds the rule by itself, not only the route in front of it.
-    assert.deepEqual(await setDisposition(pool, { tripId: f.tripId, userId: f.coId, disposition: null }), { ok: false, reason: "NOT_FOUND" });
+    assert.deepEqual(await setDisposition(pool, { tripId: f.tripId, userId: f.coId, disposition: null, confirmRunning: true, now: new Date() }), { ok: false, reason: "NOT_FOUND" });
     assert.equal((await row(f.tripId)).disposition, "cancelled");
   });
 
@@ -189,6 +190,69 @@ describe("cancelled and postponed: PUT /v1/trips/:id/disposition", { skip: SKIP 
     const r = await call(app, f.owner, "PUT", url(f.tripId), { disposition: "cancelled" });
     assert.equal(r.statusCode, 409, r.body);
     assert.equal(r.json().error, "DELETION_REQUESTED");
+    assert.equal((await row(f.tripId)).disposition, null);
+  });
+
+  const dates = (tripId: string, start: string, end: string, zone = "Europe/Paris") => pool.query(
+    "UPDATE control_plane.trips SET start_date = $2, end_date = $3, plan_snapshot = $4::jsonb WHERE id = $1",
+    [tripId, start, end, JSON.stringify({ meta: { timezone: zone } })]);
+
+  test("AC-34: marking a trip that is running now needs the owner's confirmation; without it the answer is 409 and nothing is written (owner's decision, 2026-12-26)", async () => {
+    clock.now = new Date("2026-12-26T12:00:00Z");
+    for (const disposition of ["cancelled", "postponed"] as const) {
+      const f = await ready();
+      await dates(f.tripId, "2026-12-24", "2026-12-28");
+      const refused = await call(app, f.owner, "PUT", url(f.tripId), { disposition });
+      evidence(`owner PUT ${disposition} on a trip running now, no confirmation`, refused);
+      assert.equal(refused.statusCode, 409, refused.body);
+      assert.deepEqual(refused.json(), { error: "TRIP_RUNNING_CONFIRM_REQUIRED" });
+      assert.deepEqual(await row(f.tripId), { disposition: null, disposition_at: null, disposition_by: null });
+      const confirmed = await call(app, f.owner, "PUT", url(f.tripId), { disposition, confirmRunning: true });
+      evidence(`owner PUT ${disposition} on a trip running now, confirmed`, confirmed);
+      assert.equal(confirmed.statusCode, 200, confirmed.body);
+      assert.equal((await row(f.tripId)).disposition, disposition);
+      // The companion is already stopped: changing one mark for the other, or undoing it, asks nothing more.
+      const other = disposition === "cancelled" ? "postponed" : "cancelled";
+      assert.equal((await call(app, f.owner, "PUT", url(f.tripId), { disposition: other })).statusCode, 200);
+      assert.equal((await call(app, f.owner, "PUT", url(f.tripId), { disposition: null })).statusCode, 200);
+      // Undone, so the companion runs again: the next mark asks again.
+      assert.equal((await call(app, f.owner, "PUT", url(f.tripId), { disposition })).statusCode, 409);
+    }
+  });
+
+  test("AC-34: a trip that has not started or has ended, and a draft that was never built, need no confirmation", async () => {
+    clock.now = new Date("2026-12-26T12:00:00Z");
+    for (const [start, end, lifecycle] of [["2026-12-27", "2026-12-30", undefined], ["2026-12-20", "2026-12-25", undefined], ["2026-12-24", "2026-12-28", "draft"]] as const) {
+      const f = await ready(lifecycle ? { lifecycle } : {});
+      await dates(f.tripId, start, end);
+      const r = await call(app, f.owner, "PUT", url(f.tripId), { disposition: "cancelled" });
+      assert.equal(r.statusCode, 200, `${start}..${end} ${lifecycle ?? "built"}: ${r.body}`);
+    }
+  });
+
+  test("AC-34: 'running' is today in the trip's own time zone, and an unknown zone asks", async () => {
+    clock.now = new Date("2026-12-26T23:30:00Z"); // already the 27th in Jerusalem
+    const f = await ready();
+    await dates(f.tripId, "2026-12-27", "2026-12-30", "Asia/Jerusalem");
+    assert.equal((await call(app, f.owner, "PUT", url(f.tripId), { disposition: "cancelled" })).statusCode, 409);
+    const g = await ready();
+    await dates(g.tripId, "2026-12-27", "2026-12-30", "Not/AZone");
+    assert.equal((await call(app, g.owner, "PUT", url(g.tripId), { disposition: "cancelled" })).statusCode, 409);
+  });
+
+  test("only `true` confirms: any other value, or an unknown key, is a 400; the confirmation gives nobody else a way in", async () => {
+    clock.now = new Date("2026-12-26T12:00:00Z");
+    const f = await ready();
+    await dates(f.tripId, "2026-12-24", "2026-12-28");
+    for (const confirmRunning of [false, "true", 1, null, {}]) {
+      assert.equal((await call(app, f.owner, "PUT", url(f.tripId), { disposition: "cancelled", confirmRunning })).statusCode, 400, JSON.stringify(confirmRunning));
+    }
+    assert.equal((await call(app, f.owner, "PUT", url(f.tripId), { disposition: "cancelled", confirm: true })).statusCode, 400);
+    assert.equal((await call(app, f.owner, "PUT", url(f.tripId), { confirmRunning: true })).statusCode, 400);
+    for (const session of [f.co, f.member, f.stranger, f.otherOwner]) {
+      notFound(await call(app, session, "PUT", url(f.tripId), { disposition: "cancelled" }));
+      notFound(await call(app, session, "PUT", url(f.tripId), { disposition: "cancelled", confirmRunning: true }));
+    }
     assert.equal((await row(f.tripId)).disposition, null);
   });
 
