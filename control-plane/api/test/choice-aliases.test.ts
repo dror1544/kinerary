@@ -139,3 +139,24 @@ describe("buildInterpretPrompt — two couples", () => {
     assert.doesNotMatch(prompt, /Two couples travelling together/);
   });
 });
+
+// The dashboard's "Other" description (2026-12-26): what the organizer wrote beside Other is read for the travel style too,
+// so "backpacking in South America" is a Backpacking trip without the question being put. Only Backpacking has words:
+// "planned" is never guessed from text, and a negated mention ("not backpacking") is not one.
+describe("resolveTypedOption — trip_style", () => {
+  const STYLE_IDS = INTAKE_QUESTIONS.find((q) => q.id === "trip_style")!.options!.map((o) => o.id);
+  const style = (text: string) => resolveTypedOption("trip_style", text, STYLE_IDS);
+
+  test("backpacking, in English and Hebrew", () => {
+    assert.equal(style("backpacking in South America"), "backpacking");
+    assert.equal(style("A backpacker trip"), "backpacking");
+    assert.equal(style("טיול תרמילאים בדרום אמריקה"), "backpacking");
+    assert.equal(style("תרמילאות"), "backpacking");
+  });
+
+  test("nothing else is read as a style", () => {
+    assert.equal(style("a round-the-world trip"), null);
+    assert.equal(style("friends"), null);
+    assert.equal(style("not backpacking, a planned tour"), null);
+  });
+});

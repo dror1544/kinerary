@@ -361,3 +361,44 @@ it("a new invitee lands on choosing a password, with their username shown, even 
   fireEvent.click(screen.getByRole("button", { name: "Join this trip" }));
   await vi.waitFor(() => expect(payloads).toEqual([{ token: "invite-fixture", method: "password", password: "guest-password" }]));
 });
+// Dror, 2026-12-26: an optional description beside "Other", which the interview reads as the trip type.
+it("offers an optional description only for Other, and sends it only with Other", async () => {
+  sessionStorage.removeItem("kinerary-trip-starter");
+  const bodies: Record<string, unknown>[] = [];
+  mount("/trips/new", (url, init) => {
+    if (url === "/v1/me") return json({ id: "user_existing", displayName: "Organizer" });
+    if (url === "/v1/trips" && init?.method === "POST") { bodies.push(JSON.parse(String(init.body))); return json(trip, 201); }
+    if (url === `/v1/trips/${trip.id}`) return json(trip);
+    return json({}, 404);
+  });
+  fireEvent.change(await screen.findByLabelText("Destination"), { target: { value: "South America" } });
+  expect(screen.queryByLabelText(/Describe the trip/)).toBeNull();
+  fireEvent.change(screen.getByLabelText("Who is traveling?"), { target: { value: "other" } });
+  fireEvent.change(await screen.findByLabelText(/Describe the trip/), { target: { value: "backpacking in South America" } });
+  fireEvent.change(screen.getByLabelText("Who is traveling?"), { target: { value: "group" } });
+  expect(screen.queryByLabelText(/Describe the trip/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Create trip" }));
+  expect(await screen.findByRole("heading", { name: "Rome" })).toBeInTheDocument();
+  expect(bodies[0]).not.toHaveProperty("tripTypeOther");
+  expect(bodies[0]).toMatchObject({ tripType: "group" });
+});
+it("sends the Other description with the new trip, and creates it without one", async () => {
+  for (const description of ["backpacking in South America", ""]) {
+    sessionStorage.removeItem("kinerary-trip-starter");
+    const bodies: Record<string, unknown>[] = [];
+    mount("/trips/new", (url, init) => {
+      if (url === "/v1/me") return json({ id: "user_existing", displayName: "Organizer" });
+      if (url === "/v1/trips" && init?.method === "POST") { bodies.push(JSON.parse(String(init.body))); return json(trip, 201); }
+      if (url === `/v1/trips/${trip.id}`) return json(trip);
+      return json({}, 404);
+    });
+    fireEvent.change(await screen.findByLabelText("Destination"), { target: { value: "South America" } });
+    fireEvent.change(screen.getByLabelText("Who is traveling?"), { target: { value: "other" } });
+    fireEvent.change(await screen.findByLabelText(/Describe the trip/), { target: { value: description } });
+    fireEvent.click(screen.getByRole("button", { name: "Create trip" }));
+    expect(await screen.findByRole("heading", { name: "Rome" })).toBeInTheDocument();
+    if (description) expect(bodies[0]).toMatchObject({ tripType: "other", tripTypeOther: description });
+    else expect(bodies[0]).not.toHaveProperty("tripTypeOther");
+    document.body.innerHTML = "";
+  }
+});
