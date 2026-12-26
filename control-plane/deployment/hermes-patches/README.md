@@ -871,6 +871,13 @@ for a folder):
 | `plugin-data/` | the data directories of plugins and of their MCP servers | `hermes_cli/plugins.py:1574` |
 | `pending/` | the write-approval store: a forged staged record is approved on its summary (already read-denied by 0005) | `tools/write_approval.py:65,74` |
 | `runtime/` | records of running sidecars (`photon-sidecar.json`) | `plugins/platforms/photon/adapter.py:105` |
+| `photon/` | the iMessage adapter's sidecar, mirrored here and run by the gateway | `plugins/platforms/photon/sidecar_paths.py:73` |
+| `pending_messages/` | messages the gateway saved at shutdown; at start each file is replayed into the session database with the session and the role it names. Hermes' own flush still writes it | `gateway/shutdown_flush.py:34-43,209-300` |
+| `skill-bundles/` | skill bundles (each names skills loaded together as instructions); refused like `skills/`. Only the operator's `hermes bundles` writes it | `agent/skill_bundles.py:27-30`, `hermes_cli/bundles.py` |
+| `platforms/pairing/` | the people approved to talk to the bot, at the newer location (`platforms/` itself stays writable: adapter session data). Upstream protects only the older `pairing/` | `gateway/pairing.py:59,299-301,339` |
+| `processes.json` (and names starting with it) | the background processes the gateway restarts at start, with their commands and working directories (already read-denied by 0007; now not written either) | `gateway/run_startup.py:1096-1124`, `tools/process_registry.py:42-51` |
+| `.container-mode` | container-mode settings read at every start | `hermes_cli/config.py:404-418`, `_startup_fast.py:149` |
+| `.op.env` | the 1Password bootstrap file; its token is loaded into the environment at start | `hermes_cli/env_loader.py:200-204,511-514` |
 | `mcp.json` | an MCP declaration. **Not read from a profile's top at `4097709b0c`**: only inside a plugin's folder (`hermes_cli/agent_plugins.py:383`); refused because the brief names it and a profile bundle carries one (`hermes_cli/profile_cmd.py:62`) | |
 | `gateway_state.json` | the gateway's runtime state and the profiles it serves | `gateway/status.py:34`, `run_profile_reconcile.py:5` |
 | `gateway.json` | the legacy gateway configuration layer | `gateway/config_loader.py:23-24` |
@@ -892,9 +899,9 @@ resolved path, like 0007), and a folder or file that does not exist yet is refus
 tool's store, and what the guard plugin does with the memory tool is its own rule), `write-sandbox/` (the companion's
 `HERMES_WRITE_SAFE_ROOT`, set by the installer), `cache/` (`cache/plugin_toolset_keys.json` is a start-up hint holding names of
 plugin toolsets, `hermes_cli/plugins.py:1867`; the other caches are data), `logs/`, `sessions/`, `state.db*`, `mcp-tokens/`,
-`pairing/`, `vault/`, `browser-profile/` (already refused by upstream's protected sub-paths), `skins/` and `dashboard-themes/`
-(display only), `models*.json` and `context_length_cache.yaml` (caches of model facts), `platforms/` (adapter session data, not
-code), `sticker_cache.json` and the other adapters' state files, `tools/blueprints.py` (a skill's blueprint becomes a cron job
+`pairing/` (the older location), `vault/`, `browser-profile/` (already refused by upstream's protected sub-paths; the newer
+`platforms/pairing/` is not among them and is refused above), `platforms/` other than `pairing/`, `skins/` and `dashboard-themes/`
+(display only), `models*.json` and `context_length_cache.yaml` (caches of model facts), `sticker_cache.json` and the other adapters' state files, `tools/blueprints.py` (a skill's blueprint becomes a cron job
 when a person installs the skill; not a model call), `enabled_toolsets` on a job (cannot widen past `config.yaml`'s
 `disabled_toolsets`, `cron/scheduler.py:447-505`), `model`/`provider`/`base_url`/`interpreter` of a job (the handler does not
 forward them to the model, `tools/cronjob_tools.py:1157-1163`), a URL `monitor` (a fetch, not a command). `sitecustomize`, `venv/`
@@ -944,17 +951,18 @@ sweep again (`grep -rn 'get_hermes_home() */' agent tools gateway cron hermes_cl
 is how an operator knows a gateway is in the `profile` state at all. A model can still ask for a job that sends a message: it
 cannot make one run code.
 
-**Tests the patch carries:** `tests/agent/test_profile_loaded_not_written.py` (62 cases, run with `HERMES_WRITE_SAFE_ROOT` unset
-and set to the data root): every place above refused by `write_file` (existing and new), `patch` (replace, V4A add, update,
+**Tests the patch carries:** `tests/agent/test_profile_loaded_not_written.py` (92 cases, run with `HERMES_WRITE_SAFE_ROOT` unset,
+set to the data root, and set to the profile's own `write-sandbox` as the newer companions' `.env` spells it; with that spelling
+the only place the file tools write is the sandbox, and this patch's refusal is still the one a loaded place gets): every place above refused by `write_file` (existing and new), `patch` (replace, V4A add, update,
 delete, move, both ends), delete and move of the entries, text-to-speech output, `skill_manage` through a link; the spellings
 (`..`, a link, case, relative); what stays allowed; the scheduled-job handler (a message works; `script`, `monitor`, `no_agent` and
 `workdir` are refused on create and update, `cronjob()` is not); the default, plain and `unknown` states; and Hermes' own writers.
 It also adjusts four assertions of earlier patches' tests that expected the profile's own `SOUL.md`, `cron/` and `skills/` to be
 writable by the file tools (`tests/agent/test_profile_boundary.py`, two; `tests/agent/test_file_safety_write_credentials.py`,
-one: a top-level `webhook_subscriptions.json`). At `4097709b0c` with 0001-0009, 46 of its 62 fail, 4 error and 12 pass (the
+one: a top-level `webhook_subscriptions.json`). At `4097709b0c` with 0001-0009, 64 of its 92 fail, 6 error and 22 pass (the
 allowed places); all pass patched. `tests/scripts/test_hermes_patch_profile_loaded.py` drives the real tools through Hermes'
 own interpreter against a `git archive` of `BASE_REV`, stock (0001-0009) and patched, in a profile with `HERMES_WRITE_SAFE_ROOT`
-unset and set to the data root, the default home and a plain install. On the stock tree every place in the table is written by
+unset, set to the data root and set to the profile's own `write-sandbox`, the default home and a plain install. On the stock tree every place in the table is written by
 `write_file` (two are read-denied upstream, so they cannot be read first and overwritten), `patch` V4A adds a hook and moves a
 file into `plugins/`, `skill_manage` writes `AGENTS.md` into a skill and a `script` job is created; patched, each is refused and
 unchanged, the profile's own places, a scheduled message and a URL monitor still work, and the default home and plain install

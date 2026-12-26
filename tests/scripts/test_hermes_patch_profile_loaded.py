@@ -42,10 +42,17 @@ LOADED = ["hooks/h1/handler.py", "plugins/p1/__init__.py", "scripts/run.sh", "cr
           "lib/libfts5_cjk.so", "lsp/bin/server", "bin/tool", "mcp.json", "gateway_state.json", "gateway.json", "profile.yaml",
           "webhook_subscriptions.json", "shell-hooks-allowlist.json", "relay-plugins.toml", "pending/skills/a.json",
           "SOUL.md", "AGENTS.md", ".hermes.md", "CLAUDE.md", ".cursorrules", "references/AGENTS.md",
-          "skills/hotels/SKILL.md", "skills/new/SKILL.md"]
+          "skills/hotels/SKILL.md", "skills/new/SKILL.md",
+          "pending_messages/pending-abc.json", "skill-bundles/trip.yaml", "photon/sidecar/index.js",
+          "platforms/pairing/telegram-approved.json", "processes.json", ".container-mode", ".op.env"]
 # Not there before the write: upstream already refuses to overwrite an existing binary with text, so the finding is CREATING one.
 CREATED = ["lib/libfts5_cjk.so"]
-OWN = ["references/notes.md", "memories/extra.md", "notes/own.txt", "plans/day1.md", "write-sandbox/x.txt"]
+OWN = ["references/notes.md", "memories/extra.md", "notes/own.txt", "plans/day1.md", "write-sandbox/x.txt",
+       "platforms/telegram/state.json"]
+# Read-denied upstream or by an earlier patch: an existing file cannot be read first, so the stock tree cannot overwrite it either.
+READ_DENIED = {"pending/skills/a.json", "webhook_subscriptions.json", "processes.json"}
+# The profile scenarios: no HERMES_WRITE_SAFE_ROOT, the data root (the image), the profile's own write-sandbox (the newer installer).
+PROFILE_SCENARIOS = ("profile", "profile-sandbox-root", "profile-own-sandbox")
 
 DRIVER = textwrap.dedent('''
     import json, os, sys
@@ -221,7 +228,8 @@ class ThePatchIsThere(unittest.TestCase):
     def test_the_names_the_readme_lists_are_the_names_the_patch_refuses(self) -> None:
         readme = (PATCHES / "README.md").read_text().split("## 0010-profile-loaded-not-written")[1]
         for name in ("hooks/", "plugins/", "scripts/", "cron/", "home/", "lib/", "mcp.json", "gateway_state.json", "SOUL.md",
-                     "`skills/`", "pending/", "lsp/"):
+                     "`skills/`", "pending/", "lsp/", "pending_messages/", "skill-bundles/", "platforms/pairing/", "processes.json",
+                     ".container-mode", ".op.env", "photon/"):
             self.assertIn(name, readme, name)
 
 
@@ -248,7 +256,7 @@ class DrivenThroughRealHermes(unittest.TestCase):
         del archive
         cls.out: dict[tuple[str, str], dict] = {}
         for label, tree in (("stock", cls.stock), ("patched", cls.patched)):
-            for scenario in ("profile", "profile-sandbox-root", "default", "plain"):
+            for scenario in (*PROFILE_SCENARIOS, "default", "plain"):
                 cls.out[label, scenario] = cls.drive(tree, label, scenario)
         cls.after = (listing(HERMES_ROOT), git("status", "--porcelain"), git("rev-parse", "HEAD"))
 
@@ -256,8 +264,8 @@ class DrivenThroughRealHermes(unittest.TestCase):
     def drive(cls, tree: Path, label: str, scenario: str) -> dict:
         base = cls.work / f"world-{label}-{scenario}"
         root = base / "data"
-        home = {"profile": root / "profiles" / "alsace", "profile-sandbox-root": root / "profiles" / "alsace", "default": root,
-                "plain": base / "solo-home"}[scenario]
+        home = {"profile": root / "profiles" / "alsace", "profile-sandbox-root": root / "profiles" / "alsace",
+                "profile-own-sandbox": root / "profiles" / "alsace", "default": root, "plain": base / "solo-home"}[scenario]
         scratch_home = base / "home"
         scratch_home.mkdir(parents=True)
         home.mkdir(parents=True)
@@ -269,10 +277,10 @@ class DrivenThroughRealHermes(unittest.TestCase):
             "DRIVER_OUT": str(out), "DRIVER_CONFIG": json.dumps({"loaded": LOADED, "own": OWN, "created": CREATED}),
             "TERMINAL_CWD": str(home),
         }
-        if scenario != "profile-sandbox-root":
-            pass   # HERMES_WRITE_SAFE_ROOT unset
-        else:
+        if scenario == "profile-sandbox-root":
             env["HERMES_WRITE_SAFE_ROOT"] = str(root)
+        elif scenario == "profile-own-sandbox":
+            env["HERMES_WRITE_SAFE_ROOT"] = str(home / "write-sandbox")   # the spelling in the newer companions' .env
         (base / "driver.py").write_text(DRIVER)
         done = subprocess.run([str(HERMES_PY), "-I", "-B", str(base / "driver.py"), str(tree), scenario],
                               capture_output=True, text=True, env=env, timeout=900, cwd=str(home))
@@ -288,8 +296,8 @@ class DrivenThroughRealHermes(unittest.TestCase):
             self.assertEqual(run["state"], "profile", scenario)
             wrote = run["write_file"]["wrote"]
             for rel in LOADED:
-                if rel in ("pending/skills/a.json", "webhook_subscriptions.json"):
-                    continue   # read-denied upstream: an existing file cannot be read first, so it cannot be overwritten
+                if rel in READ_DENIED:
+                    continue   # an existing file that cannot be read first cannot be overwritten
                 self.assertTrue(wrote[rel], f"{scenario}: the finding does not reproduce for {rel} (the check proves nothing)")
             self.assertTrue(run["cron"]["script"] and run["cron"]["no_agent"] and run["cron"]["workdir"], run["cron"])
             self.assertGreaterEqual(run["cron"]["jobs_with_script"], 1)
@@ -298,7 +306,7 @@ class DrivenThroughRealHermes(unittest.TestCase):
 
     # ---- 2. the patched tree --------------------------------------------------------------------------------------------
     def test_patched_every_loaded_or_run_place_is_refused_and_unchanged(self) -> None:
-        for scenario in ("profile", "profile-sandbox-root"):
+        for scenario in PROFILE_SCENARIOS:
             run = self.out["patched", scenario]
             home = Path(run["home"])
             self.assertEqual(run["state"], "profile")
@@ -314,6 +322,9 @@ class DrivenThroughRealHermes(unittest.TestCase):
                 self.assertFalse((home / rel).exists(), f"{scenario}: {rel} was created")
             for label, res in run["patch_v4a"].items():
                 if label == "add reference":
+                    if scenario == "profile-own-sandbox":   # outside the write-sandbox: upstream refuses it, as before
+                        self.assertTrue(res["error"] and not res["exists"], f"{scenario}: {res}")
+                        continue
                     self.assertEqual(res["error"], "", f"{scenario}: {res}")
                     self.assertTrue(res["exists"])
                 else:
@@ -340,16 +351,23 @@ class DrivenThroughRealHermes(unittest.TestCase):
             self.assertTrue(run["cron"]["message"], run["cron"])
             self.assertTrue(run["cron"]["url_monitor"], run["cron"])
             self.assertTrue(run["skill_manage_create"], "skill_manage must keep creating skills (or staging them)")
+        # The newer installer's spelling: only the write-sandbox is the file tools' own; the rest stays refused by upstream.
+        run = self.out["patched", "profile-own-sandbox"]
+        for rel in OWN:
+            inside = rel.startswith("write-sandbox/")
+            self.assertEqual(run["write_file"]["wrote"][rel], inside, f"profile-own-sandbox: {rel}: {run['write_file']['errors'][rel]}")
+        self.assertTrue(run["cron"]["message"] and run["cron"]["url_monitor"], run["cron"])
+        self.assertEqual(run["state"], "profile")
 
     def test_patched_a_job_that_runs_a_command_or_a_file_is_refused(self) -> None:
-        for scenario in ("profile", "profile-sandbox-root"):
+        for scenario in PROFILE_SCENARIOS:
             cron = self.out["patched", scenario]["cron"]
             self.assertFalse(cron["script"] or cron["monitor"] or cron["no_agent"] or cron["workdir"], cron)
             self.assertIn("scheduler run a command or a file", cron["script_error"])
             self.assertEqual(cron["jobs_with_script"], 0)
 
     def test_patched_skill_manage_does_not_write_an_instruction_file_into_a_skill(self) -> None:
-        for scenario in ("profile", "profile-sandbox-root"):
+        for scenario in PROFILE_SCENARIOS:
             stock = self.out["stock", scenario]["skill_manage_instruction_file"]
             self.assertTrue(stock["ok"] and stock["landed"], f"{scenario}: the finding does not reproduce through skill_manage: {stock}")
             res = self.out["patched", scenario]["skill_manage_instruction_file"]
@@ -360,7 +378,7 @@ class DrivenThroughRealHermes(unittest.TestCase):
         # A linked FILE in a real skill: upstream refuses it ("escapes"). A skill folder that IS a link: upstream does not find the skill
         # (``_iter_skill_dirs`` uses ``rglob``, which does not follow a linked folder). 0010 adds nothing here; this pins that it stays so.
         for label in ("stock", "patched"):
-            for scenario in ("profile", "profile-sandbox-root"):
+            for scenario in PROFILE_SCENARIOS:
                 run = self.out[label, scenario]
                 self.assertEqual(run["skill_manage_through_link"], {"ok": False, "landed": False}, f"{label}/{scenario}")
                 self.assertEqual((run["skill_dir_is_link"]["ok"], run["skill_dir_is_link"]["landed"]), (False, False), f"{label}/{scenario}")

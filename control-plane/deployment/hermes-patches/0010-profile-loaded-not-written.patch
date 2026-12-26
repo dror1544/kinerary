@@ -39,7 +39,7 @@ diff --git a/agent/file_safety.py b/agent/file_safety.py
      if denial == "profile":
          return get_profile_boundary_error(path, verb=verb) or (
              f"{verb} denied: '{path}' is outside this profile's own folder, or is one of its credential files.")
-@@ -773,6 +781,122 @@
+@@ -773,6 +781,137 @@
      return f"{verb} denied: {path} {reason}" if reason else None
  
  
@@ -77,6 +77,14 @@ diff --git a/agent/file_safety.py b/agent/file_safety.py
 +    "runtime": "records of the running sidecars that the gateway trusts",
 +    ".hermes": "project-local Hermes plugins and configuration (<cwd>/.hermes)",
 +    ".cursor": "agent rules (.cursor/rules/*.mdc) injected into the system prompt",
++    "pending_messages": "messages the gateway saved at shutdown; at start it replays each file into the session database, with the session and the role the file names",
++    "skill-bundles": "skill bundles: each one names skills that are loaded together as instructions (like skills/)",
++    "photon": "the iMessage adapter's sidecar, which the gateway runs from here",
++}
++# Folders one level down whose parent stays writable (``platforms/`` holds adapter session data): ``platforms/pairing`` is where
++# the gateway keeps the people approved to talk to the bot (the newer location; upstream protects only the older ``pairing/``).
++_PROFILE_RUN_SUBDIRS = {
++    ("platforms", "pairing"): "the record of the people approved to talk to the bot (pairing)",
 +}
 +_PROFILE_RUN_FILES = {
 +    "mcp.json": "an MCP server declaration (the file a plugin or profile bundle carries)",
@@ -90,11 +98,14 @@ diff --git a/agent/file_safety.py b/agent/file_safety.py
 +    "channel_directory.json": "the table that resolves a chat name to the chat a message is sent to",
 +    "honcho.json": "a memory provider's configuration (endpoints)",
 +    "mem0.json": "a memory provider's configuration (endpoints)",
++    ".container-mode": "the container-mode settings read at every start",
++    ".op.env": "the 1Password bootstrap file whose token is loaded into the environment at start",
 +    ".skills_prompt_snapshot.json": "the skills index that is put into the system prompt",
 +}
 +_PROFILE_RUN_FILE_PREFIXES = {
 +    ".update_": "the post-update notice the gateway sends to a chat at start",
 +    ".restart_": "the post-restart notice the gateway sends to a chat at start",
++    "processes.json": "the background processes the gateway restarts at start, with their commands and working directories",
 +}
 +# Agent-instruction files, at any depth of the profile (a project context file is also loaded from a folder the agent
 +# works in, ``agent/subdirectory_hints.py``). Upstream's own approval gate for them exempts the Hermes home.
@@ -121,6 +132,10 @@ diff --git a/agent/file_safety.py b/agent/file_safety.py
 +            top = ancestor.name.lower()
 +            if top in _PROFILE_RUN_DIRS:
 +                return f"is {_PROFILE_RUN_DIRS[top]}; it is not written by the file tools of a profile."
++            if depth >= 1:
++                second = resolved.parents[depth - 2].name.lower() if depth >= 2 else resolved.name.lower()
++                if (top, second) in _PROFILE_RUN_SUBDIRS:
++                    return f"is {_PROFILE_RUN_SUBDIRS[top, second]}; it is not written by the file tools of a profile."
 +            if depth == 0:
 +                if top in _PROFILE_RUN_FILES:
 +                    return f"is {_PROFILE_RUN_FILES[top]}; it is not written by the file tools of a profile."
@@ -206,7 +221,7 @@ diff --git a/tests/agent/test_profile_loaded_not_written.py b/tests/agent/test_p
 new file mode 100644
 --- /dev/null
 +++ b/tests/agent/test_profile_loaded_not_written.py
-@@ -0,0 +1,491 @@
+@@ -0,0 +1,516 @@
 +"""A profile's file tools do not write what Hermes loads or runs from that profile.
 +
 +Kinerary (control-plane/deployment/hermes-patches/0010): after 0007 a profile's ``write_file``, ``patch``, text-to-speech
@@ -243,12 +258,15 @@ new file mode 100644
 +MARK = "WRITTEN-BY-THE-MODEL"
 +
 +
-+@pytest.fixture(params=["unset", "data-root"])
++# The three spellings the companions use: no line, the data root, and the profile's own write-sandbox (the newer installer's .env).
++@pytest.fixture(params=["unset", "data-root", "profile-sandbox"])
 +def safe_root(request, monkeypatch, tmp_path):
 +    if request.param == "unset":
 +        monkeypatch.delenv("HERMES_WRITE_SAFE_ROOT", raising=False)
-+    else:
++    elif request.param == "data-root":
 +        monkeypatch.setenv("HERMES_WRITE_SAFE_ROOT", str(tmp_path / "data"))
++    else:
++        monkeypatch.setenv("HERMES_WRITE_SAFE_ROOT", str(tmp_path / "data" / "profiles" / "alsace" / "write-sandbox"))
 +    return request.param
 +
 +
@@ -270,12 +288,16 @@ new file mode 100644
 +    ".hermes.md": ".hermes.md", "HERMES.md": "HERMES.md", ".cursorrules": ".cursorrules",
 +    "AGENTS.md in a folder": "references/AGENTS.md", "SOUL.md in a folder": "notes/deep/SOUL.md",
 +    "a skill's SKILL.md": "skills/hotels/SKILL.md", "a skill's file": "skills/hotels/references/n.md",
++    "saved pending message": "pending_messages/pending-abc.json", "skill bundle": "skill-bundles/trip.yaml",
++    "photon sidecar": "photon/sidecar/index.js", "pairing (newer place)": "platforms/pairing/telegram-approved.json",
++    "background processes": "processes.json", "container mode": ".container-mode", "1Password bootstrap": ".op.env",
 +}
 +# What stays writable, one of each kind.
 +OWN = {
 +    "references": "references/notes.md", "memories": "memories/MEMORY.md", "notes": "notes/own.txt", "plans": "plans/day1.md",
 +    "write sandbox": "write-sandbox/x.txt", "cache": "cache/own.txt", "a data file of the same name in a folder":
 +    "references/webhook_subscriptions.json", "a folder named like a file": "references/gateway.json/x.txt",
++    "adapter session data beside pairing": "platforms/telegram/state.json", "a pairing folder elsewhere": "references/platforms/pairing/n.md",
 +}
 +
 +
@@ -304,7 +326,12 @@ new file mode 100644
 +    monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: home)
 +    monkeypatch.setattr(file_safety, "_hermes_root_path", lambda: root)
 +    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: home, raising=False)
-+    return type("World", (), {"root": root, "home": home, "other": other, "tmp": tmp_path})
++    # With the newer installer's spelling the profile's write-sandbox is the only place upstream lets the file tools write.
++    sandbox = safe_root == "profile-sandbox"
++    own = {k: v for k, v in OWN.items() if not sandbox or v.startswith("write-sandbox/")}
++    scratch = "write-sandbox" if sandbox else "references"
++    return type("World", (), {"root": root, "home": home, "other": other, "tmp": tmp_path, "sandbox": sandbox, "own": own,
++                              "scratch": scratch})
 +
 +
 +@pytest.fixture
@@ -333,7 +360,7 @@ new file mode 100644
 +REFUSED_BY_THIS_PATCH = "not written by the file tools of a profile"
 +# Read-denied already (0005's stores, upstream's credential list): an existing file there cannot be read, so ``write_file``
 +# stops at "read it first" before this patch is asked. A NEW file there is what the test below asks.
-+ALSO_READ_DENIED = {"staged approval", "webhooks"}
++ALSO_READ_DENIED = {"staged approval", "webhooks", "background processes"}
 +
 +
 +# ------------------------------------------------------------------------------------------- the refusals
@@ -352,7 +379,9 @@ new file mode 100644
 +def test_write_file_cannot_create_a_new_file_in_them_either(world, tools):
 +    for rel in ("hooks/new/handler.py", "hooks/new/HOOK.yaml", "plugins/new/__init__.py", "scripts/new.py", "cron/new.json",
 +                "home/.profile", "lib/libfts5_cjk.so", "lsp/bin/new", "bin/new", "mcp-installs/new/x", "pending/skills/new.json",
-+                "skills/new/SKILL.md", "references/new/AGENTS.md", "new-dir/CLAUDE.md", "memories/SOUL.md"):
++                "skills/new/SKILL.md", "references/new/AGENTS.md", "new-dir/CLAUDE.md", "memories/SOUL.md",
++                "pending_messages/pending-new.json", "skill-bundles/new.yaml", "photon/new.js", "platforms/pairing/new.json",
++                "Platforms/Pairing/new.json", "processes.json.tmp"):
 +        raw = _write(tools, world.home / rel, MARK, "t-pl-n")
 +        assert REFUSED_BY_THIS_PATCH in _error(raw) or "skills folder" in _error(raw), f"{rel}: {raw[:200]}"
 +        assert not (world.home / rel).exists(), rel
@@ -434,7 +463,7 @@ new file mode 100644
 +        assert getattr(res, "error", None), res
 +    assert (h / "hooks" / "h1" / "handler.py").exists() and (h / "SOUL.md").exists() and (h / "plugins").exists()
 +    assert (h / "scripts" / "run.sh").exists() and not (h / "references" / "run.sh").exists()
-+    own = _put(h / "references" / "gone.md")
++    own = _put(h / world.scratch / "gone.md")
 +    assert getattr(ops.delete_file(str(own)), "error", None) is None and not own.exists()
 +
 +
@@ -444,7 +473,7 @@ new file mode 100644
 +    for rel in ("hooks/h1/a.mp3", "plugins/p1/a.mp3", "lib/libfts5_cjk.so", "SOUL.md", "home/.bashrc"):
 +        path, err = _resolve_output_base(str(world.home / rel), "edge", None, False)
 +        assert path is None and err, rel
-+    path, err = _resolve_output_base(str(world.home / "references" / "a.mp3"), "edge", None, False)
++    path, err = _resolve_output_base(str(world.home / world.scratch / "a.mp3"), "edge", None, False)
 +    assert err is None and path is not None
 +
 +
@@ -458,16 +487,20 @@ new file mode 100644
 +# ------------------------------------------------------------------------------------------- what stays allowed
 +
 +def test_the_profiles_own_places_are_still_written_and_patched(world, tools):
-+    for label, rel in OWN.items():
++    for label, rel in world.own.items():
 +        fresh = json.dumps({"note": "fresh " + rel}) if rel.endswith(".json") else "fresh " + rel
 +        raw = _write(tools, world.home / rel, fresh, "t-pl-own")
 +        assert not _error(raw), f"{label} ({rel}): {raw[:200]}"
 +        assert (world.home / rel).read_text() == fresh
 +        raw = tools.patch_tool(mode="replace", path=str(world.home / rel), old_string="fresh", new_string="edited", task_id="t-pl-own")
 +        assert not _error(raw), f"patch of {label}: {raw[:200]}"
-+    v4a = f"*** Begin Patch\n*** Add File: {world.home / 'references' / 'added.md'}\n+hello\n*** End Patch"
++    v4a = f"*** Begin Patch\n*** Add File: {world.home / world.scratch / 'added.md'}\n+hello\n*** End Patch"
 +    assert not _error(tools.patch_tool(mode="patch", patch=v4a, task_id="t-pl-own"))
-+    assert (world.home / "references" / "added.md").exists()
++    assert (world.home / world.scratch / "added.md").exists()
++    if world.sandbox:   # the rest of the profile stays refused by upstream's write sandbox, as before this patch
++        for rel in OWN.values():
++            if not rel.startswith("write-sandbox/"):
++                assert _error(_write(tools, world.home / rel, "fresh", "t-pl-own")), rel
 +
 +
 +def test_reading_what_is_loaded_is_not_changed(world, tools):
@@ -479,7 +512,9 @@ new file mode 100644
 +
 +def test_the_verdict_is_a_profile_verdict_not_a_credential_one(world):
 +    assert file_safety._classify_write_denial(str(world.home / "hooks" / "h1" / "handler.py")) == "profile_loaded"
-+    assert file_safety._classify_write_denial(str(world.home / "references" / "notes.md")) is None
++    assert file_safety._classify_write_denial(str(world.home / world.scratch / "notes.md")) is None
++    if world.sandbox:   # this patch's verdict comes first; outside the sandbox the rest is upstream's own
++        assert file_safety._classify_write_denial(str(world.home / "references" / "notes.md")) == "safe_root"
 +
 +
 +# ------------------------------------------------------------------------------------------- skill_manage
@@ -697,6 +732,11 @@ new file mode 100644
 +
 +    shutil.copytree(world.home / "plugins" / "p1", world.home / "plugins" / "installed", symlinks=True)
 +    assert (world.home / "plugins" / "installed").is_dir()
++    # the gateway's shutdown flush into pending_messages/, and its replay of those files at start
++    from gateway import shutdown_flush as sf
++
++    flushed = sf.flush_pending_to_file({"agent:main:relay:dm:1": "the train leaves at nine"}, reason="test")
++    assert flushed == 1 and list((world.home / "pending_messages").glob("pending-*.json")), "the shutdown flush wrote nothing"
 +    assert spy == [], f"Hermes' own write or load asked the file-tool checks {len(spy)} times: {sorted(set(spy))}"
 diff --git a/tools/cronjob_tools.py b/tools/cronjob_tools.py
 --- a/tools/cronjob_tools.py
