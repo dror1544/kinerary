@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
-import argparse,json,re,shutil,subprocess,sys
+import argparse,json,os,re,shutil,subprocess,sys
 from pathlib import Path
 from string import Template
 ROOT=Path(__file__).resolve().parent
@@ -56,12 +56,28 @@ def render(d,out):
  for src,dst in [('SOUL.md.tpl','profile/SOUL.md'),('profile.yaml.tpl','profile/profile.yaml'),('config.overlay.yaml.tpl','profile/config.overlay.yaml'),('workspace/.hermes.md.tpl','workspace/.hermes.md'),('workspace/references/sources.md.tpl','workspace/references/sources.md')]:
   p=out/dst; p.parent.mkdir(parents=True,exist_ok=True); p.write_text(tpl(ROOT/'templates'/src,v))
  shutil.copytree(ROOT/'templates/skills',out/'profile/skills'); (out/'workspace/notes-rw/notifications').mkdir(parents=True,exist_ok=True)
- lines=['# Installation','','This bundle contains no secrets. Create a fresh profile, copy `profile/`, and set its workspace. Configure model, interview service, and gateway through Hermes CLI.','','```bash',f"hermes profile create {d['profile']['name']} --no-skills --description {json.dumps(d['profile']['description'])}",f"hermes -p {d['profile']['name']} config set terminal.cwd /absolute/path/to/workspace",f"hermes -p {d['profile']['name']} config set security.redact_secrets true",f"hermes -p {d['profile']['name']} config set privacy.redact_pii true",f"hermes -p {d['profile']['name']} config set approvals.mode smart",f"hermes -p {d['profile']['name']} mcp add {b['connection_name']} --url {b['url']} --auth {b['auth_mode']}",f"hermes -p {d['profile']['name']} mcp test {b['connection_name']}",*([f"# gateway.multiplex_profiles is true in the overlay: stamp the relay URL (an ENV var, not config) before the gateway starts",f"echo 'GATEWAY_RELAY_URL=<relay-url>' >> \"$HOME/.hermes/profiles/{d['profile']['name']}/.env\"   # or pass --relay-url to render_interviewer.py --install-profile"] if needs_relay_url() else []),f"hermes -p {d['profile']['name']} gateway setup",f"hermes -p {d['profile']['name']} gateway start",f"hermes -p {d['profile']['name']} gateway status",'```','','Before invitations, verify only four interview tools, a unique bot token, restricted allowlist, disabled group chats, and no provisioning/existing-subject access.']
+ lines=['# Installation','','This bundle contains no secrets. Create a fresh profile, copy `profile/`, and set its workspace. Configure model, interview service, and gateway through Hermes CLI.','','```bash',f"hermes profile create {d['profile']['name']} --no-skills --description {json.dumps(d['profile']['description'])}",f"hermes -p {d['profile']['name']} config set terminal.cwd '${{HERMES_HOME}}'   # the profile's own home: relative paths stay inside it (Hermes patch 0007); copy workspace/ into it",f"hermes -p {d['profile']['name']} config set security.redact_secrets true",f"hermes -p {d['profile']['name']} config set privacy.redact_pii true",f"hermes -p {d['profile']['name']} config set approvals.mode smart",f"hermes -p {d['profile']['name']} mcp add {b['connection_name']} --url {b['url']} --auth {b['auth_mode']}",f"hermes -p {d['profile']['name']} mcp test {b['connection_name']}",*([f"# gateway.multiplex_profiles is true in the overlay: stamp the relay URL (an ENV var, not config) before the gateway starts",f"echo 'GATEWAY_RELAY_URL=<relay-url>' >> \"$HOME/.hermes/profiles/{d['profile']['name']}/.env\"   # or pass --relay-url to render_interviewer.py --install-profile"] if needs_relay_url() else []),f"hermes -p {d['profile']['name']} gateway setup",f"hermes -p {d['profile']['name']} gateway start",f"hermes -p {d['profile']['name']} gateway status",'```','','Before invitations, verify only four interview tools, a unique bot token, restricted allowlist, disabled group chats, and no provisioning/existing-subject access.']
  (out/'INSTALL.md').write_text('\n'.join(lines)+'\n')
+def hermes_roots():
+ """Where Hermes keeps its data: ~/.hermes, and HERMES_HOME (or the root above it when it names a profile)."""
+ roots=[Path.home()/'.hermes']
+ env=os.environ.get('HERMES_HOME')
+ if env:
+  h=Path(env); roots.append(h.parent.parent if h.parent.name=='profiles' else h)
+ return [r.resolve() for r in roots]
+def inside(path,parent):
+ try: path.resolve().relative_to(parent.resolve()); return True
+ except ValueError: return False
 def install(bundle,name,workspace,relay_url=None):
  home=Path.home()/'.hermes/profiles'/name
  if home.exists(): bad(f'refusing to overwrite existing profile: {home}')
- if workspace.exists() and any(workspace.iterdir()): bad(f'refusing non-empty workspace: {workspace}')
+ # The working directory is the profile's own home unless a workspace OUTSIDE the Hermes data folder is given. One under the data folder but
+ # outside the profile would be refused by Hermes patch 0007 for every relative path, so it is refused here, before anything is created.
+ if workspace is None: workspace=home
+ elif not inside(workspace,home) and any(inside(workspace,r) for r in hermes_roots()):
+  bad(f'refusing a workspace under the Hermes data folder but outside the profile: {workspace} (leave --workspace out to use the profile home)')
+ own=inside(workspace,home)
+ if not own and workspace.exists() and any(workspace.iterdir()): bad(f'refusing non-empty workspace: {workspace}')
  subprocess.run(['hermes','profile','create',name,'--no-skills','--description',f'Private intake interviewer {name}'],check=True)
  for p in (bundle/'profile').iterdir():
   q=home/p.name
@@ -70,7 +86,7 @@ def install(bundle,name,workspace,relay_url=None):
  if relay_url:
   env=home/'.env'; cur=env.read_text() if env.exists() else ''; line=f'GATEWAY_RELAY_URL={relay_url}'
   if line not in cur.splitlines(): env.write_text(cur+('' if not cur or cur.endswith('\n') else '\n')+line+'\n')
- for key,val in [('terminal.cwd',str(workspace)),('security.redact_secrets','true'),('privacy.redact_pii','true'),('approvals.mode','smart')]: subprocess.run(['hermes','-p',name,'config','set',key,val],check=True)
+ for key,val in [('terminal.cwd','${HERMES_HOME}' if own else str(workspace)),('security.redact_secrets','true'),('privacy.redact_pii','true'),('approvals.mode','smart')]: subprocess.run(['hermes','-p',name,'config','set',key,val],check=True)
 def main():
  p=argparse.ArgumentParser(); p.add_argument('--input',required=True,type=Path); p.add_argument('--output',required=True,type=Path); p.add_argument('--install-profile'); p.add_argument('--workspace',type=Path); p.add_argument('--relay-url'); a=p.parse_args(); d=json.loads(a.input.read_text())
  if a.install_profile and needs_relay_url() and not a.relay_url: bad('--relay-url is required: the overlay sets gateway.multiplex_profiles: true, which is only safe with a GATEWAY_RELAY_URL stamp in the profile .env')
@@ -80,7 +96,7 @@ def main():
  render(d,a.output)
  if a.install_profile:
   if a.install_profile!=d['profile']['name']: bad('--install-profile must match profile.name')
-  if not a.workspace or not a.workspace.is_absolute(): bad('--workspace must be an absolute path for installation')
+  if a.workspace is not None and not a.workspace.is_absolute(): bad('--workspace must be an absolute path for installation')
   install(a.output,a.install_profile,a.workspace,a.relay_url if needs_relay_url() else None)
  print(a.output)
 if __name__=='__main__':
