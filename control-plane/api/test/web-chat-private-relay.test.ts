@@ -26,7 +26,8 @@ import { webRoomChatId } from "../src/identity.js";
 import { PRIVATE_THREAD_OFF_WEB, RelayConnector } from "../src/relay/connector.js";
 import { GroupContext } from "../src/relay/group-context.js";
 import { MediaStore } from "../src/relay/media-store.js";
-import { outboundScopeOptions } from "../src/relay/outbound-scope.js";
+import { CHAT_NOT_IN_SCOPE, outboundScopeOptions } from "../src/relay/outbound-scope.js";
+import { resolvePrivateReminderFallback } from "../src/relay/trip-chat-alias.js";
 import { makeUpgradeToken } from "../src/relay/protocol.js";
 import { HttpWebRoomClient } from "../src/relay/web/client.js";
 import { WEB_PRIVATE_REFUSED, WEB_PRIVATE_SESSION_SEND_REFUSED, WebOutbound } from "../src/relay/web/outbound.js";
@@ -73,7 +74,7 @@ describe("private conversations: the relay's loop and transport (S3, S4b)", { sk
   afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
   after(async () => { await pool?.end(); });
 
-  async function stack(options: { behavior?: string | null; interim?: { delayMs: number; retireMs: number }; privateOn?: boolean; holdMs?: number; wirePrivateSwitch?: boolean; noMedia?: boolean } = {}) {
+  async function stack(options: { behavior?: string | null; interim?: { delayMs: number; retireMs: number }; privateOn?: boolean; holdMs?: number; wirePrivateSwitch?: boolean; noMedia?: boolean; realReminderLookup?: boolean } = {}) {
     const profile = `gw-${Math.random().toString(36).slice(2, 8)}`;
     const tripId = await mkTrip(pool, { profile });
     const chatId = webRoomChatId(ROOM_KEY, tripId);
@@ -99,7 +100,9 @@ describe("private conversations: the relay's loop and transport (S3, S4b)", { sk
       // As server.ts wires it, for this trip's own room only: `trip-room` is the web room.
       resolveChatAlias: async (_gateway: string, alias: string) => (alias === "trip-room" ? chatId : null),
       // A reminder aimed at a private chat this profile no longer owns: this trip has no Telegram group, so its web room gets it.
-      resolvePrivateReminder: async () => ({ chatId, sourcePlatform: "telegram" }),
+      resolvePrivateReminder: options.realReminderLookup
+        ? (gateway: string, chat: string) => resolvePrivateReminderFallback(pool, gateway, chat)
+        : async () => ({ chatId, sourcePlatform: "telegram" }),
       ...(options.interim ? { interim: options.interim } : {}),
     });
     await connector.listen();
@@ -495,6 +498,31 @@ describe("private conversations: the relay's loop and transport (S3, S4b)", { sk
     const turn = s.site.postPrivate("maya", "PRIVATE-BEFORE-REMINDER", { id: 11, parties: ["Maya"] }, { displayName: "Maya" });
     await until(() => gw.inbound.length === 1, "private turn");
     assert.equal((await gw.ask(send(s.chatId, "private answer", { replyTo: String(turn.seq), thread: "conv-11" }))).success, true);
+    const reminder = await gw.ask(send(dm, "Pack the passports"));
+    assert.equal(reminder.success, true, JSON.stringify(reminder));
+    assert.equal(s.site.companionRows().find((r) => r.text === "Pack the passports")!.conversation_id, null);
+    assert.ok(s.logs.some((l) => l.includes("relay.private_reminder_rerouted")));
+  });
+
+  test("A1: with the real reroute lookup, an answer in a private chat switched to another trip is refused after a restart, and a reminder still reaches the room", async () => {
+    const s = await stack({ realReminderLookup: true });
+    const gw = await s.gateway();
+    // The organizer's private chat: this profile's binding was closed by a switch, and the chat now belongs to a newer trip.
+    const newer = await mkTrip(pool, { profile: `gw-newer-${Math.random().toString(36).slice(2, 8)}` });
+    const dm = String(Math.floor(Math.random() * 1e9) + 1);
+    const id = () => `tcb_${Math.random().toString(36).slice(2, 12)}`;
+    await pool.query("INSERT INTO control_plane.telegram_chat_bindings(id, chat_id, trip_id, hermes_profile, closed_at, closed_reason) VALUES ($1, $2, $3, $4, now(), 'organizer_switch')",
+      [id(), dm, s.tripId, gw.profile]);
+    await pool.query("INSERT INTO control_plane.telegram_chat_bindings(id, chat_id, trip_id, hermes_profile) VALUES ($1, $2, $3, $4)", [id(), dm, newer, "someone-else"]);
+    assert.deepEqual(await resolvePrivateReminderFallback(pool, gw.profile, dm), { chatId: s.chatId, sourcePlatform: "telegram" }, "the real lookup names this trip's room");
+    // The last web turn is private, and this relay never saw the question asked in the private chat (as after a restart).
+    const turn = s.site.postPrivate("maya", "PRIVATE-BEFORE-ANSWER", { id: 12, parties: ["Maya"] }, { displayName: "Maya" });
+    await until(() => gw.inbound.length === 1, "private turn");
+    assert.equal((await gw.ask(send(s.chatId, "private answer", { replyTo: String(turn.seq), thread: "conv-12" }))).success, true);
+    const answer = await gw.ask(send(dm, "ANSWER-TO-A-FORGOTTEN-QUESTION", { replyTo: "777" }));
+    assert.deepEqual([answer.success, answer.error], [false, CHAT_NOT_IN_SCOPE]);
+    assert.equal(s.site.companionRows().some((r) => r.text === "ANSWER-TO-A-FORGOTTEN-QUESTION"), false, "never posted to the room");
+    assert.equal(s.logs.some((l) => l.includes("relay.private_reminder_rerouted")), false);
     const reminder = await gw.ask(send(dm, "Pack the passports"));
     assert.equal(reminder.success, true, JSON.stringify(reminder));
     assert.equal(s.site.companionRows().find((r) => r.text === "Pack the passports")!.conversation_id, null);

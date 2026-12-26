@@ -1766,9 +1766,13 @@ describe("RelayConnector — WhatsApp and Telegram chats never cross (#625 AC-20
     test("the reminder lands in the trip's own group, asked for the authenticated gateway and the chat it named", async () => {
       const seen: string[] = [];
       await withWhatsAppConnector({ [DM]: dmOfOtherTrip, [TG_GROUP]: tgRoute }, async (h) => {
-        assert.equal((await askAs(h.port, GW, { op: "send", chat_id: DM, content: "pack the passports", reply_to: "7" })).success, true);
+        // A send that names a message it answers is an answer, not a reminder (a scheduled delivery carries no reply_to): refused.
+        assert.deepEqual(await askAs(h.port, GW, { op: "send", chat_id: DM, content: "an answer", reply_to: "7" }), { success: false, error: "CHAT_NOT_IN_SCOPE" });
+        assert.equal(h.telegram.sent.length, 0);
+        assert.deepEqual(seen, [], "an answer never asks for a fallback");
+        assert.equal((await askAs(h.port, GW, { op: "send", chat_id: DM, content: "pack the passports" })).success, true);
         assert.equal(h.telegram.sent.length, 1);
-        assert.equal(h.telegram.sent[0]!.replyTo, undefined, "reply_to names a message in the other chat and is dropped");
+        assert.equal(h.telegram.sent[0]!.replyTo, undefined);
         assert.ok(h.lines.find((l) => l.includes("relay.private_reminder_rerouted")));
         assert.deepEqual(seen, [`${GW}:${DM}`]);
       }, { resolvePrivateReminder: fallbackTo(TG_GROUP, "telegram", seen), systemSends: systemSendPolicy(undefined) });
