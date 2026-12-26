@@ -434,6 +434,21 @@ describe("private conversations: the relay's loop and transport (S3, S4b)", { sk
     assert.equal(s.site.companionRows().find((r) => r.text === "room answer")!.conversation_id, null);
   });
 
+  test("F2: the switch turned OFF after private turns, relay restarted: a threadless answer naming a private row is refused by the site and never retried into the room", async () => {
+    const s = await stack();
+    const gw = await s.gateway();
+    // The documented undo: the switch goes off on both sides. A private row from before stays on the site; this relay never queued it (a restart).
+    s.flags.privateOn = false;
+    s.site.privateOn = false;
+    const old = s.site.postPrivate("maya", "PRIVATE-BEFORE-OFF", { id: 3, parties: ["Maya"] }, { displayName: "Maya" });
+    await wait(80);
+    assert.equal(gw.inbound.length, 0, "the relay never saw it");
+    const out = await gw.ask(send(s.chatId, "SECRET-ANSWER-AFTER-OFF", { replyTo: String(old.seq) }));
+    assert.equal(out.success, false);
+    assert.equal(s.site.companionRows().length, 0, "nothing posted: not into the room, not unattached");
+    assert.equal(s.site.ofRoute("messages").filter((r) => r.method === "POST").length, 1, "one attempt, no retry without the reply target");
+  });
+
   test("F3: a private conversation's session cannot send to a Telegram chat, even one its profile may reach", async () => {
     const s = await stack();
     const gw = await s.gateway();
