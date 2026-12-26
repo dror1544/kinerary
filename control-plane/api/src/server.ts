@@ -30,6 +30,8 @@ import { destinationInfoSearchConfigured, refreshStaleDestinationInfo } from "./
 import { venueLinkSearchConfigured } from "./itinerary-extract.js";
 import { resolvePendingVenueLinks } from "./venue-links.js";
 import { modelRunnerFromEnv } from "./model-runner.js";
+import { startProviderCheckLoop } from "./owner-provider-status.js";
+import { startAlertLoop } from "./owner-alerts.js";
 import { modelCredentialStoreFromEnv } from "./model-credentials.js";
 import type { OwnerModelsDeps } from "./owner-models.js";
 import { databaseUsageLedger, setProcessUsageLedger, usageLedgerFromEnv, withUsageLedger } from "./usage-ledger.js";
@@ -315,7 +317,7 @@ if (ownerSettings) {
   try { planReview = modelRunnerFromEnv()?.describe?.("plan_review") ?? null; } catch { /* an invalid model variable is reported where the runner is built */ }
   ownerModels = { ...(credentials ? { credentials } : {}), planReview };
 }
-const owner = ownerSettings ? { db: pool, origin: ownerSettings.origin, host: ownerSettings.host, secureCookies: ownerSettings.secureCookies, sessionTtlSeconds: ownerSettings.sessionTtlSeconds, ...(announcements ? { announcements } : {}), ...(ownerLive ? { live: ownerLive } : {}), ...(ownerModels ? { models: ownerModels } : {}), flightService } : undefined;
+const owner = ownerSettings ? { db: pool, origin: ownerSettings.origin, host: ownerSettings.host, secureCookies: ownerSettings.secureCookies, sessionTtlSeconds: ownerSettings.sessionTtlSeconds, ...(announcements ? { announcements } : {}), ...(ownerLive ? { live: ownerLive } : {}), ...(ownerModels ? { models: ownerModels } : {}), providerChecksEnabled: process.env.OWNER_PROVIDER_CHECKS_ENABLED === "1", alerts: { enabled: process.env.OWNER_ALERTS_ENABLED === "1", destination: operatorNoticesChatId ? "notices_chat" as const : operatorChatId ? "owner_chat" as const : "none" as const }, flightService } : undefined;
 
 // The interviewer agent's chat-addressed interview routes, which the MCP
 // sidecar forwards `get_interview_for_chat` / `submit_answer_for_chat` to.
@@ -814,6 +816,15 @@ if (signup && relayOwnsBotStream) {
     config: signup.config,
     log: (line) => process.stderr.write(`${line}\n`),
   });
+}
+
+// Owner dashboard F6 (docs/specs/sprint-10/x-owner-f6-provider-status-alerts.md): the daily provider check and the alert evaluation. Each starts only
+// when its own switch is exactly "1" (the helpers return null otherwise); a pass that fails is logged with a code and the next one runs.
+if (ownerSettings) {
+  const f6Log = (line: string) => process.stderr.write(`${line}\n`);
+  if (ownerModels?.credentials) startProviderCheckLoop({ env: process.env, db: pool, credentials: ownerModels.credentials, now: Date.now, log: f6Log });
+  else if (process.env.OWNER_PROVIDER_CHECKS_ENABLED === "1") f6Log(structuredLog("warn", "owner_provider_checks.no_credential_store", { effect: "OWNER_PROVIDER_CHECKS_ENABLED is 1 but MODEL_CREDENTIAL_KEY_REF names no usable key: there is nothing to check" }));
+  startAlertLoop({ env: process.env, db: pool, now: Date.now, recipientChatId: operatorNoticesChatId ?? operatorChatId, log: f6Log });
 }
 
 await app.listen({ host: profile.public_api.bind_host, port: profile.public_api.port });

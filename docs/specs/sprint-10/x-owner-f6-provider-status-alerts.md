@@ -160,3 +160,41 @@ auth matrix for all four routes, AC-25, AC-26 (two passes, one row, one outbox r
 unknown-cost count, the 30-second rule, the daily check not repeating after a restart, a seeded credential value absent
 from every response, audit row and log line. Web: every state of the provider lines and the Alerts section, at 390 and
 1280 pixels.
+
+## 10. Built as (server half, 2026-12-26)
+
+What was built differently from sections 1 to 9, and why. Files: `owner-provider-status.ts`, `owner-alerts.ts`, the migration
+`20261226100000_owner_provider_status_alerts.sql`; wiring in `owner-routes.ts` and `server.ts`.
+
+- **The ledger names runners, the page names credentials.** `model_usage_events.provider` holds the runner kind (`claude`, `codex`,
+  `openrouter`, `hermes`), not the catalogue's `anthropic`, `claude_cli`, `codex_cli`, `openrouter`. One table
+  (`LEDGER_PROVIDER_ALIAS`, `owner-provider-status.ts`) says `claude` is shown under `anthropic` and `codex` under `codex_cli`;
+  `openrouter` matches as it is; anything else (`hermes`) is listed as `known: false` under its own name (rule 4). A call served by the
+  Claude CLI token is also a `claude` call, so it is counted on the Anthropic card: the ledger cannot tell the two credentials apart.
+  `credential_refused` uses the same names for its subject. Spec gap: section 5.1's example has `anthropic` rows in the ledger, which the
+  ledger never writes.
+- **Credit left (F6-4): OpenRouter only.** Its documentation names `GET https://openrouter.ai/api/v1/key` for a standard key
+  (<https://openrouter.ai/docs/api-reference/limits>, read 2026-12-26). `credit.remainingUsd` is that answer's `data.limit_remaining`:
+  what is left of the KEY's own spending limit in its reset window, not the account's balance (`/credits` needs a management key and is
+  not used). A key with no limit, or any answer that is not a plain non-negative number, gives `credit: null`. The only field read is
+  `limit_remaining`; the body is never kept or logged. Not verified against a live key: the tests use an injected fetch.
+- **A check's credit is asked in a second request** to the same URL after the status check says `accepted`, because `verifyCredential` reads
+  a status code and must keep doing so.
+- **`value` and `threshold` per kind** (section 5.3 left them open): `trip_cost` and `account_cost`, dollars and the dollar limit;
+  `backup_rate`, a percent to two places and the percent limit; `credential_refused`, the number of refusals seen that UTC day (refused
+  calls, plus one for a refused check) and `threshold: null`. The notice for `backup_rate` also carries the day's call count (in the outbox
+  payload, not in the alert row).
+- **`lastFailure` looks back 30 days**, not forever (the ledger is indexed by time). `lastDay` is the 24 hours before the request, from the
+  injected clock.
+- **A check "today" is any check on the UTC day**, by the daily job or by hand: a hand-made check on the day spares that credential the daily one.
+  A credential removed from the store shows no `check` (the stale row is left in the table, unread).
+- **A zero threshold is stored as null.** `GET` answers `null` for an alert that is off; the defaults (5, 10, 20) apply only until the first save.
+  All three keys are required in the `PUT` body; a missing key is `bad_threshold`.
+- **Destination.** The alert row is written first; with a notices chat or the super-admin chat the notice is an `operator_owner_alert` outbox
+  row addressed to `operatorNoticesChatId ?? operatorChatId` (the dispatcher's `chatForOutboxRow` still redirects it at send time). The
+  dispatcher needed three changes (outside the brief's list, in `outbox-dispatcher.ts`): it now selects that type beside trip rows (it has
+  no trip), words it with `ownerAlertText` before the generic `operator_` wording (which leads with a trip title), and nothing else.
+  The audit union is in `owner-auth.ts`, not `owner-routes.ts`, and got the two new actions there.
+- **The reads are not audited** (nor are the helpfulness reads); the two writes are. The check's audit row carries the count of keys checked.
+- **Switches** are read as `=== "1"` in `server.ts` (`OWNER_PROVIDER_CHECKS_ENABLED`, `OWNER_ALERTS_ENABLED`) and by the loop starters; the
+  routes answer either way. With checks on and no credential store the API logs `owner_provider_checks.no_credential_store` once and starts nothing.

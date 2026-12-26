@@ -77,7 +77,9 @@ export type OwnerAuditAction =
   // A chain for one trip or one account (x-owner-f3-scoped-bindings.md): the scope, the functionality and the model names only.
   | "owner.model_binding.set" | "owner.model_binding.cleared"
   // Strategy profiles and limits (x-owner-f4-strategy-profiles.md): ids, profile names, counts and chain text. Never a credential.
-  | "owner.strategy_profile.saved" | "owner.strategy_profile.deleted" | "owner.account_strategy.set" | "owner.account_limits.set";
+  | "owner.strategy_profile.saved" | "owner.strategy_profile.deleted" | "owner.account_strategy.set" | "owner.account_limits.set"
+  // Provider status and budget alerts (x-owner-f6-provider-status-alerts.md): a count of keys checked, three thresholds. Never an outcome per key.
+  | "owner.models.check" | "owner.alerts.settings";
 
 /**
  * One row in `audit_events`, the table `/v1/admin/audit` reads. `actorRef` is `owner:<id>` or `owner:anonymous`; `targetRef` is an id.

@@ -97,7 +97,7 @@ describe("the Models page: provider status", () => {
     const anthropic = await card("Anthropic");
     await waitFor(() => expect(lines(anthropic)).toEqual([
       "Could not reach the provider, checked 30 minutes ago",
-      "A backup model answered 2% of 412 calls in the last 24 hours · Credit left: $12.40",
+      "A backup model answered 2% of 412 calls in the last 24 hours · Left on this key: $12.40",
     ]));
     expect(document.querySelector(".provider-line-danger")).toBeNull();
   });

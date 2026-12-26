@@ -102,7 +102,7 @@ export function statusLines(entry: ProviderStatusEntry, now: Date, zone?: string
     usage.push(`A backup model answered ${percentText(share)} of ${entry.lastDay.calls.toLocaleString("en-US")} ${entry.lastDay.calls === 1 ? "call" : "calls"} in the last 24 hours`);
   }
   // A credit of nothing is something to say; a credit the provider does not report is `null` and is not a line.
-  if (entry.credit) usage.push(`Credit left: ${usd(entry.credit.remainingUsd)}`);
+  if (entry.credit) usage.push(`Left on this key: ${usd(entry.credit.remainingUsd)}`);
   if (usage.length > 0) lines.push({ key: "usage", tone: entry.credit && entry.credit.remainingUsd <= 0 ? "warn" : "calm", text: usage.join(" · ") });
   return lines;
 }

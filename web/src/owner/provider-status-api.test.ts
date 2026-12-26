@@ -133,7 +133,7 @@ describe("the lines of a card", () => {
     expect(lines.map((line) => line.text)).toEqual([
       "Key accepted, checked 2 hours ago",
       "Last failed call: timed out, 25 Dec 09:41",
-      "A backup model answered 2% of 412 calls in the last 24 hours · Credit left: $12.40",
+      "A backup model answered 2% of 412 calls in the last 24 hours · Left on this key: $12.40",
     ]);
   });
 
@@ -142,7 +142,7 @@ describe("the lines of a card", () => {
   });
 
   it("says a credit of nothing, which is something to say, but not a credit the provider does not report", () => {
-    expect(texts(entry({ credit: { remainingUsd: 0, checkedAt: ago(5) } }))).toEqual(["Credit left: $0.00"]);
+    expect(texts(entry({ credit: { remainingUsd: 0, checkedAt: ago(5) } }))).toEqual(["Left on this key: $0.00"]);
     expect(texts(entry({ credit: null }))).toEqual([]);
   });
 
