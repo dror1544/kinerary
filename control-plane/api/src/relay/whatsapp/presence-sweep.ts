@@ -23,6 +23,11 @@ import { structuredLog } from "../../redaction.js";
 import { NOT_RETIRED_SQL } from "../../trip-retirement.js";
 import { GROUP_MEMBERSHIP, ORGANIZER_CONFIRMED, syncSiteDecisions, type SenderSite } from "./identity-claim.js";
 import { IDENTITY_LINK_SWITCH, purgeStalePresence } from "./presence.js";
+import type { SiteSenderRead } from "./identity-claim.js";
+import type { SiteReader } from "../../identity/backfill.js";
+import { tripsWithSwitchOn } from "../../identity/backfill-sweep.js";
+import { followIdentityForTrip, type SiteFollowMemory } from "../../identity/site-follow.js";
+import type { MirrorSite } from "../../identity/mirror.js";
 
 /** How often the site is asked. */
 export const SITE_SYNC_EVERY_MS = 5 * 60_000;
@@ -37,7 +42,16 @@ export interface SweepDeps {
   site?: SenderSite;
   log?: (line: string) => void;
   now?: () => number;
+  /**
+   * The new identity record's share of this sweep (single-message-identity PR 5): for a trip whose `single_identity` switch is on, a site-only
+   * assignment becomes an identity row (the PR 4 backfill, run when there is one to make) and the site's mirror is pushed. Absent: neither runs.
+   * Never read for a trip whose switch is off.
+   */
+  identity?: { siteReader?: SiteReader | null; mirror?: MirrorSite | null; memory?: SiteFollowMemory };
 }
+
+/** The retry memory of the identity part when the caller gives none (one relay, one memory). */
+const defaultMemory: SiteFollowMemory = new Map();
 
 export interface SweepRound { purged: number | null; followed: number; changed: number }
 
@@ -68,10 +82,23 @@ export async function sweepWhatsAppPresence(deps: SweepDeps, what: { purge: bool
   }
   if (what.site && deps.site) {
     try {
-      for (const tripId of await tripsToFollow(deps.db)) {
-        if (!(await featureEnabled(deps.db, tripId, IDENTITY_LINK_SWITCH, log).catch(() => false))) continue;
-        round.followed += 1;
-        round.changed += await syncSiteDecisions(deps.db, await deps.site.senders(tripId), tripId);
+      const identityTrips = new Set(deps.identity ? await tripsWithSwitchOn(deps.db) : []);
+      const trips = [...new Set([...(await tripsToFollow(deps.db)), ...identityTrips])].sort();
+      const memory = deps.identity?.memory ?? defaultMemory;
+      for (const tripId of trips) {
+        let read: SiteSenderRead | null = null;
+        try {
+          if (await featureEnabled(deps.db, tripId, IDENTITY_LINK_SWITCH, log).catch(() => false)) {
+            round.followed += 1;
+            read = await deps.site.senders(tripId);
+            round.changed += await syncSiteDecisions(deps.db, read, tripId);
+          }
+        } catch (error) { log(structuredLog("warn", "whatsapp.site_follow_failed", { safe_error_code: error instanceof Error ? error.name : "UNKNOWN" })); }
+        if (deps.identity && identityTrips.has(tripId)) {
+          await followIdentityForTrip(deps.db, tripId, read, {
+            siteReader: deps.identity.siteReader ?? null, mirror: deps.identity.mirror ?? null, memory, log, ...(deps.now ? { now: deps.now } : {}),
+          });
+        }
       }
     } catch (error) { log(structuredLog("warn", "whatsapp.site_follow_failed", { safe_error_code: error instanceof Error ? error.name : "UNKNOWN" })); }
   }

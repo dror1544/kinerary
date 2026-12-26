@@ -75,6 +75,7 @@ import { WhatsAppPresence } from "./whatsapp/presence.js";
 import { startWhatsAppPresenceSweep } from "./whatsapp/presence-sweep.js";
 import { httpSiteReader } from "../identity/backfill.js";
 import { startIdentityBackfillSweep } from "../identity/backfill-sweep.js";
+import { configureIdentityMirror, httpMirrorSite } from "../identity/mirror.js";
 import { WhatsAppConfigError, createWhatsAppTransport, whatsappRuntimeConfig, type WhatsAppRuntimeConfig, type WhatsAppTransport } from "./whatsapp/runtime.js";
 import { GroupContext } from "./group-context.js";
 import { HttpTripPhotoGateway } from "./trip-photo-gateway.js";
@@ -732,6 +733,7 @@ async function main(): Promise<void> {
   let stopEventsPurge: (() => void) | undefined;
   let stopPresenceSweep: (() => void) | undefined;
   let stopIdentityBackfill: (() => void) | undefined;
+  let stopIdentityMirror: (() => void) | undefined;
   let stopWhatsApp: (() => void) | undefined;
   let stopWebChat: (() => void) | undefined;
   let stopHealthBeat: (() => void) | undefined;
@@ -900,9 +902,16 @@ async function main(): Promise<void> {
     // NOT only where WhatsApp is on: the 60-day purge of who-spoke rows must not wait for a presence write (a relay whose switches are all off
     // writes none), and the trip site's "not a member" is followed here so a linked sender the organizer ruled out there stops being that
     // traveller here. The site is read only for a trip whose `whatsapp_identity_link` switch is on; without a trip site only the purge runs.
+    // The new identity record's site half (single-message-identity PR 5): the site's mirror is pushed after an identity write and by this same sweep as
+    // repair, and a site-only assignment on the Photo senders page becomes an identity row. Only for a trip whose `single_identity` switch is on; with it
+    // off neither runs. Without a trip site there is nothing to push to or to read.
+    const identitySiteReader = runtime.tripPhotos ? httpSiteReader({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, exchangeKey: runtime.tripPhotos.exchangeKey, log }) : null;
+    const identityMirrorSite = runtime.tripPhotos ? httpMirrorSite({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, exchangeKey: runtime.tripPhotos.exchangeKey }) : null;
+    if (identityMirrorSite) stopIdentityMirror = configureIdentityMirror(runtime.db, { site: identityMirrorSite, log });
     stopPresenceSweep = startWhatsAppPresenceSweep({
       db: runtime.db,
       ...(runtime.tripPhotos ? { site: httpSenderSite({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, runtimeExchangeKey: runtime.tripPhotos.exchangeKey, log }) } : {}),
+      identity: { siteReader: identitySiteReader, mirror: identityMirrorSite },
       log,
     });
     // The identity backfill's standing chore (single-message-identity PR 4): for each trip whose `single_identity` switch is on, copy what the old
@@ -910,7 +919,7 @@ async function main(): Promise<void> {
     // listed (nothing of the new table is read or written for it, and the trip site is not asked). Best effort: a failure is one fixed-word line.
     stopIdentityBackfill = startIdentityBackfillSweep({
       db: runtime.db,
-      siteReader: runtime.tripPhotos ? httpSiteReader({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, exchangeKey: runtime.tripPhotos.exchangeKey, log }) : null,
+      siteReader: identitySiteReader,
       log,
     });
     // The owner dashboard's live view (S4): this relay's heartbeat and its WhatsApp bridge's state, for the API to read. OFF unless
@@ -973,6 +982,7 @@ async function main(): Promise<void> {
     stopEventsPurge?.();
     stopPresenceSweep?.();
     stopIdentityBackfill?.();
+    stopIdentityMirror?.();
     stopHealthBeat?.();
     // A signal's shutdown is bounded by the container runtime's stop timeout; one the relay starts itself is not. If a close stalls the
     // relay would sit with every loop stopped and no exit, which is worse than the state the self-restart cures, so there is a deadline.

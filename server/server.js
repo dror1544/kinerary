@@ -559,6 +559,23 @@ db.exec(`CREATE TABLE IF NOT EXISTS whatsapp_senders (
   assigned_by TEXT,
   assigned_at TEXT
 )`);
+// THE SITE'S READ-ONLY MIRROR OF THE CONTROL PLANE'S IDENTITY RECORD (single-message-identity project, PR 5; spec section 5). One row per
+// (channel, sender key): who the control plane says the sender is, as a roster username, with its times. Written ONLY by
+// `PUT /api/internal/control-plane/identities` (the exchange key, below), replaced whole each time; READ BY NOTHING YET (the consumers are PR 6).
+// The sender key is the raw channel id (a Telegram id, or the relay's keyed `wa_` / `webu_` hash): it never leaves this table, and no route
+// serves it. Additive, like `whatsapp_senders`: nothing here changes while the trip's `single_identity` switch is off.
+db.exec(`CREATE TABLE IF NOT EXISTS identity_mirror (
+  channel       TEXT NOT NULL CHECK (channel IN ('telegram', 'whatsapp', 'web')),
+  sender_key    TEXT NOT NULL,
+  username      TEXT,
+  state         TEXT NOT NULL CHECK (state IN ('seen', 'left', 'ignored')),
+  first_seen    TEXT NOT NULL,
+  last_seen     TEXT NOT NULL,
+  last_photo_at TEXT,
+  decided_by    TEXT CHECK (decided_by IS NULL OR decided_by IN ('organizer', 'self', 'system', 'site')),
+  updated_at    TEXT NOT NULL,
+  PRIMARY KEY (channel, sender_key)
+)`);
 // The reserved "best photo" mark (#699 P3): 0 or 1, who set it and when. A person sets it today (PUT /api/photos/:id/best); the
 // AI selector, when there is one, writes the same columns.
 for (const statement of [
@@ -2539,6 +2556,62 @@ app.delete('/api/internal/control-plane/whatsapp-senders/:ref', controlPlaneAuth
   if (typeof username !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(username)) return res.status(400).json({ error: 'invalid_username' });
   const { cleared, returned } = unassignSender(ref, 'control-plane', { onlyUsername: username });
   res.json({ ok: true, cleared, returned });
+});
+// ── THE CONTROL PLANE'S IDENTITY RECORD, MIRRORED HERE (single-message-identity project, PR 5; docs spec section 5) ─────────────────────────────
+//   PUT /api/internal/control-plane/identities   { tripId, identities: [ { channel, senderKey, username, state, firstSeen, lastSeen, lastPhotoAt, decidedBy } ] }
+// Behind the same exchange-key gate as every route above (`controlPlaneAuth.internal`: the dedicated key, this site's own trip id, the owner
+// mapping): a member, the agent key and an organizer's bearer cannot reach it. THE BODY'S `tripId` is only the gate's own check against the
+// manifest; nothing here reads it as data. The set is REPLACED WHOLE in one transaction (idempotent: the same body twice leaves the same rows), and
+// a refused request writes nothing.
+//   - strict shape: exactly `tripId` and `identities` in the body, exactly the eight fields in a row, at most MAX_IDENTITY_ROWS rows, one row per
+//     (channel, senderKey); a sender key must have its channel's shape (Telegram digits, `wa_` + 32 hex, `webu_` + 32 hex). Anything else: 400,
+//     nothing stored.
+//   - a `username` is stored ONLY if it is an ACTIVE roster member of this site (`activeMembers()`, the people the family sees). A row that names
+//     anyone else is NOT stored and is counted in `refused`: the site never vouches for a name its own roster does not. (The row is dropped
+//     whole, not stored without a name: the control plane's push is a replace, so the next one that lists the sender with a good name restores it.)
+//   - the answer is two counts: `{ ok, stored, refused }`. The sender key, the username and every time are in NO response byte.
+// 409 `feature_off` while `single_identity` is not exactly true here (the control plane pushes the switch; an unknown or unpushed value is off).
+const singleIdentityOn = (_req, res, next) => (featureOn('single_identity') ? next() : res.status(409).json({ error: 'feature_off' }));
+const MAX_IDENTITY_ROWS = 500;
+const IDENTITY_KEY_SHAPES = { telegram: /^[0-9]{1,20}$/, whatsapp: /^wa_[0-9a-f]{32}$/, web: /^webu_[0-9a-f]{32}$/ };
+const IDENTITY_STATES = new Set(['seen', 'left', 'ignored']);
+const IDENTITY_DECIDERS = new Set(['organizer', 'self', 'system', 'site']);
+const IDENTITY_ROW_FIELDS = ['channel', 'senderKey', 'username', 'state', 'firstSeen', 'lastSeen', 'lastPhotoAt', 'decidedBy'];
+const ISO_INSTANT_STRICT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
+const isInstant = (value) => typeof value === 'string' && value.length <= 30 && ISO_INSTANT_STRICT.test(value) && Number.isFinite(Date.parse(value));
+function checkedIdentityRow(row) {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+  const keys = Object.keys(row);
+  if (keys.length !== IDENTITY_ROW_FIELDS.length || !IDENTITY_ROW_FIELDS.every((field) => Object.prototype.hasOwnProperty.call(row, field))) return null;
+  const { channel, senderKey, username, state, firstSeen, lastSeen, lastPhotoAt, decidedBy } = row;
+  if (typeof channel !== 'string' || !Object.prototype.hasOwnProperty.call(IDENTITY_KEY_SHAPES, channel)) return null;
+  if (typeof senderKey !== 'string' || !IDENTITY_KEY_SHAPES[channel].test(senderKey)) return null;
+  if (username !== null && (typeof username !== 'string' || !PARTICIPANT_NAME_PATTERN.test(username))) return null;
+  if (typeof state !== 'string' || !IDENTITY_STATES.has(state)) return null;
+  if (!isInstant(firstSeen) || !isInstant(lastSeen)) return null;
+  if (lastPhotoAt !== null && !isInstant(lastPhotoAt)) return null;
+  if (decidedBy !== null && (typeof decidedBy !== 'string' || !IDENTITY_DECIDERS.has(decidedBy))) return null;
+  return { channel, senderKey, username, state, firstSeen, lastSeen, lastPhotoAt, decidedBy };
+}
+app.put('/api/internal/control-plane/identities', controlPlaneAuth.internal, singleIdentityOn, (req, res) => {
+  const body = req.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return res.status(400).json({ error: 'invalid_identities' });
+  const bodyKeys = Object.keys(body);
+  if (bodyKeys.length !== 2 || !bodyKeys.includes('tripId') || !bodyKeys.includes('identities')) return res.status(400).json({ error: 'invalid_identities' });
+  const rows = body.identities;
+  if (!Array.isArray(rows) || rows.length > MAX_IDENTITY_ROWS) return res.status(400).json({ error: 'invalid_identities' });
+  const checked = rows.map(checkedIdentityRow);
+  if (!checked.every(Boolean)) return res.status(400).json({ error: 'invalid_identities' });
+  if (new Set(checked.map((row) => `${row.channel}\u0000${row.senderKey}`)).size !== checked.length) return res.status(400).json({ error: 'invalid_identities' });
+  const members = new Set(activeMembers().map((m) => m.username));
+  const keep = checked.filter((row) => row.username === null || members.has(row.username));
+  const insert = db.prepare('INSERT INTO identity_mirror (channel, sender_key, username, state, first_seen, last_seen, last_photo_at, decided_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  const at = new Date().toISOString();
+  db.transaction(() => {
+    db.prepare('DELETE FROM identity_mirror').run();
+    for (const row of keep) insert.run(row.channel, row.senderKey, row.username, row.state, row.firstSeen, row.lastSeen, row.lastPhotoAt, row.decidedBy, at);
+  })();
+  res.json({ ok: true, stored: keep.length, refused: checked.length - keep.length });
 });
 // A caption said AFTER a photo was saved ("here are five photos" ... "Sunset at the market"): put on the chat photos it names, only where
 // they have none, so an organizer's or the sender's own caption is never overwritten. Same cleaning as a caption sent with the photo.

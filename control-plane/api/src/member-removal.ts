@@ -31,6 +31,7 @@
  */
 import type pg from "pg";
 import { closeEndedMembershipBindings } from "./chat-binding-codes.js";
+import { scheduleIdentityMirrorPush } from "./identity/mirror.js";
 import { clearForRemoval, identityLockKey } from "./identity/write.js";
 import { structuredLog } from "./redaction.js";
 import { blockWhatsAppSender } from "./relay/whatsapp/identity-claim.js";
@@ -146,6 +147,16 @@ export async function removeMember(
         [input.tripId, input.targetUserId],
       );
       await clearForRemoval(client, input.tripId, { usernames: names.rows.map((row) => row.runtime_username ?? ""), accountUserId: input.targetUserId });
+      // The name is REMEMBERED: a member who had only a trip password leaves no revoked invite behind, and the credential deleted below was the
+      // only thing that tied the username to this account, so nothing else would tell the identity writers (the backfill's site step, a shadow
+      // write that raced this removal) that the roster name the site still lists belongs to a removed person. Not gated on the switch, for the
+      // reason `clearForRemoval` is not: a removal made while it is off must still hold when it is switched on.
+      await client.query(
+        `INSERT INTO control_plane.trip_removed_usernames (trip_id, runtime_username)
+         SELECT $1, u FROM unnest($2::text[]) AS u WHERE u ~ '^[a-z0-9][a-z0-9._-]{0,79}$'
+         ON CONFLICT (trip_id, runtime_username) DO UPDATE SET removed_at = now()`,
+        [input.tripId, names.rows.map((row) => row.runtime_username ?? "")],
+      );
       await client.query("RELEASE SAVEPOINT identity_rows");
     } catch (error) {
       await client.query("ROLLBACK TO SAVEPOINT identity_rows");
@@ -180,6 +191,9 @@ export async function removeMember(
     // person link deleted, inside this same transaction. A no-op on a database without the WhatsApp schema.
     await closeEndedMembershipBindings(client, input.tripId, input.targetUserId);
     await client.query("COMMIT");
+    // The rows this removal deleted are gone from the site's mirror too: a push after the commit (debounced; a no-op with no mirror configured, and the
+    // push itself asks the switch). Without it only the five-minute sweep would clear them.
+    scheduleIdentityMirrorPush(db, input.tripId);
     return { ok: true };
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);

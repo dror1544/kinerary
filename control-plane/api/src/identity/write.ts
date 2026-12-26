@@ -17,8 +17,8 @@
  * in one transaction under a per-trip advisory lock of their own (`trip-identity:<trip>`; NOT the lock `claimTraveller` takes, which guards the old tables), so two
  * writers of one fact serialise. `removeMember` takes the same lock before it clears a removed member's rows, and a writer refuses a username whose redeemed invite
  * was revoked and that has no LIVE invite left (live = `unused` or `redeemed`, as site_invites_trip_runtime_live_idx reads it; an `expired` one is not live)
- * (`superseded` / `removed`). That closes the race for a member who joined by invite. It does NOT catch a member who has a password and no invite, nor a
- * mirror that carries an `accountUserId` instead of a username: a mirror queued before such a removal can still recreate that row.
+ * (`superseded` / `removed`). `removeMember` also records the removed usernames in `trip_removed_usernames` (PR 5), so a member who had only a trip PASSWORD
+ * is refused the same way. It does NOT catch a mirror that carries an `accountUserId` instead of a username: a mirror queued before such a removal can still recreate that row.
  *
  * WHAT A RELEASE AND A LIFT LEAVE BEHIND (decisions, in the handover). An UNASSIGN (`username: null`) keeps its `decided_by` / `decided_at`: the
  * organizer's Release is a decision, and a person's own later claim (rank 2) does not undo it (the old path blocks that sender's prompts for
@@ -216,10 +216,15 @@ async function locked(
   }
 }
 
-/** Was this username's person REMOVED from the trip? A redeemed invite of theirs is revoked and no live invite or password credential names it. */
+/**
+ * Was this username's person REMOVED from the trip? Either a redeemed invite of theirs was revoked, or `removeMember` recorded the name in
+ * `trip_removed_usernames` (the only trace a member with just a trip PASSWORD leaves: their credential is deleted) AND no live invite
+ * (`unused` / `redeemed`) and no password credential names it now (the person was added back). (The migrations run before this code does.)
+ */
 async function removedUsername(client: Pick<pg.PoolClient, "query">, tripId: string, username: string): Promise<boolean> {
   const { rows } = await client.query<{ removed: boolean }>(
-    `SELECT (EXISTS (SELECT 1 FROM control_plane.site_invites WHERE trip_id = $1 AND runtime_username = $2 AND state = 'revoked' AND redeemed_by IS NOT NULL)
+    `SELECT ((EXISTS (SELECT 1 FROM control_plane.site_invites WHERE trip_id = $1 AND runtime_username = $2 AND state = 'revoked' AND redeemed_by IS NOT NULL)
+              OR EXISTS (SELECT 1 FROM control_plane.trip_removed_usernames WHERE trip_id = $1 AND runtime_username = $2))
              AND NOT EXISTS (SELECT 1 FROM control_plane.site_invites WHERE trip_id = $1 AND runtime_username = $2 AND state IN ('unused', 'redeemed'))
              AND NOT EXISTS (SELECT 1 FROM control_plane.web_password_credentials WHERE trip_id = $1 AND runtime_username = $2)) AS removed`,
     [tripId, username],

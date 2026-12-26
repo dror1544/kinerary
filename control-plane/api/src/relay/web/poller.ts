@@ -79,6 +79,7 @@ import { resolveBotBehavior, type BotBehavior } from "./behavior.js";
 import { HOLD_MS, MAX_AGE_MS, QUEUE_SOFT_CAP, WebRoom, type AckResult, type GateResult, type LocalGateResult, type RoomAttachment, type RoomConversation, type RoomLocation, type RoomReply, type RoomRow, type WebRooms } from "./rooms.js";
 import { defangLocation, LOCATION_MARK, webDisplayName, webSenderId } from "./text.js";
 import { roomContextBlock } from "./room-context.js";
+import { noteWebSighting } from "../../identity/web-seen.js";
 import { conversationOfThread, privateLine, ROOM_THREAD, ScopedGroupContext, WEB_PRIVATE_THREAD_PREFIX, webThreadFor } from "./private-scope.js";
 
 /** The platform the relay stamps on a room's turn: the gateway's PRIMARY one (the same rule as WhatsApp's). A constant, so a test pins it. */
@@ -667,6 +668,9 @@ class TripLoop {
     }
     if (raw.seq <= this.cursor) return; // defensive: the cursor only moves forward
     this.cursor = raw.seq;
+    // The author is a signed-in site user (the site's own session username): a sign of life for the identity record's web channel. Background,
+    // throttled, switch-gated and never part of the turn; a message the room goes on to hold or answer is unaffected.
+    noteWebSighting(this.deps.db, { tripId: this.tripId, roomKey: this.deps.roomKey, author: raw.author, createdAtMs: raw.created_at, log: this.log });
     // The ROOM's recent lines, for a private turn's read-only context (D-4). Only a row with no conversation: a private row is never offered.
     if (!raw.conversation) this.room.recentRoom.note(`m${raw.seq}`, raw.display_name, raw.text, raw.created_at);
     const age = this.now() - raw.created_at;

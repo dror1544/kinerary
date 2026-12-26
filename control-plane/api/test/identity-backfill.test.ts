@@ -351,7 +351,7 @@ describe("backfillTripIdentities (database)", { skip: SKIP }, () => {
       assert.equal((await row(tripId, "whatsapp", fine))!.participant_username, "noa");
       assert.ok(report.steps.site.skipped >= 2, reportLine(report));
     });
-    test("a member removed with the real removeMember, who had only a trip password (no invite), is not re-created by the site step", { todo: "KNOWN GAP (handover): nothing the control plane keeps ties the username to the removed account once the credential is deleted" }, async () => {
+    test("a member removed with the real removeMember, who had only a trip password (no invite), is not re-created by the site step", async () => {
       const { tripId, ownerId } = await world();
       const user = await mkUser(pool, "Pass Word"); await mkMember(pool, tripId, user, "member");
       await pool.query("INSERT INTO control_plane.web_password_credentials (user_id, trip_id, runtime_username, password_hash) VALUES ($1, $2, 'pwd', $3)", [user, tripId, "h".repeat(40)]);
@@ -363,6 +363,23 @@ describe("backfillTripIdentities (database)", { skip: SKIP }, () => {
       assert.equal((await row(tripId, "whatsapp", k))?.participant_username ?? null, null, "no named row on WhatsApp for a removed member");
       assert.equal((await row(tripId, "telegram", t))?.participant_username ?? null, null, "no named row on Telegram for a removed member");
       assert.ok(report.steps.site.skipped >= 2, reportLine(report));
+    });
+    test("the removal is remembered with the switch OFF too, so it still holds when the switch is turned on; a person added back (a credential names the username again) is not removed", async () => {
+      const { tripId, ownerId } = await world({ off: true });
+      const user = await mkUser(pool, "Pass Word"); await mkMember(pool, tripId, user, "member");
+      await pool.query("INSERT INTO control_plane.web_password_credentials (user_id, trip_id, runtime_username, password_hash) VALUES ($1, $2, 'pwd', $3)", [user, tripId, "h".repeat(40)]);
+      const { removeMember } = await import("../src/member-removal.js");
+      assert.equal((await removeMember(pool, { tripId, actorUserId: ownerId, targetUserId: user })).ok, true);
+      assert.deepEqual((await pool.query("SELECT runtime_username FROM control_plane.trip_removed_usernames WHERE trip_id = $1", [tripId])).rows, [{ runtime_username: "pwd" }]);
+      await enable(tripId, "single_identity", true);
+      const k = wa();
+      await run(tripId, { siteReader: site({ roster: [["pwd", "Pass"]], senders: [ssender({ ref: k, username: "pwd" })] }) });
+      assert.equal((await row(tripId, "whatsapp", k))?.participant_username ?? null, null, "switched on afterwards: still not re-created");
+      // Added back: a credential names the username again, so the record no longer makes it a removed person.
+      const again = await mkUser(pool, "Pass Again"); await mkMember(pool, tripId, again, "member");
+      await pool.query("INSERT INTO control_plane.web_password_credentials (user_id, trip_id, runtime_username, password_hash) VALUES ($1, $2, 'pwd', $3)", [again, tripId, "h".repeat(40)]);
+      await run(tripId, { siteReader: site({ roster: [["pwd", "Pass"]], senders: [ssender({ ref: k, username: "pwd" })] }) });
+      assert.equal((await row(tripId, "whatsapp", k))!.participant_username, "pwd");
     });
     test("a roster that cannot be read: nothing the site says about WHO is trusted, times and ignores still are; the report says so", async () => {
       const { tripId } = await world();
