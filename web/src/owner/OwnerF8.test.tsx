@@ -3,6 +3,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import OwnerApp from "./OwnerApp";
+import { dayLabel } from "./cost-chart-model";
 
 // The F8 additions to the owner pages: the password reset on the account page, the chart and the tab/phone fixes on the Cost page.
 
@@ -43,7 +44,7 @@ describe("the account page's password reset", () => {
     for (const extra of [{}, { passwordReset: { enabled: false, available: true } }]) {
       accountStub(extra);
       const view = renderAt("/owner/accounts/user_abcdefgh");
-      await screen.findByText(/1 trips, 1 active/);
+      await screen.findByText(/1 trip, 1 active/);
       expect(screen.queryByText(/reset/i)).not.toBeInTheDocument();
       view.unmount();
     }
@@ -95,7 +96,7 @@ describe("the Cost page", () => {
     const chart = await screen.findByRole("group", { name: "Cost per day" });
     const table = screen.getByRole("table", { name: "Usage by day" });
     expect(chart.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(within(table).getByText(today)).toBeInTheDocument();
+    expect(within(table).getByText(dayLabel(today))).toBeInTheDocument();
     expect(within(chart).getAllByRole("img")).toHaveLength(30);
     expect(screen.getByRole("img", { name: /: \$3\.50, 7 calls, 2 with unknown cost$/ })).toBeInTheDocument();
     expect(screen.getByText(/some calls that day have no known cost/)).toBeInTheDocument();

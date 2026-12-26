@@ -33,7 +33,7 @@ function useWidth(): [number, (element: HTMLDivElement | null) => void] {
   return [width, setElement];
 }
 
-const HINT = "Cost per day. Hover over a bar, or focus it, for the exact figure.";
+const HINT = "Choose a bar for the exact figure.";
 
 export function CostChart({ from, to, rows, truncated = false }: { from: string; to: string; rows: DayRowInput[]; truncated?: boolean }) {
   const slots = useMemo(() => buildSlots(from, to, rows), [from, to, rows]);
@@ -42,6 +42,8 @@ export function CostChart({ from, to, rows, truncated = false }: { from: string;
   const [hovered, setHovered] = useState<number | null>(null);
   const [focused, setFocused] = useState<number | null>(null);
   const [rovingChoice, setRoving] = useState<number | null>(null);
+  // A tap or a click chooses a bar and keeps it: a phone has no hover, and a tapped bar may not take focus.
+  const [picked, setPicked] = useState<number | null>(null);
 
   if (rows.length === 0 || slots.length === 0) return null;
   if (truncated) return <p className="subtle">This range has more days than can be charted here. Choose a shorter period; the table below lists every day it has.</p>;
@@ -61,7 +63,7 @@ export function CostChart({ from, to, rows, truncated = false }: { from: string;
   const named = new Set(labelIndexes(slots.length, plotWidth));
   const lastWithCalls = slots.reduce((found, slot, index) => (slot.calls > 0 ? index : found), 0);
   const roving = Math.min(rovingChoice ?? lastWithCalls, slots.length - 1);
-  const shown = hovered ?? focused;
+  const shown = hovered ?? focused ?? picked;
   const anyUnknown = slots.some((slot) => slot.unpriced > 0);
   const yOf = (value: number) => base - (value / scale.max) * plotHeight;
 
@@ -95,7 +97,7 @@ export function CostChart({ from, to, rows, truncated = false }: { from: string;
                 key={slot.day} ref={(element) => { bars.current[index] = element; }} className="cost-chart-slot" role="img" aria-label={slotName(slot)}
                 tabIndex={index === roving ? 0 : -1} onKeyDown={(event) => move(event, index)}
                 onFocus={() => { setFocused(index); setRoving(index); }} onBlur={() => setFocused(null)}
-                onMouseEnter={() => setHovered(index)} onMouseLeave={() => setHovered(null)}
+                onMouseEnter={() => setHovered(index)} onMouseLeave={() => setHovered(null)} onClick={() => { setPicked(index); setRoving(index); }}
               >
                 <rect className="cost-chart-hit" x={x} y={TOP} width={slotWidth} height={plotHeight} />
                 {barHeight > 0 ? <rect className="cost-chart-bar" x={middle - barWidth / 2} y={top} width={barWidth} height={barHeight} rx={Math.min(2, barWidth / 2)} /> : null}

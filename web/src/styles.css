@@ -911,7 +911,7 @@ a.v2-row-title:hover { text-decoration: underline; }
 
 /* Tables: a sticky header, zebra rows, numbers on the right. */
 .owner-shell table { width: 100%; margin: 14px 0; border-collapse: separate; border-spacing: 0; background: var(--white); border: 1px solid var(--line); border-radius: 14px; font-size: 14px; }
-.owner-shell th, .owner-shell td { padding: 10px 14px; text-align: left; vertical-align: top; border-bottom: 1px solid rgba(16, 38, 58, .07); overflow-wrap: anywhere; }
+.owner-shell th, .owner-shell td { padding: 10px 14px; text-align: left; vertical-align: top; border-bottom: 1px solid rgba(16, 38, 58, .07); overflow-wrap: break-word; }
 .owner-shell thead th { position: sticky; top: 0; z-index: 1; background: #eef3f4; color: var(--ink-soft); font-size: 12px; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; white-space: nowrap; }
 .owner-shell thead th:first-child { border-top-left-radius: 13px; }
 .owner-shell thead th:last-child { border-top-right-radius: 13px; }
@@ -1265,3 +1265,67 @@ a.v2-row-title:hover { text-decoration: underline; }
 .owner-shell .account-reset .ops-line { margin: 6px 0 0; }
 .owner-shell .account-reset .text-button { padding-left: 0; }
 .owner-shell .reset-line { margin: 4px 0 14px; }
+
+/* Owner dashboard polish (F8). Everything is under `.owner-shell`.
+   Table cells break words at spaces and hyphens only (the rule above is `break-word`, not `anywhere`); a cell that holds one long token
+   (a trip's slug) gets `.slug-cell`: one line with an ellipsis on a wide screen (the full text is in its title), wrapped inside a card on a phone. */
+.owner-shell td.slug-cell { max-width: 30ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.owner-shell .page-title > div { min-width: 0; }
+.owner-shell .page-title h1 { overflow-wrap: anywhere; }
+.owner-shell .owner-stack-table .stack-repeat > span { display: none; }
+.owner-shell .owner-stack-table td:empty { padding: 0; }
+
+/* The header's Menu button exists in the page at every width and is shown only on a phone. */
+.owner-shell .owner-menu-button { display: none; }
+@media (max-width: 640px) {
+  .owner-shell .product-header { min-height: 0; padding-block: 10px; gap: 0 12px; }
+  .owner-shell .owner-menu-button {
+    display: inline-flex; align-items: center; min-height: 44px; max-width: calc(100% - 150px); padding: 8px 16px; border: 1px solid var(--line); border-radius: 999px;
+    background: var(--white); color: var(--ink); font: inherit; font-size: 14px; font-weight: 700; line-height: 1.2; cursor: pointer;
+  }
+  .owner-shell .owner-menu-button[aria-expanded="true"] { background: var(--ink); border-color: var(--ink); color: #fff; }
+  .owner-shell .owner-menu-here { overflow: hidden; text-overflow: ellipsis; white-space: pre; font-weight: 600; opacity: .8; }
+  .owner-shell .owner-nav { display: none; flex: 0 0 100%; flex-direction: column; align-items: stretch; gap: 0; padding: 4px 0 10px; border-top: 1px solid var(--line); }
+  .owner-shell .owner-nav.owner-nav-open { display: flex; }
+  .owner-shell .owner-nav-group { flex-wrap: wrap; width: 100%; padding: 8px 0 2px; border-left: 0; }
+  .owner-shell .owner-nav-label { flex: 0 0 100%; margin: 0 0 2px 12px; }
+  .owner-shell .owner-nav a { padding: 10px 14px; min-height: 44px; display: inline-flex; align-items: center; }
+  .owner-shell .owner-nav-user { margin: 6px 0 0; padding: 10px 12px 0; border-left: 0; border-top: 1px solid var(--line); }
+  .owner-shell .owner-nav-user span { max-width: none; }
+
+  .owner-shell td.slug-cell { max-width: none; overflow: visible; white-space: normal; text-overflow: clip; overflow-wrap: anywhere; }
+  .owner-shell .owner-stack-table .stack-repeat > span { display: inline; }
+  .owner-shell .owner-stack-table td:empty { display: none; }
+  .owner-shell .owner-stack-table td.stack-title { overflow-wrap: anywhere; }
+  .owner-shell .owner-stack-table td.stack-wide { flex-direction: column; gap: 2px; text-align: left; }
+  .owner-shell .owner-stack-table td.stack-action { justify-content: flex-start; padding-top: 6px; }
+}
+
+/* A trip's feature switches: a display name with the raw name after it, a two-line summary, the outcome in the row. */
+.owner-shell .ops-switch-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; }
+.owner-shell .ops-raw { color: var(--ink-soft); font: 500 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; opacity: .85; overflow-wrap: anywhere; }
+.owner-shell .ops-summary { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+.owner-shell .ops-switch .ops-switch-result { grid-column: 1 / -1; margin: 2px 0 0; font-size: 14px; }
+.owner-shell .ops-more { margin-top: 4px; border-top: 1px solid rgba(16, 38, 58, .07); }
+.owner-shell .ops-more > summary { padding: 10px 0; color: var(--ink-soft); font-size: 14px; font-weight: 700; cursor: pointer; }
+.owner-shell .ops-more > summary:hover { color: var(--teal); }
+
+/* "Trips by release" is one line per trip, so a rollout phrase never runs into the next trip's name. */
+.owner-shell ul.ops-trip-links { display: grid; gap: 4px; margin: 4px 0 0; padding: 0; list-style: none; }
+
+/* The day table under the Cost chart, folded. */
+.owner-shell .cost-table-fold { margin-top: 0; }
+.owner-shell .cost-table-fold .alerts-body { padding: 0 14px 14px; }
+.owner-shell .cost-table-fold table { margin: 0; }
+
+/* The totals above the usage tables: a small label over the figure, with no browser indent. */
+.owner-shell dl[aria-label="Totals"] dt { color: var(--ink-soft); font-size: 12px; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; }
+.owner-shell dl[aria-label="Totals"] dd { margin: 2px 0 0; font-size: 20px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.owner-shell dl[aria-label="Totals"] dd .subtle { font-size: 13px; font-weight: 500; }
+
+/* A wide table (the Live trips, the Trips list) scrolls inside its own box between a phone and a laptop, and stacks into cards on a phone. */
+.owner-shell .table-scroll > table.trips-table { min-width: 760px; }
+@media (max-width: 640px) {
+  .owner-shell .table-scroll > table.owner-stack-table { min-width: 0; }
+  .owner-shell .table-scroll:has(> table.owner-stack-table) { overflow: visible; }
+}

@@ -2,11 +2,12 @@ import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
 import {
-  DEFAULT_FAILURE_PERIOD, FAILURE_PERIODS, describeOpsError, isOpsOff, opsApi, OPS_KEY, stateWords,
+  DEFAULT_FAILURE_PERIOD, FAILURE_PERIODS, describeOpsError, isOpsOff, opsApi, OPS_KEY, rolloutPhrase, stateWords,
   type FailurePeriod, type OpsRelease, type OpsReleases, type OpsSignup,
 } from "./ops-api";
 import { OwnerApiError } from "./owner-api";
 import { whenText } from "./provider-status-api";
+import { plural } from "./words";
 
 /**
  * The Operations page (docs/specs/sprint-10/x-owner-f7-operations.md, section 7): sign-ups, failures and releases, one tab each, the tab in
@@ -64,7 +65,8 @@ export default function OperationsPage() {
 type Decision = "approve" | "reject";
 const QUESTION: Record<Decision, string> = { approve: "Approve this request? A draft trip is created for them.", reject: "Reject this request?" };
 
-function SignupCard({ signup, busy, onDecide }: { signup: OpsSignup; busy: boolean; onDecide: (decision: Decision) => void }) {
+/** `onDecide` answers whether the decision went through; a refusal closes the question and is said in the card (`refusal`). */
+function SignupCard({ signup, busy, refusal, onDecide }: { signup: OpsSignup; busy: boolean; refusal: string | null; onDecide: (decision: Decision) => Promise<boolean> }) {
   const [asking, setAsking] = useState<Decision | null>(null);
   return (
     <li className="ops-card">
@@ -74,6 +76,7 @@ function SignupCard({ signup, busy, onDecide }: { signup: OpsSignup; busy: boole
       </div>
       {signup.tripName ? <p className="ops-card-trip">Asked for <strong>{signup.tripName}</strong></p> : null}
       {signup.expired ? <p className="subtle">This request has run out. It can only be rejected; the person can ask again.</p> : null}
+      {refusal ? <p className="ops-line ops-line-warn" role="alert">{refusal}</p> : null}
       {asking === null ? (
         <div className="button-row ops-buttons">
           {signup.expired ? null : <button className="button button-quiet button-small" type="button" disabled={busy} onClick={() => setAsking("approve")}>Approve</button>}
@@ -83,7 +86,7 @@ function SignupCard({ signup, busy, onDecide }: { signup: OpsSignup; busy: boole
         <div className={`ops-confirm${asking === "reject" ? " ops-confirm-danger" : ""}`} role="group" aria-label={asking === "approve" ? "Confirm approval" : "Confirm rejection"}>
           <p>{QUESTION[asking]}</p>
           <div className="button-row">
-            <button className={`button button-small${asking === "reject" ? " ops-danger" : " ops-primary"}`} type="button" disabled={busy} onClick={() => onDecide(asking)}>Confirm</button>
+            <button className={`button button-small${asking === "reject" ? " ops-danger" : " ops-primary"}`} type="button" disabled={busy} onClick={() => { void onDecide(asking).then((done) => { if (!done) setAsking(null); }); }}>Confirm</button>
             <button className="button button-quiet button-small" type="button" disabled={busy} onClick={() => setAsking(null)}>Cancel</button>
           </div>
         </div>
@@ -98,19 +101,28 @@ function SignupsTab({ onOff }: { onOff: () => void }) {
   const [gone, setGone] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [line, setLine] = useState<{ ok: boolean; text: string } | null>(null);
+  // A refusal belongs to the request it was about, so it is said in that request's card.
+  const [refusals, setRefusals] = useState<Record<string, string>>({});
 
-  async function decide(signup: OpsSignup, decision: Decision) {
+  async function decide(signup: OpsSignup, decision: Decision): Promise<boolean> {
     setBusy(true);
     setLine(null);
+    setRefusals(({ [signup.id]: _cleared, ...rest }) => rest);
     try {
       await opsApi.decide(signup.id, decision);
       const who = signup.displayName;
       setLine({ ok: true, text: decision === "approve" ? `Approved. A draft trip was created for ${who ?? "them"}.` : `Rejected the request from ${who ?? "this person"}.` });
       setGone((current) => [...current, signup.id]);
+      return true;
     } catch (error) {
-      setLine({ ok: false, text: describeOpsError(error) });
-      // Someone decided it already: it is no longer waiting, so it leaves the list.
-      if (error instanceof OwnerApiError && error.code === "ALREADY_DECIDED") setGone((current) => [...current, signup.id]);
+      // Someone decided it already: it is no longer waiting, so its card leaves the list and the sentence is said above the list instead.
+      if (error instanceof OwnerApiError && error.code === "ALREADY_DECIDED") {
+        setLine({ ok: false, text: describeOpsError(error) });
+        setGone((current) => [...current, signup.id]);
+      } else {
+        setRefusals((current) => ({ ...current, [signup.id]: describeOpsError(error) }));
+      }
+      return false;
     } finally {
       setBusy(false);
       void queryClient.invalidateQueries({ queryKey: [...OPS_KEY, "signups"] });
@@ -127,7 +139,7 @@ function SignupsTab({ onOff }: { onOff: () => void }) {
         <>
           {pending.length === 0 ? <p className="ops-line">Nobody is waiting.</p> : (
             <ul className="ops-cards" aria-label="Waiting for a decision">
-              {pending.map((signup) => <SignupCard key={signup.id} signup={signup} busy={busy} onDecide={(decision) => void decide(signup, decision)} />)}
+              {pending.map((signup) => <SignupCard key={signup.id} signup={signup} busy={busy} refusal={refusals[signup.id] ?? null} onDecide={(decision) => decide(signup, decision)} />)}
             </ul>
           )}
           {data.funnel.length > 0 ? (
@@ -220,7 +232,7 @@ function ReleaseGroups({ releases, statuses, tripCount }: { releases: OpsRelease
                   <li key={release.id}>
                     <code>{release.revision}</code>
                     {release.promotedAt ? <span className="subtle"> promoted {whenText(release.promotedAt, new Date())}</span> : null}
-                    {trips > 0 ? <span className="subtle"> · {trips} {trips === 1 ? "trip" : "trips"}</span> : null}
+                    {trips > 0 ? <span className="subtle"> · {plural(trips, "trip")}</span> : null}
                     {release.sanitationFailed ? <span className="ops-line-warn"> · sanitation did not pass</span> : null}
                   </li>
                 );
@@ -246,11 +258,17 @@ function TripsByRelease({ body }: { body: OpsReleases }) {
           return (
             <div key={releaseId ?? "none"} className="ops-group">
               <h4>{releaseId === null ? "No release" : release ? `${release.revision} (${release.status})` : releaseId}</h4>
-              <p className="ops-trip-links">
-                {trips.map((trip, index) => (
-                  <span key={trip.tripId}>{index > 0 ? ", " : ""}<Link to={`/owner/trips/${encodeURIComponent(trip.tripId)}`}>{trip.slug}</Link></span>
-                ))}
-              </p>
+              <ul className="ops-trip-links">
+                {trips.map((trip) => {
+                  const rollout = rolloutPhrase(trip.lastRollout);
+                  return (
+                    <li key={trip.tripId}>
+                      <Link to={`/owner/trips/${encodeURIComponent(trip.tripId)}`} title={trip.slug}>{trip.slug}</Link>
+                      {rollout ? <span className={rollout.failed ? "ops-line-warn" : "subtle"}>{` · ${rollout.text}${trip.lastRollout?.at ? `${rollout.dateJoiner}${whenText(trip.lastRollout.at, new Date())}` : ""}`}</span> : null}
+                    </li>
+                  );
+                })}
+              </ul>
             </div>
           );
         })}

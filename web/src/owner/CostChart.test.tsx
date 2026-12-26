@@ -62,16 +62,25 @@ describe("CostChart", () => {
   it("shows the same words in one fixed line above the chart on hover and on focus", () => {
     render(<CostChart from="2026-12-24" to="2026-12-26" rows={[row("2026-12-25", 412, "6.2", 3)]} />);
     const readout = screen.getByTestId("cost-chart-readout");
-    expect(readout).toHaveTextContent(/hover|focus/i);
+    expect(readout).toHaveTextContent("Choose a bar for the exact figure.");
     const bar = screen.getByRole("img", { name: /25 Dec/ });
     fireEvent.mouseEnter(bar);
     expect(readout).toHaveTextContent("25 Dec: $6.20, 412 calls, 3 with unknown cost");
     fireEvent.mouseLeave(bar);
-    expect(readout).toHaveTextContent(/hover|focus/i);
+    expect(readout).toHaveTextContent("Choose a bar for the exact figure.");
     fireEvent.focus(screen.getByRole("img", { name: /24 Dec/ }));
     expect(readout).toHaveTextContent("24 Dec: no calls");
     fireEvent.blur(screen.getByRole("img", { name: /24 Dec/ }));
-    expect(readout).toHaveTextContent(/hover|focus/i);
+    expect(readout).toHaveTextContent("Choose a bar for the exact figure.");
+  });
+
+  it("a tap or a click on a bar shows its figure and keeps it (a phone has no hover), until another bar is chosen", () => {
+    render(<CostChart from="2026-12-24" to="2026-12-26" rows={[row("2026-12-25", 412, "6.2", 3)]} />);
+    const readout = screen.getByTestId("cost-chart-readout");
+    fireEvent.click(screen.getByRole("img", { name: /25 Dec/ }));
+    expect(readout).toHaveTextContent("25 Dec: $6.20, 412 calls, 3 with unknown cost");
+    fireEvent.click(screen.getByRole("img", { name: /24 Dec/ }));
+    expect(readout).toHaveTextContent("24 Dec: no calls");
   });
 
   it("has one tab stop and moves between days with the arrow keys", () => {

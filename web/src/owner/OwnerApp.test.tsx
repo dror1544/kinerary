@@ -121,7 +121,7 @@ describe("the owner dashboard pages", () => {
     expect(within(row).getAllByRole("cell").map((cell) => cell.textContent).slice(2, 4)).toEqual(["2", "1"]);
     fireEvent.click(within(row).getByRole("link", { name: "Dana" }));
     expect(await screen.findByText("alsace-2026")).toBeInTheDocument();
-    expect(screen.getByText(/ready_private \(active\)/)).toBeInTheDocument();
+    expect(screen.getByText(/Ready, private \(active\)/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("link", { name: "Trips" }));
     expect(await screen.findByText("telegram, web")).toBeInTheDocument();
     expect(screen.getByRole("cell", { name: "4" })).toBeInTheDocument();
@@ -281,9 +281,9 @@ describe("the owner dashboard pages", () => {
     renderAt("/owner/cost");
     expect(await screen.findByLabelText("Totals")).toHaveTextContent("$123,456,789,012,345,678.13");
     const cellOf = (key: string) => within(screen.getByText(key).closest("tr")!).getAllByRole("cell").at(-1)!;
-    expect(cellOf("a")).toHaveTextContent(/^\$0\.016$/);
+    expect(cellOf("a")).toHaveTextContent(/^\$0\.02$/);
     expect(cellOf("b")).toHaveTextContent(/^\$162\.66$/);
-    expect(cellOf("c")).toHaveTextContent(/^<\$0\.0001$/); // a real cost too small for four places is never shown as $0.00
+    expect(cellOf("c")).toHaveTextContent(/^<\$0\.01$/); // a real cost under a cent is never shown as $0.00
     expect(cellOf("d")).toHaveTextContent(/^\$1,234\.51$/);
   });
 

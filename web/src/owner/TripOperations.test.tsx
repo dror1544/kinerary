@@ -52,14 +52,27 @@ describe("the trip page's Operations section", () => {
     stub();
     renderSection();
     const ops = await section();
-    expect(ops.getByText(/provisioning failed/)).toHaveTextContent("State: provisioning failed. Release abcdef0 (available). Companion: running.");
+    expect(ops.getByText(/Build failed/)).toHaveTextContent("Build failed. Release abcdef0 (available). Companion: running.");
+    // The page header names the state; this line does not say "State:" again.
+    expect(ops.queryByText(/State:/)).toBeNull();
+  });
+
+  it.each([
+    ["ready_private", "Running."], ["active", "Running."], ["provisioning", "Building."], ["provisioning_approved", "Building."],
+    ["draft", "Draft."], ["intake_in_progress", "Draft."], ["planned", "Planned."],
+  ])("starts the line with what matters for a %s trip: %s", async (state, first) => {
+    stub({ get: () => json(view({ state, companion: null, release: null, can: { retry: false, suspend: false, resume: false } })) });
+    renderSection();
+    const ops = await section();
+    expect(ops.getByText(first)).toBeInTheDocument();
   });
 
   it("says when and why a trip is suspended", async () => {
     stub({ get: () => json(view({ state: "ready_private", suspended: true, suspension: { reason: "Paused while the family checks dates", at: "2026-12-25T10:00:00Z" }, can: { retry: false, suspend: false, resume: true } })) });
     renderSection();
     const ops = await section();
-    expect(ops.getByText(/Suspended/)).toHaveTextContent("Paused while the family checks dates");
+    expect(ops.getByText(/Suspended/)).toHaveTextContent(/^Suspended since .*, reason: Paused while the family checks dates\./);
+    expect(ops.getByText(/Suspended/)).not.toHaveTextContent(/State/);
   });
 
   it("shows only the buttons can.* allows: a failed trip can be retried", async () => {
@@ -126,6 +139,27 @@ describe("the trip page's Operations section", () => {
     expect(posts(calls)).toHaveLength(0);
   });
 
+  it("on a trip that is already built the same action is a Rebuild, with its own question and sentence", async () => {
+    const { calls } = stub({ get: () => json(view({ state: "ready_private", can: { retry: true, suspend: true, resume: false } })) });
+    renderSection();
+    const ops = await section();
+    expect(ops.queryByRole("button", { name: "Retry" })).toBeNull();
+    fireEvent.click(ops.getByRole("button", { name: "Rebuild" }));
+    expect(ops.getByText("Rebuild this trip? Its current plan is replaced.")).toBeInTheDocument();
+    expect(ops.queryByText(/Retry the build/)).toBeNull();
+    fireEvent.click(ops.getByRole("button", { name: "Confirm" }));
+    expect(await ops.findByText("Rebuild started.")).toBeInTheDocument();
+    expect(posts(calls)).toEqual([expect.objectContaining({ url: `/v1/owner/ops/trips/${ID}/retry` })]);
+  });
+
+  it("keeps Retry for a trip whose build failed, and for one not built yet", async () => {
+    stub({ get: () => json(view({ state: "intake_confirmed", can: { retry: true, suspend: false, resume: false } })) });
+    renderSection();
+    const ops = await section();
+    expect(ops.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(ops.queryByRole("button", { name: "Rebuild" })).toBeNull();
+  });
+
   it("Suspend opens one reason field with Confirm and Cancel, and sends the reason typed", async () => {
     const { calls } = stub({ get: () => json(view({ state: "ready_private", can: { retry: false, suspend: true, resume: false } })) });
     renderSection();
@@ -144,8 +178,10 @@ describe("the trip page's Operations section", () => {
     fireEvent.click(ops.getByRole("button", { name: "Suspend" }));
     fireEvent.click(ops.getByRole("button", { name: "Confirm" }));
     expect(await ops.findByText("A reason is required.")).toBeInTheDocument();
-    // The question stays open, so the owner can type the reason.
+    // The question stays open, so the owner can type the reason, and the refusal goes as soon as they do.
     expect(ops.getByLabelText("Reason")).toBeInTheDocument();
+    fireEvent.change(ops.getByLabelText("Reason"), { target: { value: "P" } });
+    expect(ops.queryByText("A reason is required.")).toBeNull();
   });
 
   it("Resume asks inline, and says when its approval expired", async () => {
@@ -227,21 +263,46 @@ describe("the trip page's Feature switches", () => {
     expect(summary.closest("details")).not.toHaveAttribute("open");
   });
 
-  it("has one row per switch: name, the registry's words, where the value comes from, and a toggle", async () => {
+  it("has one row per switch: a display name with the raw name after it, the registry's first sentence, where the value comes from, and a toggle", async () => {
     stub();
     renderSection();
     const ops = await section();
     const rows = ops.getAllByRole("listitem");
     expect(rows).toHaveLength(4);
-    const first = within(rows[0]!);
-    expect(first.getByText("web_chat")).toBeInTheDocument();
-    expect(first.getByText("web_chat does a thing")).toBeInTheDocument();
-    expect(first.getByText("set for this trip")).toBeInTheDocument();
-    expect(first.getByRole("switch", { name: "web_chat" })).toBeChecked();
-    expect(within(rows[1]!).getByText("default")).toBeInTheDocument();
-    expect(within(rows[1]!).getByRole("switch", { name: "whatsapp" })).not.toBeChecked();
-    expect(within(rows[2]!).getByText("set for every trip")).toBeInTheDocument();
-    expect(within(rows[3]!).getByText("set for new trips")).toBeInTheDocument();
+    // On first, then the rest (folded) alphabetically by display name.
+    expect(rows.map((row) => within(row).getByRole("switch").getAttribute("aria-label"))).toEqual(["Plan change marks", "Web chat", "Dashboard v2", "Whatsapp"]);
+    const web = within(rows[1]!);
+    expect(web.getByText("Web chat")).toBeInTheDocument();
+    expect(web.getByText("web_chat")).toBeInTheDocument();
+    expect(web.getByText("web_chat does a thing")).toBeInTheDocument();
+    expect(web.getByText("set for this trip")).toBeInTheDocument();
+    expect(web.getByRole("switch", { name: "Web chat" })).toBeChecked();
+    expect(within(rows[0]!).getByText("set for every trip")).toBeInTheDocument();
+    expect(within(rows[3]!).getByText("default")).toBeInTheDocument();
+    expect(within(rows[3]!).getByRole("switch", { name: "Whatsapp" })).not.toBeChecked();
+    expect(within(rows[2]!).getByText("set for new trips")).toBeInTheDocument();
+  });
+
+  it("folds the switches that are off under a second closed disclosure, and shows them all when none is on", async () => {
+    stub();
+    const { unmount } = renderSection();
+    const more = await screen.findByText("2 more, all off");
+    expect(more.closest("details")).not.toHaveAttribute("open");
+    expect(within(more.closest("details")!).getAllByRole("switch").map((el) => el.getAttribute("aria-label"))).toEqual(["Dashboard v2", "Whatsapp"]);
+    unmount();
+    vi.unstubAllGlobals();
+    stub({ get: () => json(view({ switches: [sw("web_chat", false), sw("trip_logo", false)] })) });
+    renderSection();
+    await screen.findByText("Feature switches: none on");
+    expect(screen.queryByText(/more, all off/)).toBeNull();
+    expect(screen.getAllByRole("switch").map((el) => el.getAttribute("aria-label"))).toEqual(["Trip logo", "Web chat"]);
+  });
+
+  it("shows the first sentence of the summary with a spec reference removed, and the whole text in a title", async () => {
+    stub({ get: () => json(view({ switches: [sw("dashboard_v2", true, "trip", "The new trip page layout (x-dashboard-user-pages). More detail that nobody needs here.")] })) });
+    renderSection();
+    const line = await screen.findByText("The new trip page layout.");
+    expect(line).toHaveAttribute("title", "The new trip page layout (x-dashboard-user-pages). More detail that nobody needs here.");
   });
 
   it("switches one on for this trip with { switch, on } and nothing else, when the trip is not in use", async () => {
@@ -249,8 +310,8 @@ describe("the trip page's Feature switches", () => {
     set(draft());
     renderSection();
     const ops = await section();
-    fireEvent.click(ops.getByRole("switch", { name: "whatsapp" }));
-    expect(await ops.findByText("whatsapp is now on for alsace-2026.")).toBeInTheDocument();
+    fireEvent.click(ops.getByRole("switch", { name: "Whatsapp" }));
+    expect(await ops.findByText("Whatsapp is now on for alsace-2026.")).toBeInTheDocument();
     expect(posts(calls)).toHaveLength(1);
     expect(posts(calls)[0]).toMatchObject({ url: `/v1/owner/ops/trips/${ID}/switches`, body: { switch: "whatsapp", on: true } });
     expect(Object.keys(posts(calls)[0]!.body).sort()).toEqual(["on", "switch"]);
@@ -265,12 +326,12 @@ describe("the trip page's Feature switches", () => {
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => (init?.method === "POST" ? (calls.push({ method: "POST", url: String(input), body: JSON.parse(String(init.body)) }), pending) : base(input, init))));
     renderSection();
     const ops = await section();
-    const toggle = ops.getByRole("switch", { name: "whatsapp" });
+    const toggle = ops.getByRole("switch", { name: "Whatsapp" });
     fireEvent.click(toggle);
     expect(toggle).not.toBeChecked();
     expect(toggle).toBeDisabled();
     answer(json({ ok: true }));
-    await ops.findByText("whatsapp is now on for alsace-2026.");
+    await ops.findByText("Whatsapp is now on for alsace-2026.");
   });
 
   it("switching off says off", async () => {
@@ -278,19 +339,19 @@ describe("the trip page's Feature switches", () => {
     set(draft());
     renderSection();
     const ops = await section();
-    fireEvent.click(ops.getByRole("switch", { name: "web_chat" }));
-    expect(await ops.findByText("web_chat is now off for alsace-2026.")).toBeInTheDocument();
+    fireEvent.click(ops.getByRole("switch", { name: "Web chat" }));
+    expect(await ops.findByText("Web chat is now off for alsace-2026.")).toBeInTheDocument();
   });
 
   it("asks first on a trip in use, naming the switch and the trip, and sends live: true only after Confirm", async () => {
     const { calls } = stub();
     renderSection();
     const ops = await section();
-    fireEvent.click(ops.getByRole("switch", { name: "whatsapp" }));
-    expect(ops.getByText("This trip is in use. Switch whatsapp on for alsace-2026?")).toBeInTheDocument();
+    fireEvent.click(ops.getByRole("switch", { name: "Whatsapp" }));
+    expect(ops.getByText("This trip is in use. Switch Whatsapp on for alsace-2026?")).toBeInTheDocument();
     expect(posts(calls)).toHaveLength(0);
     fireEvent.click(ops.getByRole("button", { name: "Confirm" }));
-    await ops.findByText("whatsapp is now on for alsace-2026.");
+    await ops.findByText("Whatsapp is now on for alsace-2026.");
     expect(posts(calls)[0]!.body).toEqual({ switch: "whatsapp", on: true, live: true });
   });
 
@@ -298,10 +359,10 @@ describe("the trip page's Feature switches", () => {
     const { calls } = stub();
     renderSection();
     const ops = await section();
-    fireEvent.click(ops.getByRole("switch", { name: "whatsapp" }));
+    fireEvent.click(ops.getByRole("switch", { name: "Whatsapp" }));
     fireEvent.click(ops.getByRole("button", { name: "Cancel" }));
     expect(ops.queryByText(/This trip is in use/)).toBeNull();
-    expect(ops.getByRole("switch", { name: "whatsapp" })).not.toBeChecked();
+    expect(ops.getByRole("switch", { name: "Whatsapp" })).not.toBeChecked();
     expect(posts(calls)).toHaveLength(0);
   });
 
@@ -312,10 +373,10 @@ describe("the trip page's Feature switches", () => {
       set(draft());
       const { unmount } = renderSection();
       const ops = await section();
-      fireEvent.click(ops.getByRole("switch", { name: "whatsapp" }));
-      expect(await ops.findByText("This trip is in use. Switch whatsapp on for alsace-2026?")).toBeInTheDocument();
+      fireEvent.click(ops.getByRole("switch", { name: "Whatsapp" }));
+      expect(await ops.findByText("This trip is in use. Switch Whatsapp on for alsace-2026?")).toBeInTheDocument();
       fireEvent.click(ops.getByRole("button", { name: "Confirm" }));
-      await ops.findByText("whatsapp is now on for alsace-2026.");
+      await ops.findByText("Whatsapp is now on for alsace-2026.");
       expect(posts(calls).map((c) => c.body.live)).toEqual([undefined, true]);
       unmount();
     }
@@ -326,9 +387,9 @@ describe("the trip page's Feature switches", () => {
     set(draft());
     renderSection();
     const ops = await section();
-    fireEvent.click(ops.getByRole("switch", { name: "whatsapp" }));
+    fireEvent.click(ops.getByRole("switch", { name: "Whatsapp" }));
     expect(await ops.findByText("That switch is not known to this server.")).toBeInTheDocument();
-    expect(ops.getByRole("switch", { name: "whatsapp" })).not.toBeChecked();
+    expect(ops.getByRole("switch", { name: "Whatsapp" })).not.toBeChecked();
   });
 
   it("updates the count in the summary after a change", async () => {
@@ -340,8 +401,44 @@ describe("the trip page's Feature switches", () => {
     renderSection();
     const ops = await section();
     expect(ops.getByText("Feature switches: 1 on")).toBeInTheDocument();
-    fireEvent.click(ops.getByRole("switch", { name: "whatsapp" }));
+    fireEvent.click(ops.getByRole("switch", { name: "Whatsapp" }));
     expect(await ops.findByText("Feature switches: 2 on")).toBeInTheDocument();
+  });
+
+  it("says the outcome in the row that was toggled, not below the list", async () => {
+    const { set } = stub();
+    set(draft());
+    renderSection();
+    const ops = await section();
+    fireEvent.click(ops.getByRole("switch", { name: "Whatsapp" }));
+    const sentence = await ops.findByText("Whatsapp is now on for alsace-2026.");
+    expect(sentence.closest("li")).toBe(ops.getByRole("switch", { name: "Whatsapp" }).closest("li"));
+  });
+
+  it("says the in-use question in the row, and a refusal in the row", async () => {
+    stub();
+    renderSection();
+    const ops = await section();
+    const row = ops.getByRole("switch", { name: "Whatsapp" }).closest("li")!;
+    fireEvent.click(ops.getByRole("switch", { name: "Whatsapp" }));
+    expect(within(row).getByText("This trip is in use. Switch Whatsapp on for alsace-2026?")).toBeInTheDocument();
+  });
+
+  it("a switch just turned off keeps its place and its sentence until the next one is toggled", async () => {
+    let chatOn = true;
+    stub({
+      get: () => json(view({ state: "draft", can: { retry: false, suspend: false, resume: false }, switches: [sw("web_chat", chatOn, "trip"), sw("plan_change_marks", true, "all_trips"), sw("whatsapp", false)] })),
+      post: () => { chatOn = false; return json({ ok: true }); },
+    });
+    renderSection();
+    const ops = await section();
+    fireEvent.click(ops.getByRole("switch", { name: "Web chat" }));
+    const sentence = await ops.findByText("Web chat is now off for alsace-2026.");
+    // The view has been read again, and the row is still where it was (with the switches that were on), not folded away with its sentence.
+    await waitFor(() => expect(ops.getByRole("switch", { name: "Web chat" })).not.toBeChecked());
+    expect(ops.getByText("Web chat is now off for alsace-2026.")).toBeInTheDocument();
+    expect(sentence.closest("details.ops-more")).toBeNull();
+    expect(sentence.closest("li")).toBe(ops.getByRole("switch", { name: "Web chat" }).closest("li"));
   });
 
   it("says none are on", async () => {
