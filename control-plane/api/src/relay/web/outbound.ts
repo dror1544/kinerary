@@ -100,9 +100,16 @@ export interface WebOutboundDeps {
 
 const SEQ = /^[1-9]\d{0,14}$/;
 
-/** A request id that is the same for the same words to the same turn, and different for anything else. */
-function requestIdFor(chatId: string, replySeq: number | undefined, index: number, text: string): string {
-  const digest = createHash("sha256").update(`${chatId}\n${replySeq ?? ""}\n${index}\n${text}`).digest("hex").slice(0, 40);
+/**
+ * How long the same words to the same turn count as a RETRY of one send (the site stores them once). After that they are a new message: a
+ * daily reminder with the same words and no room turn in between used to get yesterday's id, was taken for a retry, and was never shown
+ * (re-check of #954, R2).
+ */
+export const SEND_RETRY_WINDOW_MS = 10 * 60_000;
+
+/** A request id that is the same for the same words to the same turn within one send slot, and different for anything else. */
+function requestIdFor(chatId: string, replySeq: number | undefined, index: number, text: string, slot = ""): string {
+  const digest = createHash("sha256").update(`${chatId}\n${replySeq ?? ""}\n${index}\n${text}${slot ? `\n${slot}` : ""}`).digest("hex").slice(0, 40);
   const id = `c-${digest}`;
   return REQUEST_ID.test(id) ? id : `c-${digest.slice(0, 32)}`;
 }
@@ -121,6 +128,12 @@ export class WebOutbound implements WebRoomPort {
    * its edit is sent with no conversation, which the site answers 404 for a private row.
    */
   private readonly posted = new Map<number, { conversation: number | null; replySeq: number | undefined }>();
+  /**
+   * When each (room, turn, part, words) was FIRST sent: a send of the same within SEND_RETRY_WINDOW_MS reuses that slot, and so the request id,
+   * so a real retry is still stored once; a later one starts a new slot. In memory: a retry that straddles a relay restart can post twice,
+   * which is seen, where the old id lost a repeated message unseen.
+   */
+  private readonly sendSlots = new Map<string, number>();
   private readonly log: (line: string) => void;
   private readonly now: () => number;
 
@@ -231,6 +244,16 @@ export class WebOutbound implements WebRoomPort {
     return { ok: true, replySeq: target?.seq, conversation: null };
   }
 
+  private sendSlot(key: string): string {
+    const now = this.now();
+    const first = this.sendSlots.get(key);
+    if (first !== undefined && now - first < SEND_RETRY_WINDOW_MS) return String(first);
+    this.sendSlots.delete(key);
+    this.sendSlots.set(key, now);
+    while (this.sendSlots.size > 2000) this.sendSlots.delete(this.sendSlots.keys().next().value as string);
+    return String(now);
+  }
+
   private async privateAllowed(tripId: string): Promise<boolean> {
     if (!this.deps.privateSwitchOn) return false;
     try { return await this.deps.privateSwitchOn(tripId); } catch { return false; }
@@ -328,7 +351,7 @@ export class WebOutbound implements WebRoomPort {
     }
     let first: string | undefined;
     for (const [index, text] of parts.entries()) {
-      const requestId = requestIdFor(chatId, replySeq, index, text);
+      const requestId = requestIdFor(chatId, replySeq, index, text, this.sendSlot(requestIdFor(chatId, replySeq, index, text)));
       // A private answer names its turn and its conversation on EVERY part: the site binds each one, and none can fall into the room.
       const withTurn = conversation !== null || (replySeq && index === 0);
       let call = await this.deps.client.send(tripId, { text, requestId, ...(withTurn && replySeq ? { replyToSeq: replySeq } : {}), ...(conversation !== null ? { conversationId: conversation } : {}) });

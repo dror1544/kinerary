@@ -92,7 +92,7 @@ describe("the relay's web loop and web transport", { skip: SKIP }, () => {
     senderOf(username: string): string;
   }
 
-  async function stack(options: { holdMs?: number; maxAgeMs?: number; noWeb?: boolean; startLoop?: boolean; switchedOn?: boolean; noMedia?: boolean; interim?: { delayMs: number; retireMs: number }; groupJudge?: GroupJudge; behavior?: string | null; localMaxAgeMs?: number } = {}): Promise<Stack> {
+  async function stack(options: { now?: () => number; holdMs?: number; maxAgeMs?: number; noWeb?: boolean; startLoop?: boolean; switchedOn?: boolean; noMedia?: boolean; interim?: { delayMs: number; retireMs: number }; groupJudge?: GroupJudge; behavior?: string | null; localMaxAgeMs?: number } = {}): Promise<Stack> {
     const profile = `gw-${Math.random().toString(36).slice(2, 8)}`;
     const tripId = await mkTrip(pool, { profile });
     const chatId = webRoomChatId(ROOM_KEY, tripId);
@@ -107,7 +107,7 @@ describe("the relay's web loop and web transport", { skip: SKIP }, () => {
     const switchOn = async (id: string) => on.has(id);
     const client = new HttpWebRoomClient({ runtimeOrigin: site.origin, exchangeKey: EXCHANGE_KEY, log });
     const rooms = new WebRooms();
-    const outbound = new WebOutbound({ client, rooms, switchOn, log });
+    const outbound = new WebOutbound({ client, rooms, switchOn, log, ...(options.now ? { now: options.now } : {}) });
     const connector = new RelayConnector({
       gatewaySecrets: [SECRET], telegram, port: 0, log, ...outboundScopeOptions(pool, "kinerary-interviewer"),
       ...(options.noWeb ? {} : { web: outbound }),
@@ -928,6 +928,20 @@ describe("the relay's web loop and web transport", { skip: SKIP }, () => {
     const rows = s.site.companionRows();
     assert.ok(rows.length >= 3);
     for (const r of rows) assert.ok(r.text.length <= 8000);
+  });
+
+  test("R2: the same words again after the retry window (a daily reminder, no room turn between) are a new message; within it, a retry is stored once", async () => {
+    let clock = Date.parse("2026-12-26T07:00:00Z");
+    const s = await stack({ now: () => clock });
+    const gw = await s.gateway();
+    const pill = sendAction(s.chatId, "Time for the pill");
+    assert.equal((await gw.ask(pill)).success, true);
+    clock += 60_000; // a retry a minute later: the same request id, one row
+    assert.equal((await gw.ask(pill)).success, true);
+    assert.equal(s.site.companionRows().filter((r) => r.text === "Time for the pill").length, 1);
+    clock += 24 * 3_600_000; // the next day
+    assert.equal((await gw.ask(pill)).success, true);
+    assert.equal(s.site.companionRows().filter((r) => r.text === "Time for the pill").length, 2, "the next day's reminder is shown");
   });
 
   test("AC-23: a reply target the site does not know still delivers the answer, unattached", async () => {
