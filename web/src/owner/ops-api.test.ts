@@ -170,10 +170,24 @@ describe("describeOpsError", () => {
     expect(describeOpsError(err("BRAND_NEW_CODE"))).toBe("That did not work (BRAND_NEW_CODE).");
   });
   it("says a refused sign-in in words, whatever the code", () => {
-    expect(describeOpsError(err("AUTHENTICATION_REQUIRED", 401))).toBe("This sign-in can look but not change anything.");
+    expect(describeOpsError(err("AUTHENTICATION_REQUIRED", 401))).toBe("Your sign-in has run out. Sign in again.");
+    expect(describeOpsError(err("unavailable", 500))).toBe("That did not work. Try again in a moment.");
+    expect(describeOpsError(err("REQUEST_NOT_FOUND", 404))).toBe("This request is gone. Reload the page.");
     expect(describeOpsError(err("FORBIDDEN", 403))).toBe("This sign-in can look but not change anything.");
   });
   it("says a failure that is not an owner refusal without a code", () => {
     expect(describeOpsError(new Error("network"))).toBe("That did not work. Try again in a moment.");
+  });
+});
+
+describe("the shapes the server really sends", () => {
+  it("reads a pending request with no trip name and its expired flag", () => {
+    const body = readSignups({ pending: [{ id: "sreq_1", requestedAt: "2026-12-26T10:00:00.000Z", displayName: "Noam", expiresAt: "2026-12-25T10:00:00.000Z", expired: true }], funnel: {}, decided: [] });
+    expect(body.pending[0]).toMatchObject({ id: "sreq_1", displayName: "Noam", tripName: null, expired: true });
+  });
+  it("reads the trip's release from currentReleaseId and the companion's own sentence", () => {
+    const trip = readTripOps({ tripId: "trip_1", state: "active", suspended: false, suspension: null, release: { currentReleaseId: "rel_abc", previousReleaseId: null, lastRollout: null }, companion: { state: "unknown", line: "Status unavailable", asOf: null, rows: [] }, can: {}, switches: [] });
+    expect(JSON.stringify(trip)).toContain("rel_abc");
+    expect(JSON.stringify(trip)).toContain("Status unavailable");
   });
 });

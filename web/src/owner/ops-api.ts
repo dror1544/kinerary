@@ -16,7 +16,7 @@ const spaced = (text: string) => text.replace(/_/g, " ");
 
 // ── Sign-ups ─────────────────────────────────────────────────────────────────
 
-export interface OpsSignup { id: string; requestedAt: string | null; displayName: string | null; tripName: string | null }
+export interface OpsSignup { id: string; requestedAt: string | null; displayName: string | null; tripName: string | null; expired: boolean }
 export interface OpsDecided { id: string; state: string; decidedAt: string | null; by: string | null }
 export interface OpsFunnelStep { key: string; label: string; count: number }
 export interface OpsSignups { pending: OpsSignup[]; funnel: OpsFunnelStep[]; decided: OpsDecided[] }
@@ -54,7 +54,7 @@ export function readSignups(raw: unknown): OpsSignups {
     if (!isRecord(item)) return [];
     const id = asText(item.id);
     if (!id) return [];
-    return [{ id, requestedAt: asText(item.requestedAt), displayName: asText(item.displayName), tripName: asText(item.tripNameRequest) ?? asText(item.tripName) }];
+    return [{ id, requestedAt: asText(item.requestedAt), displayName: asText(item.displayName), tripName: asText(item.tripNameRequest) ?? asText(item.tripName), expired: item.expired === true }];
   }).sort((a, b) => time(b.requestedAt) - time(a.requestedAt));
   const decided = asArray(body.decided).flatMap((item): OpsDecided[] => {
     if (!isRecord(item)) return [];
@@ -152,7 +152,7 @@ export const sourceWords = (source: string): string => SOURCE_WORDS[(SOURCES as 
 function describeRelease(raw: unknown): string | null {
   if (typeof raw === "string") return asText(raw);
   if (!isRecord(raw)) return null;
-  const revision = asText(raw.revision) ?? asText(raw.sourceRevision) ?? asText(raw.id);
+  const revision = asText(raw.revision) ?? asText(raw.sourceRevision) ?? asText(raw.currentReleaseId) ?? asText(raw.id);
   if (!revision) return null;
   const status = asText(raw.status);
   return `${shortHash(revision)}${status ? ` (${status})` : ""}`;
@@ -160,6 +160,9 @@ function describeRelease(raw: unknown): string | null {
 function describeCompanion(raw: unknown): string | null {
   if (typeof raw === "string") return asText(raw) ? spaced(raw) : null;
   if (!isRecord(raw)) return null;
+  // The server words the companion's state itself (`line`); the state word alone is the fallback.
+  const line = asText(raw.line);
+  if (line) return line;
   const state = asText(raw.state) ?? asText(raw.status);
   return state ? spaced(state) : null;
 }
@@ -230,6 +233,7 @@ const SENTENCES: Record<string, string> = {
   TRIP_IN_USE: "This trip is in use, so the change needs your confirmation.",
   LIVE_REQUIRED: "This trip is in use, so the change needs your confirmation.",
   ALREADY_DECIDED: "Someone already decided this one.",
+  REQUEST_NOT_FOUND: "This request is gone. Reload the page.",
   REQUEST_EXPIRED: "This request has run out, so it can only be rejected. The person can ask again.",
   ACCOUNT_NOT_ACTIVE: "This person's account is no longer active, so the request can only be rejected.",
   SCOPE_NOT_ALLOWED: "A switch can be changed here for this trip only.",
@@ -250,7 +254,9 @@ export function describeOpsError(error: unknown): string {
   if (!(error instanceof OwnerApiError)) return "That did not work. Try again in a moment.";
   // A stale page also answers 403; that one has its own sentence.
   if (error.code === "ORIGIN_INVALID" || error.code === "CSRF_INVALID") return SENTENCES[error.code]!;
-  if (error.status === 401 || error.status === 403 || error.code === "INSUFFICIENT_SCOPE") return NO_CHANGES;
+  if (error.status === 401) return "Your sign-in has run out. Sign in again.";
+  if (error.status === 403 || error.code === "INSUFFICIENT_SCOPE") return NO_CHANGES;
+  if (error.code === "unavailable" || error.status >= 500) return "That did not work. Try again in a moment.";
   // The server may send its validation word as the reason of a general refusal.
   const sentence = SENTENCES[error.code === "INVALID_REQUEST" && error.reason && SENTENCES[error.reason] ? error.reason : error.code];
   return sentence ?? `That did not work (${error.code}).`;

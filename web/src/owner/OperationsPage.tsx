@@ -72,10 +72,11 @@ function SignupCard({ signup, busy, onDecide }: { signup: OpsSignup; busy: boole
         <h3>{signup.displayName ?? "No name given"}</h3>
         {signup.requestedAt ? <span className="subtle">{whenText(signup.requestedAt, new Date())}</span> : null}
       </div>
-      <p className="ops-card-trip">{signup.tripName ? <>Asked for <strong>{signup.tripName}</strong></> : "No trip name given"}</p>
+      {signup.tripName ? <p className="ops-card-trip">Asked for <strong>{signup.tripName}</strong></p> : null}
+      {signup.expired ? <p className="subtle">This request has run out. It can only be rejected; the person can ask again.</p> : null}
       {asking === null ? (
         <div className="button-row ops-buttons">
-          <button className="button button-quiet button-small" type="button" disabled={busy} onClick={() => setAsking("approve")}>Approve</button>
+          {signup.expired ? null : <button className="button button-quiet button-small" type="button" disabled={busy} onClick={() => setAsking("approve")}>Approve</button>}
           <button className="button button-quiet button-small" type="button" disabled={busy} onClick={() => setAsking("reject")}>Reject</button>
         </div>
       ) : (
