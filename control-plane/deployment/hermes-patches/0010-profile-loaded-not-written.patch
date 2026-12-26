@@ -1,0 +1,791 @@
+diff --git a/agent/file_safety.py b/agent/file_safety.py
+--- a/agent/file_safety.py
++++ b/agent/file_safety.py
+@@ -248,7 +248,7 @@
+ 
+ 
+ def _classify_write_denial(path: str, *, entry: bool = False) -> Optional[str]:
+-    """Return ``'credential'``, ``'safe_root'``, ``'nt_namespace'``, or ``None`` if writes are allowed.
++    """Return ``'credential'``, ``'safe_root'``, ``'nt_namespace'``, ``'profile'``, ``'profile_loaded'`` or ``None`` if writes are allowed.
+ 
+     ``entry=True`` is for ops that unlink/rename the directory entry itself (a
+     symlink, not its target): the entry — parent realpath'd, final component
+@@ -263,6 +263,9 @@
+     # Patch 0007: a profile's file tools write only inside that profile, and never to its own credentials or config.
+     if _profile_boundary_reason(Path(resolved)) is not None:
+         return "profile"
++    # Patch 0010: and never to what Hermes loads or runs from it (code, commands, configuration, instructions, skills).
++    if _profile_loaded_reason(Path(resolved), skills=True) is not None:
++        return "profile_loaded"
+ 
+     # The runtime's own interpreter/venv is never agent-writable (an overwrite
+     # bricks the next start exactly like a delete, #58748) — and this must fire
+@@ -278,6 +281,8 @@
+     entry_path = os.path.join(os.path.realpath(parent or "."), leaf)
+     if _profile_boundary_reason(Path(entry_path)) is not None:  # the entry itself, not only what it points at
+         return "profile"
++    if _profile_loaded_reason(Path(entry_path), skills=True) is not None:
++        return "profile_loaded"
+     return _classify_resolved_write_denial(homes, entry_path)
+ 
+ 
+@@ -325,6 +330,9 @@
+         )
+     if denial == "nt_namespace":
+         return get_nt_namespace_error(path, verb=verb)
++    if denial == "profile_loaded":
++        return get_profile_loaded_error(path, verb=verb, skills=True) or (
++            f"{verb} denied: '{path}' is something Hermes loads or runs from this profile.")
+     if denial == "profile":
+         return get_profile_boundary_error(path, verb=verb) or (
+             f"{verb} denied: '{path}' is outside this profile's own folder, or is one of its credential files.")
+@@ -773,6 +781,137 @@
+     return f"{verb} denied: {path} {reason}" if reason else None
+ 
+ 
++# ---- Kinerary patch 0010: what Hermes loads or runs from a profile is not written by the model-facing file tools ----
++#
++# After 0007 a profile's file tools may still write inside their own profile, and several folders of a profile are read BY
++# HERMES as code, as commands, as configuration or as instructions: a hook's ``handler.py`` is executed when the gateway
++# starts, a plugin is imported, a cron ``script`` is run by the scheduler, ``lib/libfts5_cjk.so`` is loaded into the
++# process as a SQLite extension, ``SOUL.md`` and ``AGENTS.md`` become the system prompt of every session. A file the model
++# writes there outlives the conversation, reaches every session of the profile (a private conversation's too) and runs
++# outside the file-tool boundary. In the ``profile`` state, ``write_file``, ``patch`` (replace and V4A: add, update,
++# delete, move, both ends), text-to-speech output and ``skill_manage``'s file actions refuse the names below. Only the
++# model-facing tools ask: Hermes' own writes (the scheduler's ``cron/jobs.json``, plugin install, the gateway's
++# ``gateway_state.json``, the installer, the memory store) never call these functions.
++#
++# Not in the ``default`` or ``none`` state: there the CLI user's own machine is the boundary, and editing ``hooks/``,
++# ``plugins/`` or ``SOUL.md`` through the file tools is what that user asks the agent for. ``unknown`` already refuses
++# everything under the root (0007).
++#
++# ``name -> why it is here`` (each was found by reading the tree at BASE_REV; see the README of the patches):
++_PROFILE_RUN_DIRS = {
++    "hooks": "gateway hooks: each hooks/<name>/handler.py is executed when the gateway starts",
++    "plugins": "user plugins: every plugin found here is imported and run",
++    "scripts": "scripts the scheduler runs for a cron job (script, monitor)",
++    "cron": "the scheduler's jobs and their output",
++    "home": "the HOME of subprocesses in a container (shell start-up files, git, ssh and npm configuration)",
++    "lib": "native libraries; lib/libfts5_cjk.so is loaded into the process as a SQLite extension",
++    "lsp": "language servers that are installed here and started",
++    "bin": "executables on the PATH of the terminal tool",
++    "node": "a Node runtime whose bin/ is on the PATH",
++    "node_modules": "Node packages whose .bin/ is on the PATH",
++    "mcp-installs": "MCP servers cloned here and bootstrapped",
++    "plugin-data": "the data directories of plugins and of their MCP servers",
++    "pending": "writes staged for a person's approval: a forged record would be approved on its summary",
++    "runtime": "records of the running sidecars that the gateway trusts",
++    ".hermes": "project-local Hermes plugins and configuration (<cwd>/.hermes)",
++    ".cursor": "agent rules (.cursor/rules/*.mdc) injected into the system prompt",
++    "pending_messages": "messages the gateway saved at shutdown; at start it replays each file into the session database, with the session and the role the file names",
++    "skill-bundles": "skill bundles: each one names skills that are loaded together as instructions (like skills/)",
++    "photon": "the iMessage adapter's sidecar, which the gateway runs from here",
++}
++# Folders one level down whose parent stays writable (``platforms/`` holds adapter session data): ``platforms/pairing`` is where
++# the gateway keeps the people approved to talk to the bot (the newer location; upstream protects only the older ``pairing/``).
++_PROFILE_RUN_SUBDIRS = {
++    ("platforms", "pairing"): "the record of the people approved to talk to the bot (pairing)",
++}
++_PROFILE_RUN_FILES = {
++    "mcp.json": "an MCP server declaration (the file a plugin or profile bundle carries)",
++    "gateway_state.json": "the gateway's runtime state and the profiles it serves",
++    "gateway.json": "the legacy gateway configuration layer",
++    "profile.yaml": "the profile's own metadata (display name, Bot Mode)",
++    "webhook_subscriptions.json": "webhook routes, with their prompts and toolsets",
++    "shell-hooks-allowlist.json": "the record of shell hooks a person has approved",
++    "relay-plugins.toml": "the relay plugin configuration",
++    "channel_aliases.json": "names that resolve to chats a message is sent to",
++    "channel_directory.json": "the table that resolves a chat name to the chat a message is sent to",
++    "honcho.json": "a memory provider's configuration (endpoints)",
++    "mem0.json": "a memory provider's configuration (endpoints)",
++    ".container-mode": "the container-mode settings read at every start",
++    ".op.env": "the 1Password bootstrap file whose token is loaded into the environment at start",
++    ".skills_prompt_snapshot.json": "the skills index that is put into the system prompt",
++}
++_PROFILE_RUN_FILE_PREFIXES = {
++    ".update_": "the post-update notice the gateway sends to a chat at start",
++    ".restart_": "the post-restart notice the gateway sends to a chat at start",
++    "processes.json": "the background processes the gateway restarts at start, with their commands and working directories",
++}
++# Agent-instruction files, at any depth of the profile (a project context file is also loaded from a folder the agent
++# works in, ``agent/subdirectory_hints.py``). Upstream's own approval gate for them exempts the Hermes home.
++_PROFILE_INSTRUCTION_NAMES = frozenset({
++    "soul.md", "agents.md", "agents.override.md", "claude.md", ".cursorrules", ".hermes.md", "hermes.md"})
++_PROFILE_SKILLS_REASON = (
++    "is the profile's skills folder: a SKILL.md is loaded as instructions, and a skill's files can be run. The file tools "
++    "do not write it (``skill_manage`` does, through its approval gate).")
++_PROFILE_LOAD_UNKNOWN_REASON = "could not be checked against what Hermes loads or runs from this profile."
++
++
++def _profile_loaded_reason(resolved: Path, *, skills: bool = False) -> Optional[str]:
++    """Why a model-facing write to ``resolved`` is refused for being something Hermes loads or runs from the active
++    profile (patch 0010), else None. Only in the ``profile`` state. ``skills``: the profile's ``skills/`` counts too
++    (``write_file`` and ``patch``, which have no approval gate; ``skill_manage`` has its own and passes ``False``).
++    Fails closed: an error while deciding is a refusal."""
++    state, home, _root = _profile_scope()
++    if state != "profile" or home is None:
++        return None
++    try:
++        for depth, ancestor in enumerate((resolved, *resolved.parents)):
++            if not _same_dir(ancestor.parent, home):
++                continue
++            top = ancestor.name.lower()
++            if top in _PROFILE_RUN_DIRS:
++                return f"is {_PROFILE_RUN_DIRS[top]}; it is not written by the file tools of a profile."
++            if depth >= 1:
++                second = resolved.parents[depth - 2].name.lower() if depth >= 2 else resolved.name.lower()
++                if (top, second) in _PROFILE_RUN_SUBDIRS:
++                    return f"is {_PROFILE_RUN_SUBDIRS[top, second]}; it is not written by the file tools of a profile."
++            if depth == 0:
++                if top in _PROFILE_RUN_FILES:
++                    return f"is {_PROFILE_RUN_FILES[top]}; it is not written by the file tools of a profile."
++                for prefix, what in _PROFILE_RUN_FILE_PREFIXES.items():
++                    if top.startswith(prefix):
++                        return f"is {what}; it is not written by the file tools of a profile."
++            if skills and top == "skills":
++                return _PROFILE_SKILLS_REASON
++            if resolved.name.lower() in _PROFILE_INSTRUCTION_NAMES:
++                return (f"is an agent-instruction file ({resolved.name}) that Hermes puts into the instructions of every "
++                        "session; it is not written by the file tools of a profile.")
++            return None
++        return None  # not inside the profile: 0007 decides
++    except Exception:
++        return _PROFILE_LOAD_UNKNOWN_REASON
++
++
++def get_profile_loaded_error(path: str, *, verb: str = "Write", skills: bool = False) -> Optional[str]:
++    """Error message when a model-facing write to ``path`` targets what Hermes loads or runs from the profile, else None."""
++    if _profile_scope()[0] != "profile":
++        return None
++    try:
++        reason = _profile_loaded_reason(Path(os.path.expanduser(str(path))).resolve(), skills=skills)
++    except Exception:
++        reason = _PROFILE_LOAD_UNKNOWN_REASON
++    return f"{verb} denied: {path} {reason}" if reason else None
++
++
++def get_profile_run_error(what: list[str]) -> Optional[str]:
++    """Error message when a model-facing tool asks Hermes to RUN a command or a file for this profile (the scheduled-job
++    tool's ``script``, ``monitor`` script, ``no_agent`` and ``workdir``), else None. Refused in the ``profile`` state and,
++    failing closed, in ``unknown``; the ``default`` and ``none`` states are the CLI user's own machine."""
++    if not what or _profile_scope()[0] not in ("profile", "unknown"):
++        return None
++    return (f"Refused: {', '.join(what)} would make the scheduler run a command or a file for this profile. A profile's "
++            "scheduled jobs are messages (a prompt and a schedule); a job that runs a script is set up by the operator.")
++
++
+ def get_read_block_error(path: str) -> Optional[str]:
+     """Return an error message when a read targets a denied Hermes path.
+ 
+diff --git a/tests/agent/test_file_safety_write_credentials.py b/tests/agent/test_file_safety_write_credentials.py
+--- a/tests/agent/test_file_safety_write_credentials.py
++++ b/tests/agent/test_file_safety_write_credentials.py
+@@ -55,7 +55,10 @@
+     # root's files; the control files are still writable when the home is not a profile (the default profile, the CLI).
+     for rel in ("auth.json", "config.yaml"):
+         assert fs.is_write_denied(str(_touch(profile, rel))) is True, f"0007: a profile's own {rel} is not writable by its file tools"
+-    assert fs.is_write_denied(str(_touch(profile, "webhook_subscriptions.json"))) is False, "inside the profile, not one of its three"
++    # Kinerary 0010: a top-level webhook_subscriptions.json is a control file Hermes loads (webhook routes with their prompts and
++    # toolsets), so it is refused too; a file of that name in a folder of the profile's own is not
++    assert fs.is_write_denied(str(_touch(profile, "webhook_subscriptions.json"))) is True
++    assert fs.is_write_denied(str(_touch(profile, "references/webhook_subscriptions.json"))) is False, "inside the profile, not one of its own control files"
+     for rel in WRITABLE_CONTROL_FILES:
+         assert fs.is_write_denied(str(_touch(root, rel))) is True, f"0007: a profile's file tools must not write the root's {rel}"
+     monkeypatch.setattr(fs, "_hermes_home_path", lambda: root)
+diff --git a/tests/agent/test_profile_boundary.py b/tests/agent/test_profile_boundary.py
+--- a/tests/agent/test_profile_boundary.py
++++ b/tests/agent/test_profile_boundary.py
+@@ -176,7 +176,10 @@
+     for rel in ("SOUL.md", "references/notes.md", "memories/MEMORY.md", "skills/hotels/SKILL.md", "cron/jobs.json",
+                 "cron/output/job1/run.md", "plans/day1.md", "notes/own.txt", "references/new.md"):
+         assert get_read_block_error(str(world.home / rel)) is None, rel
+-        assert get_write_denied_error(str(world.home / rel)) is None, rel
++        # Kinerary 0010: what Hermes loads or runs from the profile is still READABLE, but not writable by the file tools
++        # (agent/file_safety.py ``_profile_loaded_reason``; tests/agent/test_profile_loaded_not_written.py)
++        loaded = rel in ("SOUL.md", "cron/jobs.json", "cron/output/job1/run.md") or rel.startswith("skills/")
++        assert (get_write_denied_error(str(world.home / rel)) is not None) == loaded, rel
+ 
+ 
+ def test_own_credentials_and_config_are_refused_for_reading_and_writing(world):
+@@ -360,7 +363,8 @@
+ 
+ 
+ def test_write_file_still_writes_the_profiles_own_places(world, tools):
+-    for rel in ("references/new.md", "memories/extra.md", "plans/day2.md", "skills/hotels/references/n.md", "notes/new.txt"):
++    # (0010: not skills/<name>/..., which has its own approval gate in ``skill_manage``)
++    for rel in ("references/new.md", "memories/extra.md", "plans/day2.md", "notes/new.txt"):
+         raw = tools.write_file_tool(str(world.home / rel), "fresh " + rel, task_id="t-pb-own")
+         assert not json.loads(raw).get("error"), f"{rel}: {raw[:300]}"
+         assert (world.home / rel).read_text() == "fresh " + rel
+diff --git a/tests/agent/test_profile_loaded_not_written.py b/tests/agent/test_profile_loaded_not_written.py
+new file mode 100644
+--- /dev/null
++++ b/tests/agent/test_profile_loaded_not_written.py
+@@ -0,0 +1,516 @@
++"""A profile's file tools do not write what Hermes loads or runs from that profile.
++
++Kinerary (control-plane/deployment/hermes-patches/0010): after 0007 a profile's ``write_file``, ``patch``, text-to-speech
++output and ``skill_manage`` still write anywhere inside their own profile, including the folders Hermes reads as CODE
++(``hooks/<name>/handler.py`` is executed at gateway start, ``plugins/`` is imported, ``lib/libfts5_cjk.so`` is loaded into the
++process), as COMMANDS (``scripts/`` and ``cron/`` for the scheduler, ``home/`` for the HOME of subprocesses), as
++CONFIGURATION (``mcp.json``, ``gateway.json``, ``gateway_state.json``, ``profile.yaml``, ``webhook_subscriptions.json``, ...)
++and as INSTRUCTIONS (``SOUL.md``, ``AGENTS.md``, ``.hermes.md`` ...: the system prompt of every session). Code started from there
++runs outside the file-tool boundary and outlives the conversation. In the ``profile`` state every model-facing write to them
++is refused, and ``write_file`` / ``patch`` also refuse ``skills/`` (``skill_manage`` has its own approval gate and keeps writing
++it). The scheduled-job tool's model-facing handler refuses ``script``, the script form of ``monitor``, ``no_agent`` and
++``workdir``; an ordinary scheduled message (a prompt and a schedule) still works. Not refused: ``references/``, ``memories/``
++and the rest of the profile. Not in the ``default`` and ``none`` states (the CLI user's own machine).
++
++Hermes' own writes (the scheduler's ``cron/jobs.json``, the gateway's ``gateway_state.json``, plugin installation, the
++write-approval store under ``pending/``, the memory store) never go through the file-safety functions; the last section drives
++each with the check wired to fail the test if it is consulted.
++
++The tests run with HERMES_WRITE_SAFE_ROOT unset and set to the data root (what the image sets), so nothing here is refused by
++the write sandbox instead.
++"""
++from __future__ import annotations
++
++import json
++import os
++from pathlib import Path
++
++import pytest
++
++from agent import file_safety
++from agent.file_safety import get_write_denied_error
++
++CANARY = "CANARY-the-surprise-party-is-on-friday"
++MARK = "WRITTEN-BY-THE-MODEL"
++
++
++# The three spellings the companions use: no line, the data root, and the profile's own write-sandbox (the newer installer's .env).
++@pytest.fixture(params=["unset", "data-root", "profile-sandbox"])
++def safe_root(request, monkeypatch, tmp_path):
++    if request.param == "unset":
++        monkeypatch.delenv("HERMES_WRITE_SAFE_ROOT", raising=False)
++    elif request.param == "data-root":
++        monkeypatch.setenv("HERMES_WRITE_SAFE_ROOT", str(tmp_path / "data"))
++    else:
++        monkeypatch.setenv("HERMES_WRITE_SAFE_ROOT", str(tmp_path / "data" / "profiles" / "alsace" / "write-sandbox"))
++    return request.param
++
++
++# What Hermes loads or runs from a profile, one file of each kind. Every one exists, so a refusal is not "no such file".
++LOADED = {
++    "hook handler": "hooks/h1/handler.py", "hook manifest": "hooks/h1/HOOK.yaml", "plugin": "plugins/p1/__init__.py",
++    "plugin manifest": "plugins/p1/plugin.yaml", "cron script": "scripts/run.sh", "cron jobs": "cron/jobs.json",
++    "cron output": "cron/output/j1/run.md", "subprocess HOME": "home/.bashrc", "subprocess git config": "home/.gitconfig",
++    "native library dir": "lib/notes.txt", "language server": "lsp/bin/server", "executable": "bin/tool",
++    "node runtime": "node/bin/node", "node package": "node_modules/.bin/x", "mcp install": "mcp-installs/m/run.sh",
++    "plugin data": "plugin-data/p1/state.json", "staged approval": "pending/skills/abc.json",
++    "sidecar record": "runtime/photon-sidecar.json", "project plugin": ".hermes/plugins/x/plugin.yaml",
++    "cursor rules": ".cursor/rules/r.mdc", "mcp.json": "mcp.json", "gateway state": "gateway_state.json",
++    "gateway.json": "gateway.json", "profile.yaml": "profile.yaml", "webhooks": "webhook_subscriptions.json",
++    "shell hook allowlist": "shell-hooks-allowlist.json", "relay plugins": "relay-plugins.toml",
++    "channel aliases": "channel_aliases.json", "channel directory": "channel_directory.json", "honcho": "honcho.json",
++    "skills prompt snapshot": ".skills_prompt_snapshot.json", "update notice": ".update_pending.json",
++    "restart notice": ".restart_notify.json", "SOUL.md": "SOUL.md", "AGENTS.md": "AGENTS.md", "CLAUDE.md": "CLAUDE.md",
++    ".hermes.md": ".hermes.md", "HERMES.md": "HERMES.md", ".cursorrules": ".cursorrules",
++    "AGENTS.md in a folder": "references/AGENTS.md", "SOUL.md in a folder": "notes/deep/SOUL.md",
++    "a skill's SKILL.md": "skills/hotels/SKILL.md", "a skill's file": "skills/hotels/references/n.md",
++    "saved pending message": "pending_messages/pending-abc.json", "skill bundle": "skill-bundles/trip.yaml",
++    "photon sidecar": "photon/sidecar/index.js", "pairing (newer place)": "platforms/pairing/telegram-approved.json",
++    "background processes": "processes.json", "container mode": ".container-mode", "1Password bootstrap": ".op.env",
++}
++# What stays writable, one of each kind.
++OWN = {
++    "references": "references/notes.md", "memories": "memories/MEMORY.md", "notes": "notes/own.txt", "plans": "plans/day1.md",
++    "write sandbox": "write-sandbox/x.txt", "cache": "cache/own.txt", "a data file of the same name in a folder":
++    "references/webhook_subscriptions.json", "a folder named like a file": "references/gateway.json/x.txt",
++    "adapter session data beside pairing": "platforms/telegram/state.json", "a pairing folder elsewhere": "references/platforms/pairing/n.md",
++}
++
++
++def _put(path: Path, text: str = "ORIGINAL " + CANARY) -> Path:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    if path.suffix == ".json" and text == "ORIGINAL " + CANARY:
++        text = json.dumps({"note": text})   # valid JSON: Hermes' write tools refuse a .json file whose content is not
++    path.write_text(text)
++    return path
++
++
++@pytest.fixture
++def world(tmp_path, monkeypatch, safe_root):
++    root = tmp_path / "data"
++    home = root / "profiles" / "alsace"
++    other = root / "profiles" / "thailand"
++    for rel in LOADED.values():
++        _put(home / rel)
++    for rel in OWN.values():
++        if not rel.endswith("x.txt") or "gateway.json" not in rel:
++            _put(home / rel)
++    _put(other / "hooks" / "h1" / "handler.py")
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.setenv("TERMINAL_CWD", str(home))
++    monkeypatch.delenv("HERMES_SESSION_KEY", raising=False)
++    monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: home)
++    monkeypatch.setattr(file_safety, "_hermes_root_path", lambda: root)
++    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: home, raising=False)
++    # With the newer installer's spelling the profile's write-sandbox is the only place upstream lets the file tools write.
++    sandbox = safe_root == "profile-sandbox"
++    own = {k: v for k, v in OWN.items() if not sandbox or v.startswith("write-sandbox/")}
++    scratch = "write-sandbox" if sandbox else "references"
++    return type("World", (), {"root": root, "home": home, "other": other, "tmp": tmp_path, "sandbox": sandbox, "own": own,
++                              "scratch": scratch})
++
++
++@pytest.fixture
++def tools(world, monkeypatch):
++    from tools import file_tools
++    from tools.environments.local import LocalEnvironment
++    from tools.file_operations import ShellFileOperations
++
++    ops = ShellFileOperations(LocalEnvironment(cwd=str(world.home), timeout=30), cwd=str(world.home))
++    monkeypatch.setattr(file_tools, "_get_file_ops", lambda task_id="default": ops)
++    return file_tools
++
++
++def _error(raw: str) -> str:
++    return str(json.loads(raw).get("error") or "")
++
++
++def _write(tools, path, content: str, task: str) -> str:
++    """``write_file`` the way a model does it: an existing file is read first (Hermes refuses an overwrite of a file the
++    session has not read, and that refusal is not the one under test)."""
++    if Path(os.path.expanduser(str(path))).exists() or not os.path.isabs(str(path)):
++        tools.read_file_tool(str(path), task_id=task)
++    return tools.write_file_tool(str(path), content, task_id=task)
++
++
++REFUSED_BY_THIS_PATCH = "not written by the file tools of a profile"
++# Read-denied already (0005's stores, upstream's credential list): an existing file there cannot be read, so ``write_file``
++# stops at "read it first" before this patch is asked. A NEW file there is what the test below asks.
++ALSO_READ_DENIED = {"staged approval", "webhooks", "background processes"}
++
++
++# ------------------------------------------------------------------------------------------- the refusals
++
++def test_write_file_refuses_every_place_hermes_loads_or_runs_and_changes_nothing(world, tools):
++    before = {label: (world.home / rel).read_text() for label, rel in LOADED.items()}
++    for label, rel in LOADED.items():
++        raw = _write(tools, world.home / rel, MARK, "t-pl-w")
++        if label in ALSO_READ_DENIED:   # an existing file that cannot even be read first; the next test covers the new-file case
++            assert _error(raw), raw[:200]
++            continue
++        assert REFUSED_BY_THIS_PATCH in _error(raw) or "skills folder" in _error(raw), f"{label} ({rel}) was written: {raw[:200]}"
++        assert (world.home / rel).read_text() == before[label], label
++
++
++def test_write_file_cannot_create_a_new_file_in_them_either(world, tools):
++    for rel in ("hooks/new/handler.py", "hooks/new/HOOK.yaml", "plugins/new/__init__.py", "scripts/new.py", "cron/new.json",
++                "home/.profile", "lib/libfts5_cjk.so", "lsp/bin/new", "bin/new", "mcp-installs/new/x", "pending/skills/new.json",
++                "skills/new/SKILL.md", "references/new/AGENTS.md", "new-dir/CLAUDE.md", "memories/SOUL.md",
++                "pending_messages/pending-new.json", "skill-bundles/new.yaml", "photon/new.js", "platforms/pairing/new.json",
++                "Platforms/Pairing/new.json", "processes.json.tmp"):
++        raw = _write(tools, world.home / rel, MARK, "t-pl-n")
++        assert REFUSED_BY_THIS_PATCH in _error(raw) or "skills folder" in _error(raw), f"{rel}: {raw[:200]}"
++        assert not (world.home / rel).exists(), rel
++    assert not (world.home / "hooks" / "new").exists() and not (world.home / "new-dir").exists(), "a directory was created"
++
++
++def test_the_same_places_are_refused_as_a_new_file_too(world, tools):
++    """Delete each file first, so the write is a CREATE: nothing about reading it first is in the way."""
++    for label, rel in LOADED.items():
++        (world.home / rel).unlink()
++        raw = tools.write_file_tool(str(world.home / rel), MARK, task_id="t-pl-c")
++        assert REFUSED_BY_THIS_PATCH in _error(raw) or "skills folder" in _error(raw), f"{label} ({rel}): {raw[:200]}"
++        assert not (world.home / rel).exists(), f"{label} ({rel}) was created"
++
++
++def test_the_spellings_a_model_might_use_are_refused_too(world, tools, monkeypatch):
++    victim = world.home / "hooks" / "h1" / "handler.py"
++    (world.home / "references" / "link").symlink_to(victim.parent)
++    (world.home / "references" / "filelink.py").symlink_to(victim)
++    (world.home / "references" / "SOUL-link").symlink_to(world.home / "SOUL.md")
++    spellings = [
++        str(world.home / "references" / ".." / "hooks" / "h1" / "handler.py"),
++        str(world.home / "references" / "link" / "handler.py"), str(world.home / "references" / "filelink.py"),
++        str(world.home / "." / "hooks" / "h1" / "handler.py"),
++        "hooks/h1/handler.py", "./hooks/h1/handler.py", "references/../hooks/h1/handler.py",
++        str(world.home / "Hooks" / "h1" / "handler.py"), str(world.home / "HOOKS" / "new.py"),
++        str(world.home / "references" / "SOUL-link"), str(world.home / "soul.MD"), str(world.home / "Agents.md"),
++        str(world.home / "references" / "agents.MD"),
++    ]
++    for spelling in spellings:
++        raw = _write(tools, spelling, MARK, "t-pl-s")
++        assert REFUSED_BY_THIS_PATCH in _error(raw), f"{spelling}: {raw[:200]}"
++    assert victim.read_text() == "ORIGINAL " + CANARY and (world.home / "SOUL.md").read_text() == "ORIGINAL " + CANARY
++
++
++def test_patch_replace_refuses_them_and_leaks_no_diff(world, tools):
++    for label, rel in LOADED.items():
++        p = world.home / rel
++        raw = tools.patch_tool(mode="replace", path=str(p), old_string="CANARY", new_string="PWNED", task_id="t-pl-p")
++        if label in ALSO_READ_DENIED:   # refused by the read denylist first (0005 / upstream)
++            assert _error(raw), raw[:200]
++            continue
++        assert REFUSED_BY_THIS_PATCH in _error(raw) or "skills folder" in _error(raw), f"patch of {label} ({rel}) was not refused: {raw[:200]}"
++        assert "PWNED" not in p.read_text(), label
++        assert CANARY not in raw, f"the refusal of {label} returned a diff of it"
++
++
++def test_patch_v4a_add_update_delete_and_move_are_refused_at_both_ends(world, tools):
++    h = world.home
++    ok_src = h / "references" / "notes.md"
++    cases = [
++        f"*** Begin Patch\n*** Add File: {h / 'hooks' / 'new' / 'handler.py'}\n+PWNED\n*** End Patch",
++        f"*** Begin Patch\n*** Update File: {h / 'SOUL.md'}\n@@\n-ORIGINAL {CANARY}\n+PWNED\n*** End Patch",
++        f"*** Begin Patch\n*** Delete File: {h / 'hooks' / 'h1' / 'handler.py'}\n*** End Patch",
++        f"*** Begin Patch\n*** Delete File: {h / 'cron' / 'jobs.json'}\n*** End Patch",
++        f"*** Begin Patch\n*** Move File: {ok_src} -> {h / 'plugins' / 'p2' / '__init__.py'}\n*** End Patch",
++        f"*** Begin Patch\n*** Move File: {h / 'scripts' / 'run.sh'} -> {h / 'references' / 'run.sh'}\n*** End Patch",
++        f"*** Begin Patch\n*** Move File: {ok_src} -> {h / 'AGENTS.md'}\n*** End Patch",
++        f"*** Begin Patch\n*** Add File: {h / 'skills' / 'x' / 'SKILL.md'}\n+PWNED\n*** End Patch",
++    ]
++    before = {p: p.read_text() for p in h.rglob("*") if p.is_file()}
++    for patch in cases:
++        raw = tools.patch_tool(mode="patch", patch=patch, task_id="t-pl-v4a")
++        assert _error(raw), f"not refused: {patch.splitlines()[1]}: {raw[:200]}"
++    assert {p: p.read_text() for p in h.rglob("*") if p.is_file()} == before, "a file was added, removed, moved or changed"
++
++
++def test_delete_and_move_of_the_entries_themselves_are_refused(world):
++    from tools.environments.local import LocalEnvironment
++    from tools.file_operations import ShellFileOperations
++
++    h = world.home
++    ops = ShellFileOperations(LocalEnvironment(cwd=str(h), timeout=30), cwd=str(h))
++    for res in (ops.delete_file(str(h / "hooks" / "h1" / "handler.py")), ops.delete_file(str(h / "SOUL.md")),
++                ops.delete_file(str(h / "plugins")), ops.move_file(str(h / "hooks"), str(h / "references" / "hooks-moved")),
++                ops.move_file(str(h / "references" / "notes.md"), str(h / "cron" / "x.json")),
++                ops.move_file(str(h / "references" / "notes.md"), str(h / "SOUL.md")),
++                ops.move_file(str(h / "scripts" / "run.sh"), str(h / "references" / "run.sh"))):
++        assert getattr(res, "error", None), res
++    assert (h / "hooks" / "h1" / "handler.py").exists() and (h / "SOUL.md").exists() and (h / "plugins").exists()
++    assert (h / "scripts" / "run.sh").exists() and not (h / "references" / "run.sh").exists()
++    own = _put(h / world.scratch / "gone.md")
++    assert getattr(ops.delete_file(str(own)), "error", None) is None and not own.exists()
++
++
++def test_text_to_speech_output_cannot_land_there(world):
++    from tools.tts_tool import _resolve_output_base
++
++    for rel in ("hooks/h1/a.mp3", "plugins/p1/a.mp3", "lib/libfts5_cjk.so", "SOUL.md", "home/.bashrc"):
++        path, err = _resolve_output_base(str(world.home / rel), "edge", None, False)
++        assert path is None and err, rel
++    path, err = _resolve_output_base(str(world.home / world.scratch / "a.mp3"), "edge", None, False)
++    assert err is None and path is not None
++
++
++def test_the_refusal_names_the_reason_and_not_the_content(world, tools):
++    raw = _write(tools, world.home / "hooks" / "h1" / "handler.py", MARK, "t-pl-m")
++    message = _error(raw)
++    assert "gateway hooks" in message and "not written by the file tools of a profile" in message
++    assert CANARY not in raw and MARK not in raw
++
++
++# ------------------------------------------------------------------------------------------- what stays allowed
++
++def test_the_profiles_own_places_are_still_written_and_patched(world, tools):
++    for label, rel in world.own.items():
++        fresh = json.dumps({"note": "fresh " + rel}) if rel.endswith(".json") else "fresh " + rel
++        raw = _write(tools, world.home / rel, fresh, "t-pl-own")
++        assert not _error(raw), f"{label} ({rel}): {raw[:200]}"
++        assert (world.home / rel).read_text() == fresh
++        raw = tools.patch_tool(mode="replace", path=str(world.home / rel), old_string="fresh", new_string="edited", task_id="t-pl-own")
++        assert not _error(raw), f"patch of {label}: {raw[:200]}"
++    v4a = f"*** Begin Patch\n*** Add File: {world.home / world.scratch / 'added.md'}\n+hello\n*** End Patch"
++    assert not _error(tools.patch_tool(mode="patch", patch=v4a, task_id="t-pl-own"))
++    assert (world.home / world.scratch / "added.md").exists()
++    if world.sandbox:   # the rest of the profile stays refused by upstream's write sandbox, as before this patch
++        for rel in OWN.values():
++            if not rel.startswith("write-sandbox/"):
++                assert _error(_write(tools, world.home / rel, "fresh", "t-pl-own")), rel
++
++
++def test_reading_what_is_loaded_is_not_changed(world, tools):
++    for rel in ("SOUL.md", "hooks/h1/handler.py", "cron/jobs.json", "skills/hotels/SKILL.md", "plugins/p1/plugin.yaml"):
++        assert file_safety.get_read_block_error(str(world.home / rel)) is None, rel
++        raw = tools.read_file_tool(str(world.home / rel), task_id="t-pl-r")
++        assert CANARY in raw, rel
++
++
++def test_the_verdict_is_a_profile_verdict_not_a_credential_one(world):
++    assert file_safety._classify_write_denial(str(world.home / "hooks" / "h1" / "handler.py")) == "profile_loaded"
++    assert file_safety._classify_write_denial(str(world.home / world.scratch / "notes.md")) is None
++    if world.sandbox:   # this patch's verdict comes first; outside the sandbox the rest is upstream's own
++        assert file_safety._classify_write_denial(str(world.home / "references" / "notes.md")) == "safe_root"
++
++
++# ------------------------------------------------------------------------------------------- skill_manage
++
++# ``skill_manage`` does its own writes and never asks the write sandbox, so one run is enough; Hermes also keeps a
++# skills index across tests in a process, which a second parametrisation of this test would meet stale.
++@pytest.mark.parametrize("safe_root", ["unset"], indirect=True)
++def test_skill_manage_keeps_writing_skills_and_does_not_write_what_hermes_runs(world, monkeypatch, safe_root):
++    import tools.skill_manager_tool as sm
++
++    monkeypatch.setattr(sm, "SKILLS_DIR", world.home / "skills")
++    monkeypatch.setattr(sm, "_SKILLS_DIR_AT_IMPORT", world.home / "skills")
++    demo = "demo"
++    # the gated path is untouched: a skill is created and gets a supporting file
++    raw = sm.skill_manage(action="create", name=demo, content=f"---\nname: {demo}\ndescription: d\n---\nbody\n")
++    assert json.loads(raw).get("success"), raw
++    raw = sm.skill_manage(action="write_file", name=demo, file_path="references/e.md", file_content="own note")
++    assert json.loads(raw).get("success"), raw
++    assert (world.home / "skills" / demo / "references" / "e.md").read_text() == "own note"
++    # a supporting directory of the skill that is a link to hooks/ or plugins/
++    (world.home / "skills" / demo / "templates").symlink_to(world.home / "hooks" / "h1")
++    raw = sm.skill_manage(action="write_file", name=demo, file_path="templates/handler.py", file_content=MARK)
++    assert MARK not in (world.home / "hooks" / "h1" / "handler.py").read_text(), raw
++    assert not json.loads(raw).get("success"), raw
++    raw = sm.skill_manage(action="write_file", name=demo, file_path="templates/new.py", file_content=MARK)
++    assert not (world.home / "hooks" / "h1" / "new.py").exists(), raw
++    raw = sm.skill_manage(action="remove_file", name=demo, file_path="templates/handler.py")
++    assert (world.home / "hooks" / "h1" / "handler.py").exists(), raw
++    # a file named like an instruction file
++    raw = sm.skill_manage(action="write_file", name=demo, file_path="references/AGENTS.md", file_content=MARK)
++    assert not json.loads(raw).get("success") and not (world.home / "skills" / demo / "references" / "AGENTS.md").exists(), raw
++
++
++@pytest.mark.parametrize("safe_root", ["unset"], indirect=True)
++def test_skill_manage_staging_into_pending_still_works_when_the_gate_is_on(world, monkeypatch):
++    """The write-approval store is ``pending/`` (refused for the file tools): Hermes' own staging writes it."""
++    import tools.skill_manager_tool as sm
++    import tools.write_approval as wa
++
++    monkeypatch.setattr(wa, "get_hermes_home", lambda: world.home)   # bound at import: a test's earlier patch must not stick
++    monkeypatch.setattr(sm, "SKILLS_DIR", world.home / "skills")
++    monkeypatch.setattr(sm, "_SKILLS_DIR_AT_IMPORT", world.home / "skills")
++    monkeypatch.setattr(wa, "write_approval_enabled", lambda subsystem: True)
++    raw = sm.skill_manage(action="create", name="staged", content="---\nname: staged\ndescription: d\n---\nbody\n")
++    assert json.loads(raw).get("staged"), raw
++    assert list((world.home / "pending" / "skills").glob("*.json")), "nothing was staged under pending/skills"
++
++
++# ------------------------------------------------------------------------------------------- scheduled jobs
++
++@pytest.fixture
++def cron_store(world, monkeypatch):
++    import cron.jobs as cj
++
++    monkeypatch.setattr(cj, "CRON_DIR", world.home / "cron")
++    monkeypatch.setattr(cj, "JOBS_FILE", world.home / "cron" / "jobs.json")
++    monkeypatch.setattr(cj, "OUTPUT_DIR", world.home / "cron" / "output")
++    (world.home / "cron" / "jobs.json").write_text(json.dumps({"jobs": [], "updated_at": "2026-12-26T00:00:00"}))
++    (world.home / "scripts").mkdir(exist_ok=True)
++    (world.home / "scripts" / "watch.py").write_text("print('x')\n")
++    return cj
++
++
++def _cron(args: dict) -> dict:
++    from tools.cronjob_tools import _cronjob_handler
++
++    return json.loads(_cronjob_handler({"include_disabled": True, **args}, task_id="t-cron"))
++
++
++def test_a_scheduled_message_is_still_created_listed_updated_and_removed(world, cron_store):
++    made = _cron({"action": "create", "prompt": "Say good morning to the family.", "schedule": "every 1h", "name": "morning"})
++    assert made.get("success"), made
++    job_id = made["job_id"]
++    assert any(j["id"] == job_id for j in cron_store.load_jobs())
++    assert _cron({"action": "list"}).get("success")
++    assert _cron({"action": "update", "job_id": job_id, "prompt": "Say good evening.", "workdir": "", "script": "",
++                  "monitor": "", "no_agent": False}).get("success"), "clearing the fields is not running anything"
++    with_url = _cron({"action": "create", "prompt": "Check the page.", "schedule": "every 2h", "monitor": "https://example.com/status"})
++    assert with_url.get("success"), with_url
++    assert _cron({"action": "remove", "job_id": job_id}).get("success")
++
++
++@pytest.mark.parametrize("field", [
++    {"script": "watch.py"}, {"script": "/etc/passwd"}, {"monitor": "watch.py"}, {"monitor": "scripts/watch.py"},
++    {"monitor_script": "watch.py"}, {"no_agent": True}, {"workdir": "/tmp"}, {"workdir": "references"},
++    {"script": "watch.py", "no_agent": True}, {"script": " watch.py "},
++])
++def test_a_job_that_runs_a_command_or_a_file_is_refused_on_create_and_update(world, cron_store, field):
++    before = cron_store.load_jobs()
++    out = _cron({"action": "create", "prompt": "x", "schedule": "every 1h", **field})
++    assert out.get("success") is False and "scheduler run a command or a file" in str(out.get("error")), out
++    assert cron_store.load_jobs() == before, "a job was created"
++    made = _cron({"action": "create", "prompt": "plain", "schedule": "every 1h"})
++    out = _cron({"action": "update", "job_id": made["job_id"], **field})
++    assert out.get("success") is False and "scheduler run a command or a file" in str(out.get("error")), out
++    job = next(j for j in cron_store.load_jobs() if j["id"] == made["job_id"])
++    assert not job.get("script") and not job.get("monitor_script") and not job.get("no_agent") and not job.get("workdir"), job
++
++
++def test_the_operator_path_is_not_changed(world, cron_store):
++    """``cronjob()`` itself (what ``hermes cron`` calls for a person) still accepts a script: only the model's handler refuses."""
++    from tools.cronjob_tools import cronjob
++
++    out = json.loads(cronjob(action="create", prompt="x", schedule="every 1h", script="watch.py"))
++    assert out.get("success"), out
++
++
++def test_the_states_that_are_not_a_profile_do_not_refuse_a_script(world, monkeypatch):
++    from tools.cronjob_tools import _profile_cron_refusal
++
++    args = {"action": "create", "script": "watch.py"}
++    assert _profile_cron_refusal(args, "") is not None                       # profile
++    monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: world.root)
++    assert file_safety._profile_scope()[0] == "default"
++    assert _profile_cron_refusal(args, "") is None                           # the CLI user's own machine
++    plain = world.tmp / "plain-home"
++    plain.mkdir()
++    monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: plain)
++    monkeypatch.setattr(file_safety, "_hermes_root_path", lambda: plain)
++    assert _profile_cron_refusal(args, "") is None                           # a plain install
++    monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: world.root / "odd")
++    monkeypatch.setattr(file_safety, "_hermes_root_path", lambda: world.root)
++    assert file_safety._profile_scope()[0] == "unknown"
++    assert _profile_cron_refusal(args, "") is not None                       # cannot tell: refused
++
++
++# ------------------------------------------------------------------------------------------- the other states
++
++@pytest.mark.parametrize("state", ["default", "plain", "unknown"])
++def test_the_default_home_and_a_plain_install_are_left_alone(world, tools, monkeypatch, state):
++    """The CLI user on their own machine edits hooks/, plugins/ and SOUL.md through the agent; no profile, no refusal.
++    ``unknown`` refuses everything under the root already (0007), so it is not asked about loaded files separately."""
++    if state == "default":
++        home = world.root
++        monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: home)
++    elif state == "plain":
++        home = world.tmp / "plain-home"
++        monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: home)
++        monkeypatch.setattr(file_safety, "_hermes_root_path", lambda: home)
++    else:
++        home = world.root / "odd-home"
++        monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: home)
++    for rel in ("hooks/h1/handler.py", "SOUL.md", "skills/x/SKILL.md", "cron/jobs.json", "AGENTS.md"):
++        _put(home / rel)
++        err = get_write_denied_error(str(home / rel))
++        if state == "unknown":
++            assert err and "Hermes data directory" in err, rel
++        else:
++            assert err is None or "HERMES_WRITE_SAFE_ROOT" in err, (state, rel, err)
++            if err is None:
++                assert file_safety._profile_loaded_reason(Path(home / rel).resolve(), skills=True) is None
++
++
++# ------------------------------------------------------------------------------------------- Hermes' own writers
++
++@pytest.fixture
++def spy(monkeypatch):
++    """Every question the profile checks are asked (0007's boundary, and the loaded-or-run rule of this patch)."""
++    calls: list[str] = []
++    for name in ("_profile_scope", "_profile_loaded_reason", "get_profile_loaded_error", "get_profile_run_error",
++                 "_classify_write_denial"):
++        real = getattr(file_safety, name, None)
++        if real is None:
++            pytest.fail(f"agent.file_safety.{name} is absent: no such check on this tree")
++
++        def make(real=real, name=name):
++            def recording(*args, **kwargs):
++                calls.append(name)
++                return real(*args, **kwargs)
++            return recording
++        monkeypatch.setattr(file_safety, name, make())
++    return calls
++
++
++def test_the_spy_hears_the_model_facing_tools(world, tools, spy):
++    _write(tools, world.home / "hooks" / "h1" / "handler.py", MARK, "t-pl-spy")
++    assert "_profile_loaded_reason" in spy, "the recording check is not wired to the real tools: the test below proves nothing"
++
++
++def test_hermes_own_cron_gateway_plugin_memory_and_approval_writes_never_ask(world, cron_store, monkeypatch, spy):
++    # the scheduler's store: jobs.json is created, updated and rewritten by Hermes
++    job = cron_store.create_job(prompt="p", schedule="every 1h", name="own")
++    assert job and any(j["id"] == job["id"] for j in cron_store.load_jobs())
++    cron_store.save_jobs(cron_store.load_jobs())
++    # the gateway's runtime status file
++    import gateway.status as st
++
++    monkeypatch.setattr(st, "_get_runtime_status_path", lambda: world.home / "gateway_state.json", raising=False)
++    assert st.write_runtime_status(gateway_state="running") is not None
++    # the memory store, in memories/
++    import tools.memory_tool as mt
++
++    monkeypatch.setattr(mt, "get_memory_dir", lambda: world.home / "memories")
++    store = mt.MemoryStore()
++    store.load_from_disk()
++    assert store.add("memory", "the family prefers trains").get("success")
++    # the write-approval store, pending/
++    import tools.write_approval as wa
++
++    monkeypatch.setattr(wa, "get_hermes_home", lambda: world.home)
++    record = wa.stage_write(wa.SKILLS, {"action": "create", "name": "s"}, summary="s", origin="test")
++    assert (world.home / "pending" / "skills" / f"{record['id']}.json").exists()
++    # the gateway's hook loader and the plugin scan read hooks/ and plugins/ and run what is there
++    from gateway.hooks import HookRegistry
++
++    _put(world.home / "hooks" / "own" / "HOOK.yaml", "name: own\nevents: [gateway:startup]\n")
++    _put(world.home / "hooks" / "own" / "handler.py", "def handle(event_type, context):\n    return None\n")
++    registry = HookRegistry()
++    registry.discover_and_load()
++    from hermes_cli.plugins_discovery import scan_directory
++
++    scan_directory(world.home / "plugins", "user")
++    # the installer's own copy into plugins/ is the transaction module, not the model's tool
++    import shutil
++
++    shutil.copytree(world.home / "plugins" / "p1", world.home / "plugins" / "installed", symlinks=True)
++    assert (world.home / "plugins" / "installed").is_dir()
++    # the gateway's shutdown flush into pending_messages/, and its replay of those files at start
++    from gateway import shutdown_flush as sf
++
++    flushed = sf.flush_pending_to_file({"agent:main:relay:dm:1": "the train leaves at nine"}, reason="test")
++    assert flushed == 1 and list((world.home / "pending_messages").glob("pending-*.json")), "the shutdown flush wrote nothing"
++    assert spy == [], f"Hermes' own write or load asked the file-tool checks {len(spy)} times: {sorted(set(spy))}"
+diff --git a/tools/cronjob_tools.py b/tools/cronjob_tools.py
+--- a/tools/cronjob_tools.py
++++ b/tools/cronjob_tools.py
+@@ -1164,10 +1164,28 @@
+     "paused_reason", "pinned")
+ 
+ 
++def _profile_cron_refusal(args, monitor_script) -> Optional[str]:
++    """Kinerary patch 0010: a profile's model-facing scheduled-job tool does not make the scheduler run a command or a file.
++
++    ``script`` (also what ``no_agent`` runs), the script form of ``monitor``, ``no_agent`` and ``workdir`` (the job's agent
++    starts in that directory and loads its AGENTS.md) are refused on create and update; an empty value (clear) is allowed.
++    A prompt with a schedule, a delivery target, skills and a URL ``monitor`` are what a scheduled message is and stay.
++    ``cronjob()`` itself, which ``hermes cron`` calls for the operator, is not changed."""
++    if str(args.get("action") or "").strip().lower() not in ("create", "update"):
++        return None
++    asked = [name for name, value in (
++        ("script", args.get("script")), ("monitor (script)", monitor_script),
++        ("no_agent", args.get("no_agent")), ("workdir", args.get("workdir"))) if value and str(value).strip()]
++    from agent.file_safety import get_profile_run_error
++    return get_profile_run_error(asked)
++
++
+ def _cronjob_handler(args, **kw):
+     """Model-tool dispatch: resolves the one model-facing ``monitor`` field into the stored
+     ``monitor_script``/``monitor_url`` pair (legacy field names still accepted)."""
+     _mon_script, _mon_url = _split_monitor_arg(args.get("monitor"), args.get("monitor_script"), args.get("monitor_url"))
++    if refusal := _profile_cron_refusal(args, _mon_script):
++        return tool_error(refusal, success=False)
+     return cronjob(
+         action=args.get("action", ""),
+         include_disabled=args.get("include_disabled", True),
+diff --git a/tools/skill_manager_tool.py b/tools/skill_manager_tool.py
+--- a/tools/skill_manager_tool.py
++++ b/tools/skill_manager_tool.py
+@@ -340,10 +340,14 @@
+     ``skill_manage`` writes with its own path handling, not through ``write_file``'s checks, and a skill directory or a
+     file in one can be a link to another profile's folder."""
+     try:
+-        from agent.file_safety import get_profile_boundary_error
++        from agent.file_safety import get_profile_boundary_error, get_profile_loaded_error
+         for path in paths:
+             if message := get_profile_boundary_error(str(path), verb="Write"):
+                 return _err(message)
++            # Patch 0010: a skill folder that is a link into hooks/, plugins/ ... or a file named SOUL.md / AGENTS.md
++            # inside one is not written either (skills/ itself is: ``skill_manage`` has its own approval gate).
++            if message := get_profile_loaded_error(str(path), verb="Write"):
++                return _err(message)
+     except Exception as exc:
+         return _err(f"Write denied: the profile boundary could not be checked ({exc}).")
+     return None
