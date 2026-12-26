@@ -30,7 +30,7 @@ import {
   type DecidedBy, type IdentityChannel, type OldResolverPerson,
 } from "./resolve.js";
 import {
-  followSiteDecision, ignoreSender, markLeft, reconcileRoster, recordSighting, setIdentity,
+  clearLink, followSiteDecision, ignoreSender, markLeft, reconcileRoster, recordSighting, setAccountLink, setIdentity,
   type SetInput, type WriteOptions, type WriteOutcome,
 } from "./write.js";
 
@@ -46,8 +46,10 @@ export interface ShadowContext {
 
 /** At most this many shadow tasks run at once per pool; the rest wait (a pool has 10 connections by default, and the old path needs its own). */
 export const SHADOW_MAX_ACTIVE = 2;
-/** A queue longer than this drops the newest task (one fixed log line). */
+/** One TRIP's waiting tasks beyond this are dropped (the newest first; one fixed log line): a chatty trip cannot fill the queue for the others. */
 export const SHADOW_MAX_QUEUED = 2000;
+/** The whole queue of a pool beyond this drops the newest task too: twice one trip's limit, so a second trip still has room when one is full. */
+export const SHADOW_MAX_QUEUED_TOTAL = 2 * SHADOW_MAX_QUEUED;
 
 interface SwitchCache { values: Map<string, { on: boolean; until: number }>; pending: Map<string, Promise<boolean>> }
 interface Work { trip: string; run: () => Promise<void>; done: () => void }
@@ -127,9 +129,14 @@ export class IdentityShadow {
 
   /** Queues one background task for a trip; its outcome and any failure become one fixed line. Returns at once (the old path never waits for it). */
   private background(op: string, tripId: string, task: () => Promise<WriteOutcome | number | void>): void {
+    // The switch AS IT IS WHEN THE OLD PATH HANDS THE FACT OVER, resolved now (a cache hit, or one read started now) and not when the task
+    // finally runs: a task queued while the switch was off describes a moment the switch did not cover, and running it after the switch is on
+    // (behind a slow task, after a backfill) would apply a stale fact over what the backfill and the live writers have decided since.
+    const onWhenQueued = this.switchOn(tripId, SINGLE_IDENTITY_SWITCH);
+    void onWhenQueued.catch(() => undefined);
     let queue = queues.get(this.db);
     if (!queue) { queue = { active: 0, busy: new Set(), waiting: [] }; queues.set(this.db, queue); }
-    if (queue.waiting.length >= SHADOW_MAX_QUEUED) { this.say(structuredLog("warn", "identity.shadow_dropped", { op })); return; }
+    if (queue.waiting.length >= SHADOW_MAX_QUEUED_TOTAL || queue.waiting.filter((work) => work.trip === tripId).length >= SHADOW_MAX_QUEUED) { this.say(structuredLog("warn", "identity.shadow_dropped", { op })); return; }
     let done!: () => void;
     const finished = new Promise<void>((resolve) => { done = resolve; });
     inFlight.add(finished);
@@ -141,6 +148,7 @@ export class IdentityShadow {
         try {
           // Not in the caller's own tick: the old path returns its answer first, and ours never starts inside its synchronous run.
           await new Promise<void>((resolve) => setImmediate(resolve));
+          if (!(await onWhenQueued.catch(() => false))) { this.say(structuredLog("info", "identity.shadow_skipped", { op, reason: "switch_off_when_queued" })); return; }
           const out = await task();
           if (out && typeof out === "object") {
             // Fixed words only: the kind, and the reason where there is one. A diverged legitimate claim leaves a trace without a key or a name.
@@ -171,6 +179,18 @@ export class IdentityShadow {
   /** A claim, an assign or (`username: null`) a Release / an unblock. */
   set(tripId: string, channel: IdentityChannel, senderKey: string, input: SetInput): void {
     this.background("set", tripId, () => setIdentity(this.db, tripId, channel, senderKey, input, this.options()));
+  }
+
+  /** The old path deleted this sender's person link (a rebind by code, a dashboard Remove, an ended membership): the sender is undecided again. */
+  clear(tripId: string, channel: IdentityChannel, senderKey: string): void {
+    const queuedAt = new Date(this.now());
+    this.background("clear", tripId, () => clearLink(this.db, tripId, channel, senderKey, { ...this.options(), notDecidedAfter: queuedAt }));
+  }
+
+  /** A dashboard code redeemed in a private chat by an ACCOUNT with no roster traveller to name (the owner's own "me" link). */
+  accountLink(tripId: string, senderKey: string, input: { accountUserId: string; at: Date; displayName?: string | null }): void {
+    const queuedAt = new Date(this.now());
+    this.background("account_link", tripId, () => setAccountLink(this.db, tripId, senderKey, input, { ...this.options(), notDecidedAfter: queuedAt }));
   }
 
   ignore(tripId: string, channel: IdentityChannel, senderKey: string, decidedBy: DecidedBy, at: Date = new Date(this.now())): void {

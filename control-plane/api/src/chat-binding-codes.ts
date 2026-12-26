@@ -42,6 +42,7 @@ import { groupIntroText, type CompanionIntroFacts } from "./companion-intro.js";
 import { featureEnabled } from "./feature-switches.js";
 import { TOKEN_ALPHABET, openBinding } from "./group-binding.js";
 import { WHATSAPP_GROUP_CHAT_ID, WHATSAPP_PRIVATE_CHAT_ID, WHATSAPP_SENDER_ID, chatKind, isAcceptedWhatsAppGroupId } from "./identity.js";
+import { identityShadow } from "./identity/shadow.js";
 import { structuredLog } from "./redaction.js";
 import { SECONDARY_ORGANIZER_ROLE } from "./organizer-trips.js";
 import { NOT_RETIRED_SQL } from "./trip-retirement.js";
@@ -498,6 +499,15 @@ export async function redeemChatBindingCode(db: pg.Pool, input: RedeemInput): Pr
     );
     await spend(bindingId);
     await client.query("COMMIT");
+    // The same facts for the new identity record (single_identity; background, best effort, the old answer is unchanged): every link this redemption
+    // ended (each in ITS trip), then the one it made. Queued in this order and run in it, one trip at a time. With the switch off: one cached read.
+    const shadow = identityShadow(db);
+    for (const { tripId, sender } of linkKeys.values()) shadow.clear(tripId, "whatsapp", sender);
+    if (keptUsername) {
+      shadow.set(row.trip_id, "whatsapp", input.senderId, {
+        username: keptUsername, decidedBy: "self", verifiedVia: "dashboard_code", at: new Date(), displayName: keptName, accountUserId: row.issued_by_user_id,
+      });
+    } else shadow.accountLink(row.trip_id, input.senderId, { accountUserId: row.issued_by_user_id, at: new Date() });
     return {
       ok: true, kind: "me", tripId: row.trip_id, tripTitle: row.trip_title, bindingId, accountUserId: row.issued_by_user_id,
       traveller, closedBindingIds: open.rows.map((r) => r.id), replacedOwnerChat,
@@ -674,6 +684,8 @@ export async function closeIfMembershipEnded(db: pg.Pool, chatId: string): Promi
       [b.trip_id, senderId],
     );
     await client.query("COMMIT");
+    // The link is gone from the old table: the sender is undecided in the new record too (background; the answer above is unchanged).
+    identityShadow(db).clear(b.trip_id, "whatsapp", senderId);
     return { closed: true };
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);
@@ -765,6 +777,8 @@ export async function removeWhatsAppConnection(
       );
     }
     await client.query("COMMIT");
+    // The dashboard's Remove ended the person link: the sender is undecided in the new identity record too (background; single_identity).
+    if (WHATSAPP_PRIVATE_CHAT_ID.test(b.chat_id)) identityShadow(db).clear(input.tripId, "whatsapp", b.chat_id.slice(0, -2));
     return { ok: true };
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);
