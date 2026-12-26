@@ -283,7 +283,13 @@ last line that has no line ending) for the same whole line, with the version thi
 for the tools (`--registration-wait`). A line that does not come **fails** the refresh (exit 7, `PRIVATE_GUARD_INACTIVE <profile>
 not_armed` on stderr), where the installer warns: a rollout shows its caller only the last stdout line of a run that succeeded,
 so a warning would end green with no guard running. By then the gateway has been restarted and the prompts cleared, and the
-message says so. It is not asked for when the template's plugin list does not name the plugin.
+message says so. It is not asked for when the template's plugin list does not name the plugin, and the verdict then says
+`guard=not-checked` (it says `guard=<version>` when the line was read): a rollout (`scripts/trip-rollout.py`) fails the step
+unless the verdict names a version, so a missing or damaged list, or an older refresh script that prints no `guard=`, cannot end
+a rollout as done. A log whose size cannot be read stops the refresh before the restart (exit 9), and an unreadable vendored
+version stops it before anything is touched (exit 8). The installer says `PRIVATE_GUARD_INACTIVE <profile> not_listed` for a
+list that is empty or does not name the guard, `plugin_name_invalid` for a damaged line that carries its name, and `pin_missing`
+for a vendored copy without a `PIN`.
 
 ## Limits, said plainly
 

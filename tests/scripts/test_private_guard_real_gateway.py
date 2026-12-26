@@ -219,7 +219,7 @@ class TheArmedCheckAgainstARealGateway(unittest.TestCase):
         self.assertEqual(calls, [f"launchctl kickstart -k gui/{os.getuid()}/ai.hermes.gateway-{self.profile}"],
                          "the restart went through the stand-in, once, with the call the script makes on the Mac")
         second = self.current_pid()
-        self.assertNotEqual(first, second)
+        self.assertNotEqual(first, second, result.stdout + result.stderr)
         self.assertFalse(self.alive(first), "the restart stopped the first gateway")
         return result, second, agent_mark, gateway_mark
 

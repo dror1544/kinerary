@@ -227,7 +227,7 @@ if [ -f "$REPO_ROOT/profile-templates/familytrip-companion/hermes-plugins.txt" ]
     break
   done
   printf '%s' "$GUARD_VERSION" | grep -Eq '^[0-9]+[.][0-9]+[.][0-9]+$' \
-    || die "PRIVATE_GUARD_INACTIVE $PROFILE version_unreadable: the template lists $GUARD_NAME but this checkout's vendored copy has no readable version, so whether it armed cannot be checked; nothing was touched" 7
+    || die "PRIVATE_GUARD_INACTIVE $PROFILE version_unreadable: the template lists $GUARD_NAME but this checkout's vendored copy has no readable version, so whether it armed cannot be checked; nothing was touched and the gateway was not restarted" 8
   GUARD_RE="$(private_guard_armed_pattern "$GUARD_VERSION")"
 fi
 
@@ -243,7 +243,11 @@ if [ "$(uname -s)" = Darwin ]; then
   LOG="$HOME/.hermes/profiles/$PROFILE/logs/agent.log"
   LOCAL_PY="$PY"
   run_py() { "$PY" -c "$@"; }
-  log_bytes() { { wc -c 2>/dev/null < "$LOG" || echo 0; } | tr -d ' '; }
+  # Only a log confirmed missing is 0; a size that cannot be read is an error, never "empty" (that would read the whole old log).
+  log_bytes() {
+    [ -e "$LOG" ] || { echo 0; return 0; }
+    local n; n="$(wc -c < "$LOG" 2>/dev/null | tr -d ' ')" && [ -n "$n" ] && printf '%s\n' "$n"
+  }
   log_from() { tail -c "+$1" "$LOG" 2>/dev/null || true; }
   restart_gateway() {
     launchctl kickstart -k "gui/$(id -u)/ai.hermes.gateway-$PROFILE" >/dev/null
@@ -255,7 +259,15 @@ else
   LOG="/opt/data/profiles/$PROFILE/logs/agent.log"
   LOCAL_PY=python3
   run_py() { docker exec -i "$CONTAINER" python3 -c "$@"; }
-  log_bytes() { { docker exec "$CONTAINER" wc -c "$LOG" 2>/dev/null || echo 0; } | awk '{print $1}'; }
+  # Only a log the container confirms is missing is 0 (`test -e` answers 1); a failed exec, or a size that cannot be read, is an
+  # error: taking it as 0 would read the whole old log and accept an old armed line (review of #964, H3).
+  log_bytes() {
+    local rc=0 n
+    docker exec "$CONTAINER" test -e "$LOG" 2>/dev/null || rc=$?
+    [ "$rc" = 1 ] && { echo 0; return 0; }
+    [ "$rc" = 0 ] || return 1
+    n="$(docker exec "$CONTAINER" wc -c "$LOG" 2>/dev/null | awk '{print $1}')" && printf '%s' "$n" | grep -Eq '^[0-9]+$' && printf '%s\n' "$n"
+  }
   log_from() { docker exec "$CONTAINER" tail -c "+$1" "$LOG" 2>/dev/null || true; }
   restart_gateway() {
     docker exec "$CONTAINER" hermes -p "$PROFILE" gateway stop </dev/null >/dev/null 2>&1 || true
@@ -267,7 +279,9 @@ fi
 # so a busy profile can do it between the restart and the check). The mark is a BYTE count, as the installer's is: a line count
 # (`wc -l`) does not count a last line with no line ending, so reading from it would include that old line again (review of 1.3.2).
 alog_from() {
-  if [ "$(log_bytes)" -lt "$(( $1 - 1 ))" ]; then log_from 1; else log_from "$1"; fi
+  local size
+  size="$(log_bytes)" || return 1    # unreadable now: nothing is read, so nothing counts as armed
+  if [ "$size" -lt "$(( $1 - 1 ))" ]; then log_from 1; else log_from "$1"; fi
 }
 
 # What the bridge declares, read before anything is touched: a source that cannot be read stops the run here, not after
@@ -334,7 +348,13 @@ while :; do
   WAITED=$(( WAITED + POLL ))
 done
 
-FROM=$(( $(log_bytes) + 1 ))
+# The mark. A size that cannot be read stops the run here, before the restart (the prompts are cleared, the gateway still runs the
+# old ones until its next restart): an unread mark would make every old line count as new.
+if ! MARK="$(log_bytes)"; then
+  release_hold
+  die "cleared $CLEARED prompt(s) but could not read the size of $PROFILE's agent.log, so the restart could not be checked; the gateway was NOT restarted. Try again." 9
+fi
+FROM=$(( MARK + 1 ))
 RESTARTED=0
 restart_gateway && RESTARTED=1
 release_hold
@@ -381,4 +401,9 @@ if [ "$GUARD_LISTED" = 1 ]; then
   done
 fi
 
-printf 'REFRESHED %s prompts=%s tools=%s\n' "$PROFILE" "$CLEARED" "$TOOLS"
+# The guard's state is part of the verdict, so its caller can refuse a run that did not confirm it: `guard=<version>` when the armed
+# line of this checkout's version was read since the restart, `guard=not-checked` when this checkout's plugin list does not name the
+# guard (missing, damaged, or without it). A rollout requires the version (review of #964, H1 and H2: an older script prints neither).
+GUARD_STATE="not-checked"
+[ "$GUARD_LISTED" = 1 ] && GUARD_STATE="$GUARD_VERSION"
+printf 'REFRESHED %s prompts=%s tools=%s guard=%s\n' "$PROFILE" "$CLEARED" "$TOOLS" "$GUARD_STATE"

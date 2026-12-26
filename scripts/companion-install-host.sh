@@ -1519,7 +1519,7 @@ plugin_warn() {  # plugin profile detail sentence
 }
 
 enable_hermes_plugins() {
-  local name="$1" home="$HOME/.hermes/profiles/$1" plugin src pinned actual target listing version
+  local name="$1" home="$HOME/.hermes/profiles/$1" plugin src pinned actual target listing version guard_seen=0
   ARMED_PLUGIN=""; ARMED_LINE_RE=""
   if [ ! -f "$PLUGIN_LIST" ]; then
     # Neither plugin is installed: both are said, the guard included (the template lists it).
@@ -1530,14 +1530,25 @@ enable_hermes_plugins() {
   while IFS= read -r plugin || [ -n "$plugin" ]; do
     case "$plugin" in ''|'#'*) continue ;; esac
     if ! printf '%s' "$plugin" | grep -Eq '^[a-z0-9][a-z0-9-]{1,62}$'; then
-      install_warn SESSION_RESET_INACTIVE "$name" plugin_name_invalid "a line in the plugin list is not a plugin name"
+      # A damaged line that still carries the guard's name (a Windows line ending, a trailing space) is the guard not installed.
+      case "$plugin" in
+        *hermes-private-conversation-guard*)
+          guard_seen=1
+          install_warn PRIVATE_GUARD_INACTIVE "$name" plugin_name_invalid "the plugin list's line for the guard is damaged, so it was not installed: a private conversation is not protected" ;;
+        *) install_warn SESSION_RESET_INACTIVE "$name" plugin_name_invalid "a line in the plugin list is not a plugin name" ;;
+      esac
       continue
     fi
+    [ "$plugin" = hermes-private-conversation-guard ] && guard_seen=1
     if ! src="$(plugin_source_dir "$plugin")"; then
       plugin_warn "$plugin" "$name" source_missing "no vendored copy of $plugin under .agents/hermes-plugins"
       continue
     fi
-    pinned="$(sed -n 's/^files_sha256=//p' "$src/PIN" 2>/dev/null | head -1)"
+    if [ ! -f "$src/PIN" ]; then
+      plugin_warn "$plugin" "$name" pin_missing "the vendored $plugin has no PIN, so it cannot be checked; it was not installed"
+      continue
+    fi
+    pinned="$(sed -n 's/^files_sha256=//p' "$src/PIN" 2>/dev/null | head -1 || true)"
     actual="$(plugin_digest "$src" 2>/dev/null || true)"
     if [ -z "$pinned" ] || [ "$pinned" != "$actual" ]; then
       plugin_warn "$plugin" "$name" digest_mismatch "the vendored $plugin differs from its PIN; it was not installed"
@@ -1577,6 +1588,9 @@ enable_hermes_plugins() {
         fi ;;
     esac
   done < "$PLUGIN_LIST"
+  # Every companion carries the guard (the template lists it): a list that is empty or does not name it leaves it out, silently
+  # before (review of #964).
+  [ "$guard_seen" = 1 ] || install_warn PRIVATE_GUARD_INACTIVE "$name" not_listed "$PLUGIN_LIST does not name hermes-private-conversation-guard: a private conversation is not protected"
   return 0
 }
 

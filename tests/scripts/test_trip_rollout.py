@@ -245,11 +245,18 @@ if sys.argv[1] == "kickstart":
     with open(log, "a") as f:
         f.write(f"2026-11-16 10:00:00,001 INFO [20261116_100000_abcd1234] tools.mcp_tool: MCP server 'trip-mcp' (HTTP): "
                 f"registered {len(tools)} tool(s): {names}\n")
-        # A real gateway loads the private-conversation guard the template lists, and its register() logs this line to agent.log
-        # (the refresh reads it, exit 7 without it). The version is the one this checkout vendors (written by the rig).
-        version_file = os.path.join(d, "guard-version")
-        if os.path.exists(version_file) and not os.path.exists(os.path.join(d, "gateway-no-guard")):
-            version = open(version_file).read().strip()
+        # A real gateway loads the private-conversation guard only when the profile holds a copy and its config enables it, and that
+        # copy's register() logs this line, with that copy's version, to agent.log (the refresh reads it; exit 7 without it).
+        # `gateway-no-guard` stands for a gateway that did not load it (an import error).
+        profile_home = os.path.join(home, ".hermes", "profiles", profile)
+        manifest = os.path.join(profile_home, "plugins", "hermes-private-conversation-guard", "plugin.yaml")
+        try:
+            config = open(os.path.join(profile_home, "config.yaml")).read()
+            version = next(ln.split(":", 1)[1].strip() for ln in open(manifest) if ln.startswith("version:"))
+        except (OSError, StopIteration):
+            config, version = "", ""
+        enabled = "- hermes-private-conversation-guard" in config
+        if version and enabled and not os.path.exists(os.path.join(d, "gateway-no-guard")):
             f.write(f"2026-11-16 10:00:00,002 INFO hermes_plugins.hermes_private_conversation_guard: private-conversation-guard "
                     f"v{version} armed (pre_tool_call, transform_tool_result)\n")
 '''
@@ -448,8 +455,6 @@ class Rig:
             'echo "enabled      user     1.3.2    hermes-private-conversation-guard";; esac\n'
             '[ "$1 $2" = "profile create" ] && mkdir -p "$HOME/.hermes/profiles/$3"\nexit 0\n')
         exe(self.fake_bin / "launchctl", FAKE_LAUNCHCTL.replace("#!PYTHON", f"#!{PYTHON}"))
-        guard_manifest = ROOT / ".agents/hermes-plugins/private-conversation-guard/plugin.yaml"
-        (self.fake / "guard-version").write_text(re.search(r"(?m)^version:\s*(\S+)", guard_manifest.read_text()).group(1))
         (self.fake_bin / "python3").symlink_to(PYTHON)       # PyYAML for the overlay merge
         self.trust_env = trusted_python.install(self.hermes_home)
 
@@ -1874,6 +1879,36 @@ class CompanionStep(DatabaseCase):
 
     # -- AC-16
 
+    def test_a_gateway_that_did_not_load_the_guard_fails_the_step(self):
+        # The real refresh, a gateway that never logs the armed line (an import error): exit 7, the step fails, the trip is not "done".
+        slug = self.rig.trip("a", companion=True)
+        (self.rig.fake / "gateway-no-guard").write_text("")
+        code, out, err, _, _ = self.go(slug)
+        self.assertEqual(1, code, out + err)
+        self.assertIn("FAILED at step companion: the gateway restarted, but the private-conversation guard is not confirmed", out)
+        self.assertNotIn("companion ok", out)
+
+    def test_a_refresh_verdict_that_does_not_confirm_the_guard_fails_the_step(self):
+        # `guard=not-checked` (the checkout's list does not name it) and no `guard=` at all (a refresh script without the check)
+        # end REFRESHED, exit 0: the rollout must not take either as done (review of #964, H1 and H2). Exit 8: nothing restarted.
+        slug = self.rig.trip("a", companion=True)
+        profile = self.rig.trips[slug]["profile"]
+        real = rt.run_child
+        cases = {"not-checked": (0, f"REFRESHED {profile} prompts=1 tools=3 guard=not-checked\n", "guard=not-checked"),
+                 "an older refresh": (0, f"REFRESHED {profile} prompts=1 tools=3\n", "guard=absent"),
+                 "unreadable version": (8, "", "has no readable version")}
+        for i, (label, (rc, stdout, words)) in enumerate(cases.items()):
+            with self.subTest(case=label):
+                def refresh(cfg, args, *a, **kw):
+                    if args[:len(cfg.companion_refresh_cmd)] == cfg.companion_refresh_cmd and "--dry-run" not in args:
+                        return subprocess.CompletedProcess(args, rc, stdout=stdout, stderr="")
+                    return real(cfg, args, *a, **kw)
+                with mock.patch.object(rt, "run_child", refresh):
+                    code, out, err, _, _ = self.go(slug, name=f"guard-{i}.json")
+                self.assertEqual(1, code, out + err)
+                self.assertIn(words, out)
+                self.assertNotIn("companion ok", out)
+
     def test_ac16_every_tool_the_releases_bridge_declares_is_registered_on_the_gateway_read_from_its_log(self):
         slug = self.rig.trip("a", companion=True)
         code, out, err, _, _ = self.go(slug)
@@ -2300,7 +2335,7 @@ class ModelDelivery(DatabaseCase):
     def test_a_refresh_that_failed_after_the_restart_is_not_recorded_as_restart_waiting(self):
         # Exit 5 (a tool not registered) and 7 (the guard not armed) come AFTER the gateway restarted: what was written runs. The
         # step fails, with the reason, and the owner's page records the delivery as a successful run does (review of 1.3.1).
-        for code, words in ((5, "did not register every tool"), (7, "the private-conversation guard is not running")):
+        for code, words in ((5, "did not register every tool"), (7, "the private-conversation guard is not confirmed running")):
             with self.subTest(exit=code):
                 slug = self.rig.trip(f"r{code}", companion=True)
                 self.save()

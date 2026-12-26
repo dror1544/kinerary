@@ -1090,7 +1090,9 @@ class StepSkipped(Exception):
 
 
 RERENDER_VERDICT = re.compile(r"^RERENDER ([a-z0-9][a-z0-9-]{1,62}) (clean|edited|unknown_provenance|applied|unchanged)$")
-REFRESHED = re.compile(r"^REFRESHED ([a-z0-9][a-z0-9_-]{0,63}) prompts=([0-9]+) tools=([0-9]+)$")
+# `guard=` is the private-conversation guard's state after the restart (companion-refresh-prompts.sh): a version when its armed line
+# was read, `not-checked` when the checkout's plugin list does not name it. A verdict without it is from a refresh that has no check.
+REFRESHED = re.compile(r"^REFRESHED ([a-z0-9][a-z0-9_-]{0,63}) prompts=([0-9]+) tools=([0-9]+)(?: guard=([0-9]+\.[0-9]+\.[0-9]+|not-checked))?$")
 DRYRUN = re.compile(r"^DRYRUN ([a-z0-9][a-z0-9_-]{0,63}) turns_in_flight=([0-9]+) prompts=([0-9]+)$")
 
 
@@ -1524,8 +1526,12 @@ class Executor:
                       "restarted and nothing was cut; run the step again when the conversation is quiet",
                    5: "the gateway restarted, but it did not register every tool the release's bridge declares",
                    6: "the release's bridge source could not be read for its tool names",
-                   7: "the gateway restarted, but the private-conversation guard is not running: a private conversation is not "
-                      "protected until a refresh ends REFRESHED"}.get(done.returncode, f"the prompt refresh exited {done.returncode}")
+                   7: "the gateway restarted, but the private-conversation guard is not confirmed running with this checkout's "
+                      "version: a private conversation is not protected until a refresh confirms it",
+                   8: "this checkout's private-conversation guard has no readable version, so the refresh could not check it; "
+                      "nothing was touched and the gateway was not restarted",
+                   9: "the prompts were cleared, but the size of the companion's agent.log could not be read, so the restart could "
+                      "not be checked; the gateway was NOT restarted"}.get(done.returncode, f"the prompt refresh exited {done.returncode}")
             failed = StepFailed("companion", f"{why}\n{scrub(done.stdout + done.stderr)}")
             # 5 and 7 come after the restart (companion-refresh-prompts.sh): what was written is running, the check after it failed.
             failed.restarted = done.returncode in (5, 7)
@@ -1681,19 +1687,29 @@ class Executor:
             found = REFRESHED.match(done)
             if not found or found.group(1) != name or int(found.group(3)) < 1:
                 raise StepFailed("companion", "the prompt refresh did not confirm the gateway's tools")
+            # The guard must be confirmed by the refresh itself: `not-checked` (the plugin list does not name it) and a verdict with no
+            # `guard=` at all (a refresh script without the check) both fail the step, after a restart that did happen.
+            if not found.group(4) or found.group(4) == "not-checked":
+                failed = StepFailed("companion", "the gateway restarted, but the prompt refresh did not confirm the private-conversation "
+                                                 f"guard (guard={found.group(4) or 'absent'}): a private conversation is not protected")
+                failed.restarted = True
+                raise failed
         except StepFailed as failed:
             # A chain written and not confirmed running (a turn in flight declined the restart, or the restart did not finish) is
             # pending, not delivered. An `unchanged` profile that was not restarted is not a model problem, and a standing
             # `written_not_restarted` is left as it is. A refresh that failed AFTER the restart (exit 5: a tool missing; exit 7: the
-            # guard not armed) did restart the gateway, so the chain is read back and recorded as a successful run records it: the
-            # owner's page must not say "restart waiting" for a gateway that restarted.
+            # guard not confirmed; a verdict that did not confirm the guard) did restart the gateway, so the chain goes through
+            # read_back_model as a successful run's does: the owner's page must not say "restart waiting" for a gateway that restarted.
+            # As there, the outcome recorded is the installer's verdict (`applied`) even when the read-back fails or shows another
+            # chain; the state row is what says what the profile holds.
             if getattr(failed, "restarted", False):
                 if delivery:
                     self.read_back_model(trip, name, wanted, model_verdict)
             elif model_verdict == "applied":
                 self.record_model_delivery(trip, name, "written_not_restarted", wanted)
             raise
-        say(f"      gateway restarted, {found.group(2)} saved prompt(s) cleared, {found.group(3)} bridge tool(s) registered")
+        say(f"      gateway restarted, {found.group(2)} saved prompt(s) cleared, {found.group(3)} bridge tool(s) registered, "
+            f"private-conversation guard v{found.group(4)} armed")
         # 5. What the profile holds now, from the profile itself.
         if delivery:
             self.read_back_model(trip, name, wanted, model_verdict)

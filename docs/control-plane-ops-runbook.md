@@ -53,10 +53,16 @@ this order, per trip:
    Run the refresh from the same checkout as the install: it checks that the gateway armed
    the private-conversation guard of the version that checkout vendors, so a refresh from an
    older or newer checkout reports `not_armed` (exit 7) for a guard that is running. Exit 7
-   means the gateway restarted and the guard is not running; exit 5, that a bridge tool is
-   missing. **Private conversations (`web_chat_private`) go on for a trip only after a refresh
-   of its companion ended `REFRESHED`**, never on a successful install alone: an install says
-   `INSTALLED` with a `WARN PRIVATE_GUARD_INACTIVE` line when the guard did not take.
+   means the gateway restarted and the guard is **not confirmed running with this checkout's
+   version**; exit 5, that a bridge tool is missing; exit 8, that this checkout's guard has no
+   readable version (nothing was touched); exit 9, that the log's size could not be read (the
+   prompts were cleared, the gateway was not restarted). The verdict names the guard:
+   `REFRESHED <profile> prompts=N tools=N guard=<version>`, or `guard=not-checked` when this
+   checkout's plugin list does not name it. **Private conversations (`web_chat_private`) go on
+   for a trip only after a refresh of its companion ended `REFRESHED ... guard=<version>`**
+   (a rollout refuses anything else), never on a successful install alone: an install ends
+   `INSTALLED`, or `ALREADY_PRESENT` over an existing profile, with a
+   `WARN PRIVATE_GUARD_INACTIVE` line when the guard did not take.
    **Before each release**, on a machine with Hermes installed, run
    `python3 -m unittest tests/scripts/test_private_guard_real_gateway.py`: it starts real
    gateways and is the only test that shows the check passes on a real one. CI skips it

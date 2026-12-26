@@ -1874,6 +1874,8 @@ class TheInstallerPutsItInEveryCompanion(installer_fixture.Sandbox):
     """scripts/companion-install-host.sh, the REAL script, with the shipped plugin list: the guard is copied (and only
     what runs), recorded as enabled before the gateway starts, and Hermes' own listing says so."""
 
+    LIST_OMITS_THE_GUARD = False   # every warning about the guard is this class's to see
+
     def setUp(self) -> None:
         super().setUp()
         # The installer runs a python only when no component of its path is writable by a group or by others
@@ -2049,6 +2051,32 @@ class TheInstallerPutsItInEveryCompanion(installer_fixture.Sandbox):
                 self.assertEqual(warns, [f"WARN PRIVATE_GUARD_INACTIVE {installer_fixture.NAME} {code}"], result.stderr)
                 self.assertNotIn("SESSION_RESET_INACTIVE", result.stdout)
 
+    def test_a_list_that_is_empty_lacks_the_guard_or_damages_its_line_says_the_guard_is_inactive(self) -> None:
+        # Silent before (review of #964): the guard was simply not installed.
+        lst = self.repo / "profile-templates/familytrip-companion/hermes-plugins.txt"
+        cases = {"empty": ("", "not_listed"), "without the guard": ("hermes-session-reset-policy\n", "not_listed"),
+                 "windows line ending": (PLUGIN_NAME + "\r\n", "plugin_name_invalid"),
+                 "trailing space": (PLUGIN_NAME + " \n", "plugin_name_invalid")}
+        for label, (body, code) in cases.items():
+            with self.subTest(case=label):
+                if not self.profile.exists():
+                    self.existing_profile()
+                lst.write_text(body)
+                result = self.run_install()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                guard = [w for w in self.warns(result) if w.startswith("WARN PRIVATE_GUARD_INACTIVE")]
+                self.assertEqual(guard, [f"WARN PRIVATE_GUARD_INACTIVE {installer_fixture.NAME} {code}"], result.stdout + result.stderr)
+
+    def test_a_vendored_guard_without_a_pin_gives_a_reason_and_is_not_installed(self) -> None:
+        self.only_the_guard()
+        self.existing_profile()
+        (self.repo / ".agents/hermes-plugins/private-conversation-guard/PIN").unlink()
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([w for w in self.warns(result) if "_INACTIVE " in w],
+                         [f"WARN PRIVATE_GUARD_INACTIVE {installer_fixture.NAME} pin_missing"], result.stderr)
+        self.assertFalse((self.profile / "plugins" / PLUGIN_NAME).exists(), "unreviewed code is never copied")
+
     def test_a_missing_plugin_list_names_both_plugins(self) -> None:
         self.existing_profile()
         (self.repo / "profile-templates/familytrip-companion/hermes-plugins.txt").unlink()
@@ -2057,11 +2085,14 @@ class TheInstallerPutsItInEveryCompanion(installer_fixture.Sandbox):
                                  f"WARN PRIVATE_GUARD_INACTIVE {installer_fixture.NAME} list_missing"])
 
     def test_the_other_plugin_alone_needs_no_armed_line(self) -> None:
-        """The session-reset plugin logs nothing of the kind: a list without the guard checks nothing and warns of nothing."""
+        """The session-reset plugin logs nothing of the kind: a list without the guard checks no armed line. It does say the guard
+        is not listed (review of #964: silent before), and nothing else."""
         (self.repo / "profile-templates/familytrip-companion/hermes-plugins.txt").write_text("hermes-session-reset-policy\n")
         installer_fixture.exe(self.bin / "hermes", installer_fixture.FAKE_HERMES.replace("__PY__", sys.executable))
         result = self.run_install(FAKE_GUARD="silent")
-        self.assertEqual(self.stdout_lines(result), [f"INSTALLED {installer_fixture.NAME}"])
+        self.assertEqual(self.stdout_lines(result), [f"WARN PRIVATE_GUARD_INACTIVE {installer_fixture.NAME} not_listed",
+                                                      f"INSTALLED {installer_fixture.NAME}"])
+        self.assertNotIn("armed", result.stderr.replace("is not listed", ""))
 
     def test_a_changed_byte_is_refused_by_the_installer(self) -> None:
         (self.repo / "profile-templates/familytrip-companion/hermes-plugins.txt").write_text(PLUGIN_NAME + "\n")
