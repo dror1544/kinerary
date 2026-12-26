@@ -9,8 +9,10 @@ two trees made from a `git archive` of BASE_REV: STOCK (patches 0001-0008) and P
   1. a forced failure inside the profile override exits 1 with one stderr line and never reaches the gateway. The stock tree
      ends in the parser for a flag form (by accident, exit 2, after a warning) and RUNS ON in the default home for the sticky
      profile (the finding reproduces);
+     The line names the exception TYPE only: text planted in the exception's message (a path, a second line) is asserted absent;
   2. the gateway's own gateway.log carries `profile boundary: profile` exactly once for `-p`, and `profile boundary: default`
-     exactly once without it; the stock tree logs neither;
+     exactly once without it, and also for a PLAIN install (a HERMES_HOME outside any root with a profiles/ directory), which
+     is `default`, not `none`; the stock tree logs none of them;
   3. unchanged: a valid `-p`, the CLI without `-p`, the `hermes profile` commands (also with a sticky profile that cannot be
      applied), and the two shapes of a cron child (`-p default`, and `HERMES_HOME` pinned to a profile with no flag).
 
@@ -19,12 +21,15 @@ only read. Skipped when this machine has no Hermes install (CI).
 """
 from __future__ import annotations
 
+import calendar
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -33,6 +38,7 @@ DEPLOYMENT = REPO / "control-plane/deployment"
 PATCHES = DEPLOYMENT / "hermes-patches"
 BUILD = DEPLOYMENT / "build-hermes-image.sh"
 PATCH_0009 = PATCHES / "0009-requested-profile-must-apply.patch"
+RUNBOOK = REPO / "docs/control-plane-vm-deployment.md"
 HERMES_ROOT = Path.home() / ".hermes" / "hermes-agent"
 HERMES_PY = HERMES_ROOT / "venv" / "bin" / "python"
 BASE_REV = (PATCHES / "BASE_REV").read_text().strip()
@@ -52,7 +58,7 @@ DRIVER = textwrap.dedent('''
     if os.environ.get("DRIVER_FAIL") == "1":
         import hermes_cli.profiles as profiles
         def resolve_profile_env(name):
-            raise RuntimeError("forced failure in the profile override\\nsecond line")
+            raise RuntimeError("forced failure in the profile override SECRET-PATH /data/profiles/alsace\\nsecond line")
         profiles.resolve_profile_env = resolve_profile_env
 
     try:
@@ -118,11 +124,142 @@ class TheMarkersAreInThePatchSet(unittest.TestCase):
         self.assertIn(LINE + "profile", readme)
 
 
+def runbook_check() -> str:
+    """The runbook's own post-rollout check: the body of the `<<'CHECK'` block, as an operator would paste it."""
+    m = re.search(r"<<'CHECK'\n(.*?)\nCHECK\n", RUNBOOK.read_text(), re.S)
+    assert m, "the runbook has no <<'CHECK' block"
+    return m.group(1) + "\n"
+
+
+def epoch(stamp: str) -> int:
+    return calendar.timegm(time.strptime(stamp[:19], "%Y-%m-%d %H:%M:%S"))
+
+
+def run_runbook_check(now: str, log_lines: list[str] | None, svstat: str = "up (pid 31) 300 seconds") -> subprocess.CompletedProcess:
+    """Run the runbook's block as written, with the supervisor's answer and the clock (UTC, `now`) stubbed."""
+    tmp = Path(tempfile.mkdtemp(prefix="runbook-check-"))
+    try:
+        bin_dir, home = tmp / "bin", tmp / "profile-home"
+        bin_dir.mkdir()
+        (home / "logs").mkdir(parents=True)
+        (bin_dir / "date").write_text(textwrap.dedent(f'''\
+            #!/bin/sh
+            case "$1" in
+              +%s) echo {epoch(now)} ;;
+              -d) python3 -c 'import sys,time; print(time.strftime(sys.argv[2][1:], time.gmtime(int(sys.argv[1][1:]))))' "$2" "$3" ;;
+              *) echo "unexpected date call: $*" >&2; exit 2 ;;
+            esac
+            '''))
+        (bin_dir / "date").chmod(0o755)
+        stub = tmp / "s6-svstat"
+        stub.write_text(f"#!/bin/sh\necho '{svstat}'\n")
+        stub.chmod(0o755)
+        if log_lines is not None:
+            (home / "logs" / "gateway.log").write_text("\n".join(log_lines) + "\n")
+        script = runbook_check().replace("/command/s6-svstat", str(stub))
+        env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "LC_ALL": "C"}
+        return subprocess.run(["sh", "-s", "alsace", str(home)], input=script, capture_output=True, text=True, env=env, timeout=60)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TheRunbookCheckIsNotFooledByAStaleLine(unittest.TestCase):
+    """Runs everywhere. The runbook's check is run as written, with a stubbed supervisor and a stubbed clock (a fixed UTC
+    `date`), against logs that hold what a dead, flapping, old or merely chatty gateway leaves. A bare
+    `grep 'profile boundary:' | tail -1` passes every one of the FAIL cases below."""
+    NOW = "2026-12-26 14:00:00"
+    LINE = "%s INFO%s gateway.run: profile boundary: %s"
+
+    def run_check(self, log_lines: list[str] | None, svstat: str = "up (pid 31) 300 seconds") -> subprocess.CompletedProcess:
+        return run_runbook_check(self.NOW, log_lines, svstat)
+
+    def ok(self, **kw) -> None:
+        done = self.run_check(**kw)
+        self.assertEqual((done.returncode, done.stdout.startswith("OK: ")), (0, True), done.stdout + done.stderr)
+
+    def fails(self, why: str, **kw) -> None:
+        done = self.run_check(**kw)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("FAIL", done.stdout)
+        self.assertIn(why, done.stdout, done.stdout)
+        self.assertNotIn("OK:", done.stdout)
+
+    def test_a_gateway_up_five_minutes_whose_line_came_with_that_start_passes(self) -> None:
+        # up 300 s at 14:00:00 means it started at 13:55:00
+        self.ok(log_lines=["2026-12-26 13:40:00,000 INFO gateway.run: profile boundary: profile",
+                           self.LINE % ("2026-12-26 13:55:03,412", "", "profile")])
+
+    def test_the_session_tag_hermes_adds_to_a_record_is_accepted(self) -> None:
+        self.ok(log_lines=[self.LINE % ("2026-12-26 13:56:10,000", " [20261226_135610_ab12cd]", "profile")])
+
+    def test_the_line_at_the_second_the_process_started_passes(self) -> None:
+        self.ok(log_lines=[self.LINE % ("2026-12-26 13:55:00,100", "", "profile")])
+
+    def test_s6_svstat_with_a_ready_suffix_is_read(self) -> None:
+        self.ok(log_lines=[self.LINE % ("2026-12-26 13:56:00,000", "", "profile")], svstat="up (pid 31) 300 seconds, ready 299 seconds")
+
+    def test_a_start_that_failed_leaves_the_old_line_last_and_that_fails(self) -> None:
+        # the previous start's line is the last one; this start wrote nothing (so a bare `grep | tail -1` says "profile")
+        self.fails("is not from this start", log_lines=[
+            self.LINE % ("2026-12-26 13:20:00,000", "", "profile"), "2026-12-26 13:55:02,000 ERROR gateway.run: could not start"])
+
+    def test_the_pgid_form_of_the_supervisors_line_is_read(self) -> None:
+        self.ok(log_lines=[self.LINE % ("2026-12-26 13:56:00,000", "", "profile")], svstat="up (pid 31 pgid 31) 300 seconds")
+
+    def test_a_line_stamped_in_the_future_fails(self) -> None:
+        # a gateway whose zone is ahead of the container's stamps its start "tomorrow": the stale line must not pass for this start
+        self.fails("is not from this start", log_lines=[self.LINE % ("2026-12-26 16:00:00,000", "", "profile")])
+        self.ok(log_lines=[self.LINE % ("2026-12-26 14:00:30,000", "", "profile")])   # within the minute of slack: clock skew
+
+    def test_a_gateway_that_is_down_fails(self) -> None:
+        self.fails("is down or has been up", log_lines=[self.LINE % ("2026-12-26 13:59:00,000", "", "profile")],
+                   svstat="down (exitcode 1) 4 seconds")
+
+    def test_a_gateway_that_has_not_been_up_a_minute_fails(self) -> None:
+        self.fails("less than 60 s", log_lines=[self.LINE % ("2026-12-26 13:59:40,000", "", "profile")], svstat="up (pid 31) 59 seconds")
+
+    def test_exactly_a_minute_is_enough(self) -> None:
+        self.ok(log_lines=[self.LINE % ("2026-12-26 13:59:02,000", "", "profile")], svstat="up (pid 31) 60 seconds")
+
+    def test_a_gateway_without_the_boundary_fails_even_if_an_older_line_said_profile(self) -> None:
+        self.fails("runs without the profile boundary", log_lines=[
+            self.LINE % ("2026-12-26 13:10:00,000", "", "profile"), self.LINE % ("2026-12-26 13:56:00,000", "", "default")])
+        for state in ("none", "unknown"):
+            self.fails("runs without the profile boundary", log_lines=[self.LINE % ("2026-12-26 13:56:00,000", "", state)])
+
+    def test_chat_text_and_look_alikes_are_not_the_record(self) -> None:
+        good = self.LINE % ("2026-12-26 13:56:00,000", "", "profile")
+        for fake in (
+            "2026-12-26 13:57:00,000 INFO gateway.run: inbound message: profile boundary: profile",
+            "2026-12-26 13:57:00,000 INFO gateway.run: profile boundary: profile (and then some)",
+            "2026-12-26 13:57:00,000 INFO gateway.run: profile boundary: profile ",
+            "2026-12-26 13:57:00,000 INFO gateway.platforms.relay: profile boundary: profile",
+            "2026-12-26 13:57:00,000 WARNING gateway.run: profile boundary: profile",
+            "2026-12-26 13:57:00,000 INFO [] gateway.run: profile boundary: profile",
+            "x2026-12-26 13:57:00,000 INFO gateway.run: profile boundary: profile",
+            "profile boundary: profile",
+            "2026-12-26 13:57:00 INFO gateway.run: profile boundary: profile",
+        ):
+            # the look-alike is the NEWEST line; the real one is older but still after the start: the real one is what counts, and
+            # when there is no real one the check refuses
+            self.ok(log_lines=[good, fake])
+            self.fails("no whole 'profile boundary:' line", log_lines=[fake])
+
+    def test_a_missing_log_fails(self) -> None:
+        self.fails("no whole 'profile boundary:' line", log_lines=None)
+
+    def test_the_block_needs_no_deployment_name(self) -> None:
+        block = runbook_check()
+        for word in ("/opt/", "kinerary", "192.168.", "alsace", "japan"):
+            self.assertNotIn(word, block.lower(), word)
+
+
 @unittest.skipUnless(HERMES_PY.exists(), "no Hermes install on this machine (CI): the checks above still run")
 class StartedTheWayTheVMStartsIt(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.work = Path(tempfile.mkdtemp(prefix="hermes-0009-"))
+        cls.addClassCleanup(shutil.rmtree, cls.work, True)   # also when this method fails half way (two trees are ~460 MB)
         cls.before = (listing(HERMES_ROOT), git("status", "--porcelain"), git("rev-parse", "HEAD"))
         archive = subprocess.run(["git", "-C", str(HERMES_ROOT), "archive", BASE_REV], capture_output=True)
         assert archive.returncode == 0, archive.stderr.decode()[-500:]
@@ -141,6 +278,7 @@ class StartedTheWayTheVMStartsIt(unittest.TestCase):
         for label, kw in {
             "valid -p": dict(args=["-p", "alsace", "gateway", "run", "--replace"], runner=True),
             "no -p": dict(args=["gateway", "run", "--replace"], runner=True),
+            "plain install": dict(args=["gateway", "run", "--replace"], runner=True, plain=True),
             "failure with -p": dict(args=["-p", "alsace", "gateway", "run", "--replace"], runner=True, fail=True),
             "failure with --profile=": dict(args=["--profile=alsace", "gateway", "run"], runner=True, fail=True),
             "failure, sticky profile, gateway": dict(args=["gateway", "run"], runner=True, fail=True, sticky="alsace", supervised=False),
@@ -157,7 +295,7 @@ class StartedTheWayTheVMStartsIt(unittest.TestCase):
 
     @classmethod
     def start(cls, label: str, tree: Path, args: list[str], runner: bool = False, fail: bool = False,
-              sticky: str | None = None, supervised: bool = True, pinned: bool = False) -> dict:
+              sticky: str | None = None, supervised: bool = True, pinned: bool = False, plain: bool = False) -> dict:
         base = cls.work / f"world-{label}"
         root = base / "data"
         profile = root / "profiles" / "alsace"
@@ -165,13 +303,16 @@ class StartedTheWayTheVMStartsIt(unittest.TestCase):
         # a gateway for ONE profile starts only when the profile says so (gateway.standalone); the VM's slots are set the same way
         (profile / "config.yaml").write_text("model:\n  default: probe-model\n  provider: anthropic\ngateway:\n  standalone: true\n")
         (root / "SOUL.md").write_text("ROOT-SOUL belongs to no profile\n")
+        plain_home = base / "plain-home"      # a plain install: no profiles/ directory, not under the platform default home
+        if plain:
+            plain_home.mkdir()
         if sticky:
             (root / "active_profile").write_text(sticky)
         (base / "driver.py").write_text(DRIVER)
         out = base / "result.json"
         env = {
             "PATH": "/usr/bin:/bin", "HOME": str(root),
-            "HERMES_HOME": str(profile if pinned else root),     # the container: the data directory, the ROOT
+            "HERMES_HOME": str(plain_home if plain else profile if pinned else root),     # the container: the data directory, the ROOT
             "HERMES_WRITE_SAFE_ROOT": str(base), "HERMES_DISABLE_LAZY_INSTALLS": "1", "PYTHONDONTWRITEBYTECODE": "1",
             "DRIVER_OUT": str(out),
         }
@@ -194,7 +335,7 @@ class StartedTheWayTheVMStartsIt(unittest.TestCase):
             return [ln for ln in f.read_text().splitlines() if LINE in ln] if f.exists() else []
         return {"rc": done.returncode, "stdout": done.stdout, "stderr": done.stderr, "result": result, "end": end,
                 "root": os.path.realpath(root), "profile": os.path.realpath(profile),
-                "profile_log": log_lines(profile), "root_log": log_lines(root),
+                "profile_log": log_lines(profile), "root_log": log_lines(root), "plain_log": log_lines(plain_home) if plain else [],
                 "files": tree_files(root)}
 
     @classmethod
@@ -209,8 +350,9 @@ class StartedTheWayTheVMStartsIt(unittest.TestCase):
             self.assertEqual((run["rc"], run["end"]["exit_code"]), (1, 1), label)
             lines = [ln for ln in run["stderr"].splitlines() if ln.strip()]
             self.assertEqual(len(lines), 1, f"{label}: {run['stderr']}")
-            self.assertIn("could not be applied", lines[0])
-            self.assertNotIn("second line", lines[0])
+            self.assertEqual(lines[0], "Error: profile 'alsace' could not be applied (RuntimeError); not starting in the default home", label)
+            for fragment in ("forced failure", "SECRET-PATH", "/data/profiles", "second line"):
+                self.assertNotIn(fragment, run["stderr"], f"{label}: the exception's message leaked into the refusal line")
             self.assertNotIn("using default", run["stderr"])
             self.assertEqual(run["result"], {}, f"{label}: the gateway was reached")
             self.assertEqual(run["files"] & {"logs", "logs/gateway.log", "profiles/alsace/logs"}, set(), f"{label}: something started up")
@@ -234,6 +376,8 @@ class StartedTheWayTheVMStartsIt(unittest.TestCase):
         self.assertEqual(stuck["result"], {}, "the gateway was reached")
         self.assertEqual(len([ln for ln in stuck["stderr"].splitlines() if ln.strip()]), 1, stuck["stderr"])
         self.assertNotIn("using default", stuck["stderr"])
+        self.assertEqual(stuck["stderr"], "Error: profile 'alsace' could not be applied (RuntimeError); not starting in the default home\n")
+        self.assertNotIn("SECRET-PATH", stuck["stderr"])
         recover = self.runs["patched: profile list, failure, sticky profile"]
         stock = self.runs["stock: profile list, failure, sticky profile"]
         self.assertEqual((recover["rc"], recover["stdout"], recover["stderr"]), (stock["rc"], stock["stdout"], stock["stderr"]))
@@ -260,6 +404,15 @@ class StartedTheWayTheVMStartsIt(unittest.TestCase):
         self.assertTrue(run["root_log"][0].endswith(LINE + "default"))
         self.assertEqual(run["profile_log"], [])
 
+    def test_a_plain_install_says_default_not_none(self) -> None:
+        run = self.runs["patched: plain install"]
+        self.assertEqual(run["result"]["state"], "default")
+        self.assertEqual(run["result"]["HERMES_HOME"], os.path.realpath(run["result"]["HERMES_HOME"]))
+        self.assertEqual(len(run["plain_log"]), 1, run["plain_log"])
+        self.assertTrue(run["plain_log"][0].endswith(LINE + "default"), run["plain_log"])
+        self.assertEqual((run["profile_log"], run["root_log"]), ([], []))
+        self.assertEqual(self.runs["stock: plain install"]["plain_log"], [], "the stock tree logs no such line")
+
     def test_the_failure_without_a_request_is_a_default_start_that_says_so(self) -> None:
         run = self.runs["patched: failure, no -p"]   # nothing was asked for: nothing to refuse
         self.assertEqual(run["result"]["state"], "default")
@@ -282,6 +435,20 @@ class StartedTheWayTheVMStartsIt(unittest.TestCase):
 
     def test_the_profile_list_shows_the_profile(self) -> None:
         self.assertIn("alsace", self.runs["patched: profile list"]["stdout"])
+
+    def test_the_runbook_check_passes_the_line_the_real_gateway_wrote_and_only_for_that_start(self) -> None:
+        line = self.runs["patched: valid -p"]["profile_log"][0]
+        stamp = line[:19]
+        up = "up (pid 31) 120 seconds"
+        done = run_runbook_check(time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(epoch(stamp) + 30)), [line], up)
+        self.assertEqual((done.returncode, done.stdout.startswith("OK: ")), (0, True), done.stdout + done.stderr)
+        later = run_runbook_check(time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(epoch(stamp) + 600)), [line], up)   # a later start
+        self.assertEqual(later.returncode, 1)
+        self.assertIn("is not from this start", later.stdout)
+        default = run_runbook_check(time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(epoch(stamp) + 30)),
+                                    self.runs["patched: no -p"]["root_log"], up)
+        self.assertEqual(default.returncode, 1)
+        self.assertIn("runs without the profile boundary", default.stdout)
 
     def test_the_mac_checkout_was_only_read(self) -> None:
         self.assertEqual(self.after[0], self.before[0], "an entry of the Hermes checkout changed")

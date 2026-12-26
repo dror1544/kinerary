@@ -662,7 +662,8 @@ and `config.yaml`; and `0008-search-arguments-are-values`, under which the text 
 search (its pattern, its file filter, its directory) is passed to ripgrep, grep and
 find as a value and never read as one of their options; and `0009-requested-profile-must-apply`, under which a
 profile that was asked for and cannot be applied stops the start (exit 1, one stderr line) instead of running in the
-default home, and each gateway logs `profile boundary: <state>` once at start. For `0007` to protect a
+default home (its refusal line names the exception type, never its message), and each gateway logs
+`profile boundary: <state>` once at start (checked after a rollout, below). For `0007` to protect a
 profile its gateway must be in the profile state, which it is when started as
 `hermes -p <name> gateway run` (the profile argument re-homes the process), and a
 relative path must resolve inside the profile, which needs `terminal.cwd:
@@ -670,14 +671,58 @@ ${HERMES_HOME}` in that profile's `config.yaml`. The templates carry it for new
 profiles; a profile that already has a `terminal:` block keeps its own, so for each
 existing companion and for the interviewer run once, then restart that gateway:
 `hermes -p <name> config set terminal.cwd '${HERMES_HOME}'` (single quotes). Check it:
-`hermes -p <name> config get terminal.cwd`. After a rollout that carries 0009, check each gateway's own log:
-`grep 'profile boundary:' <profile>/logs/gateway.log | tail -1` must say `profile boundary: profile` (only the default
-gateway says `default`); any other state means that gateway runs without the boundary. The image running on
+`hermes -p <name> config get terminal.cwd`. After a rollout that carries 0009, run the check below on each profile's gateway. The image running on
 2026-09-28 was `ab0d98414-pbf43d580` (the 0001+0002 set, per the regression
 plan `docs/test-reports/regression-plan-2026-09-28-saturday-window-monitor-and-hermes-image.md`
 section 5); an image built with 0003 has another hash, so until it is deployed
 `hermes-image-check.sh` reports the running set as different from the
 checkout's (`hermes-image-check.sh:52-55`).
+
+**Check each profile's gateway after a rollout that carries 0009.** Not a bare
+`grep 'profile boundary:' gateway.log | tail -1`: a gateway that failed to start writes
+nothing, so the previous start's line stays last and passes; and a grep that is not
+anchored matches any line that merely contains the words. The check below passes only when
+the supervisor says the gateway has been up for at least 60 seconds, the last
+`profile boundary:` line is Hermes' own record in full (`<timestamp> INFO[ [<session>]]
+gateway.run: profile boundary: <state>`, to the end of the line), it says `profile`, and
+its timestamp is not before the moment that process started (and not more than a minute ahead of
+the clock). `<name>` is the profile name, `<profile-home>` its folder (`<hermes root>/profiles/<name>`),
+`<hermes-container>` the Hermes container. Hermes stamps a log line with its process's local time
+(Python's default `logging` clock; nothing at `4097709b0c` sets the process zone, only the separate
+`HERMES_TIMEZONE` for message text), so the check assumes that process and `docker exec` see the same
+zone: the container's, with no `TZ` in the profile's `.env`. A line stamped in the future (a gateway zone
+ahead of the container's) is refused and a zone behind it fails the check, safely; an offset that happens
+to equal a stale line's age is not caught.
+
+```bash
+docker exec -i <hermes-container> sh -s <name> <profile-home> <<'CHECK'
+name=$1; home=$2
+up=$(/command/s6-svstat "/run/service/gateway-$name" | sed -n 's/^up ([^)]*) \([0-9][0-9]*\) seconds.*/\1/p')
+[ "${up:-0}" -ge 60 ] || { echo "FAIL: gateway-$name is down or has been up for less than 60 s (${up:-not up})"; exit 1; }
+now=$(date +%s)
+since=$(date -d "@$(( now - up ))" '+%Y-%m-%d %H:%M:%S')
+limit=$(date -d "@$(( now + 60 ))" '+%Y-%m-%d %H:%M:%S')
+line=$(grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3} INFO( \[[^] ]+\])? gateway\.run: profile boundary: (profile|default|none|unknown)$' "$home/logs/gateway.log" | tail -1)
+[ -n "$line" ] || { echo "FAIL: no whole 'profile boundary:' line in $home/logs/gateway.log"; exit 1; }
+case $line in
+  *' gateway.run: profile boundary: profile') ;;
+  *) echo "FAIL: this gateway runs without the profile boundary: $line"; exit 1 ;;
+esac
+printf '%s\n' "$line" | awk -v since="$since" -v limit="$limit" 'substr($0, 1, 19) >= since && substr($0, 1, 19) <= limit { ok = 1 } END { exit !ok }' \
+  || { echo "FAIL: the last boundary line is not from this start (it must be between $since and $limit): $line"; exit 1; }
+echo "OK: $line"
+CHECK
+```
+
+`s6-svstat` prints `up (pid N) S seconds` (Hermes' own supervisor wrapper reads the same line,
+`hermes_cli/service_manager.py`); the pattern also accepts `(pid N pgid N)`.
+
+Any `FAIL` line means that gateway is not proven to be inside its profile: wait out the
+minute and run it again, then read the log. `default` is what a gateway started without a
+profile says, and what a plain install says (not `none`: see "0007-profile-boundary" in the
+patches' README for the two rare states). The check reads whole log lines, so a log message
+with an embedded newline whose second line imitates the record would pass it; whether Hermes
+logs one at `gateway.run` INFO was not examined.
 
 ### The fleet monitor — bootstrapped, not assembled
 

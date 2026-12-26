@@ -62,9 +62,9 @@ diff --git a/hermes_cli/main.py b/hermes_cli/main.py
 +        # profile boundary of patch 0007 does nothing, and said so in one stderr line nobody reads. The only commands
 +        # that still run in the default home are the ones that are the way out of a missing sticky profile.
 +        if not (from_sticky_profile and _is_recovery_command_quietly(argv)):
-+            reason = (str(exc).strip().splitlines() or [""])[0][:200]
++            # The exception TYPE only: its message can carry a path, a name or a line of a file it was reading.
 +            print(
-+                f"Error: profile '{profile_name}' could not be applied ({type(exc).__name__}: {reason}); "
++                f"Error: profile '{profile_name}' could not be applied ({type(exc).__name__}); "
 +                "not starting in the default home",
 +                file=sys.stderr,
 +            )
@@ -76,11 +76,12 @@ diff --git a/tests/gateway/test_profile_boundary_log.py b/tests/gateway/test_pro
 new file mode 100644
 --- /dev/null
 +++ b/tests/gateway/test_profile_boundary_log.py
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,129 @@
 +"""Each gateway logs the state of the profile boundary once, at start.
 +
 +Kinerary (control-plane/deployment/hermes-patches/0009): ``agent.file_safety._profile_scope()`` says whether the file
-+tools are bounded to a profile (``profile``), run in the root as the default profile (``default``), in a plain install
++tools are bounded to a profile (``profile``), run in the root as the default profile (``default``: also what a PLAIN
++install is, see the test below), in a home nested inside the platform default home that is neither its root nor a profile
 +(``none``) or cannot tell (``unknown``). A gateway that is not in the ``profile`` state protects nothing, and nothing
 +said so. ``start_gateway`` now logs ``profile boundary: <state>`` once, after logging is set up, so it lands in the
 +profile's gateway.log. It names no path and no profile.
@@ -121,15 +122,38 @@ new file mode 100644
 +    elif which == "default":
 +        world.at(world.root)
 +    elif which == "none":
-+        plain = world.tmp / "plain"
-+        plain.mkdir()
-+        world.at(plain, world.tmp / "plain-root")   # a home that is not under a profiles/ directory of any root
++        nested = world.tmp / "nested-home"
++        nested.mkdir()
++        world.at(nested, world.tmp / "other-root")   # a home that is not the root, not a profile, and no profiles/ under its root
++                                                     # (a PLAIN install is not this: it is its own root, see the test below)
 +    else:
 +        world.at(world.root / "odd")   # a home that is not a profile while profiles/ exists
 +    records = _log_line(caplog)
 +    assert [r.getMessage() for r in records] == [f"profile boundary: {expected}"]
 +    assert records[0].levelno == logging.INFO
 +    assert str(world.tmp) not in records[0].getMessage() and "alsace" not in records[0].getMessage()
++
++
++def test_a_plain_install_logs_default_not_none(world, caplog, monkeypatch):
++    """A plain install is a HERMES_HOME that is not under a ``profiles/`` directory (or no HERMES_HOME at all): Hermes' own
++    root resolver then makes the home its own root, so the state is ``default``. ``none`` is the rare state of a home that
++    sits INSIDE the platform default home without being its root or a profile (checked just below)."""
++    import hermes_constants
++    fake_native = world.tmp / ".hermes"
++    monkeypatch.setattr(hermes_constants, "_get_platform_default_hermes_home", lambda: fake_native)   # the only thing relocated
++    plain = world.tmp / "somewhere" / "hermes-home"
++    plain.mkdir(parents=True)
++    monkeypatch.setenv("HERMES_HOME", str(plain))
++    assert [r.getMessage() for r in _log_line(caplog)] == ["profile boundary: default"]
++    monkeypatch.delenv("HERMES_HOME")
++    fake_native.mkdir()
++    assert [r.getMessage() for r in _log_line(caplog)] == ["profile boundary: default"]   # no HERMES_HOME at all
++    odd = fake_native / "odd"
++    odd.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(odd))
++    assert [r.getMessage() for r in _log_line(caplog)] == ["profile boundary: none"]
++    (fake_native / "profiles").mkdir()
++    assert [r.getMessage() for r in _log_line(caplog)] == ["profile boundary: unknown"]
 +
 +
 +def test_the_logger_belongs_to_the_gateway_component(world, caplog):
@@ -186,14 +210,15 @@ diff --git a/tests/hermes_cli/test_requested_profile_must_apply.py b/tests/herme
 new file mode 100644
 --- /dev/null
 +++ b/tests/hermes_cli/test_requested_profile_must_apply.py
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,118 @@
 +"""A profile that was asked for and cannot be applied stops the start instead of running in the default home.
 +
 +Kinerary (control-plane/deployment/hermes-patches/0009): ``_apply_profile_override`` re-homes the process for ``-p`` /
 +``--profile`` (and for the sticky ``active_profile``). On an unexpected error it used to print a warning and carry on
 +with the default home, where the profile boundary of 0007 does nothing. Now a requested profile that cannot be applied
-+exits non-zero with one stderr line. Not changed: a profile that does not exist (already an exit), a start with no
-+profile requested, and the recovery commands that run in the default home when the sticky profile is gone.
++exits non-zero with one stderr line that names the exception TYPE and never its message. Not changed: a profile that does
++not exist (already an exit), a start with no profile requested, and the recovery commands that run in the default home when
++the sticky profile is gone.
 +"""
 +from __future__ import annotations
 +
@@ -210,8 +235,18 @@ new file mode 100644
 +        monkeypatch.delenv(var, raising=False)
 +
 +
++def argv_profile(argv):
++    """The profile name the argv asks for (the tests above only use -p/--profile forms)."""
++    for i, a in enumerate(argv):
++        if a in ("-p", "--profile"):
++            return argv[i + 1]
++        if a.startswith("--profile="):
++            return a.split("=", 1)[1]
++    raise AssertionError(argv)
++
++
 +def _boom(name):
-+    raise RuntimeError("boom in profiles.py\nsecond line of the message")
++    raise RuntimeError("boom in profiles.py SECRET-PATH /data/profiles/alsace\nsecond line of the message")
 +
 +
 +def _run(tmp_path, monkeypatch, argv, *, sticky=None, exported_root=True, resolve=None):
@@ -248,8 +283,10 @@ new file mode 100644
 +    err = capsys.readouterr().err
 +    assert len([ln for ln in err.splitlines() if ln.strip()]) == 1, err
 +    assert "using default" not in err and "Warning" not in err
-+    assert "could not be applied" in err and "default home" in err
-+    assert "second line" not in err, "a multi-line exception must still be one line"
++    assert err == ("Error: profile '%s' could not be applied (RuntimeError); not starting in the default home\n"
++                   % argv_profile(argv)), err
++    for fragment in ("boom", "profiles.py", "SECRET-PATH", "/data/", "second line"):
++        assert fragment not in err, f"the exception's message leaked into the refusal line: {fragment!r}"
 +
 +
 +def test_a_sticky_profile_that_cannot_be_applied_stops_a_gateway(tmp_path, monkeypatch, capsys):
@@ -259,6 +296,8 @@ new file mode 100644
 +    err = capsys.readouterr().err
 +    assert len([ln for ln in err.splitlines() if ln.strip()]) == 1, err
 +    assert "using default" not in err
++    assert err == "Error: profile 'alsace' could not be applied (RuntimeError); not starting in the default home\n", err
++    assert "boom" not in err and "SECRET-PATH" not in err
 +
 +
 +@pytest.mark.parametrize("argv", [

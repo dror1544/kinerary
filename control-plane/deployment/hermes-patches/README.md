@@ -579,7 +579,7 @@ gateway, else `HERMES_HOME`) and the root (`hermes_constants.get_default_hermes_
 |---|---|---|
 | profile | home is `<root>/profiles/<one name>` | applies |
 | default | home **is** the root (the default profile, the CLI) | none; the root is not a profile |
-| none | any other home, and `<root>/profiles` does not exist | none (a plain install) |
+| none | any other home, and `<root>/profiles` does not exist | none. Rare: at `4097709b0c` Hermes' root resolver makes any `HERMES_HOME` outside the platform default home (`~/.hermes`) its own root, so **a plain install, and an unset `HERMES_HOME`, are `default`**; `none` is only a home nested inside the platform default home that is neither that root nor a profile (checked on the real resolver, 2026-12-26) |
 | unknown | any other home while `<root>/profiles` exists, or home or root cannot be resolved | everything under the root (and under a `profiles/..` parent of the home, and the home) is refused |
 
 "A profile" versus "the root running as the default profile" is read from that mapping, not guessed from a name: at
@@ -761,14 +761,22 @@ fell into that state on an unexpected error while applying a profile that was as
 (...), using default`, then the start went on in the root). Two changes:
 
 - **A requested profile that cannot be applied stops the start.** Hermes exits 1 with one stderr line,
-  `Error: profile '<name>' could not be applied (<ExceptionType>: <first line of the message>); not starting in the default home`,
-  before anything else loads. A profile that does not exist already exited 1 with its own message and still does (exit code
+  `Error: profile '<name>' could not be applied (<ExceptionType>); not starting in the default home`,
+  before anything else loads. It names the exception type and nothing of its message (a message can carry a path, or a
+  line of a file that was being read); the in-patch tests and the repo-side test plant text in the message and assert it
+  is absent. A profile that does not exist already exited 1 with its own message and still does (exit code
   1 on both, which a supervisor reads as a failed start, not as `GATEWAY_FATAL_CONFIG_EXIT_CODE` 78).
 - **Each gateway logs its boundary state once, at start**: `profile boundary: profile`, `default`, `none` or `unknown`, the
   state 0007's `_profile_scope()` computes, as an INFO record of the logger `gateway.run` (the module logger of
   `gateway/run.py`, under the `gateway` prefix of `hermes_logging`'s gateway component), so it lands in the profile's own
   `logs/gateway.log`. Real line: `2026-12-26 13:49:37,895 INFO gateway.run: profile boundary: profile`. It names no path, no
-  profile name and no secret. A state that cannot be computed is logged as `unknown`, never skipped.
+  profile name and no secret. A state that cannot be computed is logged as `unknown`, never skipped. **What each word
+  means in practice:** `profile` is a gateway started for a profile; `default` is the root running as the default
+  profile **and a plain install** (a `HERMES_HOME` outside the platform default home, or none: Hermes' root resolver makes
+  it its own root, measured on the real resolver and the real `start_gateway` on 2026-12-26; this was first written, in the
+  table of 0007 above, as `none`, which it is not); `none` is only a home nested inside the platform default home that is
+  neither its root nor a profile, with no `profiles/`; `unknown` is the same home with a `profiles/` directory, or a home that
+  cannot be resolved. Only `profile` is a gateway inside a boundary.
 
 **Every way a profile is requested at `4097709b0c`, and how each is treated.** Read from `hermes_cli/main.py`, `_parser.py`,
 `gateway/run.py`, `hermes_cli/profiles.py` and the callers that spawn `hermes`:
@@ -803,14 +811,21 @@ line is logged: it is not the process that serves. A multiplexed gateway reports
 the profiles it routes turns to. An unreadable sticky `active_profile` (invalid bytes, permission) is skipped before any
 application, as before, so the gateway follows no profile and logs `default`. A `-p` value that cannot be a profile name
 (`a:b`, or after the subcommand) is not scanned as a profile; argparse then rejects it (checked on 2026-12-26), so nothing
-starts. Nothing watches the log line: reading it is a rollout step (`docs/control-plane-vm-deployment.md`). Exit 1 under a
+starts. Nothing watches the log line: reading it is a rollout step, and `grep 'profile boundary:' gateway.log | tail -1` is
+not that step: a gateway that failed to start writes nothing, so the previous start's line stays last and passes, and an
+unanchored grep also matches any line that merely contains the words. The runbook's check (`docs/control-plane-vm-deployment.md`,
+"Check each profile's gateway after a rollout that carries 0009") passes only for a gateway the supervisor says has been up
+at least 60 seconds, whose last whole line `<timestamp> INFO[ [<session>]] gateway.run: profile boundary: profile` is not
+older than that process; `tests/scripts/test_hermes_patch_profile_requested.py` runs the runbook's own block against
+stubbed supervisor and clock and against lines the real gateway wrote. Exit 1 under a
 supervisor restarts the slot like any failed start; the patch does not choose 78.
 
-**Tests the patch carries:** `tests/hermes_cli/test_requested_profile_must_apply.py` (21 cases with the log tests below: the
-refusal for each flag form and for `-p default`, one stderr line for a multi-line exception, the sticky form, the recovery
-commands, a valid profile, no request, a missing profile) and `tests/gateway/test_profile_boundary_log.py` (the four states,
-no path or name in the line, the logger under the gateway component, an uncomputable state, and `start_gateway` logging it
-once between the logging setup and the runner). At `4097709b0c` with 0001-0008, 15 of the 21 fail and all pass patched; the
+**Tests the patch carries:** `tests/hermes_cli/test_requested_profile_must_apply.py` (the refusal for each flag form and for
+`-p default`, the exact one stderr line with the exception type and no word of a multi-line message that carries a path, the
+sticky form, the recovery commands, a valid profile, no request, a missing profile) and `tests/gateway/test_profile_boundary_log.py`
+(the four states, no path or name in the line, a plain install and an unset `HERMES_HOME` logging `default` through the real
+root resolver, the logger under the gateway component, an uncomputable state, and `start_gateway` logging it once between the
+logging setup and the runner). 22 cases in all. At `4097709b0c` with 0001-0008, 16 of the 22 fail and all pass patched; the
 six that pass on both are the unchanged cases. `tests/scripts/test_hermes_patch_profile_requested.py` starts the real
 `hermes_cli.main` the VM's way, against a `git archive` of `BASE_REV` for the stock tree (0001-0008) and the patched one, with a
 forced failure inside the profile override, and asserts the exit, the stderr line, that the gateway is never reached and nothing
