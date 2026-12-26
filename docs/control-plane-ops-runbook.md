@@ -62,7 +62,10 @@ this order, per trip:
    for a trip only after a refresh of its companion ended `REFRESHED ... guard=<version>`**
    (a rollout refuses anything else), never on a successful install alone: an install ends
    `INSTALLED`, or `ALREADY_PRESENT` over an existing profile, with a
-   `WARN PRIVATE_GUARD_INACTIVE` line when the guard did not take.
+   `WARN PRIVATE_GUARD_INACTIVE` line when the guard did not take. A rollout whose steps leave
+   out the companion (`site,bridge` only) does not look at the guard at all. `trip-rollout.py`
+   and `companion-refresh-prompts.sh` are updated together: the rollout reads the `guard=` the
+   refresh prints, and refuses a verdict without it.
    **Before each release**, on a machine with Hermes installed, run
    `python3 -m unittest tests/scripts/test_private_guard_real_gateway.py`: it starts real
    gateways and is the only test that shows the check passes on a real one. CI skips it

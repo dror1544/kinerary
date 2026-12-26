@@ -259,14 +259,17 @@ else
   LOG="/opt/data/profiles/$PROFILE/logs/agent.log"
   LOCAL_PY=python3
   run_py() { docker exec -i "$CONTAINER" python3 -c "$@"; }
-  # Only a log the container confirms is missing is 0 (`test -e` answers 1); a failed exec, or a size that cannot be read, is an
-  # error: taking it as 0 would read the whole old log and accept an old armed line (review of #964, H3).
+  # The container answers in words, `missing` or `size <digits>`, and only those count: the docker client's own exit status is 1
+  # for "no such container" and "no daemon" too, so an exit status cannot say "missing". Anything else is an error: taking it as 0
+  # would read the whole old log and accept an old armed line (review of #964, H3).
   log_bytes() {
-    local rc=0 n
-    docker exec "$CONTAINER" test -e "$LOG" 2>/dev/null || rc=$?
-    [ "$rc" = 1 ] && { echo 0; return 0; }
-    [ "$rc" = 0 ] || return 1
-    n="$(docker exec "$CONTAINER" wc -c "$LOG" 2>/dev/null | awk '{print $1}')" && printf '%s' "$n" | grep -Eq '^[0-9]+$' && printf '%s\n' "$n"
+    local answer
+    answer="$(docker exec "$CONTAINER" sh -c 'if [ -e "$1" ]; then printf "size %s\n" "$(wc -c < "$1" | tr -d " ")"; else echo missing; fi' sh "$LOG" 2>/dev/null)" || return 1
+    case "$answer" in
+      missing) echo 0 ;;
+      size\ *) answer="${answer#size }"; printf '%s' "$answer" | grep -Eq '^[0-9]+$' || return 1; printf '%s\n' "$answer" ;;
+      *) return 1 ;;
+    esac
   }
   log_from() { docker exec "$CONTAINER" tail -c "+$1" "$LOG" 2>/dev/null || true; }
   restart_gateway() {

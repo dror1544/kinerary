@@ -582,15 +582,24 @@ sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertRegex(result.stdout.strip(), rf"^REFRESHED {PROFILE} prompts=[0-9]+ tools=skipped guard=not-checked$")
 
+    def docker_size_fails(self, after_restart: bool) -> None:
+        """`docker exec` of the size question exits 1, as the client does for "no such container" or "no daemon": at the mark, or
+        only once the gateway was restarted."""
+        docker = (self.bin / "docker").read_text()
+        started = self.fake / "started"
+        hook = (f'if cmd[0] in ("sh", "test", "wc") and any("agent.log" in a for a in cmd) and ({after_restart!r} is False or os.path.exists({str(started)!r})):\n    sys.exit(1)\n'
+                'if cmd[0] == "hermes":')
+        docker = docker.replace('if cmd[0] == "hermes":', hook, 1)
+        docker = docker.replace('    if "start" in cmd:\n', f'    if "start" in cmd:\n        open({str(started)!r}, "w").close()\n', 1)
+        (self.bin / "docker").write_text(docker)
+
     def test_a_log_size_the_container_cannot_read_stops_the_run_before_the_restart(self) -> None:
-        # A failed `docker exec` size reading is not "empty": read as 0, the whole old log would be new and an old armed line would
-        # pass (review of #964, H3). Only a log the container confirms is missing is 0.
+        # A failed size reading is not "empty": read as 0, the whole old log would be new and an old armed line would pass (review of
+        # #964, H3). The docker client exits 1 for a missing container or daemon too, so only the container's own word counts.
         self.linux()
         with self.log.open("a") as fh:
             fh.write(armed_line(guard_version()) + "\n")
-        docker = (self.bin / "docker").read_text()
-        (self.bin / "docker").write_text(docker.replace('if cmd[0] == "hermes":',
-                                                        'if cmd[0] == "wc":\n    sys.exit(125)\nif cmd[0] == "hermes":', 1))
+        self.docker_size_fails(after_restart=False)
         self.guard_says()
         result = self.run_script("--registration-wait", "2", PROFILE)
         self.assertEqual(9, result.returncode, result.stdout + result.stderr)
@@ -598,6 +607,17 @@ sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
         self.assertIn("NOT restarted", result.stderr)
         self.assertNotIn("REFRESHED", result.stdout)
         self.assertNotIn("gateway start", self.calls.read_text(), "the gateway was not restarted")
+
+    def test_a_log_size_that_fails_after_the_restart_is_not_evidence_either(self) -> None:
+        self.linux()
+        with self.log.open("a") as fh:
+            fh.write(armed_line(guard_version()) + "\n")   # an old line: only a reading from the mark could make it count
+        self.docker_size_fails(after_restart=True)
+        self.guard_says()
+        result = self.run_script("--registration-wait", "2", PROFILE)
+        self.assertEqual(7, result.returncode, result.stdout + result.stderr)
+        self.assertIn(self.NOT_ARMED, result.stderr)
+        self.assertNotIn("REFRESHED", result.stdout)
 
     def test_a_log_the_container_confirms_is_missing_is_read_from_its_start(self) -> None:
         self.linux()
