@@ -1196,3 +1196,91 @@ index ce8cb5d..f5c63cb 100644
      if not target.exists():  # list what IS there so the model can pick the right path
          available = [str(f.relative_to(skill_dir)) for subdir in ALLOWED_SUBDIRS
                       if (skill_dir / subdir).exists() for f in (skill_dir / subdir).rglob("*") if f.is_file()]
+diff --git a/tools/terminal_scope.py b/tools/terminal_scope.py
+--- a/tools/terminal_scope.py
++++ b/tools/terminal_scope.py
+@@ -86,6 +86,10 @@
+     return default if value is None else str(value)
+ 
+ 
++# The spellings of "this profile's own home" a ``terminal.cwd`` may use (patch 0007).
++_PROFILE_HOME_REFS = ("${HERMES_HOME}", "${env:HERMES_HOME}")
++
++
+ def build_profile_terminal_scope(
+     hermes_home: "Any", *, env_overlay: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+     """Build the COMPLETE effective ``TERMINAL_*`` policy for a profile home.
+@@ -114,6 +118,13 @@
+             if value is None or (cfg_key == "cwd" and str(value).strip() in {".", "auto", "cwd"}):
+                 continue
+             env_var = TERMINAL_CONFIG_ENV_MAP.get(cfg_key)
++            if cfg_key == "cwd" and isinstance(value, str):
++                # Kinerary (patch 0007): ``${HERMES_HOME}`` in ``terminal.cwd`` names THIS profile's home. The gateway's
++                # own config load expands it from the process environment, which is the launch profile's home; this
++                # builder reads the file raw (no expansion at all) for the profile a turn is ROUTED to, so without
++                # this the cwd of a routed turn would be the literal text ``${HERMES_HOME}``.
++                for _ref in _PROFILE_HOME_REFS:
++                    value = value.replace(_ref, str(home))
+             if env_var:
+                 # List/dict config values must be JSON (same contract as
+                 # apply_terminal_config_to_env). str() yields Python repr, which
+diff --git a/tests/tools/test_terminal_scope_profile_home.py b/tests/tools/test_terminal_scope_profile_home.py
+new file mode 100644
+--- /dev/null
++++ b/tests/tools/test_terminal_scope_profile_home.py
+@@ -0,0 +1,55 @@
++"""``terminal.cwd: ${HERMES_HOME}`` is the profile's own home, also for a turn routed to that profile.
++
++Kinerary (control-plane/deployment/hermes-patches/0007): a profile's file tools resolve a relative path against the
++working directory, and on a data volume that is the Hermes root, which the profile boundary refuses. A profile therefore
++sets ``terminal.cwd`` to its own home. The gateway's own config load expands ``${HERMES_HOME}`` from the process
++environment, which is right for a gateway started with ``-p <name>``. A multiplexed gateway routes turns to other
++profiles and builds each one's terminal policy from the raw file with ``build_profile_terminal_scope``, which expanded
++nothing: the cwd of such a turn was the literal text ``${HERMES_HOME}``. It now names the profile the policy is built for.
++"""
++from __future__ import annotations
++
++import pytest
++
++from tools.terminal_scope import build_profile_terminal_scope
++
++
++@pytest.fixture(autouse=True)
++def _quiet_secret_loading(monkeypatch):
++    monkeypatch.setattr("agent.secret_scope.build_profile_secret_scope", lambda _h: {})
++    monkeypatch.setattr("hermes_cli.env_loader.hydrate_profile_secret_sources", lambda _h: None)
++
++
++def _profile(tmp_path, name, cwd):
++    home = tmp_path / "data" / "profiles" / name
++    home.mkdir(parents=True)
++    (home / "config.yaml").write_text(f"terminal:\n  cwd: {cwd}\n", encoding="utf-8")
++    return home
++
++
++def test_the_routed_profile_gets_its_own_home_not_the_launch_profiles(tmp_path, monkeypatch):
++    launch = tmp_path / "data" / "profiles" / "launch"
++    launch.mkdir(parents=True)
++    monkeypatch.setenv("HERMES_HOME", str(launch))
++    routed = _profile(tmp_path, "routed", "${HERMES_HOME}")
++    assert build_profile_terminal_scope(routed)["TERMINAL_CWD"] == str(routed)
++
++
++def test_the_env_spelling_and_a_subfolder_work_too(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "elsewhere"))
++    one = _profile(tmp_path, "one", "${env:HERMES_HOME}")
++    two = _profile(tmp_path, "two", "${HERMES_HOME}/workspace")
++    assert build_profile_terminal_scope(one)["TERMINAL_CWD"] == str(one)
++    assert build_profile_terminal_scope(two)["TERMINAL_CWD"] == f"{two}/workspace"
++
++
++def test_a_literal_cwd_and_the_placeholders_are_left_alone(tmp_path):
++    literal = _profile(tmp_path, "literal", str(tmp_path / "somewhere"))
++    assert build_profile_terminal_scope(literal)["TERMINAL_CWD"] == str(tmp_path / "somewhere")
++    dot = _profile(tmp_path, "dot", '"."')
++    assert "${" not in build_profile_terminal_scope(dot).get("TERMINAL_CWD", "")
++
++
++def test_no_scope_value_is_the_unexpanded_reference(tmp_path):
++    home = _profile(tmp_path, "any", "${HERMES_HOME}")
++    assert all("${HERMES_HOME}" not in v for v in build_profile_terminal_scope(home).values())

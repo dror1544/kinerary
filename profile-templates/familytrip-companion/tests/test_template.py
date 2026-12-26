@@ -181,6 +181,19 @@ class Tests(unittest.TestCase):
   td,o,c=self.go(d); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
   overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
   self.assertEqual(overlay['timezone'],'Asia/Tokyo')
+ def test_rendered_overlay_sets_the_working_directory_to_the_profiles_own_home(self):
+  # A companion's file tools resolve a relative path (`references/notes.md`) against the working directory, and the
+  # gateway starts in the Hermes data directory, which is the ROOT of every profile, not the profile. Patch 0007
+  # (control-plane/deployment/hermes-patches) keeps a profile's file tools inside that profile, so a relative path
+  # resolved against the root would be refused or would miss. The reference is Hermes' own, expanded when the gateway
+  # reads the config: the rendered file carries a single-dollar `${HERMES_HOME}` (written `$${HERMES_HOME}` in the
+  # template, whose renderer would otherwise try to substitute it) and names no path of any deployment.
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
+  self.assertEqual(overlay['terminal'],{'cwd':'${HERMES_HOME}'})
+  raw=(ROOT/'templates'/'config.overlay.yaml.tpl').read_text()
+  self.assertIn('cwd: $${HERMES_HOME}',raw)
+  self.assertNotRegex(raw,r'cwd:\s*/')
  def test_soul_schedules_messages_at_nine_local(self):
   td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
   soul=(o/'SOUL.md').read_text(); tz=json.loads((ROOT/'example.handoff.json').read_text())['trip']['timezone']

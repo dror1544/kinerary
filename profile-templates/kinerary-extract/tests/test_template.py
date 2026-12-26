@@ -113,5 +113,24 @@ class OneSourceForTheRouting(unittest.TestCase):
                 self.assertIn(f'config set {section}.{key} {val}', install_md)
 
 
+
+class NoWorkingDirectory(unittest.TestCase):
+    """The extraction profile is a one-shot, tool-less call, so it has no file tools and needs no `terminal.cwd`.
+
+    The other two profiles set `terminal.cwd` to their own home so the relative paths their file tools use resolve
+    inside the profile (patch 0007). This one is not given the key on purpose: `render_extract.py` turns every scalar of
+    the overlay into a `hermes config set` line of INSTALL.md, run by a shell, and a shell would expand `${HERMES_HOME}`
+    from the installer's own environment (the Hermes root) before Hermes ever saw it. If this profile is ever given
+    file tools, this test is where to learn that it needs a working directory, and how to write one.
+    """
+
+    def test_the_overlay_has_no_terminal_block_and_says_the_profile_has_no_tools(self):
+        import yaml
+        overlay = yaml.safe_load((ROOT / 'templates' / 'config.overlay.yaml').read_text())
+        self.assertNotIn('terminal', overlay)
+        readme = (ROOT / 'README.md').read_text()
+        self.assertIn('No memory, no persistence, no gateway', readme)
+        self.assertNotIn('toolsets', overlay.get('agent', {}))
+
 if __name__ == '__main__':
     unittest.main()

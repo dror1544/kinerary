@@ -69,3 +69,13 @@ gateway:
   # Unused under relay routing, kept for the non-relay path. source.profile
   # decides the target; a static platform/chat_id route table does not.
   profile_routes: []
+# The working directory of the file tools: this profile's own home. `read_file`, `search_files`, `write_file` and `patch`
+# resolve a relative path against `terminal.cwd`; unset, that is the directory the gateway was started in, the Hermes
+# data directory that holds every profile, and Hermes patch 0007 (control-plane/deployment/hermes-patches) refuses what a
+# profile reaches outside its own folder. Measured on the VM on 2026-12-26: the interviewer's stored tool calls used
+# relative paths 69 times. `$${HERMES_HOME}` is Hermes' own reference to the active home (the doubled dollar is this
+# template's escape; the rendered file carries one) and is also expanded for a turn the multiplexed gateway routes to
+# the profile (patch 0007). An install that gives the profile a separate workspace (INSTALL.md, `--workspace`) sets
+# `terminal.cwd` to that folder afterwards, with `config set`, and that value wins.
+terminal:
+  cwd: $${HERMES_HOME}

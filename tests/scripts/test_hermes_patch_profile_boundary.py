@@ -68,8 +68,10 @@ class ThePatchIsCarried(unittest.TestCase):
         files = {f for f in touched_files() if not f.startswith("tests/")}
         self.assertEqual(files, {
             "agent/file_safety.py", "agent/context_references.py", "gateway/platforms/base.py",
-            "tools/skill_manager_tool.py", "tools/session_search_tool.py"})
+            "tools/skill_manager_tool.py", "tools/session_search_tool.py",
+            "tools/terminal_scope.py"})   # the last: ${HERMES_HOME} in terminal.cwd for a routed profile (README, "the working directory")
         self.assertIn("tests/agent/test_profile_boundary.py", set(touched_files()))
+        self.assertIn("tests/tools/test_terminal_scope_profile_home.py", set(touched_files()))
 
     def test_it_adds_no_hunk_to_a_file_outside_hermes_tests_and_sources(self) -> None:
         for f in touched_files():
