@@ -92,18 +92,27 @@ export const DEFAULT_FAILURE_PERIOD: FailurePeriod = "7d";
 // ── Releases ─────────────────────────────────────────────────────────────────
 
 export interface OpsRelease { id: string; revision: string; status: string; promotedAt: string | null; sanitationFailed: boolean }
-export interface OpsReleaseTrip { tripId: string; slug: string; releaseId: string | null; lastRollout: string | null }
+/** The trip's newest rollout, as `rolloutOf` (control-plane/api/src/owner-ops.ts) sends it: `result` is "running", "ok" or "failed". */
+export interface OpsRollout { result: string; failedStep: string | null; at: string | null }
+export interface OpsReleaseTrip { tripId: string; slug: string; releaseId: string | null; lastRollout: OpsRollout | null }
 export interface OpsReleases { commit: string | null; releases: OpsRelease[]; trips: OpsReleaseTrip[] }
 
 export const shortHash = (value: string) => value.slice(0, 7);
 
-function rolloutText(raw: unknown): string | null {
-  if (typeof raw === "string") return asText(raw);
+function readRollout(raw: unknown): OpsRollout | null {
+  if (typeof raw === "string") { const result = asText(raw); return result ? { result, failedStep: null, at: null } : null; }
   if (!isRecord(raw)) return null;
   const result = asText(raw.result) ?? asText(raw.status);
-  const at = asText(raw.at) ?? asText(raw.finishedAt) ?? asText(raw.startedAt);
-  if (!result && !at) return null;
-  return [result ? spaced(result) : null, at].filter(Boolean).join(" ");
+  if (!result) return null;
+  return { result, failedStep: asText(raw.failedStep), at: asText(raw.finishedAt) ?? asText(raw.at) ?? asText(raw.startedAt) };
+}
+
+/** One short phrase for a rollout that did not succeed ("last rollout failed at site build"); nothing (null) for one that did, or none. */
+export function rolloutPhrase(rollout: OpsRollout | null): { text: string; failed: boolean; dateJoiner: string } | null {
+  if (!rollout || rollout.result === "ok") return null;
+  if (rollout.result === "running") return { text: "rolling out", failed: false, dateJoiner: " since " };
+  const step = rollout.failedStep ? ` at ${spaced(rollout.failedStep)}` : "";
+  return { text: `last rollout ${rollout.result === "failed" ? "failed" : spaced(rollout.result)}${step}`, failed: true, dateJoiner: ", " };
 }
 
 export function readReleases(raw: unknown): OpsReleases {
@@ -121,7 +130,7 @@ export function readReleases(raw: unknown): OpsReleases {
     if (!isRecord(item)) return [];
     const tripId = asText(item.tripId);
     if (!tripId) return [];
-    return [{ tripId, slug: asText(item.slug) ?? tripId, releaseId: asText(item.releaseId), lastRollout: rolloutText(item.lastRollout) }];
+    return [{ tripId, slug: asText(item.slug) ?? tripId, releaseId: asText(item.releaseId), lastRollout: readRollout(item.lastRollout) }];
   });
   return { commit: commit ? shortHash(commit) : null, releases, trips };
 }

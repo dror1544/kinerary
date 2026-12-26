@@ -81,7 +81,9 @@ export type OwnerAuditAction =
   // Provider status and budget alerts (x-owner-f6-provider-status-alerts.md): a count of keys checked, three thresholds. Never an outcome per key.
   | "owner.models.check" | "owner.alerts.settings"
   // Operations (x-owner-f7-operations.md): a trip or request id and the outcome code. Never a reason's text, never a person's data.
-  | "owner.read.ops" | "owner.ops.retry" | "owner.ops.suspend" | "owner.ops.resume" | "owner.ops.switch" | "owner.ops.signup_decide";
+  | "owner.read.ops" | "owner.ops.retry" | "owner.ops.suspend" | "owner.ops.resume" | "owner.ops.switch" | "owner.ops.signup_decide"
+  // Sending a person the self-service password reset (x-owner-f8-admin-housekeeping.md): the account id and an outcome code. Never the address, the token or the link.
+  | "owner.accounts.password_reset";
 
 /**
  * One row in `audit_events`, the table `/v1/admin/audit` reads. `actorRef` is `owner:<id>` or `owner:anonymous`; `targetRef` is an id.

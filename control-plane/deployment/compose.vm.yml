@@ -84,6 +84,11 @@ services:
       # Owner dashboard S4 (docs/specs/sprint-10/x-owner-dashboard.md, section C): "1" mounts the live view (api) and starts the relay's heartbeat
       # (relay). Unset is off. The view's messages are the assistant events, so ASSISTANT_EVENTS_ENABLED must also be 1 on the relay.
       OWNER_LIVE_ENABLED: ${OWNER_LIVE_ENABLED:-}
+      # Owner dashboard F6 to F8 (docs/control-plane-vm-deployment.md, "Owner dashboard"). Each is on only when exactly 1; unset is off.
+      OWNER_PROVIDER_CHECKS_ENABLED: ${OWNER_PROVIDER_CHECKS_ENABLED:-}
+      OWNER_ALERTS_ENABLED: ${OWNER_ALERTS_ENABLED:-}
+      OWNER_OPERATIONS_ENABLED: ${OWNER_OPERATIONS_ENABLED:-}
+      OWNER_PASSWORD_RESET_ENABLED: ${OWNER_PASSWORD_RESET_ENABLED:-}
       # Provider credentials saved in the owner dashboard (docs/specs/sprint-10/x-owner-model-settings.md). The reference names the
       # 32-byte key they are sealed under; the usual form is env://MODEL_CREDENTIAL_KEY with the key itself beside it. Both unset
       # (the default): nothing is stored or read, and saving a credential on the page answers 503.

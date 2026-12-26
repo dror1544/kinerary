@@ -33,6 +33,7 @@ import { modelRunnerFromEnv } from "./model-runner.js";
 import { startProviderCheckLoop } from "./owner-provider-status.js";
 import { startAlertLoop } from "./owner-alerts.js";
 import { announceOwnerOperations, type OwnerOpsDeps } from "./owner-ops.js";
+import { announceOwnerPasswordReset, type OwnerPasswordResetDeps } from "./owner-password-reset.js";
 import { modelCredentialStoreFromEnv } from "./model-credentials.js";
 import type { OwnerModelsDeps } from "./owner-models.js";
 import { databaseUsageLedger, setProcessUsageLedger, usageLedgerFromEnv, withUsageLedger } from "./usage-ledger.js";
@@ -323,7 +324,17 @@ if (ownerSettings) {
 const ownerOps: OwnerOpsDeps | undefined = announceOwnerOperations(process.env, (line) => process.stderr.write(`${line}\n`), ownerSettings !== undefined)
   ? { ...(planner ? { planner: { approvalTtlSeconds: planner.config.approvalTtlSeconds, operatorChatId: planner.config.operatorChatId } } : {}), kick: (tripId: string | null) => featurePush?.kick(tripId), revision: process.env.KINERARY_REV }
   : undefined;
-const owner = ownerSettings ? { db: pool, origin: ownerSettings.origin, host: ownerSettings.host, secureCookies: ownerSettings.secureCookies, sessionTtlSeconds: ownerSettings.sessionTtlSeconds, ...(announcements ? { announcements } : {}), ...(ownerLive ? { live: ownerLive } : {}), ...(ownerModels ? { models: ownerModels } : {}), ...(ownerOps ? { ops: ownerOps } : {}), providerChecksEnabled: process.env.OWNER_PROVIDER_CHECKS_ENABLED === "1", alerts: { enabled: process.env.OWNER_ALERTS_ENABLED === "1", destination: operatorNoticesChatId ? "notices_chat" as const : operatorChatId ? "owner_chat" as const : "none" as const }, flightService } : undefined;
+// Sending a person the portal's own password reset (owner dashboard F8, owner-password-reset.ts): `POST /v1/owner/accounts/:id/password-reset`, only with the
+// owner surface AND OWNER_PASSWORD_RESET_ENABLED exactly "1". It uses the portal's mailer and `web.public_origin` (the same as the self-service route) and the
+// organizers' address reader of the announcements; a part that is missing is said at boot and the route answers 503. Said either way, once.
+const ownerPasswordResetDeps: OwnerPasswordResetDeps = {
+  // The announcements' rule: a log-only mailer delivers nothing, so it is no mailer here (a false 202 would be a silent failure), except on a development stack.
+  mailer: portal?.mailer && (!(portal.mailer instanceof LogMailer) || profile.environment === "development") ? portal.mailer : undefined, publicOrigin: portal?.publicOrigin, addressFor: announcements?.addressFor, emailLog: portal?.emailAuthLog,
+};
+const ownerPasswordReset: OwnerPasswordResetDeps | undefined = announceOwnerPasswordReset(process.env, (line) => process.stderr.write(`${line}\n`), ownerSettings !== undefined, ownerPasswordResetDeps)
+  ? ownerPasswordResetDeps
+  : undefined;
+const owner = ownerSettings ? { db: pool, origin: ownerSettings.origin, host: ownerSettings.host, secureCookies: ownerSettings.secureCookies, sessionTtlSeconds: ownerSettings.sessionTtlSeconds, ...(announcements ? { announcements } : {}), ...(ownerLive ? { live: ownerLive } : {}), ...(ownerModels ? { models: ownerModels } : {}), ...(ownerOps ? { ops: ownerOps } : {}), ...(ownerPasswordReset ? { passwordReset: ownerPasswordReset } : {}), providerChecksEnabled: process.env.OWNER_PROVIDER_CHECKS_ENABLED === "1", alerts: { enabled: process.env.OWNER_ALERTS_ENABLED === "1", destination: operatorNoticesChatId ? "notices_chat" as const : operatorChatId ? "owner_chat" as const : "none" as const }, flightService } : undefined;
 
 // The interviewer agent's chat-addressed interview routes, which the MCP
 // sidecar forwards `get_interview_for_chat` / `submit_answer_for_chat` to.
@@ -403,6 +414,11 @@ if (assistantEventsIngestKey) {
     ["CONTROL_PLANE_ADMIN_KEY", adminKey],
     ["ASSISTANT_EVENTS_INGEST_KEY", assistantEventsIngestKey],
   ];
+  // The admin and operator keys are never rate-limited when right (app.ts), so their length is what stands between a guesser and the
+  // routes. Said once at start, by name and never by value; a warning, so a deployment with a short key still starts.
+  for (const [name, value] of [["CONTROL_PLANE_OPERATOR_KEY", operatorKey], ["CONTROL_PLANE_ADMIN_KEY", adminKey]] as const) {
+    if (value && value.length < 32) console.log(structuredLog("warn", "control_plane.short_shared_key", { key: name, min_length: 32 }));
+  }
   const seen = new Map<string, string>();
   for (const [name, value] of named) {
     if (!value) continue;

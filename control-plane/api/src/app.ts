@@ -41,6 +41,7 @@ import { registerOwnerRoutes, type OwnerDependencies } from "./owner-routes.js";
 import { FEATURE_SWITCH_STATUS, resumeRefusalStatus, retryRefusalStatus, retrySuccessBody, suspendRefusalStatus } from "./owner-ops.js";
 import { ingestHermesToolOutcomes } from "./hermes-ingest.js";
 import { timingSafeKeyMatch } from "./secure-compare.js";
+import { createKeyAttemptLimiter } from "./key-attempt-limiter.js";
 import { reportInterviewUsage } from "./interview-usage.js";
 import type { UsageLedger } from "./usage-ledger.js";
 import { describeFeatureSwitches, findTrip, listFeatureSwitches, setFeatureSwitch } from "./feature-switches.js";
@@ -238,6 +239,38 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
   // API (public_api.trust_proxy): a header the caller can set must never name
   // the address the sign-in limiters count.
   const app = Fastify({ logger: false, trustProxy: profile.public_api.trust_proxy ?? false });
+
+  // The shared admin key and the operator key: WRONG keys are limited per client address (key-attempt-limiter.ts; owner dashboard F8,
+  // rule 6). One limiter per app and per key, so a wrong operator key never spends the admin key's budget. A missing or empty key is
+  // the existing 401 and is not a guess, so it is not counted.
+  //
+  // The RIGHT key is never refused, blocked address or not (boundary review 2026-12-26, M1): several clients can share one address
+  // behind a proxy, and a limit that also stopped the right key let anyone lock the administrator out with ten requests a minute. A
+  // long random key is not found by guessing at any rate; what the limit buys is that a blocked address's wrong keys are answered 429
+  // before any route runs.
+  const adminKeyAttempts = createKeyAttemptLimiter();
+  const operatorKeyAttempts = createKeyAttemptLimiter();
+  function keyAttempt(limiter: ReturnType<typeof createKeyAttemptLimiter>, request: { ip?: string }, matches: boolean): boolean {
+    if (matches) return true;
+    const address = request.ip ?? "unknown";
+    if (!limiter.isBlocked(address)) limiter.recordFailure(address);
+    return false;
+  }
+  app.addHook("onRequest", async (request, reply) => {
+    // The path as the router will see it (percent-encoding decoded), and the route's own pattern when there is one: a request that reaches an
+    // admin route by an encoded spelling must not slip past a prefix test on the raw text.
+    let path = request.url.split("?", 1)[0]!;
+    try { path = decodeURIComponent(path); } catch { /* a path that does not decode matches no route */ }
+    const pattern = request.routeOptions?.url ?? "";
+    const under = (prefix: string) => path.startsWith(prefix) || pattern.startsWith(prefix);
+    const admin = under("/v1/admin/");
+    const limiter = admin ? adminKeyAttempts : under("/internal/operator/") ? operatorKeyAttempts : undefined;
+    if (!limiter || !limiter.isBlocked(request.ip)) return undefined;
+    const configured = admin ? dependencies.admin?.apiKey : dependencies.operator?.apiKey;
+    const provided = request.headers["x-api-key"];
+    if (configured && typeof provided === "string" && provided.length > 0 && timingSafeKeyMatch(provided, configured)) return undefined;
+    return reply.code(429).header("retry-after", String(limiter.retryAfterSeconds(request.ip))).send({ error: "RATE_LIMITED" });
+  });
 
   // The route list is collected from Fastify rather than written out by hand:
   // the hand-maintained version still advertised sprint 4 and listed none of
@@ -1623,11 +1656,12 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
   // invitation is an address and a language, and everything else about it is
   // derived here from rows this database already holds.
 
-  function operatorAuth(request: { headers: unknown }): boolean {
+  function operatorAuth(request: { headers: unknown; ip?: string }): boolean {
     const deps = dependencies.operator;
     if (!deps) return false;
     const providedKey = (request.headers as Record<string, unknown>)["x-api-key"];
-    return typeof providedKey === "string" && providedKey.length > 0 && providedKey === deps.apiKey;
+    if (typeof providedKey !== "string" || providedKey.length === 0) return false;
+    return keyAttempt(operatorKeyAttempts, request, timingSafeKeyMatch(providedKey, deps.apiKey));
   }
 
   app.post("/internal/operator/invitations/preview", async (request, reply) => {
@@ -1783,11 +1817,12 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
   // write the audit row must never turn a successful read into a 500, so it
   // is logged and swallowed rather than thrown.
 
-  function adminAuth(request: { headers: unknown }): boolean {
+  function adminAuth(request: { headers: unknown; ip?: string }): boolean {
     const deps = dependencies.admin;
     if (!deps) return false;
     const providedKey = (request.headers as Record<string, unknown>)["x-api-key"];
-    return typeof providedKey === "string" && providedKey.length > 0 && providedKey === deps.apiKey;
+    if (typeof providedKey !== "string" || providedKey.length === 0) return false;
+    return keyAttempt(adminKeyAttempts, request, timingSafeKeyMatch(providedKey, deps.apiKey));
   }
 
   async function auditAdminRead(action: string, targetRef: string): Promise<void> {

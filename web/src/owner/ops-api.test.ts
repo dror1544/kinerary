@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { OwnerApiError } from "./owner-api";
 import {
   describeOpsError, documentStoreLine, readFailures, readReleases, readSignups, readTripOps, resumeSentence, sendRefusalsLine,
-  sourceWords, tripNeedsLive,
+  rolloutPhrase, sourceWords, tripNeedsLive,
 } from "./ops-api";
 
 /** The readers are tolerant on purpose: the server half is built at the same time, and a missing field must read as "nothing", never throw. */
@@ -189,5 +189,25 @@ describe("the shapes the server really sends", () => {
     const trip = readTripOps({ tripId: "trip_1", state: "active", suspended: false, suspension: null, release: { currentReleaseId: "rel_abc", previousReleaseId: null, lastRollout: null }, companion: { state: "unknown", line: "Status unavailable", asOf: null, rows: [] }, can: {}, switches: [] });
     expect(JSON.stringify(trip)).toContain("rel_abc");
     expect(JSON.stringify(trip)).toContain("Status unavailable");
+  });
+});
+
+describe("the last rollout of a trip", () => {
+  const rollout = (over: Record<string, unknown>) => readReleases({
+    trips: [{ tripId: "trip_1", slug: "alsace", releaseId: "rel_1", lastRollout: { id: "rollout_abcdefgh", fromReleaseId: null, toReleaseId: "rel_1", result: "ok", failedStep: null, startedAt: "2026-12-24T10:00:00Z", finishedAt: "2026-12-24T10:05:00Z", ...over } }],
+  }).trips[0]!.lastRollout;
+
+  it("is read the way the server sends it", () => {
+    expect(rollout({})).toEqual({ result: "ok", failedStep: null, at: "2026-12-24T10:05:00Z" });
+    expect(rollout({ result: "failed", failedStep: "site_build" })).toMatchObject({ result: "failed", failedStep: "site_build" });
+    expect(rollout({ result: "running", finishedAt: null })).toEqual({ result: "running", failedStep: null, at: "2026-12-24T10:00:00Z" });
+  });
+
+  it("says nothing when it succeeded or there was none, and one short phrase when it did not", () => {
+    expect(rolloutPhrase(rollout({}))).toBeNull();
+    expect(rolloutPhrase(null)).toBeNull();
+    expect(rolloutPhrase(rollout({ result: "failed", failedStep: "site_build" }))).toMatchObject({ text: "last rollout failed at site build", failed: true });
+    expect(rolloutPhrase(rollout({ result: "failed", failedStep: null }))).toMatchObject({ text: "last rollout failed", failed: true });
+    expect(rolloutPhrase(rollout({ result: "running", finishedAt: null }))).toMatchObject({ text: "rolling out", failed: false });
   });
 });
