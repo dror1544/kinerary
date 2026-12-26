@@ -565,7 +565,7 @@ files. Each profile's file tools now stay inside that profile:
   checkout `hermes-agent/`. Containment decides, not a list: whatever else lives there is refused the same way.
 - **Refused inside the profile:** its own `auth.json`, `auth.lock`, `.env` and `config.yaml`, and the copies an editor
   or upgrade leaves beside them (`config.yaml.bak-…`, `.env.bak`, `auth.json.old`; not `.example`), for reading and
-  for writing. Its `references/`, `skills/`, `memories/`, `SOUL.md`, `cron/`, and the rest of the profile are as before.
+  for writing. Its `references/`, `skills/`, `memories/`, `SOUL.md`, `cron/`, and the rest of the profile are as before for reading; for writing, patch 0010 then refuses what Hermes loads or runs from the profile (`skills/`, `SOUL.md` and `cron/` among it).
 - **Kept working:** a file in the relay hand-off directory by its exact path (`HERMES_RELAY_MEDIA_DIR`, patch 0002;
   on the VM it is outside the Hermes root; one that sits in the root but outside every profile is exempt too, and is
   still not listable, patch 0005), the own-session spillover read of 0006, and everything Hermes does itself.
@@ -683,7 +683,7 @@ under the Hermes root but outside the profile, this patch refuses a relative pat
 
 **Not covered.** `terminal`, `process_manage` and `execute_code` (disabled on a companion) read anything the OS user can,
 as the denylist's own comment says. Hard links and bind mounts to a refused file made outside Hermes. `cronjob`'s
-`workdir` and `script` arguments (a job's working directory, run by the scheduler, not a read by the model).
+`workdir` and `script` arguments (a job's working directory, run by the scheduler, not a read by the model; the model-facing tool refuses them since patch 0010).
 `kanban_*` attachments and `browser_*` / `computer_use` (disabled on a companion: `terminal`, `code_execution`,
 `computer_use`, `browser`, `connections`, `delegation` are in its `disabled_toolsets`). `web_extract` accepts only
 http(s). A non-local terminal backend's `fetch_remote_media` fallback for `MEDIA:` reads a sandbox, not this host. The
@@ -833,3 +833,135 @@ is created, the line in `gateway.log` once with `profile` for `-p` and `default`
 
 **Edits in the Hermes tree:** `hermes_cli/main.py` (`_apply_profile_override`'s last `except`, `_is_recovery_command_quietly`),
 `gateway/run.py` (`_log_profile_boundary_state`, called from `start_gateway`), and the two tests above.
+
+## 0010-profile-loaded-not-written
+
+**What it does.** After 0007 a profile's `write_file`, `patch`, text-to-speech output and `skill_manage` still write anywhere
+inside their own profile, and several parts of a profile are read **by Hermes** as code, as commands, as configuration or as
+instructions. What the model writes there outlives the conversation, reaches every session of the profile (a private
+conversation's too) and runs outside the file-tool boundary (the gateway imports it, the scheduler runs it, the process loads
+it). In the `profile` state those writes are refused: `write_file`, `patch` (replace and V4A add, update, delete, move, at both
+ends), text-to-speech `output_path` and the file actions of `skill_manage` (an agent-instruction file such as
+`references/AGENTS.md` inside a skill, and a path that resolves to one of the places below; `skills/` itself stays its own,
+behind its approval gate). A link OUT of a skill is already refused upstream at `4097709b0c`: a linked file inside a skill fails
+`skill_manage`'s own "escapes" check, and a skill folder that is itself a link is not found (`_iter_skill_dirs` uses `rglob`,
+which does not follow a linked folder); the driver pins both. The refusal is a new write verdict, `profile_loaded` (`agent/file_safety.py` `_profile_loaded_reason`,
+`get_profile_loaded_error`), asked from `_classify_write_denial` for the target and, for a delete or move, the directory entry
+too; reading is unchanged. In `skills/`, only `write_file` and `patch` are refused. The scheduled-job tool's model-facing handler
+refuses `script`, the script form of `monitor` (and the legacy `monitor_script`), `no_agent` and `workdir` on create and update
+(`tools/cronjob_tools.py` `_profile_cron_refusal`): a scheduled message (a prompt, a schedule, a delivery target, skills, a URL
+`monitor`) works as before, and an empty value (clear) is accepted. `cronjob()` itself, which `hermes cron` calls for the operator,
+is not changed.
+
+**What is refused, with where Hermes reads it** (all at `4097709b0c`; "top" = directly under the profile's home, any depth below it
+for a folder):
+
+| Name | Hermes reads it as | Code |
+|---|---|---|
+| `hooks/` | code: `hooks/<name>/handler.py` is executed when the gateway starts | `gateway/hooks.py:25,36,59-65` |
+| `plugins/` | code: every plugin found is imported (`HERMES_ENABLE_PROJECT_PLUGINS` adds `<cwd>/.hermes/plugins`) | `hermes_cli/plugins_discovery.py:209-215` |
+| `.hermes/`, `.cursor/` | project-local plugins and configuration; `.cursor/rules/*.mdc` is injected into the system prompt | `plugins_discovery.py:213`, `agent/prompt_builder.py:1744` |
+| `scripts/` | commands: what a cron `script`/`monitor` runs (relative paths resolve here) | `tools/cronjob_tools.py:1032-1034`, `cron/scheduler_script.py:136,313-318` |
+| `cron/` | the scheduler's `jobs.json` (each job's prompt, script, working directory) and its output | `cron/jobs.py:85-110` |
+| `home/` | commands: the HOME of subprocesses in a container (`.bashrc`, `.gitconfig`, `.ssh/config`, `.npmrc`) | `hermes_constants.py:695-718` |
+| `lib/` | native code: `lib/libfts5_cjk.so` is loaded into the process with `load_extension`, with `sessions.cjk_fts` on by default. Upstream already refuses to overwrite an EXISTING binary with text; the finding is creating one where there is none | `hermes_state_fts.py:101-125` |
+| `lsp/` | language servers installed here and started | `agent/lsp/install.py:89`, `servers.py:320,367` |
+| `bin/`, `node/`, `node_modules/` | executables on the PATH | `tools/environments/local.py:656`, `hermes_cli/gateway.py:3112` |
+| `mcp-installs/` | MCP servers cloned here and bootstrapped | `hermes_cli/mcp_catalog.py:401,416` |
+| `plugin-data/` | the data directories of plugins and of their MCP servers | `hermes_cli/plugins.py:1574` |
+| `pending/` | the write-approval store: a forged staged record is approved on its summary (already read-denied by 0005) | `tools/write_approval.py:65,74` |
+| `runtime/` | records of running sidecars (`photon-sidecar.json`) | `plugins/platforms/photon/adapter.py:105` |
+| `mcp.json` | an MCP declaration. **Not read from a profile's top at `4097709b0c`**: only inside a plugin's folder (`hermes_cli/agent_plugins.py:383`); refused because the brief names it and a profile bundle carries one (`hermes_cli/profile_cmd.py:62`) | |
+| `gateway_state.json` | the gateway's runtime state and the profiles it serves | `gateway/status.py:34`, `run_profile_reconcile.py:5` |
+| `gateway.json` | the legacy gateway configuration layer | `gateway/config_loader.py:23-24` |
+| `profile.yaml` | the profile's metadata (display name, Bot Mode) | `tools/bot_mode_probe.py:118,149` |
+| `webhook_subscriptions.json` | webhook routes with their prompts and per-route toolsets (also read-denied upstream) | `gateway/platforms/webhook.py:63,357` |
+| `shell-hooks-allowlist.json` | the record of shell hooks a person approved | `agent/shell_hooks.py:39,492` |
+| `relay-plugins.toml` | the relay plugin configuration | `agent/relay_runtime.py:1327` |
+| `channel_aliases.json`, `channel_directory.json` | the table that resolves a chat name to the chat a message is sent to | `gateway/channel_directory.py:27,41` |
+| `honcho.json`, `mem0.json` | a memory provider's endpoints (read only when config.yaml names the provider) | `plugins/memory/honcho`, `mem0` |
+| `.skills_prompt_snapshot.json` | the skills index put into the system prompt | `agent/prompt_builder.py` (`clear_skills_system_prompt_cache`) |
+| `.update_*`, `.restart_*` | notices the gateway sends to a chat at start | `gateway/run_notifications.py:525`, `run_startup.py:1468` |
+| `SOUL.md`, `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `.cursorrules`, `.hermes.md`, `HERMES.md` | instructions: `SOUL.md` and the context file found at the working directory (the profile's home, `terminal.cwd`) become the system prompt of every session; the same names in a folder the agent works in are appended to its tool results. **At any depth**, case-insensitive | `agent/prompt_builder.py:1626-1651,1830-1855`, `agent/subdirectory_hints.py:20` |
+| `skills/` | instructions (a `SKILL.md`), and `!`cmd`` in one runs when `skills.inline_shell` is on (off by default). **`write_file` and `patch` only**; see below | `agent/skill_preprocessing.py:18,110` |
+
+Case is folded (`Hooks/`, `soul.MD`), a link inside the profile that leads to one of them is followed (the check runs on the
+resolved path, like 0007), and a folder or file that does not exist yet is refused the same.
+
+**Checked and not refused** (read, and what it is): `references/` and `memories/` (as the brief says; `memories/` is the memory
+tool's store, and what the guard plugin does with the memory tool is its own rule), `write-sandbox/` (the companion's
+`HERMES_WRITE_SAFE_ROOT`, set by the installer), `cache/` (`cache/plugin_toolset_keys.json` is a start-up hint holding names of
+plugin toolsets, `hermes_cli/plugins.py:1867`; the other caches are data), `logs/`, `sessions/`, `state.db*`, `mcp-tokens/`,
+`pairing/`, `vault/`, `browser-profile/` (already refused by upstream's protected sub-paths), `skins/` and `dashboard-themes/`
+(display only), `models*.json` and `context_length_cache.yaml` (caches of model facts), `platforms/` (adapter session data, not
+code), `sticker_cache.json` and the other adapters' state files, `tools/blueprints.py` (a skill's blueprint becomes a cron job
+when a person installs the skill; not a model call), `enabled_toolsets` on a job (cannot widen past `config.yaml`'s
+`disabled_toolsets`, `cron/scheduler.py:447-505`), `model`/`provider`/`base_url`/`interpreter` of a job (the handler does not
+forward them to the model, `tools/cronjob_tools.py:1157-1163`), a URL `monitor` (a fetch, not a command). `sitecustomize`, `venv/`
+and a `profile.yaml`-style hook have no reader at `4097709b0c` (grep); a `sitecustomize.py` would only matter on `sys.path`,
+which the profile's home is not.
+
+**`skills/`: `write_file` and `patch` had no approval gate.** `skill_manage`'s gate is `skills.write_approval` in `config.yaml`
+(`tools/write_approval.py:44-52,201-216`; the companion template sets it, `profile-templates/familytrip-companion/templates/config.overlay.yaml.tpl:196`), applied in
+`tools/skill_manager_tool.py:640-673` only. `write_file`/`patch` never call it, and neither does anything else in the file tools:
+at `4097709b0c` `skills/` is not among upstream's protected sub-paths, so on a profile without `HERMES_WRITE_SAFE_ROOT` or with
+the data root as the sandbox, `write_file skills/<name>/SKILL.md` wrote a skill with no gate and no scan (the companion's own
+sandbox, `<profile>/write-sandbox`, already stopped it: the template says so). They are refused now and `skill_manage` keeps
+writing (the test creates a skill, adds a file, and with the gate on stages into `pending/skills/`). The curator
+(`enabled_toolsets=["skills"]`, `agent/curator.py:1116`) and Hermes' background review (`["memory","skills"]`,
+`agent/background_review.py:1118`) have no file toolset, so they write only through `skill_manage`.
+
+**`SOUL.md`: nothing legitimate writes it through the file tools.** `grep` of `BASE_REV` for `SOUL.md` finds Python writers
+(`hermes_cli/setup_profile.py:88`, `web_routers/profiles.py:1012`, `container_boot.py`, the config migrations) that do not go
+through `write_file`/`patch`, and documentation that tells a CLI user to edit it. In this repository `companion-install-host.sh`
+renders it, and no template, skill or relay flow asks the model to write it (grep for `write_file` in `profile-templates/` and
+`.agents/skills/`: only comments). Upstream's own gate for instruction files (`tools/file_tools_write_guards.py:117-122,178-228`,
+approval even under `--yolo`) **exempts the Hermes home**, so inside a profile nothing gated it and `.hermes.md`/`HERMES.md`
+are not in its list at all.
+
+**The default home and plain installs: not refused, on purpose.** The rule is for the `profile` state only (`unknown` already
+refuses everything under the root, 0007). The CLI user on their own machine legitimately asks the agent to edit `hooks/`,
+`plugins/`, `SOUL.md`, `config.yaml` (upstream freed the control files for that reason, #45947, quoted in 0007), and the
+default state has no boundary to extend: 0007 does nothing there, and patch 0009's log line (`profile boundary: default`) is how
+an operator sees that a gateway is not inside one. A deployment's companions must therefore run as profiles
+(`hermes -p <name> gateway run`); one that does not is the `default` state with none of 0007's or this patch's protection. The
+test runs a default home, a plain install and `unknown` against the same writes.
+
+**Hermes' own writes are unaffected, and the test shows it.** Only the model-facing tools ask `_classify_write_denial`;
+`tests/agent/test_profile_loaded_not_written.py` wires every function of the check to a recorder, shows the recorder hears
+`write_file`, then drives, in a profile: the scheduler's `create_job`/`save_jobs` (`cron/jobs.json`), the gateway's
+`write_runtime_status` (`gateway_state.json`), the memory store (`memories/`), the write-approval staging (`pending/skills/`,
+both directly and through `skill_manage` with the gate on), the hook registry loading `hooks/<name>/handler.py`, plugin scanning
+and an installer-style copy into `plugins/`, and asserts the recorder heard nothing. Plugin installation itself
+(`hermes_cli/plugins_cmd_install.py`, `plugins_transaction.py`) and the curator write with plain file operations; the installer was
+not run end to end (it clones from a remote).
+
+**Not covered (a rule is not a boundary).** The companion has no shell (`terminal`, `execute_code`), and a profile that enables one
+reaches everything. `memories/` and `references/` stay writable: the memory store is injected into the prompt, so it is the same
+class as the instruction files, and the brief keeps it. A hard link made outside Hermes, a mount, and a name this list does not
+carry (a future Hermes) are not stopped: the list is of what `4097709b0c` reads, found by reading it, and an upgrade needs the
+sweep again (`grep -rn 'get_hermes_home() */' agent tools gateway cron hermes_cli plugins`). The log line check of patch 0009
+is how an operator knows a gateway is in the `profile` state at all. A model can still ask for a job that sends a message: it
+cannot make one run code.
+
+**Tests the patch carries:** `tests/agent/test_profile_loaded_not_written.py` (62 cases, run with `HERMES_WRITE_SAFE_ROOT` unset
+and set to the data root): every place above refused by `write_file` (existing and new), `patch` (replace, V4A add, update,
+delete, move, both ends), delete and move of the entries, text-to-speech output, `skill_manage` through a link; the spellings
+(`..`, a link, case, relative); what stays allowed; the scheduled-job handler (a message works; `script`, `monitor`, `no_agent` and
+`workdir` are refused on create and update, `cronjob()` is not); the default, plain and `unknown` states; and Hermes' own writers.
+It also adjusts four assertions of earlier patches' tests that expected the profile's own `SOUL.md`, `cron/` and `skills/` to be
+writable by the file tools (`tests/agent/test_profile_boundary.py`, two; `tests/agent/test_file_safety_write_credentials.py`,
+one: a top-level `webhook_subscriptions.json`). At `4097709b0c` with 0001-0009, 46 of its 62 fail, 4 error and 12 pass (the
+allowed places); all pass patched. `tests/scripts/test_hermes_patch_profile_loaded.py` drives the real tools through Hermes'
+own interpreter against a `git archive` of `BASE_REV`, stock (0001-0009) and patched, in a profile with `HERMES_WRITE_SAFE_ROOT`
+unset and set to the data root, the default home and a plain install. On the stock tree every place in the table is written by
+`write_file` (two are read-denied upstream, so they cannot be read first and overwritten), `patch` V4A adds a hook and moves a
+file into `plugins/`, `skill_manage` writes `AGENTS.md` into a skill and a `script` job is created; patched, each is refused and
+unchanged, the profile's own places, a scheduled message and a URL monitor still work, and the default home and plain install
+behave as stock. Hermes' own writers are checked by what they wrote (the gateway's state merges into `gateway_state.json`, so its
+`pid` and `gateway_state` are read, not the file's existence). It also shows the Mac's Hermes checkout was only read.
+
+**Edits in the Hermes tree:** `agent/file_safety.py` (the lists, `_profile_loaded_reason`, `get_profile_loaded_error`,
+`get_profile_run_error`, the `profile_loaded` verdict and its message), `tools/skill_manager_tool.py` (`_profile_boundary_guard`),
+`tools/cronjob_tools.py` (`_profile_cron_refusal`, called from `_cronjob_handler`), and the tests above.
+
