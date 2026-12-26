@@ -113,7 +113,8 @@ describe("AC-31: the runbook's Owner dashboard section against the code", () => 
   });
 
   test("every page of the owner app has a row in the pages table", () => {
-    const nav = [...read("web/src/owner/OwnerApp.tsx").matchAll(/<NavLink to="\/owner\/([a-z-]+)">([^<]+)<\/NavLink>/g)].map((m) => m[2]!.trim());
+    // The navigation is a list of `{ to: "<page>", label: "<Name>" }` entries in the owner header.
+    const nav = [...read("web/src/owner/OwnerApp.tsx").matchAll(/\{ to: "([a-z-]+)", label: "([^"]+)" \}/g)].map((m) => m[2]!.trim());
     assert.ok(nav.length >= 10, `read the navigation (${nav.join(", ")})`);
     const rowsText = switchRows.map((row) => row.split("|")[1] ?? "").join("\n");
     // The navigation's own labels; "Keys" are API keys and Accounts and Trips share a row.
