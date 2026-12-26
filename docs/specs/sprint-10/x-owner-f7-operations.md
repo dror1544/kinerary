@@ -287,3 +287,33 @@ One audit row (`audit_events`, actor `owner:<id>`) per action that reached its f
 `owner.ops.switch` (target: the trip id) or `owner.ops.signup_decide` (target: the request id; `invalid_id` when the id in the URL is not shaped like one); evidence is closed words only (`via`, `keyRef` for a key, `outcome` = `ok`, `approved`, `rejected`, the refusal code
 as the wrapped function gave it (the sign-up's own are `already_decided` and `request_not_found`), or `unavailable`; plus `decision` for a sign-up, `switch`, `enabled` and `live` for a switch). The suspend reason's text is never in it. A body refused before the function
 (a bad reason, a body key not allowed) and a caller the guard refused write none. The wrapped functions write their own rows too, under their own actor, where they always did. Reads write `owner.read.ops` (target `signups`, `failures`, `releases` or `trip:<id>`).
+
+## 11. Built as: recordings and live view
+
+The relay's two recordings and the Live page's three additions (sections 5 and 6, rule 7, AC-F7-3). Migration
+`20261226200000_owner_operations_health.sql` (compatible). Code: `relay/health-recordings.ts`, the reader in `owner-live.ts`.
+
+- **A recording changes nothing the relay does.** Each write is fire-and-forget: never awaited on the message path, its
+  error caught and logged as a code (the database's five-character code or the error's class name, never its text), and a
+  sink that throws or rejects is swallowed where it is called. The refusal, its log line, what the sender is told and the
+  in-memory `systemSendRefusals` counter are as they were (`test/health-recordings.test.ts`, `RelayConnector` with a sink that
+  counts, throws and rejects: same reply and same log line).
+- **Refused sends.** `system_send_refusals (day, channel, count)`; each refusal is added to its day and channel by an upsert
+  (`count = count + n`), and refusals that arrive while a write is in flight are added in one write (a burst is one write,
+  not a queue on the pool; no count is lost). The day is the database's (`now() AT TIME ZONE 'utc'`). The connector reports where it logs `relay.system_send_refused`; the WhatsApp loop reports
+  where an owner notice is refused by the quiet-WhatsApp policy (it threw without counting before). A channel the code does not name is stored as `other`. The refusals the audience filter
+  (`trip-audience.ts`) skips silently before any send is attempted are not counted: nothing was refused there.
+- **Document store.** `state` is `ready` or `not_ready`; `reason` is the check's own code (`NOT_CONFIGURED`, `MISSING`,
+  `NOT_A_DIRECTORY`, `NO_MARKER`, `NOT_WRITABLE`, `NOT_A_MOUNT`) and null when ready; never the check's detail or root, which
+  name a path. Recorded at the start check, at each original the store guard accepts or refuses, and at each self-heal check;
+  written to the relay's own `relay_health` row on the heartbeat, only when the result changed, at most once per beat. `at` is
+  when this relay process first saw that state: it moves on a change and on a restart, not on every check.
+  Departure from section 3: the row is only updated by the heartbeat, which runs only with `OWNER_LIVE_ENABLED=1`. A
+  store that was ready at start and goes missing is seen at the next original sent, not by a probe of its own.
+- **Older database.** A missing column or table (42703, 42P01) is said once per process and then not asked for five minutes.
+  The reader answers `null` for both fields without raising inside the Live page's transaction.
+- **`health.documentStore`**: `{ state, reason, at } | null`. **`health.systemSendRefusals`**:
+  `{ today, last7Days, byChannel: [{ channel, today, last7Days }] } | null`; the last seven days include today; `byChannel`
+  lists only channels with a count in that window, in the order telegram, whatsapp, web, other; zeros are an answer.
+- **`switch_changed`**: `{ kind, at, trip, switch, on, scope }`, from `feature_switch_history`; `trip` is the trip id for the
+  `trip` scope and `null` for `all_trips` and `new_trips`. `changed_by` is never read.

@@ -26,6 +26,7 @@
  * docs/specs/sprint-9/x-relay-chat-scope.md). A refused action has no side
  * effect and is answered `CHAT_NOT_IN_SCOPE` or `SCOPE_CHECK_FAILED`.
  */
+import { reportSystemSendRefusal } from "./health-recordings.js";
 import { InboundClock, SYSTEM_SEND_NOT_ALLOWED, systemSendPolicy, type SystemSendPolicy } from "../system-sends.js";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
@@ -152,6 +153,12 @@ class ScopeLookupTimeout extends Error {}
 const TURN_HOLD_MS = 10 * 60_000;
 
 export interface ConnectorOptions {
+  /**
+   * Told once for each refused system send, with the service's name (`telegram`, `whatsapp`, `web`) and nothing else: the owner's count
+   * (health-recordings.ts). Fire-and-forget: it is never awaited and a throw or a rejection is swallowed, so it cannot change what the
+   * sender is told or delay the answer. Absent: nothing is recorded.
+   */
+  recordSystemSendRefusal?: (channel: string) => unknown;
   /**
    * Told when a turn reaches a gateway and while a gateway's action is being performed, so the relay can tell "in the middle of a
    * chat" from "quiet" before it restarts itself (activity.ts, store-self-heal.ts, #753). Absent: nothing is recorded.
@@ -836,6 +843,7 @@ export class RelayConnector {
       && !(action.op === "send" && this.inboundClock.answers(action.chat_id, action.reply_to))) {
       this.systemSendRefusals[platform] = (this.systemSendRefusals[platform] ?? 0) + 1;
       this.log(structuredLog("warn", "relay.system_send_refused", { op: action.op, platform, refused_total: this.systemSendRefusals[platform] }));
+      reportSystemSendRefusal(platform, this.options.recordSystemSendRefusal);
       return { success: false, error: SYSTEM_SEND_NOT_ALLOWED };
     }
     switch (action.op) {
