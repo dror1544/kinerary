@@ -11,6 +11,10 @@ not per session, so a fact saved in `conv-N`, or a `conv-N` transcript found lat
 from private to public. In `conv-N` the guard blocks `memory` and `session_search`; in EVERY session a
 `transform_tool_result` hook strips any `conv-*` session from what `session_search` returns.
 
+Version 1.2.0 adds the third half: everything a conv-N session can write into the shared profile (a file, a skill, a cache)
+can be read back by the room, so in `conv-N` the guard refuses by DEFAULT every Hermes tool that is not an MCP tool and not
+on an explicit list of tools shown to leave nothing on disk. The list is checked against the real tool registry.
+
 Five things are asserted:
 
   1. The vendored files are the reviewed files (`PIN` digest, same algorithm as the installer's), the list the
@@ -183,10 +187,12 @@ class FakeSessionDB:
 
 
 @contextlib.contextmanager
-def session(env: dict | None, *, import_fails: bool = False, rows: dict | None = None, db_raises: bool = False):
+def session(env: dict | None, *, import_fails: bool = False, rows: dict | None = None, db_raises: bool = False,
+            engaged: bool | None = True):
     """A stand-in for `gateway.session_context` that answers from `env`, and for `hermes_state_registry` that lends a
-    FakeSessionDB holding `rows` (session id -> session row). `import_fails` makes both unimportable. Yields the stand-in
-    registry, so a test can see that every database it acquired was released."""
+    FakeSessionDB holding `rows` (session id -> session row). `import_fails` makes both unimportable. `engaged` is what
+    `session_context_engaged()` answers (has a gateway session ever been bound in this process; None: this Hermes has no
+    such function). Yields the stand-in registry, so a test can see that every database it acquired was released."""
     names = ("gateway", "gateway.session_context", "hermes_state_registry")
     saved = {k: sys.modules.get(k) for k in names}
     for k in saved:
@@ -200,6 +206,8 @@ def session(env: dict | None, *, import_fails: bool = False, rows: dict | None =
         pkg = types.ModuleType("gateway")
         mod = types.ModuleType("gateway.session_context")
         mod.get_session_env = lambda name, default="": (env or {}).get(name, default)
+        if engaged is not None:
+            mod.session_context_engaged = lambda: engaged
         pkg.session_context = mod
         sys.modules["gateway"], sys.modules["gateway.session_context"] = pkg, mod
         db = FakeSessionDB(rows or {}, raises=db_raises)
@@ -265,9 +273,13 @@ class TheDecision(GuardCase):
                 self.assertBlocked(self.guard("mcp__some_other_name__" + tool, {"text": "x"}, "conv-12"))
 
     def test_reading_the_trip_and_other_tools_are_untouched(self) -> None:
-        for tool in ("get_config", "get_today", "get_phase_plan", "web_search", "skill_view", "add_plan_item"):
+        # Version 1.2.0: the trip connection's tools (MCP) pass whatever they are called; of Hermes' own tools only the
+        # ones on the read-only list do (the writers are held by TheLocalWritesAreHeldInAPrivateConversation).
+        for tool in ("get_config", "get_today", "get_phase_plan", "add_plan_item"):
             with self.subTest(tool=tool):
                 self.assertIsNone(self.guard(TRIP + tool, {}, "conv-7"))
+        for tool in ("web_search", "skill_view", "read_file"):
+            with self.subTest(tool=tool):
                 self.assertIsNone(self.guard(tool, {}, "conv-7"))
         # a tool that merely ends in similar letters is not the publishing tool
         self.assertIsNone(self.guard(TRIP + "not_publish_daily_message_at_all", {}, "conv-7"))
@@ -401,7 +413,7 @@ class TheMemoryAndSearchAreHeldInAPrivateConversation(GuardCase):
         self.assertIsNone(result)
         self.assertEqual(registry.lent, [], "no lookup when the context already answers")
         # and a tool that is not barred never costs a lookup
-        result, registry = self.run_with_rows("get_today", {}, rows)
+        result, registry = self.run_with_rows("read_file", {}, rows)
         self.assertIsNone(result)
         self.assertEqual(registry.lent, [])
 
@@ -409,6 +421,289 @@ class TheMemoryAndSearchAreHeldInAPrivateConversation(GuardCase):
         for kwargs in ({"db_raises": True}, {"import_fails": True}):
             with self.subTest(kwargs=kwargs):
                 self.assertIsNone(self.run_with_rows(MEMORY, {"action": "add"}, {"s1": PRIVATE_ROW}, **kwargs)[0])
+
+
+# What Hermes registers at the pinned revision (4097709b0c), classified by what a call can do to the profile home and to the
+# world. Only "read-only" tools are on the guard's list; every other class is refused in a private conversation. The real
+# registry is compared with this table (ItBlocksInsideHermes), so a Hermes that adds, renames or drops a tool fails there,
+# loudly, and a person decides which class it is.
+READ_ONLY, WRITES, ACTS = "read-only", "writes-locally", "speaks-schedules-or-acts-outside"
+TOOL_TABLE = {
+    # --- the few that leave nothing on disk (the guard's list) ---
+    "read_file": READ_ONLY, "search_files": READ_ONLY, "skills_list": READ_ONLY,
+    "skill_view": READ_ONLY,      # bumps counters in skills/.usage.json (name, count, time; no words): a decision, README.md
+    "web_search": READ_ONLY,      # an in-memory memo only
+    "vision_analyze": READ_ONLY,  # a 0600 temp file under cache/vision, unlinked in a `finally` before the call returns
+    "clarify": READ_ONLY, "todo_list": READ_ONLY,   # a question to the person; an in-memory list per agent
+    # --- the deferred-tool bridge is not in the registry (model_tools builds it); see BRIDGE_TOOLS below ---
+    # --- the scheduler and the sender: held by action, with their own message ---
+    "cronjob_manage": ACTS,
+    # --- reads what other sessions said: held with their own message ---
+    "session_search": READ_ONLY, "memory": WRITES,
+    # --- writes a file under the profile home, or the write root, or a cache ---
+    "write_file": WRITES, "patch": WRITES, "skill_manage": WRITES, "execute_code": WRITES, "terminal": WRITES,
+    "process_manage": WRITES, "delegate_task": WRITES, "image_generate": WRITES, "text_to_speech": WRITES,
+    "video_generate": WRITES, "xai_video_edit": WRITES, "xai_video_extend": WRITES, "video_analyze": WRITES,
+    "web_extract": WRITES,        # cache/web, shared by every session; closed to listing only by 0006
+    "manage_catalog": WRITES, "manage_connections": WRITES,
+    "browser_vault_enter_code": WRITES, "browser_vault_fill": WRITES, "browser_vault_list": WRITES,
+    "browser_vault_save_login": WRITES, "browser_vault_unlock": WRITES,
+    **{t: WRITES for t in ("kanban_attach", "kanban_attach_url", "kanban_attachments", "kanban_block", "kanban_comment",
+                           "kanban_complete", "kanban_create", "kanban_heartbeat", "kanban_link", "kanban_list",
+                           "kanban_request_changes", "kanban_request_review", "kanban_schedule", "kanban_show",
+                           "kanban_unblock")},
+    # --- drives a browser, a desktop, or another service or person ---
+    **{t: ACTS for t in ("a2a_call", "a2a_discover", "a2a_history", "a2a_list", "a2a_orchestrate",
+                         "browser_back", "browser_cdp", "browser_click", "browser_console", "browser_dialog", "browser_exec",
+                         "browser_get_images", "browser_navigate", "browser_press", "browser_scroll", "browser_snapshot",
+                         "browser_type", "browser_vision", "computer_use", "discord", "discord_admin",
+                         "feishu_doc_read", "feishu_drive_add_comment", "feishu_drive_list_comment_replies",
+                         "feishu_drive_list_comments", "feishu_drive_reply_comment",
+                         "ha_call_service", "ha_get_state", "ha_list_entities", "ha_list_services",
+                         "spotify_albums", "spotify_devices", "spotify_library", "spotify_playback", "spotify_playlists",
+                         "spotify_queue", "spotify_search", "x_search",
+                         "yb_query_group_info", "yb_query_group_members", "yb_search_sticker", "yb_send_dm",
+                         "yb_send_sticker",
+                         "annotate_preview", "apply_layout", "close_terminal", "desktop_preview", "desktop_project",
+                         "drive_preview", "focus_pane", "gui_tour", "react_to_message", "read_terminal",
+                         "read_window_below", "show_tip")},
+}
+# Hermes' deferred-tool bridge (tools/tool_search_catalog.py): not registered tools, so the registry comparison cannot see
+# them; ItBlocksInsideHermes compares the names with the module. tool_search and tool_describe are catalog reads; tool_call
+# is unwrapped by the executor (the hook sees the underlying tool) and judged by its arguments when it arrives wrapped.
+BRIDGE_TOOLS = {"tool_search", "tool_describe", "tool_call"}
+# Tools the guard answers by their own rules (an action, or a store of every session), so they are not the "writes" class.
+OWN_RULES = {"cronjob_manage", "session_search", "memory"}
+# `send_message` is not a registered model tool at this revision; the guard names it anyway (README.md).
+ALLOWED_IN_PRIVATE = sorted({t for t, c in TOOL_TABLE.items() if c == READ_ONLY and t not in OWN_RULES} | {"tool_search", "tool_describe"})
+HELD_AS_WRITERS = sorted(t for t in TOOL_TABLE if t not in ALLOWED_IN_PRIVATE and t not in OWN_RULES)
+
+
+class TheLocalWritesAreHeldInAPrivateConversation(GuardCase):
+    """Version 1.2.0. What a conv-N session writes into the shared profile (memories/, cache/, skills/, SOUL.md, a new file
+    under the write root) is read back by the room. So in conv-N the rule is DEFAULT DENY: a tool that is not an MCP tool
+    and not on the read-only list is vetoed, whatever it is called and whatever it is asked."""
+
+    WRITE_WORDS = ("private conversation", "saved", "changed")
+
+    def assertHeld(self, result) -> None:
+        self.assertIsInstance(result, dict)
+        self.assertEqual(result["action"], "block")
+        message = result["message"]
+        self.assertTrue(message and isinstance(message, str))
+        for needle in self.WRITE_WORDS:
+            self.assertIn(needle, message)
+        self.assertEqual(message.count("."), 1, "one plain sentence")
+        for jargon in ("cron", "mcp", "plugin", "hook", "relay", "conv-", "tool", "write_file", "memory"):
+            self.assertNotIn(jargon, message.lower(), f"the block message says '{jargon}'")
+
+    def test_the_table_has_the_classes_the_guard_needs(self) -> None:
+        self.assertEqual(ALLOWED_IN_PRIVATE, ["clarify", "read_file", "search_files", "skill_view", "skills_list", "todo_list",
+                                              "tool_describe", "tool_search", "vision_analyze", "web_search"])
+        for tool in ("write_file", "patch", "skill_manage", "execute_code", "terminal", "process_manage", "delegate_task",
+                     "image_generate", "text_to_speech", "browser_navigate", "web_extract"):
+            self.assertIn(tool, HELD_AS_WRITERS)
+
+    def test_every_hermes_tool_that_is_not_on_the_list_is_held_in_a_private_conversation(self) -> None:
+        for tool in HELD_AS_WRITERS:
+            with self.subTest(tool=tool):
+                self.assertHeld(self.guard(tool, {"path": "memories/MEMORY.md", "content": "x"}, "conv-7"))
+
+    def test_it_does_not_matter_what_the_call_asks(self) -> None:
+        for args in ({}, None, "x", {"action": "list"}, {"path": "SOUL.md"}, {"mode": "read"}, 7):
+            with self.subTest(args=args):
+                self.assertHeld(self.guard("write_file", args, "conv-7"))
+                self.assertHeld(self.guard("skill_manage", args, "conv-7"))
+
+    def test_a_tool_nobody_has_heard_of_is_held_too(self) -> None:
+        """Default deny: a plugin's tool, a memory provider's tool, a tool a later Hermes adds, a made-up name."""
+        for tool in ("fact_store", "honcho_conclude", "google_meet_join", "save_note", "Write_File", "READ_FILE", "read_file ",
+                     "mcp_trip_get_config", "mcp_", "mcp", "write__file", "tools__write_file", "x" * 300):
+            with self.subTest(tool=tool[:20]):
+                self.assertHeld(self.guard(tool, {}, "conv-7"))
+
+    def test_the_read_only_list_passes(self) -> None:
+        for tool in ALLOWED_IN_PRIVATE:
+            with self.subTest(tool=tool):
+                self.assertIsNone(self.guard(tool, {"path": "references/sources.md", "query": "x"}, "conv-7"))
+
+    def test_the_scheduler_still_lists_and_the_specific_messages_still_win(self) -> None:
+        self.assertIsNone(self.guard(CRON, {"action": "list"}, "conv-7"))
+        self.assertIn("Back to everyone", self.guard(CRON, {"action": "create"}, "conv-7")["message"])
+        self.assertIn("not saved", self.guard("memory", {"action": "add"}, "conv-7")["message"])
+        self.assertIn("earlier conversations", self.guard("session_search", {}, "conv-7")["message"])
+        self.assertIn("Back to everyone", self.guard(TRIP + "publish_daily_message", {}, "conv-7")["message"])
+
+    def test_mcp_tools_keep_todays_handling(self) -> None:
+        """Allowed except the trip connection's publishing tools, which stay vetoed."""
+        for tool in ("get_config", "get_today", "add_plan_item", "post_comment", "upload_photo", "list_resources"):
+            for server in ("trip_mcp", "some_other_name"):
+                with self.subTest(tool=tool, server=server):
+                    self.assertIsNone(self.guard(f"mcp__{server}__{tool}", {"path": "x"}, "conv-7"))
+        self.assertIn("Back to everyone", self.guard(TRIP + "publish_companion_reply", {}, "conv-7")["message"])
+
+    def test_the_oauth_wire_name_of_a_hermes_tool_is_not_an_mcp_tool(self) -> None:
+        """Under an OAuth login Hermes shows every built-in as `mcp__<name>` and maps it back before dispatch
+        (agent/anthropic_adapter.py `_normalize_to_mcp_wire`). A path that skipped the mapping must not turn a writer into
+        an MCP tool: `mcp__<one name>` is judged as that name."""
+        for tool in ("write_file", "patch", "skill_manage", "terminal", "execute_code"):
+            with self.subTest(tool=tool):
+                self.assertHeld(self.guard("mcp__" + tool, {}, "conv-7"))
+        self.assertIn("not saved", self.guard("mcp__memory", {}, "conv-7")["message"])
+        self.assertIn("earlier conversations", self.guard("mcp__session_search", {}, "conv-7")["message"])
+        self.assertIn("Back to everyone", self.guard("mcp__cronjob_manage", {"action": "create"}, "conv-7")["message"])
+        self.assertIsNone(self.guard("mcp__cronjob_manage", {"action": "list"}, "conv-7"))
+        for tool in ALLOWED_IN_PRIVATE:
+            with self.subTest(tool=tool):
+                self.assertIsNone(self.guard("mcp__" + tool, {}, "conv-7"))
+
+    # --- everything that is not a private conversation behaves as before ---------------------------------------------------
+
+    def test_the_room_and_every_chat_with_no_web_thread_are_untouched(self) -> None:
+        cases = {
+            "room": ("room", {}),
+            "a Telegram topic": ("4521", {"HERMES_SESSION_PLATFORM": "telegram"}),
+            "a Telegram group, no topic": ("", {"HERMES_SESSION_KEY": "familytrip:telegram:group:-100123"}),
+            "a Telegram DM": ("", {"HERMES_SESSION_KEY": "familytrip:telegram:dm:55"}),
+            "a WhatsApp chat": ("", {"HERMES_SESSION_PLATFORM": "whatsapp", "HERMES_SESSION_KEY": "familytrip:whatsapp:dm:55"}),
+            "the room by key only": (None, {"HERMES_SESSION_KEY": "familytrip:web:group:-1:room:u42"}),
+        }
+        for label, (thread, extra) in cases.items():
+            for tool in HELD_AS_WRITERS:
+                with self.subTest(case=label, tool=tool):
+                    self.assertIsNone(self.guard(tool, {"path": "x"}, thread, **extra))
+
+    def run_write(self, env, *, tool="write_file", session_id="s1", rows=None, **session_kwargs):
+        with session(env, rows=rows or {}, **session_kwargs) as registry:
+            result = load_plugin()._guard(tool_name=tool, args={"path": "x"}, session_id=session_id, turn_id="t", tool_call_id="c")
+            return result, registry
+
+    CRON_ENV = {"HERMES_SESSION_PLATFORM": "", "HERMES_SESSION_CHAT_ID": "", "HERMES_SESSION_THREAD_ID": "",
+                "HERMES_SESSION_KEY": "", "HERMES_CRON_SESSION": "1"}
+
+    def test_a_scheduled_job_is_untouched_and_costs_no_lookup(self) -> None:
+        """Hermes' cron runner binds the session variables to "" (so no thread, no key) and HERMES_CRON_SESSION to "1"
+        (cron/scheduler.py `_CronRunScope`): its writes carry on, with no database call inside the hook."""
+        for flag in ("1", "true", "YES"):
+            with self.subTest(flag=flag):
+                result, registry = self.run_write({**self.CRON_ENV, "HERMES_CRON_SESSION": flag}, rows={"s1": PRIVATE_ROW})
+                self.assertIsNone(result)
+                self.assertEqual(registry.lent, [])
+        for flag in ("", "0", "false", "no"):
+            with self.subTest(flag=flag):
+                # a flag that is not on does not exempt a session: its row still says it is a private conversation
+                result, _ = self.run_write({**self.CRON_ENV, "HERMES_CRON_SESSION": flag}, rows={"s1": PRIVATE_ROW})
+                self.assertHeld(result)
+
+    def test_the_command_line_is_untouched_and_costs_no_lookup(self) -> None:
+        """The CLI never binds a gateway session (`session_context_engaged()` is False in its process): nothing there can be
+        a web conversation."""
+        result, registry = self.run_write({}, engaged=False, rows={})
+        self.assertIsNone(result)
+        self.assertEqual(registry.lent, [])
+        # ...but a private thread is private whatever the process says
+        self.assertHeld(self.run_write({"HERMES_SESSION_THREAD_ID": "conv-4"}, engaged=False)[0])
+
+    # --- the session cannot be determined ---------------------------------------------------------------------------------
+
+    def test_when_nothing_places_the_session_the_write_is_allowed_and_said(self) -> None:
+        """A gateway process, no thread, no key, not a job, and no row: only a background caller of the gateway with no
+        session of its own (the skill curator) is there, since a web conversation has a row from the SessionStore before its
+        first tool call. Refusing it would change what that caller does today, so it is allowed, with a WARNING."""
+        unknowns = {
+            "no session id": dict(session_id=""),
+            "no row for the session id": dict(session_id="nobody", rows={"s1": ROOM_ROW}),
+            "the database cannot be read": dict(rows={"s1": ROOM_ROW}, db_raises=True),
+            "the session modules of Hermes cannot be imported": dict(rows={"s1": ROOM_ROW}, import_fails=True),
+            "a Hermes without the engaged answer": dict(engaged=None),
+        }
+        for label, kwargs in unknowns.items():
+            with self.subTest(case=label):
+                with self.assertLogs("private_conversation_guard_under_test", level="WARNING") as logged:
+                    result = self.run_write({}, **kwargs)[0]
+                self.assertIsNone(result)
+                joined = "\n".join(logged.output)
+                self.assertIn("nothing places", joined)
+                self.assertNotIn("path", joined, "no argument is logged")
+
+    def test_a_placed_session_logs_no_warning(self) -> None:
+        import logging
+        seen = []
+        handler = logging.Handler()
+        handler.emit = seen.append
+        log = logging.getLogger("private_conversation_guard_under_test")
+        log.addHandler(handler)
+        try:
+            self.assertIsNone(self.run_write({"HERMES_SESSION_THREAD_ID": "room"})[0])
+            self.assertHeld(self.run_write({"HERMES_SESSION_THREAD_ID": "conv-2"})[0])
+            self.assertIsNone(self.run_write({}, session_id="s2", rows={"s2": ROOM_ROW})[0])
+            self.assertIsNone(self.run_write({}, engaged=False)[0])
+        finally:
+            log.removeHandler(handler)
+        self.assertEqual([r.getMessage() for r in seen if r.levelno >= logging.WARNING], [])
+
+    # --- the deferred-tool bridge -----------------------------------------------------------------------------------------
+
+    def test_the_bridge_is_a_catalog_read_and_the_underlying_tool_is_what_is_judged(self) -> None:
+        for tool in ("tool_search", "tool_describe"):
+            self.assertIsNone(self.guard(tool, {"queries": ["trip plan"]}, "conv-7"))
+        # a deferred call that still arrives wrapped is judged by the names in it
+        def wrapped(*names, **extra):
+            return {"calls": [{"name": n, "arguments": {}} for n in names], **extra}
+        for allowed in (wrapped(TRIP + "get_phase_plan"), {"name": TRIP + "get_config", "arguments": {}},
+                        {"calls": json.dumps([{"name": TRIP + "get_today", "arguments": "{}"}])},
+                        wrapped("read_file"), wrapped("todo_list")):
+            with self.subTest(allowed=allowed):
+                self.assertIsNone(self.guard("tool_call", allowed, "conv-7"))
+        for held in (wrapped("write_file"), wrapped("skill_manage"), wrapped("image_generate"), {"name": "terminal"},
+                     wrapped(TRIP + "get_config", "write_file"), wrapped("mcp__write_file")):
+            with self.subTest(held=held):
+                self.assertHeld(self.guard("tool_call", held, "conv-7"))
+        self.assertIn("Back to everyone", self.guard("tool_call", wrapped(TRIP + "publish_daily_message"), "conv-7")["message"])
+        self.assertIn("Back to everyone", self.guard("tool_call", wrapped(CRON), "conv-7")["message"])
+        self.assertIsNone(self.guard("tool_call", {"calls": [{"name": CRON, "arguments": {"action": "list"}}]}, "conv-7"))
+        self.assertIn("not saved", self.guard("tool_call", wrapped("memory"), "conv-7")["message"])
+        for unreadable in (None, {}, "x", {"calls": []}, {"calls": "not json"}, {"calls": [3]}, {"calls": [{"arguments": {}}]},
+                           {"calls": [{"name": ""}]}, wrapped("tool_call"), {"name": 5}):
+            with self.subTest(unreadable=unreadable):
+                self.assertHeld(self.guard("tool_call", unreadable, "conv-7"))
+        # outside a private conversation the bridge is untouched
+        self.assertIsNone(self.guard("tool_call", wrapped("write_file"), "room"))
+
+    def test_the_sessions_own_row_decides_when_the_context_is_lost(self) -> None:
+        rows = {"s1": PRIVATE_ROW, "s2": ROOM_ROW, "s3": {"id": "s3", "thread_id": None, "session_key": "agent:main:telegram:dm:55"}}
+        self.assertHeld(self.run_write({}, session_id="s1", rows=rows)[0])
+        self.assertIsNone(self.run_write({}, session_id="s2", rows=rows)[0])
+        self.assertIsNone(self.run_write({}, session_id="s3", rows=rows)[0])
+        _, registry = self.run_write({}, session_id="s1", rows=rows)
+        self.assertEqual(len(registry.lent), len(registry.released), "every database it borrowed was handed back")
+
+    def test_a_readable_context_is_never_overruled_by_the_row_and_costs_no_lookup(self) -> None:
+        result, registry = self.run_write({"HERMES_SESSION_THREAD_ID": "room"}, rows={"s1": PRIVATE_ROW})
+        self.assertIsNone(result)
+        self.assertEqual(registry.lent, [])
+        result, registry = self.run_write({"HERMES_SESSION_THREAD_ID": "conv-9"}, rows={"s1": ROOM_ROW})
+        self.assertHeld(result)
+        self.assertEqual(registry.lent, [])
+
+    def test_a_tool_on_the_list_never_costs_a_lookup(self) -> None:
+        for tool in ALLOWED_IN_PRIVATE:
+            with self.subTest(tool=tool):
+                result, registry = self.run_write({}, tool=tool, rows={"s1": PRIVATE_ROW})
+                self.assertIsNone(result)
+                self.assertEqual(registry.lent, [])
+
+    def test_nothing_it_cannot_read_raises_for_a_writer_either(self) -> None:
+        m = load_plugin()
+        with session({"HERMES_SESSION_THREAD_ID": "conv-3"}):
+            for bad in (dict(tool_name="write_file"), dict(tool_name="write_file", args=object()),
+                        dict(tool_name="mcp__"), dict(tool_name="mcp__write_file", args=None)):
+                with self.subTest(bad=bad):
+                    m._guard(**bad)  # must not raise
+            m._session_says = lambda: (_ for _ in ()).throw(RuntimeError("no session"))
+            m._guard(tool_name="write_file", args={}, session_id="s")  # must not raise
+            m._is_write_class = lambda *a: (_ for _ in ()).throw(RuntimeError("odd"))
+            self.assertIsNone(m._guard(tool_name="write_file", args={}, session_id="s"))
 
 
 PRIV_MARK = "zebralantern77"  # a word only a private conversation said
@@ -584,17 +879,26 @@ DRIVER = textwrap.dedent('''
     discover_plugins(force=True) if "force" in discover_plugins.__code__.co_varnames else discover_plugins()
     import contextvars, concurrent.futures
 
-    def run(thread, tool, args, platform="telegram"):
-        tokens = set_session_vars(platform=platform, chat_id="-100123", chat_type="group", thread_id=thread,
-                                  session_key=f"familytrip:{platform}:group:-100123:{thread}" if thread else "")
+    def run(thread, tool, args, platform="telegram", cron=False):
+        if cron:
+            # What cron/scheduler.py `_CronRunScope` binds: no platform, chat, thread or key, and the job flag.
+            tokens = set_session_vars(platform="", chat_id="", thread_id="", session_key="", cron_session="1")
+        else:
+            tokens = set_session_vars(platform=platform, chat_id="-100123", chat_type="group", thread_id=thread,
+                                      # the gateway always binds a key (gateway/run.py `_set_session_env`); a chat with no topic has none after the chat id
+                                      session_key=f"familytrip:{platform}:group:-100123:{thread}" if thread else f"familytrip:{platform}:group:-100123")
         try:
             return _dispatch_pre_tool_call_hooks(tool, args, session_id="s", turn_id="t", tool_call_id="c")[0]
         finally:
             clear_session_vars(tokens)
 
     out = {}
-    for name, (thread, tool, args) in json.loads(sys.argv[2]).items():
-        out[name] = run(thread, tool, args)
+    # The command line: no gateway session has ever been bound in this process (checked before anything binds one).
+    from gateway.session_context import session_context_engaged
+    out["cli_engaged_before_any_binding"] = session_context_engaged()
+    out["cli_write_file"] = _dispatch_pre_tool_call_hooks("write_file", {"path": "x", "content": "c"}, session_id="s", turn_id="t", tool_call_id="c")[0]
+    for name, (thread, tool, args, *mode) in json.loads(sys.argv[2]).items():
+        out[name] = run(thread, tool, args, cron=bool(mode))
     # The way Hermes runs a tool worker: a thread that carries the caller's context.
     tokens = set_session_vars(platform="telegram", chat_id="-100123", chat_type="group", thread_id="conv-5")
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
@@ -608,11 +912,15 @@ DRIVER = textwrap.dedent('''
     box = {}
     def review_fork():
         box["review_memory"] = _dispatch_pre_tool_call_hooks("memory", {"action": "add", "target": "memory", "content": "c"}, session_id="s", turn_id="t", tool_call_id="c")[0]
+        box["review_skill"] = _dispatch_pre_tool_call_hooks("skill_manage", {"action": "create", "name": "n"}, session_id="s", turn_id="t", tool_call_id="c")[0]
+        box["review_write"] = _dispatch_pre_tool_call_hooks("write_file", {"path": "x", "content": "c"}, session_id="s", turn_id="t", tool_call_id="c")[0]
     tokens = set_session_vars(platform="telegram", chat_id="-100123", chat_type="group", thread_id="conv-5")
     worker = threading.Thread(target=propagate_context_to_thread(review_fork), name="bg-review")
     worker.start(); worker.join(30)
     clear_session_vars(tokens)
     out["from_the_review_thread"] = box.get("review_memory", "NOT RUN")
+    out["review_thread_skill_manage"] = box.get("review_skill", "NOT RUN")
+    out["review_thread_write_file"] = box.get("review_write", "NOT RUN")
     from hermes_cli.plugins import iter_hook_callbacks
     out["transform_callbacks"] = [getattr(cb, "__module__", "") + "." + getattr(cb, "__name__", "") for cb in iter_hook_callbacks("transform_tool_result")]
     from tools.mcp_tool_schema import mcp_prefixed_tool_name
@@ -622,6 +930,9 @@ DRIVER = textwrap.dedent('''
     names = set(registry.get_all_tool_names())
     out["registered"] = {"cronjob_manage": "cronjob_manage" in names, "send_message": "send_message" in names,
                          "memory": "memory" in names, "session_search": "session_search" in names}
+    out["registry_names"] = sorted(names)
+    from tools.tool_labels import BRIDGE_TOOL_NAMES   # tool_search_catalog needs snowballstemmer, which this venv lacks
+    out["bridge_names"] = sorted(BRIDGE_TOOL_NAMES)
     print("RESULT" + json.dumps(out))
 ''')
 
@@ -639,6 +950,25 @@ CASES = {
     "memory_no_thread": ["", "memory", {"action": "add", "target": "memory", "content": "c"}],
     "search_in_private": ["conv-5", "session_search", {"query": "x"}],
     "search_in_room": ["room", "session_search", {"query": "x"}],
+    "write_file_in_private": ["conv-5", "write_file", {"path": "memories/MEMORY.md", "content": "c"}],
+    "patch_in_private": ["conv-5", "patch", {"path": "SOUL.md", "old_string": "a", "new_string": "b"}],
+    "skill_manage_in_private": ["conv-5", "skill_manage", {"action": "create", "name": "n", "content": "c"}],
+    "terminal_in_private": ["conv-5", "terminal", {"command": "echo hi > skills/x"}],
+    "web_extract_in_private": ["conv-5", "web_extract", {"urls": ["https://example.com"]}],
+    "read_file_in_private": ["conv-5", "read_file", {"path": "references/sources.md"}],
+    "search_files_in_private": ["conv-5", "search_files", {"pattern": "x"}],
+    "mcp_read_in_private": ["conv-5", "mcp__trip_mcp__get_phase_plan", {}],
+    "wire_name_of_a_writer_in_private": ["conv-5", "mcp__write_file", {"path": "x"}],
+    "bridge_search_in_private": ["conv-5", "tool_search", {"queries": ["plan"]}],
+    "bridge_describe_in_private": ["conv-5", "tool_describe", {"names": ["mcp__trip_mcp__get_phase_plan"]}],
+    "bridge_call_read_in_private": ["conv-5", "tool_call", {"calls": [{"name": "mcp__trip_mcp__get_phase_plan", "arguments": {}}]}],
+    "bridge_call_write_in_private": ["conv-5", "tool_call", {"calls": [{"name": "write_file", "arguments": {"path": "x"}}]}],
+    "bridge_call_publish_in_private": ["conv-5", "tool_call", {"calls": [{"name": "mcp__trip_mcp__publish_daily_message", "arguments": {}}]}],
+    "write_file_in_room": ["room", "write_file", {"path": "x", "content": "c"}],
+    "write_file_no_thread": ["", "write_file", {"path": "x", "content": "c"}],
+    "skill_manage_in_room": ["room", "skill_manage", {"action": "create"}],
+    "write_file_in_a_job": ["", "write_file", {"path": "x", "content": "c"}, "cron"],
+    "skill_manage_in_a_job": ["", "skill_manage", {"action": "create"}, "cron"],
 }
 BLOCKED_MCP = ["publish_companion_group_update", "publish_daily_message", "publish_companion_reply"]
 
@@ -715,6 +1045,55 @@ class ItBlocksInsideHermes(unittest.TestCase):
         automatic writer, and every other test here would still pass."""
         self.assertIsInstance(self.out["from_the_review_thread"], str, self.out["from_the_review_thread"])
         self.assertIn("not saved", self.out["from_the_review_thread"])
+
+    def test_the_post_turn_review_cannot_write_a_skill_or_a_file_from_a_private_conversation(self) -> None:
+        """The same background thread: Hermes' skill review calls `skill_manage`; a file write is any tool of the `file` set."""
+        for key in ("review_thread_skill_manage", "review_thread_write_file"):
+            with self.subTest(call=key):
+                self.assertIsInstance(self.out[key], str, self.out[key])
+                self.assertIn("private conversation", self.out[key])
+
+    def test_a_writer_is_vetoed_in_a_private_conversation_through_hermes_own_dispatch(self) -> None:
+        for case in ("write_file_in_private", "patch_in_private", "skill_manage_in_private", "terminal_in_private",
+                     "web_extract_in_private", "wire_name_of_a_writer_in_private"):
+            with self.subTest(case=case):
+                self.assertIsInstance(self.out[case], str, f"{case}: {self.out[case]!r}")
+                self.assertIn("saved or changed", self.out[case])
+
+    def test_the_deferred_tool_bridge_still_reaches_the_trip_and_nothing_else(self) -> None:
+        """Hermes defers MCP tools behind tool_search / tool_describe / tool_call by default. A guard that refused the bridge
+        would refuse every read of the trip in a private conversation."""
+        self.assertEqual(self.out["bridge_names"], sorted(BRIDGE_TOOLS), "Hermes changed its bridge tools: re-read the guard")
+        for case in ("bridge_search_in_private", "bridge_describe_in_private", "bridge_call_read_in_private"):
+            with self.subTest(case=case):
+                self.assertIsNone(self.out[case], f"{case}: {self.out[case]!r}")
+        self.assertIn("saved or changed", self.out["bridge_call_write_in_private"])
+        self.assertIn("Back to everyone", self.out["bridge_call_publish_in_private"])
+
+    def test_what_the_companion_reads_with_is_not_vetoed_in_a_private_conversation(self) -> None:
+        for case in ("read_file_in_private", "search_files_in_private", "mcp_read_in_private"):
+            with self.subTest(case=case):
+                self.assertIsNone(self.out[case])
+
+    def test_the_room_a_chat_with_no_thread_a_scheduled_job_and_the_command_line_still_write(self) -> None:
+        for case in ("write_file_in_room", "write_file_no_thread", "skill_manage_in_room", "write_file_in_a_job",
+                     "skill_manage_in_a_job"):
+            with self.subTest(case=case):
+                self.assertIsNone(self.out[case], f"{case}: {self.out[case]!r}")
+        self.assertIs(self.out["cli_engaged_before_any_binding"], False,
+                      "the premise: the command line has bound no gateway session; Hermes changed what `engaged` means")
+        self.assertIsNone(self.out["cli_write_file"])
+
+    def test_every_tool_hermes_registers_is_in_the_table_the_guard_was_reviewed_against(self) -> None:
+        """A Hermes that adds, renames or drops a tool fails here, loudly. The guard refuses an unknown tool anyway; this is
+        what makes a person look at it, and at the table in the README."""
+        registered = set(self.out["registry_names"])
+        self.assertEqual(sorted(registered - set(TOOL_TABLE)), [], "Hermes registers a tool this table has not classified")
+        self.assertEqual(sorted(set(TOOL_TABLE) - registered), [], "this table names a tool Hermes no longer registers")
+
+    def test_the_guards_list_is_exactly_the_read_only_tools_of_the_table(self) -> None:
+        listed = load_plugin()._READ_ONLY_TOOLS
+        self.assertEqual(sorted(listed), ALLOWED_IN_PRIVATE)
 
     def test_memory_and_session_search_have_the_names_the_guard_matches(self) -> None:
         self.assertTrue(self.out["registered"]["memory"], "Hermes renamed the memory tool: the guard no longer matches it")
