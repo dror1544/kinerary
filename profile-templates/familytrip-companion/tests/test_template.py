@@ -181,6 +181,15 @@ class Tests(unittest.TestCase):
   td,o,c=self.go(d); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
   overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
   self.assertEqual(overlay['timezone'],'Asia/Tokyo')
+ def test_soul_writes_the_hotel_address_in_the_room_and_still_guards_where_a_person_is(self):
+  # Owner, 2026-12-26: the companion refused to write the family's own hotel address in the room, because the
+  # button rules said "do not write ... the street address in the room". Everyone in the room is on the trip.
+  # A person's own location is a different rule and must survive.
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  soul=(o/'SOUL.md').read_text()
+  self.assertNotIn('or the street address in the room',soul)
+  self.assertIn('When someone asks for the address of the hotel or of any place on the trip, write it out in the room',soul)
+  self.assertIn('not a street address or a place name\n  that pinpoints the person',soul)
  def test_soul_schedules_messages_at_nine_local(self):
   td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
   soul=(o/'SOUL.md').read_text(); tz=json.loads((ROOT/'example.handoff.json').read_text())['trip']['timezone']
