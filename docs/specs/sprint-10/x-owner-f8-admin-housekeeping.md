@@ -69,3 +69,110 @@ shows no button. The admin key hardening has no switch: it is the guard.
 
 Retiring the admin key and the `/admin` page (N8, AC-30). Taking `/v1/admin/` off a public host (deployment
 configuration; a runbook step). `@latest` model families. A statement timeout for owner reads.
+
+## 7. Built as: server and docs (2026-12-26)
+
+The server half (section 3's switch, rules 1 to 6, AC-31, AC-F8-1 to AC-F8-4) and the documents. The page parts (rule 7, the account
+page's button, the Cost layout) are the web half's and are not described here. Code: `owner-password-reset.ts`, `key-attempt-limiter.ts`,
+and small edits in `owner-routes.ts`, `owner-auth.ts`, `server.ts` and `app.ts` (`adminAuth`, `operatorAuth`, one hook). Tests:
+`owner-password-reset-db.test.ts`, `key-attempt-limiter.test.ts`, `owner-runbook.test.ts`.
+
+### 7.1 The route, as answered
+
+`POST /v1/owner/accounts/:id/password-reset`, a signed-in owner session with its CSRF token and our origin; **any owner key, read or act, is
+refused 403 `SESSION_REQUIRED` before anything else runs** (the guard's `session` need), so no mail is handed over (AC-F8-2). Empty body.
+
+| Answer | When | Audit outcome |
+|---|---|---|
+| `202 {"started": true}` | the portal's own mailer accepted the message | `started` |
+| `404 {"error":"ACCOUNT_NOT_FOUND"}` | not a user id, no such account, or a deleted one | `unknown_account` |
+| `503 {"error":"unavailable"}` | no mailer, no `web.public_origin`, or no address reader (no `owner.announcements.address_key_secret_ref`); or the provider refused the message | `unavailable`, `send_failed` |
+| `409 {"error":"NO_EMAIL_SIGN_IN"}` | no password credential, the account is not active, or no address can be read for it (below) | `no_email_sign_in` |
+| `429 {"error":"too_soon"}` | an accepted reset for this account in the last 15 minutes; or one is being sent now; or the self-service send budget for that address (or everyone) is used up and nothing was sent | `too_soon` |
+| `500 {"error":"unavailable"}` | anything unexpected; the log line carries the error code only | (none) |
+
+The order is: guard, 404, 503, 409, 429. With the switch unset the route is **not registered**, so it answers exactly as any unknown owner
+path does for every caller (tested against a made-up path for eight kinds of caller). The account answer (`GET /v1/owner/accounts/:id`)
+gains one field, `passwordReset: { enabled, available }`, and nothing else; `available` is true exactly where the route would not answer
+404, 503 or 409 (the same function decides both), and the list answer is unchanged.
+
+### 7.2 Departures from the sections above, and why
+
+1. **"With the address on the account" cannot be read from the account.** The control plane keeps an address as a digest
+   (`password_credentials.email_digest`), which cannot be mailed. The one mailable address is the organizers' encrypted store
+   (`organizer-addresses.ts`, read by `addressFor(userId)`), and only while the account organizes a trip and the key is configured. So
+   "no address" in rule 2 is the common case for a member, and for an organizer who has not signed in since the key was set. The route
+   sends only when the address read has the same digest as this account's own password credential (otherwise `startPasswordReset`, which
+   finds the account by digest, could start someone else's reset). **This widens that store's stated use ("announcements only") to this
+   one reset, read in-process, never served;** the file's header says "announcements only" and was not edited here.
+2. **`202` means a message was accepted, not that the function ran.** `startPasswordReset` returns nothing, sends nothing in silence when
+   an address is over its hourly budget, and swallows a provider failure into a log line. The route hands it a mailer that records whether
+   `send` was reached and returned; only an accepted message is `started: true`. Reached and refused: 503. Not reached: 429 `too_soon`.
+3. **A log-only mailer counts as no mailer.** `server.ts` gives the route the portal's mailer only when it delivers (the announcements'
+   own rule): a `log` mailer would answer `202 {"started": true}` and deliver nothing, which is a silent failure. On a development stack
+   the log mailer is kept, so a developer can read the link.
+4. **The link's base** is `web.public_origin`, passed from `server.ts` as the portal passes it. Nothing from the owner's request (Host,
+   Origin, any `X-Forwarded-*`, Accept-Language) reaches the mail; a test sends hostile ones and compares the mail with the self-service
+   mail for the same address. **The language is fixed to English:** the control plane stores no language for a person, and the owner's
+   own header is not theirs.
+5. **The 15 minutes** are read from the newest `owner.accounts.password_reset` audit row of that account whose outcome is `started`,
+   compared with the owner clock (`deps.now`) because audit rows cannot be changed, so a test moves the clock. It therefore survives an
+   API restart and is the same for every process; a refused click is audited but does not extend the window. It is as durable as the audit
+   write, which is best effort (a failed write is logged and the person can be mailed again, still inside the self-service per-address
+   budget of five an hour). Two clicks at once are held by an in-process set, so they send one mail.
+6. **`passwordReset` is computed in `owner-routes.ts` (through `owner-password-reset.ts`), not in `owner-queries.ts`,** because deciding
+   `available` needs the address reader and the mailer, which that file does not have.
+7. **The limiter's 429 is an `onRequest` hook, and that goes beyond the brief's "`adminAuth` and `operatorAuth` only".** The two
+   functions return a boolean to fifteen call sites that answer 401, so they cannot answer 429 themselves without editing every call site.
+   One hook on the two prefixes answers it before any route runs, matching the decoded path and the route's own pattern (a percent-encoded
+   spelling is still caught; tested); `adminAuth` and `operatorAuth` refuse a blocked address as well, so the block holds even where the hook
+   does not match. **One limiter per key, not one for both.** The admin key and the operator key have separate budgets in `buildApp`, so a wrong operator
+   key never spends the admin key's. The limiter lives in the app, not in the module, so two apps never share a budget.
+
+### 7.3 The key guards
+
+`adminAuth` and `operatorAuth` compare with `timingSafeKeyMatch` (secure-compare.ts), so the length and the first differing byte of the key
+are not readable from the response time. For a right key, a wrong key, a missing key and an unconfigured key the answers are what they were
+(401, 401, 401, 503).
+
+Rule 6 as built (`key-attempt-limiter.ts`): ten wrong keys from one client address in a minute, counted from the first of them, and that
+address is then answered `429 {"error":"RATE_LIMITED"}` (with `Retry-After`) until the minute is out, **even with the right key**, and
+**even with no key**. The 429 is issued by one `onRequest` hook on the two route prefixes (`/v1/admin/`, `/internal/operator/`), before any
+route runs; `adminAuth` and `operatorAuth` also refuse a blocked address, so a route that someone adds outside the prefixes is still
+denied, as 401. Decisions:
+
+- **Only a wrong, non-empty key counts.** A right key never does (AC-F8-3). **A missing or empty key header is the existing 401 and is not
+  counted:** it is not a guess, and counting it would let anyone who can reach the route lock out an address that guessed nothing.
+- **The address is `request.ip`.** The app builds Fastify with `trustProxy` only when `public_api.trust_proxy` lists the proxies, so a
+  header the caller sets never names its address. **With no `trust_proxy`, every caller behind the proxy is one address, and ten wrong keys
+  from anyone lock the real key out for a minute** (the runbook says so; the owner block already requires `trust_proxy`).
+- **In memory, bounded** (4096 addresses; a new address in a full map drops expired entries, then the oldest), a restart forgets, the
+  clock is injectable, and no key or part of one is ever passed to it or logged. A flood of distinct addresses can therefore make the map
+  forget an address that was close to its limit; it cannot grow the process or refuse a new address.
+- **The unconfigured key stays 503** and spends nothing: the 503 is answered by the route before `adminAuth` runs, and a blocked state can
+  only come from counted failures.
+
+### 7.4 AC-31, and the other acceptance criteria
+
+- **AC-31** `docs/control-plane-vm-deployment.md`, "Owner dashboard: every page, what turns it on, and what it shows while it is off":
+  a switches table (name, process, what it does, what it needs) and a pages table (page, what turns it on, what it shows while off).
+  `owner-runbook.test.ts` reads the switch names from the source (every `OWNER_*_ENABLED` under `control-plane/api/src`, and the named
+  usage-ledger, assistant-event, credential-key, companion-delivery, strategy-profile and one-shot-usage switches, each checked to be read by
+  real code) and fails when one is missing from the section, when a switch has no row, when a row names a process that cannot run code
+  reading it, or when an owner page has no row. It does **not** prove a process is not missing from a row, nor that a "shows while off"
+  sentence is true of the page.
+- **AC-F8-1** the response, headers, every audit row and every log line of the owner and the email context are scanned for the address, its
+  local part, the token, `reset-password` and `#token=`.
+- **AC-F8-2** a read key and an act key are 403 on the route, and the mailer's outbox and the token table stay empty.
+- **AC-F8-3** the eleventh wrong admin key is 429; the right key from the blocked address is 429; the right key from another address works;
+  forty right keys never block.
+- **AC-F8-4** the admin and operator tests were run unchanged (admin-dashboard, admin-mutations, feature-switches, organizer-invite,
+  trip-clear, owner-ops-db, owner-dashboard-db). Their wrong-key requests per app are below the limit; a request with a missing or empty
+  key, which the existing tests send on every route, is deliberately not counted.
+
+### 7.5 Found, not changed
+
+The VM's compose file forwards `USAGE_LEDGER_ENABLED`, `OWNER_LIVE_ENABLED`, `MODEL_CREDENTIAL_KEY_REF` and a few others to the api, but
+**not** `OWNER_PROVIDER_CHECKS_ENABLED`, `OWNER_ALERTS_ENABLED`, `OWNER_OPERATIONS_ENABLED` or (with this slice) `OWNER_PASSWORD_RESET_ENABLED`,
+so setting them in the VM's env file does not reach the api. The runbook tells a deployment to confirm the variable is in the process and to
+add the line when it is not; the compose file itself is outside this slice. The same gap was fixed twice before (PR #805, PR #810).

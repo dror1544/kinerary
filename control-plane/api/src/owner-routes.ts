@@ -44,6 +44,7 @@ import { registerHelpfulnessRoutes } from "./owner-helpfulness.js";
 import { registerProviderStatusRoutes } from "./owner-provider-status.js";
 import { registerAlertRoutes, type AlertRouteDeps } from "./owner-alerts.js";
 import { registerOwnerOpsRoutes, type OwnerOpsDeps } from "./owner-ops.js";
+import { passwordResetFacts, registerOwnerPasswordResetRoute, type OwnerPasswordResetDeps } from "./owner-password-reset.js";
 
 export const OWNER_SESSION_COOKIE = "kit_owner_session";
 export const OWNER_CSRF_COOKIE = "kit_owner_csrf";
@@ -77,6 +78,8 @@ export interface OwnerDependencies {
   alerts?: AlertRouteDeps;
   /** Operations (owner-ops.ts, F7): present only when OWNER_OPERATIONS_ENABLED is exactly 1. Absent: `/v1/owner/ops/*` is not mounted and answers the same 404 as any unknown path. */
   ops?: OwnerOpsDeps;
+  /** Sending a person the self-service password reset (owner-password-reset.ts, F8): present only when OWNER_PASSWORD_RESET_ENABLED is exactly 1. Absent: the route is not mounted and answers the same 404 as any unknown path, and the account answer says `enabled: false`. */
+  passwordReset?: OwnerPasswordResetDeps;
   /** The shared flight status service (docs/specs/sprint-9/x-flight-status-service.md): what this process did at start. Absent: the page says the feed is disabled. */
   flightService?: FlightServiceSetup;
 }
@@ -301,7 +304,8 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
       const accountId = String((request.params as { id?: unknown }).id ?? "");
       const account = CONTROL_CHARACTER.test(accountId) ? null : await getAccount(deps.db, accountId);
       if (account) await auditRead(who, "owner.read.account", account.id);
-      return account ?? reply.code(404).send({ error: "ACCOUNT_NOT_FOUND" });
+      // Whether the page may offer "send a password reset": the switch, and an email sign-in whose address this deployment can read.
+      return account ? { ...account, passwordReset: await passwordResetFacts(deps.db, deps.passwordReset, account.id, log) } : reply.code(404).send({ error: "ACCOUNT_NOT_FOUND" });
     });
 
     scope.get("/v1/owner/trips", async (request, reply) => {
@@ -405,6 +409,9 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
 
     // ── Operations (owner dashboard F7): its own file, on this plugin's guard. Not registered at all unless switched on. ───────────
     if (deps.ops) registerOwnerOpsRoutes({ scope, db: deps.db, deps: deps.ops, guard, audit, now, log });
+
+    // ── Password reset for a person (owner dashboard F8): its own file, on this plugin's guard. Not registered at all unless switched on. ──
+    if (deps.passwordReset) registerOwnerPasswordResetRoute({ scope, db: deps.db, deps: deps.passwordReset, guard, audit, now, log });
 
     // ── Helpfulness scorecard (owner dashboard F5): its own file, on this plugin's guard. Read scope only. ──────────
     registerHelpfulnessRoutes({ scope, db: deps.db, guard, audit, now, log });
