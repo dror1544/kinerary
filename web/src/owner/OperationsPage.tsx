@@ -40,7 +40,7 @@ export default function OperationsPage() {
       <div className="page-title"><div><p className="eyebrow">Sign-ups, failures and releases</p><h1>Operations</h1></div></div>
       {off ? <p className="ops-line">{OFF}</p> : (
         <>
-          <div className="dashboard-nav ops-tabs" role="tablist" aria-label="Operations">
+          <div className="dashboard-nav owner-tabs" role="tablist" aria-label="Operations">
             {TABS.map((item) => (
               <button
                 key={item.id} role="tab" id={`ops-tab-${item.id}`} aria-selected={tab === item.id} aria-controls="ops-panel"
@@ -179,7 +179,7 @@ function FailuresTab({ onOff }: { onOff: () => void }) {
       </div>
       <Reads query={failures} label="the failures" onOff={onOff} />
       {failures.data ? (rows.length === 0 ? <p className="ops-line">Nothing failed in this period.</p> : (
-        <table className="ops-table" aria-label="Failed jobs">
+        <table className="owner-stack-table" aria-label="Failed jobs">
           <thead><tr><th>When</th><th>Trip</th><th>Job</th><th>Code</th></tr></thead>
           <tbody>
             {rows.map((row) => (

@@ -9,6 +9,10 @@ import {
   type OwnerAccountSummary, type OwnerKey, type OwnerTripSummary, type OwnerCostSource, type OwnerUsageGroup, type OwnerUsageMeasures,
 } from "./owner-api";
 import { QrCode } from "./QrCode";
+import { money } from "./money";
+import { CostChart } from "./CostChart";
+import { AccountReset } from "./AccountReset";
+import { readPasswordReset } from "./account-reset-api";
 import AnnouncementsPage from "./AnnouncementsPage";
 import LivePage from "./LivePage";
 import FlightServicePage from "./FlightServicePage";
@@ -311,6 +315,7 @@ function AccountPage() {
       {account.data && (
         <>
           <p>{account.data.tripCount} trips, {account.data.activeTripCount} active. Created {stamp(account.data.createdAt)}. Last activity {stamp(account.data.lastActivityAt)}.</p>
+          <AccountReset accountId={id} facts={readPasswordReset(account.data)} />
           {account.data.trips.length === 0 ? <p>No trips.</p> : (
             <table>
               <thead><tr><th>Trip</th><th>State</th><th>Role</th><th>Last activity</th></tr></thead>
@@ -393,24 +398,6 @@ const GROUP_TABS: Array<{ by: OwnerUsageGroup; label: string }> = [
 ];
 const day = (date: Date) => date.toISOString().slice(0, 10);
 const count = (value: number) => value.toLocaleString("en-US");
-
-/** Dollars, or the word "unknown". A null cost is never shown as $0: nothing could be priced, which is not the same as free. */
-function money(cost: string | null): string {
-  if (cost === null) return "unknown";
-  // Formatted from the exact decimal string the API sends, never through a float: a total past 2^53 cents would otherwise read as a
-  // different number. Two decimals (four under a dollar), rounded half up on the digits themselves.
-  const match = /^(-?)(\d+)(?:\.(\d*))?$/.exec(cost);
-  if (!match) return "unknown";
-  const [, sign = "", whole = "0", fraction = ""] = match;
-  const places = BigInt(whole) === 0n ? 4 : 2;
-  const scaled = BigInt(whole + fraction.slice(0, places).padEnd(places, "0")) + ((fraction[places] ?? "0") >= "5" ? 1n : 0n);
-  if (scaled === 0n && /[1-9]/.test(whole + fraction)) return "<$0.0001";
-  const digits = scaled.toString().padStart(places + 1, "0");
-  const integer = digits.slice(0, -places).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-  // Under a dollar the trailing zeros of the four places go, but never below two: $0.016, $0.50.
-  const decimals = digits.slice(-places).replace(/0+$/, "").padEnd(2, "0");
-  return `${sign === "-" && scaled !== 0n ? "-" : ""}$${integer}.${decimals}`;
-}
 
 const SOURCE_WORDS: Record<OwnerCostSource, { short: string; long: string }> = {
   reported: { short: "reported", long: "the providers reported this cost on the calls" },
@@ -505,7 +492,9 @@ function CostPage() {
   const [user, setUser] = useState<{ id: string; label: string } | null>(null);
   const report = useQuery({
     queryKey: ["owner-usage", by, from, to, trip?.id ?? null, user?.id ?? null],
-    queryFn: () => ownerApi.usage({ by, from, to, trip: trip?.id ?? null, user: user?.id ?? null }),
+    // One row per day of a range up to 400 days, which is more than the server's default page of 100: ask for all of them, so the chart
+    // never draws a later day as an empty one. The other groupings keep the default.
+    queryFn: () => ownerApi.usage({ by, from, to, trip: trip?.id ?? null, user: user?.id ?? null, ...(by === "day" ? { limit: 400 } : {}) }),
     retry: false,
   });
   const prices = useQuery({ queryKey: ["owner-prices"], queryFn: ownerApi.prices });
@@ -516,12 +505,12 @@ function CostPage() {
     <>
       <div className="page-title"><div><p className="eyebrow">Tokens and dollars, read-only</p><h1>Cost</h1></div></div>
       <AlertsSection />
-      <div className="dashboard-nav" role="tablist" aria-label="Group by">
+      <div className="dashboard-nav owner-tabs" role="tablist" aria-label="Group by">
         {GROUP_TABS.map((tab) => (
           <button key={tab.by} role="tab" aria-selected={by === tab.by} className="text-button" onClick={() => setBy(tab.by)}>{tab.label}</button>
         ))}
       </div>
-      <form className="compact-form" onSubmit={(event) => event.preventDefault()}>
+      <form className="compact-form cost-range" aria-label="Period" onSubmit={(event) => event.preventDefault()}>
         <label>From<input type="date" value={from} max={to} onChange={(event) => setFrom(event.target.value)} /></label>
         <label>To<input type="date" value={to} min={from} onChange={(event) => setTo(event.target.value)} /></label>
       </form>
@@ -556,20 +545,21 @@ function CostPage() {
               Add a price below if one applies.
             </p>
           )}
+          {by === "day" && data.rows.length > 0 ? <CostChart from={from} to={to} rows={data.rows} truncated={data.truncated} /> : null}
           {data.rows.length === 0 ? <p>No calls in this period.</p> : (
-            <table>
+            <table className="owner-stack-table" aria-label={`Usage by ${heading.toLowerCase()}`}>
               <thead><tr><th>{heading}</th><th className="num">Calls</th><th className="num">Tokens in</th><th className="num">Tokens out</th><th className="num">Cost</th></tr></thead>
               <tbody>
                 {data.rows.map((row) => {
                   const name = row.label ?? row.key ?? `unattributed ${by === "model" ? "(no model)" : by}`;
                   return (
                     <tr key={row.key ?? "unattributed"}>
-                      <td>
+                      <td className="stack-title">
                         {row.key !== null && by === "trip" ? <button className="text-button" onClick={() => { setTrip({ id: row.key!, label: name }); setBy("service"); }}>{name}</button>
                           : row.key !== null && by === "user" ? <button className="text-button" onClick={() => { setUser({ id: row.key!, label: name }); setBy("service"); }}>{name}</button>
                           : name}
                       </td>
-                      <td className="num">{count(row.calls)}</td><td className="num">{count(row.inputTokens)}</td><td className="num">{count(row.outputTokens)}</td><td className="num">{costCell(row)}</td>
+                      <td className="num" data-label="Calls">{count(row.calls)}</td><td className="num" data-label="Tokens in">{count(row.inputTokens)}</td><td className="num" data-label="Tokens out">{count(row.outputTokens)}</td><td className="num" data-label="Cost"><span className="stack-value">{costCell(row)}</span></td>
                     </tr>
                   );
                 })}
@@ -589,12 +579,12 @@ function CostPage() {
       <PriceForm />
       <Loading query={prices} label="prices" />
       {prices.data && (prices.data.prices.length === 0 ? <p>No prices set: a call whose provider reported no cost is unknown.</p> : (
-        <table>
+        <table className="owner-stack-table" aria-label="Prices">
           <thead><tr><th>Model</th><th className="num">In</th><th className="num">Out</th><th>From</th></tr></thead>
           <tbody>
             {prices.data.prices.map((price) => (
               <tr key={`${price.provider}/${price.model}/${price.effectiveFrom}`}>
-                <td>{price.provider}/{price.model}</td><td className="num">{Number(price.inputUsdPerMillion)}</td><td className="num">{Number(price.outputUsdPerMillion)}</td><td>{stamp(price.effectiveFrom)}</td>
+                <td className="stack-title">{price.provider}/{price.model}</td><td className="num" data-label="In">{Number(price.inputUsdPerMillion)}</td><td className="num" data-label="Out">{Number(price.outputUsdPerMillion)}</td><td data-label="From">{stamp(price.effectiveFrom)}</td>
               </tr>
             ))}
           </tbody>

@@ -1130,11 +1130,16 @@ a.v2-row-title:hover { text-decoration: underline; }
 
 /* Owner dashboard, F7 (operations): scoped under `.owner-shell` like the rest of the owner pages. Quiet by default; the danger colour is only on
    the Confirm of a rejection or a suspension, and on a refusal that is a real failure. */
-/* The tabs: the Cost page's markup, with the open tab marked by an underline (the Cost tabs say it by nothing at all). */
-.owner-shell .ops-tabs { gap: 6px; margin: 4px 0 18px; border-bottom: 1px solid var(--line); }
-.owner-shell .ops-tabs .text-button { margin-bottom: -1px; padding: 10px 14px; border-bottom: 2px solid transparent; color: var(--ink-soft); }
-.owner-shell .ops-tabs .text-button:hover { color: var(--ink); }
-.owner-shell .ops-tabs .text-button[aria-selected="true"] { border-bottom-color: var(--teal); color: var(--ink); }
+/* The tabs (Operations, and the Cost page's grouping): the open tab is marked by an underline and darker text. One style for both pages. */
+.owner-shell .owner-tabs { flex-wrap: wrap; gap: 0 6px; margin: 4px 0 18px; border-bottom: 1px solid var(--line); }
+.owner-shell .owner-tabs .text-button { margin-bottom: -1px; padding: 10px 14px; border-bottom: 2px solid transparent; color: var(--ink-soft); }
+.owner-shell .owner-tabs .text-button:hover { color: var(--ink); }
+.owner-shell .owner-tabs .text-button[aria-selected="true"] { border-bottom-color: var(--teal); color: var(--ink); }
+@media (max-width: 560px) {
+  /* Five tabs do not fit one row, so they wrap: each carries its own underline instead of one rule under the last row. */
+  .owner-shell .owner-tabs { gap: 0 2px; border-bottom: 0; }
+  .owner-shell .owner-tabs .text-button { margin-bottom: 0; padding: 10px 8px; border-bottom-color: var(--line); }
+}
 
 /* One plain sentence: a result, a refusal or an empty state. */
 .owner-shell .ops-line { margin: 12px 0; font-size: 15px; line-height: 1.5; color: var(--ink); overflow-wrap: anywhere; }
@@ -1183,13 +1188,16 @@ a.v2-row-title:hover { text-decoration: underline; }
 .owner-shell .ops-toolbar label { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; }
 .owner-shell .ops-toolbar select { width: auto; min-width: 0; padding: 8px 12px; }
 @media (max-width: 640px) {
-  .owner-shell table.ops-table { display: block; border: 0; background: none; }
-  .owner-shell .ops-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
-  .owner-shell .ops-table tbody, .owner-shell .ops-table tr, .owner-shell .ops-table td { display: block; }
-  .owner-shell .ops-table tbody tr { margin-top: 10px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--white); }
-  .owner-shell .ops-table tbody tr td { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; border: 0; background: transparent; text-align: right; white-space: normal; }
-  .owner-shell .ops-table td[data-label]::before { content: attr(data-label); flex: 0 0 auto; color: var(--ink-soft); font-size: 11px; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; text-align: left; }
-  .owner-shell .ops-table td.ops-trip { font-weight: 800; }
+  .owner-shell table.owner-stack-table { display: block; border: 0; background: none; }
+  .owner-shell .owner-stack-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .owner-shell .owner-stack-table tbody, .owner-shell .owner-stack-table tr, .owner-shell .owner-stack-table td { display: block; }
+  .owner-shell .owner-stack-table tbody tr { margin-top: 10px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--white); }
+  .owner-shell .owner-stack-table tbody tr td { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; border: 0; background: transparent; text-align: right; white-space: normal; }
+  .owner-shell .owner-stack-table td[data-label]::before { content: attr(data-label); flex: 0 0 auto; color: var(--ink-soft); font-size: 11px; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; text-align: left; }
+  .owner-shell .owner-stack-table td.ops-trip, .owner-shell .owner-stack-table td.stack-title { font-weight: 800; }
+  .owner-shell .owner-stack-table td.stack-title { justify-content: flex-start; text-align: left; padding-bottom: 6px; font-size: 15px; }
+  .owner-shell .owner-stack-table td.stack-title .text-button { padding: 0; font-weight: 800; text-align: left; }
+  .owner-shell .owner-stack-table .stack-value { text-align: right; }
 }
 
 /* The trip page's Operations section. */
@@ -1222,3 +1230,38 @@ a.v2-row-title:hover { text-decoration: underline; }
 .owner-shell .alerts-body .ops-group > .ops-heading { margin: 0; }
 .owner-shell .ops-group { margin-bottom: 0; }
 .owner-shell .alerts-body .ops-group { margin-bottom: 0; }
+
+/* Owner dashboard, F8 (cost chart, phone tables, password reset): scoped under `.owner-shell` like the rest of the owner pages. */
+/* The Cost page's From and To: a small card, both dates on one row. */
+.owner-shell .compact-form.cost-range { grid-template-columns: repeat(2, minmax(0, 13rem)); width: fit-content; max-width: 100%; align-items: end; gap: 12px 16px; padding: 14px 16px; }
+@media (max-width: 560px) {
+  .owner-shell .compact-form.cost-range { grid-template-columns: repeat(2, minmax(0, 1fr)); width: auto; padding: 12px; }
+  .owner-shell .compact-form.cost-range input { min-width: 0; padding: 10px 8px; font-size: 14px; }
+}
+
+/* Cost per day. One colour (the teal of the links and eyebrows), light gridlines, no border on the plot, nothing vertical. */
+.owner-shell .cost-chart { margin: 4px 0 18px; padding: 14px 16px 12px; border: 1px solid var(--line); border-radius: 14px; background: var(--white); }
+.owner-shell .cost-chart-readout { min-height: 2.9em; margin: 0 0 6px; font-size: 14px; line-height: 1.45; color: var(--ink-soft); }
+.owner-shell .cost-chart-plot { width: 100%; }
+.owner-shell .cost-chart-plot svg { display: block; max-width: 100%; overflow: visible; }
+.owner-shell .cost-chart-grid { stroke: rgba(16, 38, 58, .1); stroke-width: 1; }
+.owner-shell .cost-chart-axis, .owner-shell .cost-chart-day { fill: var(--ink-soft); font: 600 11px/1 "DM Sans", system-ui, sans-serif; font-variant-numeric: tabular-nums; }
+.owner-shell .cost-chart-bar { fill: var(--teal); }
+.owner-shell .cost-chart-unknown { fill: #6a7b86; }
+.owner-shell .cost-chart-hit { fill: transparent; }
+.owner-shell .cost-chart-slot { outline: none; cursor: default; }
+.owner-shell .cost-chart-slot:hover .cost-chart-hit, .owner-shell .cost-chart-slot:focus .cost-chart-hit { fill: rgba(14, 143, 134, .09); }
+.owner-shell .cost-chart-slot:focus-visible .cost-chart-hit { stroke: var(--teal); stroke-width: 2; }
+.owner-shell .cost-chart-legend { margin: 6px 0 0; font-size: 13px; color: var(--ink-soft); }
+.owner-shell .cost-chart-legend-dot { color: #6a7b86; }
+@media (max-width: 560px) {
+  .owner-shell .cost-chart { padding: 12px 10px 10px; }
+  .owner-shell .cost-chart-readout { font-size: 13px; }
+}
+
+/* "Send a password reset email" on the account page: a quiet text button; the question and the answer are the Operations page's. */
+.owner-shell .account-reset { margin: 6px 0 14px; }
+.owner-shell .account-reset .ops-confirm { max-width: 520px; }
+.owner-shell .account-reset .ops-line { margin: 6px 0 0; }
+.owner-shell .account-reset .text-button { padding-left: 0; }
+.owner-shell .reset-line { margin: 4px 0 14px; }
