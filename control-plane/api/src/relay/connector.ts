@@ -770,10 +770,11 @@ export class RelayConnector {
     }
     let scope = await this.checkScope(action, gatewayId);
     // A system-started reminder to a private chat this profile no longer owns: the trip's own chat gets it (never the private chat).
-    // A send that names a message it answers is an answer, not a reminder: it is never rerouted, even when the relay no longer holds
-    // the question (after a restart). A scheduled delivery carries no reply_to (Hermes cron, both lanes, at the pinned revision).
+    // Only a send the scheduler marks as its own (a well-formed `metadata.job_id`) is a reminder. An answer, a picture in an answer, a
+    // question, a notice carry none and are never rerouted, even when the relay no longer holds the question (after a restart). A
+    // send that names a message it answers is an answer too: a scheduled delivery carries no reply_to (Hermes at the pinned revision).
     if (!scope.ok && scope.result.error === CHAT_NOT_IN_SCOPE && action.op === "send" && this.options.resolvePrivateReminder
-      && action.reply_to === undefined
+      && action.jobId !== undefined && action.reply_to === undefined
       && !this.inboundClock.recent(action.chat_id, this.systemSends.replyWindowMs)
       && !this.inboundClock.answers(action.chat_id, action.reply_to)) {
       let fallback: { chatId: string; sourcePlatform: string } | null = null;

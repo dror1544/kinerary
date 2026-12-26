@@ -145,11 +145,16 @@ describe("private conversations: the relay's loop and transport (S3, S4b)", { sk
     return { site, tripId, chatId, profile, groupContext, mediaStore, logs, flags, gateway, rooms, telegram, senderOf: (u: string) => webSenderId(ROOM_KEY, tripId, u) };
   }
 
-  const send = (chatId: string, content: string, extra: { replyTo?: string; thread?: string } = {}) => ({
-    op: "send", chat_id: chatId, content,
-    ...(extra.replyTo ? { reply_to: extra.replyTo } : {}),
-    ...(extra.thread ? { metadata: { thread_id: extra.thread } } : {}),
-  });
+  const send = (chatId: string, content: string, extra: { replyTo?: string; thread?: string; jobId?: string; metadata?: Record<string, unknown> } = {}) => {
+    const metadata = { ...(extra.metadata ?? {}), ...(extra.thread ? { thread_id: extra.thread } : {}), ...(extra.jobId ? { job_id: extra.jobId } : {}) };
+    return {
+      op: "send", chat_id: chatId, content,
+      ...(extra.replyTo ? { reply_to: extra.replyTo } : {}),
+      ...(Object.keys(metadata).length ? { metadata } : {}),
+    };
+  };
+  // What Hermes' scheduler puts on its own delivery frame (`uuid4().hex[:12]`): only such a send is a reminder.
+  const JOB = "0a1b2c3d4e5f";
   const textOf = (event: Record<string, unknown>) => String(event.text);
   const threadOf = (event: Record<string, unknown>) => (event.source as Record<string, unknown>).thread_id;
 
@@ -498,13 +503,13 @@ describe("private conversations: the relay's loop and transport (S3, S4b)", { sk
     const turn = s.site.postPrivate("maya", "PRIVATE-BEFORE-REMINDER", { id: 11, parties: ["Maya"] }, { displayName: "Maya" });
     await until(() => gw.inbound.length === 1, "private turn");
     assert.equal((await gw.ask(send(s.chatId, "private answer", { replyTo: String(turn.seq), thread: "conv-11" }))).success, true);
-    const reminder = await gw.ask(send(dm, "Pack the passports"));
+    const reminder = await gw.ask(send(dm, "Pack the passports", { jobId: JOB }));
     assert.equal(reminder.success, true, JSON.stringify(reminder));
     assert.equal(s.site.companionRows().find((r) => r.text === "Pack the passports")!.conversation_id, null);
     assert.ok(s.logs.some((l) => l.includes("relay.private_reminder_rerouted")));
   });
 
-  test("A1: with the real reroute lookup, an answer in a private chat switched to another trip is refused after a restart, and a reminder still reaches the room", async () => {
+  test("A1: with the real reroute lookup, an answer in a private chat switched to another trip (or any send without the scheduler's job id) is refused after a restart, and a scheduled reminder still reaches the room", async () => {
     const s = await stack({ realReminderLookup: true });
     const gw = await s.gateway();
     // The organizer's private chat: this profile's binding was closed by a switch, and the chat now belongs to a newer trip.
@@ -519,11 +524,24 @@ describe("private conversations: the relay's loop and transport (S3, S4b)", { sk
     const turn = s.site.postPrivate("maya", "PRIVATE-BEFORE-ANSWER", { id: 12, parties: ["Maya"] }, { displayName: "Maya" });
     await until(() => gw.inbound.length === 1, "private turn");
     assert.equal((await gw.ask(send(s.chatId, "private answer", { replyTo: String(turn.seq), thread: "conv-12" }))).success, true);
-    const answer = await gw.ask(send(dm, "ANSWER-TO-A-FORGOTTEN-QUESTION", { replyTo: "777" }));
-    assert.deepEqual([answer.success, answer.error], [false, CHAT_NOT_IN_SCOPE]);
-    assert.equal(s.site.companionRows().some((r) => r.text === "ANSWER-TO-A-FORGOTTEN-QUESTION"), false, "never posted to the room");
+    // An answer (it names the question), and sends of an answer that name nothing: a picture inside an answer, a clarify question,
+    // the "could not deliver the file" notice, the "turn failed" notice. None carries the scheduler's job id; a reply_to never counts.
+    const notReminders = [
+      send(dm, "ANSWER-TO-A-FORGOTTEN-QUESTION", { replyTo: "777" }),
+      send(dm, "ANSWER-WITH-A-JOB-ID-AND-A-REPLY", { replyTo: "778", jobId: JOB }),
+      send(dm, "![the cathedral](https://example.com/strasbourg.jpg) ANSWER-PICTURE"),
+      send(dm, "ANSWER-CLARIFY: which day do you mean, Friday or Saturday?", { metadata: { expects_reply: true } }),
+      send(dm, "ANSWER-NOTICE: the file could not be delivered."),
+      send(dm, "ANSWER-NOTICE: something went wrong with this turn.", { metadata: { scope_id: "s1", notify: true } }),
+      send(dm, "ANSWER-MALFORMED-JOB", { jobId: "unknown" }),
+    ];
+    for (const frame of notReminders) {
+      const answer = await gw.ask(frame);
+      assert.deepEqual([answer.success, answer.error], [false, CHAT_NOT_IN_SCOPE], frame.content);
+    }
+    assert.equal(s.site.companionRows().some((r) => r.text.includes("ANSWER")), false, "never posted to the room");
     assert.equal(s.logs.some((l) => l.includes("relay.private_reminder_rerouted")), false);
-    const reminder = await gw.ask(send(dm, "Pack the passports"));
+    const reminder = await gw.ask(send(dm, "Pack the passports", { jobId: JOB }));
     assert.equal(reminder.success, true, JSON.stringify(reminder));
     assert.equal(s.site.companionRows().find((r) => r.text === "Pack the passports")!.conversation_id, null);
     assert.ok(s.logs.some((l) => l.includes("relay.private_reminder_rerouted")));
