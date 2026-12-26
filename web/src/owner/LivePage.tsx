@@ -260,7 +260,7 @@ function HealthPanel({ health, now }: { health: LiveHealth; now: number }) {
       </table>
       {store || sends ? (
         <ul className="health-facts" aria-label="More health facts">
-          {store ? <li>{store}{health.documentStore?.at ? <span className="subtle"> checked {ago(health.documentStore.at, now)}</span> : null}</li> : null}
+          {store ? <li>{store}{health.documentStore?.at ? <span className="subtle"> since {ago(health.documentStore.at, now)}</span> : null}</li> : null}
           {sends ? <li>{sends.text}{sends.detail ? <span className="subtle"> ({sends.detail})</span> : null}</li> : null}
         </ul>
       ) : null}
