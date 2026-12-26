@@ -16,9 +16,9 @@ const SHOWN = 10;
 
 function Subject({ subject }: { subject: AlertSubject }) {
   const id = encodeURIComponent(subject.id);
-  if (subject.kind === "trip") return <Link to={`/owner/trips/${id}`}>{subject.id}</Link>;
-  if (subject.kind === "account") return <Link to={`/owner/accounts/${id}`}>{subject.id}</Link>;
-  return <>{subject.id}</>;
+  if (subject.kind === "trip") return <Link to={`/owner/trips/${id}`}>{subject.text}</Link>;
+  if (subject.kind === "account") return <Link to={`/owner/accounts/${id}`}>{subject.text}</Link>;
+  return <>{subject.text}</>;
 }
 
 function RecentAlerts({ alerts }: { alerts: AlertsBody["alerts"] }) {

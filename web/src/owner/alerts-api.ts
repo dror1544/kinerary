@@ -13,7 +13,7 @@ export interface AlertSettings {
   changedAt: string | null; changedBy: string | null;
 }
 export interface OwnerAlert {
-  id: string; kind: string; subject: string; day: string; value: number | null; threshold: number | null;
+  id: string; kind: string; subject: string; label?: string | null; day: string; value: number | null; threshold: number | null;
   unknownCostCalls: number; raisedAt: string; sent: string;
 }
 export interface AlertsBody { enabled: boolean; destination: AlertDestination; settings: AlertSettings; alerts: OwnerAlert[] }
@@ -35,10 +35,10 @@ export function dayText(day: string): string {
   return new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", timeZone: "UTC" }).format(new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]))));
 }
 
-export type AlertSubject = { kind: "trip" | "account"; id: string } | { kind: "plain"; id: string };
+export type AlertSubject = { kind: "trip" | "account"; id: string; text: string } | { kind: "plain"; id: string; text: string };
 export interface AlertLine { day: string; subject: AlertSubject | null; before: string; after: string; state: string }
 
-const SENT_WORDS: Record<string, string> = { sent: "sent", queued: "queued", not_sent: "not sent" };
+const SENT_WORDS: Record<string, string> = { sent: "sent", queued: "waiting to send", not_sent: "not sent" };
 
 const figure = (value: number | null, render: (n: number) => string) => (value === null || !Number.isFinite(value) ? null : render(value));
 
@@ -48,7 +48,9 @@ const figure = (value: number | null, render: (n: number) => string) => (value =
  */
 export function alertLine(alert: OwnerAlert): AlertLine {
   const state = SENT_WORDS[alert.sent] ?? "";
-  const unpriced = alert.unknownCostCalls > 0 ? `, ${alert.unknownCostCalls} ${alert.unknownCostCalls === 1 ? "call" : "calls"} not priced` : "";
+  const unpriced = alert.unknownCostCalls > 0 ? `, ${alert.unknownCostCalls} ${alert.unknownCostCalls === 1 ? "call" : "calls"} with unknown cost` : "";
+  // The name the server gives for the page (a trip's short name, an account's given name), else the id.
+  const text = typeof alert.label === "string" && alert.label.trim() !== "" ? alert.label : alert.subject;
   const day = dayText(alert.day);
   switch (alert.kind) {
     case "trip_cost":
@@ -57,19 +59,19 @@ export function alertLine(alert: OwnerAlert): AlertLine {
       const limit = figure(alert.threshold, usd);
       const kind = alert.kind === "trip_cost" ? "trip" : "account";
       const words = cost ? ` cost ${cost}${limit ? `, over ${limit}` : ""}` : " went over its daily limit";
-      return { day, subject: { kind, id: alert.subject }, before: kind === "trip" ? "Trip " : "Account ", after: `${words}${unpriced}`, state };
+      return { day, subject: { kind, id: alert.subject, text }, before: kind === "trip" ? "Trip " : "Account ", after: `${words}${unpriced}`, state };
     }
     case "backup_rate": {
       // The threshold is a percent (5.4), and a rate that crossed it is a percent too.
       const share = figure(alert.value, (n) => percentText(n / 100));
       const limit = figure(alert.threshold, (n) => `${n}%`);
       const words = [share ? `${share} of calls` : "many calls", limit ? `over ${limit}` : null].filter(Boolean).join(", ");
-      return { day, subject: null, before: `Fleet: backup models answered ${words}`, after: "", state };
+      return { day, subject: null, before: `All trips: backup models answered ${words}`, after: "", state };
     }
     case "credential_refused":
-      return { day, subject: { kind: "plain", id: alert.subject }, before: "Provider ", after: ": the provider refused the key", state };
+      return { day, subject: { kind: "plain", id: alert.subject, text }, before: "", after: " refused its key", state };
     default:
-      return { day, subject: { kind: "plain", id: alert.subject }, before: "An alert was raised for ", after: "", state };
+      return { day, subject: { kind: "plain", id: alert.subject, text }, before: "An alert was raised for ", after: "", state };
   }
 }
 
@@ -83,6 +85,7 @@ export function alertsThisWeek(alerts: OwnerAlert[], now: Date): number {
 export function alertsSummary(body: AlertsBody, now: Date): string {
   if (!body.enabled) return "Alerts: off";
   const week = alertsThisWeek(body.alerts, now);
+  if (body.destination === "none") return week > 0 ? `Alerts: on, not sent anywhere, ${week} this week` : "Alerts: on, not sent anywhere";
   return week > 0 ? `Alerts: on, ${week} this week` : "Alerts: on";
 }
 

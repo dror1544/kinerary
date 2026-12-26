@@ -23,7 +23,8 @@ import { randomBytes } from "node:crypto";
 import type { FastifyReply } from "fastify";
 import type pg from "pg";
 import { PRICED_SQL } from "./owner-usage-queries.js";
-import { shownProviderId, utcDayOf, utcDayStart } from "./owner-provider-status.js";
+import { catalogueLabel, shownProviderId, utcDayOf, utcDayStart } from "./owner-provider-status.js";
+import { REPORTABLE_SERVICES } from "./usage-ledger.js";
 import type { OwnerModelsContext, Who } from "./owner-models.js";
 import { structuredLog } from "./redaction.js";
 
@@ -118,10 +119,12 @@ export function ownerAlertText(payload: Record<string, unknown> | null): string 
     ].join("\n");
   }
   if (kind === "credential_refused") {
-    if (!PROVIDER_SHAPE.test(subject)) return null;
+    // Only a provider the catalogue names is printed, by its label. No count: the row is written at the first refusal of the day.
+    const label = catalogueLabel(subject);
+    if (!label) return null;
     return [
       "Credential alert: a provider refused its key",
-      `Provider ${subject} refused its key ${Math.max(1, Math.floor(value))} ${Math.floor(value) === 1 ? "time" : "times"} (${when}). Replace the key on the Models page.`,
+      `${label} refused its key (${when}). Replace the key on the Models page.`,
     ].join("\n");
   }
   return null;
@@ -146,6 +149,9 @@ export async function readThresholds(db: Pick<pg.Pool, "query">): Promise<Thresh
 }
 
 // ── Evaluation ───────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** How long into a new UTC day the day before is still evaluated (three passes). */
+const CARRY_OVER_MS = 15 * 60_000;
 
 interface Candidate { kind: AlertKind; subject: string; value: number; threshold: number | null; unknown: number; calls?: number }
 
@@ -176,7 +182,7 @@ export async function candidatesFor(db: Pick<pg.Pool, "query">, nowMs: number, t
   if (thresholds.backupRatePercent !== null) {
     const res = await db.query<{ calls: string; backup: string }>(
       `SELECT coalesce(sum(calls), 0)::bigint AS calls, coalesce(sum(calls) FILTER (WHERE used_fallback), 0)::bigint AS backup
-         FROM control_plane.model_usage_events WHERE occurred_at >= $1 AND occurred_at < $2`, [from, until],
+         FROM control_plane.model_usage_events WHERE occurred_at >= $1 AND occurred_at < $2 AND service <> ALL($3::text[])`, [from, until, [...REPORTABLE_SERVICES]],
     );
     const calls = Number(res.rows[0]?.calls ?? 0); const backup = Number(res.rows[0]?.backup ?? 0);
     if (backupRateBreached(backup, calls, thresholds.backupRatePercent)) {
@@ -187,15 +193,16 @@ export async function candidatesFor(db: Pick<pg.Pool, "query">, nowMs: number, t
   const refusals = new Map<string, number>();
   const calls = await db.query<{ provider: string; n: string }>(
     `SELECT coalesce(provider, 'unknown') AS provider, sum(calls)::bigint AS n FROM control_plane.model_usage_events
-      WHERE occurred_at >= $1 AND occurred_at < $2 AND outcome = 'unauthorized' GROUP BY 1`, [from, until],
+      WHERE occurred_at >= $1 AND occurred_at < $2 AND outcome = 'unauthorized' AND service <> ALL($3::text[]) GROUP BY 1`, [from, until, [...REPORTABLE_SERVICES]],
   );
   for (const r of calls.rows) { const id = shownProviderId(r.provider); refusals.set(id, (refusals.get(id) ?? 0) + Number(r.n)); }
   const checks = await db.query<{ provider: string }>(
     "SELECT provider FROM control_plane.model_provider_checks WHERE outcome = 'rejected' AND checked_at >= $1 AND checked_at < $2", [from, until],
   );
   for (const r of checks.rows) refusals.set(r.provider, (refusals.get(r.provider) ?? 0) + 1);
-  for (const [id, n] of [...refusals].sort(([a], [b]) => a.localeCompare(b))) {
-    if (PROVIDER_SHAPE.test(id)) out.push({ kind: "credential_refused", subject: id, value: n, threshold: null, unknown: 0 });
+  // Only a provider the catalogue names can raise this: a ledger name nobody chose here is counted on the page, never alerted on.
+  for (const [id, n] of [...refusals].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    if (catalogueLabel(id) !== null) out.push({ kind: "credential_refused", subject: id, value: n, threshold: null, unknown: 0 });
   }
   return out;
 }
@@ -242,6 +249,15 @@ export async function evaluateAlerts(deps: EvaluateDeps): Promise<number> {
   const thresholds = await readThresholds(deps.db);
   const day = utcDayOf(nowMs);
   let raised = 0;
+  // In the first minutes of a UTC day the day before is looked at once more, so a limit crossed just before midnight is not lost
+  // between two passes. The unique row makes a repeat harmless.
+  const earlier = nowMs - CARRY_OVER_MS;
+  if (utcDayOf(earlier) !== day) {
+    const lastMoment = utcDayStart(nowMs) - 1;
+    for (const candidate of await candidatesFor(deps.db, lastMoment, thresholds)) {
+      if (await raise(deps, candidate, utcDayOf(lastMoment))) raised++;
+    }
+  }
   for (const candidate of await candidatesFor(deps.db, nowMs, thresholds)) {
     if (await raise(deps, candidate, day)) raised++;
   }
@@ -279,9 +295,14 @@ export interface AlertsContext extends OwnerModelsContext { alerts: AlertRouteDe
 export async function alertsBody(db: pg.Pool, deps: AlertRouteDeps, nowMs: number) {
   const settings = await readThresholds(db);
   const firstDay = utcDayOf(utcDayStart(nowMs) - (ALERT_LIST_DAYS - 1) * DAY_MS);
-  const res = await db.query<{ id: string; kind: string; subject: string; day: string; value: string; threshold: string | null; unknown_cost_calls: string; raised_at: Date; state: string | null }>(
-    `SELECT a.id, a.kind, a.subject, to_char(a.day, 'YYYY-MM-DD') AS day, a.value::text, a.threshold::text, a.unknown_cost_calls::text, a.raised_at, o.state
+  const res = await db.query<{ id: string; kind: string; subject: string; day: string; value: string; threshold: string | null; unknown_cost_calls: string; raised_at: Date; state: string | null; label: string | null }>(
+    // The label is for the owner's page only (the trip's slug, the account's given name, as the Trips and Accounts pages show them).
+    // The notice in the chat never carries it.
+    `SELECT a.id, a.kind, a.subject, to_char(a.day, 'YYYY-MM-DD') AS day, a.value::text, a.threshold::text, a.unknown_cost_calls::text, a.raised_at, o.state,
+            CASE a.kind WHEN 'trip_cost' THEN t.slug WHEN 'account_cost' THEN u.given_name END AS label
        FROM control_plane.owner_alerts a LEFT JOIN control_plane.notification_outbox o ON o.id = a.outbox_id
+       LEFT JOIN control_plane.trips t ON a.kind = 'trip_cost' AND t.id = a.subject
+       LEFT JOIN control_plane.users u ON a.kind = 'account_cost' AND u.id = a.subject
       WHERE a.day >= $1::date ORDER BY a.day DESC, a.raised_at DESC, a.id LIMIT $2`,
     [firstDay, ALERT_LIST_MAX],
   );
@@ -293,7 +314,7 @@ export async function alertsBody(db: pg.Pool, deps: AlertRouteDeps, nowMs: numbe
       changedAt: settings.changedAt, changedBy: settings.changedBy,
     },
     alerts: res.rows.map((r) => ({
-      id: r.id, kind: r.kind, subject: r.subject, day: r.day, value: Number(r.value), threshold: r.threshold === null ? null : Number(r.threshold),
+      id: r.id, kind: r.kind, subject: r.subject, label: r.kind === "credential_refused" ? catalogueLabel(r.subject) : r.label, day: r.day, value: Number(r.value), threshold: r.threshold === null ? null : Number(r.threshold),
       unknownCostCalls: Number(r.unknown_cost_calls), raisedAt: r.raised_at.toISOString(),
       sent: r.state === "sent" ? "sent" : r.state === "pending" ? "queued" : "not_sent",
     })),

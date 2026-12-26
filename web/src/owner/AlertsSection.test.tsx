@@ -155,10 +155,10 @@ describe("the Cost page: Alerts", () => {
     const list = await inside.findByRole("list", { name: "Recent alerts" });
     const items = within(list).getAllByRole("listitem");
     expect(items).toHaveLength(4);
-    expect(items[0]).toHaveTextContent(/Trip trip_new cost \$6\.20, over \$5\.00, 3 calls not priced · sent$/);
-    expect(items[1]).toHaveTextContent(/Account user_acc cost \$12\.00, over \$10\.00 · queued$/);
-    expect(items[2]).toHaveTextContent(/Fleet: backup models answered 25% of calls, over 20% · sent$/);
-    expect(items[3]).toHaveTextContent(/Provider anthropic: the provider refused the key · sent$/);
+    expect(items[0]).toHaveTextContent(/Trip trip_new cost \$6\.20, over \$5\.00, 3 calls with unknown cost · sent$/);
+    expect(items[1]).toHaveTextContent(/Account user_acc cost \$12\.00, over \$10\.00 · waiting to send$/);
+    expect(items[2]).toHaveTextContent(/All trips: backup models answered 25% of calls, over 20% · sent$/);
+    expect(items[3]).toHaveTextContent(/anthropic refused its key · sent$/);
     expect(within(items[0]!).getByRole("link", { name: "trip_new" })).toHaveAttribute("href", "/owner/trips/trip_new");
     expect(within(items[1]!).getByRole("link", { name: "user_acc" })).toHaveAttribute("href", "/owner/accounts/user_acc");
     expect(within(items[2]!).queryByRole("link")).not.toBeInTheDocument();

@@ -21,6 +21,7 @@ import type pg from "pg";
 import { MODEL_PROVIDERS, readRuntimeReport, type ModelCredentialStore, type ModelProviderId, type WritableProviderId } from "./model-credentials.js";
 import { verifyCredential, type OwnerModelsContext, type VerifyOutcome, type Who } from "./owner-models.js";
 import { structuredLog } from "./redaction.js";
+import { REPORTABLE_SERVICES } from "./usage-ledger.js";
 
 const DAY_MS = 86_400_000;
 /** The credit lookup's own limits: the same timeout and the same refusal to follow a redirect as `verifyCredential`. */
@@ -149,7 +150,14 @@ export interface ProviderStatus {
 }
 
 /** Pure: one ledger row's raw provider name, to the id it is shown under. */
-export const shownProviderId = (ledgerProvider: string): string => LEDGER_PROVIDER_ALIAS[ledgerProvider] ?? ledgerProvider;
+export const shownProviderId = (ledgerProvider: string): string =>
+  Object.hasOwn(LEDGER_PROVIDER_ALIAS, ledgerProvider) ? String(LEDGER_PROVIDER_ALIAS[ledgerProvider]) : String(ledgerProvider);
+/** The ledger names that belong to a credential the page knows. A self-reported row (below) counts only under one of these. */
+export const KNOWN_LEDGER_PROVIDERS: readonly string[] = Object.keys(LEDGER_PROVIDER_ALIAS);
+/** A provider's label for a notice or a page: only a catalogue id has one. Anything else is null, and is never printed in a notice. */
+export const catalogueLabel = (id: string): string | null => MODEL_PROVIDERS.find((spec) => spec.id === id)?.label ?? null;
+/** At most this many ledger providers the catalogue does not know are listed (the busiest first). */
+export const MAX_UNKNOWN_PROVIDERS = 10;
 
 /** Pure: a rate to four places, null with no calls. */
 export const backupRateOf = (backupCalls: number, calls: number): number | null => (calls > 0 ? Math.round((backupCalls / calls) * 10_000) / 10_000 : null);
@@ -169,14 +177,16 @@ export async function providerStatusBody(
       `SELECT coalesce(provider, 'unknown') AS provider, coalesce(sum(calls), 0)::bigint AS calls,
               coalesce(sum(calls) FILTER (WHERE outcome <> 'ok'), 0)::bigint AS failed,
               coalesce(sum(calls) FILTER (WHERE used_fallback), 0)::bigint AS backup
-         FROM control_plane.model_usage_events WHERE occurred_at >= $1 AND occurred_at <= $2 GROUP BY 1`,
-      [since, new Date(nowMs)],
+         FROM control_plane.model_usage_events WHERE occurred_at >= $1 AND occurred_at <= $2
+          AND (service <> ALL($3::text[]) OR provider = ANY($4::text[])) GROUP BY 1`,
+      [since, new Date(nowMs), [...REPORTABLE_SERVICES], [...KNOWN_LEDGER_PROVIDERS]],
     ),
     db.query<{ provider: string; outcome: string; occurred_at: Date; service: string }>(
       `SELECT DISTINCT ON (provider) coalesce(provider, 'unknown') AS provider, outcome, occurred_at, service
          FROM control_plane.model_usage_events WHERE occurred_at >= $1 AND occurred_at <= $2 AND outcome <> 'ok'
+          AND (service <> ALL($3::text[]) OR provider = ANY($4::text[]))
         ORDER BY provider, occurred_at DESC`,
-      [lookback, new Date(nowMs)],
+      [lookback, new Date(nowMs), [...REPORTABLE_SERVICES], [...KNOWN_LEDGER_PROVIDERS]],
     ),
   ]);
   const storedById = new Map(stored.map((row) => [row.provider as string, row]));
@@ -217,9 +227,10 @@ export async function providerStatusBody(
     return shape(spec.id, spec.label, true, credential);
   });
   const known = new Set<string>(MODEL_PROVIDERS.map((spec) => spec.id));
-  for (const id of [...days.keys(), ...failureById.keys()].filter((id, i, all) => !known.has(id) && all.indexOf(id) === i).sort()) {
-    providers.push(shape(id, id, false, { configured: false, source: "unknown" }));
-  }
+  const unknown = [...days.keys(), ...failureById.keys()].filter((id, i, all) => !known.has(id) && all.indexOf(id) === i)
+    .sort((a, b) => (days.get(b)?.calls ?? 0) - (days.get(a)?.calls ?? 0) || (a < b ? -1 : a > b ? 1 : 0))
+    .slice(0, MAX_UNKNOWN_PROVIDERS);
+  for (const id of unknown) providers.push(shape(id, id, false, { configured: false, source: "unknown" }));
   return { checksEnabled, generatedAt: new Date(nowMs).toISOString(), providers };
 }
 
@@ -252,9 +263,17 @@ export function registerProviderStatusRoutes(ctx: ProviderStatusContext): void {
     if (!deps.credentials) return reply.code(503).send({ error: "unavailable" });
     if (lastRun !== null && now() - lastRun < CHECK_NOW_INTERVAL_MS) return reply.code(429).send({ error: "too_soon" });
     lastRun = now();
+    // The audit row is written whether or not the run finished: a credential may have been unsealed and sent before it failed.
+    let checked = 0; let failed = false;
     try {
-      const checked = await runProviderChecks({ db, credentials: deps.credentials, fetch: deps.fetch, now, log }, "owner");
-      await audit("owner.models.check", who.owner.id, "providers", { ...via(who), checked });
+      checked = await runProviderChecks({ db, credentials: deps.credentials, fetch: deps.fetch, now, log }, "owner");
+    } catch (error) {
+      failed = true;
+      await audit("owner.models.check", who.owner.id, "providers", { ...via(who), checked, failed }).catch(() => undefined);
+      return unavailable(reply, error);
+    }
+    try {
+      await audit("owner.models.check", who.owner.id, "providers", { ...via(who), checked, failed });
       return await providerStatusBody(db, deps.credentials, ctx.checksEnabled, now());
     } catch (error) { return unavailable(reply, error); }
   });
