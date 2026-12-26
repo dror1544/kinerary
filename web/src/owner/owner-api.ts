@@ -83,7 +83,7 @@ export interface OwnerFlightService {
 }
 export interface OwnerPrice { provider: string; model: string; effectiveFrom: string; inputUsdPerMillion: string; outputUsdPerMillion: string; setBy: string }
 
-export interface OwnerUsageQuery { by: OwnerUsageGroup; from: string; to: string; trip?: string | null; user?: string | null }
+export interface OwnerUsageQuery { by: OwnerUsageGroup; from: string; to: string; trip?: string | null; user?: string | null; limit?: number }
 function usageQuery(input: OwnerUsageQuery): string {
   const query = new URLSearchParams({ by: input.by, from: input.from, to: input.to });
   if (input.trip) query.set("trip", input.trip);
@@ -98,9 +98,10 @@ export const ownerApi = {
   enrolConfirm: (input: { username: string; password: string; enrolmentToken: string; code: string }) => call<{ owner: OwnerIdentity; recoveryCodes: string[] }>("POST", "/v1/owner/auth/enrol/confirm", input),
   logout: () => call<{ ok: true }>("POST", "/v1/owner/auth/logout", {}),
   accounts: () => call<{ accounts: OwnerAccountSummary[] }>("GET", "/v1/owner/accounts?limit=500"),
-  account: (id: string) => call<OwnerAccountSummary & { trips: OwnerAccountTrip[] }>("GET", `/v1/owner/accounts/${encodeURIComponent(id)}`),
+  /** `passwordReset` is read through account-reset-api.ts's `readPasswordReset`, which treats a missing or malformed value as off. */
+  account: (id: string) => call<OwnerAccountSummary & { trips: OwnerAccountTrip[]; passwordReset?: unknown }>("GET", `/v1/owner/accounts/${encodeURIComponent(id)}`),
   trips: () => call<{ trips: OwnerTripSummary[] }>("GET", "/v1/owner/trips?limit=500"),
-  usage: (input: OwnerUsageQuery) => call<OwnerUsageReport>("GET", `/v1/owner/usage?${usageQuery(input)}`),
+  usage: (input: OwnerUsageQuery) => call<OwnerUsageReport>("GET", `/v1/owner/usage?${usageQuery(input)}${input.limit ? `&limit=${input.limit}` : ""}`),
   /** The same slice as a spreadsheet file (`GET /v1/owner/usage.csv`): a link for the browser to follow with its session cookie, not a fetch. */
   usageCsvUrl: (input: OwnerUsageQuery) => `/v1/owner/usage.csv?${usageQuery(input)}`,
   flightService: () => call<OwnerFlightService>("GET", "/v1/owner/flight-service"),
