@@ -26,7 +26,8 @@ import { webRoomChatId } from "../src/identity.js";
 import { PRIVATE_THREAD_OFF_WEB, RelayConnector } from "../src/relay/connector.js";
 import { GroupContext } from "../src/relay/group-context.js";
 import { MediaStore } from "../src/relay/media-store.js";
-import { outboundScopeOptions } from "../src/relay/outbound-scope.js";
+import { CHAT_NOT_IN_SCOPE, outboundScopeOptions } from "../src/relay/outbound-scope.js";
+import { resolvePrivateReminderFallback } from "../src/relay/trip-chat-alias.js";
 import { makeUpgradeToken } from "../src/relay/protocol.js";
 import { HttpWebRoomClient } from "../src/relay/web/client.js";
 import { WEB_PRIVATE_REFUSED, WEB_PRIVATE_SESSION_SEND_REFUSED, WebOutbound } from "../src/relay/web/outbound.js";
@@ -37,7 +38,7 @@ import { FakeWebChatSite } from "./support/fake-web-chat-site.js";
 import { testDatabaseUrl } from "./support/test-database.js";
 import { freshDatabase, mkTrip } from "./support/whatsapp-fixture.js";
 import type { ChatInfo, SendResult, TelegramClient } from "../src/relay/telegram-api.js";
-import { setCompanionExpectsReply } from "../src/chat-router.js";
+import { renewCompanionConversation, setCompanionExpectsReply } from "../src/chat-router.js";
 
 const SKIP = !testDatabaseUrl();
 const SECRET = "web-chat-private-secret";
@@ -73,7 +74,7 @@ describe("private conversations: the relay's loop and transport (S3, S4b)", { sk
   afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
   after(async () => { await pool?.end(); });
 
-  async function stack(options: { behavior?: string | null; interim?: { delayMs: number; retireMs: number }; privateOn?: boolean; holdMs?: number; wirePrivateSwitch?: boolean; noMedia?: boolean } = {}) {
+  async function stack(options: { behavior?: string | null; interim?: { delayMs: number; retireMs: number }; privateOn?: boolean; holdMs?: number; wirePrivateSwitch?: boolean; noMedia?: boolean; realReminderLookup?: boolean } = {}) {
     const profile = `gw-${Math.random().toString(36).slice(2, 8)}`;
     const tripId = await mkTrip(pool, { profile });
     const chatId = webRoomChatId(ROOM_KEY, tripId);
@@ -95,6 +96,13 @@ describe("private conversations: the relay's loop and transport (S3, S4b)", { sk
       gatewaySecrets: [SECRET], telegram, port: 0, log, ...outboundScopeOptions(pool, "kinerary-interviewer"), web: outbound,
       // As server.ts wires it: a delivered companion question opens the room's "?" window on the binding (F4 reads it).
       setExpectsReply: async (chat: string, expects: boolean) => { await setCompanionExpectsReply(pool, chat, expects); },
+      renewConversation: async (chat: string) => { await renewCompanionConversation(pool, chat); },
+      // As server.ts wires it, for this trip's own room only: `trip-room` is the web room.
+      resolveChatAlias: async (_gateway: string, alias: string) => (alias === "trip-room" ? chatId : null),
+      // A reminder aimed at a private chat this profile no longer owns: this trip has no Telegram group, so its web room gets it.
+      resolvePrivateReminder: options.realReminderLookup
+        ? (gateway: string, chat: string) => resolvePrivateReminderFallback(pool, gateway, chat)
+        : async () => ({ chatId, sourcePlatform: "telegram" }),
       ...(options.interim ? { interim: options.interim } : {}),
     });
     await connector.listen();
@@ -137,11 +145,16 @@ describe("private conversations: the relay's loop and transport (S3, S4b)", { sk
     return { site, tripId, chatId, profile, groupContext, mediaStore, logs, flags, gateway, rooms, telegram, senderOf: (u: string) => webSenderId(ROOM_KEY, tripId, u) };
   }
 
-  const send = (chatId: string, content: string, extra: { replyTo?: string; thread?: string } = {}) => ({
-    op: "send", chat_id: chatId, content,
-    ...(extra.replyTo ? { reply_to: extra.replyTo } : {}),
-    ...(extra.thread ? { metadata: { thread_id: extra.thread } } : {}),
-  });
+  const send = (chatId: string, content: string, extra: { replyTo?: string; thread?: string; jobId?: string; metadata?: Record<string, unknown> } = {}) => {
+    const metadata = { ...(extra.metadata ?? {}), ...(extra.thread ? { thread_id: extra.thread } : {}), ...(extra.jobId ? { job_id: extra.jobId } : {}) };
+    return {
+      op: "send", chat_id: chatId, content,
+      ...(extra.replyTo ? { reply_to: extra.replyTo } : {}),
+      ...(Object.keys(metadata).length ? { metadata } : {}),
+    };
+  };
+  // What Hermes' scheduler puts on its own delivery frame (`uuid4().hex[:12]`): only such a send is a reminder.
+  const JOB = "0a1b2c3d4e5f";
   const textOf = (event: Record<string, unknown>) => String(event.text);
   const threadOf = (event: Record<string, unknown>) => (event.source as Record<string, unknown>).thread_id;
 
@@ -447,6 +460,114 @@ describe("private conversations: the relay's loop and transport (S3, S4b)", { sk
     assert.equal(out.success, false);
     assert.equal(s.site.companionRows().length, 0, "nothing posted: not into the room, not unattached");
     assert.equal(s.site.ofRoute("messages").filter((r) => r.method === "POST").length, 1, "one attempt, no retry without the reply target");
+  });
+
+  test("N1: after a private turn, a scheduled message to `trip-room` is the room's and is posted; a send with neither thread nor turn is refused and logged", async () => {
+    const s = await stack();
+    const gw = await s.gateway();
+    const turn = s.site.postPrivate("maya", "PRIVATE-BEFORE-SCHEDULE", { id: 6, parties: ["Maya"] }, { displayName: "Maya" });
+    await until(() => gw.inbound.length === 1, "private turn");
+    assert.equal((await gw.ask(send(s.chatId, "private answer", { replyTo: String(turn.seq), thread: "conv-6" }))).success, true);
+    const scheduled = await gw.ask(send("trip-room", "Good morning, everyone"));
+    assert.equal(scheduled.success, true, JSON.stringify(scheduled));
+    assert.equal(s.site.companionRows().find((r) => r.text === "Good morning, everyone")!.conversation_id, null);
+    // The raw room id with no thread and no turn: not shown to be the room's, so refused on a trip with private conversations on.
+    const bare = await gw.ask(send(s.chatId, "SECRET-NO-THREAD-NO-TURN"));
+    assert.deepEqual([bare.success, bare.error], [false, WEB_PRIVATE_REFUSED]);
+    assert.ok(!s.site.companionRows().some((r) => r.text === "SECRET-NO-THREAD-NO-TURN"));
+    assert.ok(s.logs.some((l) => l.includes("unplaced_while_private_turn") || l.includes("unplaced_no_thread_no_turn")));
+    // A private session's own thread on `trip-room` is kept, and refused by the web transport (no turn of its conversation).
+    const fromPrivate = await gw.ask(send("trip-room", "SECRET-SCHEDULED-FROM-PRIVATE", { thread: "conv-6" }));
+    await wait(200); // the conversation's hold may still be open: either way nothing reaches the room
+    assert.ok(!s.site.companionRows().some((r) => r.text === "SECRET-SCHEDULED-FROM-PRIVATE" && r.conversation_id === null), JSON.stringify(fromPrivate));
+  });
+
+  test("N1 (the accepted limit, closed): right after a restart (no turn known), a send with neither thread nor turn is refused and logged on a trip with private conversations on", async () => {
+    const s = await stack();
+    const gw = await s.gateway();
+    const bare = await gw.ask(send(s.chatId, "SECRET-AFTER-RESTART-NO-TURN"));
+    assert.deepEqual([bare.success, bare.error], [false, WEB_PRIVATE_REFUSED]);
+    assert.equal(s.site.companionRows().length, 0);
+    assert.ok(s.logs.some((l) => l.includes("relay.web_chat_private_send_refused") && l.includes("unplaced_no_thread_no_turn")));
+    assert.equal((await gw.ask(send(s.chatId, "Good morning from the room", { thread: "room" }))).success, true, "the room's own session still posts");
+  });
+
+  test("R1: an organizer's reminder rerouted to the trip's web room (no Telegram group) is the room's and is posted, with private conversations on and after a private turn", async () => {
+    const s = await stack();
+    const gw = await s.gateway();
+    // A private Telegram chat that now belongs to another trip's companion: out of this gateway's scope, so the reminder is rerouted.
+    const otherTrip = await mkTrip(pool, { profile: `gw-other-${Math.random().toString(36).slice(2, 8)}` });
+    const dm = String(Math.floor(Math.random() * 1e9) + 1);
+    await pool.query("INSERT INTO control_plane.telegram_chat_bindings(id, chat_id, trip_id, hermes_profile) VALUES ($1, $2, $3, $4)",
+      [`tcb_${Math.random().toString(36).slice(2, 12)}`, dm, otherTrip, "someone-else"]);
+    const turn = s.site.postPrivate("maya", "PRIVATE-BEFORE-REMINDER", { id: 11, parties: ["Maya"] }, { displayName: "Maya" });
+    await until(() => gw.inbound.length === 1, "private turn");
+    assert.equal((await gw.ask(send(s.chatId, "private answer", { replyTo: String(turn.seq), thread: "conv-11" }))).success, true);
+    const reminder = await gw.ask(send(dm, "Pack the passports", { jobId: JOB }));
+    assert.equal(reminder.success, true, JSON.stringify(reminder));
+    assert.equal(s.site.companionRows().find((r) => r.text === "Pack the passports")!.conversation_id, null);
+    assert.ok(s.logs.some((l) => l.includes("relay.private_reminder_rerouted")));
+  });
+
+  test("A1: with the real reroute lookup, an answer in a private chat switched to another trip (or any send without the scheduler's job id) is refused after a restart, and a scheduled reminder still reaches the room", async () => {
+    const s = await stack({ realReminderLookup: true });
+    const gw = await s.gateway();
+    // The organizer's private chat: this profile's binding was closed by a switch, and the chat now belongs to a newer trip.
+    const newer = await mkTrip(pool, { profile: `gw-newer-${Math.random().toString(36).slice(2, 8)}` });
+    const dm = String(Math.floor(Math.random() * 1e9) + 1);
+    const id = () => `tcb_${Math.random().toString(36).slice(2, 12)}`;
+    await pool.query("INSERT INTO control_plane.telegram_chat_bindings(id, chat_id, trip_id, hermes_profile, closed_at, closed_reason) VALUES ($1, $2, $3, $4, now(), 'organizer_switch')",
+      [id(), dm, s.tripId, gw.profile]);
+    await pool.query("INSERT INTO control_plane.telegram_chat_bindings(id, chat_id, trip_id, hermes_profile) VALUES ($1, $2, $3, $4)", [id(), dm, newer, "someone-else"]);
+    assert.deepEqual(await resolvePrivateReminderFallback(pool, gw.profile, dm), { chatId: s.chatId, sourcePlatform: "telegram" }, "the real lookup names this trip's room");
+    // The last web turn is private, and this relay never saw the question asked in the private chat (as after a restart).
+    const turn = s.site.postPrivate("maya", "PRIVATE-BEFORE-ANSWER", { id: 12, parties: ["Maya"] }, { displayName: "Maya" });
+    await until(() => gw.inbound.length === 1, "private turn");
+    assert.equal((await gw.ask(send(s.chatId, "private answer", { replyTo: String(turn.seq), thread: "conv-12" }))).success, true);
+    // An answer (it names the question), and sends of an answer that name nothing: a picture inside an answer, a clarify question,
+    // the "could not deliver the file" notice, the "turn failed" notice. None carries the scheduler's job id; a reply_to never counts.
+    const notReminders = [
+      send(dm, "ANSWER-TO-A-FORGOTTEN-QUESTION", { replyTo: "777" }),
+      send(dm, "ANSWER-WITH-A-JOB-ID-AND-A-REPLY", { replyTo: "778", jobId: JOB }),
+      send(dm, "![the cathedral](https://example.com/strasbourg.jpg) ANSWER-PICTURE"),
+      send(dm, "ANSWER-CLARIFY: which day do you mean, Friday or Saturday?", { metadata: { expects_reply: true } }),
+      send(dm, "ANSWER-NOTICE: the file could not be delivered."),
+      send(dm, "ANSWER-NOTICE: something went wrong with this turn.", { metadata: { scope_id: "s1", notify: true } }),
+      send(dm, "ANSWER-MALFORMED-JOB", { jobId: "unknown" }),
+    ];
+    for (const frame of notReminders) {
+      const answer = await gw.ask(frame);
+      assert.deepEqual([answer.success, answer.error], [false, CHAT_NOT_IN_SCOPE], frame.content);
+    }
+    assert.equal(s.site.companionRows().some((r) => r.text.includes("ANSWER")), false, "never posted to the room");
+    assert.equal(s.logs.some((l) => l.includes("relay.private_reminder_rerouted")), false);
+    const reminder = await gw.ask(send(dm, "Pack the passports", { jobId: JOB }));
+    assert.equal(reminder.success, true, JSON.stringify(reminder));
+    assert.equal(s.site.companionRows().find((r) => r.text === "Pack the passports")!.conversation_id, null);
+    assert.ok(s.logs.some((l) => l.includes("relay.private_reminder_rerouted")));
+  });
+
+  test("N1: with the private switch off, a send with neither thread nor turn goes to the room as before", async () => {
+    const s = await stack({ privateOn: false });
+    const gw = await s.gateway();
+    assert.equal((await gw.ask(send(s.chatId, "plain room message"))).success, true);
+    assert.equal(s.site.companionRows().find((r) => r.text === "plain room message")!.conversation_id, null);
+  });
+
+  test("N2: a private answer does not extend the room's conversation window", async () => {
+    const s = await stack();
+    const gw = await s.gateway();
+    await pool.query("UPDATE control_plane.telegram_chat_bindings SET conversation_user_ids = ARRAY['u1'], conversation_until = now() + interval '60 seconds' WHERE chat_id = $1 AND closed_at IS NULL", [s.chatId]);
+    const until_ = async () => (await pool.query("SELECT conversation_until FROM control_plane.telegram_chat_bindings WHERE chat_id = $1 AND closed_at IS NULL", [s.chatId])).rows[0].conversation_until as Date;
+    const before = await until_();
+    const turn = s.site.postPrivate("maya", "PRIVATE-N2", { id: 9, parties: ["Maya"] }, { displayName: "Maya" });
+    await until(() => gw.inbound.length === 1, "private turn");
+    assert.equal((await gw.ask(send(s.chatId, "private answer", { replyTo: String(turn.seq), thread: "conv-9" }))).success, true);
+    assert.equal((await until_()).getTime(), before.getTime(), "the room's window was not pushed out");
+    const room = s.site.post("dana", "ROOM-N2", { displayName: "Dana" });
+    await until(() => gw.inbound.length === 2, "room turn");
+    assert.equal((await gw.ask(send(s.chatId, "room answer", { replyTo: String(room.seq), thread: "room" }))).success, true);
+    assert.ok((await until_()).getTime() > before.getTime(), "a room answer still renews it");
   });
 
   test("F3: a private conversation's session cannot send to a Telegram chat, even one its profile may reach", async () => {

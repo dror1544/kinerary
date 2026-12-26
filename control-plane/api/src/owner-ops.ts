@@ -103,7 +103,8 @@ const parseTime = (raw: unknown): Date | undefined | "bad" => {
   if (raw === undefined) return undefined;
   if (typeof raw !== "string" || raw.length === 0) return "bad";
   const d = new Date(raw);
-  return Number.isNaN(d.getTime()) ? "bad" : d;
+  // A year Postgres would refuse (JavaScript accepts -100000) is a bad request, not a failure.
+  return Number.isNaN(d.getTime()) || d.getUTCFullYear() < 2000 || d.getUTCFullYear() > 2100 ? "bad" : d;
 };
 const iso = (d: Date | null): string | null => (d ? d.toISOString() : null);
 const revisionOf = (raw: string | undefined): string | null => (/^[0-9a-f]{7,40}$/.test(raw ?? "") ? raw! : null);
@@ -130,7 +131,9 @@ export function registerOwnerOpsRoutes(ctx: OwnerOpsContext): void {
     return reply.code(500).send({ error: "unavailable" });
   };
   const tripParam = (request: FastifyRequest): string => String((request.params as { id?: unknown } | undefined)?.id ?? "");
-  const auditTarget = (id: string): string => (TRIP_ID_SHAPE.test(id) ? id : "invalid_id");
+  // The audit trail cannot be edited, so an id is written only when it named something real: a caller-chosen string that matched no
+  // trip is recorded as `not_found`, never as itself (boundary review 2026-12-26).
+  const auditTarget = (id: string, outcome?: string): string => (outcome === "TRIP_NOT_FOUND" ? "not_found" : TRIP_ID_SHAPE.test(id) ? id : "invalid_id");
 
   // ── Reads ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -264,15 +267,31 @@ export function registerOwnerOpsRoutes(ctx: OwnerOpsContext): void {
     if (!bodyHasOnly(request.body, new Set(["decision"]))) return reply.code(400).send({ error: "INVALID_REQUEST" });
     const decision = (request.body as { decision?: unknown } | null | undefined)?.decision;
     if (decision !== "approve" && decision !== "reject") return reply.code(400).send({ error: "INVALID_DECISION" });
-    const target = SIGNUP_ID_SHAPE.test(requestId) ? requestId : "invalid_id";
+    let target = SIGNUP_ID_SHAPE.test(requestId) ? requestId : "invalid_id";
     let result: Awaited<ReturnType<typeof decideSignupRequest>>;
     try {
+      // The page approves only what the Telegram buttons could still approve: a request whose time has run out, or whose person's
+      // account is deleted or suspended, may be rejected (which clears it) and never approved. Approving one would hand a trip to
+      // someone who has since asked again, or who is gone (boundary review 2026-12-26).
+      if (decision === "approve" && SIGNUP_ID_SHAPE.test(requestId)) {
+        const stale = await db.query<{ expired: boolean; gone: boolean }>(
+          `SELECT (r.action_expires_at IS NOT NULL AND r.action_expires_at < now()) AS expired, (u.status IN ('deleted', 'suspended')) AS gone
+             FROM control_plane.signup_approval_requests r JOIN control_plane.users u ON u.id = r.user_id
+            WHERE r.id = $1 AND r.state = 'pending'`, [requestId]);
+        const row = stale.rows[0];
+        if (row && (row.expired || row.gone)) {
+          const code = row.gone ? "ACCOUNT_NOT_ACTIVE" : "REQUEST_EXPIRED";
+          await audit("owner.ops.signup_decide", who.owner.id, target, { ...via(who), decision, outcome: code.toLowerCase() });
+          return reply.code(409).send({ error: code });
+        }
+      }
       result = SIGNUP_ID_SHAPE.test(requestId) ? await decideSignupRequest(db, requestId, decision) : { outcome: "error", reason: "REQUEST_NOT_FOUND" };
     } catch (error) {
       await audit("owner.ops.signup_decide", who.owner.id, target, { ...via(who), decision, outcome: "unavailable" });
       return unavailable(reply, error);
     }
     const outcome = result.outcome === "error" ? "request_not_found" : result.outcome;
+    if (result.outcome === "error") target = "not_found";
     await audit("owner.ops.signup_decide", who.owner.id, target, { ...via(who), decision, outcome });
     if (result.outcome === "error") return reply.code(404).send({ error: "REQUEST_NOT_FOUND" });
     if (result.outcome === "already_decided") return reply.code(409).send({ error: "ALREADY_DECIDED" });
@@ -288,7 +307,7 @@ export function registerOwnerOpsRoutes(ctx: OwnerOpsContext): void {
     const tripId = tripParam(request);
     try {
       const result = await retryTripViaAdmin(db, tripId, deps.planner.approvalTtlSeconds, deps.planner.operatorChatId);
-      await audit("owner.ops.retry", who.owner.id, auditTarget(tripId), { ...via(who), outcome: result.ok ? "ok" : result.reason });
+      await audit("owner.ops.retry", who.owner.id, auditTarget(tripId, result.ok ? "ok" : result.reason), { ...via(who), outcome: result.ok ? "ok" : result.reason });
       if (!result.ok) return reply.code(retryRefusalStatus(result.reason)).send({ error: result.reason });
       return reply.code(201).send(retrySuccessBody(result));
     } catch (error) {
@@ -307,7 +326,7 @@ export function registerOwnerOpsRoutes(ctx: OwnerOpsContext): void {
     const tripId = tripParam(request);
     try {
       const result = await suspendTrip(db, tripId, validated.reason);
-      await audit("owner.ops.suspend", who.owner.id, auditTarget(tripId), { ...via(who), outcome: result.ok ? "ok" : result.reason });
+      await audit("owner.ops.suspend", who.owner.id, auditTarget(tripId, result.ok ? "ok" : result.reason), { ...via(who), outcome: result.ok ? "ok" : result.reason });
       if (!result.ok) return reply.code(suspendRefusalStatus(result.reason)).send({ error: result.reason });
       return { tripId: result.tripId, suspendedAt: result.suspendedAt };
     } catch (error) {
@@ -323,7 +342,7 @@ export function registerOwnerOpsRoutes(ctx: OwnerOpsContext): void {
     const tripId = tripParam(request);
     try {
       const result = await resumeTrip(db, tripId);
-      await audit("owner.ops.resume", who.owner.id, auditTarget(tripId), { ...via(who), outcome: result.ok ? "ok" : result.reason });
+      await audit("owner.ops.resume", who.owner.id, auditTarget(tripId, result.ok ? "ok" : result.reason), { ...via(who), outcome: result.ok ? "ok" : result.reason });
       if (!result.ok) return reply.code(resumeRefusalStatus(result.reason)).send({ error: result.reason });
       return { tripId: result.tripId, reapprovalNeeded: result.reapprovalNeeded };
     } catch (error) {
@@ -358,7 +377,7 @@ export function registerOwnerOpsRoutes(ctx: OwnerOpsContext): void {
         live: body.live as boolean | undefined,
         by: `owner:${who.owner.id}`,
       });
-      await audit("owner.ops.switch", who.owner.id, auditTarget(tripId), evidenceOf(result.ok ? "ok" : result.reason));
+      await audit("owner.ops.switch", who.owner.id, auditTarget(tripId, result.ok ? "ok" : result.reason), evidenceOf(result.ok ? "ok" : result.reason));
       if (!result.ok) return reply.code(FEATURE_SWITCH_STATUS[result.reason]).send({ error: result.reason, message: result.message });
       // The row is committed: tell the running site now rather than at the next scheduled push. Never allowed to change this answer.
       try { deps.kick?.(result.tripId); } catch { /* the dashboard write stands */ }

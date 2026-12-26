@@ -31,7 +31,7 @@ import { InboundClock, SYSTEM_SEND_NOT_ALLOWED, systemSendPolicy, type SystemSen
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { InlineKeyboard } from "../chat-router.js";
-import { chatKind, chatPlatformOf, digestTelegramId } from "../identity.js";
+import { chatKind, chatPlatformOf, digestTelegramId, WEB_ROOM_CHAT_ID } from "../identity.js";
 import { structuredLog } from "../redaction.js";
 import { classifyHermesNotice, HERMES_NOTICE_NOT_TAKEN, HERMES_NOTICE_REPLACEMENT, type NoticeVerdict } from "./hermes-failure-notice.js";
 import { detectInternalLeak, type LeakVerdict } from "./internal-leak.js";
@@ -73,10 +73,10 @@ import type { WhatsAppClient } from "./whatsapp/client.js";
 import { PLATFORM_UNAVAILABLE, WhatsAppOutbound } from "./whatsapp/outbound.js";
 import type { RelayActivity } from "./activity.js";
 import { WEB_NOT_IN_SCOPE, type WebRoomPort } from "./web/outbound.js";
-import { conversationOfThread } from "./web/private-scope.js";
+import { conversationOfThread, ROOM_THREAD } from "./web/private-scope.js";
 /** A private web conversation's session asked to send somewhere that is not its conversation (F3). */
 export const PRIVATE_THREAD_OFF_WEB = "PRIVATE_THREAD_OFF_WEB";
-import { isTripChatAlias } from "./trip-chat-alias.js";
+import { isTripChatAlias, TRIP_ROOM_ALIAS } from "./trip-chat-alias.js";
 import { rewriteChatTokens } from "./web/tokens.js";
 import { extractMapTokens } from "./map-tokens.js";
 import { BridgeStateTracker, WhatsAppMessageLedger } from "./whatsapp/state.js";
@@ -769,11 +769,19 @@ export class RelayConnector {
       }
       // The send comes from another chat: its reply_to names a message there, and must not pass for an answer in this one.
       const { reply_to: _dropped, ...rest } = action;
-      action = { ...rest, chat_id: resolved };
+      // `trip-room` names the web room itself, so the send is the ROOM's: it carries the room's thread unless it already carries one (a
+      // private session's own thread is kept, and the web transport refuses it there). Without this, a scheduled message to the room was
+      // refused after any private turn (boundary re-check of #953, N1).
+      const roomAlias = action.chat_id === TRIP_ROOM_ALIAS && rest.threadId === undefined;
+      action = { ...rest, chat_id: resolved, ...(roomAlias ? { threadId: ROOM_THREAD } : {}) };
     }
     let scope = await this.checkScope(action, gatewayId);
     // A system-started reminder to a private chat this profile no longer owns: the trip's own chat gets it (never the private chat).
+    // Only a send the scheduler marks as its own (a well-formed `metadata.job_id`) is a reminder. An answer, a picture in an answer, a
+    // question, a notice carry none and are never rerouted, even when the relay no longer holds the question (after a restart). A
+    // send that names a message it answers is an answer too: a scheduled delivery carries no reply_to (Hermes at the pinned revision).
     if (!scope.ok && scope.result.error === CHAT_NOT_IN_SCOPE && action.op === "send" && this.options.resolvePrivateReminder
+      && action.jobId !== undefined && action.reply_to === undefined
       && !this.inboundClock.recent(action.chat_id, this.systemSends.replyWindowMs)
       && !this.inboundClock.answers(action.chat_id, action.reply_to)) {
       let fallback: { chatId: string; sourcePlatform: string } | null = null;
@@ -789,7 +797,10 @@ export class RelayConnector {
       if (fallback && this.systemSends.reroutesPrivate(fallback.sourcePlatform)) {
         this.log(structuredLog("info", "relay.private_reminder_rerouted", { gateway_id: gatewayId, source_platform: fallback.sourcePlatform }));
         const { reply_to: _dropped, ...rest } = action;
-        action = { ...rest, chat_id: fallback.chatId };
+        // Rerouted to the trip's WEB ROOM (a trip with no Telegram group): it is the room's, as a `trip-room` send is, unless it already
+        // carries a thread of its own (re-check of #954, R1: with no thread it was refused on a trip with private conversations on).
+        const toRoom = WEB_ROOM_CHAT_ID.test(fallback.chatId) && rest.threadId === undefined;
+        action = { ...rest, chat_id: fallback.chatId, ...(toRoom ? { threadId: ROOM_THREAD } : {}) };
         scope = await this.checkScope(action, gatewayId);
       }
     }
@@ -1163,7 +1174,8 @@ export class RelayConnector {
         // question or not, pushes its deadline out (a no-op unless a
         // conversation is open). Separate from the "?" window above on
         // purpose - a statement clears that one and must not touch this one.
-        if (sent.ok && this.options.renewConversation) {
+        // Not for a private answer either: the conversation window is the ROOM's (boundary re-check of #953, N2).
+        if (sent.ok && this.options.renewConversation && !intoPrivate) {
           try {
             await this.options.renewConversation(action.chat_id);
           } catch (error) {
