@@ -52,11 +52,15 @@
 #
 # AND SAYS WHETHER THE PRIVATE-CONVERSATION GUARD CAME BACK ARMED. The plugin (.agents/hermes-plugins/private-conversation-guard,
 # listed in the companion template's hermes-plugins.txt) keeps a private web-chat conversation inside itself, and "enabled" in
-# Hermes' listing does not show that the gateway loaded it. After the restart this reads the gateway's OWN log, gateway.log (only
-# a gateway process writes it), from the restart on, for the whole line the plugin logs when it is armed, with the version this
-# checkout vendors in it (the same pattern and the same words as companion-install-host.sh's `PRIVATE_GUARD_INACTIVE <profile>
-# not_armed`). A line that is not there within --registration-wait, or only an older version's, FAILS the run (exit 7) and says
-# so on stderr. It fails and does not warn because a rollout shows its caller only the last line of stdout of a run that
+# Hermes' listing does not show that the gateway loaded it. After the restart this reads the profile's agent.log, from the
+# restart on, for the whole line the plugin logs when it is armed, with the version this checkout vendors in it (the same
+# pattern and the same words as companion-install-host.sh's `PRIVATE_GUARD_INACTIVE <profile> not_armed`). It is agent.log and not
+# gateway.log because Hermes loads plugins while the command line starts, before the gateway opens gateway.log (gateway/run.py
+# setup_logging(mode="gateway")): measured on a real gateway, the line is in agent.log alone. Hermes has no plugin hook that
+# fires once per gateway start and never in a command, so the line cannot be moved into gateway.log. What it does not prove: another
+# hermes command that loads plugins (`hermes status`, `hermes tools list`) on the same profile after the restart writes the same
+# line to the same file. A line that is not there within --registration-wait, or only an older version's, FAILS the run (exit 7)
+# and says so on stderr. It fails and does not warn because a rollout shows its caller only the last line of stdout of a run that
 # succeeded: a warning would end green with no guard running. By then the gateway HAS been restarted and the prompts cleared.
 # Not checked when the template's list does not name the plugin.
 #
@@ -196,8 +200,9 @@ print("(no registration line for this server after the restart)" if best is None
 raise SystemExit(1)
 '
 
-# The line the private-conversation guard's register() logs, whole, as Hermes' gateway writes it to gateway.log:
-# `%(asctime)s %(levelname)s%(session_tag)s %(name)s: %(message)s` (hermes_logging.py _LOG_FORMAT). Level INFO; the logger is
+# The line the private-conversation guard's register() logs, whole, as Hermes writes it to agent.log:
+# `%(asctime)s %(levelname)s%(session_tag)s %(name)s: %(message)s` (hermes_logging.py _LOG_FORMAT). Level INFO (agent.log keeps what
+# `logging.level` in config.yaml lets through, INFO by default: a profile set above INFO fails the check, loudly); the logger is
 # the module name Hermes gives a directory plugin, `hermes_plugins.<key with - as _>` (plugins_loader.py
 # _directory_module_name, which adds `__home_<12 hex>` when a second Hermes home in one process took the bare name); the message
 # is exact, version included, through `(pre_tool_call, transform_tool_result)` at the end of the line. A line from another
@@ -236,13 +241,10 @@ if [ "$(uname -s)" = Darwin ]; then
   [ -x "$PY" ] || die "no Hermes venv python at $PY"
   DB="$HOME/.hermes/profiles/$PROFILE/state.db"
   LOG="$HOME/.hermes/profiles/$PROFILE/logs/agent.log"
-  GLOG="$HOME/.hermes/profiles/$PROFILE/logs/gateway.log"
   LOCAL_PY="$PY"
   run_py() { "$PY" -c "$@"; }
   log_lines() { { wc -l 2>/dev/null < "$LOG" || echo 0; } | tr -d ' '; }
   log_from() { tail -n "+$1" "$LOG" 2>/dev/null || true; }
-  glog_lines() { { wc -l 2>/dev/null < "$GLOG" || echo 0; } | tr -d ' '; }
-  glog_tail() { tail -n "+$1" "$GLOG" 2>/dev/null || true; }
   restart_gateway() {
     launchctl kickstart -k "gui/$(id -u)/ai.hermes.gateway-$PROFILE" >/dev/null
   }
@@ -251,22 +253,20 @@ else
   docker exec "$CONTAINER" test -d "/opt/data/profiles/$PROFILE" || die "no profile $PROFILE in container $CONTAINER"
   DB="/opt/data/profiles/$PROFILE/state.db"
   LOG="/opt/data/profiles/$PROFILE/logs/agent.log"
-  GLOG="/opt/data/profiles/$PROFILE/logs/gateway.log"
   LOCAL_PY=python3
   run_py() { docker exec -i "$CONTAINER" python3 -c "$@"; }
   log_lines() { { docker exec "$CONTAINER" wc -l "$LOG" 2>/dev/null || echo 0; } | awk '{print $1}'; }
   log_from() { docker exec "$CONTAINER" tail -n "+$1" "$LOG" 2>/dev/null || true; }
-  glog_lines() { { docker exec "$CONTAINER" wc -l "$GLOG" 2>/dev/null || echo 0; } | awk '{print $1}'; }
-  glog_tail() { docker exec "$CONTAINER" tail -n "+$1" "$GLOG" 2>/dev/null || true; }
   restart_gateway() {
     docker exec "$CONTAINER" hermes -p "$PROFILE" gateway stop </dev/null >/dev/null 2>&1 || true
     docker exec "$CONTAINER" hermes -p "$PROFILE" gateway start </dev/null >/dev/null
   }
 fi
 
-# The gateway log from line $1 on; all of it when it is shorter than that (it was rotated since the line was counted).
-glog_from() {
-  if [ "$(glog_lines)" -lt "$(( $1 - 1 ))" ]; then glog_tail 1; else glog_tail "$1"; fi
+# agent.log from line $1 on; all of it when it is shorter than that (it was rotated since the line was counted: agent.log
+# rotates at 5 MB, so a busy profile can do it between the restart and the check).
+alog_from() {
+  if [ "$(log_lines)" -lt "$(( $1 - 1 ))" ]; then log_from 1; else log_from "$1"; fi
 }
 
 # What the bridge declares, read before anything is touched: a source that cannot be read stops the run here, not after
@@ -334,7 +334,6 @@ while :; do
 done
 
 FROM=$(( $(log_lines) + 1 ))
-GFROM=$(( $(glog_lines) + 1 ))
 RESTARTED=0
 restart_gateway && RESTARTED=1
 release_hold
@@ -360,13 +359,15 @@ if [ -n "$EXPECTED" ]; then
   TOOLS="$WANT"
 fi
 
-# Did the guard say it is armed, in the gateway's own log since the restart? Whole line, this checkout's version. The wait is
-# the registration wait; the gateway has already come back (or the tools check above would have stopped the run).
+# Did the guard say it is armed, in the profile's agent.log since the restart? Whole line, this checkout's version, from the mark
+# taken just before the restart (FROM: a position, not a clock, so a container's clock or zone cannot move it). The wait is the
+# registration wait; the gateway has already come back (or the tools check above would have stopped the run). agent.log and not
+# gateway.log: Hermes loads plugins while the command line starts, before the gateway opens gateway.log, so the line is never in it.
 if [ "$GUARD_LISTED" = 1 ]; then
   ARMED_WAITED=0
   while :; do
     # no -q: grep reads all of it, so the pipe is never closed on the writer
-    if glog_from "$GFROM" | grep -E -- "$GUARD_RE" >/dev/null; then
+    if alog_from "$FROM" | grep -E -- "$GUARD_RE" >/dev/null; then
       printf 'companion-refresh-prompts: %s v%s armed for %s\n' "$GUARD_NAME" "$GUARD_VERSION" "$PROFILE" >&2
       break
     fi

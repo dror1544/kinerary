@@ -29,9 +29,14 @@ companion can pass on in plain words:
   message "In a private conversation nothing can be saved or changed in a file, so carry on without it and answer in the
   conversation instead."
 
+**Version 1.3.2** changes where the armed line is looked for, and nothing the guard refuses or allows. 1.3.1 read it from
+`gateway.log`, where a real gateway never writes it (below, "Enabled" is not "armed"): the prompt refresh failed with exit 7 on a
+healthy gateway. Both scripts now read `agent.log`; `tests/scripts/test_private_guard_real_gateway.py` starts a real
+`hermes gateway run` and runs both checks against the logs it wrote.
+
 **Version 1.3.1** changes four things, none of which widens what is refused. The ancestor climb stops at 10,000 sessions, not 32
 (a chat with a daily reset passed 32 in about a month, and its newest sessions were then "unknown": refused a write and withheld
-from every search). The armed line is read from the gateway's own `gateway.log` and matched whole (below), and the prompt refresh
+from every search). The armed line is matched whole (below; read from `gateway.log` in 1.3.1, from `agent.log` since 1.3.2), and the prompt refresh
 checks it as the installer does. A scheduled job is recognised by the per-task `HERMES_CRON_SESSION` ContextVar only, never by an
 environment variable of the process.
 
@@ -245,16 +250,24 @@ that companion's gateway restarts. `PIN`, this file and the tests are not copied
 
 **"Enabled" is not "armed" (1.3.0).** Hermes listing the plugin as enabled shows that a copy is in the profile and named in
 its config, not that the gateway loaded it. When the plugin's `register()` has run it logs one line,
-`private-conversation-guard v<version> armed (pre_tool_call, transform_tool_result)`. Hermes' logging writes it to `agent.log`
-and, in a gateway process only (`hermes_logging.setup_logging(mode="gateway")`, which also adds `gateway.log`, filtered to the
-logger prefixes `gateway`, `hermes_plugins` and `plugins.platforms`), to `gateway.log`. The plugin's logger is
+`private-conversation-guard v<version> armed (pre_tool_call, transform_tool_result)`. **That line is in the profile's `agent.log`
+and not in `gateway.log` (1.3.2).** Hermes loads plugins while the command line starts, before the gateway opens `gateway.log`
+(`gateway/run.py` calls `hermes_logging.setup_logging(mode="gateway")`, which adds that file, later), so a line logged at load never
+reaches it; 1.3.1 looked there and a real gateway never showed the line (a review's run, in the Mac form and the VM's form; this repository's
+test runs the Mac form). Measured on a real `hermes gateway run` at the pinned revision (4097709b0), 2026-12-26: the line is in `agent.log` about
+a second before the first line of `gateway.log`. Hermes has no plugin hook that fires once per gateway start and never in a command (`VALID_HOOKS` has none for it;
+`pre_gateway_dispatch` and `gateway_platform_event` need an inbound message or platform event, and `on_kanban_dispatch_tick`
+repeats every minute and `hermes kanban` can fire it too), so the line cannot be moved into `gateway.log`. The plugin's logger is
 `hermes_plugins.hermes_private_conversation_guard` (Hermes imports a directory plugin as `hermes_plugins.<key, - as _>`;
-`__home_<12 hex>` follows when a second Hermes home in the process took the name first), so its line is in `gateway.log`, and a
-line a CLI command writes (`hermes plugins list` imports the plugin) is in `agent.log` alone. *Since 1.3.1* both scripts match the
+`__home_<12 hex>` follows when a second Hermes home in the process took the name first). Both scripts match the
 **whole line**, `<time> INFO[ [<session>]] <that logger>: <the message>` through `(pre_tool_call, transform_tool_result)`, in
-`gateway.log` only: a line of another logger, another level, another version, or one that merely quotes the words does not count
-(`private_guard_armed_pattern`, the same function word for word in both scripts; a test fails when they differ). After the install
-starts the gateway, `check_plugin_armed` (`scripts/companion-install-host.sh`) reads that log
+`agent.log` only: a line of another logger, another level, another version, or one that merely quotes the words does not count
+(`private_guard_armed_pattern`, the same function word for word in both scripts; a test fails when they differ). What this does not
+prove: another Hermes command that loads plugins on the same profile (`hermes status`, `hermes tools list`) writes the same line to the
+same file, so a guard that did not load in the gateway could be vouched for by a command run in the same window; `hermes plugins
+list`, `hermes gateway status` and `hermes gateway stop`, which the scripts run, do not load the plugin. A profile whose `logging.level`
+is above INFO drops the line and is reported as not armed (loudly). After the install
+starts the gateway, `check_plugin_armed` (`scripts/companion-install-host.sh`) reads `agent.log`
 written since that start (never an earlier line) for that line with the version of the copy it installed, and waits as long as
 `check_ignored_config` does (`KINERARY_GATEWAY_LOG_WAIT`, 20 s). A gateway that started and did not log it gets
 `WARN PRIVATE_GUARD_INACTIVE <profile> not_armed` before the verdict line (the verdict itself is unchanged, as for the other
@@ -262,7 +275,7 @@ warnings); a gateway that was not started, or that wrote no startup line, is "un
 plugin the installer refused (a digest that differs from `PIN`) has its own warning and is not reported twice. The re-render
 a rollout does (`companion_profile_rerender`) starts no gateway and so checks nothing; the prompt refresh that follows it
 restarts the gateway, and (since 1.3.1) `scripts/companion-refresh-prompts.sh` looks at that start: after the restart it reads
-`gateway.log` from the restart on for the same whole line, with the version this checkout vendors, and waits as long as it waits
+`agent.log` from the restart on (a line position taken just before the restart, not a clock) for the same whole line, with the version this checkout vendors, and waits as long as it waits
 for the tools (`--registration-wait`). A line that does not come **fails** the refresh (exit 7, `PRIVATE_GUARD_INACTIVE <profile>
 not_armed` on stderr), where the installer warns: a rollout shows its caller only the last stdout line of a run that succeeded,
 so a warning would end green with no guard running. By then the gateway has been restarted and the prompts cleared, and the

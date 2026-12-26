@@ -92,16 +92,17 @@ if args[:2] == ["gateway", "start"]:
         with open(pdir / "logs" / "agent.log", "a") as fh:
             fh.write("2026-11-28 10:00:01,000 INFO gateway.run: Session storage: /x/sessions\n")
         # What the private-conversation guard logs when its register() ran (its __init__.py): the installer reads it back from
-        # gateway.log, which only a gateway process writes (hermes_logging.py setup_logging(mode="gateway")), as the whole line
-        # Hermes' format makes of it. FAKE_GUARD:
-        #   armed (default)  the real line, in gateway.log
+        # agent.log, as the whole line Hermes' format makes of it. Hermes loads plugins while the command line starts, before the
+        # gateway opens gateway.log, so a real gateway's line is in agent.log alone (tests/scripts/test_private_guard_real_gateway.py
+        # starts one and shows it; this stand-in only has to put it where the real one does). FAKE_GUARD:
+        #   armed (default)  the real line, in agent.log
         #   silent           enabled but never loaded: no line
         #   stale            an older copy armed
-        #   cli              the line, in agent.log only: what a `hermes plugins list` that imported the plugin leaves
-        #   quoted           gateway.log holds a line of another logger that quotes the words
+        #   gateway_only     the line in gateway.log and not in agent.log: nothing Hermes does, and not what the installer reads
+        #   quoted           a line of another logger that quotes the words
         #   warning          the plugin's logger, level WARNING
         #   other_logger     the same message from some other logger
-        #   line             FAKE_GUARD_LINE verbatim, in gateway.log
+        #   line             FAKE_GUARD_LINE verbatim
         guard, guard_dir = "hermes-private-conversation-guard", pdir / "plugins" / "hermes-private-conversation-guard"
         try:
             guard_on = guard in (((yaml.safe_load((pdir / "config.yaml").read_text()) or {}).get("plugins") or {}).get("enabled") or [])
@@ -119,7 +120,7 @@ if args[:2] == ["gateway", "start"]:
                     "warning": f"2026-11-28 10:00:01,500 WARNING {logger}: {message}",
                     "other_logger": f"2026-11-28 10:00:01,500 INFO hermes_cli.plugins: {message}",
                     "line": os.environ.get("FAKE_GUARD_LINE", "")}.get(guard_mode, f"2026-11-28 10:00:01,500 INFO {logger}: {message}")
-            with open(pdir / "logs" / ("agent.log" if guard_mode == "cli" else "gateway.log"), "a") as gh:
+            with open(pdir / "logs" / ("gateway.log" if guard_mode == "gateway_only" else "agent.log"), "a") as gh:
                 gh.write(line + "\n")
         warn = os.environ.get("FAKE_GATEWAY_WARNS") == "1"
         cfg = pdir / "config.yaml"

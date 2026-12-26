@@ -80,7 +80,7 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
-__version__ = "1.3.1"
+__version__ = "1.3.2"
 
 # The relay's one name for a private conversation's session thread: private-scope.ts conversationOfThread.
 _PRIVATE_THREAD = re.compile(r"^conv-[1-9][0-9]{0,14}$")
@@ -544,6 +544,9 @@ def _transform(**kwargs: Any) -> Optional[str]:
 def register(ctx: Any) -> None:
     ctx.register_hook("pre_tool_call", _guard)
     ctx.register_hook("transform_tool_result", _transform)
+    # The line the installer and the prompt refresh look for, whole, in the profile's agent.log (1.3.2). Hermes loads plugins while
+    # the command line starts, before a gateway opens gateway.log, so on a real gateway this line is in agent.log and never in
+    # gateway.log. Changing these words changes both scripts' pattern (private_guard_armed_pattern); a test fails until it does.
     logger.info("private-conversation-guard v%s armed (pre_tool_call, transform_tool_result)", __version__)
 
 

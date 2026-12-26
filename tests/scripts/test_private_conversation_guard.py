@@ -26,9 +26,13 @@ runs this file.
 
 Version 1.3.1 closes four things a review of 1.3.0 found. (1) The ancestor climb stops at 10,000 sessions, not 32: a chat with a
 daily reset passed 32 in about a month and its newest sessions read "unknown". (2) The prompt refresh checks the armed line, as the
-installer does, and fails when it is missing. (3) Both scripts match the WHOLE line Hermes writes to the gateway's own gateway.log
-(level, logger, message), not any line that contains the words. (4) A scheduled job is the per-task HERMES_CRON_SESSION ContextVar
+installer does, and fails when it is missing. (3) Both scripts match the WHOLE line Hermes writes (level, logger, message), not any line that contains the words. (4) A scheduled job is the per-task HERMES_CRON_SESSION ContextVar
 alone; the process environment's variable of that name does not exempt a session.
+
+Version 1.3.2 moves where both scripts look for that line, from gateway.log to agent.log. Hermes loads plugins while the command line
+starts, before the gateway opens gateway.log, so on a real gateway the line is never in gateway.log: 1.3.1's prompt refresh exited 7 on
+a healthy gateway. test_private_guard_real_gateway.py starts a real gateway and runs both checks; the fixtures here put the line where
+that gateway puts it.
 
 Five things are asserted:
 
@@ -1370,13 +1374,16 @@ class TheResultFilterAgainstStandIns(unittest.TestCase):
 DRIVER = textwrap.dedent('''
     import json, sys
     sys.path.insert(0, sys.argv[1])
-    # The gateway sets its logging up before it discovers plugins (hermes_logging.setup_logging(mode="gateway")): the line the
-    # plugin logs when it is armed lands in agent.log, which is where the installer looks for it.
+    # The order a real gateway has: the command line sets its logging up (agent.log), plugins load during that start, and only
+    # later does the gateway add gateway.log (gateway/run.py setup_logging(mode="gateway")). The line the plugin logs when it is
+    # armed therefore lands in agent.log and not in gateway.log, which is where the installer and the refresh look for it. Doing
+    # the gateway's call first would put it in both and hide that (1.3.1's tests did, and its scripts read the wrong file).
     import hermes_logging
-    hermes_logging.setup_logging(mode="gateway")
+    hermes_logging.setup_logging(mode="cli")
     from hermes_cli.plugins import discover_plugins, _dispatch_pre_tool_call_hooks
     from gateway.session_context import set_session_vars, clear_session_vars
     discover_plugins(force=True) if "force" in discover_plugins.__code__.co_varnames else discover_plugins()
+    hermes_logging.setup_logging(mode="gateway")
     import contextvars, concurrent.futures
 
     def run(thread, tool, args, platform="telegram", cron=False):
@@ -1534,22 +1541,23 @@ class ItBlocksInsideHermes(unittest.TestCase):
         cls.tmp.cleanup()
 
     def test_the_plugin_logs_its_armed_line_where_the_installer_looks(self) -> None:
-        """scripts/companion-install-host.sh and scripts/companion-refresh-prompts.sh read the gateway's own log for this line
-        after they start the gateway (`check_plugin_armed`). Hermes' own logging, set up the way the gateway sets it up
-        (`setup_logging(mode="gateway")`), puts it in gateway.log (the logger `hermes_plugins.hermes_private_conversation_guard`
-        is under the `hermes_plugins` prefix of the gateway component) and in agent.log. The scripts' pattern matches the line
-        Hermes REALLY wrote, whole."""
+        """scripts/companion-install-host.sh and scripts/companion-refresh-prompts.sh read agent.log for this line after they
+        start the gateway. The driver follows the order a real gateway has (logging for the command line, plugins loaded, then
+        `setup_logging(mode="gateway")`), and Hermes' own logging puts the line in agent.log ONLY: gateway.log did not exist when
+        the plugin logged it. The scripts' pattern matches the line Hermes REALLY wrote, whole."""
         version = load_plugin().__version__
-        gateway_lines = [ln for ln in (self.home / "logs" / "gateway.log").read_text().splitlines()
-                         if f"private-conversation-guard v{version} armed" in ln]
-        self.assertEqual(len(gateway_lines), 1, gateway_lines)
-        self.assertRegex(gateway_lines[0], r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} INFO hermes_plugins\.hermes_private_conversation_guard: "
-                                           r"private-conversation-guard v[0-9.]+ armed \(pre_tool_call, transform_tool_result\)$")
-        self.assertIn(f"private-conversation-guard v{version} armed", (self.home / "logs" / "agent.log").read_text())
+        needle = f"private-conversation-guard v{version} armed"
+        agent_lines = [ln for ln in (self.home / "logs" / "agent.log").read_text().splitlines() if needle in ln]
+        self.assertEqual(len(agent_lines), 1, agent_lines)
+        self.assertRegex(agent_lines[0], r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} INFO hermes_plugins\.hermes_private_conversation_guard: "
+                                        r"private-conversation-guard v[0-9.]+ armed \(pre_tool_call, transform_tool_result\)$")
+        self.assertTrue((self.home / "logs" / "gateway.log").exists(), "the premise: the gateway's own log was opened, after the plugin loaded")
+        self.assertNotIn(needle, (self.home / "logs" / "gateway.log").read_text(),
+                         "a line logged at plugin load never reaches gateway.log: a script that looks there fails on a healthy gateway")
         for script_name in ("companion-install-host.sh", "companion-refresh-prompts.sh"):
             with self.subTest(script=script_name):
-                self.assertTrue(armed_line_matches(script_name, version, gateway_lines[0]))
-                self.assertFalse(armed_line_matches(script_name, version, gateway_lines[0].replace(f"v{version}", "v0.0.1")))
+                self.assertTrue(armed_line_matches(script_name, version, agent_lines[0]))
+                self.assertFalse(armed_line_matches(script_name, version, agent_lines[0].replace(f"v{version}", "v0.0.1")))
 
     def test_the_process_environments_cron_flag_does_not_exempt_a_session(self) -> None:
         self.assertIs(self.out["env_cron_flag"]["unset_here"], True, "the premise: only the environment carries the flag")
@@ -1824,7 +1832,7 @@ HERMES_LOG_FORMAT = "%(asctime)s %(levelname)s%(session_tag)s %(name)s: %(messag
 
 
 def real_armed_line(version: str, asctime: str = "2026-11-28 10:00:01,500") -> str:
-    """The line Hermes' gateway.log holds for the plugin's own `register()`: the message the plugin really logs (a stand-in
+    """The line Hermes' agent.log holds for the plugin's own `register()`: the message the plugin really logs (a stand-in
     ctx, the logger under the name Hermes' loader gives a directory plugin) through Hermes' format string."""
     import logging
     m = load_plugin()
@@ -1945,12 +1953,12 @@ class TheInstallerPutsItInEveryCompanion(installer_fixture.Sandbox):
         result = self.run_install(FAKE_GUARD="stale")
         self.assertEqual(self.warns(result), [f"WARN PRIVATE_GUARD_INACTIVE {installer_fixture.NAME} not_armed"])
 
-    def test_a_line_that_is_not_the_gateways_own_does_not_count(self) -> None:
-        """Only the gateway process writes gateway.log, so only a line in it is the gateway's. A line in agent.log alone is what
-        any other hermes command on the profile leaves (`hermes plugins list` imports the plugin, and the format is the same);
-        a line that quotes the words, one at another level and one of another logger are not the plugin's armed line."""
+    def test_only_the_plugins_whole_line_in_agent_log_counts(self) -> None:
+        """The installer reads agent.log, where a real gateway's line is (test_private_guard_real_gateway.py). A line in gateway.log
+        alone (nothing Hermes does: a log that was opened before the plugin loaded would have it in both) is not read; a line that
+        quotes the words, one at another level and one of another logger are not the plugin's armed line."""
         self.only_the_guard()
-        for mode in ("cli", "quoted", "warning", "other_logger"):
+        for mode in ("gateway_only", "quoted", "warning", "other_logger"):
             with self.subTest(mode=mode):
                 result = self.run_install(FAKE_GUARD=mode)
                 self.assertEqual(self.warns(result), [f"WARN PRIVATE_GUARD_INACTIVE {installer_fixture.NAME} not_armed"], result.stderr)

@@ -7,9 +7,10 @@ came back with its tools (#568 slice R2, AC-15 and AC-16).
          log after the restart; a missing one is a failure that names it, and a line from before the restart is not evidence
          (`--dry-run` changes nothing)
   GUARD  the private-conversation guard must have logged its whole armed line, with the version this checkout vendors, to the
-         gateway's own gateway.log after the restart; otherwise exit 7 naming `PRIVATE_GUARD_INACTIVE <profile> not_armed`
-         (the installer's words), and an older version, a line from before the restart, a line of the command line's
-         agent.log or one that only quotes the words is not evidence
+         profile's agent.log after the restart (a real gateway loads plugins before it opens gateway.log, so the line is never
+         in gateway.log: tests/scripts/test_private_guard_real_gateway.py starts one and shows it); otherwise exit 7 naming
+         `PRIVATE_GUARD_INACTIVE <profile> not_armed` (the installer's words), and an older version, a line from before the
+         restart, a line in gateway.log alone or one that only quotes the words is not evidence
 
 Nothing real is touched. HOME is a temp directory holding a profile with a real SQLite `state.db`; `uname` says which
 platform's branch runs; `launchctl` (macOS) and `docker` (the VM's container) are stand-ins that record what they were
@@ -64,7 +65,7 @@ def guard_version() -> str:
 
 
 def armed_line(version: str, logger: str = "hermes_plugins.hermes_private_conversation_guard", level: str = "INFO") -> str:
-    """The line the plugin's register() puts in gateway.log (the format and the message are pinned against the plugin itself in
+    """The line the plugin's register() puts in agent.log (the format and the message are pinned against the plugin itself in
     test_private_conversation_guard.py)."""
     return (f"2026-12-26 10:00:01,500 {level} {logger}: "
             f"private-conversation-guard v{version} armed (pre_tool_call, transform_tool_result)")
@@ -103,7 +104,7 @@ class Refresh(unittest.TestCase):
         self.calls = self.fake / "calls"
         self.registration = self.fake / "registration"      # what a gateway writes to its log when it comes up
         self.registration.write_text("")
-        self.guard = self.fake / "guard"                    # what a gateway writes to gateway.log when it comes up
+        self.guard = self.fake / "guard"                    # what a gateway writes to agent.log when it loads the plugin
         self.guard.write_text(armed_line(guard_version()) + "\n")
         # The host python of the Mac branch is Hermes's venv python.
         venv = self.home / ".hermes" / "hermes-agent" / "venv" / "bin"
@@ -130,8 +131,9 @@ class Refresh(unittest.TestCase):
             + self.probe_lock() +
             f'[ -f "{self.fake}/slow-restart" ] && sleep 4\n'
             f'[ -f "{self.fake}/fail-restart" ] && exit 1\n'
-            f'[ -f "{self.fake}/rotate" ] && : > "{self.gateway_log}"\n'
-            f'cat "{self.registration}" >> "{self.log}"\ncat "{self.guard}" >> "{self.gateway_log}"\nexit 0\n')
+            f'[ -f "{self.fake}/rotate" ] && : > "{self.log}"\n'
+            f'cat "{self.guard}" >> "{self.log}"\ncat "{self.registration}" >> "{self.log}"\n'
+            f'echo "2026-12-26 10:00:02,000 INFO gateway.run: Starting Hermes Gateway..." >> "{self.gateway_log}"\nexit 0\n')
 
     def linux(self) -> None:
         """`docker exec hermes ...`: the container's /opt/data is a directory of the sandbox, and a command run
@@ -166,8 +168,9 @@ if cmd[0] == "hermes":
     if "start" in cmd:
         if os.path.exists({str(self.fake / "fail-restart")!r}):
             sys.exit(1)
+        open({str(self.log)!r}, "a").write(open({str(self.guard)!r}).read())
         open({str(self.log)!r}, "a").write(open({str(self.registration)!r}).read())
-        open({str(self.gateway_log)!r}, "a").write(open({str(self.guard)!r}).read())
+        open({str(self.gateway_log)!r}, "a").write("2026-12-26 10:00:02,000 INFO gateway.run: Starting Hermes Gateway...\\n")
     sys.exit(0)
 sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
 ''')
@@ -451,7 +454,7 @@ sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
         missed = self.run_script("--expect-tools-from", str(self.bridge), "--registration-wait", "2", PROFILE)
         self.assertEqual(5, missed.returncode)
 
-    # -- GUARD: the gateway's own log says the private-conversation guard is armed (the installer's rule, the installer's words)
+    # -- GUARD: the profile's agent.log says the private-conversation guard is armed (the installer's rule, the installer's words)
 
     NOT_ARMED = f"PRIVATE_GUARD_INACTIVE {PROFILE} not_armed"
 
@@ -513,18 +516,19 @@ sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
         self.assertEqual(0, self.run_script("--registration-wait", "2", PROFILE).returncode)
 
     def test_an_armed_line_from_before_the_restart_is_not_evidence(self) -> None:
-        with self.gateway_log.open("a") as fh:
+        with self.log.open("a") as fh:
             fh.write(armed_line(guard_version()) + "\n")
         self.guard_says()
         self.assert_refused_not_armed(self.run_script("--registration-wait", "2", PROFILE))
 
-    def test_a_line_that_is_not_the_gateways_own_does_not_count(self) -> None:
+    def test_only_the_plugins_whole_line_in_agent_log_counts(self) -> None:
         good = armed_line(guard_version())
-        # what another hermes command on the profile leaves is in agent.log alone: the gateway's log is not read from it
-        self.gateway_says(good)
+        # gateway.log is not what is read: a real gateway has not opened it when the plugin loads, so a line there alone is no line
         self.guard_says()
+        with self.gateway_log.open("a") as fh:
+            fh.write(good + "\n")
         self.assert_refused_not_armed(self.run_script("--registration-wait", "2", PROFILE))
-        # in gateway.log, a message that quotes the words, the wrong level and another logger are not the plugin's line
+        # in agent.log, a message that quotes the words, the wrong level and another logger are not the plugin's line
         for label, line in (("a quoted message", f'2026-12-26 10:00:01,500 INFO gateway.run: inbound message: "{good[good.index("private-"):]}"'),
                             ("another level", armed_line(guard_version(), level="WARNING")),
                             ("another logger", armed_line(guard_version(), logger="hermes_cli.plugins")),
@@ -541,8 +545,8 @@ sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
             self.guard_says(line)
             self.assertEqual(0, self.run_script(PROFILE).returncode, line)
 
-    def test_a_gateway_log_that_was_rotated_since_the_count_is_read_from_its_start(self) -> None:
-        self.gateway_log.write_text("old\n" * 50)
+    def test_an_agent_log_that_was_rotated_since_the_count_is_read_from_its_start(self) -> None:
+        self.log.write_text("old\n" * 50)
         (self.fake / "rotate").write_text("")
         result = self.run_script(PROFILE)
         self.assertEqual(0, result.returncode, result.stderr)

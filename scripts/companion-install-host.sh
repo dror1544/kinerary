@@ -1492,8 +1492,9 @@ except BaseException:
 PYENABLE
 }
 
-# The line the private-conversation guard's register() logs, whole, as Hermes' gateway writes it to gateway.log:
-# `%(asctime)s %(levelname)s%(session_tag)s %(name)s: %(message)s` (hermes_logging.py _LOG_FORMAT). Level INFO; the logger is
+# The line the private-conversation guard's register() logs, whole, as Hermes writes it to agent.log:
+# `%(asctime)s %(levelname)s%(session_tag)s %(name)s: %(message)s` (hermes_logging.py _LOG_FORMAT). Level INFO (agent.log keeps what
+# `logging.level` in config.yaml lets through, INFO by default: a profile set above INFO gets the warning, loudly); the logger is
 # the module name Hermes gives a directory plugin, `hermes_plugins.<key with - as _>` (plugins_loader.py
 # _directory_module_name, which adds `__home_<12 hex>` when a second Hermes home in one process took the bare name); the message
 # is exact, version included, through `(pre_tool_call, transform_tool_result)` at the end of the line. A line from another
@@ -1552,8 +1553,8 @@ enable_hermes_plugins() {
     fi
     printf 'companion-install-host: plugin %s enabled for %s\n' "$plugin" "$name" >&2
     # "Enabled" is what Hermes lists; it is not "loaded and running". The private-conversation guard logs one line when its
-    # hooks are registered (its register(): "private-conversation-guard v<version> armed"), so the gateway's own log, gateway.log,
-    # read after the start, is where that is checked: check_plugin_armed, against the whole line (private_guard_armed_pattern).
+    # hooks are registered (its register(): "private-conversation-guard v<version> armed"), so the profile's agent.log, read
+    # after the start, is where that is checked: check_plugin_armed, against the whole line (private_guard_armed_pattern).
     # The version is the vendored manifest's, whose digest was checked above, so a gateway that armed an older copy does not pass.
     case "$plugin" in
       hermes-private-conversation-guard)
@@ -1641,10 +1642,13 @@ check_ignored_config() {
 # After the gateway is up: did the plugin say it was armed? `enabled` in Hermes' listing and a copy in the profile's plugin
 # directory do not show that the gateway LOADED it (an import error, a manifest Hermes refused, a hook that failed to register
 # all leave it enabled and doing nothing), and a guard that is not running protects nothing. Looks only at the log written
-# since the start (the offsets snapshot_gateway_logs took) in gateway.log, which only a gateway process writes (hermes_logging.py
-# setup_logging(mode="gateway"): `hermes plugins list` and every other command write agent.log alone, and an import of the
-# plugin by a command would have put its line there), for the whole line the plugin logs: level, logger and version included,
-# not a line that contains the words. Like
+# since the start (the offsets snapshot_gateway_logs took) in agent.log, for the whole line the plugin logs: level, logger and
+# version included, not a line that contains the words. It is agent.log and not gateway.log because Hermes loads plugins while the
+# command line starts, before the gateway opens gateway.log (gateway/run.py setup_logging(mode="gateway")): measured on a real
+# gateway, the line is in agent.log alone. Hermes has no plugin hook that fires once per gateway start and never in a command, so
+# the line cannot be moved into gateway.log. What it does not prove: another hermes command that loads plugins (`hermes status`,
+# `hermes tools list`) on the same profile after the snapshot writes the same line to the same file; `hermes plugins list`, `gateway
+# status` and `gateway stop` do not load the plugin and write none. Like
 # check_ignored_config, a gateway that was not started, or that wrote no startup line, is "unverified", said on stderr and
 # not a warning: it is the absence of an answer. A gateway that did start and logged no armed line within the wait is
 # `WARN PRIVATE_GUARD_INACTIVE <profile> not_armed`.
@@ -1657,7 +1661,7 @@ check_plugin_armed() {
   fi
   case "$max" in ''|*[!0-9]*) max=20 ;; esac
   while :; do
-    text="$(new_gateway_log_text "$name" gateway.log)"
+    text="$(new_gateway_log_text "$name" agent.log)"
     # no -q: grep reads it all, so the pipe is never closed on the writer
     if printf '%s\n' "$text" | grep -E -- "$ARMED_LINE_RE" >/dev/null; then
       printf 'companion-install-host: plugin %s armed for %s\n' "$ARMED_PLUGIN" "$name" >&2; return 0
