@@ -320,7 +320,23 @@ export async function processApprovalCallback(
     };
   }
 
-  const { requestId, action } = verification;
+  return decideSignupRequest(db, verification.requestId, verification.action);
+}
+
+export type DecideSignupResult =
+  | { outcome: "approved"; tripId: string }
+  | { outcome: "rejected" }
+  | { outcome: "already_decided" }
+  | { outcome: "error"; reason: "REQUEST_NOT_FOUND" };
+
+/**
+ * The state change of a sign-up decision, after whoever is deciding has been authenticated: the Telegram tap (`processApprovalCallback`,
+ * which has checked the sender, the HMAC and the expiry) and the owner's page (owner-ops.ts, which has checked the owner's session or key).
+ * ONE function, so a request decided from either door ends in the same rows. The request row is locked, so two decisions racing each other
+ * (either door, either way) serialise: one finds it pending and decides it, the other finds it decided and changes nothing.
+ * Approving creates the draft trip and the owner's membership (`grantApproved`); it does not provision.
+ */
+export async function decideSignupRequest(db: pg.Pool, requestId: string, action: "approve" | "reject"): Promise<DecideSignupResult> {
   const client = await db.connect();
   try {
     await client.query("BEGIN");

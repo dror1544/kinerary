@@ -43,6 +43,7 @@ import { registerOwnerModelRoutes, type OwnerModelsDeps } from "./owner-models.j
 import { registerHelpfulnessRoutes } from "./owner-helpfulness.js";
 import { registerProviderStatusRoutes } from "./owner-provider-status.js";
 import { registerAlertRoutes, type AlertRouteDeps } from "./owner-alerts.js";
+import { registerOwnerOpsRoutes, type OwnerOpsDeps } from "./owner-ops.js";
 
 export const OWNER_SESSION_COOKIE = "kit_owner_session";
 export const OWNER_CSRF_COOKIE = "kit_owner_csrf";
@@ -74,6 +75,8 @@ export interface OwnerDependencies {
   providerChecksEnabled?: boolean;
   /** Budget alerts (owner-alerts.ts): whether evaluation is switched on (OWNER_ALERTS_ENABLED=1) and where a notice would go. Absent: off, no destination. */
   alerts?: AlertRouteDeps;
+  /** Operations (owner-ops.ts, F7): present only when OWNER_OPERATIONS_ENABLED is exactly 1. Absent: `/v1/owner/ops/*` is not mounted and answers the same 404 as any unknown path. */
+  ops?: OwnerOpsDeps;
   /** The shared flight status service (docs/specs/sprint-9/x-flight-status-service.md): what this process did at start. Absent: the page says the feed is disabled. */
   flightService?: FlightServiceSetup;
 }
@@ -399,6 +402,9 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
     // ── Provider status and budget alerts (owner dashboard F6): their own files, on this plugin's guard ───────────
     registerProviderStatusRoutes({ scope, db: deps.db, deps: deps.models ?? {}, guard, audit, now, log, checksEnabled: deps.providerChecksEnabled === true });
     registerAlertRoutes({ scope, db: deps.db, deps: deps.models ?? {}, guard, audit, now, log, alerts: deps.alerts ?? { enabled: false, destination: "none" } });
+
+    // ── Operations (owner dashboard F7): its own file, on this plugin's guard. Not registered at all unless switched on. ───────────
+    if (deps.ops) registerOwnerOpsRoutes({ scope, db: deps.db, deps: deps.ops, guard, audit, now, log });
 
     // ── Helpfulness scorecard (owner dashboard F5): its own file, on this plugin's guard. Read scope only. ──────────
     registerHelpfulnessRoutes({ scope, db: deps.db, guard, audit, now, log });

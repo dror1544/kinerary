@@ -38,11 +38,12 @@ import { generatePlan, getPlan, listAvailableReleases, retryProvision } from "./
 import { structuredLog } from "./redaction.js";
 import { registerPortalRoutes, type PortalDependencies } from "./portal.js";
 import { registerOwnerRoutes, type OwnerDependencies } from "./owner-routes.js";
+import { FEATURE_SWITCH_STATUS, resumeRefusalStatus, retryRefusalStatus, retrySuccessBody, suspendRefusalStatus } from "./owner-ops.js";
 import { ingestHermesToolOutcomes } from "./hermes-ingest.js";
 import { timingSafeKeyMatch } from "./secure-compare.js";
 import { reportInterviewUsage } from "./interview-usage.js";
 import type { UsageLedger } from "./usage-ledger.js";
-import { describeFeatureSwitches, findTrip, listFeatureSwitches, setFeatureSwitch, type SetFeatureSwitchFailure } from "./feature-switches.js";
+import { describeFeatureSwitches, findTrip, listFeatureSwitches, setFeatureSwitch } from "./feature-switches.js";
 import {
   startSignup,
   processApprovalCallback,
@@ -1970,18 +1971,10 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
       dependencies.planner.config.operatorChatId,
     );
     if (!result.ok) {
-      const status = result.reason === "TRIP_NOT_FOUND" ? 404
-        : result.reason === "NO_COMPATIBLE_RELEASE" || result.reason === "ORGANIZER_NOT_ON_ROSTER" ? 422
-        : 409;
-      return reply.code(status).send({ error: result.reason });
+      // The mapping is owner-ops.ts's, shared with the owner door (F7, AC-27): one meaning for each refusal code.
+      return reply.code(retryRefusalStatus(result.reason)).send({ error: result.reason });
     }
-    return reply.code(201).send({
-      planId: result.planId,
-      planDigest: result.planDigest,
-      releaseId: result.releaseId,
-      jobId: result.jobId,
-      supersededPlanId: result.supersededPlanId,
-    });
+    return reply.code(201).send(retrySuccessBody(result));
   });
 
   // POST /v1/admin/trips/:id/suspend — pauses job claiming for this trip
@@ -2005,8 +1998,7 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
 
     const result = await suspendTrip(dependencies.admin.db, tripId, validated.reason);
     if (!result.ok) {
-      const status = result.reason === "TRIP_NOT_FOUND" ? 404 : 409;
-      return reply.code(status).send({ error: result.reason });
+      return reply.code(suspendRefusalStatus(result.reason)).send({ error: result.reason });
     }
     return reply.code(200).send({ tripId: result.tripId, suspendedAt: result.suspendedAt });
   });
@@ -2024,8 +2016,7 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
 
     const result = await resumeTrip(dependencies.admin.db, tripId);
     if (!result.ok) {
-      const status = result.reason === "TRIP_NOT_FOUND" ? 404 : 409;
-      return reply.code(status).send({ error: result.reason });
+      return reply.code(resumeRefusalStatus(result.reason)).send({ error: result.reason });
     }
     return reply.code(200).send({ tripId: result.tripId, reapprovalNeeded: result.reapprovalNeeded });
   });
@@ -2047,14 +2038,7 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
   //                        every-trip and future-trips always need it. The
   //                        history row is the audit record, written in the
   //                        same transaction as the change.
-  const FEATURE_SWITCH_STATUS: Record<SetFeatureSwitchFailure, number> = {
-    UNKNOWN_SWITCH: 422,
-    INVALID_REQUEST: 400,
-    TRIP_REQUIRED: 400,
-    TRIP_NOT_FOUND: 404,
-    TRIP_IN_USE: 409,
-    LIVE_REQUIRED: 409,
-  };
+  // The status of each refusal is `FEATURE_SWITCH_STATUS` (owner-ops.ts), shared with the owner's switch route.
 
   app.get("/v1/admin/feature-switches", async (request, reply) => {
     if (!dependencies.admin) return reply.code(503).send({ error: "ADMIN_NOT_CONFIGURED" });
