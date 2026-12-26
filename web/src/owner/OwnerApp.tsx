@@ -19,6 +19,8 @@ import HelpfulnessTripPage from "./HelpfulnessTripPage";
 import { AccountStrategy, TripStrategy } from "./StrategySections";
 import { ScopedModels, useScopedModels } from "./ScopedModels";
 import AlertsSection from "./AlertsSection";
+import OperationsPage from "./OperationsPage";
+import TripOperations from "./TripOperations";
 
 /**
  * The owner dashboard's route tree (slice S1), mounted at `/owner/*`. It exists only on the owner host: the first thing it does is ask
@@ -51,6 +53,7 @@ export default function OwnerApp() {
         <Route path="live" element={<Protected owner={owner}><LivePage /></Protected>} />
         <Route path="trips" element={<Protected owner={owner}><TripsPage /></Protected>} />
         <Route path="trips/:id" element={<Protected owner={owner}><TripPage /></Protected>} />
+        <Route path="operations" element={<Protected owner={owner}><OperationsPage /></Protected>} />
         <Route path="helpfulness" element={<Protected owner={owner}><HelpfulnessPage /></Protected>} />
         <Route path="helpfulness/trips/:id" element={<Protected owner={owner}><HelpfulnessTripPage /></Protected>} />
         <Route path="flights" element={<Protected owner={owner}><FlightServicePage /></Protected>} />
@@ -86,6 +89,7 @@ function Protected({ owner, children }: { owner: { id: string; username: string 
             <NavLink to="/owner/live">Live</NavLink>
             <NavLink to="/owner/trips">Trips</NavLink>
             <NavLink to="/owner/accounts">Accounts</NavLink>
+            <NavLink to="/owner/operations">Operations</NavLink>
             <NavLink to="/owner/helpfulness">Helpfulness</NavLink>
           </div>
           <div className="owner-nav-group" role="group" aria-label="Money">
@@ -369,6 +373,7 @@ function TripPage() {
         <p>State: {view.data.retired ? "retired" : view.data.state ?? "unknown"}.</p>
       )}
       <p><Link to={`/owner/helpfulness/trips/${encodeURIComponent(id)}`}>Helpfulness scorecard for this trip</Link></p>
+      <TripOperations tripId={id} label={view.data?.label ?? id} />
       <TripStrategy id={id} />
       <ScopedModels scope="trip" id={id} />
       <UsageSection

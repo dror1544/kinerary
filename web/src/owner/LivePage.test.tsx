@@ -146,6 +146,64 @@ describe("the owner's Live page", () => {
     expect(within(screen.getByRole("table", { name: "Health" })).getByText(/logged out/)).toBeInTheDocument();
   });
 
+  it("adds the document store and the refused system sends to the health block, one line each", async () => {
+    stub((url) => url === "/v1/owner/live/snapshot" ? json(snapshot({ health: health({
+      documentStore: { state: "ready", reason: null, at: new Date().toISOString() },
+      systemSendRefusals: { today: 2, last7Days: 9, byChannel: [{ channel: "whatsapp", today: 2, last7Days: 8 }, { channel: "telegram", today: 0, last7Days: 1 }] },
+    }) as LiveSnapshot["health"] })) : undefined);
+    renderPage();
+    await screen.findByRole("table", { name: "Health" });
+    expect(screen.getByText("Document store: ready")).toBeInTheDocument();
+    const sends = screen.getByText("System sends refused: 2 today, 9 this week");
+    expect(sends).toHaveTextContent("WhatsApp 8, Telegram 1");
+  });
+
+  it("says a store that is not ready in words, with the reason", async () => {
+    stub((url) => url === "/v1/owner/live/snapshot" ? json(snapshot({ health: health({ documentStore: { state: "not_ready", reason: "NO_MARKER", at: new Date().toISOString() } }) as LiveSnapshot["health"] })) : undefined);
+    renderPage();
+    expect(await screen.findByText("Document store: not ready, the volume's marker file is missing")).toBeInTheDocument();
+  });
+
+  it("shows neither fact when they are null or absent, and no sends line when both counts are zero", async () => {
+    stub((url) => url === "/v1/owner/live/snapshot" ? json(snapshot({ health: health({ documentStore: null, systemSendRefusals: { today: 0, last7Days: 0, byChannel: [] } }) as LiveSnapshot["health"] })) : undefined);
+    renderPage();
+    await screen.findByRole("table", { name: "Health" });
+    expect(screen.queryByText(/Document store/)).toBeNull();
+    expect(screen.queryByText(/System sends refused/)).toBeNull();
+  });
+
+  it("keeps the two facts when a health frame from the stream does not carry them", async () => {
+    stub((url) => url === "/v1/owner/live/snapshot" ? json(snapshot({ health: health({ documentStore: { state: "ready", reason: null, at: new Date().toISOString() } }) as LiveSnapshot["health"] })) : undefined);
+    renderPage();
+    await screen.findByText("Document store: ready");
+    await waitFor(() => expect(FakeEventSource.instances.length).toBe(1));
+    act(() => FakeEventSource.last.emit("health", health({ whatsappBridge: { status: "down", state: "logged_out", observedAt: new Date().toISOString() } })));
+    expect(await screen.findByText("Down")).toBeInTheDocument();
+    expect(screen.getByText("Document store: ready")).toBeInTheDocument();
+  });
+
+  it("shows a switch change as one line like its neighbours, from the snapshot and from the stream", async () => {
+    stub((url) => url === "/v1/owner/live/snapshot" ? json(snapshot({ changes: [
+      { kind: "switch_changed", at: "2026-12-05T10:30:00Z", trip: "trip_alsace0001", switch: "web_chat", on: true, scope: "trip" },
+    ] as LiveSnapshot["changes"] })) : undefined);
+    renderPage();
+    const timeline = await screen.findByRole("table", { name: "Trip changes" });
+    expect(within(timeline).getByText("Switch web_chat turned on for this trip")).toBeInTheDocument();
+    expect(within(timeline).getAllByRole("row")[1]).toHaveTextContent("alsace-2026");
+    await waitFor(() => expect(FakeEventSource.instances.length).toBe(1));
+    act(() => FakeEventSource.last.emit("change", { kind: "switch_changed", at: new Date().toISOString(), trip: "trip_japan00002", switch: "whatsapp", on: false, scope: "trip" }));
+    expect(await within(timeline).findByText("Switch whatsapp turned off for this trip")).toBeInTheDocument();
+  });
+
+  it("reads a switch change that names no trip or a different spelling without breaking", async () => {
+    stub((url) => url === "/v1/owner/live/snapshot" ? json(snapshot({ changes: [
+      { kind: "switch_changed", at: "2026-12-05T10:30:00Z", trip: null, name: "web_chat", enabled: false, scope: "all_trips" },
+    ] as unknown as LiveSnapshot["changes"] })) : undefined);
+    renderPage();
+    const timeline = await screen.findByRole("table", { name: "Trip changes" });
+    expect(within(timeline).getByText("Switch web_chat turned off for every trip")).toBeInTheDocument();
+  });
+
   it("on a resync it reads the snapshot again and reopens the stream from the new cursor", async () => {
     let cursor = 41;
     stub((url) => url === "/v1/owner/live/snapshot" ? json(snapshot({ cursor })) : undefined);

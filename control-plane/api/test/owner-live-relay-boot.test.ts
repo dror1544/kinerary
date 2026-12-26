@@ -113,6 +113,32 @@ describe("the real relay entrypoint and the live view's heartbeat", { skip: !dat
     } finally { await relay.stop(); }
   });
 
+  const storeRow = async () => (await pool.query<{ s: string | null; r: string | null; at: Date | null }>(
+    "SELECT document_store_state AS s, document_store_reason AS r, document_store_checked_at AS at FROM control_plane.relay_health WHERE component = 'relay'")).rows[0];
+
+  test("F7: the relay records its document store's check at start, in codes, on its own heartbeat row (unset store, then a directory that is not the volume)", async () => {
+    await pool.query("DELETE FROM control_plane.relay_health");
+    const unset = await boot(fake, { OWNER_LIVE_ENABLED: "1" });
+    try {
+      await until(async () => (await storeRow())?.s != null || unset.exited() !== null, 40_000, "the store state");
+      assert.equal(unset.exited(), null, unset.stderr());
+      const row = (await storeRow())!;
+      assert.deepEqual([row.s, row.r], ["not_ready", "NOT_CONFIGURED"]);
+      assert.ok(row.at instanceof Date);
+    } finally { await unset.stop(); }
+
+    await pool.query("DELETE FROM control_plane.relay_health");
+    const directory = await mkdtemp(join(tmpdir(), "kinerary-store-boot-"));
+    const empty = await boot(fake, { OWNER_LIVE_ENABLED: "1", DOCUMENT_STORE_DIR: directory });
+    try {
+      await until(async () => (await storeRow())?.s != null || empty.exited() !== null, 40_000, "the store state");
+      assert.equal(empty.exited(), null, empty.stderr());
+      const row = (await storeRow())!;
+      assert.deepEqual([row.s, row.r], ["not_ready", "NO_MARKER"], "a directory without the volume's marker");
+      assert.equal(JSON.stringify(row).includes(directory), false, "the path is never recorded");
+    } finally { await empty.stop(); await rm(directory, { recursive: true, force: true }); }
+  });
+
   test("OWNER_LIVE_ENABLED=1 with assistant events off: it says the view will be empty, and why", async () => {
     await pool.query("DELETE FROM control_plane.relay_health");
     const relay = await boot(fake, { OWNER_LIVE_ENABLED: "1" });
