@@ -18,6 +18,7 @@ import HelpfulnessPage from "./HelpfulnessPage";
 import HelpfulnessTripPage from "./HelpfulnessTripPage";
 import { AccountStrategy, TripStrategy } from "./StrategySections";
 import { ScopedModels, useScopedModels } from "./ScopedModels";
+import AlertsSection from "./AlertsSection";
 
 /**
  * The owner dashboard's route tree (slice S1), mounted at `/owner/*`. It exists only on the owner host: the first thing it does is ask
@@ -509,6 +510,7 @@ function CostPage() {
   return (
     <>
       <div className="page-title"><div><p className="eyebrow">Tokens and dollars, read-only</p><h1>Cost</h1></div></div>
+      <AlertsSection />
       <div className="dashboard-nav" role="tablist" aria-label="Group by">
         {GROUP_TABS.map((tab) => (
           <button key={tab.by} role="tab" aria-selected={by === tab.by} className="text-button" onClick={() => setBy(tab.by)}>{tab.label}</button>

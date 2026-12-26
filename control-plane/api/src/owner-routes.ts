@@ -41,6 +41,8 @@ import { flightServiceReport, type FlightServiceSetup } from "./owner-flight-ser
 import { timingSafeKeyMatch } from "./secure-compare.js";
 import { registerOwnerModelRoutes, type OwnerModelsDeps } from "./owner-models.js";
 import { registerHelpfulnessRoutes } from "./owner-helpfulness.js";
+import { registerProviderStatusRoutes } from "./owner-provider-status.js";
+import { registerAlertRoutes, type AlertRouteDeps } from "./owner-alerts.js";
 
 export const OWNER_SESSION_COOKIE = "kit_owner_session";
 export const OWNER_CSRF_COOKIE = "kit_owner_csrf";
@@ -68,6 +70,10 @@ export interface OwnerDependencies {
   live?: LiveDeps;
   /** Provider credentials and the model chain per functionality (owner-models.ts). Absent: the lists answer, and saving a credential answers 503. */
   models?: OwnerModelsDeps;
+  /** Provider status (owner-provider-status.ts): whether the daily check is switched on (OWNER_PROVIDER_CHECKS_ENABLED=1). Absent: off. The routes answer either way. */
+  providerChecksEnabled?: boolean;
+  /** Budget alerts (owner-alerts.ts): whether evaluation is switched on (OWNER_ALERTS_ENABLED=1) and where a notice would go. Absent: off, no destination. */
+  alerts?: AlertRouteDeps;
   /** The shared flight status service (docs/specs/sprint-9/x-flight-status-service.md): what this process did at start. Absent: the page says the feed is disabled. */
   flightService?: FlightServiceSetup;
 }
@@ -389,6 +395,10 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
 
     // ── Model settings: its own file, on this plugin's guard ─────────────────────────────────────────────────────
     registerOwnerModelRoutes({ scope, db: deps.db, deps: deps.models ?? {}, guard, audit, now });
+
+    // ── Provider status and budget alerts (owner dashboard F6): their own files, on this plugin's guard ───────────
+    registerProviderStatusRoutes({ scope, db: deps.db, deps: deps.models ?? {}, guard, audit, now, log, checksEnabled: deps.providerChecksEnabled === true });
+    registerAlertRoutes({ scope, db: deps.db, deps: deps.models ?? {}, guard, audit, now, log, alerts: deps.alerts ?? { enabled: false, destination: "none" } });
 
     // ── Helpfulness scorecard (owner dashboard F5): its own file, on this plugin's guard. Read scope only. ──────────
     registerHelpfulnessRoutes({ scope, db: deps.db, guard, audit, now, log });
