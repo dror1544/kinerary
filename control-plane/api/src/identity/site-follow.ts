@@ -48,12 +48,12 @@ const changed = (report: BackfillReport): boolean =>
   report.kind === "done" && STEPS.some((step) => report.steps[step].created + report.steps[step].updated + report.steps[step].cleared + report.steps[step].conflicts > 0);
 
 /**
- * The candidates: WhatsApp senders the site names for a traveller (and does not ignore) whose row here names nobody. Pure over its two inputs.
+ * The candidates: WhatsApp senders the site names for a traveller (and does not ignore) whose row here names nobody and was not decided by an organizer. Pure over its two inputs.
  * `rows` is what `trip_identities` holds for those senders.
  */
 export function siteAssignmentCandidates(
   read: SiteSenderRead,
-  rows: ReadonlyArray<{ sender_key: string; participant_username: string | null; state: string }>,
+  rows: ReadonlyArray<{ sender_key: string; participant_username: string | null; state: string; decided_by?: string | null }>,
 ): Array<{ ref: string; username: string }> {
   if (read.kind !== "ok") return [];
   const have = new Map(rows.map((row) => [row.sender_key, row]));
@@ -61,7 +61,8 @@ export function siteAssignmentCandidates(
   for (const sender of read.senders) {
     if (sender.ignored || sender.username === null) continue;
     const row = have.get(sender.ref);
-    if (row && (row.participant_username !== null || row.state === "ignored")) continue;
+    // A row that names someone, an ignored one, and one an ORGANIZER decided (a Release outranks a site assignment that carries no time) are not site-only assignments.
+    if (row && (row.participant_username !== null || row.state === "ignored" || row.decided_by === "organizer")) continue;
     out.push({ ref: sender.ref, username: sender.username });
   }
   return out;
@@ -78,8 +79,8 @@ export async function followIdentityForTrip(db: pg.Pool, tripId: string, read: S
     if (read && read.kind === "ok" && deps.siteReader) {
       const refs = read.senders.filter((s) => !s.ignored && s.username !== null).map((s) => s.ref);
       if (refs.length > 0) {
-        const existing = await db.query<{ sender_key: string; participant_username: string | null; state: string }>(
-          "SELECT sender_key, participant_username, state FROM control_plane.trip_identities WHERE trip_id = $1 AND channel = 'whatsapp' AND sender_key = ANY($2::text[])",
+        const existing = await db.query<{ sender_key: string; participant_username: string | null; state: string; decided_by: string | null }>(
+          "SELECT sender_key, participant_username, state, decided_by FROM control_plane.trip_identities WHERE trip_id = $1 AND channel = 'whatsapp' AND sender_key = ANY($2::text[])",
           [tripId, refs],
         );
         const candidates = siteAssignmentCandidates(read, existing.rows);

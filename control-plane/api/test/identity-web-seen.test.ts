@@ -63,6 +63,30 @@ describe("web chat identity rows (database)", { skip: SKIP }, () => {
     await shadowSettled();
   };
 
+  test("F5: a username that is not the site's handle shape makes no row (one fixed-word line per ten minutes, never the value), and the writer refuses it too", async () => {
+    const { tripId } = await world();
+    const lines: string[] = [];
+    const bad = ["Noa Cohen", "NOA", "-noa", "no/a", "x".repeat(65)];
+    for (const [i, author] of bad.entries()) {
+      noteWebSighting(pool, { tripId, roomKey: KEY, author, createdAtMs: min(i), now: () => min(i) + 1000, log: (l) => lines.push(l) });
+      await shadowSettled();
+    }
+    assert.deepEqual(await rows(tripId), [], "no row for any of them");
+    const text = lines.join("\n");
+    assert.equal(lines.length, bad.length, "each is a different author: one line each");
+    assert.ok(text.includes("identity.web_sighting_refused") && text.includes("username_shape"));
+    for (const secret of ["Noa Cohen", "NOA", "no/a", tripId]) assert.ok(!text.includes(secret));
+    // The same author again inside ten minutes: no second line.
+    const before = lines.length;
+    noteWebSighting(pool, { tripId, roomKey: KEY, author: "Noa Cohen", createdAtMs: min(3), now: () => min(3) + 1000, log: (l) => lines.push(l) });
+    assert.equal(lines.length, before, "said once per ten minutes");
+    const { setIdentity } = await import("../src/identity/write.js");
+    const sender = webSenderId(KEY, tripId, "Noa Cohen");
+    assert.deepEqual(await setIdentity(pool, tripId, "web", sender, { username: "Noa Cohen", decidedBy: "system", verifiedVia: "site_login", at: new Date(min(0)) }), { kind: "rejected", reason: "username" });
+    assert.deepEqual(await rows(tripId), []);
+    assert.equal((await setIdentity(pool, tripId, "web", sender, { username: "noa", decidedBy: "system", verifiedVia: "site_login", at: new Date(min(0)) })).kind, "written", "a handle of the right shape is taken");
+  });
+
   test("a message of a signed-in user makes a web row: the HMAC key, the session's username, site_login, decided by the system, the MESSAGE's time", async () => {
     const { tripId } = await world();
     await say(tripId, "noa", min(0));

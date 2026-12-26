@@ -10,8 +10,8 @@
 -- identity backfill would build the removed member's row again. This table is the one thing kept: (trip, username) and when.
 --
 -- WRITTEN BY `removeMember`, in the transaction that removes the person, for every username the person held (invite or password). READ ONLY by the
--- identity writers' removal guard, which still lets a name through once a LIVE invite or a password credential names it again (the person was
--- added back). No account, sender key, phone number or name is stored: a username is already the roster's public handle for the trip.
+-- identity writers' removal guard, which still lets a name through once a REDEEMED invite or a password credential names it again (the person was
+-- added back and took the place; an unused or expired invite is an offer, not a person). No account, sender key, phone number or name is stored: a username is already the roster's public handle for the trip.
 -- Cascades with the trip. Nothing existing is altered.
 CREATE TABLE IF NOT EXISTS control_plane.trip_removed_usernames (
   trip_id          text        NOT NULL REFERENCES control_plane.trips(id) ON DELETE CASCADE,

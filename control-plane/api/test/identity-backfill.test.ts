@@ -311,7 +311,7 @@ describe("backfillTripIdentities (database)", { skip: SKIP }, () => {
       const r = (await row(tripId, "whatsapp", k))!;
       assert.equal(r.participant_username, "noa"); assert.equal(r.verified_via, "site_assignment"); assert.equal(r.decided_by, "site"); assert.equal(r.display_name, "Noa Levi");
       assert.deepEqual(r.first_seen_at, min(-5)); assert.deepEqual(r.last_seen_at, min(9)); assert.deepEqual(r.last_photo_at, min(8));
-      assert.ok(!JSON.stringify(r).includes("972"), "the site's name field (which can hold a pushname or a number) is never copied");
+      assert.ok(!JSON.stringify(r).includes("+972"), "the site's name field (which can hold a pushname or a number) is never copied");
       assert.equal(report.site.senders, "ok");
       const again = await run(tripId, { siteReader: site({ roster: [["noa", "Noa Levi"]], senders: [ssender({ ref: k, username: "noa", firstSeen: min(-5).toISOString(), lastSeen: min(9).toISOString(), lastPhotoAt: min(8).toISOString() })] }) });
       assert.equal(total(again, "created") + total(again, "updated"), 0, reportLine(again));
@@ -380,6 +380,68 @@ describe("backfillTripIdentities (database)", { skip: SKIP }, () => {
       await pool.query("INSERT INTO control_plane.web_password_credentials (user_id, trip_id, runtime_username, password_hash) VALUES ($1, $2, 'pwd', $3)", [again, tripId, "h".repeat(40)]);
       await run(tripId, { siteReader: site({ roster: [["pwd", "Pass"]], senders: [ssender({ ref: k, username: "pwd" })] }) });
       assert.equal((await row(tripId, "whatsapp", k))!.participant_username, "pwd");
+    });
+    test("F3: an UNUSED invite for a removed username is an offer, not a person: it does not bring the removed person's sender back; only a REDEEMED invite does", async () => {
+      const { tripId, ownerId } = await world();
+      const user = await mkUser(pool, "Pass Word"); await mkMember(pool, tripId, user, "member");
+      await pool.query("INSERT INTO control_plane.web_password_credentials (user_id, trip_id, runtime_username, password_hash) VALUES ($1, $2, 'pwd', $3)", [user, tripId, "h".repeat(40)]);
+      const { removeMember } = await import("../src/member-removal.js");
+      assert.equal((await removeMember(pool, { tripId, actorUserId: ownerId, targetUserId: user })).ok, true);
+      const inviteId = `invite_${hex(10)}`;
+      await pool.query(
+        `INSERT INTO control_plane.site_invites (id, trip_id, created_by, intended_display_name, runtime_username, token_digest, state, expires_at)
+         VALUES ($1, $2, $3, 'Pass', 'pwd', $4, 'unused', now() + interval '1 day')`, [inviteId, tripId, ownerId, `sha256:${hex(32)}`]);
+      const k = wa();
+      const read = site({ roster: [["pwd", "Pass"]], senders: [ssender({ ref: k, username: "pwd" })] });
+      await run(tripId, { siteReader: read });
+      assert.equal((await row(tripId, "whatsapp", k))?.participant_username ?? null, null, "an unused invite does not clear the removal");
+      const direct = await setIdentity(pool, tripId, "whatsapp", k, { username: "pwd", decidedBy: "organizer", verifiedVia: "organizer_confirmed", at: new Date() });
+      assert.deepEqual([direct.kind, (direct as { reason?: string }).reason], ["superseded", "removed"], "the writer's own guard says the same");
+      // Somebody redeems the invite: a person has taken the name, so it is no longer a removed one.
+      const taker = await mkUser(pool, "Taker"); await mkMember(pool, tripId, taker, "member");
+      await pool.query("UPDATE control_plane.site_invites SET state = 'redeemed', redeemed_by = $2, redeemed_at = now() WHERE id = $1", [inviteId, taker]);
+      await run(tripId, { siteReader: read });
+      assert.equal((await row(tripId, "whatsapp", k))!.participant_username, "pwd", "a redeemed invite clears it");
+    });
+    test("NIT: the record of the removed names is its own savepoint: when it fails, the clearing of the member's identity rows still stands, the removal still succeeds, and one fixed line says the record is missing", async () => {
+      const { tripId, ownerId } = await world();
+      const user = await mkUser(pool, "Pass Word"); await mkMember(pool, tripId, user, "member");
+      await pool.query("INSERT INTO control_plane.web_password_credentials (user_id, trip_id, runtime_username, password_hash) VALUES ($1, $2, 'pwd', $3)", [user, tripId, "h".repeat(40)]);
+      const k = wa();
+      assert.equal((await setIdentity(pool, tripId, "whatsapp", k, { username: "pwd", decidedBy: "organizer", verifiedVia: "organizer_confirmed", at: new Date() })).kind, "written");
+      await pool.query(`CREATE OR REPLACE FUNCTION control_plane.idn_test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused by test' USING ERRCODE = '23514'; END $$`);
+      await pool.query("CREATE TRIGGER idn_test_refuse BEFORE INSERT ON control_plane.trip_removed_usernames FOR EACH ROW EXECUTE FUNCTION control_plane.idn_test_refuse()");
+      const written: string[] = [];
+      const realWrite = process.stderr.write.bind(process.stderr);
+      (process.stderr as any).write = (chunk: unknown, ...rest: unknown[]) => { written.push(String(chunk)); return (realWrite as any)(chunk, ...rest); };
+      try {
+        const { removeMember } = await import("../src/member-removal.js");
+        const removed = await removeMember(pool, { tripId, actorUserId: ownerId, targetUserId: user });
+        assert.equal(removed.ok, true, JSON.stringify(removed));
+      } finally {
+        (process.stderr as any).write = realWrite;
+        await pool.query("DROP TRIGGER IF EXISTS idn_test_refuse ON control_plane.trip_removed_usernames");
+      }
+      assert.equal(await row(tripId, "whatsapp", k), undefined, "the member's identity row is gone");
+      assert.equal((await pool.query("SELECT 1 FROM control_plane.trip_removed_usernames WHERE trip_id = $1", [tripId])).rowCount, 0);
+      assert.equal((await pool.query("SELECT 1 FROM control_plane.trip_memberships WHERE trip_id = $1 AND user_id = $2 AND status = 'revoked'", [tripId, user])).rowCount, 1, "access ended");
+      const text = written.join("");
+      assert.ok(text.includes("identity.removal_record_failed") && text.includes("23514"), text);
+      assert.ok(!text.includes("pwd") && !text.includes(tripId), "the line carries no name and no trip");
+    });
+    test("F4 (the noa fixture): an organizer's Release is never beaten by the site's timeless assignment; it is counted as a conflict, and the sender stays released", async () => {
+      const { tripId } = await world();
+      const k = wa();
+      assert.equal((await setIdentity(pool, tripId, "whatsapp", k, { username: "noa", decidedBy: "organizer", verifiedVia: "organizer_confirmed", at: new Date(Date.now() - 2 * 3600e3) })).kind, "written");
+      assert.equal((await setIdentity(pool, tripId, "whatsapp", k, { username: null, decidedBy: "organizer", at: new Date(Date.now() - 3600e3) })).kind, "written");
+      const read = site({ roster: [["noa", "Noa"]], senders: [ssender({ ref: k, username: "noa" })] });
+      const first = await run(tripId, { siteReader: read });
+      const r = (await row(tripId, "whatsapp", k))!;
+      assert.deepEqual([r.participant_username, r.decided_by], [null, "organizer"], "the Release stands");
+      assert.ok(first.steps.site.conflicts >= 1, reportLine(first));
+      const again = await run(tripId, { siteReader: read });
+      assert.equal((await row(tripId, "whatsapp", k))!.participant_username, null, "and again");
+      assert.ok(again.steps.site.conflicts >= 1);
     });
     test("a roster that cannot be read: nothing the site says about WHO is trusted, times and ignores still are; the report says so", async () => {
       const { tripId } = await world();

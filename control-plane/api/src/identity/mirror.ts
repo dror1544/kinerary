@@ -28,7 +28,7 @@
 import type pg from "pg";
 import { featureEnabled } from "../feature-switches.js";
 import { structuredLog } from "../redaction.js";
-import { SINGLE_IDENTITY_SWITCH } from "./resolve.js";
+import { SENDER_KEY_SHAPES, SINGLE_IDENTITY_SWITCH, SITE_USERNAME, type IdentityChannel } from "./resolve.js";
 
 type Queryable = Pick<pg.Pool, "query">;
 
@@ -82,7 +82,8 @@ export function httpMirrorSite(deps: { runtimeOrigin: string; exchangeKey: strin
         if (response.status >= 300 && response.status < 400) { await response.body?.cancel().catch(() => {}); return { kind: "unreachable" }; }
         const declared = Number(response.headers.get("content-length"));
         if (Number.isFinite(declared) && declared > ANSWER_MAX_BYTES) { await response.body?.cancel().catch(() => {}); return { kind: "unreachable" }; }
-        const text = (await response.text()).slice(0, ANSWER_MAX_BYTES);
+        const text = await readCapped(response, ANSWER_MAX_BYTES);
+        if (text === null) return { kind: "unreachable" };
         let body: unknown = null;
         try { body = text ? JSON.parse(text) : null; } catch { body = null; }
         const answer = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : {};
@@ -100,11 +101,42 @@ export function httpMirrorSite(deps: { runtimeOrigin: string; exchangeKey: strin
   };
 }
 
+/** The answer's text, read at most `limit` bytes: a longer body is not read to its end (null). */
+async function readCapped(response: Response, limit: number): Promise<string | null> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > limit) { await reader.cancel().catch(() => {}); return null; }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 export type MirrorOutcome =
   | { kind: "disabled" }
   | { kind: "too_many" }
   | { kind: "pushed"; stored: number; refused: number }
   | { kind: "site"; site: Exclude<MirrorPut["kind"], "ok"> };
+
+const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
+const STATES = new Set(["seen", "left", "ignored"]);
+const DECIDERS = new Set(["organizer", "self", "system", "site"]);
+/**
+ * Whether a row is one the site's strict validator would take. The site refuses the WHOLE set for one row it cannot read, so a single badly shaped row
+ * (a username longer than the site's pattern, say) would wedge every push for the trip: such a row is left out and counted, never sent.
+ */
+export function mirrorRowValid(row: MirrorRow): boolean {
+  const shape = (SENDER_KEY_SHAPES as Record<string, RegExp | undefined>)[row.channel as IdentityChannel];
+  return Boolean(shape && shape.test(row.senderKey))
+    && (row.username === null || SITE_USERNAME.test(row.username))
+    && STATES.has(row.state) && ISO.test(row.firstSeen) && ISO.test(row.lastSeen) && (row.lastPhotoAt === null || ISO.test(row.lastPhotoAt))
+    && (row.decidedBy === null || DECIDERS.has(row.decidedBy));
+}
 
 const iso = (value: unknown): string | null => (value instanceof Date && Number.isFinite(value.getTime()) ? value.toISOString() : null);
 
@@ -142,7 +174,10 @@ export async function pushIdentityMirror(
       say(structuredLog("warn", "identity.mirror_push_skipped", { reason: "too_many", effect: "the site's copy is not updated: it replaces whole and cannot take a partial set" }));
       return { kind: "too_many" };
     }
-    const answer = await site.put(tripId, rows);
+    // A row the site would refuse is left out and counted, so it cannot stop the rest from arriving. The count of what is left out is the log's only number.
+    const sendable = rows.filter(mirrorRowValid);
+    if (sendable.length !== rows.length) say(structuredLog("warn", "identity.mirror_push_filtered", { filtered: rows.length - sendable.length, effect: "rows the site cannot take were left out of the push" }));
+    const answer = await site.put(tripId, sendable);
     if (answer.kind === "ok") {
       if (answer.refused > 0) say(structuredLog("warn", "identity.mirror_push_partial", { refused: answer.refused, stored: answer.stored, effect: "a username the site's roster does not list was not stored" }));
       return { kind: "pushed", stored: answer.stored, refused: answer.refused };
@@ -176,6 +211,8 @@ interface Pusher {
   waiting: string[];
   active: number;
   settled: Set<Promise<void>>;
+  dropped: number;
+  droppedLoggedAt: number;
 }
 const pushers = new WeakMap<object, Pusher>();
 
@@ -192,7 +229,7 @@ export function configureIdentityMirror(db: object, config: MirrorConfig): () =>
   const pusher: Pusher = {
     site: config.site, log: config.log ?? (() => {}), now: config.now ?? Date.now,
     debounceMs: config.debounceMs ?? MIRROR_DEBOUNCE_MS, minGapMs: config.minGapMs ?? MIRROR_MIN_GAP_MS,
-    timers: new Map(), lastAt: new Map(), running: new Set(), dirty: new Set(), waiting: [], active: 0, settled: new Set(),
+    timers: new Map(), lastAt: new Map(), running: new Set(), dirty: new Set(), waiting: [], active: 0, settled: new Set(), dropped: 0, droppedLoggedAt: Number.NEGATIVE_INFINITY,
   };
   pushers.set(db, pusher);
   return () => {
@@ -220,7 +257,14 @@ export function scheduleIdentityMirrorPush(db: object, tripId: string): void {
     if (pusher.running.has(tripId)) { pusher.dirty.add(tripId); return; }
     if (pusher.timers.has(tripId)) return;
     if (pusher.timers.size + pusher.waiting.length >= MIRROR_MAX_PENDING) {
-      pusher.log(structuredLog("warn", "identity.mirror_push_dropped", { effect: "too many trips waiting; the five-minute sweep pushes it" }));
+      // One line per minute with the count, not one per drop (a burst of writes past the bound would otherwise flood the log).
+      pusher.dropped += 1;
+      const at = pusher.now();
+      if (at - pusher.droppedLoggedAt >= 60_000) {
+        pusher.log(structuredLog("warn", "identity.mirror_push_dropped", { dropped: pusher.dropped, effect: "too many trips waiting; the five-minute sweep pushes them" }));
+        pusher.dropped = 0;
+        pusher.droppedLoggedAt = at;
+      }
       return;
     }
     const sinceLast = pusher.now() - (pusher.lastAt.get(tripId) ?? Number.NEGATIVE_INFINITY);

@@ -16,7 +16,7 @@
  * an organizer (or the site, acting for one) set is lifted only by an organizer or the site; a decision with no rank never wins. Writers run
  * in one transaction under a per-trip advisory lock of their own (`trip-identity:<trip>`; NOT the lock `claimTraveller` takes, which guards the old tables), so two
  * writers of one fact serialise. `removeMember` takes the same lock before it clears a removed member's rows, and a writer refuses a username whose redeemed invite
- * was revoked and that has no LIVE invite left (live = `unused` or `redeemed`, as site_invites_trip_runtime_live_idx reads it; an `expired` one is not live)
+ * was revoked and that no person has accepted since (no REDEEMED invite, no password credential; an `unused` or `expired` invite is an offer, not a person)
  * (`superseded` / `removed`). `removeMember` also records the removed usernames in `trip_removed_usernames` (PR 5), so a member who had only a trip PASSWORD
  * is refused the same way. It does NOT catch a mirror that carries an `accountUserId` instead of a username: a mirror queued before such a removal can still recreate that row.
  *
@@ -31,7 +31,7 @@ import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import { featureEnabled } from "../feature-switches.js";
 import {
-  IDENTITY_CHANNELS, SENDER_KEY_SHAPES, SINGLE_IDENTITY_SWITCH, decisionRank, decisionSupersedes, mayLiftIgnore,
+  IDENTITY_CHANNELS, SENDER_KEY_SHAPES, SINGLE_IDENTITY_SWITCH, SITE_USERNAME, decisionRank, decisionSupersedes, mayLiftIgnore,
   type DecidedBy, type IdentityChannel,
 } from "./resolve.js";
 
@@ -218,14 +218,16 @@ async function locked(
 
 /**
  * Was this username's person REMOVED from the trip? Either a redeemed invite of theirs was revoked, or `removeMember` recorded the name in
- * `trip_removed_usernames` (the only trace a member with just a trip PASSWORD leaves: their credential is deleted) AND no live invite
- * (`unused` / `redeemed`) and no password credential names it now (the person was added back). (The migrations run before this code does.)
+ * `trip_removed_usernames` (the only trace a member with just a trip PASSWORD leaves: their credential is deleted) AND nobody has really accepted
+ * the name since: no REDEEMED invite and no password credential names it now (the person was added back and took the place). An invite that is
+ * only `unused` (or `expired`) is an offer, not a person: it does not clear the removal, or the removed person's sender could come back the moment
+ * an organizer re-invited the name. (The migrations run before this code does.)
  */
 async function removedUsername(client: Pick<pg.PoolClient, "query">, tripId: string, username: string): Promise<boolean> {
   const { rows } = await client.query<{ removed: boolean }>(
     `SELECT ((EXISTS (SELECT 1 FROM control_plane.site_invites WHERE trip_id = $1 AND runtime_username = $2 AND state = 'revoked' AND redeemed_by IS NOT NULL)
               OR EXISTS (SELECT 1 FROM control_plane.trip_removed_usernames WHERE trip_id = $1 AND runtime_username = $2))
-             AND NOT EXISTS (SELECT 1 FROM control_plane.site_invites WHERE trip_id = $1 AND runtime_username = $2 AND state IN ('unused', 'redeemed'))
+             AND NOT EXISTS (SELECT 1 FROM control_plane.site_invites WHERE trip_id = $1 AND runtime_username = $2 AND state = 'redeemed')
              AND NOT EXISTS (SELECT 1 FROM control_plane.web_password_credentials WHERE trip_id = $1 AND runtime_username = $2)) AS removed`,
     [tripId, username],
   );
@@ -263,6 +265,8 @@ export async function setIdentity(
   const username = input.username;
   if (username !== null && (typeof username !== "string" || username.length < 1 || username.length > 80)) return { kind: "rejected", reason: "username" };
   if (username !== null && !VERIFIED_VIA[ch].includes(input.verifiedVia as string)) return { kind: "rejected", reason: "via" };
+  // A web row's name comes from a login, and the site's mirror takes only the site's own handle shape: anything else is refused here, not later by the site.
+  if (ch === "web" && username !== null && !SITE_USERNAME.test(username)) return { kind: "rejected", reason: "username" };
   const name = username === null ? null : validName(input.displayName);
   if (name === undefined) return { kind: "rejected", reason: "name" };
   if (!(await enabled(db, tripId, ch, options))) return { kind: "disabled" };

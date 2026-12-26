@@ -40,6 +40,7 @@ import { deleteWebhookIfPresent, startTelegramApprovalPoller } from "./telegram-
 import { GoogleIdTokenClient, HttpRuntimeAccountAdapter, type PortalDependencies } from "./portal.js";
 import { LogMailer, ResendMailer, type Mailer } from "./mailer.js";
 import { checkBotIdentity } from "./telegram-mini-app.js";
+import { configureIdentityMirror, httpMirrorSite } from "./identity/mirror.js";
 import { resolveOperatorNoticesChatId } from "./operator-chats.js";
 import { createBotCheckRound, createMiniAppStatus, withMiniAppReadiness } from "./mini-app-status.js";
 
@@ -420,10 +421,17 @@ const featurePush = portal?.runtimeExchangeKey
     })
   : undefined;
 
+// The identity record's site mirror (single-message-identity PR 5), for the writers that run in THIS process: the dashboard's Remove and the
+// portal's Release go through `removeMember` / the portal's own writers here, not through the relay, and a push scheduled in a process that never
+// configured one is a silent no-op. Same gate as the relay's (the trip's `single_identity` switch is asked when the push runs), same bounds.
+const stopIdentityMirror = portal?.runtimeExchangeKey
+  ? configureIdentityMirror(pool, { site: httpMirrorSite({ runtimeOrigin: portal.runtimeOrigin, exchangeKey: portal.runtimeExchangeKey }), log: (line) => process.stderr.write(`${line}\n`) })
+  : undefined;
+
 const app = buildApp(profile, {
   revision: process.env.KINERARY_REV,
   readiness: withMiniAppReadiness(() => databaseReadiness(pool), miniAppStatus),
-  close: () => pool.end(),
+  close: () => { stopIdentityMirror?.(); return pool.end(); },
   signup,
   interview,
   planner,

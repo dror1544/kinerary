@@ -50,6 +50,8 @@ export interface SweepDeps {
   identity?: { siteReader?: SiteReader | null; mirror?: MirrorSite | null; memory?: SiteFollowMemory };
 }
 
+/** At most this many switch-on trips are handled by the identity part in one round (a trip past it is skipped, said once per round; the old follow is never affected). */
+const IDENTITY_TRIPS_PER_ROUND = 500;
 /** The retry memory of the identity part when the caller gives none (one relay, one memory). */
 const defaultMemory: SiteFollowMemory = new Map();
 
@@ -81,26 +83,37 @@ export async function sweepWhatsAppPresence(deps: SweepDeps, what: { purge: bool
     catch (error) { log(structuredLog("warn", "whatsapp.presence_purge_failed", { safe_error_code: error instanceof Error ? error.name : "UNKNOWN" })); }
   }
   if (what.site && deps.site) {
+    // THE OLD FOLLOW, exactly as it was (switch-off behaviour is pinned to this block): one try around the whole loop, trips from `tripsToFollow`.
+    // The only addition is that the list each trip's senders answer is kept for the identity part below (no second read).
+    const reads = new Map<string, SiteSenderRead>();
     try {
-      const identityTrips = new Set(deps.identity ? await tripsWithSwitchOn(deps.db) : []);
-      const trips = [...new Set([...(await tripsToFollow(deps.db)), ...identityTrips])].sort();
-      const memory = deps.identity?.memory ?? defaultMemory;
-      for (const tripId of trips) {
-        let read: SiteSenderRead | null = null;
-        try {
-          if (await featureEnabled(deps.db, tripId, IDENTITY_LINK_SWITCH, log).catch(() => false)) {
-            round.followed += 1;
-            read = await deps.site.senders(tripId);
-            round.changed += await syncSiteDecisions(deps.db, read, tripId);
-          }
-        } catch (error) { log(structuredLog("warn", "whatsapp.site_follow_failed", { safe_error_code: error instanceof Error ? error.name : "UNKNOWN" })); }
-        if (deps.identity && identityTrips.has(tripId)) {
-          await followIdentityForTrip(deps.db, tripId, read, {
-            siteReader: deps.identity.siteReader ?? null, mirror: deps.identity.mirror ?? null, memory, log, ...(deps.now ? { now: deps.now } : {}),
-          });
-        }
+      for (const tripId of await tripsToFollow(deps.db)) {
+        if (!(await featureEnabled(deps.db, tripId, IDENTITY_LINK_SWITCH, log).catch(() => false))) continue;
+        round.followed += 1;
+        const read = await deps.site.senders(tripId);
+        reads.set(tripId, read);
+        round.changed += await syncSiteDecisions(deps.db, read, tripId);
       }
     } catch (error) { log(structuredLog("warn", "whatsapp.site_follow_failed", { safe_error_code: error instanceof Error ? error.name : "UNKNOWN" })); }
+    // THE IDENTITY PART (single-message-identity PR 5), AFTER the old follow and apart from it: its own try, its own per-trip try, bounded. A failure of
+    // its trip list, of one trip's backfill or of one push can never stop or shorten the old follow above, and a slow one only delays this part.
+    if (deps.identity) {
+      const identity = deps.identity;
+      try {
+        const memory = identity.memory ?? defaultMemory;
+        const switchedOn = await tripsWithSwitchOn(deps.db);
+        if (switchedOn.length > IDENTITY_TRIPS_PER_ROUND) log(structuredLog("warn", "identity.site_follow_capped", { effect: "trips past the per-round bound are not followed" }));
+        for (const tripId of switchedOn.slice(0, IDENTITY_TRIPS_PER_ROUND)) {
+          try {
+            let read = reads.get(tripId) ?? null;
+            if (!read && await featureEnabled(deps.db, tripId, IDENTITY_LINK_SWITCH, log).catch(() => false)) read = await deps.site.senders(tripId);
+            await followIdentityForTrip(deps.db, tripId, read, {
+              siteReader: identity.siteReader ?? null, mirror: identity.mirror ?? null, memory, log, ...(deps.now ? { now: deps.now } : {}),
+            });
+          } catch (error) { log(structuredLog("warn", "identity.site_follow_failed", { stage: "trip", safe_error_code: error instanceof Error ? error.name : "UNKNOWN" })); }
+        }
+      } catch (error) { log(structuredLog("warn", "identity.site_follow_failed", { stage: "list", safe_error_code: error instanceof Error ? error.name : "UNKNOWN" })); }
+    }
   }
   // A round that did something says so (counts only: no trip, sender or name); a quiet round says nothing.
   if ((round.purged ?? 0) > 0 || round.changed > 0) {

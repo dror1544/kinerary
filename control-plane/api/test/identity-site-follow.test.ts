@@ -38,6 +38,8 @@ describe("siteAssignmentCandidates (pure)", () => {
     ]);
     assert.deepEqual(got, [{ ref: a, username: "noa" }, { ref: c, username: "ofer" }]);
     assert.deepEqual(siteAssignmentCandidates({ kind: "unreachable" }, []), []);
+    // F4: an organizer's Release (a row with no name, decided by an organizer) is not something the timeless site assignment may override.
+    assert.deepEqual(siteAssignmentCandidates(read([ssender({ ref: a, username: "noa" })]), [{ sender_key: a, participant_username: null, state: "seen", decided_by: "organizer" }]), [], "an organizer's Release is not a candidate");
     assert.deepEqual(siteAssignmentCandidates(read([ssender({ ref: a, username: "noa" })]), [{ sender_key: a, participant_username: null, state: "ignored" }]), [], "an ignored row here is not touched");
   });
 });
@@ -203,8 +205,43 @@ describe("the site sweep for the identity record (database)", { skip: SKIP }, ()
     // (Every trip in this database with the switch on is pushed; the switch-off trip is not.)
     assert.ok(trips.includes(on.tripId) && !trips.includes(off.tripId), "the switch-on trip's mirror is pushed, the switch-off trip's is not");
     assert.ok(calls[trips.indexOf(on.tripId)]!.some((r) => r.senderKey === k && r.username === "noa"));
-    assert.ok(round.followed >= 1);
+    assert.equal(round.followed, 0, "the old rule lists nothing here (no link, no hidden row): the old follow is exactly as it was");
     assert.ok(!asked.includes(off.tripId), "a trip with neither the identity nor a link to follow is not asked (the old rule)");
+  });
+
+  test("F2: the identity part is apart from the old follow: when its trip list throws, the old WhatsApp follow still runs for every trip it lists, and the failure is one fixed line of its own", async () => {
+    const { tripId } = await world({ identity: true, link: true });
+    await pool.query("UPDATE control_plane.trips SET slug = 'retired-' || slug WHERE id <> $1 AND slug NOT LIKE 'retired-%'", [tripId]);
+    await pool.query(
+      `INSERT INTO control_plane.trip_person_links (id, trip_id, telegram_user_id, participant_username, display_name, role, verified_via, platform)
+       VALUES ('tpl_' || md5(random()::text), $1, $2, 'noa', 'noa', 'participant', 'group_membership', 'whatsapp')`, [tripId, wa()]);
+    const asked: string[] = [];
+    const site: SenderSite = { roster: async () => null, assign: async () => ({ kind: "unavailable" }), unassign: async () => ({ kind: "unavailable" }), senders: async (t) => { asked.push(t); return { kind: "ok", senders: [] }; } };
+    const lines: string[] = [];
+    const failing = new Proxy(pool, {
+      get(target, prop) {
+        if (prop === "query") return (sql: unknown, ...rest: unknown[]) => {
+          if (typeof sql === "string" && sql.includes("IS TRUE")) throw Object.assign(new Error("list failed"), { code: "57014" });
+          return (target.query as (...a: unknown[]) => unknown)(sql, ...rest);
+        };
+        const value = (target as unknown as Record<string | symbol, unknown>)[prop];
+        return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+      },
+    }) as pg.Pool;
+    const { site: mirror, calls } = mirrorRec();
+    const round = await sweepWhatsAppPresence({ db: failing, site, log: (l: string) => lines.push(l), identity: { siteReader: readerOf({ senders: [] }), mirror, memory: memory() } } as never, { purge: false, site: true });
+    assert.equal(round.followed, 1, "the old follow ran for the trip it lists");
+    assert.deepEqual(asked, [tripId]);
+    const text = lines.join("\n");
+    assert.ok(text.includes("identity.site_follow_failed") && text.includes('"stage":"list"'), text);
+    assert.ok(!text.includes("whatsapp.site_follow_failed"), "the old follow did not fail");
+    assert.deepEqual(calls, [], "and the identity part did nothing");
+    // The same trip with the identity part not wired at all is the same old round (the switch-off path costs one list read and nothing else).
+    asked.length = 0;
+    const plain = await sweepWhatsAppPresence({ db: pool, site }, { purge: false, site: true });
+    assert.equal(plain.followed, 1);
+    assert.deepEqual(asked, [tripId]);
+    await pool.query("DELETE FROM control_plane.trip_person_links WHERE trip_id = $1", [tripId]); // later tests read "nothing to follow" from this database
   });
 
   test("with no identity part wired the sweep is exactly the old one: no table read, no site call beyond the old list", async () => {

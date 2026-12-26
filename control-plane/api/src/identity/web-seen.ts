@@ -14,7 +14,9 @@
  */
 import type pg from "pg";
 import { webSenderId } from "../relay/web/text.js";
+import { SITE_USERNAME } from "./resolve.js";
 import { identityShadow } from "./shadow.js";
+import { structuredLog } from "../redaction.js";
 import { SIGHTING_THROTTLE_MS } from "./write.js";
 
 const MAX_REMEMBERED = 5000;
@@ -45,6 +47,14 @@ export function noteWebSighting(db: pg.Pool, input: WebSightingInput): void {
     const last = seen.get(key);
     // Within ten minutes of the last one noted, or OLDER than it (a re-read from the start): nothing new to say.
     if (last !== undefined && at - last < SIGHTING_THROTTLE_MS) return;
+    // The username must be a handle the site's own routes and its mirror accept: anything else is dropped with a fixed word (never the value), so one
+    // oddly shaped name can neither become a row nor, later, a row the site refuses. Remembered like a sighting, so it is said once per ten minutes.
+    if (!SITE_USERNAME.test(input.author)) {
+      seen.delete(key);
+      seen.set(key, at);
+      try { input.log?.(structuredLog("warn", "identity.web_sighting_refused", { reason: "username_shape" })); } catch { /* the log is not this module's to repair */ }
+      return;
+    }
     const senderKey = webSenderId(input.roomKey, input.tripId, input.author);
     seen.delete(key);
     seen.set(key, at);

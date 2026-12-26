@@ -7,16 +7,17 @@
  * as two counts. Sender keys here are obviously synthetic.
  */
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import type pg from "pg";
 import { setFeatureSwitch } from "../src/feature-switches.js";
 import {
-  MIRROR_MAX_ROWS, configureIdentityMirror, httpMirrorSite, identityMirrorSettled, pushIdentityMirror, readMirrorRows, scheduleIdentityMirrorPush,
+  MIRROR_MAX_PENDING, MIRROR_MAX_ROWS, configureIdentityMirror, httpMirrorSite, identityMirrorSettled, pushIdentityMirror, readMirrorRows, scheduleIdentityMirrorPush,
   type MirrorPut, type MirrorRow, type MirrorSite,
 } from "../src/identity/mirror.js";
 import { identityShadow, resetShadowCaches, shadowSettled } from "../src/identity/shadow.js";
 import { removeMember } from "../src/member-removal.js";
-import { testDatabaseUrl } from "./support/test-database.js";
+import { testDatabaseUrl, testPool } from "./support/test-database.js";
 import { freshDatabase, mkMember, mkTrip, mkUser } from "./support/whatsapp-fixture.js";
 
 const SKIP = !testDatabaseUrl();
@@ -59,6 +60,8 @@ describe("the wire (no database)", () => {
       [{ status: 200, body: { ok: true, stored: 1, refused: 0 }, headers: { "content-length": "999999" } }, "unreachable"],
     ];
     for (const [response, kind] of cases) assert.equal((await fake(response).site.put("trip_abc12345", [])).kind, kind, JSON.stringify(response));
+    // NIT: the answer is read to a bound, not to its end: a long body with no declared length is unreachable, not buffered.
+    assert.equal((await fake({ status: 200, body: JSON.stringify({ ok: true, stored: 1, refused: 0, pad: "x".repeat(8000) }) }).site.put("trip_abc12345", [])).kind, "unreachable");
     const throwing = httpMirrorSite({ runtimeOrigin: origin, exchangeKey: "k", fetchImpl: (async () => { throw new Error("connect ECONNREFUSED"); }) as unknown as typeof fetch });
     assert.deepEqual(await throwing.put("trip_abc12345", []), { kind: "unreachable" });
   });
@@ -235,6 +238,79 @@ describe("the push and its schedule (database)", { skip: SKIP }, () => {
     await identityMirrorSettled(pool);
     stop();
     assert.deepEqual(calls, []);
+  });
+
+  test("F5: a row the site would refuse (a web username that is not its handle shape) is left out and counted; the rest still goes, so one bad row cannot wedge the trip's mirror", async () => {
+    const { tripId } = await world();
+    await insert(tripId);
+    await insert(tripId, { channel: "web", key: `webu_${"e5".repeat(16)}`, username: "Noa Cohen", via: "site_login", by: "system" });
+    await insert(tripId, { channel: "web", key: `webu_${"f6".repeat(16)}`, username: "gil", via: "site_login", by: "system" });
+    const { site, calls } = recorder({ kind: "ok", stored: 2, refused: 0 });
+    const lines: string[] = [];
+    assert.deepEqual(await pushIdentityMirror(pool, tripId, site, { log: (l) => lines.push(l) }), { kind: "pushed", stored: 2, refused: 0 });
+    assert.deepEqual(calls[0]!.rows.map((r) => r.username).sort(), ["gil", "noa"]);
+    const text = lines.join("\n");
+    assert.ok(text.includes("identity.mirror_push_filtered") && /"filtered":1\b/.test(text), text);
+    assert.ok(!text.includes("Noa Cohen") && !text.includes(tripId));
+  });
+
+  test("NIT: dropped schedules past the pending bound are one aggregate line a minute with a count, not a line per drop", async () => {
+    const lines: string[] = [];
+    let t = 9_000_000;
+    const { site } = recorder();
+    const stop = configureIdentityMirror(pool, { site, log: (l) => lines.push(l), now: () => t, debounceMs: 600_000, minGapMs: 0 });
+    for (let i = 0; i < MIRROR_MAX_PENDING + 50; i++) scheduleIdentityMirrorPush(pool, `trip_drop${String(i).padStart(6, "0")}`);
+    const dropLines = () => lines.filter((l) => l.includes("identity.mirror_push_dropped"));
+    assert.equal(dropLines().length, 1, "50 drops, one line");
+    assert.ok(/"dropped":1\b/.test(dropLines()[0]!), "the first line says what had been dropped by then");
+    t += 61_000;
+    for (let i = 0; i < 10; i++) scheduleIdentityMirrorPush(pool, `trip_dropb${String(i).padStart(5, "0")}`);
+    assert.equal(dropLines().length, 2);
+    assert.ok(/"dropped":50\b/.test(dropLines()[1]!), "the second line carries the 49 held back plus its own");
+    stop();
+    assert.ok(!lines.join("\n").includes("trip_drop"), "no trip id in the line");
+  });
+
+  test("F1: the push is configured where the writer runs. The api and the relay are separate processes with a pool each; a removal on the api's pool pushes through the api's mirror, not the relay's", async () => {
+    const { tripId, ownerId } = await world();
+    const user = await mkUser(pool, "Pass Word"); await mkMember(pool, tripId, user, "member");
+    await pool.query("INSERT INTO control_plane.web_password_credentials (user_id, trip_id, runtime_username, password_hash) VALUES ($1, $2, 'pwd', $3)", [user, tripId, "h".repeat(40)]);
+    await insert(tripId, { username: "pwd" });
+    await insert(tripId, { key: WA2, username: "noa" });
+    const relayPool = pool; // the relay's own pool, with its own mirror
+    const apiPool = testPool({ max: 4 });
+    try {
+      const api = recorder(), relay = recorder();
+      const stopRelay = configureIdentityMirror(relayPool, { site: relay.site, debounceMs: 5, minGapMs: 0 });
+      // Configured on the relay's pool only (the bug): the api's removal pushes nowhere.
+      const bystander = await mkUser(pool, "Bystander"); await mkMember(pool, tripId, bystander, "member");
+      assert.equal((await removeMember(apiPool, { tripId, actorUserId: ownerId, targetUserId: bystander })).ok, true);
+      await new Promise((r) => setTimeout(r, 40));
+      await identityMirrorSettled(apiPool); await identityMirrorSettled(relayPool);
+      assert.deepEqual([api.calls.length, relay.calls.length], [0, 0], "a mirror on another pool is not this pool's");
+      // Configured on the api's pool as the api's startup now does: the removal on that pool pushes through it.
+      const stopApi = configureIdentityMirror(apiPool, { site: api.site, debounceMs: 5, minGapMs: 0 });
+      assert.equal((await removeMember(apiPool, { tripId, actorUserId: ownerId, targetUserId: user })).ok, true);
+      await new Promise((r) => setTimeout(r, 40));
+      await identityMirrorSettled(apiPool); await identityMirrorSettled(relayPool);
+      stopApi(); stopRelay();
+      assert.equal(api.calls.length, 1, "pushed through the api's mirror");
+      assert.equal(relay.calls.length, 0, "the relay's mirror is not involved");
+      assert.deepEqual(api.calls[0]!.rows.map((r) => r.username), ["noa"], "the removed member's row is gone from what the site is sent");
+    } finally {
+      await apiPool.end();
+    }
+  });
+
+  test("F1 (wiring): both processes configure the mirror on their own pool, and every writer that reaches the site's mirror from the api's process is covered by that call", () => {
+    const here = new URL("../src/", import.meta.url);
+    const api = readFileSync(new URL("server.ts", here), "utf8");
+    const relay = readFileSync(new URL("relay/server.ts", here), "utf8");
+    for (const [name, source] of [["server.ts", api], ["relay/server.ts", relay]] as const) {
+      assert.ok(/configureIdentityMirror\(\s*pool\b|configureIdentityMirror\(\s*runtime\.db\b/.test(source), `${name} configures the mirror on its own pool`);
+      assert.ok(source.includes("httpMirrorSite("), `${name} builds the http mirror site`);
+    }
+    assert.ok(/stopIdentityMirror\?\.\(\)/.test(api), "the api stops it on close");
   });
 
   test("scheduling with no mirror configured, a bad trip id and a hostile db is a silent no-op", () => {

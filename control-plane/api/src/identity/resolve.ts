@@ -67,6 +67,8 @@ type Queryable = Pick<pg.Pool, "query">;
 /** The per-trip switch (shared/feature-switches.js). Read through `featureEnabled`, as every identity switch is: off for anything unreadable. */
 export const SINGLE_IDENTITY_SWITCH = "single_identity";
 
+/** The site's own shape for a roster username (`PARTICIPANT_NAME_PATTERN` in server/server.js, `PARTICIPANT_USERNAME` in the gateway). A web identity row must carry one. */
+export const SITE_USERNAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const IDENTITY_CHANNELS = ["telegram", "whatsapp", "web"] as const;
 export type IdentityChannel = (typeof IDENTITY_CHANNELS)[number];
 

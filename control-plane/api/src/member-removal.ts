@@ -147,21 +147,35 @@ export async function removeMember(
         [input.tripId, input.targetUserId],
       );
       await clearForRemoval(client, input.tripId, { usernames: names.rows.map((row) => row.runtime_username ?? ""), accountUserId: input.targetUserId });
-      // The name is REMEMBERED: a member who had only a trip password leaves no revoked invite behind, and the credential deleted below was the
-      // only thing that tied the username to this account, so nothing else would tell the identity writers (the backfill's site step, a shadow
-      // write that raced this removal) that the roster name the site still lists belongs to a removed person. Not gated on the switch, for the
-      // reason `clearForRemoval` is not: a removal made while it is off must still hold when it is switched on.
-      await client.query(
-        `INSERT INTO control_plane.trip_removed_usernames (trip_id, runtime_username)
-         SELECT $1, u FROM unnest($2::text[]) AS u WHERE u ~ '^[a-z0-9][a-z0-9._-]{0,79}$'
-         ON CONFLICT (trip_id, runtime_username) DO UPDATE SET removed_at = now()`,
-        [input.tripId, names.rows.map((row) => row.runtime_username ?? "")],
-      );
       await client.query("RELEASE SAVEPOINT identity_rows");
     } catch (error) {
       await client.query("ROLLBACK TO SAVEPOINT identity_rows");
       const code = (error as { code?: unknown } | null)?.code;
       if (code !== "42P01") process.stderr.write(`${structuredLog("warn", "identity.removal_clear_failed", { safe_error_code: typeof code === "string" ? code : "UNKNOWN" })}\n`);
+    }
+    // The removed usernames are REMEMBERED, in a savepoint of their own (separate from the clear above): a member who had only a trip password leaves no
+    // revoked invite behind, and the credential deleted below was the only thing tying the username to this account, so nothing else would tell the
+    // identity writers (the backfill's site step, a shadow write that raced this removal) that the roster name the site still lists belongs to a removed
+    // person. Not gated on the switch, for the reason `clearForRemoval` is not: a removal made while it is off must still hold when it is switched on.
+    // WHICH FAILURE WINS: neither undoes the other and neither fails the removal (ending a person's access is not held up by identity bookkeeping);
+    // a failure of this record is its own fixed line, because a missing record is exactly the gap it closes. An old database with no table is silent.
+    await client.query("SAVEPOINT identity_removed_names");
+    try {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [identityLockKey(input.tripId)]);
+      await client.query(
+        `INSERT INTO control_plane.trip_removed_usernames (trip_id, runtime_username)
+         SELECT $1, u FROM (
+           SELECT runtime_username AS u FROM control_plane.site_invites WHERE trip_id = $1 AND redeemed_by = $2 AND state = 'redeemed'
+           UNION SELECT runtime_username FROM control_plane.web_password_credentials WHERE trip_id = $1 AND user_id = $2
+         ) names WHERE u ~ '^[a-z0-9][a-z0-9._-]{0,79}$'
+         ON CONFLICT (trip_id, runtime_username) DO UPDATE SET removed_at = now()`,
+        [input.tripId, input.targetUserId],
+      );
+      await client.query("RELEASE SAVEPOINT identity_removed_names");
+    } catch (error) {
+      await client.query("ROLLBACK TO SAVEPOINT identity_removed_names");
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code !== "42P01") process.stderr.write(`${structuredLog("warn", "identity.removal_record_failed", { safe_error_code: typeof code === "string" ? code : "UNKNOWN" })}\n`);
     }
     await client.query(
       "UPDATE control_plane.trip_memberships SET status = 'revoked' WHERE trip_id = $1 AND user_id = $2",
