@@ -414,6 +414,11 @@ if (assistantEventsIngestKey) {
     ["CONTROL_PLANE_ADMIN_KEY", adminKey],
     ["ASSISTANT_EVENTS_INGEST_KEY", assistantEventsIngestKey],
   ];
+  // The admin and operator keys are never rate-limited when right (app.ts), so their length is what stands between a guesser and the
+  // routes. Said once at start, by name and never by value; a warning, so a deployment with a short key still starts.
+  for (const [name, value] of [["CONTROL_PLANE_OPERATOR_KEY", operatorKey], ["CONTROL_PLANE_ADMIN_KEY", adminKey]] as const) {
+    if (value && value.length < 32) console.log(structuredLog("warn", "control_plane.short_shared_key", { key: name, min_length: 32 }));
+  }
   const seen = new Map<string, string>();
   for (const [name, value] of named) {
     if (!value) continue;

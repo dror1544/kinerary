@@ -46,7 +46,7 @@ shows no button. The admin key hardening has no switch: it is the guard.
    Behaviour for a right key, a wrong key, a missing key and an unconfigured key is otherwise byte-for-byte what it is
    today.
 6. **Failed admin or operator key attempts are limited**: after 10 wrong keys from one client address in a minute, that
-   address gets `429 {"error":"RATE_LIMITED"}` for the rest of the minute, right key or not. A right key never counts
+   address gets `429 {"error":"RATE_LIMITED"}` for its wrong keys for the rest of the minute (amended in section 8: the right key is never refused). A right key never counts
    as an attempt. The limiter is in memory, bounded in size, and never logs a key or any part of one.
 7. **The chart** shows cost per day for the chosen range: one bar per day, a labelled value axis, the day under every
    few bars, each bar's exact figure reachable by hover and by keyboard, and a text alternative (the table below it is
@@ -136,7 +136,7 @@ are not readable from the response time. For a right key, a wrong key, a missing
 (401, 401, 401, 503).
 
 Rule 6 as built (`key-attempt-limiter.ts`): ten wrong keys from one client address in a minute, counted from the first of them, and that
-address is then answered `429 {"error":"RATE_LIMITED"}` (with `Retry-After`) until the minute is out, **even with the right key**, and
+address is then answered `429 {"error":"RATE_LIMITED"}` (with `Retry-After`) until the minute is out for its wrong keys (first built as "even with the right key"; changed, see section 8), and
 **even with no key**. The 429 is issued by one `onRequest` hook on the two route prefixes (`/v1/admin/`, `/internal/operator/`), before any
 route runs; `adminAuth` and `operatorAuth` also refuse a blocked address, so a route that someone adds outside the prefixes is still
 denied, as 401. Decisions:
@@ -164,7 +164,7 @@ denied, as 401. Decisions:
 - **AC-F8-1** the response, headers, every audit row and every log line of the owner and the email context are scanned for the address, its
   local part, the token, `reset-password` and `#token=`.
 - **AC-F8-2** a read key and an act key are 403 on the route, and the mailer's outbox and the token table stay empty.
-- **AC-F8-3** the eleventh wrong admin key is 429; the right key from the blocked address is 429; the right key from another address works;
+- **AC-F8-3** the eleventh wrong admin key is 429; the right key from the blocked address works (section 8); the right key from another address works;
   forty right keys never block.
 - **AC-F8-4** the admin and operator tests were run unchanged (admin-dashboard, admin-mutations, feature-switches, organizer-invite,
   trip-clear, owner-ops-db, owner-dashboard-db). Their wrong-key requests per app are below the limit; a request with a missing or empty
@@ -192,3 +192,7 @@ budget of the reset itself still bounds it); the owner surface and the person sh
 compares the API's clock with the audit row's time; `passwordReset.available` tells a read key whether an account has an email
 sign-in. And the standing one: `/v1/admin/` is still reachable through any public host that passes all of `/v1/` until a
 deployment takes it off (runbook) or N8 retires it.
+
+Second round: both fixes hold. Because the right key is never refused, an address can keep guessing while blocked, so the key's
+length is the protection: the API warns at start when the admin or operator key is shorter than 32 characters (a warning, not a
+refusal, so a deployment with a short key still starts), and the runbook asks for long random keys.

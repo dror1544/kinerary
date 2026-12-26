@@ -1,15 +1,14 @@
 /**
  * Failed-key limiter for the shared admin key and the operator key (owner dashboard F8, docs/specs/sprint-10/x-owner-f8-admin-housekeeping.md,
- * section 4 rule 6). Ten WRONG keys from one client address inside a minute, and that address is answered 429 for the rest of the minute,
- * right key or not.
+ * section 4 rule 6 as amended by section 8). Ten WRONG keys from one client address inside a minute, and that address's wrong keys are
+ * answered 429 for the rest of the minute. The RIGHT key is never refused (the caller checks it first): see app.ts.
  *
  *   - ONLY A WRONG KEY COUNTS. A right key never does, so a monitor that polls with the right key can never trip it. A request with no key
  *     (or an empty one) is not a guess and is not counted either: it keeps its existing 401, and counting it would let anyone who can
  *     reach the route lock out an address that never guessed anything.
  *   - THE ADDRESS IS WHATEVER THE CALLER GIVES US (`request.ip`). The app builds Fastify with `trustProxy` only when the profile lists
  *     the proxies in front of it, so a header the client sets never names its own address. With no `trust_proxy` every caller behind the
- *     portal's proxy shares one address, and so one budget: ten wrong keys from anyone then lock the real key out for the rest of the minute.
- *     That is why the runbook sets `public_api.trust_proxy` with the owner block.
+ *     portal's proxy shares one address, and so one budget; that is why the right key is never refused.
  *   - IN MEMORY AND BOUNDED. One entry per address that has failed at least once, at most `maxEntries`; a new address in a full map first
  *     drops entries whose minute is over, then the OLDEST one. A flood of distinct addresses therefore cannot grow the process, and cannot
  *     refuse a new address; the cost is that such a flood can make the map forget an address that was close to its limit.

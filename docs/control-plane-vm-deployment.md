@@ -1669,10 +1669,10 @@ organizer who has not signed in since that key was set, answers 409 `NO_EMAIL_SI
 key the route answers 503 and the boot log says which. The mail is in English.
 
 **The shared admin key (`CONTROL_PLANE_ADMIN_KEY`) and the operator key.** Both are compared in constant time. After ten wrong keys from
-one client address inside a minute, that address is answered 429 `RATE_LIMITED` for the rest of the minute, even with the right key; a
-right key, or no key at all, never counts as a wrong one. The limit is per client address as the api sees it, so **without
-`public_api.trust_proxy` every caller behind the portal shares one address and ten wrong keys from anyone lock the real key out for a
-minute**: set it, as step 2 requires. The counters live in the api's memory and a restart clears them. The `/admin` page and the shared
+one client address inside a minute, that address's wrong keys are answered 429 `RATE_LIMITED` for the rest of the minute. **The right
+key is never refused**, so nobody who shares an address with the administrator can lock them out; a right key, or no key at all,
+never counts as a wrong one. That makes the key's length the real protection: **each key must be long and random (32 characters or
+more)**, and the api says so at start when one is shorter. The counters live in the api's memory and a restart clears them. The `/admin` page and the shared
 key remain until the owner decides to retire them; until then, **take `/v1/admin/` and `/internal/operator/` off any host the public can
 reach**: which paths a public host forwards is the ingress's configuration, and neither the key nor the limit is a reason to leave
 them open. The `/admin` page reaches `/v1/admin/` through the same host it is served from, so once those paths are off a public host the page works only from the private side. Check from outside that those paths answer 404 on the public host, and from the private side that they still answer 401 with no key.
