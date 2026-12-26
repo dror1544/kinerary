@@ -239,19 +239,23 @@ describe("outbound scope against the real route lookup", { skip }, () => {
 
   test("a reminder aimed at a private chat Colmar once owned goes to Colmar's group; a private chat it never owned stays refused", async () => {
     const past = "7002", neverMine = "7003";
+    // Hermes' scheduler marks its own delivery with the job it delivers: only such a send is a reminder.
+    const reminder = (chat: string) => ({ ...send(chat), metadata: { job_id: "0123456789ab" } });
     await pool.query("INSERT INTO control_plane.telegram_chat_bindings(id, chat_id, trip_id, hermes_profile, closed_at, closed_reason) VALUES ($1, $2, $3, $4, now(), 'organizer_switch')", [id("tcb"), past, colmarTrip, COLMAR]);
     await pool.query("INSERT INTO control_plane.telegram_chat_bindings(id, chat_id, trip_id, hermes_profile) VALUES ($1, $2, $3, $4), ($5, $6, $7, $8)",
       [id("tcb"), past, japanTrip, JAPAN, id("tcb"), neverMine, japanTrip, JAPAN]);
     telegram.calls.length = 0;
-    assert.equal((await ask(COLMAR, send(past))).success, true);
+    assert.deepEqual(await ask(COLMAR, send(past)), refused, "a send without the scheduler's mark is not a reminder");
+    assert.deepEqual(telegram.calls, []);
+    assert.equal((await ask(COLMAR, reminder(past))).success, true);
     assert.deepEqual(telegram.calls, [`send:${GROUP}`], "the reminder went to the trip's own group, not to the private chat");
     telegram.calls.length = 0;
-    assert.deepEqual(await ask(COLMAR, send(neverMine)), refused);
+    assert.deepEqual(await ask(COLMAR, reminder(neverMine)), refused);
     assert.deepEqual(await ask(COLMAR, { op: "edit", chat_id: past, message_id: "9", content: "x" }), refused, "only a send is rerouted");
     assert.deepEqual(telegram.calls, []);
     // A person who unlinked the chat said no: the same chat, closed for another reason, is not rerouted.
     await pool.query("UPDATE control_plane.telegram_chat_bindings SET closed_reason = 'telegram_unlinked' WHERE chat_id = $1 AND hermes_profile = $2", [past, COLMAR]);
-    assert.deepEqual(await ask(COLMAR, send(past)), refused);
+    assert.deepEqual(await ask(COLMAR, reminder(past)), refused);
     assert.deepEqual(telegram.calls, []);
   });
 
