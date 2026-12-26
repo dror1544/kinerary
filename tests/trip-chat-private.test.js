@@ -370,8 +370,10 @@ describe('web_chat_private ON: the relay\'s other routes and the location', () =
     const ack = await post('/ack', { seq: privateSeq });
     const state = await post('/state', { seq: privateSeq, relay_state: 'delivered' });
     const reply = await post('/messages', { text: 'companion answer', request_id: 'req-private-1', reply_to_seq: privateSeq });
-    assert.deepEqual([ack.status, state.status, reply.status], [404, 404, 404]);
-    assert.deepEqual(reply.body, { error: 'reply_to_not_found' }, 'S1\'s pin: the route does not confirm that such a row exists');
+    assert.deepEqual([ack.status, state.status], [404, 404]);
+    // Was 404 reply_to_not_found (S1's pin). Since the boundary review of 2026-12-26 (F2) a reply that names a private row with no conversation
+    // is always refused: the relay posts an answer to the room when the site says it does not know the target.
+    assert.deepEqual([reply.status, reply.body], [409, { error: 'conversation_refused' }]);
     const claimed = await post('/messages', { text: 'companion answer', request_id: 'req-private-2', reply_to_seq: privateSeq, conversation_id: noBot.id });
     assert.deepEqual([claimed.status, claimed.body], [409, { error: 'conversation_refused' }], 'and a reply that names the conversation is refused outright');
     show(t, 'relay /ack on a private row of a conversation without the companion', `POST /api/internal/control-plane/chat/ack {"seq":${privateSeq}}`, ack.body);

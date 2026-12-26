@@ -23,7 +23,7 @@ import { after, afterEach, before, describe, test } from "node:test";
 import type pg from "pg";
 import { WebSocket } from "ws";
 import { webRoomChatId } from "../src/identity.js";
-import { RelayConnector } from "../src/relay/connector.js";
+import { PRIVATE_THREAD_OFF_WEB, RelayConnector } from "../src/relay/connector.js";
 import { GroupContext } from "../src/relay/group-context.js";
 import { MediaStore } from "../src/relay/media-store.js";
 import { outboundScopeOptions } from "../src/relay/outbound-scope.js";
@@ -93,6 +93,8 @@ describe("private conversations: the relay's loop and transport (S3, S4b)", { sk
     const outbound = new WebOutbound({ client, rooms, switchOn, ...(options.wirePrivateSwitch === false ? {} : { privateSwitchOn }), log });
     const connector = new RelayConnector({
       gatewaySecrets: [SECRET], telegram, port: 0, log, ...outboundScopeOptions(pool, "kinerary-interviewer"), web: outbound,
+      // As server.ts wires it: a delivered companion question opens the room's "?" window on the binding (F4 reads it).
+      setExpectsReply: async (chat: string, expects: boolean) => { await setCompanionExpectsReply(pool, chat, expects); },
       ...(options.interim ? { interim: options.interim } : {}),
     });
     await connector.listen();
@@ -414,6 +416,69 @@ describe("private conversations: the relay's loop and transport (S3, S4b)", { sk
     await wait(60);
     assert.equal(s.rooms.get(s.chatId)!.inFlightSeq, turn.seq);
     assert.equal(s.site.count("POST", "messages"), 0);
+  });
+
+  // ── Boundary review 2026-12-26: F2, F3, F4 ───────────────────────────────────────────────────────────────
+  test("F2: a send with NO thread that names a turn this relay does not know (a restart forgot it) is refused, never posted to the room", async () => {
+    const s = await stack();
+    const gw = await s.gateway();
+    // A private row the site still has, but this relay never queued (as after a restart): its conversation is unknown here.
+    const unknown = await gw.ask(send(s.chatId, "SECRET-AFTER-RESTART", { replyTo: "4242" }));
+    assert.deepEqual([unknown.success, unknown.error], [false, WEB_PRIVATE_REFUSED]);
+    assert.equal(s.site.count("POST", "messages"), 0, "nothing reached the site, so the room got nothing");
+    assert.ok(s.logs.some((l) => l.includes("relay.web_chat_private_send_refused") && l.includes("unplaced_unknown_turn")));
+    // A room turn the relay DOES know still takes a threadless answer.
+    const room = s.site.post("dana", "ROOM-QUESTION", { displayName: "Dana" });
+    await until(() => gw.inbound.length === 1, "room turn");
+    assert.equal((await gw.ask(send(s.chatId, "room answer", { replyTo: String(room.seq) }))).success, true);
+    assert.equal(s.site.companionRows().find((r) => r.text === "room answer")!.conversation_id, null);
+  });
+
+  test("F2: the switch turned OFF after private turns, relay restarted: a threadless answer naming a private row is refused by the site and never retried into the room", async () => {
+    const s = await stack();
+    const gw = await s.gateway();
+    // The documented undo: the switch goes off on both sides. A private row from before stays on the site; this relay never queued it (a restart).
+    s.flags.privateOn = false;
+    s.site.privateOn = false;
+    const old = s.site.postPrivate("maya", "PRIVATE-BEFORE-OFF", { id: 3, parties: ["Maya"] }, { displayName: "Maya" });
+    await wait(80);
+    assert.equal(gw.inbound.length, 0, "the relay never saw it");
+    const out = await gw.ask(send(s.chatId, "SECRET-ANSWER-AFTER-OFF", { replyTo: String(old.seq) }));
+    assert.equal(out.success, false);
+    assert.equal(s.site.companionRows().length, 0, "nothing posted: not into the room, not unattached");
+    assert.equal(s.site.ofRoute("messages").filter((r) => r.method === "POST").length, 1, "one attempt, no retry without the reply target");
+  });
+
+  test("F3: a private conversation's session cannot send to a Telegram chat, even one its profile may reach", async () => {
+    const s = await stack();
+    const gw = await s.gateway();
+    const group = `-100${Math.floor(Math.random() * 1e9)}`;
+    await pool.query("INSERT INTO control_plane.telegram_chat_bindings(id, chat_id, trip_id, hermes_profile) VALUES ($1, $2, $3, $4)",
+      [`tcb_${Math.random().toString(36).slice(2, 12)}`, group, s.tripId, s.profile]);
+    const out = await gw.ask(send(group, "SECRET-TO-THE-GROUP", { thread: "conv-7" }));
+    assert.deepEqual([out.success, out.error], [false, PRIVATE_THREAD_OFF_WEB]);
+    assert.deepEqual(s.telegram.calls, [], "no Telegram call");
+    assert.ok(s.logs.some((l) => l.includes("relay.private_thread_off_web_refused")));
+  });
+
+  test("F4: a private answer that asks a question does not open the room's reply window, with or without its thread", async () => {
+    const s = await stack();
+    const gw = await s.gateway();
+    const awaiting = async () => (await pool.query("SELECT awaiting_reply_since IS NOT NULL AS awaiting FROM control_plane.telegram_chat_bindings WHERE chat_id = $1 AND closed_at IS NULL", [s.chatId])).rows[0]?.awaiting === true;
+    await setCompanionExpectsReply(pool, s.chatId, false, 600);
+    const t1 = s.site.postPrivate("maya", "PRIVATE-Q1", { id: 5, parties: ["Maya"] }, { displayName: "Maya" });
+    await until(() => gw.inbound.length === 1, "private turn");
+    assert.equal((await gw.ask({ ...send(s.chatId, "Which day suits you?", { replyTo: String(t1.seq), thread: "conv-5" }) })).success, true);
+    assert.equal(await awaiting(), false, "with its thread");
+    const t2 = s.site.postPrivate("maya", "PRIVATE-Q2", { id: 5, parties: ["Maya"] }, { displayName: "Maya" });
+    await until(() => gw.inbound.length === 2, "second private turn");
+    assert.equal((await gw.ask({ ...send(s.chatId, "And which time?", { replyTo: String(t2.seq) }) })).success, true);
+    assert.equal(await awaiting(), false, "without its thread, placed by its turn");
+    // The room's own question still opens it.
+    const room = s.site.post("dana", "ROOM-Q", { displayName: "Dana" });
+    await until(() => gw.inbound.length === 3, "room turn");
+    assert.equal((await gw.ask({ ...send(s.chatId, "Shall we go at nine?", { replyTo: String(room.seq), thread: "room" }) })).success, true);
+    assert.equal(await awaiting(), true, "the room's question opens the room's window");
   });
 
   test("a message the ROOM's session starts after a private turn is the room's: it names no private row and is posted with no conversation", async () => {
