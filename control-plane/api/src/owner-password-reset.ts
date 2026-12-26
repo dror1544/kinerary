@@ -178,7 +178,7 @@ export function registerOwnerPasswordResetRoute(ctx: OwnerPasswordResetContext):
       try {
         const recent = await db.query(
           `SELECT 1 FROM control_plane.audit_events
-            WHERE action = 'owner.accounts.password_reset' AND target_ref = $1 AND evidence->>'outcome' = 'started'
+            WHERE action = 'owner.accounts.password_reset' AND target_ref = $1 AND evidence->>'outcome' IN ('started', 'send_failed')
               AND occurred_at > $2 LIMIT 1`,
           [userId, new Date(now() - PASSWORD_RESET_WINDOW_MINUTES * 60_000)],
         );

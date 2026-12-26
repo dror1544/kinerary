@@ -176,3 +176,19 @@ The VM's compose file forwards `USAGE_LEDGER_ENABLED`, `OWNER_LIVE_ENABLED`, `MO
 **not** `OWNER_PROVIDER_CHECKS_ENABLED`, `OWNER_ALERTS_ENABLED`, `OWNER_OPERATIONS_ENABLED` or (with this slice) `OWNER_PASSWORD_RESET_ENABLED`,
 so setting them in the VM's env file does not reach the api. The runbook tells a deployment to confirm the variable is in the process and to
 add the line when it is not; the compose file itself is outside this slice. The same gap was fixed twice before (PR #805, PR #810).
+
+## 8. After the boundary review (2026-12-26)
+
+Fixed here:
+
+- **The right admin or operator key is never refused** (this replaces rule 6's "right key or not"). Several clients can share one
+  address behind a proxy, and a limit that also stopped the right key let anyone lock the administrator out with ten requests a
+  minute. A blocked address's wrong keys are answered 429; the right key passes.
+- **A reset whose mail the provider refused also starts the 15 minutes**, so repeated clicks during a provider failure cannot use up
+  the person's own reset budget.
+
+Left open, on purpose (all low): the 15-minute rule is per API process and leans on the audit row being written (the self-service
+budget of the reset itself still bounds it); the owner surface and the person share the self-service send budget; the window
+compares the API's clock with the audit row's time; `passwordReset.available` tells a read key whether an account has an email
+sign-in. And the standing one: `/v1/admin/` is still reachable through any public host that passes all of `/v1/` until a
+deployment takes it off (runbook) or N8 retires it.

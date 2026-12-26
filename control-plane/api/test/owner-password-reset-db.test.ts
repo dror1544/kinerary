@@ -420,7 +420,9 @@ describe("owner dashboard F8: password reset for a person", { skip: skip ? "no C
     assert.ok(logLines.some((l) => l.includes("email_auth.send_failed") && l.includes("502")), "the self-service function logged the provider status");
     const rows = await auditRows(userId);
     assert.equal(rows[rows.length - 1]!.evidence.outcome, "send_failed");
-    // A failed send is not an accepted one: the person can be mailed again at once.
+    // Boundary review L2: a failed send starts the 15 minutes too, so clicks during a provider failure cannot use up the person's own budget.
+    assert.deepEqual([(await reset(s0, s, userId)).statusCode, (await reset(s0, s, userId)).json()], [429, { error: "too_soon" }]);
+    clock += 16 * 60_000;
     assert.equal((await reset(s0, s, userId)).statusCode, 202);
     const boom = appWith({ addressFor: async () => { throw Object.assign(new Error("driver text with an address nobody@secret.example.test"), { code: "XX000" }); } });
     logLines.length = 0;

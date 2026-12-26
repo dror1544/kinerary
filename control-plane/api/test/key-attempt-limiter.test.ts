@@ -85,7 +85,7 @@ describe("key attempt limiter (unit)", () => {
 });
 
 describe("admin and operator key guards over HTTP (AC-F8-3, rule 5)", () => {
-  test("AC-F8-3: ten wrong admin keys are 401, the eleventh is 429 with the fixed body, a right key from that address is 429 too, and a right key from another address works", async () => {
+  test("AC-F8-3: ten wrong admin keys are 401, the eleventh is 429 with the fixed body, a right key from that address still works, and a right key from another address works", async () => {
     const app = appWith({ trustProxy: 1 });
     try {
       for (let i = 0; i < 10; i += 1) {
@@ -98,14 +98,14 @@ describe("admin and operator key guards over HTTP (AC-F8-3, rule 5)", () => {
       assert.deepEqual(eleventh.json(), { error: "RATE_LIMITED" });
       assert.match(String(eleventh.headers["retry-after"]), /^[1-9][0-9]?$/);
       const right = await getAdmin(app, ADMIN_KEY);
-      assert.equal(right.statusCode, 429, "the right key does not help an address that is blocked");
-      assert.deepEqual(right.json(), { error: "RATE_LIMITED" });
+      // Boundary review M1: the right key is never refused, or anyone sharing the address could lock the administrator out.
+      assert.ok(!guardRefused(right.statusCode), `the right key works from a blocked address (${right.statusCode})`);
       const noKey = await getAdmin(app);
-      assert.equal(noKey.statusCode, 429, "a blocked address is refused whatever it presents");
+      assert.equal(noKey.statusCode, 429, "a blocked address with no key or a wrong key is refused");
       // trustProxy is on, so the client address is the first X-Forwarded-For entry of a request from the proxy hop.
       const other = await app.inject({ method: "GET", url: ADMIN_URL, remoteAddress: "10.0.0.1", headers: { "x-api-key": ADMIN_KEY, "x-forwarded-for": "203.0.113.77" } });
       assert.ok(!guardRefused(other.statusCode), `a right key from another address works (${other.statusCode} ${other.body})`);
-      const blockedStill = await app.inject({ method: "GET", url: ADMIN_URL, remoteAddress: "10.0.0.1", headers: { "x-api-key": ADMIN_KEY, "x-forwarded-for": "10.0.0.1" } });
+      const blockedStill = await app.inject({ method: "GET", url: ADMIN_URL, remoteAddress: "10.0.0.1", headers: { "x-api-key": wrong(), "x-forwarded-for": "10.0.0.1" } });
       assert.equal(blockedStill.statusCode, 429);
     } finally { await app.close(); }
   });
@@ -153,11 +153,12 @@ describe("admin and operator key guards over HTTP (AC-F8-3, rule 5)", () => {
     const app = appWith();
     try {
       for (let i = 0; i < 10; i += 1) assert.equal((await postOperator(app, wrong())).statusCode, 401);
-      const operatorBlocked = await postOperator(app, OPERATOR_KEY);
+      const operatorBlocked = await postOperator(app, wrong());
       assert.deepEqual([operatorBlocked.statusCode, operatorBlocked.json()], [429, { error: "RATE_LIMITED" }]);
       assert.ok(!guardRefused((await getAdmin(app, ADMIN_KEY)).statusCode), "the admin key is not spent by operator guesses");
       for (let i = 0; i < 10; i += 1) assert.equal((await getAdmin(app, wrong())).statusCode, 401);
-      assert.equal((await getAdmin(app, ADMIN_KEY)).statusCode, 429);
+      assert.equal((await getAdmin(app, wrong())).statusCode, 429);
+      assert.ok(!guardRefused((await getAdmin(app, ADMIN_KEY)).statusCode), "the right admin key still works");
       // And the admin key presented to the operator door is just a wrong key.
     } finally { await app.close(); }
   });
@@ -169,9 +170,9 @@ describe("admin and operator key guards over HTTP (AC-F8-3, rule 5)", () => {
         const r = await app.inject({ method: "GET", url: "/v1/%61dmin/feature-switches", remoteAddress: "10.0.0.1", headers: { "x-api-key": wrong() } });
         assert.equal(r.statusCode, 401);
       }
-      const right = await app.inject({ method: "GET", url: "/v1/%61dmin/feature-switches", remoteAddress: "10.0.0.1", headers: { "x-api-key": ADMIN_KEY } });
+      const right = await app.inject({ method: "GET", url: "/v1/%61dmin/feature-switches", remoteAddress: "10.0.0.1", headers: { "x-api-key": wrong() } });
       assert.ok(right.statusCode === 429 || right.statusCode === 401, `blocked, not served: ${right.statusCode}`);
-      assert.equal((await getAdmin(app, ADMIN_KEY)).statusCode, 429, "the plain spelling is blocked as well");
+      assert.equal((await getAdmin(app, wrong())).statusCode, 429, "the plain spelling is blocked as well");
     } finally { await app.close(); }
   });
 
@@ -180,7 +181,7 @@ describe("admin and operator key guards over HTTP (AC-F8-3, rule 5)", () => {
     const second = appWith();
     try {
       for (let i = 0; i < 10; i += 1) await getAdmin(first, wrong());
-      assert.equal((await getAdmin(first, ADMIN_KEY)).statusCode, 429);
+      assert.equal((await getAdmin(first, wrong())).statusCode, 429);
       assert.ok(!guardRefused((await getAdmin(second, ADMIN_KEY)).statusCode));
     } finally { await first.close(); await second.close(); }
   });
@@ -204,9 +205,9 @@ describe("admin and operator key guards over HTTP (AC-F8-3, rule 5)", () => {
     const guesses: string[] = [];
     try {
       for (let i = 0; i < 12; i += 1) { const guess = wrong(); guesses.push(guess); await getAdmin(app, guess); }
-      assert.equal((await getAdmin(app, ADMIN_KEY)).statusCode, 429);
+      assert.equal((await getAdmin(app, wrong())).statusCode, 429);
       context.mock.timers.tick(60_001);
-      assert.ok(!guardRefused((await getAdmin(app, ADMIN_KEY)).statusCode), "the minute is over");
+      assert.equal((await getAdmin(app, wrong())).statusCode, 401, "the minute is over: a wrong key is a plain refusal again");
       const everything = lines.join("\n");
       for (const secret of [ADMIN_KEY, OPERATOR_KEY, ...guesses]) assert.ok(!everything.includes(secret), "no key in any log line");
       assert.ok(!everything.includes(ADMIN_KEY.slice(-16)), "no part of the key either");

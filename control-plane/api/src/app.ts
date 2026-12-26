@@ -240,17 +240,20 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
   // the address the sign-in limiters count.
   const app = Fastify({ logger: false, trustProxy: profile.public_api.trust_proxy ?? false });
 
-  // The shared admin key and the operator key: failed attempts are limited per client address (key-attempt-limiter.ts; owner dashboard
-  // F8, rule 6). One limiter per app and per key, so a wrong operator key never spends the admin key's budget. `adminAuth` and
-  // `operatorAuth` count a WRONG key and refuse a blocked address even when it presents the right one; the hook below turns that refusal
-  // into a 429 before any route runs. A missing or empty key is the existing 401 and is not a guess, so it is not counted.
+  // The shared admin key and the operator key: WRONG keys are limited per client address (key-attempt-limiter.ts; owner dashboard F8,
+  // rule 6). One limiter per app and per key, so a wrong operator key never spends the admin key's budget. A missing or empty key is
+  // the existing 401 and is not a guess, so it is not counted.
+  //
+  // The RIGHT key is never refused, blocked address or not (boundary review 2026-12-26, M1): several clients can share one address
+  // behind a proxy, and a limit that also stopped the right key let anyone lock the administrator out with ten requests a minute. A
+  // long random key is not found by guessing at any rate; what the limit buys is that a blocked address's wrong keys are answered 429
+  // before any route runs.
   const adminKeyAttempts = createKeyAttemptLimiter();
   const operatorKeyAttempts = createKeyAttemptLimiter();
   function keyAttempt(limiter: ReturnType<typeof createKeyAttemptLimiter>, request: { ip?: string }, matches: boolean): boolean {
-    const address = request.ip ?? "unknown";
-    if (limiter.isBlocked(address)) return false;
     if (matches) return true;
-    limiter.recordFailure(address);
+    const address = request.ip ?? "unknown";
+    if (!limiter.isBlocked(address)) limiter.recordFailure(address);
     return false;
   }
   app.addHook("onRequest", async (request, reply) => {
@@ -260,8 +263,12 @@ export function buildApp(profile: ArchitectureProfile, dependencies: AppDependen
     try { path = decodeURIComponent(path); } catch { /* a path that does not decode matches no route */ }
     const pattern = request.routeOptions?.url ?? "";
     const under = (prefix: string) => path.startsWith(prefix) || pattern.startsWith(prefix);
-    const limiter = under("/v1/admin/") ? adminKeyAttempts : under("/internal/operator/") ? operatorKeyAttempts : undefined;
+    const admin = under("/v1/admin/");
+    const limiter = admin ? adminKeyAttempts : under("/internal/operator/") ? operatorKeyAttempts : undefined;
     if (!limiter || !limiter.isBlocked(request.ip)) return undefined;
+    const configured = admin ? dependencies.admin?.apiKey : dependencies.operator?.apiKey;
+    const provided = request.headers["x-api-key"];
+    if (configured && typeof provided === "string" && provided.length > 0 && timingSafeKeyMatch(provided, configured)) return undefined;
     return reply.code(429).header("retry-after", String(limiter.retryAfterSeconds(request.ip))).send({ error: "RATE_LIMITED" });
   });
 
