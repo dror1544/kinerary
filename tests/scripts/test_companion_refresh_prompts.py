@@ -6,6 +6,10 @@ came back with its tools (#568 slice R2, AC-15 and AC-16).
   AC-16  with the bridge's source named, every tool it declares must be on a registration line the gateway wrote to ITS OWN
          log after the restart; a missing one is a failure that names it, and a line from before the restart is not evidence
          (`--dry-run` changes nothing)
+  GUARD  the private-conversation guard must have logged its whole armed line, with the version this checkout vendors, to the
+         gateway's own gateway.log after the restart; otherwise exit 7 naming `PRIVATE_GUARD_INACTIVE <profile> not_armed`
+         (the installer's words), and an older version, a line from before the restart, a line of the command line's
+         agent.log or one that only quotes the words is not evidence
 
 Nothing real is touched. HOME is a temp directory holding a profile with a real SQLite `state.db`; `uname` says which
 platform's branch runs; `launchctl` (macOS) and `docker` (the VM's container) are stand-ins that record what they were
@@ -16,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -26,7 +31,9 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-SCRIPT = REPO / "scripts" / "companion-refresh-prompts.sh"
+REAL_SCRIPT = REPO / "scripts" / "companion-refresh-prompts.sh"
+GUARD_DIR = ".agents/hermes-plugins/private-conversation-guard"
+GUARD_LIST = "profile-templates/familytrip-companion/hermes-plugins.txt"
 REAL_BRIDGE = REPO / "mcp" / "mcp.js"
 PROFILE = "tripcompanion"
 
@@ -52,6 +59,17 @@ def registration(server: str, tools: list[str], count: int | None = None) -> str
             f"registered {len(tools) if count is None else count} tool(s): " + ", ".join(prefix + t for t in tools))
 
 
+def guard_version() -> str:
+    return re.search(r"(?m)^version:\s*(\S+)", (REPO / GUARD_DIR / "plugin.yaml").read_text()).group(1)
+
+
+def armed_line(version: str, logger: str = "hermes_plugins.hermes_private_conversation_guard", level: str = "INFO") -> str:
+    """The line the plugin's register() puts in gateway.log (the format and the message are pinned against the plugin itself in
+    test_private_conversation_guard.py)."""
+    return (f"2026-12-26 10:00:01,500 {level} {logger}: "
+            f"private-conversation-guard v{version} armed (pre_tool_call, transform_tool_result)")
+
+
 def exe(path: Path, body: str) -> None:
     path.write_text(body)
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
@@ -71,11 +89,22 @@ class Refresh(unittest.TestCase):
         (self.profile_dir / "logs").mkdir(parents=True)
         self.log = self.profile_dir / "logs" / "agent.log"
         self.log.write_text("old line one\nold line two\n")
+        self.gateway_log = self.profile_dir / "logs" / "gateway.log"
+        self.gateway_log.write_text("old gateway line one\nold gateway line two\n")
+        # The repo the script runs from: its own scripts/, the template's plugin list and the vendored manifest (the script reads
+        # the guard's version from the checkout it is in).
+        self.repo = self.root / "repo"
+        for rel in ("scripts/companion-refresh-prompts.sh", GUARD_LIST, f"{GUARD_DIR}/plugin.yaml"):
+            (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(REPO / rel, self.repo / rel)
+        self.script = self.repo / "scripts" / "companion-refresh-prompts.sh"
         self.db = self.profile_dir / "state.db"
         self.make_db(self.db)
         self.calls = self.fake / "calls"
         self.registration = self.fake / "registration"      # what a gateway writes to its log when it comes up
         self.registration.write_text("")
+        self.guard = self.fake / "guard"                    # what a gateway writes to gateway.log when it comes up
+        self.guard.write_text(armed_line(guard_version()) + "\n")
         # The host python of the Mac branch is Hermes's venv python.
         venv = self.home / ".hermes" / "hermes-agent" / "venv" / "bin"
         venv.mkdir(parents=True)
@@ -101,7 +130,8 @@ class Refresh(unittest.TestCase):
             + self.probe_lock() +
             f'[ -f "{self.fake}/slow-restart" ] && sleep 4\n'
             f'[ -f "{self.fake}/fail-restart" ] && exit 1\n'
-            f'cat "{self.registration}" >> "{self.log}"\nexit 0\n')
+            f'[ -f "{self.fake}/rotate" ] && : > "{self.gateway_log}"\n'
+            f'cat "{self.registration}" >> "{self.log}"\ncat "{self.guard}" >> "{self.gateway_log}"\nexit 0\n')
 
     def linux(self) -> None:
         """`docker exec hermes ...`: the container's /opt/data is a directory of the sandbox, and a command run
@@ -137,6 +167,7 @@ if cmd[0] == "hermes":
         if os.path.exists({str(self.fake / "fail-restart")!r}):
             sys.exit(1)
         open({str(self.log)!r}, "a").write(open({str(self.registration)!r}).read())
+        open({str(self.gateway_log)!r}, "a").write(open({str(self.guard)!r}).read())
     sys.exit(0)
 sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
 ''')
@@ -181,7 +212,7 @@ sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
     def run_script(self, *args: str, poll: str = "1", timeout: int = 90, env_extra: dict | None = None) -> subprocess.CompletedProcess:
         env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "TMPDIR": str(self.root),
                "KINERARY_REFRESH_POLL_SECONDS": poll, **(env_extra or {})}
-        return subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True, env=env, timeout=timeout)
+        return subprocess.run(["bash", str(self.script), *args], capture_output=True, text=True, env=env, timeout=timeout)
 
     def restarted(self) -> bool:
         return self.calls.exists() and bool(self.calls.read_text().strip())
@@ -290,7 +321,7 @@ sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
 
     def test_with_no_wait_given_the_default_is_bounded_and_not_zero(self) -> None:
         # The default must exist and be finite: read it off the script rather than waiting two minutes.
-        text = SCRIPT.read_text()
+        text = REAL_SCRIPT.read_text()
         self.assertRegex(text, r'WAIT="\$\{KINERARY_REFRESH_WAIT_SECONDS:-[1-9][0-9]*\}"')
         self.assertIn("capped at 3600", text)
 
@@ -419,6 +450,136 @@ sys.exit(subprocess.run([mapped(a) for a in cmd], stdin=sys.stdin).returncode)
         self.gateway_says(registration("trip-mcp", ["get_config"]))
         missed = self.run_script("--expect-tools-from", str(self.bridge), "--registration-wait", "2", PROFILE)
         self.assertEqual(5, missed.returncode)
+
+    # -- GUARD: the gateway's own log says the private-conversation guard is armed (the installer's rule, the installer's words)
+
+    NOT_ARMED = f"PRIVATE_GUARD_INACTIVE {PROFILE} not_armed"
+
+    def guard_says(self, *lines: str) -> None:
+        self.guard.write_text("".join(line + "\n" for line in lines))
+
+    def assert_refused_not_armed(self, result: subprocess.CompletedProcess) -> None:
+        self.assertEqual(7, result.returncode, result.stdout + result.stderr)
+        self.assertIn(self.NOT_ARMED, result.stderr)
+        self.assertNotIn("REFRESHED", result.stdout, "the verdict a rollout reads is never printed for a run that failed")
+
+    def test_a_gateway_that_logged_the_armed_line_since_the_restart_is_confirmed_and_the_verdict_is_unchanged(self) -> None:
+        for platform in ("mac", "linux"):
+            with self.subTest(platform=platform):
+                self.setUp()
+                getattr(self, platform)()
+                result = self.run_script(PROFILE)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(f"REFRESHED {PROFILE} prompts=2 tools=skipped", result.stdout.strip(),
+                                 "the line trip-rollout.py matches is exactly what it was")
+                self.assertIn(f"hermes-private-conversation-guard v{guard_version()} armed for {PROFILE}", result.stderr)
+
+    def test_with_the_tools_check_too_both_are_confirmed(self) -> None:
+        self.gateway_says(registration("trip-mcp", TOOLS))
+        result = self.run_script("--expect-tools-from", str(self.bridge), "--registration-wait", "20", PROFILE)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(f"REFRESHED {PROFILE} prompts=2 tools=3", result.stdout.strip())
+
+    def test_a_gateway_that_never_logged_it_fails_the_run_and_says_the_installers_words(self) -> None:
+        """Exit 7 is a failure, not a warning: a rollout prints only the last line of stdout of a run that succeeded, so a warning
+        would end green with no guard running. By then the gateway has been restarted, and the message says so."""
+        self.guard_says()
+        started = time.time()
+        result = self.run_script("--registration-wait", "3", PROFILE)
+        self.assert_refused_not_armed(result)
+        self.assertIn("a private conversation is not protected", result.stderr)
+        self.assertIn(f"v{guard_version()}", result.stderr)
+        self.assertIn("it WAS restarted, 2 prompt(s) cleared", result.stderr, "it does not pretend nothing was done")
+        first = result.stderr.strip().splitlines()[0]
+        self.assertTrue(first.startswith("companion-refresh-prompts: " + self.NOT_ARMED), "the code leads the line")
+        self.assertLess(len(first), 300, "trip-rollout.py shows 300 characters of a line, so the code must not be cut off")
+        self.assertTrue(self.restarted())
+        self.assertLess(time.time() - started, 40, "the wait is bounded")
+
+    def test_the_same_on_the_container_platform(self) -> None:
+        self.linux()
+        self.guard_says()
+        self.assert_refused_not_armed(self.run_script("--registration-wait", "2", PROFILE))
+
+    def test_an_older_version_that_armed_does_not_count(self) -> None:
+        self.guard_says(armed_line("1.0.0"), armed_line(guard_version() + "0"))
+        self.assert_refused_not_armed(self.run_script("--registration-wait", "2", PROFILE))
+
+    def test_the_version_is_this_checkouts_vendored_one(self) -> None:
+        manifest = self.repo / GUARD_DIR / "plugin.yaml"
+        manifest.write_text(re.sub(r"(?m)^version:.*$", "version: 9.8.7", manifest.read_text()))
+        self.assert_refused_not_armed(self.run_script("--registration-wait", "2", PROFILE))
+        self.guard_says(armed_line("9.8.7"))
+        self.assertEqual(0, self.run_script("--registration-wait", "2", PROFILE).returncode)
+
+    def test_an_armed_line_from_before_the_restart_is_not_evidence(self) -> None:
+        with self.gateway_log.open("a") as fh:
+            fh.write(armed_line(guard_version()) + "\n")
+        self.guard_says()
+        self.assert_refused_not_armed(self.run_script("--registration-wait", "2", PROFILE))
+
+    def test_a_line_that_is_not_the_gateways_own_does_not_count(self) -> None:
+        good = armed_line(guard_version())
+        # what another hermes command on the profile leaves is in agent.log alone: the gateway's log is not read from it
+        self.gateway_says(good)
+        self.guard_says()
+        self.assert_refused_not_armed(self.run_script("--registration-wait", "2", PROFILE))
+        # in gateway.log, a message that quotes the words, the wrong level and another logger are not the plugin's line
+        for label, line in (("a quoted message", f'2026-12-26 10:00:01,500 INFO gateway.run: inbound message: "{good[good.index("private-"):]}"'),
+                            ("another level", armed_line(guard_version(), level="WARNING")),
+                            ("another logger", armed_line(guard_version(), logger="hermes_cli.plugins")),
+                            ("text after it", good + " (again)")):
+            with self.subTest(case=label):
+                self.setUp()
+                self.guard_says(line)
+                self.assert_refused_not_armed(self.run_script("--registration-wait", "2", PROFILE))
+
+    def test_a_session_tag_or_a_second_home_in_the_logger_name_still_counts(self) -> None:
+        for line in (armed_line(guard_version()).replace(" INFO ", " INFO [20261226_100000_abcd1234] "),
+                     armed_line(guard_version(), logger="hermes_plugins.hermes_private_conversation_guard__home_0123456789ab")):
+            self.setUp()
+            self.guard_says(line)
+            self.assertEqual(0, self.run_script(PROFILE).returncode, line)
+
+    def test_a_gateway_log_that_was_rotated_since_the_count_is_read_from_its_start(self) -> None:
+        self.gateway_log.write_text("old\n" * 50)
+        (self.fake / "rotate").write_text("")
+        result = self.run_script(PROFILE)
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_a_tool_that_is_missing_is_still_exit_5_whatever_the_guard_did(self) -> None:
+        self.gateway_says(registration("trip-mcp", ["get_config"], count=1))
+        self.guard_says()
+        result = self.run_script("--expect-tools-from", str(self.bridge), "--registration-wait", "2", PROFILE)
+        self.assertEqual(5, result.returncode)
+
+    def test_a_template_that_does_not_list_the_guard_is_not_asked_for_it(self) -> None:
+        (self.repo / GUARD_LIST).write_text("# no plugins\nhermes-session-reset-policy\n")
+        self.guard_says()
+        result = self.run_script(PROFILE)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(f"REFRESHED {PROFILE} prompts=2 tools=skipped", result.stdout.strip())
+
+    def test_a_vendored_version_that_cannot_be_read_stops_the_run_before_anything_is_touched(self) -> None:
+        before = self.rows()
+        for label, manifest in (("no version", "name: hermes-private-conversation-guard\n"),
+                                ("not a version", "name: hermes-private-conversation-guard\nversion: latest\n")):
+            with self.subTest(label), self.subTest("and a dry run"):
+                (self.repo / GUARD_DIR / "plugin.yaml").write_text(manifest)
+                for args in ((), ("--dry-run",)):
+                    result = self.run_script(*args, PROFILE)
+                    self.assertEqual(7, result.returncode, result.stderr)
+                    self.assertIn(f"PRIVATE_GUARD_INACTIVE {PROFILE} version_unreadable", result.stderr)
+                    self.assertEqual(before, self.rows(), "the prompts are still there")
+                    self.assertFalse(self.restarted())
+        shutil.rmtree(self.repo / ".agents")
+        self.assertEqual(7, self.run_script(PROFILE).returncode, "a checkout with no vendored copy at all")
+
+    def test_dry_run_with_a_readable_guard_changes_nothing_and_prints_what_it_did(self) -> None:
+        result = self.run_script("--dry-run", PROFILE)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertTrue(result.stdout.startswith(f"DRYRUN {PROFILE} "))
+        self.assertFalse(self.restarted())
 
 
 if __name__ == "__main__":

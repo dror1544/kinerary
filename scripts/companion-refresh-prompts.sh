@@ -50,6 +50,16 @@
 # this exits 5 naming what is missing. An upstream process being alive proves
 # nothing about what the gateway loaded (the interview-stack-deploy lesson).
 #
+# AND SAYS WHETHER THE PRIVATE-CONVERSATION GUARD CAME BACK ARMED. The plugin (.agents/hermes-plugins/private-conversation-guard,
+# listed in the companion template's hermes-plugins.txt) keeps a private web-chat conversation inside itself, and "enabled" in
+# Hermes' listing does not show that the gateway loaded it. After the restart this reads the gateway's OWN log, gateway.log (only
+# a gateway process writes it), from the restart on, for the whole line the plugin logs when it is armed, with the version this
+# checkout vendors in it (the same pattern and the same words as companion-install-host.sh's `PRIVATE_GUARD_INACTIVE <profile>
+# not_armed`). A line that is not there within --registration-wait, or only an older version's, FAILS the run (exit 7) and says
+# so on stderr. It fails and does not warn because a rollout shows its caller only the last line of stdout of a run that
+# succeeded: a warning would end green with no guard running. By then the gateway HAS been restarted and the prompts cleared.
+# Not checked when the template's list does not name the plugin.
+#
 # --dry-run changes nothing — no prompt cleared, no restart — and prints
 # `DRYRUN <profile> turns_in_flight=<n> prompts=<n>`: whether the profile can be
 # read at all, how many turns are in flight now, how many prompts a real run
@@ -58,7 +68,8 @@
 # Usage: scripts/companion-refresh-prompts.sh [--dry-run] [--wait <seconds>]
 #          [--expect-tools-from <mcp.js> [--server <name>] [--registration-wait <seconds>]] <profile>
 # Exit:  0 done · 2 refused or failed · 3 a turn was still in flight after the wait ·
-#        4 the profile's database cannot be opened · 5 tools not registered · 6 expected tools unreadable
+#        4 the profile's database cannot be opened · 5 tools not registered · 6 expected tools unreadable ·
+#        7 the private-conversation guard did not log that it is armed (or its version cannot be read)
 set -euo pipefail
 
 die() { printf 'companion-refresh-prompts: %s\n' "$1" >&2; exit "${2:-2}"; }
@@ -185,6 +196,36 @@ print("(no registration line for this server after the restart)" if best is None
 raise SystemExit(1)
 '
 
+# The line the private-conversation guard's register() logs, whole, as Hermes' gateway writes it to gateway.log:
+# `%(asctime)s %(levelname)s%(session_tag)s %(name)s: %(message)s` (hermes_logging.py _LOG_FORMAT). Level INFO; the logger is
+# the module name Hermes gives a directory plugin, `hermes_plugins.<key with - as _>` (plugins_loader.py
+# _directory_module_name, which adds `__home_<12 hex>` when a second Hermes home in one process took the bare name); the message
+# is exact, version included, through `(pre_tool_call, transform_tool_result)` at the end of the line. A line from another
+# logger, or one that only quotes these words, does not match. companion-install-host.sh has the same function, word for
+# word: tests/scripts/test_private_conversation_guard.py fails when the two differ.
+private_guard_armed_pattern() {  # <version, digits and dots>
+  printf '%s' "^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3} INFO( \[[A-Za-z0-9_.:-]+\])? hermes_plugins[.]hermes_private_conversation_guard(__home_[0-9a-f]{12})?: private-conversation-guard v$(printf '%s' "$1" | sed 's/[.]/[.]/g') armed \(pre_tool_call, transform_tool_result\)\$"
+}
+
+# Is the guard expected here, and which version? Both are read from this checkout, before anything is touched (like the bridge
+# source): the template's plugin list names it, and the vendored manifest of the directory whose `name:` it is has the version.
+GUARD_NAME="hermes-private-conversation-guard"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+GUARD_LISTED=0
+GUARD_VERSION=""
+if [ -f "$REPO_ROOT/profile-templates/familytrip-companion/hermes-plugins.txt" ] \
+   && grep -qx "$GUARD_NAME" "$REPO_ROOT/profile-templates/familytrip-companion/hermes-plugins.txt"; then
+  GUARD_LISTED=1
+  for manifest in "$REPO_ROOT"/.agents/hermes-plugins/*/plugin.yaml; do
+    [ -f "$manifest" ] && grep -qx "name: $GUARD_NAME" "$manifest" || continue
+    GUARD_VERSION="$(sed -n 's/^version: *//p' "$manifest" | head -1 | tr -d ' \r')"
+    break
+  done
+  printf '%s' "$GUARD_VERSION" | grep -Eq '^[0-9]+[.][0-9]+[.][0-9]+$' \
+    || die "PRIVATE_GUARD_INACTIVE $PROFILE version_unreadable: the template lists $GUARD_NAME but this checkout's vendored copy has no readable version, so whether it armed cannot be checked; nothing was touched" 7
+  GUARD_RE="$(private_guard_armed_pattern "$GUARD_VERSION")"
+fi
+
 EXPECTED=""
 if [ -n "$EXPECT_FROM" ]; then
   [ -f "$EXPECT_FROM" ] || die "--expect-tools-from: no such file: $EXPECT_FROM" 6
@@ -195,10 +236,13 @@ if [ "$(uname -s)" = Darwin ]; then
   [ -x "$PY" ] || die "no Hermes venv python at $PY"
   DB="$HOME/.hermes/profiles/$PROFILE/state.db"
   LOG="$HOME/.hermes/profiles/$PROFILE/logs/agent.log"
+  GLOG="$HOME/.hermes/profiles/$PROFILE/logs/gateway.log"
   LOCAL_PY="$PY"
   run_py() { "$PY" -c "$@"; }
   log_lines() { { wc -l 2>/dev/null < "$LOG" || echo 0; } | tr -d ' '; }
   log_from() { tail -n "+$1" "$LOG" 2>/dev/null || true; }
+  glog_lines() { { wc -l 2>/dev/null < "$GLOG" || echo 0; } | tr -d ' '; }
+  glog_tail() { tail -n "+$1" "$GLOG" 2>/dev/null || true; }
   restart_gateway() {
     launchctl kickstart -k "gui/$(id -u)/ai.hermes.gateway-$PROFILE" >/dev/null
   }
@@ -207,15 +251,23 @@ else
   docker exec "$CONTAINER" test -d "/opt/data/profiles/$PROFILE" || die "no profile $PROFILE in container $CONTAINER"
   DB="/opt/data/profiles/$PROFILE/state.db"
   LOG="/opt/data/profiles/$PROFILE/logs/agent.log"
+  GLOG="/opt/data/profiles/$PROFILE/logs/gateway.log"
   LOCAL_PY=python3
   run_py() { docker exec -i "$CONTAINER" python3 -c "$@"; }
   log_lines() { { docker exec "$CONTAINER" wc -l "$LOG" 2>/dev/null || echo 0; } | awk '{print $1}'; }
   log_from() { docker exec "$CONTAINER" tail -n "+$1" "$LOG" 2>/dev/null || true; }
+  glog_lines() { { docker exec "$CONTAINER" wc -l "$GLOG" 2>/dev/null || echo 0; } | awk '{print $1}'; }
+  glog_tail() { docker exec "$CONTAINER" tail -n "+$1" "$GLOG" 2>/dev/null || true; }
   restart_gateway() {
     docker exec "$CONTAINER" hermes -p "$PROFILE" gateway stop </dev/null >/dev/null 2>&1 || true
     docker exec "$CONTAINER" hermes -p "$PROFILE" gateway start </dev/null >/dev/null
   }
 fi
+
+# The gateway log from line $1 on; all of it when it is shorter than that (it was rotated since the line was counted).
+glog_from() {
+  if [ "$(glog_lines)" -lt "$(( $1 - 1 ))" ]; then glog_tail 1; else glog_tail "$1"; fi
+}
 
 # What the bridge declares, read before anything is touched: a source that cannot be read stops the run here, not after
 # the prompts are gone.
@@ -282,6 +334,7 @@ while :; do
 done
 
 FROM=$(( $(log_lines) + 1 ))
+GFROM=$(( $(glog_lines) + 1 ))
 RESTARTED=0
 restart_gateway && RESTARTED=1
 release_hold
@@ -305,6 +358,25 @@ if [ -n "$EXPECTED" ]; then
     REG_WAITED=$(( REG_WAITED + POLL ))
   done
   TOOLS="$WANT"
+fi
+
+# Did the guard say it is armed, in the gateway's own log since the restart? Whole line, this checkout's version. The wait is
+# the registration wait; the gateway has already come back (or the tools check above would have stopped the run).
+if [ "$GUARD_LISTED" = 1 ]; then
+  ARMED_WAITED=0
+  while :; do
+    # no -q: grep reads all of it, so the pipe is never closed on the writer
+    if glog_from "$GFROM" | grep -E -- "$GUARD_RE" >/dev/null; then
+      printf 'companion-refresh-prompts: %s v%s armed for %s\n' "$GUARD_NAME" "$GUARD_VERSION" "$PROFILE" >&2
+      break
+    fi
+    if [ "$ARMED_WAITED" -ge "$REG_WAIT" ]; then
+      # The code and profile come FIRST and the line is short: a rollout shows the tail of a child's output, 300 characters a line.
+      die "PRIVATE_GUARD_INACTIVE $PROFILE not_armed: the gateway did not log that $GUARD_NAME v$GUARD_VERSION is armed within ${REG_WAIT}s of its restart (it WAS restarted, $CLEARED prompt(s) cleared); a private conversation is not protected until it does" 7
+    fi
+    sleep "$POLL"
+    ARMED_WAITED=$(( ARMED_WAITED + POLL ))
+  done
 fi
 
 printf 'REFRESHED %s prompts=%s tools=%s\n' "$PROFILE" "$CLEARED" "$TOOLS"

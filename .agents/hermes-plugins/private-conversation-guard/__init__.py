@@ -47,7 +47,7 @@ bars, the session's own row, looked up by the ``session_id`` Hermes passes, deci
 A session that cannot be placed: refused (1.3.0)
 -------------------------------------------------
 Placed, in this order: the session context (thread, then session key); a scheduled job (cron/scheduler.py binds both to ""
-and ``HERMES_CRON_SESSION`` to "1"); the command line (no gateway session is ever bound in its process:
+and the ``HERMES_CRON_SESSION`` ContextVar to "1"; the process environment's variable of that name is never read, 1.3.1); the command line (no gateway session is ever bound in its process:
 ``session_context_engaged()`` is False); then the session's row, which Hermes writes with the thread and the session key
 for every gateway session before its first tool call (gateway/session.py, run_agent.py ``_ensure_db_session``). A web
 conversation is readable by the first, and by the last when a worker lost the context. When nothing places the session
@@ -80,7 +80,7 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 # The relay's one name for a private conversation's session thread: private-scope.ts conversationOfThread.
 _PRIVATE_THREAD = re.compile(r"^conv-[1-9][0-9]{0,14}$")
@@ -175,9 +175,14 @@ _REFUSED_RESULT = json.dumps({"success": False, "error": "Earlier conversations 
 
 _DROP = object()
 # How far up a session's lineage its row is followed for a private ancestor (a branch of a private conversation, a compaction
-# continuation). Past it the answer is "unknown" (None), never "not private". 32: a long-lived room can have a long chain of
-# continuations, and every chain of that kind that is cut short costs a search hit and a write there.
-_ANCESTOR_HOPS = 32
+# continuation, a daily or /new reset: every one adds a link to a busy chat's chain, so a chain is as long as the chat is old).
+# Past the limit the answer is "unknown" (None), never "not private". The loop check (``seen``) is what stops a cycle; this is
+# only the bound on a chain that is not one. 1.3.0 had 32, which a chat with a daily reset passed in about a month: its newest
+# sessions then read "unknown" and were refused a write and withheld from every search. 10,000 is about 27 years of one link a
+# day. Measured on a real ``SessionDB`` with a 40 KB system prompt on every row, a climb costs 40-70 microseconds a hop: about
+# 0.1 s for 1,500 links and 0.4 s at the limit, once per ``_Sessions`` (see below), and only for a session the context could not
+# place or one that is in a ``session_search`` result.
+_ANCESTOR_HOPS = 10000
 
 
 # --- reading the turn ------------------------------------------------------------------------------------------------
@@ -201,26 +206,41 @@ def _session_says() -> Optional[bool]:
     return None
 
 
-def _row_is_private(db: Any, session_id: Any) -> Optional[bool]:
+def _row_is_private(db: Any, session_id: Any, known: Optional[dict] = None) -> Optional[bool]:
     """Whether Hermes' row for ``session_id`` (or an ancestor's) names a private conversation. True when one does; False only
     when the chain reaches a session with no parent and none of them did; None, "unknown", wherever the climb cannot go on:
-    no row (for the session or an ancestor), an id that is not a string, a loop, or more than ``_ANCESTOR_HOPS`` sessions."""
+    no row (for the session or an ancestor), an id that is not a string, a loop, or more than ``_ANCESTOR_HOPS`` sessions.
+
+    ``known`` (session id -> answer) is the caller's memo of sessions already climbed from, so that many sessions of one
+    lineage read each row once. Every session on the path of a climb that ended at a root, at a private row or at a dead end
+    has that climb's answer (their own climbs are shorter and end in the same place); the answer of a climb that ran out of
+    hops is kept for no one but its caller."""
     if session_id is None or session_id == "":
         return None  # there was nothing to look up
-    sid, seen = session_id, set()
+    memo = {} if known is None else known
+    sid, seen, path = session_id, set(), []
+
+    def settle(answer: Optional[bool]) -> Optional[bool]:
+        for passed in path:
+            memo[passed] = answer
+        return answer
+
     for _ in range(_ANCESTOR_HOPS):
         if not isinstance(sid, str) or sid in seen:
-            return None
+            return settle(None)
+        if sid in memo:
+            return settle(memo[sid])
         seen.add(sid)
+        path.append(sid)
         row = db.get_session(sid)
         if not isinstance(row, dict):
-            return None
+            return settle(None)
         thread = row.get("thread_id")
         if (isinstance(thread, str) and _PRIVATE_THREAD.match(thread.strip())) or _key_is_private(row.get("session_key")):
-            return True
+            return settle(True)
         sid = row.get("parent_session_id")
         if sid is None or sid == "":
-            return False  # the end of the chain: the session just read had no parent
+            return settle(False)  # the end of the chain: the session just read had no parent
     return None  # the limit: the rest of the chain was not read
 
 
@@ -230,7 +250,8 @@ class _Sessions:
     def __init__(self) -> None:
         self._db: Any = None
         self._release: Any = None
-        self._known: dict = {}
+        self._known: dict = {}   # the answer for each session asked about
+        self._climbed: dict = {}  # the answer for each session a climb passed through (see ``_row_is_private``)
 
     def private(self, session_id: Any) -> Optional[bool]:
         if self._db is None:
@@ -239,7 +260,7 @@ class _Sessions:
             self._db, self._release = acquire(), release
         key = session_id if isinstance(session_id, str) else None
         if key not in self._known:
-            self._known[key] = _row_is_private(self._db, session_id)
+            self._known[key] = _row_is_private(self._db, session_id, self._climbed)
         return self._known[key]
 
     def close(self) -> None:
@@ -252,12 +273,15 @@ class _Sessions:
 
 
 def _is_cron_job() -> bool:
-    """True inside a scheduled job: Hermes' cron runner binds ``HERMES_CRON_SESSION`` to "1" for the run
-    (cron/scheduler.py ``_CronRunScope``), and clears the thread and the session key. Nothing in a web conversation sets it."""
-    from gateway.session_context import get_session_env
+    """True inside a scheduled job: Hermes' cron runner sets the ``HERMES_CRON_SESSION`` ContextVar to "1" for the run
+    (cron/scheduler.py ``_CronRunScope.enter``), and clears the thread and the session key. Only that per-task ContextVar is
+    read (1.3.1). ``get_session_env`` would fall back to the process environment when the ContextVar was never set, and a
+    variable in the environment of a gateway process (a unit file, a shell, a ``.env``) would exempt every session of it.
+    ``_UNSET`` is "not bound here", and so not a job. Nothing in a web conversation sets the ContextVar."""
+    from gateway.session_context import _UNSET, _VAR_MAP
 
-    flag = get_session_env("HERMES_CRON_SESSION", "")
-    return isinstance(flag, str) and flag.strip().lower() in _CRON_FLAG_ON
+    flag = _VAR_MAP["HERMES_CRON_SESSION"].get()
+    return flag is not _UNSET and isinstance(flag, str) and flag.strip().lower() in _CRON_FLAG_ON
 
 
 def _gateway_engaged() -> bool:

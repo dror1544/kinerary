@@ -29,6 +29,12 @@ companion can pass on in plain words:
   message "In a private conversation nothing can be saved or changed in a file, so carry on without it and answer in the
   conversation instead."
 
+**Version 1.3.1** changes four things, none of which widens what is refused. The ancestor climb stops at 10,000 sessions, not 32
+(a chat with a daily reset passed 32 in about a month, and its newest sessions were then "unknown": refused a write and withheld
+from every search). The armed line is read from the gateway's own `gateway.log` and matched whole (below), and the prompt refresh
+checks it as the installer does. A scheduled job is recognised by the per-task `HERMES_CRON_SESSION` ContextVar only, never by an
+environment variable of the process.
+
 Under an OAuth login Hermes shows the model `context_notes` and `chat_history_lookup` for `memory` and
 `session_search` and maps them back before dispatch; both names are covered. It also shows every built-in as
 `mcp__<name>` (`_normalize_to_mcp_wire`); a name with one segment after `mcp__` is judged as that built-in, so a path
@@ -172,8 +178,13 @@ drops a tool fails there until a person classifies it.
 
 **A session the guard cannot place: refused, with a WARNING (1.3.0; allowed in 1.2.0).** Placed, in order: the session
 context (every gateway turn binds `HERMES_SESSION_THREAD_ID` and `HERMES_SESSION_KEY`, `gateway/run.py` `_set_session_env`); a
-scheduled job (`cron/scheduler.py` `_CronRunScope` binds both to "" and `HERMES_CRON_SESSION` to "1", so a job is never
-readable by the first rule and would be refused by a fail-closed one); the command line (nothing there binds a gateway
+scheduled job (`cron/scheduler.py` `_CronRunScope` binds both to "" and the `HERMES_CRON_SESSION` ContextVar to "1", so a job is
+never readable by the first rule and would be refused by a fail-closed one; **since 1.3.1 only that ContextVar is read**,
+`gateway.session_context._VAR_MAP["HERMES_CRON_SESSION"]`, `_UNSET` meaning "not bound here": `get_session_env` falls back to the
+process environment, and a variable set there (a unit file, a shell, a `.env`) would have exempted every session of the process.
+At the pinned revision nothing that runs a job sets only the environment: `_CronRunScope.enter` is the one writer, and Hermes'
+shell subprocesses of a job get the variable in their environment (`tools/environments/base_session_env.py`); a Hermes started in
+one is a command-line process, which the guard places by `session_context_engaged()`, not by this variable); the command line (nothing there binds a gateway
 session: `session_context_engaged()` is False, and no database call is made); then the session's row, which carries the
 thread and the session key and exists for every gateway session before its first tool call (`gateway/session.py`;
 `run_agent.py` `_ensure_db_session`, called from `agent/turn_context.py`). The room, Telegram and WhatsApp are placed by the
@@ -195,9 +206,15 @@ is unplaced. Its `skill_manage` calls (create, patch, delete, the archive and me
 the sentence about files, and `skill_view` and `skills_list` still run, so **a companion that turns consolidation on would
 find it does nothing**, and its REPORT.md would show the refused calls. The way back, if that pass is ever wanted on a
 companion, is a decision to make then (a listed caller, or a switch in the plugin), not one made here. The ancestor climb:
-where it stops (more than `_ANCESTOR_HOPS` = 32 sessions, a loop, a parent with no row, a parent id that is not a string) the
-answer is "unknown", never "not private": 1.2.0 stopped at 6 and read the rest as public. A session that reaches a root
-with no parent is "not private". The same "unknown" is what `session_search`'s result filter withholds. The residue, said
+where it stops (more than `_ANCESTOR_HOPS` = 10,000 sessions, a loop, a parent with no row, a parent id that is not a string) the
+answer is "unknown", never "not private": 1.2.0 stopped at 6 and read the rest as public, and 1.3.0 at 32, which a busy chat's
+daily resets pass in a month. A session that reaches a root with no parent is "not private". Nothing shortcuts the climb: a
+session's own thread and key saying "room" prove nothing, because a session handed over from a private conversation says that
+and is private by an ancestor's. *Cost, measured at the pinned revision on a real `SessionDB` with a 40 KB system prompt on every
+row:* 40 to 70 microseconds a hop, so about 0.1 s for 1,500 links and 0.4 s at the limit. The context places nearly every call
+without a row, so a climb happens for a session in a `session_search` result and for a call whose context was lost. The answers
+are kept for the life of one `_Sessions` (one hook call): every session a climb passed through is settled by it, so the sessions of
+one lineage in a result read each row once. 10,000 is about 27 years of one link a day. The same "unknown" is what `session_search`'s result filter withholds. The residue, said
 plainly: a private conversation whose context is lost AND whose row could not be written (a locked `state.db`) used to be
 allowed to write; it is now refused.
 
@@ -228,15 +245,28 @@ that companion's gateway restarts. `PIN`, this file and the tests are not copied
 
 **"Enabled" is not "armed" (1.3.0).** Hermes listing the plugin as enabled shows that a copy is in the profile and named in
 its config, not that the gateway loaded it. When the plugin's `register()` has run it logs one line,
-`private-conversation-guard v<version> armed (pre_tool_call, transform_tool_result)`, which Hermes' logging puts in
-`agent.log`. After the install starts the gateway, `check_plugin_armed` (`scripts/companion-install-host.sh`) reads the log
+`private-conversation-guard v<version> armed (pre_tool_call, transform_tool_result)`. Hermes' logging writes it to `agent.log`
+and, in a gateway process only (`hermes_logging.setup_logging(mode="gateway")`, which also adds `gateway.log`, filtered to the
+logger prefixes `gateway`, `hermes_plugins` and `plugins.platforms`), to `gateway.log`. The plugin's logger is
+`hermes_plugins.hermes_private_conversation_guard` (Hermes imports a directory plugin as `hermes_plugins.<key, - as _>`;
+`__home_<12 hex>` follows when a second Hermes home in the process took the name first), so its line is in `gateway.log`, and a
+line a CLI command writes (`hermes plugins list` imports the plugin) is in `agent.log` alone. *Since 1.3.1* both scripts match the
+**whole line**, `<time> INFO[ [<session>]] <that logger>: <the message>` through `(pre_tool_call, transform_tool_result)`, in
+`gateway.log` only: a line of another logger, another level, another version, or one that merely quotes the words does not count
+(`private_guard_armed_pattern`, the same function word for word in both scripts; a test fails when they differ). After the install
+starts the gateway, `check_plugin_armed` (`scripts/companion-install-host.sh`) reads that log
 written since that start (never an earlier line) for that line with the version of the copy it installed, and waits as long as
 `check_ignored_config` does (`KINERARY_GATEWAY_LOG_WAIT`, 20 s). A gateway that started and did not log it gets
 `WARN PRIVATE_GUARD_INACTIVE <profile> not_armed` before the verdict line (the verdict itself is unchanged, as for the other
 warnings); a gateway that was not started, or that wrote no startup line, is "unverified" on stderr, as `session_reset` is. A
 plugin the installer refused (a digest that differs from `PIN`) has its own warning and is not reported twice. The re-render
 a rollout does (`companion_profile_rerender`) starts no gateway and so checks nothing; the prompt refresh that follows it
-restarts the gateway, and nothing looks at that start.
+restarts the gateway, and (since 1.3.1) `scripts/companion-refresh-prompts.sh` looks at that start: after the restart it reads
+`gateway.log` from the restart on for the same whole line, with the version this checkout vendors, and waits as long as it waits
+for the tools (`--registration-wait`). A line that does not come **fails** the refresh (exit 7, `PRIVATE_GUARD_INACTIVE <profile>
+not_armed` on stderr), where the installer warns: a rollout shows its caller only the last stdout line of a run that succeeded,
+so a warning would end green with no guard running. By then the gateway has been restarted and the prompts cleared, and the
+message says so. It is not asked for when the template's plugin list does not name the plugin.
 
 ## Limits, said plainly
 
@@ -272,7 +302,9 @@ restarts the gateway, and nothing looks at that start.
   private conversation's words to a different private audience, not to the family.
 - **The row fallback runs a database call inside a hook Hermes fails closed.** Only for a call the guard bars, and only
   when the session context cannot be read, but a `pre_tool_call` callback that hangs past the timeout vetoes that tool
-  and the callback is then skipped for 60 s.
+  and the callback is then skipped for 60 s. The budget is `plugins.hook_callback_timeout`, 30 s by default; the longest climb the
+  limit allows (`_ANCESTOR_HOPS` = 10,000) took 0.4 s on a healthy database, 75 times less. A locked `state.db` is the case that
+  can use it up, and that was already so for the first lookup.
 - **Memory the companion already holds, and what it writes in the room, are untouched.** What was said in the room may be
   used in a private conversation (D-4).
 - A deferred post-turn review (only for a managed local model, `review_idle_queue`) runs on a thread the guard may not

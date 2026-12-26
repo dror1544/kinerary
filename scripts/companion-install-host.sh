@@ -1395,10 +1395,10 @@ NOTICE_STEMS="$REPO_ROOT/profile-templates/familytrip-companion/hermes-notice-st
 PLUGIN_SOURCES="$REPO_ROOT/.agents/hermes-plugins"
 INSTALL_WARNINGS=()
 GATEWAY_STARTED=0
-# The line a plugin logs when it is armed, for the plugin this run installed and enabled; empty when none needs one. Set by
-# enable_hermes_plugins, read by check_plugin_armed once the gateway has started.
+# The whole line a plugin logs when it is armed, as an extended regex, for the plugin this run installed and enabled; empty
+# when none needs one. Set by enable_hermes_plugins, read by check_plugin_armed once the gateway has started.
 ARMED_PLUGIN=""
-ARMED_NEEDLE=""
+ARMED_LINE_RE=""
 # 1 once check_ignored_config has seen the gateway's own startup line in the log it wrote since the start.
 STARTUP_LOG_SEEN=0
 
@@ -1492,6 +1492,17 @@ except BaseException:
 PYENABLE
 }
 
+# The line the private-conversation guard's register() logs, whole, as Hermes' gateway writes it to gateway.log:
+# `%(asctime)s %(levelname)s%(session_tag)s %(name)s: %(message)s` (hermes_logging.py _LOG_FORMAT). Level INFO; the logger is
+# the module name Hermes gives a directory plugin, `hermes_plugins.<key with - as _>` (plugins_loader.py
+# _directory_module_name, which adds `__home_<12 hex>` when a second Hermes home in one process took the bare name); the message
+# is exact, version included, through `(pre_tool_call, transform_tool_result)` at the end of the line. A line from another
+# logger, or one that only quotes these words, does not match. companion-refresh-prompts.sh has the same function, word for
+# word: tests/scripts/test_private_conversation_guard.py fails when the two differ.
+private_guard_armed_pattern() {  # <version, digits and dots>
+  printf '%s' "^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3} INFO( \[[A-Za-z0-9_.:-]+\])? hermes_plugins[.]hermes_private_conversation_guard(__home_[0-9a-f]{12})?: private-conversation-guard v$(printf '%s' "$1" | sed 's/[.]/[.]/g') armed \(pre_tool_call, transform_tool_result\)\$"
+}
+
 # Install and enable every plugin the companion template lists, in THIS profile, then read it back from
 # Hermes. `hermes plugins list` (read-only: it never runs the resolver) is the answer Hermes itself gives
 # to "is it enabled", so it is asked, not inferred from the file this script wrote. Called after
@@ -1499,7 +1510,7 @@ PYENABLE
 # afterwards does nothing until the next restart.
 enable_hermes_plugins() {
   local name="$1" home="$HOME/.hermes/profiles/$1" plugin src pinned actual target listing version
-  ARMED_PLUGIN=""; ARMED_NEEDLE=""
+  ARMED_PLUGIN=""; ARMED_LINE_RE=""
   if [ ! -f "$PLUGIN_LIST" ]; then
     install_warn SESSION_RESET_INACTIVE "$name" list_missing "$PLUGIN_LIST is not there: conversations will not reset on a timer"
     return 0
@@ -1541,14 +1552,14 @@ enable_hermes_plugins() {
     fi
     printf 'companion-install-host: plugin %s enabled for %s\n' "$plugin" "$name" >&2
     # "Enabled" is what Hermes lists; it is not "loaded and running". The private-conversation guard logs one line when its
-    # hooks are registered (its register(): "private-conversation-guard v<version> armed"), so the gateway's own log, read after
-    # the start, is where that is checked: check_plugin_armed. The version is the vendored manifest's, whose digest was
-    # checked above, so a gateway that armed an older copy does not pass.
+    # hooks are registered (its register(): "private-conversation-guard v<version> armed"), so the gateway's own log, gateway.log,
+    # read after the start, is where that is checked: check_plugin_armed, against the whole line (private_guard_armed_pattern).
+    # The version is the vendored manifest's, whose digest was checked above, so a gateway that armed an older copy does not pass.
     case "$plugin" in
       hermes-private-conversation-guard)
         version="$(sed -n 's/^version: *//p' "$src/plugin.yaml" 2>/dev/null | head -1 | tr -d ' \r')"
         if printf '%s' "$version" | grep -Eq '^[0-9]+[.][0-9]+[.][0-9]+$'; then
-          ARMED_PLUGIN="$plugin"; ARMED_NEEDLE="private-conversation-guard v$version armed"
+          ARMED_PLUGIN="$plugin"; ARMED_LINE_RE="$(private_guard_armed_pattern "$version")"
         else
           install_warn PRIVATE_GUARD_INACTIVE "$name" version_unreadable "the vendored $plugin has no readable version, so whether it armed cannot be checked"
         fi ;;
@@ -1570,9 +1581,11 @@ snapshot_gateway_logs() {
   done
 }
 
+# What the gateway's logs gained since snapshot_gateway_logs: all of them, or only <file> when one is named.
 new_gateway_log_text() {
-  local home="$HOME/.hermes/profiles/$1" f off size
+  local home="$HOME/.hermes/profiles/$1" only="${2:-}" f off size
   while read -r f off; do
+    [ -z "$only" ] || [ "$f" = "$only" ] || continue
     [ -f "$home/logs/$f" ] || continue
     size="$(wc -c < "$home/logs/$f" | tr -d ' ')"
     [ "$size" -ge "$off" ] || off=0    # rotated or truncated since the snapshot: all of it is new
@@ -1628,21 +1641,27 @@ check_ignored_config() {
 # After the gateway is up: did the plugin say it was armed? `enabled` in Hermes' listing and a copy in the profile's plugin
 # directory do not show that the gateway LOADED it (an import error, a manifest Hermes refused, a hook that failed to register
 # all leave it enabled and doing nothing), and a guard that is not running protects nothing. Looks only at the log written
-# since the start (the offsets snapshot_gateway_logs took), for the exact line the plugin logs, version included. Like
+# since the start (the offsets snapshot_gateway_logs took) in gateway.log, which only a gateway process writes (hermes_logging.py
+# setup_logging(mode="gateway"): `hermes plugins list` and every other command write agent.log alone, and an import of the
+# plugin by a command would have put its line there), for the whole line the plugin logs: level, logger and version included,
+# not a line that contains the words. Like
 # check_ignored_config, a gateway that was not started, or that wrote no startup line, is "unverified", said on stderr and
 # not a warning: it is the absence of an answer. A gateway that did start and logged no armed line within the wait is
 # `WARN PRIVATE_GUARD_INACTIVE <profile> not_armed`.
 check_plugin_armed() {
   local name="$1" waited=0 max="${KINERARY_GATEWAY_LOG_WAIT:-20}" text
-  [ -n "$ARMED_NEEDLE" ] || return 0
+  [ -n "$ARMED_LINE_RE" ] || return 0
   if [ "$GATEWAY_STARTED" != 1 ] || [ "$STARTUP_LOG_SEEN" != 1 ]; then
     printf 'companion-install-host: %s: the gateway did not show a startup log, so whether %s armed is unverified\n' "$name" "$ARMED_PLUGIN" >&2
     return 0
   fi
   case "$max" in ''|*[!0-9]*) max=20 ;; esac
   while :; do
-    text="$(new_gateway_log_text "$name")"
-    case "$text" in *"$ARMED_NEEDLE"*) printf 'companion-install-host: plugin %s armed for %s\n' "$ARMED_PLUGIN" "$name" >&2; return 0 ;; esac
+    text="$(new_gateway_log_text "$name" gateway.log)"
+    # no -q: grep reads it all, so the pipe is never closed on the writer
+    if printf '%s\n' "$text" | grep -E -- "$ARMED_LINE_RE" >/dev/null; then
+      printf 'companion-install-host: plugin %s armed for %s\n' "$ARMED_PLUGIN" "$name" >&2; return 0
+    fi
     [ "$waited" -lt "$max" ] || break
     sleep 1
     waited=$((waited + 1))
