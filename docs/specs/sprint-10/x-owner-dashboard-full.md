@@ -202,10 +202,24 @@ browser. Sending anything to WhatsApp that the system starts. Replacing the flee
 | F5 Helpfulness scorecard | Merged | #950 | `ASSISTANT_EVENTS_ENABLED` on the relay |
 | F6 Provider status and budget alerts | Merged | #963 | `OWNER_PROVIDER_CHECKS_ENABLED`, `OWNER_ALERTS_ENABLED` |
 | F7 Operations | Merged | #965 | `OWNER_OPERATIONS_ENABLED` |
-| F8 Admin consolidation and housekeeping | In review | #967 | `OWNER_PASSWORD_RESET_ENABLED` |
+| F8 Admin consolidation and housekeeping | Merged | #967 | `OWNER_PASSWORD_RESET_ENABLED` |
 
-Every slice ships switched off; none is deployed by its merge. The runbook's owner dashboard section
+Every page and every new route ships switched off, and none is deployed by its merge. The runbook's owner dashboard section
 (`docs/control-plane-vm-deployment.md`) is the list of switches and what each page shows while off.
+
+**What takes effect at the next deploy whatever the switches say** (for the regression plan):
+
+- The relay counts each refused system send (one upsert into `system_send_refusals`) and, where `OWNER_LIVE_ENABLED=1`, writes the
+  document store's state onto its heartbeat row. Both are fire-and-forget; a failed write changes nothing the relay does (F7).
+- The Telegram sign-up approval now runs through `decideSignupRequest`, the function the owner page also calls. Its checks (sender,
+  signature, expiry) and its result are unchanged (F7).
+- The admin routes share their status maps with the owner routes; their answers are unchanged (F7).
+- The admin and operator key guards compare in constant time and answer a blocked address's wrong keys with 429; the API warns at
+  start when either key is shorter than 32 characters (F8).
+- Migrations: three tables and one partial index on the usage ledger (F6), three nullable columns on `relay_health` and one table
+  (F7). All compatible.
+- The compose files forward four more `OWNER_*` variables to the API; unset is off (F8).
+- The owner pages' layout and wording for anyone already using them: the phone menu, stacked tables, state words (F8).
 
 Still open after F8:
 
