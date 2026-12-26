@@ -32,6 +32,7 @@ import { resolvePendingVenueLinks } from "./venue-links.js";
 import { modelRunnerFromEnv } from "./model-runner.js";
 import { startProviderCheckLoop } from "./owner-provider-status.js";
 import { startAlertLoop } from "./owner-alerts.js";
+import { announceOwnerOperations, type OwnerOpsDeps } from "./owner-ops.js";
 import { modelCredentialStoreFromEnv } from "./model-credentials.js";
 import type { OwnerModelsDeps } from "./owner-models.js";
 import { databaseUsageLedger, setProcessUsageLedger, usageLedgerFromEnv, withUsageLedger } from "./usage-ledger.js";
@@ -317,7 +318,12 @@ if (ownerSettings) {
   try { planReview = modelRunnerFromEnv()?.describe?.("plan_review") ?? null; } catch { /* an invalid model variable is reported where the runner is built */ }
   ownerModels = { ...(credentials ? { credentials } : {}), planReview };
 }
-const owner = ownerSettings ? { db: pool, origin: ownerSettings.origin, host: ownerSettings.host, secureCookies: ownerSettings.secureCookies, sessionTtlSeconds: ownerSettings.sessionTtlSeconds, ...(announcements ? { announcements } : {}), ...(ownerLive ? { live: ownerLive } : {}), ...(ownerModels ? { models: ownerModels } : {}), providerChecksEnabled: process.env.OWNER_PROVIDER_CHECKS_ENABLED === "1", alerts: { enabled: process.env.OWNER_ALERTS_ENABLED === "1", destination: operatorNoticesChatId ? "notices_chat" as const : operatorChatId ? "owner_chat" as const : "none" as const }, flightService } : undefined;
+// Operations (owner dashboard F7, owner-ops.ts): `/v1/owner/ops/*`, only with the owner surface AND OWNER_OPERATIONS_ENABLED exactly "1". Said either
+// way, once. `featurePush` is built further down, so the site is told through a closure that reads it when a switch changes.
+const ownerOps: OwnerOpsDeps | undefined = announceOwnerOperations(process.env, (line) => process.stderr.write(`${line}\n`), ownerSettings !== undefined)
+  ? { ...(planner ? { planner: { approvalTtlSeconds: planner.config.approvalTtlSeconds, operatorChatId: planner.config.operatorChatId } } : {}), kick: (tripId: string | null) => featurePush?.kick(tripId), revision: process.env.KINERARY_REV }
+  : undefined;
+const owner = ownerSettings ? { db: pool, origin: ownerSettings.origin, host: ownerSettings.host, secureCookies: ownerSettings.secureCookies, sessionTtlSeconds: ownerSettings.sessionTtlSeconds, ...(announcements ? { announcements } : {}), ...(ownerLive ? { live: ownerLive } : {}), ...(ownerModels ? { models: ownerModels } : {}), ...(ownerOps ? { ops: ownerOps } : {}), providerChecksEnabled: process.env.OWNER_PROVIDER_CHECKS_ENABLED === "1", alerts: { enabled: process.env.OWNER_ALERTS_ENABLED === "1", destination: operatorNoticesChatId ? "notices_chat" as const : operatorChatId ? "owner_chat" as const : "none" as const }, flightService } : undefined;
 
 // The interviewer agent's chat-addressed interview routes, which the MCP
 // sidecar forwards `get_interview_for_chat` / `submit_answer_for_chat` to.

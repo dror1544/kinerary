@@ -87,7 +87,9 @@ export type LiveChange =
   | { kind: "lifecycle"; at: string; trip: string; state: string; suspended: boolean }
   | { kind: "plan_change"; at: string; trip: string }
   | { kind: "release_rolled"; at: string; trip: string; from: string | null; to: string; result: "running" | "ok" | "failed"; failedStep: string | null }
-  | { kind: "admin_action"; at: string; trip: string; action: "suspend" | "resume" | "retry" | "clear" };
+  | { kind: "admin_action"; at: string; trip: string; action: "suspend" | "resume" | "retry" | "clear" }
+  /** A feature switch changed (`feature_switch_history`). `trip` is the trip id for the `trip` scope and null for `all_trips` and `new_trips`. No `by`. */
+  | { kind: "switch_changed"; at: string; trip: string | null; switch: string; on: boolean; scope: "trip" | "all_trips" | "new_trips" };
 
 export type HealthStatus = "ok" | "degraded" | "down" | "stale" | "unknown";
 export interface LiveHealth {
@@ -98,6 +100,10 @@ export interface LiveHealth {
   database: { status: HealthStatus };
   /** Whether messages are arriving at all: the live view's own source. `silent` with the view on means the relay is not recording (ASSISTANT_EVENTS_ENABLED). */
   events: { status: HealthStatus; lastEventAt: string | null };
+  /** The relay's last document store check, in codes (never a path): null when the relay never recorded one, or this database does not have the columns. */
+  documentStore: { state: string; reason: string | null; at: string } | null;
+  /** System-started sends the relay refused because that service is off, per UTC day (counts only): null when the table cannot be read. Zeros are an answer. */
+  systemSendRefusals: { today: number; last7Days: number; byChannel: Array<{ channel: string; today: number; last7Days: number }> } | null;
 }
 
 export interface RoleCounts { organizer: number; member: number; unknown: number }
@@ -198,6 +204,17 @@ async function changesSince(client: Client, since: Date, limit: number): Promise
     const action = ADMIN_ACTIONS[row.action];
     if (action) out.push({ key: `audit:${row.id}`, change: { kind: "admin_action", at: row.occurred_at.toISOString(), trip: row.target_ref, action } });
   }
+  // A feature switch changed. `changed_by` (a person's digest) is never selected: the change is the switch, its value and its scope.
+  const switches = await client.query<{ id: string; switch: string; scope: string; trip_id: string | null; new_enabled: boolean; changed_at: Date }>(
+    `SELECT id, switch, scope, trip_id, new_enabled, changed_at FROM control_plane.feature_switch_history
+      WHERE changed_at > $1 AND scope IN ('trip', 'all_trips', 'new_trips') AND switch ~ '^[a-z][a-z0-9_]{2,40}$'
+        AND (trip_id IS NULL OR trip_id ~ '^trip_[A-Za-z0-9]{8,64}$')
+      ORDER BY changed_at LIMIT $2`,
+    [since, limit],
+  );
+  for (const row of switches.rows) {
+    out.push({ key: `switch:${row.id}`, change: { kind: "switch_changed", at: row.changed_at.toISOString(), trip: row.trip_id, switch: row.switch, on: row.new_enabled, scope: row.scope as "trip" | "all_trips" | "new_trips" } });
+  }
   // A release rolled to a trip: when the rollout started, and again when it closed.
   const rollouts = await client.query<{ id: string; trip_id: string; from_release_id: string | null; to_release_id: string; result: "running" | "ok" | "failed"; failed_step: string | null; at: Date }>(
     `SELECT id, trip_id, from_release_id, to_release_id, result, failed_step, GREATEST(started_at, COALESCE(finished_at, started_at)) AS at
@@ -262,6 +279,8 @@ export async function readHealth(client: Client, now: Date): Promise<LiveHealth>
     ? "unknown"
     : g.duplicate > 0 || g.wanted_not_running > 0 || g.failing > 0 ? "degraded" : "ok";
 
+  const documentStore = await readDocumentStore(client);
+  const systemSendRefusals = await readSystemSendRefusals(client);
   const last = await client.query<{ at: Date | null }>(
     "SELECT max(occurred_at) AS at FROM control_plane.assistant_events WHERE event_type = ANY($1::text[])", [[...MESSAGE_TYPES]],
   );
@@ -277,6 +296,58 @@ export async function readHealth(client: Client, now: Date): Promise<LiveHealth>
     database: { status: "ok" },
     // "unknown", not "down": a quiet hour is normal. The page words it; this only reports how old the newest message is.
     events: { status: lastEvent === null ? "unknown" : "ok", lastEventAt: iso(lastEvent) },
+    documentStore,
+    systemSendRefusals,
+  };
+}
+
+/**
+ * The document store's last recorded check (F7, section 6). Read through `to_jsonb(row)` so a database that has not had the migration
+ * answers null instead of failing on a missing column: an error inside this transaction would spoil every later read in it. A value that
+ * is not a code (a state word or a reason that does not look like one) is not shown.
+ */
+async function readDocumentStore(client: Client): Promise<LiveHealth["documentStore"]> {
+  const result = await client.query<{ j: Record<string, unknown> }>("SELECT to_jsonb(h) AS j FROM control_plane.relay_health h WHERE component = 'relay'");
+  const j = result.rows[0]?.j;
+  const state = j?.document_store_state;
+  const reason = j?.document_store_reason ?? null;
+  const at = j?.document_store_checked_at;
+  if (typeof state !== "string" || !/^[a-z][a-z_]{1,23}$/.test(state) || typeof at !== "string") return null;
+  if (reason !== null && (typeof reason !== "string" || !/^[A-Z][A-Z_]{1,39}$/.test(reason))) return null;
+  const when = new Date(at);
+  if (Number.isNaN(when.getTime())) return null;
+  return { state, reason, at: when.toISOString() };
+}
+
+/**
+ * Refused system sends: today (UTC) and the last seven UTC days including today, in total and per channel. `byChannel` lists the
+ * channels that have a count in those seven days, in the order telegram, whatsapp, web, other. The day is the database's own. Null when
+ * the table is not there (an older database): `to_regclass` answers without raising, so the transaction stays usable.
+ */
+async function readSystemSendRefusals(client: Client): Promise<LiveHealth["systemSendRefusals"]> {
+  const exists = await client.query<{ ok: boolean }>("SELECT to_regclass('control_plane.system_send_refusals') IS NOT NULL AS ok");
+  if (!exists.rows[0]?.ok) return null;
+  const rows = await client.query<{ channel: string; today: string; last7: string }>(
+    `SELECT channel,
+            COALESCE(sum(count) FILTER (WHERE day = (now() AT TIME ZONE 'utc')::date), 0)::text AS today,
+            COALESCE(sum(count), 0)::text AS last7
+       FROM control_plane.system_send_refusals
+      WHERE day > (now() AT TIME ZONE 'utc')::date - 7 AND day <= (now() AT TIME ZONE 'utc')::date
+      GROUP BY channel`,
+  );
+  const order = ["telegram", "whatsapp", "web", "other"];
+  const byChannel = rows.rows
+    .map((r) => ({ channel: order.includes(r.channel) ? r.channel : "other", today: Number(r.today), last7Days: Number(r.last7) }))
+    .reduce<Array<{ channel: string; today: number; last7Days: number }>>((acc, row) => {
+      const same = acc.find((a) => a.channel === row.channel);
+      if (same) { same.today += row.today; same.last7Days += row.last7Days; } else acc.push(row);
+      return acc;
+    }, [])
+    .sort((a, b) => order.indexOf(a.channel) - order.indexOf(b.channel));
+  return {
+    today: byChannel.reduce((n, c) => n + c.today, 0),
+    last7Days: byChannel.reduce((n, c) => n + c.last7Days, 0),
+    byChannel,
   };
 }
 

@@ -61,6 +61,7 @@ import { modelSettingsSync, withCredentialScrub } from "./model-settings-sync.js
 import { HttpTelegramClient, TELEGRAM_API_ROOT, telegramApiRoot, type TelegramClient } from "./telegram-api.js";
 import { assistantEventsFromEnv, assistantEventsSetting } from "../analytics/emitter.js";
 import { announceOwnerLive, startRelayHealthBeat } from "../owner-live-health.js";
+import { HealthRecordings, recordedDocumentStore, setSystemSendRefusalSink } from "./health-recordings.js";
 import { startAssistantEventsPurge } from "../analytics/purge-schedule.js";
 import { organizerDocumentRouteFromEnv } from "../document-correction.js";
 import { groupJudgeFromEnv } from "./group-judge.js";
@@ -496,9 +497,15 @@ async function main(): Promise<void> {
   const storeReadiness = await checkDocumentStore(process.env);
   const storeNotice = documentStoreNotice(storeReadiness);
   log(structuredLog(storeNotice.level, storeNotice.event, storeNotice.fields));
+  // What the owner's pages read about this relay (x-owner-f7-operations.md, section 6): the store check's result and the refused system
+  // sends, recorded fire-and-forget (health-recordings.ts) and never allowed to change what either does. Counters: no switch.
+  const recordings = runtime.db ? new HealthRecordings(runtime.db, log) : undefined;
+  recordings?.noteDocumentStore(storeReadiness);
+  setSystemSendRefusalSink(recordings ? (channel) => recordings.systemSendRefused(channel) : null);
   // Configured is enough: the store is guarded per write, so a share that is
   // missing now (or mounted later) is judged at each original, not once here.
-  const documentStore = documentStoreFromEnv();
+  const guardedStore = documentStoreFromEnv();
+  const documentStore = guardedStore && recordings ? recordedDocumentStore(guardedStore, recordings) : guardedStore;
   // The environment's pinned models, overridable per task at runtime by the
   // super admin (/model) — see model-task-settings.ts. Undefined when nothing is
   // configured, which keeps the no-runner behaviour exactly as it was.
@@ -647,6 +654,7 @@ async function main(): Promise<void> {
     host: runtime.host,
     mediaStore,
     log,
+    ...(recordings ? { recordSystemSendRefusal: (channel: string) => recordings.systemSendRefused(channel) } : {}),
     ...(assistantEvents ? { assistantEvents } : {}),
     ...(runtime.multiplexGatewayId ? { fallbackGatewayId: runtime.multiplexGatewayId } : {}),
     systemSends,
@@ -920,7 +928,7 @@ async function main(): Promise<void> {
       if (!eventsSetting.enabled) {
         log(structuredLog("warn", "owner_live.no_events", { effect: "the live view has no messages to show: ASSISTANT_EVENTS_ENABLED is not 1 in this relay" }));
       }
-      stopHealthBeat = startRelayHealthBeat(runtime.db, { whatsappBridge: () => whatsapp?.state.state ?? null }, log);
+      stopHealthBeat = startRelayHealthBeat(runtime.db, { whatsappBridge: () => whatsapp?.state.state ?? null }, log, recordings ? { afterBeat: () => recordings.flushDocumentStore() } : {});
     }
     // Keeps a super admin's `/model` override actually in force. Without this,
     // `/model` writes the override to the database and the switchable runner
@@ -1002,6 +1010,8 @@ async function main(): Promise<void> {
   // Armed only when the start check failed and the deployment requires a store; a ready store gets no timer.
   const selfHeal = await startStoreSelfHeal({
     readiness: storeReadiness,
+    // The same check the self-heal runs by default, with its result noted for the owner's page on the way past (it changes nothing).
+    ...(recordings ? { check: async () => { const readiness = await checkDocumentStore(process.env); recordings.noteDocumentStore(readiness); return readiness; } } : {}),
     activity,
     log,
     exit: (code) => shutdown(code, { reason: "document_store_self_restart", exit_code: code }),
