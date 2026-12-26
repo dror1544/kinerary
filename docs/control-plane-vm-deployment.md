@@ -721,8 +721,10 @@ Any `FAIL` line means that gateway is not proven to be inside its profile: wait 
 minute and run it again, then read the log. `default` is what a gateway started without a
 profile says, and what a plain install says (not `none`: see "0007-profile-boundary" in the
 patches' README for the two rare states). The check reads whole log lines, so a log message
-with an embedded newline whose second line imitates the record would pass it; whether Hermes
-logs one at `gateway.run` INFO was not examined.
+with an embedded newline whose second line imitates the record would pass it, and a chat
+message that reaches the log can carry such a line. The record must therefore also fall inside
+the start window and the service must have been up for a minute: these narrow it to a message
+logged in the same seconds as the start, but do not rule it out.
 
 ### The fleet monitor — bootstrapped, not assembled
 
