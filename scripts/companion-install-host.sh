@@ -1509,11 +1509,22 @@ private_guard_armed_pattern() {  # <version, digits and dots>
 # to "is it enabled", so it is asked, not inferred from the file this script wrote. Called after
 # merge_overlay and BEFORE the gateway starts: a gateway reads its plugin set at boot, so a plugin enabled
 # afterwards does nothing until the next restart.
+# A plugin that did not take is named by what it was for: the private-conversation guard's code is PRIVATE_GUARD_INACTIVE (a private
+# conversation is then not protected), every other plugin's SESSION_RESET_INACTIVE (the one the code was made for, #493).
+plugin_warn() {  # plugin profile detail sentence
+  case "$1" in
+    hermes-private-conversation-guard) install_warn PRIVATE_GUARD_INACTIVE "$2" "$3" "$4: a private conversation is not protected" ;;
+    *) install_warn SESSION_RESET_INACTIVE "$2" "$3" "$4: conversations will not reset on a timer" ;;
+  esac
+}
+
 enable_hermes_plugins() {
   local name="$1" home="$HOME/.hermes/profiles/$1" plugin src pinned actual target listing version
   ARMED_PLUGIN=""; ARMED_LINE_RE=""
   if [ ! -f "$PLUGIN_LIST" ]; then
+    # Neither plugin is installed: both are said, the guard included (the template lists it).
     install_warn SESSION_RESET_INACTIVE "$name" list_missing "$PLUGIN_LIST is not there: conversations will not reset on a timer"
+    install_warn PRIVATE_GUARD_INACTIVE "$name" list_missing "$PLUGIN_LIST is not there: a private conversation is not protected"
     return 0
   fi
   while IFS= read -r plugin || [ -n "$plugin" ]; do
@@ -1523,32 +1534,32 @@ enable_hermes_plugins() {
       continue
     fi
     if ! src="$(plugin_source_dir "$plugin")"; then
-      install_warn SESSION_RESET_INACTIVE "$name" source_missing "no vendored copy of $plugin under .agents/hermes-plugins: conversations will not reset on a timer"
+      plugin_warn "$plugin" "$name" source_missing "no vendored copy of $plugin under .agents/hermes-plugins"
       continue
     fi
     pinned="$(sed -n 's/^files_sha256=//p' "$src/PIN" 2>/dev/null | head -1)"
     actual="$(plugin_digest "$src" 2>/dev/null || true)"
     if [ -z "$pinned" ] || [ "$pinned" != "$actual" ]; then
-      install_warn SESSION_RESET_INACTIVE "$name" digest_mismatch "the vendored $plugin differs from its PIN; it was not installed, conversations will not reset on a timer"
+      plugin_warn "$plugin" "$name" digest_mismatch "the vendored $plugin differs from its PIN; it was not installed"
       continue
     fi
     target="$home/plugins/$plugin"
     if [ -L "$home/plugins" ] || [ -L "$target" ]; then
-      install_warn SESSION_RESET_INACTIVE "$name" target_is_symlink "refusing to write through a symlink"
+      plugin_warn "$plugin" "$name" target_is_symlink "refusing to write $plugin through a symlink"
       continue
     fi
     # A refresh replaces the directory whole: the plugin keeps no state of its own in it.
     if ! { rm -rf "$target" && mkdir -p "$target" && cp "$src/__init__.py" "$src/plugin.yaml" "$src/LICENSE" "$target/"; }; then
-      install_warn SESSION_RESET_INACTIVE "$name" copy_failed "could not write $target"
+      plugin_warn "$plugin" "$name" copy_failed "could not write $target"
       continue
     fi
     if ! record_plugin_enabled "$name" "$plugin"; then
-      install_warn SESSION_RESET_INACTIVE "$name" enable_failed "could not record $plugin as enabled: $(head -c 200 "$WORK/plugin-enable.err" 2>/dev/null | tr -c '[:print:]' ' ')"
+      plugin_warn "$plugin" "$name" enable_failed "could not record $plugin as enabled ($(head -c 200 "$WORK/plugin-enable.err" 2>/dev/null | tr -c '[:print:]' ' '))"
       continue
     fi
     listing="$(hermes -p "$name" plugins list --plain --no-bundled </dev/null 2>/dev/null || true)"
     if ! printf '%s\n' "$listing" | awk -v p="$plugin" '$1 == "enabled" && $NF == p { found = 1 } END { exit !found }'; then
-      install_warn SESSION_RESET_INACTIVE "$name" not_enabled "hermes does not list $plugin as enabled: conversations will not reset on a timer"
+      plugin_warn "$plugin" "$name" not_enabled "hermes does not list $plugin as enabled"
       continue
     fi
     printf 'companion-install-host: plugin %s enabled for %s\n' "$plugin" "$name" >&2
@@ -1649,14 +1660,21 @@ check_ignored_config() {
 # the line cannot be moved into gateway.log. What it does not prove: another hermes command that loads plugins (`hermes status`,
 # `hermes tools list`) on the same profile after the snapshot writes the same line to the same file; `hermes plugins list`, `gateway
 # status` and `gateway stop` do not load the plugin and write none. Like
-# check_ignored_config, a gateway that was not started, or that wrote no startup line, is "unverified", said on stderr and
-# not a warning: it is the absence of an answer. A gateway that did start and logged no armed line within the wait is
+# check_ignored_config, a gateway that was not started is "unverified", said on stderr and not a warning: it is the absence of an
+# answer (and the installer has already said NOT RUNNING). A gateway that started and wrote no startup line is that note AND
+# `WARN PRIVATE_GUARD_INACTIVE <profile> no_startup_log`; one that started and logged no armed line within the wait is
 # `WARN PRIVATE_GUARD_INACTIVE <profile> not_armed`.
 check_plugin_armed() {
   local name="$1" waited=0 max="${KINERARY_GATEWAY_LOG_WAIT:-20}" text
   [ -n "$ARMED_LINE_RE" ] || return 0
-  if [ "$GATEWAY_STARTED" != 1 ] || [ "$STARTUP_LOG_SEEN" != 1 ]; then
+  if [ "$GATEWAY_STARTED" != 1 ]; then
+    printf 'companion-install-host: %s: the gateway was not started, so whether %s armed is unverified\n' "$name" "$ARMED_PLUGIN" >&2
+    return 0
+  fi
+  if [ "$STARTUP_LOG_SEEN" != 1 ]; then
+    # Started, and silent: nothing says the guard is running, so it is a warning and not only a note (review of 1.3.2).
     printf 'companion-install-host: %s: the gateway did not show a startup log, so whether %s armed is unverified\n' "$name" "$ARMED_PLUGIN" >&2
+    install_warn PRIVATE_GUARD_INACTIVE "$name" no_startup_log "the gateway wrote no startup log, so nothing shows that $ARMED_PLUGIN is armed: a private conversation is not protected until a refresh ends REFRESHED"
     return 0
   fi
   case "$max" in ''|*[!0-9]*) max=20 ;; esac

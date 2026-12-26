@@ -1522,10 +1522,14 @@ class Executor:
         if done.returncode != 0:
             why = {3: f"a conversation turn was still in flight after waiting {self.cfg.turn_wait}s, so the gateway was NOT "
                       "restarted and nothing was cut; run the step again when the conversation is quiet",
-                   5: "the gateway did not register every tool the release's bridge declares",
-                   6: "the release's bridge source could not be read for its tool names"}.get(done.returncode,
-                                                                                         f"the prompt refresh exited {done.returncode}")
-            raise StepFailed("companion", f"{why}\n{scrub(done.stdout + done.stderr)}")
+                   5: "the gateway restarted, but it did not register every tool the release's bridge declares",
+                   6: "the release's bridge source could not be read for its tool names",
+                   7: "the gateway restarted, but the private-conversation guard is not running: a private conversation is not "
+                      "protected until a refresh ends REFRESHED"}.get(done.returncode, f"the prompt refresh exited {done.returncode}")
+            failed = StepFailed("companion", f"{why}\n{scrub(done.stdout + done.stderr)}")
+            # 5 and 7 come after the restart (companion-refresh-prompts.sh): what was written is running, the check after it failed.
+            failed.restarted = done.returncode in (5, 7)
+            raise failed
         lines = [ln for ln in done.stdout.splitlines() if ln.strip()]
         return lines[-1] if lines else ""
 
@@ -1677,11 +1681,16 @@ class Executor:
             found = REFRESHED.match(done)
             if not found or found.group(1) != name or int(found.group(3)) < 1:
                 raise StepFailed("companion", "the prompt refresh did not confirm the gateway's tools")
-        except StepFailed:
+        except StepFailed as failed:
             # A chain written and not confirmed running (a turn in flight declined the restart, or the restart did not finish) is
             # pending, not delivered. An `unchanged` profile that was not restarted is not a model problem, and a standing
-            # `written_not_restarted` is left as it is.
-            if model_verdict == "applied":
+            # `written_not_restarted` is left as it is. A refresh that failed AFTER the restart (exit 5: a tool missing; exit 7: the
+            # guard not armed) did restart the gateway, so the chain is read back and recorded as a successful run records it: the
+            # owner's page must not say "restart waiting" for a gateway that restarted.
+            if getattr(failed, "restarted", False):
+                if delivery:
+                    self.read_back_model(trip, name, wanted, model_verdict)
+            elif model_verdict == "applied":
                 self.record_model_delivery(trip, name, "written_not_restarted", wanted)
             raise
         say(f"      gateway restarted, {found.group(2)} saved prompt(s) cleared, {found.group(3)} bridge tool(s) registered")
