@@ -6,7 +6,7 @@
  *   POST  .../ack, .../state                             a private turn is delivered and settled like a room's
  *   POST  .../messages {conversation_id, reply_to_seq}   the reply is bound to its turn's conversation, or refused with nothing written (AC-11)
  *   PATCH .../messages/<seq> {conversation_id}           an edit is scoped to the conversation the row is in
- *   POST  .../images, GET .../media/<id>                 a private turn has no picture and no file (files are S4)
+ *   POST  .../images                                    a private turn has no picture route (the files of a private turn are tested in trip-chat-private-files.test.js, S4b)
  *
  * The live request and response pairs are printed as diagnostics (the boundary review reads them).
  */
@@ -270,10 +270,10 @@ describe('S3 site: the reply is bound to its turn\'s conversation (AC-11)', () =
     show(t, 'PATCH scoped', `PATCH .../chat/messages/${mine.body.seq} {"text":"HIJACK"} (no conversation_id, a private row)`, (await wrong[0][1]).body);
   });
 
-  test('a private turn has no picture and no file for the relay (files are S4)', async () => {
+  test('a private turn has no picture route (the companion\'s pictures are not posted into a conversation); its files are S4b\'s, in trip-chat-private-files.test.js', async () => {
     const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64').toString('base64');
     const image = await relay('POST', '/images', { request_id: 'img-priv-1', png_base64: png, reply_to_seq: privTurn });
-    assert.deepEqual([image.status, image.body], [404, { error: 'reply_to_not_found' }], 'the picture route does not know a private turn');
+    assert.deepEqual([image.status, image.body], [409, { error: 'conversation_refused' }], 'a picture naming a private turn is refused, never "not found" (F2)');
     const withConversation = await relay('POST', '/images', { request_id: 'img-priv-2', png_base64: png, conversation_id: solo.id });
     assert.equal(withConversation.status, 400);
     assert.equal(rows("SELECT count(*) n FROM chat_attachments WHERE filename = 'map.png'")[0].n, 0);
@@ -348,5 +348,22 @@ describe('S3 site: the switch off (AC-1): no private row reaches the relay, no r
     assert.equal(rows('SELECT text FROM chat_messages WHERE seq = ?', row)[0].text, 'EARLIER-ANSWER');
     assert.equal(rows('SELECT relay_state FROM chat_messages WHERE seq = ?', privateSeq)[0].relay_state, 'pending');
     show(t, 'AC-1 relay with the switch off', `GET /api/internal/control-plane/chat/pending`, { private_rows: (await pending()).messages.filter((m) => m.conversation_id !== undefined).length });
+  });
+
+  // Boundary review 2026-12-26, F2: a trip that had private turns, then the switch went off (the documented undo). The relay drops a reply target
+  // the site answers `reply_to_not_found` about and posts to the room, so a reply naming the private row with NO conversation must be refused.
+  test('F2: a reply or a picture naming the private row with no conversation is refused (409), never "not found"; the room gets nothing', async (t) => {
+    const before = companionCount();
+    const reply = await relay('POST', '/messages', { text: 'SECRET-ANSWER', request_id: 'off-f2-1', reply_to_seq: privateSeq });
+    assert.deepEqual([reply.status, reply.body], [409, { error: 'conversation_refused' }]);
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64').toString('base64');
+    const image = await relay('POST', '/images', { request_id: 'off-f2-img', png_base64: png, reply_to_seq: privateSeq });
+    assert.deepEqual([image.status, image.body], [409, { error: 'conversation_refused' }]);
+    assert.equal(companionCount(), before, 'nothing written');
+    assert.equal(rows("SELECT count(*) n FROM chat_attachments WHERE filename = 'map.png'")[0].n, 0);
+    // A seq that is no row at all is still 404 reply_to_not_found: the relay's room answer to it still goes, unattached (AC-23).
+    const missing = await relay('POST', '/messages', { text: 'room answer', request_id: 'off-f2-2', reply_to_seq: privateSeq + 1000 });
+    assert.deepEqual([missing.status, missing.body], [404, { error: 'reply_to_not_found' }]);
+    show(t, 'F2 switch off after private turns', `POST /api/internal/control-plane/chat/messages {"reply_to_seq":${privateSeq}} (no conversation_id)`, reply.body);
   });
 });

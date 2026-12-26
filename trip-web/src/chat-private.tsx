@@ -61,11 +61,11 @@ export const sheetTitle = (lang: Lang) => copy(lang, "Who is this for?", "למי
 const sheetIntro = (lang: Lang) => copy(lang,
   "Untick people to write privately to the ones left. Everyone ticked means the whole trip.",
   "להסיר סימון ממי שלא אמור לקרוא. ההודעות יגיעו רק למי שנשאר מסומן. כולם מסומנים: כל הטיול.");
-// D-2, in words: organizers know a conversation exists and who is in it, and read none of it. Nothing here says anything about files (the owner's
-// 2026-12-23 change: files stay private to the parties in the chat; S4 builds that, so S2 makes no claim about them).
+// D-2, in words: organizers know a conversation exists and who is in it, and read none of it. And, since S4a (the owner's 2026-12-23 change to D-6):
+// files and photos sent here stay in the conversation, and a photo reaches the trip album only when its sender chooses to share it.
 const sheetNotice = (lang: Lang) => copy(lang,
-  "Only the people ticked, and you, will read these messages. Organizers can see that a private conversation exists and who is in it, but not what it says.",
-  "רק מי שמסומן יקרא את ההודעות האלה. מארגנים רואים שקיימת שיחה פרטית ומי נמצא בה, אבל לא את תוכנה.");
+  "Only the people ticked, and you, will read these messages and see the files and photos in them. Organizers can see that a private conversation exists and who is in it, but not what it says. A photo reaches the trip album only if the person who sent it shares it.",
+  "ההודעות, הקבצים והתמונות בשיחה גלויים רק למסומנים ולך. מארגנים רואים שקיימת שיחה פרטית ומי נמצא בה, אבל לא את תוכנה. תמונה מגיעה לאלבום הטיול רק אם בוחרים לשתף אותה.");
 const botRole = (lang: Lang) => copy(lang, "The trip companion", "בוט הטיול");
 const writeTo = (lang: Lang, names: string[], everyone: boolean) => (everyone
   ? copy(lang, "Write to everyone", "כתיבה לכולם")
@@ -77,8 +77,6 @@ const tickedLabel = (lang: Lang, name: string) => copy(lang, `${name}: include i
 export const audienceTo = (lang: Lang, names: string[]) => copy(lang, `To: ${list(names)}`, `אל: ${list(names)}`);
 export const backToEveryone = (lang: Lang) => copy(lang, "Back to everyone", "חזרה לכולם");
 export const privateInputHint = (lang: Lang) => copy(lang, "Private message…", "הודעה פרטית…");
-export const filesLockedNote = (lang: Lang) => copy(lang, "Files can't be sent in a private conversation yet", "עדיין אי אפשר לשלוח קבצים בשיחה פרטית");
-export const removeFilesNote = (lang: Lang) => copy(lang, "Remove the files to send this privately. Files can't be sent in a private conversation yet.", "להסיר את הקבצים כדי לשלוח בפרטי. עדיין אי אפשר לשלוח קבצים בשיחה פרטית.");
 export const privateRefusedLabel = (lang: Lang) => copy(lang, "Not sent: this private conversation is not available", "לא נשלחה: השיחה הפרטית אינה זמינה");
 export const announcePrivate = (lang: Lang, names: string[]) => copy(lang, `Writing privately to ${list(names)}`, `כתיבה פרטית אל ${list(names)}`);
 export const announceEveryone = (lang: Lang) => copy(lang, "Writing to everyone", "כתיבה לכולם");

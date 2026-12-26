@@ -1534,8 +1534,9 @@ tripChat.registerRoutes(app, {
   onMessageFiles: (info) => savePhotosFromWebChat(info),
   // A picture in the chat goes to a viewer through the photo gate: a member who keeps places private is seen without them by anyone else.
   // A picture with no owner (the one the companion drew) is nobody's photo.
-  servedImage: async ({ row, viewer, read }) => {
-    if (!row.owner || photoGate.decide({ owner: row.owner, viewer, audience: 'member' }) === 'original') return null;
+  servedImage: async ({ row, viewer, read, strip = false }) => {
+    // `strip`: the caller wants the position off whatever the owner's setting (a private conversation's photo going to the relay).
+    if (!strip && (!row.owner || photoGate.decide({ owner: row.owner, viewer, audience: 'member' }) === 'original')) return null;
     const clean = await photoGate.strip(read());
     return clean ? { bytes: clean } : { withheld: true };
   },
@@ -2664,10 +2665,14 @@ function linkOrCopyPhoto(source, destination, bytes) {
 // Whether a photo of this member's will reach the album when its message is sent: the same gate savePhotosFromWebChat applies first.
 // The file is stored exactly as the member sent it and is never rewritten: a member who keeps places private has the position cut out of
 // every copy that is SENT to anyone else (photoGate, whichever name they ask by), and a later change of mind reaches old photos too.
-const webChatPhotosReachAlbum = (username) => featureOn('chat_photos_to_album') && journey.tripSettings().group_photo_autosave === true
+// `deliberate` is the sender's own "Share to the trip album" on a private photo (trip-chat.js share-to-album). The organizer's automatic
+// saving is about photos reaching the album ON THEIR OWN, so it does not stop a share the sender chose (owner, 2026-12-25). The trip's
+// `chat_photos_to_album` switch and the sender still being on the trip apply to both.
+const webChatPhotosReachAlbum = (username, { deliberate = false } = {}) => featureOn('chat_photos_to_album')
+  && (deliberate === true || journey.tripSettings().group_photo_autosave === true)
   && Boolean(db.prepare('SELECT 1 FROM users WHERE username = ? AND removed_at IS NULL').get(username));
-function savePhotosFromWebChat({ username, text, addressed, createdAt, files, location }) {
-  if (!webChatPhotosReachAlbum(username)) return;
+function savePhotosFromWebChat({ username, text, addressed, createdAt, files, location, deliberate = false }) {
+  if (!webChatPhotosReachAlbum(username, { deliberate })) return;
   const caption = !addressed && text ? (textRules.cleanText(text, { kind: 'multiline', max: 500 }) || '') : '';
   const sentMs = Number.isFinite(Date.parse(createdAt)) ? Date.parse(createdAt) : Date.now();
   const sentAt = new Date(sentMs).toISOString();

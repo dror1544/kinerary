@@ -124,6 +124,11 @@ class Tests(unittest.TestCase):
   # Looking is fine; repeating is not; the room may flow in, never out.
   self.assertIn('Looking at what is already scheduled is fine',section)
   self.assertIn('Never repeat anything said there',section)
+  # #915 release condition: Hermes' memory and session_search are per profile, so a private turn saves nothing and searches nothing
+  # (the guard plugin refuses both; this is the companion's own side of it, and what it says when refused).
+  self.assertIn('Never save anything said there to your memory, and never search your earlier conversations from there',section)
+  self.assertIn('would come back in the room',section)
+  self.assertIn('say plainly that what is said in a private conversation is not kept for the other chats',section)
   self.assertIn('What was said in the room may be used in a private conversation; nothing said in a private conversation is ever used in the room',section)
   # Declining: plain words, the way back, the button's own name, and no promise to do it on the side.
   self.assertIn('not available in a private conversation',section)
@@ -176,6 +181,15 @@ class Tests(unittest.TestCase):
   td,o,c=self.go(d); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
   overlay=yaml.safe_load((o/'config.overlay.yaml').read_text())
   self.assertEqual(overlay['timezone'],'Asia/Tokyo')
+ def test_soul_writes_the_hotel_address_in_the_room_and_still_guards_where_a_person_is(self):
+  # Owner, 2026-12-26: the companion refused to write the family's own hotel address in the room, because the
+  # button rules said "do not write ... the street address in the room". Everyone in the room is on the trip.
+  # A person's own location is a different rule and must survive.
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
+  soul=(o/'SOUL.md').read_text()
+  self.assertNotIn('or the street address in the room',soul)
+  self.assertIn('When someone asks for the address of the hotel or of any place on the trip, write it out in the room',soul)
+  self.assertIn('not a street address or a place name\n  that pinpoints the person',soul)
  def test_soul_schedules_messages_at_nine_local(self):
   td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr)
   soul=(o/'SOUL.md').read_text(); tz=json.loads((ROOT/'example.handoff.json').read_text())['trip']['timezone']

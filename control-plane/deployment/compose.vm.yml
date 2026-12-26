@@ -413,6 +413,8 @@ services:
     environment:
       # Owner dashboard S2 (docs/specs/sprint-10/x-owner-dashboard.md): "1" records each model call in model_usage_events.
       USAGE_LEDGER_ENABLED: ${USAGE_LEDGER_ENABLED:-}
+      # Strategy profiles and usage limits (x-owner-f4-strategy-profiles.md). Exactly 1 is on; needs USAGE_LEDGER_ENABLED=1 to enforce anything.
+      STRATEGY_PROFILES_ENABLED: ${STRATEGY_PROFILES_ENABLED:-}
       # Token counts for Hermes one-shot calls (docs/specs/sprint-10/x-owner-f1-ledger-coverage.md). "1" starts them in the CLI's JSON
       # format so the cost ledger gets the model and the tokens; anything else leaves them exactly as they were. Needs the ledger on.
       HERMES_ONESHOT_USAGE: ${HERMES_ONESHOT_USAGE:-}

@@ -166,8 +166,10 @@ export type VisionReadResult =
   | { ok: true; text: string; truncated: boolean; coverage: DocumentCoverageUnit[]; transcript: VisionTranscript }
   | {
       ok: false;
-      reason: "UNSUPPORTED_TYPE" | "TOO_LARGE" | "NO_TEXT" | "IDENTITY_DOCUMENT" | "NOT_CONFIGURED" | "FAILED";
+      reason: "UNSUPPORTED_TYPE" | "TOO_LARGE" | "NO_TEXT" | "IDENTITY_DOCUMENT" | "NOT_CONFIGURED" | "FAILED" | "LIMIT_REACHED";
       detail?: string;
+      /** Only with `LIMIT_REACHED`: the event that stopped the look (absent: it could not be recorded). */
+      limit?: { eventId: string };
     };
 
 /** A transcript made into document text, with the checks a typed document's text gets. */
@@ -217,6 +219,8 @@ export async function readWithVision(
     ...attributionFor(input),
     ...(input.timeoutMs ? { timeoutMs: input.timeoutMs } : {}),
   });
+  // A usage limit stopped the look before any model was contacted: not a failed reading, and nothing about the file.
+  if (!result.ok && result.reason === "LIMIT_REACHED") return { ok: false, reason: "LIMIT_REACHED", ...(result.limit ? { limit: result.limit } : {}) };
   if (!result.ok) {
     return {
       ok: false,

@@ -145,6 +145,7 @@ export const TRIP_ID_TABLES_WITHOUT_FK: Readonly<Record<string, UnkeyedTripTable
   feature_switch_history: { column: "trip_id", purge: "keep_id_only", why: "who changed which switch, and when: ids and booleans, no text" },
   flight_provider_calls: { column: "trip_id", purge: "keep_id_only", why: "a count of provider calls per month: the usage ledger" },
   flight_provider_usage: { column: "trip_id", purge: "keep_id_only", why: "a count of provider calls per month: the usage ledger" },
+  limit_events: { column: "trip_id", purge: "keep_id_only", why: "a usage limit that was reached: ids, amounts and dates, no text; kept like the usage ledger (`subject_id` may be the trip's id too)" },
   model_usage_events: { column: "trip_id", purge: "keep_id_only", why: "the usage ledger (owner, 2026-12-25): tokens and cost, no text" },
   trip_deletion_requests: { column: "trip_id", purge: "keep_id_only", why: "the tombstone: ids, dates, choice and counts; it has no foreign key so that it outlives the purge" },
 });

@@ -54,7 +54,8 @@ import { checkDocumentStore, documentStoreFromEnv } from "../document-store.js";
 import { documentStoreNotice } from "./document-store-notice.js";
 import { startDocumentSweeper } from "../document-sweeper.js";
 import { codexIsolationProblem, judgeTimeoutMs, runnerForBinding, taskTimeoutMs } from "../model-runner.js";
-import { startTaskOverrideRefresh, switchableRunner } from "../model-task-settings.js";
+import { startTaskOverrideRefresh, switchableRunner, verifyCodexOverrides } from "../model-task-settings.js";
+import { limitGate, profileChainsOf, strategyProfilesSetting, strategyTick, STRATEGY_PROFILES_SETTING } from "../model-limits.js";
 import { modelCredentialStoreFromEnv } from "../model-credentials.js";
 import { modelSettingsSync, withCredentialScrub } from "./model-settings-sync.js";
 import { HttpTelegramClient, TELEGRAM_API_ROOT, telegramApiRoot, type TelegramClient } from "./telegram-api.js";
@@ -72,6 +73,8 @@ import { httpSenderSite } from "./whatsapp/identity-claim.js";
 import { WhatsAppIdentityPrompt } from "./whatsapp/identity-prompt.js";
 import { WhatsAppPresence } from "./whatsapp/presence.js";
 import { startWhatsAppPresenceSweep } from "./whatsapp/presence-sweep.js";
+import { httpSiteReader } from "../identity/backfill.js";
+import { startIdentityBackfillSweep } from "../identity/backfill-sweep.js";
 import { WhatsAppConfigError, createWhatsAppTransport, whatsappRuntimeConfig, type WhatsAppRuntimeConfig, type WhatsAppTransport } from "./whatsapp/runtime.js";
 import { GroupContext } from "./group-context.js";
 import { HttpTripPhotoGateway } from "./trip-photo-gateway.js";
@@ -524,14 +527,32 @@ async function main(): Promise<void> {
   const usageLedger = usageLedgerFromEnv(process.env, runtime.db, log, "relay");
   // The Hermes one-shots this process runs (the extraction fallback) have no runner to wrap: they record through the process's ledger.
   setProcessUsageLedger(usageLedger);
+  // Strategy profiles and usage limits (docs/specs/sprint-10/x-owner-f4-strategy-profiles.md). OFF unless STRATEGY_PROFILES_ENABLED=1, and
+  // said either way: off, no gate exists, nothing is loaded and nothing is read from the ledger for a limit, and every call is served as
+  // it was before. On, the gate reads the ledger, so it also needs USAGE_LEDGER_ENABLED=1 (without it no limit is enforced, and the
+  // owner's pages say so: the enforcement state below carries `ledger_on`).
+  const strategySetting = strategyProfilesSetting(process.env);
+  if (strategySetting.unrecognized) {
+    log(structuredLog("warn", "strategy_profiles.setting_unrecognized", { setting: STRATEGY_PROFILES_SETTING, hint: "only 1 enables strategy profiles; treating this as off" }));
+  }
+  const strategyOn = strategySetting.enabled && runtime.db !== undefined;
+  log(structuredLog(strategyOn ? "info" : "warn", strategyOn ? "strategy_profiles.enabled" : "strategy_profiles.disabled", {
+    process: "relay",
+    ...(strategySetting.enabled && !runtime.db ? { reason: "no database in this process" } : {}),
+    ...(strategyOn && !usageLedger ? { effect: "no limit is enforced: USAGE_LEDGER_ENABLED is not 1 in this relay" } : {}),
+  }));
+  const limits = strategyOn && runtime.db ? limitGate(runtime.db, { ledgerOn: () => usageLedger !== undefined, log }) : undefined;
   const modelRunner = envRunner
     ? withUsageLedger(withCredentialScrub(switchableRunner(
         envRunner,
         (task, binding) => runnerForBinding(binding.runner, binding.model, taskTimeoutMs(task), task, modelEnv.env()),
         // The judge's entries each get their own clock (an HTTP entry's 3 s is no budget for a CLI entry behind it).
         (task, entry) => (task === "group_judge" ? judgeTimeoutMs(modelEnv.env(), entry.runner).ms : undefined),
+        limits ? { limits, profileChains: profileChainsOf } : {},
       ), modelEnv.values), usageLedger)
     : undefined;
+  // The companion's gate asks the same limits, for the turn it is about to hand over (F4-7). Absent when strategy profiles are off.
+  const companionLimits = limits ? { decide: (tripId: string) => limits.decideService("companion", { tripId }, new Date()) } : undefined;
   // The group judge: asked, last of all, whether an unaddressed group message
   // is meant for the assistant. Its model is the `group_judge` task
   // (JUDGE_RUNNER / JUDGE_MODEL / JUDGE_TIMEOUT_MS / JUDGE_MIN_CONFIDENCE);
@@ -710,6 +731,7 @@ async function main(): Promise<void> {
   let stopOverrides: (() => void) | undefined;
   let stopEventsPurge: (() => void) | undefined;
   let stopPresenceSweep: (() => void) | undefined;
+  let stopIdentityBackfill: (() => void) | undefined;
   let stopWhatsApp: (() => void) | undefined;
   let stopWebChat: (() => void) | undefined;
   let stopHealthBeat: (() => void) | undefined;
@@ -807,6 +829,7 @@ async function main(): Promise<void> {
       modelRunner,
       ...(assistantEvents ? { assistantEvents } : {}),
       ...(groupJudge ? { groupJudge } : {}),
+      ...(companionLimits ? { companionLimits } : {}),
       ...(organizerDocumentRoute ? { organizerDocumentRoute: true } : {}),
       log,
     });
@@ -836,6 +859,7 @@ async function main(): Promise<void> {
         media: { store: mediaStore, baseUrl: mediaBaseUrl, log },
         ...(moments ? { moments } : {}),
         ...(groupJudge ? { groupJudge } : {}),
+        ...(companionLimits ? { companionLimits } : {}),
         ...(assistantEvents ? { assistantEvents } : {}),
         outageNotices: new OutageNoticeLimiter(),
         identity: { presence, ...(identityPrompt ? { prompt: identityPrompt } : {}) },
@@ -859,6 +883,7 @@ async function main(): Promise<void> {
         media: { store: mediaStore, baseUrl: mediaBaseUrl, log },
         // The same judge the groups use: asked only in a room whose Bot behavior is `judge` (relay/web/behavior.ts).
         ...(groupJudge ? { groupJudge } : {}),
+        ...(companionLimits ? { companionLimits } : {}),
         ...(assistantEvents ? { assistantEvents } : {}),
         log,
       });
@@ -880,6 +905,14 @@ async function main(): Promise<void> {
       ...(runtime.tripPhotos ? { site: httpSenderSite({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, runtimeExchangeKey: runtime.tripPhotos.exchangeKey, log }) } : {}),
       log,
     });
+    // The identity backfill's standing chore (single-message-identity PR 4): for each trip whose `single_identity` switch is on, copy what the old
+    // identity tables hold into `trip_identities` once as soon as the switch is seen on, and again every hour. A trip whose switch is off is never
+    // listed (nothing of the new table is read or written for it, and the trip site is not asked). Best effort: a failure is one fixed-word line.
+    stopIdentityBackfill = startIdentityBackfillSweep({
+      db: runtime.db,
+      siteReader: runtime.tripPhotos ? httpSiteReader({ runtimeOrigin: runtime.tripPhotos.runtimeOrigin, exchangeKey: runtime.tripPhotos.exchangeKey, log }) : null,
+      log,
+    });
     // The owner dashboard's live view (S4): this relay's heartbeat and its WhatsApp bridge's state, for the API to read. OFF unless
     // OWNER_LIVE_ENABLED=1, and said either way. The view's message feed is the assistant events above, so it is also said here when the
     // two do not agree: a view switched on over events that are not recorded is empty, and nothing else would say why.
@@ -893,8 +926,20 @@ async function main(): Promise<void> {
     // `/model` writes the override to the database and the switchable runner
     // never reads it back — the command reports success and changes nothing.
     if (modelRunner) {
-      stopOverrides = startTaskOverrideRefresh(runtime.db, modelRunner, log, undefined, undefined,
-        modelEnv.hooks(modelRunner, (env) => modelRunnerFromEnv(env)));
+      const credentialHooks = modelEnv.hooks(modelRunner, (env) => modelRunnerFromEnv(env));
+      // The strategy rides the same tick as the overrides, after them: loaded and applied when the switch is on, and in every case the
+      // relay's own word on whether limits are enforced is written (the owner's pages read it).
+      const strategyStep = strategyTick({
+        db: runtime.db, enabled: strategyOn, ledgerOn: usageLedger !== undefined, ...(limits ? { gate: limits } : {}),
+        apply: (strategy) => modelRunner.applyStrategy(strategy),
+        // A codex entry of a profile or of a limit's chain is probed like any other before it can serve.
+        verify: (chains) => verifyCodexOverrides(chains, log),
+        log,
+      });
+      stopOverrides = startTaskOverrideRefresh(runtime.db, modelRunner, log, undefined, undefined, {
+        before: credentialHooks.before,
+        after: async () => { try { await credentialHooks.after(); } finally { await strategyStep(); } },
+      });
     }
   }
 
@@ -927,6 +972,7 @@ async function main(): Promise<void> {
     stopOverrides?.();
     stopEventsPurge?.();
     stopPresenceSweep?.();
+    stopIdentityBackfill?.();
     stopHealthBeat?.();
     // A signal's shutdown is bounded by the container runtime's stop timeout; one the relay starts itself is not. If a close stalls the
     // relay would sit with every loop stopped and no exit, which is worse than the state the self-restart cures, so there is a deadline.

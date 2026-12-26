@@ -93,7 +93,7 @@ export interface InterpretPayload {
 
 export type InterpretResult =
   | { ok: true; payload: InterpretPayload; attempts: number; ms: number; usage?: ModelUsage }
-  | { ok: false; reason: RunnerFailure; detail?: string; attempts: number; ms: number; usage?: ModelUsage };
+  | { ok: false; reason: RunnerFailure; detail?: string; attempts: number; ms: number; usage?: ModelUsage; limit?: { eventId: string } };
 
 // ── Parsing: this function is the schema ─────────────────────────────────────
 
@@ -2296,7 +2296,7 @@ export async function extractIntakeFromDocument(
 
   const used = usage ? { usage } : {};
   if (!result.ok) {
-    return { ok: false, reason: result.reason, detail: result.detail, attempts: result.attempts, ms: result.ms, ...used };
+    return { ok: false, reason: result.reason, detail: result.detail, attempts: result.attempts, ms: result.ms, ...used, ...(result.limit ? { limit: result.limit } : {}) };
   }
   return { ok: true, payload: result.value, attempts: result.attempts, ms: result.ms, ...used };
 }
@@ -2322,7 +2322,7 @@ export async function interpretBurst(
     parse: (raw) => parseInterpretPayload(raw, messageIds),
     ...attributionFor(args),
   });
-  if (!result.ok) return { ok: false, reason: result.reason, detail: result.detail, attempts: result.attempts, ms: result.ms };
+  if (!result.ok) return { ok: false, reason: result.reason, detail: result.detail, attempts: result.attempts, ms: result.ms, ...(result.limit ? { limit: result.limit } : {}) };
   return { ok: true, payload: result.value, attempts: result.attempts, ms: result.ms };
 }
 

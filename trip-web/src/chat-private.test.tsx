@@ -4,9 +4,9 @@
  * tests/trip-chat-private.test.js, and the two-member check against the real server is in the S2 handover.
  *
  * What is pinned: the switch (`web_chat_private`, off unless the literal true: no button, no call, a private row the browser still holds is not
- * drawn); the people sheet (a real dialog, real checkboxes, all ticked, keyboard and focus, the organizers sentence and nothing about files); what
- * confirming sends (the others only, `with_bot`), the audience line and the POST naming exactly the conversation the site gave; files closed while
- * private; the marked rows (lock, names, tint) and a pending private message marked too; the reply rules (a private message sets its conversation, a
+ * drawn); the people sheet (a real dialog, real checkboxes, all ticked, keyboard and focus, the organizers sentence and what happens to a photo); what
+ * confirming sends (the others only, `with_bot`), the audience line and the POST naming exactly the conversation the site gave; (files in a private
+ * conversation, S4a, are chat-private-files.test.tsx); the marked rows (lock, names, tint) and a pending private message marked too; the reply rules (a private message sets its conversation, a
  * a room message is replied to only after "Back to everyone"); a refused private send; Hebrew and right-to-left.
  */
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
@@ -162,7 +162,7 @@ describe("the people sheet (AC-14)", () => {
     expect(within(dialog).getByRole("button", { name: "Write to everyone" })).toBeEnabled();
   });
 
-  it("says in words that organizers see that a conversation exists and who is in it, not what is said, and makes no claim about files", async () => {
+  it("says in words that organizers see that a conversation exists and who is in it, not what is said, and that a photo reaches the trip album only when its sender shares it", async () => {
     chatServer({});
     renderTrip();
     await openDock();
@@ -170,7 +170,9 @@ describe("the people sheet (AC-14)", () => {
     const text = dialog.textContent ?? "";
     expect(text).toContain("Organizers can see that a private conversation exists and who is in it, but not what it says.");
     expect(dialog).toHaveAccessibleDescription(/Organizers can see that a private conversation exists/);
-    expect(text).not.toMatch(/everyone on the trip|seen by everyone|photos|files/i);
+    expect(text).toContain("A photo reaches the trip album only if the person who sent it shares it.");
+    expect(text).not.toMatch(/seen by everyone|Files you send here/i); // D-6's older reading is gone
+    expect(text).not.toMatch(/yet/);
   });
 
   it("focus goes into the sheet, Tab stays inside it, Escape closes it before anything else, and focus returns to the people button", async () => {
@@ -300,44 +302,6 @@ describe("confirming sets who the next messages are for", () => {
     await chooseAndConfirm(ALL_OTHERS, /^Write to Person 1, Victor$/);
     expect(await within(sheet()).findByRole("alert")).toHaveTextContent("A private message can't go to one of these people");
     expect(document.querySelector(".chat-audience")).toBeNull();
-  });
-});
-
-describe("files are closed while the audience is private", () => {
-  it("the attach button stays reachable, says why, and picks nothing", async () => {
-    const server = chatServer({});
-    renderTrip();
-    await openDock();
-    const attach = screen.getByRole("button", { name: "Attach files" });
-    expect(attach).not.toHaveAttribute("aria-disabled");
-    await chooseAndConfirm(["Victor", ...ALL_OTHERS], /^Write to Person 1$/);
-    await screen.findByRole("group", { name: "Writing privately to Person 1" });
-    const locked = screen.getByRole("button", { name: "Files can't be sent in a private conversation yet" });
-    expect(locked).toHaveAttribute("aria-disabled", "true");
-    expect(locked).not.toBeDisabled(); // reachable by keyboard and a screen reader
-    expect(document.querySelector<HTMLInputElement>(".chat-file-input")!.disabled).toBe(true);
-    fireEvent.click(locked);
-    expect(posts(server, "/api/chat/attachments")).toEqual([]);
-    expect(screen.queryByText(/Files you send here are seen by everyone/)).toBeNull();
-  });
-
-  it("a file already in the box when the audience turns private holds the send, with a line saying why, and nothing is posted", async () => {
-    // An upload that never ends: the chip is in the box.
-    vi.stubGlobal("XMLHttpRequest", class { upload = {}; open() {} setRequestHeader() {} send() {} abort() {} });
-    const server = chatServer({});
-    renderTrip();
-    await openDock();
-    const input = document.querySelector<HTMLInputElement>(".chat-file-input")!;
-    fireEvent.change(input, { target: { files: [new File([new Uint8Array(10)], "map.png", { type: "image/png" })] } });
-    await waitFor(() => expect(document.querySelector(".chat-chip, .chat-composer-file, .chat-chips")).not.toBeNull());
-    await chooseAndConfirm(["Victor", ...ALL_OTHERS], /^Write to Person 1$/);
-    await screen.findByRole("group", { name: "Writing privately to Person 1" });
-    expect(screen.getByText("Remove the files to send this privately. Files can't be sent in a private conversation yet.")).toBeInTheDocument();
-    fireEvent.change(box(), { target: { value: "with a file" } });
-    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
-    fireEvent.submit(document.querySelector(".chat-composer")!);
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(posts(server)).toEqual([]);
   });
 });
 
@@ -565,6 +529,7 @@ describe("AC-14: Hebrew and right-to-left", () => {
     const dialog = sheet();
     expect(dialog).toHaveTextContent("למי לשלוח?");
     expect(dialog).toHaveTextContent("מארגנים רואים שקיימת שיחה פרטית ומי נמצא בה, אבל לא את תוכנה.");
+    expect(dialog).toHaveTextContent("תמונה מגיעה לאלבום הטיול רק אם בוחרים לשתף אותה.");
     expect(within(dialog).getByRole("button", { name: "כתיבה לכולם" })).toBeInTheDocument();
     for (const name of ["שם 2", "שם 3", "שם 4", "שם 5", "שם 6"]) fireEvent.click(within(dialog).getByRole("checkbox", { name: new RegExp(`^${name}:`) }));
     fireEvent.click(within(dialog).getByRole("checkbox", { name: /^הבוט:|^Victor:|^ויקטור:/ }));

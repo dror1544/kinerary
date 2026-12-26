@@ -62,7 +62,7 @@ import {
 import { redeemTelegramLinkToken, telegramLinkTokenFromStartPayload } from "../telegram-link-token.js";
 import { bindSecondaryOrganizerChat, redeemSecondaryOrganizerToken, secondaryOrganizerTokenFromStartPayload } from "../secondary-organizers.js";
 import { isAddressedToAssistant } from "./addressing.js";
-import { companionGate, type GateDecision, type GateDeps, type InboundTurn, type MomentsPort } from "./companion-gate.js";
+import { companionGate, type CompanionLimits, type GateDecision, type GateDeps, type InboundTurn, type MomentsPort } from "./companion-gate.js";
 import type { GroupJudge, JudgeOutcome } from "./group-judge.js";
 import type { InboundFacts, LevelChangeFacts } from "../analytics/relay-facts.js";
 import { coerceLanguage, uiString, type Language } from "../intake-copy.js";
@@ -120,6 +120,7 @@ import { asksForTripApp, couldAskForTripApp, openTripMessage, type OpenTripMessa
 import { asksToStartFresh, couldAskToStartFresh } from "./start-fresh.js";
 import { normaliseBotUsername } from "../bot-username.js";
 import { identityShadow } from "../identity/shadow.js";
+import { noteTelegramSighting } from "../identity/telegram-seen.js";
 
 /** A message the connector should send itself, rather than routing to an agent. */
 export interface DirectReply {
@@ -529,6 +530,8 @@ export interface DispatchOptions {
    * stays testable without a network.
    */
   groupJudge?: GroupJudge;
+  /** A trip's usage limit on the companion (companion-gate.ts `CompanionLimits`). Absent: never asked. */
+  companionLimits?: CompanionLimits;
   /**
    * Do not wait for the judge. When a group message reaches the judge step, return
    * `{ kind: "judge_pending", ask }` instead of awaiting the model; the caller runs
@@ -1708,6 +1711,8 @@ function telegramGateDeps(
     assistantHandle: botIdentity.username,
     // Dual read (single_identity): the OLD answer, always; with the switch on the new resolver is also asked and a difference is logged by kind.
     resolvePerson: identityShadow(db, { log }).wrapResolver("telegram", (tripId, senderId) => resolveTripPerson(db, tripId, senderId)),
+    // Telegram's last seen (single_identity_telegram_seen): one background sighting per person per ten minutes; best effort, never delays the turn.
+    sighting: (turn, tripId) => noteTelegramSighting(db, { tripId, message, photo: turn.attachment?.kind === "image", log }),
     // A FILE FROM THE ORGANIZER, AFTER CONFIRMATION, is this relay's to read -
     // proposed back to them for approval, never handed to the companion to
     // write onto the site on its own. Only the organizer's own private chat,
@@ -1772,6 +1777,7 @@ function telegramGateDeps(
     ...(options.groupExchanges ? { groupExchanges: options.groupExchanges } : {}),
     ...(options.moments ? { moments: options.moments } : {}),
     ...(options.groupJudge ? { groupJudge: options.groupJudge } : {}),
+    ...(options.companionLimits ? { companionLimits: options.companionLimits } : {}),
     ...(options.deferJudge ? { deferJudge: true } : {}),
     ...(options.judgedOutcome !== undefined ? { judgedOutcome: options.judgedOutcome } : {}),
     ...(options.assistantEvents ? { assistantEvents: true } : {}),

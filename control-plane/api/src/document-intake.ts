@@ -100,7 +100,9 @@ export interface RegisteredDocument {
 export type IngestOutcome =
   | { kind: "registered"; document: RegisteredDocument }
   | { kind: "refused"; reason: "IDENTITY_DOCUMENT" }
-  | { kind: "unreadable"; reason: "UNSUPPORTED_TYPE" | "TOO_LARGE" | "UNREADABLE" | "NO_TEXT"; detail?: string };
+  | { kind: "unreadable"; reason: "UNSUPPORTED_TYPE" | "TOO_LARGE" | "UNREADABLE" | "NO_TEXT"; detail?: string }
+  /** A usage limit stopped the look at a photo or a scan: nothing is wrong with the file and nothing was kept. `limit` is absent when the event could not be recorded. */
+  | { kind: "limited"; limit?: { eventId: string } };
 
 export interface IngestContext {
   db: pg.Pool;
@@ -228,6 +230,7 @@ export async function ingestDocument(
     const seen = looked.result;
     if (!seen.ok) {
       if (seen.reason === "IDENTITY_DOCUMENT") return { kind: "refused", reason: "IDENTITY_DOCUMENT" };
+      if (seen.reason === "LIMIT_REACHED") return { kind: "limited", ...(seen.limit ? { limit: seen.limit } : {}) };
       if (seen.reason === "NOT_CONFIGURED") {
         return { kind: "unreadable", reason: unreadable, ...(typed.detail ? { detail: typed.detail } : {}) };
       }
@@ -381,7 +384,7 @@ export function intakeProcessingConfig(
 
 export type DocumentExtractionOutcome =
   | { kind: "ok"; documentId: string; text: string; payload: InterpretPayload; reused: boolean }
-  | { kind: "failed"; documentId: string; reason: string; detail?: string };
+  | { kind: "failed"; documentId: string; reason: string; detail?: string; limit?: { eventId: string } };
 
 export interface ExtractionContext {
   db: pg.Pool;
@@ -435,7 +438,7 @@ export async function extractRegisteredDocument(
     ...(ctx.timeoutMs ? { timeoutMs: ctx.timeoutMs } : {}),
   });
   if (!result.ok) {
-    return { kind: "failed", documentId: doc.documentId, reason: result.reason, ...(result.detail ? { detail: result.detail } : {}) };
+    return { kind: "failed", documentId: doc.documentId, reason: result.reason, ...(result.detail ? { detail: result.detail } : {}), ...(result.limit ? { limit: result.limit } : {}) };
   }
 
   const saved = await saveExtraction(ctx.db, {

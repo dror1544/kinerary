@@ -644,8 +644,14 @@ them after any refresh of the snapshot — `HERMES_REV` is then
 `<sha>-p<hash of the patch set>`, and a bare sha means the patches are gone.
 Currently carried: `0001-tool-call-payload-key-aliases`, without which a
 deferred tool call whose payload the model spelled `parameters` is silently
-never invoked; `0002-relay-media-dir` (above); and `0003-postgresql-client`,
-the `psql` the fleet monitor's MCP shells out to. The image running on
+never invoked; `0002-relay-media-dir` (above); `0003-postgresql-client`,
+the `psql` the fleet monitor's MCP shells out to; `0004-relay-only-async-delivery`,
+without which a background result or a scheduled message on a relay-only
+gateway is never delivered; and `0005-read-denylist-conversation-stores`, which
+keeps the companion's file tools out of the session database, transcripts, logs,
+staged writes and media caches (a private web conversation's words must not
+reach the room through them) and leaves `$HERMES_RELAY_MEDIA_DIR` readable by
+exact path only. The image running on
 2026-09-28 was `ab0d98414-pbf43d580` (the 0001+0002 set, per the regression
 plan `docs/test-reports/regression-plan-2026-09-28-saturday-window-monitor-and-hermes-image.md`
 section 5); an image built with 0003 has another hash, so until it is deployed
@@ -1580,6 +1586,11 @@ written to `audit_events` (action `owner.*`; the actor is an owner id, never a u
 routes are gone (404). The four `owner_*` tables stay, harmless (migrations `20261204100000` and `20261204140000` are `rollback: compatible`).
 The ledger is switched off by unsetting `USAGE_LEDGER_ENABLED` and restarting; `model_usage_events` and `model_prices` stay, harmless
 (migrations `20261205100000` and `20261205150000` are `rollback: compatible`).
+
+**Strategy profiles and limits (F4).** Off unless the relay has `STRATEGY_PROFILES_ENABLED=1` (exactly `1`). On, the relay reads the
+owner's profiles every 30 seconds, serves a profile's chain, and checks usage limits against the ledger before a call starts, so it
+also needs `USAGE_LEDGER_ENABLED=1` on the relay; without it the pages say limits are not enforced. The pages work while it is off.
+Way back: unset it and restart the relay; the tables of migration `20261223200000` (`rollback: compatible`) stay, harmless.
 **Before rolling the VM back to a release without the owner dashboard, remove the `owner` block first**: the profile's top level
 is strict, so an older api refuses a profile that carries it (the set-aside only protects this release from a bad block).
 

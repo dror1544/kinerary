@@ -44,7 +44,7 @@ const PROVIDER_IDS: readonly string[] = COMPANION_PROVIDERS.map((p) => p.id);
 export const COMPANION_MODEL_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/;
 /** A provider a profile may hold without the owner being able to save it. */
 /** A model id never looks like a credential: a key that ended up in a model field is not saved and not served. */
-export const KEYLIKE_MODEL = /(?:^|\/)(?:(?:sk|rk|pk)[-_]|ghp_|gho_|xox|AKIA|eyJ)|[A-Za-z0-9]{40,}/;
+export const KEYLIKE_MODEL = /(?:^|[^A-Za-z0-9])(?:(?:sk|rk|pk)[-_]|ghp_|gho_|ghs_|github_pat_|glpat-|hf_|xox|xai-|AKIA|AIza|ya29\.|eyJ)|[A-Za-z0-9]{40,}/;
 export const STATE_PROVIDER_SHAPE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export const MAX_COMPANION_CHAIN = 4;
 export const MAX_STATE_CHAIN = 9;

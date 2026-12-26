@@ -647,7 +647,9 @@ describe('structure: no road that serves a stored photo goes around the gate', (
   });
 
   test('server.js hands the gate to the chat and the library', () => {
-    assert.match(server, /servedImage: async \(\{ row, viewer, read \}\)/);
+    // `strip` (S4b): a private conversation's photo goes to the relay with no position whatever the owner's setting; it can only narrow.
+    assert.match(server, /servedImage: async \(\{ row, viewer, read, strip = false \}\)/);
+    assert.match(server, /if \(!strip && \(!row\.owner \|\| photoGate\.decide\(/);
     assert.match(server, /photoBytes: \(\{ owner, bytes \}\)/);
   });
 
