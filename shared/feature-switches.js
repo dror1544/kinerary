@@ -258,6 +258,26 @@ const FEATURE_SWITCHES = Object.freeze([
     surfaces: Object.freeze(['site', 'relay']),
     memberVisible: true,
   }),
+  // Delete a trip from the organizer dashboard (docs/specs/sprint-10/x-trip-delete.md, slice S1; owner decisions 2026-12-24 and
+  // 2026-12-25). The trip's OWNER, from a full session (password or Google), can archive a trip or remove everything through the worker and
+  // the teardown order, and any organizer can mark a trip cancelled or postponed. OFF everywhere until an operator turns it on: off or unknown,
+  // every route behind it answers 404, owner included, and nothing here changes. It is never switched on with `--all` without the owner's word,
+  // because it reaches every family's trip in use. Not member-visible: the name of an unreleased feature is itself withheld.
+  Object.freeze({
+    name: 'trip_delete',
+    summary: 'The owner can archive a trip or remove everything from the dashboard, through the worker and the teardown order',
+    surfaces: Object.freeze(['control_plane']),
+    memberVisible: false,
+  }),
+  // The owner's memory of an archived trip (the same spec, slice S4/S6). With it off when a trip is archived, the archive is made and no memory
+  // copy is written; one can be made later from the archive. The surface itself also refuses until MEMORY_MCP_ENABLED=1 is set, because it is an
+  // account-level surface, not a trip's. OFF everywhere until an operator turns it on.
+  Object.freeze({
+    name: 'owner_memory',
+    summary: 'Archiving this trip makes the owner\'s memory copy, readable through the owner memory API and the memory MCP',
+    surfaces: Object.freeze(['control_plane']),
+    memberVisible: false,
+  }),
 ]);
 
 // Fail loud at load: a malformed registry is a code bug, not a runtime state.

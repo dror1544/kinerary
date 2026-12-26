@@ -506,7 +506,8 @@ describe("owner dashboard S6: announcements", { skip: skip ? "no CONTROL_PLANE_T
       ]);
       assert.ok(!dump.includes(chat), "no chat id");
       assert.ok(!dump.includes("secret.person@example.test"), "no address");
-      assert.ok(!dump.includes("8741"), "no message text");
+      // The words, not the number: four digits can appear by chance in a random id or a timestamp.
+      assert.ok(!dump.includes("unique sentence about captions"), "no message text");
       assert.ok(lines.some((l) => l.includes("announcement.delivery_failed")), "the failure is logged, as a class only");
       const audit = await pool.query("SELECT action, evidence FROM control_plane.audit_events WHERE actor_ref = $1 ORDER BY occurred_at", [`owner:${owner.id}`]);
       assert.deepEqual(audit.rows.map((r) => r.action), ["owner.announcement.created", "owner.announcement.test_sent", "owner.announcement.sent"]);
