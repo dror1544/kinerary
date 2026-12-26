@@ -1,0 +1,955 @@
+diff --git a/agent/context_references.py b/agent/context_references.py
+index 894885b..026ab50 100644
+--- a/agent/context_references.py
++++ b/agent/context_references.py
+@@ -530,6 +530,15 @@ def _ensure_reference_path_allowed(path: Path) -> None:
+         raise ValueError("path is a sensitive credential file and cannot be attached")
+     if any(_is_under(path, blocked_dir) for blocked_dir in blocked_dirs):
+         raise ValueError("path is a sensitive credential or internal Hermes path and cannot be attached")
++    # A saved tool result (cache/spillover) is never put in front of the model on a person's say-so, not
++    # even the one the session itself saved: the model reads its own with read_file (patch 0006).
++    try:
++        from agent.file_safety import is_spillover_path
++        spilled = is_spillover_path(str(path))
++    except Exception:
++        raise ValueError("path could not be verified against the saved-result store and cannot be attached")
++    if spilled:
++        raise ValueError("path is a saved tool result and cannot be attached")
+     # Anchor to the canonical read deny-list (agent/file_safety.get_read_block_error): the
+     # narrow list above never caught auth.json, .anthropic_oauth.json, mcp-tokens/, webhook
+     # secrets or project .env files, and it grows automatically with that deny-list.
+diff --git a/agent/file_safety.py b/agent/file_safety.py
+index 54916dc..8a5bf4b 100644
+--- a/agent/file_safety.py
++++ b/agent/file_safety.py
+@@ -7,6 +7,7 @@ clear denial for models that respect tool errors plus a visible audit trail.
+ 
+ from __future__ import annotations
+ 
++import hashlib
+ import os
+ from pathlib import Path
+ from contextlib import suppress
+@@ -395,7 +396,16 @@ _CONVERSATION_STORE_DIRS = (
+ )
+ # ``cache/scratch`` is where Hermes points TMPDIR (hermes_bootstrap), so with no HERMES_RELAY_MEDIA_DIR set a relay
+ # attachment (``tempfile.mkstemp``, patch 0002) lands there.
+-_ENUMERATION_ONLY_DIRS = (("cache", "generated"), ("cache", "scratch"))
++# ``cache/spillover`` (patch 0006) is exact-path-only AND scoped to the session that saved a file (below). The three
++# after it hold the full text a tool was too long to return (a page ``web_extract`` fetched, a subagent's summary and
++# its live log, ``execute_code``'s stdout): the model is told their exact paths and pages them with ``read_file``, and
++# every session of a profile shares them, so they cannot be listed or searched (patch 0006).
++_ENUMERATION_ONLY_DIRS = (("cache", "generated"), ("cache", "scratch"), ("cache", "spillover"),
++                          ("cache", "web"), ("cache", "delegation"), ("cache", "exec"))
++# Files in them nobody is ever told the name of: the web cache's index (the URL, title and time of every page any
++# session fetched) and its cache-reuse copies (``<host>-<hash>.cache.md``, read by the cache, never by ``read_file``).
++_WEB_CACHE_INTERNAL_NAMES = ("extract-index.json",)
++_WEB_CACHE_INTERNAL_SUFFIX = ".cache.md"
+ _RELAY_MEDIA_DIR_ENV = "HERMES_RELAY_MEDIA_DIR"
+ 
+ _CONVERSATION_STORE_REASON = (
+@@ -432,6 +442,9 @@ def _store_relative_candidates(resolved: Path) -> list[tuple[str, ...]]:
+ def _is_conversation_store_rel(rel: tuple[str, ...]) -> bool:
+     if not rel:
+         return False
++    if rel[:2] == ("cache", "web") and len(rel) == 3 and (
++            rel[2] in _WEB_CACHE_INTERNAL_NAMES or rel[2].endswith(_WEB_CACHE_INTERNAL_SUFFIX)):
++        return True
+     if rel[0].startswith(_CONVERSATION_STORE_PREFIXES):
+         return True
+     return any(rel[: len(d)] == d for d in _CONVERSATION_STORE_DIRS)
+@@ -501,8 +514,11 @@ def get_conversation_store_error(path: str) -> Optional[str]:
+     """Error message when ``path`` is inside a conversation store (read-denied by ``get_read_block_error``),
+     else None. For the tools that return a file's text without being a read (``patch`` shows a diff)."""
+     with suppress(OSError, RuntimeError, ValueError):
+-        if _is_conversation_store(Path(path).expanduser().resolve()):
++        resolved = Path(path).expanduser().resolve()
++        if _is_conversation_store(resolved):
+             return f"Access denied: {path} {_CONVERSATION_STORE_REASON}"
++        if _spillover_read_denied(resolved):
++            return f"Access denied: {path} {_SPILLOVER_READ_REASON}"
+     return None
+ 
+ 
+@@ -514,6 +530,89 @@ def is_listing_denied(path: str) -> bool:
+     return False
+ 
+ 
++# --- Saved tool results (Kinerary patch 0006) ---------------------------------------------------------
++#
++# A tool result too large for the context is saved to ``$HERMES_HOME/cache/spillover`` and the model is told to
++# page through it with ``read_file``. All sessions of a profile share that directory, so a result saved by one
++# session (the text of a large document a member sent in a private conversation) would be found, searched and
++# read by another. The writer (``tools.tool_result_storage``) therefore saves under a directory of its own session,
++#
++#     cache/spillover/<scope>/<file>        <scope> = ``s-`` + the first 32 hex digits of sha256(session key)
++#
++# and a read is allowed only when ``<scope>`` is the scope of the session that is reading. The identity is the
++# gateway SESSION KEY (platform, chat, thread and, where the platform isolates per user, the user): it is what
++# names "the same conversation", and it is the same before and after a compaction (which mints a new session ID
++# under the same key). It is read from the task-local context variable the gateway binds for the turn and from
++# nowhere else: no ``os.environ`` fallback (a process-wide value would pass for whichever session set it last), and
++# an unbound, cleared or empty value is "unknown", for which every spillover read is refused and nothing is written.
++_SPILLOVER_DIR = ("cache", "spillover")
++_SPILLOVER_SCOPE_PREFIX = "s-"
++_SPILLOVER_SCOPE_DIGITS = 32
++_SPILLOVER_READ_REASON = (
++    "is a saved tool result of another conversation (or of this one, read from a place where the session cannot "
++    "be told) and cannot be read. A saved result can be read only by the session that saved it."
++)
++_SPILLOVER_REFERENCE_REASON = "is a saved tool result and cannot be attached to a message."
++
++
++def spillover_scope_of_key(session_key: str) -> str:
++    """The directory name under ``cache/spillover`` for the session with this key."""
++    digest = hashlib.sha256(str(session_key).encode("utf-8")).hexdigest()
++    return f"{_SPILLOVER_SCOPE_PREFIX}{digest[:_SPILLOVER_SCOPE_DIGITS]}"
++
++
++def current_spillover_scope() -> Optional[str]:
++    """The spillover scope of the session this call runs in, or None when it cannot be told.
++
++    Reads ``HERMES_SESSION_KEY`` from the task-local context variable ``gateway.session_context`` binds per
++    turn (copied into the worker threads that run tools), never from ``os.environ``. Never raises."""
++    try:
++        from gateway import session_context as sc
++
++        value = sc._SESSION_KEY.get()
++        if value is sc._UNSET or not isinstance(value, str) or not value.strip():
++            return None
++        return spillover_scope_of_key(value.strip())
++    except Exception:
++        return None
++
++
++def _is_spillover_rel(rel: tuple[str, ...]) -> bool:
++    return rel[: len(_SPILLOVER_DIR)] == _SPILLOVER_DIR
++
++
++def _spillover_read_denied(resolved: Path) -> bool:
++    """True when ``resolved`` is in a profile's ``cache/spillover`` and is not a file of the reading session.
++
++    Allowed: ``<active home>/cache/spillover/<scope of this session>/<file>``, one level deep, and nothing else:
++    not the directory, not a file beside the scope directories (the flat layout older than this patch), not
++    another scope, not a sibling profile's. Fails closed: an error while deciding is a denial."""
++    try:
++        candidates = _store_relative_candidates(resolved)
++        if not any(_is_spillover_rel(rel) for rel in candidates):
++            return False
++        scope = current_spillover_scope()
++        if scope is None:
++            return True
++        for home in _resolve_each((_hermes_home_path(),)):
++            with suppress(ValueError):
++                rel = resolved.relative_to(home).parts
++                if len(rel) == len(_SPILLOVER_DIR) + 2 and _is_spillover_rel(rel) and rel[len(_SPILLOVER_DIR)] == scope:
++                    return False
++        return True
++    except Exception:
++        return True
++
++
++def is_spillover_path(path: str) -> bool:
++    """True when ``path`` is ``cache/spillover`` of any profile, or lies in it, whoever is asking.
++
++    For the places that put a file's text in front of the model on a person's say-so (``@file:`` and
++    ``@folder:`` in a message), where even the session that saved a result is not the one asking."""
++    resolved = Path(path).expanduser().resolve()
++    return any(_is_spillover_rel(rel) for rel in _store_relative_candidates(resolved))
++
++
+ def get_read_block_error(path: str) -> Optional[str]:
+     """Return an error message when a read targets a denied Hermes path.
+ 
+@@ -557,6 +656,8 @@ def get_read_block_error(path: str) -> Optional[str]:
+                 break
+         if reason is None and _is_conversation_store(resolved):
+             reason = _CONVERSATION_STORE_REASON
++        if reason is None and _spillover_read_denied(resolved):
++            reason = _SPILLOVER_READ_REASON
+         if reason is None and resolved.name.lower() in _BLOCKED_PROJECT_ENV_BASENAMES:
+             reason = (
+                 "is a secret-bearing environment file and cannot be read to prevent credential "
+diff --git a/gateway/platforms/base.py b/gateway/platforms/base.py
+index cbaf9ce..177e646 100644
+--- a/gateway/platforms/base.py
++++ b/gateway/platforms/base.py
+@@ -852,6 +852,8 @@ _ROOT_CREDENTIAL_PATHS = (
+     # post the first 80 characters of every inbound message to the chat. The media caches are not here: their
+     # file names are random, and ``cache/images`` and friends are allowlisted ahead of this list on purpose.
+     "logs", "pending", "backups", "state-snapshots", os.path.join("state", "rich_sent_index.json"),
++    # Saved tool results (patch 0006): a session reads its own with read_file; none is ever sent to a chat.
++    os.path.join("cache", "spillover"),
+     # Whole conversation history (every secret ever pasted into a chat) and the copied browser
+     # cookie/login store; sessions/ is the legacy transcript dir. SQLite sidecars are listed
+     # too: WAL mode touches state.db-wal on every write, so recency trust alone would leak them.
+diff --git a/tests/agent/test_codex_request_transport_diagnostics.py b/tests/agent/test_codex_request_transport_diagnostics.py
+index c1226af..84bb94b 100644
+--- a/tests/agent/test_codex_request_transport_diagnostics.py
++++ b/tests/agent/test_codex_request_transport_diagnostics.py
+@@ -15,6 +15,16 @@ from openai import APIConnectionError
+ from agent.codex_runtime import _codex_request_failure_details, run_codex_stream
+ 
+ 
++@pytest.fixture(autouse=True)
++def _a_session_is_bound():
++    """Patch 0006: a saved tool result lives under the directory of the session that made it, so the retry runs
++    as one (the gateway binds the session key for every turn)."""
++    from gateway.session_context import reset_session_vars, set_session_vars
++    set_session_vars(platform="relay", chat_id="trip-1", thread_id="room", session_key="agent:main:relay:group:trip-1:room")
++    yield
++    reset_session_vars()
++
++
+ def test_transport_failure_without_attached_request_reports_unknown_size():
+     error = httpx.RemoteProtocolError("connection closed")
+ 
+@@ -118,7 +128,8 @@ def test_zero_event_retry_prunes_oversized_tool_output_and_logs_size_delta(monke
+     assert second < first // 10
+     retried_output = seen[1][2]["output"]
+     assert PERSISTED_OUTPUT_TAG in retried_output and len(retried_output) < 10_000
+-    assert Path(tmp_path, "cache", "spillover", "call_browser.txt").read_text() == "x" * 760_396
++    (spilled,) = Path(tmp_path, "cache", "spillover").glob("*/call_browser.txt")  # <session scope>/<file> (patch 0006)
++    assert spilled.read_text() == "x" * 760_396
+     assert seen[0][2]["output"] == "x" * 760_396  # the caller's kwargs are not mutated
+     prune_logs = [r.message for r in caplog.records if "zero-event" in r.message]
+     assert len(prune_logs) == 1 and "attempt 1/2" in prune_logs[0]
+diff --git a/tests/agent/test_file_safety_conversation_stores.py b/tests/agent/test_file_safety_conversation_stores.py
+index a134337..d6ed8d7 100644
+--- a/tests/agent/test_file_safety_conversation_stores.py
++++ b/tests/agent/test_file_safety_conversation_stores.py
+@@ -151,7 +151,8 @@ def test_a_search_rooted_at_or_above_a_store_is_refused(world):
+ 
+ 
+ def test_a_search_rooted_below_the_stores_is_allowed(world):
+-    for root in (world.home / "skills", world.home / "memories", world.home / "cache" / "web",
++    # ``cache/web`` was in this list until patch 0006: it holds the full text of every page any session fetched.
++    for root in (world.home / "skills", world.home / "memories",
+                  world.home / "skills" / "hotels", world.tmp / "elsewhere"):
+         assert get_search_root_block_error(str(root)) is None, root
+ 
+diff --git a/tests/agent/test_multimodal_tool_result_spill.py b/tests/agent/test_multimodal_tool_result_spill.py
+index 5f34e79..45136b4 100644
+--- a/tests/agent/test_multimodal_tool_result_spill.py
++++ b/tests/agent/test_multimodal_tool_result_spill.py
+@@ -7,10 +7,23 @@ from pathlib import Path
+ from types import SimpleNamespace
+ from unittest.mock import MagicMock, patch
+ 
++import pytest
++
+ from tools.tool_result_storage import PERSISTED_OUTPUT_TAG
+ from tests.agent.test_tool_call_incremental_persistence import _make_agent, _mock_tool_call
+ 
+ 
++@pytest.fixture(autouse=True)
++def _a_session_is_bound(monkeypatch):
++    """Patch 0006: a result is saved under the directory of the session that made it, so these tests run as one
++    (the gateway binds the session key for every turn). ``tests/agent/test_spillover_session_scope.py`` covers
++    what happens when none is."""
++    from gateway.session_context import reset_session_vars, set_session_vars
++    set_session_vars(platform="relay", chat_id="trip-1", thread_id="room", session_key="agent:main:relay:group:trip-1:room")
++    yield
++    reset_session_vars()
++
++
+ def _run_sequential(agent, function_result):
+     tool_calls = [_mock_tool_call(name="browser_exec", call_id="call_browser")]
+     messages: list = []
+@@ -45,7 +58,7 @@ def test_oversized_multimodal_text_part_is_spilled_and_recoverable(tmp_path, mon
+     assert any(p.get("type") == "image_url" for p in content)  # image part untouched
+     # One spill file holding the full content text (not overwritten by a second text_summary write),
+     # and the duplicate-result stub guard knows where it lives.
+-    (spilled,) = Path(tmp_path, "cache", "spillover").glob("*")
++    (spilled,) = Path(tmp_path, "cache", "spillover").glob("*/*")  # <session scope>/<file> (patch 0006)
+     assert spilled.read_text() == big + "\nscreenshot captured"
+     assert agent._tool_guardrails._persisted_result_paths == {"call_browser": str(spilled)}
+ 
+diff --git a/tests/agent/test_spillover_session_scope.py b/tests/agent/test_spillover_session_scope.py
+new file mode 100644
+index 0000000..73a124e
+--- /dev/null
++++ b/tests/agent/test_spillover_session_scope.py
+@@ -0,0 +1,568 @@
++"""A saved tool result is readable only by the session that saved it.
++
++Kinerary (control-plane/deployment/hermes-patches/0006): every session of a profile saves a tool result that is
++too large for the context to ``$HERMES_HOME/cache/spillover`` and tells the model to page through it with
++``read_file``. A companion serves a trip's room and the private conversations of single members as sessions of one
++profile, so the file one session saved was there for the others to list, search and read, by name or without one.
++
++The writer now saves under ``cache/spillover/<scope>/`` where ``<scope>`` is derived from the gateway session key;
++a read is allowed only from the session whose scope it is; the directory cannot be searched or listed; ``@file:``
++and ``@folder:`` of it are refused whoever asks; ``MEDIA:`` cannot post it. The session identity is read from the
++task-local context variable the gateway binds for the turn, so an unbound, cleared or lost context is "unknown",
++which reads nothing and writes nothing.
++
++These tests drive the real writer (``maybe_persist_tool_result``, ``enforce_turn_budget``), the real tools
++(``read_file``, ``search_files``, ``patch``) through a real local environment, and the real @-reference
++expansion, against a real directory tree. They do not depend on HERMES_WRITE_SAFE_ROOT.
++"""
++from __future__ import annotations
++
++import asyncio
++import contextvars
++import os
++import threading
++import time
++from pathlib import Path
++
++import pytest
++
++from agent import file_safety
++from agent.file_safety import get_read_block_error
++from gateway import session_context as sc
++
++
++def _new(name):
++    """What 0006 adds to agent.file_safety; on a stock tree each test that needs it fails, not the whole file."""
++    fn = getattr(file_safety, name, None)
++    if fn is None:
++        pytest.fail(f"agent.file_safety.{name} is absent: no session-scoped spillover on this tree")
++    return fn
++
++
++def spillover_scope_of_key(key):
++    return _new("spillover_scope_of_key")(key)
++
++
++def current_spillover_scope():
++    return _new("current_spillover_scope")()
++
++
++ROOM = "agent:main:relay:group:trip-1:room"
++CONV7 = "agent:main:relay:group:trip-1:conv-7"
++CONV8 = "agent:main:relay:group:trip-1:conv-8"
++CANARY = "CANARY-the-surprise-party-is-on-friday"
++BIG = 80_000  # characters; above every tool's persist threshold
++
++
++def _text(who: str) -> str:
++    """A long result whose every line names the session it belongs to."""
++    return "\n".join(f"{who} line {i:05d} {CANARY if i % 50 == 0 else 'filler'} {who}" for i in range(BIG // 40))
++
++
++@pytest.fixture
++def world(tmp_path, monkeypatch):
++    """root/ (the default profile) + root/profiles/companion (active) + root/profiles/other."""
++    root = tmp_path / "root"
++    home = root / "profiles" / "companion"
++    other = root / "profiles" / "other"
++    for d in (home, other):
++        d.mkdir(parents=True)
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.delenv("HERMES_RELAY_MEDIA_DIR", raising=False)
++    monkeypatch.delenv("HERMES_SESSION_KEY", raising=False)
++    monkeypatch.setattr(file_safety, "_hermes_home_path", lambda: home)
++    monkeypatch.setattr(file_safety, "_hermes_root_path", lambda: root)
++    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: home, raising=False)
++    import tools.tool_result_storage as trs
++    monkeypatch.setattr(trs, "_spillover_pruned_homes", set())
++    (home / "skills" / "hotels").mkdir(parents=True)
++    (home / "skills" / "hotels" / "SKILL.md").write_text("PUBLIC-hotel-notes")
++    return type("World", (), {"root": root, "home": home, "other": other, "tmp": tmp_path,
++                              "spill": home / "cache" / "spillover"})
++
++
++@pytest.fixture(autouse=True)
++def _no_session_left_behind():
++    """The gateway binds a session per turn; a test binds its own and must not leak it into the next."""
++    yield
++    sc.reset_session_vars()
++
++
++def bind(key: str | None, *, session_id: str = "") -> None:
++    """Bind the context the gateway binds for a turn (``key=None``: never bound)."""
++    sc.reset_session_vars()
++    if key is not None:
++        sc.set_session_vars(platform="relay", chat_id="trip-1", thread_id=key.rsplit(":", 1)[-1],
++                            session_key=key, session_id=session_id)
++
++
++def spill(who: str, key: str, *, call_id: str = "call_1", session_id: str = "") -> Path:
++    """One session saves a large result; returns the path the model is told."""
++    from tools.tool_result_storage import extract_persisted_path, maybe_persist_tool_result
++
++    bind(key, session_id=session_id)
++    out = maybe_persist_tool_result(_text(who), "mcp__trip__list_everything", call_id, env=None)
++    path = extract_persisted_path(out)
++    assert path, f"nothing was saved for {who}: {out[:300]}"
++    assert Path(path).read_text() == _text(who)
++    return Path(path)
++
++
++@pytest.fixture
++def tools(world, monkeypatch):
++    from tools import file_tools
++    from tools.environments.local import LocalEnvironment
++    from tools.file_operations import ShellFileOperations
++
++    ops = ShellFileOperations(LocalEnvironment(cwd=str(world.home), timeout=30), cwd=str(world.home))
++    monkeypatch.setattr(file_tools, "_get_file_ops", lambda task_id="default": ops)
++    return file_tools
++
++
++def read(tools, path) -> str:
++    return tools.read_file_tool(str(path), task_id="t-spill")
++
++
++def search(tools, **kw) -> str:
++    return tools.search_tool(task_id="t-spill", **kw)
++
++
++# ------------------------------------------------------------------------------------ the writer's layout
++
++def test_the_scope_is_a_hash_of_the_session_key_and_names_nothing_of_it():
++    scope = spillover_scope_of_key(CONV7)
++    assert scope == spillover_scope_of_key(CONV7) != spillover_scope_of_key(CONV8) != spillover_scope_of_key(ROOM)
++    assert scope.startswith("s-") and len(scope) == 2 + 32 and all(c in "0123456789abcdef" for c in scope[2:])
++    assert "conv" not in scope and "trip" not in scope
++
++
++def test_a_result_is_saved_under_the_scope_of_the_session_that_made_it(world):
++    path = spill("room", ROOM)
++    assert path.parent == world.spill / spillover_scope_of_key(ROOM)
++    assert path.name == "call_1.txt"
++
++
++def test_two_sessions_with_the_same_tool_call_id_do_not_overwrite_each_other(world):
++    paths = {who: spill(who, key) for who, key in (("room", ROOM), ("conv7", CONV7), ("conv8", CONV8))}
++    assert len(set(paths.values())) == 3
++    for who, path in paths.items():
++        assert path.read_text() == _text(who), f"{who}'s result was overwritten"
++
++
++def test_the_turn_budget_fallback_name_is_scoped_too(world):
++    """``enforce_turn_budget`` names a result with no tool_call_id ``budget_<n>``: the same name in every session."""
++    from tools.budget_config import BudgetConfig
++    from tools.tool_result_storage import enforce_turn_budget, extract_persisted_path
++
++    got = {}
++    for who, key in (("room", ROOM), ("conv7", CONV7)):
++        bind(key)
++        messages = enforce_turn_budget([{"role": "tool", "content": _text(who)}], env=None,
++                                       config=BudgetConfig(turn_budget=1000))
++        got[who] = Path(extract_persisted_path(messages[0]["content"]))
++    assert got["room"].name == got["conv7"].name == "budget_0.txt"
++    assert got["room"].parent != got["conv7"].parent
++    assert got["room"].read_text() == _text("room") and got["conv7"].read_text() == _text("conv7")
++    bind(ROOM)
++    assert get_read_block_error(str(got["room"])) is None
++    assert get_read_block_error(str(got["conv7"]))
++    bind(CONV7)
++    assert get_read_block_error(str(got["conv7"])) is None
++    assert get_read_block_error(str(got["room"]))
++
++
++def test_a_result_saved_where_no_session_is_bound_is_not_saved_at_all(world):
++    from tools.tool_result_storage import maybe_persist_tool_result
++
++    bind(None)
++    out = maybe_persist_tool_result(_text("nobody"), "mcp__trip__x", "call_1", env=None)
++    assert "Full output saved to" not in out and "Truncated" in out and CANARY not in out.split("[Truncated")[1]
++    assert not world.spill.exists(), "a file nobody could read back was written"
++    sc.clear_session_vars([])  # the gateway's "explicitly cleared": "" is unknown too
++    out = maybe_persist_tool_result(_text("nobody"), "mcp__trip__x", "call_1", env=None)
++    assert "Full output saved to" not in out and not world.spill.exists()
++
++
++# ------------------------------------------------------------------------------ the read: own and others'
++
++def test_a_session_reads_its_own_result_and_no_other_sessions(world, tools):
++    paths = {who: spill(who, key) for who, key in (("room", ROOM), ("conv7", CONV7), ("conv8", CONV8))}
++    keys = {"room": ROOM, "conv7": CONV7, "conv8": CONV8}
++    for reader, key in keys.items():
++        bind(key)
++        for owner, path in paths.items():
++            blocked = get_read_block_error(str(path))
++            raw = read(tools, path)
++            if owner == reader:
++                assert blocked is None, f"{reader} cannot read its own result: {blocked}"
++                assert f"{owner} line 00000" in raw, f"{reader} could not page through its own result: {raw[:300]}"
++            else:
++                assert blocked, f"{reader} can read {owner}'s result"
++                assert f"{owner} line" not in raw and CANARY not in raw, f"{reader} read {owner}'s result: {raw[:300]}"
++
++
++def test_a_session_pages_through_its_own_result_with_offset_and_limit(world, tools):
++    path = spill("conv7", CONV7)
++    import json
++
++    page = json.loads(tools.read_file_tool(str(path), offset=500, limit=5, task_id="t-spill"))
++    assert "conv7 line 00499" in page["content"] and "conv7 line 00503" in page["content"]
++
++
++def test_a_session_can_search_inside_its_own_result_by_its_exact_path_but_nobody_elses(world, tools):
++    mine, theirs = spill("conv7", CONV7), spill("room", ROOM)
++    bind(CONV7)
++    assert "conv7 line 00050" in search(tools, pattern="line 00050", path=str(mine))
++    refused = search(tools, pattern="line 00050", path=str(theirs))
++    assert "room line" not in refused and CANARY not in refused and "denied" in refused.lower()
++
++
++def test_the_exact_path_of_another_sessions_result_is_useless_even_with_the_scope_in_it(world, tools):
++    """Both directions of the three-session case, by absolute and by relative spelling and through a symlink."""
++    room, conv7, conv8 = spill("room", ROOM), spill("conv7", CONV7), spill("conv8", CONV8)
++    link = world.home / "skills" / "link.txt"
++    link.symlink_to(conv7)
++    bind(ROOM)
++    for victim in (conv7, conv8):
++        assert get_read_block_error(str(victim))
++        rel = os.path.relpath(victim, world.home / "skills")
++        assert get_read_block_error(str(world.home / "skills" / rel))
++    assert get_read_block_error(str(link)), "a symlink out of an allowed directory must not open the door"
++    bind(CONV7)
++    assert get_read_block_error(str(room)) and get_read_block_error(str(conv8))
++    assert get_read_block_error(str(conv7)) is None
++    bind(CONV8)
++    assert get_read_block_error(str(room)) and get_read_block_error(str(conv7))
++
++
++def test_a_sibling_profiles_and_the_roots_spillover_is_not_readable_by_the_same_scope(world):
++    """The scope names the session, not the place: the same key in another profile's directory is not mine."""
++    scope = spillover_scope_of_key(ROOM)
++    mine = spill("room", ROOM)
++    for base in (world.other, world.root):
++        theirs = base / "cache" / "spillover" / scope / "call_1.txt"
++        theirs.parent.mkdir(parents=True)
++        theirs.write_text(CANARY)
++        assert get_read_block_error(str(theirs)), f"{base.name}'s spillover is readable"
++    assert get_read_block_error(str(mine)) is None
++
++
++def test_only_a_file_one_level_inside_the_scope_directory_is_readable(world):
++    mine = spill("room", ROOM)
++    scope_dir = mine.parent
++    (scope_dir / "deeper").mkdir()
++    (scope_dir / "deeper" / "x.txt").write_text("x")
++    legacy = world.spill / "call_legacy.txt"  # the flat layout that predates the per-session directories
++    legacy.write_text(CANARY)
++    assert get_read_block_error(str(scope_dir)), "the directory itself"
++    assert get_read_block_error(str(world.spill)), "the spillover root"
++    assert get_read_block_error(str(scope_dir / "deeper" / "x.txt"))
++    assert get_read_block_error(str(legacy)), "a flat file left by an earlier release is nobody's"
++    assert get_read_block_error(str(scope_dir / ".." / "call_legacy.txt"))
++    assert get_read_block_error(str(mine)) is None
++
++
++# ------------------------------------------------------------------------ fail closed: identity unknown
++
++def test_with_no_session_bound_nothing_in_spillover_is_readable(world, tools, monkeypatch):
++    mine = spill("room", ROOM)
++    bind(None)
++    assert get_read_block_error(str(mine))
++    assert CANARY not in read(tools, mine) and "room line" not in read(tools, mine)
++    sc.clear_session_vars([])
++    assert get_read_block_error(str(mine)), "a cleared context (\"\") is unknown, not the previous session"
++    sc.set_session_vars(session_key="   ")
++    assert get_read_block_error(str(mine)), "a blank key is unknown"
++
++
++def test_an_environment_variable_does_not_stand_in_for_the_session(world, monkeypatch):
++    """``get_session_env`` falls back to ``os.environ`` and a process-wide value passes for whichever session set it."""
++    mine = spill("room", ROOM)
++    bind(None)
++    monkeypatch.setenv("HERMES_SESSION_KEY", ROOM)
++    monkeypatch.setenv("HERMES_SESSION_ID", "20261226_000000_aaaaaa")
++    assert sc.get_session_env("HERMES_SESSION_KEY") == ROOM, "the premise: the env fallback would have said ROOM"
++    assert current_spillover_scope() is None
++    assert get_read_block_error(str(mine))
++
++
++def test_a_worker_thread_that_lost_the_context_reads_nothing(world):
++    mine = spill("room", ROOM)
++    seen = {}
++
++    def lost():
++        seen["lost"] = get_read_block_error(str(mine))
++
++    def inherited():
++        seen["inherited"] = get_read_block_error(str(mine))
++
++    t = threading.Thread(target=lost)
++    t.start(); t.join()
++    ctx = contextvars.copy_context()
++    t = threading.Thread(target=ctx.run, args=(inherited,))
++    t.start(); t.join()
++    assert seen["lost"], "a bare thread has no session and must not read"
++    assert seen["inherited"] is None, "a thread run with the turn's context reads the turn's own result"
++
++
++def test_a_failure_while_deciding_denies(world, monkeypatch):
++    mine = spill("room", ROOM)
++    assert get_read_block_error(str(mine)) is None
++    monkeypatch.setattr(file_safety, "_store_relative_candidates", lambda p: (_ for _ in ()).throw(RuntimeError("x")))
++    assert file_safety._spillover_read_denied(mine.resolve()) is True
++
++
++# ---------------------------------------------------------- compaction, reset, and what "the same session" is
++
++def test_a_compaction_does_not_take_a_session_away_from_its_own_result(world, tools):
++    """Compaction mints a new session ID under the same session key (agent/conversation_compression.py rebinds
++    ``HERMES_SESSION_ID`` to the child). The identity is the key, which compaction does not touch."""
++    path = spill("room", ROOM, session_id="20261226_100000_aaaaaa")
++    assert get_read_block_error(str(path)) is None
++    sc.set_current_session_id("20261226_110000_bbbbbb")  # what _rebind_session_context does
++    os.environ.pop("HERMES_SESSION_ID", None)
++    assert sc._SESSION_ID.get() == "20261226_110000_bbbbbb" and sc._SESSION_KEY.get() == ROOM
++    assert get_read_block_error(str(path)) is None
++    assert f"room line 00000" in read(tools, path)
++    # and a result saved AFTER the compaction lands in the same place, so the earlier one is not orphaned
++    later = spill("room", ROOM, call_id="call_2", session_id="20261226_110000_bbbbbb")
++    assert later.parent == path.parent
++
++
++def test_a_session_that_is_not_the_same_conversation_after_a_reset_reads_nothing_of_the_old_one(world):
++    """A reset that opens a different conversation (the relay names a new private conversation ``conv-<id>``,
++    so a new thread and a new key) starts with nothing; the key is what says "the same conversation"."""
++    old = spill("conv7", CONV7)
++    bind(CONV8)
++    assert get_read_block_error(str(old))
++    bind(None)
++    assert get_read_block_error(str(old))
++
++
++def test_a_reset_under_the_same_key_is_the_same_conversation_and_that_is_stated(world):
++    """``/new`` mints a new session ID under the SAME key: same chat, same thread, same people. The result is
++    still that conversation's. (A different identity could not be told apart from a compaction without the
++    state database; see the patch README.)"""
++    path = spill("conv7", CONV7, session_id="20261226_100000_aaaaaa")
++    bind(CONV7, session_id="20261226_120000_cccccc")
++    assert get_read_block_error(str(path)) is None
++
++
++# ----------------------------------------------------------------------------- search and list the store
++
++@pytest.mark.parametrize("mode", ["content", "files_only", "count"])
++def test_a_search_rooted_at_or_above_spillover_is_refused_in_every_mode(world, tools, mode):
++    mine = spill("conv7", CONV7)
++    spill("room", ROOM)
++    bind(CONV7)
++    for root in (world.spill, mine.parent, world.home / "cache", world.home, world.root, world.tmp):
++        raw = search(tools, pattern="line|CANARY", path=str(root), output_mode=mode)
++        assert "room line" not in raw and "conv7 line" not in raw and CANARY not in raw, f"{root}: {raw[:300]}"
++        assert "denied" in raw.lower(), f"{root} was not refused: {raw[:300]}"
++
++
++@pytest.mark.parametrize("pattern", ["*", "*.txt", "call_1.txt", "**/*.txt", "../**/*.txt", "../../cache/spillover/**",
++                                      "s-*/*", "cache/spillover/*/*.txt"])
++def test_a_file_search_cannot_list_spillover_with_any_glob(world, tools, pattern):
++    mine, theirs = spill("conv7", CONV7), spill("room", ROOM)
++    bind(CONV7)
++    for root in (world.spill, mine.parent, theirs.parent, world.home / "cache", world.home / "skills", world.home):
++        raw = search(tools, pattern=pattern, target="files", path=str(root))
++        assert "call_1.txt" not in raw and "line 000" not in raw, f"{root} {pattern}: {raw[:300]}"
++        if root != world.home / "skills":
++            assert "denied" in raw.lower(), f"{root} {pattern} was not refused: {raw[:300]}"
++
++
++def test_a_missing_file_in_spillover_suggests_no_neighbour_names(world, tools):
++    mine = spill("conv7", CONV7)
++    bind(CONV7)
++    raw = read(tools, mine.parent / "call_1.tx")
++    assert "call_1.txt" not in raw, raw[:300]
++    raw = read(tools, world.spill / spillover_scope_of_key(ROOM) / "call_1.txt")
++    assert "room line" not in raw
++
++
++def test_patch_cannot_show_another_sessions_result_as_a_diff(world, tools):
++    mine, theirs = spill("conv7", CONV7), spill("room", ROOM)
++    before = theirs.read_text()
++    bind(CONV7)
++    raw = tools.patch_tool(mode="replace", path=str(theirs), old_string=f"room line 00000 {CANARY}",
++                           new_string="x", task_id="t-spill")
++    assert "room line" not in raw and CANARY not in raw
++    assert theirs.read_text() == before
++
++
++# ---------------------------------------------------------------------------------------- @-references
++
++def _expand(world, message: str):
++    from agent.context_references import preprocess_context_references
++
++    return preprocess_context_references(message, cwd=world.home, context_length=1_000_000, allowed_root=world.home)
++
++
++def test_an_at_reference_into_spillover_is_refused_even_for_the_session_that_saved_it(world):
++    mine, theirs = spill("conv7", CONV7), spill("room", ROOM)
++    bind(CONV7)
++    (world.home / "skills" / "hotels" / "NOTE.md").write_text("PUBLIC-note")
++    control = _expand(world, f"read @file:{world.home / 'skills' / 'hotels' / 'NOTE.md'}")
++    assert "PUBLIC-note" in control.message, "the control: an ordinary @file: still expands"
++    for target in (mine, theirs, mine.parent, world.spill):
++        for kind in ("file", "folder"):
++            for spelling in (str(target), os.path.relpath(target, world.home), f"`{target}`"):
++                result = _expand(world, f"read @{kind}:{spelling}")
++                assert "conv7 line" not in result.message and "room line" not in result.message, (kind, spelling)
++                assert CANARY not in result.message and "line 000" not in result.message, (kind, spelling)
++                assert result.warnings and "saved tool result" in " ".join(result.warnings) or result.blocked, (kind, spelling)
++
++
++def test_an_at_reference_is_refused_with_no_session_too(world):
++    mine = spill("conv7", CONV7)
++    bind(None)
++    result = _expand(world, f"@file:{mine}")
++    assert "conv7 line" not in result.message and CANARY not in result.message
++
++
++# --------------------------------------------------------------------------------------- MEDIA: delivery
++
++def test_a_media_tag_cannot_post_a_saved_result_to_a_chat(world, monkeypatch):
++    from gateway.platforms import base as platform_base
++
++    monkeypatch.setattr(platform_base, "_HERMES_ROOT", world.root)
++    monkeypatch.setattr(platform_base, "get_hermes_home", lambda: world.home)
++    monkeypatch.setattr(platform_base, "_media_delivery_allowed_roots", lambda: [])
++    mine = spill("conv7", CONV7)
++    assert platform_base.validate_media_delivery_path(str(mine)) is None
++    other = world.other / "cache" / "spillover" / "s-x" / "call_1.txt"
++    other.parent.mkdir(parents=True)
++    other.write_text(CANARY)
++    assert platform_base.validate_media_delivery_path(str(other)) is None
++    ordinary = world.home / "skills" / "hotels" / "SKILL.md"
++    assert platform_base.validate_media_delivery_path(str(ordinary)) == str(ordinary.resolve())
++
++
++# --------------------------------------------------------------------------------------------- pruning
++
++def test_the_prune_reaches_into_the_session_directories_and_drops_empty_ones(world):
++    from tools.tool_result_storage import cleanup_spillover_cache
++
++    old, new = spill("room", ROOM, call_id="old"), spill("conv7", CONV7, call_id="new")
++    flat = world.spill / "flat_old.txt"
++    flat.write_text("x")
++    aged = time.time() - 48 * 3600
++    for p in (old, flat):
++        os.utime(p, (aged, aged))
++    assert cleanup_spillover_cache(max_age_hours=24) == 2
++    assert not old.exists() and not flat.exists() and new.exists()
++    assert not old.parent.exists(), "an empty session directory is removed"
++    assert new.parent.exists()
++    assert cleanup_spillover_cache() == 0
++
++
++def test_the_prune_of_a_missing_directory_is_zero(world):
++    from tools.tool_result_storage import cleanup_spillover_cache
++
++    assert cleanup_spillover_cache() == 0
++
++
++# ------------------------------------------------------------ the tool executor really runs with a session
++
++def test_a_tool_round_in_a_worker_thread_saves_and_reads_under_the_turns_session(world, tools):
++    """The gateway binds the session in the turn's task and runs the agent in a worker; the tool executor
++    copies the context into its own workers (``propagate_context_to_thread``). Same here, end to end."""
++    from tools.thread_context import propagate_context_to_thread
++    from tools.tool_result_storage import extract_persisted_path, maybe_persist_tool_result
++
++    bind(CONV7)
++    box = {}
++
++    def work():
++        out = maybe_persist_tool_result(_text("conv7"), "mcp__trip__list_everything", "call_w", env=None)
++        box["path"] = extract_persisted_path(out)
++        box["read"] = read(tools, box["path"])
++
++    t = threading.Thread(target=propagate_context_to_thread(work))
++    t.start(); t.join()
++    assert box["path"] and "conv7 line 00000" in box["read"], box
++    assert spillover_scope_of_key(CONV7) in box["path"]
++
++
++def test_the_asyncio_gateway_path_keeps_the_key_in_a_task_and_its_executor(world):
++    mine = spill("room", ROOM)
++
++    async def turn(key):
++        bind(key)
++        loop = asyncio.get_running_loop()
++        ctx = contextvars.copy_context()
++        return await loop.run_in_executor(None, ctx.run, lambda: get_read_block_error(str(mine)))
++
++    async def both():
++        return await asyncio.gather(turn(ROOM), turn(CONV7))
++
++    room_reads, conv7_reads = asyncio.run(both())
++    assert room_reads is None and conv7_reads
++
++
++# ------------------------------------------- the other full-text caches every session of a profile shares
++
++SHARED_CACHES = {
++    "web": ["example-com-0123456789.md", "browser-snapshot-0123456789.txt"],
++    "delegation": ["subagent-summary-0-20261226_100000_000001.txt", "live/0f0f0f0f/task-0.log"],
++    "exec": ["stdout-0123456789ab.txt"],
++}
++
++
++def _shared_caches(world):
++    for sub, names in SHARED_CACHES.items():
++        for name in names:
++            p = world.home / "cache" / sub / name
++            p.parent.mkdir(parents=True, exist_ok=True)
++            p.write_text(f"{CANARY} {sub}/{name}\n")
++    web = world.home / "cache" / "web"
++    (web / "extract-index.json").write_text('{"d1": {"url": "https://clinic.example/private", "title": "%s"}}' % CANARY)
++    (web / "example-com-0123456789abcdef.cache.md").write_text(CANARY)
++
++
++def test_a_page_a_summary_or_an_exec_output_is_read_by_its_exact_path_and_cannot_be_listed(world, tools):
++    """The model is told these paths and pages them with read_file; the directory is not for browsing."""
++    _shared_caches(world)
++    bind(ROOM)
++    for sub, names in SHARED_CACHES.items():
++        for name in names:
++            assert get_read_block_error(str(world.home / "cache" / sub / name)) is None, (sub, name)
++            assert CANARY in read(tools, world.home / "cache" / sub / name)
++        for mode in ("content", "files_only", "count"):
++            raw = search(tools, pattern="CANARY|line", path=str(world.home / "cache" / sub), output_mode=mode)
++            assert CANARY not in raw and "denied" in raw.lower(), (sub, mode, raw[:200])
++        for pattern in ("*", "*.md", "**/*"):
++            raw = search(tools, pattern=pattern, target="files", path=str(world.home / "cache" / sub))
++            assert not any(n.split("/")[-1] in raw for n in SHARED_CACHES[sub]) and "denied" in raw.lower(), (sub, pattern)
++        near = read(tools, world.home / "cache" / sub / "no-such-file.txt")
++        assert not any(n.split("/")[-1] in near for n in SHARED_CACHES[sub]), near[:200]
++
++
++def test_the_web_caches_index_and_its_reuse_copies_are_nobodys_to_read(world, tools):
++    """``extract-index.json`` lists the URL and title of every page any session fetched, under a name every
++    deployment shares: it is read-denied. So are the ``.cache.md`` copies the cache reads for itself."""
++    _shared_caches(world)
++    web = world.home / "cache" / "web"
++    for who in (ROOM, CONV7):
++        bind(who)
++        for name in ("extract-index.json", "example-com-0123456789abcdef.cache.md"):
++            assert get_read_block_error(str(web / name)), name
++            raw = read(tools, web / name)
++            assert CANARY not in raw and "clinic.example" not in raw, raw[:200]
++    for base in (world.other, world.root):
++        assert get_read_block_error(str(base / "cache" / "web" / "extract-index.json"))
++    # an unrelated file of that name elsewhere is not affected
++    elsewhere = world.home / "skills" / "hotels" / "extract-index.json"
++    elsewhere.write_text("notes")
++    assert get_read_block_error(str(elsewhere)) is None
++
++
++def test_the_hermes_web_cache_still_works_for_hermes_itself(world):
++    """The deny-list is for the file tools: the cache reads and writes its own files directly."""
++    from tools import web_result_cache as wrc
++
++    assert wrc._cache_dir() == world.home / "cache" / "web"
++    wrc._save_index({"d": {"url": "https://example.com/", "file": "x", "title": "t", "fetched_at": time.time()}})
++    assert wrc._load_index()["d"]["url"] == "https://example.com/"
+diff --git a/tests/tools/test_tool_result_storage.py b/tests/tools/test_tool_result_storage.py
+index f7b8c81..0e4e5ec 100644
+--- a/tests/tools/test_tool_result_storage.py
++++ b/tests/tools/test_tool_result_storage.py
+@@ -30,6 +30,17 @@ from tools.tool_result_storage import (
+ 
+ # ── generate_preview ──────────────────────────────────────────────────
+ 
++@pytest.fixture(autouse=True)
++def _a_session_is_bound(monkeypatch):
++    """Patch 0006: a result is saved under the directory of the session that made it, so these tests run as one
++    (the gateway binds the session key for every turn). ``tests/agent/test_spillover_session_scope.py`` covers
++    what happens when none is."""
++    from gateway.session_context import reset_session_vars, set_session_vars
++    set_session_vars(platform="relay", chat_id="trip-1", thread_id="room", session_key="agent:main:relay:group:trip-1:room")
++    yield
++    reset_session_vars()
++
++
+ class TestGeneratePreview:
+     def test_short_content_unchanged(self):
+         text = "short result"
+diff --git a/tools/tool_result_storage.py b/tools/tool_result_storage.py
+index 658eb69..5b0d1a9 100644
+--- a/tools/tool_result_storage.py
++++ b/tools/tool_result_storage.py
+@@ -5,6 +5,7 @@ is ALWAYS host-side ``$HERMES_HOME/cache/spillover/{id}.txt`` (works for session
+ ran a terminal), remote backends get the translated in-sandbox path (probed for readability)
+ else a copy in the sandbox temp dir; (3) ``enforce_turn_budget``."""
+ 
++import contextlib
+ import hashlib
+ import json
+ import logging
+@@ -36,25 +37,49 @@ _spillover_prune_lock = threading.Lock()
+ _spillover_pruned_homes: set = set()  # profile home keys already swept this process
+ 
+ 
+-def get_spillover_dir():
+-    """Return $HERMES_HOME/cache/spillover as a Path (not created)."""
++def get_spillover_root():
++    """Return $HERMES_HOME/cache/spillover as a Path (not created): the directory of every session's."""
+     from hermes_constants import get_hermes_home
+     return get_hermes_home() / SPILLOVER_SUBDIR
+ 
+ 
++def get_spillover_dir():
++    """Return the spillover directory of the CURRENT session as a Path (not created):
++    ``$HERMES_HOME/cache/spillover/<scope>`` (Kinerary patch 0006). A result is readable only by the session
++    that saved it (``agent.file_safety``), so each session saves under a directory named for its session key.
++    With no session to name, a directory nothing is ever written to or read from."""
++    from agent.file_safety import current_spillover_scope
++    return get_spillover_root() / (current_spillover_scope() or "_no-session")
++
++
+ def cleanup_spillover_cache(max_age_hours: int = SPILLOVER_MAX_AGE_HOURS) -> int:
+-    """Delete spillover files older than *max_age_hours*; returns count removed (same
+-    contract as the ``cleanup_*_cache`` helpers the gateway housekeeping loop runs hourly)."""
++    """Delete spillover files older than *max_age_hours*, in every session's directory (and any file left
++    directly in the root by a release before the per-session layout), then session directories left empty;
++    returns count of files removed (same contract as the ``cleanup_*_cache`` helpers the gateway
++    housekeeping loop runs hourly)."""
+     cutoff = time.time() - (max_age_hours * 3600)
+     removed = 0
++    root = get_spillover_root()
+     try:
+-        entries = list(get_spillover_dir().iterdir())
++        entries = list(root.iterdir())
+     except OSError:
+         return 0
+-    for f in entries:
++    for entry in entries:
+         try:
+-            if f.is_file() and f.stat().st_mtime < cutoff:
+-                f.unlink()
++            if entry.is_symlink():
++                continue
++            if entry.is_dir():
++                for f in list(entry.iterdir()):
++                    try:
++                        if f.is_file() and not f.is_symlink() and f.stat().st_mtime < cutoff:
++                            f.unlink()
++                            removed += 1
++                    except OSError:
++                        pass
++                with contextlib.suppress(OSError):
++                    entry.rmdir()  # only when empty
++            elif entry.is_file() and entry.stat().st_mtime < cutoff:
++                entry.unlink()
+                 removed += 1
+         except OSError:
+             pass
+@@ -91,12 +116,19 @@ def _is_host_side_env(env) -> bool:
+ 
+ 
+ def _write_to_spillover(content: str, filename: str):
+-    """Write host-side to $HERMES_HOME/cache/spillover; returns path str or None.
++    """Write host-side to $HERMES_HOME/cache/spillover/<session scope>; returns path str or None.
+ 
+     The write is size-verified before the caller tells the model "Full output saved":
+     a partially-flushed file (quota, ENOSPC race) fails closed to the bounded inline
+-    truncation instead of referencing an archive that silently lost bytes.
++    truncation instead of referencing an archive that silently lost bytes. So does a write
++    made where the session cannot be told (Kinerary patch 0006): nobody could read that file
++    back, so nothing is written and the caller truncates inline.
+     """
++    from agent.file_safety import current_spillover_scope
++    if current_spillover_scope() is None:
++        logger.warning("Spillover write for %s skipped: no session is bound to this call, so the file "
++                       "could not be read back", filename)
++        return None
+     data = content.encode("utf-8", errors="replace")
+     try:
+         spill_dir = get_spillover_dir()

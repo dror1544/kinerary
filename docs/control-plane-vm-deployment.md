@@ -647,11 +647,14 @@ deferred tool call whose payload the model spelled `parameters` is silently
 never invoked; `0002-relay-media-dir` (above); `0003-postgresql-client`,
 the `psql` the fleet monitor's MCP shells out to; `0004-relay-only-async-delivery`,
 without which a background result or a scheduled message on a relay-only
-gateway is never delivered; and `0005-read-denylist-conversation-stores`, which
+gateway is never delivered; `0005-read-denylist-conversation-stores`, which
 keeps the companion's file tools out of the session database, transcripts, logs,
 staged writes and media caches (a private web conversation's words must not
 reach the room through them) and leaves `$HERMES_RELAY_MEDIA_DIR` readable by
-exact path only. The image running on
+exact path only; and `0006-spillover-session-scope`, under which a tool result
+too large for the context is saved in a directory of the session that made it
+and is read, by its exact path, by that session alone (the directory cannot be
+searched or listed, and no message can attach it). The image running on
 2026-09-28 was `ab0d98414-pbf43d580` (the 0001+0002 set, per the regression
 plan `docs/test-reports/regression-plan-2026-09-28-saturday-window-monitor-and-hermes-image.md`
 section 5); an image built with 0003 has another hash, so until it is deployed
