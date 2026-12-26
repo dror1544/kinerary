@@ -202,7 +202,7 @@ describe("owner dashboard F6: provider status", { skip: skip ? "no CONTROL_PLANE
     for (const provider of ["constructor", "tostring", "valueof", "kinerary-keys.evil.example"]) {
       await ledger({ at: at(5), provider, outcome: "unauthorized", service: "interview" });
     }
-    await ledger({ at: at(6), provider: "claude", outcome: "ok", service: "interview" }); // a known name: counted on its card
+    await ledger({ at: at(6), provider: "claude", outcome: "unauthorized", service: "interview", fallback: true }); // even under a known name a sidecar's word is not a card fact
     await ledger({ at: at(7), provider: "constructor", outcome: "ok", service: "relay.interpret" }); // a relay row under an odd name: listed, as text
     for (let i = 0; i < 14; i++) await ledger({ at: at(8), provider: `runner-${String(i).padStart(2, "0")}`, outcome: "ok", service: "relay.interpret", calls: i + 1 });
     const res = await send(app, "GET", STATUS, asSession(s));
@@ -210,7 +210,8 @@ describe("owner dashboard F6: provider status", { skip: skip ? "no CONTROL_PLANE
     const body = res.json() as { providers: Array<{ id: unknown; label: unknown; known: boolean; lastDay: { calls: number } }> };
     for (const p of body.providers) { assert.equal(typeof p.id, "string"); assert.equal(typeof p.label, "string"); }
     assert.ok(!res.body.includes("evil.example"), "the sidecar's string is not served");
-    assert.equal(providerOf(body, "anthropic").lastDay.calls, 1);
+    assert.equal(providerOf(body, "anthropic").lastDay.calls, 0);
+    assert.equal(providerOf(body, "anthropic").lastFailure, null);
     const unknown = body.providers.filter((p) => !p.known);
     assert.equal(unknown.length, 10, "the ten busiest, not all fifteen");
     assert.ok(!unknown.some((p) => p.id === "runner-00"), "the quietest are the ones left out");

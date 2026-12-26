@@ -205,7 +205,7 @@ Fixed in this slice:
 
 - **A provider name reported by a sidecar is never trusted.** The interview sidecar's usage report takes `provider` from the request,
   within the ledger's pattern, so an organizer's own interview token could write any such string. Calls reported that way
-  (`REPORTABLE_SERVICES`) now count on a provider card only under a name the catalogue knows, are left out of the backup-rate alert
+  (`REPORTABLE_SERVICES`) are now left out of the provider cards (second round: even under a catalogue name they could fake a refused key on a card), of the backup-rate alert
   and of the refused-key alert, and a refused-key alert is raised and worded only for a catalogue provider, by its label. The alias
   lookup no longer reads inherited keys (`constructor` stopped every alert for the day).
 - **At most ten unknown providers are listed**, the busiest first, and the latest-failure read has its own partial index.
@@ -224,3 +224,6 @@ Left open, on purpose:
 - A changed limit does not re-evaluate alerts already raised that day.
 - The ledger cannot tell an Anthropic API key from a Claude CLI token: calls by either count on the Anthropic card.
 - The OpenRouter key-limit read and a real notice in the operator chat have not run against the real services.
+- Second review round, left open: the account name and the trip's short name in the alert list are text an organizer chose (as on
+  the Accounts and Trips pages); the latest-failure read still sorts the look-back's failed rows; an outage of more than 15 minutes
+  across midnight UTC still loses that day's last alert; a refused key seen only by the interview sidecar shows nowhere here.
