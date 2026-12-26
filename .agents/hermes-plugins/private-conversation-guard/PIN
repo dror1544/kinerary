@@ -4,5 +4,5 @@
 repo=first-party (this repository, .agents/hermes-plugins/private-conversation-guard)
 # No upstream commit exists. hermes-mirror.test.ts AC-6 wants 40 hex digits here, so this is a placeholder, not a commit.
 sha=0000000000000000000000000000000000000000
-version=1.2.0
-files_sha256=5b99c54c5a7b6ab4810c8dc5b3388b5d8e73558191c9712123daf1ecb663324a
+version=1.3.0
+files_sha256=7652ee1934ec2142a637c0b96226705230ca8e9eb7af99d18669fd6d1e945b4e

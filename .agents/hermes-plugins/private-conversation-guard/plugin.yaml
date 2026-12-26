@@ -1,7 +1,7 @@
 name: hermes-private-conversation-guard
 label: Private Conversation Guard
 kind: standalone
-version: 1.2.0
+version: 1.3.0
 description: >
   Keeps a private conversation on the trip website's chat inside itself. In a
   turn whose session thread is `conv-<id>` (the relay's name for one private
@@ -9,11 +9,13 @@ description: >
   a scheduled job or reminder, a message to another chat, a group update, the
   site's daily message, a reply for the shared room, a note saved to memory, a
   search of earlier conversations, and (by default, for any tool that is not on
-  a short read-only list) saving or changing a file. Reading the trip is
-  untouched. In every session, what a search of earlier conversations returns
-  is cleared of any private conversation. In any other session (the room,
-  Telegram, WhatsApp, a scheduled job, the command line) it does nothing. A
-  session it cannot place is allowed, with a warning in the log.
+  a short read-only list) saving or changing a file. An MCP tool runs only if it
+  is on an explicit list: reading the trip and editing its plan and comments
+  stay; uploads, organizer-only changes and publishing are refused. In every
+  session, what a search of earlier conversations returns is cleared of any
+  private conversation. In the room, Telegram, WhatsApp, a scheduled job and the
+  command line it does nothing. A session it cannot place is refused as a
+  private conversation would be, with a warning in the log.
 author: Kinerary
 provides_hooks:
   - pre_tool_call

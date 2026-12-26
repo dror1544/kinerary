@@ -15,6 +15,15 @@ Version 1.2.0 adds the third half: everything a conv-N session can write into th
 can be read back by the room, so in `conv-N` the guard refuses by DEFAULT every Hermes tool that is not an MCP tool and not
 on an explicit list of tools shown to leave nothing on disk. The list is checked against the real tool registry.
 
+Version 1.3.0 closes three gaps a review found in 1.2.0. (1) An MCP tool is no longer allowed by default in `conv-N`: only
+the tools on an explicit list of the trip connection (and of the companion's own control connection) run; the file tools,
+the organizer-only tools and the publishing tools are refused, and so is every tool nobody has classified. A test fails when
+`mcp/mcp.js` or `control-plane/api/src/companion-mcp.ts` gains a tool the table below does not classify. (2) A session that
+nothing places (no context, not a job, not the command line, no row) is refused, as the guard would refuse it in a private
+conversation, and not allowed with a warning; where the climb up a session's ancestors stops (a limit, a loop, a missing
+row) the answer is "unknown", not "not private". (3) The installer checks that the plugin logged its armed line, and CI
+runs this file.
+
 Five things are asserted:
 
   1. The vendored files are the reviewed files (`PIN` digest, same algorithm as the installer's), the list the
@@ -223,6 +232,21 @@ def session(env: dict | None, *, import_fails: bool = False, rows: dict | None =
                 sys.modules[k] = v
 
 
+@contextlib.contextmanager
+def warnings_logged():
+    """The WARNING-or-worse messages the plugin logs inside the block (`assertNoLogs` is Python 3.10; the Mac runs 3.9)."""
+    import logging
+    seen: list = []
+    handler = logging.Handler(level=logging.WARNING)
+    handler.emit = lambda record: seen.append(record.getMessage())
+    log = logging.getLogger("private_conversation_guard_under_test")
+    log.addHandler(handler)
+    try:
+        yield seen
+    finally:
+        log.removeHandler(handler)
+
+
 CRON = "cronjob_manage"
 TRIP = "mcp__trip_mcp__"
 
@@ -232,6 +256,9 @@ class GuardCase(unittest.TestCase):
         env = {"HERMES_SESSION_PLATFORM": "telegram", "HERMES_SESSION_CHAT_ID": "-100123"}
         if thread is not None:
             env["HERMES_SESSION_THREAD_ID"] = thread
+        # The gateway always binds a session key (gateway/run.py `_set_session_env`), so a chat with no thread still has
+        # one. 1.3.0: a turn with neither a thread nor a key is a session nothing places, and that is refused.
+        env["HERMES_SESSION_KEY"] = "familytrip:telegram:group:-100123" + (f":{thread}" if thread else "")
         env.update(extra)
         with session(env):
             return load_plugin()._guard(tool_name=tool, args=args, session_id="s", turn_id="t", tool_call_id="c")
@@ -239,8 +266,8 @@ class GuardCase(unittest.TestCase):
 
 class TheDecision(GuardCase):
 
-    def assertBlocked(self, result) -> None:
-        self.assertIsInstance(result, dict)
+    def assertBlocked(self, result, why: str = "") -> None:
+        self.assertIsInstance(result, dict, why)
         self.assertEqual(result["action"], "block")
         message = result["message"]
         self.assertTrue(message and isinstance(message, str))
@@ -269,20 +296,20 @@ class TheDecision(GuardCase):
         for tool in ("publish_companion_group_update", "publish_daily_message", "publish_companion_reply"):
             with self.subTest(tool=tool):
                 self.assertBlocked(self.guard(TRIP + tool, {"text": "x"}, "conv-12"))
-                # Whatever the connection is called on this trip.
+                # Whatever the connection is called on this trip: a tool of a connection that is not listed is refused.
                 self.assertBlocked(self.guard("mcp__some_other_name__" + tool, {"text": "x"}, "conv-12"))
 
     def test_reading_the_trip_and_other_tools_are_untouched(self) -> None:
-        # Version 1.2.0: the trip connection's tools (MCP) pass whatever they are called; of Hermes' own tools only the
-        # ones on the read-only list do (the writers are held by TheLocalWritesAreHeldInAPrivateConversation).
+        # Version 1.3.0: of the trip connection's tools only those on the list pass (TheMcpToolsAreAnAllowListInAPrivateConversation
+        # has the whole table); of Hermes' own tools only the ones on the read-only list do.
         for tool in ("get_config", "get_today", "get_phase_plan", "add_plan_item"):
             with self.subTest(tool=tool):
                 self.assertIsNone(self.guard(TRIP + tool, {}, "conv-7"))
         for tool in ("web_search", "skill_view", "read_file"):
             with self.subTest(tool=tool):
                 self.assertIsNone(self.guard(tool, {}, "conv-7"))
-        # a tool that merely ends in similar letters is not the publishing tool
-        self.assertIsNone(self.guard(TRIP + "not_publish_daily_message_at_all", {}, "conv-7"))
+        # a tool that merely ends in similar letters is not the publishing tool, and is not on the list either
+        self.assertBlocked(self.guard(TRIP + "not_publish_daily_message_at_all", {}, "conv-7"))
 
     def test_anything_that_is_not_a_private_conversation_is_allowed(self) -> None:
         for thread in ("room", None, "", "12345", "conv-0", "conv-", "conv-07", "conv-1x", "conversation-3", "xconv-3",
@@ -305,19 +332,21 @@ class TheDecision(GuardCase):
         self.assertIsNone(self.guard(CRON, {"action": "create"}, "", HERMES_SESSION_PLATFORM="whatsapp"))
 
     def test_nothing_it_cannot_read_raises(self) -> None:
-        """Hermes vetoes EVERY tool when a pre_tool_call guard raises; the relay still refuses at delivery."""
+        """Hermes vetoes EVERY tool when a pre_tool_call guard raises. What cannot be read is judged as a session nothing
+        places (1.3.0: refused, for a tool the guard would refuse in a private conversation), and never raises."""
         m = load_plugin()
         with session(None, import_fails=True):
-            self.assertIsNone(m._guard(tool_name=CRON, args={"action": "create"}))
+            self.assertBlocked(m._guard(tool_name=CRON, args={"action": "create"}))
+            self.assertIsNone(m._guard(tool_name=CRON, args={"action": "list"}), "a tool the guard never refuses is not asked about")
         with session({"HERMES_SESSION_THREAD_ID": "conv-3"}):
             for bad in (dict(), dict(tool_name=None), dict(tool_name=5, args=7), dict(tool_name=CRON, args=object()),
                         dict(tool_name="mcp__", args=None), dict(tool_name="mcp____", args=None)):
                 with self.subTest(bad=bad):
                     m._guard(**bad)  # must not raise
             m._session_says = lambda: (_ for _ in ()).throw(RuntimeError("no session"))
-            self.assertIsNone(m._guard(tool_name=CRON, args={"action": "create"}))
+            self.assertBlocked(m._guard(tool_name=CRON, args={"action": "create"}), "nothing places it: refused, not raised")
             m._message_for = lambda *a: (_ for _ in ()).throw(RuntimeError("odd"))
-            self.assertIsNone(m._guard(tool_name=CRON, args={"action": "create"}))
+            self.assertIsNone(m._guard(tool_name=CRON, args={"action": "create"}), "a bug inside the guard allows the call: the alternative is Hermes vetoing every tool")
 
     def test_register_hands_the_two_callbacks_to_hermes(self) -> None:
         m = load_plugin()
@@ -404,8 +433,9 @@ class TheMemoryAndSearchAreHeldInAPrivateConversation(GuardCase):
         self.assertEqual(len(registry.lent), len(registry.released), "every database it borrowed was handed back")
         self.assertBlockedWith(self.run_with_rows(MEMORY, {"action": "add"}, rows, session_id="s3")[0], "not saved")
         self.assertIsNone(self.run_with_rows(MEMORY, {"action": "add"}, rows, session_id="s2")[0])
-        self.assertIsNone(self.run_with_rows(MEMORY, {"action": "add"}, rows, session_id="nobody")[0])
-        self.assertIsNone(self.run_with_rows(MEMORY, {"action": "add"}, rows, session_id="")[0])
+        # 1.3.0: a session nothing places (no row, no id) is refused as a private conversation would be
+        self.assertBlockedWith(self.run_with_rows(MEMORY, {"action": "add"}, rows, session_id="nobody")[0], "not saved")
+        self.assertBlockedWith(self.run_with_rows(MEMORY, {"action": "add"}, rows, session_id="")[0], "not saved")
 
     def test_a_readable_thread_is_never_overruled_by_the_row_and_the_row_is_not_asked(self) -> None:
         rows = {"s1": PRIVATE_ROW}
@@ -417,10 +447,10 @@ class TheMemoryAndSearchAreHeldInAPrivateConversation(GuardCase):
         self.assertIsNone(result)
         self.assertEqual(registry.lent, [])
 
-    def test_a_row_that_cannot_be_read_allows_and_never_raises(self) -> None:
+    def test_a_row_that_cannot_be_read_refuses_and_never_raises(self) -> None:
         for kwargs in ({"db_raises": True}, {"import_fails": True}):
             with self.subTest(kwargs=kwargs):
-                self.assertIsNone(self.run_with_rows(MEMORY, {"action": "add"}, {"s1": PRIVATE_ROW}, **kwargs)[0])
+                self.assertBlockedWith(self.run_with_rows(MEMORY, {"action": "add"}, {"s1": PRIVATE_ROW}, **kwargs)[0], "not saved")
 
 
 # What Hermes registers at the pinned revision (4097709b0c), classified by what a call can do to the profile home and to the
@@ -534,12 +564,12 @@ class TheLocalWritesAreHeldInAPrivateConversation(GuardCase):
         self.assertIn("earlier conversations", self.guard("session_search", {}, "conv-7")["message"])
         self.assertIn("Back to everyone", self.guard(TRIP + "publish_daily_message", {}, "conv-7")["message"])
 
-    def test_mcp_tools_keep_todays_handling(self) -> None:
-        """Allowed except the trip connection's publishing tools, which stay vetoed."""
-        for tool in ("get_config", "get_today", "add_plan_item", "post_comment", "upload_photo", "list_resources"):
-            for server in ("trip_mcp", "some_other_name"):
-                with self.subTest(tool=tool, server=server):
-                    self.assertIsNone(self.guard(f"mcp__{server}__{tool}", {"path": "x"}, "conv-7"))
+    def test_mcp_tools_are_judged_by_the_list_not_by_being_mcp(self) -> None:
+        """1.3.0: being an MCP tool no longer passes it (the table is in TheMcpToolsAreAnAllowListInAPrivateConversation)."""
+        self.assertIsNone(self.guard(TRIP + "get_config", {}, "conv-7"))
+        for tool in ("post_comment", "upload_photo", "list_resources", "add_photo", "reset_participant_password"):
+            with self.subTest(tool=tool):
+                self.assertIsInstance(self.guard(TRIP + tool, {"path": "x"}, "conv-7"), dict)
         self.assertIn("Back to everyone", self.guard(TRIP + "publish_companion_reply", {}, "conv-7")["message"])
 
     def test_the_oauth_wire_name_of_a_hermes_tool_is_not_an_mcp_tool(self) -> None:
@@ -604,27 +634,76 @@ class TheLocalWritesAreHeldInAPrivateConversation(GuardCase):
         # ...but a private thread is private whatever the process says
         self.assertHeld(self.run_write({"HERMES_SESSION_THREAD_ID": "conv-4"}, engaged=False)[0])
 
-    # --- the session cannot be determined ---------------------------------------------------------------------------------
+    # --- the session cannot be determined: refused (1.3.0) -------------------------------------------------------------
 
-    def test_when_nothing_places_the_session_the_write_is_allowed_and_said(self) -> None:
-        """A gateway process, no thread, no key, not a job, and no row: only a background caller of the gateway with no
-        session of its own (the skill curator) is there, since a web conversation has a row from the SessionStore before its
-        first tool call. Refusing it would change what that caller does today, so it is allowed, with a WARNING."""
-        unknowns = {
-            "no session id": dict(session_id=""),
-            "no row for the session id": dict(session_id="nobody", rows={"s1": ROOM_ROW}),
-            "the database cannot be read": dict(rows={"s1": ROOM_ROW}, db_raises=True),
-            "the session modules of Hermes cannot be imported": dict(rows={"s1": ROOM_ROW}, import_fails=True),
-            "a Hermes without the engaged answer": dict(engaged=None),
-        }
-        for label, kwargs in unknowns.items():
-            with self.subTest(case=label):
-                with self.assertLogs("private_conversation_guard_under_test", level="WARNING") as logged:
-                    result = self.run_write({}, **kwargs)[0]
-                self.assertIsNone(result)
-                joined = "\n".join(logged.output)
-                self.assertIn("nothing places", joined)
-                self.assertNotIn("path", joined, "no argument is logged")
+    UNPLACED = {
+        "no session id": dict(session_id=""),
+        "no row for the session id": dict(session_id="nobody", rows={"s1": ROOM_ROW}),
+        "the database cannot be read": dict(rows={"s1": ROOM_ROW}, db_raises=True),
+        "the session modules of Hermes cannot be imported": dict(rows={"s1": ROOM_ROW}, import_fails=True),
+        "a Hermes without the engaged answer": dict(engaged=None),
+    }
+    # One tool of every kind the guard refuses in a private conversation, and the sentence it says.
+    REFUSED_KINDS = {
+        "a file write": ("write_file", {"path": "x"}, "saved or changed"),
+        "the scheduler": ("cronjob_manage", {"action": "create"}, "Back to everyone"),
+        "a publishing tool": (TRIP + "publish_daily_message", {}, "Back to everyone"),
+        "a trip tool that is not on the list": (TRIP + "reset_participant_password", {}, "Back to everyone"),
+        "memory": ("memory", {"action": "add"}, "not saved"),
+        "session search": ("session_search", {"query": "x"}, "earlier conversations"),
+    }
+
+    def test_when_nothing_places_the_session_what_would_be_refused_in_a_private_conversation_is_refused_and_said(self) -> None:
+        """A gateway process, no thread, no key, not a job, not the command line, and no row: nothing says it is NOT a
+        private conversation. 1.2.0 allowed it with a warning (the skill curator was the one caller known to be there);
+        1.3.0 refuses what a private conversation would be refused, and the warning says so."""
+        for label, kwargs in self.UNPLACED.items():
+            for kind, (tool, args, words) in self.REFUSED_KINDS.items():
+                with self.subTest(case=label, kind=kind):
+                    with self.assertLogs("private_conversation_guard_under_test", level="WARNING") as logged:
+                        result = self.run_tool(tool, args, **kwargs)
+                    self.assertIsInstance(result, dict, "refused")
+                    self.assertEqual(result["action"], "block")
+                    self.assertIn(words, result["message"])
+                    joined = "\n".join(logged.output)
+                    self.assertIn("nothing places", joined)
+                    self.assertIn("refused", joined)
+                    self.assertNotIn("allowed", joined)
+                    self.assertNotIn("path", joined, "no argument is logged")
+
+    def run_tool(self, tool, args, *, session_id="s1", rows=None, **session_kwargs):
+        with session({}, rows=rows or {}, **session_kwargs):
+            return load_plugin()._guard(tool_name=tool, args=args, session_id=session_id, turn_id="t", tool_call_id="c")
+
+    def test_an_unplaced_session_still_runs_what_a_private_conversation_may_run(self) -> None:
+        """Only what would be refused is refused: the read-only list, the trip's listed tools and the scheduler's `list`
+        never cost a lookup and are never warned about."""
+        for tool, args in (("read_file", {"path": "x"}), ("web_search", {}), (TRIP + "get_phase_plan", {}),
+                           (TRIP + "add_plan_item", {}), ("cronjob_manage", {"action": "list"}), ("tool_search", {})):
+            with self.subTest(tool=tool):
+                with warnings_logged() as seen:
+                    self.assertIsNone(self.run_tool(tool, args))
+                self.assertEqual(seen, [])
+
+    def test_the_exempt_callers_are_not_refused_when_the_context_is_missing(self) -> None:
+        """A scheduled job and the command line are placed by what Hermes says about them, not by a row (so no lookup);
+        the room, Telegram and WhatsApp are placed by their session key."""
+        for flag_env in ({"HERMES_CRON_SESSION": "1"}, {"HERMES_CRON_SESSION": "true"}):
+            for kind, (tool, args, _words) in self.REFUSED_KINDS.items():
+                with self.subTest(case="job", kind=kind, env=flag_env):
+                    with session(flag_env, rows={"s1": PRIVATE_ROW}) as registry:
+                        self.assertIsNone(load_plugin()._guard(tool_name=tool, args=args, session_id="s1"))
+                    self.assertEqual(registry.lent, [])
+        for kind, (tool, args, _words) in self.REFUSED_KINDS.items():
+            with self.subTest(case="command line", kind=kind):
+                with session({}, engaged=False, rows={}) as registry:
+                    self.assertIsNone(load_plugin()._guard(tool_name=tool, args=args, session_id="s1"))
+                self.assertEqual(registry.lent, [])
+            for key in ("familytrip:telegram:group:-100123", "familytrip:telegram:dm:55", "familytrip:whatsapp:dm:55",
+                        "familytrip:web:group:-1:room:u42"):
+                with self.subTest(case="placed by key", kind=kind, key=key):
+                    with session({"HERMES_SESSION_KEY": key}):
+                        self.assertIsNone(load_plugin()._guard(tool_name=tool, args=args, session_id="s1"))
 
     def test_a_placed_session_logs_no_warning(self) -> None:
         import logging
@@ -704,6 +783,290 @@ class TheLocalWritesAreHeldInAPrivateConversation(GuardCase):
             m._guard(tool_name="write_file", args={}, session_id="s")  # must not raise
             m._is_write_class = lambda *a: (_ for _ in ()).throw(RuntimeError("odd"))
             self.assertIsNone(m._guard(tool_name="write_file", args={}, session_id="s"))
+
+
+# --- 1.3.0: the MCP tools of a private conversation are an allow-list ------------------------------------------------------
+#
+# Every tool the trip connection exposes (mcp/mcp.js) and the companion's own control connection (control-plane/api/src/
+# companion-mcp.ts), classified by what a call can do. Only the classes in MCP_ALLOWED_CLASSES run in `conv-N`. The table is
+# compared with the two source files, so a tool added to either fails here until a person classifies it; README.md has the
+# same table and is compared with this one.
+M_READ, M_EDIT = "read", "edit"                       # allowed
+M_FILE, M_ORGANIZER, M_PUBLISH, M_ALBUM, M_OUTSIDE = "file", "organizer-or-host", "publish", "album-or-moment", "leaves-the-conversation"
+MCP_ALLOWED_CLASSES = {M_READ, M_EDIT}
+TRIP_TABLE = {
+    **{t: M_READ for t in ("health_check", "get_config", "get_agent_brief", "get_photos", "get_group_photo_status", "get_today",
+                           "get_companion_inbox", "get_photo_settings", "list_moments", "get_budget", "get_rsvps", "get_ratings",
+                           "get_tasks", "get_lost_found", "get_venue_comments", "get_photo_comments", "get_bookings",
+                           "get_booking_confirmation", "get_trivia_state", "get_trivia_scores", "get_trivia_questions",
+                           "get_phase_plan", "get_stops")},
+    # D-5 (docs/specs/sprint-10/x-web-chat-private-conversations.md): what a member may change in the room, visible to everyone.
+    **{t: M_EDIT for t in ("swap_plan_days", "set_plan_day_label", "add_plan_item", "update_plan_item", "delete_plan_item",
+                           "update_stop", "split_stop", "plan_open_days", "set_stop_from_booking", "move_plan_day",
+                           "post_venue_comment", "post_photo_comment",
+                           "add_booking", "update_booking", "delete_booking",
+                           "add_budget_item", "update_budget_item", "delete_budget_item",
+                           "post_lost_found", "resolve_lost_found")},
+    **{t: M_FILE for t in ("add_photo", "upload_booking_confirmation", "set_participant_avatar", "upload_trip_logo")},
+    **{t: M_ORGANIZER for t in ("clear_trip_logo", "set_group_photo_from_logo", "add_participant", "reset_participant_password",
+                                "bind_participant_telegram", "remove_participant", "set_telegram_group", "set_companion_connection",
+                                "set_trip_timezone", "set_group_change_line", "trivia_control", "add_trivia_question",
+                                "import_plan_from_bookings")},
+    **{t: M_PUBLISH for t in ("publish_companion_reply", "publish_companion_group_update", "publish_daily_message")},
+    **{t: M_ALBUM for t in ("delete_photo", "set_photo_caption", "add_moment", "update_moment", "delete_moment")},
+}
+CONTROL_TABLE = {
+    **{t: M_READ for t in ("get_photo_saves", "get_linked_chats", "get_assistant_names")},
+    **{t: M_OUTSIDE for t in ("set_assistant_names", "report_bug", "render_map")},
+}
+TRIP_WIRE, CONTROL_WIRE = "mcp__trip_mcp__", "mcp__trip_control__"
+# What a refused FILE tool is told (one plain sentence about files); every other refusal says "Back to everyone".
+FILE_CLASS = {t for t, c in TRIP_TABLE.items() if c == M_FILE}
+
+
+def source_tool_names(path: str, pattern: str) -> list:
+    text = (REPO / path).read_text()
+    return re.findall(pattern, text)
+
+
+class TheMcpToolsAreAnAllowListInAPrivateConversation(GuardCase):
+    """Version 1.3.0. 1.2.0 let every MCP tool of any connection run in `conv-N` except three. A reviewer asked for the same
+    default deny the Hermes tools have: the file tools, the organizer-only tools and the publishing tools are refused, and
+    so is any tool nobody has classified. Matched on the `mcp__<connection>__<tool>` wire name Hermes gives a tool."""
+
+    def refused(self, result, message=None) -> None:
+        self.assertIsInstance(result, dict)
+        self.assertEqual(result["action"], "block")
+        if message is not None:
+            self.assertEqual(result["message"], message)
+
+    # --- the table is the tools of the two servers, no more and no fewer --------------------------------------------------
+
+    def test_the_table_is_every_tool_mcp_js_registers(self) -> None:
+        text = (REPO / "mcp/mcp.js").read_text()
+        named = re.findall(r"""^mcp\.(?:tool|registerTool)\(\s*['"`]([A-Za-z0-9_]+)['"`]""", text, re.M)
+        # Every registration, whatever it is called or however it is spelled, is one of those: a tool registered in a way the
+        # pattern above cannot read (a variable name, another receiver) must fail here and not be silently unclassified.
+        every = re.findall(r"\b[A-Za-z_][\w$]*\.(?:tool|registerTool)\(", text)
+        self.assertEqual(len(every) - len(re.findall(r"^\s*//.*\.(?:tool|registerTool)\(", text, re.M)), len(named),
+                         "mcp.js registers a tool in a way this test cannot read: classify it by hand and teach the pattern")
+        self.assertGreaterEqual(len(named), 60, "the pattern stopped finding the tools")
+        self.assertEqual(len(named), len(set(named)), "a tool is registered twice")
+        self.assertEqual(sorted(set(named) - set(TRIP_TABLE)), [], "mcp.js has a tool this table has not classified: add it, and to README.md")
+        self.assertEqual(sorted(set(TRIP_TABLE) - set(named)), [], "this table names a tool mcp.js no longer registers")
+
+    def test_the_table_is_every_tool_the_control_connection_registers(self) -> None:
+        named = source_tool_names("control-plane/api/src/companion-mcp.ts", r'mcp\.tool\(\s*"([a-z_]+)"')
+        self.assertGreaterEqual(len(named), 5, "the pattern stopped finding the tools")
+        self.assertEqual(sorted(set(named) ^ set(CONTROL_TABLE)), [], "companion-mcp.ts and CONTROL_TABLE disagree")
+
+    def test_the_readme_has_the_same_table(self) -> None:
+        readme = (PLUGIN / "README.md").read_text()
+        for connection, table in (("trip-mcp", TRIP_TABLE), ("trip-control", CONTROL_TABLE)):
+            for tool, klass in table.items():
+                with self.subTest(connection=connection, tool=tool):
+                    self.assertRegex(readme, rf"(?m)^\| `{connection}` \| `{tool}` \| {re.escape(klass)} \|",
+                                     f"README.md has no row `{connection}` / `{tool}` / {klass}")
+
+    def test_the_guards_list_is_exactly_the_allowed_classes_of_the_table(self) -> None:
+        m = load_plugin()
+        self.assertEqual(sorted(m._MCP_ALLOWED["trip_mcp"]), sorted(t for t, c in TRIP_TABLE.items() if c in MCP_ALLOWED_CLASSES))
+        self.assertEqual(sorted(m._MCP_ALLOWED["trip_control"]), sorted(t for t, c in CONTROL_TABLE.items() if c in MCP_ALLOWED_CLASSES))
+        self.assertEqual(sorted(m._MCP_ALLOWED), ["trip_control", "trip_mcp"], "a connection nobody classified is on the list")
+        self.assertEqual(sorted(m._MCP_FILE_TOOLS), sorted(FILE_CLASS))
+        for tool in (t for t, c in TRIP_TABLE.items() if c == M_PUBLISH):
+            self.assertNotIn(tool, m._MCP_ALLOWED["trip_mcp"], "a publishing tool is on the allow-list")
+
+    def test_every_wire_name_is_short_enough_that_hermes_does_not_rename_it(self) -> None:
+        """Hermes shortens a name over 64 characters with a hash suffix (mcp_prefixed_tool_name): the list would no longer
+        match it. It is then refused (fail closed), which would make a listed tool unusable, so none may be that long."""
+        for wire, table in ((TRIP_WIRE, TRIP_TABLE), (CONTROL_WIRE, CONTROL_TABLE)):
+            for tool in table:
+                self.assertLessEqual(len(wire + tool), 64, wire + tool)
+
+    # --- the decision, tool by tool ----------------------------------------------------------------------------------------
+
+    def test_a_listed_tool_runs_and_every_other_is_refused_with_the_right_words(self) -> None:
+        for wire, table in ((TRIP_WIRE, TRIP_TABLE), (CONTROL_WIRE, CONTROL_TABLE)):
+            for tool, klass in table.items():
+                with self.subTest(tool=wire + tool, klass=klass):
+                    result = self.guard(wire + tool, {"filePath": "/x.pdf", "id": 1}, "conv-7")
+                    if klass in MCP_ALLOWED_CLASSES:
+                        self.assertIsNone(result)
+                    else:
+                        self.refused(result, WRITE_BLOCK if tool in FILE_CLASS else BLOCK)
+
+    def test_what_a_refused_file_tool_says_names_no_tool_and_sends_nobody_to_the_room(self) -> None:
+        message = self.guard(TRIP_WIRE + "add_photo", {"filePath": "/x.jpg"}, "conv-7")["message"]
+        self.assertEqual(message.count("."), 1)
+        for jargon in ("mcp", "tool", "plugin", "conv-", "add_photo"):
+            self.assertNotIn(jargon, message.lower())
+
+    def test_the_named_cases_of_the_review(self) -> None:
+        for tool in ("add_photo", "upload_booking_confirmation", "set_participant_avatar", "reset_participant_password",
+                     "add_participant", "remove_participant", "bind_participant_telegram", "set_telegram_group",
+                     "set_companion_connection", "upload_trip_logo", "clear_trip_logo", "set_trip_timezone",
+                     "set_group_change_line", "publish_companion_reply", "publish_companion_group_update", "publish_daily_message"):
+            with self.subTest(refused=tool):
+                self.refused(self.guard(TRIP_WIRE + tool, {}, "conv-7"))
+        for tool in ("add_plan_item", "update_plan_item", "delete_plan_item", "post_venue_comment", "post_photo_comment"):
+            with self.subTest(allowed=tool):
+                self.assertIsNone(self.guard(TRIP_WIRE + tool, {}, "conv-7"))
+
+    def test_the_site_own_mcp_endpoint_tools_that_the_bridge_does_not_have_are_refused(self) -> None:
+        """server/trip-mcp/tools.js is the site's own endpoint for connectors (upload-link getters, publish_moment, ...), not
+        the companion's bridge. A name only it has is on no list, so it is refused wherever it turns up."""
+        names = set(source_tool_names("server/trip-mcp/tools.js", r"""\b(?:tool|registerTool)\(\s*['"]([a-z_]+)['"]"""))
+        unique = sorted(names - set(TRIP_TABLE))
+        for expected in ("get_booking_confirmation_upload_link", "get_trip_logo_upload_link", "publish_moment"):
+            self.assertIn(expected, unique)
+        for tool in unique + ["get_photo_upload_link"]:  # the last is registered in a way the pattern above does not read
+            with self.subTest(tool=tool):
+                self.refused(self.guard(TRIP_WIRE + tool, {}, "conv-7"))
+
+    def test_a_tool_of_any_other_connection_is_refused_even_under_a_name_the_trip_connection_has(self) -> None:
+        for connection in ("some_other_name", "trip", "trip_mcp2", "Trip_MCP", "trip-mcp", "trip_mcp_", "x", "", "trip_mcp__x"):
+            for tool in ("get_config", "get_phase_plan", "add_plan_item", "publish_daily_message", "list_resources"):
+                with self.subTest(connection=connection, tool=tool):
+                    self.refused(self.guard(f"mcp__{connection}__{tool}", {}, "conv-7"))
+        # the control connection's tools are not the trip connection's, and the reverse
+        self.refused(self.guard(CONTROL_WIRE + "get_config", {}, "conv-7"))
+        self.refused(self.guard(TRIP_WIRE + "get_photo_saves", {}, "conv-7"))
+
+    def test_a_name_that_is_not_exactly_connection_and_tool_is_refused(self) -> None:
+        for name in ("mcp__trip_mcp__", "mcp__trip_mcp__get_config__x", "mcp__trip_mcp____get_config", "mcp__trip_mcp__get_config ",
+                     "mcp__trip_mcp__GET_CONFIG", "mcp____get_config", "mcp__", "mcp____", "mcp__trip_mcp__get-config",
+                     "mcp__trip_mcp__get_config_a1b2c3d4", "MCP__trip_mcp__get_config", "mcp__trip_mcp__\nget_config"):
+            with self.subTest(name=name):
+                self.refused(self.guard(name, {}, "conv-7"))
+
+    def test_the_deferred_bridge_is_judged_by_the_same_list(self) -> None:
+        def wrapped(*names):
+            return {"calls": [{"name": n, "arguments": {}} for n in names]}
+        self.assertIsNone(self.guard("tool_call", wrapped(TRIP_WIRE + "add_plan_item", TRIP_WIRE + "get_config"), "conv-7"))
+        self.refused(self.guard("tool_call", wrapped(TRIP_WIRE + "get_config", TRIP_WIRE + "add_photo"), "conv-7"), WRITE_BLOCK)
+        self.refused(self.guard("tool_call", wrapped(TRIP_WIRE + "reset_participant_password"), "conv-7"), BLOCK)
+        self.refused(self.guard("tool_call", wrapped("mcp__elsewhere__get_config"), "conv-7"), BLOCK)
+
+    def test_none_of_it_applies_outside_a_private_conversation(self) -> None:
+        for thread in ("room", "4521", ""):
+            for tool in list(TRIP_TABLE) + ["get_photo_upload_link"]:
+                with self.subTest(thread=thread, tool=tool):
+                    self.assertIsNone(self.guard(TRIP_WIRE + tool, {}, thread))
+            self.assertIsNone(self.guard("mcp__elsewhere__anything", {}, thread))
+
+    def test_it_never_raises_on_a_name_it_cannot_parse(self) -> None:
+        m = load_plugin()
+        with session({"HERMES_SESSION_THREAD_ID": "conv-3"}):
+            for name in ("mcp__" + "a" * 5000, "mcp__\x00__\x00", "mcp__é__é", "mcp__trip_mcp__" + "é" * 300):
+                with self.subTest(name=name[:20]):
+                    self.assertEqual(m._guard(tool_name=name, args=object(), session_id="s")["action"], "block")
+
+
+BLOCK, WRITE_BLOCK = load_plugin().BLOCK_MESSAGE, load_plugin().WRITE_BLOCK_MESSAGE
+
+
+# --- 1.3.0: where the climb up a session's ancestors stops is "unknown", never "not private" ---------------------------
+
+def chain(length: int, *, top: dict | None = None, row_of=None) -> dict:
+    """`length` sessions, s0 the youngest, each the child of the next; the last one is `top` (a root, no parent) unless given."""
+    rows = {}
+    for i in range(length):
+        rows[f"s{i}"] = {"id": f"s{i}", "thread_id": None, "session_key": "agent:main:web:group:-1:room",
+                         "parent_session_id": f"s{i + 1}" if i + 1 < length else None}
+    if top is not None:
+        rows[f"s{length - 1}"] = {**top, "id": f"s{length - 1}"}
+    return rows
+
+
+class TheAncestorClimbAnswersUnknownWhereItStops(GuardCase):
+    """`_row_is_private` follows `parent_session_id` for a private ancestor (a branch of a private conversation). Where it
+    cannot go on it used to answer False, "not private". 1.3.0: the root of the chain is False; a limit, a loop, a missing
+    row and an id that is not a string are None, which the write rule refuses and the result filter withholds."""
+
+    def private(self, rows: dict, start: str = "s0"):
+        return load_plugin()._row_is_private(FakeSessionDB(rows), start)
+
+    def test_a_chain_that_reaches_its_root_is_not_private(self) -> None:
+        for length in (1, 2, 6, 7, 20):
+            with self.subTest(length=length):
+                self.assertIs(self.private(chain(length)), False)
+
+    def test_a_private_session_anywhere_up_the_chain_makes_it_private(self) -> None:
+        for length in (2, 6, 7, 20):
+            with self.subTest(length=length):
+                rows = chain(length, top={"thread_id": "conv-5", "session_key": "agent:main:web:group:-1:conv-5", "parent_session_id": None})
+                self.assertIs(self.private(rows), True)
+
+    def test_a_chain_longer_than_the_limit_is_unknown_and_not_not_private(self) -> None:
+        m = load_plugin()
+        too_long = chain(m._ANCESTOR_HOPS + 5)
+        self.assertIsNone(self.private(too_long))
+        # exactly at the limit: the root is reached on the last hop and says so
+        self.assertIs(self.private(chain(m._ANCESTOR_HOPS)), False)
+        self.assertIsNone(self.private(chain(m._ANCESTOR_HOPS + 1)))
+
+    def test_a_private_session_beyond_the_limit_is_never_read_as_public(self) -> None:
+        m = load_plugin()
+        rows = chain(m._ANCESTOR_HOPS + 5, top={"thread_id": "conv-5", "session_key": None, "parent_session_id": None})
+        self.assertIsNone(self.private(rows), "a private conversation at the far end was out of reach")
+
+    def test_a_loop_is_unknown(self) -> None:
+        rows = chain(3)
+        rows["s2"]["parent_session_id"] = "s0"
+        self.assertIsNone(self.private(rows))
+        rows["s2"]["parent_session_id"] = "s2"
+        self.assertIsNone(self.private(rows))
+
+    def test_a_parent_that_has_no_row_is_unknown(self) -> None:
+        rows = chain(3)
+        del rows["s2"]
+        self.assertIsNone(self.private(rows))
+        self.assertIsNone(self.private({}, "s0"), "the session itself has no row")
+
+    def test_a_parent_id_that_is_not_an_id_is_unknown_but_no_parent_is_the_root(self) -> None:
+        for parent, expected in ((None, False), ("", False), (7, None), (["s1"], None), (True, None)):
+            with self.subTest(parent=parent):
+                rows = chain(2)
+                rows["s0"]["parent_session_id"] = parent
+                self.assertIs(self.private(rows), expected)
+        self.assertIsNone(load_plugin()._row_is_private(FakeSessionDB({}), None))
+        self.assertIsNone(load_plugin()._row_is_private(FakeSessionDB({}), 5))
+
+    def test_the_write_rule_refuses_a_session_whose_climb_stopped(self) -> None:
+        m = load_plugin()
+        for label, rows in (("too long", chain(m._ANCESTOR_HOPS + 5)),
+                            ("loop", {"s0": {**chain(1)["s0"], "parent_session_id": "s0"}}),
+                            ("missing parent", {"s0": {**chain(1)["s0"], "parent_session_id": "gone"}})):
+            with self.subTest(case=label):
+                with self.assertLogs("private_conversation_guard_under_test", level="WARNING") as logged:
+                    result = self.run_tool("write_file", {"path": "x"}, rows=rows, session_id="s0")
+                self.assertEqual(result["action"], "block")
+                self.assertIn("nothing places", "\n".join(logged.output))
+        # and a chain that does reach its root is placed (public): the write is not refused
+        self.assertIsNone(self.run_tool("write_file", {"path": "x"}, rows=chain(10), session_id="s0"))
+
+    def test_a_delegated_child_is_placed_by_its_lineage(self) -> None:
+        """`delegate_task` builds the child with a session database and `parent_session_id` (tools/delegate_tool.py
+        `_build_child_agent`), so its row has no thread or key of its own and its parent's has: a child of the room is placed
+        (not private, not refused), a child of a private conversation is private."""
+        child = {"id": "c", "thread_id": None, "session_key": None, "parent_session_id": "p"}
+        self.assertIsNone(self.run_tool("write_file", {"path": "x"}, rows={"c": child, "p": ROOM_ROW}, session_id="c"))
+        self.assertEqual(self.run_tool("write_file", {"path": "x"}, rows={"c": child, "p": PRIVATE_ROW}, session_id="c")["action"], "block")
+
+    def run_tool(self, tool, args, *, rows, session_id="s0"):
+        with session({}, rows=rows):
+            return load_plugin()._guard(tool_name=tool, args=args, session_id=session_id, turn_id="t", tool_call_id="c")
+
+    def test_the_result_filter_withholds_a_session_whose_climb_stopped(self) -> None:
+        m = load_plugin()
+        rows = chain(m._ANCESTOR_HOPS + 5)
+        rows["ok"] = {"id": "ok", "thread_id": "room", "session_key": "agent:main:web:group:-1:room", "parent_session_id": None}
+        result = json.dumps({"success": True, "mode": "discover", "query": "q", "count": 2,
+                             "results": [{"session_id": "s0", "snippet": "a"}, {"session_id": "ok", "snippet": "b"}]})
+        with session({}, rows=rows):
+            out = json.loads(m._transform(tool_name="session_search", result=result))
+        self.assertEqual([r["session_id"] for r in out["results"]], ["ok"])
 
 
 PRIV_MARK = "zebralantern77"  # a word only a private conversation said
@@ -874,6 +1237,10 @@ class TheResultFilterAgainstStandIns(unittest.TestCase):
 DRIVER = textwrap.dedent('''
     import json, sys
     sys.path.insert(0, sys.argv[1])
+    # The gateway sets its logging up before it discovers plugins (hermes_logging.setup_logging(mode="gateway")): the line the
+    # plugin logs when it is armed lands in agent.log, which is where the installer looks for it.
+    import hermes_logging
+    hermes_logging.setup_logging(mode="gateway")
     from hermes_cli.plugins import discover_plugins, _dispatch_pre_tool_call_hooks
     from gateway.session_context import set_session_vars, clear_session_vars
     discover_plugins(force=True) if "force" in discover_plugins.__code__.co_varnames else discover_plugins()
@@ -924,7 +1291,8 @@ DRIVER = textwrap.dedent('''
     from hermes_cli.plugins import iter_hook_callbacks
     out["transform_callbacks"] = [getattr(cb, "__module__", "") + "." + getattr(cb, "__name__", "") for cb in iter_hook_callbacks("transform_tool_result")]
     from tools.mcp_tool_schema import mcp_prefixed_tool_name
-    out["wire_names"] = {t: mcp_prefixed_tool_name("trip-mcp", t) for t in json.loads(sys.argv[3])}
+    # Every name the allow-list matches, as Hermes writes it for the two connections (a mismatch fails closed: the tool is refused).
+    out["wire_names"] = {c: {t: mcp_prefixed_tool_name(c, t) for t in tools} for c, tools in json.loads(sys.argv[3]).items()}
     import model_tools
     from tools.registry import registry
     names = set(registry.get_all_tool_names())
@@ -933,6 +1301,18 @@ DRIVER = textwrap.dedent('''
     out["registry_names"] = sorted(names)
     from tools.tool_labels import BRIDGE_TOOL_NAMES   # tool_search_catalog needs snowballstemmer, which this venv lacks
     out["bridge_names"] = sorted(BRIDGE_TOOL_NAMES)
+    # A session nothing places, in a process that has bound a gateway session before (every call above did): the curator's
+    # shape. Its fork is built the way agent/curator.py `_run_llm_review` builds it, and it has no session row to place it by.
+    out["engaged_after_bindings"] = session_context_engaged()
+    for name in ("skill_manage", "skill_view", "write_file", "memory"):
+        out["unplaced_" + name] = _dispatch_pre_tool_call_hooks(name, {"action": "patch", "name": "n"}, session_id="curator-nobody", turn_id="t", tool_call_id="c")[0]
+    from run_agent import AIAgent
+    fork = AIAgent(model="x-model", provider="openrouter", api_key="sk-dummy", base_url="http://127.0.0.1:9/v1",
+                   enabled_toolsets=["skills"], max_iterations=1, quiet_mode=True, platform="curator",
+                   skip_context_files=True, skip_memory=True)
+    out["curator_fork"] = {"has_session_db": fork._session_db is not None, "tools": sorted(t["function"]["name"] for t in (fork.tools or []))}
+    import agent.curator as curator
+    out["curator_consolidate_default"] = curator.DEFAULT_CONSOLIDATE
     print("RESULT" + json.dumps(out))
 ''')
 
@@ -958,6 +1338,13 @@ CASES = {
     "read_file_in_private": ["conv-5", "read_file", {"path": "references/sources.md"}],
     "search_files_in_private": ["conv-5", "search_files", {"pattern": "x"}],
     "mcp_read_in_private": ["conv-5", "mcp__trip_mcp__get_phase_plan", {}],
+    "mcp_plan_edit_in_private": ["conv-5", "mcp__trip_mcp__add_plan_item", {"phase": "p1", "title": "t"}],
+    "mcp_file_in_private": ["conv-5", "mcp__trip_mcp__add_photo", {"filePath": "/x.jpg"}],
+    "mcp_organizer_in_private": ["conv-5", "mcp__trip_mcp__reset_participant_password", {"username": "u"}],
+    "mcp_other_connection_in_private": ["conv-5", "mcp__elsewhere__get_config", {}],
+    "mcp_file_in_room": ["room", "mcp__trip_mcp__add_photo", {"filePath": "/x.jpg"}],
+    "mcp_organizer_no_thread": ["", "mcp__trip_mcp__reset_participant_password", {"username": "u"}],
+    "mcp_organizer_in_a_job": ["", "mcp__trip_mcp__reset_participant_password", {"username": "u"}, "cron"],
     "wire_name_of_a_writer_in_private": ["conv-5", "mcp__write_file", {"path": "x"}],
     "bridge_search_in_private": ["conv-5", "tool_search", {"queries": ["plan"]}],
     "bridge_describe_in_private": ["conv-5", "tool_describe", {"names": ["mcp__trip_mcp__get_phase_plan"]}],
@@ -970,7 +1357,6 @@ CASES = {
     "write_file_in_a_job": ["", "write_file", {"path": "x", "content": "c"}, "cron"],
     "skill_manage_in_a_job": ["", "skill_manage", {"action": "create"}, "cron"],
 }
-BLOCKED_MCP = ["publish_companion_group_update", "publish_daily_message", "publish_companion_reply"]
 
 
 @unittest.skipUnless(HERMES_PY.exists(), "no Hermes install on this machine (CI): the checks above still run")
@@ -988,15 +1374,39 @@ class ItBlocksInsideHermes(unittest.TestCase):
         driver.write_text(DRIVER)
         env = {"PATH": "/usr/bin:/bin", "HOME": cls.tmp.name, "TMPDIR": cls.tmp.name, "HERMES_HOME": str(home), **HERMES_QUIET_ENV}
         done = subprocess.run(
-            [str(HERMES_PY), "-I", str(driver), str(HERMES_ROOT), json.dumps(CASES), json.dumps(BLOCKED_MCP)],
+            [str(HERMES_PY), "-I", str(driver), str(HERMES_ROOT), json.dumps(CASES),
+             json.dumps({"trip-mcp": sorted(TRIP_TABLE), "trip-control": sorted(CONTROL_TABLE)})],
             capture_output=True, text=True, env=env, timeout=180,
         )
         assert done.returncode == 0 and "RESULT" in done.stdout, (done.stdout + done.stderr)[-2500:]
         cls.out = json.loads(done.stdout.split("RESULT", 1)[1])
+        cls.home = home
 
     @classmethod
     def tearDownClass(cls) -> None:
         cls.tmp.cleanup()
+
+    def test_the_plugin_logs_its_armed_line_where_the_installer_looks(self) -> None:
+        """scripts/companion-install-host.sh reads the gateway's logs for this line after it starts the gateway
+        (`check_plugin_armed`). Hermes' own logging, set up the way the gateway sets it up, puts it in agent.log."""
+        text = (self.home / "logs" / "agent.log").read_text()
+        self.assertIn(f"private-conversation-guard v{load_plugin().__version__} armed", text)
+
+    def test_a_session_nothing_places_is_refused_in_a_gateway_process(self) -> None:
+        """What the curator's fork is: a gateway process (a session has been bound before), no context of its own, no row."""
+        self.assertIs(self.out["engaged_after_bindings"], True, "the premise: this process is a gateway")
+        for name, words in (("skill_manage", "saved or changed"), ("write_file", "saved or changed"), ("memory", "not saved")):
+            with self.subTest(tool=name):
+                self.assertIsInstance(self.out["unplaced_" + name], str, self.out["unplaced_" + name])
+                self.assertIn(words, self.out["unplaced_" + name])
+        self.assertIsNone(self.out["unplaced_skill_view"], "what is on the read-only list is not refused")
+
+    def test_the_curators_consolidation_fork_is_unplaced_and_off_by_default(self) -> None:
+        """The facts README.md's curator paragraph rests on, read from the live Hermes: the consolidation pass is off unless
+        `curator.consolidate` says so, its fork has no session database (so no row, so nothing places it) and its tools are the
+        three of the `skills` toolset, of which only `skill_manage` is refused."""
+        self.assertIs(self.out["curator_consolidate_default"], False)
+        self.assertEqual(self.out["curator_fork"], {"has_session_db": False, "tools": ["skill_manage", "skill_view", "skills_list"]})
 
     def test_a_scheduling_change_is_vetoed_in_a_private_conversation_and_the_message_comes_back(self) -> None:
         got = self.out["cron_create_in_private"]
@@ -1070,6 +1480,15 @@ class ItBlocksInsideHermes(unittest.TestCase):
         self.assertIn("saved or changed", self.out["bridge_call_write_in_private"])
         self.assertIn("Back to everyone", self.out["bridge_call_publish_in_private"])
 
+    def test_mcp_tools_off_the_list_are_vetoed_in_a_private_conversation_through_hermes_own_dispatch(self) -> None:
+        self.assertIsNone(self.out["mcp_plan_edit_in_private"], "a plan edit stays allowed (D-5)")
+        self.assertIn("saved or changed", self.out["mcp_file_in_private"])
+        self.assertIn("Back to everyone", self.out["mcp_organizer_in_private"])
+        self.assertIn("Back to everyone", self.out["mcp_other_connection_in_private"])
+        for case in ("mcp_file_in_room", "mcp_organizer_no_thread", "mcp_organizer_in_a_job"):
+            with self.subTest(case=case):
+                self.assertIsNone(self.out[case], f"{case}: {self.out[case]!r}")
+
     def test_what_the_companion_reads_with_is_not_vetoed_in_a_private_conversation(self) -> None:
         for case in ("read_file_in_private", "search_files_in_private", "mcp_read_in_private"):
             with self.subTest(case=case):
@@ -1105,10 +1524,18 @@ class ItBlocksInsideHermes(unittest.TestCase):
         self.assertEqual(len(callbacks), 1, callbacks)
         self.assertTrue(callbacks[0].endswith("._transform"), callbacks)
 
-    def test_the_names_hermes_gives_the_publishing_tools_are_the_ones_the_guard_matches(self) -> None:
-        for tool, wire in self.out["wire_names"].items():
-            self.assertEqual(wire, f"mcp__trip_mcp__{tool}", "Hermes changed how it names a connection's tools: the guard matches by suffix")
-            self.assertLessEqual(len(wire), 64)
+    def test_the_names_hermes_gives_every_listed_tool_are_the_ones_the_guard_matches(self) -> None:
+        """The list is matched on the whole wire name: if Hermes named a connection's tools any other way (or shortened one),
+        every listed tool would be refused (fail closed) and nothing else would say why."""
+        m = load_plugin()
+        for connection, tools in self.out["wire_names"].items():
+            sanitised = connection.replace("-", "_")
+            for tool, wire in tools.items():
+                with self.subTest(wire=wire):
+                    self.assertEqual(wire, f"mcp__{sanitised}__{tool}", "Hermes changed how it names a connection's tools")
+                    self.assertLessEqual(len(wire), 64)
+                    self.assertEqual(m._mcp_parts(wire), (sanitised, tool))
+            self.assertIn(sanitised, m._MCP_ALLOWED)
 
 
 # Runs INSIDE Hermes' interpreter: real sessions made by Hermes' own SessionStore, real messages in the real state.db,
@@ -1235,6 +1662,10 @@ class TheInstallerPutsItInEveryCompanion(installer_fixture.Sandbox):
 
     def setUp(self) -> None:
         super().setUp()
+        # The installer runs a python only when no component of its path is writable by a group or by others
+        # (`write_interpreter_check`). The sandbox's HOME is made with the process's umask, and a login shell on Ubuntu has 002
+        # (a runner may too): then HOME is group-writable and the stand-in interpreter is refused, which reads as "no PyYAML".
+        self.home.chmod(0o755)
         # The fixture's fake hermes knows one plugin name; this one is about the other. Same behaviour, other name.
         installer_fixture.exe(self.bin / "hermes", installer_fixture.FAKE_HERMES.replace("__PY__", sys.executable)
                               .replace("hermes-session-reset-policy", PLUGIN_NAME))
@@ -1253,6 +1684,113 @@ class TheInstallerPutsItInEveryCompanion(installer_fixture.Sandbox):
         self.assertEqual(sorted(p.name for p in installed.iterdir()), sorted(INSTALLED_FILES), "only what runs is copied")
         self.assertEqual((self.home / "fake/enabled-at-start").read_text(), "1", "enabled before the gateway reads its plugin set")
         self.assert_resolver_never_ran()
+
+    # --- 1.3.0: "enabled" is not "armed" -------------------------------------------------------------------------------
+
+    ARMED = re.compile(r'logger\.info\("(private-conversation-guard v%s armed)')
+
+    def only_the_guard(self) -> None:
+        (self.repo / "profile-templates/familytrip-companion/hermes-plugins.txt").write_text(PLUGIN_NAME + "\n")
+
+    def warns(self, result) -> list:
+        return [ln for ln in self.stdout_lines(result) if ln.startswith("WARN ")]
+
+    def test_the_line_the_installer_looks_for_is_the_line_the_plugin_logs(self) -> None:
+        """The installer's needle is built from the manifest's version: "private-conversation-guard v<version> armed". The
+        plugin's own register() must log exactly that, so the two cannot drift apart unseen."""
+        self.assertRegex((PLUGIN / "__init__.py").read_text(), self.ARMED)
+        script = (REPO / "scripts/companion-install-host.sh").read_text()
+        self.assertIn('ARMED_NEEDLE="private-conversation-guard v$version armed"', script)
+        m = load_plugin()
+        seen = []
+        import logging
+        handler = logging.Handler()
+        handler.emit = lambda record: seen.append(record.getMessage())
+        log = logging.getLogger("private_conversation_guard_under_test")
+        log.setLevel(logging.INFO)
+        log.addHandler(handler)
+        try:
+            m.register(types.SimpleNamespace(register_hook=lambda *a: None))
+        finally:
+            log.removeHandler(handler)
+        manifest_version = re.search(r"(?m)^version:\s*(\S+)", (PLUGIN / "plugin.yaml").read_text()).group(1)
+        self.assertEqual(m.__version__, manifest_version)
+        self.assertTrue(any(f"private-conversation-guard v{manifest_version} armed" in line for line in seen), seen)
+
+    def test_a_gateway_that_logged_the_armed_line_is_a_clean_install(self) -> None:
+        self.only_the_guard()
+        result = self.run_install()
+        self.assertEqual(self.stdout_lines(result), [f"INSTALLED {installer_fixture.NAME}"])
+        self.assertIn("plugin hermes-private-conversation-guard armed", result.stderr)
+
+    def test_enabled_but_never_armed_is_a_warning_and_the_verdict_stays_last(self) -> None:
+        """Hermes lists the plugin as enabled, the gateway started and logged its own startup line, and the plugin never said it
+        was armed (an import error, a manifest Hermes refused): the install carries on, loudly."""
+        self.only_the_guard()
+        for name, existing in (("fresh install", False), ("refresh of an existing profile", True)):
+            with self.subTest(case=name):
+                if existing and not self.profile.exists():
+                    self.existing_profile()
+                    shutil.rmtree(self.profile / "logs", ignore_errors=True)
+                result = self.run_install(FAKE_GUARD="silent")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                lines = self.stdout_lines(result)
+                verdict = "ALREADY_PRESENT" if existing else "INSTALLED"
+                self.assertEqual(lines, [f"WARN PRIVATE_GUARD_INACTIVE {installer_fixture.NAME} not_armed", f"{verdict} {installer_fixture.NAME}"])
+                self.assertIn("private conversation is not protected", result.stderr)
+                # the worker reads exactly this shape: WARN <CODE> <profile> <one word>
+                self.assertRegex(lines[0], r"^WARN ([A-Z][A-Z_]{2,39}) ([a-z0-9][a-z0-9-]{1,62}) ([A-Za-z0-9_.-]{1,60})$")
+
+    def test_an_older_copy_that_armed_does_not_count(self) -> None:
+        """The needle carries the version of the copy this run installed: a gateway that armed another one is not armed."""
+        self.only_the_guard()
+        result = self.run_install(FAKE_GUARD="stale")
+        self.assertEqual(self.warns(result), [f"WARN PRIVATE_GUARD_INACTIVE {installer_fixture.NAME} not_armed"])
+
+    def test_an_armed_line_written_before_this_start_does_not_count(self) -> None:
+        self.only_the_guard()
+        profile = self.existing_profile()
+        version = re.search(r"(?m)^version:\s*(\S+)", (PLUGIN / "plugin.yaml").read_text()).group(1)
+        (profile / "logs").mkdir()
+        for log in ("agent.log", "gateway.log"):
+            (profile / "logs" / log).write_text(f"2026-11-27 04:00:00,000 INFO x: private-conversation-guard v{version} armed (yesterday)\n")
+        result = self.run_install(FAKE_GUARD="silent")
+        self.assertEqual(self.warns(result), [f"WARN PRIVATE_GUARD_INACTIVE {installer_fixture.NAME} not_armed"])
+
+    def test_a_gateway_that_wrote_no_startup_log_is_unverified_not_a_warning(self) -> None:
+        self.only_the_guard()
+        self.existing_profile()
+        result = self.run_install(FAKE_GATEWAY_LOGS="none")
+        self.assertEqual(self.stdout_lines(result), [f"ALREADY_PRESENT {installer_fixture.NAME}"])
+        self.assertRegex(result.stderr, r"unverified")
+        self.assertIn("armed is unverified", result.stderr)
+
+    def test_a_gateway_that_was_not_started_is_unverified_not_a_warning(self) -> None:
+        self.only_the_guard()
+        self.existing_profile()
+        installer_fixture.exe(self.bin / "hermes", installer_fixture.FAKE_HERMES.replace("__PY__", sys.executable)
+                              .replace("hermes-session-reset-policy", PLUGIN_NAME)
+                              .replace('if args[:2] == ["gateway", "start"]:', 'if args[:2] == ["gateway", "start"]:\n    sys.exit(1)'))
+        result = self.run_install()
+        self.assertEqual(self.stdout_lines(result), [f"ALREADY_PRESENT {installer_fixture.NAME}"])
+        self.assertIn("armed is unverified", result.stderr)
+
+    def test_a_plugin_that_was_not_installed_is_not_also_reported_as_not_armed(self) -> None:
+        """One cause, one warning: a digest mismatch already says the plugin was not installed."""
+        self.only_the_guard()
+        init = self.repo / ".agents/hermes-plugins/private-conversation-guard/__init__.py"
+        init.write_text(init.read_text() + "\n# tampered\n")
+        result = self.run_install(FAKE_GUARD="silent")
+        warns = self.warns(result)
+        self.assertIn(f"WARN SESSION_RESET_INACTIVE {installer_fixture.NAME} digest_mismatch", warns)
+        self.assertEqual([w for w in warns if "PRIVATE_GUARD_INACTIVE" in w], [])
+
+    def test_the_other_plugin_alone_needs_no_armed_line(self) -> None:
+        """The session-reset plugin logs nothing of the kind: a list without the guard checks nothing and warns of nothing."""
+        (self.repo / "profile-templates/familytrip-companion/hermes-plugins.txt").write_text("hermes-session-reset-policy\n")
+        installer_fixture.exe(self.bin / "hermes", installer_fixture.FAKE_HERMES.replace("__PY__", sys.executable))
+        result = self.run_install(FAKE_GUARD="silent")
+        self.assertEqual(self.stdout_lines(result), [f"INSTALLED {installer_fixture.NAME}"])
 
     def test_a_changed_byte_is_refused_by_the_installer(self) -> None:
         (self.repo / "profile-templates/familytrip-companion/hermes-plugins.txt").write_text(PLUGIN_NAME + "\n")

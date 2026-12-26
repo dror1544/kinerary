@@ -91,6 +91,20 @@ if args[:2] == ["gateway", "start"]:
         (pdir / "logs").mkdir(parents=True, exist_ok=True)
         with open(pdir / "logs" / "agent.log", "a") as fh:
             fh.write("2026-11-28 10:00:01,000 INFO gateway.run: Session storage: /x/sessions\n")
+            # What the private-conversation guard logs when its register() ran (its __init__.py): the installer reads it back.
+            # FAKE_GUARD: "armed" (default), "silent" (enabled but never loaded), "stale" (an older copy armed).
+            guard, guard_dir = "hermes-private-conversation-guard", pdir / "plugins" / "hermes-private-conversation-guard"
+            try:
+                guard_on = guard in (((yaml.safe_load((pdir / "config.yaml").read_text()) or {}).get("plugins") or {}).get("enabled") or [])
+            except (FileNotFoundError, yaml.YAMLError, AttributeError):
+                guard_on = False
+            if guard_on and guard_dir.is_dir() and os.environ.get("FAKE_GUARD", "armed") != "silent":
+                import re
+                version = re.search(r"(?m)^version:\s*(\S+)", (guard_dir / "plugin.yaml").read_text()).group(1)
+                if os.environ.get("FAKE_GUARD") == "stale":
+                    version = "1.0.0"
+                fh.write(f"2026-11-28 10:00:01,500 INFO hermes_plugins.{guard.replace('-', '_')}: "
+                         f"private-conversation-guard v{version} armed (pre_tool_call, transform_tool_result)\n")
         warn = os.environ.get("FAKE_GATEWAY_WARNS") == "1"
         cfg = pdir / "config.yaml"
         declares = cfg.exists() and "session_reset" in cfg.read_text()

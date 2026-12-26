@@ -18,18 +18,21 @@ How it works
    * ``cronjob_manage`` (the scheduler) for every action but ``list``; an action it cannot read is vetoed too,
    * ``send_message`` for every action but ``list`` (not a model tool at the pinned Hermes revision; named so a
      revision that brings it back does not bring the gap with it),
-   * the trip connection's ``publish_companion_group_update``, ``publish_daily_message`` and
-     ``publish_companion_reply``. The connection's name is per trip (Hermes prefixes it: ``mcp__<connection>__<tool>``),
-     so they are matched by the tool name after the last ``__``,
+   * every MCP tool that is not on an explicit list (version 1.3.0, DEFAULT DENY). A tool's wire name is
+     ``mcp__<connection>__<tool>`` (Hermes sanitises the connection's name: ``trip-mcp`` is ``trip_mcp``). Only the tools
+     README.md lists for the trip connection and for the companion's own control connection run. The file tools, the
+     organizer-only tools and the publishing tools (``publish_companion_group_update``, ``publish_daily_message``,
+     ``publish_companion_reply``) are refused, and so are a tool of any other connection, a tool nobody has classified
+     and a name that is not exactly that shape. Plan edits and comments stay allowed (D-5, README.md),
    * ``memory``, whatever it is asked (it has no read action: add, replace, remove, or a batch of them), so nothing
      said in a private conversation is saved for the other chats,
    * ``session_search``, whatever it is asked, so a private conversation does not put what the room, Telegram and
      other private conversations said beside its own,
    * every other tool of Hermes' own that can leave anything on disk (version 1.2.0, DEFAULT DENY): all sessions of a
      trip share one profile home, so a file, a skill, a cache entry or a new file under the write root made in a private
-     conversation can be read back by the room. A tool that is not an MCP tool (``mcp__<connection>__<tool>``) and is
-     not on ``_READ_ONLY_TOOLS`` (tools shown to write nothing) is refused, whatever it is called and whatever it is
-     asked. The list is short on purpose and README.md holds the table it was drawn from.
+     conversation can be read back by the room. A tool that is not an MCP tool and is not on ``_READ_ONLY_TOOLS`` (tools
+     shown to write nothing) is refused, whatever it is called and whatever it is asked. The list is short on purpose and
+     README.md holds the table it was drawn from.
 
 2. ``transform_tool_result``. In EVERY session (the room, Telegram, WhatsApp, a scheduled job, a private conversation)
    what ``session_search`` returns is read and every session that is a ``conv-<id>`` conversation is taken out of it,
@@ -41,21 +44,27 @@ The thread of the turn is read from the session context Hermes binds for it (``H
 session key, any part of it). When neither can be read (a worker that lost the context) and the call is one the guard
 bars, the session's own row, looked up by the ``session_id`` Hermes passes, decides.
 
-A session that cannot be placed (1.2.0)
-----------------------------------------
+A session that cannot be placed: refused (1.3.0)
+-------------------------------------------------
 Placed, in this order: the session context (thread, then session key); a scheduled job (cron/scheduler.py binds both to ""
 and ``HERMES_CRON_SESSION`` to "1"); the command line (no gateway session is ever bound in its process:
 ``session_context_engaged()`` is False); then the session's row, which Hermes writes with the thread and the session key
 for every gateway session before its first tool call (gateway/session.py, run_agent.py ``_ensure_db_session``). A web
-conversation is readable by the first, and by the last when a worker lost the context. What nothing places is a background
-caller of the gateway process with no session of its own (the skill curator, platform "curator"), so for the write rule an
-unplaced session is ALLOWED, with a WARNING in the log, not refused: refusing it would change what the curator does today.
+conversation is readable by the first, and by the last when a worker lost the context. When nothing places the session
+(the answer is "unknown": no context, not a job, not the command line, no row, a database that cannot be read, or an
+ancestor climb that stopped before its root) a tool the guard would refuse in a private conversation is refused, with a
+WARNING in the log that names the tool and no argument. Up to 1.2.0 it was allowed, with that warning. What it costs: see
+README.md, "A session the guard cannot place".
 
-Fails open for the vetoes, closed for the filter, on purpose
-------------------------------------------------------------
-A veto that cannot read what it needs allows the call: the relay's refusal at delivery still stands, and a
-``pre_tool_call`` guard that RAISES makes Hermes veto every tool of every session (hermes_cli/plugins_dispatch.py).
-So nothing in ``_guard`` can raise. (A write has no relay behind it, so for the write rule the allow is logged as a WARNING.) The result filter only ever narrows what the model sees, so it fails the other
+Where the guard stops climbing (the ancestor limit, a loop, a parent with no row, an id that is not a string) the answer
+is "unknown", not "not private". Only a chain that reaches a session with no parent is "not private".
+
+Fails open for the older vetoes' bugs, closed for the filter, on purpose
+------------------------------------------------------------------------
+A ``pre_tool_call`` guard that RAISES makes Hermes veto every tool of every session (hermes_cli/plugins_dispatch.py), so
+nothing in ``_guard`` can raise; an error inside it allows the call (the relay's refusal at delivery still stands for the
+tools that speak). What the guard cannot READ, as opposed to a bug in it, is not that case: it is an unplaced session,
+above, and is refused. The result filter only ever narrows what the model sees, so it fails the other
 way: a result it cannot parse, or cannot place, is withheld, and ``_transform`` always answers with a string for a
 ``session_search`` result, because a transform callback that raises (or answers None) makes Hermes pass the original
 through (model_tools.py ``_apply_transform_tool_result_hook``).
@@ -71,7 +80,7 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 # The relay's one name for a private conversation's session thread: private-scope.ts conversationOfThread.
 _PRIVATE_THREAD = re.compile(r"^conv-[1-9][0-9]{0,14}$")
@@ -80,12 +89,32 @@ _PRIVATE_THREAD = re.compile(r"^conv-[1-9][0-9]{0,14}$")
 _SCHEDULER = "cronjob_manage"
 _SENDER = "send_message"
 _READ_ONLY_ACTION = "list"
-# The trip connection's tools that publish for everyone (mcp/mcp.js), matched after the connection's prefix.
-_PUBLISHING_TOOLS = frozenset({
-    "publish_companion_group_update",
-    "publish_daily_message",
-    "publish_companion_reply",
-})
+# What a private conversation may call on an MCP connection (1.3.0, DEFAULT DENY): the sanitised connection name Hermes puts
+# in ``mcp__<connection>__<tool>`` (``trip-mcp`` -> ``trip_mcp``; every trip's connection is ``trip-mcp``: render_profile.py
+# and the worker write the same), then the tools of it that run. A connection that is not a key here has no tool that runs.
+# Every tool of mcp/mcp.js and of control-plane/api/src/companion-mcp.ts is classified in README.md and in
+# tests/scripts/test_private_conversation_guard.py (TRIP_TABLE, CONTROL_TABLE), which fails when either gains a tool the
+# table does not name. What is here is the read tools and the edits any member may make in the room (D-5: plan items, stops,
+# comments, bookings, budget items, lost and found). Not here, on purpose: the file tools, the organizer-only and host
+# tools, the publishing tools, the album and moment writers, and Hermes' per-server utility tools (list_resources, ...: neither
+# server defines a resource or a prompt).
+_MCP_ALLOWED = {
+    "trip_mcp": frozenset({
+        # read
+        "health_check", "get_config", "get_agent_brief", "get_photos", "get_group_photo_status", "get_today",
+        "get_companion_inbox", "get_photo_settings", "list_moments", "get_budget", "get_rsvps", "get_ratings", "get_tasks",
+        "get_lost_found", "get_venue_comments", "get_photo_comments", "get_bookings", "get_booking_confirmation",
+        "get_trivia_state", "get_trivia_scores", "get_trivia_questions", "get_phase_plan", "get_stops",
+        # edits a member may make in the room (D-5)
+        "swap_plan_days", "set_plan_day_label", "add_plan_item", "update_plan_item", "delete_plan_item", "update_stop",
+        "split_stop", "plan_open_days", "set_stop_from_booking", "move_plan_day", "post_venue_comment", "post_photo_comment",
+        "add_booking", "update_booking", "delete_booking", "add_budget_item", "update_budget_item", "delete_budget_item",
+        "post_lost_found", "resolve_lost_found",
+    }),
+    "trip_control": frozenset({"get_photo_saves", "get_linked_chats", "get_assistant_names"}),
+}
+# Refused tools that take a file or a path: they get the sentence about files; every other refusal gets BLOCK_MESSAGE.
+_MCP_FILE_TOOLS = frozenset({"add_photo", "upload_booking_confirmation", "set_participant_avatar", "upload_trip_logo"})
 # Hermes' profile-wide stores. Under an OAuth login Hermes renames both on the wire (agent/anthropic_adapter.py) and
 # maps them back before dispatch; both names are listed so a path that skips the mapping is covered too.
 _MEMORY_TOOLS = frozenset({"memory", "context_notes"})
@@ -145,8 +174,10 @@ _UNAVAILABLE_RESULT = json.dumps({"success": False, "error": "That earlier conve
 _REFUSED_RESULT = json.dumps({"success": False, "error": "Earlier conversations cannot be searched right now."})
 
 _DROP = object()
-# How far up a session's lineage its row is followed for a private ancestor (a branch of a private conversation).
-_ANCESTOR_HOPS = 6
+# How far up a session's lineage its row is followed for a private ancestor (a branch of a private conversation, a compaction
+# continuation). Past it the answer is "unknown" (None), never "not private". 32: a long-lived room can have a long chain of
+# continuations, and every chain of that kind that is cut short costs a search hit and a write there.
+_ANCESTOR_HOPS = 32
 
 
 # --- reading the turn ------------------------------------------------------------------------------------------------
@@ -171,19 +202,26 @@ def _session_says() -> Optional[bool]:
 
 
 def _row_is_private(db: Any, session_id: Any) -> Optional[bool]:
-    """Whether Hermes' row for ``session_id`` (or an ancestor's) names a private conversation; None when there is no row."""
-    sid, first = session_id, True
+    """Whether Hermes' row for ``session_id`` (or an ancestor's) names a private conversation. True when one does; False only
+    when the chain reaches a session with no parent and none of them did; None, "unknown", wherever the climb cannot go on:
+    no row (for the session or an ancestor), an id that is not a string, a loop, or more than ``_ANCESTOR_HOPS`` sessions."""
+    if session_id is None or session_id == "":
+        return None  # there was nothing to look up
+    sid, seen = session_id, set()
     for _ in range(_ANCESTOR_HOPS):
-        if not isinstance(sid, str) or not sid:
-            return False
+        if not isinstance(sid, str) or sid in seen:
+            return None
+        seen.add(sid)
         row = db.get_session(sid)
         if not isinstance(row, dict):
-            return None if first else False
+            return None
         thread = row.get("thread_id")
         if (isinstance(thread, str) and _PRIVATE_THREAD.match(thread.strip())) or _key_is_private(row.get("session_key")):
             return True
-        sid, first = row.get("parent_session_id"), False
-    return False
+        sid = row.get("parent_session_id")
+        if sid is None or sid == "":
+            return False  # the end of the chain: the session just read had no parent
+    return None  # the limit: the rest of the chain was not read
 
 
 class _Sessions:
@@ -265,14 +303,27 @@ def _private_state(session_id: Any) -> Optional[bool]:
 # --- pre_tool_call: what may not run in a private conversation -------------------------------------------------------
 
 def _tool_is_barred(tool_name: str, args: Any) -> bool:
-    """True for a tool (and, for the scheduler and the sender, an action) that may not run in a private conversation."""
+    """True for the scheduler and the sender doing anything but a plainly read-only action."""
     if tool_name in (_SCHEDULER, _SENDER):
         action = args.get("action") if isinstance(args, dict) else None
         # An allow-list: only a plainly read-only action passes; an action that is missing or odd is barred.
         return not (isinstance(action, str) and action.strip().lower() == _READ_ONLY_ACTION)
-    if tool_name.startswith("mcp__") and "__" in tool_name[5:]:
-        return tool_name.rsplit("__", 1)[-1] in _PUBLISHING_TOOLS
     return False
+
+
+def _mcp_parts(tool_name: str) -> tuple:
+    """``(connection, tool)`` of an MCP wire name ``mcp__<connection>__<tool>``; ``("", "")`` for anything that is not exactly
+    that, which no list names."""
+    connection, separator, tool = tool_name[len(_MCP_PREFIX):].partition("__")
+    return (connection, tool) if separator else ("", "")
+
+
+def _mcp_message(tool_name: str) -> Optional[str]:
+    """None when this MCP tool is on the list for its connection; otherwise what the model is told."""
+    connection, tool = _mcp_parts(tool_name)
+    if tool in _MCP_ALLOWED.get(connection, ()):
+        return None
+    return WRITE_BLOCK_MESSAGE if tool in _MCP_FILE_TOOLS else BLOCK_MESSAGE
 
 
 def _canonical(tool_name: str) -> str:
@@ -285,9 +336,9 @@ def _canonical(tool_name: str) -> str:
 
 
 def _is_write_class(tool_name: str) -> bool:
-    """True for a tool that is refused by default in a private conversation: not an MCP tool, not on the read-only list.
-    (The scheduler and the sender are judged by their action before this is asked.)"""
-    return not (tool_name.startswith(_MCP_PREFIX) or tool_name in _READ_ONLY_TOOLS or tool_name in (_SCHEDULER, _SENDER))
+    """True for a Hermes tool that is refused by default in a private conversation: not on the read-only list. (The scheduler
+    and the sender are judged by their action before this is asked; an MCP tool by ``_mcp_message``.)"""
+    return not (tool_name in _READ_ONLY_TOOLS or tool_name in (_SCHEDULER, _SENDER))
 
 
 def _entries_of_bridge_call(args: Any) -> Optional[list]:
@@ -339,13 +390,16 @@ def _message_for(tool_name: str, args: Any) -> Optional[str]:
         return MEMORY_BLOCK_MESSAGE
     if name in _SEARCH_TOOLS:
         return SEARCH_BLOCK_MESSAGE
+    if name.startswith(_MCP_PREFIX):
+        return _mcp_message(name)
     if _tool_is_barred(name, args):
         return BLOCK_MESSAGE
     return WRITE_BLOCK_MESSAGE if _is_write_class(name) else None
 
 
 def _guard(**kwargs: Any) -> Optional[dict]:
-    """``pre_tool_call``: a block directive for a barred tool in a private conversation, otherwise None. Never raises."""
+    """``pre_tool_call``: a block directive for a barred tool in a private conversation, or in a session nothing places;
+    otherwise None. Never raises."""
     try:
         tool_name = kwargs.get("tool_name")
         if not isinstance(tool_name, str) or not tool_name:
@@ -354,14 +408,14 @@ def _guard(**kwargs: Any) -> Optional[dict]:
         if message is None:
             return None
         state = _private_state(kwargs.get("session_id"))
-        if state is None and message == WRITE_BLOCK_MESSAGE:
-            # Nothing places this session: not the context, not a job, not the command line, not its row. A web conversation
-            # always has all three (README.md, "A session the guard cannot place"), so this is a background caller of the
-            # gateway (the skill curator). It is allowed, and said, so that it is never silent.
-            logger.warning("private-conversation-guard: %.64r called by a session nothing places; allowed", tool_name)
-        if state is not True:
-            return None
-        logger.info("private-conversation-guard: vetoed %.64r in a private conversation", tool_name)
+        if state is False:
+            return None  # the room, Telegram, WhatsApp, a scheduled job, the command line: placed, and not private
+        if state is None:
+            # Nothing places this session: not the context, not a job, not the command line, not its row (or a climb up its
+            # ancestors that stopped). It is refused, as in a private conversation, and said, so that it is never silent.
+            logger.warning("private-conversation-guard: %.64r called by a session nothing places; refused", tool_name)
+        else:
+            logger.info("private-conversation-guard: vetoed %.64r in a private conversation", tool_name)
         return {"action": "block", "message": message}
     except Exception:  # noqa: BLE001 - a guard that raises vetoes every tool; the relay still refuses at delivery
         return None
