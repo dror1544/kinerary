@@ -22,10 +22,14 @@ class Tests(unittest.TestCase):
  def install(self,*extra):
   """Run a real install against a TEMP HOME with a fake `hermes` on PATH; never touches ~/.hermes."""
   td=tempfile.TemporaryDirectory(); self.addCleanup(td.cleanup); t=Path(td.name); home=t/'home'; home.mkdir(); fb=t/'bin'; fb.mkdir()
-  fake=fb/'hermes'; fake.write_text('#!/bin/sh\nif [ "$1" = profile ] && [ "$2" = create ]; then mkdir -p "$HOME/.hermes/profiles/$3"; printf "FOO=1" > "$HOME/.hermes/profiles/$3/.env"; fi\nexit 0\n'); fake.chmod(0o755)
+  fake=fb/'hermes'; fake.write_text('#!/bin/sh\necho "$@" >> "$HOME/hermes-calls.log"\nif [ "$1" = profile ] && [ "$2" = create ]; then mkdir -p "$HOME/.hermes/profiles/$3"; printf "FOO=1" > "$HOME/.hermes/profiles/$3/.env"; fi\nexit 0\n'); fake.chmod(0o755)
   env=dict(os.environ,HOME=str(home),PATH=f"{fb}:/usr/bin:/bin")
   d=json.loads((ROOT/'example.setup.json').read_text()); name=d['profile']['name']; inp=t/'in.json'; inp.write_text(json.dumps(d))
-  cp=subprocess.run(['python3',str(ROOT/'render_interviewer.py'),'--input',str(inp),'--output',str(t/'bundle'),'--install-profile',name,'--workspace',str(t/'ws'),*extra],text=True,capture_output=True,env=env)
+  ws=[] if '--no-workspace' in extra else ['--workspace',str(t/'ws')]
+  extra=tuple(x.replace('@HOME@',str(home)) for x in extra if x!='--no-workspace')
+  if '--workspace' in extra: ws=[]
+  cp=subprocess.run(['python3',str(ROOT/'render_interviewer.py'),'--input',str(inp),'--output',str(t/'bundle'),'--install-profile',name,*ws,*extra],text=True,capture_output=True,env=env)
+  self.calls=lambda: (home/'hermes-calls.log').read_text().splitlines() if (home/'hermes-calls.log').exists() else []
   return cp,home/'.hermes/profiles'/name,t/'bundle'
  def test_install_refuses_without_relay_url_and_creates_nothing(self):
   cp,prof,_=self.install(); self.assertNotEqual(cp.returncode,0); self.assertIn('--relay-url',cp.stderr); self.assertFalse(prof.exists())
@@ -43,4 +47,19 @@ class Tests(unittest.TestCase):
  def test_install_md_documents_the_stamp(self):
   td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr); text=(o/'INSTALL.md').read_text()
   self.assertIn('GATEWAY_RELAY_URL',text); self.assertIn('--relay-url',text)
+ # --- the working directory is the profile's own home by default (patch 0007: relative paths resolve inside the profile) ---
+ def test_install_without_a_workspace_uses_the_profile_home(self):
+  cp,prof,_=self.install('--no-workspace','--relay-url','https://relay.example.test'); self.assertEqual(cp.returncode,0,cp.stderr)
+  name=prof.name
+  self.assertIn(f'-p {name} config set terminal.cwd ${{HERMES_HOME}}',self.calls(),'the literal ${HERMES_HOME}, expanded by Hermes per profile')
+  self.assertTrue((prof/'.hermes.md').exists() and (prof/'references/sources.md').exists(),'the workspace files are in the profile')
+ def test_install_refuses_a_workspace_under_the_hermes_root_but_outside_the_profile(self):
+  cp,prof,_=self.install('--workspace','@HOME@/.hermes/workspaces/intake','--relay-url','https://relay.example.test')
+  self.assertNotEqual(cp.returncode,0); self.assertIn('outside the profile',cp.stderr); self.assertFalse(prof.exists(),'nothing created')
+ def test_install_still_accepts_a_workspace_outside_the_hermes_root(self):
+  cp,prof,_=self.install('--relay-url','https://relay.example.test'); self.assertEqual(cp.returncode,0,cp.stderr)
+  self.assertTrue(any(c.startswith(f'-p {prof.name} config set terminal.cwd /') for c in self.calls()))
+ def test_install_md_sets_the_working_directory_to_the_profile(self):
+  td,o,c=self.go(); self.addCleanup(td.cleanup); self.assertEqual(c.returncode,0,c.stderr); text=(o/'INSTALL.md').read_text()
+  self.assertIn("config set terminal.cwd '${HERMES_HOME}'",text); self.assertNotIn('/absolute/path/to/workspace',text)
 if __name__=='__main__': unittest.main()
