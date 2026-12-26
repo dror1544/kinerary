@@ -40,6 +40,7 @@ import { registerLiveRoutes, type LiveDeps } from "./owner-live.js";
 import { flightServiceReport, type FlightServiceSetup } from "./owner-flight-service.js";
 import { timingSafeKeyMatch } from "./secure-compare.js";
 import { registerOwnerModelRoutes, type OwnerModelsDeps } from "./owner-models.js";
+import { registerHelpfulnessRoutes } from "./owner-helpfulness.js";
 
 export const OWNER_SESSION_COOKIE = "kit_owner_session";
 export const OWNER_CSRF_COOKIE = "kit_owner_csrf";
@@ -130,6 +131,18 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
 
   /** Runs the credential, scope and CSRF checks. Sends the refusal itself and returns null, or returns who is calling. */
   async function guard(request: FastifyRequest, reply: FastifyReply, need: Need, mutation: boolean): Promise<OwnerContext | null> {
+    // A database failure while the credential is being looked up must not reach the caller as the driver's own message: this runs before
+    // anyone is authenticated, and the app has no error handler of its own. A fixed body, and the error code only in the log.
+    try {
+      return await checkCredential(request, reply, need, mutation);
+    } catch (error) {
+      const code = typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : "unknown";
+      log(structuredLog("error", "owner.guard_failed", { code }));
+      if (!reply.sent) reply.code(503).send({ error: "UNAVAILABLE" });
+      return null;
+    }
+  }
+  async function checkCredential(request: FastifyRequest, reply: FastifyReply, need: Need, mutation: boolean): Promise<OwnerContext | null> {
     const authorization = request.headers.authorization;
     if (authorization !== undefined) {
       const presented = /^Bearer (\S+)$/.exec(authorization)?.[1];
@@ -376,6 +389,9 @@ export function registerOwnerRoutes(app: FastifyInstance, deps: OwnerDependencie
 
     // ── Model settings: its own file, on this plugin's guard ─────────────────────────────────────────────────────
     registerOwnerModelRoutes({ scope, db: deps.db, deps: deps.models ?? {}, guard, audit, now });
+
+    // ── Helpfulness scorecard (owner dashboard F5): its own file, on this plugin's guard. Read scope only. ──────────
+    registerHelpfulnessRoutes({ scope, db: deps.db, guard, audit, now, log });
 
     // ── API keys ───────────────────────────────────────────────────────────────
     // Listing which keys exist is an `act` matter (a read key does not learn what other keys there are); making and revoking one is
