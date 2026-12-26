@@ -37,7 +37,7 @@ import { FakeWebChatSite } from "./support/fake-web-chat-site.js";
 import { testDatabaseUrl } from "./support/test-database.js";
 import { freshDatabase, mkTrip } from "./support/whatsapp-fixture.js";
 import type { ChatInfo, SendResult, TelegramClient } from "../src/relay/telegram-api.js";
-import { setCompanionExpectsReply } from "../src/chat-router.js";
+import { renewCompanionConversation, setCompanionExpectsReply } from "../src/chat-router.js";
 
 const SKIP = !testDatabaseUrl();
 const SECRET = "web-chat-private-secret";
@@ -95,6 +95,9 @@ describe("private conversations: the relay's loop and transport (S3, S4b)", { sk
       gatewaySecrets: [SECRET], telegram, port: 0, log, ...outboundScopeOptions(pool, "kinerary-interviewer"), web: outbound,
       // As server.ts wires it: a delivered companion question opens the room's "?" window on the binding (F4 reads it).
       setExpectsReply: async (chat: string, expects: boolean) => { await setCompanionExpectsReply(pool, chat, expects); },
+      renewConversation: async (chat: string) => { await renewCompanionConversation(pool, chat); },
+      // As server.ts wires it, for this trip's own room only: `trip-room` is the web room.
+      resolveChatAlias: async (_gateway: string, alias: string) => (alias === "trip-room" ? chatId : null),
       ...(options.interim ? { interim: options.interim } : {}),
     });
     await connector.listen();
@@ -447,6 +450,59 @@ describe("private conversations: the relay's loop and transport (S3, S4b)", { sk
     assert.equal(out.success, false);
     assert.equal(s.site.companionRows().length, 0, "nothing posted: not into the room, not unattached");
     assert.equal(s.site.ofRoute("messages").filter((r) => r.method === "POST").length, 1, "one attempt, no retry without the reply target");
+  });
+
+  test("N1: after a private turn, a scheduled message to `trip-room` is the room's and is posted; a send with neither thread nor turn is refused and logged", async () => {
+    const s = await stack();
+    const gw = await s.gateway();
+    const turn = s.site.postPrivate("maya", "PRIVATE-BEFORE-SCHEDULE", { id: 6, parties: ["Maya"] }, { displayName: "Maya" });
+    await until(() => gw.inbound.length === 1, "private turn");
+    assert.equal((await gw.ask(send(s.chatId, "private answer", { replyTo: String(turn.seq), thread: "conv-6" }))).success, true);
+    const scheduled = await gw.ask(send("trip-room", "Good morning, everyone"));
+    assert.equal(scheduled.success, true, JSON.stringify(scheduled));
+    assert.equal(s.site.companionRows().find((r) => r.text === "Good morning, everyone")!.conversation_id, null);
+    // The raw room id with no thread and no turn: not shown to be the room's, so refused on a trip with private conversations on.
+    const bare = await gw.ask(send(s.chatId, "SECRET-NO-THREAD-NO-TURN"));
+    assert.deepEqual([bare.success, bare.error], [false, WEB_PRIVATE_REFUSED]);
+    assert.ok(!s.site.companionRows().some((r) => r.text === "SECRET-NO-THREAD-NO-TURN"));
+    assert.ok(s.logs.some((l) => l.includes("unplaced_while_private_turn") || l.includes("unplaced_no_thread_no_turn")));
+    // A private session's own thread on `trip-room` is kept, and refused by the web transport (no turn of its conversation).
+    const fromPrivate = await gw.ask(send("trip-room", "SECRET-SCHEDULED-FROM-PRIVATE", { thread: "conv-6" }));
+    await wait(200); // the conversation's hold may still be open: either way nothing reaches the room
+    assert.ok(!s.site.companionRows().some((r) => r.text === "SECRET-SCHEDULED-FROM-PRIVATE" && r.conversation_id === null), JSON.stringify(fromPrivate));
+  });
+
+  test("N1 (the accepted limit, closed): right after a restart (no turn known), a send with neither thread nor turn is refused and logged on a trip with private conversations on", async () => {
+    const s = await stack();
+    const gw = await s.gateway();
+    const bare = await gw.ask(send(s.chatId, "SECRET-AFTER-RESTART-NO-TURN"));
+    assert.deepEqual([bare.success, bare.error], [false, WEB_PRIVATE_REFUSED]);
+    assert.equal(s.site.companionRows().length, 0);
+    assert.ok(s.logs.some((l) => l.includes("relay.web_chat_private_send_refused") && l.includes("unplaced_no_thread_no_turn")));
+    assert.equal((await gw.ask(send(s.chatId, "Good morning from the room", { thread: "room" }))).success, true, "the room's own session still posts");
+  });
+
+  test("N1: with the private switch off, a send with neither thread nor turn goes to the room as before", async () => {
+    const s = await stack({ privateOn: false });
+    const gw = await s.gateway();
+    assert.equal((await gw.ask(send(s.chatId, "plain room message"))).success, true);
+    assert.equal(s.site.companionRows().find((r) => r.text === "plain room message")!.conversation_id, null);
+  });
+
+  test("N2: a private answer does not extend the room's conversation window", async () => {
+    const s = await stack();
+    const gw = await s.gateway();
+    await pool.query("UPDATE control_plane.telegram_chat_bindings SET conversation_user_ids = ARRAY['u1'], conversation_until = now() + interval '60 seconds' WHERE chat_id = $1 AND closed_at IS NULL", [s.chatId]);
+    const until_ = async () => (await pool.query("SELECT conversation_until FROM control_plane.telegram_chat_bindings WHERE chat_id = $1 AND closed_at IS NULL", [s.chatId])).rows[0].conversation_until as Date;
+    const before = await until_();
+    const turn = s.site.postPrivate("maya", "PRIVATE-N2", { id: 9, parties: ["Maya"] }, { displayName: "Maya" });
+    await until(() => gw.inbound.length === 1, "private turn");
+    assert.equal((await gw.ask(send(s.chatId, "private answer", { replyTo: String(turn.seq), thread: "conv-9" }))).success, true);
+    assert.equal((await until_()).getTime(), before.getTime(), "the room's window was not pushed out");
+    const room = s.site.post("dana", "ROOM-N2", { displayName: "Dana" });
+    await until(() => gw.inbound.length === 2, "room turn");
+    assert.equal((await gw.ask(send(s.chatId, "room answer", { replyTo: String(room.seq), thread: "room" }))).success, true);
+    assert.ok((await until_()).getTime() > before.getTime(), "a room answer still renews it");
   });
 
   test("F3: a private conversation's session cannot send to a Telegram chat, even one its profile may reach", async () => {

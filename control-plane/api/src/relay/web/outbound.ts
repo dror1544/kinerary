@@ -196,7 +196,7 @@ export class WebOutbound implements WebRoomPort {
    *     own session, or a turn this relay recorded as a room turn: a turn not known to be the room's is never stripped into the room (F2).
    */
   private bind(chatId: string, replyTo: string | undefined, threadHint: string | undefined):
-    { ok: true; replySeq: number | undefined; conversation: number | null; stripOk: boolean; unknownTurn?: true } | { ok: false; reason: string; error: string } {
+    { ok: true; replySeq: number | undefined; conversation: number | null; stripOk: boolean; unknownTurn?: true; noTurn?: true } | { ok: false; reason: string; error: string } {
     const room = this.deps.rooms.get(chatId);
     const named = replyTo !== undefined && SEQ.test(replyTo) ? Number(replyTo) : undefined;
     const hinted = conversationOfThread(threadHint);
@@ -234,8 +234,11 @@ export class WebOutbound implements WebRoomPort {
     if (room && (typeof flying?.conversation === "number" || (!flying && room.lastForwardedConversation !== null))) {
       return { ok: false, reason: "unplaced_while_private_turn", error: WEB_PRIVATE_REFUSED };
     }
+    // Neither a thread nor a turn: `send` refuses it on a trip whose private switch is on (`noTurn`). A scheduled message to the room says it
+    // is the room's: deliver=origin from the room carries the `room` thread, and `trip-room` is marked so by the connector (boundary re-check
+    // of #953, N1). What is left could be a private session's answer whose thread was lost, after a restart forgot the last turn.
     const target = room?.answerTarget();
-    return { ok: true, replySeq: target?.seq, conversation: null, stripOk: target === undefined || target.conversation === null };
+    return { ok: true, replySeq: target?.seq, conversation: null, stripOk: target === undefined || target.conversation === null, noTurn: true };
   }
 
   private async privateAllowed(tripId: string): Promise<boolean> {
@@ -313,8 +316,8 @@ export class WebOutbound implements WebRoomPort {
       return { ok: false, error: bound.error };
     }
     const { replySeq, conversation, stripOk } = bound;
-    if (bound.unknownTurn && (await this.privateAllowed(tripId))) {
-      this.log(structuredLog("warn", "relay.web_chat_private_send_refused", { reason: "unplaced_unknown_turn", effect: "nothing was sent" }));
+    if ((bound.unknownTurn || bound.noTurn) && (await this.privateAllowed(tripId))) {
+      this.log(structuredLog("warn", "relay.web_chat_private_send_refused", { reason: bound.unknownTurn ? "unplaced_unknown_turn" : "unplaced_no_thread_no_turn", effect: "nothing was sent" }));
       return { ok: false, error: WEB_PRIVATE_REFUSED };
     }
     // A private answer needs the switch and the turn it answers: without either it is not sent, to the room least of all.
