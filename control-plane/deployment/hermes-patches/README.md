@@ -544,3 +544,107 @@ adjustments to `tests/tools/test_tool_result_storage.py`,
 be rooted). `tests/scripts/test_hermes_patch_spillover_scope.py` drives the same findings through
 Hermes' own interpreter against a `git archive` of `BASE_REV`, on the stock tree (they reproduce)
 and the patched one (none does).
+
+## 0007-profile-boundary
+
+**What it does.** Every companion on the VM is a Hermes profile under `<root>/profiles/<name>`, and all profiles run
+as one OS user over one data mount, so the model-facing file tools could name anything under the Hermes root: another
+profile's `SOUL.md`, `config.yaml`, `memories/`, `references/`, `cron/jobs.json` or `auth.json`, and the root's own
+files. Each profile's file tools now stay inside that profile:
+
+- **Refused outside the profile** (for reading, searching, listing, writing, patching, `@file:`, `@folder:`,
+  `MEDIA:` delivery, vision and transcription): any path under the Hermes root that is not under the active
+  profile. That is a sibling profile (a missing file in it too, so the answer does not tell whether it exists),
+  the `profiles/` directory, and the root's own files and directories. Read from the code that builds a path under the
+  root at `4097709b0c` and from the entry names (names only) of a Mac root on 2026-12-26 (the VM's data directory was not
+  listed), the root holds, besides `profiles/`: `auth.json`, `auth.lock`, `config.yaml`, `.env` and their `.bak` copies, `SOUL.md`, `active_profile`,
+  `gateway_state.json`, `channel_directory.json`, `processes.json`, `kanban/` (boards, attachments), `skills/`,
+  `memories/`, `cron/`, `logs/`, `sessions/`, `state.db*`, `checkpoints/`, `cache/` (including `cache/uv`,
+  `cache/partials`), `tools/`, `bin/`, `runtime/`, `runtimes/`, `plugins/`, `models/`, `locks/`, `shared/`,
+  `scripts/`, `hooks/`, `.deleted/`, `desktop-ssh/`, `desktop-installed-apps.json`, and, on a Mac install, the
+  checkout `hermes-agent/`. Containment decides, not a list: whatever else lives there is refused the same way.
+- **Refused inside the profile:** its own `auth.json`, `auth.lock`, `.env` and `config.yaml`, and the copies an editor
+  or upgrade leaves beside them (`config.yaml.bak-…`, `.env.bak`, `auth.json.old`; not `.example`), for reading and
+  for writing. Its `references/`, `skills/`, `memories/`, `SOUL.md`, `cron/`, and the rest of the profile are as before.
+- **Kept working:** a file in the relay hand-off directory by its exact path (`HERMES_RELAY_MEDIA_DIR`, patch 0002;
+  on the VM it is outside the Hermes root; one that sits in the root but outside every profile is exempt too, and is
+  still not listable, patch 0005), the own-session spillover read of 0006, and everything Hermes does itself.
+
+**How the current profile is determined.** `agent.file_safety._profile_scope()`, per call and never cached, from the two
+values the other guards already use: the active home (`_hermes_home_path()`: the per-turn override of a multiplexed
+gateway, else `HERMES_HOME`) and the root (`hermes_constants.get_default_hermes_root()`, which maps
+`<root>/profiles/<name>` to `<root>` and any other `HERMES_HOME` to itself). Four states:
+
+| State | Test | Boundary |
+|---|---|---|
+| profile | home is `<root>/profiles/<one name>` | applies |
+| default | home **is** the root (the default profile, the CLI) | none; the root is not a profile |
+| none | any other home, and `<root>/profiles` does not exist | none (a plain install) |
+| unknown | any other home while `<root>/profiles` exists, or home or root cannot be resolved | everything under the root (and under a `profiles/..` parent of the home, and the home) is refused |
+
+"A profile" versus "the root running as the default profile" is read from that mapping, not guessed from a name: at
+`4097709b0c` `get_default_hermes_root` returns `HERMES_HOME` itself unless its parent directory is named `profiles`.
+That also means the `unknown` state cannot be reached through `HERMES_HOME` alone; it is what a context override that
+disagrees with the process environment, a home nested deeper than a profile, or a symlink loop looks like, and it
+refuses rather than guesses. Places are compared by spelling and by the identity (device, inode) of an existing
+ancestor, so on a case-insensitive filesystem (macOS) `DATA` and `data` are one place; a symlink, `..`, a relative
+path (resolved against the working directory the tool resolves it against) and a link inside the profile that leaves
+it all land on the real target before the check.
+
+**Where it is asked, and where it is not.** One function, `get_profile_boundary_error(path, verb=…, listing=…)`, behind
+`_profile_boundary_reason`:
+
+| Surface | Choke point |
+|---|---|
+| `read_file`, `@file:`, `MEDIA:` and vision/transcription of a path, image-generation inputs | `get_read_block_error`, after the existing credential and store rules (so their messages are unchanged) |
+| `search_files` (content, files, any glob, any root, each part of a multi-root path) | `get_search_root_block_error` refuses a root that is outside the profile; the result filter asks `get_read_block_error` for every hit; `is_listing_denied` keeps a missing file from suggesting neighbours |
+| `write_file`, `patch` (replace and V4A: Update, Add, Delete, Move, both ends), text-to-speech output | `_classify_write_denial`, new verdict `profile`, for the target and, for a delete or move, the directory entry too |
+| `patch`'s diff of the file it edits | `get_conversation_store_error`, which `patch` asks for every path it names |
+| `@folder:` | `_ensure_reference_path_allowed` asks with `listing=True`, which also refuses a directory that contains the root |
+| `MEDIA:` delivery | `validate_media_delivery_path`, before its allowlist (which trusts every profile's `cache/images` and friends) |
+| `skill_manage` (create, edit, patch, write_file, remove_file, delete) | it does its own writes and never called the write check: `_profile_boundary_guard` on the skill directory and the target |
+| `session_search(profile=…)` | `_resolve_profile_db` refuses another profile's `state.db` |
+
+Hermes' own reads and writes never call these functions: config loading, the memory tool's store, the skill loader,
+the session store, cron's store. The in-patch test drives each of them with the question recorded and asserts it was
+not asked. A recording check that does hear the model-facing tools is asserted beside it.
+
+**The three read denials for every home** (profile or not): `processes.json` at the top of a home,
+`verification_evidence.db` with its `-wal`/`-shm`/`-journal` sidecars (matched by prefix, as `state.db*` is), and
+`checkpoints/`; also in the `MEDIA:` credential list. They are in the hard conversation-store class of 0005 (not
+read, not listed, not searched).
+
+**Why `config.yaml` and `auth.json` are now write-denied.** Upstream freed them on purpose (#45947: "the user may ask
+to edit them"). On a companion nobody asks a trip's model to edit them, and a companion that can rewrite its own
+`config.yaml` can change its approval mode and the toolsets it has switched off. Four upstream tests asserted the old behaviour and are
+adjusted in this patch: `tests/tools/test_cross_profile_guard.py` (three: a cross-profile write, patch and V4A patch
+"succeed, guard retired" — they now assert the refusal, and that `cross_profile=True`, a mirror-guard bypass, does not
+lift the boundary) and `tests/agent/test_file_safety_write_credentials.py` (the control files are writable only when
+the home is not a profile).
+
+**Tests the patch carries:** `tests/agent/test_profile_boundary.py`, run with `HERMES_WRITE_SAFE_ROOT` unset and set to
+the data root: every foreign path of every kind in several spellings by `read_file`, `search_files` (three output
+modes, `target="files"` with ten globs and relative roots), `write_file`, `patch` (replace and V4A add, delete, move), delete and
+move, `skill_manage` through a link, `@file:`, `@folder:`, `MEDIA:` (strict mode too), vision, `session_search`; own
+secrets and their copies; own files, an inbound attachment, own-session spillover; the four states; a case-differing spelling;
+the new denials in a profile, a default and a plain home; and Hermes' own loads. At `4097709b0c` 81 of its 91 tests fail
+(77 fail, 4 error) on a tree with 0001–0006 and all 91 pass patched. `tests/scripts/test_hermes_patch_profile_boundary.py` drives the same
+findings through Hermes' own interpreter against a `git archive` of `BASE_REV` for a profile, a default profile and a plain
+home, on the stock tree (they reproduce) and the patched one (none does), and asserts the Mac checkout was only read.
+
+**Not covered.** `terminal`, `process_manage` and `execute_code` (disabled on a companion) read anything the OS user can,
+as the denylist's own comment says. Hard links and bind mounts to a refused file made outside Hermes. `cronjob`'s
+`workdir` and `script` arguments (a job's working directory, run by the scheduler, not a read by the model).
+`kanban_*` attachments and `browser_*` / `computer_use` (disabled on a companion: `terminal`, `code_execution`,
+`computer_use`, `browser`, `connections`, `delegation` are in its `disabled_toolsets`). `web_extract` accepts only
+http(s). A non-local terminal backend's `fetch_remote_media` fallback for `MEDIA:` reads a sandbox, not this host. The
+`skill_manage` "not found" message still names the *other profiles* a skill of that name exists in (names only). A
+relative path is checked against the working directory the tool resolves it with, which on the VM is the process home
+(the Hermes root) unless `terminal.cwd` is set: a relative `SOUL.md` there names the root's file and is refused, so the
+model has to use the absolute path in its prompt; setting the profile's working directory is a control-plane change and
+is not made here. A profile whose context override is lost inside a worker thread falls to the process home, which is the
+`default` state when that is the root; the patch cannot tell it from the default profile.
+
+**Edits in the Hermes tree:** `agent/file_safety.py` (the boundary section, the three read denials, the write verdict),
+`agent/context_references.py`, `gateway/platforms/base.py` (the delivery check; the credential list),
+`tools/skill_manager_tool.py`, `tools/session_search_tool.py`, and the tests above.

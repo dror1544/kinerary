@@ -654,7 +654,11 @@ reach the room through them) and leaves `$HERMES_RELAY_MEDIA_DIR` readable by
 exact path only; and `0006-spillover-session-scope`, under which a tool result
 too large for the context is saved in a directory of the session that made it
 and is read, by its exact path, by that session alone (the directory cannot be
-searched or listed, and no message can attach it). The image running on
+searched or listed, and no message can attach it); and `0007-profile-boundary`,
+under which each profile's file tools stay inside that profile: they read,
+search, list, write and patch nothing under the profiles root outside it and
+nothing of the root's own files, and not the profile's own `auth.json`, `.env`
+and `config.yaml`. The image running on
 2026-09-28 was `ab0d98414-pbf43d580` (the 0001+0002 set, per the regression
 plan `docs/test-reports/regression-plan-2026-09-28-saturday-window-monitor-and-hermes-image.md`
 section 5); an image built with 0003 has another hash, so until it is deployed
