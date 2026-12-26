@@ -91,6 +91,37 @@ if args[:2] == ["gateway", "start"]:
         (pdir / "logs").mkdir(parents=True, exist_ok=True)
         with open(pdir / "logs" / "agent.log", "a") as fh:
             fh.write("2026-11-28 10:00:01,000 INFO gateway.run: Session storage: /x/sessions\n")
+        # What the private-conversation guard logs when its register() ran (its __init__.py): the installer reads it back from
+        # agent.log, as the whole line Hermes' format makes of it. Hermes loads plugins while the command line starts, before the
+        # gateway opens gateway.log, so a real gateway's line is in agent.log alone (tests/scripts/test_private_guard_real_gateway.py
+        # starts one and shows it; this stand-in only has to put it where the real one does). FAKE_GUARD:
+        #   armed (default)  the real line, in agent.log
+        #   silent           enabled but never loaded: no line
+        #   stale            an older copy armed
+        #   gateway_only     the line in gateway.log and not in agent.log: nothing Hermes does, and not what the installer reads
+        #   quoted           a line of another logger that quotes the words
+        #   warning          the plugin's logger, level WARNING
+        #   other_logger     the same message from some other logger
+        #   line             FAKE_GUARD_LINE verbatim
+        guard, guard_dir = "hermes-private-conversation-guard", pdir / "plugins" / "hermes-private-conversation-guard"
+        try:
+            guard_on = guard in (((yaml.safe_load((pdir / "config.yaml").read_text()) or {}).get("plugins") or {}).get("enabled") or [])
+        except (FileNotFoundError, yaml.YAMLError, AttributeError):
+            guard_on = False
+        guard_mode = os.environ.get("FAKE_GUARD", "armed")
+        if guard_on and guard_dir.is_dir() and guard_mode != "silent":
+            import re
+            version = re.search(r"(?m)^version:\s*(\S+)", (guard_dir / "plugin.yaml").read_text()).group(1)
+            if guard_mode == "stale":
+                version = "1.0.0"
+            message = f"private-conversation-guard v{version} armed (pre_tool_call, transform_tool_result)"
+            logger = "hermes_plugins." + guard.replace("-", "_")
+            line = {"quoted": f'2026-11-28 10:00:01,500 INFO gateway.run: inbound message: "{message}"',
+                    "warning": f"2026-11-28 10:00:01,500 WARNING {logger}: {message}",
+                    "other_logger": f"2026-11-28 10:00:01,500 INFO hermes_cli.plugins: {message}",
+                    "line": os.environ.get("FAKE_GUARD_LINE", "")}.get(guard_mode, f"2026-11-28 10:00:01,500 INFO {logger}: {message}")
+            with open(pdir / "logs" / ("gateway.log" if guard_mode == "gateway_only" else "agent.log"), "a") as gh:
+                gh.write(line + "\n")
         warn = os.environ.get("FAKE_GATEWAY_WARNS") == "1"
         cfg = pdir / "config.yaml"
         declares = cfg.exists() and "session_reset" in cfg.read_text()

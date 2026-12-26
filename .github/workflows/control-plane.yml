@@ -184,6 +184,12 @@ jobs:
           PYTHONPATH: .:../..
           CONTROL_PLANE_TEST_DATABASE_URL: postgresql://kinerary_test@localhost:5432/kinerary_control_plane_test
 
+      # The private-conversation guard (a Hermes plugin the companion installer copies into every companion): its tests ran
+      # only on a Mac. From the repository root (this job's PyYAML is the one its installer tests need); the classes that
+      # drive a real Hermes skip themselves where there is none.
+      - name: Private-conversation guard
+        run: python -m unittest -v tests.scripts.test_private_conversation_guard
+
   # ── Public web SPA ───────────────────────────────────────────────────────────
   web:
     name: Web SPA
