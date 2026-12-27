@@ -62,7 +62,8 @@ class FakeDb:
 
     def __init__(self, *, request=None, lifecycle="provisioning_approved", slug="sentinel-slug-zq9", bound="", shared=0,
                  bindings=1, tokens=0, codes=0, groups=(), language="en", busy=(), pin_error=None, no_request=False,
-                 trip_id=TID, links=(0, 0, 0), links_error=None, profile_named=0, slug_held=0, job_succeeded=0, hermes_profile=""):
+                 trip_id=TID, links=(0, 0, 0), links_error=None, profile_named=0, slug_held=0, job_succeeded=0, hermes_profile="",
+                 jobs_total=None):
         self.request = None if no_request else {**OPEN, "trip_id": trip_id, **(request or {})}
         self.trip = {"id": trip_id, "slug": slug, "lifecycle_state": lifecycle}
         self.bound, self.shared, self.bindings, self.tokens, self.codes = bound, shared, bindings, tokens, codes
@@ -70,6 +71,7 @@ class FakeDb:
         self.pin_error = pin_error
         self.links, self.links_error = links, links_error
         self.profile_named, self.slug_held, self.job_succeeded, self.hermes_profile = profile_named, slug_held, job_succeeded, hermes_profile
+        self.jobs_total = job_succeeded if jobs_total is None else jobs_total     # every provision job, whatever its state
         self.sql: list[str] = []
         self.events: list[str] = []
 
@@ -90,7 +92,8 @@ class FakeDb:
         if "FROM control_plane.trips WHERE slug = " in sql and "id <>" in sql:
             return str(self.slug_held)
         if "FROM control_plane.jobs WHERE trip_id" in sql and "state = 'succeeded'" in sql:
-            return str(self.job_succeeded)
+            # the one query counts both (succeeded | all); the form this file's earlier rounds asked is a single number
+            return f"{self.job_succeeded}|{self.jobs_total}" if "FILTER" in sql else str(self.job_succeeded)
         if sql.startswith("BEGIN;\nSELECT count(*) FROM (SELECT id FROM control_plane.telegram_organizer_trip_links"):
             if self.links_error:
                 raise RuntimeError("psql failed: " + self.links_error)
@@ -1197,6 +1200,26 @@ class AgainstPostgres(HostCase):
                           "VALUES ('job_abcdefgh12', %s, 'plan_abcdefgh12', 'provision', 'k', 'corr_abcdefgh12', 'succeeded')", (TID,))
         result, _ = self.real_run()
         self.assertRefused(result, "topology_missing")
+
+    def test_a_trip_whose_every_provision_job_failed_on_a_host_with_no_trips_directory_is_refused_by_the_real_query(self):
+        self.conn.execute("UPDATE control_plane.trip_deletion_requests SET choice = 'remove_all'")
+        self.conn.execute("INSERT INTO control_plane.plans (id, trip_id, kind, digest, status) VALUES "
+                          "('plan_abcdefgh12', %s, 'provision', %s, 'executed')", (TID, "sha256:" + "a" * 64))
+        self.conn.execute("INSERT INTO control_plane.jobs (id, trip_id, plan_id, job_type, idempotency_key, correlation_id, state, "
+                          "safe_error_code) VALUES ('job_abcdefgh12', %s, 'plan_abcdefgh12', 'provision', 'k', 'corr_abcdefgh12', "
+                          "'failed', 'BUILD_FAILED')", (TID,))
+        self.conn.execute("UPDATE control_plane.trips SET lifecycle_state = 'provisioning_approved' WHERE id = %s", (TID,))
+        import shutil
+        shutil.rmtree(self.tmp / "trips")
+        result, _ = self.real_run()
+        self.assertRefused(result, "deploy_root_unrecognised")
+
+    def test_the_requests_own_time_is_read_as_a_number_by_the_real_query(self):
+        import time
+        with mock.patch.object(tm, "psql", self.real_psql):
+            row = host.fetch_request(tm, RID)
+        self.assertIsInstance(row["requested_epoch"], (int, float))
+        self.assertLess(abs(row["requested_epoch"] - time.time()), 600)
 
     # ── H3: the link revoke against the two live writers it deadlocked with, one connection each ──────────────────────────
 

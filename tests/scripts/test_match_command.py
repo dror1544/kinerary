@@ -617,6 +617,51 @@ class DeployClass(unittest.TestCase):
                         "python3 -m py_compile scripts/trip-teardown-host.py"):
             self.assertEqual("none", classify(command), command)
 
+    def test_time_xargs_ssh_dash_dash_and_if_then_are_runs_of_the_deletion_request_command(self):
+        for command in ("time scripts/trip-teardown-host.py < r.json", "xargs scripts/trip-teardown-host.py < /dev/null",
+                        "xargs -I{} scripts/trip-teardown-host.py", "xargs -I {} scripts/trip-teardown-host.py",
+                        "echo r.json | xargs -n 1 scripts/trip-teardown-host.py",
+                        "ssh h -- sudo scripts/trip-teardown-host.py", "ssh h -- scripts/trip-teardown-host.py",
+                        "ssh -p 22 h -- 'sudo -n scripts/trip-teardown-host.py'",
+                        "if true; then scripts/trip-teardown-host.py; fi",
+                        "if scripts/trip-teardown-host.py; then echo ok; fi",
+                        "if [ -f r.json ]; then sudo scripts/trip-teardown-host.py < r.json; else echo no; fi"):
+            self.assertEqual("deploy", classify(command), command)
+            self.assertEqual("asks", deploy_class(command), command)
+
+    def test_a_quoted_payload_behind_a_wrapper_is_still_a_run(self):
+        # The fix for the quote-before-the-path false positives must not lose these: the quote opens the payload of ssh,
+        # `sh -c`, `docker exec` or eval, and the wrapper before it (timeout, time, nohup, env, xargs, if/then, backticks,
+        # $( )) is not at the head of the line.
+        for command in ("timeout 30 ssh h 'sudo scripts/trip-teardown-host.py'", "time ssh h 'sudo scripts/trip-teardown-host.py'",
+                        "nohup ssh h 'sudo scripts/trip-teardown-host.py' &", "eval 'scripts/trip-teardown-host.py'",
+                        "eval \"sudo scripts/trip-teardown-host.py\"", "timeout 30 eval 'scripts/trip-teardown-host.py'",
+                        "env A=1 ssh h 'scripts/trip-teardown-host.py'", "xargs -I{} ssh h 'scripts/trip-teardown-host.py'",
+                        "if true; then ssh h 'scripts/trip-teardown-host.py'; fi",
+                        "`ssh h 'scripts/trip-teardown-host.py'`", "$(ssh h 'scripts/trip-teardown-host.py')",
+                        "timeout 30 sh -c 'scripts/trip-teardown-host.py'", "docker exec c sh -c 'scripts/trip-teardown-host.py'",
+                        "ssh -o X=y h 'sudo -u root scripts/trip-teardown-host.py'"):
+            self.assertEqual("deploy", classify(command), command)
+            self.assertEqual("asks", deploy_class(command), command)
+
+    def test_a_quote_right_before_the_path_is_text_not_a_run(self):
+        # grep, rg and echo name the file inside quotes; so do a commit message, a PR body and python's open().
+        for command in ("echo 'scripts/trip-teardown-host.py is the forced command'",
+                        "echo \"scripts/trip-teardown-host.py asks again\"",
+                        "rg -n 'scripts/trip-teardown-host.py' docs", "grep -n \"scripts/trip-teardown-host.py\" docs/x.md",
+                        "grep -rn 'trip-teardown-host.py' docs scripts",
+                        "gh pr create --title 'x' --body 'scripts/trip-teardown-host.py asks again'",
+                        "python3 -c \"import ast;ast.parse(open('scripts/trip-teardown-host.py').read())\"",
+                        "time grep -n x scripts/trip-teardown-host.py", "xargs grep -l x scripts/trip-teardown-host.py",
+                        "if grep -q x scripts/trip-teardown-host.py; then echo yes; fi",
+                        "ssh h -- cat scripts/trip-teardown-host.py"):
+            self.assertEqual("none", classify(command), command)
+
+    def test_python_given_the_file_through_runpy_is_still_a_run(self):
+        # The one quote-before-the-path form that runs it, kept: it was caught before only because every quote counted.
+        command = "python3 -c \"import runpy;runpy.run_path('scripts/trip-teardown-host.py',run_name='__main__')\""
+        self.assertEqual("deploy", classify(command), command)
+
     def test_every_deploy_is_classified_as_before(self):
         for command in ("npm run feature -- set a on --all", "npm run feature -- set a on --all --live"):
             self.assertEqual("none" if "--live" not in command else "deploy", classify(command), command)

@@ -73,14 +73,13 @@ def swapped(seq, a, b):
 
 
 class TheOrderAsData(unittest.TestCase):
-    def test_the_step_list_is_the_one_the_spec_names_plus_the_request_paths_notice(self):
+    def test_the_step_list_is_the_one_the_spec_names(self):
         text = " ".join(SPEC_DOC.read_text(encoding="utf-8").split())
         named = re.search(r"ordered step list as data: `([^`]+)`", text)
         self.assertIsNotNone(named, "the spec no longer names the step list in that sentence")
         spec_steps = [s.strip() for s in named.group(1).split(",")]
-        request_only = ("group notice", "telegram links")
-        self.assertEqual([s.name for s in tm.STEPS if s.name not in request_only], spec_steps)
-        for name in request_only:
+        self.assertEqual([s.name for s in tm.STEPS], spec_steps)
+        for name in ("group notice", "telegram links"):
             self.assertEqual([s.name for s in tm.STEPS].count(name), 1)
 
     def test_the_two_order_sensitive_facts_hold_in_the_step_list(self):

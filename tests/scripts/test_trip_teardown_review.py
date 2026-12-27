@@ -20,7 +20,9 @@ makes every host-facing primitive a tripwire).
 """
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import json
 import os
 import shutil
@@ -33,7 +35,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_trip_teardown_host as th  # noqa: E402  (the forced command's harness; a module, so its tests are not collected twice)
 
-tm, host, ROOT = th.tm, th.host, th.ROOT
+tm, host, ROOT, fx = th.tm, th.host, th.ROOT, th.fx
 TID, RID, ENV, REQUEST = th.TID, th.RID, th.ENV, th.REQUEST
 FakeDb, built_primitives, fake_run, forbidden = th.FakeDb, th.built_primitives, th.fake_run, th.forbidden
 REAL_GATEWAY_INSTALLED, REAL_GATEWAY_LOADED = tm.gateway_installed, tm.gateway_loaded
@@ -99,7 +101,9 @@ class LxcCase(th.HostCase):
         log = [] if log is None else log
         db = db or FakeDb(slug="japan-2026", bound="japan2026")
         primitives = kw.pop("primitives", None) or self.primitives(events, log)
-        return self.invoke(db=db, env={**ENV, **th.LXC_ENV}, primitives=primitives, subprocess_run=fake_run, **kw), db, events, log
+        env = kw.pop("env", None) or {**ENV, **th.LXC_ENV}
+        subprocess_run = kw.pop("subprocess_run", None) or fake_run
+        return self.invoke(db=db, env=env, primitives=primitives, subprocess_run=subprocess_run, **kw), db, events, log
 
 
 # ── H1 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -110,9 +114,11 @@ class SlugIsNotAnothers(LxcCase):
         db = FakeDb(slug=RETIRED, bound="japan2026", slug_held=1)
         events, log = [], []
         result, _, _, _ = self.run_lxc(db=db, events=events, log=log)
-        self.assertRefused(result, "slug_taken")
-        self.assertEqual((events, log), ([], []), "no step ran, no container, name or gateway was touched")
-        self.nothing_was_done(db)
+        # (round 3, R2.1: the run is no longer refused whole; the steps that name the slug fail with `slug_taken` and the
+        # ones keyed by the trip's id still run. SlugTakenSparesTheStepsKeyedByTheTripsId says which.)
+        self.assertEqual(result.code, 1, result.stdout + result.stderr)
+        self.assertEqual(result.steps["infra"]["code"], "slug_taken")
+        self.assertEqual((events, log), ([], []), "no host step ran, no container, name or gateway was touched")
         self.assertTrue((self.tmp / "trips" / "japan-2026" / "topology.yaml").exists())
         self.assertTrue((self.tmp / "profiles" / "japan2026").is_dir())
 
@@ -389,6 +395,16 @@ class NothingToDoIsTrue(th.HostCase):
         db = FakeDb(slug="japan-2026", bound="japan2026", job_succeeded=1)
         result = self.invoke(db=db)
         self.assertRefused(result, "topology_missing")
+
+    def test_an_old_infra_done_proves_nothing_once_a_later_run_failed_at_infra(self):
+        done, failed = {"name": "infra", "result": "done"}, {"name": "infra", "result": "failed", "code": "infra_failed"}
+        taken = {**failed, "code": "slug_taken"}
+        gone = tm._infra_known_gone
+        self.assertTrue(gone([done]))
+        self.assertFalse(gone([done, failed]))
+        self.assertTrue(gone([failed, done]))
+        self.assertTrue(gone([done, taken]), "a run refused for the slug never looked")
+        self.assertFalse(gone([]))
 
     def test_a_live_trip_with_no_job_and_no_topology_fails_too(self):
         for state in ("ready_private", "active", "completed"):
@@ -679,6 +695,480 @@ class TheFilesThemselves(unittest.TestCase):
             for match in re.finditer(r"\b(TRIP_ID|SLUG|REQUEST_ID|_TELEGRAM_TOKEN|_TELEGRAM_ROOT|TELEGRAM_GROUP_CHAT_ID)\.match\(", self.text(name)):
                 self.fail(f"{name}: {match.group(0)} (use fullmatch)")
 
+
+# ══ Round 3 (the second boundary review, 2026-12-27) ═══════════════════════════════════════════════════════════════════════
+# Each test here that is not one of the CONTROLS FAILS on cb933005 and passes now; the handover lists the controls (tests
+# that guard against over-accepting, or that the command line is unchanged, and so pass on both).
+#
+#   R1  a run cut off after the deploy directory moved, before anything was recorded, is finished by the next one
+#   R2.1 `slug_taken` refuses the steps that name the slug and spares the steps keyed by the trip's id
+#   R3  the profile is not deleted (nor re-deleted in the watch) once something has been built under the old slug
+#   R4  `already_sent` counts as sent; the spec states that the worker appends
+#   R5  a store with only subfolders or hidden files is archived; a built-but-failed trip on an unrecognised deploy root is
+#       refused; the operator's --execute takes the per-trip lock
+#   R6  the STEPS comment no longer says nothing reads a retired trip's links
+
+class WorldDb(FakeDb):
+    """A FakeDb that remembers what the database step did: the slug becomes the retired one and the bindings are closed."""
+
+    def __init__(self, orig="japan-2026", **kw):
+        super().__init__(**kw)
+        self.orig = orig
+
+    def __call__(self, sql):
+        out = super().__call__(sql)
+        if sql.startswith("BEGIN;") and not sql.startswith("BEGIN;\nSELECT count(*) FROM (SELECT id FROM control_plane.telegram_organizer"):
+            self.trip["slug"] = f"retired-{self.orig}-20261227"
+            self.bindings = 0
+        return out
+
+
+class Killed(BaseException):
+    """What a killed process is to the code under test: not an Exception, so nothing catches it."""
+
+
+def killed_after(name):
+    def wrap(step):
+        if step.name != name:
+            return step
+
+        def run(r):
+            step.run(r)
+            raise Killed()
+        return step._replace(run=run)
+    return mock.patch.object(tm, "STEPS", tuple(wrap(s) for s in tm.STEPS))
+
+
+def request_steps():
+    return [s.name for s in tm.STEPS if "request" in s.modes]
+
+
+class CutOffRunIsFinished(LxcCase):
+    LXC = {**ENV, **th.LXC_ENV}
+
+    def fresh(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        self.tmp.mkdir()
+        (self.tmp / "profiles").mkdir()
+        (self.tmp / "trips").mkdir()
+        self.topology()
+
+    def cut_off(self, name, *, db, prims):
+        with killed_after(name), self.assertRaises(Killed):
+            self.invoke(db=db, env=self.LXC, primitives=prims, subprocess_run=fake_run)
+
+    def test_a_run_killed_after_any_step_with_nothing_recorded_is_finished_by_the_next_one(self):
+        self.assertEqual(len(request_steps()), 14)
+        for name in request_steps():
+            with self.subTest(killed_after=name):
+                self.fresh()
+                db = WorldDb(slug="japan-2026", bound="japan2026", lifecycle="ready_private")
+                events, log = [], []
+                prov = self.prov(log)
+                prims = self.primitives(events, log, prov=prov)
+                self.cut_off(name, db=db, prims=prims)
+                again = self.invoke(db=db, env=self.LXC, primitives=prims, subprocess_run=fake_run)
+                self.assertEqual(again.code, 0, again.stdout + again.stderr)
+                self.assertTrue(again.answer["ok"], again.stdout)
+                self.assertFalse(prov.proxmox.alive, "the container is gone")
+                self.assertFalse((self.tmp / "trips" / "japan-2026").exists())
+                self.assertEqual(len(list((self.tmp / "retired-trips").glob("japan-2026-*"))), 1,
+                                 "the directory was moved once, not again and not lost")
+
+    def test_the_host_is_asked_again_and_a_container_that_is_still_up_is_removed(self):
+        self.topology()
+        retired = self.tmp / "retired-trips"
+        retired.mkdir()
+        (self.tmp / "trips" / "japan-2026").rename(retired / "japan-2026-20261227-101010")
+        events, log = [], []
+        db = WorldDb(slug=RETIRED, bound="japan2026", lifecycle="ready_private")
+        result, _, _, _ = self.run_lxc(db=db, events=events, log=log)
+        self.assertEqual(result.code, 0, result.stdout + result.stderr)
+        self.assertEqual(log, ["cloudflare.delete", "npm.delete", "lxc.delete"])
+        self.assertEqual(result.steps["infra"]["result"], "done")
+
+    def test_a_vm_container_trip_cut_off_after_its_directory_moved_is_asked_again_too(self):
+        (self.tmp / "retired-trips" / "japan-2026-20261227-101010").mkdir(parents=True)
+        (self.tmp / "retired-trips" / "japan-2026-20261227-101010" / "topology.yaml").write_text(fx.container_topology_text())
+        store = self.tmp / "nfs"
+        store.mkdir()
+        host_double, adapter = fx.host_with_trip(store, "japan-2026")
+        (self.tmp / "profiles" / "japan2026").mkdir()
+        events: list[str] = []
+        primitives = {**built_primitives(events), "container_adapter": lambda: adapter}
+        db = WorldDb(trip_id=fx.TRIP_ID, slug=RETIRED, bound="japan2026", lifecycle="ready_private", request={"trip_id": fx.TRIP_ID})
+        result = self.invoke({**REQUEST, "trip_id": fx.TRIP_ID}, db=db, env={**ENV, "KINERARY_NFS_ROOT": str(store)},
+                             primitives=primitives, subprocess_run=fake_run)
+        self.assertEqual(result.code, 0, result.stdout + result.stderr)
+        self.assertEqual([r["verb"] for r in host_double.requests], ["remove"], "the host was asked, and it removed it")
+        self.assertEqual(result.steps["infra"]["counts"], {"container_removed": 1})
+
+    def stash(self, data_dir=None, *, stamp="20261227-101010", name="japan-2026", container=False):
+        self.topology(data_dir=data_dir)
+        retired = self.tmp / "retired-trips"
+        retired.mkdir(exist_ok=True)
+        (self.tmp / "trips" / "japan-2026").rename(retired / f"{name}-{stamp}")
+
+    def refused_missing(self, **db_kw):
+        db = WorldDb(slug=RETIRED, bound="japan2026", lifecycle="ready_private", **db_kw)
+        events, log = [], []
+        result, _, _, _ = self.run_lxc(db=db, events=events, log=log)
+        self.assertRefused(result, "topology_missing")
+        self.assertEqual((events, log), ([], []))
+
+    def test_a_retired_topology_that_names_another_trip_is_no_proof(self):
+        self.stash("/mnt/pve/nfs/trip_otherother1")
+        self.refused_missing()
+
+    def test_a_retired_directory_that_is_not_this_trips_name_and_a_stamp_is_no_proof(self):
+        for name, stamp in (("japan-2026", "notastamp"), ("japan-2026-x", "20261227-101010"), ("other-2027", "20261227-101010")):
+            with self.subTest(name=name, stamp=stamp):
+                shutil.rmtree(self.tmp / "retired-trips", ignore_errors=True)
+                self.stash(name=name, stamp=stamp)
+                self.refused_missing()
+
+    def test_a_retired_directory_that_is_a_symlink_is_no_proof(self):
+        self.topology()
+        (self.tmp / "trips" / "japan-2026").rename(self.tmp / "elsewhere")
+        (self.tmp / "retired-trips").mkdir()
+        (self.tmp / "retired-trips" / "japan-2026-20261227-101010").symlink_to(self.tmp / "elsewhere")
+        self.refused_missing()
+
+    def test_a_slug_named_data_directory_counts_only_when_the_directory_is_not_older_than_the_request(self):
+        import time
+        made = time.strftime("%Y%m%d-%H%M%S", time.localtime(time.time()))
+        old = time.strftime("%Y%m%d-%H%M%S", time.localtime(time.time() - 7200))
+        for stamp, accepted in ((made, True), (old, False)):
+            with self.subTest(stamp=stamp):
+                shutil.rmtree(self.tmp / "retired-trips", ignore_errors=True)
+                self.stash("/mnt/pve/nfs/japan-2026", stamp=stamp)
+                db = WorldDb(slug=RETIRED, bound="japan2026", lifecycle="ready_private",
+                             request={"requested_epoch": time.time() - 600})
+                events, log = [], []
+                result, _, _, _ = self.run_lxc(db=db, events=events, log=log)
+                if accepted:
+                    self.assertEqual(result.code, 0, result.stdout + result.stderr)
+                    self.assertIn("lxc.delete", log)
+                else:
+                    self.assertRefused(result, "topology_missing")
+
+    def test_without_the_requests_own_time_a_slug_named_directory_is_never_proof_but_an_id_named_one_is(self):
+        self.stash("/mnt/pve/nfs/japan-2026")
+        self.refused_missing()
+        shutil.rmtree(self.tmp / "retired-trips")
+        self.stash()
+        db = WorldDb(slug=RETIRED, bound="japan2026", lifecycle="ready_private")
+        result, _, _, log = self.run_lxc(db=db)
+        self.assertEqual(result.code, 0, result.stdout + result.stderr)
+
+    def test_the_command_line_is_not_given_this_proof_it_never_needed_one(self):
+        self.stash()
+        with mock.patch.object(tm, "psql", FakeDb(slug=RETIRED, bound="japan2026", lifecycle="ready_private")), \
+                mock.patch.object(tm, "DEPLOY_ROOT", self.tmp), mock.patch.object(tm, "PROFILES", self.tmp / "profiles"):
+            run = tm.prepare(tm.resolve(TID))
+        self.assertIsNone(run.topo)
+
+    def test_the_forced_command_reads_the_requests_own_time(self):
+        db = WorldDb(slug=RETIRED, bound="japan2026", lifecycle="ready_private")
+        self.stash()
+        self.run_lxc(db=db)
+        self.assertTrue(any("requested_at" in q and "requested_epoch" in q for q in db.sql))
+
+
+class SlugTakenSparesTheStepsKeyedByTheTripsId(LxcCase):
+    def test_the_steps_that_name_the_slug_are_refused_and_the_steps_keyed_by_id_run(self):
+        self.topology()
+        sent = []
+        docs = self.tmp / "docs"
+        (docs / TID).mkdir(parents=True)
+        (docs / TID / "passport.pdf").write_text("p")
+        db = FakeDb(slug=RETIRED, bound="japan2026", slug_held=1, links=(1, 1, 2), groups=["-1001111111111"])
+        events, log = [], []
+        result, _, _, _ = self.run_lxc(db=db, events=events, log=log, env={**ENV, **th.LXC_ENV, "DOCUMENT_STORE_DIR": str(docs)},
+                                       sender=lambda: (lambda chat, text: sent.append(chat)),
+                                       extra_patches=[mock.patch.object(tm, "document_store", REAL_DOCUMENT_STORE)])
+        self.assertEqual(result.code, 1, result.stdout + result.stderr)
+        self.assertEqual(result.answer["failed_step"], "backup", "the first step that was refused")
+        by_name = result.steps
+        for name in ("backup", "pin", "allowlist", "gateway", "bridge", "bridge route", "infra", "deploy dir", "profile", "confirm down"):
+            self.assertEqual((by_name[name]["result"], by_name[name].get("code")), ("failed", "slug_taken"), name)
+        for name in ("group notice", "database", "telegram links", "documents"):
+            self.assertEqual(by_name[name]["result"], "done", name)
+        self.assertEqual(by_name["telegram links"]["counts"], {"organizer_links": 1, "member_links": 1, "sessions": 2})
+        self.assertEqual(sent, ["-1001111111111"])
+        self.assertEqual(db.events, ["database", "telegram links"])
+        self.assertEqual((events, log), ([], []), "no host was asked and nothing named by the slug was touched")
+        self.assertFalse((docs / TID).exists(), "the documents, keyed by the trip's id, were removed")
+        archives = list((self.tmp / "profile-backups").glob(f"teardown-{TID}-*/documents.tar.gz"))
+        self.assertEqual(len(archives), 1, "and archived first, under a name that is the trip's id, not the slug")
+        import tarfile
+        self.assertEqual([m.name for m in tarfile.open(archives[0]) if m.isfile()], [f"documents/{TID}/passport.pdf"])
+        self.assertEqual(oct(archives[0].stat().st_mode & 0o777), "0o600")
+        self.assertTrue((self.tmp / "trips" / "japan-2026" / "topology.yaml").exists(), "the other trip's directory stayed")
+        self.assertTrue((self.tmp / "profiles" / "japan2026").is_dir())
+
+    def test_documents_an_earlier_backup_already_archived_are_not_archived_again(self):
+        self.topology()
+        docs = self.tmp / "docs"
+        (docs / TID).mkdir(parents=True)
+        (docs / TID / "passport.pdf").write_text("p")
+        db = FakeDb(slug=RETIRED, bound="japan2026", slug_held=1, request={"steps": [{"name": "backup", "result": "done"}]})
+        result, _, _, _ = self.run_lxc(db=db, env={**ENV, **th.LXC_ENV, "DOCUMENT_STORE_DIR": str(docs)},
+                                       extra_patches=[mock.patch.object(tm, "document_store", REAL_DOCUMENT_STORE)])
+        self.assertEqual(result.steps["documents"]["result"], "done")
+        self.assertFalse((docs / TID).exists())
+        self.assertFalse((self.tmp / "profile-backups").exists())
+
+    def test_a_step_keyed_by_id_that_fails_for_its_own_reason_still_stops_the_run(self):
+        self.topology()
+        db = FakeDb(slug=RETIRED, bound="japan2026", slug_held=1, links_error="deadlock detected")
+        result, _, _, _ = self.run_lxc(db=db)
+        self.assertEqual(result.answer["failed_step"], "backup")
+        self.assertEqual(result.steps["telegram links"]["result"], "failed")
+        self.assertNotIn("documents", result.steps, "the run stopped at the first failure that was not the slug's")
+
+    def test_exactly_the_steps_that_find_their_work_by_id_are_marked_so(self):
+        self.assertEqual([s.name for s in tm.STEPS if s.by_id], ["group notice", "database", "telegram links", "documents"])
+
+    def test_the_operators_command_still_refuses_the_whole_run(self):
+        self.topology()
+        with mock.patch.object(tm, "psql", FakeDb(slug=RETIRED, bound="japan2026", slug_held=1)), \
+                mock.patch.object(tm, "DEPLOY_ROOT", self.tmp), mock.patch.object(tm, "PROFILES", self.tmp / "profiles"), \
+                self.assertRaises(tm.Refused) as ctx:
+            tm.prepare(tm.resolve(TID))
+        self.assertEqual(ctx.exception.code, "slug_taken")
+
+
+def QUICK_WATCH(home, *, settle_seconds, delete, **kw):
+    delete()
+    return True, 0
+
+
+class ProfileIsNotDeletedUnderANewBuild(LxcCase):
+    def deletes(self, calls):
+        return [c for c in calls if "delete" in c]
+
+    def run_profile(self, watch=None, *, build_before=False):
+        self.topology()
+        calls, events, log = [], [], []
+
+        def run(argv, *a, **k):
+            calls.append([str(x) for x in argv])
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        extra = {"hermes": lambda: "hermes", "s6_rescan": lambda: None}
+        extra["delete_profile_and_watch"] = watch or QUICK_WATCH
+        prims = self.primitives(events, log, extra=extra)
+        patches = []
+        if build_before:
+            real_deploy = [s for s in tm.STEPS if s.name == "deploy dir"][0]
+
+            def deploy_then_build(r):
+                out = real_deploy.run(r)
+                (self.tmp / "trips" / "japan-2026").mkdir()        # a new build under the freed slug
+                return out
+            patches.append(mock.patch.object(tm, "STEPS", tuple(s._replace(run=deploy_then_build) if s.name == "deploy dir" else s
+                                                                  for s in tm.STEPS)))
+        result, _, _, _ = self.run_lxc(db=FakeDb(slug=RETIRED, bound="japan2026"), events=events, log=log, primitives=prims,
+                                       subprocess_run=run, extra_patches=patches)
+        return result, calls
+
+    def test_nothing_is_deleted_when_a_deploy_directory_has_appeared_under_the_old_slug(self):
+        result, calls = self.run_profile(build_before=True)
+        self.assertEqual(result.answer["failed_step"], "profile", result.stdout)
+        self.assertEqual(result.steps["profile"]["code"], "slug_taken")
+        self.assertEqual(self.deletes(calls), [], "hermes was not asked to delete anything")
+
+    def test_a_new_build_that_appears_during_the_watch_stops_the_next_re_delete(self):
+        def watch(home, *, settle_seconds, delete, **kw):
+            delete()                                        # the first delete: nothing is under the slug yet
+            (self.tmp / "trips" / "japan-2026").mkdir()     # the new build starts; its profile comes up under the same name
+            delete()                                        # the re-delete the watch would make
+            return True, 1
+        result, calls = self.run_profile(watch)
+        self.assertEqual(result.answer["failed_step"], "profile", result.stdout)
+        self.assertEqual(result.steps["profile"]["code"], "slug_taken")
+        self.assertEqual(len(self.deletes(calls)), 1, "one delete, before the build; the re-delete was refused")
+
+    def test_with_nothing_under_the_slug_the_profile_is_deleted_as_before(self):
+        def watch(home, *, settle_seconds, delete, **kw):
+            delete()
+            delete()
+            return True, 1
+        result, calls = self.run_profile(watch)
+        self.assertEqual(result.code, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.deletes(calls)), 2)
+
+
+class AlreadySentCountsAsSent(th.HostCase):
+    GROUPS = ["-1001111111111", "-1002222222222"]
+
+    def run_with(self, steps):
+        sent = []
+        db = FakeDb(groups=self.GROUPS, request={"steps": steps, "choice": "delete_draft"})
+        result = self.invoke(db=db, sender=lambda: (lambda chat, text: sent.append(chat)))
+        return result, sent
+
+    def test_an_entry_that_only_says_already_sent_is_a_notice_that_went_out(self):
+        result, sent = self.run_with([{"name": "group notice", "result": "nothing to do", "counts": {"already_sent": 1}}])
+        self.assertEqual(sent, [])
+        self.assertEqual(result.steps["group notice"]["counts"], {"already_sent": 1})
+
+    def test_the_first_run_sent_and_the_second_said_already_sent_and_the_third_still_does_not_send(self):
+        first = {"name": "group notice", "result": "done", "counts": {"groups": 2, "sent": 2, "failed": 0}}
+        second = {"name": "group notice", "result": "nothing to do", "counts": {"already_sent": 1}}
+        for steps in ([second], [first, second], [second, first]):
+            result, sent = self.run_with(steps)
+            self.assertEqual(sent, [])
+
+    def test_already_sent_of_zero_is_not_a_notice_that_went_out(self):
+        result, sent = self.run_with([{"name": "group notice", "result": "nothing to do", "counts": {"already_sent": 0}}])
+        self.assertEqual(sent, self.GROUPS)
+
+
+class TheSpecStatesTheContract(unittest.TestCase):
+    def section(self):
+        text = (ROOT / "docs" / "specs" / "sprint-10" / "x-trip-delete.md").read_text(encoding="utf-8")
+        start = text.index("## How it runs: one teardown, two callers")
+        return text[start:text.index("\n## ", start + 10)]
+
+    def test_how_it_runs_says_the_worker_appends_every_runs_steps_and_never_replaces_them(self):
+        section = self.section()
+        self.assertIn("APPENDS every run's steps", section)
+        self.assertIn("never replaces them", section)
+        self.assertIn("`already_sent`", section)
+
+    def test_it_says_what_a_cut_off_run_leaves_and_what_a_slug_taken_does(self):
+        section = self.section()
+        for needed in ("retired-trips/<slug>-<stamp>/", "`slug_taken`", "`telegram links`", "`requested_at`",
+                       "per-trip lock", "`already_running`"):
+            self.assertIn(needed, section)
+
+    def test_it_no_longer_says_the_links_are_revoked_in_the_database_transaction(self):
+        self.assertNotIn("revoked in the database step, in the same transaction", self.section())
+
+
+class TheStoreIsArchivedWhole(th.HostCase):
+    def make(self, entries):
+        store = self.tmp / "store" / TID
+        for rel in entries:
+            path = store / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x")
+        return store
+
+    def archive(self, store, *, all_entries):
+        import tarfile
+        dest = self.tmp / "dest"
+        patches = (mock.patch.object(tm, "psql", FakeDb()), mock.patch.object(tm, "document_store", lambda t: store),
+                   mock.patch.object(tm, "table_exists", lambda t: False), mock.patch.object(tm, "PROFILES", self.tmp / "profiles"),
+                   mock.patch.object(tm, "LAUNCH_AGENTS", self.tmp / "none"), mock.patch.object(tm, "INTERVIEWER_CONFIG", self.tmp / "none.yaml"))
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            tm.backup({"id": TID, "profile": "x", "slug": "x", "orig": "x"}, self.tmp / "trips" / "x", dest, all_entries=all_entries)
+        archive = dest / "documents.tar.gz"
+        return sorted(m.name for m in tarfile.open(archive) if m.isfile()) if archive.exists() else None
+
+    def test_a_store_with_only_a_subfolder_and_a_hidden_file_is_archived_on_the_request_path(self):
+        store = self.make(["sub/b.pdf", ".partial"])
+        self.assertEqual(self.archive(store, all_entries=True), [f"documents/{TID}/.partial", f"documents/{TID}/sub/b.pdf"])
+
+    def test_a_store_with_a_file_and_a_subfolder_keeps_both(self):
+        store = self.make(["a.pdf", "sub/b.pdf"])
+        self.assertEqual(self.archive(store, all_entries=True), [f"documents/{TID}/a.pdf", f"documents/{TID}/sub/b.pdf"])
+
+    def test_the_command_line_archives_what_it_always_did(self):
+        self.assertIsNone(self.archive(self.make(["sub/b.pdf", ".partial"]), all_entries=False))
+
+    def test_the_step_runs_for_a_store_with_nothing_else_to_back_up_and_asks_for_the_whole_directory(self):
+        calls = []
+        run = tm.Run({"id": TID, "slug": "x", "orig": "x", "profile": "x"}, mode="request")
+        run.built, run.originals, run.store_entries, run.stamp = False, 0, 2, "20261227-101010"
+        with mock.patch.object(tm, "backup", lambda *a, **k: calls.append(k)), mock.patch.object(tm, "DEPLOY_ROOT", self.tmp):
+            self.assertEqual(tm.step_backup(run).result, "done")
+        self.assertEqual(calls, [{"all_entries": True}])
+        run.store_entries = 0
+        calls.clear()
+        with mock.patch.object(tm, "backup", lambda *a, **k: calls.append(k)), mock.patch.object(tm, "DEPLOY_ROOT", self.tmp):
+            self.assertEqual(tm.step_backup(run).result, "nothing to do")
+        self.assertEqual(calls, [])
+
+
+class DeployRootMustBeRecognised(th.HostCase):
+    def test_a_trip_whose_every_build_failed_on_a_host_with_no_trips_directory_is_refused(self):
+        shutil.rmtree(self.tmp / "trips")
+        db = FakeDb(slug="japan-2026", bound="japan2026", job_succeeded=0, jobs_total=2)
+        self.assertRefused(self.invoke(db=db), "deploy_root_unrecognised")
+        self.nothing_was_done(db)
+
+    def test_with_a_trips_directory_it_is_the_ordinary_nothing_to_do(self):
+        events: list[str] = []
+        (self.tmp / "profiles" / "japan2026").mkdir()
+        db = FakeDb(slug="japan-2026", bound="japan2026", job_succeeded=0, jobs_total=2)
+        result = self.invoke(db=db, primitives=built_primitives(events), subprocess_run=fake_run)
+        self.assertEqual(result.code, 0, result.stdout + result.stderr)
+
+    def test_a_trip_that_never_had_a_build_job_does_not_need_one(self):
+        shutil.rmtree(self.tmp / "trips")
+        db = FakeDb(slug="japan-2026", bound="", job_succeeded=0, jobs_total=0)
+        result = self.invoke(db=db, primitives=built_primitives([]), subprocess_run=fake_run)
+        self.assertEqual(result.code, 0, result.stdout + result.stderr)
+
+    def test_the_command_line_is_not_given_this_refusal(self):
+        shutil.rmtree(self.tmp / "trips")
+        with mock.patch.object(tm, "psql", FakeDb(slug="japan-2026", bound="japan2026", job_succeeded=0, jobs_total=2)), \
+                mock.patch.object(tm, "DEPLOY_ROOT", self.tmp), mock.patch.object(tm, "PROFILES", self.tmp / "profiles"):
+            run = tm.prepare(tm.resolve(TID))
+        self.assertIsNone(run.topo)
+
+
+class OperatorTakesTheSameLock(th.HostCase):
+    def run_main(self, *argv, held):
+        calls = []
+        patches = (mock.patch.object(tm, "DEPLOY_ROOT", self.tmp), mock.patch.object(tm, "reexec_with_yaml", lambda: None),
+                   mock.patch.object(tm, "resolve", lambda target: {"id": TID, "slug": "x", "orig": "x", "profile": "x"}),
+                   mock.patch.object(tm, "_operate", lambda args, trip: calls.append(args.execute) or 0),
+                   mock.patch.object(sys, "argv", ["teardown-trip.py", *argv]))
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            stack.enter_context(contextlib.redirect_stdout(out))
+            if held:
+                stack.enter_context(tm.request_lock(TID))
+            code = tm.main()
+        return code, out.getvalue(), calls
+
+    def test_execute_is_refused_while_the_owners_request_holds_the_lock(self):
+        code, out, calls = self.run_main("--trip", TID, "--execute", held=True)
+        self.assertEqual(code, 2)
+        self.assertIn("tearing this trip down on this host right now", out)
+        self.assertEqual(calls, [], "nothing ran")
+
+    def test_the_plan_does_not_take_it_and_runs_while_it_is_held(self):
+        code, out, calls = self.run_main("--trip", TID, held=True)
+        self.assertEqual((code, calls), (0, [False]))
+
+    def test_execute_runs_when_nothing_holds_the_lock_and_lets_go_of_it_afterwards(self):
+        code, out, calls = self.run_main("--trip", TID, "--execute", held=False)
+        self.assertEqual((code, calls), (0, [True]))
+        with mock.patch.object(tm, "DEPLOY_ROOT", self.tmp), tm.request_lock(TID):
+            pass
+
+    def test_a_lock_that_cannot_be_taken_is_a_refusal_not_a_traceback(self):
+        def broken(trip_id):
+            raise PermissionError(13, "no")
+        with mock.patch.object(tm, "request_lock", broken):
+            code, out, calls = self.run_main("--trip", TID, "--execute", held=False)
+        self.assertEqual((code, calls), (2, []))
+        self.assertIn("could not take this trip's teardown lock (PermissionError)", out)
+
+
+class TheStepsCommentIsTrue(unittest.TestCase):
+    def test_it_does_not_claim_nothing_reads_a_retired_trips_links(self):
+        text = (ROOT / "scripts" / "trip_teardown.py").read_text(encoding="utf-8")
+        self.assertNotIn("nothing reads", text)
+        self.assertIn("is those routes' business", text)
 
 if __name__ == "__main__":
     unittest.main()

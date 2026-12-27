@@ -25,7 +25,12 @@ believed beyond its shape. Like the other forced commands (trip-container-host.s
     confirmed, owner's, marked, no build): a run that outlives its lease, or whose request was put on hold, stops with the
     code `request_not_valid` before the next step. One run per trip at a time on this host (a non-blocking file lock): a
     second is refused `already_running`. What a step is about to remove (the container, the deploy directory, the profile)
-    is checked to be this trip's immediately before, not only at the start.
+    is checked to be this trip's immediately before, not only at the start. The operator's `teardown-trip.py --execute` takes
+    the same lock, so the two never run on one trip at once.
+  - The worker APPENDS each run's steps to the request row's `steps` and never replaces them: a re-run reads them to know
+    whether the group notice went out (`sent` or `already_sent`), whether the infrastructure is already down and whether an
+    interviewer restart is still owed. A re-run whose slug another trip's row now holds refuses the steps that name it
+    (`slug_taken`) and still runs the ones keyed by the trip's id.
   - Only this command lifts `REFUSED_STATES` (a trip past ready_private), and only for the trip of the request that passed
     the checks above. The two refusals that protect ANOTHER trip stay: a profile another trip's open chat binding names,
     and a protected profile (AC-22).
@@ -169,6 +174,7 @@ def fetch_request(td, request_id: str) -> dict | None:
   SELECT q.id, q.trip_id, q.choice, q.state, q.sign_in_method, q.running_now, q.safe_word_confirmed,
          (q.confirmed_at IS NOT NULL) AS confirmed,
          (q.lease_owner IS NOT NULL) AS claimed, q.lease_owner, q.steps,
+         extract(epoch FROM q.requested_at) AS requested_epoch,
          (q.lease_owner IS NOT NULL AND q.lease_expires_at > now()) AS lease_live,
          EXISTS (SELECT 1 FROM control_plane.trip_memberships m
                   WHERE m.trip_id = q.trip_id AND m.user_id = q.requested_by AND m.role = 'owner'
@@ -246,6 +252,8 @@ def main(argv: list[str] | None = None, stdin=None) -> int:
 
         leaseholder = row.get("lease_owner")
         earlier = row.get("steps") if isinstance(row.get("steps"), list) else []
+        made = row.get("requested_epoch")
+        made = float(made) if isinstance(made, (int, float)) and not isinstance(made, bool) else None
 
         def still_valid() -> bool:
             """Asked before every step: the request is still this one, claimed, in its state, owner-confirmed, marked - and
@@ -254,7 +262,8 @@ def main(argv: list[str] | None = None, stdin=None) -> int:
             return verify(again, request) is None and again is not None and again.get("lease_owner") == leaseholder
 
         with contextlib.redirect_stdout(io.StringIO()):    # one JSON object on stdout, whatever a step prints
-            done = td.run_request(request["trip_id"], choice, prior_steps=earlier, recheck=still_valid)
+            done = td.run_request(request["trip_id"], choice, prior_steps=earlier, recheck=still_valid,
+                                 requested_at=made)
     except Refusal as exc:
         return refuse(exc.reason)
     except td.Refused as exc:

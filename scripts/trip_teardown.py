@@ -826,7 +826,7 @@ def kept_originals(store: Path | None) -> int:
     return sum(1 for p in store.iterdir() if p.is_file() and not p.name.startswith("."))
 
 
-def backup(trip: dict, trip_dir: Path, dest: Path) -> None:
+def backup(trip: dict, trip_dir: Path, dest: Path, *, all_entries: bool = False) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     os.chmod(dest, 0o700)
     home = PROFILES / trip["profile"]
@@ -853,7 +853,9 @@ def backup(trip: dict, trip_dir: Path, dest: Path) -> None:
     # The originals themselves, as one archive: the uploads a trip was built from
     # are the one thing about it that cannot be regenerated.
     store = document_store(trip)
-    if kept_originals(store):
+    # The request path removes the whole directory, so it archives the whole directory: a store holding only subfolders or
+    # hidden files is archived like one holding files. The command line keeps its own count (originals only).
+    if kept_originals(store) or (all_entries and store is not None and store.is_dir() and any(store.iterdir())):
         with tarfile.open(dest / "documents.tar.gz", "w:gz") as tar:
             tar.add(store, arcname=f"documents/{trip['id']}")
     for f in dest.iterdir():
@@ -1391,6 +1393,10 @@ class Run:
         self.originals = 0
         self.store_entries = 0          # everything in the document directory, hidden files and subfolders too (request path)
         self.prior_steps: list = []     # the request row's own record of earlier runs' steps (request path)
+        self.requested_at: float | None = None   # when the request was made (epoch seconds; request path)
+        # Set when another trip's row holds the slug this trip's resources are named by (request path, R2.1): nothing under
+        # that name is this trip's, so the steps that name it are refused and the steps keyed by the trip's id still run.
+        self.slug_conflict: Refused | None = None
         self.built = True
         # what the steps leave
         self.stamp = ""
@@ -1421,6 +1427,16 @@ def _earlier_run_did(prior_steps: list, names: tuple) -> bool:
     return any(isinstance(e, dict) and e.get("name") in names and e.get("result") == DONE for e in prior_steps)
 
 
+def _infra_known_gone(prior_steps: list) -> bool:
+    """Did an earlier run take the infrastructure down, with no later run finding it still there? A run that failed AT infra
+    after one that did it saw something, so the old "done" no longer proves anything. `slug_taken` never looked."""
+    looked = [e for e in prior_steps if isinstance(e, dict) and e.get("name") == "infra"
+              and (e.get("result") == DONE or (e.get("result") == FAILED and e.get("code") != "slug_taken"))]
+    if looked and looked[-1].get("result") == FAILED:
+        return False
+    return _earlier_run_did(prior_steps, ("infra", "deploy dir"))
+
+
 def _last_earlier(prior_steps: list, name: str) -> dict | None:
     found = [e for e in prior_steps if isinstance(e, dict) and e.get("name") == name]
     return found[-1] if found else None
@@ -1447,80 +1463,157 @@ def check_slug_is_not_anothers(trip: dict) -> None:
                       "what is under that name is not this trip's", "slug_taken")
 
 
-def check_topology_is_this_trips(trip: dict, topo) -> None:
+def check_topology_is_this_trips(trip: dict, topo, *, legacy_ok: bool = True) -> None:
     """Both callers, an LXC topology. Its data directory names the trip it was built for: by id (every trip built since the
     id naming) or by slug (earlier trips). A directory named by ANOTHER trip's id is that trip's (H1); one named by anything
     else is not a name this trip ever had. A slug-named one is this trip's only while nobody else holds the slug, which
-    check_slug_is_not_anothers has asked."""
+    check_slug_is_not_anothers has asked; `legacy_ok` False (a topology found in retired-trips/) takes the id only."""
     named = str(topo.lxc.nfs_host_dir).rstrip("/").rsplit("/", 1)[-1]
-    if named == trip["id"] or named == trip["orig"]:
+    if named == trip["id"] or (legacy_ok and named == trip["orig"]):
         return
     raise Refused(f"the topology's data directory is named {named!r}, which is neither this trip's id nor its slug",
                   "topology_not_this_trip")
 
 
+def _load_topology(run: "Run", trip: dict, path: Path, *, keep_container: bool, mode: str, legacy_ok: bool = True) -> None:
+    """Read the topology at `path` into `run` and refuse what is not this trip's. Raises Refused. Used for the deploy
+    directory's own topology and, on the request path, for the one a half-finished run left in retired-trips/."""
+    import yaml
+    orig = trip["orig"]
+    put_repo_on_path()
+    from provisioning.models import load_topology
+    raw = yaml.safe_load(path.read_text())
+    run.topo = topo = load_topology(raw)
+    if is_vm_container(topo):
+        # No Proxmox, NPM or Cloudflare: nothing here builds the provisioner (and its credentials). Everything that
+        # can be refused is refused NOW, before the backup, the pin or any stop: a keep that has nothing to keep, a host
+        # this machine cannot reach, a topology that is not this trip's.
+        if keep_container:
+            raise Refused(f"--keep-container does not apply to a vm-container trip ({orig}): its site is a "
+                          "Docker container with nothing to rename, and its directory on the document store is kept anyway. "
+                          "Run the teardown without it.", "keep_container_not_applicable")
+        load_provisioning_env()      # the bridge-route step reads vm.env's KINERARY_SHARED_BRIDGE_ROUTES_DIR
+        try:
+            run.cinfo = _client().container_info(raw, orig)
+        except _client().ClientConfigError as exc:
+            raise Refused(f"{path} does not describe {orig} ({exc})", "topology_mismatch") from None
+        if run.cinfo.trip_id != trip["id"] or not topo.public_host.startswith(f"{orig}."):
+            raise Refused(f"{path} does not describe {orig} (its directory is "
+                          f"{run.cinfo.trip_id}, its host {topo.public_host}); not this trip's container",
+                          "topology_mismatch")
+        run.container = container_adapter()
+    else:
+        if mode == REQUEST:
+            # The command line falls back to this house's addresses; the forced command must not (hard rule 6).
+            load_provisioning_env()
+            if not all(_setting(name) for name in LXC_ENV):
+                raise Refused("the Proxmox host settings are not all set for this host", "provisioner_unconfigured")
+        # Built for THIS topology: no NPM or Cloudflare adapter (or credential)
+        # for one that has no such section.
+        run.prov = build_provisioner(topo)
+        if topo.lxc.name != expected_lxc_name(orig) or not topo.public_host.startswith(f"{orig}."):
+            raise Refused(f"{path} does not describe {orig} ({topo.lxc.name}, {topo.public_host})",
+                          "topology_mismatch")
+        check_topology_is_this_trips(trip, topo, legacy_ok=legacy_ok)
+        run.topo_vmid = str((raw.get("proxmox") or {}).get("vmid") or "")
+    run.topology_path = path
+
+
+_RETIRED_STAMP = re.compile(r"\d{8}-\d{6}")
+#: A directory's stamp is read to the second, and a clock can be a little apart from the database's.
+STAMP_SLACK_SECONDS = 5
+
+
+def _stamp_epoch(stamp: str) -> float | None:
+    try:
+        return datetime.strptime(stamp, "%Y%m%d-%H%M%S").timestamp()        # the host's own local time, as execute() wrote it
+    except ValueError:
+        return None
+
+
+def retired_topologies(orig: str) -> list[tuple[str, Path]]:
+    """(stamp, topology.yaml) of every directory `retired-trips/<orig>-<stamp>/` that holds one, newest first. The deploy
+    directory step moves a trip's directory there; a run cut off right after it left that directory as the only record of
+    where the trip was built. A symlink is not evidence of anything and is skipped."""
+    root = DEPLOY_ROOT / "retired-trips"
+    if root.is_symlink() or not root.is_dir():
+        return []
+    found = []
+    for d in root.iterdir():
+        stamp = d.name[len(orig) + 1:]
+        if not d.name.startswith(orig + "-") or not _RETIRED_STAMP.fullmatch(stamp):
+            continue
+        topology = d / "topology.yaml"
+        if d.is_symlink() or not d.is_dir() or topology.is_symlink() or not topology.is_file():
+            continue
+        found.append((stamp, topology))
+    return sorted(found, reverse=True)
+
+
+def recover_retired_topology(run: "Run", trip: dict) -> bool:
+    """A built trip whose own deploy directory is gone: is the proof of where it was built on disk in retired-trips/?
+    The proof is a topology that names THIS trip: by its id (a vm-container's trip_id, an LXC's data directory), or, for an
+    earlier trip whose data directory is named by its slug, only when the directory was made at or after the request (so it
+    is not an older trip's under the same name) - and nobody else holds the slug, which prepare() has already asked.
+    True when one was found and loaded into `run`; the steps then ask the host again whether the container is still there."""
+    for stamp, path in retired_topologies(trip["orig"]):
+        made = _stamp_epoch(stamp)
+        legacy_ok = bool(run.requested_at is not None and made is not None
+                         and made >= run.requested_at - STAMP_SLACK_SECONDS)
+        try:
+            _load_topology(run, trip, path, keep_container=False, mode=REQUEST, legacy_ok=legacy_ok)
+            return True
+        except Refused:
+            run.topo = run.prov = run.container = run.cinfo = None
+            run.topo_vmid = ""
+    return False
+
+
 def prepare(trip: dict, *, mode: str = "cli", keep_container: bool = False, settle_seconds: int = 70,
-            choice: str | None = None, prior_steps: list | None = None) -> Run:
+            choice: str | None = None, prior_steps: list | None = None, requested_at: float | None = None) -> Run:
     """Everything that can be refused BEFORE the plan, the backup, the pin or any stop. Raises Refused; changes nothing."""
     run = Run(trip, mode=mode, keep_container=keep_container, settle_seconds=settle_seconds, choice=choice)
     run.prior_steps = list(prior_steps or [])
+    run.requested_at = requested_at
     orig = trip["orig"]
-    check_slug_is_not_anothers(trip)
+    try:
+        check_slug_is_not_anothers(trip)
+    except Refused as exc:
+        if mode != REQUEST:
+            raise
+        run.slug_conflict = exc
     run.trip_dir = DEPLOY_ROOT / "trips" / orig
     run.topology_path = run.trip_dir / "topology.yaml"
-    if run.topology_path.is_file():
-        import yaml
-        put_repo_on_path()
-        from provisioning.models import load_topology
-        raw = yaml.safe_load(run.topology_path.read_text())
-        run.topo = topo = load_topology(raw)
-        if is_vm_container(topo):
-            # No Proxmox, NPM or Cloudflare: nothing here builds the provisioner (and its credentials). Everything that
-            # can be refused is refused NOW, before the backup, the pin or any stop: a keep that has nothing to keep, a host
-            # this machine cannot reach, a topology that is not this trip's.
-            if keep_container:
-                raise Refused(f"--keep-container does not apply to a vm-container trip ({orig}): its site is a "
-                              "Docker container with nothing to rename, and its directory on the document store is kept anyway. "
-                              "Run the teardown without it.", "keep_container_not_applicable")
-            load_provisioning_env()      # the bridge-route step reads vm.env's KINERARY_SHARED_BRIDGE_ROUTES_DIR
-            try:
-                run.cinfo = _client().container_info(raw, orig)
-            except _client().ClientConfigError as exc:
-                raise Refused(f"{run.topology_path} does not describe {orig} ({exc})", "topology_mismatch") from None
-            if run.cinfo.trip_id != trip["id"] or not topo.public_host.startswith(f"{orig}."):
-                raise Refused(f"{run.topology_path} does not describe {orig} (its directory is "
-                              f"{run.cinfo.trip_id}, its host {topo.public_host}); not this trip's container",
-                              "topology_mismatch")
-            run.container = container_adapter()
-        else:
-            if mode == "request":
-                # The command line falls back to this house's addresses; the forced command must not (hard rule 6).
-                load_provisioning_env()
-                if not all(_setting(name) for name in LXC_ENV):
-                    raise Refused("the Proxmox host settings are not all set for this host", "provisioner_unconfigured")
-            # Built for THIS topology: no NPM or Cloudflare adapter (or credential)
-            # for one that has no such section.
-            run.prov = build_provisioner(topo)
-            if topo.lxc.name != expected_lxc_name(orig) or not topo.public_host.startswith(f"{orig}."):
-                raise Refused(f"{run.topology_path} does not describe {orig} ({topo.lxc.name}, {topo.public_host})",
-                              "topology_mismatch")
-            check_topology_is_this_trips(trip, topo)
-            run.topo_vmid = str((raw.get("proxmox") or {}).get("vmid") or "")
+    if run.slug_conflict is not None:
+        pass        # whatever is under this name is the other trip's: it is not read, and the steps that name it are refused
+    elif run.topology_path.is_file():
+        _load_topology(run, trip, run.topology_path, keep_container=keep_container, mode=mode)
 
-    elif mode == REQUEST and choice == "remove_all" and not _earlier_run_did(run.prior_steps, ("infra", "deploy dir")):
+    elif mode == REQUEST and choice == "remove_all" and not _infra_known_gone(run.prior_steps):
         # A built trip with no topology on disk cannot say WHERE it was built, so every host step would answer "nothing to
         # do" over a container that may be running (a deploy root that is set but wrong looks exactly like this). Unless an
         # earlier run of this very request already took the infrastructure down, that is a failure, not an answer (H5).
-        built_jobs = psql(f"SELECT count(*) FROM control_plane.jobs WHERE trip_id = '{trip['id']}' "
-                          "AND job_type = 'provision' AND state = 'succeeded'")
+        counts = psql(f"SELECT count(*) FILTER (WHERE state = 'succeeded') || '|' || count(*) FROM control_plane.jobs "
+                      f"WHERE trip_id = '{trip['id']}' AND job_type = 'provision'")
+        succeeded, _, total = (counts or "0|0").partition("|")
         # A trip registered by hand has no job, but only a site that is up reaches these states.
-        if (built_jobs and int(built_jobs) > 0) or trip["lifecycle_state"] in REFUSED_STATES | {"ready_private"}:
-            raise Refused("this trip was provisioned but its topology is not on this host; where it was built is unknown",
-                          "topology_missing")
+        built = int(succeeded or 0) > 0 or trip["lifecycle_state"] in REFUSED_STATES | {"ready_private"}
+        if built:
+            # A run cut off after the deploy directory moved, before anything was recorded, left the proof in retired-trips/:
+            # without it a re-run would be refused for ever. The topology there is asked what the topology here is asked.
+            if not recover_retired_topology(run, trip):
+                raise Refused("this trip was provisioned but its topology is not on this host; where it was built is unknown",
+                              "topology_missing")
+        elif int(total or 0) > 0 and not (DEPLOY_ROOT / "trips").is_dir():
+            # Every build failed, so nothing says a container exists - but this host has no `trips` directory at all, which is
+            # what a deploy root that is set and wrong looks like, and a container may be up under it.
+            raise Refused("the deploy root holds no trips directory, and this trip was built at least once; it is not "
+                          "this host's deploy root", "deploy_root_unrecognised")
 
-    run.b = bridge(run.trip_dir)
-    run.agents = bridge_launch_agents(run.trip_dir)
-    run.shared_route = shared_bridge_route(orig)
+    if run.slug_conflict is None:
+        run.b = bridge(run.trip_dir)
+        run.agents = bridge_launch_agents(run.trip_dir)
+        run.shared_route = shared_bridge_route(orig)
     run.store = document_store(trip)
     run.nfs_root = os.environ.get("KINERARY_NFS_ROOT", "").strip()
     if run.cinfo is not None and run.store is not None and run.nfs_root:
@@ -1545,6 +1638,8 @@ def prepare(trip: dict, *, mode: str = "cli", keep_container: bool = False, sett
         # gateway or a container still up. A removal asks the hosts, as the command line always did.
         run.built = bool(run.trip_dir.is_dir() or (PROFILES / trip["profile"]).is_dir()
                          or run.b is not None or run.agents or run.shared_route is not None)
+    if run.slug_conflict is not None:
+        run.built = False       # what is under the slug is not this trip's: no host step may be asked about it
     return run
 
 
@@ -1595,10 +1690,10 @@ def ensure_still_this_trips(run: Run) -> None:
 def step_backup(run: Run) -> Outcome:
     # A trip with uploaded originals is backed up even when nothing was ever built for it (a draft): the documents step
     # removes them, and the backup is local (a tarball and the control plane's own rows), so it asks no host.
-    if not run.built and not run.originals:
+    if not run.built and not run.originals and not run.store_entries:
         return Outcome(NOTHING)
     run.dest = DEPLOY_ROOT / "profile-backups" / f"teardown-{run.orig}-{run.stamp}"
-    backup(run.trip, run.trip_dir, run.dest)
+    backup(run.trip, run.trip_dir, run.dest, all_entries=run.mode == REQUEST)
     run.say(OK, f"backup     {run.dest}")
     return Outcome(DONE)
 
@@ -1783,8 +1878,8 @@ def step_group_notice(run: Run) -> Outcome:
     A re-run after a failure BETWEEN this step and the database commit would send the line again, because the groups are
     still open then; the request row's `steps` (the worker appends each run's) says whether one did, and then it does not."""
     trip_id = run.trip["id"]
-    if any(_count(e, "sent") >= 1 for e in run.prior_steps if isinstance(e, dict) and e.get("name") == "group notice"
-           and e.get("result") == DONE):
+    if any((_count(e, "sent") >= 1 and e.get("result") == DONE) or _count(e, "already_sent") >= 1
+           for e in run.prior_steps if isinstance(e, dict) and e.get("name") == "group notice"):
         # The request row's own record says a run already sent it. The counts do not say WHICH groups got it, so a run that
         # reached some of them is not repeated for the rest: one line twice to a family is worse than one that did not
         # arrive (it is logged, and the groups close with the trip either way).
@@ -1830,6 +1925,18 @@ def step_telegram_links(run: Run) -> Outcome:
     return Outcome(DONE if changed else NOTHING, counts)
 
 
+def archive_documents_by_id(run: Run) -> Path:
+    """The documents alone, archived under a directory named by the trip's id (never by the slug another trip may hold)."""
+    dest = DEPLOY_ROOT / "profile-backups" / f"teardown-{run.trip['id']}-{run.stamp}"
+    dest.mkdir(parents=True, exist_ok=True)
+    os.chmod(dest, 0o700)
+    archive = dest / "documents.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(run.store, arcname=f"documents/{run.trip['id']}")
+    os.chmod(archive, 0o600)
+    return dest
+
+
 def step_documents(run: Run) -> Outcome:
     originals, store = run.originals, run.store
     if run.mode == REQUEST:
@@ -1840,6 +1947,11 @@ def step_documents(run: Run) -> Outcome:
             return Outcome(NOTHING)
     elif not originals:
         return Outcome(NOTHING)
+    if run.mode == REQUEST and run.slug_conflict is not None and run.dest is None \
+            and not _earlier_run_did(run.prior_steps, ("backup",)):
+        # The backup step names the slug and was refused, so nothing has archived these documents: archive them HERE, keyed by
+        # the trip's id, before they are removed (R2.1 must not turn "the steps keyed by id still run" into data loss).
+        run.dest = archive_documents_by_id(run)
     # Rows first, bytes second. If removing the files fails halfway, the
     # registry already says the bytes are not kept and the leftovers are
     # harmless; the other order could leave rows promising files that are
@@ -1884,12 +1996,23 @@ def step_profile(run: Run) -> Outcome:
     home = PROFILES / profile
     if not home.is_dir():
         return Outcome(NOTHING)
-    if run.mode == REQUEST:
-        # Immediately before it is deleted: no other trip's open chat or live row names this profile NOW (H2, H4).
+    def check_still_this_trips() -> None:
+        # Asked before the first delete and before EACH re-delete in the watch below (R3): no other trip's row holds the slug,
+        # no other trip's open chat or live row names this profile (H2, H4), and nothing has been built under the slug again.
+        # A new build leaves its deploy directory before any row of its own holds the slug, so the database alone does not
+        # see it, and what comes back in the watch window may be that build's profile.
+        if os.path.lexists(DEPLOY_ROOT / "trips" / run.orig):
+            raise Refused("a deploy directory has appeared under this trip's old slug; what is built there is not this trip's",
+                          "slug_taken")
         check_slug_is_not_anothers(run.trip)
         check_profile_not_shared(run.trip)
 
+    if run.mode == REQUEST:
+        check_still_this_trips()
+
     def _delete_profile() -> None:
+        if run.mode == REQUEST:
+            check_still_this_trips()
         subprocess.run([hermes(), "profile", "delete", "-y", profile], capture_output=True, text=True,
                        stdin=subprocess.DEVNULL)
         s6_rescan()
@@ -1934,6 +2057,9 @@ class Step(NamedTuple):
     name: str
     run: Callable[[Run], Outcome]
     modes: tuple[str, ...]
+    #: True when the step finds what it acts on by the trip's ID. When another trip's row holds the slug this trip's resources
+    #: were named by, the steps that find them by NAME are refused and these still run (R2.1).
+    by_id: bool = False
 
 
 CLI, REQUEST = "cli", "request"
@@ -1946,8 +2072,9 @@ CLI, REQUEST = "cli", "request"
 #:   - "database" revokes group-binding tokens and WhatsApp codes BEFORE it closes bindings and renames the slug: that is
 #:     DB_ORDER, which the one transaction is built from (#175, #387, #661).
 #:   - "telegram links" after "database", in a transaction of its own: inside the database transaction it deadlocked with a
-#:     member's removal and an invite redemption (H3). The links stay live a moment longer than the bindings; nothing reads
-#:     them for a retired trip.
+#:     member's removal and an invite redemption (H3). The links, and the sessions they minted, stay valid a moment longer
+#:     than the bindings. Which control-plane routes still accept a link of a retired trip is those routes' business, not
+#:     this module's to assume; so this step is not optional and a failure in it is a failed step, not a harmless one.
 #:   - "confirm down" last: nothing above may have let a gateway come back.
 #: "group notice" and "telegram links" exist only on the owner's request path; the operator's command never runs them.
 STEPS: tuple[Step, ...] = (
@@ -1958,10 +2085,10 @@ STEPS: tuple[Step, ...] = (
     Step("bridge", step_bridge, (CLI, REQUEST)),
     Step("bridge route", step_bridge_route, (CLI, REQUEST)),
     Step("infra", step_infra, (CLI, REQUEST)),
-    Step("group notice", step_group_notice, (REQUEST,)),
-    Step("database", step_database, (CLI, REQUEST)),
-    Step("telegram links", step_telegram_links, (REQUEST,)),
-    Step("documents", step_documents, (CLI, REQUEST)),
+    Step("group notice", step_group_notice, (REQUEST,), by_id=True),
+    Step("database", step_database, (CLI, REQUEST), by_id=True),
+    Step("telegram links", step_telegram_links, (REQUEST,), by_id=True),
+    Step("documents", step_documents, (CLI, REQUEST), by_id=True),
     Step("deploy dir", step_deploy_dir, (CLI, REQUEST)),
     Step("profile", step_profile, (CLI, REQUEST)),
     Step("confirm down", step_confirm_down, (CLI, REQUEST)),
@@ -2013,7 +2140,11 @@ def execute(run: Run, *, catch: bool = False) -> Execution:
         if run.mode not in step.modes:
             continue
         try:
-            if run.mode == REQUEST and not _request_still_valid(run):
+            if run.mode == REQUEST and run.slug_conflict is not None and not step.by_id:
+                # Another trip's row holds the slug this trip's resources are named by (R2.1): everything under that name is
+                # that trip's. This step is refused, and the ones keyed by the trip's id still run.
+                outcome = Outcome(FAILED, code=run.slug_conflict.code)
+            elif run.mode == REQUEST and not _request_still_valid(run):
                 # BEFORE EVERY STEP, not once at the start: the lease, the request's state, its owner and its confirmation
                 # are asked again each time (H2). A run that outlives its lease, or whose request was put on hold, stops
                 # here with a fixed code and nothing of the next step done. No recheck given is the same as "no".
@@ -2038,8 +2169,9 @@ def execute(run: Run, *, catch: bool = False) -> Execution:
             done.abort = outcome.abort
             return done
         if outcome.result == FAILED and run.mode == REQUEST:
-            done.failed_step = step.name
-            return done
+            done.failed_step = done.failed_step or step.name
+            if run.slug_conflict is None or outcome.code != run.slug_conflict.code:
+                return done
     return done
 
 
@@ -2084,14 +2216,17 @@ def request_lock(trip_id: str):
 
 def run_request(trip_id: str, choice: str, *, prior_steps: list | None = None,
                 send_telegram: Callable[[str, str], None] | None = None, recheck: Callable[[], bool] | None = None,
-                sleep: Callable[[float], None] | None = None, monotonic: Callable[[], float] | None = None) -> Execution:
+                sleep: Callable[[float], None] | None = None, monotonic: Callable[[], float] | None = None,
+                requested_at: float | None = None) -> Execution:
     """The owner's confirmed deletion request, run. The caller (scripts/trip-teardown-host.py) has ALREADY checked the
     request row against the database; the one thing this lifts is REFUSED_STATES, for this trip only. Raises Refused for
     everything that protects another trip or this host (before any step), and returns what each step said.
 
     `recheck` is asked before every step (see execute), and `prior_steps` is the request row's own record of the steps of
-    earlier runs: a re-run reads it to know whether the notice went out, whether the infrastructure is already down and
-    whether an interviewer restart is still owed.
+    earlier runs (the worker APPENDS each run's steps to it, never replaces them): a re-run reads it to know whether the
+    notice went out (a step that says `sent` or `already_sent` counts), whether the infrastructure is already down and
+    whether an interviewer restart is still owed. `requested_at` (epoch seconds) is when the request was made: a topology
+    left in retired-trips/ that names the trip only by its slug counts only if it is not older than that.
 
     Not here, on purpose: renaming the store directory (`retire-store`) and the purge are slice S3, and the backup's
     purge-pending directory goes with them. There is no step for them, not a stub that reports success."""
@@ -2099,7 +2234,7 @@ def run_request(trip_id: str, choice: str, *, prior_steps: list | None = None,
     check_path_settings()
     with request_lock(trip_id), strict_probes():
         trip = resolve(trip_id, lift_refused_states=True, request_driven=True)
-        run = prepare(trip, mode=REQUEST, choice=choice, prior_steps=prior_steps)
+        run = prepare(trip, mode=REQUEST, choice=choice, prior_steps=prior_steps, requested_at=requested_at)
         run.send_telegram, run.recheck, run.sleep, run.monotonic = send_telegram, recheck, sleep, monotonic
         if run.topo and run.cinfo is None:
             check_live_infra(run, infra_state(run.prov, run.topo))
@@ -2130,6 +2265,23 @@ def main() -> int:
     except Refused as exc:
         return _refuse(exc)
 
+    with contextlib.ExitStack() as stack:
+        if args.execute:
+            # The same lock the owner's deletion request holds for its whole run: two teardowns of one trip at once would race
+            # each other's removals. The plan (no --execute) changes nothing and does not take it.
+            try:
+                stack.enter_context(request_lock(trip["id"]))
+            except Refused:
+                return _refuse(Refused("the owner's deletion request, or another run of this command, is tearing this trip "
+                                       "down on this host right now; wait for it to end, then look at the plan again",
+                                       "already_running"))
+            except OSError as exc:
+                return _refuse(Refused(f"could not take this trip's teardown lock ({type(exc).__name__}); nothing was "
+                                       "torn down", "lock_unavailable"))
+        return _operate(args, trip)
+
+
+def _operate(args: argparse.Namespace, trip: dict) -> int:
     profile, orig = trip["profile"], trip["orig"]
     mode = "EXECUTE" if args.execute else "dry run"
     print(f"\n{trip['id']}  {trip['slug']}  ({trip['lifecycle_state']})  profile={profile}  [{mode}]\n")

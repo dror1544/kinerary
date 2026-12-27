@@ -421,8 +421,9 @@ freezes instead of purging. Delete draft does remove-all on whatever exists. "Ar
 `teardown-trip.py` stays the one place the order lives. It is not copied into the worker.
 
 1. **Its steps become an importable module**, `scripts/trip_teardown.py`, with the ordered step list as data:
-   `backup, pin, allowlist, gateway, bridge, bridge route, infra, database, documents, deploy dir, profile,
-   confirm down`. `teardown-trip.py` keeps its command line, its output and every refusal, and calls the module.
+   `backup, pin, allowlist, gateway, bridge, bridge route, infra, group notice, database, telegram links, documents,
+   deploy dir, profile, confirm down` (the notice and the links run only for the owner's request; the command line never
+   runs them). `teardown-trip.py` keeps its command line, its output and every refusal, and calls the module.
    The two order-sensitive facts stay where they are documented:
    - the interviewer's allowlist entry goes, and the interviewer restarts, **before** the profile is deleted;
    - live group-binding tokens and WhatsApp codes are revoked **before** chat bindings close and the slug is
@@ -441,8 +442,10 @@ freezes instead of purging. Delete draft does remove-all on whatever exists. "Ar
 4. **Remove-all's close phase is the existing teardown, with four additions:**
    - the backup goes to a purge-pending directory named by the trip id, with the purge date written beside it;
    - the store directory is renamed `deleted-<trip_id>` before the slug is freed (one new verb, `retire-store`);
-   - organizer and member Telegram links are revoked in the database step, in the same transaction and after the
-     binding-code and token revokes;
+   - organizer and member Telegram links, and the web sessions they minted, are revoked in a step of their own
+     (`telegram links`) right after the database step and in a transaction of its own: inside the database transaction
+     it deadlocked with a member's removal and with an invite redemption (the slug update is a key update of `trips`,
+     which conflicts with the share those two hold). It is idempotent, so a re-run repeats it safely;
    - the Telegram group notice (owner, 2026-12-25) is sent before the database step.
 
    **Keep memories** runs `snapshot`, then the same `close`, then `freeze`. Snapshot stops the container
@@ -488,6 +491,27 @@ no plan. Its `trip_id` references `trips`, which the purge deletes, so the purge
   lease. It runs the phase through the forced command and records each step's result in the request's `steps`
   (name, result, counts, at). A failed step says which step failed. A re-run starts again safely, because every step
   is idempotent: teardown is already run again after a partial failure.
+- **The worker APPENDS every run's steps to the request's `steps`; it never replaces them.** The forced command reads
+  that list back (as `prior_steps`) and it is the only memory a re-run has of what an earlier run did that left no
+  trace of its own: whether the group notice went out (an earlier `group notice` entry with `sent` of 1 or more, or
+  with `already_sent` of 1 or more, counts as sent, and the notice is not sent again), whether the infrastructure is
+  already down (an earlier `infra` or `deploy dir` entry that is `done`), and whether an interviewer restart is still
+  owed (the last earlier `allowlist` entry failed). A worker that kept only the last run's steps would send the
+  notice again and refuse a half-removed trip's re-run as `topology_missing`. The forced command also reads the
+  request's `requested_at`, which is how a topology left in `retired-trips/` by a run that was cut off is told from an
+  older trip's under the same name.
+- **A run that is cut off is finished by the next one.** A run killed after the deploy directory moved leaves its
+  topology in `retired-trips/<slug>-<stamp>/`; a re-run reads that as the proof of where the trip was built, if it names
+  this trip's id (a vm-container's `trip_id`, an LXC's data directory), asks the host again whether the container is
+  gone and removes it if not. A slug-named data directory (an earlier trip) counts only when the directory is not older
+  than the request and nobody else holds the slug.
+- **A slug another trip now holds.** When another trip's row holds the slug this trip's resources are named by, the
+  steps that find them by that name (backup, pin, allowlist, gateway, bridge, bridge route, infra, deploy dir, profile,
+  confirm down) are refused with `slug_taken`; the steps keyed by the trip's id (group notice, database, telegram
+  links, documents) still run. The profile step asks again, before the profile is deleted and before each re-delete
+  in its watch window, whether a deploy directory has appeared under the old slug.
+- **One run per trip on a host.** The forced command and the operator's `teardown-trip.py --execute` take the same
+  non-blocking per-trip lock for their whole run; a second is refused `already_running` (the plan mode takes none).
 - The purge phase is claimed when `purge_after` has passed and the request is `closed` (not `held`).
 
 ### Never racing a build (the reason #390 was split out)

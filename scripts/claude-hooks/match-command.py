@@ -285,7 +285,11 @@ def embedded_commands(raw):
         if head == "ssh":
             rest = _skip_options(rest, SSH_VALUE_OPTIONS)
             if len(rest) > 1:                      # rest[0] is the host
-                found.append(" ".join(rest[1:]))
+                payload = rest[1:]
+                if payload[0] == "--":             # `ssh host -- cmd`: the options end here, the command follows
+                    payload = payload[1:]
+                if payload:
+                    found.append(" ".join(payload))
         elif head == "docker":
             sub = rest[:2] if rest[:1] == ["container"] else rest[:1]
             if sub in (["exec"], ["container", "exec"]):
@@ -334,20 +338,32 @@ EXECUTE_TOOL_LINE = re.compile(
 # program (directly, or behind sudo / env / python / timeout / uv run), at a command position or as the payload of ssh or
 # `sh -c`. `cat`, `grep`, `git add` and its test file (test_trip_teardown_host.py, underscores) are not runs.
 HOST_TEARDOWN_TOOL = re.compile(r'(?:^|/)trip-teardown-host\.py$', re.I)
+# The line-based half. The program is at a command position (no quote counts as one: a quote before the path is text,
+# `echo 'scripts/<it> …'` and `grep "scripts/<it>" docs` name the file and run nothing), and the path itself holds no quote.
 HOST_TEARDOWN_LINE = re.compile(
-    CMDPOS + r'(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:sudo\s+(?:-\S+\s+)*)?(?:(?:python3?|bash|sh)(?:\s+-\S+)*\s+)?'
-    r'\S*trip-teardown-host\.py\b', re.I)
-_LAUNCHERS = {"python", "bash", "sh", "zsh", "uv", "run", "env", "timeout", "nice", "nohup", "exec", "command"}
+    ROLL_CMDPOS + r'(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:sudo\s+(?:-\S+\s+)*)?(?:(?:python3?|bash|sh)(?:\s+-\S+)*\s+)?'
+    r'[^\s\'"`()]*trip-teardown-host\.py\b'
+    # the places a quote does sit before the path and it is a run: the payload of ssh, `sh -c`, `docker exec` or eval, however
+    # many wrappers (timeout, time, nohup, env, xargs, `if ...; then`) come before them; and python's own runpy, given the file
+    r'|(?:\bssh\b[^\n;&|\'"]*?|\b(?:ba|z|da|k)?sh\s+(?:-\S+\s+)*-\w*c\s+|\beval\s+|\bdocker\s+exec\b[^\n;&|\'"]*?)\s*[\'"]\s*'
+    r'(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:sudo\s+(?:-\S+\s+)*)?(?:(?:python3?|bash|sh)(?:\s+-\S+)*\s+)?'
+    r'[^\s\'"`()]*trip-teardown-host\.py\b'
+    r'|\brunpy\.run_path\(\s*[\'"][^\'"\n]*trip-teardown-host\.py[\'"]', re.I)
+# Wrappers that run what follows (`time`, `xargs` with its options); the shell keywords `if` and `then` are dropped first.
+_LAUNCHERS = {"python", "bash", "sh", "zsh", "uv", "run", "env", "timeout", "nice", "nohup", "exec", "command", "time",
+              "xargs"}
 
 
 def _runs_host_teardown(words):
+    while words and words[0] in ("if", "then"):      # the shell keywords that put the next word at a command position
+        words = words[1:]
     i = _command_start(words)
     while i < len(words):
         word = words[i]
         if HOST_TEARDOWN_TOOL.search(word):
             return True
         base = word.rsplit("/", 1)[-1]
-        if (base in _LAUNCHERS or re.fullmatch(r'python3(?:\.\d+)?', base) or word.startswith("-")
+        if (base in _LAUNCHERS or re.fullmatch(r'python3(?:\.\d+)?', base) or word.startswith("-") or word == "{}"
                 or re.fullmatch(r'\d+[smhd]?', word) or re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', word)):
             i += 1
             continue
