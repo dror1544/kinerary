@@ -8,6 +8,7 @@ Run: python3 -m unittest tests.scripts.test_vm_profile_boundary_rollout
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -15,6 +16,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -27,8 +29,8 @@ from pathlib import Path
 from unittest import mock
 
 try:
-    import yaml
-except ImportError:                      # the tool itself needs none on the VM: the parsing runs in the Hermes image
+    import yaml                          # for the fake `config set` only; the image has none, and see image_python()
+except ImportError:
     yaml = None
 
 REPO = Path(__file__).resolve().parents[2]
@@ -41,9 +43,23 @@ vr = tool.vr
 
 LITERAL = "${HERMES_HOME}"
 SECRET = "sk-canary-value-that-must-never-be-printed"
-ALL_FOUR = "".join(f"{'0' * 64}  {n}\n" for n in (
-    "0006-spillover-session-scope.patch", "0007-profile-boundary.patch", "0008-search-arguments-are-values.patch",
-    "0009-requested-profile-must-apply.patch", "0010-profile-loaded-not-written.patch"))
+ALL_FOUR = "".join(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n" for f in sorted(tool.PATCHES_DIR.glob("*.patch")))
+HERMES_ROOT = Path(os.environ.get("KINERARY_HERMES_ROOT", Path.home() / ".hermes" / "hermes-agent"))
+HERMES_PY = HERMES_ROOT / "venv/bin/python"
+BASE_REV = "4097709b0"
+
+
+def image_python() -> str | None:
+    """An interpreter with ruamel.yaml, as the image's has. The container's scripts run in it with PyYAML made unimportable,
+    because the image has none: a machine that happens to have both must not hide an `import yaml`."""
+    for candidate in (sys.executable, str(HERMES_PY)):
+        if Path(candidate).exists() and subprocess.run([candidate, "-I", "-c", "import ruamel.yaml"], capture_output=True).returncode == 0:
+            return candidate
+    return None
+
+
+IMAGE_PYTHON = image_python()
+NO_PYYAML = "import sys; sys.modules['yaml'] = None\n"
 
 
 class Clock:
@@ -68,7 +84,8 @@ class FakeVM:
         self.started: dict[str, float] = {}
         self.down: set[str] = set()
         self.retired: list[str] = []
-        self.database_up = True
+        self.database_up = self.retired_query_works = True
+        self.nobodys: set[str] = set()          # running, and no live trip's
         self.acts: list[list[str]] = []
         self.state = "profile"                  # what a restarted gateway logs
         self.after_set = lambda path: None      # a side effect of `config set`
@@ -121,6 +138,10 @@ class FakeVM:
                     raise vr.Refused("psql: down")
                 return self.done(2, err="could not connect")
             sql = argv[-1]
+            if "HAVING" in sql and not self.retired_query_works:
+                if check:
+                    raise vr.Refused("psql: that query failed")
+                return self.done(1, err="that query failed")
             return self.done(out="\n".join(self.retired) if "HAVING" in sql else "1" if sql == "SELECT 1" else "")
         rest = [a for a in argv[2:] if a != "-i"]
         if rest[:2] == ["-u", "hermes"]:
@@ -136,7 +157,8 @@ class FakeVM:
             return self.done(out=self.svstat(rest[1].rsplit("gateway-", 1)[1]) + "\n")
         if rest[0] == tool.PYTHON_IN_IMAGE:
             path = rest[-1].replace("/opt/data", str(self.data))
-            return subprocess.run([sys.executable, *[a for a in rest[1:-1] if a != "-I"], path], input=input, capture_output=True)
+            assert self.last_user == "hermes" and rest[1:3] == ["-I", "-c"], argv
+            return subprocess.run([IMAGE_PYTHON, "-I", "-c", NO_PYYAML + rest[3], path], input=input, capture_output=True)
         if rest[0] == "sh":
             return self.boundary_check(input.decode(), rest[2], rest[3])
         raise AssertionError(f"unexpected read: {argv}")
@@ -176,7 +198,7 @@ class FakeVM:
         return [f"set {a[5]}" if a[3] == "hermes" else f"restart {a[5].rsplit('gateway-', 1)[1]}" for a in self.acts]
 
 
-@unittest.skipIf(yaml is None, "no PyYAML here: the container-side script cannot run")
+@unittest.skipIf(yaml is None or IMAGE_PYTHON is None, "needs PyYAML for the fake and an interpreter with ruamel.yaml for the image's side")
 class RolloutCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="boundary-rollout-"))
@@ -191,7 +213,10 @@ class RolloutCase(unittest.TestCase):
             patcher = mock.patch.object(target, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        live = mock.patch.object(vr.ControlPlane, "live_companions", lambda cp: [])
+        def live_companions(cp):
+            cp.psql("SELECT 1")
+            return [("slug", n) for n in self.vm.started if n != "trip-intake" and n not in self.vm.nobodys and n not in self.vm.retired]
+        live = mock.patch.object(vr.ControlPlane, "live_companions", live_companions)
         live.start()
         self.addCleanup(live.stop)
 
@@ -244,10 +269,27 @@ class TheDryRun(RolloutCase):
     def test_it_says_what_the_key_is_now_and_that_a_turn_would_stop_it(self) -> None:
         self.vm.profile("trip-a", {"terminal": {"cwd": "/w"}})
         self.vm.profile("trip-b")
-        self.vm.lease("trip-b")
-        _, text = self.dry()
+        code, text = self.dry()
+        self.assertEqual(code, 0, text)
         self.assertIn("trip-a: would set terminal.cwd (now set to '/w')", text)
-        self.assertRegex(text, r"trip-b: would set terminal.cwd \(now absent\).*1 turn\(s\) running now, it would refuse")
+        self.assertIn("trip-b: would set terminal.cwd (now absent)", text)
+        self.vm.lease("trip-b")
+        code, text = self.dry()
+        self.assertEqual(code, 1, "something a run would refuse is not a clear plan")
+        self.assertIn("it would refuse trip-b: a turn is running (1)", text)
+
+    def test_one_unreadable_profile_does_not_hide_the_others(self) -> None:
+        self.vm.profile("trip-a").write_text("a: [")
+        self.vm.profile("trip-b").unlink()
+        self.vm.profile("trip-c")
+        code, text = self.dry()
+        self.assertEqual(code, 1)
+        for says in ("would refuse trip-a: could not read config.yaml", "would refuse trip-b: it has no config.yaml", "3. trip-c: would set"):
+            self.assertIn(says, text)
+
+    def test_an_old_value_that_is_not_a_text_is_shown_by_its_type(self) -> None:
+        self.vm.profile("trip-a", {"terminal": {"cwd": {"key": SECRET}}})
+        self.assertIn("is not a text", self.dry()[1])       # go() asserts the canary is not in it
 
     def test_on_an_older_image_it_still_lists_the_profiles_and_exits_1(self) -> None:
         self.vm.profile("trip-a")
@@ -269,6 +311,46 @@ class WhatItRefuses(RolloutCase):
         self.vm.manifest = None
         self.assertEqual(self.execute()[0], 1)
         self.assertEqual(self.vm.acts, [])
+
+    def test_a_patch_with_the_right_name_and_other_contents(self) -> None:
+        self.vm.profile("trip-a")
+        self.vm.manifest = re.sub(r"^\w{64}(?=  0008-)", "0" * 64, ALL_FOUR, flags=re.M)
+        code, text = self.execute()
+        self.assertEqual((code, self.vm.acts), (1, []))
+        self.assertIn("lacks patch 0008 as this checkout has it", text)
+
+    def test_when_only_the_retired_trips_cannot_be_read(self) -> None:
+        self.vm.profile("trip-a")
+        self.vm.retired_query_works = False
+        self.assertEqual((self.execute()[0], self.vm.acts), (1, []))
+
+    def test_a_folder_or_a_file_that_is_a_link_to_another_trips(self) -> None:
+        self.vm.profile("trip-b")
+        other = self.tmp / "data/profiles/trip-b"
+        before = {p: p.read_bytes() for p in other.rglob("*") if p.is_file()}
+        for name in ("", "config.yaml", "logs", "logs/gateway.log", "state.db"):
+            self.vm.profile("trip-a")
+            link = self.tmp / "data/profiles/trip-a" / name
+            if link.is_dir():
+                shutil.rmtree(link)
+            else:
+                link.unlink(missing_ok=True)
+            link.symlink_to(other / name)
+            self.assertEqual(self.dry("--profile", "trip-a")[0], 1, name)
+            code, text = self.execute("--profile", "trip-a")
+            self.assertEqual((code, self.vm.acts), (1, []), name)
+            self.assertIn("is a link", text)
+            self.assertEqual(before, {p: p.read_bytes() for p in other.rglob("*") if p.is_file()}, name)
+            home = self.tmp / "data/profiles/trip-a"
+            home.unlink() if home.is_symlink() else shutil.rmtree(home)
+
+    def test_an_empty_config_before_it_is_written(self) -> None:
+        path = self.vm.profile("trip-a")
+        path.write_text("\n")
+        self.assertEqual(self.dry()[0], 1)
+        code, text = self.execute()
+        self.assertEqual((code, self.vm.acts, path.read_text()), (1, [], "\n"))
+        self.assertIn("config.yaml is empty", text)
 
     def test_an_unreachable_database_because_retired_trips_cannot_be_told_apart(self) -> None:
         self.vm.profile("trip-a")
@@ -306,12 +388,12 @@ class WhatItRefuses(RolloutCase):
         self.assertEqual((code, self.vm.changes()), (0, ["restart trip-a"]), text)
 
     def test_an_old_value_the_undo_could_not_put_back(self) -> None:
-        for value in (["x"], {"k": "v"}, True, 5):
+        for value in (["x"], {"k": "v"}, True, 5, "-x"):
             path = self.vm.profile("trip-a", {"terminal": {"cwd": value}})
             before = path.read_bytes()
             code, text = self.execute()
             self.assertEqual((code, self.vm.acts, path.read_bytes()), (1, [], before))
-            self.assertIn("could not be put back", text)
+            self.assertRegex(text, "could not (be put|put it) back")
             self.assertIn("it would refuse", self.dry()[1])
             shutil.rmtree(self.tmp / "data/profiles/trip-a")
 
@@ -356,6 +438,16 @@ class TheChange(RolloutCase):
         self.assertEqual(self.vm.changes(), ["set trip-a", "restart trip-a", "set trip-b", "restart trip-b", "set trip-intake", "restart trip-intake"])
         self.assertEqual({self.cwd(n) for n in ("trip-a", "trip-b", "trip-intake")}, {LITERAL})
         self.assertEqual(text.count("relative read not checked"), 3)
+
+    def test_a_gateway_of_no_live_trip_is_left_alone_unless_it_is_named(self) -> None:
+        self.vm.profile("trip-a")
+        self.vm.profile("stray")
+        self.vm.nobodys = {"stray"}
+        _, text = self.execute()
+        self.assertEqual(self.vm.changes(), ["set trip-a", "restart trip-a"])
+        self.assertIn("stray: skipped, neither", text)
+        self.assertEqual(self.execute("--profile", "stray")[0], 0)
+        self.assertEqual(self.vm.changes()[2:], ["set stray", "restart stray"])
 
     def test_the_interviewer_is_last_even_when_named_first(self) -> None:
         for name in ("trip-intake", "trip-b"):
@@ -412,7 +504,7 @@ class TheChange(RolloutCase):
 
 
 class WhatThePlanWarnsOf(RolloutCase):
-    def test_an_edit_the_gateway_has_not_loaded_and_a_gateway_of_no_live_trip(self) -> None:
+    def test_an_edit_the_gateway_has_not_loaded(self) -> None:
         path = self.vm.profile("trip-a")
         self.vm.profile("trip-intake")
         for run in (self.dry, self.execute):
@@ -420,8 +512,12 @@ class WhatThePlanWarnsOf(RolloutCase):
             text = run()[1]
             self.assertIn("trip-a: config.yaml was written after its gateway started", text)
             self.assertNotIn("trip-intake: config.yaml was written after", text)
-            self.assertIn("trip-a: running, and neither", text)
-            self.assertNotIn("trip-intake: running, and neither", text)
+
+    def test_also_for_a_profile_that_is_already_set(self) -> None:
+        path = self.vm.profile("trip-a", {"terminal": {"cwd": LITERAL}})
+        os.utime(path, (self.clock.now - 100, self.clock.now - 100))
+        self.assertIn("a restart also applies", self.dry()[1])
+        self.assertIn("a restart also applies", self.execute()[1])
 
 
 class TheUndo(RolloutCase):
@@ -438,6 +534,38 @@ class TheUndo(RolloutCase):
                                                         [*restart, "/run/service/gateway-trip-a"]])
         self.assertEqual(self.undo_of(text, "trip-b")[0][-3:], ["set", "terminal.cwd", "/srv/o'ne two"])
 
+    def test_a_run_stopped_right_after_the_write_leaves_the_undo_and_says_what_is_unfinished(self) -> None:
+        for number, stop in enumerate((signal.SIGINT, signal.SIGTERM, signal.SIGHUP)):
+            name = f"trip-{number}"
+            self.vm.profile(name)
+            self.vm.acts.clear()
+            old = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
+            self.vm.after_set = lambda path, stop=stop: os.kill(os.getpid(), stop)
+            code, text = self.execute("--profile", name)
+            for s, handler in old.items():
+                signal.signal(s, handler)
+            self.assertEqual((code, self.vm.changes()), (1, [f"set {name}"]))
+            self.assertEqual(self.undo_of(text, name)[0][-2:], ["unset", "terminal.cwd"])
+            self.assertIn("unset terminal.cwd", (self.aside / f"{name}.undo.txt").read_text())
+            self.assertIn(f"{name}: UNFINISHED", text)
+            self.vm.after_set = lambda path: None
+            path = self.tmp / "data/profiles" / name / "config.yaml"
+            os.utime(path, (self.clock.now, self.clock.now))
+            self.vm.acts.clear()
+            code, text = self.execute("--profile", name)
+            self.assertEqual((code, self.vm.changes()), (0, [f"restart {name}"]), text)
+            self.assertNotIn("UNFINISHED", text)
+
+    def test_a_run_for_one_profile_names_another_that_was_left_unfinished(self) -> None:
+        self.vm.profile("trip-a")
+        self.vm.profile("trip-b")
+        self.vm.after_set = lambda path: path.chmod(0o600)
+        self.execute("--profile", "trip-a")
+        self.vm.after_set = lambda path: None
+        _, text = self.execute("--profile", "trip-b")
+        self.assertIn("trip-a: UNFINISHED", text)
+        self.assertEqual(self.undo_of(text, "trip-a")[0][-2:], ["unset", "terminal.cwd"])
+
     def test_a_second_run_prints_the_same_undo(self) -> None:
         self.vm.profile("trip-a")
         first = self.undo_of(self.execute()[1], "trip-a")
@@ -445,7 +573,7 @@ class TheUndo(RolloutCase):
 
     def test_a_profile_that_came_already_set_has_none(self) -> None:
         self.vm.profile("trip-a", {"terminal": {"cwd": LITERAL}})
-        self.assertIn("this tool did not set terminal.cwd here", self.execute()[1])
+        self.assertIn("was set before this tool came", self.execute()[1])
 
 
 class RunningItAgain(RolloutCase):
@@ -503,12 +631,7 @@ class TheRestartAndTheCheck(RolloutCase):
         self.stops_at_the_first("was not up for 60 s")
 
 
-HERMES_ROOT = Path(os.environ.get("KINERARY_HERMES_ROOT", Path.home() / ".hermes" / "hermes-agent"))
-HERMES_PY = HERMES_ROOT / "venv/bin/python"
-BASE_REV = "4097709b0"
-
-
-@unittest.skipIf(yaml is None or not HERMES_PY.exists(), "no Hermes install on this machine (CI)")
+@unittest.skipIf(not HERMES_PY.exists(), "no Hermes install on this machine (CI)")
 class TheRealConfigCommand(unittest.TestCase):
     """The pinned Hermes' own `config set` and `config unset`, on a scratch data root: the fake above must not flatter it."""
 
@@ -530,7 +653,7 @@ class TheRealConfigCommand(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
         def compare(before: bytes) -> dict:
-            got = subprocess.run([str(HERMES_PY), "-I", "-c", tool.CONFIG_PY, str(path)], input=before, capture_output=True)
+            got = subprocess.run([str(HERMES_PY), "-I", "-c", NO_PYYAML + tool.CONFIG_PY, str(path)], input=before, capture_output=True)
             self.assertEqual(got.returncode, 0, got.stderr)
             return json.loads(got.stdout)
 
@@ -548,11 +671,11 @@ class TheRealConfigCommand(unittest.TestCase):
             hermes(*shlex.split(undo)[6:])
             got = compare(before)
             self.assertEqual((got["now"], got["changed"]), (got["before"], []), path.read_text())
-        # Hermes rewrites a bare key `n` as `false`: the comparison is there for exactly such a surprise
+        # a bare `n` is a truth value to Hermes, in the file it reads and in the one it writes; read any other way it "changed"
         before = b"model: {default: m}\nflags: {n: 7}\n"
         path.write_bytes(before)
         hermes("config", "set", tool.KEY, LITERAL)
-        self.assertTrue(compare(before)["changed"], path.read_text())
+        self.assertEqual(compare(before)["changed"], [], path.read_text())
 
 
 class ThePieces(unittest.TestCase):

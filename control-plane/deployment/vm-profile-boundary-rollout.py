@@ -7,7 +7,7 @@ to existing ones, restarts each gateway, and proves from its log that it runs in
 
   sudo control-plane/deployment/vm-profile-boundary-rollout.py                        # what it would do; changes nothing
   sudo control-plane/deployment/vm-profile-boundary-rollout.py --execute --profile P  # one profile (repeat --profile)
-  sudo control-plane/deployment/vm-profile-boundary-rollout.py --execute              # every running gateway
+  sudo control-plane/deployment/vm-profile-boundary-rollout.py --execute              # the interview and every live trip
 
 It refuses unless the RUNNING container's patch manifest names 0007, 0008, 0009 and 0010. Then, for each profile, with
 the interview's profile last:
@@ -22,22 +22,27 @@ The first failure stops the run. Running it again is safe: a profile that is alr
 restarted only if its gateway started before its config.yaml was last written. The undo of each profile is printed and
 kept beside the copy. Going back to an older image: undo every profile FIRST (docs/control-plane-vm-deployment.md).
 
-Exit: 0 done (or a dry run with nothing in the way), 1 refused or failed, 2 usage.
+A gateway that is neither the interview's nor a live trip's is skipped unless it is named with --profile.
+
+Exit: 0 done (or a dry run that found nothing a run would refuse), 1 refused or failed, 2 usage.
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import importlib.util
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+from stat import S_ISDIR, S_ISREG
 from typing import List, NamedTuple, Optional, Sequence
 
 _SPEC = importlib.util.spec_from_file_location("vm_release", Path(__file__).resolve().parent / "vm-release.py")
@@ -50,6 +55,7 @@ Refused = vr.Refused
 KEY = "terminal.cwd"
 WANTED = "${HERMES_HOME}"
 NEEDED_PATCHES = ("0007-", "0008-", "0009-", "0010-")
+PATCHES_DIR = Path(__file__).resolve().parent / "hermes-patches"
 MANIFEST = "/opt/hermes/.kinerary-patches"
 PYTHON_IN_IMAGE = "/opt/hermes/.venv/bin/python"
 PROFILES_IN_CONTAINER = "/opt/data/profiles"
@@ -61,11 +67,14 @@ POLL_SECONDS = float(os.environ.get("KINERARY_BOUNDARY_POLL_SECONDS", "5"))
 
 # Runs inside the container, as its `hermes` user. stdin: the config.yaml as it was before, or nothing. Prints one JSON
 # line: what terminal.cwd is in the file (raw, never expanded), what it was, and the NAMES of the other keys that
-# differ. No other value leaves it.
+# differ. No other value leaves it. The image has ruamel.yaml and no PyYAML; YAML 1.1 is how Hermes reads this file.
 CONFIG_PY = '''
-import json, sys, yaml
+import json, sys
+from ruamel.yaml import YAML
 def load(text):
-    data = yaml.safe_load(text)
+    parser = YAML(typ="safe", pure=True)
+    parser.version = (1, 1)
+    data = parser.load(text)
     if data is None: return {}
     if not isinstance(data, dict): raise SystemExit("config.yaml is not a mapping")
     return data
@@ -138,9 +147,14 @@ class Config(NamedTuple):
 
 
 def missing_patches(manifest: str) -> List[str]:
-    """Which of the four patches a manifest (`<sha256>  <file>` per line) does not name."""
-    names = [parts[1] for parts in (line.split() for line in manifest.splitlines()) if len(parts) == 2]
-    return [p.rstrip("-") for p in NEEDED_PATCHES if not any(n.startswith(p) and n.endswith(".patch") for n in names)]
+    """Which of this checkout's four patches a manifest (`<sha256>  <file>` per line) does not carry, byte for byte."""
+    carried = {(parts[1], parts[0]) for parts in (line.split() for line in manifest.splitlines()) if len(parts) == 2}
+    missing = []
+    for prefix in NEEDED_PATCHES:
+        files = list(PATCHES_DIR.glob(f"{prefix}*.patch"))
+        if not files or any((f.name, hashlib.sha256(f.read_bytes()).hexdigest()) not in carried for f in files):
+            missing.append(prefix.rstrip("-"))
+    return missing
 
 
 def in_order(profiles: Sequence[str]) -> List[str]:
@@ -157,10 +171,18 @@ def up_seconds(svstat: str) -> Optional[int]:
     return int(seconds[0]) if len(seconds) > 1 and seconds[0].isdigit() and seconds[1].startswith("seconds") else None
 
 
+class StrictControlPlane(vr.ControlPlane):
+    """The release tool reads some lists leniently (a failed query is an empty one). Here an empty list of retired trips
+    would rewrite a retired profile, so every query must succeed."""
+
+    def psql(self, sql: str, check: bool = True, db: str = vr.DB_NAME) -> str:
+        return super().psql(sql, True, db)
+
+
 class Rollout:
     def __init__(self, report: "vr.Report", execute: bool):
         self.r, self.execute = report, execute
-        self.cp = vr.ControlPlane(report, dry_run=not execute)
+        self.cp = StrictControlPlane(report, dry_run=not execute)
         self.sh = self.cp.sh
 
     # -------------------------------------------------------------- reading --
@@ -171,14 +193,12 @@ class Rollout:
                           "build-hermes-image.sh. Upgrade the image first")
         missing = missing_patches(got.stdout.decode(errors="replace"))
         if missing:
-            raise Refused(f"the running image lacks patch {', '.join(missing)}: terminal.cwd is never set on an image "
+            raise Refused(f"the running image lacks patch {', '.join(missing)} as this checkout has it: terminal.cwd is never set on an image "
                           "without all of 0007 to 0010")
         self.r.ok("the running image carries patches 0007, 0008, 0009 and 0010")
 
     def choose(self, wanted: Sequence[str]) -> List[str]:
-        # running_gateways() reads the retired trips leniently (an unreachable database is "none retired"); here that
-        # would rewrite a retired profile, so the database has to answer first.
-        self.cp.psql("SELECT 1")
+        self.cp.live_companions()       # refuses when it cannot be read; running_gateways() would only note it
         found = self.cp.running_gateways()
         if found.error:
             raise Refused(found.error)
@@ -190,20 +210,38 @@ class Rollout:
             raise Refused(f"not a running gateway this can work on: {', '.join(bad)}")
         for profile, reason in sorted(why.items()):
             self.r.note(f"{profile}: skipped, {reason}")
-        chosen = in_order(wanted or found.running)
+        nobodys = "neither the interview's profile nor a live trip's companion"
+        chosen = in_order(wanted or [p for p in found.running if p in found.expected])
         if not chosen:
+            for profile in found.running:
+                self.r.note(f"{profile}: skipped, {nobodys} (--profile {profile} takes it)")
             raise Refused("no running gateway to work on")
         self.r.line(f"  order: {', '.join(chosen)}")
         for profile in chosen:
             if profile not in found.expected:
-                self.r.note(f"{profile}: running, and neither the interview's profile nor a live trip's companion")
+                self.r.note(f"{profile}: {nobodys}; taken because it was named")
         for profile in found.running:
             if profile not in chosen:
-                self.r.note(f"{profile}: skipped, not named with --profile")
+                self.r.note(f"{profile}: skipped, " + ("not named with --profile" if profile in found.expected
+                                                       else f"{nobodys} (--profile {profile} takes it)"))
         return chosen
 
     def config_path(self, profile: str) -> Path:
         return vr.HERMES_DATA / "profiles" / profile / "config.yaml"
+
+    def refuse_links(self, profile: str) -> None:
+        """This profile's files are its own: a link would have the tool change, or judge by, another trip's."""
+        home = vr.HERMES_DATA / "profiles" / profile
+        for path, right, needed in ((home, S_ISDIR, True), (home / "config.yaml", S_ISREG, True), (home / "logs", S_ISDIR, False),
+                                    (home / "logs" / "gateway.log", S_ISREG, False), (home / "state.db", S_ISREG, False)):
+            try:
+                mode = path.lstat().st_mode
+            except FileNotFoundError:
+                if needed:
+                    raise Refused(f"{profile}: it has no {path.name}")
+                continue
+            if not right(mode):
+                raise Refused(f"{profile}: {path} is a link or not what it should be. Nothing was changed by this step")
 
     def in_container(self, profile: str, script: str, name: str, stdin: bytes = b"") -> str:
         got = self.sh.read(["docker", "exec", "-i", "-u", "hermes", vr.HERMES_CONTAINER, PYTHON_IN_IMAGE, "-I", "-c", script,
@@ -215,6 +253,9 @@ class Rollout:
         return got.stdout.decode(errors="replace")
 
     def config(self, profile: str, before: Optional[Path] = None) -> Config:
+        self.refuse_links(profile)
+        if not self.config_path(profile).read_bytes().strip():
+            raise Refused(f"{profile}: its config.yaml is empty")
         text = before.read_bytes() if before else b""
         if before and not text.strip():
             raise Refused(f"{profile}: the copy {before} is empty, so nothing can be compared with it")
@@ -232,7 +273,11 @@ class Rollout:
             raise Refused(f"{profile}: {what} running ({busy}) {when}. Run this again when it has finished")
 
     def refuse_a_value_with_no_undo(self, profile: str, now: Config) -> None:
-        """`config set` can put back a text. A list, a mapping, a number or a truth value it cannot, not faithfully."""
+        """`config set` can put back a text. A list, a mapping, a number or a truth value it cannot, not faithfully; and it
+        reads a text that starts with `-` as an option."""
+        if isinstance(now.cwd, str) and now.cwd.startswith("-"):
+            raise Refused(f"{profile}: {KEY} starts with '-', so `config set` could not put it back. Nothing was changed here: "
+                          "look at the file first")
         if now.cwd_set and now.cwd is not None and not isinstance(now.cwd, str):
             raise Refused(f"{profile}: {KEY} is not a text ({type(now.cwd).__name__}), so it could not be put back. Nothing was "
                           "changed here: look at the file first")
@@ -273,21 +318,38 @@ class Rollout:
     def copy_aside(self, profile: str) -> Path:
         ASIDE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(ASIDE_DIR, 0o700)
+        self.refuse_links(profile)
         source, copy = self.config_path(profile), self.pending(profile)
         if copy.exists():
             self.archive(profile)
         temporary = copy.with_suffix(".tmp")
-        shutil.copy2(source, temporary)
+        shutil.copy2(source, temporary, follow_symlinks=False)
         st = source.stat()
         os.chown(temporary, st.st_uid, st.st_gid)
         os.replace(temporary, copy)
         return copy
 
+    def keep_undo(self, profile: str, copy: Path) -> None:
+        """On disk BEFORE the key is written: whatever stops this run after that, the undo is there to be found."""
+        was = self.config(profile, before=copy)
+        if was.changed or (was.cwd_set, was.cwd) != (was.before_set, was.before):
+            copy.unlink()
+            raise Refused(f"{profile}: its config.yaml changed while it was being copied. This tool changed nothing in it")
+        self.refuse_a_value_with_no_undo(profile, was)
+        temporary = self.undo_file(profile).with_suffix(".tmp")
+        with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as handle:
+            handle.write(self.undo_text(profile, bool(was.before_set), was.before) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, self.undo_file(profile))
+
     def compare(self, profile: str) -> None:
         """What was written is terminal.cwd and nothing else, or no restart."""
         copy = self.pending(profile)
         got = self.config(profile, before=copy)
-        back = f"To put the old file back: cp -p {shlex.quote(str(copy))} {shlex.quote(str(self.config_path(profile)))}"
+        target = self.config_path(profile)
+        back = (f"To put the old file back: test ! -L {shlex.quote(str(target.parent))} && cp -p --remove-destination "
+                f"{shlex.quote(str(copy))} {shlex.quote(str(target))}")
         if got.changed:
             raise Refused(f"{profile}: more than {KEY} changed in config.yaml ({', '.join(got.changed)}). Its gateway was NOT "
                           f"restarted. {back}")
@@ -296,15 +358,12 @@ class Rollout:
         old, new = copy.stat(), self.config_path(profile).stat()
         if (old.st_uid, old.st_gid, old.st_mode) != (new.st_uid, new.st_gid, new.st_mode):
             raise Refused(f"{profile}: the owner or mode of config.yaml changed. Its gateway was NOT restarted. {back}")
-        # The undo is known only now, and only from the copy. If the file was already set then, an earlier undo stands.
-        if not (got.before_set and got.before == WANTED):
-            self.undo_file(profile).write_text(self.undo_text(profile, bool(got.before_set), got.before) + "\n")
-            os.chmod(self.undo_file(profile), 0o600)
         self.r.ok(f"{profile}: only {KEY} changed; the copy is {self.archive(profile)}")
 
     def write(self, profile: str) -> None:
         self.refuse_a_turn(profile, "before the change")
-        self.copy_aside(profile)
+        self.keep_undo(profile, self.copy_aside(profile))
+        self.refuse_links(profile)
         done = self.sh.act(["docker", "exec", vr.HERMES_CONTAINER, "hermes", "-p", profile, "config", "set", KEY, WANTED],
                            describe=f"{profile}: config set {KEY} '{WANTED}'", timeout=120, check=False)
         if done.returncode != 0:
@@ -343,6 +402,7 @@ class Rollout:
             if self.pending(profile).exists():      # an earlier run stopped between the write and the comparison
                 self.compare(profile)
             self.r.ok(f"{profile}: {KEY} is already set")
+            self.note_unloaded_edits(profile)
         else:
             self.refuse_a_value_with_no_undo(profile, now)
             self.note_unloaded_edits(profile)
@@ -355,28 +415,40 @@ class Rollout:
         self.r.note(f"{profile}: relative read not checked (this tool sends no message and reads nothing as the companion)")
 
     # ------------------------------------------------------------- the runs --
-    def plan(self, profiles: Sequence[str]) -> None:
+    def plan_one(self, profile: str) -> str:
+        """What a run would do with this profile. Raises what the run would refuse with."""
+        now = self.config(profile)
+        self.note_unloaded_edits(profile)
+        if now.cwd != WANTED:
+            self.refuse_a_value_with_no_undo(profile, now)
+            self.refuse_a_turn(profile, "now")
+            return f"would set {KEY} (now {'set to ' + repr(now.cwd) if now.cwd_set else 'absent'}), restart and check"
+        compare = "compare it with the copy an earlier run left, " if self.pending(profile).exists() else ""
+        if not self.started_before_its_config(profile):
+            return f"already set; would {compare}only check"
+        self.refuse_a_turn(profile, "now")
+        return f"already set; would {compare}restart (the gateway is older than its config) and check"
+
+    def plan(self, profiles: Sequence[str]) -> bool:
+        """Every profile is shown, whatever is wrong with another. False: a run would refuse at least one."""
+        clear = True
         for number, profile in enumerate(profiles, 1):
-            now, busy = self.config(profile), self.turns(profile)
-            if now.cwd == WANTED:
-                compare = "compare it with the copy an earlier run left, " if self.pending(profile).exists() else ""
-                does = ("already set; would " + compare
-                        + ("restart (the gateway is older than its config) and check" if self.started_before_its_config(profile) else "only check"))
-            else:
-                does = f"would set {KEY} (now {'set to ' + repr(now.cwd) if now.cwd_set else 'absent'}), restart and check"
-            self.r.line(f"  {number}. {profile}: {does}" + (f"; {busy} turn(s) running now, it would refuse" if busy else ""))
-            self.note_unloaded_edits(profile)
             try:
-                self.refuse_a_value_with_no_undo(profile, now)
+                self.r.line(f"  {number}. {profile}: {self.plan_one(profile)}")
             except Refused as refusal:
-                self.r.note(f"it would refuse: {refusal}")
+                clear = False
+                self.r.fail(f"{number}. it would refuse {refusal}")
+            except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+                clear = False
+                self.r.fail(f"{number}. it would refuse {profile}: {type(error).__name__}")
+        return clear
 
     def undo(self, profiles: Sequence[str]) -> None:
         self.r.head("Undo, one profile at a time, when no turn is running")
         for profile in profiles:
             path = self.undo_file(profile)
             self.r.line(f"# {profile}")
-            self.r.line(path.read_text().rstrip() if path.exists() else f"# this tool did not set {KEY} here, so it has no undo")
+            self.r.line(path.read_text().rstrip() if path.exists() else f"# {KEY} was set before this tool came, so there is no earlier value to put back")
 
     def run(self, wanted: Sequence[str]) -> int:
         self.r.head("The image")
@@ -391,10 +463,10 @@ class Rollout:
         self.r.head("The profiles")
         profiles = self.choose(wanted)
         if not self.execute:
-            self.plan(profiles)
+            clear = self.plan(profiles)
             self.r.line()
             self.r.line("Nothing was changed. --execute does it.")
-            return 1 if blocked else 0
+            return 0 if clear and not blocked else 1
         done: List[str] = []
         try:
             for profile in profiles:
@@ -402,14 +474,21 @@ class Rollout:
                 self.one(profile)
                 done.append(profile)
         finally:
-            touched = [p for p in profiles if p in done or self.undo_file(p).exists()]
+            unfinished = sorted(p.name[:-len(".pending.yaml")] for p in ASIDE_DIR.glob("*.pending.yaml"))
+            touched = list(dict.fromkeys([p for p in profiles if p in done or self.undo_file(p).exists()] + unfinished))
             if touched:
                 self.undo(touched)
             left = [p for p in profiles if p not in done]
             self.r.line()
+            for profile in unfinished:
+                self.r.note(f"{profile}: UNFINISHED. {KEY} may be written and its gateway not restarted. Run this again for it, or undo it")
             self.r.line(f"done: {', '.join(done) or 'none'}" + (f"; NOT done: {', '.join(left)}" if left else ""))
         self.r.line("Now run: sudo kinerary-cp-release verify   (each restarted gateway has its tools back)")
         return 0
+
+
+def interrupted(signum: int, frame: object) -> None:
+    raise KeyboardInterrupt
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -427,10 +506,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rollout = Rollout(report, args.execute)
         if not args.execute:
             return rollout.run(args.profile)
+        for name in (signal.SIGTERM, signal.SIGHUP):    # like Ctrl-C: stop, and still print the undo and what is unfinished
+            signal.signal(name, interrupted)
         with vr.lock(), vr.GatewayLock(rollout.cp):     # no upgrade and no reconcile sweep moves a gateway meanwhile
             return rollout.run(args.profile)
     except Refused as refusal:
         report.fail(str(refusal))
+        return 1
+    except KeyboardInterrupt:
+        report.fail("interrupted")
         return 1
     except (OSError, subprocess.TimeoutExpired, ValueError) as error:
         report.fail(f"stopped: {type(error).__name__}")

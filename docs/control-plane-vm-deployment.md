@@ -682,13 +682,13 @@ checkout's (`hermes-image-check.sh:52-55`).
 
 **Turn the boundary's working directory on for the profiles that exist.** Once, after the image that carries 0007 to 0010
 is running. Those four ship as one image, and `terminal.cwd` is never set on an image without 0010: the tool reads the
-running container's patch manifest and refuses unless it names all four.
+running container's patch manifest and refuses unless it carries all four exactly as this checkout has them.
 
 ```bash
 cd /opt/kinerary
 sudo control-plane/deployment/vm-profile-boundary-rollout.py                            # the plan; changes nothing
 sudo control-plane/deployment/vm-profile-boundary-rollout.py --execute --profile <name> # a test trip first
-sudo control-plane/deployment/vm-profile-boundary-rollout.py --execute                  # the rest, trip-intake last
+sudo control-plane/deployment/vm-profile-boundary-rollout.py --execute                  # every live trip, trip-intake last
 sudo kinerary-cp-release verify                                                         # the gateways have their tools back
 ```
 
@@ -699,7 +699,8 @@ below. It stops at the first failure and prints each profile's undo. Running it 
 profile that is already set is checked, and restarted only if its gateway started before its `config.yaml` was last
 written. The second look for a turn and the restart are two steps, so a turn that starts in the moment between them is cut.
 A restart also applies any earlier edit of that
-`config.yaml` its gateway had not loaded; the plan says which profiles have one, and which gateway belongs to no live trip.
+`config.yaml` its gateway had not loaded; the plan says which profiles have one. A running gateway that is neither the interview's nor a live trip's is skipped
+unless it is named with `--profile`. The plan exits 1 when a run would refuse any profile it lists.
 It does not test a relative read: it says so for each profile, and that is tested by a message to a test trip's own bot,
 never to a real trip's.
 
@@ -710,10 +711,12 @@ never to a real trip's.
   (`tests/scripts/test_hermes_patch_profile_startup.py`,
   `test_between_the_new_image_and_the_key_a_relative_path_never_reaches_another_profile`). That holds for a profile with no
   `terminal.cwd`; one that points somewhere else starts there, under the same rules.
-- **Going back to the older image, in this order:** (1) for every profile the tool set, run its undo while no turn is running:
-  the two printed commands, also kept in `/var/lib/kinerary-cp-release/profile-cwd/<name>.undo.txt`. It REMOVES a key that was
-  absent before, and puts back a value that was there. (2) Read each back: `docker exec hermes hermes -p <name> config get
-  terminal.cwd` no longer prints the profile's folder. (3) Only then go back to the older image. In the other order the older
+- **Going back to the older image, in this order:** (1) list EVERY profile that has the key, running or not, whoever set it (a run
+  that was stopped, and a template, set it too): `sudo sh -c 'grep -HnE "cwd:.*HERMES_HOME" /opt/hermes-data/profiles/*/config.yaml'`.
+  (2) For each, while no turn is running, run its undo: the two commands the tool printed, kept since before it wrote the key in
+  `/var/lib/kinerary-cp-release/profile-cwd/<name>.undo.txt`. It REMOVES a key that was absent before, and puts back a value
+  that was there. A profile with no such file got the key from a template: `docker exec hermes hermes -p <name> config unset
+  terminal.cwd`, then restart it. (3) Run (1) again: it prints nothing. (4) Only then go back to the older image. In the other order the older
   image, which lacks 0010, starts with the key set, and a relative `hooks/x.py` written by the companion lands in the profile's
   own `hooks/`, which Hermes runs (same test file,
   `test_the_key_on_an_image_without_the_patches_puts_a_relative_hook_in_the_profile`).
