@@ -318,6 +318,7 @@ class WhatItRefuses(RolloutCase):
         code, text = self.execute()
         self.assertEqual((code, self.vm.acts), (1, []))
         self.assertIn("lacks patch 0008 as this checkout has it", text)
+        self.assertIn("run this from the commit the image was built from", text)
 
     def test_when_only_the_retired_trips_cannot_be_read(self) -> None:
         self.vm.profile("trip-a")
@@ -477,9 +478,14 @@ class TheChange(RolloutCase):
             self.assertEqual((code, self.vm.changes()), (1, ["set trip-a"]))
             self.assertIn("more than terminal.cwd changed in config.yaml (mcp.key, terminal)", text)
             self.assertIn("NOT restarted", text)
+            self.assertNotIn("config unset", text)      # it would leave mcp.key wrong, and restart the gateway with it
+            self.assertNotIn("s6-svc", text)
+            self.assertEqual(text.count("cp -p --remove-destination"), 1)
+            self.assertNotIn("config unset", (self.aside / "trip-a.undo.txt").read_text())
         shutil.copy2(self.aside / "trip-a.pending.yaml", self.tmp / "data/profiles/trip-a/config.yaml")     # the printed way back
         self.vm.after_set = lambda path: None
         self.assertEqual(self.execute()[0], 0)
+        self.assertIn("config unset", (self.aside / "trip-a.undo.txt").read_text())
 
     def test_a_value_that_changes_type_counts_as_a_change(self) -> None:
         self.vm.profile("trip-a", {"a": {"flag": True}})
@@ -564,7 +570,18 @@ class TheUndo(RolloutCase):
         self.vm.after_set = lambda path: None
         _, text = self.execute("--profile", "trip-b")
         self.assertIn("trip-a: UNFINISHED", text)
-        self.assertEqual(self.undo_of(text, "trip-a")[0][-2:], ["unset", "terminal.cwd"])
+        self.assertIn("cp -p --remove-destination", text)
+
+    def test_under_nohup_a_hangup_does_not_stop_it(self) -> None:
+        self.vm.profile("trip-a")
+        self.vm.after_set = lambda path: os.kill(os.getpid(), signal.SIGHUP)
+        old = signal.signal(signal.SIGHUP, signal.SIG_IGN), signal.getsignal(signal.SIGTERM)
+        try:
+            code, text = self.execute()
+        finally:
+            signal.signal(signal.SIGHUP, old[0])
+            signal.signal(signal.SIGTERM, old[1])
+        self.assertEqual((code, self.vm.changes()), (0, ["set trip-a", "restart trip-a"]), text)
 
     def test_a_second_run_prints_the_same_undo(self) -> None:
         self.vm.profile("trip-a")

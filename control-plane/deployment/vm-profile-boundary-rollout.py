@@ -193,6 +193,7 @@ class Rollout:
                           "build-hermes-image.sh. Upgrade the image first")
         missing = missing_patches(got.stdout.decode(errors="replace"))
         if missing:
+            self.r.note("run this from the commit the image was built from, if the two only differ in their patches' contents")
             raise Refused(f"the running image lacks patch {', '.join(missing)} as this checkout has it: terminal.cwd is never set on an image "
                           "without all of 0007 to 0010")
         self.r.ok("the running image carries patches 0007, 0008, 0009 and 0010")
@@ -336,9 +337,12 @@ class Rollout:
             copy.unlink()
             raise Refused(f"{profile}: its config.yaml changed while it was being copied. This tool changed nothing in it")
         self.refuse_a_value_with_no_undo(profile, was)
+        self.save_undo(profile, self.undo_text(profile, bool(was.before_set), was.before))
+
+    def save_undo(self, profile: str, text: str) -> None:
         temporary = self.undo_file(profile).with_suffix(".tmp")
         with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as handle:
-            handle.write(self.undo_text(profile, bool(was.before_set), was.before) + "\n")
+            handle.write(text + "\n")
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, self.undo_file(profile))
@@ -348,16 +352,21 @@ class Rollout:
         copy = self.pending(profile)
         got = self.config(profile, before=copy)
         target = self.config_path(profile)
-        back = (f"To put the old file back: test ! -L {shlex.quote(str(target.parent))} && cp -p --remove-destination "
+        back = (f"test ! -L {shlex.quote(str(target.parent))} && cp -p --remove-destination "
                 f"{shlex.quote(str(copy))} {shlex.quote(str(target))}")
+        wrong = None
         if got.changed:
-            raise Refused(f"{profile}: more than {KEY} changed in config.yaml ({', '.join(got.changed)}). Its gateway was NOT "
-                          f"restarted. {back}")
-        if got.cwd != WANTED:
-            raise Refused(f"{profile}: {KEY} does not read back as the literal {WANTED}. Its gateway was NOT restarted. {back}")
+            wrong = f"more than {KEY} changed in config.yaml ({', '.join(got.changed)})"
+        elif got.cwd != WANTED:
+            wrong = f"{KEY} does not read back as the literal {WANTED}"
         old, new = copy.stat(), self.config_path(profile).stat()
-        if (old.st_uid, old.st_gid, old.st_mode) != (new.st_uid, new.st_gid, new.st_mode):
-            raise Refused(f"{profile}: the owner or mode of config.yaml changed. Its gateway was NOT restarted. {back}")
+        if not wrong and (old.st_uid, old.st_gid, old.st_mode) != (new.st_uid, new.st_gid, new.st_mode):
+            wrong = "the owner or mode of config.yaml changed"
+        if wrong:
+            # Undoing the one key would leave the rest of the damage and restart the gateway with it: the copy is the undo.
+            self.save_undo(profile, f"# its gateway was not restarted; put the whole old file back\n{back}")
+            raise Refused(f"{profile}: {wrong}. Its gateway was NOT restarted. The way back is below")
+        self.save_undo(profile, self.undo_text(profile, bool(got.before_set), got.before))
         self.r.ok(f"{profile}: only {KEY} changed; the copy is {self.archive(profile)}")
 
     def write(self, profile: str) -> None:
@@ -507,7 +516,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not args.execute:
             return rollout.run(args.profile)
         for name in (signal.SIGTERM, signal.SIGHUP):    # like Ctrl-C: stop, and still print the undo and what is unfinished
-            signal.signal(name, interrupted)
+            if signal.getsignal(name) != signal.SIG_IGN:        # nohup asked for the hangup to be ignored
+                signal.signal(name, interrupted)
         with vr.lock(), vr.GatewayLock(rollout.cp):     # no upgrade and no reconcile sweep moves a gateway meanwhile
             return rollout.run(args.profile)
     except Refused as refusal:

@@ -317,6 +317,13 @@ jobs:
       # spellings (a way around the merge check until #835) and of the owner's-answer
       # marker, and it ran in no workflow: a PR breaking either went green.
       - run: python -m unittest -v tests.scripts.test_match_command
+      # The tool that sets each Hermes profile's working directory on the VM. It edits live configs, and its main class
+      # skips without ruamel.yaml (the library the Hermes image has), so the two libraries are installed here, pinned;
+      # the import line fails the step if either is missing. Docker and the supervisor are fakes; the class that needs a Hermes install skips.
+      - run: |
+          python -m pip install --quiet "ruamel.yaml==0.18.16" "PyYAML==6.0.3"
+          python -c "import ruamel.yaml, yaml"
+          python -m unittest -v tests.scripts.test_vm_profile_boundary_rollout
 
   # The forced command that runs trip sites as containers (vm-container spec, PR3) is a root program. Its production
   # branch (the fixed configuration path, the fixed docker path, the chown to the container uid, the lock under /run,

@@ -682,7 +682,8 @@ checkout's (`hermes-image-check.sh:52-55`).
 
 **Turn the boundary's working directory on for the profiles that exist.** Once, after the image that carries 0007 to 0010
 is running. Those four ship as one image, and `terminal.cwd` is never set on an image without 0010: the tool reads the
-running container's patch manifest and refuses unless it carries all four exactly as this checkout has them.
+running container's patch manifest and refuses unless it carries all four exactly as this checkout has them
+(when their contents differ, run it from the commit the image was built from).
 
 ```bash
 cd /opt/kinerary
