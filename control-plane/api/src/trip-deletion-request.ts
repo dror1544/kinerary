@@ -3,11 +3,18 @@
  * `POST /v1/trips/:id/remove`. It writes ONE row in `trip_deletion_requests` (the worker's queue) and sets
  * `trips.deletion_requested_at`. It tears nothing down: the worker does, through the host's forced command.
  *
- * NEVER RACING A BUILD (AC-7, AC-8; #390). The trip's provision jobs are locked first and `trips` last, the codebase's lock order
- * (trip-clear.ts, LOCK ORDER), then the jobs are re-read plainly under the `trips` lock. Every path that could start a build reads
- * `deletion_requested_at` under its own `trips` lock: `generatePlan`, `retryProvision`, `issueApproval`, and both claims (`claimJob` and
- * the worker's `_claim`, which lock `t` with SKIP LOCKED). So one of the two wins: either the job is there and this refuses TRIP_BUSY, or
- * the mark is there and the build is refused.
+ * NEVER RACING A BUILD (AC-7, AC-8; #390). Every path that could start a build reads `deletion_requested_at` under its own `trips` lock:
+ * `generatePlan`, `retryProvision`, `issueApproval`, and both claims (`claimJob` and the worker's `_claim`, which lock `t` with SKIP
+ * LOCKED). This reads the trip's jobs under the same lock. So one of the two wins: either the job is there and this refuses TRIP_BUSY, or
+ * the mark is there and the build is refused. A job that finished cannot come back to life without that lock either.
+ *
+ * `trips` IS THE ONLY LOCK TAKEN, AND NEVER WAITED FOR LONG. On a first build the worker holds the `trips` row for the WHOLE deploy (it
+ * promotes the draft slug and commits at the end), and then wants its job row. Locking the jobs first, as other callers do, therefore
+ * deadlocked against it, and the worker lost a finished build. So the jobs are only read, once before the lock (a build in flight is
+ * answered at once) and once under it, and the wait is bounded: a trip somebody else holds is a busy trip, not a hung API connection.
+ *
+ * IF THE WORKER EVER COMMITS EARLIER: today its job reads as `leased` to everybody else until the companion is attached, because all of it is
+ * one transaction. A worker that marked the job `succeeded` before attaching the companion would reopen #390 here.
  *
  * EVERYTHING IS DECIDED UNDER THE LOCK: that the caller is still the owner, the trip's name, whether it runs now, whether it was ever
  * built. The preview the panel drew is not trusted, because the trip may have changed since.
@@ -15,13 +22,16 @@
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import type { SignInMethod } from "./sign-in-method.js";
-import { everProvisioned } from "./trip-clear.js";
-import { BUSY_JOB_STATES, checkDeletionConfirmation, RUNNING_DATES_SQL, type RunningDates, runsNow, shownTripName } from "./trip-deletion.js";
+import { BUSY_JOB_STATES, checkDeletionConfirmation, everBuilt, RUNNING_DATES_SQL, type RunningDates, runsNow, shownTripName } from "./trip-deletion.js";
 import { NOT_RETIRED_SQL } from "./trip-retirement.js";
 
 export type RequestDeletionResult =
   | { ok: true; requestId: string; choice: "remove_all" | "delete_draft" }
   | { ok: false; reason: "NOT_FOUND" | "DELETION_REQUESTED" | "TRIP_BUSY" | "NAME_MISMATCH" | "SAFE_WORD_MISMATCH" };
+
+/** How long to wait for the trip's row. Below Postgres' 1 s deadlock check, so this side always gives way first. */
+const LOCK_WAIT_MS = 500;
+const LOCK_NOT_AVAILABLE = "55P03";
 
 /**
  * Records the owner's request to remove the trip: `remove_all` for a trip that was ever built, `delete_draft` for one that was not. The
@@ -29,7 +39,7 @@ export type RequestDeletionResult =
  */
 export async function requestDeletion(
   db: pg.Pool,
-  input: { tripId: string; userId: string; signInMethod: SignInMethod; typedName: unknown; typedSafeWord: unknown; now: Date },
+  input: { tripId: string; userId: string; signInMethod: SignInMethod; typedName: unknown; typedSafeWord: unknown; now: Date; lockWaitMs?: number },
 ): Promise<RequestDeletionResult> {
   const client = await db.connect();
   const refuse = async (reason: Exclude<RequestDeletionResult, { ok: true }>["reason"]): Promise<RequestDeletionResult> => {
@@ -37,33 +47,31 @@ export async function requestDeletion(
     return { ok: false, reason };
   };
   try {
+    const busy = async () => ((await client.query(
+      "SELECT 1 FROM control_plane.jobs WHERE trip_id = $1 AND state = ANY($2::text[]) LIMIT 1", [input.tripId, [...BUSY_JOB_STATES]])).rowCount ?? 0) > 0;
     await client.query("BEGIN");
-    // 1. `jobs` first. A worker finishing a build holds its job row and then takes `trips`, so waiting here cannot deadlock against it.
-    await client.query(
-      "SELECT id FROM control_plane.jobs WHERE trip_id = $1 AND state = ANY($2::text[]) ORDER BY id FOR UPDATE",
-      [input.tripId, [...BUSY_JOB_STATES]]);
+    await client.query("SELECT set_config('lock_timeout', $1, true)", [`${input.lockWaitMs ?? LOCK_WAIT_MS}ms`]);
+    if (await busy()) return await refuse("TRIP_BUSY");
 
-    // 2. `trips` last.
     const found = await client.query<RunningDates & {
       title: string | null; destination_label: string | null; deletion_requested_at: Date | null; archived_at: Date | null;
     }>(
       `SELECT t.title, t.destination_label, t.deletion_requested_at, t.archived_at, ${RUNNING_DATES_SQL}
          FROM control_plane.trips t
-         JOIN control_plane.trip_memberships m ON m.trip_id = t.id AND m.user_id = $2 AND m.status = 'active'
-              AND m.role = 'owner' AND m.dashboard_access = true
         WHERE t.id = $1 AND ${NOT_RETIRED_SQL}
         FOR UPDATE OF t`,
-      [input.tripId, input.userId]);
+      [input.tripId]);
     const trip = found.rows[0];
-    if (!trip) return await refuse("NOT_FOUND");
+    // Its own statement, after the lock: a join in the locking read is not evaluated again when that read had to wait.
+    const owner = await client.query(
+      `SELECT 1 FROM control_plane.trip_memberships
+        WHERE trip_id = $1 AND user_id = $2 AND status = 'active' AND role = 'owner' AND dashboard_access = true`, [input.tripId, input.userId]);
+    if (!trip || !owner.rowCount) return await refuse("NOT_FOUND");
     if (trip.deletion_requested_at !== null || trip.archived_at !== null) return await refuse("DELETION_REQUESTED");
 
-    // 3. The jobs again, plainly: a job created between step 1 and step 2 was committed by a transaction that held `trips`.
-    const busy = await client.query(
-      "SELECT 1 FROM control_plane.jobs WHERE trip_id = $1 AND state = ANY($2::text[]) LIMIT 1", [input.tripId, [...BUSY_JOB_STATES]]);
-    if (busy.rowCount) return await refuse("TRIP_BUSY");
+    if (await busy()) return await refuse("TRIP_BUSY");
 
-    const built = await everProvisioned(client, input.tripId);
+    const built = await everBuilt(client, input.tripId);
     const runningNow = built && runsNow(trip, input.now);
     const confirmation = checkDeletionConfirmation({
       typedName: input.typedName, tripName: shownTripName(trip), typedSafeWord: input.typedSafeWord, safeWordRequired: runningNow,
@@ -86,6 +94,7 @@ export async function requestDeletion(
     return { ok: true, requestId, choice };
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);
+    if ((error as { code?: unknown }).code === LOCK_NOT_AVAILABLE) return { ok: false, reason: "TRIP_BUSY" };
     throw error;
   } finally {
     client.release();

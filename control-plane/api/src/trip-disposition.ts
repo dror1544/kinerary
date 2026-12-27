@@ -11,8 +11,7 @@
  */
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
-import { everProvisioned } from "./trip-clear.js";
-import { RUNNING_DATES_SQL, runsNow, type RunningDates } from "./trip-deletion.js";
+import { everBuilt, RUNNING_DATES_SQL, runsNow, type RunningDates } from "./trip-deletion.js";
 import { NOT_RETIRED_SQL } from "./trip-retirement.js";
 
 export type Disposition = "cancelled" | "postponed";
@@ -53,7 +52,7 @@ export async function setDisposition(
       await client.query("COMMIT");
       return { ok: true, disposition: trip.disposition, at: trip.disposition_at, changed: false };
     }
-    if (trip.disposition === null && !input.confirmRunning && runsNow(trip, input.now) && await everProvisioned(client, input.tripId)) {
+    if (trip.disposition === null && !input.confirmRunning && runsNow(trip, input.now) && await everBuilt(client, input.tripId)) {
       await client.query("ROLLBACK");
       return { ok: false, reason: "TRIP_RUNNING_CONFIRM_REQUIRED" };
     }

@@ -8,6 +8,7 @@ import { randomBytes } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import pg from "pg";
 import { claimJob } from "../src/job-queue.js";
+import { correctIntake } from "../src/intake-correction.js";
 import { issueApproval } from "../src/plan-approval.js";
 import { generatePlan, retryProvision } from "../src/planner.js";
 import { PORTAL_SCOPE_POLICY } from "../src/portal-scope.js";
@@ -20,6 +21,21 @@ const SKIP = !testDatabaseUrl();
 // The fixture release carries no manifest; without this generatePlan refuses it and every race below would be won by default.
 process.env.CONTROL_PLANE_ALLOW_UNSEALED_RELEASE = "1";
 const NAME = "Alsace Christmas";
+/** A complete intake (the same shape as intake-correction.test.ts), for the correction-during-a-build case. */
+const CORRECTED = {
+  trip_type: { kind: "choice", option_id: "family", schema_version: 1, other_text: null },
+  destination: { kind: "text", schema_version: 1, text: "Japan" },
+  group_size: { kind: "choice", option_id: "2", schema_version: 1, other_text: null },
+  trip_duration: { kind: "choice", option_id: "two_weeks", schema_version: 1, other_text: null },
+  departure_date: { kind: "text", schema_version: 1, text: "2026-09-06" },
+  return_date: { kind: "text", schema_version: 1, text: "2026-09-20" },
+  travelers: { kind: "structured", schema_version: 1, data: [{ name: "Dana", age: 52, family: "Levi" }] },
+  phases: { kind: "structured", schema_version: 1, data: [{ name: "Tokyo", start: "2026-09-06", end: "2026-09-20" }] },
+  bot_name: { kind: "text", schema_version: 2, text: "Rio" },
+  bot_gender: { kind: "choice", option_id: "neutral", schema_version: 2, other_text: null },
+  bot_tone: { kind: "choice", option_id: "warm", schema_version: 2, other_text: null },
+  organizer_identity: { kind: "text", schema_version: 2, text: "Dana" },
+};
 const hex = (n: number) => randomBytes(n).toString("hex");
 
 test("the route is classified 'account', so a Telegram-minted session is refused before any handler", () => {
@@ -159,7 +175,7 @@ describe("trip delete request", { skip: SKIP }, () => {
     return f;
   }
   const ask = (f: { tripId: string; ownerId: string }) =>
-    requestDeletion(pool, { tripId: f.tripId, userId: f.ownerId, signInMethod: "password", typedName: NAME, typedSafeWord: undefined, now: clock.now });
+    requestDeletion(pool, { tripId: f.tripId, userId: f.ownerId, signInMethod: "password", typedName: NAME, typedSafeWord: undefined, now: clock.now, lockWaitMs: 20_000 });
   const plan = (tripId: string) => generatePlan(pool, tripId, `corr_${hex(8)}`);
 
   test("AC-7: a job in any unfinished state answers 409 TRIP_BUSY and sets nothing; a finished one does not", async () => {
@@ -262,10 +278,92 @@ describe("trip delete request", { skip: SKIP }, () => {
     assert.equal((await requests(f.tripId)).length, 1);
   });
 
-  test("an owner who stopped being the owner while the request waited is refused under the lock", async () => {
+  test("an owner who stopped being the owner while the request waited is refused", async () => {
     const f = await ready();
-    await pool.query("UPDATE control_plane.trip_memberships SET dashboard_access = false WHERE trip_id = $1 AND user_id = $2", [f.tripId, f.ownerId]);
-    assert.deepEqual(await ask(f), { ok: false, reason: "NOT_FOUND" });
+    const [, asked] = await queued(f.tripId,
+      () => pool.query(`WITH held AS MATERIALIZED (SELECT id FROM control_plane.trips WHERE id = $1 FOR UPDATE)
+                        UPDATE control_plane.trip_memberships SET dashboard_access = false WHERE trip_id = (SELECT id FROM held) AND user_id = $2`, [f.tripId, f.ownerId]),
+      () => ask(f));
+    assert.deepEqual(asked, { ok: false, reason: "NOT_FOUND" });
     await untouched(f.tripId);
+  });
+
+  test("a trip with an address but no job and no chat (registered by hand) is a built trip: everything is removed, and the safe word is asked", async () => {
+    const f = await ready("draft");
+    await pool.query("UPDATE control_plane.trips SET start_date = '2026-12-20', end_date = '2026-12-31' WHERE id = $1", [f.tripId]);
+    await pool.query("INSERT INTO control_plane.runtime_routes(trip_id, route_ref, state) VALUES ($1, $2, 'ready')", [f.tripId, `route_${hex(8)}`]);
+    assert.deepEqual((await call(app, f.owner, "GET", `/v1/trips/${f.tripId}/deletion`)).json().choices, ["archive", "remove"]);
+    assert.deepEqual((await remove(f.owner, f.tripId)).json(), { error: "SAFE_WORD_MISMATCH" });
+    assert.equal((await remove(f.owner, f.tripId, { name: NAME, safeWord: "DELETE" })).json().choice, "remove_all");
+  });
+
+  // ── the worker's real transaction shape ───────────────────────────────────────────────────────────────────────────
+
+  /** A first build in progress, as `run_once` leaves it: the claim committed, then ONE open transaction holding the `trips` row (the slug promotion). */
+  async function building(tripId: string) {
+    const made = await plan(tripId);
+    assert.ok(made.ok);
+    await pool.query(
+      "UPDATE control_plane.jobs SET state = 'leased', lease_owner = 'w', lease_expires_at = now() + interval '15 minutes', attempt = 1 WHERE id = $1", [made.jobId]);
+    const worker = await pool.connect();
+    await worker.query("BEGIN");
+    await worker.query("UPDATE control_plane.trips SET slug = $2 WHERE id = $1", [tripId, `built-${hex(6)}`]);
+    /** `_complete`: the job row, then the trip, then the one commit. */
+    const finish = async () => {
+      try {
+        await worker.query("UPDATE control_plane.jobs SET state = 'succeeded', lease_owner = NULL, lease_expires_at = NULL WHERE id = $1", [made.jobId]);
+        await worker.query("UPDATE control_plane.trips SET lifecycle_state = 'ready_private' WHERE id = $1", [tripId]);
+        await worker.query("COMMIT");
+      } finally { worker.release(); }
+    };
+    return { finish, jobId: made.jobId };
+  }
+
+  test("Delete pressed many times during a first build is answered TRIP_BUSY at once, and the build finishes", async () => {
+    const f = await confirmed();
+    const build = await building(f.tripId);
+    const began = Date.now();
+    const presses = Promise.all(Array.from({ length: 12 }, () => remove(f.owner, f.tripId)));
+    await build.finish();
+    // Before the commit it is busy; a press that lands after it is an ordinary request on a built trip (at most one wins).
+    const codes = (await presses).map((r) => r.statusCode);
+    assert.ok(codes.every((c) => c === 409 || c === 202), JSON.stringify(codes));
+    assert.ok(Date.now() - began < 5_000);
+    assert.equal((await pool.query("SELECT state FROM control_plane.jobs WHERE id = $1", [build.jobId])).rows[0].state, "succeeded");
+
+    const g = await confirmed();
+    const held = await building(g.tripId);
+    const t0 = Date.now();
+    const r = await remove(g.owner, g.tripId);
+    assert.deepEqual([r.statusCode, r.json()], [409, { error: "TRIP_BUSY" }]);
+    assert.ok(Date.now() - t0 < 400, `answered without waiting for the build (${Date.now() - t0} ms)`);
+    await untouched(g.tripId);
+    await held.finish();
+  });
+
+  test("a trip row somebody else holds is TRIP_BUSY within the bounded wait, never a hung connection", async () => {
+    const f = await ready();
+    const holder = await pool.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query("SELECT 1 FROM control_plane.trips WHERE id = $1 FOR UPDATE", [f.tripId]);
+      const t0 = Date.now();
+      const r = await remove(f.owner, f.tripId);
+      assert.deepEqual([r.statusCode, r.json()], [409, { error: "TRIP_BUSY" }]);
+      assert.ok(Date.now() - t0 < 3_000, `${Date.now() - t0} ms`);
+    } finally { await holder.query("ROLLBACK"); holder.release(); }
+    await untouched(f.tripId);
+  });
+
+  test("an intake correction during a build does not cancel it (so it cannot hide it from a deletion), and does not deadlock with it", async () => {
+    const f = await confirmed();
+    const build = await building(f.tripId);
+    assert.deepEqual(await correctIntake(pool, f.tripId, "user:test", CORRECTED), { ok: false, reason: "INVALID_STATE" });
+    assert.equal((await pool.query("SELECT state FROM control_plane.jobs WHERE id = $1", [build.jobId])).rows[0].state, "leased");
+    assert.equal((await remove(f.owner, f.tripId)).statusCode, 409);
+    await build.finish();
+    assert.ok((await correctIntake(pool, f.tripId, "user:test", CORRECTED)).ok, "after the build it is an ordinary correction");
+    assert.ok((await ask(f)).ok);
+    assert.deepEqual(await correctIntake(pool, f.tripId, "user:test", CORRECTED), { ok: false, reason: "INVALID_STATE" }, "a trip being deleted is not corrected");
   });
 });

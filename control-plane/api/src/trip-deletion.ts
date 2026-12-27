@@ -113,6 +113,15 @@ export function runsNow(row: RunningDates, now: Date): boolean {
   });
 }
 
+/**
+ * Was the trip ever built? `everProvisioned`'s signals, plus an address: a trip registered by hand has a runtime route and may have no job and no
+ * chat, and calling it a draft would skip the safe word on a live site.
+ */
+export async function everBuilt(db: pg.Pool | pg.PoolClient, tripId: string): Promise<boolean> {
+  if (await everProvisioned(db, tripId)) return true;
+  return ((await db.query("SELECT 1 FROM control_plane.runtime_routes WHERE trip_id = $1 LIMIT 1", [tripId])).rowCount ?? 0) > 0;
+}
+
 // ── the preview ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
 export type DeletionChoice = "delete_draft" | "archive" | "remove";
@@ -148,7 +157,7 @@ export async function previewDeletion(db: pg.Pool, tripId: string, now: Date): P
   if (!row) return null;
 
   const [built, counts, busy] = await Promise.all([
-    everProvisioned(db, tripId),
+    everBuilt(db, tripId),
     db.query<{ members: string; bindings: string; documents: string; invites: string }>(
       `SELECT (SELECT count(*) FROM control_plane.trip_memberships WHERE trip_id = $1 AND status = 'active')::text AS members,
               (SELECT count(*) FROM control_plane.telegram_chat_bindings WHERE trip_id = $1 AND closed_at IS NULL)::text AS bindings,
