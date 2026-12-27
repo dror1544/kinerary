@@ -194,6 +194,12 @@ export const PORTAL_SCOPE_POLICY: Readonly<Record<string, RouteScope>> = Object.
   "POST /v1/trips/:id/launch": "trip",
   // The trip's own web chat on or off: one trip switch, written by the trip's organizer; takes nothing away from anyone else.
   "PUT /v1/trips/:id/web-chat": "trip",
+  // Deleting a trip (docs/specs/sprint-10/x-trip-delete.md, S1). The preview is the OWNER's and irreversible deletion starts from it, so a Telegram-minted
+  // session (a forwardee's phone) may not even ask: a password or Google sign-in only, and the handler adds the stricter full-session rule
+  // (`web_sessions.sign_in_method`, sign-in-method.ts) that this table cannot express. The cancelled / postponed mark is organizer-side and reversible, but it
+  // changes how a live companion behaves for a whole family, so it is the account's own to set too.
+  "GET /v1/trips/:id/deletion": "account",
+  "PUT /v1/trips/:id/disposition": "account",
 });
 
 /** Boot-time guard: a portal route with no row above is a bug that would otherwise fail only for scoped sessions. */
