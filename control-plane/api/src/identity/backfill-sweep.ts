@@ -19,6 +19,7 @@
 import type pg from "pg";
 import { structuredLog } from "../redaction.js";
 import { NOT_RETIRED_SQL } from "../trip-retirement.js";
+import { scheduleIdentityMirrorPush } from "./mirror.js";
 import { backfillTripIdentities, reportLog, type BackfillReport, type SiteReader, STEPS } from "./backfill.js";
 import { SINGLE_IDENTITY_SWITCH } from "./resolve.js";
 
@@ -48,7 +49,7 @@ export type BackfillSweepState = Map<string, number>;
 export interface BackfillSweepRound { listed: number; ran: number; failed: number }
 
 /** Trips whose `single_identity` switch is on, as the SQL resolver reads it (a switch it cannot read is off). */
-async function tripsWithSwitchOn(db: pg.Pool): Promise<string[]> {
+export async function tripsWithSwitchOn(db: pg.Pool): Promise<string[]> {
   const found = await db.query<{ id: string }>(
     `SELECT t.id FROM control_plane.trips t
       WHERE ${NOT_RETIRED_SQL} AND control_plane.feature_enabled(t.id, $1) IS TRUE
@@ -93,7 +94,7 @@ export async function sweepIdentityBackfill(deps: BackfillSweepDeps, state: Back
       try {
         const report = await run(deps.db, trip, { dryRun: false, siteReader: deps.siteReader ?? null, now: new Date(now()), log });
         round.ran += 1;
-        if (changed(report)) log(reportLog(report));
+        if (changed(report)) { log(reportLog(report)); scheduleIdentityMirrorPush(deps.db, trip); }
         else if (report.kind !== "done") state.delete(trip); // disabled between the list and the run: forgotten, so a switch-on is seen again
       } catch (error) {
         round.failed += 1;

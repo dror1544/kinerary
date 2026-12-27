@@ -116,6 +116,7 @@ export const TRIP_TABLES: Readonly<Record<string, TripTable>> = Object.freeze({
   trip_memory_snapshots: cascade("when the memory copy was made, from which archive"),
   trip_person_links: cascade("links between a person on the trip and their chat identities"),
   trip_photo_library: cascade("Kinerary's own record of where the trip's photos go; the library is never touched"),
+  trip_removed_usernames: cascade("usernames of people removed from the trip, so the name is not given back to them; it means nothing without the trip"),
   trip_rollouts: remove("which release steps the trip went through"),
   trip_secondary_organizer_tokens: cascade("one-time tokens for a secondary organizer"),
   trip_secondary_organizers: cascade("co-organizers of the trip"),
@@ -156,6 +157,7 @@ export const TRIP_ID_TABLES_WITHOUT_FK: Readonly<Record<string, UnkeyedTripTable
  */
 export const TRIP_REFERENCED_BY_VALUE: Readonly<Record<string, UnkeyedTripTable>> = Object.freeze({
   audit_events: { column: "target_ref", purge: "keep_id_only", why: "the audit trail (owner, 2026-12-25): who did what to which id; evidence holds ids and counts only" },
+  owner_alerts: { column: "subject", purge: "keep_id_only", why: "a cost or budget alert the owner was shown: ids, amounts and dates, no text; `subject` is the trip's id for a trip alert" },
 });
 
 export interface SiteTable {
@@ -196,6 +198,7 @@ export const SITE_TABLES: Readonly<Record<string, SiteTable>> = Object.freeze({
   feature_switches_pushed: site("the switches the control plane pushed to the site"),
   flight_changes: site("flight changes seen"),
   flight_watch: site("flights watched"),
+  identity_mirror: never("the site's copy of who the control plane says each sender is: raw chat ids, never in the memory copy"),
   itinerary_plan_days: site("the plan, by day"),
   itinerary_plan_items: site("the plan's items"),
   itinerary_plan_versions: site("the plan's versions"),

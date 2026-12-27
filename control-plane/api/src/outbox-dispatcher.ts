@@ -4,6 +4,7 @@ import { structuredLog } from "./redaction.js";
 import { organizerIntroMessages, type IntroMessage, type ProactiveSettings } from "./companion-intro.js";
 import { issueGroupBindingToken } from "./group-binding.js";
 import { chatForOutboxRow } from "./operator-chats.js";
+import { OWNER_ALERT_NOTICE_TYPE, ownerAlertText } from "./owner-alerts.js";
 import { SIGN_IN_NOTICE_TYPE, signInNoticeText } from "./telegram-mini-app.js";
 import { CONNECTION_NOTICE_TYPE, whatsappConnectionNoticeText } from "./chat-binding-codes.js";
 import { IDENTITY_NOTICE_TYPE, WHATSAPP_IDENTITY_NOTICE_TYPE, identityClaimNoticeText, whatsappIdentityNoticeText } from "./identity-link-notice.js";
@@ -155,6 +156,8 @@ function operatorMessageTextFor(row: OutboxRow): string | null {
  * marked 'skipped', not retried forever).
  */
 function messageTextFor(row: OutboxRow, options?: DispatchOptions): string | IntroMessage[] | null {
+  // An owner-dashboard alert belongs to no trip and must not lead with one (operatorMessageTextFor would): its own wording, ids only.
+  if (row.notification_type === OWNER_ALERT_NOTICE_TYPE) return ownerAlertText(row.payload);
   if (row.notification_type.startsWith("operator_")) return operatorMessageTextFor(row);
   if (row.notification_type === TRIP_PLAN_CHANGED_TYPE) return planChangedText(row);
   if (row.notification_type === TRIP_FLIGHT_CHANGED_TYPE) return flightChangedText(row);
@@ -294,7 +297,7 @@ export async function dispatchPendingTripNotifications(
     `SELECT id, trip_id, notification_type, recipient, payload, attempt, max_attempts, target, binding_id
      FROM control_plane.notification_outbox
      WHERE state = 'pending'
-       AND (trip_id IS NOT NULL OR notification_type = '${SIGN_IN_NOTICE_TYPE}')
+       AND (trip_id IS NOT NULL OR notification_type IN ('${SIGN_IN_NOTICE_TYPE}', '${OWNER_ALERT_NOTICE_TYPE}'))
      ORDER BY created_at
      LIMIT 20`,
   );

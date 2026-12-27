@@ -350,8 +350,8 @@ describe("round-1 review regressions (database)", { skip: SKIP }, () => {
     });
   });
 
-  describe("R2-6: a Release and a site assignment made after it reach the end state in ONE run", () => {
-    test("Released while off, then the site assigns the sender to bob: run 1 already holds bob (site), runs 2 and 3 change nothing, and the dry run said the same as run 1", async () => {
+  describe("R2-6 (changed in PR 5, review F4): a site assignment that carries no time never overrides an organizer's Release", () => {
+    test("Released while off, the site still names bob: the Release STANDS, the sender is counted as a conflict, and a re-run and the dry run say the same and change nothing", async () => {
       const { tripId } = await world();
       await sw(tripId, true, "whatsapp_identity_link");
       const k = `wa_${hex()}`;
@@ -367,7 +367,9 @@ describe("round-1 review regressions (database)", { skip: SKIP }, () => {
       const first = await backfillTripIdentities(pool, tripId, { dryRun: false, siteReader: reader, now });
       assert.deepEqual({ ...dry, dryRun: false }, first, "the dry run's counts are the real run's");
       const r = (await row(tripId, "whatsapp", k))!;
-      assert.deepEqual([r.participant_username, r.verified_via, r.decided_by], ["bob", "site_assignment", "site"]);
+      // The site's list carries no time, so a claim from it would be stamped `now` and beat the organizer's OLDER Release: it is a conflict instead.
+      assert.deepEqual([r.participant_username, r.decided_by, r.state], [null, "organizer", "seen"]);
+      assert.ok(first.kind === "done" && first.steps.site.conflicts >= 1, "counted, never merged");
       const before = await snapshot(tripId);
       for (const i of [1, 2]) await backfillTripIdentities(pool, tripId, { dryRun: false, siteReader: reader, now: new Date(now.getTime() + i * 300_000) });
       assert.deepEqual(await snapshot(tripId), before);

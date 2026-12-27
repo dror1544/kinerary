@@ -133,12 +133,15 @@ describe("trip data inventory: the control-plane half (pg_constraint)", { skip: 
       "a table keeps a trip id with no foreign key to trips: say in trip-data-inventory.ts whether the purge deletes it or keeps it");
   });
 
-  test("audit_events keeps a trip's id by value (target_ref), not by a column: it is named, and the column exists", async () => {
-    const column = await pool.query(
-      `SELECT 1 FROM information_schema.columns WHERE table_schema = 'control_plane' AND table_name = 'audit_events' AND column_name = $1`,
-      [TRIP_REFERENCED_BY_VALUE.audit_events?.column]);
-    assert.equal(column.rowCount, 1);
-    assert.equal(TRIP_REFERENCED_BY_VALUE.audit_events?.purge, "keep_id_only");
+  test("a trip's id kept by value (audit_events.target_ref, owner_alerts.subject) is named, its column exists, and the rows stay", async () => {
+    assert.deepEqual(Object.keys(TRIP_REFERENCED_BY_VALUE).sort(), ["audit_events", "owner_alerts"]);
+    for (const [table, entry] of Object.entries(TRIP_REFERENCED_BY_VALUE)) {
+      const column = await pool.query(
+        `SELECT 1 FROM information_schema.columns WHERE table_schema = 'control_plane' AND table_name = $1 AND column_name = $2`,
+        [table, entry.column]);
+      assert.equal(column.rowCount, 1, `${table}.${entry.column}`);
+      assert.equal(entry.purge, "keep_id_only", table);
+    }
   });
 
   test("the tombstone is kept, and it has no foreign key to trips (it must outlive the purge)", async () => {
@@ -185,7 +188,7 @@ describe("trip data inventory: the trip site's tables", () => {
 
   test("what the spec says is never in the memory copy (location history, OAuth rows, chat identities, raw config) is marked so", () => {
     assert.equal(SITE_TABLES.chat_locations?.archive, "archived_never_in_memory_copy");
-    for (const name of ["control_plane_identities", "whatsapp_senders", "trip_config_versions"]) assert.equal(SITE_TABLES[name]?.archive, "archived_never_in_memory_copy", name);
+    for (const name of ["control_plane_identities", "identity_mirror", "whatsapp_senders", "trip_config_versions"]) assert.equal(SITE_TABLES[name]?.archive, "archived_never_in_memory_copy", name);
     for (const name of ["mcp_oauth_clients", "mcp_oauth_codes", "mcp_oauth_grants", "mcp_oauth_tokens"]) assert.equal(SITE_TABLES[name]?.archive, "archived_never_in_memory_copy", name);
     assert.equal(SITE_TABLES.photos?.archive, "archived");
   });
