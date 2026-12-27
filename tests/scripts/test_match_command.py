@@ -303,9 +303,12 @@ class Classify(unittest.TestCase):
 
     def test_the_scripts_refuse_a_shortened_execute(self):
         root = Path(__file__).resolve().parents[2] / "scripts"
-        for name in ("trip-route.py", "relay-rekey.py", "teardown-trip.py"):
+        # teardown-trip.py is now a few lines that call scripts/trip_teardown.py, which builds the parser: the check moves
+        # with it, and the command line itself must not grow a parser of its own that forgot the flag.
+        for name in ("trip-route.py", "relay-rekey.py", "trip_teardown.py"):
             text = (root / name).read_text()
             self.assertIn("allow_abbrev=False", text, name)
+        self.assertNotIn("ArgumentParser", (root / "teardown-trip.py").read_text())
 
     def test_showing_or_planning_a_route_or_a_rekey_is_read_only(self):
         for command in (

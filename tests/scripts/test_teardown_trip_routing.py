@@ -30,7 +30,8 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import trip_container_fixtures as fx  # noqa: E402
 
-SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "teardown-trip.py"
+# The teardown moved into an importable module (scripts/trip_teardown.py); scripts/teardown-trip.py is its command line.
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "trip_teardown.py"
 spec = importlib.util.spec_from_file_location("teardown_trip_routing", SCRIPT)
 teardown = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(teardown)
