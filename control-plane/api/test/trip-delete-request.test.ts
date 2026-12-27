@@ -341,6 +341,15 @@ describe("trip delete request", { skip: SKIP }, () => {
     await held.finish();
   });
 
+  test("marking a trip cancelled during a first build is TRIP_BUSY too, and does not take the API's connections with it", async () => {
+    const f = await confirmed();
+    const build = await building(f.tripId);
+    const marks = Array.from({ length: 5 }, () => call(app, f.owner, "PUT", `/v1/trips/${f.tripId}/disposition`, { disposition: "cancelled" }));
+    for (const r of await Promise.all(marks)) assert.deepEqual([r.statusCode, r.json()], [409, { error: "TRIP_BUSY" }]);
+    await build.finish();
+    assert.equal((await call(app, f.owner, "PUT", `/v1/trips/${f.tripId}/disposition`, { disposition: "cancelled" })).statusCode, 200);
+  });
+
   test("a trip row somebody else holds is TRIP_BUSY within the bounded wait, never a hung connection", async () => {
     const f = await ready();
     const holder = await pool.connect();

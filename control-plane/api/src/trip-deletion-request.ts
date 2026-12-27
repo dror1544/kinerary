@@ -22,16 +22,12 @@
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import type { SignInMethod } from "./sign-in-method.js";
-import { BUSY_JOB_STATES, checkDeletionConfirmation, everBuilt, RUNNING_DATES_SQL, type RunningDates, runsNow, shownTripName } from "./trip-deletion.js";
+import { boundLockWait, BUSY_JOB_STATES, checkDeletionConfirmation, everBuilt, isLockTimeout, RUNNING_DATES_SQL, type RunningDates, runsNow, shownTripName } from "./trip-deletion.js";
 import { NOT_RETIRED_SQL } from "./trip-retirement.js";
 
 export type RequestDeletionResult =
   | { ok: true; requestId: string; choice: "remove_all" | "delete_draft" }
   | { ok: false; reason: "NOT_FOUND" | "DELETION_REQUESTED" | "TRIP_BUSY" | "NAME_MISMATCH" | "SAFE_WORD_MISMATCH" };
-
-/** How long to wait for the trip's row. Below Postgres' 1 s deadlock check, so this side always gives way first. */
-const LOCK_WAIT_MS = 500;
-const LOCK_NOT_AVAILABLE = "55P03";
 
 /**
  * Records the owner's request to remove the trip: `remove_all` for a trip that was ever built, `delete_draft` for one that was not. The
@@ -50,7 +46,7 @@ export async function requestDeletion(
     const busy = async () => ((await client.query(
       "SELECT 1 FROM control_plane.jobs WHERE trip_id = $1 AND state = ANY($2::text[]) LIMIT 1", [input.tripId, [...BUSY_JOB_STATES]])).rowCount ?? 0) > 0;
     await client.query("BEGIN");
-    await client.query("SELECT set_config('lock_timeout', $1, true)", [`${input.lockWaitMs ?? LOCK_WAIT_MS}ms`]);
+    await boundLockWait(client, input.lockWaitMs);
     if (await busy()) return await refuse("TRIP_BUSY");
 
     const found = await client.query<RunningDates & {
@@ -94,7 +90,7 @@ export async function requestDeletion(
     return { ok: true, requestId, choice };
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);
-    if ((error as { code?: unknown }).code === LOCK_NOT_AVAILABLE) return { ok: false, reason: "TRIP_BUSY" };
+    if (isLockTimeout(error)) return { ok: false, reason: "TRIP_BUSY" };
     throw error;
   } finally {
     client.release();

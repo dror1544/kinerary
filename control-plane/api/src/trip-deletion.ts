@@ -114,6 +114,16 @@ export function runsNow(row: RunningDates, now: Date): boolean {
 }
 
 /**
+ * Bounds this transaction's wait for a lock. On a first build the worker holds the `trips` row for the whole deploy, so a route that waited for
+ * it would hold an API connection for minutes. Below Postgres' 1 s deadlock check, so the caller, never the worker, gives way.
+ */
+export async function boundLockWait(client: pg.PoolClient, ms = 500): Promise<void> {
+  await client.query("SELECT set_config('lock_timeout', $1, true)", [`${ms}ms`]);
+}
+/** The error a bounded wait ends in: somebody else holds the row, so the trip is busy. */
+export const isLockTimeout = (error: unknown): boolean => (error as { code?: unknown } | null)?.code === "55P03";
+
+/**
  * Was the trip ever built? `everProvisioned`'s signals, plus an address: a trip registered by hand has a runtime route and may have no job and no
  * chat, and calling it a draft would skip the safe word on a live site.
  */
