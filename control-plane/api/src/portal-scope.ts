@@ -199,6 +199,7 @@ export const PORTAL_SCOPE_POLICY: Readonly<Record<string, RouteScope>> = Object.
   // (`web_sessions.sign_in_method`, sign-in-method.ts) that this table cannot express. The cancelled / postponed mark is organizer-side and reversible, but it
   // changes how a live companion behaves for a whole family, so it is the account's own to set too.
   "GET /v1/trips/:id/deletion": "account",
+  "POST /v1/trips/:id/remove": "account",
   "PUT /v1/trips/:id/disposition": "account",
 });
 

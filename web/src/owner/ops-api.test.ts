@@ -147,7 +147,7 @@ describe("words", () => {
 describe("describeOpsError", () => {
   const err = (code: string, status = 409, reason: string | null = null) => new OwnerApiError(code, status, reason);
   const KNOWN = [
-    "TRIP_NOT_FOUND", "NOT_RETRYABLE_STATE", "PLAN_ALREADY_PENDING", "PROVISION_IN_PROGRESS", "TRIP_RETIRED", "NO_COMPATIBLE_RELEASE",
+    "TRIP_NOT_FOUND", "NOT_RETRYABLE_STATE", "PLAN_ALREADY_PENDING", "PROVISION_IN_PROGRESS", "TRIP_RETIRED", "TRIP_DELETION_REQUESTED", "NO_COMPATIBLE_RELEASE",
     "ORGANIZER_NOT_ON_ROSTER", "PLANNER_NOT_CONFIGURED", "ALREADY_SUSPENDED", "NOT_SUSPENDED", "UNKNOWN_SWITCH", "TRIP_IN_USE", "LIVE_REQUIRED", "ALREADY_DECIDED",
   ];
   it("has a sentence for every code the brief names, and none of them echoes the code", () => {

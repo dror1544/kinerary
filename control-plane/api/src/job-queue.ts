@@ -72,6 +72,8 @@ export type ClaimJobResult =
  * `suspended_at` and correctly excludes the job via the WHERE clause, or
  * sees the suspend rolled back and claims normally).
  *
+ * `trips.deletion_requested_at` (trip-deletion-request.ts) is excluded the same way: a trip its owner asked to delete is never built.
+ *
  * A requeued job is not claimable until its retry backoff has passed (see
  * RETRY_BACKOFF_BASE_SECONDS): `lease_expires_at` on a queued row is "not
  * before". Mirrored by provisioner.py's `_claim`.
@@ -102,6 +104,7 @@ export async function claimJob(
          AND pa.expires_at > now()
          AND pa.plan_digest = p.digest
          AND t.suspended_at IS NULL
+         AND t.deletion_requested_at IS NULL
          AND (j.lease_expires_at IS NULL OR j.lease_expires_at <= now())
        ORDER BY j.created_at
        LIMIT 1

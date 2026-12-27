@@ -15,7 +15,8 @@ import { pickLanguage } from "./portal-email-templates.js";
 import { generatePlan, retryProvision } from "./planner.js";
 import { RETIRED_SLUG_PREFIX } from "./trip-retirement.js";
 import { FULL_SIGN_IN_REQUIRED, isFullSignInMethod, readSignInMethod, type SignInMethod } from "./sign-in-method.js";
-import { previewDeletion } from "./trip-deletion.js";
+import { previewDeletion, shownTripName } from "./trip-deletion.js";
+import { requestDeletion } from "./trip-deletion-request.js";
 import { setDisposition, type Disposition } from "./trip-disposition.js";
 import { issueApproval } from "./plan-approval.js";
 import { removeMember } from "./member-removal.js";
@@ -1052,7 +1053,7 @@ async function tripDetail(deps: PortalDependencies, tripId: string, userId: stri
   });
   return {
     id: trip.id,
-    title: trip.title ?? trip.destination_label ?? "Untitled trip",
+    title: shownTripName(trip),
     destination: trip.destination_label,
     startDate: trip.start_date,
     endDate: trip.end_date,
@@ -1131,7 +1132,7 @@ async function memberTripSummary(deps: PortalDependencies, tripId: string, userI
   if (!row) return null;
   return {
     id: row.id,
-    title: row.title ?? row.destination_label ?? "Untitled trip",
+    title: shownTripName(row),
     destination: row.destination_label,
     startDate: row.start_date,
     endDate: row.end_date,
@@ -2016,6 +2017,32 @@ function registerPortalRouteHandlers(app: FastifyInstance, deps: PortalDependenc
     const preview = await previewDeletion(deps.db, tripId, (deps.clock ?? (() => new Date()))());
     if (!preview) return reply.code(404).send({ error: "NOT_FOUND" });
     return preview;
+  });
+
+  // Ask for the trip to be removed (S2): everything for a built trip, the draft for one that was never built; the server decides which. The same
+  // gates in the same order as the preview, plus CSRF. `requestDeletion` decides again under the trip's lock (still the owner, the typed name, the
+  // safe word for a trip running now, no build in flight) and queues one request. 202: the worker does the work, nothing is gone yet.
+  app.post("/v1/trips/:id/remove", async (request, reply) => {
+    const user = await requireMutation(request, reply, deps);
+    if (!user) return;
+    reply.header("cache-control", "private, no-store");
+    const tripId = (request.params as { id?: string }).id ?? "";
+    if (user.scope) return reply.code(ACCOUNT_SIGN_IN_REQUIRED.status).send(ACCOUNT_SIGN_IN_REQUIRED.body);
+    if (!(await tripEntitlement(deps.db, tripId, user.id)).owner) return reply.code(404).send({ error: "NOT_FOUND" });
+    if (!(await featureEnabled(deps.db, tripId, TRIP_DELETE_SWITCH, deps.emailAuthLog))) return reply.code(404).send({ error: "NOT_FOUND" });
+    if (!user.signInMethod || !isFullSignInMethod(user.signInMethod)) return reply.code(FULL_SIGN_IN_REQUIRED.status).send(FULL_SIGN_IN_REQUIRED.body);
+    const body = request.body;
+    const fields = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : {};
+    if (!("name" in fields) || Object.keys(fields).some((key) => key !== "name" && key !== "safeWord")) return reply.code(400).send({ error: "INVALID_REQUEST" });
+    const result = await requestDeletion(deps.db, {
+      tripId, userId: user.id, signInMethod: user.signInMethod, typedName: fields.name, typedSafeWord: fields.safeWord,
+      now: (deps.clock ?? (() => new Date()))(),
+    });
+    if (!result.ok) {
+      const status = result.reason === "NOT_FOUND" ? 404 : result.reason === "NAME_MISMATCH" || result.reason === "SAFE_WORD_MISMATCH" ? 400 : 409;
+      return reply.code(status).send({ error: result.reason });
+    }
+    return reply.code(202).send({ id: tripId, requestId: result.requestId, choice: result.choice, state: "requested" });
   });
 
   // Mark a trip cancelled or postponed, or undo the mark (`{ disposition: "cancelled" | "postponed" | null }`): the owner only (an active

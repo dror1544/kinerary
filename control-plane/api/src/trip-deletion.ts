@@ -48,6 +48,11 @@ export function checkDeletionConfirmation(input: {
   return { ok: true };
 }
 
+/** The name the dashboard shows for a trip, so it is the name the owner is asked to type. The one place the fallbacks are written. */
+export function shownTripName(row: { title: string | null; destination_label: string | null }): string {
+  return row.title ?? row.destination_label ?? "Untitled trip";
+}
+
 // ── running now ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -78,8 +83,10 @@ const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
 export function isRunningNow(input: { startDate: unknown; endDate: unknown; timeZone: unknown; now: Date }): boolean {
   const start = leadingDate(input.startDate), end = leadingDate(input.endDate);
-  if (start === null || end === null) return false;
   const zone = usableZone(input.timeZone);
+  if (start === null) return false;
+  // No return date yet (an open-ended trip): once it has started it counts as running, in the direction of asking more.
+  if (end === null) return start <= (zone ? dayInZone(input.now, zone) : utcDay(input.now.getTime() + 14 * HOUR_MS));
   if (zone) {
     const today = dayInZone(input.now, zone);
     return start <= today && today <= end;
